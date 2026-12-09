@@ -1063,7 +1063,11 @@ def _run_boltz2_manifest(
     if manifest.get("yamls"):
         yamls = [Path(p).expanduser().resolve() for p in manifest["yamls"]]
     elif manifest.get("input_dir"):
-        yamls = sorted(Path(manifest["input_dir"]).expanduser().resolve().glob("*.yaml"))
+        yamls = sorted(
+            path
+            for path in Path(manifest["input_dir"]).expanduser().resolve().iterdir()
+            if path.is_file() and path.suffix.lower() in {".yaml", ".yml"}
+        )
     else:
         raise ValueError("boltz2 serve manifest requires 'input_dir' or non-empty 'yamls'")
     if not yamls:
@@ -1253,13 +1257,16 @@ def _run_ef2_manifest(
         esmc_bundle = Path(manifest["esmc_bundle"]).expanduser().resolve()
         resolved_model_id = model_id_or_path or ef2.default_model_for_variant(model_variant)
     else:
-        weights_dir = ef2.resolve_weights_dir(manifest.get("weights_dir"))
+        weights_dir = ef2.resolve_weights_dir(manifest.get("weights_dir") or manifest.get("cf_weights_dir"))
         fold_bundle, esmc_bundle, resolved_model_id = ef2.resolve_ef2_bundles(
             weights_dir,
             model_variant=model_variant,
             model_id_or_path=model_id_or_path,
         )
     ccd = ef2.resolve_ccd_path(manifest.get("ccd"))
+    output_format = str(manifest.get("output_format") or "pdb").strip().lower()
+    if output_format not in {"pdb", "cif"}:
+        raise ValueError(f"Unsupported ef2 output_format: {output_format!r}")
     ef2_featurise_bin = str(manifest.get("ef2_featurise_bin") or os.environ.get("BMS_CF_EF2_FEATURISE_BIN", "ef2-featurise"))
     cf_ef2_bin = str(manifest.get("cf_ef2_bin") or os.environ.get("BMS_CF_EF2_BIN", "cf-ef2"))
 
@@ -1294,6 +1301,7 @@ def _run_ef2_manifest(
             ccd=ccd,
             ef2_featurise_bin=ef2_featurise_bin,
             tmp_dir=item_tmp,
+            output_format=output_format,
         )
         print(f"[cf-ef2-serve] Stage 1 ({item_args.sequence_name}): {' '.join(prep['feat_cmd'])}", flush=True)
         subprocess.run(prep["feat_cmd"], check=True, timeout=job_timeout)
@@ -1579,6 +1587,8 @@ def run_batch_manifest(
 ) -> dict[str, Any]:
     """Execute a colabfold-cuda `--serve` batch manifest and emit `batch_receipt.json`."""
     family = str(manifest.get("family") or "").strip().lower()
+    if family == "esmfold2":
+        family = "ef2"
     if family not in SUPPORTED_FAMILIES:
         raise ValueError(f"Unsupported cf_serve_batch family {family!r}; expected one of {SUPPORTED_FAMILIES}")
 

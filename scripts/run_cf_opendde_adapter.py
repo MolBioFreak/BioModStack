@@ -81,6 +81,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cf-af3-bin", default="cf-af3")
     parser.add_argument("--timeout-seconds", type=int, default=None)
     parser.add_argument("--manifest-out", type=Path, default=None)
+    parser.add_argument("--no-serve", action="store_true", default=False)
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
 
@@ -185,6 +186,47 @@ def main(argv: Sequence[str] | None = None) -> int:
     tasks = load_bms_task_list(input_path)
 
     started_at = datetime.now(timezone.utc).isoformat()
+    manifest_path = args.manifest_out or (out_dir / "opendde_run_manifest.json")
+    use_serve = False
+    if not args.dry_run and not args.no_serve and len(tasks) > 1:
+        from cf_serve_batch import SCHEMA_MANIFEST, can_use_serve_batch, run_batch_manifest
+
+        use_serve = can_use_serve_batch(gpu_count=1, item_count=len(tasks), eligible=True)
+
+    if use_serve:
+        batch_manifest: dict[str, Any] = {
+            "schema_name": SCHEMA_MANIFEST,
+            "schema_version": 1,
+            "family": "opendde_v2",
+            "gpus": 1,
+            "cp_size": 1,
+            "tasks": tasks,
+            "input_base_dir": str(input_path.parent),
+            "out_dir": str(out_dir),
+            "work_dir": str(work_root),
+            "cf_weights_dir": str(args.cf_weights_dir),
+            "bundle_dir": str(bundle_dir),
+            "ccd": str(ccd_path),
+            "checkpoint": checkpoint,
+            "seeds": ",".join(str(s) for s in cli_seeds) if cli_seeds is not None else None,
+            "sample": int(args.sample),
+            "step": int(args.step),
+            "cycle": int(args.cycle),
+            "dtype": args.dtype,
+            "use_msa": use_msa,
+            "use_template": False,
+            "use_rna_msa": False,
+            "no_fp8": bool(args.no_fp8),
+            "af3_featurise_bin": args.af3_featurise_bin,
+            "cf_af3_bin": args.cf_af3_bin,
+            "manifest_out": str(manifest_path),
+        }
+        run_batch_manifest(
+            batch_manifest,
+            job_timeout=float(args.timeout_seconds) if args.timeout_seconds is not None else None,
+        )
+        return 0
+
     task_results: list[dict[str, Any]] = []
     first_fold_cmd: list[str] = []
     for task in tasks:
@@ -228,7 +270,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         use_msa=use_msa,
         started_at=started_at,
     )
-    manifest_path = args.manifest_out or (out_dir / "opendde_run_manifest.json")
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if args.dry_run:

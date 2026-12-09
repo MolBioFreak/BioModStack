@@ -21,7 +21,10 @@ import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - stdlib-only fallback
+    np = None
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
@@ -664,7 +667,6 @@ def _retain_cf_ef2_confidence(
     output_dir: Path,
     sample_id: str,
 ) -> dict[str, Any]:
-    arrays: dict[str, np.ndarray] = {}
     states: dict[str, str] = {
         "plddt": "unavailable",
         "pae": "unavailable",
@@ -673,6 +675,12 @@ def _retain_cf_ef2_confidence(
         "residue_index": "unavailable",
         "entity_id": "unavailable",
     }
+    if np is None:
+        return {
+            "confidence_dialect": COLABFOLD_CUDA_EF2_DIALECT,
+            "confidence_states": states,
+        }
+    arrays: dict[str, Any] = {}
 
     raw_plddt = confidences.get("token_plddts")
     if isinstance(raw_plddt, list) and raw_plddt:
@@ -732,11 +740,24 @@ def _retain_cf_ef2_confidence(
 def build_parser(*, include_cf_extras: bool = False) -> argparse.ArgumentParser:
     parser = build_base_parser()
     if include_cf_extras:
-        parser.add_argument("--gpu-count", type=int, default=None)
-        parser.add_argument("--weights-dir", default="")
+        for action in parser._actions:
+            if "--output-dir" in action.option_strings:
+                action.required = False
+                action.default = ""
+        parser.add_argument("--gpu-count", "--gpus", dest="gpu_count", type=int, default=None)
+        parser.add_argument("--weights-dir", "--cf-weights-dir", dest="weights_dir", default="")
         parser.add_argument("--ccd", default="")
-        parser.add_argument("--ef2-featurise-bin", default="ef2-featurise")
-        parser.add_argument("--cf-ef2-bin", default="cf-ef2")
+        parser.add_argument("--ef2-featurise-bin", default="")
+        parser.add_argument("--cf-ef2-bin", default="")
+        parser.add_argument("--output-format", "--output_format", dest="output_format", choices=["pdb", "cif"], default="pdb")
+        parser.add_argument("--fasta", type=Path, default=None, help="Single- or multi-record FASTA input")
+        parser.add_argument("--pdbs", type=Path, nargs="+", default=None, help="One or more PDB sequence sources")
+        parser.add_argument("--pdb-dir", type=Path, default=None, help="Directory of PDB sequence sources")
+        parser.add_argument("--batch-manifest", type=Path, default=None, help="JSON manifest of ESMFold2 batch entries or requests")
+        parser.add_argument("--request-file", type=Path, default=None, help="JSON list of {argv, receipt?} requests")
+        parser.add_argument("--work-dir", type=Path, default=None)
+        parser.add_argument("--no-serve", action="store_true", default=False)
+        parser.add_argument("--dry-run", action="store_true", default=False)
     return parser
 
 
@@ -799,8 +820,12 @@ def prepare_ef2_item_work(
     ccd: Path | None,
     ef2_featurise_bin: str,
     tmp_dir: Path,
+    output_format: str = "pdb",
 ) -> dict[str, Any]:
     """Build ephemeral AF3 JSON, sanitized A3Ms, ef2-featurise cmd, and sample job specs."""
+    fmt = str(output_format or "pdb").strip().lower()
+    if fmt not in {"pdb", "cif"}:
+        raise ValueError(f"Unsupported ESMFold2 output_format: {output_format!r}")
     af3_job, manifest_components, protein_chain_a3ms = build_ef2_job_and_msas(
         args,
         expected_hashes=expected_hashes,
@@ -851,22 +876,25 @@ def prepare_ef2_item_work(
     for index in range(int(args.num_diffusion_samples)):
         sample_id = f"{args.sequence_name}_{index:03d}"
         sample_seed = base_seed + index
-        pdb_name = f"{sample_id}.pdb"
-        raw_pdb = raw_out / pdb_name
+        struct_name = f"{sample_id}.{fmt}"
+        raw_struct = raw_out / struct_name
         raw_conf = raw_out / f"{sample_id}_confidences.json"
         raw_summ = raw_out / f"{sample_id}_summary_confidences.json"
         serve_flags = [
             f"--passes={passes}",
             f"--steps={int(args.num_sampling_steps)}",
             f"--seed={sample_seed}",
-            f"--out={raw_pdb}",
+            f"--out={raw_struct}",
         ]
         sample_specs.append({
             "index": index,
             "sample_id": sample_id,
             "sample_seed": sample_seed,
-            "pdb_name": pdb_name,
-            "raw_pdb": raw_pdb,
+            "output_format": fmt,
+            "struct_name": struct_name,
+            "raw_struct": raw_struct,
+            "pdb_name": struct_name,
+            "raw_pdb": raw_struct,
             "raw_conf": raw_conf,
             "raw_summ": raw_summ,
             "serve_flags": serve_flags,
@@ -874,6 +902,7 @@ def prepare_ef2_item_work(
 
     return {
         "args": args,
+        "output_format": fmt,
         "model_id_or_path": model_id_or_path,
         "manifest_components": manifest_components,
         "sequence_length": sequence_length,
@@ -892,8 +921,11 @@ def finalize_ef2_item_outputs(
     *,
     output_dir: Path,
 ) -> dict[str, Any]:
-    """Emit PDB, confidence NPZ, per-sample metrics JSON, summary.tsv, and manifest.json."""
+    """Emit structure (PDB or CIF), confidence NPZ, per-sample metrics JSON, summary.tsv, and manifest.json."""
     args = prep["args"]
+    fmt = str(prep.get("output_format") or "pdb").strip().lower()
+    if fmt not in {"pdb", "cif"}:
+        raise ValueError(f"Unsupported ESMFold2 output_format: {fmt!r}")
     model_id_or_path = prep["model_id_or_path"]
     manifest_components = prep["manifest_components"]
     sequence_length = prep["sequence_length"]
@@ -906,15 +938,15 @@ def finalize_ef2_item_outputs(
     for spec in prep["sample_specs"]:
         sample_id = spec["sample_id"]
         sample_seed = spec["sample_seed"]
-        pdb_name = spec["pdb_name"]
-        raw_pdb = spec["raw_pdb"]
+        struct_name = spec.get("struct_name", spec["pdb_name"])
+        raw_struct = spec.get("raw_struct", spec["raw_pdb"])
         raw_conf = spec["raw_conf"]
         raw_summ = spec["raw_summ"]
 
-        if not raw_pdb.is_file() or not raw_conf.is_file() or not raw_summ.is_file():
+        if not raw_struct.is_file() or not raw_conf.is_file() or not raw_summ.is_file():
             raise RuntimeError(f"cf-ef2 missing expected outputs for {sample_id} in {raw_out}")
 
-        shutil.copyfile(raw_pdb, output_dir / pdb_name)
+        shutil.copyfile(raw_struct, output_dir / struct_name)
         confidences = json.loads(raw_conf.read_text(encoding="utf-8"))
         summary = json.loads(raw_summ.read_text(encoding="utf-8"))
 
@@ -935,7 +967,7 @@ def finalize_ef2_item_outputs(
             "sample_seed": sample_seed,
             "device": "cuda",
             "provider_revision": COLABFOLD_CUDA_COMMIT,
-            "pdb": pdb_name,
+            fmt: struct_name,
         }
         metrics.update(_extract_cf_ef2_scalars(summary))
         metrics.update(_retain_cf_ef2_confidence(confidences, summary, output_dir, sample_id))
@@ -945,7 +977,7 @@ def finalize_ef2_item_outputs(
             json.dumps(metrics, indent=2, sort_keys=True, allow_nan=False),
             encoding="utf-8",
         )
-        samples.append({"sample_id": sample_id, "pdb": pdb_name, "metrics": metrics_name, **metrics})
+        samples.append({"sample_id": sample_id, fmt: struct_name, "metrics": metrics_name, **metrics})
 
     summary_columns = [
         "sample_id",
@@ -954,7 +986,7 @@ def finalize_ef2_item_outputs(
         "plddt_mean",
         "ptm",
         "iptm",
-        "pdb",
+        fmt,
         "metrics",
     ]
     summary_lines = ["\t".join(summary_columns)]
@@ -1203,36 +1235,291 @@ def normalize_cf_ef2_validation_outputs(
     return summary
 
 
-def main(argv: list[str] | None = None) -> int:
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
-    receipt_path = os.environ.get("BMS_ESMFOLD2_EFFECTIVE_SETTINGS")
-    args, expected_hashes = parse_and_validate_ef2_invocation(raw_argv, receipt_path=receipt_path)
+def _sanitize_entry_name(raw_name: str, fallback: str) -> str:
+    token = (raw_name or "").strip().split()[0] if (raw_name or "").strip() else ""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", token).strip("._-")
+    if not safe or safe in {".", ".."}:
+        return fallback
+    return safe
 
-    gpu_count_raw = getattr(args, "gpu_count", None)
-    if gpu_count_raw is None:
-        gpu_count_raw = int(os.environ.get("BMS_CF_ESMFOLD2_GPU_COUNT", "1") or "1")
-    gpu_count = int(gpu_count_raw)
-    if gpu_count < 1:
-        raise SystemExit("gpu_count must be >= 1")
 
-    weights_dir = resolve_weights_dir(getattr(args, "weights_dir", "") or None)
-    ccd = resolve_ccd_path(getattr(args, "ccd", "") or None)
-    fold_bundle, esmc_bundle, model_id_or_path = resolve_ef2_bundles(
-        weights_dir,
-        model_variant=args.model_variant,
-        model_id_or_path=args.model_id_or_path,
-    )
-    ef2_featurise_bin = getattr(args, "ef2_featurise_bin", None) or os.environ.get("BMS_CF_EF2_FEATURISE_BIN", "ef2-featurise")
-    cf_ef2_bin = getattr(args, "cf_ef2_bin", None) or os.environ.get("BMS_CF_EF2_BIN", "cf-ef2")
+def parse_fasta_records(fasta_path: Path) -> list[tuple[str, str]]:
+    """Parse one or more protein FASTA records with safe, deduplicated names."""
+    path = Path(fasta_path).expanduser()
+    if not path.is_file():
+        raise ESMFold2InputError(f"FASTA file not found: {path}")
+    raw_text = path.read_bytes().replace(b"\x00", b"").decode("utf-8", errors="replace")
 
+    raw_records: list[tuple[str, str]] = []
+    current_header: str | None = None
+    seq_parts: list[str] = []
+
+    def _flush() -> None:
+        nonlocal current_header, seq_parts
+        if current_header is None:
+            return
+        seq = "".join(seq_parts).strip()
+        if seq:
+            raw_records.append((current_header, seq))
+        current_header = None
+        seq_parts = []
+
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith(">"):
+            _flush()
+            current_header = line[1:].strip()
+        else:
+            if current_header is None:
+                current_header = f"seq_{len(raw_records) + 1}"
+            seq_parts.append(line)
+    _flush()
+
+    if not raw_records:
+        raise ESMFold2InputError(f"FASTA file contains no sequences: {path}")
+
+    deduped: list[tuple[str, str]] = []
+    seen: dict[str, int] = {}
+    for idx, (header, seq) in enumerate(raw_records, start=1):
+        base = _sanitize_entry_name(header, f"seq_{idx}")
+        count = seen.get(base, 0) + 1
+        seen[base] = count
+        name = base if count == 1 else f"{base}_{count}"
+        deduped.append((name, normalize_sequence(seq)))
+    return deduped
+
+
+def _build_entry_argv_from_args(
+    args: argparse.Namespace,
+    *,
+    sequence_name: str,
+    output_dir: Path,
+    sequence: str = "",
+    pdb_sequence_path: str = "",
+    complex_components_file: str = "",
+    complex_components_json: str = "",
+    overrides: dict[str, Any] | None = None,
+) -> list[str]:
+    ov = overrides or {}
+    eff_seq = ov.get("sequence", sequence)
+    eff_pdb = ov.get("pdb_sequence_path", pdb_sequence_path)
+    eff_comp_file = ov.get("complex_components_file", complex_components_file)
+    eff_comp_json = ov.get("complex_components_json", complex_components_json)
+    eff_variant = str(ov.get("model_variant", args.model_variant))
+    eff_model_id = str(ov.get("model_id_or_path", args.model_id_or_path) or "")
+    eff_local_only = parse_bool(ov.get("local_files_only", args.local_files_only))
+    eff_loops = int(ov.get("num_loops", args.num_loops))
+    eff_steps = int(ov.get("num_sampling_steps", args.num_sampling_steps))
+    eff_samples = int(ov.get("num_diffusion_samples", args.num_diffusion_samples))
+    eff_seed = ov["seed"] if "seed" in ov else args.seed
+    eff_device = str(ov.get("device", args.device))
+    eff_chain_id = str(ov.get("chain_id", args.chain_id))
+    eff_pdb_chains = str(ov.get("pdb_chain_ids", args.pdb_chain_ids) or "")
+    eff_pdb_dna_rna = parse_bool(ov.get("pdb_include_dna_rna", args.pdb_include_dna_rna))
+    eff_msa_path = str(ov.get("msa_path", args.msa_path) or "")
+    eff_msa_format = str(ov.get("msa_format", args.msa_format))
+    eff_msa_max = ov["msa_max_sequences"] if "msa_max_sequences" in ov else args.msa_max_sequences
+    eff_msa_rm_ins = parse_bool(ov.get("msa_remove_insertions", args.msa_remove_insertions))
+
+    argv: list[str] = [
+        "--sequence-name", str(sequence_name),
+        "--output-dir", str(output_dir),
+        "--model-variant", eff_variant,
+        "--local-files-only", "true" if eff_local_only else "false",
+        "--num-loops", str(eff_loops),
+        "--num-sampling-steps", str(eff_steps),
+        "--num-diffusion-samples", str(eff_samples),
+        "--device", eff_device,
+    ]
+    if eff_model_id:
+        argv.extend(["--model-id-or-path", eff_model_id])
+    if eff_seed is not None:
+        argv.extend(["--seed", str(int(eff_seed))])
+    if eff_seq:
+        argv.extend(["--sequence", str(eff_seq), "--chain-id", eff_chain_id])
+    if eff_pdb:
+        argv.extend([
+            "--pdb-sequence-path", str(eff_pdb),
+            "--pdb-include-dna-rna", "true" if eff_pdb_dna_rna else "false",
+        ])
+        if eff_pdb_chains:
+            argv.extend(["--pdb-chain-ids", eff_pdb_chains])
+    if eff_comp_file:
+        argv.extend(["--complex-components-file", str(eff_comp_file)])
+    if eff_comp_json:
+        argv.extend(["--complex-components-json", str(eff_comp_json)])
+    if eff_msa_path:
+        argv.extend([
+            "--msa-path", eff_msa_path,
+            "--msa-format", eff_msa_format,
+            "--msa-remove-insertions", "true" if eff_msa_rm_ins else "false",
+        ])
+        if eff_msa_max is not None:
+            argv.extend(["--msa-max-sequences", str(int(eff_msa_max))])
+    for attr, flag in (
+        ("dna_sequence", "--dna-sequence"),
+        ("dna_chain_id", "--dna-chain-id"),
+        ("rna_sequence", "--rna-sequence"),
+        ("rna_chain_id", "--rna-chain-id"),
+        ("ligand_smiles", "--ligand-smiles"),
+        ("ligand_ccd", "--ligand-ccd"),
+        ("ligand_chain_id", "--ligand-chain-id"),
+    ):
+        val = ov.get(attr, getattr(args, attr, ""))
+        if val and (attr.endswith("_sequence") or attr.startswith("ligand_") and not attr.endswith("_chain_id")):
+            argv.extend([flag, str(val)])
+            chain_attr = attr.replace("_sequence", "_chain_id").replace("_smiles", "_chain_id").replace("_ccd", "_chain_id")
+            chain_flag = "--" + chain_attr.replace("_", "-")
+            chain_val = ov.get(chain_attr, getattr(args, chain_attr, ""))
+            if chain_val and chain_flag not in argv:
+                argv.extend([chain_flag, str(chain_val)])
+    return argv
+
+
+def build_ef2_multi_entry_requests(
+    args: argparse.Namespace,
+    *,
+    explicit_sequence_name: bool = False,
+) -> list[dict[str, Any]]:
+    """Expand --fasta, --pdbs, --pdb-dir, --batch-manifest, or --request-file into request items."""
+    fasta_path = getattr(args, "fasta", None)
+    pdbs_list = getattr(args, "pdbs", None)
+    pdb_dir = getattr(args, "pdb_dir", None)
+    batch_manifest = getattr(args, "batch_manifest", None)
+    request_file = getattr(args, "request_file", None)
+
+    sources = [x for x in (fasta_path, pdbs_list, pdb_dir, batch_manifest, request_file) if x]
+    if len(sources) > 1:
+        raise ESMFold2InputError(
+            "Specify only one of --fasta, --pdbs, --pdb-dir, --batch-manifest, or --request-file"
+        )
+
+    if fasta_path is not None:
+        if not str(args.output_dir or "").strip():
+            raise SystemExit("--output-dir is required with --fasta")
+        out_root = Path(args.output_dir)
+        records = parse_fasta_records(fasta_path)
+        requests: list[dict[str, Any]] = []
+        for rec_name, seq in records:
+            entry_name = args.sequence_name if (len(records) == 1 and explicit_sequence_name) else rec_name
+            entry_out = out_root if len(records) == 1 else (out_root / entry_name)
+            requests.append({
+                "argv": _build_entry_argv_from_args(
+                    args,
+                    sequence_name=entry_name,
+                    output_dir=entry_out,
+                    sequence=seq,
+                ),
+            })
+        return requests
+
+    if pdbs_list or pdb_dir is not None:
+        if not str(args.output_dir or "").strip():
+            raise SystemExit("--output-dir is required with --pdbs/--pdb-dir")
+        out_root = Path(args.output_dir)
+        if pdb_dir is not None:
+            pdb_paths = sorted(p for p in Path(pdb_dir).iterdir() if p.is_file() and p.suffix.lower() == ".pdb")
+        else:
+            pdb_paths = [Path(p) for p in pdbs_list]
+        if not pdb_paths:
+            raise ESMFold2InputError("No PDB files found for ESMFold2 batch")
+        requests = []
+        for pdb_p in pdb_paths:
+            entry_name = args.sequence_name if (len(pdb_paths) == 1 and explicit_sequence_name) else _sanitize_entry_name(pdb_p.stem, "entry")
+            entry_out = out_root if len(pdb_paths) == 1 else (out_root / entry_name)
+            requests.append({
+                "argv": _build_entry_argv_from_args(
+                    args,
+                    sequence_name=entry_name,
+                    output_dir=entry_out,
+                    pdb_sequence_path=str(pdb_p.expanduser().resolve()),
+                ),
+            })
+        return requests
+
+    manifest_path = batch_manifest or request_file
+    assert manifest_path is not None
+    raw = json.loads(Path(manifest_path).expanduser().read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        items = raw.get("requests") if "requests" in raw else raw.get("entries")
+        if not isinstance(items, list) or not items:
+            raise ESMFold2InputError(f"Batch manifest must contain non-empty 'requests' or 'entries': {manifest_path}")
+    elif isinstance(raw, list) and raw:
+        items = raw
+    else:
+        raise ESMFold2InputError(f"Batch manifest must be a non-empty JSON list or object: {manifest_path}")
+
+    requests = []
+    for idx, entry in enumerate(items, start=1):
+        if not isinstance(entry, dict):
+            raise ESMFold2InputError(f"Batch entry #{idx} must be a JSON object")
+        if isinstance(entry.get("argv"), list):
+            req_item: dict[str, Any] = {"argv": [str(tok) for tok in entry["argv"]]}
+            if entry.get("receipt"):
+                req_item["receipt"] = str(entry["receipt"])
+            if entry.get("output_format"):
+                req_item["output_format"] = str(entry["output_format"])
+            requests.append(req_item)
+            continue
+        entry_name = _sanitize_entry_name(str(entry.get("sequence_name") or entry.get("name") or f"entry_{idx}"), f"entry_{idx}")
+        entry_out_raw = entry.get("output_dir")
+        if entry_out_raw:
+            entry_out = Path(str(entry_out_raw))
+        elif str(args.output_dir or "").strip():
+            entry_out = Path(args.output_dir) if len(items) == 1 else (Path(args.output_dir) / entry_name)
+        else:
+            raise SystemExit(f"Batch entry {entry_name!r} missing output_dir and no top-level --output-dir supplied")
+        comp_json = entry.get("complex_components_json", "")
+        if not comp_json and entry.get("complex_components") is not None:
+            comp_json = json.dumps(entry["complex_components"])
+        req_item = {
+            "argv": _build_entry_argv_from_args(
+                args,
+                sequence_name=entry_name,
+                output_dir=entry_out,
+                complex_components_json=str(comp_json) if comp_json else "",
+                overrides=entry,
+            ),
+        }
+        if entry.get("output_format"):
+            req_item["output_format"] = str(entry["output_format"])
+        requests.append(req_item)
+    return requests
+
+
+def run_ef2_single_item(
+    args: argparse.Namespace,
+    *,
+    expected_hashes: dict[str, str] | None,
+    fold_bundle: Path,
+    esmc_bundle: Path,
+    model_id_or_path: str,
+    ccd: Path | None,
+    ef2_featurise_bin: str,
+    cf_ef2_bin: str,
+    gpu_count: int = 1,
+    output_format: str = "pdb",
+    work_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Run direct two-stage ef2-featurise + cf-ef2 for one ESMFold2 item."""
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Keep ALL ephemeral featurise/raw files outside output_dir so _validate_esmfold2_inventory
     # never observes stray undeclared files!
-    cwd_tmp = Path.cwd() / "tmp"
-    tmp_parent = cwd_tmp if (cwd_tmp.is_dir() and os.access(cwd_tmp, os.W_OK | os.X_OK)) else Path(tempfile.gettempdir())
-    with tempfile.TemporaryDirectory(prefix="cf-ef2-", dir=tmp_parent) as tmp_dir_str:
+    if work_dir is not None:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        tmp_ctx = None
+        tmp_dir_path = work_dir
+    else:
+        cwd_tmp = Path.cwd() / "tmp"
+        tmp_parent = cwd_tmp if (cwd_tmp.is_dir() and os.access(cwd_tmp, os.W_OK | os.X_OK)) else Path(tempfile.gettempdir())
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="cf-ef2-", dir=tmp_parent)
+        tmp_dir_path = Path(tmp_ctx.name)
+
+    try:
         prep = prepare_ef2_item_work(
             args,
             expected_hashes=expected_hashes,
@@ -1240,7 +1527,8 @@ def main(argv: list[str] | None = None) -> int:
             model_id_or_path=model_id_or_path,
             ccd=ccd,
             ef2_featurise_bin=ef2_featurise_bin,
-            tmp_dir=Path(tmp_dir_str),
+            tmp_dir=tmp_dir_path,
+            output_format=output_format,
         )
         feat_dir = prep["feat_dir"]
         feat_cmd = prep["feat_cmd"]
@@ -1254,7 +1542,7 @@ def main(argv: list[str] | None = None) -> int:
         for spec in prep["sample_specs"]:
             index = spec["index"]
             sample_seed = spec["sample_seed"]
-            raw_pdb = spec["raw_pdb"]
+            raw_struct = spec.get("raw_struct", spec["raw_pdb"])
             fold_cmd = [
                 cf_ef2_bin,
                 str(feat_dir),
@@ -1263,14 +1551,187 @@ def main(argv: list[str] | None = None) -> int:
                 f"--passes={passes}",
                 f"--steps={int(args.num_sampling_steps)}",
                 f"--seed={sample_seed}",
-                f"--out={raw_pdb}",
+                f"--out={raw_struct}",
             ]
             if gpu_count > 1:
                 fold_cmd.append(f"--gpus={gpu_count}")
             print(f"[cf-ef2] Stage 2 sample {index}: {' '.join(fold_cmd)}", flush=True)
             subprocess.run(fold_cmd, check=True)
 
-        manifest = finalize_ef2_item_outputs(prep, output_dir=output_dir)
+        return finalize_ef2_item_outputs(prep, output_dir=output_dir)
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    receipt_path = os.environ.get("BMS_ESMFOLD2_EFFECTIVE_SETTINGS")
+    args, expected_hashes = parse_and_validate_ef2_invocation(raw_argv, receipt_path=receipt_path)
+
+    gpu_count_raw = getattr(args, "gpu_count", None)
+    if gpu_count_raw is None:
+        gpu_count_raw = int(os.environ.get("BMS_CF_ESMFOLD2_GPU_COUNT", "1") or "1")
+    gpu_count = int(gpu_count_raw)
+    if gpu_count < 1:
+        raise SystemExit("gpu_count must be >= 1")
+
+    output_format = str(getattr(args, "output_format", "pdb") or "pdb").strip().lower()
+    dry_run = bool(getattr(args, "dry_run", False))
+    no_serve = bool(getattr(args, "no_serve", False))
+    work_dir = getattr(args, "work_dir", None)
+    ef2_featurise_bin = getattr(args, "ef2_featurise_bin", "") or os.environ.get("BMS_CF_EF2_FEATURISE_BIN", "ef2-featurise")
+    cf_ef2_bin = getattr(args, "cf_ef2_bin", "") or os.environ.get("BMS_CF_EF2_BIN", "cf-ef2")
+
+    has_multi_input = (
+        not receipt_path
+        and any(
+            getattr(args, name, None)
+            for name in ("fasta", "pdbs", "pdb_dir", "batch_manifest", "request_file")
+        )
+    )
+
+    if has_multi_input:
+        explicit_seq_name = any(tok == "--sequence-name" or tok.startswith("--sequence-name=") for tok in raw_argv)
+        requests = build_ef2_multi_entry_requests(args, explicit_sequence_name=explicit_seq_name)
+        if dry_run:
+            plan = {
+                "workflow": "esmfold2",
+                "dialect": COLABFOLD_CUDA_EF2_DIALECT,
+                "entry_count": len(requests),
+                "use_serve": (not no_serve and gpu_count == 1 and len(requests) > 1),
+                "gpu_count": gpu_count,
+                "output_format": output_format,
+                "requests": requests,
+            }
+            print(json.dumps(plan, indent=2, sort_keys=True))
+            return 0
+
+        weights_dir = resolve_weights_dir(getattr(args, "weights_dir", "") or None)
+        ccd = resolve_ccd_path(getattr(args, "ccd", "") or None)
+
+        use_serve = False
+        if not no_serve and gpu_count == 1 and len(requests) > 1:
+            from lib.cf_serve_batch import SCHEMA_MANIFEST, can_use_serve_batch, run_batch_manifest
+
+            use_serve = can_use_serve_batch(gpu_count=gpu_count, item_count=len(requests), eligible=True)
+
+        if use_serve:
+            serve_manifest: dict[str, Any] = {
+                "schema_name": SCHEMA_MANIFEST,
+                "schema_version": 1,
+                "family": "ef2",
+                "gpus": 1,
+                "requests": requests,
+                "weights_dir": str(weights_dir),
+                "ccd": str(ccd) if ccd is not None else None,
+                "ef2_featurise_bin": ef2_featurise_bin,
+                "cf_ef2_bin": cf_ef2_bin,
+                "output_format": output_format,
+                "work_dir": str(work_dir.expanduser().resolve()) if work_dir is not None else None,
+            }
+            receipt = run_batch_manifest(serve_manifest)
+            print(
+                json.dumps(
+                    {
+                        "workflow": "esmfold2",
+                        "dialect": COLABFOLD_CUDA_EF2_DIALECT,
+                        "serve_mode": True,
+                        "entry_count": receipt["item_count"],
+                        "succeeded_count": receipt["succeeded_count"],
+                        "output_dir": str(args.output_dir) if args.output_dir else "",
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            return 0
+
+        item_summaries: list[dict[str, Any]] = []
+        for idx, req in enumerate(requests):
+            item_args, item_hashes = parse_and_validate_ef2_invocation(
+                req["argv"],
+                receipt_path=req.get("receipt"),
+            )
+            fold_bundle, esmc_bundle, model_id_or_path = resolve_ef2_bundles(
+                weights_dir,
+                model_variant=item_args.model_variant,
+                model_id_or_path=item_args.model_id_or_path,
+            )
+            item_fmt = str(req.get("output_format") or output_format).strip().lower()
+            item_work = (work_dir / f"{idx:06d}_{item_args.sequence_name}") if work_dir is not None else None
+            manifest = run_ef2_single_item(
+                item_args,
+                expected_hashes=item_hashes,
+                fold_bundle=fold_bundle,
+                esmc_bundle=esmc_bundle,
+                model_id_or_path=model_id_or_path,
+                ccd=ccd,
+                ef2_featurise_bin=ef2_featurise_bin,
+                cf_ef2_bin=cf_ef2_bin,
+                gpu_count=gpu_count,
+                output_format=item_fmt,
+                work_dir=item_work,
+            )
+            item_summaries.append({
+                "sequence_name": item_args.sequence_name,
+                "sample_count": manifest["sample_count"],
+                "output_dir": str(item_args.output_dir),
+            })
+        print(
+            json.dumps(
+                {
+                    "workflow": "esmfold2",
+                    "dialect": COLABFOLD_CUDA_EF2_DIALECT,
+                    "serve_mode": False,
+                    "entry_count": len(item_summaries),
+                    "succeeded_count": len(item_summaries),
+                    "items": item_summaries,
+                },
+                sort_keys=True,
+            ),
+            flush=True,
+        )
+        return 0
+
+    if not str(args.output_dir or "").strip():
+        raise SystemExit("--output-dir is required")
+
+    if dry_run:
+        plan = {
+            "workflow": "esmfold2",
+            "dialect": COLABFOLD_CUDA_EF2_DIALECT,
+            "entry_count": 1,
+            "use_serve": False,
+            "gpu_count": gpu_count,
+            "sequence_name": args.sequence_name,
+            "output_dir": str(args.output_dir),
+            "output_format": output_format,
+        }
+        print(json.dumps(plan, indent=2, sort_keys=True))
+        return 0
+
+    weights_dir = resolve_weights_dir(getattr(args, "weights_dir", "") or None)
+    ccd = resolve_ccd_path(getattr(args, "ccd", "") or None)
+    fold_bundle, esmc_bundle, model_id_or_path = resolve_ef2_bundles(
+        weights_dir,
+        model_variant=args.model_variant,
+        model_id_or_path=args.model_id_or_path,
+    )
+
+    manifest = run_ef2_single_item(
+        args,
+        expected_hashes=expected_hashes,
+        fold_bundle=fold_bundle,
+        esmc_bundle=esmc_bundle,
+        model_id_or_path=model_id_or_path,
+        ccd=ccd,
+        ef2_featurise_bin=ef2_featurise_bin,
+        cf_ef2_bin=cf_ef2_bin,
+        gpu_count=gpu_count,
+        output_format=output_format,
+        work_dir=work_dir,
+    )
 
     print(
         json.dumps(
@@ -1279,7 +1740,7 @@ def main(argv: list[str] | None = None) -> int:
                 "dialect": COLABFOLD_CUDA_EF2_DIALECT,
                 "sample_count": manifest["sample_count"],
                 "component_count": manifest["component_count"],
-                "output_dir": str(output_dir),
+                "output_dir": str(args.output_dir),
             },
             sort_keys=True,
         ),

@@ -60,6 +60,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cf-af3-bin", default="cf-af3")
     parser.add_argument("--timeout-seconds", type=int, default=None)
     parser.add_argument("--manifest-out", type=Path, default=None)
+    parser.add_argument("--no-serve", action="store_true", default=False)
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
 
@@ -142,6 +143,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     tasks = load_bms_task_list(input_path)
 
     started_at = datetime.now(timezone.utc).isoformat()
+    use_serve = False
+    if not args.dry_run and not args.no_serve and gpus <= 1 and len(tasks) > 1:
+        from cf_serve_batch import SCHEMA_MANIFEST, can_use_serve_batch, run_batch_manifest
+
+        use_serve = can_use_serve_batch(gpu_count=gpus, item_count=len(tasks), eligible=True)
+
+    if use_serve:
+        batch_manifest: dict[str, Any] = {
+            "schema_name": SCHEMA_MANIFEST,
+            "schema_version": 1,
+            "family": "protenix2",
+            "gpus": gpus,
+            "tasks": tasks,
+            "input_base_dir": str(input_path.parent),
+            "out_dir": str(out_dir),
+            "work_dir": str(work_root),
+            "cf_weights_dir": str(args.cf_weights_dir),
+            "bundle_dir": str(bundle_dir),
+            "ccd": str(ccd_path),
+            "model_name": args.model_name,
+            "seeds": ",".join(str(s) for s in cli_seeds) if cli_seeds is not None else None,
+            "sample": int(args.sample),
+            "step": int(args.step),
+            "cycle": int(args.cycle),
+            "use_msa": use_msa,
+            "no_fp8": bool(args.no_fp8),
+            "af3_featurise_bin": args.af3_featurise_bin,
+            "cf_af3_bin": args.cf_af3_bin,
+            "manifest_out": str(args.manifest_out) if args.manifest_out is not None else None,
+        }
+        run_batch_manifest(
+            batch_manifest,
+            job_timeout=float(args.timeout_seconds) if args.timeout_seconds is not None else None,
+        )
+        return 0
+
     task_results: list[dict[str, Any]] = []
     for task in tasks:
         task_seeds = cli_seeds if cli_seeds is not None else parse_seeds(task.get("modelSeeds"), default="42")

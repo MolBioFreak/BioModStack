@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -260,7 +261,12 @@ def translate_boltz_yaml_to_af3(
                     msa_path = _resolve_optional_path(msa_ref.strip(), yaml_dir)
                     if not msa_path.is_file():
                         raise FileNotFoundError(f"Boltz MSA file not found: {msa_path}")
-                    prot_obj["unpairedMsa"] = sanitize_a3m_text(msa_path.read_text(encoding="utf-8", errors="replace"))
+                    if msa_path.suffix.lower() == ".gz":
+                        with gzip.open(msa_path, "rb") as fh:
+                            raw_msa = fh.read().decode("utf-8", errors="replace")
+                    else:
+                        raw_msa = msa_path.read_text(encoding="utf-8", errors="replace")
+                    prot_obj["unpairedMsa"] = sanitize_a3m_text(raw_msa)
                     prot_obj["pairedMsa"] = ""
                 else:
                     prot_obj["unpairedMsa"] = ""
@@ -722,6 +728,14 @@ def stage_boltz2_yaml_outputs(
     return staged_rows
 
 
+def discover_boltz_yamls(input_dir: Path) -> list[Path]:
+    """Return sorted Boltz-2 YAML files (*.yaml, *.yml) directly under input_dir."""
+    return sorted(
+        p for p in input_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in {".yaml", ".yml"}
+    )
+
+
 def run_single_yaml(
     yaml_path: Path,
     *,
@@ -739,6 +753,7 @@ def run_single_yaml(
     af3_featurise_bin: str,
     cf_af3_bin: str,
     work_root: Path,
+    no_fp8: bool = False,
 ) -> list[dict[str, Any]]:
     prep = prepare_boltz2_yaml_work(
         yaml_path,
@@ -779,6 +794,8 @@ def run_single_yaml(
     ]
     if gpu_count > 1:
         fold_cmd.append(f"--gpus={int(gpu_count)}")
+    if no_fp8:
+        fold_cmd.append("--no-fp8")
     if seed is not None:
         fold_cmd.append(f"--seeds={int(seed)}")
     if step_scale is not None:
@@ -799,17 +816,22 @@ def run_single_yaml(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     src_group = parser.add_mutually_exclusive_group()
-    src_group.add_argument("--input-dir", type=Path, help="Directory of Boltz-2 *.yaml inputs")
+    src_group.add_argument("--input-dir", type=Path, help="Directory of Boltz-2 *.yaml/*.yml inputs")
     src_group.add_argument("--yaml", type=Path, help="Single Boltz-2 YAML input")
-    parser.add_argument("--output-dir", type=Path, default=Path("boltz_results_yamls/predictions"))
+    src_group.add_argument("--yamls", type=Path, nargs="+", help="One or more Boltz-2 YAML inputs")
+    src_group.add_argument("--input", type=Path, help="Boltz-2 YAML file or directory of *.yaml/*.yml inputs")
+    parser.add_argument("--output-dir", "--output_dir", dest="output_dir", type=Path, default=Path("boltz_results_yamls/predictions"))
     parser.add_argument("--flat-output-dir", type=Path, default=None)
-    parser.add_argument("--output-format", choices=["pdb", "cif"], default="pdb")
-    parser.add_argument("--recycling-steps", type=int, default=3)
-    parser.add_argument("--sampling-steps", type=int, default=50)
-    parser.add_argument("--diffusion-samples", type=int, default=1)
+    parser.add_argument("--output-format", "--output_format", dest="output_format", choices=["pdb", "cif"], default="pdb")
+    parser.add_argument("--recycling-steps", "--recycling_steps", dest="recycling_steps", type=int, default=3)
+    parser.add_argument("--sampling-steps", "--sampling_steps", dest="sampling_steps", type=int, default=50)
+    parser.add_argument("--diffusion-samples", "--diffusion_samples", dest="diffusion_samples", type=int, default=1)
     parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--step-scale", type=float, default=None)
-    parser.add_argument("--gpu-count", type=int, default=1)
+    parser.add_argument("--step-scale", "--step_scale", dest="step_scale", type=float, default=None)
+    parser.add_argument("--gpu-count", "--gpu_count", "--gpus", dest="gpu_count", type=int, default=1)
+    parser.add_argument("--no-fp8", action="store_true", default=False)
+    parser.add_argument("--no-serve", action="store_true", default=False)
+    parser.add_argument("--dry-run", action="store_true", default=False)
     parser.add_argument("--bundle", type=str, default=None)
     parser.add_argument("--ccd", type=str, default=None)
     parser.add_argument("--af3-featurise-bin", default="af3-featurise")
@@ -835,10 +857,14 @@ def main(argv: list[str] | None = None) -> int:
     if not args.write_manifest_only:
         if args.yaml is not None:
             yamls = [args.yaml]
+        elif args.yamls:
+            yamls = list(args.yamls)
+        elif args.input is not None:
+            yamls = discover_boltz_yamls(args.input) if args.input.is_dir() else [args.input]
         elif args.input_dir is not None:
-            yamls = sorted(args.input_dir.glob("*.yaml"))
+            yamls = discover_boltz_yamls(args.input_dir)
         else:
-            raise SystemExit("Either --input-dir or --yaml is required unless --write-manifest-only is set")
+            raise SystemExit("Either --input-dir, --yaml, --yamls, or --input is required unless --write-manifest-only is set")
         if not yamls:
             raise SystemExit("No Boltz YAML files found")
         if args.recycling_steps < 0:
@@ -849,6 +875,25 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--diffusion-samples must be >= 1")
         if args.gpu_count < 1:
             raise SystemExit("--gpu-count must be >= 1")
+
+        if args.dry_run:
+            plan = {
+                "family": "boltz2",
+                "yamls": [str(p) for p in yamls],
+                "item_count": len(yamls),
+                "use_serve": (not args.no_serve and args.gpu_count <= 1 and len(yamls) > 1),
+                "gpu_count": int(args.gpu_count),
+                "output_dir": str(args.output_dir),
+                "output_format": args.output_format,
+                "recycling_steps": int(args.recycling_steps),
+                "sampling_steps": int(args.sampling_steps),
+                "diffusion_samples": int(args.diffusion_samples),
+                "seed": args.seed,
+                "step_scale": args.step_scale,
+                "fp8_enabled": not bool(args.no_fp8),
+            }
+            print(json.dumps(plan, indent=2, sort_keys=True))
+            return 0
 
         bundle = resolve_bundle_path(args.bundle)
         ccd = resolve_ccd_path(args.ccd)
@@ -866,26 +911,61 @@ def main(argv: list[str] | None = None) -> int:
             work_ctx = tempfile.TemporaryDirectory(prefix="cf-boltz2-", dir=tmp_base)
             work_root = Path(work_ctx.name)
         try:
-            all_rows: list[dict[str, Any]] = []
-            for yaml_path in yamls:
-                rows = run_single_yaml(
-                    yaml_path,
-                    output_dir=args.output_dir,
-                    flat_output_dir=args.flat_output_dir,
-                    output_format=args.output_format,
-                    recycling_steps=args.recycling_steps,
-                    sampling_steps=args.sampling_steps,
-                    diffusion_samples=args.diffusion_samples,
-                    seed=args.seed,
-                    step_scale=args.step_scale,
-                    gpu_count=args.gpu_count,
-                    bundle=bundle,
-                    ccd=ccd,
-                    af3_featurise_bin=args.af3_featurise_bin,
-                    cf_af3_bin=args.cf_af3_bin,
-                    work_root=work_root,
-                )
-                all_rows.extend(rows)
+            use_serve = False
+            if not args.no_serve and args.gpu_count <= 1 and len(yamls) > 1:
+                from lib.cf_serve_batch import SCHEMA_MANIFEST, can_use_serve_batch, run_batch_manifest
+
+                use_serve = can_use_serve_batch(gpu_count=args.gpu_count, item_count=len(yamls), eligible=True)
+
+            if use_serve:
+                serve_manifest: dict[str, Any] = {
+                    "schema_name": SCHEMA_MANIFEST,
+                    "schema_version": 1,
+                    "family": "boltz2",
+                    "gpus": int(args.gpu_count),
+                    "yamls": [str(p.expanduser().resolve()) for p in yamls],
+                    "output_dir": str(args.output_dir.expanduser().resolve()),
+                    "flat_output_dir": (
+                        str(args.flat_output_dir.expanduser().resolve())
+                        if args.flat_output_dir is not None
+                        else None
+                    ),
+                    "output_format": args.output_format,
+                    "recycling_steps": int(args.recycling_steps),
+                    "sampling_steps": int(args.sampling_steps),
+                    "diffusion_samples": int(args.diffusion_samples),
+                    "seed": args.seed,
+                    "step_scale": args.step_scale,
+                    "no_fp8": bool(args.no_fp8),
+                    "bundle": str(bundle),
+                    "ccd": str(ccd) if ccd is not None else None,
+                    "af3_featurise_bin": args.af3_featurise_bin,
+                    "cf_af3_bin": args.cf_af3_bin,
+                    "work_dir": str(work_root.expanduser().resolve()),
+                }
+                run_batch_manifest(serve_manifest)
+            else:
+                all_rows: list[dict[str, Any]] = []
+                for yaml_path in yamls:
+                    rows = run_single_yaml(
+                        yaml_path,
+                        output_dir=args.output_dir,
+                        flat_output_dir=args.flat_output_dir,
+                        output_format=args.output_format,
+                        recycling_steps=args.recycling_steps,
+                        sampling_steps=args.sampling_steps,
+                        diffusion_samples=args.diffusion_samples,
+                        seed=args.seed,
+                        step_scale=args.step_scale,
+                        gpu_count=args.gpu_count,
+                        bundle=bundle,
+                        ccd=ccd,
+                        af3_featurise_bin=args.af3_featurise_bin,
+                        cf_af3_bin=args.cf_af3_bin,
+                        work_root=work_root,
+                        no_fp8=bool(args.no_fp8),
+                    )
+                    all_rows.extend(rows)
         finally:
             if work_ctx is not None:
                 work_ctx.cleanup()
