@@ -1580,6 +1580,7 @@ def compile_remote_dependencies(
     defaults = {"rfd_models": ("weights", "rfantibody"),
                 "alphafold_params": ("weights", "alphafold"),
                 "boltz_models": ("weights", "boltz"),
+                "rfd4_proteina_bundle": ("weights", "rfd4-proteina"),
                 "msa_local_db": ("reference_database", None)}
     dependencies = plan.metadata.dependencies
     omitted = {key for key, (kind, relative) in defaults.items()

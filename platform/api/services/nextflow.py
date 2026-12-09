@@ -6825,7 +6825,8 @@ def compile_nextflow_invocation(
         effective_profile = 'workstation_ryzen7960x'
         from paths import default_weight_location
         if selected_generator == 'rfd4_proteina':
-            params.setdefault('rfd4_proteina_bundle', str(default_weight_location('rfd4-proteina', params.get('weights_root'))))
+            if params.get('use_colabfold_cuda') is not True:
+                params.setdefault('rfd4_proteina_bundle', str(default_weight_location('rfd4-proteina', params.get('weights_root'))))
         else:
             params.setdefault('complexa_weights_dir', str(default_weight_location('complexa', params.get('weights_root'))))
 
