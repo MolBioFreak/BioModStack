@@ -517,6 +517,8 @@ process RunLigandMPNNResequence {
     script:
     """
     export HOME=/tmp
+    _bms_jit_exports=\$(python /scripts/lib/jit_cache.py --private-root "\$PWD/.foundry_jit_cache" --keys TORCH_EXTENSIONS_DIR,TRITON_CACHE_DIR,TORCHINDUCTOR_CACHE_DIR,CUEQ_TRITON_CACHE_DIR --ignore-existing-values /tmp/triton,/cache/triton --shell-exports || true)
+    if [ -n "\$_bms_jit_exports" ]; then eval "\$_bms_jit_exports"; fi
     python /scripts/run_resequence_designer.py ligandmpnn --template ${template} --input-dir . --out-dir designs ${position_args}
     """
 }

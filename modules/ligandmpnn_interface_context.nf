@@ -20,12 +20,18 @@ process RunLigandMPNNInterfaceContext {
     def launcher = System.getenv('BMS_CONTAINER_EXECUTABLE') ?: System.getenv('BMS_APPTAINER_BIN') ?: 'apptainer'
     def stageScript = "${params.code_root}/scripts/stage_ligandmpnn_interface_context.py"
     def nativeScript = "${params.code_root}/scripts/run_ligandmpnn_interface_context.py"
+    def jitHelper = "${params.code_root}/scripts/lib/jit_cache.py"
+    def jitCacheRoot = params.jit_cache_root ?: "${params.cache_root}/jit"
     def apiRoot = "${params.code_root}/platform/api"
     """
     set -euo pipefail
+    mkdir -p '${jitCacheRoot}'
     python3 '${stageScript}' '${request_snapshot}' '${source_snapshot}' effective_request.json
     '${launcher}' exec --nv --no-home --env CUDA_VISIBLE_DEVICES=${params.gpu_id} \\
+      --env BMS_JIT_CACHE_ROOT=/cache/jit \\
+      --bind '${jitCacheRoot}:/cache/jit:rw' \\
       --bind "\$PWD:\$PWD" \\
+      --bind '${jitHelper}:/probe/jit_cache.py:ro' \\
       --bind '${nativeScript}:/probe/ligandmpnn_context.py' \\
       '${image}' python /probe/ligandmpnn_context.py \\
       "\$PWD/effective_request.json" "\$PWD/context_result"

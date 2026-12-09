@@ -652,3 +652,106 @@ if mode == 'mutate_weight':
     assert "sys.exit(125)" in cli_src
     # Original donor weight MUST remain untouched!
     assert (shared / "protenix/checkpoint/protenix-v2.pt").read_bytes() == b"protenix-v2-checkpoint-payload"
+
+
+def test_foundry_laproteina_complexa_nextflow_jit_cache_wiring():
+    nf_text = (ROOT / "nextflow.config").read_text(encoding="utf-8")
+
+    foundry_block = _extract_top_level_block(nf_text, "withLabel: Foundry")
+    assert "--env XDG_CACHE_HOME=/cache/general" in foundry_block
+    assert "--env TRITON_CACHE_DIR=/cache/triton" in foundry_block
+    assert "--env XDG_CACHE_HOME=/tmp" not in foundry_block
+    assert "--env TRITON_CACHE_DIR=/tmp/triton" not in foundry_block
+    assert "--env BMS_JIT_CACHE_ROOT=/cache/jit" in foundry_block
+    assert "--bind ${params.jit_cache_root}:/cache/jit:rw" in foundry_block
+
+    laproteina_block = _extract_top_level_block(nf_text, "withLabel: LaProteina")
+    assert "--env TRITON_CACHE_DIR=/cache/triton" in laproteina_block
+    assert "--env BMS_JIT_CACHE_ROOT=/cache/jit" in laproteina_block
+    assert "--bind ${params.jit_cache_root}:/cache/jit:rw" in laproteina_block
+
+    region_redesign = (ROOT / "workflows" / "region_redesign.nf").read_text(encoding="utf-8")
+    assert "/scripts/lib/jit_cache.py" in region_redesign
+    assert "--ignore-existing-values /tmp/triton,/cache/triton" in region_redesign
+
+    for rel in ("modules/ligandmpnn_design.nf", "modules/ligandmpnn_interface_context.nf"):
+        src = (ROOT / rel).read_text(encoding="utf-8")
+        assert "--env BMS_JIT_CACHE_ROOT=/cache/jit" in src, rel
+        assert ":/cache/jit:rw" in src, rel
+        assert ":/probe/jit_cache.py:ro" in src, rel
+
+
+def test_foundry_complexa_laproteina_scripts_route_into_persistent_jit_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import importlib.util
+    import sys
+    monkeypatch.syspath_prepend(str(ROOT))
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+
+    def _load(rel: str, name: str):
+        spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    jit_root = tmp_path / "shared_jit"
+    jit_root.mkdir()
+    private_root = tmp_path / "private_cache"
+
+    # Provide a deterministic nvidia-smi stub so GPU arch/driver probing works offline & reproducibly.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    nvidia_smi = fake_bin / "nvidia-smi"
+    nvidia_smi.write_text("#!/bin/sh\necho '8.9, 570.124.04'\n", encoding="utf-8")
+    nvidia_smi.chmod(0o755)
+    stub_path = f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+    monkeypatch.setenv("PATH", stub_path)
+
+    # Complexa helper upgrades /cache/triton & populates torch_extensions/inductor under BMS_JIT_CACHE_ROOT
+    complexa_mod = _load("scripts/bms_complexa/run.py", "test_bms_complexa_run_jit")
+    c_env = {
+        "PATH": stub_path,
+        "BMS_JIT_CACHE_ROOT": str(jit_root),
+        "BMS_EXECUTING_IMAGE_SHA256": "a" * 64,
+        "TRITON_CACHE_DIR": "/cache/triton",
+    }
+    report = complexa_mod._apply_complexa_jit_cache_env(c_env, private_root)
+    assert report is not None and report["qualified"] is True, report
+    assert c_env["TRITON_CACHE_DIR"].startswith(str(jit_root))
+    assert c_env["TORCH_EXTENSIONS_DIR"].startswith(str(jit_root))
+    assert c_env["TORCHINDUCTOR_CACHE_DIR"].startswith(str(jit_root))
+    assert c_env["CUEQ_TRITON_CACHE_DIR"].startswith(str(private_root))
+
+    # LaProteina helper upgrades /cache/triton & routes into BMS_JIT_CACHE_ROOT
+    lap_mod = _load("scripts/run_laproteina_inference.py", "test_run_laproteina_jit")
+    l_env = {
+        "PATH": stub_path,
+        "BMS_JIT_CACHE_ROOT": str(jit_root),
+        "BMS_EXECUTING_IMAGE_SHA256": "b" * 64,
+        "TRITON_CACHE_DIR": "/cache/triton",
+    }
+    l_report = lap_mod._apply_laproteina_jit_cache_env(l_env, private_root)
+    assert l_report is not None and l_report["qualified"] is True, l_report
+    assert l_env["TRITON_CACHE_DIR"].startswith(str(jit_root))
+    assert l_env["TORCH_EXTENSIONS_DIR"].startswith(str(jit_root))
+    assert l_env["TORCHINDUCTOR_CACHE_DIR"].startswith(str(jit_root))
+    assert l_env["CUEQ_TRITON_CACHE_DIR"].startswith(str(private_root))
+
+    # Foundry LigandMPNN design & interface_context scripts upgrade /tmp/triton and /cache/triton
+    for rel, mod_name in (
+        ("scripts/run_ligandmpnn_design.py", "test_lmpnn_design_jit"),
+        ("scripts/run_ligandmpnn_interface_context.py", "test_lmpnn_ctx_jit"),
+    ):
+        mod = _load(rel, mod_name)
+        monkeypatch.setenv("BMS_JIT_CACHE_ROOT", str(jit_root))
+        monkeypatch.setenv("BMS_EXECUTING_IMAGE_SHA256", "c" * 64)
+        monkeypatch.setenv("TRITON_CACHE_DIR", "/tmp/triton")
+        monkeypatch.delenv("TORCH_EXTENSIONS_DIR", raising=False)
+        monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
+        res = mod._configure_jit_cache(private_root=private_root)
+        assert res is not None and res["qualified"] is True, res
+        assert os.environ["TRITON_CACHE_DIR"].startswith(str(jit_root))
+        assert os.environ["TORCH_EXTENSIONS_DIR"].startswith(str(jit_root))
+        assert os.environ["TORCHINDUCTOR_CACHE_DIR"].startswith(str(jit_root))
