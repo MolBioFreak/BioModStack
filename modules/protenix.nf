@@ -69,12 +69,19 @@ process ProtenixPredict {
     export PROTENIX_ROOT_DIR="/protenix_weights"
     # Installed weights/common data are immutable; generated caches are task-owned.
     export XDG_CACHE_HOME="\$PWD/.protenix_cache"
-    export TRITON_CACHE_DIR="\$XDG_CACHE_HOME/triton"
     export MPLCONFIGDIR="\$XDG_CACHE_HOME/matplotlib"
     export PYTHONNOUSERSITE=1
     export PIP_NO_USER=1
     export PATH="/root/miniconda3/bin:\$PATH"
-    mkdir -p "\$XDG_CACHE_HOME" "\$TRITON_CACHE_DIR" "\$MPLCONFIGDIR"
+    _bms_jit_py=\$(command -v python3 || command -v python || true)
+    if [ -n "\${_bms_jit_py}" ] && [ -f "${params.code_root}/scripts/lib/jit_cache.py" ]; then
+        _bms_jit_exports=\$("\${_bms_jit_py}" "${params.code_root}/scripts/lib/jit_cache.py" --private-root "\$XDG_CACHE_HOME" --keys TORCH_EXTENSIONS_DIR,TRITON_CACHE_DIR,TORCHINDUCTOR_CACHE_DIR --ignore-existing-values /tmp/triton --shell-exports || true)
+        if [ -n "\${_bms_jit_exports}" ]; then eval "\${_bms_jit_exports}"; fi
+    fi
+    if [ "\${TRITON_CACHE_DIR:-}" = "/tmp/triton" ] || [ -z "\${TRITON_CACHE_DIR:-}" ]; then export TRITON_CACHE_DIR="\$XDG_CACHE_HOME/triton"; fi
+    export TORCH_EXTENSIONS_DIR="\${TORCH_EXTENSIONS_DIR:-\$XDG_CACHE_HOME/torch_extensions}"
+    export TORCHINDUCTOR_CACHE_DIR="\${TORCHINDUCTOR_CACHE_DIR:-\$XDG_CACHE_HOME/inductor}"
+    mkdir -p "\$XDG_CACHE_HOME" "\$TRITON_CACHE_DIR" "\$TORCH_EXTENSIONS_DIR" "\$TORCHINDUCTOR_CACHE_DIR" "\$MPLCONFIGDIR"
 
     # Validate the container has Python available for the repo-local wrapper.
     if ! command -v python3 &> /dev/null; then
@@ -175,6 +182,7 @@ PY
             --enable_cache ${enable_cache} \\
             --enable_fusion ${enable_fusion} \\
             2>&1 | tee protenix_predict.log
+
     fi
 
     first_cif="\$(find predictions/ -type f -name '*.cif' | head -n 1 || true)"
@@ -363,12 +371,19 @@ process ProtenixFromComplex {
     fi
     # Installed weights/common data are immutable; generated caches are task-owned.
     export XDG_CACHE_HOME="\$PWD/.protenix_cache"
-    export TRITON_CACHE_DIR="\$XDG_CACHE_HOME/triton"
     export MPLCONFIGDIR="\$XDG_CACHE_HOME/matplotlib"
     export PYTHONNOUSERSITE=1
     export PIP_NO_USER=1
     export PATH="/root/miniconda3/bin:\$PATH"
-    mkdir -p "\$XDG_CACHE_HOME" "\$TRITON_CACHE_DIR" "\$MPLCONFIGDIR"
+    _bms_jit_py=\$(command -v python3 || command -v python || true)
+    if [ -n "\${_bms_jit_py}" ] && [ -f "${params.code_root}/scripts/lib/jit_cache.py" ]; then
+        _bms_jit_exports=\$("\${_bms_jit_py}" "${params.code_root}/scripts/lib/jit_cache.py" --private-root "\$XDG_CACHE_HOME" --keys TORCH_EXTENSIONS_DIR,TRITON_CACHE_DIR,TORCHINDUCTOR_CACHE_DIR --ignore-existing-values /tmp/triton --shell-exports || true)
+        if [ -n "\${_bms_jit_exports}" ]; then eval "\${_bms_jit_exports}"; fi
+    fi
+    if [ "\${TRITON_CACHE_DIR:-}" = "/tmp/triton" ] || [ -z "\${TRITON_CACHE_DIR:-}" ]; then export TRITON_CACHE_DIR="\$XDG_CACHE_HOME/triton"; fi
+    export TORCH_EXTENSIONS_DIR="\${TORCH_EXTENSIONS_DIR:-\$XDG_CACHE_HOME/torch_extensions}"
+    export TORCHINDUCTOR_CACHE_DIR="\${TORCHINDUCTOR_CACHE_DIR:-\$XDG_CACHE_HOME/inductor}"
+    mkdir -p "\$XDG_CACHE_HOME" "\$TRITON_CACHE_DIR" "\$TORCH_EXTENSIONS_DIR" "\$TORCHINDUCTOR_CACHE_DIR" "\$MPLCONFIGDIR"
     RESOLVED_FIXED_TARGET_SOURCE_PATH="${resolvedFixedTargetSourcePath}"
 
     # Validate container runtime is self-contained (no runtime installs or patching).
@@ -508,6 +523,7 @@ process ProtenixFromComplex {
             --enable_fusion ${enable_fusion} \\
             ${anchor_target ? '--allow_exact_duplicate_template_pdb_ids "$ALLOW_EXACT_DUPLICATE_TEMPLATE_PDB_IDS"' : ''} \\
             2>&1 | tee protenix_complex.log
+
     fi
 
     first_cif="\$(find predictions/ -type f -name '*.cif' | head -n 1 || true)"

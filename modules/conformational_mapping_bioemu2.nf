@@ -193,12 +193,19 @@ process CanonicalBioEmu2Ensemble {
     export PIP_NO_USER=1
     export BMS_CODE_ROOT="${params.code_root}"
     export XDG_CACHE_HOME="\$PWD/.bioemu2_cache/xdg"
-    export TRITON_CACHE_DIR="\$PWD/.bioemu2_cache/triton"
     export BIOEMU2_EMBEDS_CACHE="\$PWD/.bioemu2_cache/embeds"
     export BIOEMU2_CCD_CACHE="\$PWD/.bioemu2_cache/ccd"
     export BIOEMU2_TEMPLATE_CACHE="\$PWD/.bioemu2_cache/templates"
     export MPLCONFIGDIR="\$PWD/.bioemu2_cache/matplotlib"
-    mkdir -p "\$XDG_CACHE_HOME" "\$TRITON_CACHE_DIR" "\$BIOEMU2_EMBEDS_CACHE" "\$BIOEMU2_CCD_CACHE" "\$BIOEMU2_TEMPLATE_CACHE" "\$MPLCONFIGDIR" native_bioemu2/runtime
+    _bms_jit_py=\$(command -v python3 || command -v python || true)
+    if [ -n "\${_bms_jit_py}" ] && [ -f "${params.code_root}/scripts/lib/jit_cache.py" ]; then
+        _bms_jit_exports=\$("\${_bms_jit_py}" "${params.code_root}/scripts/lib/jit_cache.py" --private-root "\$PWD/.bioemu2_cache" --keys TRITON_CACHE_DIR,TORCH_EXTENSIONS_DIR,TORCHINDUCTOR_CACHE_DIR --ignore-existing-values /tmp/bioemu2-triton --shell-exports || true)
+        if [ -n "\${_bms_jit_exports}" ]; then eval "\${_bms_jit_exports}"; fi
+    fi
+    if [ "\${TRITON_CACHE_DIR:-}" = "/tmp/bioemu2-triton" ] || [ -z "\${TRITON_CACHE_DIR:-}" ]; then export TRITON_CACHE_DIR="\$PWD/.bioemu2_cache/triton"; fi
+    export TORCH_EXTENSIONS_DIR="\${TORCH_EXTENSIONS_DIR:-\$PWD/.bioemu2_cache/torch_extensions}"
+    export TORCHINDUCTOR_CACHE_DIR="\${TORCHINDUCTOR_CACHE_DIR:-\$PWD/.bioemu2_cache/inductor}"
+    mkdir -p "\$XDG_CACHE_HOME" "\$TRITON_CACHE_DIR" "\$TORCH_EXTENSIONS_DIR" "\$TORCHINDUCTOR_CACHE_DIR" "\$BIOEMU2_EMBEDS_CACHE" "\$BIOEMU2_CCD_CACHE" "\$BIOEMU2_TEMPLATE_CACHE" "\$MPLCONFIGDIR" native_bioemu2/runtime
 
     IMG_ARGS=()
     if [ -f "\$PREFLIGHT/runtime-image-receipt.json" ]; then

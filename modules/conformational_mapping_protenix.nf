@@ -223,9 +223,17 @@ _validate_execution_receipt(*(Path(value) for value in sys.argv[2:]))
 PY
     # Installed weights/common data are immutable; generated caches are task-owned.
     export XDG_CACHE_HOME="\$PWD/.protenix_cache"
-    export TRITON_CACHE_DIR="\$XDG_CACHE_HOME/triton"
     export MPLCONFIGDIR="\$XDG_CACHE_HOME/matplotlib"
     export PYTHONNOUSERSITE=1 PIP_NO_USER=1
+    _bms_jit_py=\$(command -v python3 || command -v python || true)
+    if [ -n "\${_bms_jit_py}" ] && [ -f "${params.code_root}/scripts/lib/jit_cache.py" ]; then
+        _bms_jit_exports=\$("\${_bms_jit_py}" "${params.code_root}/scripts/lib/jit_cache.py" --private-root "\$XDG_CACHE_HOME" --keys TORCH_EXTENSIONS_DIR,TRITON_CACHE_DIR,TORCHINDUCTOR_CACHE_DIR --ignore-existing-values /tmp/triton --shell-exports || true)
+        if [ -n "\${_bms_jit_exports}" ]; then eval "\${_bms_jit_exports}"; fi
+    fi
+    if [ "\${TRITON_CACHE_DIR:-}" = "/tmp/triton" ] || [ -z "\${TRITON_CACHE_DIR:-}" ]; then export TRITON_CACHE_DIR="\$XDG_CACHE_HOME/triton"; fi
+    export TORCH_EXTENSIONS_DIR="\${TORCH_EXTENSIONS_DIR:-\$XDG_CACHE_HOME/torch_extensions}"
+    export TORCHINDUCTOR_CACHE_DIR="\${TORCHINDUCTOR_CACHE_DIR:-\$XDG_CACHE_HOME/inductor}"
+    mkdir -p "\$XDG_CACHE_HOME" "\$TRITON_CACHE_DIR" "\$TORCH_EXTENSIONS_DIR" "\$TORCHINDUCTOR_CACHE_DIR" "\$MPLCONFIGDIR"
 
     EXTRA=()
     if [ "\$USE_DEFAULT" = false ]; then
