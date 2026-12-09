@@ -145,7 +145,7 @@ def test_c11_exhaustive_core_models_never_hit_default_and_have_reservation_profi
         assert est < 500000, f"{model_id} hit poisoned default!"
 
     # 2. Cross-check against ALL registered models in ModelRegistry (all 29 models).
-    registered = model_registry.get_registry().list_models()
+    registered = list(model_registry.ModelRegistry()._models.values())
     assert len(registered) >= 29
     for model_def in registered:
         mid = model_def.id
