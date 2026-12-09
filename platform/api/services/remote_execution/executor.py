@@ -220,31 +220,28 @@ async def _stage_bundle(
     await stage_cached_bundle(connection=connection, bundle=bundle,
                               progress=progress, check_fence=check_fence)
     await check_fence()
-    await run_remote(
-        connection,
-        [
-            "mkdir",
-            "-p",
-            f"{bundle.remote_runtime_dir}/containers",
-            f"{bundle.remote_runtime_dir}/weights",
-            f"{bundle.remote_runtime_dir}/data/runtime/cm-api-python/releases",
-        ],
-    )
     jit_cache_dir = str(PurePosixPath(bundle.remote_attempt_dir).parent.parent / "cache" / "jit")
-    await run_remote(
-        connection,
-        [
-            "mkdir",
-            "-p",
-            f"{bundle.remote_attempt_dir}/bundle",
-            f"{bundle.remote_attempt_dir}/results",
-            f"{bundle.remote_attempt_dir}/work",
-            f"{bundle.remote_attempt_dir}/apptainer-cache",
-            f"{bundle.remote_attempt_dir}/msa-cache",
-            f"{bundle.remote_attempt_dir}/data",
-            jit_cache_dir,
-        ],
-    )
+    mkdir_dirs = [
+        f"{bundle.remote_runtime_dir}/containers",
+        f"{bundle.remote_runtime_dir}/weights",
+        f"{bundle.remote_runtime_dir}/data/runtime/cm-api-python/releases",
+        f"{bundle.remote_attempt_dir}/bundle",
+        f"{bundle.remote_attempt_dir}/results",
+        f"{bundle.remote_attempt_dir}/work",
+        f"{bundle.remote_attempt_dir}/apptainer-cache",
+        f"{bundle.remote_attempt_dir}/msa-cache",
+        f"{bundle.remote_attempt_dir}/data",
+        jit_cache_dir,
+        f"{jit_cache_dir}/nv_compute_cache",
+    ]
+    seen_dirs = set(mkdir_dirs)
+    for transfer in bundle.input_transfers:
+        destination = PurePosixPath(transfer.remote_destination)
+        parent = str(destination if transfer.source.is_dir() else destination.parent)
+        if parent not in seen_dirs:
+            seen_dirs.add(parent)
+            mkdir_dirs.append(parent)
+    await run_remote(connection, ["mkdir", "-p", *mkdir_dirs])
     await rsync_to_remote(
         connection,
         bundle.local_attempt_dir,
@@ -253,24 +250,27 @@ async def _stage_bundle(
     )
     for transfer in bundle.input_transfers:
         await check_fence()
-        await _transfer_plan(connection, transfer)
-    await run_remote(
-        connection,
-        [
-            "ln",
-            "-sfn",
-            bundle.remote_source_dir,
-            f"{bundle.remote_attempt_dir}/bundle/source",
-        ],
-    )
-    await run_remote(
-        connection,
-        [
-            "ln",
-            "-sfn",
-            bundle.remote_runtime_dir,
-            f"{bundle.remote_attempt_dir}/bundle/runtime",
-        ],
+        await rsync_to_remote(connection, transfer.source, transfer.remote_destination)
+    await check_fence()
+    await asyncio.gather(
+        run_remote(
+            connection,
+            [
+                "ln",
+                "-sfn",
+                bundle.remote_source_dir,
+                f"{bundle.remote_attempt_dir}/bundle/source",
+            ],
+        ),
+        run_remote(
+            connection,
+            [
+                "ln",
+                "-sfn",
+                bundle.remote_runtime_dir,
+                f"{bundle.remote_attempt_dir}/bundle/runtime",
+            ],
+        ),
     )
 
 

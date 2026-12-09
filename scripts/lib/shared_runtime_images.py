@@ -12,10 +12,12 @@ This module is standard-library-only and does not import the API or launchers.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import fcntl
 import hashlib
 import os
 import stat
+import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -209,6 +211,69 @@ def verify_image(path: Path, expected_sha256: str, *, _read_body=True) -> dict:
             "mtime_ns": before.st_mtime_ns,
             "ctime_ns": before.st_ctime_ns,
         }
+
+
+_VERIFIED_IMAGE_STAMPS_LOCK = threading.Lock()
+_VERIFIED_IMAGE_STAMPS: OrderedDict[tuple[str, str], tuple[int, int, int, int, int]] = OrderedDict()
+_VERIFIED_IMAGE_STAMPS_MAX = 256
+
+
+def clear_verified_image_stamps() -> None:
+    """Clear the process-level verified runtime image stamp cache."""
+    with _VERIFIED_IMAGE_STAMPS_LOCK:
+        _VERIFIED_IMAGE_STAMPS.clear()
+
+
+def _image_stamp(receipt: dict) -> tuple[int, int, int, int, int]:
+    return (
+        receipt["device"],
+        receipt["inode"],
+        receipt["size"],
+        receipt["mtime_ns"],
+        receipt["ctime_ns"],
+    )
+
+
+def verify_image_cached(path: Path, expected_sha256: str, *, _verify_fn=None) -> dict:
+    """Verify an immutable 0400/0500 runtime image using a process-level stat stamp cache.
+
+    First verification hashes all bytes with _read_body=True and records
+    (device, inode, size, mtime_ns, ctime_ns). Subsequent calls still run
+    verify_image(..., _read_body=False) to enforce no-follow traversal, single-link
+    0400 file / 0500 dir modes, and mutation checks; any stat change or miss
+    immediately falls back to full _read_body=True SHA-256 verification.
+    """
+    expected = _digest(expected_sha256)
+    abs_path = _absolute(path)
+    key = (str(abs_path), expected)
+    verifier = verify_image if _verify_fn is None else _verify_fn
+    with _VERIFIED_IMAGE_STAMPS_LOCK:
+        cached_stamp = _VERIFIED_IMAGE_STAMPS.get(key)
+    if cached_stamp is not None:
+        try:
+            receipt = verifier(abs_path, expected, _read_body=False)
+        except BaseException:
+            with _VERIFIED_IMAGE_STAMPS_LOCK:
+                _VERIFIED_IMAGE_STAMPS.pop(key, None)
+            raise
+        if _image_stamp(receipt) == cached_stamp:
+            with _VERIFIED_IMAGE_STAMPS_LOCK:
+                if _VERIFIED_IMAGE_STAMPS.get(key) == cached_stamp:
+                    _VERIFIED_IMAGE_STAMPS.move_to_end(key)
+            return receipt
+    try:
+        receipt = verifier(abs_path, expected, _read_body=True)
+    except BaseException:
+        with _VERIFIED_IMAGE_STAMPS_LOCK:
+            _VERIFIED_IMAGE_STAMPS.pop(key, None)
+        raise
+    stamp = _image_stamp(receipt)
+    with _VERIFIED_IMAGE_STAMPS_LOCK:
+        _VERIFIED_IMAGE_STAMPS[key] = stamp
+        _VERIFIED_IMAGE_STAMPS.move_to_end(key)
+        while len(_VERIFIED_IMAGE_STAMPS) > _VERIFIED_IMAGE_STAMPS_MAX:
+            _VERIFIED_IMAGE_STAMPS.popitem(last=False)
+    return receipt
 
 
 def _copy(source_fd: int, destination_fd: int) -> tuple[str, int]:

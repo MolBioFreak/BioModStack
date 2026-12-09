@@ -643,7 +643,18 @@ def project_bindings(requested, inputs, direct_images, *, shared=None, writable_
                for source, _, mode in explicit):
             selected.add(shared)
         if weight_paths is not None:
-            selected = {shared / member for member in weight_paths} | {path for path in selected if path != shared}
+            declared = {shared / member for member in weight_paths}
+            # Narrow broad ancestor weight binds (such as shared itself or
+            # shared/colabfold_cuda when only shared/colabfold_cuda/<bundle> is
+            # declared) so unrelated sibling weight directories are never copied
+            # in userspace CoW mode.
+            narrowed_explicit = {
+                path
+                for path in selected
+                if path != shared
+                and not any(member != path and member.is_relative_to(path) for member in declared)
+            }
+            selected = declared | narrowed_explicit
         omitted = _unused_weight_paths(shared, selected)
         roots.add(shared)
     # Project each maximal protected root only once, including nested ro aliases.

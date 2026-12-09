@@ -11,6 +11,8 @@ import os
 import re
 import shlex
 import signal
+import socket
+import stat
 import tempfile
 import sys
 import time
@@ -143,6 +145,7 @@ class RemoteConnection:
     provision_operation_id: str | None = None
     provider: str = "vast"
     colab_endpoint: str | None = None
+    host_key_sha256: str | None = None
 
     @classmethod
     def from_target(cls, target: object) -> "RemoteConnection":
@@ -176,6 +179,8 @@ class RemoteConnection:
         ):
             raise RemoteTransportError("Execution target has an invalid remote root")
         capabilities = getattr(target, "capabilities", None) or {}
+        raw_host_key = str(getattr(target, "host_key_sha256", "") or "").strip()
+        host_key_sha256 = raw_host_key or None
         return cls(
             str(getattr(target, "id", "")),
             host,
@@ -185,6 +190,7 @@ class RemoteConnection:
             deepcopy(capabilities.get("critical_runtime_binding")),
             provider=provider,
             colab_endpoint=colab_endpoint,
+            host_key_sha256=host_key_sha256,
         )
 
 
@@ -258,7 +264,217 @@ def _rsync_host(host: str) -> str:
     return host
 
 
+_SSH_MUX_CONTROL_PERSIST = "120s"
+# Linux AF_UNIX sun_path max is 107 bytes; OpenSSH appends a ~17-byte temp suffix
+# during muxserver_listen(), so cap the socket path strictly below 90 bytes.
+_SSH_MUX_MAX_PATH_BYTES = 90
+_STALE_MUX_STDERR_MARKERS = (
+    "control socket connect",
+    "mux_client_",
+    "muxclient",
+    "controlpath",
+    "connection closed by unknown",
+    "client_loop: send disconnect",
+)
+_AUTH_OR_HOSTKEY_FAILURE_MARKERS = (
+    "host key verification failed",
+    "remote host identification has changed",
+    "permission denied",
+    "offending key",
+)
+
+
+def _ssh_multiplex_enabled() -> bool:
+    return os.getenv("BMS_REMOTE_SSH_MULTIPLEX", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def _ensure_private_mux_dir(directory: Path) -> bool:
+    try:
+        if directory.is_symlink():
+            return False
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        info = os.lstat(directory)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return False
+        os.chmod(directory, 0o700)
+        return True
+    except OSError:
+        return False
+
+
+def ssh_control_socket_path(connection: RemoteConnection, *, create: bool = False) -> Path | None:
+    """Return the scoped per-target SSH ControlMaster socket path for Vast/GCP.
+
+    Multiplexing is enabled by default (disable via BMS_REMOTE_SSH_MULTIPLEX=0)
+    only for non-Colab connections pinned to a verified host_key_sha256, so a
+    reused IP:port with a different host key can never share a prior master.
+    """
+    if _is_colab_connection(connection) or not _ssh_multiplex_enabled():
+        return None
+    host_key = str(getattr(connection, "host_key_sha256", "") or "").strip()
+    if not host_key:
+        return None
+    try:
+        key_path = str(private_key_path())
+    except RemoteTransportError:
+        if not create:
+            return None
+        raise
+    provider = str(getattr(connection, "provider", "vast") or "vast").strip().lower() or "vast"
+    material = json.dumps(
+        [provider, connection.username, connection.host, int(connection.port), host_key, key_path],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    filename = f"m-{hashlib.sha256(material).hexdigest()[:24]}.sock"
+    preferred_dir = get_data_root() / "remote-execution" / "ssh-mux"
+    candidate = preferred_dir / filename
+    if len(str(candidate).encode("utf-8")) >= _SSH_MUX_MAX_PATH_BYTES:
+        mux_dir = Path(f"/tmp/bms-ssh-mux-{os.getuid()}")
+    else:
+        mux_dir = preferred_dir
+    if create and not _ensure_private_mux_dir(mux_dir):
+        return None
+    return mux_dir / filename
+
+
+def _is_mux_socket_dead(sock: Path) -> bool:
+    try:
+        info = os.lstat(sock)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if not stat.S_ISSOCK(info.st_mode):
+        return True
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.settimeout(1.0)
+        client.connect(str(sock))
+        return False
+    except OSError:
+        return True
+    finally:
+        client.close()
+
+
+async def cleanup_ssh_control_socket(
+    connection: RemoteConnection,
+    *,
+    graceful_exit: bool = True,
+) -> bool:
+    """Ask any live Vast/GCP ControlMaster for this target to exit and unlink stale sockets."""
+    if _is_colab_connection(connection):
+        return False
+    sock = ssh_control_socket_path(connection, create=False)
+    if sock is None:
+        return False
+    try:
+        info = os.lstat(sock)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    if graceful_exit and stat.S_ISSOCK(info.st_mode):
+        try:
+            await _run(
+                [
+                    "ssh",
+                    "-F", "/dev/null",
+                    "-o", "BatchMode=yes",
+                    "-o", f"ControlPath={_escape_ssh_option(str(sock))}",
+                    "-O", "exit",
+                    f"{connection.username}@{connection.host}",
+                ],
+                timeout=5,
+            )
+        except Exception:
+            pass
+    try:
+        if not stat.S_ISDIR(info.st_mode):
+            sock.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return True
+
+
+async def _recover_stale_mux_socket(
+    connection: RemoteConnection,
+    *,
+    stderr: str = "",
+) -> bool:
+    if _is_colab_connection(connection):
+        return False
+    sock = ssh_control_socket_path(connection, create=False)
+    if sock is None:
+        return False
+    lowered = (stderr or "").lower()
+    if any(marker in lowered for marker in _AUTH_OR_HOSTKEY_FAILURE_MARKERS):
+        return False
+    stderr_indicates_mux = any(marker in lowered for marker in _STALE_MUX_STDERR_MARKERS)
+    socket_dead = await asyncio.to_thread(_is_mux_socket_dead, sock)
+    if not (stderr_indicates_mux or socket_dead):
+        return False
+    await cleanup_ssh_control_socket(connection, graceful_exit=not socket_dead)
+    return True
+
+
+def _can_retry_mux_or_colab(connection: RemoteConnection, *, owned: bool = False) -> bool:
+    if owned:
+        return False
+    if _is_colab_connection(connection):
+        return True
+    return ssh_control_socket_path(connection, create=False) is not None
+
+
+async def close_target_connections(target_or_connection: RemoteConnection | object) -> bool:
+    """Close any multiplexed SSH ControlMaster socket for a target or connection."""
+    if isinstance(target_or_connection, RemoteConnection):
+        connection = target_or_connection
+    else:
+        try:
+            connection = RemoteConnection.from_target(target_or_connection)
+        except RemoteTransportError:
+            return False
+    if _is_colab_connection(connection):
+        from .colab_proxy_bridge import colab_control_master
+
+        endpoint = str(getattr(connection, "colab_endpoint", "") or "").strip()
+        if not endpoint:
+            return False
+        await colab_control_master.close_master(endpoint)
+        return True
+    return await cleanup_ssh_control_socket(connection, graceful_exit=True)
+
+
+async def _should_retry_transport(
+    connection: RemoteConnection,
+    *,
+    stderr: str = "",
+) -> bool:
+    if _is_colab_connection(connection):
+        return await _colab_master_died_before_connect(connection, stderr=stderr)
+    return await _recover_stale_mux_socket(connection, stderr=stderr)
+
+
 def _ssh_base(connection: RemoteConnection) -> list[str]:
+    mux_socket = ssh_control_socket_path(connection, create=True)
+    if mux_socket is not None:
+        control_opts = [
+            "-o", "ControlMaster=auto",
+            "-o", f"ControlPersist={_SSH_MUX_CONTROL_PERSIST}",
+            "-o", f"ControlPath={_escape_ssh_option(str(mux_socket))}",
+        ]
+    else:
+        control_opts = [
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+        ]
     return [
         "ssh",
         "-F", "/dev/null",
@@ -266,8 +482,7 @@ def _ssh_base(connection: RemoteConnection) -> list[str]:
         "-o", "IdentityAgent=none",
         "-o", "PreferredAuthentications=publickey",
         "-o", "GlobalKnownHostsFile=/dev/null",
-        "-o", "ControlMaster=no",
-        "-o", "ControlPath=none",
+        *control_opts,
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         "-i",
@@ -770,7 +985,7 @@ async def quiesce_provision(connection: RemoteConnection, operation_id: str) -> 
             result = await _run([*ssh_base, remote_cmd], timeout=60)
             if (
                 result.returncode == 255
-                and await _colab_master_died_before_connect(connection, stderr=result.stderr)
+                and await _should_retry_transport(connection, stderr=result.stderr)
             ):
                 ssh_base = await _ssh_base_for_connection(connection)
                 result = await _run([*ssh_base, remote_cmd], timeout=60)
@@ -813,13 +1028,13 @@ async def run_remote(
                     **options,
                 )
             except RemoteConnectionError:
-                if attempt == 0 and await _colab_master_died_before_connect(connection):
+                if attempt == 0 and await _should_retry_transport(connection):
                     continue
                 raise
             if (
                 result.returncode == 255
                 and attempt == 0
-                and await _colab_master_died_before_connect(connection, stderr=result.stderr)
+                and await _should_retry_transport(connection, stderr=result.stderr)
             ):
                 continue
             break
@@ -859,7 +1074,7 @@ async def rsync_to_remote(
         receiver = _provision_argv(connection, connection.provision_operation_id, "run", ["rsync"])
         rsync_options.append("--rsync-path=" + shlex.join(receiver))
     src_arg = str(source) + ("/" if source.is_dir() else "")
-    max_attempts = 2 if (_is_colab_connection(connection) and ownership_directory is None) else 1
+    max_attempts = 2 if _can_retry_mux_or_colab(connection, owned=ownership_directory is not None) else 1
     async with _connection_channel_slot(connection):
         for attempt in range(max_attempts):
             ssh_base = await _ssh_base_for_connection(connection)
@@ -878,7 +1093,7 @@ async def rsync_to_remote(
             if (
                 result.returncode in (12, 255)
                 and attempt + 1 < max_attempts
-                and await _colab_master_died_before_connect(connection, stderr=result.stderr)
+                and await _should_retry_transport(connection, stderr=result.stderr)
             ):
                 continue
             break
@@ -895,7 +1110,7 @@ async def rsync_from_remote(
 ) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     dest_arg = str(destination.resolve()) + "/"
-    max_attempts = 2 if _is_colab_connection(connection) else 1
+    max_attempts = 2 if _can_retry_mux_or_colab(connection) else 1
     async with _connection_channel_slot(connection):
         for attempt in range(max_attempts):
             ssh_base = await _ssh_base_for_connection(connection)
@@ -923,7 +1138,7 @@ async def rsync_from_remote(
             if (
                 result.returncode in (12, 255)
                 and attempt + 1 < max_attempts
-                and await _colab_master_died_before_connect(connection, stderr=result.stderr)
+                and await _should_retry_transport(connection, stderr=result.stderr)
             ):
                 continue
             break
@@ -952,7 +1167,7 @@ async def rsync_selected_from_remote(
         # The result collector has already fenced this generation. Other
         # selected-download users retain their existing transport contract.
         owned_transfer = launch_generation(destination) is not None or transfer_marker(destination).exists()
-        max_attempts = 2 if (_is_colab_connection(connection) and not owned_transfer) else 1
+        max_attempts = 2 if _can_retry_mux_or_colab(connection, owned=owned_transfer) else 1
 
         async def run_selected(argv):
             if owned_transfer:
@@ -988,7 +1203,7 @@ async def rsync_selected_from_remote(
                 if (
                     result.returncode in (12, 255)
                     and attempt + 1 < max_attempts
-                    and await _colab_master_died_before_connect(connection, stderr=result.stderr)
+                    and await _should_retry_transport(connection, stderr=result.stderr)
                 ):
                     continue
                 break
