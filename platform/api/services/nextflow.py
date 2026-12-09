@@ -4259,6 +4259,28 @@ def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: b
     # would change its legacy scientific transport flags.
     requested_json = canonical_bytes(dict(job.params or {}) if requested is None else requested)
     prepared = workflow_params(job, params)
+    if prepared.get('use_colabfold_cuda') is not False:
+        from paths import get_container_dir, get_weights_root
+        from services.colabfold_cuda_policy import (
+            resolve_colabfold_cuda_container,
+            should_use_colabfold_cuda,
+        )
+        _cf_ok, _cf_reasons = should_use_colabfold_cuda(
+            job.model_id,
+            prepared,
+            mode=job.mode,
+            container_root=get_container_dir(),
+            weights_root=get_weights_root(),
+            require_installed=True,
+        )
+        if _cf_ok:
+            _cf_sif = resolve_colabfold_cuda_container(get_container_dir())
+            prepared = {
+                **prepared,
+                'use_colabfold_cuda': True,
+                'colabfold_cuda_container_path': str(_cf_sif),
+                'colabfold_cuda_weights': str(Path(get_weights_root()) / 'colabfold_cuda'),
+            }
     if job.model_id == 'nanopore':
         from services.ont_ngs_contract import replay_expected_plasmid_size
         prepared = replay_expected_plasmid_size(prepared, job.provenance, mode=job.mode)
