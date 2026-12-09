@@ -18,6 +18,10 @@ CHECKPOINT_RELATIVE = "checkpoints/potts_v6_afdb_edge_his0.3_acid0.06/epoch-0125
 ENGINE_KEYS = {"field_source", "etab_source", "etab_hidden", "field_hidden"}
 
 
+def default_native_root() -> Path:
+    return Path(os.environ.get("PROTONPOTTSMPNN_ROOT", "/opt/ProtonPottsMPNN"))
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -39,11 +43,7 @@ def design_identifier(source_sha: str, criteria_index: int, native_id: str) -> s
     return f"pph_c{criteria_index}_{digest[:24]}"
 
 
-def run(request: dict, input_path: Path, output: Path, native_root: Path,
-        n_jobs: int = 1, device: str | None = None) -> dict:
-    from mpnn.inference_engines.potts_mpnn_ph import PHDesignCriteria, PottsMPNNPHEngine
-    import torch
-
+def _resolve_engine_config(request: dict) -> tuple[str, dict]:
     if request["contract"] != CONTRACT:
         raise ValueError(f"Unsupported contract: {request['contract']}")
     options = request["options"]
@@ -55,19 +55,56 @@ def run(request: dict, input_path: Path, output: Path, native_root: Path,
     unknown = set(engine_options) - ENGINE_KEYS
     if unknown:
         raise TypeError(f"Unknown native engine options: {sorted(unknown)}")
+    return vocab, engine_options
+
+
+def build_engine(request: dict, native_root: Path, *,
+                 out_directory: Path | str | None = None,
+                 device: str | None = None, engine_class=None):
+    """Instantiate a reusable PottsMPNNPHEngine with weights loaded once."""
+    vocab, engine_options = _resolve_engine_config(request)
+    options = request["options"]
+    if engine_class is None:
+        from mpnn.inference_engines.potts_mpnn_ph import PottsMPNNPHEngine
+        engine_class = PottsMPNNPHEngine
+    checkpoint = native_root / CHECKPOINT_RELATIVE
+    write_fasta = options.get("write_fasta", True)
+    write_structures = options.get("write_structures", False)
+    resolved_out = (
+        str(out_directory)
+        if out_directory is not None
+        else (str(Path.cwd()) if (write_fasta or write_structures) else None)
+    )
+    # run_ph_redesign returns sequences/energies, not structures. The inherited
+    # flags are passed unchanged; they do not cause this native method to export.
+    return engine_class(
+        checkpoint_path=str(checkpoint), extended_vocab=vocab,
+        out_directory=resolved_out,
+        write_fasta=write_fasta,
+        write_structures=write_structures,
+        device=device, **engine_options,
+    )
+
+
+def run(request: dict, input_path: Path, output: Path, native_root: Path,
+        n_jobs: int = 1, device: str | None = None, *,
+        engine=None, engine_class=None) -> dict:
+    from mpnn.inference_engines.potts_mpnn_ph import PHDesignCriteria
+    import torch
+
+    if engine is not None and engine_class is not None:
+        raise ValueError("Specify either engine or engine_class, not both")
+    vocab, engine_options = _resolve_engine_config(request)
+    options = request["options"]
     criteria = [PHDesignCriteria(**item) for item in options["criteria"]]
     result_dir = output / "protonpottsmpnn_design"
     result_dir.mkdir(parents=True, exist_ok=True)
     checkpoint = native_root / CHECKPOINT_RELATIVE
-    # run_ph_redesign returns sequences/energies, not structures. The inherited
-    # flags are passed unchanged; they do not cause this native method to export.
-    engine = PottsMPNNPHEngine(
-        checkpoint_path=str(checkpoint), extended_vocab=vocab,
-        out_directory=str(result_dir),
-        write_fasta=options.get("write_fasta", True),
-        write_structures=options.get("write_structures", False),
-        device=device, **engine_options,
-    )
+    if engine is None:
+        engine = build_engine(
+            request, native_root, out_directory=result_dir,
+            device=device, engine_class=engine_class,
+        )
     native_results = engine.run_ph_redesign(
         atom_array=load_structure(input_path), binder_chain=options["binder_chain"],
         criteria_list=criteria, seed=options.get("seed", 0),
@@ -89,15 +126,16 @@ def run(request: dict, input_path: Path, output: Path, native_root: Path,
         with (result_dir / "designs_states.fasta").open("w") as stream:
             for row in designs:
                 stream.write(f">{row['design_id']}\n{' '.join(row['native']['extended_tokens'])}\n")
+    engine_cls = type(engine)
     effective_engine = {
-        name: inspect.signature(PottsMPNNPHEngine).parameters[name].default
+        name: inspect.signature(engine_cls).parameters[name].default
         for name in ENGINE_KEYS
     }
     effective_engine.update(engine_options)
     effective_engine["extended_vocab"] = vocab
     identity_path = native_root / "bms-runtime-identity.json"
     identity = json.loads(identity_path.read_text()) if identity_path.exists() else {}
-    native_module = Path(inspect.getfile(PottsMPNNPHEngine))
+    native_module = Path(inspect.getfile(engine_cls))
     runtime = {
         **identity, "source_url": "https://github.com/christian-creator/ProtonPottsMPNN",
         "source_revision": SOURCE_REVISION,
@@ -130,8 +168,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--n-jobs", type=int, default=1, help="Scheduler-assigned CPU solve concurrency")
     parser.add_argument("--device", default=None, help="Scheduler-selected native device, e.g. cpu")
-    parser.add_argument("--native-root", type=Path,
-                        default=Path(os.environ.get("PROTONPOTTSMPNN_ROOT", "/opt/ProtonPottsMPNN")))
+    parser.add_argument("--native-root", type=Path, default=default_native_root())
     args = parser.parse_args()
     result = run(json.loads(args.request.read_text()), args.input, args.out,
                  args.native_root, args.n_jobs, args.device)
