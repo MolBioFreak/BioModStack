@@ -185,7 +185,17 @@ def prepare_protenix_inputs(config_path: Path | None, input_json: Path, destinat
                              or any(chain.get('pairedMsaPath') for chain in supplied)):
                 raise ValueError('Cannot combine supplied and generated paired groups without shared pairing identity')
             missing = [chain for chain in chains if chain not in supplied]
-            result = prepare_model_msa(sequences=[chain['sequence'] for chain in missing], params=effective)
+            distinct = len({chain['sequence'] for chain in missing})
+            task_mode = scientific['pairing_mode']
+            task_params = effective
+            pairing_note = None
+            if provider == 'colabfold_api' and task_mode != 'unpaired' and distinct < 2:
+                # Protenix pairs only when >1 distinct protein sequence exists
+                # (msa_featurizer need_pairing); a homomer's paired rows are unused.
+                task_mode = 'unpaired'
+                task_params = {**effective, 'colabfold_pairing_mode': 'unpaired'}
+                pairing_note = 'not_applicable_single_protein_entity'
+            result = prepare_model_msa(sequences=[chain['sequence'] for chain in missing], params=task_params)
             seen = set()
             paired_depths = {}
             for artifact in result['artifacts']:
@@ -208,15 +218,46 @@ def prepare_protenix_inputs(config_path: Path | None, input_json: Path, destinat
             if paired_depths and (set(paired_depths) != set(range(len(missing)))
                                   or len(set(paired_depths.values())) != 1):
                 raise ValueError('Paired alignments require equal row counts for every native task chain')
-            mode = scientific['pairing_mode']
+            mode = task_mode
             roles = {'paired', 'unpaired'} if mode == 'unpaired_paired' else {mode}
             if seen != {(index, role) for index in range(len(missing)) for role in roles}:
                 raise ValueError('MSA provider result does not cover requested chain roles')
+            paired_receipt = None
+            paired_provider = effective.get('msa_paired_provider')
+            if paired_provider and distinct < 2:
+                pairing_note = 'not_applicable_single_protein_entity'
+            elif paired_provider:
+                # Unpaired depth and paired row groups are independent Protenix
+                # inputs; only the paired role needs one shared provider operation.
+                if len(missing) != distinct or any(c.get('pairedMsaPath') for c in missing):
+                    raise ValueError('Separate paired provider requires one entry per distinct chain')
+                paired = prepare_model_msa(sequences=[c['sequence'] for c in missing], params={
+                    'msa_provider': paired_provider, 'colabfold_pairing_mode': 'paired',
+                    'colabfold_use_env': effective.get('colabfold_use_env', True),
+                    'colabfold_use_filter': effective.get('colabfold_use_filter', True),
+                    'colabfold_pairing_strategy': effective.get('colabfold_pairing_strategy', 'greedy')})
+                depths = {}
+                for artifact in paired['artifacts']:
+                    index = artifact['chain_index']
+                    if artifact['role'] != 'paired' or type(index) is not int or not 0 <= index < len(missing) or index in depths:
+                        raise ValueError('Paired provider returned an invalid chain identity or role')
+                    data = verified_provider_a3m(artifact, missing[index]['sequence'])
+                    depths[index] = len(a3m_rows(data))
+                    data = _protenix_paired_headers(data)
+                    path = Path(scratch) / f'task-{task}-chain-{index}-paired.a3m'
+                    path.write_bytes(data)
+                    missing[index]['pairedMsaPath'] = str(path)
+                if set(depths) != set(range(len(missing))) or len(set(depths.values())) != 1:
+                    raise ValueError('Paired alignments require equal row counts for every native task chain')
+                paired_receipt = {**paired['provenance'], 'backend': paired['provider'],
+                                  'request_digest': paired['request_digest'], 'cache_hit': paired['cache_hit'],
+                                  'paired_conversion': 'protenix-bd54a05-native-row-group-headers-v1'}
             receipts.append({**result['provenance'], 'backend': result['provider'],
                              'task_index': task, 'task_name': payload[task].get('name'),
                              'request_digest': result['request_digest'], 'cache_hit': result['cache_hit'],
                              'paired_conversion': 'protenix-bd54a05-native-row-group-headers-v1'
-                                 if paired_depths and result['provider'] == 'colabfold_api' else None})
+                                 if paired_depths and result['provider'] == 'colabfold_api' else None,
+                             'pairing_note': pairing_note, 'paired_provider_receipt': paired_receipt})
         provenance = receipts[0] if len(receipts) == 1 else {
             'backend': provider, 'task_receipts': receipts,
             'cache_hit': all(receipt['cache_hit'] for receipt in receipts)}

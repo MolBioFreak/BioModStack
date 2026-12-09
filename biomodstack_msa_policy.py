@@ -83,6 +83,13 @@ def apply_msa_policy(model_id: str, params: Mapping[str, Any] | None) -> dict[st
         if "colabfold_use_env" in effective and effective["colabfold_use_env"] != effective["msa_use_env"]:
             raise ValueError("Conflicting msa_use_env and colabfold_use_env values")
         effective.setdefault("colabfold_use_env", effective["msa_use_env"])
+    if effective.get("msa_paired_provider") not in (None, ""):
+        if effective["msa_paired_provider"] != "colabfold_api":
+            raise ValueError("msa_paired_provider supports only colabfold_api")
+        if model_id != "protenix" or effective.get("msa_provider") != "neurosnap_api":
+            raise ValueError("msa_paired_provider adds ColabFold paired rows to Neurosnap unpaired Protenix MSAs; with ColabFold as the primary provider use colabfold_pairing_mode")
+    elif "msa_paired_provider" in effective:
+        effective.pop("msa_paired_provider")
     scientific_fields = {**POLICY["neurosnap_settings"], **POLICY["colabfold_settings"]}
     for key, field in scientific_fields.items():
         if effective.get("msa_provider") == field["provider"]:
