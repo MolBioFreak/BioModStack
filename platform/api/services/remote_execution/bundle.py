@@ -2718,6 +2718,8 @@ def prepare_remote_bundle(
         "BMS_REMOTE_ROOT": remote_root,
         "BMS_HOME": remote_source,
         "BMS_DATA": f"{remote_attempt}/data",
+        "XDG_CACHE_HOME": f"{remote_root}/cache",
+        "BMS_JIT_CACHE_ROOT": f"{remote_root}/cache/jit",
         "BMS_WEIGHTS": shared_weights if weight_entries else f"{remote_runtime}/weights",
         **({"BMS_SHARED_WEIGHTS_ROOT": shared_weights} if weight_entries else {}),
         "BMS_CONTAINER_DIR": f"{remote_runtime}/containers",

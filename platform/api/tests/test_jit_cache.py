@@ -452,11 +452,15 @@ def test_owned_nextflow_modules_eliminate_unconditional_jit_overrides_and_eval_c
         'modules/ppiflow.nf',
         'modules/boltz_cp_experimental.nf',
         'modules/predict_target_complex.nf',
-        # modules/structure_prediction.nf deferred to Wave 2 (shared with feat/colabfold-cuda-upgrade)
+        'modules/structure_prediction.nf',
+        'modules/protenix.nf',
+        'modules/boltz.nf',
+        'modules/conformational_mapping_protenix.nf',
+        'modules/conformational_mapping_bioemu2.nf',
     )
     unconditional_re = re.compile(
         r'^\s*export\s+(TRITON_CACHE_DIR|NUMBA_CACHE_DIR|TORCH_EXTENSIONS_DIR|TORCHINDUCTOR_CACHE_DIR)='
-        r'"\\?\$(?:PWD|TASK_ROOT|\{XDG_CACHE_HOME\})',
+        r'"\\?\$(?:PWD|TASK_ROOT|\{?XDG_CACHE_HOME\}?)',
         re.MULTILINE,
     )
     for rel in owned_modules:
@@ -526,3 +530,87 @@ def test_owned_nextflow_modules_eliminate_unconditional_jit_overrides_and_eval_c
     vals_fb = json.loads(res_fallback.stdout)
     assert Path(vals_fb['NUMBA_CACHE_DIR']) == (task_root / 'tmp_cache' / 'numba').resolve()
     assert Path(vals_fb['TRITON_CACHE_DIR']) == (task_root / 'tmp_cache' / 'triton').resolve()
+
+
+def test_protenix_and_bioemu2_shell_jit_blocks_upgrade_container_defaults_and_fallback(tmp_path):
+    fake_bin = tmp_path / 'bin'
+    _write_fake_nvidia_smi(fake_bin, '8.0, 560.35.03')
+    shared_root = tmp_path / 'wave2_shared_jit'
+
+    protenix_script = f'''
+    set -euo pipefail
+    export XDG_CACHE_HOME="$PWD/.protenix_cache"
+    export MPLCONFIGDIR="$XDG_CACHE_HOME/matplotlib"
+    _bms_jit_py=$(command -v python3 || command -v python || true)
+    if [ -n "${{_bms_jit_py}}" ] && [ -f "{ROOT}/scripts/lib/jit_cache.py" ]; then
+        _bms_jit_exports=$("${{_bms_jit_py}}" "{ROOT}/scripts/lib/jit_cache.py" --private-root "$XDG_CACHE_HOME" --keys TORCH_EXTENSIONS_DIR,TRITON_CACHE_DIR,TORCHINDUCTOR_CACHE_DIR --ignore-existing-values /tmp/triton --shell-exports || true)
+        if [ -n "${{_bms_jit_exports}}" ]; then eval "${{_bms_jit_exports}}"; fi
+    fi
+    if [ "${{TRITON_CACHE_DIR:-}}" = "/tmp/triton" ] || [ -z "${{TRITON_CACHE_DIR:-}}" ]; then export TRITON_CACHE_DIR="$XDG_CACHE_HOME/triton"; fi
+    export TORCH_EXTENSIONS_DIR="${{TORCH_EXTENSIONS_DIR:-$XDG_CACHE_HOME/torch_extensions}}"
+    export TORCHINDUCTOR_CACHE_DIR="${{TORCHINDUCTOR_CACHE_DIR:-$XDG_CACHE_HOME/inductor}}"
+    mkdir -p "$XDG_CACHE_HOME" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$MPLCONFIGDIR"
+    python3 -c 'import json, os; print(json.dumps({{k: os.environ[k] for k in ("TORCH_EXTENSIONS_DIR", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "MPLCONFIGDIR", "XDG_CACHE_HOME")}}))'
+    '''
+
+    bioemu2_script = f'''
+    set -euo pipefail
+    export XDG_CACHE_HOME="$PWD/.bioemu2_cache/xdg"
+    export MPLCONFIGDIR="$PWD/.bioemu2_cache/matplotlib"
+    _bms_jit_py=$(command -v python3 || command -v python || true)
+    if [ -n "${{_bms_jit_py}}" ] && [ -f "{ROOT}/scripts/lib/jit_cache.py" ]; then
+        _bms_jit_exports=$("${{_bms_jit_py}}" "{ROOT}/scripts/lib/jit_cache.py" --private-root "$PWD/.bioemu2_cache" --keys TRITON_CACHE_DIR,TORCH_EXTENSIONS_DIR,TORCHINDUCTOR_CACHE_DIR --ignore-existing-values /tmp/bioemu2-triton --shell-exports || true)
+        if [ -n "${{_bms_jit_exports}}" ]; then eval "${{_bms_jit_exports}}"; fi
+    fi
+    if [ "${{TRITON_CACHE_DIR:-}}" = "/tmp/bioemu2-triton" ] || [ -z "${{TRITON_CACHE_DIR:-}}" ]; then export TRITON_CACHE_DIR="$PWD/.bioemu2_cache/triton"; fi
+    export TORCH_EXTENSIONS_DIR="${{TORCH_EXTENSIONS_DIR:-$PWD/.bioemu2_cache/torch_extensions}}"
+    export TORCHINDUCTOR_CACHE_DIR="${{TORCHINDUCTOR_CACHE_DIR:-$PWD/.bioemu2_cache/inductor}}"
+    mkdir -p "$XDG_CACHE_HOME" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$MPLCONFIGDIR"
+    python3 -c 'import json, os; print(json.dumps({{k: os.environ[k] for k in ("TORCH_EXTENSIONS_DIR", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "MPLCONFIGDIR", "XDG_CACHE_HOME")}}))'
+    '''
+
+    for label, script, default_triton, private_sub in (
+        ('protenix', protenix_script, '/tmp/triton', '.protenix_cache'),
+        ('bioemu2', bioemu2_script, '/tmp/bioemu2-triton', '.bioemu2_cache'),
+    ):
+        task_q = tmp_path / f'{label}_qualified'
+        task_q.mkdir()
+        res_q = subprocess.run(
+            ['bash', '-c', script],
+            cwd=task_q,
+            env={
+                'PATH': f'{fake_bin}:{os.environ.get("PATH", "")}',
+                'BMS_JIT_CACHE_ROOT': str(shared_root),
+                'BMS_EXECUTING_IMAGE_SHA256': IMAGE_DIGEST_A,
+                'CUDA_VISIBLE_DEVICES': '0',
+                'TRITON_CACHE_DIR': default_triton,
+            },
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert res_q.returncode == 0, res_q.stderr
+        vals_q = json.loads(res_q.stdout)
+        for key in ('TORCH_EXTENSIONS_DIR', 'TRITON_CACHE_DIR', 'TORCHINDUCTOR_CACHE_DIR'):
+            assert Path(vals_q[key]).is_relative_to(shared_root), (label, key, vals_q)
+        assert Path(vals_q['MPLCONFIGDIR']).is_relative_to(task_q / private_sub)
+        assert Path(vals_q['XDG_CACHE_HOME']).is_relative_to(task_q / private_sub)
+
+        task_fb = tmp_path / f'{label}_fallback'
+        task_fb.mkdir()
+        res_fb = subprocess.run(
+            ['bash', '-c', script],
+            cwd=task_fb,
+            env={
+                'PATH': os.environ.get('PATH', ''),
+                'TRITON_CACHE_DIR': default_triton,
+            },
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert res_fb.returncode == 0, res_fb.stderr
+        vals_fb = json.loads(res_fb.stdout)
+        for key in ('TORCH_EXTENSIONS_DIR', 'TRITON_CACHE_DIR', 'TORCHINDUCTOR_CACHE_DIR'):
+            assert Path(vals_fb[key]).is_relative_to(task_fb / private_sub), (label, key, vals_fb)
+            assert vals_fb[key] != default_triton
