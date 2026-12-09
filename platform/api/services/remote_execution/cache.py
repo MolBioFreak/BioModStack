@@ -7,7 +7,7 @@ import json
 import os
 import shutil
 import stat
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import tempfile
 import time
 from types import SimpleNamespace
@@ -581,6 +581,11 @@ async def stage_cached_bundle(*, connection, bundle, progress=_noop, check_fence
             or bundle.remote_source_dir != generation + '/source'
             or bundle.remote_runtime_dir != generation + '/runtime'):
         raise ValueError('Cache materialization paths must belong to this attempt')
+    uncached = uncached_runtime_transfers(bundle)
+    uncached_parents = sorted({
+        str(PurePosixPath(transfer.remote_destination).parent)
+        for transfer in uncached
+    })
     script = """import pathlib,sys
 p=pathlib.Path(sys.argv[1])
 if not p.is_absolute() or '..' in p.parts: raise RuntimeError('unsafe generation path')
@@ -591,10 +596,16 @@ for part in p.parent.parts[1:]:
  q.mkdir(mode=0o700,exist_ok=True)
 p.mkdir(mode=0o700,exist_ok=False)
 (p/'source').mkdir(mode=0o700)
-(p/'runtime').mkdir(mode=0o700)
+runtime_dir=p/'runtime'
+runtime_dir.mkdir(mode=0o700)
+for extra in sys.argv[2:]:
+ target=pathlib.Path(extra)
+ if not target.is_absolute() or '..' in target.parts or not target.is_relative_to(runtime_dir):
+  raise RuntimeError('unsafe runtime directory')
+ target.mkdir(mode=0o700,parents=True,exist_ok=True)
 """
     await check_fence()
-    await run_remote(connection, ['python3', '-c', script, generation])
+    await run_remote(connection, ['python3', '-c', script, generation, *uncached_parents])
     links = [{'artifact': {'sha256': record.sha256, 'size_bytes': record.size_bytes},
               'destination': bundle.remote_runtime_dir.rstrip('/') + '/' + record.relative_path.removeprefix('runtime/'),
               'target': record.link_target}
@@ -604,9 +615,8 @@ p.mkdir(mode=0o700,exist_ok=False)
     helper = await _install_helper(connection, check_fence)
     transferable = cache_transfer_artifacts(bundle)
     receipts = []
-    for transfer in uncached_runtime_transfers(bundle):
+    for transfer in uncached:
         await check_fence()
-        await run_remote(connection, ['mkdir', '-p', str(Path(transfer.remote_destination).parent)])
         await rsync_to_remote(connection, transfer.source, transfer.remote_destination)
         await check_fence()
     if bundle.weight_layout:

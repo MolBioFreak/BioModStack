@@ -23,6 +23,7 @@ STATUS_FILE = "status.json"
 ENVELOPE_FILE = "execution-envelope.json"
 RESULT_MANIFEST_FILE = "result-manifest.json"
 CANCEL_REQUEST_FILE = "cancel-request.json"
+SOURCE_VERIFIED_MARKER_FILE = ".bms-source-verified.json"
 PRUNE_TARGET_DIRS = (
     "work",
     "results",
@@ -240,6 +241,67 @@ def status_path(attempt_dir: Path) -> Path:
     return attempt_dir / STATUS_FILE
 
 
+def _load_verified_source_marker(
+    bundle_root: Path,
+    envelope: dict[str, Any],
+) -> tuple[str | None, dict[str, dict[str, Any]] | None]:
+    """Return (verified_archive_rel, member_stamps) when bundle/source is a CAS-verified symlink.
+
+    Any missing, writable, mismatched, or corrupt marker degrades cleanly to
+    (None, None) so verify_bundle falls back to full SHA-256 hashing of every
+    source member without adding a refusal gate.
+    """
+    source_link = bundle_root / "source"
+    if not source_link.is_symlink():
+        return None, None
+    expected_archive_sha = envelope.get("source_archive_sha256")
+    if not isinstance(expected_archive_sha, str) or not expected_archive_sha:
+        return None, None
+    archive_records = [
+        record
+        for record in envelope.get("files", [])
+        if isinstance(record, dict)
+        and record.get("relative_path") in {"source/.bms-source.tar", "source/.bms-source.tar.gz"}
+    ]
+    if len(archive_records) != 1:
+        return None, None
+    archive_rec = archive_records[0]
+    if archive_rec.get("sha256") != expected_archive_sha:
+        return None, None
+    try:
+        source_dir = source_link.resolve(strict=True)
+        if not source_dir.is_dir():
+            return None, None
+        marker_path = source_dir / SOURCE_VERIFIED_MARKER_FILE
+        marker_stat = os.lstat(marker_path)
+        if not stat.S_ISREG(marker_stat.st_mode) or (marker_stat.st_mode & 0o222):
+            return None, None
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RuntimeError):
+        return None, None
+    if (
+        not isinstance(marker, dict)
+        or marker.get("schema") != "bms.source-verified.v1"
+        or marker.get("archive_sha256") != expected_archive_sha
+        or marker.get("archive_size_bytes") != archive_rec.get("size_bytes")
+        or not isinstance(marker.get("members"), dict)
+    ):
+        return None, None
+    archive_rel = safe_relative(str(archive_rec.get("relative_path") or ""))
+    archive_path = bundle_root.joinpath(*archive_rel.parts)
+    try:
+        archive_stat = os.lstat(archive_path)
+        if stat.S_ISLNK(archive_stat.st_mode) or not stat.S_ISREG(archive_stat.st_mode):
+            return None, None
+        if archive_stat.st_size != archive_rec.get("size_bytes"):
+            return None, None
+        if sha256_file(archive_path) != expected_archive_sha:
+            return None, None
+    except OSError:
+        return None, None
+    return archive_rel.as_posix(), marker["members"]
+
+
 def verify_bundle(attempt_dir: Path) -> dict[str, Any]:
     envelope = load_json(envelope_path(attempt_dir))
     if envelope.get("schema") != "bms.remote-execution.v1":
@@ -247,6 +309,7 @@ def verify_bundle(attempt_dir: Path) -> dict[str, Any]:
     if not isinstance(envelope.get("command"), list) or not envelope["command"]:
         raise RuntimeError("execution envelope has no command")
     bundle_root = attempt_dir / "bundle"
+    verified_archive_rel, verified_source_members = _load_verified_source_marker(bundle_root, envelope)
     for record in envelope.get("files", []):
         if not isinstance(record, dict):
             raise RuntimeError("invalid file record")
@@ -267,16 +330,45 @@ def verify_bundle(attempt_dir: Path) -> dict[str, Any]:
             if resolved != runtime_root and runtime_root not in resolved.parents:
                 raise RuntimeError(f"bundle symlink escapes runtime: {relative}")
             continue
-        if path.is_symlink() or not path.is_file():
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            raise RuntimeError(f"bundle file is missing: {relative}") from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             raise RuntimeError(f"bundle file is missing: {relative}")
         # New immutable directory views declare 0444/0555; retained envelopes
         # keep their original modes. Hardlink count is not file byte identity.
         mode = record.get("mode", 0o644)
-        if type(mode) is not int or not 0 <= mode <= 0o777 or path.stat().st_mode & 0o7777 != mode:
+        if type(mode) is not int or not 0 <= mode <= 0o777 or st.st_mode & 0o7777 != mode:
             raise RuntimeError(f"bundle file mode mismatch: {relative}")
         expected_size = record.get("size_bytes")
         expected_sha = str(record.get("sha256") or "")
-        if path.stat().st_size != expected_size or sha256_file(path) != expected_sha:
+        if st.st_size != expected_size:
+            raise RuntimeError(f"bundle file hash mismatch: {relative}")
+        rel_posix = relative.as_posix()
+        if verified_archive_rel is not None and rel_posix == verified_archive_rel:
+            continue
+        if (
+            verified_source_members is not None
+            and record.get("role") == "source"
+            and len(relative.parts) >= 2
+            and relative.parts[0] == "source"
+            and rel_posix not in {"source/.bms-source.tar", "source/.bms-source.tar.gz"}
+        ):
+            sub_rel = PurePosixPath(*relative.parts[1:]).as_posix()
+            stamped = verified_source_members.get(sub_rel)
+            if (
+                isinstance(stamped, dict)
+                and stamped.get("sha256") == expected_sha
+                and stamped.get("size_bytes") == expected_size
+                and stamped.get("mode") == mode
+                and stamped.get("dev") == st.st_dev
+                and stamped.get("ino") == st.st_ino
+                and stamped.get("mtime_ns") == st.st_mtime_ns
+                and stamped.get("ctime_ns") == st.st_ctime_ns
+            ):
+                continue
+        if sha256_file(path) != expected_sha:
             raise RuntimeError(f"bundle file hash mismatch: {relative}")
     source_archives = [
         record
@@ -327,10 +419,12 @@ def prepare(attempt_dir: Path) -> dict[str, Any]:
 def start(attempt_dir: Path) -> dict[str, Any]:
     with (attempt_dir / "start.lock").open("a+b") as start_lock:
         fcntl.flock(start_lock.fileno(), fcntl.LOCK_EX)
+        just_prepared = False
         if status_path(attempt_dir).is_file():
             current = status(attempt_dir)
         else:
             current = prepare(attempt_dir)
+            just_prepared = True
         if current.get("state") in {"cancelled", "succeeded", "failed", "lost"}:
             return current
         if current.get("state") == "running":
@@ -340,8 +434,10 @@ def start(attempt_dir: Path) -> dict[str, Any]:
         if (attempt_dir / "launch-claim.json").exists():
             return current  # The previous spawn may have arrived; never replay.
         # A prepared receipt can survive a controller disconnect. Revalidate the
-        # package before the idempotent start resumes it.
-        verify_bundle(attempt_dir)
+        # package before the idempotent start resumes it (skip redundant second
+        # verify only when prepare() just verified it under this same start.lock).
+        if not just_prepared:
+            verify_bundle(attempt_dir)
         atomic_json(attempt_dir / "launch-claim.json", {
             "attempt_id": current["attempt_id"], "boot_id": boot_id(),
         })
@@ -1676,9 +1772,11 @@ def prune_attempt(
 def parser() -> argparse.ArgumentParser:
     value = argparse.ArgumentParser()
     sub = value.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "run", "status", "collect", "supervise"):
+    for name in ("prepare", "run", "prepare-and-run", "status", "collect", "supervise"):
         command = sub.add_parser(name)
         command.add_argument("--attempt-dir", required=True)
+        if name == "run":
+            command.add_argument("--prepare", action="store_true")
     cancel_command = sub.add_parser("cancel")
     cancel_command.add_argument("--attempt-dir", required=True)
     cancel_command.add_argument("--timeout-seconds", type=float, default=30.0)
@@ -1733,7 +1831,7 @@ def main() -> int:
         raise RuntimeError("attempt directory is unavailable")
     if args.command == "prepare":
         result = prepare(attempt_dir)
-    elif args.command == "run":
+    elif args.command in {"run", "prepare-and-run"}:
         result = start(attempt_dir)
     elif args.command == "status":
         result = status(attempt_dir, include_activity="bms_no_activity" not in sys._xoptions)

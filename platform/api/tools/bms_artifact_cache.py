@@ -1280,6 +1280,7 @@ class Cache:
                     finally:
                         try: os.unlink(name, dir_fd=out)
                         except FileNotFoundError: pass
+        verified_members = {}
         for row in rows:
             rel = PurePosixPath(row['name'])
             if rel.is_absolute() or '..' in rel.parts:
@@ -1293,6 +1294,43 @@ class Cache:
             else:
                 mode = row['mode'] & 0o555 if immutable else row['mode']
                 self.materialize(row, target, destination, mode)
+                st = os.lstat(target)
+                verified_members[rel.as_posix()] = {
+                    'sha256': row['sha256'],
+                    'size_bytes': row['size_bytes'],
+                    'mode': mode,
+                    'dev': st.st_dev,
+                    'ino': st.st_ino,
+                    'mtime_ns': st.st_mtime_ns,
+                    'ctime_ns': st.st_ctime_ns,
+                }
+        verified_payload = json.dumps(
+            {
+                'schema': 'bms.source-verified.v1',
+                'archive_sha256': item['sha256'],
+                'archive_size_bytes': item['size_bytes'],
+                'immutable': bool(immutable),
+                'members': verified_members,
+            },
+            sort_keys=True,
+            separators=(',', ':'),
+        ).encode('utf-8')
+        with directory(destination, create=True) as dest_fd:
+            temp_marker = '.bms-source-verified-' + uuid.uuid4().hex + '.tmp'
+            try:
+                mfd = os.open(temp_marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dest_fd)
+                with os.fdopen(mfd, 'wb') as stream:
+                    stream.write(verified_payload)
+                    stream.flush()
+                    os.fchmod(stream.fileno(), 0o444)
+                    os.fsync(stream.fileno())
+                os.replace(temp_marker, '.bms-source-verified.json', src_dir_fd=dest_fd, dst_dir_fd=dest_fd)
+                os.fsync(dest_fd)
+            finally:
+                try:
+                    os.unlink(temp_marker, dir_fd=dest_fd)
+                except FileNotFoundError:
+                    pass
         return {**item, 'state': 'ready'}
 
     def materialize_link(self, value, destination, destination_root, target):

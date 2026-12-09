@@ -1,6 +1,7 @@
 """Compile immutable workflow-neutral packages for remote execution."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import fcntl
 
@@ -12,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import threading
 import uuid
 
 from dataclasses import dataclass
@@ -32,6 +34,40 @@ class RemoteBundleError(RuntimeError):
 
 
 _SOURCE_IDENTITY_RE = re.compile(r"^[0-9a-f]{40}$")
+
+# Process-level verified stamp caches for immutable runtime CAS images and weights.
+# Never used for writable or job-private input files (role == 'input').
+from lib import shared_runtime_images as _shared_runtime_images
+
+_VERIFIED_IMAGE_STAMPS = _shared_runtime_images._VERIFIED_IMAGE_STAMPS
+_VERIFIED_WEIGHT_STAMPS_LOCK = threading.Lock()
+_VERIFIED_WEIGHT_STAMPS: OrderedDict[tuple[str, tuple[int, ...]], str] = OrderedDict()
+_VERIFIED_WEIGHT_STAMPS_MAX = 8192
+
+
+def clear_verified_stamp_caches() -> None:
+    """Clear process-level verified image and runtime weight stamp caches."""
+    _shared_runtime_images.clear_verified_image_stamps()
+    with _VERIFIED_WEIGHT_STAMPS_LOCK:
+        _VERIFIED_WEIGHT_STAMPS.clear()
+
+
+def _get_verified_weight_sha256(concrete: Path, stamp: tuple[int, ...]) -> str | None:
+    key = (str(concrete), stamp)
+    with _VERIFIED_WEIGHT_STAMPS_LOCK:
+        digest = _VERIFIED_WEIGHT_STAMPS.get(key)
+        if digest is not None:
+            _VERIFIED_WEIGHT_STAMPS.move_to_end(key)
+        return digest
+
+
+def _put_verified_weight_sha256(concrete: Path, stamp: tuple[int, ...], digest: str) -> None:
+    key = (str(concrete), stamp)
+    with _VERIFIED_WEIGHT_STAMPS_LOCK:
+        _VERIFIED_WEIGHT_STAMPS[key] = digest
+        _VERIFIED_WEIGHT_STAMPS.move_to_end(key)
+        while len(_VERIFIED_WEIGHT_STAMPS) > _VERIFIED_WEIGHT_STAMPS_MAX:
+            _VERIFIED_WEIGHT_STAMPS.popitem(last=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,7 +514,9 @@ def _record_file(
         # The resolver already established release approval; do not let a later
         # read silently turn changed bytes into a new transport identity.
         from .images import verify_image
-        digest = verify_image(path, path.parent.name)['sha256']
+        digest = _shared_runtime_images.verify_image_cached(
+            path, path.parent.name, _verify_fn=verify_image
+        )['sha256']
     else:
         digest = staged_sha256 if staged_sha256 is not None else _sha256_file(path)
     if input_inventory is not None and before is not None and before == file_stamp(path):
@@ -536,10 +574,22 @@ def _records_for_source(
             else:
                 stamp = file_stamp(concrete)
                 key = ('runtime-file', stamp)
+                cached_sha = inventory.get(key)
+                from_process_cache = False
+                if cached_sha is None:
+                    cached_sha = _get_verified_weight_sha256(concrete, stamp)
+                    from_process_cache = cached_sha is not None
                 record = _record_file(concrete, name, role,
-                                      staged_sha256=inventory.get(key))
+                                      staged_sha256=cached_sha)
+                if file_stamp(concrete) != stamp and cached_sha is not None:
+                    stamp = file_stamp(concrete)
+                    key = ('runtime-file', stamp)
+                    record = _record_file(concrete, name, role)
+                    from_process_cache = False
                 if file_stamp(concrete) == stamp:
                     inventory[key] = record.sha256
+                    if not from_process_cache:
+                        _put_verified_weight_sha256(concrete, stamp, record.sha256)
                 records.append(record)
                 if runtime_sources is not None:
                     runtime_sources[("runtime-source", name)] = concrete
@@ -2721,6 +2771,9 @@ def prepare_remote_bundle(
         "BMS_DATA": f"{remote_attempt}/data",
         "XDG_CACHE_HOME": f"{remote_root}/cache",
         "BMS_JIT_CACHE_ROOT": f"{remote_root}/cache/jit",
+        "CUDA_CACHE_PATH": f"{remote_root}/cache/jit/nv_compute_cache",
+        "CUDA_CACHE_MAXSIZE": "2147483648",
+        "CUDA_MODULE_LOADING": "LAZY",
         "BMS_WEIGHTS": shared_weights if weight_entries else f"{remote_runtime}/weights",
         **({"BMS_SHARED_WEIGHTS_ROOT": shared_weights} if weight_entries else {}),
         "BMS_CONTAINER_DIR": f"{remote_runtime}/containers",
