@@ -28,6 +28,16 @@ DIALECT_EF2 = "colabfold_cuda_ef2_v1"
 DIALECT_BIOEMU2 = "colabfold_cuda_bioemu2_v1"
 DIALECT_RFD4P = "colabfold_cuda_rfd4p_v1"
 
+# Canonical per-model Nextflow / API boolean flag keys
+COLABFOLD_CUDA_MODEL_FLAG_KEYS: dict[str, str] = {
+    "protenix": "use_colabfold_cuda_protenix",
+    "boltz2": "use_colabfold_cuda_boltz2",
+    "opendde": "use_colabfold_cuda_opendde",
+    "esmfold2": "use_colabfold_cuda_esmfold2",
+    "bioemu2": "use_colabfold_cuda_bioemu2",
+    "rfd4_proteina": "use_colabfold_cuda_rfd4_proteina",
+}
+
 # Relative present_if paths under <weights_root>/colabfold_cuda/ per weight key
 WEIGHT_MARKERS: dict[str, tuple[str, ...]] = {
     "protenix2": (
@@ -97,6 +107,74 @@ def _truthy(val: Any) -> bool:
     return False
 
 
+def _parse_optional_bool(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return None
+
+
+def _is_forbidden_opendde_v1(token: str) -> bool:
+    low = token.strip().lower()
+    return low in ("opendde_v1", "opendde_abag") or ("opendde" in low and "v1" in low)
+
+
+def _normalize_cf_model_key(model_key: str | None) -> str | None:
+    raw = str(model_key or "").strip().lower()
+    if not raw or _is_forbidden_opendde_v1(raw):
+        return None
+    if raw in ("boltz", "boltz2"):
+        return "boltz2"
+    if raw in ("protenix", "protenix_v2", "protenix-v2", "protenix2"):
+        return "protenix"
+    if raw in ("opendde", "opendde_v2", "opendde-v2", "opendde_v2_co"):
+        return "opendde"
+    if raw == "esmfold2":
+        return "esmfold2"
+    if raw == "bioemu2":
+        return "bioemu2"
+    if raw == "rfd4_proteina":
+        return "rfd4_proteina"
+    return None
+
+
+def is_colabfold_cuda_enabled_for(
+    model_key: str,
+    params: Mapping[str, Any] | None,
+) -> bool:
+    """Return whether colabfold_cuda is active for one scoped model in ``params``.
+
+    Precedence:
+    1. Explicit per-model boolean ``use_colabfold_cuda_<model_key>`` if set.
+    2. Global boolean ``use_colabfold_cuda`` if set.
+    3. Conformational-mapping ``cm_runtime_registry.runtime_backend == 'colabfold_cuda'``.
+    """
+    eff = _normalize_cf_model_key(model_key)
+    if eff is None:
+        return False
+    p = params if isinstance(params, Mapping) else {}
+    flag_key = COLABFOLD_CUDA_MODEL_FLAG_KEYS[eff]
+    if flag_key in p:
+        per_model = _parse_optional_bool(p.get(flag_key))
+        if per_model is not None:
+            return per_model
+    global_flag = _parse_optional_bool(p.get("use_colabfold_cuda"))
+    if global_flag is not None:
+        return global_flag
+    cm_reg = p.get("cm_runtime_registry")
+    if (
+        isinstance(cm_reg, Mapping)
+        and str(cm_reg.get("runtime_backend") or "").strip().lower() == "colabfold_cuda"
+    ):
+        return True
+    return False
+
+
 def _has_force_boltz_constraints(params: Mapping[str, Any]) -> bool:
     for key in ("boltz_constraints", "constraints", "constraint"):
         raw = params.get(key)
@@ -126,6 +204,195 @@ def _load_cm_request(params: Mapping[str, Any]) -> Mapping[str, Any]:
     return {}
 
 
+def _resolve_cm_cf_model(params: Mapping[str, Any]) -> str | None:
+    cm_req = _load_cm_request(params)
+    engine = str(
+        (cm_req.get("engine") if cm_req else None)
+        or (cm_req.get("backend") if cm_req else None)
+        or (cm_req.get("method") if cm_req else None)
+        or params.get("cm_backend")
+        or params.get("backend")
+        or ""
+    ).strip().lower()
+    if "bioemu" in engine or isinstance(cm_req.get("bioemu2"), Mapping):
+        return "bioemu2"
+    if "opendde" in engine or isinstance(cm_req.get("opendde"), Mapping):
+        return "opendde"
+    if "protenix" in engine or isinstance(cm_req.get("protenix"), Mapping):
+        return "protenix"
+    return None
+
+
+def _resolve_structure_pred_models(
+    params: Mapping[str, Any],
+    *,
+    default_boltz: bool = True,
+) -> list[str]:
+    raw_pm = str(params.get("pred_method") or ("boltz" if default_boltz else "")).strip().lower()
+    if not raw_pm or _is_forbidden_opendde_v1(raw_pm):
+        return []
+    if raw_pm == "boltz_protenix":
+        return ["boltz2", "protenix"]
+    norm = _normalize_cf_model_key(raw_pm)
+    if norm in ("boltz2", "protenix", "esmfold2", "opendde"):
+        return [norm]
+    return []
+
+
+def _resolve_antibody_validator_model(params: Mapping[str, Any]) -> str | None:
+    """Match workflows/antibody_child.nf & workflows/antibody_denovo.nf validator selection."""
+    raw = str(params.get("structure_validator") or "boltz2").strip().lower()
+    if _is_forbidden_opendde_v1(raw):
+        return None
+    if raw in ("boltz", "boltz2"):
+        return "boltz2"
+    if raw in ("protenix", "protenix_v2", "protenix-v2", "protenix2"):
+        return "protenix"
+    if raw == "esmfold2":
+        return "esmfold2"
+    if raw in ("opendde", "opendde_v2", "opendde-v2", "opendde_v2_co"):
+        return "opendde"
+    # Unknown validator falls back to boltz2, matching antibody_child.nf / antibody_denovo.nf.
+    return "boltz2"
+
+
+def _resolve_region_redesign_models(params: Mapping[str, Any]) -> list[str]:
+    """Match workflows/region_redesign.nf active validator resolution in stable deduplicated order."""
+    if _is_nonempty(params.get("plr_validation_input_pdbs")):
+        return []
+    raw_validators: Any = None
+    for key in ("plr_structure_validators", "structure_validators", "validators", "validation_methods"):
+        candidate = params.get(key)
+        if candidate is not None and not (isinstance(candidate, str) and not candidate.strip()):
+            if not (isinstance(candidate, (list, tuple, set)) and len(candidate) == 0):
+                raw_validators = candidate
+                break
+    if raw_validators is None:
+        if _truthy(params.get("run_boltz_validation")):
+            tokens = ["boltz2"]
+        else:
+            # Default in workflows/region_redesign.nf (line 19 & line 581) is protenix_v2.
+            tokens = ["protenix_v2"]
+    elif isinstance(raw_validators, str):
+        tokens = [part.strip() for part in raw_validators.split(",") if part.strip()]
+    elif isinstance(raw_validators, (list, tuple, set)):
+        tokens = [str(part).strip() for part in raw_validators if str(part).strip()]
+    else:
+        tokens = [str(raw_validators).strip()] if str(raw_validators).strip() else []
+
+    resolved: list[str] = []
+    for token in tokens:
+        if _is_forbidden_opendde_v1(token):
+            continue
+        model_key = _normalize_cf_model_key(token)
+        if model_key in ("boltz2", "esmfold2", "protenix", "opendde") and model_key not in resolved:
+            resolved.append(model_key)
+    return resolved
+
+
+def _resolve_protein_design_models(params: Mapping[str, Any]) -> list[str]:
+    """Match workflows/protein_design.nf active folding / validation branches."""
+    if _is_nonempty(params.get("sequence_input")) or _is_nonempty(params.get("sequence_batch_json_path")):
+        return _resolve_structure_pred_models(params, default_boltz=True)
+    if str(params.get("diffusion_method") or "").strip().lower() == "boltzgen":
+        return []
+    if _truthy(params.get("run_rfd_only")) or _truthy(params.get("skip_rfd_seq_pred")) or _truthy(params.get("skip_pred")):
+        return []
+    raw_method = str(params.get("pred_method") or params.get("structure_validator") or "boltz").strip().lower()
+    if _is_forbidden_opendde_v1(raw_method):
+        return []
+    if raw_method == "boltz_protenix":
+        return ["boltz2", "protenix"]
+    norm = _normalize_cf_model_key(raw_method)
+    if norm in ("boltz2", "protenix", "opendde", "esmfold2"):
+        return [norm]
+    return []
+
+
+def resolve_workflow_cf_models(
+    model_id: str | None,
+    params: Mapping[str, Any] | None = None,
+    *,
+    mode: str | None = None,
+) -> list[str]:
+    """Return ordered, deduplicated scoped colabfold_cuda model keys invoked by a BMS workflow."""
+    p = params if isinstance(params, Mapping) else {}
+    mid = str(model_id or "").strip().lower()
+    mode_norm = str(mode or p.get("mode") or "").strip().lower()
+
+    if mid in SCOPED_MODELS:
+        return ["boltz2" if mid == "boltz" else mid]
+    if mid == "binder_blind_pose":
+        return ["esmfold2"]
+
+    if mid in ("structure_prediction", "complex_prediction"):
+        return _resolve_structure_pred_models(p, default_boltz=True)
+
+    if mid == "conformational_mapping":
+        cm_model = _resolve_cm_cf_model(p)
+        return [cm_model] if cm_model else []
+
+    if mid == "antibody_child":
+        val = _resolve_antibody_validator_model(p)
+        return [val] if val else []
+
+    if mid in ("antibody_denovo", "template_antibody_denovo"):
+        if mode_norm in ("maturation_child", "generator_backbone_refine"):
+            return []
+        if mode_norm == "nanobody_binder":
+            # ("antibody_denovo", "nanobody_binder") defaults diffusion_method to boltzgen.
+            nb_params = dict(p)
+            nb_params.setdefault("diffusion_method", "boltzgen")
+            return _resolve_protein_design_models(nb_params)
+        models: list[str] = []
+        # workflows/antibody_denovo.nf:2952-2976 runs PredictTargetComplex (Boltz-2)
+        # iff target_pdb is absent and target_protein_seq is provided.
+        if not _is_nonempty(p.get("target_pdb")) and _is_nonempty(p.get("target_protein_seq")):
+            models.append("boltz2")
+        # workflows/antibody_denovo.nf:2392 runs structure validation unless explicitly false.
+        if _parse_optional_bool(p.get("run_structure_validation")) is not False:
+            val = _resolve_antibody_validator_model(p)
+            if val and val not in models:
+                models.append(val)
+        return models
+
+    if mid == "protein_design":
+        return _resolve_protein_design_models(p)
+
+    if mid in ("region_redesign", "protein_local_redesign"):
+        return _resolve_region_redesign_models(p)
+
+    if mid == "protein_modification_experimental":
+        if mode_norm == "region_redesign":
+            return _resolve_region_redesign_models(p)
+        if mode_norm == "de_novo_design":
+            gen = str(p.get("generator") or p.get("pcad_backend") or "rfd4_proteina").strip().lower()
+            # workflows/rfd4_proteina.nf is selected for rfd4_proteina; disco, laproteina,
+            # complexa, and opendde_co (backbone design) are not colabfold_cuda fast-path models.
+            return ["rfd4_proteina"] if gen == "rfd4_proteina" else []
+        # Mode omitted: infer from explicit region_redesign or de_novo_design params if present.
+        if any(
+            _is_nonempty(p.get(k))
+            for k in (
+                "plr_structure_validators",
+                "structure_validators",
+                "validators",
+                "validation_methods",
+                "plr_backbone_input_pdbs",
+                "plr_sequence_input_pdbs",
+                "plr_validation_input_pdbs",
+                "plr_design_chains",
+            )
+        ):
+            return _resolve_region_redesign_models(p)
+        if _is_nonempty(p.get("generator")) or _is_nonempty(p.get("pcad_backend")):
+            gen = str(p.get("generator") or p.get("pcad_backend") or "").strip().lower()
+            return ["rfd4_proteina"] if gen == "rfd4_proteina" else []
+        return []
+
+    return []
+
+
 def resolve_effective_cf_model(model_id: str | None, params: Mapping[str, Any] | None = None) -> str | None:
     """Resolve wrapper workflows (structure_prediction, conformational_mapping) to one of the 6 scoped models."""
     p = params if isinstance(params, Mapping) else {}
@@ -136,20 +403,15 @@ def resolve_effective_cf_model(model_id: str | None, params: Mapping[str, Any] |
         pm = str(p.get("pred_method") or "").strip().lower()
         if pm in ("boltz", "boltz2"):
             return "boltz2"
-        if pm in ("protenix", "esmfold2", "opendde"):
-            return pm
+        if pm in ("protenix", "protenix_v2"):
+            return "protenix"
+        if pm in ("esmfold2",):
+            return "esmfold2"
+        if pm in ("opendde", "opendde_v2", "opendde_v2_co"):
+            return "opendde"
         return None
     if mid == "conformational_mapping":
-        cm_req = _load_cm_request(p)
-        if cm_req:
-            engine = str(cm_req.get("engine") or cm_req.get("backend") or cm_req.get("method") or "").strip().lower()
-            if "bioemu" in engine or isinstance(cm_req.get("bioemu2"), Mapping):
-                return "bioemu2"
-            if "opendde" in engine or isinstance(cm_req.get("opendde"), Mapping):
-                return "opendde"
-            if "protenix" in engine or isinstance(cm_req.get("protenix"), Mapping):
-                return "protenix"
-        return None
+        return _resolve_cm_cf_model(p)
     return None
 
 
@@ -165,10 +427,13 @@ def colabfold_cuda_fallback_reasons(
     if eff is None:
         return [f"model_not_in_colabfold_cuda_scope:{model_id}"]
 
-    # Explicit opt-out override (for debugging / explicit PyTorch selection)
+    # Explicit opt-out overrides (for debugging / explicit PyTorch selection)
     if str(p.get("runtime_backend") or "").strip().lower() == "pytorch":
         return ["explicit_pytorch_backend_requested"]
-    if p.get("use_colabfold_cuda") is False:
+    per_model_flag = _parse_optional_bool(p.get(COLABFOLD_CUDA_MODEL_FLAG_KEYS[eff]))
+    if per_model_flag is False:
+        return [f"explicit_colabfold_cuda_disabled:{eff}"]
+    if per_model_flag is None and _parse_optional_bool(p.get("use_colabfold_cuda")) is False:
         return ["explicit_colabfold_cuda_disabled"]
 
     reasons: list[str] = []
@@ -200,7 +465,15 @@ def colabfold_cuda_fallback_reasons(
         return reasons
 
     if eff == "opendde":
-        cp_size = resolve_requested_gpu_count(model_id, p)
+        cp_size = resolve_requested_gpu_count("opendde", p)
+        if cp_size <= 1:
+            cm_req = _load_cm_request(p)
+            opendde_cfg = cm_req.get("opendde") if isinstance(cm_req, Mapping) else None
+            if isinstance(opendde_cfg, Mapping) and opendde_cfg.get("cp_size") is not None:
+                try:
+                    cp_size = max(cp_size, int(opendde_cfg["cp_size"]))
+                except (TypeError, ValueError):
+                    pass
         if cp_size > 1:
             reasons.append("opendde_multigpu_cp_requires_opendde_sif")
         if mode_norm == "design_backbone" or _is_nonempty(p.get("opendde_masked_chains")) or _is_nonempty(p.get("opendde_masked_sequence")):
@@ -259,8 +532,16 @@ def colabfold_cuda_fallback_reasons(
         return reasons
 
     if eff == "rfd4_proteina":
+        rfd4_req = p.get("rfd4_request")
+        rfd4_req_mode = (
+            str(rfd4_req.get("mode") or "").strip().lower()
+            if isinstance(rfd4_req, Mapping)
+            else ""
+        )
         if mode_norm in ("evaluate", "preview_settings"):
             reasons.append(f"rfd4p_mode_requires_pytorch:{mode_norm}")
+        elif rfd4_req_mode in ("evaluate", "preview_settings"):
+            reasons.append(f"rfd4p_mode_requires_pytorch:{rfd4_req_mode}")
         guidance_w = p.get("guidance_w")
         if guidance_w is not None and not isinstance(guidance_w, bool):
             try:
@@ -302,7 +583,12 @@ def colabfold_cuda_required_weight_keys(
     if eff == "rfd4_proteina":
         return ["rfd4p"]
     if eff == "esmfold2":
-        variant = str(p.get("model_variant") or p.get("esmf_model_variant") or "fast").strip().lower()
+        variant = str(
+            p.get("esmfold2_validation_variant")
+            or p.get("esmf_model_variant")
+            or p.get("model_variant")
+            or "fast"
+        ).strip().lower()
         if variant in ("full", "ef2.1", "biohub/esmfold2.1"):
             return ["esmc", "esmfold2_1"]
         return ["esmc", "esmfold2_1_fast"]
@@ -371,6 +657,86 @@ def should_use_colabfold_cuda(
     if not w_ok:
         reasons.extend(w_missing)
     return (len(reasons) == 0), reasons
+
+
+def resolve_workflow_colabfold_cuda_flags(
+    model_id: str | None,
+    params: Mapping[str, Any] | None = None,
+    *,
+    mode: str | None = None,
+    container_root: Path | str | None = None,
+    weights_root: Path | str | None = None,
+    require_installed: bool = True,
+) -> dict[str, Any]:
+    """Evaluate colabfold_cuda eligibility independently per scoped model in a workflow.
+
+    Returns a structured dict:
+      - ``active_models``: ordered list of scoped models routed to colabfold_cuda
+      - ``eligible_models``: ordered list of all scoped models invoked by this workflow
+      - ``fallback_reasons_by_model``: ``{model_key: reasons}`` for any non-active model
+      - ``params_updates``: per-model ``use_colabfold_cuda_<m>`` flags, ``use_colabfold_cuda``
+        when all models qualify or when globally opted out, plus
+        ``colabfold_cuda_container_path`` and ``colabfold_cuda_weights`` whenever at least
+        one model is active.
+
+    Never adds an admission or refusal gate.
+    """
+    p = params if isinstance(params, Mapping) else {}
+    eligible_models = resolve_workflow_cf_models(model_id, p, mode=mode)
+    active_models: list[str] = []
+    fallback_reasons_by_model: dict[str, list[str]] = {}
+    params_updates: dict[str, Any] = {}
+
+    for m in eligible_models:
+        use_cf, reasons = should_use_colabfold_cuda(
+            m,
+            p,
+            mode=mode,
+            container_root=container_root,
+            weights_root=weights_root,
+            require_installed=require_installed,
+        )
+        flag_key = COLABFOLD_CUDA_MODEL_FLAG_KEYS[m]
+        params_updates[flag_key] = bool(use_cf)
+        if use_cf:
+            active_models.append(m)
+        else:
+            fallback_reasons_by_model[m] = list(reasons)
+
+    explicit_global_opt_out = (
+        str(p.get("runtime_backend") or "").strip().lower() == "pytorch"
+        or _parse_optional_bool(p.get("use_colabfold_cuda")) is False
+    )
+
+    if eligible_models and len(active_models) == len(eligible_models):
+        params_updates["use_colabfold_cuda"] = True
+    elif explicit_global_opt_out and not active_models:
+        params_updates["use_colabfold_cuda"] = False
+
+    if active_models:
+        sif = resolve_colabfold_cuda_container(container_root)
+        if sif is not None:
+            params_updates["colabfold_cuda_container_path"] = str(sif)
+        elif _is_nonempty(p.get("colabfold_cuda_container_path")):
+            params_updates["colabfold_cuda_container_path"] = str(p["colabfold_cuda_container_path"])
+
+        if weights_root is not None:
+            w_base = Path(weights_root)
+            cf_weights = w_base if w_base.name == "colabfold_cuda" else (w_base / "colabfold_cuda")
+            params_updates["colabfold_cuda_weights"] = str(cf_weights)
+        elif _is_nonempty(p.get("colabfold_cuda_weights")):
+            params_updates["colabfold_cuda_weights"] = str(p["colabfold_cuda_weights"])
+        else:
+            env_weights = os.environ.get("BMS_COLABFOLD_CUDA_WEIGHTS_DIR", "").strip()
+            if env_weights:
+                params_updates["colabfold_cuda_weights"] = env_weights
+
+    return {
+        "active_models": active_models,
+        "eligible_models": eligible_models,
+        "fallback_reasons_by_model": fallback_reasons_by_model,
+        "params_updates": params_updates,
+    }
 
 
 def estimate_mg_shm_bytes(sequence_length: int, n_samples: int = 5, gpu_count: int = 1) -> int:
