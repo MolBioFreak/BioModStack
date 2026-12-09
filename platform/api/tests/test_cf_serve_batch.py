@@ -165,12 +165,27 @@ def _make_mock_generic_server(tmp_path: Path, *, mode: str = "normal") -> Path:
 
 def _pid_alive(pid: int) -> bool:
     try:
+        os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen != -1:
+                state = raw[rparen + 2 : rparen + 3]
+                if state in {"Z", "X", "x"}:
+                    return False
+        except OSError:
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------

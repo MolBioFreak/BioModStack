@@ -472,7 +472,18 @@ class ServeBatchServer:
         return exit_code, log_text
 
     @staticmethod
-    def _process_group_alive(pgid: int) -> bool:
+    def _reap_process_group(pgid: int) -> None:
+        while True:
+            try:
+                pid, _ = os.waitpid(-pgid, os.WNOHANG)
+                if pid <= 0:
+                    break
+            except ChildProcessError:
+                break
+
+    @classmethod
+    def _process_group_alive(cls, pgid: int) -> bool:
+        cls._reap_process_group(pgid)
         try:
             os.killpg(pgid, 0)
             return True
