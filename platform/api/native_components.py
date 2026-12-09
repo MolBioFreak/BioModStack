@@ -16,10 +16,10 @@ PROCESS_CONTRACTS = {
     'modules/antiberty.nf:ANTIBERTY_SCORE': (('process_medium',), ('tuple val(meta), path(input_file)  // Can be FASTA or PDB',), ('tuple val(meta), path("${meta.id}_pll_scores.csv"), emit: scores', 'tuple val(meta), path("${meta.id}_embeddings.pt"), emit: embeddings, optional: true', 'path "antiberty_${meta.id}.log"'), (), ('container "${params.container_dir}/antibody_tools.sif"',)),
     'modules/antiberty.nf:ANTIBERTY_FILTER': (('process_low',), ('tuple val(meta), path(scores_csv), path(fasta)',), ('tuple val(meta), path("${meta.id}_filtered.fasta"), emit: filtered_fasta', 'tuple val(meta), path("${meta.id}_filter_report.json"), emit: report'), (), ('container "${params.container_dir}/antibody_tools.sif"',)),
     'modules/antiberty.nf:ANTIBERTY_FILTER_STRUCTURES': (('process_low',), ('tuple val(meta), path(scores_csv), path(structure_pdb)',), ('tuple val(meta), path("${meta.id}_filtered.pdb"), emit: filtered_pdb, optional: true', 'tuple val(meta), path("${meta.id}_filter_report.json"), emit: report'), (), ('container "${params.container_dir}/antibody_tools.sif"',)),
-    'modules/antibody_batch.nf:BatchBoltzValidation': (('Boltz', 'gpu'), ('path pdbs', 'path msa'), ('path "*_boltzpred.pdb", emit: raw_pdbs', 'path "*_boltzpred.json", emit: raw_scores', 'path "*_boltzpred.pae.npz", emit: raw_aligned_error', 'path "original_designs/*.pdb", emit: original_designs', 'path "boltz_batch.log"'), ('scripts/extract_target_templates.py', 'scripts/prep_boltz_batch.py', 'scripts/prep_boltz_yaml.py', 'scripts/run_boltz_wrapper.py', 'scripts/lib/boltz_fidelity.py', 'scripts/publish_boltz_samples.py'), ('container "${params.container_dir}/boltz2.sif"',)),
+    'modules/antibody_batch.nf:BatchBoltzValidation': (('Boltz', 'gpu'), ('path pdbs', 'path msa'), ('path "*_boltzpred.pdb", emit: raw_pdbs', 'path "*_boltzpred.json", emit: raw_scores', 'path "*_boltzpred.pae.npz", emit: raw_aligned_error', 'path "original_designs/*.pdb", emit: original_designs', 'path "boltz_batch.log"'), ('scripts/extract_target_templates.py', 'scripts/prep_boltz_batch.py', 'scripts/prep_boltz_yaml.py', 'scripts/run_boltz_wrapper.py', 'scripts/lib/boltz_fidelity.py', 'scripts/publish_boltz_samples.py'), ()),
     'modules/antibody_batch.nf:AlignBoltzValidation': (('pyrosetta_tools',), ('path raw_pdbs', 'path raw_scores', 'path raw_aligned_error', 'path original_designs'), ('path "predictions/*.pdb", emit: pdbs', 'path "predictions/*.json", emit: scores', 'path "predictions/*.npz", emit: aligned_error', 'path "alignment_batch.log"'), ('scripts/align_boltz.py',), ()),
-    'modules/antibody_batch.nf:BatchProtenixValidation': (('Protenix', 'gpu'), ('path pdbs', 'path msa'), ('path "predictions/*.pdb", emit: pdbs', 'path "predictions/*.json", emit: scores', 'path "predictions/*.cif", emit: cifs, optional: true', 'path "predictions/aligned_error/*.json", emit: aligned_error, optional: true', 'path "protenix_batch.log"'), ('scripts/align_protenix.py', 'scripts/extract_target_templates.py', 'scripts/prepare_protenix_exact_templates.py', 'scripts/protenix_constraint_utils.py', 'scripts/prep_protenix_batch.py', 'scripts/prepare_protenix_msa.py', 'scripts/protenix_chemistry.py', 'scripts/run_protenix_inference.py'), ('container { params.protenix_container_path ?: "${params.container_dir}/protenix.sif" }',)),
-    'modules/antibody_batch.nf:BatchESMFold2Validation': (('ESMFold2',), ('path pdbs', 'path msa_files'), ('path "predictions/*_esmfold2.pdb", emit: pdbs', 'path "predictions/*_esmfold2.cif", emit: cifs', 'path "predictions/*_esmfold2.metrics.json", emit: metrics', 'path "predictions/esmfold2_validation_summary.json", emit: summary', 'path "esmfold2_batch.log", emit: log', 'path "predictions/*.confidence.npz", optional: true, emit: native_confidence', 'path "raw_predictions/*/effective_settings.json", emit: effective_settings'), ('scripts/run_esmfold2_batch.py', 'scripts/run_esmfold2_inference.py', 'scripts/normalize_esmfold2_validation.py'), ('container "${params.container_dir}/esmfold2.sif"',)),
+    'modules/antibody_batch.nf:BatchProtenixValidation': (('Protenix', 'gpu'), ('path pdbs', 'path msa'), ('path "predictions/*.pdb", emit: pdbs', 'path "predictions/*.json", emit: scores', 'path "predictions/*.cif", emit: cifs, optional: true', 'path "predictions/aligned_error/*.json", emit: aligned_error, optional: true', 'path "protenix_batch.log"'), ('scripts/align_protenix.py', 'scripts/extract_target_templates.py', 'scripts/prepare_protenix_exact_templates.py', 'scripts/protenix_constraint_utils.py', 'scripts/prep_protenix_batch.py', 'scripts/prepare_protenix_msa.py', 'scripts/protenix_chemistry.py', 'scripts/run_protenix_inference.py'), ()),
+    'modules/antibody_batch.nf:BatchESMFold2Validation': (('ESMFold2',), ('path pdbs', 'path msa_files'), ('path "predictions/*_esmfold2.pdb", emit: pdbs', 'path "predictions/*_esmfold2.cif", emit: cifs', 'path "predictions/*_esmfold2.metrics.json", emit: metrics', 'path "predictions/esmfold2_validation_summary.json", emit: summary', 'path "esmfold2_batch.log", emit: log', 'path "predictions/*.confidence.npz", optional: true, emit: native_confidence', 'path "raw_predictions/*/effective_settings.json", emit: effective_settings'), ('scripts/run_esmfold2_batch.py', 'scripts/run_esmfold2_inference.py', 'scripts/normalize_esmfold2_validation.py'), ()),
     'modules/antibody_batch.nf:BatchOpenDDEValidation': (('OpenDDE', 'gpu'), ('path pdbs', 'path msa'), ('path "predictions/*.pdb", emit: pdbs', 'path "predictions/*.json", emit: scores', 'path "predictions/*.cif", emit: cifs, optional: true', 'path "predictions/aligned_error/*.json", emit: aligned_error, optional: true', 'path "original/**", emit: original_outputs, optional: true', 'path "opendde_run_manifest.json", emit: run_manifest', 'path "opendde_batch.log", emit: log'), ('scripts/align_opendde.py', 'scripts/prep_opendde_batch.py', 'scripts/prepare_opendde_msa.py', 'scripts/opendde_chemistry.py', 'scripts/run_opendde_inference.py'), ()),
     'modules/opendde_design.nf:PrepOpenDDEDesignRequest': (('process_low',), (), ("path 'protein_cad_request.json', emit: request", "path 'protein_cad_inputs', emit: input_dir"), ('scripts/opendde_backbone_design.py', 'scripts/opendde_chemistry.py'), ()),
     'modules/opendde_design.nf:OpenDDEDesignBackbone': (('OpenDDE', 'gpu'), ('path request_json', 'path input_dir', 'path prepared_msa'), ("path 'raw/pdbs/*.pdb', optional: true, emit: pdbs", "path 'raw/cifs/*.cif', optional: true, emit: cifs", "path 'raw/metadata/*.json', optional: true, emit: jsons", "path 'design_manifest.json', emit: manifest", "path 'raw', emit: native_raw", "path 'original', emit: original_unk", "path 'opendde_co_publication.json', emit: publication", "path 'opendde_run_manifest.json', optional: true, emit: run_manifest", "path '*.log'"), ('scripts/opendde_backbone_design.py', 'scripts/opendde_chemistry.py', 'scripts/prepare_opendde_msa.py', 'scripts/run_opendde_inference.py'), ()),
@@ -34,7 +34,7 @@ PROCESS_CONTRACTS = {
     'modules/boltz.nf:FilterBoltz': (('pyrosetta_tools',), ('tuple path(pdb_files), path(json_files)',), ('path ("output/*.pdb"), emit: pdbs, optional: true', 'path ("filter_boltz_${task.index}.log"), emit: log', 'path ("filtered.jsonl"), emit: jsonl, optional: true'), (), ()),
     'modules/boltz_cp_experimental.nf:RunBoltzCPExperimental': (('BoltzCP', 'gpu'), ('tuple val(variant), path(input_config)',), ("tuple val(variant), path('cp_results'), emit: results_dir, optional: true", "path 'cp_results/processed', emit: processed_dir, optional: true", "path '*.log'"), ('scripts/fold_cp_input.py',), ()),
     'modules/bindcraft2.nf:RunBindCraft2': (('gpu',), ('path compilation', 'val campaign_dir'), ("path 'bc2_complete.json', emit: completion",), ('scripts/run_bindcraft2_campaign.py', 'scripts/bindcraft2_native_adapter/sitecustomize.py'), ('container "${params.container_dir}/bindcraft2.sif"', "beforeScript \"mkdir -p '${params.cache_root}/bindcraft2/compile'\"")),
-    'modules/binder_blind_pose.nf:BinderBlindPoseESMFold2': (('ESMFold2', 'gpu'), ('path selection_manifest', 'path candidate_pdbs', 'path target_pdb'), ("path 'blind_pose_results', emit: results",), ('scripts/run_binder_blind_pose.py', 'scripts/run_esmfold2_batch.py', 'scripts/run_esmfold2_inference.py'), ('container "${params.container_dir}/esmfold2.sif"',)),
+    'modules/binder_blind_pose.nf:BinderBlindPoseESMFold2': (('ESMFold2', 'gpu'), ('path selection_manifest', 'path candidate_pdbs', 'path target_pdb'), ("path 'blind_pose_results', emit: results",), ('scripts/run_binder_blind_pose.py', 'scripts/run_esmfold2_batch.py', 'scripts/run_esmfold2_inference.py'), ()),
     'modules/boltz_cp_experimental.nf:FinalizeBoltzCPExperimental': (('process_low',), ('tuple val(variant), path(results_dir)',), ("path 'published/**/*.pdb', emit: pdbs, optional: true", "path 'published/**/*.cif', emit: cifs, optional: true", "path 'published/**/*.json', emit: jsons, optional: true", "path 'published/**/*.npz', emit: npzs, optional: true"), (), ()),
     'modules/boltzgen.nf:PrepBoltzGenInput': (('BoltzGenCpu',), ('val ligand_smiles', 'val ntp_type', 'val scaffold_length', 'val num_designs', 'val binding_site_residues', 'val catalytic_site', 'val protein_sequence', 'val dna_template_seq', 'val dna_primer_seq', 'val secondary_structure', 'val protocol', 'val covalent_bonds', 'val nanobody_framework', 'val cdr_h1_length', 'val cdr_h2_length', 'val cdr_h3_length', "path input_pdb, stageAs: 'backbone/*'", "path ligand_pdb, stageAs: 'ligand/*'", "path dna_structure, stageAs: 'dna/*'", "path target_pdb, stageAs: 'target/*'"), ('path "boltzgen_prepared", emit: yaml',), ('scripts/prep_boltzgen.py', 'scripts/lib/boltzgen_inputs.py'), ()),
     'modules/boltzgen.nf:RunBoltzGen': (('BoltzGen', 'gpu'), ('path yaml_configs',), ('path "output/designs/*.pdb", emit: pdbs, optional: true', 'path "output/designs/*.{json,npz,csv}", emit: jsons, optional: true', 'path "*.log"'), ('scripts/lib/boltzgen_inputs.py', 'scripts/run_boltzgen_wrapper.py', 'scripts/boltzgen_source_correspondence.py', 'scripts/lib/boltzgen_native_source.json'), ()),
@@ -524,13 +524,30 @@ class _NativeAnnotations:
                         image = _md_engine_image_name(self.p['md_config'])
                 elif label in {'MolecularDynamicsGromacs', 'MolecularDynamicsCpu'} and isinstance(self.p.get('md_config'), dict):
                     image = _md_engine_image_name(self.p['md_config'])
-                elif self.p.get('use_colabfold_cuda') is True and label in {'Protenix', 'Boltz', 'ESMFold2', 'BioEmu2', 'OpenDDE', 'RFD4Proteina'}:
-                    _opendde_cp = int(self.p.get('opendde_cp_size') or 1) if label == 'OpenDDE' else 1
-                    if label != 'OpenDDE' or _opendde_cp <= 1:
-                        cf_label_active = True
-                        image = 'colabfold_cuda.sif'
-                        selector = 'colabfold_cuda_container_path'
-                        weights, weight_selector = None, None
+                elif label in {'Protenix', 'Boltz', 'ESMFold2', 'BioEmu2', 'OpenDDE', 'RFD4Proteina'}:
+                    from services.colabfold_cuda_policy import is_colabfold_cuda_enabled_for
+                    _cf_label_model = {
+                        'Protenix': 'protenix',
+                        'Boltz': 'boltz2',
+                        'ESMFold2': 'esmfold2',
+                        'BioEmu2': 'bioemu2',
+                        'OpenDDE': 'opendde',
+                        'RFD4Proteina': 'rfd4_proteina',
+                    }[label]
+                    if is_colabfold_cuda_enabled_for(_cf_label_model, self.p) and native_name != 'OpenDDEDesignBackbone':
+                        _opendde_cp = int(self.p.get('opendde_cp_size') or 1) if label == 'OpenDDE' else 1
+                        if label == 'OpenDDE' and _opendde_cp <= 1 and isinstance(self.p.get('cm_request'), dict):
+                            _cm_od = self.p['cm_request'].get('opendde')
+                            if isinstance(_cm_od, dict) and _cm_od.get('cp_size') is not None:
+                                try:
+                                    _opendde_cp = max(_opendde_cp, int(_cm_od['cp_size']))
+                                except (TypeError, ValueError):
+                                    pass
+                        if label != 'OpenDDE' or _opendde_cp <= 1:
+                            cf_label_active = True
+                            image = 'colabfold_cuda.sif'
+                            selector = 'colabfold_cuda_container_path'
+                            weights, weight_selector = None, None
                 deps.append(self.asset('image', image, 'nextflow.config:process.withLabel.' + label, selector))
                 if weights and native_name not in {'RunProteinPartialFlow', 'RunPPIFlowGeneration', 'RunBoltz', 'DoradoBasecall', 'PrepCanonicalConforNetsRequest', 'RunCanonicalConforNets'}:
                     deps.append(self.asset('weights', weights, authority, weight_selector))
@@ -558,7 +575,7 @@ class _NativeAnnotations:
             deps.append(self.asset('runtime_data', 'rfantibody', authority))
         # Process-level containers are native authority too (RFantibody/AntiFold/ANARCII).
         for directive in directives:
-            if directive.startswith('container '):
+            if directive.startswith('container ') and not cf_label_active:
                 images = re.findall(r'([A-Za-z0-9_.-]+\.sif)', directive)
                 for image in images:
                     deps.append(self.asset('image', image, authority))
@@ -921,10 +938,13 @@ def append_native_workflow_metadata(model_id, mode, params, entrypoint, componen
         if not sequence_prediction and not boltzgen and not generation_only and not yes('skip_rfd_seq_pred') and not yes('skip_pred'):
             if p.get('uncropped_target_pdb') and str(p.get('rfd_mode', '')).startswith('binder_'):
                 after = a.chain(['MergeUncroppedTarget'], after)
-            pred = p.get('pred_method', 'boltz')
-            if pred == 'boltz':
+            pred = str(p.get('pred_method') or 'boltz').strip().lower()
+            if pred in {'boltz', 'boltz2'}:
                 after = a.chain(['PrepBoltz', 'RunBoltz', 'AlignBoltz', 'FilterBoltz'], after)
                 a.msa('boltz2', after)
+            elif pred in {'opendde', 'opendde_v2', 'opendde_v2_co'}:
+                after = (a.stage('BatchOpenDDEValidation', after),)
+                a.msa('opendde', after, consumer='modules/antibody_batch.nf:BatchOpenDDEValidation')
             else:
                 unresolved(workflow, 'dependency_closure', entrypoint, 'Unsupported native design predictor: ' + str(pred))
         for producer in ('RunMPNN', 'RunFAMPNN', 'AlignBoltz'):
