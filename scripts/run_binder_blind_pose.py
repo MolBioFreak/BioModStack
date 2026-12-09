@@ -9,18 +9,238 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from io import StringIO
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 
-from run_esmfold2_inference import PROTEIN_3TO1, parse_pdb_polymer_components, protein_residue_letter
-from Bio.PDB.MMCIF2Dict import MMCIF2Dict
-from io import StringIO
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_LIB_DIR = _SCRIPT_DIR / "lib"
+for _p in (str(_SCRIPT_DIR), str(_LIB_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from run_esmfold2_inference import (  # noqa: E402
+    DNA_3TO1,
+    PROTEIN_3TO1,
+    RNA_3TO1,
+    normalize_component_sequence,
+    parse_pdb_polymer_components,
+)
 
 
 _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_CIF_TAG_RE = re.compile(r"^_[A-Za-z0-9]")
+
+# Common modified amino acids for stdlib-only parsing inside colabfold_cuda.sif
+# when Biopython is not installed.
+_EXTENDED_PROTEIN_3TO1 = {
+    **PROTEIN_3TO1,
+    "SEP": "S", "TPO": "T", "PTR": "Y", "CSO": "C", "CSD": "C", "CME": "C",
+    "CSS": "C", "OCS": "C", "MLY": "K", "M3L": "K", "ALY": "K", "KCX": "K",
+    "HYP": "P", "PCA": "E", "CGU": "E", "LLP": "K", "HIC": "H", "NEP": "H",
+    "FME": "M", "MHO": "M", "SCY": "C", "YCM": "C", "SNC": "C", "TYS": "Y",
+}
+
+
+def _protein_letter(name: str) -> str | None:
+    key = name.upper().strip()
+    if key in PROTEIN_3TO1:
+        return PROTEIN_3TO1[key]
+    try:
+        from Bio.Data.PDBData import protein_letters_3to1_extended
+        found = protein_letters_3to1_extended.get(key)
+        if found:
+            return found
+    except ImportError:
+        pass
+    return _EXTENDED_PROTEIN_3TO1.get(key)
+
+
+def _tokenize_cif_line(line: str) -> list[str]:
+    tokens: list[str] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        while i < n and line[i] in " \t\r\n":
+            i += 1
+        if i >= n or line[i] == "#":
+            break
+        ch = line[i]
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            start = i
+            while i < n:
+                if line[i] == quote and (i + 1 == n or line[i + 1] in " \t\r\n"):
+                    break
+                i += 1
+            tokens.append(line[start:i])
+            if i < n and line[i] == quote:
+                i += 1
+        else:
+            start = i
+            while i < n and line[i] not in " \t\r\n":
+                i += 1
+            tokens.append(line[start:i])
+    return tokens
+
+
+def _parse_cif_atom_site_stdlib(text: str) -> dict[str, list[str]]:
+    """Stdlib-only mmCIF `_atom_site.*` loop extractor matching MMCIF2Dict columns."""
+    columns: list[str] = []
+    rows_flat: list[str] = []
+    in_loop = False
+    collecting_atom_site_headers = False
+    collecting_atom_site_rows = False
+    in_semicolon_block = False
+
+    for raw_line in text.splitlines():
+        if in_semicolon_block:
+            if raw_line.startswith(";"):
+                in_semicolon_block = False
+            continue
+        if raw_line.startswith(";"):
+            in_semicolon_block = True
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        lower = stripped.lower()
+        if lower == "loop_":
+            if collecting_atom_site_rows:
+                break
+            in_loop = True
+            collecting_atom_site_headers = False
+            continue
+        if lower.startswith(("data_", "save_", "stop_", "global_")):
+            if collecting_atom_site_rows:
+                break
+            in_loop = False
+            collecting_atom_site_headers = False
+            continue
+        if _CIF_TAG_RE.match(stripped):
+            if collecting_atom_site_rows:
+                break
+            if in_loop:
+                tag = stripped.split()[0]
+                if tag.startswith("_atom_site."):
+                    columns.append(tag)
+                    collecting_atom_site_headers = True
+                else:
+                    collecting_atom_site_headers = False
+            continue
+
+        if collecting_atom_site_headers:
+            collecting_atom_site_headers = False
+            collecting_atom_site_rows = True
+        if collecting_atom_site_rows:
+            rows_flat.extend(_tokenize_cif_line(raw_line))
+
+    if not columns or not rows_flat:
+        return {}
+    width = len(columns)
+    if len(rows_flat) % width != 0:
+        raise ValueError("CIF lacks an unambiguous atom_site sequence identity")
+    result: dict[str, list[str]] = {col: [] for col in columns}
+    for idx in range(0, len(rows_flat), width):
+        for col_idx, col in enumerate(columns):
+            result[col].append(rows_flat[idx + col_idx])
+    return result
+
+
+def _load_cif_dict(text: str) -> dict[str, list[str]]:
+    try:
+        from Bio.PDB.MMCIF2Dict import MMCIF2Dict
+    except ImportError:
+        return _parse_cif_atom_site_stdlib(text)
+    return MMCIF2Dict(StringIO(text))
+
+
+def _parse_pdb_protein_components_stdlib(
+    path: Path,
+    *,
+    chain_ids: list[str],
+    _author_residue_rows: dict | None = None,
+) -> list[dict]:
+    """Stdlib-only PDB protein extractor matching run_esmfold2_inference.parse_pdb_polymer_components."""
+    selected = {str(token).strip() for token in chain_ids if str(token).strip()}
+    chains: dict[str, list[tuple[str, str]]] = {}
+    seen_residues: set[tuple[str, str, str]] = set()
+    polymer_records: set[tuple[str, str, str]] = set()
+    errors = "strict" if _author_residue_rows is not None else "replace"
+    for line in path.read_text(encoding="utf-8", errors=errors).splitlines():
+        if not (line.startswith("ATOM  ") or line.startswith("HETATM")):
+            continue
+        chain_id = (line[21:22].strip() or "_") if len(line) >= 22 else "_"
+        if chain_id not in selected:
+            continue
+        residue_name = line[17:20].strip().upper() if len(line) >= 20 else ""
+        if (
+            _author_residue_rows is not None
+            and chain_id in _author_residue_rows
+            and _protein_letter(residue_name)
+        ):
+            _author_residue_rows[chain_id].setdefault(
+                (line[22:27].strip(), residue_name),
+                {
+                    "chain_id": chain_id,
+                    "residue_number": line[22:26],
+                    "insertion_code": line[26:27].strip(),
+                },
+            )
+        residue_id = (
+            (line[22:27].strip() or str(len(chains.get(chain_id, [])) + 1))
+            if len(line) >= 27
+            else str(len(chains.get(chain_id, [])) + 1)
+        )
+        key = (chain_id, residue_id, residue_name)
+        if (
+            line.startswith("ATOM  ")
+            or _protein_letter(residue_name)
+            or residue_name in DNA_3TO1
+            or residue_name in RNA_3TO1
+        ):
+            polymer_records.add(key)
+        if key in seen_residues:
+            continue
+        seen_residues.add(key)
+        chains.setdefault(chain_id, []).append((residue_id, residue_name))
+
+    components: list[dict] = []
+    standard = set(PROTEIN_3TO1) - {"MSE", "SEC", "PYL"}
+    for chain_id in chains:
+        residue_names = [
+            name for resid, name in chains[chain_id] if (chain_id, resid, name) in polymer_records
+        ]
+        names = [name.upper().strip() for name in residue_names if name.strip()]
+        protein_hits = sum(1 for name in names if _protein_letter(name))
+        nucleotide_hits = sum(1 for name in names if name in DNA_3TO1 or name in RNA_3TO1)
+        if not (protein_hits and protein_hits >= nucleotide_hits):
+            continue
+        sequence = "".join(_protein_letter(name) or "X" for name in residue_names)
+        if not sequence:
+            continue
+        modifications = [
+            {"position": i, "ccd": name}
+            for i, name in enumerate(residue_names)
+            if name not in standard
+        ]
+        components.append(
+            {
+                "type": "protein",
+                "id": chain_id,
+                "sequence": normalize_component_sequence(sequence, "protein"),
+                "source": str(path),
+                "modifications": modifications,
+            }
+        )
+    if not components:
+        raise ValueError(f"no selected polymer chains found in {path}: {sorted(selected)}")
+    return components
 
 
 def _source(path: Path, chain_ids: list[str], *, role: str,
@@ -28,7 +248,7 @@ def _source(path: Path, chain_ids: list[str], *, role: str,
     if not chain_ids or len(set(chain_ids)) != len(chain_ids) or any(not isinstance(x, str) or not x for x in chain_ids):
         raise ValueError(f"{role} chains must be distinct explicit chain IDs")
     if path.suffix.lower() in {'.cif', '.mmcif'}:
-        cif = MMCIF2Dict(StringIO(path.read_text()))
+        cif = _load_cif_dict(path.read_text())
         def column(name):
             return cif.get('_atom_site.' + name, [])
         count = len(column('id'))
@@ -59,16 +279,21 @@ def _source(path: Path, chain_ids: list[str], *, role: str,
             names = list(residues[chain].values())
             if len(instances[chain]) != 1 or instances[chain] & {'.', '?'}:
                 raise ValueError(f'{role} auth chain {chain} is not one CIF chain instance')
-            if not names or any(not protein_residue_letter(name) for name in names):
+            if not names or any(not _protein_letter(name) for name in names):
                 raise ValueError(f'{role} chain {chain} is not an identified protein')
             components.append({'id': chain, 'type': 'protein',
-                               'sequence': ''.join(protein_residue_letter(name) for name in names),
+                               'sequence': ''.join(_protein_letter(name) for name in names),
                                'modifications': [{'position': i, 'ccd': name} for i, name in enumerate(names)
                                    if name not in set(PROTEIN_3TO1) - {'MSE', 'SEC', 'PYL'}]})
     elif path.suffix.lower() == '.pdb':
         rows = {chain: {} for chain in chain_ids} if include_source_residues else None
-        components = parse_pdb_polymer_components(path, chain_ids=chain_ids, include_dna_rna=False,
-                                                  _author_residue_rows=rows)
+        try:
+            components = parse_pdb_polymer_components(path, chain_ids=chain_ids, include_dna_rna=False,
+                                                      _author_residue_rows=rows)
+        except ImportError:
+            rows = {chain: {} for chain in chain_ids} if include_source_residues else None
+            components = _parse_pdb_protein_components_stdlib(path, chain_ids=chain_ids,
+                                                              _author_residue_rows=rows)
     else:
         raise ValueError(f'{role} source must be PDB or native CIF')
     by_id = {component['id']: component for component in components if component['type'] == 'protein'}
@@ -150,10 +375,79 @@ def compile_selected_inputs(manifest: dict, staged_dir: Path, target_pdb: Path) 
     return compiled
 
 
+def _run_colabfold_cuda_batch(
+    requests: list[dict],
+    *,
+    num_diffusion_samples: int,
+    cf_weights_dir: Path | str,
+    cf_ccd: Path | str | None,
+    ef2_featurise_bin: str | None,
+    cf_ef2_bin: str | None,
+    gpu_count: int,
+) -> None:
+    eff_gpus = int(gpu_count)
+    if eff_gpus < 1:
+        raise ValueError(f"gpu_count must be >= 1, got {eff_gpus}")
+    featurise_bin = ef2_featurise_bin or os.environ.get("BMS_CF_EF2_FEATURISE_BIN") or "ef2-featurise"
+    fold_bin = cf_ef2_bin or os.environ.get("BMS_CF_EF2_BIN") or "cf-ef2"
+    total_folds = len(requests) * int(num_diffusion_samples)
+
+    if eff_gpus == 1 and total_folds >= 2:
+        from cf_serve_batch import SCHEMA_MANIFEST, run_batch_manifest
+
+        serve_manifest = {
+            "schema_name": SCHEMA_MANIFEST,
+            "schema_version": 1,
+            "family": "ef2",
+            "gpus": 1,
+            "requests": requests,
+            "weights_dir": str(Path(cf_weights_dir)),
+            "output_format": "cif",
+            "ef2_featurise_bin": featurise_bin,
+            "cf_ef2_bin": fold_bin,
+        }
+        if cf_ccd is not None and str(cf_ccd).strip():
+            serve_manifest["ccd"] = str(Path(cf_ccd))
+        run_batch_manifest(serve_manifest, fail_fast=True)
+        return
+
+    import run_cf_esmfold2_adapter as cf_ef2
+
+    weights_dir = cf_ef2.resolve_weights_dir(str(cf_weights_dir))
+    ccd = cf_ef2.resolve_ccd_path(str(cf_ccd) if cf_ccd is not None and str(cf_ccd).strip() else None)
+    for req in requests:
+        item_args, expected_hashes = cf_ef2.parse_and_validate_ef2_invocation(
+            req["argv"],
+            receipt_path=req.get("receipt"),
+        )
+        fold_bundle, esmc_bundle, resolved_model_id = cf_ef2.resolve_ef2_bundles(
+            weights_dir,
+            model_variant=item_args.model_variant,
+            model_id_or_path=item_args.model_id_or_path,
+        )
+        cf_ef2.run_ef2_single_item(
+            item_args,
+            expected_hashes=expected_hashes,
+            fold_bundle=fold_bundle,
+            esmc_bundle=esmc_bundle,
+            model_id_or_path=resolved_model_id,
+            ccd=ccd,
+            ef2_featurise_bin=featurise_bin,
+            cf_ef2_bin=fold_bin,
+            gpu_count=eff_gpus,
+            output_format="cif",
+        )
+
+
 def run(manifest_path: Path, staged_dir: Path, target_pdb: Path, output_dir: Path, *,
         model_variant: str, model_id_or_path: str, num_loops: int, num_sampling_steps: int,
         num_diffusion_samples: int, seed: int | None, device: str,
-        runner: Path) -> dict:
+        runner: Path, use_colabfold_cuda: bool = False,
+        cf_weights_dir: Path | str = Path('/cf_weights'),
+        cf_ccd: Path | str | None = None,
+        ef2_featurise_bin: str | None = None,
+        cf_ef2_bin: str | None = None,
+        gpu_count: int = 1) -> dict:
     compiled = compile_selected_inputs(json.loads(manifest_path.read_text()), staged_dir, target_pdb)
     output_dir.mkdir(parents=True, exist_ok=True)
     records = []
@@ -175,10 +469,21 @@ def run(manifest_path: Path, staged_dir: Path, target_pdb: Path, output_dir: Pat
         if seed is not None:
             command += ['--seed', str(seed)]
         requests.append({'argv': command[2:]})
-    batch_request = output_dir / 'native_batch_requests.json'
-    batch_request.write_text(json.dumps(requests, indent=2))
-    subprocess.run([sys.executable, str(runner.with_name('run_esmfold2_batch.py')),
-                    '--request-file', str(batch_request)], check=True)
+    if use_colabfold_cuda:
+        _run_colabfold_cuda_batch(
+            requests,
+            num_diffusion_samples=num_diffusion_samples,
+            cf_weights_dir=cf_weights_dir,
+            cf_ccd=cf_ccd,
+            ef2_featurise_bin=ef2_featurise_bin,
+            cf_ef2_bin=cf_ef2_bin,
+            gpu_count=gpu_count,
+        )
+    else:
+        batch_request = output_dir / 'native_batch_requests.json'
+        batch_request.write_text(json.dumps(requests, indent=2))
+        subprocess.run([sys.executable, str(runner.with_name('run_esmfold2_batch.py')),
+                        '--request-file', str(batch_request)], check=True)
     for item in compiled:
         key = item['candidate_key']
         sample_dir = output_dir / key
@@ -217,7 +522,7 @@ def run(manifest_path: Path, staged_dir: Path, target_pdb: Path, output_dir: Pat
     return receipt
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--selection-manifest', required=True, type=Path)
     parser.add_argument('--candidate-dir', required=True, type=Path)
@@ -230,12 +535,24 @@ def main() -> None:
     parser.add_argument('--num-diffusion-samples', type=int, required=True)
     parser.add_argument('--seed', type=int)
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
-    args = parser.parse_args()
+    parser.add_argument('--use-colabfold-cuda', action='store_true', default=False)
+    parser.add_argument('--cf-weights-dir', type=Path, default=Path('/cf_weights'))
+    parser.add_argument('--cf-ccd', type=Path, default=None)
+    parser.add_argument('--ef2-featurise-bin', default=None)
+    parser.add_argument('--cf-ef2-bin', default=None)
+    parser.add_argument('--gpu-count', type=int, default=1)
+    args = parser.parse_args(argv)
     run(args.selection_manifest, args.candidate_dir, args.target_pdb, args.output_dir,
         model_variant=args.model_variant, model_id_or_path=args.model_id_or_path,
         num_loops=args.num_loops, num_sampling_steps=args.num_sampling_steps,
         num_diffusion_samples=args.num_diffusion_samples, seed=args.seed, device=args.device,
-        runner=Path(__file__).with_name('run_esmfold2_inference.py'))
+        runner=Path(__file__).with_name('run_esmfold2_inference.py'),
+        use_colabfold_cuda=args.use_colabfold_cuda,
+        cf_weights_dir=args.cf_weights_dir,
+        cf_ccd=args.cf_ccd,
+        ef2_featurise_bin=args.ef2_featurise_bin,
+        cf_ef2_bin=args.cf_ef2_bin,
+        gpu_count=args.gpu_count)
 
 
 if __name__ == '__main__':

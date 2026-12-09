@@ -657,6 +657,7 @@ def test_cli_manifest_parity_protenix2_and_opendde_v2(tmp_path: Path, family: st
             "--af3-featurise-bin", str(feat_bin),
             "--cf-af3-bin", str(fold_bin),
             "--manifest-out", str(single_manifest),
+            "--no-serve",
         ],
         check=True,
     )
@@ -762,6 +763,7 @@ def test_cli_manifest_parity_boltz2(tmp_path: Path) -> None:
             "--manifest-mode", "complex",
             "--producer-sample", "batch_test",
             "--protein-science-contract-revision", "1",
+            "--no-serve",
         ],
         check=True,
     )
