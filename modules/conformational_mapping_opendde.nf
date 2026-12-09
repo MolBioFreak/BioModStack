@@ -31,7 +31,8 @@ process PrepareOpenDDEExecution {
     script:
     def image_path = params.opendde_container_path ?: "${params.container_dir}/opendde.sif"
     def image_store = params.runtime_image_store ?: System.getenv('BMS_RUNTIME_IMAGE_STORE') ?: "${params.container_dir}/.image-store"
-    def use_cf = params.use_colabfold_cuda && ((params.get('opendde_cp_size', 1) ?: 1) as Integer) <= 1
+    def cfRaw = (params.containsKey('use_colabfold_cuda_opendde') && params.use_colabfold_cuda_opendde != null) ? params.use_colabfold_cuda_opendde : params.use_colabfold_cuda
+    def use_cf = (cfRaw == true || cfRaw?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on']) && ((params.get('opendde_cp_size', 1) ?: 1) as Integer) <= 1
     if (!use_cf) {
         return """
     #!/bin/bash
@@ -127,7 +128,8 @@ process CanonicalOpenDDEEnsemble {
 
     script:
     def image_store = params.runtime_image_store ?: System.getenv('BMS_RUNTIME_IMAGE_STORE') ?: "${params.container_dir}/.image-store"
-    def use_cf = params.use_colabfold_cuda && ((params.get('opendde_cp_size', 1) ?: 1) as Integer) <= 1
+    def cfRaw = (params.containsKey('use_colabfold_cuda_opendde') && params.use_colabfold_cuda_opendde != null) ? params.use_colabfold_cuda_opendde : params.use_colabfold_cuda
+    def use_cf = (cfRaw == true || cfRaw?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on']) && ((params.get('opendde_cp_size', 1) ?: 1) as Integer) <= 1
     if (!use_cf) {
         return """
     #!/bin/bash

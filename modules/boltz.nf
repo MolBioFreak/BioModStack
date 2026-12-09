@@ -99,7 +99,14 @@ process RunBoltz {
 
 
     script:
-    def useColabfoldCuda = params.use_colabfold_cuda == true || params.use_colabfold_cuda?.toString()?.equalsIgnoreCase('true')
+    def cfBoltzRaw = (params.containsKey('use_colabfold_cuda_boltz2') && params.use_colabfold_cuda_boltz2 != null) ? params.use_colabfold_cuda_boltz2 : params.use_colabfold_cuda
+    def useColabfoldCuda = (
+        (cfBoltzRaw == true || cfBoltzRaw?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on']) &&
+        !params.boltz_use_potentials &&
+        !params.boltz_predict_affinity &&
+        !params.boltz_method &&
+        !params.boltz_extra_config
+    )
     def boltzGpuCount = (params.boltz_gpu_count ?: 1) as Integer
     def boltzSamples = params.boltz_diffusion_samples != null ? params.boltz_diffusion_samples : (params.boltz_num_samples != null ? params.boltz_num_samples : 1)
     def boltzRecycling = params.boltz_recycling_steps != null ? params.boltz_recycling_steps : 3

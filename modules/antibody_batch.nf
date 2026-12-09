@@ -3,10 +3,17 @@ def shellQuote(value) {
     return "'${text.replace("'", "'\"'\"'")}'"
 }
 
+def resolveCfCudaForModel(config, String modelKey) {
+    def flagKey = "use_colabfold_cuda_${modelKey}".toString()
+    def raw = (config.containsKey(flagKey) && config[flagKey] != null) ? config[flagKey] : config.use_colabfold_cuda
+    if (raw instanceof Boolean) return raw
+    return raw?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on']
+}
+
 process BatchBoltzValidation {
     label 'Boltz'
     label 'gpu'
-    container { params.use_colabfold_cuda ? (params.colabfold_cuda_container_path ?: "${params.container_dir}/colabfold_cuda.sif") : "${params.container_dir}/boltz2.sif" }
+    container { resolveCfCudaForModel(params, 'boltz2') ? (params.colabfold_cuda_container_path ?: "${params.container_dir}/colabfold_cuda.sif") : "${params.container_dir}/boltz2.sif" }
 
     // Stage raw Boltz artifacts; alignment runs in the dedicated PyRosetta container below.
     publishDir "${params.out_dir}/run/boltz", mode: 'copy', pattern: "*.log"
@@ -40,7 +47,7 @@ process BatchBoltzValidation {
     def boltzSampling = params.boltz_sampling_steps != null ? params.boltz_sampling_steps : 50
     def boltzGpuCount = (params.boltz_gpu_count ?: 1) as Integer
     def useColabfoldCuda = (
-        (params.use_colabfold_cuda == true || params.use_colabfold_cuda?.toString()?.equalsIgnoreCase('true')) &&
+        resolveCfCudaForModel(params, 'boltz2') &&
         !params.boltz_use_potentials &&
         !params.boltz_predict_affinity &&
         !params.boltz_method &&
@@ -266,7 +273,7 @@ process AlignBoltzValidation {
 process BatchProtenixValidation {
     label 'Protenix'
     label 'gpu'
-    container { params.use_colabfold_cuda ? (params.colabfold_cuda_container_path ?: "${params.container_dir}/colabfold_cuda.sif") : (params.protenix_container_path ?: "${params.container_dir}/protenix.sif") }
+    container { resolveCfCudaForModel(params, 'protenix') ? (params.colabfold_cuda_container_path ?: "${params.container_dir}/colabfold_cuda.sif") : (params.protenix_container_path ?: "${params.container_dir}/protenix.sif") }
 
     publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/*.pdb"
     publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/*.cif"
@@ -324,7 +331,7 @@ process BatchProtenixValidation {
     def effective_model = 'protenix-v2'
     def protenix_gpu_count = (params.protenix_gpu_count ?: 1) as Integer
     def use_cf_cuda = (
-        (params.use_colabfold_cuda == true || params.use_colabfold_cuda?.toString()?.equalsIgnoreCase('true')) &&
+        resolveCfCudaForModel(params, 'protenix') &&
         !use_template &&
         !anchor_target &&
         msa_backend.toString().trim().toLowerCase() != 'esm'
@@ -588,7 +595,7 @@ CF_PX_MANIFEST
 
 process BatchESMFold2Validation {
     label 'ESMFold2'
-    container { params.use_colabfold_cuda ? (params.colabfold_cuda_container_path ?: "${params.container_dir}/colabfold_cuda.sif") : "${params.container_dir}/esmfold2.sif" }
+    container { resolveCfCudaForModel(params, 'esmfold2') ? (params.colabfold_cuda_container_path ?: "${params.container_dir}/colabfold_cuda.sif") : "${params.container_dir}/esmfold2.sif" }
     publishDir "${params.out_dir}/structure_validation/esmfold2", mode: 'copy', overwrite: true
 
     input:
@@ -608,7 +615,7 @@ process BatchESMFold2Validation {
     def codeRoot = params.code_root ?: workflow.projectDir
     def pdbList = pdbs instanceof Collection ? pdbs : [pdbs]
     def msaList = msa_files instanceof Collection ? msa_files : [msa_files]
-    def useColabfoldCuda = (params.use_colabfold_cuda == true || params.use_colabfold_cuda?.toString()?.equalsIgnoreCase('true'))
+    def useColabfoldCuda = resolveCfCudaForModel(params, 'esmfold2')
     def esmfold2GpuCount = (params.get('esmfold2_gpu_count') ?: 1) as Integer
     def payload = groovy.json.JsonOutput.toJson([pdbs: pdbList.collect { it.toString() }, msa_files: msaList.collect { it.toString() }, settings: params.findAll { k, v -> k.toString().startsWith('esmf_') || k.toString().startsWith('esmfold2_') || ['model_variant', 'model_id_or_path', 'local_files_only', 'num_loops', 'num_sampling_steps', 'num_diffusion_samples', 'seed', 'device', 'msa_path', 'msa_format', 'msa_max_sequences', 'msa_remove_insertions', 'complex_components', 'complex_components_json', 'complex_components_file', 'covalent_bonds', 'distogram_conditioning', 'pdb_chain_ids', 'pdb_include_dna_rna', 'dna_sequence', 'dna_chain_id', 'rna_sequence', 'rna_chain_id', 'ligand_smiles', 'ligand_ccd', 'ligand_chain_id'].contains(k) }]).bytes.encodeBase64().toString()
     """
@@ -855,7 +862,7 @@ process BatchOpenDDEValidation {
         ? "--prepared-inputs \"${preparedMsaDir}\" --prepared-sha256 \"${preparedSha}\""
         : '--generated-service opendde:generated_msa'
     def use_cf_cuda = (
-        parseBoolParam('use_colabfold_cuda', false) &&
+        resolveCfCudaForModel(params, 'opendde') &&
         ((cp_size ?: 1) as Integer) <= 1 &&
         checkpoint == 'opendde_v2' &&
         !use_tfg &&

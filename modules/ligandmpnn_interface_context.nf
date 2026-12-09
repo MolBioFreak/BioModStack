@@ -25,10 +25,13 @@ process RunLigandMPNNInterfaceContext {
     def apiRoot = "${params.code_root}/platform/api"
     """
     set -euo pipefail
-    mkdir -p '${jitCacheRoot}'
+    mkdir -p '${jitCacheRoot}/nv_compute_cache'
     python3 '${stageScript}' '${request_snapshot}' '${source_snapshot}' effective_request.json
     '${launcher}' exec --nv --no-home --env CUDA_VISIBLE_DEVICES=${params.gpu_id} \\
       --env BMS_JIT_CACHE_ROOT=/cache/jit \\
+      --env CUDA_CACHE_PATH=/cache/jit/nv_compute_cache \\
+      --env CUDA_CACHE_MAXSIZE=2147483648 \\
+      --env CUDA_MODULE_LOADING=LAZY \\
       --bind '${jitCacheRoot}:/cache/jit:rw' \\
       --bind "\$PWD:\$PWD" \\
       --bind '${jitHelper}:/probe/jit_cache.py:ro' \\

@@ -31,7 +31,9 @@ process PrepareProtenixExecution {
     script:
     def image_path = params.protenix_container_path ?: "${params.container_dir}/protenix.sif"
     def image_store = params.runtime_image_store ?: System.getenv('BMS_RUNTIME_IMAGE_STORE') ?: "${params.container_dir}/.image-store"
-    if (!params.use_colabfold_cuda) {
+    def cfRaw = (params.containsKey('use_colabfold_cuda_protenix') && params.use_colabfold_cuda_protenix != null) ? params.use_colabfold_cuda_protenix : params.use_colabfold_cuda
+    def useCfProtenix = (cfRaw == true || cfRaw?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on'])
+    if (!useCfProtenix) {
         return """
     #!/bin/bash
     set -euo pipefail
@@ -126,7 +128,9 @@ process CanonicalProtenixEnsemble {
 
     script:
     def image_store = params.runtime_image_store ?: System.getenv('BMS_RUNTIME_IMAGE_STORE') ?: "${params.container_dir}/.image-store"
-    if (!params.use_colabfold_cuda) {
+    def cfRaw = (params.containsKey('use_colabfold_cuda_protenix') && params.use_colabfold_cuda_protenix != null) ? params.use_colabfold_cuda_protenix : params.use_colabfold_cuda
+    def useCfProtenix = (cfRaw == true || cfRaw?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on'])
+    if (!useCfProtenix) {
         return """
     #!/bin/bash
     set -euo pipefail

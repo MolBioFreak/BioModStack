@@ -14,6 +14,13 @@ def shellQuote(value) {
     return "'" + value.toString().replace("'", "'\"'\"'") + "'"
 }
 
+def useColabfoldCudaForRegionRedesign(config, String modelKey) {
+    def flagKey = "use_colabfold_cuda_${modelKey}".toString()
+    def raw = (config.containsKey(flagKey) && config[flagKey] != null) ? config[flagKey] : config.use_colabfold_cuda
+    if (raw instanceof Boolean) return raw
+    return raw?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on']
+}
+
 def parseProteinLocalValidators(raw) {
     def values = raw == null
         ? ['protenix_v2']
@@ -231,11 +238,13 @@ process StageProteinLocalValidatedCandidates {
         [ -d "\$source" ] || continue
         mkdir -p "review_scores/protenix_v2/\$(basename "\$source")"
         cp -L "\$source"/*_summary_confidence_sample_*.json "review_scores/protenix_v2/\$(basename "\$source")/" 2>/dev/null || true
+        cp -L "\$source"/*_summary_confidences.json "review_scores/protenix_v2/\$(basename "\$source")/" 2>/dev/null || true
     done
     for source in score_inputs/opendde_v2*; do
         [ -d "\$source" ] || continue
         mkdir -p "review_scores/opendde_v2/\$(basename "\$source")"
         cp -L "\$source"/*_summary_confidence_sample_*.json "review_scores/opendde_v2/\$(basename "\$source")/" 2>/dev/null || true
+        cp -L "\$source"/*_summary_confidences.json "review_scores/opendde_v2/\$(basename "\$source")/" 2>/dev/null || true
     done
     """
 }
@@ -446,8 +455,8 @@ process ExportProteinLocalOpenDDEPredictions {
 
     output:
     tuple val(producer_meta), path('published/**/*.cif'), emit: cifs
-    path 'published/**/*_summary_confidence_sample_*.json', emit: confidence, optional: true
-    path 'published/**/*_full_data_sample_*.json', emit: full_confidence, optional: true
+    path 'published/**/*{_summary_confidence_sample_*,_summary_confidences}.json', emit: confidence, optional: true
+    path 'published/**/*{_full_data_sample_*,_confidences}.json', emit: full_confidence, optional: true
     path 'published/producer_candidates.json', emit: manifest
 
     script:
@@ -484,16 +493,24 @@ stage_group('cifs*', '.cif', False)
 for slot_dir in sorted(Path('.').glob('all_conf*')):
     if not slot_dir.is_dir():
         continue
-    for idx, item in enumerate(sorted(slot_dir.glob('*_summary_confidence_sample_*.json'))):
-        if item.name.startswith(candidate_id + '_'):
+    conf_items = sorted(
+        list(slot_dir.glob('*_summary_confidence_sample_*.json'))
+        + list(slot_dir.glob('*_summary_confidences.json'))
+    )
+    for idx, item in enumerate(conf_items):
+        if item.name.startswith(candidate_id + '_') or item.name == f'{candidate_id}_summary_confidences.json':
             dest_dir = pub_root / 'predictions' / f'conf_{slot_dir.name}_{idx}'
             dest_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(item, dest_dir / item.name)
 for slot_dir in sorted(Path('.').glob('all_full*')):
     if not slot_dir.is_dir():
         continue
-    for idx, item in enumerate(sorted(slot_dir.glob('*_full_data_sample_*.json'))):
-        if item.name.startswith(candidate_id + '_'):
+    full_items = sorted(
+        list(slot_dir.glob('*_full_data_sample_*.json'))
+        + [p for p in slot_dir.glob('*_confidences.json') if not p.name.endswith('_summary_confidences.json')]
+    )
+    for idx, item in enumerate(full_items):
+        if item.name.startswith(candidate_id + '_') or item.name == f'{candidate_id}_confidences.json':
             dest_dir = pub_root / 'predictions' / f'full_{slot_dir.name}_{idx}'
             dest_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(item, dest_dir / item.name)
@@ -569,6 +586,463 @@ process RunProtonPottsResequence {
       --bind '${params.code_root}/scripts:/probe' \\
       --bind '${params.code_root}/scripts/lib:/probe/lib:ro' \\
       '${image}' python /probe/run_resequence_designer.py protonpottsmpnn --template ${template} --input-dir . --out-dir designs --n-jobs ${task.cpus} --device cpu ${position_args}
+    """
+}
+
+
+// Single-container colabfold-cuda --serve batched validators (R7):
+// load weights once per validator container for all redesigned candidates.
+process BatchRegionRedesignESMFold2 {
+    tag "batch-esmfold2"
+    label 'ESMFold2'
+    label 'gpu'
+    errorStrategy 'ignore'
+
+    publishDir "${params.out_dir}/validation/esmfold2", mode: "${proteinlocalredesignPublishMode(workflow.workDir, params.out_dir)}", pattern: 'esmfold2_batch/**', saveAs: { fn -> fn.substring('esmfold2_batch/'.length()) }
+
+    input:
+    tuple val(batch_meta_base64), path(source_pdbs, stageAs: 'inputs/*')
+
+    output:
+    path 'esmfold2_batch/**', emit: published_tree, optional: true
+    path 'esmfold2_batch/*/esmfold2_results/*.metrics.json', emit: metrics, optional: true
+    path 'completed_candidates.json', emit: completion
+
+    script:
+    def modelVariant = params.get('esmfold2_validation_variant') ?: params.get('esmf_model_variant') ?: params.get('model_variant') ?: 'fast'
+    def modelIdOrPath = params.get('esmf_model_id_or_path') ?: params.get('model_id_or_path') ?: ''
+    def rawLocalOnly = params.get('esmf_local_files_only')
+    def localFilesOnly = (rawLocalOnly == null ? true : (rawLocalOnly instanceof Boolean ? rawLocalOnly : rawLocalOnly.toString().trim().toLowerCase() in ['true', '1', 'yes', 'on'])) ? 'true' : 'false'
+    def numLoops = params.get('esmf_num_loops') ?: params.get('num_loops') ?: 1
+    def numSamplingSteps = params.get('esmf_num_sampling_steps') ?: params.get('sampling_steps') ?: 5
+    def numDiffusionSamples = params.get('esmf_num_diffusion_samples') ?: params.get('num_diffusion_samples') ?: 1
+    def seed = params.get('esmf_seed') != null ? params.get('esmf_seed') : params.get('seed')
+    def seedValue = seed == null || seed.toString().trim().isEmpty() ? '' : seed.toString().trim()
+    def device = params.get('esmf_device') ?: params.get('device') ?: 'cuda'
+    """
+    set -euo pipefail
+    mkdir -p esmfold2_batch
+
+    python3 - <<'PY'
+import base64
+import json
+from pathlib import Path
+
+items = json.loads(base64.b64decode('${batch_meta_base64}').decode('utf-8'))
+seed_val = '${seedValue}'.strip()
+requests = []
+for row in items:
+    cand_id = str(row['candidate_id'])
+    pdb_path = (Path('inputs') / str(row['staged_name'])).resolve()
+    out_dir = (Path('esmfold2_batch') / cand_id / 'esmfold2_results').resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    argv = [
+        '--sequence-name', cand_id,
+        '--pdb-sequence-path', str(pdb_path),
+        '--model-variant', '${modelVariant}',
+        '--model-id-or-path', '${modelIdOrPath}',
+        '--local-files-only', '${localFilesOnly}',
+        '--num-loops', '${numLoops}',
+        '--num-sampling-steps', '${numSamplingSteps}',
+        '--num-diffusion-samples', '${numDiffusionSamples}',
+        '--device', '${device}',
+        '--output-dir', str(out_dir),
+    ]
+    if seed_val:
+        argv.extend(['--seed', seed_val])
+    requests.append({'argv': argv})
+
+Path('cf_ef2_requests.json').write_text(json.dumps(requests, indent=2) + '\\n', encoding='utf-8')
+PY
+
+    BMS_CF_ESMFOLD2_GPU_COUNT=1 BMS_CF_WEIGHTS_DIR=/cf_weights \
+    python3 /scripts/bms_gpu_run_telemetry.py \
+        --label BatchRegionRedesignESMFold2 \
+        --output-json esmfold2_batch/batch_esmfold2.telemetry.json \
+        -- python3 /scripts/run_cf_esmfold2_adapter.py \
+        --request-file cf_ef2_requests.json \
+        --weights-dir /cf_weights \
+        --ccd /protenix_weights/common/components.cif \
+        --gpu-count 1 \
+        2>&1 | tee esmfold2_batch.log
+
+    python3 - <<'PY'
+import base64
+import json
+from pathlib import Path
+
+items = json.loads(base64.b64decode('${batch_meta_base64}').decode('utf-8'))
+completed = []
+for row in items:
+    cand_id = str(row['candidate_id'])
+    res_dir = Path('esmfold2_batch') / cand_id / 'esmfold2_results'
+    has_struct = any(res_dir.glob('*.pdb')) or any(res_dir.glob('*.cif'))
+    has_metrics = any(res_dir.glob('*.metrics.json'))
+    if has_struct and has_metrics:
+        completed.append(cand_id)
+
+Path('completed_candidates.json').write_text(
+    json.dumps({'schema_version': 1, 'validator': 'esmfold2', 'completed_candidates': completed}, sort_keys=True) + '\\n',
+    encoding='utf-8',
+)
+PY
+    """
+}
+
+process BatchRegionRedesignProtenix {
+    tag "batch-protenix-v2"
+    label 'Protenix'
+    label 'gpu'
+    errorStrategy 'ignore'
+
+    publishDir "${params.out_dir}/run/protenix_complex", mode: 'copy', pattern: "*.log"
+    publishDir "${params.out_dir}/run/protenix/producer", mode: 'copy', pattern: "producer_publication/**/*.json", saveAs: { fn -> fn.substring('producer_publication/'.length()) }
+    publishDir "${params.out_dir}/validation/protenix_v2", mode: 'copy', pattern: "validation_out/**", saveAs: { fn -> fn.substring('validation_out/'.length()) }
+
+    input:
+    tuple val(batch_meta_base64), path(protenix_jsons, stageAs: 'inputs/*'), path(prepared_msa)
+
+    output:
+    path 'validation_out/**', emit: published_tree, optional: true
+    path 'producer_publication/**/*.json', emit: producer_publication, optional: true
+    path 'emitted_confidence/*.json', emit: confidence, optional: true
+    path 'completed_candidates.json', emit: completion
+    path '*.log', emit: logs, optional: true
+
+    script:
+    def model_name = params.protenix_model_weights ?: 'protenix-v2'
+    if (model_name != 'protenix-v2') {
+        throw new IllegalArgumentException("Protenix is pinned to V2 weights; received ${model_name}")
+    }
+    def seeds = params.protenix_seeds != null ? params.protenix_seeds : '42'
+    def n_sample = params.protenix_n_sample ?: 5
+    def n_step = params.protenix_n_step ?: 200
+    def n_cycle = params.protenix_n_cycle ?: 10
+    def use_msa = (params.protenix_use_msa == true || params.protenix_use_msa == 'true' || params.protenix_use_msa == null)
+    def msa_backend = params.protenix_msa_backend ?: 'auto'
+    def msa_cache_only_flag = (params.msa_cache_only == true || params.msa_cache_only == 'true') ? '--cache-only' : ''
+    def binderChainCsv = params.binder_chains ?: ''
+    """
+    #!/bin/bash
+    set -euo pipefail
+
+    export PROTENIX_ROOT_DIR="/protenix_weights"
+    export XDG_CACHE_HOME="\$PWD/.protenix_cache"
+    export MPLCONFIGDIR="\$XDG_CACHE_HOME/matplotlib"
+    export PYTHONNOUSERSITE=1
+    export PIP_NO_USER=1
+    mkdir -p "\$XDG_CACHE_HOME" "\$MPLCONFIGDIR" raw_predictions validation_out producer_publication emitted_confidence
+
+    python3 - <<'PY'
+import base64
+import json
+from pathlib import Path
+
+items = json.loads(base64.b64decode('${batch_meta_base64}').decode('utf-8'))
+merged = []
+for row in items:
+    payload = json.loads((Path('inputs') / str(row['staged_name'])).read_text(encoding='utf-8'))
+    if isinstance(payload, list):
+        merged.extend(payload)
+    else:
+        merged.append(payload)
+Path('merged_input.json').write_text(json.dumps(merged, indent=2) + '\\n', encoding='utf-8')
+PY
+
+    PROTENIX_INPUT_JSON="merged_input.json"
+    if [ "${use_msa}" = "true" ]; then
+        PROTENIX_MSA_CACHE_DIR="${params.msa_cache_dir}"
+        if [ -z "\$PROTENIX_MSA_CACHE_DIR" ] || ! mkdir -p "\$PROTENIX_MSA_CACHE_DIR/.locks" 2>/dev/null; then
+            PROTENIX_MSA_CACHE_DIR="\$PWD/msa_prepared/cache"
+            mkdir -p "\$PROTENIX_MSA_CACHE_DIR"
+        fi
+        python3 ${params.code_root}/scripts/prepare_protenix_msa.py \\
+            ${!prepared_msa ? '--generated-service protenix:generated_msa' : '--prepared-inputs "' + prepared_msa + '" --prepared-sha256 "' + params.protenix_prepared_msa_sha256 + '"'} \\
+            --input_json "\$PROTENIX_INPUT_JSON" \\
+            --output_json prepared_input.json \\
+            --out_dir msa_prepared \\
+            --report_json msa_prepared/msa_report.json \\
+            --backend "${msa_backend}" \\
+            --binder-chain-ids "${binderChainCsv}" \\
+            --binder-max-unpaired-msa-rows ${params.protenix_binder_max_unpaired_msa_rows ?: 256} \\
+            --binder-min-residue-coverage ${params.protenix_binder_min_residue_coverage ?: 0.5} \\
+            --colabfold-api-host "${params.colabfold_api_host ?: 'https://api.colabfold.com'}" \\
+            --cache-dir "\$PROTENIX_MSA_CACHE_DIR" \\
+            ${msa_cache_only_flag} \\
+            2>&1 | tee protenix_batch_msa_prep.log
+        PROTENIX_INPUT_JSON="prepared_input.json"
+    fi
+
+    echo "[BatchRegionRedesignProtenix] Running single-container colabfold-cuda Protenix v2 (--serve batch)..."
+    python3 ${params.code_root}/scripts/run_cf_protenix_adapter.py \\
+        --input "\$PROTENIX_INPUT_JSON" \\
+        --out-dir raw_predictions/ \\
+        --work-dir "\$PWD/.cf_protenix_work" \\
+        --cf-weights-dir /cf_weights \\
+        --ccd /protenix_weights/common/components.cif \\
+        --model-name protenix-v2 \\
+        --seeds "${seeds}" \\
+        --sample ${n_sample} \\
+        --step ${n_step} \\
+        --cycle ${n_cycle} \\
+        --use-msa ${use_msa} \\
+        --gpus 1 \\
+        2>&1 | tee protenix_complex_batch.log
+
+    python3 - <<'PY'
+import base64
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+items = json.loads(base64.b64decode('${batch_meta_base64}').decode('utf-8'))
+raw_root = Path('raw_predictions')
+val_root = Path('validation_out')
+pub_root = Path('producer_publication')
+conf_root = Path('emitted_confidence')
+msa_report = Path('msa_prepared/msa_report.json')
+completed = []
+
+for row in items:
+    cand_id = str(row['candidate_id'])
+    producer_sample_str = str(row['producer_sample_str'])
+    cand_src = raw_root / cand_id
+    if not cand_src.is_dir():
+        continue
+    if not list(cand_src.rglob('*.cif')) or not list(cand_src.rglob('*_confidences.json')):
+        continue
+
+    stage_dir = Path('cand_stage') / cand_id
+    cand_preds = stage_dir / 'predictions' / cand_id
+    cand_preds.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(cand_src, cand_preds)
+
+    cand_pub_dir = stage_dir / 'producer_publication'
+    cand_manifest = stage_dir / 'producer_candidates.json'
+    sample_b64 = base64.b64encode(producer_sample_str.encode('utf-8')).decode('ascii')
+    subprocess.run([
+        sys.executable,
+        '${params.code_root}/scripts/write_structure_producer_manifest.py',
+        '--predictions-root', str(stage_dir / 'predictions'),
+        '--producer-method', 'protenix',
+        '--producer-sample-base64', sample_b64,
+        '--format', 'mmcif',
+        '--publication-dir', str(cand_pub_dir),
+        '--published-structure-root', f'validation/protenix_v2/{cand_id}',
+        '--producer-dialect', 'colabfold_cuda_af3_v1',
+        '--producer-runtime-commit', '90e9d96421f9a1f404b6d632426c96536f898285',
+        '--runtime-backend', 'colabfold_cuda',
+        '--fp8-enabled', 'true',
+        '--output', str(cand_manifest),
+    ], check=True)
+
+    cand_struct_pub = stage_dir / 'structure_publication'
+    cand_val_out = val_root / cand_id
+    if cand_struct_pub.is_dir():
+        shutil.copytree(cand_struct_pub, cand_val_out, dirs_exist_ok=True)
+    if cand_pub_dir.is_dir():
+        shutil.copytree(cand_pub_dir, pub_root, dirs_exist_ok=True)
+    if msa_report.is_file():
+        cand_val_out.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(msa_report, cand_val_out / 'msa_report.json')
+
+    for cf_json in sorted(cand_src.rglob('*confidence*.json')):
+        if cf_json.is_file():
+            dst = conf_root / cf_json.name
+            if dst.exists():
+                dst = conf_root / f'{cand_id}_{cf_json.name}'
+            shutil.copy2(cf_json, dst)
+
+    completed.append(cand_id)
+
+Path('completed_candidates.json').write_text(
+    json.dumps({'schema_version': 1, 'validator': 'protenix_v2', 'completed_candidates': completed}, sort_keys=True) + '\\n',
+    encoding='utf-8',
+)
+PY
+    """
+}
+
+process BatchRegionRedesignOpenDDE {
+    tag "batch-opendde-v2"
+    label 'OpenDDE'
+    label 'gpu'
+    errorStrategy 'ignore'
+
+    publishDir "${params.out_dir}/run/opendde_complex", mode: 'copy', pattern: "*.log"
+    publishDir "${params.out_dir}/run/opendde_complex", mode: 'copy', pattern: "opendde_run_manifest.json"
+    publishDir "${params.out_dir}/run/opendde/producer", mode: 'copy', pattern: "producer_publication/**/*.json", saveAs: { fn -> fn.substring('producer_publication/'.length()) }
+    publishDir "${params.out_dir}/validation/opendde_v2", mode: 'copy', pattern: "validation_out/**", saveAs: { fn -> fn.substring('validation_out/'.length()) }
+
+    input:
+    tuple val(batch_meta_base64), path(opendde_jsons, stageAs: 'inputs/*'), path(prepared_msa)
+
+    output:
+    path 'validation_out/**', emit: published_tree, optional: true
+    path 'producer_publication/**/*.json', emit: producer_publication, optional: true
+    path 'opendde_run_manifest.json', emit: run_manifest
+    path 'emitted_confidence/*.json', emit: confidence, optional: true
+    path 'completed_candidates.json', emit: completion
+    path '*.log', emit: logs, optional: true
+
+    script:
+    def checkpoint = (params.get('opendde_checkpoint', 'opendde_v2') ?: 'opendde_v2').toString().trim().toLowerCase()
+    def seeds = (params.get('opendde_seeds', null) != null ? params.opendde_seeds : '101').toString()
+    def n_sample = params.get('opendde_n_sample', 5) ?: 5
+    def n_step = params.get('opendde_n_step', 200) ?: 200
+    def n_cycle = params.get('opendde_n_cycle', 10) ?: 10
+    def dtype = (params.get('opendde_dtype', 'bf16') ?: 'bf16').toString()
+    def msa_backend = (params.get('opendde_msa_backend', 'auto') ?: 'auto').toString().trim().toLowerCase()
+    def rawUseMsa = params.get('opendde_use_msa')
+    def use_msa = (rawUseMsa == null ? true : (rawUseMsa instanceof Boolean ? rawUseMsa : rawUseMsa.toString().trim().toLowerCase() in ['true', '1', 'yes', 'on'])) && msa_backend != 'none'
+    def msa_cache_only_flag = (params.get('msa_cache_only') == true || params.get('msa_cache_only')?.toString()?.equalsIgnoreCase('true')) ? '--cache-only' : ''
+    def preparedSha = (params.get('opendde_prepared_msa_sha256', '') ?: '').toString()
+    """
+    #!/bin/bash
+    set -euo pipefail
+
+    export PYTHONNOUSERSITE=1
+    export PIP_NO_USER=1
+    mkdir -p raw_predictions validation_out producer_publication emitted_confidence
+
+    python3 - <<'PY'
+import base64
+import json
+from pathlib import Path
+
+items = json.loads(base64.b64decode('${batch_meta_base64}').decode('utf-8'))
+merged = []
+for row in items:
+    payload = json.loads((Path('inputs') / str(row['staged_name'])).read_text(encoding='utf-8'))
+    if isinstance(payload, list):
+        merged.extend(payload)
+    else:
+        merged.append(payload)
+Path('merged_input.json').write_text(json.dumps(merged, indent=2) + '\\n', encoding='utf-8')
+PY
+
+    OPENDDE_INPUT_JSON="merged_input.json"
+    if [ "${use_msa}" = "true" ]; then
+        OPENDDE_MSA_CACHE_DIR="${params.msa_cache_dir}"
+        if [ -z "\$OPENDDE_MSA_CACHE_DIR" ] || ! mkdir -p "\$OPENDDE_MSA_CACHE_DIR/.locks" 2>/dev/null; then
+            OPENDDE_MSA_CACHE_DIR="\$PWD/msa_prepared/cache"
+            mkdir -p "\$OPENDDE_MSA_CACHE_DIR"
+        fi
+        python3 "${params.code_root}/scripts/prepare_opendde_msa.py" \\
+            ${!prepared_msa ? '--generated-service opendde:generated_msa' : '--prepared-inputs "' + prepared_msa + '" --prepared-sha256 "' + preparedSha + '"'} \\
+            --input_json "\$OPENDDE_INPUT_JSON" \\
+            --output_json prepared_input.json \\
+            --out_dir msa_prepared \\
+            --report_json msa_prepared/msa_report.json \\
+            --backend "${msa_backend}" \\
+            --use-template false \\
+            --use-rna-msa false \\
+            --colabfold-api-host "${params.colabfold_api_host ?: 'https://api.colabfold.com'}" \\
+            --cache-dir "\$OPENDDE_MSA_CACHE_DIR" \\
+            ${msa_cache_only_flag} \\
+            2>&1 | tee opendde_batch_msa_prep.log
+        OPENDDE_INPUT_JSON="prepared_input.json"
+    fi
+
+    echo "[BatchRegionRedesignOpenDDE] Running single-container colabfold-cuda OpenDDE v2 (--serve batch)..."
+    python3 "${params.code_root}/scripts/run_cf_opendde_adapter.py" \\
+        --cf-weights-dir /cf_weights \\
+        --ccd /opendde_weights/common/components.cif \\
+        --work-dir "\$PWD/.cf_opendde_work" \\
+        --checkpoint "${checkpoint}" \\
+        --input "\$OPENDDE_INPUT_JSON" \\
+        --out-dir raw_predictions/ \\
+        --seeds "${seeds}" \\
+        --sample ${n_sample} \\
+        --step ${n_step} \\
+        --cycle ${n_cycle} \\
+        --dtype "${dtype}" \\
+        --use-msa ${use_msa} \\
+        --use-template false \\
+        --use-rna-msa false \\
+        --cp-size 1 \\
+        --manifest-out opendde_run_manifest.json \\
+        2>&1 | tee opendde_complex_batch.log
+
+    python3 - <<'PY'
+import base64
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+items = json.loads(base64.b64decode('${batch_meta_base64}').decode('utf-8'))
+raw_root = Path('raw_predictions')
+val_root = Path('validation_out')
+pub_root = Path('producer_publication')
+conf_root = Path('emitted_confidence')
+msa_report = Path('msa_prepared/msa_report.json')
+completed = []
+
+for row in items:
+    cand_id = str(row['candidate_id'])
+    producer_sample_str = str(row['producer_sample_str'])
+    cand_src = raw_root / cand_id
+    if not cand_src.is_dir():
+        continue
+    if not list(cand_src.rglob('*.cif')) or not list(cand_src.rglob('*_confidences.json')):
+        continue
+
+    stage_dir = Path('cand_stage') / cand_id
+    cand_preds = stage_dir / 'predictions' / cand_id
+    cand_preds.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(cand_src, cand_preds)
+
+    cand_pub_dir = stage_dir / 'producer_publication'
+    cand_manifest = stage_dir / 'producer_candidates.json'
+    sample_b64 = base64.b64encode(producer_sample_str.encode('utf-8')).decode('ascii')
+    subprocess.run([
+        sys.executable,
+        '${params.code_root}/scripts/prepare_opendde_msa.py',
+        '--write-publication',
+        '--predictions-root', str(stage_dir / 'predictions'),
+        '--producer-sample-base64', sample_b64,
+        '--publication-dir', str(cand_pub_dir),
+        '--published-structure-root', f'validation/opendde_v2/{cand_id}',
+        '--run-manifest', 'opendde_run_manifest.json',
+        '--producer-dialect', 'colabfold_cuda_af3_v1',
+        '--producer-runtime-commit', '90e9d96421f9a1f404b6d632426c96536f898285',
+        '--runtime-backend', 'colabfold_cuda',
+        '--fp8-enabled', 'true',
+        '--output', str(cand_manifest),
+    ], check=True)
+
+    cand_struct_pub = stage_dir / 'structure_publication'
+    cand_val_out = val_root / cand_id
+    cand_val_out.mkdir(parents=True, exist_ok=True)
+    if cand_struct_pub.is_dir():
+        shutil.copytree(cand_struct_pub, cand_val_out, dirs_exist_ok=True)
+    shutil.copy2(cand_manifest, cand_val_out / 'producer_candidates.json')
+    if cand_pub_dir.is_dir():
+        shutil.copytree(cand_pub_dir, pub_root, dirs_exist_ok=True)
+    if msa_report.is_file():
+        shutil.copy2(msa_report, cand_val_out / 'msa_report.json')
+
+    for cf_json in sorted(
+        list(cand_src.rglob('*_summary_confidences.json'))
+        + list(cand_src.rglob('*_summary_confidence_sample_*.json'))
+    ):
+        if cf_json.is_file():
+            dst = conf_root / cf_json.name
+            if dst.exists():
+                dst = conf_root / f'{cand_id}_{cf_json.name}'
+            shutil.copy2(cf_json, dst)
+
+    completed.append(cand_id)
+
+Path('completed_candidates.json').write_text(
+    json.dumps({'schema_version': 1, 'validator': 'opendde_v2', 'completed_candidates': completed}, sort_keys=True) + '\\n',
+    encoding='utf-8',
+)
+PY
     """
 }
 
@@ -784,36 +1258,136 @@ workflow PROTEIN_LOCAL_REDESIGN {
             PrepareProteinLocalValidatorInput(validatorCandidateInputs)
         }
 
+        def esmfold2ScoresChannel = Channel.value([])
+        def protenixScoresChannel = Channel.value([])
+        def openddeScoresChannel = Channel.value([])
+
         if (selectedValidators.contains('esmfold2')) {
+            def useCfEsmfold2Batch = useColabfoldCudaForRegionRedesign(params, 'esmfold2') &&
+                ((params.get('esmfold2_gpu_count', 1) ?: 1) as Integer) <= 1
             PrepareProteinLocalValidatorInput.out.prepared
+                .collect(flat: false)
+                .branch { rows ->
+                    batched: useCfEsmfold2Batch && rows.size() > 1
+                    single: true
+                }
+                .set { esmfold2Routes }
+
+            esmfold2Routes.single
+                .flatMap { rows -> rows }
                 .map { producerMeta, sourcePdb, contract, protenixJson, openddeJson ->
                     [producerMeta, sourcePdb, producerMeta.candidate_id]
                 }
                 .set { esmfold2ValidatorInputs }
             ESMFold2FromPdb(esmfold2ValidatorInputs)
-            validatorSummaryChannels << ESMFold2FromPdb.out.typed_results
+
+            esmfold2Routes.batched
+                .map { rows ->
+                    def ordered = rows.sort { left, right -> left[0].candidate_id <=> right[0].candidate_id }
+                    def metaRows = ordered.collect { producerMeta, sourcePdb, contract, protenixJson, openddeJson ->
+                        [candidate_id: producerMeta.candidate_id, staged_name: sourcePdb.name]
+                    }
+                    def pdbs = ordered.collect { it[1] }
+                    def metaB64 = groovy.json.JsonOutput.toJson(metaRows).getBytes('UTF-8').encodeBase64().toString()
+                    tuple(metaB64, pdbs)
+                }
+                .set { esmfold2BatchInputs }
+            BatchRegionRedesignESMFold2(esmfold2BatchInputs)
+
+            def singleEsmIds = ESMFold2FromPdb.out.typed_results
                 .map { producerMeta, validator, cifs, metrics -> producerMeta.candidate_id }
+            def batchEsmIds = BatchRegionRedesignESMFold2.out.completion
+                .flatMap { receiptFile ->
+                    def payload = new groovy.json.JsonSlurper().parse(receiptFile.toFile())
+                    (payload.completed_candidates instanceof Collection) ? payload.completed_candidates : []
+                }
+            validatorSummaryChannels << singleEsmIds.mix(batchEsmIds)
                 .collect()
                 .map { candidates -> [validator: 'esmfold2', completed_candidates: candidates.size()] }
                 .ifEmpty { [validator: 'esmfold2', completed_candidates: 0] }
+
+            esmfold2ScoresChannel = ESMFold2FromPdb.out.typed_results
+                .map { meta, validator, cifs, metrics -> metrics }
+                .flatten()
+                .mix(BatchRegionRedesignESMFold2.out.metrics.flatten())
+                .collect()
+                .ifEmpty { [] }
         }
 
         if (selectedValidators.contains('protenix_v2')) {
+            def useCfProtenixBatch = useColabfoldCudaForRegionRedesign(params, 'protenix') &&
+                ((params.get('protenix_gpu_count', 1) ?: 1) as Integer) <= 1 &&
+                !(params.protenix_use_template == true || params.protenix_use_template == 'true' || params.protenix_anchor_target == true || params.protenix_anchor_target == 'true') &&
+                (params.protenix_msa_backend ?: 'auto').toString().trim().toLowerCase() != 'esm'
             PrepareProteinLocalValidatorInput.out.prepared
+                .collect(flat: false)
+                .branch { rows ->
+                    batched: useCfProtenixBatch && rows.size() > 1
+                    single: true
+                }
+                .set { protenixRoutes }
+
+            protenixRoutes.single
+                .flatMap { rows -> rows }
                 .map { producerMeta, sourcePdb, contract, protenixJson, openddeJson ->
                     tuple(producerMeta, protenixJson, params.protenix_prepared_msa_dir ? file(params.protenix_prepared_msa_dir, checkIfExists: true) : [])
                 }
                 .set { protenixValidatorInputs }
             ProtenixFromComplex(protenixValidatorInputs)
-            validatorSummaryChannels << ProtenixFromComplex.out.canonical_structures
+
+            protenixRoutes.batched
+                .map { rows ->
+                    def ordered = rows.sort { left, right -> left[0].candidate_id <=> right[0].candidate_id }
+                    def metaRows = ordered.collect { producerMeta, sourcePdb, contract, protenixJson, openddeJson ->
+                        [
+                            candidate_id: producerMeta.candidate_id,
+                            producer_sample_str: producerMeta.toString(),
+                            staged_name: protenixJson.name,
+                        ]
+                    }
+                    def jsons = ordered.collect { it[3] }
+                    def metaB64 = groovy.json.JsonOutput.toJson(metaRows).getBytes('UTF-8').encodeBase64().toString()
+                    tuple(metaB64, jsons, params.protenix_prepared_msa_dir ? file(params.protenix_prepared_msa_dir, checkIfExists: true) : [])
+                }
+                .set { protenixBatchInputs }
+            BatchRegionRedesignProtenix(protenixBatchInputs)
+
+            def singleProtIds = ProtenixFromComplex.out.canonical_structures
                 .map { producerMeta, producerCandidates, cifs -> producerMeta.candidate_id }
+            def batchProtIds = BatchRegionRedesignProtenix.out.completion
+                .flatMap { receiptFile ->
+                    def payload = new groovy.json.JsonSlurper().parse(receiptFile.toFile())
+                    (payload.completed_candidates instanceof Collection) ? payload.completed_candidates : []
+                }
+            validatorSummaryChannels << singleProtIds.mix(batchProtIds)
                 .collect()
                 .map { candidates -> [validator: 'protenix_v2', completed_candidates: candidates.size()] }
                 .ifEmpty { [validator: 'protenix_v2', completed_candidates: 0] }
+
+            protenixScoresChannel = ProtenixFromComplex.out.confidence
+                .flatten()
+                .mix(BatchRegionRedesignProtenix.out.confidence.flatten())
+                .collect()
+                .ifEmpty { [] }
         }
 
         if (selectedValidators.contains('opendde_v2')) {
+            def useCfOpenddeBatch = useColabfoldCudaForRegionRedesign(params, 'opendde') &&
+                ((params.get('opendde_cp_size', 1) ?: 1) as Integer) <= 1 &&
+                (params.get('opendde_checkpoint', 'opendde_v2') ?: 'opendde_v2').toString().trim().toLowerCase() == 'opendde_v2' &&
+                !(params.get('opendde_use_tfg_guidance') == true || params.get('opendde_use_tfg_guidance')?.toString()?.equalsIgnoreCase('true')) &&
+                !params.get('opendde_distance_constraint_file') &&
+                !params.get('opendde_tfg_constraint_file')
             PrepareProteinLocalValidatorInput.out.prepared
+                .collect(flat: false)
+                .branch { rows ->
+                    batched: useCfOpenddeBatch && rows.size() > 1
+                    single: true
+                }
+                .set { openddeRoutes }
+
+            openddeRoutes.single
+                .flatMap { rows -> rows }
                 .map { producerMeta, sourcePdb, contract, protenixJson, openddeJson ->
                     tuple(producerMeta, openddeJson, params.opendde_prepared_msa_dir ? file(params.opendde_prepared_msa_dir, checkIfExists: true) : [])
                 }
@@ -824,11 +1398,41 @@ workflow PROTEIN_LOCAL_REDESIGN {
                 OpenDDEFromComplex.out.confidence.flatten().collect().ifEmpty { [] },
                 OpenDDEFromComplex.out.full_confidence.flatten().collect().ifEmpty { [] }
             )
-            validatorSummaryChannels << ExportProteinLocalOpenDDEPredictions.out.cifs
+
+            openddeRoutes.batched
+                .map { rows ->
+                    def ordered = rows.sort { left, right -> left[0].candidate_id <=> right[0].candidate_id }
+                    def metaRows = ordered.collect { producerMeta, sourcePdb, contract, protenixJson, openddeJson ->
+                        [
+                            candidate_id: producerMeta.candidate_id,
+                            producer_sample_str: producerMeta.toString(),
+                            staged_name: openddeJson.name,
+                        ]
+                    }
+                    def jsons = ordered.collect { it[4] }
+                    def metaB64 = groovy.json.JsonOutput.toJson(metaRows).getBytes('UTF-8').encodeBase64().toString()
+                    tuple(metaB64, jsons, params.opendde_prepared_msa_dir ? file(params.opendde_prepared_msa_dir, checkIfExists: true) : [])
+                }
+                .set { openddeBatchInputs }
+            BatchRegionRedesignOpenDDE(openddeBatchInputs)
+
+            def singleOddeIds = ExportProteinLocalOpenDDEPredictions.out.cifs
                 .map { producerMeta, cifs -> producerMeta.candidate_id }
+            def batchOddeIds = BatchRegionRedesignOpenDDE.out.completion
+                .flatMap { receiptFile ->
+                    def payload = new groovy.json.JsonSlurper().parse(receiptFile.toFile())
+                    (payload.completed_candidates instanceof Collection) ? payload.completed_candidates : []
+                }
+            validatorSummaryChannels << singleOddeIds.mix(batchOddeIds)
                 .collect()
                 .map { candidates -> [validator: 'opendde_v2', completed_candidates: candidates.size()] }
                 .ifEmpty { [validator: 'opendde_v2', completed_candidates: 0] }
+
+            openddeScoresChannel = ExportProteinLocalOpenDDEPredictions.out.confidence
+                .flatten()
+                .mix(BatchRegionRedesignOpenDDE.out.confidence.flatten())
+                .collect()
+                .ifEmpty { [] }
         }
 
         def mergedValidatorSummaries = validatorSummaryChannels[0]
@@ -848,9 +1452,9 @@ workflow PROTEIN_LOCAL_REDESIGN {
             FinalizeProteinLocalValidatorSuite.out.receipt,
             EnforceProteinLocalValidatorSuite.out.complete,
             selectedValidators.contains('boltz2') ? ExportProteinLocalBoltzPredictions.out.jsons.collect().ifEmpty { [] } : Channel.value([]),
-            selectedValidators.contains('esmfold2') ? ESMFold2FromPdb.out.typed_results.map { meta, validator, cifs, metrics -> metrics }.flatten().collect().ifEmpty { [] } : Channel.value([]),
-            selectedValidators.contains('protenix_v2') ? ProtenixFromComplex.out.confidence.flatten().collect().ifEmpty { [] } : Channel.value([]),
-            selectedValidators.contains('opendde_v2') ? ExportProteinLocalOpenDDEPredictions.out.confidence.flatten().collect().ifEmpty { [] } : Channel.value([])
+            esmfold2ScoresChannel,
+            protenixScoresChannel,
+            openddeScoresChannel
         )
 
         def shouldPauseAfterValidation = interactiveGateEnabled &&

@@ -31,10 +31,21 @@ process RunRFD4Proteina {
         }
     }.unique().collect { value -> '--bind ' + quote(value + ':' + value + ':ro') }.join(' ')
     def cacheRoot = params.cache_root
+    def explicitJitCacheRoot = (params.containsKey('jit_cache_root') && params.jit_cache_root) ? params.jit_cache_root.toString() : null
+    def jitCacheRoot = explicitJitCacheRoot ?: (cacheRoot ? "${cacheRoot}/jit" : "/tmp/bms-jit")
     // Resolve the existing selected-image alias, never hash the SIF at launch.
     def runtimeImage = new File(image.toString()).canonicalPath
     def cacheAvailable = cacheRoot && new File(cacheRoot.toString()).isDirectory()
     def cacheBind = cacheAvailable ? '--bind ' + quote(cacheRoot.toString() + ':/cache') : ''
+    def jitInsideCacheRoot = cacheAvailable && (
+        new File(jitCacheRoot).canonicalPath == new File(cacheRoot.toString(), 'jit').canonicalPath
+    )
+    def pyJitBind = (explicitJitCacheRoot && !jitInsideCacheRoot) ? ('--bind ' + quote(jitCacheRoot + ':/cache/jit:rw')) : ''
+    def pyNvCacheHostDir = (explicitJitCacheRoot || cacheAvailable) ? (jitCacheRoot + '/nv_compute_cache') : null
+    def pyNvCacheMkdir = pyNvCacheHostDir ? (' ' + quote(pyNvCacheHostDir)) : ' .cache/nv_compute_cache'
+    def pyNvCacheEnv = (explicitJitCacheRoot || cacheAvailable)
+        ? '--env BMS_JIT_CACHE_ROOT=/cache/jit --env CUDA_CACHE_PATH=/cache/jit/nv_compute_cache --env CUDA_CACHE_MAXSIZE=2147483648 --env CUDA_MODULE_LOADING=LAZY'
+        : '--env CUDA_CACHE_PATH="\$PWD/.cache/nv_compute_cache" --env CUDA_CACHE_MAXSIZE=2147483648 --env CUDA_MODULE_LOADING=LAZY'
     def executable = System.getenv('BMS_CONTAINER_EXECUTABLE') ?: 'apptainer'
     def destination = quote("${params.out_dir}/collected/rfd4_proteina")
     // Host-side refolding-oracle launcher daemons (upstream *_LAUNCHER_SOCKET_TEMPLATE contract): rfproteina's own
@@ -69,7 +80,8 @@ process RunRFD4Proteina {
         (reqObj.providers.inline_metrics.profile?.toString()?.toLowerCase() ?: '') : ''
     def refoldProfile = (reqObj instanceof Map && reqObj.providers instanceof Map && reqObj.providers.refolding_oracles instanceof Map) ?
         (reqObj.providers.refolding_oracles.profile?.toString()?.toLowerCase() ?: '') : ''
-    def useCfCuda = Boolean.valueOf(params.use_colabfold_cuda ?: false) &&
+    def cfRawFlag = (params.containsKey('use_colabfold_cuda_rfd4_proteina') && params.use_colabfold_cuda_rfd4_proteina != null) ? params.use_colabfold_cuda_rfd4_proteina : params.use_colabfold_cuda
+    def useCfCuda = (cfRawFlag == true || cfRawFlag?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on']) &&
         (reqObj instanceof Map) &&
         (reqObj.mode == 'generate') &&
         !reqObj.guidance &&
@@ -104,11 +116,15 @@ process RunRFD4Proteina {
         def ccdArg = ccdFile ? '--ccd /ccd/components.cif' : ''
         return """
     set -euo pipefail
+    mkdir -p ${quote(jitCacheRoot + '/nv_compute_cache')}
     native_status=0
     ${quote(executable)} exec --no-home --nv \
       --env TMPDIR=/tmp \
+      --env BMS_JIT_CACHE_ROOT=/cache/jit \
+      --env CUDA_CACHE_PATH=/cache/jit/nv_compute_cache --env CUDA_CACHE_MAXSIZE=2147483648 --env CUDA_MODULE_LOADING=LAZY \
       --env CUDA_DEVICE_ORDER=PCI_BUS_ID --env CUDA_VISIBLE_DEVICES=${params.gpu_id} \
       --env PYTHONPATH=/bms/scripts \
+      --bind ${quote(jitCacheRoot + ':/cache/jit:rw')} \
       --bind "\$PWD:\$PWD" \
       --bind '${params.code_root}/scripts:/bms/scripts:ro' \
       --bind '${cfWeights}:/cf_weights:ro' \
@@ -125,13 +141,15 @@ process RunRFD4Proteina {
     }
     """
     set -euo pipefail
-    mkdir -p .cache/matplotlib${daemonSetup}
+    mkdir -p .cache/matplotlib${pyNvCacheMkdir}${daemonSetup}
     native_status=0
     # TMPDIR stays short on purpose: multiprocessing binds its listener at TMPDIR/pymp-*/listener-*, and a
     # rented worker's task directory pushes that past the 107-character AF_UNIX limit, so the data worker
     # dies silently and the run waits forever (same failure RunCalibyResequence documents).
     ${quote(executable)} exec --no-home --nv \
       --env BMS_RFD4_COMPILE_CACHE_ROOT=${quote(cacheAvailable ? '/cache' : '')} --env BMS_RFD4_RUNTIME_IMAGE=${quote(runtimeImage)} \
+      ${pyNvCacheEnv} \
+      ${pyJitBind} \
       ${cacheBind} \
       --env TMPDIR=/tmp --env MPLCONFIGDIR="\$PWD/.cache/matplotlib" \
       --env CUDA_DEVICE_ORDER=PCI_BUS_ID --env CUDA_VISIBLE_DEVICES=${params.gpu_id} \

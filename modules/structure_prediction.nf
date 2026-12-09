@@ -18,10 +18,10 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 
 
-include { ProtenixPredict ; ProtenixFromComplex ; PrepProtenixComplex } from './protenix.nf'
-include { OpenDDEPredict ; OpenDDEFromComplex ; PrepOpenDDEComplex } from './opendde.nf'
-include { ESMFold2Predict } from './esmfold2.nf'
-include { ESMFold2MSAPredict; esmfold2ContractInputs; esmfold2ComponentDocument } from './esmfold2.nf'
+include { ProtenixPredict ; ProtenixPredictBatch ; ProtenixFromComplex ; ProtenixFromComplexBatch ; PrepProtenixComplex ; useColabfoldCudaForProtenix ; protenixComplexFinalizesGeometry } from './protenix.nf'
+include { OpenDDEPredict ; OpenDDEPredictBatch ; OpenDDEFromComplex ; OpenDDEFromComplexBatch ; PrepOpenDDEComplex ; useColabfoldCudaForOpenDDE } from './opendde.nf'
+include { ESMFold2Predict ; ESMFold2PredictBatch ; useColabfoldCudaForESMFold2 } from './esmfold2.nf'
+include { ESMFold2MSAPredict ; ESMFold2MSAPredictBatch ; esmfold2ContractInputs ; esmfold2ComponentDocument } from './esmfold2.nf'
 
 
 def resolveBooleanParam(value, defaultValue) {
@@ -32,6 +32,54 @@ def resolveBooleanParam(value, defaultValue) {
         return value
     }
     return value.toString().equalsIgnoreCase('true')
+}
+
+
+def useColabfoldCudaForBoltz2(config) {
+    def raw = config.containsKey('use_colabfold_cuda_boltz2') && config.use_colabfold_cuda_boltz2 != null
+        ? config.use_colabfold_cuda_boltz2
+        : (config.containsKey('use_colabfold_cuda') ? config.use_colabfold_cuda : false)
+    if (!resolveBooleanParam(raw, false)) return false
+    if (resolveBooleanParam(config.boltz_use_potentials, false)) return false
+    if (resolveBooleanParam(config.boltz_predict_affinity, false)) return false
+    if (config.boltz_method != null && config.boltz_method.toString().trim()) return false
+    if (config.boltz_extra_config != null && config.boltz_extra_config.toString().trim()) return false
+    return true
+}
+
+
+def collectRegularFilesWithSuffix(rootDir, suffixes) {
+    def matches = []
+    def stream = java.nio.file.Files.walk(rootDir)
+    try {
+        stream.forEach { p ->
+            if (java.nio.file.Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                def lower = p.fileName.toString().toLowerCase()
+                if (suffixes.any { lower.endsWith(it) }) {
+                    matches << p
+                }
+            }
+        }
+    } finally {
+        stream.close()
+    }
+    return matches.sort { it.toString() }
+}
+
+
+def hasDistinctComplexTaskNames(rows) {
+    def seen = [] as Set
+    for (def row : rows) {
+        def jsonFile = row[1]
+        def parsed = new JsonSlurper().parse(jsonFile.toFile())
+        def tasks = parsed instanceof List ? parsed : [parsed]
+        if (tasks.isEmpty()) return false
+        for (def task : tasks) {
+            def tname = (task instanceof Map ? task.name : null)?.toString()?.trim()
+            if (!tname || !seen.add(tname)) return false
+        }
+    }
+    return true
 }
 
 
@@ -733,7 +781,7 @@ process BoltzFromSequenceTask {
     def sampling = (params.boltz_sampling_steps != null ? params.boltz_sampling_steps : 50)
     def numSamples = params.boltz_diffusion_samples != null ? params.boltz_diffusion_samples : (params.boltz_num_samples != null ? params.boltz_num_samples : 1)
     def producerMetadataBase64 = JsonOutput.toJson(producer_meta).bytes.encodeBase64().toString()
-    def useColabfoldCuda = resolveBooleanParam(params.use_colabfold_cuda, false)
+    def useColabfoldCuda = useColabfoldCudaForBoltz2(params)
     def boltzGpuCount = (params.boltz_gpu_count ?: 1) as Integer
     def msaDbPath = params.msa_local_db
     def msaCacheDir = params.msa_cache_dir
@@ -958,8 +1006,35 @@ workflow BoltzFromSequence {
 
     main:
     normalized_inputs = checkedBoltzInputs(normalizeSequenceProducerInputs(input_ch), 'BoltzFromSequenceTask')
-    BoltzFromSequenceTask(normalized_inputs)
-    canonical_structures = sequenceCanonicalProducerOutputs(BoltzFromSequenceTask.out.canonical_structures, 'boltz')
+    def boltzGpuCount = (params.boltz_gpu_count ?: 1) as Integer
+    def useMsa = params.boltz_use_msa == null || params.boltz_use_msa.toString() == 'true'
+    def canBatch = useColabfoldCudaForBoltz2(params) && boltzGpuCount <= 1 && (!useMsa || params.boltz_prepared_msa_dir)
+    def partitioned = normalized_inputs.collect(flat: false).branch { rows ->
+        batched: canBatch && rows.size() > 1 && rows.collect { it[2].toString() }.toSet().size() == rows.size()
+        single: true
+    }
+    BoltzFromSequenceTask(partitioned.single.flatMap { it })
+    BoltzFromSequenceBatchTask(partitioned.batched.map { rows ->
+        rows.collect { producer_meta, sequence, sequence_name ->
+            [
+                producer_meta: producer_meta,
+                sequence: sequence.toString(),
+                sequence_name: sequence_name.toString(),
+                binding_b64: boltzTaskBindingBase64(producer_meta.producer_artifact_id, 'BoltzFromSequenceTask'),
+            ]
+        }
+    })
+    def batch_canonical_inputs = BoltzFromSequenceBatchTask.out.batch_entries_out.flatMap { batch_entries, sci_root ->
+        batch_entries.collect { entry ->
+            def artId = entry.producer_meta.producer_artifact_id.toString()
+            def entryRoot = sci_root.resolve(artId)
+            def manifestPath = entryRoot.resolve('producer_candidates.json')
+            def predFiles = collectRegularFilesWithSuffix(entryRoot.resolve('predictions'), ['.pdb', '.cif'])
+            tuple(entry.producer_meta, manifestPath, predFiles)
+        }
+    }
+    def all_canonical_inputs = BoltzFromSequenceTask.out.canonical_structures.mix(batch_canonical_inputs)
+    canonical_structures = sequenceCanonicalProducerOutputs(all_canonical_inputs, 'boltz')
     canonical_pdbs = canonical_structures.filter { producer_meta, predicted ->
         predicted.toString().toLowerCase().endsWith('.pdb')
     }
@@ -967,13 +1042,13 @@ workflow BoltzFromSequence {
         def name = predicted.toString().toLowerCase()
         name.endsWith('.cif') || name.endsWith('.mmcif')
     }
-    pdbs = BoltzFromSequenceTask.out.canonical_structures
+    pdbs = all_canonical_inputs
         .map { producer_meta, producer_manifest, produced ->
             def files = produced instanceof Collection ? produced : [produced]
             files.findAll { it.toString().toLowerCase().endsWith('.pdb') }
         }
         .filter { !it.isEmpty() }
-    cifs = BoltzFromSequenceTask.out.canonical_structures
+    cifs = all_canonical_inputs
         .map { producer_meta, producer_manifest, produced ->
             def files = produced instanceof Collection ? produced : [produced]
             files.findAll {
@@ -987,8 +1062,8 @@ workflow BoltzFromSequence {
     emit:
     pdbs = pdbs
     cifs = cifs
-    jsons = BoltzFromSequenceTask.out.jsons
-    msa = BoltzFromSequenceTask.out.msa
+    jsons = BoltzFromSequenceTask.out.jsons.mix(BoltzFromSequenceBatchTask.out.jsons)
+    msa = BoltzFromSequenceTask.out.msa.mix(BoltzFromSequenceBatchTask.out.msa)
     canonical_structures = canonical_structures
     canonical_pdbs = canonical_pdbs
     canonical_cifs = canonical_cifs
@@ -1027,7 +1102,7 @@ process BoltzFromSequenceWithMSATask {
     def sampling = (params.boltz_sampling_steps != null ? params.boltz_sampling_steps : 50)
     def numSamples = params.boltz_diffusion_samples != null ? params.boltz_diffusion_samples : (params.boltz_num_samples != null ? params.boltz_num_samples : 1)
     def producerMetadataBase64 = JsonOutput.toJson(producer_meta).bytes.encodeBase64().toString()
-    def useColabfoldCuda = resolveBooleanParam(params.use_colabfold_cuda, false)
+    def useColabfoldCuda = useColabfoldCudaForBoltz2(params)
     def boltzGpuCount = (params.boltz_gpu_count ?: 1) as Integer
     """
     printf '%s' '${boltzTaskBindingBase64(producer_meta.producer_artifact_id, "BoltzFromSequenceWithMSATask")}' | base64 --decode > boltz_task_binding.json
@@ -1217,15 +1292,51 @@ workflow BoltzFromSequenceWithMSA {
     typed_inputs = input_ch.map { producer_meta, sequence, sequence_name, msa_file ->
         tuple(validateSequenceProducerMetadata(producer_meta, sequence, sequence_name), sequence, sequence_name, msa_file)
     }
-    BoltzFromSequenceWithMSATask(checkedBoltzInputs(typed_inputs, 'BoltzFromSequenceWithMSATask'))
-    canonical_structures = sequenceCanonicalProducerOutputs(BoltzFromSequenceWithMSATask.out.canonical_structures, 'boltz')
-    pdbs = BoltzFromSequenceWithMSATask.out.canonical_structures
+    def checked_inputs = checkedBoltzInputs(typed_inputs, 'BoltzFromSequenceWithMSATask')
+    def boltzGpuCount = (params.boltz_gpu_count ?: 1) as Integer
+    def canBatch = useColabfoldCudaForBoltz2(params) && boltzGpuCount <= 1
+    def partitioned = checked_inputs.collect(flat: false).branch { rows ->
+        batched: canBatch && rows.size() > 1 && rows.collect { it[2].toString() }.toSet().size() == rows.size()
+        single: true
+    }
+    BoltzFromSequenceWithMSATask(partitioned.single.flatMap { it })
+    BoltzFromSequenceWithMSABatchTask(partitioned.batched.map { rows ->
+        def uniqueMsaPaths = []
+        def msaIndexByPath = [:]
+        def batchEntries = rows.collect { producer_meta, sequence, sequence_name, msa_file ->
+            def key = msa_file.toString()
+            if (!msaIndexByPath.containsKey(key)) {
+                msaIndexByPath[key] = uniqueMsaPaths.size()
+                uniqueMsaPaths << msa_file
+            }
+            [
+                producer_meta: producer_meta,
+                sequence: sequence.toString(),
+                sequence_name: sequence_name.toString(),
+                msa_index: msaIndexByPath[key],
+                binding_b64: boltzTaskBindingBase64(producer_meta.producer_artifact_id, 'BoltzFromSequenceWithMSATask'),
+            ]
+        }
+        tuple(batchEntries, uniqueMsaPaths)
+    })
+    def batch_canonical_inputs = BoltzFromSequenceWithMSABatchTask.out.batch_entries_out.flatMap { batch_entries, sci_root ->
+        batch_entries.collect { entry ->
+            def artId = entry.producer_meta.producer_artifact_id.toString()
+            def entryRoot = sci_root.resolve(artId)
+            def manifestPath = entryRoot.resolve('producer_candidates.json')
+            def predFiles = collectRegularFilesWithSuffix(entryRoot.resolve('predictions'), ['.pdb', '.cif'])
+            tuple(entry.producer_meta, manifestPath, predFiles)
+        }
+    }
+    def all_canonical_inputs = BoltzFromSequenceWithMSATask.out.canonical_structures.mix(batch_canonical_inputs)
+    canonical_structures = sequenceCanonicalProducerOutputs(all_canonical_inputs, 'boltz')
+    pdbs = all_canonical_inputs
         .map { producer_meta, producer_manifest, produced ->
             def files = produced instanceof Collection ? produced : [produced]
             files.findAll { it.toString().toLowerCase().endsWith('.pdb') }
         }
         .filter { !it.isEmpty() }
-    cifs = BoltzFromSequenceWithMSATask.out.canonical_structures
+    cifs = all_canonical_inputs
         .map { producer_meta, producer_manifest, produced ->
             def files = produced instanceof Collection ? produced : [produced]
             files.findAll {
@@ -1239,7 +1350,7 @@ workflow BoltzFromSequenceWithMSA {
     emit:
     pdbs = pdbs
     cifs = cifs
-    jsons = BoltzFromSequenceWithMSATask.out.jsons
+    jsons = BoltzFromSequenceWithMSATask.out.jsons.mix(BoltzFromSequenceWithMSABatchTask.out.jsons)
     canonical_structures = canonical_structures
 }
 
@@ -1800,7 +1911,7 @@ process BoltzFromComplex {
     def numSamples = params.boltz_diffusion_samples != null ? params.boltz_diffusion_samples : (params.boltz_num_samples != null ? params.boltz_num_samples : 1)
     def geometryMode = params.boltz_target_geometry_mode ?: (params.boltz_anchor_target ? 'conditioned' : 'flexible')
     def producerSampleBase64 = complex_name.toString().getBytes('UTF-8').encodeBase64().toString()
-    def useColabfoldCuda = resolveBooleanParam(params.use_colabfold_cuda, false)
+    def useColabfoldCuda = useColabfoldCudaForBoltz2(params)
     def boltzGpuCount = (params.boltz_gpu_count ?: 1) as Integer
     """
     printf '%s' '${boltzTaskBindingBase64(complex_name, "BoltzFromComplex")}' | base64 --decode > boltz_task_binding.json
@@ -1915,6 +2026,704 @@ process BoltzFromComplex {
 }
 
 
+// Single-container cf-af3 --serve batching for multi-entry Boltz-2 sequence folding.
+process BoltzFromSequenceBatchTask {
+    label 'Boltz'
+    label 'gpu'
+    publishDir "${params.out_dir}/run/boltz_seq", mode: 'copy', pattern: "*.log"
+    publishDir "${params.out_dir}/scientific/boltz", mode: 'copy', pattern: 'scientific_out/*/boltz_task_binding.json', saveAs: { fn -> fn.substring('scientific_out/'.length()) }, enabled: params.protein_science_contract_revision == 1
+    publishDir "${params.out_dir}/scientific/boltz", mode: 'copy', pattern: 'scientific_out/*/producer_candidates.json', saveAs: { fn -> fn.substring('scientific_out/'.length()) }, enabled: params.protein_science_contract_revision == 1
+    publishDir "${params.out_dir}/scientific/boltz", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: 'scientific_out/*/predictions/*', saveAs: { fn -> fn.substring('scientific_out/'.length()) }, enabled: params.protein_science_contract_revision == 1
+    publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "flat_predictions/*.pdb", saveAs: { filename -> filename.split('/')[-1] }
+    publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "flat_predictions/*.cif", saveAs: { filename -> filename.split('/')[-1] }
+    publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "flat_predictions/*.json", saveAs: { filename -> filename.split('/')[-1] }
+    publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "flat_predictions/*.npz", enabled: params.protein_science_contract_revision == 1, saveAs: { filename -> filename.split('/')[-1] }
+
+    input:
+    val(batch_entries)
+
+    output:
+    tuple val(batch_entries), path('scientific_out'), emit: batch_entries_out
+    path "flat_predictions/*.json", emit: jsons, optional: true
+    path "flat_predictions/*.npz", emit: native_identity_artifacts, optional: true
+    path "msa/*.a3m", emit: msa, optional: true
+    path "*.log"
+
+    script:
+    def recycling = (params.boltz_recycling_steps != null ? params.boltz_recycling_steps : 3)
+    def sampling = (params.boltz_sampling_steps != null ? params.boltz_sampling_steps : 50)
+    def numSamples = params.boltz_diffusion_samples != null ? params.boltz_diffusion_samples : (params.boltz_num_samples != null ? params.boltz_num_samples : 1)
+    def batchEntriesBase64 = JsonOutput.toJson(batch_entries).bytes.encodeBase64().toString()
+    """
+    set -euo pipefail
+    mkdir -p tmp/cache tmp/config tmp/triton tmp/cueq_triton tmp/numba yamls flat_predictions scientific_out msa
+    export XDG_CONFIG_HOME="\$PWD/tmp/config"
+    export XDG_CACHE_HOME="\$PWD/tmp/cache"
+    export CUEQ_TRITON_CACHE_DIR="\$PWD/tmp/cueq_triton"
+    export HOME="\$PWD/tmp"
+
+    python3 - << 'PYEOF'
+import base64
+import json
+import sys
+import yaml
+from pathlib import Path
+
+entries = json.loads(base64.b64decode("${batchEntriesBase64}").decode("utf-8"))
+Path("batch_entries.json").write_text(json.dumps(entries, indent=2), encoding="utf-8")
+
+prepared_source = "${params.boltz_prepared_msa_dir ?: ''}"
+prepared_sha = "${params.boltz_prepared_msa_sha256 ?: ''}"
+hydrate_fn = None
+resolved_prepared = ""
+if prepared_source:
+    sys.path.insert(0, "${params.code_root}")
+    sys.path.insert(0, "${params.code_root}/scripts")
+    from lib.portable_inputs import resolve_input_path
+    from biomodstack_boltz_msa import hydrate_prepared_boltz_task
+    resolved_prepared = resolve_input_path(prepared_source)
+    hydrate_fn = hydrate_prepared_boltz_task
+
+for entry in entries:
+    seq_input = str(entry["sequence"])
+    seq_name = str(entry["sequence_name"])
+    chains = seq_input.split(":")
+    chain_ids = [chr(ord("A") + i) for i in range(len(chains))]
+    boltz_yaml = {"version": 1, "sequences": []}
+    for chain_id, chain_seq in zip(chain_ids, chains):
+        boltz_yaml["sequences"].append({
+            "protein": {
+                "id": [chain_id],
+                "sequence": chain_seq.strip(),
+                "msa": "empty",
+            }
+        })
+    if hydrate_fn is not None:
+        for seq_entry in boltz_yaml["sequences"]:
+            if "protein" in seq_entry:
+                seq_entry["protein"].pop("msa", None)
+        boltz_yaml = hydrate_fn(boltz_yaml, resolved_prepared, prepared_sha, task_name=seq_name)
+    with open(f"yamls/{seq_name}.yaml", "w", encoding="utf-8") as f:
+        yaml.dump(boltz_yaml, f, default_flow_style=False)
+
+print(f"[BOLTZ-SEQ-BATCH] Prepared {len(entries)} Boltz-2 YAML(s) for single-container cf-af3 --serve")
+PYEOF
+
+    python3 ${params.code_root}/scripts/run_cf_boltz2_adapter.py \\
+        --input-dir ./yamls \\
+        --output-dir boltz_results_yamls/predictions \\
+        --output-format pdb \\
+        --diffusion-samples ${numSamples} \\
+        --recycling-steps ${recycling} \\
+        --sampling-steps ${sampling} \\
+        ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
+        ${params.boltz_step_scale != null ? "--step-scale " + params.boltz_step_scale : ""} \\
+        --gpu-count 1 \\
+        --bundle /cf_weights/af3am-boltz2 \\
+        2>&1 | tee boltz_seq_batch.log
+
+    python3 - << 'PYEOF'
+import base64
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+entries = json.loads(Path("batch_entries.json").read_text(encoding="utf-8"))
+pred_root = Path("boltz_results_yamls/predictions")
+flat_dir = Path("flat_predictions")
+contract_rev = "${params.protein_science_contract_revision == 1 ? '1' : ''}"
+
+for entry in entries:
+    seq_name = str(entry["sequence_name"])
+    meta = entry["producer_meta"]
+    art_id = str(meta["producer_artifact_id"])
+    src_dir = pred_root / seq_name
+    if not src_dir.is_dir():
+        raise SystemExit(f"[BOLTZ-SEQ-BATCH] Missing predictions directory for {seq_name}: {src_dir}")
+    sci_entry = Path("scientific_out") / art_id
+    sci_preds = sci_entry / "predictions"
+    sci_preds.mkdir(parents=True, exist_ok=True)
+    binding_b64 = str(entry.get("binding_b64") or "")
+    (sci_entry / "boltz_task_binding.json").write_bytes(base64.b64decode(binding_b64) if binding_b64 else b"")
+    struct_count = 0
+    for item in sorted(src_dir.iterdir()):
+        if not item.is_file():
+            continue
+        shutil.copy2(item, sci_preds / item.name)
+        shutil.copy2(item, flat_dir / item.name)
+        if item.suffix.lower() in (".pdb", ".cif"):
+            struct_count += 1
+    if struct_count == 0:
+        raise SystemExit(f"[BOLTZ-SEQ-BATCH] Entry {seq_name} produced no structure outputs")
+    meta_b64 = base64.b64encode(json.dumps(meta).encode("utf-8")).decode("ascii")
+    cmd = [
+        sys.executable,
+        "${params.code_root}/scripts/run_cf_boltz2_adapter.py",
+        "--write-manifest-only",
+        "--flat-output-dir", str(sci_preds),
+        "--manifest-mode", "sequence",
+        "--metadata-base64", meta_b64,
+        "--manifest-output", str(sci_entry / "producer_candidates.json"),
+    ]
+    if contract_rev == "1":
+        cmd.extend(["--protein-science-contract-revision", "1"])
+    subprocess.run(cmd, check=True)
+PYEOF
+    """
+}
+
+
+// Single-container cf-af3 --serve batching for multi-entry Boltz-2 sequence+MSA folding.
+process BoltzFromSequenceWithMSABatchTask {
+    label 'Boltz'
+    label 'gpu'
+    publishDir "${params.out_dir}/run/boltz_seq", mode: 'copy', pattern: "*.log"
+    publishDir "${params.out_dir}/scientific/boltz", mode: 'copy', pattern: 'scientific_out/*/boltz_task_binding.json', saveAs: { fn -> fn.substring('scientific_out/'.length()) }, enabled: params.protein_science_contract_revision == 1
+    publishDir "${params.out_dir}/scientific/boltz", mode: 'copy', pattern: 'scientific_out/*/producer_candidates.json', saveAs: { fn -> fn.substring('scientific_out/'.length()) }, enabled: params.protein_science_contract_revision == 1
+    publishDir "${params.out_dir}/scientific/boltz", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: 'scientific_out/*/predictions/*', saveAs: { fn -> fn.substring('scientific_out/'.length()) }, enabled: params.protein_science_contract_revision == 1
+    publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "flat_predictions/*.pdb", saveAs: { filename -> filename.split('/')[-1] }
+    publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "flat_predictions/*.cif", saveAs: { filename -> filename.split('/')[-1] }
+    publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "flat_predictions/*.json", saveAs: { filename -> filename.split('/')[-1] }
+    publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "flat_predictions/*.npz", enabled: params.protein_science_contract_revision == 1, saveAs: { filename -> filename.split('/')[-1] }
+
+    input:
+    tuple val(batch_entries), path(msa_files, stageAs: 'staged_msa/msa??/*')
+
+    output:
+    tuple val(batch_entries), path('scientific_out'), emit: batch_entries_out
+    path "flat_predictions/*.json", emit: jsons, optional: true
+    path "flat_predictions/*.npz", emit: native_identity_artifacts, optional: true
+    path "*.log"
+
+    script:
+    def recycling = (params.boltz_recycling_steps != null ? params.boltz_recycling_steps : 3)
+    def sampling = (params.boltz_sampling_steps != null ? params.boltz_sampling_steps : 50)
+    def numSamples = params.boltz_diffusion_samples != null ? params.boltz_diffusion_samples : (params.boltz_num_samples != null ? params.boltz_num_samples : 1)
+    def msaList = msa_files instanceof Collection ? msa_files as List : (msa_files ? [msa_files] : [])
+    def msaPaths = msaList.collect { it.toString() }
+    def payloadBase64 = JsonOutput.toJson([entries: batch_entries, msa_paths: msaPaths]).bytes.encodeBase64().toString()
+    """
+    set -euo pipefail
+    mkdir -p tmp/cache tmp/config tmp/triton tmp/cueq_triton tmp/numba yamls flat_predictions scientific_out msa
+    export XDG_CONFIG_HOME="\$PWD/tmp/config"
+    export XDG_CACHE_HOME="\$PWD/tmp/cache"
+    export CUEQ_TRITON_CACHE_DIR="\$PWD/tmp/cueq_triton"
+    export HOME="\$PWD/tmp"
+
+    python3 - << 'PYEOF'
+import base64
+import json
+import shutil
+import sys
+import yaml
+from pathlib import Path
+
+payload = json.loads(base64.b64decode("${payloadBase64}").decode("utf-8"))
+entries = payload["entries"]
+msa_paths = payload["msa_paths"]
+Path("batch_entries.json").write_text(json.dumps(entries, indent=2), encoding="utf-8")
+
+prepared_source = "${params.boltz_prepared_msa_dir ?: ''}"
+prepared_sha = "${params.boltz_prepared_msa_sha256 ?: ''}"
+hydrate_fn = None
+resolved_prepared = ""
+if prepared_source:
+    sys.path.insert(0, "${params.code_root}")
+    sys.path.insert(0, "${params.code_root}/scripts")
+    from lib.portable_inputs import resolve_input_path
+    from biomodstack_boltz_msa import hydrate_prepared_boltz_task
+    resolved_prepared = resolve_input_path(prepared_source)
+    hydrate_fn = hydrate_prepared_boltz_task
+
+for entry in entries:
+    seq_input = str(entry["sequence"])
+    seq_name = str(entry["sequence_name"])
+    msa_idx = int(entry["msa_index"])
+    msa_resolved = None
+    if hydrate_fn is None and 0 <= msa_idx < len(msa_paths):
+        src = Path(msa_paths[msa_idx])
+        if src.is_file():
+            dst = Path("msa") / f"{seq_name}_{src.name}"
+            shutil.copy2(src, dst)
+            msa_resolved = str(dst.resolve())
+        elif src.is_dir():
+            a3ms = sorted(src.glob("*.a3m"))
+            if a3ms:
+                dst = Path("msa") / f"{seq_name}_{a3ms[0].name}"
+                shutil.copy2(a3ms[0], dst)
+                msa_resolved = str(dst.resolve())
+
+    chains = seq_input.split(":")
+    chain_ids = [chr(ord("A") + i) for i in range(len(chains))]
+    boltz_yaml = {"version": 1, "sequences": []}
+    for chain_id, chain_seq in zip(chain_ids, chains):
+        prot = {"id": [chain_id], "sequence": chain_seq.strip()}
+        if msa_resolved:
+            prot["msa"] = msa_resolved
+        boltz_yaml["sequences"].append({"protein": prot})
+    if hydrate_fn is not None:
+        for seq_entry in boltz_yaml["sequences"]:
+            if "protein" in seq_entry:
+                seq_entry["protein"].pop("msa", None)
+        boltz_yaml = hydrate_fn(boltz_yaml, resolved_prepared, prepared_sha, task_name=seq_name)
+    with open(f"yamls/{seq_name}.yaml", "w", encoding="utf-8") as f:
+        yaml.dump(boltz_yaml, f, default_flow_style=False)
+
+print(f"[BOLTZ-SEQ-MSA-BATCH] Prepared {len(entries)} Boltz-2 YAML(s) for single-container cf-af3 --serve")
+PYEOF
+
+    python3 ${params.code_root}/scripts/run_cf_boltz2_adapter.py \\
+        --input-dir ./yamls \\
+        --output-dir boltz_results_yamls/predictions \\
+        --output-format pdb \\
+        --diffusion-samples ${numSamples} \\
+        --recycling-steps ${recycling} \\
+        --sampling-steps ${sampling} \\
+        ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
+        ${params.boltz_step_scale != null ? "--step-scale " + params.boltz_step_scale : ""} \\
+        --gpu-count 1 \\
+        --bundle /cf_weights/af3am-boltz2 \\
+        2>&1 | tee boltz_seq_msa_batch.log
+
+    python3 - << 'PYEOF'
+import base64
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+entries = json.loads(Path("batch_entries.json").read_text(encoding="utf-8"))
+pred_root = Path("boltz_results_yamls/predictions")
+flat_dir = Path("flat_predictions")
+contract_rev = "${params.protein_science_contract_revision == 1 ? '1' : ''}"
+
+for entry in entries:
+    seq_name = str(entry["sequence_name"])
+    meta = entry["producer_meta"]
+    art_id = str(meta["producer_artifact_id"])
+    src_dir = pred_root / seq_name
+    if not src_dir.is_dir():
+        raise SystemExit(f"[BOLTZ-SEQ-MSA-BATCH] Missing predictions directory for {seq_name}: {src_dir}")
+    sci_entry = Path("scientific_out") / art_id
+    sci_preds = sci_entry / "predictions"
+    sci_preds.mkdir(parents=True, exist_ok=True)
+    binding_b64 = str(entry.get("binding_b64") or "")
+    (sci_entry / "boltz_task_binding.json").write_bytes(base64.b64decode(binding_b64) if binding_b64 else b"")
+    struct_count = 0
+    for item in sorted(src_dir.iterdir()):
+        if not item.is_file():
+            continue
+        shutil.copy2(item, sci_preds / item.name)
+        shutil.copy2(item, flat_dir / item.name)
+        if item.suffix.lower() in (".pdb", ".cif"):
+            struct_count += 1
+    if struct_count == 0:
+        raise SystemExit(f"[BOLTZ-SEQ-MSA-BATCH] Entry {seq_name} produced no structure outputs")
+    meta_b64 = base64.b64encode(json.dumps(meta).encode("utf-8")).decode("ascii")
+    cmd = [
+        sys.executable,
+        "${params.code_root}/scripts/run_cf_boltz2_adapter.py",
+        "--write-manifest-only",
+        "--flat-output-dir", str(sci_preds),
+        "--manifest-mode", "sequence",
+        "--metadata-base64", meta_b64,
+        "--manifest-output", str(sci_entry / "producer_candidates.json"),
+    ]
+    if contract_rev == "1":
+        cmd.extend(["--protein-science-contract-revision", "1"])
+    subprocess.run(cmd, check=True)
+PYEOF
+    """
+}
+
+
+// Single-container cf-af3 --serve batching for multi-entry Boltz-2 complex folding.
+process BoltzFromComplexBatchTask {
+    label 'Boltz'
+    label 'gpu'
+    publishDir "${params.out_dir}/scientific/boltz", mode: 'copy', pattern: 'scientific_out/*/boltz_task_binding.json', saveAs: { fn -> fn.substring('scientific_out/'.length()) }, enabled: params.protein_science_contract_revision == 1
+    publishDir "${params.out_dir}/scientific/boltz", mode: 'copy', pattern: 'scientific_out/*/producer_candidates.json', saveAs: { fn -> fn.substring('scientific_out/'.length()) }, enabled: params.protein_science_contract_revision == 1
+    publishDir "${params.out_dir}/scientific/boltz", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: 'scientific_out/*/predictions/*', saveAs: { fn -> fn.substring('scientific_out/'.length()) }, enabled: params.protein_science_contract_revision == 1
+    publishDir "${params.out_dir}/run/boltz_complex", mode: 'copy', pattern: "*.log"
+    publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "flat_predictions/*.pdb", saveAs: { filename -> filename.split('/')[-1] }
+    publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "flat_predictions/*.cif", saveAs: { filename -> filename.split('/')[-1] }
+    publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "flat_predictions/*.json", saveAs: { filename -> filename.split('/')[-1] }
+    publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "flat_predictions/*.npz", saveAs: { filename -> filename.split('/')[-1] }
+
+    input:
+    tuple val(batch_entries), path(complex_yamls, stageAs: 'inputs/yaml??/*'), path(msa_dirs, stageAs: 'inputs/msa??/*')
+
+    output:
+    tuple val(batch_entries), path('scientific_out'), emit: batch_entries_out
+    path "flat_predictions/*.cif", emit: cifs, optional: true
+    path "flat_predictions/*.json", emit: jsons, optional: true
+    path "flat_predictions/*.npz", emit: npz, optional: true
+    path "*.log"
+
+    script:
+    def recycling = (params.boltz_recycling_steps != null ? params.boltz_recycling_steps : 3)
+    def sampling = (params.boltz_sampling_steps != null ? params.boltz_sampling_steps : 50)
+    def numSamples = params.boltz_diffusion_samples != null ? params.boltz_diffusion_samples : (params.boltz_num_samples != null ? params.boltz_num_samples : 1)
+    def yamlList = complex_yamls instanceof Collection ? complex_yamls as List : [complex_yamls]
+    def msaList = msa_dirs instanceof Collection ? msa_dirs as List : (msa_dirs ? [msa_dirs] : [])
+    def payloadEntries = (0..<batch_entries.size()).collect { idx ->
+        batch_entries[idx] + [
+            yaml_path: yamlList[idx].toString(),
+            msa_dir: idx < msaList.size() ? msaList[idx].toString() : '',
+        ]
+    }
+    def payloadBase64 = JsonOutput.toJson(payloadEntries).bytes.encodeBase64().toString()
+    """
+    set -euo pipefail
+    mkdir -p tmp/cache tmp/config tmp/triton tmp/cueq_triton tmp/numba yamls flat_predictions scientific_out msa
+    export XDG_CONFIG_HOME="\$PWD/tmp/config"
+    export XDG_CACHE_HOME="\$PWD/tmp/cache"
+    export CUEQ_TRITON_CACHE_DIR="\$PWD/tmp/cueq_triton"
+    export HOME="\$PWD/tmp"
+
+    python3 - << 'PYEOF'
+import base64
+import json
+import shutil
+from pathlib import Path
+
+entries = json.loads(base64.b64decode("${payloadBase64}").decode("utf-8"))
+Path("batch_entries.json").write_text(json.dumps(entries, indent=2), encoding="utf-8")
+
+for entry in entries:
+    cname = str(entry["complex_name"])
+    shutil.copy2(Path(entry["yaml_path"]), Path("yamls") / f"{cname}.yaml")
+    msa_dir = Path(entry["msa_dir"]) if entry.get("msa_dir") else None
+    if msa_dir and msa_dir.is_dir():
+        for a3m in msa_dir.glob("*.a3m"):
+            shutil.copy2(a3m, Path("msa") / a3m.name)
+
+print(f"[BOLTZ-COMPLEX-BATCH] Staged {len(entries)} complex YAML(s) for single-container cf-af3 --serve")
+PYEOF
+
+    python3 ${params.code_root}/scripts/run_cf_boltz2_adapter.py \\
+        --input-dir ./yamls \\
+        --output-dir boltz_results_yamls/predictions \\
+        --output-format pdb \\
+        --diffusion-samples ${numSamples} \\
+        --recycling-steps ${recycling} \\
+        --sampling-steps ${sampling} \\
+        ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
+        ${params.boltz_step_scale != null ? "--step-scale " + params.boltz_step_scale : ""} \\
+        --gpu-count 1 \\
+        --bundle /cf_weights/af3am-boltz2 \\
+        2>&1 | tee boltz_complex_batch.log
+
+    python3 - << 'PYEOF'
+import base64
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+entries = json.loads(Path("batch_entries.json").read_text(encoding="utf-8"))
+pred_root = Path("boltz_results_yamls/predictions")
+flat_dir = Path("flat_predictions")
+contract_rev = "${params.protein_science_contract_revision == 1 ? '1' : ''}"
+
+for entry in entries:
+    cname = str(entry["complex_name"])
+    src_dir = pred_root / cname
+    if not src_dir.is_dir():
+        raise SystemExit(f"[BOLTZ-COMPLEX-BATCH] Missing predictions directory for {cname}: {src_dir}")
+    sci_entry = Path("scientific_out") / cname
+    sci_preds = sci_entry / "predictions"
+    sci_preds.mkdir(parents=True, exist_ok=True)
+    binding_b64 = str(entry.get("binding_b64") or "")
+    (sci_entry / "boltz_task_binding.json").write_bytes(base64.b64decode(binding_b64) if binding_b64 else b"")
+    pdb_count = 0
+    for item in sorted(src_dir.iterdir()):
+        if not item.is_file():
+            continue
+        shutil.copy2(item, sci_preds / item.name)
+        shutil.copy2(item, flat_dir / item.name)
+        if item.suffix.lower() in (".pdb", ".cif"):
+            pdb_count += 1
+    if pdb_count == 0:
+        raise SystemExit(f"[BOLTZ-COMPLEX-BATCH] Complex {cname} produced no structure outputs")
+    sample_b64 = base64.b64encode(cname.encode("utf-8")).decode("ascii")
+    cmd = [
+        sys.executable,
+        "${params.code_root}/scripts/run_cf_boltz2_adapter.py",
+        "--write-manifest-only",
+        "--flat-output-dir", str(sci_preds),
+        "--manifest-mode", "complex",
+        "--producer-sample-base64", sample_b64,
+        "--manifest-output", str(sci_entry / "producer_candidates.json"),
+    ]
+    if contract_rev == "1":
+        cmd.extend(["--protein-science-contract-revision", "1"])
+    subprocess.run(cmd, check=True)
+PYEOF
+    """
+}
+
+
+workflow ProtenixSequenceDispatch {
+    take:
+    typed_inputs
+
+    main:
+    def protenixGpuCount = ((params.get('protenix_gpu_count', 1) ?: 1) as Integer)
+    def canBatch = useColabfoldCudaForProtenix(params) && protenixGpuCount <= 1
+    def preparedMsaArg = params.protenix_prepared_msa_dir ? file(params.protenix_prepared_msa_dir, checkIfExists: true) : []
+    def partitioned = typed_inputs.collect(flat: false).branch { rows ->
+        batched: canBatch && rows.size() > 1 && rows.collect { it[2].toString() }.toSet().size() == rows.size()
+        single: true
+    }
+    ProtenixPredict(partitioned.single.flatMap { it }.map { meta, seq, name ->
+        tuple(meta, seq, name, preparedMsaArg)
+    })
+    ProtenixPredictBatch(partitioned.batched.map { rows ->
+        def entries = rows.collect { meta, seq, name ->
+            [producer_meta: meta, sequence: seq.toString(), sequence_name: name.toString()]
+        }
+        tuple(entries, preparedMsaArg)
+    })
+    def batch_typed_cifs = ProtenixPredictBatch.out.batch_entries_out.flatMap { batch_entries, entries_root ->
+        (0..<batch_entries.size()).collect { idx ->
+            def entry = batch_entries[idx]
+            def entryDir = entries_root.resolve("entry_${idx}")
+            def manifestPath = entryDir.resolve('producer_candidates.json')
+            def cifs = collectRegularFilesWithSuffix(entryDir.resolve('predictions'), ['.cif'])
+            tuple(entry.producer_meta, manifestPath, cifs)
+        }
+    }
+    typed_cifs = ProtenixPredict.out.typed_cifs.mix(batch_typed_cifs)
+
+    emit:
+    typed_cifs = typed_cifs
+}
+
+
+workflow OpenDDESequenceDispatch {
+    take:
+    typed_inputs
+
+    main:
+    def canBatch = useColabfoldCudaForOpenDDE(params)
+    def preparedMsaArg = params.opendde_prepared_msa_dir ? file(params.opendde_prepared_msa_dir, checkIfExists: true) : []
+    def partitioned = typed_inputs.collect(flat: false).branch { rows ->
+        batched: canBatch && rows.size() > 1 && rows.collect { it[2].toString() }.toSet().size() == rows.size()
+        single: true
+    }
+    OpenDDEPredict(partitioned.single.flatMap { it }.map { meta, seq, name ->
+        tuple(meta, seq, name, preparedMsaArg)
+    })
+    OpenDDEPredictBatch(partitioned.batched.map { rows ->
+        def entries = rows.collect { meta, seq, name ->
+            [producer_meta: meta, sequence: seq.toString(), sequence_name: name.toString()]
+        }
+        tuple(entries, preparedMsaArg)
+    })
+    def batch_typed_cifs = OpenDDEPredictBatch.out.batch_entries_out.flatMap { batch_entries, entries_root ->
+        (0..<batch_entries.size()).collect { idx ->
+            def entry = batch_entries[idx]
+            def entryDir = entries_root.resolve("entry_${idx}")
+            def manifestPath = entryDir.resolve('producer_candidates.json')
+            def cifs = collectRegularFilesWithSuffix(entryDir.resolve('predictions'), ['.cif'])
+            tuple(entry.producer_meta, manifestPath, cifs)
+        }
+    }
+    typed_cifs = OpenDDEPredict.out.typed_cifs.mix(batch_typed_cifs)
+
+    emit:
+    typed_cifs = typed_cifs
+}
+
+
+workflow ESMFold2MSADispatch {
+    take:
+    contract_inputs
+
+    main:
+    def esmfold2GpuCount = ((params.get('esmfold2_gpu_count', 1) ?: 1) as Integer)
+    def canBatch = useColabfoldCudaForESMFold2(params) && esmfold2GpuCount <= 1
+    def partitioned = contract_inputs.collect(flat: false).branch { rows ->
+        batched: canBatch && rows.size() > 1 &&
+            rows.collect { it[1].esmf_sequence_name.toString() }.toSet().size() == rows.size() &&
+            !rows.any { row -> row[2].any { s -> s.toString().toLowerCase().endsWith('.sto') || s.toString().toLowerCase().endsWith('.stockholm') } }
+        single: true
+    }
+    ESMFold2MSAPredict(partitioned.single.flatMap { it })
+    ESMFold2MSAPredictBatch(partitioned.batched.map { rows ->
+        def entries = []
+        def allSources = []
+        def allFiles = []
+        def seenSources = [] as Set
+        rows.each { meta, request, sources, files ->
+            entries << [producer_meta: meta, request: request]
+            def fileList = files instanceof Collection ? files as List : (files ? [files] : [])
+            sources.eachWithIndex { src, i ->
+                if (seenSources.add(src)) {
+                    allSources << src
+                    allFiles << fileList[i]
+                }
+            }
+        }
+        tuple(entries, allSources, allFiles)
+    })
+    def batch_typed_cifs = ESMFold2MSAPredictBatch.out.batch_results_out.flatMap { batch_entries, results_root ->
+        batch_entries.collect { entry ->
+            def seqName = entry.request.esmf_sequence_name.toString()
+            def outDir = results_root.resolve(seqName).resolve('esmfold2_results')
+            def structs = collectRegularFilesWithSuffix(outDir, ['.cif', '.pdb'])
+            tuple(entry.producer_meta, structs)
+        }
+    }
+    typed_cifs = ESMFold2MSAPredict.out.typed_cifs.mix(batch_typed_cifs)
+
+    emit:
+    typed_cifs = typed_cifs
+}
+
+
+workflow ESMFold2SequenceDispatch {
+    take:
+    typed_inputs
+
+    main:
+    def esmfold2GpuCount = ((params.get('esmfold2_gpu_count', 1) ?: 1) as Integer)
+    def canBatch = useColabfoldCudaForESMFold2(params) && esmfold2GpuCount <= 1
+    def partitioned = typed_inputs.collect(flat: false).branch { rows ->
+        batched: canBatch && rows.size() > 1 && rows.collect { it[2].toString() }.toSet().size() == rows.size()
+        single: true
+    }
+    ESMFold2Predict(partitioned.single.flatMap { it })
+    ESMFold2PredictBatch(partitioned.batched.map { rows ->
+        rows.collect { meta, seq, name ->
+            [producer_meta: meta, sequence: seq.toString(), sequence_name: name.toString()]
+        }
+    })
+    def batch_typed_cifs = ESMFold2PredictBatch.out.batch_results_out.flatMap { batch_entries, results_root ->
+        batch_entries.collect { entry ->
+            def seqName = entry.sequence_name.toString()
+            def outDir = results_root.resolve(seqName).resolve('esmfold2_results')
+            def structs = collectRegularFilesWithSuffix(outDir, ['.cif', '.pdb'])
+            tuple(entry.producer_meta, structs)
+        }
+    }
+    typed_cifs = ESMFold2Predict.out.typed_cifs.mix(batch_typed_cifs)
+
+    emit:
+    typed_cifs = typed_cifs
+}
+
+
+workflow BoltzComplexDispatch {
+    take:
+    prepared_ch
+
+    main:
+    def boltzGpuCount = ((params.get('boltz_gpu_count', 1) ?: 1) as Integer)
+    def geometryMode = params.boltz_target_geometry_mode ?: (params.boltz_anchor_target ? 'conditioned' : 'flexible')
+    def canBatch = useColabfoldCudaForBoltz2(params) && boltzGpuCount <= 1 && geometryMode == 'flexible'
+    def partitioned = prepared_ch.collect(flat: false).branch { rows ->
+        batched: canBatch && rows.size() > 1 && rows.collect { it[0].toString() }.toSet().size() == rows.size()
+        single: true
+    }
+    BoltzFromComplex(partitioned.single.flatMap { it })
+    BoltzFromComplexBatchTask(partitioned.batched.map { rows ->
+        def entries = rows.collect { complex_name, complex_yaml, msa_dir ->
+            [
+                complex_name: complex_name.toString(),
+                binding_b64: boltzTaskBindingBase64(complex_name, 'BoltzFromComplex'),
+            ]
+        }
+        def yamls = rows.collect { it[1] }
+        def msaDirs = rows.collect { it[2] }
+        tuple(entries, yamls, msaDirs)
+    })
+    def batch_canonical_pdbs = BoltzFromComplexBatchTask.out.batch_entries_out.flatMap { batch_entries, sci_root ->
+        batch_entries.collect { entry ->
+            def cname = entry.complex_name.toString()
+            def entryRoot = sci_root.resolve(cname)
+            def manifestPath = entryRoot.resolve('producer_candidates.json')
+            def pdbs = collectRegularFilesWithSuffix(entryRoot.resolve('predictions'), ['.pdb'])
+            tuple(cname, manifestPath, pdbs)
+        }
+    }
+    canonical_pdbs = BoltzFromComplex.out.canonical_pdbs.mix(batch_canonical_pdbs)
+
+    emit:
+    canonical_pdbs = canonical_pdbs
+}
+
+
+workflow ProtenixComplexDispatch {
+    take:
+    protenix_json_ch
+
+    main:
+    def protenixGpuCount = ((params.get('protenix_gpu_count', 1) ?: 1) as Integer)
+    def canBatch = useColabfoldCudaForProtenix(params) && protenixGpuCount <= 1 && !protenixComplexFinalizesGeometry(params)
+    def partitioned = protenix_json_ch.collect(flat: false).branch { rows ->
+        batched: canBatch && rows.size() > 1 && hasDistinctComplexTaskNames(rows)
+        single: true
+    }
+    ProtenixFromComplex(partitioned.single.flatMap { it })
+    ProtenixFromComplexBatch(partitioned.batched.map { rows ->
+        def samples = rows.collect { it[0] }
+        def jsons = rows.collect { it[1] }
+        def preparedMsa = rows[0][2]
+        tuple(samples, jsons, preparedMsa)
+    })
+    def batch_canonical = ProtenixFromComplexBatch.out.batch_entries_out.flatMap { batch_samples, entries_root ->
+        (0..<batch_samples.size()).collect { idx ->
+            def entryDir = entries_root.resolve("entry_${idx}")
+            def manifestPath = entryDir.resolve('producer_candidates.json')
+            def cifs = collectRegularFilesWithSuffix(entryDir.resolve('predictions'), ['.cif'])
+            tuple(batch_samples[idx], manifestPath, cifs)
+        }
+    }
+    canonical_structures = ProtenixFromComplex.out.canonical_structures.mix(batch_canonical)
+
+    emit:
+    canonical_structures = canonical_structures
+}
+
+
+workflow OpenDDEComplexDispatch {
+    take:
+    opendde_json_ch
+
+    main:
+    def canBatch = useColabfoldCudaForOpenDDE(params)
+    def partitioned = opendde_json_ch.collect(flat: false).branch { rows ->
+        batched: canBatch && rows.size() > 1 && hasDistinctComplexTaskNames(rows)
+        single: true
+    }
+    OpenDDEFromComplex(partitioned.single.flatMap { it })
+    OpenDDEFromComplexBatch(partitioned.batched.map { rows ->
+        def samples = rows.collect { it[0] }
+        def jsons = rows.collect { it[1] }
+        def preparedMsa = rows[0][2]
+        tuple(samples, jsons, preparedMsa)
+    })
+    def batch_canonical = OpenDDEFromComplexBatch.out.batch_entries_out.flatMap { batch_samples, entries_root ->
+        (0..<batch_samples.size()).collect { idx ->
+            def entryDir = entries_root.resolve("entry_${idx}")
+            def manifestPath = entryDir.resolve('producer_candidates.json')
+            def cifs = collectRegularFilesWithSuffix(entryDir.resolve('predictions'), ['.cif'])
+            tuple(batch_samples[idx], manifestPath, cifs)
+        }
+    }
+    canonical_structures = OpenDDEFromComplex.out.canonical_structures.mix(batch_canonical)
+
+    emit:
+    canonical_structures = canonical_structures
+}
+
+
 // Workflow for structure prediction from sequence
 workflow structure_prediction_wf {
     take:
@@ -1965,11 +2774,9 @@ workflow structure_prediction_wf {
 
             if (pred_method == 'protenix' || pred_method == 'boltz_protenix') {
                 // Protenix takes [sequence, name] and handles MSA internally via protenix prep
-                ProtenixPredict(typed_inputs.map { meta, seq, name ->
-                    tuple(meta, seq, name, params.protenix_prepared_msa_dir ? file(params.protenix_prepared_msa_dir, checkIfExists: true) : [])
-                })
+                ProtenixSequenceDispatch(typed_inputs)
                 protenix_canonical_outputs = canonicalProducerOutputs(
-                    ProtenixPredict.out.typed_cifs, 'protenix'
+                    ProtenixSequenceDispatch.out.typed_cifs, 'protenix'
                 )
                 structures = structures.mix(
                     protenix_canonical_outputs.map { producer_meta, predicted -> predicted }
@@ -1993,11 +2800,9 @@ workflow structure_prediction_wf {
 
 
             if (pred_method == 'protenix' || pred_method == 'boltz_protenix') {
-                ProtenixPredict(typed_inputs.map { meta, seq, name ->
-                    tuple(meta, seq, name, params.protenix_prepared_msa_dir ? file(params.protenix_prepared_msa_dir, checkIfExists: true) : [])
-                })
+                ProtenixSequenceDispatch(typed_inputs)
                 protenix_canonical_outputs = canonicalProducerOutputs(
-                    ProtenixPredict.out.typed_cifs, 'protenix'
+                    ProtenixSequenceDispatch.out.typed_cifs, 'protenix'
                 )
                 structures = structures.mix(
                     protenix_canonical_outputs.map { producer_meta, predicted -> predicted }
@@ -2017,11 +2822,9 @@ workflow structure_prediction_wf {
 
         if (pred_method == 'protenix' || pred_method == 'boltz_protenix') {
             // Protenix handles its own MSA via built-in protenix prep or ESM
-            ProtenixPredict(typed_inputs.map { meta, seq, name ->
-                    tuple(meta, seq, name, params.protenix_prepared_msa_dir ? file(params.protenix_prepared_msa_dir, checkIfExists: true) : [])
-                })
+            ProtenixSequenceDispatch(typed_inputs)
             protenix_canonical_outputs = canonicalProducerOutputs(
-                ProtenixPredict.out.typed_cifs, 'protenix'
+                ProtenixSequenceDispatch.out.typed_cifs, 'protenix'
             )
             structures = structures.mix(
                 protenix_canonical_outputs.map { producer_meta, predicted -> predicted }
@@ -2032,11 +2835,9 @@ workflow structure_prediction_wf {
 
         if (pred_method == 'opendde') {
             // OpenDDE v2 consumes controller-prepared Neurosnap/ColabFold MSAs
-            OpenDDEPredict(typed_inputs.map { meta, seq, name ->
-                    tuple(meta, seq, name, params.opendde_prepared_msa_dir ? file(params.opendde_prepared_msa_dir, checkIfExists: true) : [])
-                })
+            OpenDDESequenceDispatch(typed_inputs)
             opendde_canonical_outputs = canonicalProducerOutputs(
-                OpenDDEPredict.out.typed_cifs, 'opendde'
+                OpenDDESequenceDispatch.out.typed_cifs, 'opendde'
             )
             structures = structures.mix(
                 opendde_canonical_outputs.map { producer_meta, predicted -> predicted }
@@ -2050,11 +2851,11 @@ workflow structure_prediction_wf {
             if (params.containsKey('core_protein_scientific_contract') || params.sequence_batch_json_path) {
                 def esmSettings = new LinkedHashMap(params)
                 if (params.sequence_batch_json_path) esmSettings.core_protein_scientific_contract = 1
-                ESMFold2MSAPredict(esmfold2ContractInputs(typed_inputs, esmSettings))
-                esmfold2_outputs = ESMFold2MSAPredict.out.typed_cifs
+                ESMFold2MSADispatch(esmfold2ContractInputs(typed_inputs, esmSettings))
+                esmfold2_outputs = ESMFold2MSADispatch.out.typed_cifs
             } else {
-                ESMFold2Predict(typed_inputs)
-                esmfold2_outputs = ESMFold2Predict.out.typed_cifs
+                ESMFold2SequenceDispatch(typed_inputs)
+                esmfold2_outputs = ESMFold2SequenceDispatch.out.typed_cifs
             }
             esmfold2_canonical_outputs = canonicalProducerOutputs(
                 esmfold2_outputs, 'esmfold2'
@@ -2110,9 +2911,9 @@ workflow complex_prediction_wf {
         PrepProtenixComplex(input_ch.map { name, complexJson, msaFile ->
             tuple(name, complexJson, msaFile, params.protenix_prepared_msa_dir ? file(params.protenix_prepared_msa_dir, checkIfExists: true) : [])
         })
-        ProtenixFromComplex(PrepProtenixComplex.out.protenix_json)
+        ProtenixComplexDispatch(PrepProtenixComplex.out.protenix_json)
         canonical_candidates = complexCanonicalProducerOutputs(
-            ProtenixFromComplex.out.canonical_structures, 'protenix'
+            ProtenixComplexDispatch.out.canonical_structures, 'protenix'
         )
         structures = canonical_candidates.map { producer_meta, predicted -> predicted }
     }
@@ -2121,29 +2922,29 @@ workflow complex_prediction_wf {
         PrepOpenDDEComplex(input_ch.map { name, complexJson, msaFile ->
             tuple(name, complexJson, msaFile, params.opendde_prepared_msa_dir ? file(params.opendde_prepared_msa_dir, checkIfExists: true) : [])
         })
-        OpenDDEFromComplex(PrepOpenDDEComplex.out.opendde_json)
+        OpenDDEComplexDispatch(PrepOpenDDEComplex.out.opendde_json)
         canonical_candidates = complexCanonicalProducerOutputs(
-            OpenDDEFromComplex.out.canonical_structures, 'opendde'
+            OpenDDEComplexDispatch.out.canonical_structures, 'opendde'
         )
         structures = canonical_candidates.map { producer_meta, predicted -> predicted }
     }
     else if (pred_method == 'boltz_protenix') {
         // Run both Boltz + Protenix in parallel without collapsing producer identity.
         PrepareComplexWithMSA(boltz_inputs)
-        BoltzFromComplex(PrepareComplexWithMSA.out.prepared)
+        BoltzComplexDispatch(PrepareComplexWithMSA.out.prepared)
 
 
         PrepProtenixComplex(input_ch.map { name, complexJson, msaFile ->
             tuple(name, complexJson, msaFile, params.protenix_prepared_msa_dir ? file(params.protenix_prepared_msa_dir, checkIfExists: true) : [])
         })
-        ProtenixFromComplex(PrepProtenixComplex.out.protenix_json)
+        ProtenixComplexDispatch(PrepProtenixComplex.out.protenix_json)
 
 
         boltz_candidates = complexCanonicalProducerOutputs(
-            BoltzFromComplex.out.canonical_pdbs
+            BoltzComplexDispatch.out.canonical_pdbs
         )
         protenix_candidates = complexCanonicalProducerOutputs(
-            ProtenixFromComplex.out.canonical_structures, 'protenix'
+            ProtenixComplexDispatch.out.canonical_structures, 'protenix'
         )
         canonical_candidates = boltz_candidates.mix(protenix_candidates)
         structures = canonical_candidates.map { producer_meta, predicted -> predicted }
@@ -2151,9 +2952,9 @@ workflow complex_prediction_wf {
     else {
         // Default: Boltz-2 complex prediction.
         PrepareComplexWithMSA(boltz_inputs)
-        BoltzFromComplex(PrepareComplexWithMSA.out.prepared)
+        BoltzComplexDispatch(PrepareComplexWithMSA.out.prepared)
         canonical_candidates = complexCanonicalProducerOutputs(
-            BoltzFromComplex.out.canonical_pdbs
+            BoltzComplexDispatch.out.canonical_pdbs
         )
         structures = canonical_candidates.map { producer_meta, predicted -> predicted }
     }

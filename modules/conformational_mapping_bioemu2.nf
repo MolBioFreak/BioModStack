@@ -13,7 +13,9 @@ process PrepareBioEmu2Execution {
     script:
     def image_store = params.runtime_image_store ?: System.getenv('BMS_RUNTIME_IMAGE_STORE') ?: "${params.container_dir}/.image-store"
     def msa_cache_arg = params.msa_cache_dir ? "--msa-cache-dir '${params.msa_cache_dir}'" : ''
-    if (!params.use_colabfold_cuda) {
+    def cfRaw = (params.containsKey('use_colabfold_cuda_bioemu2') && params.use_colabfold_cuda_bioemu2 != null) ? params.use_colabfold_cuda_bioemu2 : params.use_colabfold_cuda
+    def useCfBioemu2 = (cfRaw == true || cfRaw?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on'])
+    if (!useCfBioemu2) {
         def image_path = params.bioemu2_container_path ?: (System.getenv('BMS_SELECTED_IMAGE_BIOEMU2_SIF') ?: "${params.container_dir}/bioemu2.sif")
         return """
     #!/bin/bash
@@ -172,7 +174,9 @@ process CanonicalBioEmu2Ensemble {
     path 'canonical_bioemu2/cm_ensemble_v1.json', emit: ensemble_manifest
 
     script:
-    if (!params.use_colabfold_cuda) {
+    def cfRaw = (params.containsKey('use_colabfold_cuda_bioemu2') && params.use_colabfold_cuda_bioemu2 != null) ? params.use_colabfold_cuda_bioemu2 : params.use_colabfold_cuda
+    def useCfBioemu2 = (cfRaw == true || cfRaw?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on'])
+    if (!useCfBioemu2) {
         return """
     #!/bin/bash
     set -euo pipefail

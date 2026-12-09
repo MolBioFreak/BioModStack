@@ -2489,9 +2489,23 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
 
                 // Preserve effective predictor settings instead of maintaining
                 // divergent child-only whitelists or replacing falsey values.
+                // Forward explicit runtime_backend / use_colabfold_cuda_* overrides cleanly
+                // without turning nextflow.config's default use_colabfold_cuda=false into an opt-out.
+                def cf_override_params = [:]
+                if (params.containsKey('runtime_backend') && params.runtime_backend) {
+                    cf_override_params['runtime_backend'] = params.runtime_backend.toString().trim().toLowerCase()
+                }
+                ['use_colabfold_cuda_boltz2', 'use_colabfold_cuda_protenix', 'use_colabfold_cuda_opendde', 'use_colabfold_cuda_esmfold2'].each { cfKey ->
+                    if (params.containsKey(cfKey) && params[cfKey] != null) {
+                        cf_override_params[cfKey] = params[cfKey]
+                    }
+                }
+                if (params.containsKey('use_colabfold_cuda') && (params.use_colabfold_cuda == true || params.use_colabfold_cuda?.toString()?.trim()?.equalsIgnoreCase('true'))) {
+                    cf_override_params['use_colabfold_cuda'] = true
+                }
                 def child_params = groovy.json.JsonOutput.toJson(params.findAll { key, value ->
                     ['protenix_', 'opendde_', 'boltz_', 'esmfold2_', 'esmf_'].any { prefix -> key.toString().startsWith(prefix) }
-                } + [
+                } + cf_override_params + [
                     epitope_residues: params.epitope_residues,
                     structure_validator: structure_validator,
                     target_pdb: params.target_pdb,

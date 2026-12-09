@@ -3313,30 +3313,35 @@ async def launch_nextflow_job(
 
         try:
             from paths import get_container_dir, get_weights_root
-            from services.colabfold_cuda_policy import (
-                resolve_colabfold_cuda_container,
-                should_use_colabfold_cuda,
+            from services.colabfold_cuda_policy import resolve_workflow_colabfold_cuda_flags
+            _cf_res = resolve_workflow_colabfold_cuda_flags(
+                model_id,
+                launch_params,
+                mode=mode,
+                container_root=get_container_dir(),
+                weights_root=get_weights_root(),
+                require_installed=True,
             )
-            if launch_params.get('use_colabfold_cuda') is not False:
-                _cf_ok, _cf_reasons = should_use_colabfold_cuda(
+            if _cf_res['params_updates']:
+                launch_params = {**launch_params, **_cf_res['params_updates']}
+            if _cf_res['active_models']:
+                logger.info(
+                    '[COLABFOLD-CUDA] Job %s (%s) routed models [%s] to untouched colabfold_cuda.sif fast path',
+                    job_id,
                     model_id,
-                    launch_params,
-                    mode=mode,
-                    container_root=get_container_dir(),
-                    weights_root=get_weights_root(),
-                    require_installed=True,
+                    ', '.join(_cf_res['active_models']),
                 )
-                if _cf_ok:
-                    _cf_sif = resolve_colabfold_cuda_container(get_container_dir())
-                    launch_params = {
-                        **launch_params,
-                        'use_colabfold_cuda': True,
-                        'colabfold_cuda_container_path': str(_cf_sif),
-                        'colabfold_cuda_weights': str(Path(get_weights_root()) / 'colabfold_cuda'),
-                    }
-                    logger.info('[COLABFOLD-CUDA] Job %s (%s) routed to untouched colabfold_cuda.sif fast path', job_id, model_id)
-                elif _cf_reasons and not any(r.startswith('model_not_in_colabfold_cuda_scope:') for r in _cf_reasons):
-                    logger.info('[COLABFOLD-CUDA] Job %s (%s) falling back to PyTorch SIF: %s', job_id, model_id, ', '.join(_cf_reasons))
+            if _cf_res['fallback_reasons_by_model']:
+                _cf_fb_summary = '; '.join(
+                    f"{_m}: {', '.join(_rs)}"
+                    for _m, _rs in _cf_res['fallback_reasons_by_model'].items()
+                )
+                logger.info(
+                    '[COLABFOLD-CUDA] Job %s (%s) PyTorch fallback(s): %s',
+                    job_id,
+                    model_id,
+                    _cf_fb_summary,
+                )
             # Native input construction precedes MSA preparation. Reuse this
             # exact invocation afterwards; complex/batch science is not rebuilt
             # by a separate controller parser or compiled twice.
@@ -4259,28 +4264,18 @@ def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: b
     # would change its legacy scientific transport flags.
     requested_json = canonical_bytes(dict(job.params or {}) if requested is None else requested)
     prepared = workflow_params(job, params)
-    if prepared.get('use_colabfold_cuda') is not False:
-        from paths import get_container_dir, get_weights_root
-        from services.colabfold_cuda_policy import (
-            resolve_colabfold_cuda_container,
-            should_use_colabfold_cuda,
-        )
-        _cf_ok, _cf_reasons = should_use_colabfold_cuda(
-            job.model_id,
-            prepared,
-            mode=job.mode,
-            container_root=get_container_dir(),
-            weights_root=get_weights_root(),
-            require_installed=True,
-        )
-        if _cf_ok:
-            _cf_sif = resolve_colabfold_cuda_container(get_container_dir())
-            prepared = {
-                **prepared,
-                'use_colabfold_cuda': True,
-                'colabfold_cuda_container_path': str(_cf_sif),
-                'colabfold_cuda_weights': str(Path(get_weights_root()) / 'colabfold_cuda'),
-            }
+    from paths import get_container_dir, get_weights_root
+    from services.colabfold_cuda_policy import resolve_workflow_colabfold_cuda_flags
+    _cf_res = resolve_workflow_colabfold_cuda_flags(
+        job.model_id,
+        prepared,
+        mode=job.mode,
+        container_root=get_container_dir(),
+        weights_root=get_weights_root(),
+        require_installed=True,
+    )
+    if _cf_res['params_updates']:
+        prepared = {**prepared, **_cf_res['params_updates']}
     if job.model_id == 'nanopore':
         from services.ont_ngs_contract import replay_expected_plasmid_size
         prepared = replay_expected_plasmid_size(prepared, job.provenance, mode=job.mode)
@@ -5339,7 +5334,11 @@ def _compile_conformational_mapping_invocation(
         "resume_work_dir", "run_frustratometer",
         "pytorch_frustratometer_container_path",
         "bioemu2_container_path", "bioemu2_weights",
+        "runtime_backend",
         "use_colabfold_cuda", "colabfold_cuda_container_path", "colabfold_cuda_weights",
+        "use_colabfold_cuda_protenix", "use_colabfold_cuda_boltz2",
+        "use_colabfold_cuda_opendde", "use_colabfold_cuda_esmfold2",
+        "use_colabfold_cuda_bioemu2", "use_colabfold_cuda_rfd4_proteina",
         *msa_params,
     })
     if unknown:
@@ -5422,7 +5421,26 @@ def _compile_conformational_mapping_invocation(
     if not _preview_only:
         command.extend(["--gpu_id", str(normalized_gpu_id)])
         native_parameters.update(gpu_id=normalized_gpu_id)
-    _cm_use_cf = params.get('use_colabfold_cuda') is True
+    from services.colabfold_cuda_policy import COLABFOLD_CUDA_MODEL_FLAG_KEYS, is_colabfold_cuda_enabled_for
+    _cm_backend_name = str(cm_request.get('backend') or '').strip().lower()
+    _cm_cf_model = (
+        'bioemu2' if 'bioemu' in _cm_backend_name else (
+            'opendde' if 'opendde' in _cm_backend_name else (
+                'protenix' if 'protenix' in _cm_backend_name else None
+            )
+        )
+    )
+    _cm_use_cf = bool(_cm_cf_model and is_colabfold_cuda_enabled_for(_cm_cf_model, params))
+    for _cf_flag_key in COLABFOLD_CUDA_MODEL_FLAG_KEYS.values():
+        if _cf_flag_key in params and params[_cf_flag_key] is not None:
+            _raw_cf_val = params[_cf_flag_key]
+            _bool_cf_val = (
+                _raw_cf_val
+                if isinstance(_raw_cf_val, bool)
+                else str(_raw_cf_val).strip().lower() in ('1', 'true', 'yes', 'on')
+            )
+            native_parameters[_cf_flag_key] = _bool_cf_val
+            command.extend([f'--{_cf_flag_key}', 'true' if _bool_cf_val else 'false'])
     if _cm_use_cf:
         native_parameters['use_colabfold_cuda'] = True
         command.extend(['--use_colabfold_cuda', 'true'])
@@ -6178,10 +6196,19 @@ def _apply_model_specific_nextflow_params(
                    'esmfold2_validation_variant', 'esmf_model_id_or_path',
                    'esmfold2_validation_num_loops', 'esmfold2_validation_num_sampling_steps',
                    'esmfold2_validation_num_diffusion_samples', 'esmf_seed')
+        optional_runtime = (
+            'runtime_backend',
+            'use_colabfold_cuda',
+            'use_colabfold_cuda_esmfold2',
+            'colabfold_cuda_container_path',
+            'colabfold_cuda_weights',
+            'esmfold2_gpu_count',
+            'gpu_ids',
+        )
         missing = [key for key in allowed[:-1] if key not in params]
         if missing:
             raise ValueError('Selected blind pose missing ' + ', '.join(missing))
-        params = {key: params[key] for key in allowed if key in params}
+        params = {key: params[key] for key in (*allowed, *optional_runtime) if key in params}
     elif model_id == 'esmfold2' and mode != 'blind_pose':
         if 'core_protein_scientific_contract' in params:
             # Validate typed values before stringifying them into Nextflow flags.
@@ -6836,7 +6863,8 @@ def compile_nextflow_invocation(
         effective_profile = 'workstation_ryzen7960x'
         from paths import default_weight_location
         if selected_generator == 'rfd4_proteina':
-            if params.get('use_colabfold_cuda') is not True:
+            from services.colabfold_cuda_policy import is_colabfold_cuda_enabled_for
+            if not is_colabfold_cuda_enabled_for('rfd4_proteina', params):
                 params.setdefault('rfd4_proteina_bundle', str(default_weight_location('rfd4-proteina', params.get('weights_root'))))
         else:
             params.setdefault('complexa_weights_dir', str(default_weight_location('complexa', params.get('weights_root'))))
@@ -7379,7 +7407,14 @@ def compile_nextflow_invocation(
         'boltz_gpu_count': 'boltz_gpu_count',
         'esmfold2_gpu_count': 'esmfold2_gpu_count',
         'gpu_ids': 'gpu_ids',
+        'runtime_backend': 'runtime_backend',
         'use_colabfold_cuda': 'use_colabfold_cuda',
+        'use_colabfold_cuda_protenix': 'use_colabfold_cuda_protenix',
+        'use_colabfold_cuda_boltz2': 'use_colabfold_cuda_boltz2',
+        'use_colabfold_cuda_opendde': 'use_colabfold_cuda_opendde',
+        'use_colabfold_cuda_esmfold2': 'use_colabfold_cuda_esmfold2',
+        'use_colabfold_cuda_bioemu2': 'use_colabfold_cuda_bioemu2',
+        'use_colabfold_cuda_rfd4_proteina': 'use_colabfold_cuda_rfd4_proteina',
         'colabfold_cuda_container_path': 'colabfold_cuda_container_path',
         'colabfold_cuda_weights': 'colabfold_cuda_weights',
         'opendde_weights': 'opendde_weights',

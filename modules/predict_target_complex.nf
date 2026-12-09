@@ -38,6 +38,13 @@ process PredictTargetComplex {
     script:
     def dna_arg = dna_seq ? "--dna-seq '${dna_seq}'" : ""
     def msa_arg = params.target_msa_path ? "--msa-path '${params.target_msa_path}'" : (params.target_use_msa ? "--use-msa" : "")
+    def cfRawFlag = (params.containsKey('use_colabfold_cuda_boltz2') && params.use_colabfold_cuda_boltz2 != null)
+        ? params.use_colabfold_cuda_boltz2
+        : params.use_colabfold_cuda
+    def useColabfoldCuda = (cfRawFlag == true || cfRawFlag?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on'])
+    def boltzGpuCount = (params.get('boltz_gpu_count') ?: 1) as Integer
+    def recyclingSteps = (params.target_complex_recycling != null ? params.target_complex_recycling : 3)
+    def samplingSteps = (params.target_complex_sampling != null ? params.target_complex_sampling : 50)
     
     """
     set -euo pipefail
@@ -74,16 +81,32 @@ process PredictTargetComplex {
     export TRITON_CACHE_DIR="\${TRITON_CACHE_DIR:-\$PWD/tmp/triton}"
     
     # Run Boltz-2 prediction
-    python3 ${params.code_root}/scripts/run_boltz_wrapper.py predict \\
-        ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
-        complex.yaml \\
-        --output_format pdb \\
-        --recycling_steps ${(params.target_complex_recycling != null ? params.target_complex_recycling : 3)} \\
-        --sampling_steps ${(params.target_complex_sampling != null ? params.target_complex_sampling : 50)} \\
-        --diffusion_samples 1 \\
-        ${params.boltz_max_parallel_samples != null ? '--max_parallel_samples ' + params.boltz_max_parallel_samples : ''} \\
-        --cache /boltzcache \\
-        2>&1 | tee -a predict_complex.log
+    if [ "${useColabfoldCuda}" = "true" ]; then
+        echo "[PredictTargetComplex] Running via colabfold-cuda Boltz-2 adapter (gpus=${boltzGpuCount})..." | tee -a predict_complex.log
+        python3 ${params.code_root}/scripts/run_cf_boltz2_adapter.py \\
+            --yaml complex.yaml \\
+            --output-dir boltz_results_complex/predictions \\
+            --output_format pdb \\
+            --recycling_steps ${recyclingSteps} \\
+            --sampling_steps ${samplingSteps} \\
+            --diffusion_samples 1 \\
+            ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
+            --gpu-count ${boltzGpuCount} \\
+            --bundle /cf_weights/af3am-boltz2 \\
+            --ccd /protenix_weights/common/components.cif \\
+            2>&1 | tee -a predict_complex.log
+    else
+        python3 ${params.code_root}/scripts/run_boltz_wrapper.py predict \\
+            ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
+            complex.yaml \\
+            --output_format pdb \\
+            --recycling_steps ${recyclingSteps} \\
+            --sampling_steps ${samplingSteps} \\
+            --diffusion_samples 1 \\
+            ${params.boltz_max_parallel_samples != null ? '--max_parallel_samples ' + params.boltz_max_parallel_samples : ''} \\
+            --cache /boltzcache \\
+            2>&1 | tee -a predict_complex.log
+    fi
     
     # Extract output files
     if [ -f boltz_results_complex/predictions/complex/complex_model_0.pdb ]; then
@@ -97,6 +120,8 @@ process PredictTargetComplex {
     # Extract confidence JSON
     if [ -f boltz_results_complex/predictions/complex/confidence_complex_model_0.json ]; then
         mv boltz_results_complex/predictions/complex/confidence_complex_model_0.json confidence.json
+    elif [ -f boltz_results_complex/predictions/complex/complex_model_0_summary_confidences.json ]; then
+        cp boltz_results_complex/predictions/complex/complex_model_0_summary_confidences.json confidence.json
     else
         echo "{}" > confidence.json
     fi

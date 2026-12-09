@@ -12,7 +12,6 @@ process BinderBlindPoseESMFold2 {
     label 'gpu'
     stageInMode 'symlink'
     publishDir "${params.out_dir}", mode: "${binderblindposePublishMode(workflow.workDir, params.out_dir)}", pattern: 'blind_pose_results'
-    container "${params.container_dir}/esmfold2.sif"
 
     input:
     path selection_manifest
@@ -30,6 +29,14 @@ process BinderBlindPoseESMFold2 {
     def steps = params.esmfold2_validation_num_sampling_steps ?: params.esmf_num_sampling_steps ?: 25
     def samples = params.esmfold2_validation_num_diffusion_samples ?: params.esmf_num_diffusion_samples ?: 1
     def seedArg = params.containsKey('esmf_seed') && params.esmf_seed != null ? "--seed ${params.esmf_seed}" : ''
+    def cfRawFlag = (params.containsKey('use_colabfold_cuda_esmfold2') && params.use_colabfold_cuda_esmfold2 != null)
+        ? params.use_colabfold_cuda_esmfold2
+        : params.use_colabfold_cuda
+    def useColabfoldCuda = (cfRawFlag == true || cfRawFlag?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on'])
+    def esmfold2GpuCount = (params.get('esmfold2_gpu_count') ?: 1) as Integer
+    def cfArgs = useColabfoldCuda
+        ? "--use-colabfold-cuda --cf-weights-dir /cf_weights --cf-ccd /protenix_weights/common/components.cif --gpu-count ${esmfold2GpuCount}"
+        : ''
     """
     set -euo pipefail
     mkdir -p staged_candidates
@@ -62,6 +69,6 @@ PY
         --num-loops ${loops} \\
         --num-sampling-steps ${steps} \\
         --num-diffusion-samples ${samples} \\
-        ${seedArg} --device cuda
+        ${seedArg} ${cfArgs} --device cuda
     """
 }
