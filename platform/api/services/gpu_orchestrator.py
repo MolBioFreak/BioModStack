@@ -3728,7 +3728,8 @@ class GPUOrchestrator:
                                 used = g_row.get("memory_used_mb") or 0
                                 max_free_mb = max(max_free_mb, max(0, int(tot) - int(used)))
                             if not max_free_mb:
-                                max_free_mb = int(caps.get("gpu_vram_mb") or 0)
+                                from services.remote_execution.contracts import effective_gpu_vram_mb
+                                max_free_mb = int(effective_gpu_vram_mb(caps) or 0)
                             affinity = 1 if _target_has_model_affinity(cand, job.model_id) else 0
                             active_count = pool_claim_counts.get(str(cand.id), 0)
                             gpu_saturated = 1 if active_count >= max(1, cand_gpu_count) else 0

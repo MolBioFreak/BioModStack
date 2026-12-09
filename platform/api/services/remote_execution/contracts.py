@@ -9,6 +9,51 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator, model_serializer
 from schemas import JobCreate
 
+def _positive_mb(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def measured_gpu_vram_mb(capabilities: Any) -> int | None:
+    """Largest single-GPU VRAM (MiB) measured by the worker readiness probe.
+
+    The probe stores nvidia-smi rows either as dicts with ``memory_total_mb`` or as
+    raw ``"index, uuid, name, memory.total"`` CSV strings; both are accepted.
+    """
+    if not isinstance(capabilities, dict):
+        return None
+    readiness = capabilities.get("readiness")
+    if not isinstance(readiness, dict):
+        return None
+    observed: list[int] = []
+    for gpu in readiness.get("gpus") or []:
+        if isinstance(gpu, dict):
+            mem = _positive_mb(gpu.get("memory_total_mb"))
+        elif isinstance(gpu, str):
+            cells = [cell.strip() for cell in gpu.split(",")]
+            mem = _positive_mb(cells[-1]) if len(cells) >= 4 else None
+        else:
+            mem = None
+        if mem is not None:
+            observed.append(mem)
+    if observed:
+        return max(observed)
+    return _positive_mb(readiness.get("gpu_vram_mb"))
+
+
+def effective_gpu_vram_mb(capabilities: Any) -> int | None:
+    """Measured VRAM when the worker has been probed, else the provider's catalog value."""
+    measured = measured_gpu_vram_mb(capabilities)
+    if measured is not None:
+        return measured
+    return _positive_mb(capabilities.get("gpu_vram_mb")) if isinstance(capabilities, dict) else None
+
+
 SHA256_PATTERN = r"^[0-9a-f]{64}$"
 ProviderName = Literal["vast", "colab", "gcp"]
 REGISTERED_PROVIDERS: tuple[str, ...] = ("vast", "colab", "gcp")

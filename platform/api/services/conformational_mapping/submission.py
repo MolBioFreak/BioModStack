@@ -1012,26 +1012,10 @@ def _parse_positive_int(value: Any) -> int | None:
 
 
 def _target_reported_gpu_vram_mb(target: Any) -> int | None:
-    """Return the target's reported single-GPU VRAM in MiB, or None if unobserved."""
-    capabilities = getattr(target, "capabilities", None)
-    if not isinstance(capabilities, Mapping):
-        return None
-    readiness = capabilities.get("readiness")
-    if isinstance(readiness, Mapping):
-        gpus = readiness.get("gpus")
-        if isinstance(gpus, list):
-            observed = [
-                mem
-                for gpu in gpus
-                if isinstance(gpu, Mapping)
-                and (mem := _parse_positive_int(gpu.get("memory_total_mb"))) is not None
-            ]
-            if observed:
-                return max(observed)
-        readiness_vram = _parse_positive_int(readiness.get("gpu_vram_mb"))
-        if readiness_vram is not None:
-            return readiness_vram
-    return _parse_positive_int(capabilities.get("gpu_vram_mb"))
+    """Return the target's single-GPU VRAM in MiB: probe-measured first, else provider catalog."""
+    from services.remote_execution.contracts import effective_gpu_vram_mb
+
+    return effective_gpu_vram_mb(getattr(target, "capabilities", None))
 
 
 def validate_cm_target_vram(

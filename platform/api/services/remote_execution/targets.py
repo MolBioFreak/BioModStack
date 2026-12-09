@@ -25,6 +25,7 @@ from services.gpu_orchestrator import extract_partition_policy
 from . import colab as colab_client
 from . import gcp as gcp_client
 from .contracts import (
+    measured_gpu_vram_mb,
     ColabAccountUsage,
     ColabCreateRuntimeRequest,
     ColabStopRuntimeRequest,
@@ -628,6 +629,11 @@ def _target_response(target: Any, *, details: bool = False) -> ExecutionTargetRe
                     if gcp_meta.get(key) is not None
                 }
                 if isinstance((gcp_meta := metadata.get("gcp")), dict)
+                else {}
+            ),
+            **(
+                {"gpu_vram_mb": measured}
+                if (measured := measured_gpu_vram_mb(target.capabilities)) is not None
                 else {}
             ),
             "scheduling": {
