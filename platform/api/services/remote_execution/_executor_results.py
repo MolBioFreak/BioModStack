@@ -4,15 +4,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import shutil
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import ExecutionTarget, Job
@@ -30,6 +31,9 @@ from .executor import (
 )
 from .targets import ExecutionTargetError
 from .transport import RemoteConnection, RemoteTransportError
+
+logger = logging.getLogger(__name__)
+RETAIN_INGESTED_ATTEMPTS_ENV = "BMS_REMOTE_RETAIN_INGESTED_ATTEMPTS"
 
 
 def _safe_result_path(root: Path, relative_path: str, *, allow_root: bool = False) -> Path:
@@ -751,6 +755,218 @@ def _record_native_resource_execution(job, status):
     job.params = params
     return True
 
+def _has_active_continuation(provenance: dict[str, Any], receipt: dict[str, Any]) -> bool:
+    for key in ("remote_checkpoint_operation", "component_md_resume", "component_retry"):
+        op = provenance.get(key)
+        if isinstance(op, dict) and str(op.get("state") or "").strip().lower() in {
+            "pending",
+            "requested",
+            "queued",
+            "uncertain",
+        }:
+            return True
+    lease_id = receipt.get("continuation_lease_id")
+    if lease_id:
+        terminal = receipt.get("terminal_status")
+        if not (
+            isinstance(terminal, dict)
+            and terminal.get("state") == "succeeded"
+            and terminal.get("exit_code") == 0
+            and terminal.get("quiescent") is True
+            and terminal.get("continuation_lease_id") == lease_id
+            and terminal.get("result_manifest_sha256") == receipt.get("result_manifest_sha256")
+        ):
+            return True
+    return False
+
+
+async def _maybe_prune_ingested_remote_attempt(
+    session: AsyncSession,
+    job: Job,
+) -> dict[str, Any] | None:
+    """Best-effort post-ingestion pruning of heavy remote attempt directories.
+
+    Strictly non-gating: never raises, retries, or alters committed Job status/remote_state.
+    """
+    try:
+        if os.environ.get(RETAIN_INGESTED_ATTEMPTS_ENV, "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            return None
+        if job is None:
+            return None
+        if (
+            job.status != JobStatus.COMPLETED.value
+            or job.queue_status != "completed"
+            or job.remote_state != "ingested"
+            or bool(job.awaiting_input)
+            or bool(getattr(job, "paused", False))
+        ):
+            return None
+        job_id = str(job.id)
+        if str(job.model_id or "").strip().lower() == "nanopore":
+            return None
+        execution_target_id = str(job.execution_target_id or "").strip()
+        remote_attempt_id = str(job.remote_attempt_id or "").strip()
+        if not execution_target_id or not remote_attempt_id:
+            return None
+        provenance = job.provenance if isinstance(job.provenance, dict) else {}
+        receipt = provenance.get("remote_execution_receipt")
+        if not isinstance(receipt, dict):
+            return None
+        if receipt.get("remote_attempt_pruned_at"):
+            return None
+        if _has_active_continuation(provenance, receipt):
+            return None
+
+        manifest_sha = str(receipt.get("result_manifest_sha256") or "").strip()
+        if not manifest_sha:
+            return None
+        received_sha = receipt.get("received_manifest_sha256")
+        if received_sha is not None and str(received_sha).strip() != manifest_sha:
+            return None
+
+        other_open = await session.execute(
+            select(Job.id)
+            .where(
+                Job.id != str(job.id),
+                Job.execution_target_id == execution_target_id,
+                Job.remote_attempt_id == remote_attempt_id,
+                or_(
+                    Job.status.notin_(("completed", "failed", "cancelled")),
+                    Job.awaiting_input.is_(True),
+                    and_(Job.status == "completed", Job.remote_state != "ingested"),
+                ),
+            )
+            .limit(1)
+        )
+        if other_open.scalar_one_or_none() is not None:
+            return None
+
+        target = await session.get(ExecutionTarget, execution_target_id, populate_existing=True)
+        if target is None or not target.active or str(target.state or "") != "ready":
+            return None
+
+        connection, attempt_dir = _exec._connection_for_attempt(target, job)
+        if (
+            session.in_transaction()
+            and not (session.new or session.dirty or session.deleted)
+        ):
+            await session.commit()
+        response = await _exec.run_remote(
+            connection,
+            _exec._worker_argv(
+                connection,
+                "prune-attempt",
+                attempt_dir,
+                "--attempt-id",
+                remote_attempt_id,
+                "--expected-manifest-sha256",
+                manifest_sha,
+            ),
+            timeout=30,
+        )
+        lines = [line for line in str(getattr(response, "stdout", "") or "").splitlines() if line.strip()]
+        if not lines:
+            logger.warning(
+                "Remote attempt prune returned empty output for Job %s attempt %s",
+                job_id,
+                remote_attempt_id,
+            )
+            return None
+        payload = json.loads(lines[-1])
+        if not isinstance(payload, dict):
+            logger.warning(
+                "Remote attempt prune returned non-object payload for Job %s attempt %s",
+                job_id,
+                remote_attempt_id,
+            )
+            return None
+        if payload.get("pruned") is True:
+            pruned_at = payload.get("pruned_at")
+            if not isinstance(pruned_at, str) or not pruned_at.strip():
+                pruned_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            raw_bytes = payload.get("reclaimed_bytes")
+            reclaimed_bytes = (
+                raw_bytes
+                if isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool) and raw_bytes >= 0
+                else 0
+            )
+            try:
+                current = await session.get(Job, job_id, populate_existing=True)
+                if (
+                    current is not None
+                    and current.status == JobStatus.COMPLETED.value
+                    and current.queue_status == "completed"
+                    and current.remote_state == "ingested"
+                    and str(current.remote_attempt_id or "") == remote_attempt_id
+                    and str(current.execution_target_id or "") == execution_target_id
+                ):
+                    current_provenance = dict(current.provenance or {})
+                    current_receipt = dict(current_provenance.get("remote_execution_receipt") or {})
+                    if not current_receipt.get("remote_attempt_pruned_at"):
+                        updated_receipt = dict(
+                            current_receipt,
+                            remote_attempt_pruned_at=pruned_at,
+                            remote_attempt_reclaimed_bytes=reclaimed_bytes,
+                        )
+                        updated_provenance = dict(
+                            current_provenance,
+                            remote_execution_receipt=updated_receipt,
+                        )
+                        res = await session.execute(
+                            update(Job)
+                            .where(
+                                Job.id == str(current.id),
+                                Job.status == JobStatus.COMPLETED.value,
+                                Job.queue_status == "completed",
+                                Job.remote_state == "ingested",
+                                Job.remote_attempt_id == remote_attempt_id,
+                                Job.execution_target_id == execution_target_id,
+                                Job.provenance == current.provenance,
+                            )
+                            .values(provenance=updated_provenance)
+                            .execution_options(synchronize_session=False)
+                        )
+                        if res.rowcount == 1:
+                            await session.commit()
+                            await session.refresh(current)
+                        else:
+                            await session.rollback()
+            except Exception as db_exc:
+                try:
+                    await session.rollback()
+                except Exception:
+                    pass
+                logger.warning(
+                    "Best-effort remote prune receipt persistence failed for Job %s attempt %s: %s",
+                    job_id,
+                    remote_attempt_id,
+                    db_exc,
+                )
+            return payload
+        if payload.get("already_pruned") is True:
+            return payload
+        logger.warning(
+            "Remote attempt prune skipped/refused for Job %s attempt %s: %s",
+            job_id,
+            remote_attempt_id,
+            payload.get("reason") or payload,
+        )
+        return payload
+    except Exception as exc:
+        logger.warning(
+            "Best-effort remote attempt prune failed for Job %s attempt %s: %s",
+            getattr(job, "id", None),
+            getattr(job, "remote_attempt_id", None),
+            exc,
+        )
+        return None
+
+
 async def _finalize_pulled_results(session, job, status, manifest, incoming):
     job_id = str(job.id)
     expected_attempt_id = str(job.remote_attempt_id)
@@ -869,6 +1085,7 @@ async def _finalize_pulled_results(session, job, status, manifest, incoming):
 
                 schedule_viewer_minimum_analyses_for_job(job_id)
                 await maybe_trigger_mutation_seed_refinement(job, session)
+            await _exec._maybe_prune_ingested_remote_attempt(session, job)
             return True
         if workflow_adapter.finalize_component_projection_after_complete and job.status == 'completed':
             from services.result_state_integrity import finalize_component_projection
@@ -892,4 +1109,5 @@ async def _finalize_pulled_results(session, job, status, manifest, incoming):
     await _exec._release_remote_target_lease(session, job)
     await session.commit()
     await _exec._recover_result_generation(session, job)
+    await _exec._maybe_prune_ingested_remote_attempt(session, job)
     return True

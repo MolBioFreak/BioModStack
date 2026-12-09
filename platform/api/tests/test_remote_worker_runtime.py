@@ -459,3 +459,370 @@ def test_bounded_template_initializes_verified_helper_offline(tmp_path):
     tampered["environment"]["BMS_CACHE_HELPER_SHA256"] = "0" * 64
     bad = subprocess.run(["bash"], input=tampered["onstart"], text=True, capture_output=True, env={**base_env, **tampered["environment"]})
     assert bad.returncode != 0 and "cache bootstrap hash mismatch" in bad.stderr and not tampered_root.exists()
+
+
+# --- 6. Worker fenced post-ingestion prune-attempt (R7) ---
+
+
+def _run_succeeded_worker_attempt(root: Path, attempt_id: str = "att-prune-1") -> tuple[Path, str]:
+    attempt_dir = root / "attempts" / attempt_id
+    source_bundle = attempt_dir / "bundle/source"
+    source = attempt_dir / "materialized/source"
+    inputs = attempt_dir / "bundle/inputs"
+    output = attempt_dir / "results"
+    source_bundle.mkdir(parents=True)
+    inputs.mkdir(parents=True)
+    source.mkdir(parents=True)
+    output.mkdir(parents=True)
+    archive = source_bundle / ".bms-source.tar"
+    with tarfile.open(archive, "w") as tar:
+        for rel in ("scripts/lib/portable_inputs.py", "scripts/lib/native_diagnostics.py"):
+            tar.add(REPO_ROOT / rel, arcname=rel)
+    with tarfile.open(archive) as tar:
+        tar.extractall(source, filter="data")
+    script = f"from pathlib import Path; Path({str(output / 'model.cif')!r}).write_bytes(b'data_model\\n' * 128)"
+    files = [
+        dict(
+            relative_path=str(archive.relative_to(attempt_dir / "bundle")),
+            sha256=worker.sha256_file(archive),
+            size_bytes=archive.stat().st_size,
+            mode=archive.stat().st_mode & 0o777,
+        )
+    ]
+    envelope = {
+        "schema": "bms.remote-execution.v1",
+        "job_id": "job-prune",
+        "attempt_id": attempt_id,
+        "source_revision": "a" * 40,
+        "source_tree": "b" * 40,
+        "source_archive_sha256": worker.sha256_file(archive),
+        "files": files,
+        "command": [sys.executable, "-c", script],
+        "working_directory": str(source),
+        "output_directory": str(output),
+        "environment": {},
+    }
+    worker.atomic_json(attempt_dir / worker.ENVELOPE_FILE, envelope)
+    (inputs / "execution-envelope.json").write_bytes((attempt_dir / worker.ENVELOPE_FILE).read_bytes())
+    worker.prepare(attempt_dir)
+    proc = subprocess.run(
+        [sys.executable, worker.__file__, "supervise", "--attempt-dir", str(attempt_dir)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    st = worker.status(attempt_dir)
+    assert st["state"] == "succeeded" and st["exit_code"] == 0 and st["quiescent"] is True
+    assert isinstance(st["result_manifest_sha256"], str) and len(st["result_manifest_sha256"]) == 64
+    return attempt_dir, st["result_manifest_sha256"]
+
+
+def _dir_regular_bytes(root: Path, seen: set[tuple[int, int]]) -> int:
+    total = 0
+    for dirpath, _, filenames in os.walk(root, followlinks=False):
+        for fname in filenames:
+            st = os.lstat(os.path.join(dirpath, fname))
+            if os.path.isfile(os.path.join(dirpath, fname)) and not os.path.islink(os.path.join(dirpath, fname)):
+                key = (st.st_dev, st.st_ino)
+                if key not in seen:
+                    seen.add(key)
+                    total += st.st_size
+    return total
+
+
+def test_prune_attempt_removes_heavy_dirs_retains_audit_and_is_idempotent(tmp_path):
+    attempt_dir, manifest_sha = _run_succeeded_worker_attempt(tmp_path / "worker", "att-prune-1")
+    external_cas = tmp_path / "cas-object.bin"
+    external_cas.write_bytes(b"C" * 4096)
+    external_cas.chmod(0o444)
+    external_escape = tmp_path / "outside-secret.txt"
+    external_escape.write_text("must survive symlink unlink")
+
+    # Populate all heavy target directories, including read-only 0400/0500 trees and CAS hardlink.
+    (attempt_dir / "work/00/task").mkdir(parents=True)
+    (attempt_dir / "work/00/task/scratch.bin").write_bytes(b"W" * 3000)
+    (attempt_dir / "pycache").mkdir()
+    (attempt_dir / "pycache/mod.pyc").write_bytes(b"P" * 512)
+    (attempt_dir / "apptainer-cache").mkdir()
+    (attempt_dir / "apptainer-cache/layer.bin").write_bytes(b"A" * 1024)
+    (attempt_dir / "msa-cache").mkdir()
+    (attempt_dir / "msa-cache/seq.a3m").write_bytes(b"M" * 768)
+    (attempt_dir / "data").mkdir()
+    (attempt_dir / "data/temp.dat").write_bytes(b"D" * 256)
+
+    ro_dir = attempt_dir / "materialized/readonly-tree"
+    ro_dir.mkdir(parents=True)
+    ro_file = ro_dir / "weights.bin"
+    ro_file.write_bytes(b"R" * 2048)
+    ro_file.chmod(0o400)
+    os.link(external_cas, ro_dir / "cas-hardlink.bin")
+    (ro_dir / "escape-link").symlink_to(external_escape)
+    ro_dir.chmod(0o500)
+
+    # Small audit/control files that MUST be retained.
+    (attempt_dir / "logs").mkdir()
+    (attempt_dir / "logs/stage.log").write_text("stage log retained")
+    (attempt_dir / "custom.log").write_text("custom log retained")
+
+    seen: set[tuple[int, int]] = set()
+    expected_bytes = 0
+    try:
+        ro_dir.chmod(0o700)
+        for name in worker.PRUNE_TARGET_DIRS:
+            expected_bytes += _dir_regular_bytes(attempt_dir / name, seen)
+    finally:
+        ro_dir.chmod(0o500)
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            worker.__file__,
+            "prune-attempt",
+            "--attempt-dir",
+            str(attempt_dir),
+            "--attempt-id",
+            "att-prune-1",
+            "--expected-manifest-sha256",
+            manifest_sha,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    first = json.loads(proc.stdout)
+    assert first["pruned"] is True
+    assert first["attempt_id"] == "att-prune-1"
+    assert first["reclaimed_bytes"] == expected_bytes and expected_bytes > 0
+    assert isinstance(first["pruned_at"], str) and first["pruned_at"].endswith("Z")
+    assert set(first["removed"]) == set(worker.PRUNE_TARGET_DIRS)
+
+    for name in worker.PRUNE_TARGET_DIRS:
+        assert not (attempt_dir / name).exists() and not (attempt_dir / name).is_symlink()
+
+    # Audit/control receipts retained.
+    assert (attempt_dir / worker.STATUS_FILE).is_file()
+    assert (attempt_dir / worker.ENVELOPE_FILE).is_file()
+    assert (attempt_dir / worker.RESULT_MANIFEST_FILE).is_file()
+    assert worker.sha256_file(attempt_dir / worker.RESULT_MANIFEST_FILE) == manifest_sha
+    assert (attempt_dir / "logs/stage.log").read_text() == "stage log retained"
+    assert (attempt_dir / "custom.log").read_text() == "custom log retained"
+    assert (attempt_dir / "nextflow.log").is_file()
+    assert (attempt_dir / "bundle/inputs/execution-envelope.json").is_file()
+
+    # External CAS inode and symlink target untouched (including mode 0o444).
+    assert external_cas.read_bytes() == b"C" * 4096
+    assert (external_cas.stat().st_mode & 0o777) == 0o444
+    assert external_escape.read_text() == "must survive symlink unlink"
+
+    # status.json updated atomically and still parseable by controller _parse_status.
+    updated_status = worker.load_json(attempt_dir / worker.STATUS_FILE)
+    assert updated_status["pruned_at"] == first["pruned_at"]
+    assert updated_status["reclaimed_bytes"] == expected_bytes
+    parsed = ex._parse_status(json.dumps(worker.status(attempt_dir)))
+    assert parsed.state == "succeeded" and parsed.result_manifest_sha256 == manifest_sha
+
+    # Idempotent repeat invocation.
+    repeat_proc = subprocess.run(
+        [
+            sys.executable,
+            worker.__file__,
+            "prune-attempt",
+            "--attempt-dir",
+            str(attempt_dir),
+            "--attempt-id",
+            "att-prune-1",
+            "--expected-manifest-sha256",
+            manifest_sha,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert repeat_proc.returncode == 0, (repeat_proc.stdout, repeat_proc.stderr)
+    second = json.loads(repeat_proc.stdout)
+    assert second["pruned"] is False
+    assert second["already_pruned"] is True
+    assert second["reclaimed_bytes"] == 0
+    assert second["pruned_at"] == first["pruned_at"]
+
+
+def test_prune_attempt_unlinks_top_level_symlink_without_following(tmp_path):
+    attempt_dir, manifest_sha = _run_succeeded_worker_attempt(tmp_path / "worker", "att-symlink-child")
+    external_dir = tmp_path / "external-keep"
+    external_dir.mkdir()
+    (external_dir / "precious.bin").write_bytes(b"X" * 5000)
+    (attempt_dir / "work").symlink_to(external_dir, target_is_directory=True)
+
+    result = worker.prune_attempt(
+        attempt_dir,
+        attempt_id="att-symlink-child",
+        expected_manifest_sha256=manifest_sha,
+    )
+    assert result["pruned"] is True
+    assert "work" in result["removed"]
+    assert not (attempt_dir / "work").is_symlink() and not (attempt_dir / "work").exists()
+    assert (external_dir / "precious.bin").read_bytes() == b"X" * 5000
+
+
+def test_prune_attempt_rejects_containment_and_symlink_violations(tmp_path):
+    attempt_dir, manifest_sha = _run_succeeded_worker_attempt(tmp_path / "worker", "att-safe")
+    (attempt_dir / "work").mkdir()
+    (attempt_dir / "work/keep.bin").write_bytes(b"K" * 100)
+
+    # 1. Symlinked attempt_dir must be rejected even via CLI main().
+    symlink_attempt = tmp_path / "worker/attempts/att-link"
+    symlink_attempt.symlink_to(attempt_dir, target_is_directory=True)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            worker.__file__,
+            "prune-attempt",
+            "--attempt-dir",
+            str(symlink_attempt),
+            "--attempt-id",
+            "att-link",
+            "--expected-manifest-sha256",
+            manifest_sha,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout) == {"pruned": False, "reason": "attempt_dir_is_symlink"}
+    assert (attempt_dir / "work/keep.bin").exists()
+
+    # 2. Symlinked attempts parent directory.
+    alias_parent = tmp_path / "alias"
+    alias_parent.mkdir()
+    (alias_parent / "attempts").symlink_to(attempt_dir.parent, target_is_directory=True)
+    res_parent_link = worker.prune_attempt(
+        alias_parent / "attempts/att-safe",
+        attempt_id="att-safe",
+        expected_manifest_sha256=manifest_sha,
+    )
+    assert res_parent_link == {"pruned": False, "reason": "attempt_parent_is_symlink"}
+
+    # 3. Parent directory not named "attempts".
+    wrong_parent = tmp_path / "other/att-safe"
+    wrong_parent.mkdir(parents=True)
+    res_wrong_parent = worker.prune_attempt(
+        wrong_parent,
+        attempt_id="att-safe",
+        expected_manifest_sha256=manifest_sha,
+    )
+    assert res_wrong_parent == {"pruned": False, "reason": "invalid_attempt_parent"}
+
+    # 4. Mismatched attempt_id vs directory name.
+    res_mismatch = worker.prune_attempt(
+        attempt_dir,
+        attempt_id="other-id",
+        expected_manifest_sha256=manifest_sha,
+    )
+    assert res_mismatch == {"pruned": False, "reason": "attempt_id_path_mismatch"}
+
+    # 5. Path traversal.
+    res_trav = worker.prune_attempt(
+        Path(str(attempt_dir.parent) + "/../attempts/att-safe"),
+        attempt_id="att-safe",
+        expected_manifest_sha256=manifest_sha,
+    )
+    assert res_trav == {"pruned": False, "reason": "path_traversal"}
+    assert (attempt_dir / "work/keep.bin").exists()
+
+
+@pytest.mark.parametrize(
+    "case,mutate,expected_sha_override,expected_reason",
+    [
+        ("running", {"state": "running"}, None, "attempt_not_succeeded"),
+        ("failed", {"state": "failed", "exit_code": 1}, None, "attempt_not_succeeded"),
+        ("cancelled", {"state": "cancelled", "exit_code": -15}, None, "attempt_not_succeeded"),
+        ("awaiting_input", {"state": "awaiting_input"}, None, "attempt_not_succeeded"),
+        ("nonzero_exit", {"state": "succeeded", "exit_code": 2}, None, "attempt_not_succeeded"),
+        ("not_quiescent", {"quiescent": False}, None, "attempt_not_quiescent"),
+        ("manifest_mismatch", {}, "0" * 64, "manifest_sha256_mismatch"),
+        ("manifest_empty", {}, "", "missing_expected_manifest_sha256"),
+    ],
+)
+def test_prune_attempt_refuses_unsafe_state_and_manifest_mismatch(
+    tmp_path, case, mutate, expected_sha_override, expected_reason
+):
+    attempt_id = f"att-{case}"
+    attempt_dir, manifest_sha = _run_succeeded_worker_attempt(tmp_path / "worker", attempt_id)
+    (attempt_dir / "work").mkdir()
+    (attempt_dir / "work/payload.bin").write_bytes(b"Z" * 200)
+    if mutate:
+        st = worker.load_json(attempt_dir / worker.STATUS_FILE)
+        st.update(mutate)
+        worker._write_atomic_json(attempt_dir / worker.STATUS_FILE, st)
+
+    sha_arg = manifest_sha if expected_sha_override is None else expected_sha_override
+    res = worker.prune_attempt(attempt_dir, attempt_id=attempt_id, expected_manifest_sha256=sha_arg)
+    assert res == {"pruned": False, "reason": expected_reason}
+    assert (attempt_dir / "work/payload.bin").exists()
+    assert (attempt_dir / "results/model.cif").exists()
+
+
+def test_prune_attempt_refuses_live_writers(tmp_path, monkeypatch):
+    import fcntl as _fcntl
+
+    attempt_dir, manifest_sha = _run_succeeded_worker_attempt(tmp_path / "worker", "att-live")
+    (attempt_dir / "work").mkdir()
+    (attempt_dir / "work/payload.bin").write_bytes(b"L" * 256)
+
+    # (a) Active supervisor.lock held by another open file descriptor.
+    with (attempt_dir / "supervisor.lock").open("a+b") as lock_fd:
+        _fcntl.flock(lock_fd.fileno(), _fcntl.LOCK_EX)
+        res_lock = worker.prune_attempt(
+            attempt_dir, attempt_id="att-live", expected_manifest_sha256=manifest_sha
+        )
+        assert res_lock == {"pruned": False, "reason": "active_writers"}
+    assert (attempt_dir / "work/payload.bin").exists()
+
+    # (b) Monkeypatched attempt_writers reports a live writer PID.
+    monkeypatch.setattr(worker, "attempt_writers", lambda identity: [99999])
+    res_mock = worker.prune_attempt(
+        attempt_dir, attempt_id="att-live", expected_manifest_sha256=manifest_sha
+    )
+    assert res_mock == {"pruned": False, "reason": "active_writers"}
+    monkeypatch.undo()
+    assert (attempt_dir / "work/payload.bin").exists()
+
+    # (c) Real lingering child process carrying attempt environment markers.
+    lingering = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        env={**os.environ, "BMS_REMOTE_ATTEMPT_ID": "att-live", "BMS_REMOTE_JOB_ID": "job-prune"},
+    )
+    try:
+        res_env = worker.prune_attempt(
+            attempt_dir, attempt_id="att-live", expected_manifest_sha256=manifest_sha
+        )
+        assert res_env == {"pruned": False, "reason": "active_writers"}
+        assert (attempt_dir / "work/payload.bin").exists()
+    finally:
+        lingering.terminate()
+        lingering.wait(timeout=5)
+
+    # (d) Live supervisor_pid matching process_matches.
+    orig_status = worker.load_json(attempt_dir / worker.STATUS_FILE)
+    live_status = dict(
+        orig_status,
+        supervisor_pid=os.getpid(),
+        supervisor_start_ticks=worker.process_start_ticks(os.getpid()),
+    )
+    worker._write_atomic_json(attempt_dir / worker.STATUS_FILE, live_status)
+    res_sup = worker.prune_attempt(
+        attempt_dir, attempt_id="att-live", expected_manifest_sha256=manifest_sha
+    )
+    assert res_sup == {"pruned": False, "reason": "active_writers"}
+    assert (attempt_dir / "work/payload.bin").exists()
+
+    # Restore exited supervisor identity -> now pruning succeeds cleanly.
+    worker._write_atomic_json(attempt_dir / worker.STATUS_FILE, orig_status)
+    res_ok = worker.prune_attempt(
+        attempt_dir, attempt_id="att-live", expected_manifest_sha256=manifest_sha
+    )
+    assert res_ok["pruned"] is True
+    assert not (attempt_dir / "work").exists()

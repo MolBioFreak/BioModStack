@@ -181,6 +181,8 @@ async def _verify_launch_runner(session, job, connection, target) -> None:
 def _parse_status(payload: str) -> RemoteAttemptStatus:
     try:
         raw = json.loads(payload.strip().splitlines()[-1])
+        if isinstance(raw, dict):
+            raw = {k: v for k, v in raw.items() if k not in {"pruned_at", "reclaimed_bytes"}}
         return RemoteAttemptStatus.model_validate(raw)
     except (IndexError, json.JSONDecodeError, ValueError) as exc:
         raise RemoteExecutionError("Remote worker returned an invalid attempt status") from exc
@@ -228,6 +230,7 @@ async def _stage_bundle(
             f"{bundle.remote_runtime_dir}/data/runtime/cm-api-python/releases",
         ],
     )
+    jit_cache_dir = str(PurePosixPath(bundle.remote_attempt_dir).parent.parent / "cache" / "jit")
     await run_remote(
         connection,
         [
@@ -239,6 +242,7 @@ async def _stage_bundle(
             f"{bundle.remote_attempt_dir}/apptainer-cache",
             f"{bundle.remote_attempt_dir}/msa-cache",
             f"{bundle.remote_attempt_dir}/data",
+            jit_cache_dir,
         ],
     )
     await rsync_to_remote(
@@ -1631,6 +1635,7 @@ from ._executor_results import (  # noqa: E402, F401
     retained_result_file,
     _component_projection_context,
     _record_native_resource_execution,
+    _maybe_prune_ingested_remote_attempt,
     _finalize_pulled_results,
 )
 from ._executor_diagnostics import (  # noqa: E402, F401
