@@ -7,6 +7,7 @@ objects own both identity and serialization; no glob/rank/ordinal joins.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -32,23 +33,36 @@ def json_values(value):
     return value
 
 
-def execute(request: dict, source: Path, output: Path, *, engine_class=None):
+def build_engine(*, engine_class=None, out_directory: Path | str | None = None):
+    """Instantiate a reusable ordinary LigandMPNN engine with explicit legacy weights."""
+    # Keep the installed model's legacy checkpoint interpretation explicit.
+    if engine_class is None:
+        from mpnn.inference_engines.mpnn import MPNNInferenceEngine
+        engine_class = MPNNInferenceEngine
+    return engine_class(
+        model_type='ligand_mpnn',
+        checkpoint_path=CHECKPOINT,
+        is_legacy_weights=True,
+        write_fasta=False,
+        write_structures=False,
+        out_directory=str(out_directory) if out_directory is not None else None,
+    )
+
+
+def execute(request: dict, source: Path, output: Path, *, engine_class=None, engine=None):
     if request.get('contract') != CONTRACT or request.get('mode') not in MODES or request.get('model_type') != 'ligand_mpnn':
         raise ValueError('Expected prepared ordinary LigandMPNN request')
-    options = dict(request['options'])
+    if engine is not None and engine_class is not None:
+        raise ValueError('Specify either engine or engine_class, not both')
+    options = copy.deepcopy(request['options'])
     if {'structure_path', 'name'} & options.keys():
         raise ValueError('Source path and producer name are transport-owned')
     source = source.resolve()
     source_digest = hashlib.sha256(source.read_bytes()).hexdigest()
     output.mkdir(parents=True, exist_ok=False)
-    # Keep the installed model's legacy checkpoint interpretation explicit.
-    if engine_class is None:
-        from mpnn.inference_engines.mpnn import MPNNInferenceEngine
-        engine_class = MPNNInferenceEngine
+    if engine is None:
+        engine = build_engine(engine_class=engine_class, out_directory=output)
     options.update(structure_path=str(source), name='design')
-    engine = engine_class(model_type='ligand_mpnn', checkpoint_path=CHECKPOINT,
-                          is_legacy_weights=True, write_fasta=False,
-                          write_structures=False, out_directory=str(output))
     results = engine.run(input_dicts=[options], atom_arrays=None)
     records = []
     seen = set()
