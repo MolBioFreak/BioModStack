@@ -606,101 +606,197 @@ async def _launch_remote_job_owned(
 
         await _verify_launch_runner(session, job, connection, target)
         cached_work_attempt_id = await _cached_ont_work_attempt(session, job)
-        preparation = asyncio.create_task(asyncio.to_thread(
-            prepare_remote_bundle, job=job, target=target, command=command,
-            native_invocation=native_invocation,
-            environment=environment, attempt_id=requested_attempt_id,
-            cached_work_attempt_id=cached_work_attempt_id,
-        ))
-        try:
-            bundle = await asyncio.shield(preparation)
-        except asyncio.CancelledError:
-            await _join_mutation(preparation)
-            if not preparation.cancelled() and preparation.exception() is None:
-                bundle = preparation.result()
-            raise
+
+        async def _prepare_bundle_shielded(attempt_id: str) -> PreparedRemoteBundle:
+            nonlocal bundle
+            preparation = asyncio.create_task(asyncio.to_thread(
+                prepare_remote_bundle, job=job, target=target, command=command,
+                native_invocation=native_invocation,
+                environment=environment, attempt_id=attempt_id,
+                cached_work_attempt_id=cached_work_attempt_id,
+            ))
+            try:
+                return await asyncio.shield(preparation)
+            except asyncio.CancelledError:
+                await _join_mutation(preparation)
+                if not preparation.cancelled() and preparation.exception() is None:
+                    bundle = preparation.result()
+                raise
+
+        from .prestaging import (
+            PRESTAGED_ATTEMPT_PROVENANCE_KEY,
+            is_prestaged_receipt_compatible,
+            match_prestaged_bundle,
+        )
+        raw_prestaged = (job.provenance or {}).get(PRESTAGED_ATTEMPT_PROVENANCE_KEY)
+        prestaged_candidate: dict[str, Any] | None = None
+        discard_prestaged = False
+        prestaged_hit = False
+        if isinstance(raw_prestaged, dict):
+            if (
+                str(job.model_id or "").strip().lower() != "nanopore"
+                and is_prestaged_receipt_compatible(raw_prestaged, job=job, target=target)
+            ):
+                prestaged_candidate = raw_prestaged
+                requested_attempt_id = str(raw_prestaged["attempt_id"])
+            else:
+                discard_prestaged = True
+
+        bundle = await _prepare_bundle_shielded(requested_attempt_id)
         await refresh_admission_target()
+
+        if prestaged_candidate is not None:
+            matched_bundle = await _joined_thread(match_prestaged_bundle, prestaged_candidate, bundle)
+            if matched_bundle is not None:
+                bundle = matched_bundle
+                prestaged_hit = True
+            else:
+                await _joined_thread(_cleanup_local_bundle, bundle)
+                bundle = None
+                discard_prestaged = True
+                requested_attempt_id = str(uuid.uuid4())
+                bundle = await _prepare_bundle_shielded(requested_attempt_id)
+                await refresh_admission_target()
+
         from .targets import admit_target_resources
         from .bundle import bind_resource_admission
         resources = json.loads(bundle.envelope.environment['BMS_TARGET_RESOURCES'])
         required = resources['required']
-        admission = await admit_target_resources(target, required_cpus=required['cpus'],
-            required_memory_bytes=required['memory_bytes'], required_scratch_bytes=required['scratch_bytes'],
-            gpu_ids=resources['gpu_ids'], minimum_gpu_memory_mb=resources.get('minimum_gpu_memory_mb', 0))
-        resource_monitor = _resource_monitor_contract(job, bundle, native_invocation, admission)
-        bundle = await _joined_thread(bind_resource_admission, bundle, admission, resource_monitor=resource_monitor)
-        resources = json.loads(bundle.envelope.environment['BMS_TARGET_RESOURCES'])
-        run_id = f"{REMOTE_RUN_PREFIX}{bundle.attempt_id}"
-        provenance = dict(job.provenance or {})
-        provenance['remote_execution_assignment'] = {
-            **provenance.get('remote_execution_assignment', {}), 'resources': resources}
-        provenance["remote_execution_receipt"] = _remote_receipt(bundle, target, state="staging", job=job)
-        if not await _publish_remote_transition(session, job, {
-            "nextflow_run_id": run_id, "remote_attempt_id": bundle.attempt_id,
-            "remote_state": "staging", "execution_source_revision": bundle.envelope.source_revision,
-            "execution_source_tree": bundle.envelope.source_tree,
-            "execution_bundle_sha256": bundle.envelope_sha256, "provenance": provenance,
-            "params": {**dict(job.params or {}), **(resource_monitor["params"] if resource_monitor else {})},
-        }):
-            fenced = True
-            raise RemoteExecutionError("Remote preparing claim was superseded")
-        await _joined_thread(_archive_envelope, bundle)
-        job_id, target_id, attempt_id = str(job.id), str(job.execution_target_id), bundle.attempt_id
-        lease_epoch = target.lease_acquired_at
-        assignment = dict((job.provenance or {}).get("remote_execution_assignment") or {})
+        if prestaged_hit:
+            # Bundle is already materialized on the remote target; verify fresh CPU/RAM/GPU identity.
+            admission = await admit_target_resources(
+                target,
+                required_cpus=required['cpus'],
+                required_memory_bytes=required['memory_bytes'],
+                required_scratch_bytes=0,
+                gpu_ids=resources['gpu_ids'],
+                minimum_gpu_memory_mb=resources.get('minimum_gpu_memory_mb', 0),
+            )
+            resource_monitor = _resource_monitor_contract(job, bundle, native_invocation, admission)
+            if resource_monitor is not None:
+                prestaged_hit = False
+                await _joined_thread(_cleanup_local_bundle, bundle)
+                bundle = None
+                discard_prestaged = True
+                requested_attempt_id = str(uuid.uuid4())
+                bundle = await _prepare_bundle_shielded(requested_attempt_id)
+                await refresh_admission_target()
+                resources = json.loads(bundle.envelope.environment['BMS_TARGET_RESOURCES'])
+                required = resources['required']
+                admission = await admit_target_resources(
+                    target,
+                    required_cpus=required['cpus'],
+                    required_memory_bytes=required['memory_bytes'],
+                    required_scratch_bytes=required['scratch_bytes'],
+                    gpu_ids=resources['gpu_ids'],
+                    minimum_gpu_memory_mb=resources.get('minimum_gpu_memory_mb', 0),
+                )
+                resource_monitor = _resource_monitor_contract(job, bundle, native_invocation, admission)
+        else:
+            admission = await admit_target_resources(target, required_cpus=required['cpus'],
+                required_memory_bytes=required['memory_bytes'], required_scratch_bytes=required['scratch_bytes'],
+                gpu_ids=resources['gpu_ids'], minimum_gpu_memory_mb=resources.get('minimum_gpu_memory_mb', 0))
+            resource_monitor = _resource_monitor_contract(job, bundle, native_invocation, admission)
 
-        async def check_fence():
-            nonlocal fenced
-            async with async_session() as authority:
-                current = await authority.get(Job, job_id)
-                owner = await authority.get(ExecutionTarget, target_id)
-                valid = (current is not None and owner is not None
-                    and (current.status, current.queue_status, current.remote_state) == ("queued", "preparing", "staging")
-                    and current.remote_attempt_id == attempt_id
-                    and current.nextflow_run_id == run_id and current.execution_target_id == target_id
-                    and job_has_claim(owner, current)
-                    and (bool(shared_assignment(current)) or owner.lease_acquired_at == lease_epoch)
-                    and target_generation(owner) == admitted_generation
-                    and dict((current.provenance or {}).get("remote_execution_assignment") or {}) == assignment)
-            if not valid:
+        if prestaged_hit:
+            run_id = f"{REMOTE_RUN_PREFIX}{bundle.attempt_id}"
+            provenance = dict(job.provenance or {})
+            provenance['remote_execution_assignment'] = {
+                **provenance.get('remote_execution_assignment', {}),
+                'resources': {**resources, 'admission': admission, 'admission_required': False},
+            }
+            launch_receipt = _remote_receipt(bundle, target, state="launch_requested", job=job)
+            launch_receipt["prestaged_hit"] = True
+            provenance["remote_execution_receipt"] = launch_receipt
+            if not await _publish_remote_transition(session, job, {
+                "nextflow_run_id": run_id,
+                "remote_attempt_id": bundle.attempt_id,
+                "remote_state": "launch_requested",
+                "execution_source_revision": bundle.envelope.source_revision,
+                "execution_source_tree": bundle.envelope.source_tree,
+                "execution_bundle_sha256": bundle.envelope_sha256,
+                "provenance": provenance,
+            }):
                 fenced = True
-                raise RemoteExecutionError("Remote staging attempt or lease was superseded")
+                raise RemoteExecutionError("Remote preparing claim was superseded")
+            await _joined_thread(_archive_envelope, bundle)
+            await session.commit()
+        else:
+            bundle = await _joined_thread(bind_resource_admission, bundle, admission, resource_monitor=resource_monitor)
+            resources = json.loads(bundle.envelope.environment['BMS_TARGET_RESOURCES'])
+            run_id = f"{REMOTE_RUN_PREFIX}{bundle.attempt_id}"
+            provenance = dict(job.provenance or {})
+            if discard_prestaged:
+                provenance.pop(PRESTAGED_ATTEMPT_PROVENANCE_KEY, None)
+            provenance['remote_execution_assignment'] = {
+                **provenance.get('remote_execution_assignment', {}), 'resources': resources}
+            provenance["remote_execution_receipt"] = _remote_receipt(bundle, target, state="staging", job=job)
+            if not await _publish_remote_transition(session, job, {
+                "nextflow_run_id": run_id, "remote_attempt_id": bundle.attempt_id,
+                "remote_state": "staging", "execution_source_revision": bundle.envelope.source_revision,
+                "execution_source_tree": bundle.envelope.source_tree,
+                "execution_bundle_sha256": bundle.envelope_sha256, "provenance": provenance,
+                "params": {**dict(job.params or {}), **(resource_monitor["params"] if resource_monitor else {})},
+            }):
+                fenced = True
+                raise RemoteExecutionError("Remote preparing claim was superseded")
+            await _joined_thread(_archive_envelope, bundle)
+            job_id, target_id, attempt_id = str(job.id), str(job.execution_target_id), bundle.attempt_id
+            lease_epoch = target.lease_acquired_at
+            assignment = dict((job.provenance or {}).get("remote_execution_assignment") or {})
 
-        async def progress(event):
-            from .progress import publish_job_progress
+            async def check_fence():
+                nonlocal fenced
+                async with async_session() as authority:
+                    current = await authority.get(Job, job_id)
+                    owner = await authority.get(ExecutionTarget, target_id)
+                    valid = (current is not None and owner is not None
+                        and (current.status, current.queue_status, current.remote_state) == ("queued", "preparing", "staging")
+                        and current.remote_attempt_id == attempt_id
+                        and current.nextflow_run_id == run_id and current.execution_target_id == target_id
+                        and job_has_claim(owner, current)
+                        and (bool(shared_assignment(current)) or owner.lease_acquired_at == lease_epoch)
+                        and target_generation(owner) == admitted_generation
+                        and dict((current.provenance or {}).get("remote_execution_assignment") or {}) == assignment)
+                if not valid:
+                    fenced = True
+                    raise RemoteExecutionError("Remote staging attempt or lease was superseded")
+
+            async def progress(event):
+                from .progress import publish_job_progress
+                await check_fence()
+                async with async_session() as authority:
+                    current = await authority.get(Job, job_id)
+                    if not await publish_job_progress(authority, current, **event):
+                        raise RemoteExecutionError("Remote staging progress lost its lease")
+
+            # CAS refresh opens a read transaction; close it before any SSH work.
+            await session.commit()
             await check_fence()
-            async with async_session() as authority:
-                current = await authority.get(Job, job_id)
-                if not await publish_job_progress(authority, current, **event):
-                    raise RemoteExecutionError("Remote staging progress lost its lease")
-
-        # CAS refresh opens a read transaction; close it before any SSH work.
-        await session.commit()
-        await check_fence()
-        await _stage_bundle(connection, bundle, progress, check_fence)
-        await check_fence()
-        # File-based remote stage receipts need no workstation callback credential.
-        await run_remote(connection, _worker_argv(connection, "prepare", bundle.remote_attempt_dir), timeout=300)
-        await check_fence()
-        await refresh_admission_target()
-        # Declared bundle storage is now materialized, not a second pending copy.
-        # Its original capacity receipt remains sealed in the execution envelope.
-        fresh_admission = await admit_target_resources(target, required_cpus=required['cpus'],
-            required_memory_bytes=required['memory_bytes'], required_scratch_bytes=0,
-            gpu_ids=resources['gpu_ids'], minimum_gpu_memory_mb=resources.get('minimum_gpu_memory_mb', 0))
-        if fresh_admission['devices'] != admission['devices']:
-            raise RemoteExecutionError('Target physical devices changed during staging')
-        provenance = dict(job.provenance or {})
-        provenance['remote_execution_assignment'] = {**assignment,
-            'resources': {**resources, 'admission': fresh_admission}}
-        # Publish fresh admission and start intent under one attempt/source/lease
-        # CAS; no external work needs an intermediate provenance-only commit.
-        if not await _publish_remote_transition(session, job, {
-            "remote_state": "launch_requested", "provenance": provenance,
-        }):
-            fenced = True
-            raise RemoteExecutionError("Remote start claim was superseded")
-        await session.commit()
+            await _stage_bundle(connection, bundle, progress, check_fence)
+            await check_fence()
+            # File-based remote stage receipts need no workstation callback credential.
+            await run_remote(connection, _worker_argv(connection, "prepare", bundle.remote_attempt_dir), timeout=300)
+            await check_fence()
+            await refresh_admission_target()
+            # Declared bundle storage is now materialized, not a second pending copy.
+            # Its original capacity receipt remains sealed in the execution envelope.
+            fresh_admission = await admit_target_resources(target, required_cpus=required['cpus'],
+                required_memory_bytes=required['memory_bytes'], required_scratch_bytes=0,
+                gpu_ids=resources['gpu_ids'], minimum_gpu_memory_mb=resources.get('minimum_gpu_memory_mb', 0))
+            if fresh_admission['devices'] != admission['devices']:
+                raise RemoteExecutionError('Target physical devices changed during staging')
+            provenance = dict(job.provenance or {})
+            provenance['remote_execution_assignment'] = {**assignment,
+                'resources': {**resources, 'admission': fresh_admission}}
+            # Publish fresh admission and start intent under one attempt/source/lease
+            # CAS; no external work needs an intermediate provenance-only commit.
+            if not await _publish_remote_transition(session, job, {
+                "remote_state": "launch_requested", "provenance": provenance,
+            }):
+                fenced = True
+                raise RemoteExecutionError("Remote start claim was superseded")
+            await session.commit()
         start_requested = True
         try:
             response = await run_remote(connection, _worker_argv(connection, "run", bundle.remote_attempt_dir), timeout=60)
@@ -716,9 +812,12 @@ async def _launch_remote_job_owned(
             })
             return run_id
         provenance = dict(job.provenance or {})
-        provenance["remote_execution_receipt"] = _remote_receipt(
+        started_receipt = _remote_receipt(
             bundle, target, state=status.state, started_at=status.started_at, job=job,
         )
+        if prestaged_hit:
+            started_receipt["prestaged_hit"] = True
+        provenance["remote_execution_receipt"] = started_receipt
         published = await _publish_started_receipt(
             session, job, status, provenance["remote_execution_receipt"],
         )
