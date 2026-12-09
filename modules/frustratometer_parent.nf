@@ -1,6 +1,6 @@
 nextflow.enable.dsl = 2
 
-include { RunPyTorchFrustratometerCandidate } from './frustratometer.nf'
+include { RunPyTorchFrustratometerBatch; RunPyTorchFrustratometerCandidate } from './frustratometer.nf'
 
 process StageFrustratometerParentCandidate {
     tag "frustratometer-stage:${candidate_meta.candidate_id}"
@@ -73,6 +73,28 @@ process PrepareRemoteFrustratometerCandidate {
     """
 }
 
+process PrepareRemoteFrustratometerBatch {
+    tag "frustratometer-batch-prep:${parent_job_id}"
+    label 'CPU'
+    stageInMode 'copy'
+    errorStrategy 'terminate'
+    maxRetries 0
+
+    input:
+    path candidate_dirs
+    val parent_job_id
+    val settings_base64
+
+    output:
+    tuple path('batch_work/batch_manifest.json'), path('batch_work/items'), emit: batch_input
+
+    script:
+    """
+    set -euo pipefail
+    '${params.api_python}' '${params.code_root}/scripts/run_frustratometer_parent_fanout.py' --mode prepare-remote-batch --parent-job-id '${parent_job_id}' --settings-base64 '${settings_base64}' --work-out batch_work --candidate-dirs ${candidate_dirs}
+    """
+}
+
 process FinalizeRemoteFrustratometerParent {
     tag "frustratometer-finalize:${parent_workflow_id}"
     label 'CPU'
@@ -104,11 +126,16 @@ workflow FrustratometerParentFanout {
     settings_base64_ch
 
     main:
+    StageFrustratometerParentCandidate(candidates_ch)
     if (System.getenv('BMS_REMOTE_EXECUTION') == '1') {
-        PrepareRemoteFrustratometerCandidate(candidates_ch, settings_base64_ch)
-        RunPyTorchFrustratometerCandidate(PrepareRemoteFrustratometerCandidate.out.prepared)
-        candidate_receipts_ch = RunPyTorchFrustratometerCandidate.out.candidate_outputs
-            .map { meta, out_dir, receipt -> receipt }
+        PrepareRemoteFrustratometerBatch(
+            StageFrustratometerParentCandidate.out.candidate_dir.collect(),
+            parent_job_id_ch,
+            settings_base64_ch,
+        )
+        RunPyTorchFrustratometerBatch(PrepareRemoteFrustratometerBatch.out.batch_input)
+        candidate_receipts_ch = RunPyTorchFrustratometerBatch.out.candidate_receipts
+            .flatten()
             .collect()
         FinalizeRemoteFrustratometerParent(
             candidate_receipts_ch,
@@ -118,7 +145,6 @@ workflow FrustratometerParentFanout {
         )
         receipt_ch = FinalizeRemoteFrustratometerParent.out.receipt
     } else {
-        StageFrustratometerParentCandidate(candidates_ch)
         SubmitAndWaitFrustratometerChildren(
             StageFrustratometerParentCandidate.out.candidate_dir.collect(),
             parent_job_id_ch,

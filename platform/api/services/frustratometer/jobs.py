@@ -31,6 +31,11 @@ from services.frustratometer.reader import (
     resolve_native_artifact_path,
     resolve_structure_path,
 )
+from scripts.lib.frustratometer_contract import (
+    BATCH_CONTRACT,
+    BATCH_RESULT_CONTRACT,
+    normalize_batch_manifest,
+)
 from services.frustratometer.settings import (
     CONTRACT,
     DIRECTORY,
@@ -244,6 +249,175 @@ def prepare_for_job(
     req_file.write_text(json.dumps(document, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     req_file.chmod(0o444)
     return {REQUEST_FIELD: str(req_file.resolve()), INPUT_FIELD: str(owned.resolve())}
+
+
+def prepare_batch_manifest(
+    entries: Sequence[dict[str, Any]],
+    settings: dict[str, Any] | None,
+    directory: Path | str,
+    *,
+    allowed_roots: Sequence[Path] | None = None,
+    parent_job_id: str | None = None,
+    parent_workflow_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Prepare an immutable multi-structure batch work directory and manifest.
+
+    Produces a self-contained directory containing:
+    - batch_manifest.json (bms.pytorch_frustratometer.batch.v1)
+    - items/<idx>_<candidate_id>/prepared_request.json (bms.pytorch_frustratometer.request.v1)
+    - items/<idx>_<candidate_id>/<sanitized_filename>
+
+    Running scripts/run_frustratometer.py --batch-manifest <dir>/batch_manifest.json writes
+    standard candidate outputs under frustratometer_candidates/<candidate_id>/pytorch_frustratometer
+    and candidate_receipts/receipt_<idx>_<candidate_id>.json compatible with
+    read_frustratometer_result, list_published_candidates, and load_frustratometer_job_output_root.
+    """
+    from scripts.lib.portable_inputs import _contained
+    from services.ligandmpnn_interface_publication import regular_bytes
+
+    if not entries:
+        raise ValueError("Batch manifest requires at least one structure entry")
+
+    norm_settings = normalize_settings(settings)
+    roots = [
+        Path(p).resolve()
+        for p in (allowed_roots if allowed_roots is not None else _default_allowed_roots())
+    ]
+
+    destination = Path(directory)
+    ancestor = destination
+    while not ancestor.exists() and not ancestor.is_symlink():
+        ancestor = ancestor.parent
+    _contained(ancestor, roots)
+
+    staged_sources: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Batch entry {idx} must be an object")
+        raw_path = entry.get("target_pdb") or entry.get("input_path") or entry.get("structure_path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError(f"Batch entry {idx} requires target_pdb / input_path / structure_path")
+        source = _contained(Path(raw_path.strip()), roots)
+        ext = source.suffix.lower()
+        if ext not in ALLOWED_STRUCTURE_EXTENSIONS:
+            raise ValueError(
+                f"Unsupported structure file extension for batch entry {idx}: {ext or '(none)'}"
+            )
+        data = regular_bytes(source)
+        safe_filename = _sanitize_filename(source.name)
+
+        raw_cid = entry.get("candidate_id")
+        if raw_cid is not None:
+            candidate_id = _SAFE_NAME_RE.sub("_", str(raw_cid)).strip("._")
+        else:
+            candidate_id = _SAFE_NAME_RE.sub("_", Path(safe_filename).stem).strip("._")
+        if not candidate_id or candidate_id in {".", ".."} or ".." in candidate_id:
+            raise ValueError(f"Invalid candidate_id for batch entry {idx}: {raw_cid!r}")
+        if candidate_id in seen_ids:
+            raise ValueError(f"Duplicate candidate_id in batch preparation: {candidate_id!r}")
+        seen_ids.add(candidate_id)
+
+        candidate_meta = entry.get("candidate_meta")
+        if candidate_meta is not None and not isinstance(candidate_meta, dict):
+            raise ValueError(f"candidate_meta for {candidate_id!r} must be an object")
+        meta_copy = copy.deepcopy(candidate_meta) if isinstance(candidate_meta, dict) else {}
+        meta_copy.setdefault("candidate_id", candidate_id)
+        if parent_job_id:
+            meta_copy.setdefault("parent_job_id", str(parent_job_id))
+
+        staged_sources.append({
+            "idx": idx,
+            "candidate_id": candidate_id,
+            "requested_path": str(raw_path.strip()),
+            "safe_filename": safe_filename,
+            "data": data,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "source_kind": str(entry.get("source_kind") or "cohort_batch"),
+            "source_job_id": str(entry.get("source_job_id") or parent_job_id or ""),
+            "source_design_id": str(entry["source_design_id"]) if entry.get("source_design_id") else None,
+            "candidate_meta": meta_copy,
+        })
+
+    destination.mkdir(parents=True, exist_ok=False)
+    items_root = destination / "items"
+    items_root.mkdir(parents=True, exist_ok=True)
+
+    manifest_items: list[dict[str, Any]] = []
+    for item in staged_sources:
+        idx = item["idx"]
+        cid = item["candidate_id"]
+        item_rel_dir = Path("items") / f"{idx:03d}_{cid}"
+        item_abs_dir = destination / item_rel_dir
+        item_abs_dir.mkdir(parents=True, exist_ok=False)
+
+        owned = item_abs_dir / item["safe_filename"]
+        owned.write_bytes(item["data"])
+        owned.chmod(0o444)
+
+        src_meta: dict[str, Any] = {
+            "requested_path": item["requested_path"],
+            "filename": item["safe_filename"],
+            "sha256": item["sha256"],
+            "size_bytes": len(item["data"]),
+            "source_kind": item["source_kind"],
+        }
+        if item["source_job_id"]:
+            src_meta["source_job_id"] = item["source_job_id"]
+        if item["source_design_id"]:
+            src_meta["source_design_id"] = item["source_design_id"]
+        if item["candidate_meta"]:
+            src_meta["metadata"] = item["candidate_meta"]
+
+        req_doc = {
+            "contract": CONTRACT,
+            "settings": norm_settings,
+            "source": src_meta,
+        }
+        req_file = item_abs_dir / "prepared_request.json"
+        req_file.write_text(
+            json.dumps(req_doc, sort_keys=True, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        req_file.chmod(0o444)
+
+        manifest_items.append({
+            "candidate_id": cid,
+            "request_path": (item_rel_dir / "prepared_request.json").as_posix(),
+            "input_path": (item_rel_dir / item["safe_filename"]).as_posix(),
+            "output_root": f"frustratometer_candidates/{cid}",
+            "receipt_out": f"candidate_receipts/receipt_{idx:03d}_{cid}.json",
+            "candidate_meta": item["candidate_meta"],
+        })
+
+    manifest_meta: dict[str, Any] = copy.deepcopy(metadata) if isinstance(metadata, dict) else {}
+    if parent_job_id:
+        manifest_meta.setdefault("parent_job_id", str(parent_job_id))
+    if parent_workflow_id:
+        manifest_meta.setdefault("parent_workflow_id", str(parent_workflow_id))
+
+    manifest_doc: dict[str, Any] = {
+        "contract": BATCH_CONTRACT,
+        "settings": norm_settings,
+        "items": manifest_items,
+    }
+    if manifest_meta:
+        manifest_doc["metadata"] = manifest_meta
+
+    normalized_manifest = normalize_batch_manifest(manifest_doc)
+    manifest_path = destination / "batch_manifest.json"
+    manifest_path.write_text(
+        json.dumps(normalized_manifest, sort_keys=True, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    manifest_path.chmod(0o444)
+
+    return {
+        "manifest_path": str(manifest_path.resolve()),
+        "batch_dir": str(destination.resolve()),
+        "manifest": normalized_manifest,
+    }
 
 
 def prepared_source_path(job: Job) -> Path:

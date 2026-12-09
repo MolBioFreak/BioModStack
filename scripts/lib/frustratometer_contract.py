@@ -13,6 +13,8 @@ from typing import Any
 MODEL_ID = 'pytorch_frustratometer'
 CONTRACT = 'bms.pytorch_frustratometer.request.v1'
 RESULT_CONTRACT = 'bms.pytorch_frustratometer.result.v1'
+BATCH_CONTRACT = 'bms.pytorch_frustratometer.batch.v1'
+BATCH_RESULT_CONTRACT = 'bms.pytorch_frustratometer.batch_result.v1'
 DIRECTORY = 'pytorch_frustratometer'
 MODES = ('singleresidue', 'mutational', 'configurational', 'smooth')
 DEFAULT_MODES = ('singleresidue', 'mutational')
@@ -32,6 +34,7 @@ DEFAULT_DECOY_DISTRIBUTION = 'sequence'
 DEFAULT_EXECUTABLE = '/opt/venv/bin/pytorch_frustratometer'
 
 _CHAIN_RE = re.compile(r'^[A-Za-z0-9_.-]{1,16}$')
+_CANDIDATE_ID_RE = re.compile(r'^[A-Za-z0-9._-]+$')
 
 # Native thresholds from pytorch_frustratometer/utils/weights.py:34-54
 # matching classify_frustration (torch.searchsorted(..., right=False)).
@@ -365,6 +368,71 @@ def normalize_request(document: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def normalize_batch_manifest(document: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a multi-structure PyTorch Frustratometer batch manifest."""
+    if not isinstance(document, dict) or document.get('contract') != BATCH_CONTRACT:
+        raise ValueError('Invalid PyTorch Frustratometer batch manifest contract')
+    settings = normalize_settings(document.get('settings'))
+    raw_items = document.get('items')
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError('Batch manifest items must be a non-empty list')
+
+    seen_ids: set[str] = set()
+    normalized_items: list[dict[str, Any]] = []
+    for idx, raw_item in enumerate(raw_items):
+        if not isinstance(raw_item, dict):
+            raise ValueError(f'Batch manifest item {idx} must be an object')
+        raw_cid = raw_item.get('candidate_id')
+        if not isinstance(raw_cid, str):
+            raise ValueError(f'Batch manifest item {idx} requires a string candidate_id')
+        cid = raw_cid.strip()
+        if (
+            not cid
+            or cid in {'.', '..'}
+            or '..' in cid
+            or '/' in cid
+            or '\\' in cid
+            or '\x00' in cid
+            or not _CANDIDATE_ID_RE.fullmatch(cid)
+        ):
+            raise ValueError(f'Invalid candidate_id in batch manifest item {idx}: {raw_cid!r}')
+        if cid in seen_ids:
+            raise ValueError(f'Duplicate candidate_id in batch manifest: {cid!r}')
+        seen_ids.add(cid)
+
+        norm_item: dict[str, Any] = {'candidate_id': cid}
+        for path_key in ('request_path', 'input_path', 'output_root'):
+            val = raw_item.get(path_key)
+            if not isinstance(val, str) or not val.strip() or '\x00' in val:
+                raise ValueError(f'Batch manifest item {cid!r} requires non-empty {path_key}')
+            norm_item[path_key] = val.strip()
+
+        if 'candidate_meta' in raw_item and raw_item['candidate_meta'] is not None:
+            meta = raw_item['candidate_meta']
+            if not isinstance(meta, dict):
+                raise ValueError(f'Batch manifest item {cid!r} candidate_meta must be an object')
+            norm_item['candidate_meta'] = copy.deepcopy(meta)
+
+        if 'receipt_out' in raw_item and raw_item['receipt_out'] is not None:
+            receipt_out = raw_item['receipt_out']
+            if not isinstance(receipt_out, str) or not receipt_out.strip() or '\x00' in receipt_out:
+                raise ValueError(f'Batch manifest item {cid!r} receipt_out must be a non-empty string')
+            norm_item['receipt_out'] = receipt_out.strip()
+
+        normalized_items.append(norm_item)
+
+    out: dict[str, Any] = {
+        'contract': BATCH_CONTRACT,
+        'settings': settings,
+        'items': normalized_items,
+    }
+    if 'metadata' in document and document['metadata'] is not None:
+        if not isinstance(document['metadata'], dict):
+            raise ValueError('Batch manifest metadata must be an object')
+        out['metadata'] = copy.deepcopy(document['metadata'])
+    return out
+
+
 def plan_cli_passes(settings: dict[str, Any]) -> list[dict[str, Any]]:
     """Split enabled modes into 1 or 2 native CLI passes to isolate global --DMFS.
 
@@ -419,9 +487,13 @@ def build_cli_commands(
     accelerator: str = 'gpu',
     devices: str = '1',
     num_workers: int = 0,
+    batch_size: int | None = None,
 ) -> list[dict[str, Any]]:
     """Build exact native CLI command argv lists for each pass."""
     norm = normalize_settings(settings)
+    if batch_size is not None:
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError('batch_size must be an integer >= 1')
     passes = plan_cli_passes(norm)
     if isinstance(pass_output_dirs, str):
         out_dirs = [pass_output_dirs] * len(passes)
@@ -451,6 +523,8 @@ def build_cli_commands(
             '--devices', str(devices),
             '--num-workers', str(num_workers),
         ])
+        if batch_size is not None:
+            argv.extend(['--batch-size', str(batch_size)])
         if 'configurational' in spec['modes']:
             argv.extend(['--decoys', str(norm['decoys'])])
         if norm['chains']:
