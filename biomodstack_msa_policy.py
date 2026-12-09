@@ -75,7 +75,12 @@ def apply_msa_policy(model_id: str, params: Mapping[str, Any] | None) -> dict[st
         if effective["protenix_msa_backend"] in POLICY["enabled_search_backends"] and effective["msa_provider"] != effective["protenix_msa_backend"]:
             raise ValueError("Conflicting msa_provider and protenix_msa_backend selections; explicitly select the same provider and re-preview.")
     for key in effective:
-        if key.startswith("colabfold_") and not key.startswith("colabfold_api_") and key not in POLICY["colabfold_settings"]:
+        if (
+            key.startswith("colabfold_")
+            and not key.startswith("colabfold_api_")
+            and not key.startswith("colabfold_cuda_")
+            and key not in POLICY["colabfold_settings"]
+        ):
             raise ValueError(f"Unknown ColabFold MSA setting: {key}")
         if key.startswith("msa_neurosnap_") and key not in POLICY["neurosnap_settings"]:
             raise ValueError(f"Unknown Neurosnap MSA setting: {key}")

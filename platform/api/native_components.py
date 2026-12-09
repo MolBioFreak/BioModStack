@@ -746,6 +746,7 @@ class _NativeAnnotations:
                 + ('; ' + consumer if consumer else ''),
             canonical_bytes({k: v for k, v in self.p.items()
                              if k.startswith(('msa_', 'boltz_', 'protenix_', 'opendde_', 'colabfold_'))
+                             and not k.startswith('colabfold_cuda_')
                              and k not in {'msa_cache_dir', 'msa_local_db', 'protenix_container_path',
                                            'protenix_model_dir', 'protenix_download_cache_dir',
                                            'protenix_gpu_count', 'boltz_gpu_count', 'esmfold2_gpu_count',

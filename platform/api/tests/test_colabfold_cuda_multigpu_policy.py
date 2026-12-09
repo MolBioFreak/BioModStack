@@ -233,3 +233,39 @@ def test_component_adapter_emits_ext_gpu_ids_for_sharded_protenix_and_boltz(tmp_
     assert "ext.gpu_ids = '0,1,2,3'" in cfg
     assert "BMS_ASSIGNED_GPU_IDS" in cfg
     assert "NCCL_ASYNC_ERROR_HANDLING" in cfg
+
+
+def test_msa_policy_allows_colabfold_cuda_runtime_keys_and_excludes_from_boltz_msa():
+    from biomodstack_msa_policy import apply_msa_policy
+    from services.model_msa_handoff import boltz_msa_settings
+
+    out = apply_msa_policy(
+        "protenix",
+        {
+            "protenix_use_msa": False,
+            "use_colabfold_cuda": True,
+            "colabfold_cuda_container_path": "/mnt/store/runtime.sif",
+            "colabfold_cuda_weights": "/mnt/weights/colabfold_cuda",
+            "protenix_gpu_count": 4,
+        },
+    )
+    assert out["colabfold_cuda_container_path"] == "/mnt/store/runtime.sif"
+    assert out["colabfold_cuda_weights"] == "/mnt/weights/colabfold_cuda"
+    assert out["protenix_gpu_count"] == 4
+
+    with pytest.raises(ValueError, match="Unknown ColabFold MSA setting"):
+        apply_msa_policy("protenix", {"colabfold_bogus_flag": True})
+
+    b_msa = boltz_msa_settings(
+        {
+            "msa_provider": "colabfold_api",
+            "boltz_use_msa": True,
+            "boltz_gpu_count": 4,
+            "colabfold_cuda_container_path": "/mnt/store/runtime.sif",
+            "colabfold_cuda_weights": "/mnt/weights/colabfold_cuda",
+        }
+    )
+    assert "boltz_gpu_count" not in b_msa
+    assert "colabfold_cuda_weights" not in b_msa
+    assert "colabfold_cuda_container_path" not in b_msa
+    assert b_msa["boltz_use_msa"] is True

@@ -123,6 +123,7 @@ def opendde_msa_settings(params: dict) -> dict:
     raw = {
         key: value for key, value in (params or {}).items()
         if key.startswith(('msa_', 'opendde_use_msa', 'opendde_msa_', 'colabfold_'))
+        and not key.startswith('colabfold_cuda_')
         and key not in system_keys
     }
     backend = str(raw.get('opendde_msa_backend') or 'auto').strip().lower()
@@ -857,6 +858,8 @@ def boltz_msa_settings(params):
     from component_runtime import _LAUNCH_BINDING_KEYS
     return {k: v for k, v in params.items()
             if k.startswith(('msa_', 'colabfold_', 'boltz_'))
+            and not k.startswith('colabfold_cuda_')
+            and k != 'boltz_gpu_count'
             and not k.endswith(('_path', '_dir')) and k not in _LAUNCH_BINDING_KEYS}
 
 

@@ -1718,8 +1718,12 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             # Determining that roster belongs to the native adapter, not IO here.
             if complex_input and enabled:
                 state = 'unresolved'
-            msa_settings = {key: value for key, value in p.items()
-                            if key.startswith(('msa_', 'colabfold_', 'protenix_', 'opendde_', 'boltz_'))}
+            msa_settings = {
+                key: value for key, value in p.items()
+                if key.startswith(('msa_', 'colabfold_', 'protenix_', 'opendde_', 'boltz_'))
+                and not key.startswith('colabfold_cuda_')
+                and key not in {'protenix_gpu_count', 'boltz_gpu_count', 'esmfold2_gpu_count'}
+            }
             services.append(ExternalServiceIntent(predictor + ':msa', p.get('msa_provider'),
                 'platform/api/services/msa_preparation.py; platform/api/services/model_msa_handoff.py',
                 canonical_bytes(msa_settings), (input_role,), (predictor + ':msa_artifacts',), state))

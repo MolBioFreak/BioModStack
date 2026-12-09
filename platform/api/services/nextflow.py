@@ -4585,7 +4585,7 @@ def _bind_prepared_protenix_plan(invocation, supplied):
         'protenix_prepared_msa_dir', 'protenix_prepared_msa_sha256',
         'protenix_gpu_count', 'colabfold_cuda_container_path', 'colabfold_cuda_weights'}
     settings = apply_msa_policy('protenix', {key: value for key, value in native.items()
-        if key.startswith(('msa_', 'protenix_', 'colabfold_')) and key not in system_keys})
+        if key.startswith(('msa_', 'protenix_', 'colabfold_')) and not key.startswith('colabfold_cuda_') and key not in system_keys})
     if manifest.get('settings') != settings:
         raise ValueError('Prepared MSA manifest scientific settings mismatch')
     tasks = load_native_protenix_input(native)

@@ -86,6 +86,7 @@ def prepare_remote_protenix_inputs(params: dict, destination: Path) -> dict:
                        'colabfold_cuda_container_path', 'colabfold_cuda_weights'}
         settings = {key: value for key, value in params.items()
                     if key.startswith(('msa_', 'protenix_', 'colabfold_'))
+                    and not key.startswith('colabfold_cuda_')
                     and key not in system_keys}
         return prepare_protenix_inputs(config, input_json, destination, settings)
 
