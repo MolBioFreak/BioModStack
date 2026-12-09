@@ -1912,3 +1912,168 @@ def test_colab_g4_blackwell_tier_specs_and_missing_nextflow_classification(
     monkeypatch.setenv("BMS_NEXTFLOW_BIN", str(tmp_path / "missing-nextflow"))
     with pytest.raises(critical_runtime.CriticalRuntimeBlocked, match="not an executable file"):
         critical_runtime.project_runtime("/opt/biomodstack", tmp_path / "staging")
+
+
+@pytest.mark.asyncio
+async def test_capture_colab_host_key_refreshes_proxy_token_on_429(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key_path = _generate_ed25519_keypair(tmp_path)
+    monkeypatch.setenv("BMS_REMOTE_SSH_KEY", str(key_path))
+    host_key_path = _generate_ed25519_keypair(tmp_path, name="host_ed25519_429")
+    key_type, key_b64 = Path(f"{host_key_path}.pub").read_text(encoding="utf-8").strip().split()[:2]
+    expected_fp = hashlib.sha256(base64.b64decode(key_b64)).hexdigest()
+
+    refresh_calls: list[bool] = []
+
+    async def fake_ensure_fresh(endpoint: str, *, min_ttl_seconds: int = 300, force_refresh: bool = False):
+        refresh_calls.append(force_refresh)
+        return {
+            "endpoint": endpoint,
+            "proxy_url": "https://scan429.prod.colab.dev",
+            "token": "FRESH_TOK" if force_refresh else "STALE_TOK",
+            "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        }
+
+    monkeypatch.setattr(bridge_module, "ensure_fresh_proxy_credentials", fake_ensure_fresh)
+
+    ws_calls: list[tuple[str, bool]] = []
+
+    @asynccontextmanager
+    async def fake_open_ws(
+        ws_url: str,
+        _headers: dict[str, str],
+        *,
+        connect_timeout: float = 20.0,
+        stop_event: asyncio.Event | None = None,
+        retry_on_429: bool = True,
+    ):
+        ws_calls.append((ws_url, retry_on_429))
+        if "STALE_TOK" in ws_url:
+            raise aiohttp.WSServerHandshakeError(
+                SimpleNamespace(real_url=ws_url),
+                (),
+                status=429,
+                message="Too Many Requests",
+            )
+        yield _FakeWebSocket([aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1000, None)])
+
+    monkeypatch.setattr(bridge_module, "_open_colab_websocket", fake_open_ws)
+
+    class _DummyReader:
+        async def read(self, _n: int) -> bytes:
+            return b""
+
+    class _DummyWriter:
+        def write(self, _data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            pass
+
+    active_callback: dict[str, Any] = {}
+
+    class _StubServer:
+        sockets = [SimpleNamespace(getsockname=lambda: ("127.0.0.1", 45678))]
+
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            pass
+
+    async def fake_start(callback, host=None, port=None):
+        active_callback["fn"] = callback
+        return _StubServer()
+
+    async def fake_run(_argv, **_kwargs):
+        await asyncio.create_task(active_callback["fn"](_DummyReader(), _DummyWriter()))
+        if len(ws_calls) == 1:
+            return CommandResult(0, "", "")
+        return CommandResult(0, f"[127.0.0.1]:45678 {key_type} {key_b64}\n", "")
+
+    monkeypatch.setattr(asyncio, "start_server", fake_start)
+    monkeypatch.setattr(transport_module, "_run", fake_run)
+
+    line, fingerprint = await bridge_module.capture_colab_host_key("m-s-scan429")
+    assert line == f"colab.m-s-scan429 {key_type} {key_b64}"
+    assert fingerprint == expected_fp
+    assert refresh_calls == [False, True]
+    assert len(ws_calls) == 2
+    assert "STALE_TOK" in ws_calls[0][0] and ws_calls[0][1] is False
+    assert "FRESH_TOK" in ws_calls[1][0] and ws_calls[1][1] is True
+
+
+@pytest.mark.asyncio
+async def test_ensure_master_force_refreshes_token_after_429_cooldown_expires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key_path = _generate_ed25519_keypair(tmp_path)
+    monkeypatch.setenv("BMS_REMOTE_SSH_KEY", str(key_path))
+    monkeypatch.setenv("BMS_COLAB_429_COOLDOWN_SECONDS", "30")
+
+    conn = _colab_conn("m-s-cd429-refresh")
+    mgr = bridge_module.ColabControlMasterManager()
+    refresh_log: list[bool] = []
+
+    async def fake_ensure_fresh(endpoint: str, *, min_ttl_seconds: int = 300, force_refresh: bool = False):
+        refresh_log.append(force_refresh)
+        return {
+            "endpoint": endpoint,
+            "proxy_url": "https://proxy.prod.colab.dev",
+            "token": "FRESH_TOK" if force_refresh else "STALE_TOK",
+            "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        }
+
+    monkeypatch.setattr(bridge_module, "ensure_fresh_proxy_credentials", fake_ensure_fresh)
+
+    spawn_calls = 0
+    alive = {"ok": False}
+
+    async def fake_spawn(argv, _env):
+        nonlocal spawn_calls
+        spawn_calls += 1
+        if spawn_calls == 1:
+            return _FakeProc(
+                pid=53001,
+                returncode=255,
+                stderr_bytes=b"colab_proxy_bridge: WebSocket SSH bridge failed (HTTP 429)\n",
+            )
+        Path(next(a for a in argv if a.startswith("ControlPath=")).split("=", 1)[1]).write_text("sock", encoding="utf-8")
+        alive["ok"] = True
+        return _FakeProc(pid=53002)
+
+    async def fake_ctrl(socket_path: Path, action: str, **_kw) -> int:
+        if action == "check":
+            return 0 if (alive["ok"] and socket_path.exists()) else 255
+        alive["ok"] = False
+        return 0
+
+    monkeypatch.setattr(mgr, "_spawn_master", fake_spawn)
+    monkeypatch.setattr(mgr, "_run_control_command", fake_ctrl)
+
+    with pytest.raises(RemoteConnectionError, match="429"):
+        await mgr.ensure_master(conn)
+    assert spawn_calls == 1
+    assert refresh_log == [False]
+
+    # Expire the recorded 429 cooldown (both in-memory and persisted file) and retry.
+    sock = mgr.socket_path_for("m-s-cd429-refresh")
+    expired_until = time.time() - 1.0
+    mgr._cooldowns["m-s-cd429-refresh"] = expired_until
+    bridge_module._write_private_json_atomic(
+        mgr._cooldown_path_for(sock),
+        {"endpoint": "m-s-cd429-refresh", "until": expired_until, "reason": "http_429"},
+    )
+
+    result_sock = await mgr.ensure_master(conn)
+    assert result_sock == sock
+    assert spawn_calls == 2
+    assert refresh_log == [False, False, True]
+    await mgr.close_all()

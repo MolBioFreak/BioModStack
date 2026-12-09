@@ -194,9 +194,11 @@ async def _open_colab_websocket(
     *,
     connect_timeout: float = 20.0,
     stop_event: asyncio.Event | None = None,
+    retry_on_429: bool = True,
 ) -> AsyncIterator[Any]:
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=connect_timeout)
     retry_delays = (0.8, 1.5, 2.5, 4.0)
+    retryable_statuses = {429, 502, 503, 504} if retry_on_429 else {502, 503, 504}
     async with aiohttp.ClientSession(timeout=timeout) as session:
         ws = None
         for attempt in range(len(retry_delays) + 1):
@@ -214,7 +216,7 @@ async def _open_colab_websocket(
                 )
                 break
             except aiohttp.WSServerHandshakeError as exc:
-                if exc.status not in {429, 502, 503, 504} or attempt >= len(retry_delays):
+                if exc.status not in retryable_statuses or attempt >= len(retry_delays):
                     raise
                 await _sleep_with_stop(retry_delays[attempt], stop_event)
         assert ws is not None
@@ -1249,6 +1251,13 @@ class ColabControlMasterManager:
                 raise RemoteConnectionError(
                     "Colab SSH ControlMaster rate-limited (HTTP 429); cooling down before retry"
                 )
+            if cooldown_until > 0.0:
+                # Prior HTTP 429 cooldown has elapsed: force-refresh proxy credentials so we
+                # rotate out a throttled cached token instead of reusing it until TTL expiry.
+                try:
+                    creds = await _ensure_fresh_creds(endpoint, force_refresh=True)
+                except ColabInventoryError as exc:
+                    raise RemoteConnectionError(str(exc)) from exc
 
         if record is not None:
             self._masters.pop(endpoint, None)
@@ -1478,6 +1487,7 @@ async def capture_colab_host_key(
                             ws_url,
                             headers,
                             connect_timeout=connect_timeout,
+                            retry_on_429=(attempt > 0),
                         )
                     )
                     async with connector as ws:
@@ -1491,7 +1501,7 @@ async def capture_colab_host_key(
                             ws,
                         )
                 except aiohttp.WSServerHandshakeError as exc:
-                    if exc.status in (401, 403):
+                    if exc.status in (401, 403, 429):
                         ws_auth_rejected = True
                 except Exception:
                     pass
