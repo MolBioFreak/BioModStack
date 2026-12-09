@@ -560,7 +560,7 @@ def native_checkpoint_dependencies(process: str, params: dict):
             compatibility_authority='model_acquisition_plan; scripts/lib/pinned_weight_layout.py'))
         blockers.append(UnresolvedField(key, 'dependency_closure', authority, reason))
 
-    if params.get('use_colabfold_cuda') is True:
+    if params.get('use_colabfold_cuda') is True or (isinstance(params.get('cm_runtime_registry'), dict) and params['cm_runtime_registry'].get('runtime_backend') == 'colabfold_cuda'):
         _cf_owner = 'services.colabfold_cuda_policy:native_checkpoint_dependencies'
         if process in {'ProtenixPredict', 'ProtenixFromComplex', 'BatchProtenixValidation',
                        'CanonicalProtenixEnsemble', 'PrepareProtenixExecution'}:

@@ -8,6 +8,7 @@ the existing PyTorch runtime.
 """
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -110,6 +111,21 @@ def _has_force_boltz_constraints(params: Mapping[str, Any]) -> bool:
     return False
 
 
+def _load_cm_request(params: Mapping[str, Any]) -> Mapping[str, Any]:
+    cm_req = params.get("cm_request")
+    if isinstance(cm_req, Mapping):
+        return cm_req
+    req_path = params.get("cm_request_path")
+    if isinstance(req_path, (str, Path)) and str(req_path).strip():
+        try:
+            loaded = json.loads(Path(str(req_path)).read_text(encoding="utf-8"))
+            if isinstance(loaded, Mapping):
+                return loaded
+        except Exception:
+            pass
+    return {}
+
+
 def resolve_effective_cf_model(model_id: str | None, params: Mapping[str, Any] | None = None) -> str | None:
     """Resolve wrapper workflows (structure_prediction, conformational_mapping) to one of the 6 scoped models."""
     p = params if isinstance(params, Mapping) else {}
@@ -124,8 +140,8 @@ def resolve_effective_cf_model(model_id: str | None, params: Mapping[str, Any] |
             return pm
         return None
     if mid == "conformational_mapping":
-        cm_req = p.get("cm_request")
-        if isinstance(cm_req, Mapping):
+        cm_req = _load_cm_request(p)
+        if cm_req:
             engine = str(cm_req.get("engine") or cm_req.get("backend") or cm_req.get("method") or "").strip().lower()
             if "bioemu" in engine or isinstance(cm_req.get("bioemu2"), Mapping):
                 return "bioemu2"
@@ -213,7 +229,7 @@ def colabfold_cuda_fallback_reasons(
         return reasons
 
     if eff == "bioemu2":
-        cm_req = p.get("cm_request") if isinstance(p.get("cm_request"), Mapping) else {}
+        cm_req = _load_cm_request(p)
         bio_cfg = cm_req.get("bioemu2") if isinstance(cm_req.get("bioemu2"), Mapping) else p
         sampling_kind = str(bio_cfg.get("mode") or bio_cfg.get("sampling_kind") or "").strip().lower()
         sampler_preset = str(bio_cfg.get("sampler_preset") or "default").strip().lower()

@@ -5422,42 +5422,53 @@ def _compile_conformational_mapping_invocation(
     if not _preview_only:
         command.extend(["--gpu_id", str(normalized_gpu_id)])
         native_parameters.update(gpu_id=normalized_gpu_id)
+    _cm_use_cf = params.get('use_colabfold_cuda') is True
+    if _cm_use_cf:
+        native_parameters['use_colabfold_cuda'] = True
+        command.extend(['--use_colabfold_cuda', 'true'])
+        _cf_sif = str(params.get('colabfold_cuda_container_path') or os.environ.get('BMS_COLABFOLD_CUDA_CONTAINER_PATH', '')).strip()
+        if _cf_sif:
+            native_parameters['colabfold_cuda_container_path'] = _cf_sif
+            command.extend(['--colabfold_cuda_container_path', _cf_sif])
+        _cf_weights = str(params.get('colabfold_cuda_weights') or os.environ.get('BMS_COLABFOLD_CUDA_WEIGHTS_DIR', '') or (get_weights_root() / 'colabfold_cuda')).strip()
+        if _cf_weights and Path(_cf_weights).is_dir():
+            native_parameters['colabfold_cuda_weights'] = str(Path(_cf_weights).resolve(strict=True))
+            command.extend(['--colabfold_cuda_weights', native_parameters['colabfold_cuda_weights']])
     if cm_request.get('backend') == 'protenix_v2_ensemble':
         weights = Path(os.environ.get('BMS_PROTENIX_WEIGHTS') or get_weights_root() / 'protenix')
-        # Pin an installed generation, not a mutable activation alias beneath
-        # the preflight and native consumer. Missing runtime stays with the
-        # existing acquisition/preflight owner, not a new compiler gate.
         if weights.is_dir():
             native_parameters['protenix_weights'] = str(weights.resolve(strict=True))
             command.extend(['--protenix_weights', native_parameters['protenix_weights']])
     elif cm_request.get('backend') == 'opendde_v2_ensemble':
-        opendde_sif = str(
-            params.get('opendde_container_path')
-            or os.environ.get('BMS_OPENDDE_CONTAINER_PATH', '')
-        ).strip()
-        if opendde_sif:
-            native_parameters['opendde_container_path'] = opendde_sif
-            command.extend(['--opendde_container_path', opendde_sif])
+        if not _cm_use_cf:
+            opendde_sif = str(
+                params.get('opendde_container_path')
+                or os.environ.get('BMS_OPENDDE_CONTAINER_PATH', '')
+            ).strip()
+            if opendde_sif:
+                native_parameters['opendde_container_path'] = opendde_sif
+                command.extend(['--opendde_container_path', opendde_sif])
         weights = Path(os.environ.get('BMS_OPENDDE_WEIGHTS') or get_weights_root() / 'opendde')
         if weights.is_dir():
             native_parameters['opendde_weights'] = str(weights.resolve(strict=True))
             command.extend(['--opendde_weights', native_parameters['opendde_weights']])
     elif cm_request.get('backend') == 'bioemu2_ensemble':
-        bioemu2_sif = str(
-            params.get('bioemu2_container_path')
-            or os.environ.get('BMS_BIOEMU2_CONTAINER_PATH', '')
-        ).strip()
-        if bioemu2_sif:
-            native_parameters['bioemu2_container_path'] = bioemu2_sif
-            command.extend(['--bioemu2_container_path', bioemu2_sif])
-        bioemu2_weights_raw = str(
-            params.get('bioemu2_weights')
-            or os.environ.get('BMS_BIOEMU2_WEIGHTS', '')
-        ).strip()
-        weights = Path(bioemu2_weights_raw) if bioemu2_weights_raw else (get_weights_root() / 'bioemu2')
-        if weights.is_dir():
-            native_parameters['bioemu2_weights'] = str(weights.resolve(strict=True))
-            command.extend(['--bioemu2_weights', native_parameters['bioemu2_weights']])
+        if not _cm_use_cf:
+            bioemu2_sif = str(
+                params.get('bioemu2_container_path')
+                or os.environ.get('BMS_BIOEMU2_CONTAINER_PATH', '')
+            ).strip()
+            if bioemu2_sif:
+                native_parameters['bioemu2_container_path'] = bioemu2_sif
+                command.extend(['--bioemu2_container_path', bioemu2_sif])
+            bioemu2_weights_raw = str(
+                params.get('bioemu2_weights')
+                or os.environ.get('BMS_BIOEMU2_WEIGHTS', '')
+            ).strip()
+            weights = Path(bioemu2_weights_raw) if bioemu2_weights_raw else (get_weights_root() / 'bioemu2')
+            if weights.is_dir():
+                native_parameters['bioemu2_weights'] = str(weights.resolve(strict=True))
+                command.extend(['--bioemu2_weights', native_parameters['bioemu2_weights']])
     envelope = cm_portable_bindings(params)
     if envelope is not None:
         binding_path = Path(output_dir) / '.cm-portable-input-bindings.json'
