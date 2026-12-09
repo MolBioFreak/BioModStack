@@ -3865,6 +3865,7 @@ class GPUOrchestrator:
                 cached_ready_targets: list[Any] | None = None
                 pool_claim_counts: dict[str, int] | None = None
                 handled_remote_ids: set[str] = set()
+                prestage_candidates: list[dict[str, Any]] = []
                 current_remote_source: Any = _UNSET_CURRENT_SOURCE
                 if any(_can_rebind_queued_remote_source(rjob) for rjob in remote_jobs):
                     from services.remote_execution.bundle import RemoteBundleError, current_source_identity
@@ -4061,6 +4062,15 @@ class GPUOrchestrator:
                                     state="waiting_remote_capacity",
                                     message="Waiting for available capacity across ready remote targets",
                                 )
+                                for _rank, cand, _cand_telemetry in eligible_candidates:
+                                    if pool_claim_counts.get(str(cand.id), 0) > 0:
+                                        prestage_candidates.append({
+                                            "target": cand,
+                                            "job": job,
+                                            "requested_gpu_ids": list(requested_remote_gpus),
+                                            "required_gpus": required_gpus,
+                                            "gpu_consuming": gpu_consuming,
+                                        })
                             handled_remote_ids.add(job.id)
                             continue
                         handled_remote_ids.add(job.id)
@@ -4124,6 +4134,13 @@ class GPUOrchestrator:
                                 state="waiting_remote_capacity",
                                 message="Waiting for available target placement and resource capacity",
                             )
+                            prestage_candidates.append({
+                                "target": target,
+                                "job": job,
+                                "requested_gpu_ids": list(requested_remote_gpus),
+                                "required_gpus": required_gpus,
+                                "gpu_consuming": gpu_consuming,
+                            })
                             continue
                     remote_gpu = job.assigned_gpu
                     await session.commit()
@@ -4166,6 +4183,21 @@ class GPUOrchestrator:
                                 exc_info=True,
                             )
                 await session.commit()
+                if prestage_candidates:
+                    try:
+                        from services.remote_execution.prestaging import maybe_schedule_remote_prestaging
+                        await maybe_schedule_remote_prestaging(
+                            session,
+                            prestage_candidates,
+                            session_factory=self.db_session_factory,
+                            current_source=(
+                                None
+                                if current_remote_source is _UNSET_CURRENT_SOURCE
+                                else current_remote_source
+                            ),
+                        )
+                    except Exception as exc:
+                        logger.warning("[REMOTE PRESTAGE] Scheduling hook skipped: %s", exc)
                 pending_jobs = [job for job in pending_jobs if job.id not in handled_remote_ids]
             
             
