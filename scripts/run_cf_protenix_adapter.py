@@ -64,6 +64,53 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def build_protenix_cf_manifest(
+    *,
+    task_results: list[dict[str, Any]],
+    bundle_dir: Path,
+    ccd_path: Path,
+    gpus: int,
+    no_fp8: bool,
+    cli_seeds: Sequence[int] | None,
+    n_sample: int,
+    n_step: int,
+    n_cycle: int,
+    use_msa: bool,
+    started_at: str,
+    completed_at: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema_name": "protenix_cf_run_manifest",
+        "schema_version": 1,
+        "model_version": "protenix-v2",
+        "family": "protenix2",
+        "runtime_backend": "colabfold_cuda",
+        "producer_dialect": DIALECT_AF3,
+        "producer_runtime_commit": COLABFOLD_CUDA_COMMIT,
+        "upstream_repo": COLABFOLD_CUDA_UPSTREAM_REPO,
+        "upstream_commit": COLABFOLD_CUDA_COMMIT,
+        "fp8_enabled": not bool(no_fp8),
+        "gpus": int(gpus),
+        "seeds": ",".join(
+            str(s) for s in (cli_seeds if cli_seeds is not None else (task_results[0]["seeds"] if task_results else [42]))
+        ),
+        "n_sample": int(n_sample),
+        "n_step": int(n_step),
+        "n_cycle": int(n_cycle),
+        "recycles": cycles_to_recycles(int(n_cycle)),
+        "update": DEFAULT_UPDATE,
+        "schedule": DEFAULT_SCHEDULE,
+        "use_msa": bool(use_msa),
+        "use_template": False,
+        "bundle_dir": str(bundle_dir),
+        "ccd_path": str(ccd_path),
+        "started_at": started_at,
+        "completed_at": completed_at or datetime.now(timezone.utc).isoformat(),
+        "returncode": 0,
+        "tasks": task_results,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     model_norm = str(args.model_name or "protenix-v2").strip().lower()
@@ -120,34 +167,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         task_results.append(result)
 
-    manifest: dict[str, Any] = {
-        "schema_name": "protenix_cf_run_manifest",
-        "schema_version": 1,
-        "model_version": "protenix-v2",
-        "family": "protenix2",
-        "runtime_backend": "colabfold_cuda",
-        "producer_dialect": DIALECT_AF3,
-        "producer_runtime_commit": COLABFOLD_CUDA_COMMIT,
-        "upstream_repo": COLABFOLD_CUDA_UPSTREAM_REPO,
-        "upstream_commit": COLABFOLD_CUDA_COMMIT,
-        "fp8_enabled": not bool(args.no_fp8),
-        "gpus": gpus,
-        "seeds": ",".join(str(s) for s in (cli_seeds if cli_seeds is not None else (task_results[0]["seeds"] if task_results else [42]))),
-        "n_sample": int(args.sample),
-        "n_step": int(args.step),
-        "n_cycle": int(args.cycle),
-        "recycles": cycles_to_recycles(int(args.cycle)),
-        "update": DEFAULT_UPDATE,
-        "schedule": DEFAULT_SCHEDULE,
-        "use_msa": use_msa,
-        "use_template": False,
-        "bundle_dir": str(bundle_dir),
-        "ccd_path": str(ccd_path),
-        "started_at": started_at,
-        "completed_at": datetime.now(timezone.utc).isoformat(),
-        "returncode": 0,
-        "tasks": task_results,
-    }
+    manifest = build_protenix_cf_manifest(
+        task_results=task_results,
+        bundle_dir=bundle_dir,
+        ccd_path=ccd_path,
+        gpus=gpus,
+        no_fp8=bool(args.no_fp8),
+        cli_seeds=cli_seeds,
+        n_sample=int(args.sample),
+        n_step=int(args.step),
+        n_cycle=int(args.cycle),
+        use_msa=use_msa,
+        started_at=started_at,
+    )
     if args.manifest_out is not None:
         args.manifest_out.parent.mkdir(parents=True, exist_ok=True)
         args.manifest_out.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")

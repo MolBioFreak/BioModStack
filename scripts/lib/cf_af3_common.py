@@ -606,6 +606,54 @@ def build_featurise_cmd(
     ]
 
 
+def build_cf_af3_serve_server_cmd(
+    *,
+    cf_af3_bin: str,
+    bundle_dir: Path,
+    family: str,
+    serve_dir: Path,
+    no_fp8: bool = False,
+    update: str = DEFAULT_UPDATE,
+    schedule: str = DEFAULT_SCHEDULE,
+) -> list[str]:
+    """Build single-GPU resident `cf-af3 --serve=<dir>` command on :ro weights."""
+    if family not in FAMILY_BUNDLES:
+        raise ValueError(f"Unsupported cf-af3 serve family: {family!r}")
+    cmd = [
+        cf_af3_bin,
+        "-",
+        f"--bundle={bundle_dir}",
+        f"--family={family}",
+        "--fold",
+        "--fast",
+        f"--update={update}",
+        f"--schedule={schedule}",
+    ]
+    if no_fp8:
+        cmd.append("--no-fp8")
+    cmd.append(f"--serve={serve_dir}")
+    return cmd
+
+
+def build_cf_af3_serve_job_flags(
+    *,
+    recycles: int,
+    samples: int,
+    steps: int,
+    seeds: Sequence[int],
+    out_cif: Path,
+) -> list[str]:
+    """Build per-job CLI flag lines for a `cf-af3 --serve` `.job` file."""
+    seed_csv = ",".join(str(int(s)) for s in seeds)
+    return [
+        f"--recycles={int(recycles)}",
+        f"--samples={int(samples)}",
+        f"--steps={int(steps)}",
+        f"--seeds={seed_csv}",
+        f"--out={out_cif}",
+    ]
+
+
 def build_cf_af3_cmd(
     *,
     cf_af3_bin: str,
@@ -771,6 +819,141 @@ def _merge_per_seed_ranking_csvs(
         writer.writerow(header)
         writer.writerows(rows)
     return merged
+
+
+def prepare_cf_af3_task_work(
+    *,
+    task: dict[str, Any],
+    family: str,
+    work_root: Path,
+    bundle_dir: Path,
+    ccd_path: Path,
+    seeds: Sequence[int],
+    n_sample: int,
+    n_step: int,
+    n_cycle: int,
+    use_msa: bool = True,
+    gpus: int = 1,
+    no_fp8: bool = False,
+    featurise_bin: str = "af3-featurise",
+    cf_af3_bin: str = "cf-af3",
+    input_base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Translate one BMS task and prepare ephemeral featurise/stage dirs for cf-af3."""
+    if family not in FAMILY_BUNDLES:
+        raise ValueError(f"Unsupported cf-af3 family: {family!r}")
+    if family == "opendde_v2" and int(gpus) > 1:
+        raise ValueError("opendde_v2 on colabfold-cuda is single-GPU only; multi-GPU CP routes to opendde.sif")
+
+    seed_list = parse_seeds(list(seeds))
+    recycles = cycles_to_recycles(n_cycle)
+    af3_job = convert_bms_task_to_af3_job(
+        task,
+        seeds=seed_list,
+        use_msa=use_msa,
+        input_base_dir=input_base_dir,
+    )
+    task_name = af3_job["name"]
+
+    task_work_dir = (work_root / task_name).resolve()
+    feat_dir = task_work_dir / "featurised"
+    ephemeral_job_json = task_work_dir / "ephemeral_af3_job.json"
+    stage_root = task_work_dir / "stage"
+    stage_run_dir = stage_root / "run"
+    task_work_dir.mkdir(parents=True, exist_ok=True)
+    feat_dir.mkdir(parents=True, exist_ok=True)
+    stage_run_dir.mkdir(parents=True, exist_ok=True)
+    ephemeral_job_json.write_text(json.dumps(af3_job, indent=2) + "\n", encoding="utf-8")
+
+    featurise_cmd = build_featurise_cmd(
+        featurise_bin=featurise_bin,
+        work_dir=feat_dir,
+        family=family,
+        job_json=ephemeral_job_json,
+        ccd_path=ccd_path,
+    )
+    out_cif = stage_run_dir / f"{task_name}.cif"
+    serve_flags = build_cf_af3_serve_job_flags(
+        recycles=recycles,
+        samples=n_sample,
+        steps=n_step,
+        seeds=seed_list,
+        out_cif=out_cif,
+    )
+    single_fold_cmd = build_cf_af3_cmd(
+        cf_af3_bin=cf_af3_bin,
+        work_dir=feat_dir,
+        bundle_dir=bundle_dir,
+        family=family,
+        recycles=recycles,
+        samples=n_sample,
+        steps=n_step,
+        seeds=seed_list,
+        out_cif=out_cif,
+        gpus=gpus,
+        no_fp8=no_fp8,
+    )
+    plan: dict[str, Any] = {
+        "task_name": task_name,
+        "family": family,
+        "seeds": seed_list,
+        "n_sample": int(n_sample),
+        "n_step": int(n_step),
+        "n_cycle": int(n_cycle),
+        "recycles": recycles,
+        "gpus": int(gpus),
+        "fp8_enabled": not bool(no_fp8),
+        "split_per_seed": False,
+        "bundle_dir": str(bundle_dir),
+        "ccd_path": str(ccd_path),
+        "ephemeral_job_json": str(ephemeral_job_json),
+        "featurise_cmd": featurise_cmd,
+        "fold_cmds": [single_fold_cmd],
+    }
+    return {
+        "task_name": task_name,
+        "seeds": seed_list,
+        "recycles": recycles,
+        "task_work_dir": task_work_dir,
+        "feat_dir": feat_dir,
+        "stage_dir": stage_run_dir,
+        "out_cif": out_cif,
+        "featurise_cmd": featurise_cmd,
+        "serve_flags": serve_flags,
+        "plan": plan,
+    }
+
+
+def stage_cf_af3_task_outputs(
+    *,
+    stage_dir: Path,
+    task_name: str,
+    seeds: Sequence[int],
+    out_dir: Path,
+    family: str,
+) -> list[Path]:
+    """Stage untouched cf-af3 single-GPU outputs into `<out_dir>/<task>/seed_<seed>/predictions/`."""
+    seed_list = [int(s) for s in seeds]
+    out_task_dir = out_dir.resolve() / task_name
+    out_task_dir.mkdir(parents=True, exist_ok=True)
+    if len(seed_list) == 1:
+        staged_files = _stage_single_seed_outputs(
+            stage_dir=stage_dir,
+            task_name=task_name,
+            seed=seed_list[0],
+            out_task_dir=out_task_dir,
+        )
+    else:
+        staged_files = _stage_multiseed_outputs(
+            stage_dir=stage_dir,
+            task_name=task_name,
+            seeds=seed_list,
+            out_task_dir=out_task_dir,
+        )
+    cif_count = sum(1 for p in staged_files if p.suffix.lower() == ".cif")
+    if cif_count == 0:
+        raise RuntimeError(f"cf-af3 ({family}) produced no CIF files for task {task_name!r}")
+    return staged_files
 
 
 def run_cf_af3_task(
