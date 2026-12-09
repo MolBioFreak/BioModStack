@@ -336,3 +336,28 @@ def test_smoke_target_sequences_are_valid_standard_proteins():
     tim = attest.SMOKE_TARGETS["tim_247"]["sequence"]
     assert len(ubq) == 76 and standard_aa.fullmatch(ubq)
     assert 240 <= len(tim) <= 260 and standard_aa.fullmatch(tim)
+
+
+def test_finalize_bioemu2_bootstraps_from_bms_code_root_when_staged(tmp_path):
+    """Staged preflight copies of finalize_bioemu2_conformational_mapping.py must resolve BMS_CODE_ROOT."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    staged = tmp_path / "execution-snapshot" / "bms-wrapper" / "finalize_bioemu2_conformational_mapping.py"
+    staged.parent.mkdir(parents=True)
+    shutil.copyfile(repo_root / "scripts" / "finalize_bioemu2_conformational_mapping.py", staged)
+
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["BMS_CODE_ROOT"] = str(repo_root)
+    proc = subprocess.run(
+        [sys.executable, str(staged), "--help"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "--native-root" in proc.stdout

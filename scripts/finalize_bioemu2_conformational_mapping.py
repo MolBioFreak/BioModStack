@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -12,7 +13,11 @@ def _bootstrap_repo_imports() -> None:
     import types
 
     here = Path(__file__).resolve()
-    for cand in (here.parent, here.parents[1] / "platform" / "api"):
+    candidates = [here.parent, here.parents[1] / "platform" / "api"]
+    env_code_root = os.environ.get("BMS_CODE_ROOT")
+    if env_code_root:
+        candidates.insert(0, Path(env_code_root) / "platform" / "api")
+    for cand in candidates:
         cm_dir = cand / "services" / "conformational_mapping"
         if (cm_dir / "bioemu2.py").is_file():
             if str(cand) not in sys.path:
