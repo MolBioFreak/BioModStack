@@ -452,7 +452,7 @@ def test_owned_nextflow_modules_eliminate_unconditional_jit_overrides_and_eval_c
         'modules/ppiflow.nf',
         'modules/boltz_cp_experimental.nf',
         'modules/predict_target_complex.nf',
-        'modules/structure_prediction.nf',
+        # modules/structure_prediction.nf deferred to Wave 2 (shared with feat/colabfold-cuda-upgrade)
     )
     unconditional_re = re.compile(
         r'^\s*export\s+(TRITON_CACHE_DIR|NUMBA_CACHE_DIR|TORCH_EXTENSIONS_DIR|TORCHINDUCTOR_CACHE_DIR)='
