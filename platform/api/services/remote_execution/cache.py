@@ -701,13 +701,168 @@ def _prewarm_plan(job, command, source_revision, source_tree, directory, *, nati
     return entries
 
 
+_CF_CUDA_PRELOAD_IMAGE = 'colabfold_cuda.sif'
+_CF_CUDA_IMAGE_MODELS = frozenset({'protenix', 'boltz2', 'opendde', 'esmfold2', 'rfd4_proteina'})
+_CF_CUDA_LAYOUT_GROUPS: dict[str, tuple[str, ...]] = {
+    'protenix_cf_cuda': ('colabfold_cuda/af3am-protenix2', 'protenix/common/components.cif'),
+    'opendde_cf_cuda': ('colabfold_cuda/af3am-opendde_v2', 'opendde/common/components.cif'),
+    'boltz2_cf_cuda': ('colabfold_cuda/af3am-boltz2', 'protenix/common/components.cif'),
+    'esmfold2_fast_cf_cuda': ('colabfold_cuda/af3am-esmfold2_1_fast', 'colabfold_cuda/af3am-esmc', 'protenix/common/components.cif'),
+    'esmfold2_full_cf_cuda': ('colabfold_cuda/af3am-esmfold2_1', 'colabfold_cuda/af3am-esmc', 'protenix/common/components.cif'),
+    'rfd4_proteina_cf_cuda': ('colabfold_cuda/model-rfd4p-int8',),
+    'bioemu2_cf_cuda': ('colabfold_cuda/af3am-bioemu2',),
+}
+
+
+def _cf_cuda_preload_roots():
+    if os.environ.get('BMS_COLABFOLD_CUDA_DISABLE', '').strip().lower() in {'1', 'true', 'yes', 'on'}:
+        return None
+    from paths import get_container_dir, get_weights_root
+    try:
+        container_root = get_container_dir().resolve()
+        weights_root = get_weights_root().resolve()
+        sif_path, _ = image_reference(_CF_CUDA_PRELOAD_IMAGE, container_root)
+    except Exception:
+        return None
+    if not sif_path.is_file():
+        return None
+    return container_root, weights_root
+
+
+def _cf_paths_ready(weights_root: Path, rel_paths) -> bool:
+    for rel in rel_paths:
+        target = weights_root / rel
+        if not target.exists():
+            return False
+        if target.is_dir():
+            # Require at least one real weight file under the bundle directory.
+            if not any(child.is_file() for child in target.rglob('*')):
+                return False
+    return True
+
+
+def _apply_colabfold_cuda_preload_overrides(selection, refs):
+    """Route remote preload/HF preparation to colabfold_cuda.sif + compact bundles when installed."""
+    roots = _cf_cuda_preload_roots()
+    if roots is None:
+        return refs
+    _, weights_root = roots
+    from model_registry import RuntimeDependencyRef
+
+    ref_list = list(refs)
+    if selection.kind == 'image':
+        if getattr(selection, 'model_id', None) in _CF_CUDA_IMAGE_MODELS:
+            return (RuntimeDependencyRef(kind='image', relative_path=_CF_CUDA_PRELOAD_IMAGE),)
+        return tuple(ref_list)
+
+    present_images = {r.relative_path for r in ref_list if r.kind == 'image'}
+    has_fold_cp = 'fold-cp.sif' in present_images
+
+    replace_images: set[str] = set()
+    drop_weight_exact: set[str] = set()
+    drop_weight_prefixes: list[tuple[str, set[str]]] = []
+    add_refs: list[RuntimeDependencyRef] = []
+
+    def _enable(legacy_img: str, cf_weights: list[str], *, exact_drop=(), prefix_drop=()):
+        replace_images.add(legacy_img)
+        drop_weight_exact.update(exact_drop)
+        drop_weight_prefixes.extend(prefix_drop)
+        add_refs.append(RuntimeDependencyRef(kind='image', relative_path=_CF_CUDA_PRELOAD_IMAGE))
+        for w in cf_weights:
+            add_refs.append(RuntimeDependencyRef(kind='weights', relative_path=w))
+
+    if 'protenix.sif' in present_images and _cf_paths_ready(
+        weights_root, ('colabfold_cuda/af3am-protenix2', 'protenix/common/components.cif')
+    ):
+        _enable(
+            'protenix.sif',
+            ['colabfold_cuda/af3am-protenix2', 'protenix/common/components.cif'],
+            exact_drop=('protenix',),
+            prefix_drop=(('protenix/', {'protenix/common/components.cif'}),),
+        )
+
+    if 'opendde.sif' in present_images and _cf_paths_ready(
+        weights_root, ('colabfold_cuda/af3am-opendde_v2', 'opendde/common/components.cif')
+    ):
+        _enable(
+            'opendde.sif',
+            ['colabfold_cuda/af3am-opendde_v2', 'opendde/common/components.cif'],
+            exact_drop=('opendde',),
+            prefix_drop=(('opendde/', {'opendde/common/components.cif'}),),
+        )
+
+    if 'boltz2.sif' in present_images and _cf_paths_ready(
+        weights_root, ('colabfold_cuda/af3am-boltz2', 'protenix/common/components.cif')
+    ):
+        _enable(
+            'boltz2.sif',
+            ['colabfold_cuda/af3am-boltz2', 'protenix/common/components.cif'],
+            exact_drop=() if has_fold_cp else ('boltz',),
+            prefix_drop=() if has_fold_cp else (('boltz/', set()),),
+        )
+
+    if 'esmfold2.sif' in present_images and _cf_paths_ready(
+        weights_root, ('colabfold_cuda/af3am-esmc', 'protenix/common/components.cif')
+    ):
+        ef2_bundles = [
+            rel for rel in ('colabfold_cuda/af3am-esmfold2_1_fast', 'colabfold_cuda/af3am-esmfold2_1')
+            if _cf_paths_ready(weights_root, (rel,))
+        ]
+        if ef2_bundles:
+            _enable(
+                'esmfold2.sif',
+                [*ef2_bundles, 'colabfold_cuda/af3am-esmc', 'protenix/common/components.cif'],
+                exact_drop=('esmfold2',),
+                prefix_drop=(('esmfold2/', set()),),
+            )
+
+    if 'rfd4_proteina.sif' in present_images and _cf_paths_ready(
+        weights_root, ('colabfold_cuda/model-rfd4p-int8',)
+    ):
+        _enable(
+            'rfd4_proteina.sif',
+            ['colabfold_cuda/model-rfd4p-int8'],
+            exact_drop=('rfd4-proteina',),
+            prefix_drop=(('rfd4-proteina/', set()),),
+        )
+
+    if 'bioemu2.sif' in present_images and _cf_paths_ready(
+        weights_root, ('colabfold_cuda/af3am-bioemu2',)
+    ):
+        _enable(
+            'bioemu2.sif',
+            ['colabfold_cuda/af3am-bioemu2'],
+            exact_drop=('bioemu2',),
+            prefix_drop=(('bioemu2/', set()),),
+        )
+
+    if not replace_images:
+        return tuple(ref_list)
+
+    def _keep(ref) -> bool:
+        if ref.kind == 'image' and ref.relative_path in replace_images:
+            return False
+        if ref.kind == 'weights':
+            if ref.relative_path in drop_weight_exact:
+                return False
+            for prefix, keep_set in drop_weight_prefixes:
+                if ref.relative_path.startswith(prefix) and ref.relative_path not in keep_set:
+                    return False
+        return True
+
+    merged = [r for r in ref_list if _keep(r)] + add_refs
+    return tuple({(r.kind, r.relative_path): r for r in merged}.values())
+
+
 def _independent_dependencies(selection):
     from model_registry import (model_runtime_dependencies, model_image_dependencies,
                                 workflow_pack_dependencies)
     if selection.kind == 'workflow_pack':
-        return workflow_pack_dependencies(selection.workflow_id, selection.component_ids)
-    return (model_image_dependencies(selection.model_id) if selection.kind == 'image'
-            else model_runtime_dependencies(selection.model_id))
+        refs = workflow_pack_dependencies(selection.workflow_id, selection.component_ids)
+    else:
+        refs = (model_image_dependencies(selection.model_id) if selection.kind == 'image'
+                else model_runtime_dependencies(selection.model_id))
+    return _apply_colabfold_cuda_preload_overrides(selection, refs)
 
 
 def workflow_pack_weight_layouts(selection, entries):
@@ -718,13 +873,21 @@ def workflow_pack_weight_layouts(selection, entries):
     canonicalizes/deduplicates layout identities as it does for normal launch.
     """
     from model_registry import workflow_pack_weight_groups
-    groups = workflow_pack_weight_groups(selection.workflow_id)
+    groups = dict(workflow_pack_weight_groups(selection.workflow_id))
+    selected = {ref.relative_path for ref in _independent_dependencies(selection) if ref.kind == "weights"}
+    def _covered(member: str) -> bool:
+        return any(member == root or member.startswith(root + '/') for root in selected)
+    for cf_name, cf_members in _CF_CUDA_LAYOUT_GROUPS.items():
+        if all(_covered(m) for m in cf_members):
+            groups[cf_name] = cf_members
     if selection.component_ids is not None:
         # Never publish a partial combined layout as a complete consumer layout.
-        selected = {ref.relative_path for ref in _independent_dependencies(selection) if ref.kind == "weights"}
-        def _covered(member: str) -> bool:
-            return any(member == root or member.startswith(root + '/') for root in selected)
         groups = {name: members for name, members in groups.items() if all(_covered(m) for m in members)}
+    else:
+        # Drop legacy groups whose weights were replaced by colabfold_cuda bundles on this host.
+        groups = {name: members for name, members in groups.items()
+                  if not name.endswith('_cf_cuda') and not any(m.startswith('colabfold_cuda/') for m in selected)
+                  or all(_covered(m) for m in members)}
     return {name: tuple(entry for entry in entries if any(
         entry.remote_destination == 'weights/' + member or
         entry.remote_destination.startswith('weights/' + member + '/')
@@ -1033,9 +1196,23 @@ async def _prepare_workflow_runtime(*, connection, entries, operation_id, progre
         await check_fence()
         return dict(path=path, sha256=ref['sha256'])
 
-    groups = (workflow_pack_weight_layouts(selection, entries)
-              if getattr(selection, 'kind', None) == 'workflow_pack' else
-              {'selected': tuple(e for e in entries if e.remote_destination.startswith('weights/'))})
+    if getattr(selection, 'kind', None) == 'workflow_pack':
+        groups = workflow_pack_weight_layouts(selection, entries)
+    else:
+        weight_entries = tuple(e for e in entries if e.remote_destination.startswith('weights/'))
+        groups = {'selected': weight_entries}
+        if getattr(selection, 'model_id', None) == 'esmfold2':
+            for cf_name in ('esmfold2_fast_cf_cuda', 'esmfold2_full_cf_cuda'):
+                cf_members = _CF_CUDA_LAYOUT_GROUPS[cf_name]
+                subset = tuple(e for e in weight_entries if any(
+                    e.remote_destination == 'weights/' + member or
+                    e.remote_destination.startswith('weights/' + member + '/')
+                    for member in cf_members))
+                if subset and all(any(
+                    e.remote_destination == 'weights/' + member or
+                    e.remote_destination.startswith('weights/' + member + '/')
+                    for e in subset) for member in cf_members):
+                    groups[cf_name] = subset
     layouts = {}
     for group in groups.values():
         if group:
