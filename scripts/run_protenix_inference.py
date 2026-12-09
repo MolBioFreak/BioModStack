@@ -9,8 +9,10 @@ import argparse
 import fcntl
 import hashlib
 import json
+import importlib.util
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -218,20 +220,102 @@ def _detect_visible_gpu_compute_capability() -> tuple[int, int] | None:
     return None
 
 
+def _load_jit_cache_module():
+    try:
+        from lib import jit_cache as mod
+        return mod
+    except Exception:
+        pass
+    candidate = Path(__file__).resolve().parent / "lib" / "jit_cache.py"
+    if not candidate.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("bms_jit_cache", candidate)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _prebuilt_layernorm_metadata_paths() -> list[Path]:
+    paths: list[Path] = []
+    explicit = os.environ.get('BMS_PROTENIX_LAYERNORM_METADATA', '').strip()
+    if explicit:
+        paths.append(Path(explicit))
+    paths.append(Path('/opt/protenix/fast_layer_norm_archs.json'))
+    seen: set[str] = {str(p) for p in paths}
+    for entry in sys.path:
+        if not entry:
+            continue
+        cand = Path(entry) / 'protenix' / 'model' / 'layer_norm' / 'fast_layer_norm_archs.json'
+        key = str(cand)
+        if key not in seen:
+            seen.add(key)
+            paths.append(cand)
+    return paths
+
+
+def _prebuilt_layernorm_has_verified_cubin(major: int, minor: int) -> bool:
+    # Check image-baked prebuild metadata without importing protenix or torch.
+    target_sm = f'sm_{major}{minor}'
+    for meta_path in _prebuilt_layernorm_metadata_paths():
+        try:
+            if not meta_path.is_file():
+                continue
+            payload = json.loads(meta_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        verified = payload.get('verified_sm_cubins')
+        if not isinstance(verified, list) or target_sm not in verified:
+            continue
+        so_path_raw = payload.get('so_path')
+        if isinstance(so_path_raw, str) and so_path_raw.strip():
+            if not Path(so_path_raw).is_file():
+                continue
+        return True
+    return False
+
+
 def _configure_layernorm_for_gpu() -> None:
-    # Select PyTorch LayerNorm on CUDA sm_120+ GPUs before importing Protenix.
+    # Select PyTorch LayerNorm on CUDA sm_120+ GPUs unless verified prebuilt cubins exist,
+    # and scope fallback TORCH_CUDA_ARCH_LIST to the single visible GPU arch.
     if os.environ.get('LAYERNORM_TYPE', '').strip():
         return
     cap = _detect_visible_gpu_compute_capability()
     if cap is None:
         return
     major, minor = cap
-    if major >= 12:
+    if not os.environ.get('TORCH_CUDA_ARCH_LIST', '').strip():
+        os.environ['TORCH_CUDA_ARCH_LIST'] = f'{major}.{minor}'
+    if major >= 12 and not _prebuilt_layernorm_has_verified_cubin(major, minor):
         os.environ['LAYERNORM_TYPE'] = 'torch'
         print(
             f'[PROTENIX] Detected CUDA sm_{major}{minor}; setting LAYERNORM_TYPE=torch '
             '(fast_layer_norm_cuda_v2 lacks sm_120+ cubins)'
         )
+
+
+def _configure_jit_cache() -> dict[str, Any] | None:
+    mod = _load_jit_cache_module()
+    if mod is None:
+        return None
+    try:
+        ignore = ('/tmp/triton',) if os.environ.get('BMS_JIT_CACHE_ROOT', '').strip() else None
+        return mod.apply_jit_cache_env(
+            os.environ,
+            private_root=Path.cwd().resolve() / '.protenix_cache',
+            keys=(
+                'TORCH_EXTENSIONS_DIR',
+                'TRITON_CACHE_DIR',
+                'TORCHINDUCTOR_CACHE_DIR',
+                'MPLCONFIGDIR',
+            ),
+            ignore_existing_values=ignore,
+        )
+    except Exception:
+        return None
 
 
 def _apply_default_params(args: argparse.Namespace) -> None:
@@ -459,6 +543,7 @@ def main() -> None:
 
     _apply_default_params(args)
     _configure_layernorm_for_gpu()
+    _configure_jit_cache()
 
     if args.allow_exact_duplicate_template_pdb_ids:
         _install_exact_template_duplicate_allowlist(

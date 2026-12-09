@@ -34,8 +34,14 @@ process RunPPIFlowGeneration {
     set -euo pipefail
     export HOME="\$PWD"
     export XDG_CACHE_HOME="\$PWD/.cache"
-    export TORCH_EXTENSIONS_DIR="\${XDG_CACHE_HOME}/torch_extensions"
-    export TRITON_CACHE_DIR="\${XDG_CACHE_HOME}/triton"
+    _bms_jit_py=\$(command -v python3 || command -v python || true)
+    if [ -n "\${_bms_jit_py}" ] && [ -f '${codeRoot}/scripts/lib/jit_cache.py' ]; then
+        _bms_jit_exports=\$("\${_bms_jit_py}" '${codeRoot}/scripts/lib/jit_cache.py' --private-root "\$PWD/.cache" --keys TORCH_EXTENSIONS_DIR,TRITON_CACHE_DIR --shell-exports || true)
+        if [ -n "\${_bms_jit_exports}" ]; then eval "\${_bms_jit_exports}"; fi
+    fi
+    export TORCH_EXTENSIONS_DIR="\${TORCH_EXTENSIONS_DIR:-\${XDG_CACHE_HOME}/torch_extensions}"
+    export TRITON_CACHE_DIR="\${TRITON_CACHE_DIR:-\${XDG_CACHE_HOME}/triton}"
+    mkdir -p "\${TORCH_EXTENSIONS_DIR}" "\${TRITON_CACHE_DIR}"
     python '${codeRoot}/scripts/run_ppiflow_generation.py' \\
         --request generation_request --output ppiflow_generation
     """
@@ -165,8 +171,14 @@ process RunProteinPartialFlow {
     set -euo pipefail
     export HOME="\$PWD"
     export XDG_CACHE_HOME="\$PWD/.cache"
-    export TORCH_EXTENSIONS_DIR="\${XDG_CACHE_HOME}/torch_extensions"
-    export TRITON_CACHE_DIR="\${XDG_CACHE_HOME}/triton"
+    _bms_jit_py=\$(command -v python3 || command -v python || true)
+    if [ -n "\${_bms_jit_py}" ] && [ -f '${params.code_root}/scripts/lib/jit_cache.py' ]; then
+        _bms_jit_exports=\$("\${_bms_jit_py}" '${params.code_root}/scripts/lib/jit_cache.py' --private-root "\$PWD/.cache" --keys TORCH_EXTENSIONS_DIR,TRITON_CACHE_DIR --shell-exports || true)
+        if [ -n "\${_bms_jit_exports}" ]; then eval "\${_bms_jit_exports}"; fi
+    fi
+    export TORCH_EXTENSIONS_DIR="\${TORCH_EXTENSIONS_DIR:-\${XDG_CACHE_HOME}/torch_extensions}"
+    export TRITON_CACHE_DIR="\${TRITON_CACHE_DIR:-\${XDG_CACHE_HOME}/triton}"
+    mkdir -p "\${TORCH_EXTENSIONS_DIR}" "\${TRITON_CACHE_DIR}"
     python3 -c 'import base64;open("protein_settings.json","wb").write(base64.b64decode("${encoded}"))'
     python3 -c 'import base64;open("protein_source.json","wb").write(base64.b64decode("${sourceEncoded}"))'
     python3 '${params.code_root}/scripts/run_ppiflow_protein_partial.py' \\
@@ -220,8 +232,12 @@ process RunPartialFlow {
 
     export HOME="\$PWD"
     export XDG_CACHE_HOME="\$PWD/.cache"
-    export TRITON_CACHE_DIR="\${XDG_CACHE_HOME}/triton"
-    export TORCH_EXTENSIONS_DIR="\${XDG_CACHE_HOME}/torch_extensions"
+    if [ -f "${params.code_root}/scripts/lib/jit_cache.py" ]; then
+        _bms_jit_exports=\$("\${PYTHON_BIN}" "${params.code_root}/scripts/lib/jit_cache.py" --private-root "\$PWD/.cache" --keys TRITON_CACHE_DIR,TORCH_EXTENSIONS_DIR --shell-exports || true)
+        if [ -n "\${_bms_jit_exports}" ]; then eval "\${_bms_jit_exports}"; fi
+    fi
+    export TRITON_CACHE_DIR="\${TRITON_CACHE_DIR:-\${XDG_CACHE_HOME}/triton}"
+    export TORCH_EXTENSIONS_DIR="\${TORCH_EXTENSIONS_DIR:-\${XDG_CACHE_HOME}/torch_extensions}"
     mkdir -p "\${TRITON_CACHE_DIR}" "\${TORCH_EXTENSIONS_DIR}"
 
     "\${PYTHON_BIN}" "${params.code_root}/scripts/anchors_to_ppiflow_positions.py" \\
