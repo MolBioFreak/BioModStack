@@ -365,10 +365,11 @@ def expectedCmBind = "--bind ${expectedCm}:${expectedCm}:ro".toString()
         def bioExt = evalClosure(cfg.process[sel].ext.containerOptions, [:])
         def bioRendered = evalClosure(gpuClosure, [task: [ext: [containerOptions: bioExt, gpu_ids: null]]])
         assert bioRendered.count(expectedJitBind) == 1 : "${sel} jit bind count: ${bioRendered}"
-        assert bioRendered.contains(':/weights/bioemu2:ro')
         if (useCf) {
             assert bioRendered.contains(':/cf_weights:ro')
+            assert !bioRendered.contains('/weights/bioemu2')
         } else {
+            assert bioRendered.contains(':/weights/bioemu2:ro')
             assert !bioRendered.contains('/cf_weights')
         }
     }
