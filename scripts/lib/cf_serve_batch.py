@@ -471,31 +471,55 @@ class ServeBatchServer:
         job_path.unlink(missing_ok=True)
         return exit_code, log_text
 
+    @staticmethod
+    def _process_group_alive(pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
     def _terminate_process_group(self, *, grace_seconds: float) -> None:
         proc = self._proc
-        if proc is None or proc.poll() is not None:
+        if proc is None:
+            return
+        pgid = proc.pid
+        if proc.poll() is not None and not self._process_group_alive(pgid):
             return
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
+            os.killpg(pgid, signal.SIGTERM)
         except ProcessLookupError:
             pass
         except PermissionError:
-            proc.terminate()
+            if proc.poll() is None:
+                proc.terminate()
+        deadline = time.monotonic() + max(0.2, grace_seconds)
+        while time.monotonic() < deadline:
+            if proc.poll() is not None and not self._process_group_alive(pgid):
+                return
+            try:
+                proc.wait(timeout=min(0.05, max(0.01, deadline - time.monotonic())))
+            except subprocess.TimeoutExpired:
+                pass
+            if proc.poll() is not None and not self._process_group_alive(pgid):
+                return
+            time.sleep(0.02)
         try:
-            proc.wait(timeout=max(0.2, grace_seconds))
-            return
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         except PermissionError:
-            proc.kill()
+            if proc.poll() is None:
+                proc.kill()
         try:
             proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
             pass
+        kill_deadline = time.monotonic() + 2.0
+        while self._process_group_alive(pgid) and time.monotonic() < kill_deadline:
+            time.sleep(0.02)
 
     def _join_reader(self, *, timeout: float = 2.0) -> None:
         if self._reader_thread is not None and self._reader_thread.is_alive():
