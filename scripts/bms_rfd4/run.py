@@ -183,6 +183,11 @@ def _run(request,bindings,output,*,bundle=None,runtime_identity=None,prepared_in
     return receipt
 
 
+def rfd4_cf_fallback_reasons(request, *, oracle_runtime=None):
+    from bms_rfd4.run_cf import rfd4_cf_fallback_reasons as _cf_reasons
+    return _cf_reasons(request, oracle_runtime=oracle_runtime)
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--request',required=True)
@@ -190,14 +195,29 @@ def main():
     parser.add_argument('--bundle')
     parser.add_argument('--output',required=True)
     parser.add_argument('--prepared-inputs')
+    parser.add_argument('--backend',choices=('pytorch','colabfold_cuda'),default='pytorch')
+    parser.add_argument('--int8-dir',default=None)
+    parser.add_argument('--ccd',default=None)
+    parser.add_argument('--provenance',default=None)
     args=parser.parse_args()
     payload=json.loads(Path(args.request).read_text())
     base=Path(args.bindings).resolve().parent
     bindings={slot:str((base/path).resolve()) if not Path(path).is_absolute() else path
               for slot,path in json.loads(Path(args.bindings).read_text()).items()}
-    run(payload.get('request',payload),bindings,args.output,bundle=args.bundle,
+    req_obj=payload.get('request',payload)
+    oracle_rt=(json.loads(os.environ['BMS_RFD4_ORACLE_RUNTIME'])
+               if 'BMS_RFD4_ORACLE_RUNTIME' in os.environ else payload.get('oracle_runtime'))
+    if args.backend=='colabfold_cuda':
+        if not args.int8_dir:
+            raise ValueError('--int8-dir is required when --backend=colabfold_cuda')
+        from bms_rfd4.run_cf import DEFAULT_PROVENANCE_PATH, run_cf
+        run_cf(req_obj,bindings,args.output,int8_dir=args.int8_dir,
+               runtime_identity=payload.get('runtime_identity'),
+               provenance_path=args.provenance or DEFAULT_PROVENANCE_PATH,
+               ccd_path=args.ccd)
+        return
+    run(req_obj,bindings,args.output,bundle=args.bundle,
         runtime_identity=payload.get('runtime_identity'),prepared_inputs=args.prepared_inputs,
-        oracle_runtime=(json.loads(os.environ['BMS_RFD4_ORACLE_RUNTIME'])
-                        if 'BMS_RFD4_ORACLE_RUNTIME' in os.environ else payload.get('oracle_runtime')))
+        oracle_runtime=oracle_rt)
 
 if __name__=='__main__':main()

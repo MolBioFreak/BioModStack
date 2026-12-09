@@ -196,6 +196,19 @@ def snapshot(root):
         result['disk'] = {'path': root, 'total_bytes': disk.total, 'free_bytes': disk.free}
     except OSError:
         pass
+    try:
+        if os.path.isdir('/dev/shm'):
+            shm = shutil.disk_usage('/dev/shm')
+            result['shm'] = {'path': '/dev/shm', 'total_bytes': shm.total, 'free_bytes': shm.free}
+    except OSError:
+        pass
+    if len(result.get('gpus') or []) > 1:
+        try:
+            topo = subprocess.run(['nvidia-smi', 'topo', '-p2p', 'r'], capture_output=True, text=True, timeout=3, check=False)
+            if topo.returncode == 0 and topo.stdout.strip():
+                result['gpu_p2p_read_matrix'] = topo.stdout.strip()[:2048]
+        except Exception:
+            pass
     net = read('/proc/net/dev') or ''
     for line in net.splitlines()[2:66]:
         name, counters = line.split(':', 1)

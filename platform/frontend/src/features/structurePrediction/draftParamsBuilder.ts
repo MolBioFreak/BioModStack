@@ -1,4 +1,5 @@
 import type { BoltzConstraint, BoltzProperty } from '../../components/BoltzChemistryControls';
+import { isExecutionTargetPool } from '../../lib/api';
 import type { ContinuationRecipe } from '../../lib/deNovoContinuation';
 import {
     protenixEntityKey,
@@ -80,6 +81,7 @@ export interface StructureTemplateParamsInput {
     boltzNumSamples: number;
     boltzUsePotentials: boolean;
     boltzMaxParallelSamples: number;
+    boltzGpuCount?: number;
     boltzTargetGeometryMode: TargetGeometryMode;
     boltzMethod: string;
     protenixBonds?: ProtenixBond[];
@@ -89,6 +91,7 @@ export interface StructureTemplateParamsInput {
     protenixNSample: number;
     protenixNStep: number;
     protenixNCycle: number;
+    protenixGpuCount?: number;
     protenixUseMsa: boolean;
     savedProtenixUseTemplate?: boolean;
     msaBackend: string;
@@ -123,6 +126,7 @@ export interface StructureTemplateParamsInput {
 }
 
 export function buildTemplateDraftParams(input: StructureTemplateParamsInput): Record<string, UntypedApiValue> {
+    const isPoolTarget = isExecutionTargetPool(input.executionTargetId);
     const params: Record<string, UntypedApiValue> = {
         boltz_seed: input.boltzSeed === '' ? undefined : Number(input.boltzSeed),
         constraints: input.boltzConstraints,
@@ -157,8 +161,8 @@ export function buildTemplateDraftParams(input: StructureTemplateParamsInput): R
         sequence_name: input.sequenceName,
         pred_method: input.resolvedPredictorSelection.requestedSelection,
         num_parallel_jobs: input.launchConfig.showParallelJobs && !input.isBoltzCpLaunch ? input.numParallelJobs : 1,
-        pinned_gpus: input.pinnedGpus,
-        lock_gpus: input.lockGpus && input.pinnedGpus.length > 0,
+        pinned_gpus: isPoolTarget ? [] : input.pinnedGpus,
+        lock_gpus: !isPoolTarget && input.lockGpus && input.pinnedGpus.length > 0,
         allow_retries: input.allowRetries,
         ...buildStructureFrustratometerSubmitParams(input.runFrustratometer, input.frustratometerSettings),
     };
@@ -191,6 +195,7 @@ export function buildTemplateDraftParams(input: StructureTemplateParamsInput): R
     params.boltz_num_samples = input.boltzNumSamples;
     params.boltz_use_potentials = input.boltzUsePotentials;
     params.boltz_max_parallel_samples = input.boltzMaxParallelSamples;
+    params.boltz_gpu_count = input.boltzGpuCount ?? 1;
     params.boltz_target_geometry_mode = input.boltzTargetGeometryMode;
     if (input.boltzMethod) params.boltz_method = input.boltzMethod;
 
@@ -208,6 +213,7 @@ export function buildTemplateDraftParams(input: StructureTemplateParamsInput): R
     params.protenix_n_sample = input.protenixNSample;
     params.protenix_n_step = input.protenixNStep;
     params.protenix_n_cycle = input.protenixNCycle;
+    params.protenix_gpu_count = input.protenixGpuCount ?? 1;
     params.protenix_use_msa = input.protenixUseMsa;
     if (input.savedProtenixUseTemplate !== undefined) params.protenix_use_template = input.savedProtenixUseTemplate;
     params.protenix_msa_backend = input.msaBackend;

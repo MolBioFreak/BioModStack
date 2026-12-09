@@ -1092,7 +1092,167 @@ async def validate_cm_submission_target_capacity(
     )
 
 
-def runtime_registry(backend: str, *, run_frustratometer: bool = True) -> dict[str, Any]:
+_CM_COLABFOLD_CUDA_SPECS: dict[str, dict[str, str]] = {
+    "protenix_v2_ensemble": {
+        "cf_model": "protenix",
+        "blob_relpath": "af3am-protenix2/protenix2.int8.bin.zst",
+        "model_id": "protenix-v2",
+        "backend_version": "protenix-v2",
+        "runtime_identity": "colabfold-cuda-protenix-v2",
+    },
+    "opendde_v2_ensemble": {
+        "cf_model": "opendde",
+        "blob_relpath": "af3am-opendde_v2/opendde_v2.int8.bin.zst",
+        "model_id": "opendde_v2",
+        "backend_version": "2.0.0",
+        "runtime_identity": "colabfold-cuda-opendde-v2",
+        "weights_license": "OpenDDE-v2 Community License",
+        "code_license": "Apache-2.0",
+    },
+    BIOEMU2_BACKEND: {
+        "cf_model": "bioemu2",
+        "blob_relpath": "af3am-bioemu2/bioemu2.int8.bin.zst",
+        "model_id": BIOEMU2_MODEL_ID,
+        "backend_version": BIOEMU2_UPSTREAM_TAG,
+        "runtime_identity": f"colabfold-cuda-{BIOEMU2_MODEL_ID}",
+    },
+}
+
+
+def _cm_colabfold_cuda_policy_params(
+    backend: str,
+    request_payload: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Translate a CM request payload into colabfold_cuda_policy parameters."""
+    cm_req: dict[str, Any] = copy.deepcopy(dict(request_payload)) if isinstance(request_payload, Mapping) else {}
+    cm_req.setdefault("backend", backend)
+    policy_params: dict[str, Any] = {"cm_request": cm_req}
+    if "runtime_backend" in cm_req:
+        policy_params["runtime_backend"] = cm_req["runtime_backend"]
+    if "use_colabfold_cuda" in cm_req:
+        policy_params["use_colabfold_cuda"] = cm_req["use_colabfold_cuda"]
+
+    feature_policy = cm_req.get("feature_policy")
+    if isinstance(feature_policy, Mapping):
+        if feature_policy.get("templates_enabled"):
+            policy_params["protenix_use_template"] = True
+            policy_params["opendde_use_template"] = True
+        if feature_policy.get("rna_msa_enabled"):
+            policy_params["opendde_use_rna_msa"] = True
+
+    opendde_cfg = cm_req.get("opendde")
+    if isinstance(opendde_cfg, Mapping):
+        if "cp_size" in opendde_cfg:
+            policy_params["opendde_cp_size"] = opendde_cfg["cp_size"]
+        if "checkpoint" in opendde_cfg:
+            policy_params["opendde_checkpoint"] = opendde_cfg["checkpoint"]
+
+    bio_cfg = cm_req.get("bioemu2")
+    if isinstance(bio_cfg, Mapping):
+        bio_copy = dict(bio_cfg)
+        phys = str(bio_copy.get("physicality_filter_mode") or "").strip().lower()
+        # BioEmu2's CM contract represents disabled physicality filtering as "no_filter".
+        if phys == "no_filter":
+            bio_copy["physicality_filter_mode"] = "none"
+        if is_bioemu2_propagation_settings(bio_copy):
+            bio_copy["sampling_kind"] = "propagation"
+        cm_req["bioemu2"] = bio_copy
+
+    return policy_params
+
+
+def _colabfold_cuda_image_digest(container_root: Path) -> str:
+    """Resolve and hash the selected colabfold_cuda.sif image."""
+    from services.colabfold_cuda_policy import resolve_colabfold_cuda_container
+
+    try:
+        return _registered_image_digest("BMS_COLABFOLD_CUDA_CONTAINER_PATH")
+    except HTTPException:
+        pass
+    sif = resolve_colabfold_cuda_container(container_root)
+    if sif is None or not sif.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail="registered colabfold-cuda runtime image is unavailable",
+        )
+    return _sha256_path(sif)
+
+
+def _colabfold_cuda_runtime_registry(
+    backend: str,
+    *,
+    analysis_runtime: dict[str, str] | None,
+    request_payload: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Build a colabfold_cuda CM runtime registry entry when policy selects colabfold-cuda."""
+    spec = _CM_COLABFOLD_CUDA_SPECS.get(backend)
+    if spec is None:
+        return None
+    from services.colabfold_cuda_policy import (
+        COLABFOLD_CUDA_COMMIT,
+        COLABFOLD_CUDA_CPP_COMMIT,
+        COLABFOLD_CUDA_UPSTREAM_REPO,
+        should_use_colabfold_cuda,
+    )
+
+    container_root = get_container_dir()
+    weights_root = get_weights_root()
+    policy_params = _cm_colabfold_cuda_policy_params(backend, request_payload)
+    use_cf, _reasons = should_use_colabfold_cuda(
+        "conformational_mapping",
+        policy_params,
+        container_root=container_root,
+        weights_root=weights_root,
+        require_installed=True,
+    )
+    if not use_cf:
+        return None
+
+    cf_weights_dir = weights_root if weights_root.name == "colabfold_cuda" else (weights_root / "colabfold_cuda")
+    blob_relpath = spec["blob_relpath"]
+    blob = cf_weights_dir / blob_relpath
+    raw_done = Path(f"{blob}.raw") / "done"
+    if not blob.is_file() or blob.is_symlink() or not raw_done.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail=f"registered colabfold-cuda weights are unavailable for {backend}",
+        )
+    digest = _colabfold_cuda_image_digest(container_root)
+    blob_sha256 = _sha256_path(blob)
+    entry: dict[str, Any] = {
+        "schema_name": "cm_runtime_registry",
+        "schema_version": 1,
+        "runtime_backend": "colabfold_cuda",
+        "backend_version": spec["backend_version"],
+        "backend_commit": COLABFOLD_CUDA_COMMIT,
+        "colabfold_cuda_commit": COLABFOLD_CUDA_COMMIT,
+        "colabfold_cuda_cpp_commit": COLABFOLD_CUDA_CPP_COMMIT,
+        "colabfold_cuda_upstream_repo": COLABFOLD_CUDA_UPSTREAM_REPO,
+        "runtime_identity": spec["runtime_identity"],
+        "model_id": spec["model_id"],
+        "container_digest": f"sha256:{digest}",
+        "checkpoint_sha256": blob_sha256,
+        "checkpoint_relative_path": blob_relpath,
+        "expected_checkpoint_sha256": blob_sha256,
+        "analysis_runtime": analysis_runtime,
+    }
+    if "weights_license" in spec:
+        entry["weights_license"] = spec["weights_license"]
+    if "code_license" in spec:
+        entry["code_license"] = spec["code_license"]
+    if backend == BIOEMU2_BACKEND:
+        entry["config_sha256"] = blob_sha256
+        entry["config_relative_path"] = blob_relpath
+        entry["expected_config_sha256"] = blob_sha256
+    return entry
+
+
+def runtime_registry(
+    backend: str,
+    *,
+    run_frustratometer: bool = True,
+    request_payload: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     analysis_runtime: dict[str, str] | None = None
     if run_frustratometer:
         try:
@@ -1103,6 +1263,13 @@ def runtime_registry(backend: str, *, run_frustratometer: bool = True) -> dict[s
             raise HTTPException(
                 status_code=503, detail='registered PyTorch Frustratometer runtime is unavailable'
             ) from exc
+    cf_entry = _colabfold_cuda_runtime_registry(
+        backend,
+        analysis_runtime=analysis_runtime,
+        request_payload=request_payload,
+    )
+    if cf_entry is not None:
+        return cf_entry
     if backend == "confornets":
         return {
             "schema_name": "cm_runtime_registry", "schema_version": 1,
@@ -1274,12 +1441,22 @@ def seal_cm_submission_runtime_and_retry_authority(
     """
     reg_fn = runtime_registry_fn or runtime_registry
     retry_fn = build_retry_authority_fn or build_retry_authority
-    if run_frustratometer:
-        registry_payload = reg_fn(backend)
-    elif "run_frustratometer" in inspect.signature(reg_fn).parameters:
-        registry_payload = reg_fn(backend, run_frustratometer=False)
-    else:
-        registry_payload = reg_fn(backend)
+    request_payload: Mapping[str, Any] | None = None
+    req_path = root / "cm_request_v1.json"
+    if req_path.is_file() and not req_path.is_symlink():
+        try:
+            loaded = json.loads(req_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, Mapping):
+                request_payload = loaded
+        except (OSError, ValueError):
+            request_payload = None
+    sig_params = inspect.signature(reg_fn).parameters
+    reg_kwargs: dict[str, Any] = {}
+    if not run_frustratometer and "run_frustratometer" in sig_params:
+        reg_kwargs["run_frustratometer"] = False
+    if request_payload is not None and "request_payload" in sig_params:
+        reg_kwargs["request_payload"] = request_payload
+    registry_payload = reg_fn(backend, **reg_kwargs)
     (root / "cm_runtime_registry_v1.json").write_bytes(
         json.dumps(registry_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     )

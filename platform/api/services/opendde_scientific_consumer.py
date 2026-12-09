@@ -23,6 +23,9 @@ from services.scientific_viewer_contract import (
 )
 
 PINNED_PRODUCER = '19bd569566c62e19879f1fd7cf77b55490336b69'
+COLABFOLD_CUDA_DIALECT = 'colabfold_cuda_af3_v1'
+COLABFOLD_CUDA_PRODUCER = '90e9d96421f9a1f404b6d632426c96536f898285'
+ALLOWED_PRODUCERS = frozenset({PINNED_PRODUCER, COLABFOLD_CUDA_PRODUCER})
 MODEL_VERSION = 'opendde_v2'
 WEIGHTS_LICENSE = 'OpenDDE-v2 Community License'
 V2_CHECKPOINTS = frozenset({'opendde_v2', 'opendde_v2_co'})
@@ -33,10 +36,37 @@ _STANDARD = frozenset(
 _ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, RuntimeError)
 
 
-def opendde_confidence_names(cif_name: str) -> dict[str, str]:
+def opendde_confidence_names(cif_name: str, *, dialect: str | None = None) -> dict[str, str]:
     """Exact pinned OpenDDE v2 dumper companion naming for a ranked CIF."""
     from scripts.prepare_opendde_msa import opendde_confidence_names as _names
-    return _names(cif_name)
+    return _names(cif_name, dialect=dialect)
+
+
+def _resolve_dialect_and_producer(native, binding=None, pub=None):
+    dialect = (
+        native.get('producer_dialect')
+        or (binding or {}).get('producer_dialect')
+        or (pub or {}).get('producer_dialect')
+    )
+    if dialect is None and (
+        native.get('runtime_backend') == 'colabfold_cuda'
+        or (binding or {}).get('runtime_backend') == 'colabfold_cuda'
+        or (pub or {}).get('runtime_backend') == 'colabfold_cuda'
+    ):
+        dialect = COLABFOLD_CUDA_DIALECT
+    if dialect == COLABFOLD_CUDA_DIALECT:
+        commit = (
+            native.get('producer_runtime_commit')
+            or (binding or {}).get('producer_runtime_commit')
+            or (pub or {}).get('producer_runtime_commit')
+            or COLABFOLD_CUDA_PRODUCER
+        )
+        if commit != COLABFOLD_CUDA_PRODUCER:
+            raise ValueError(f'unpinned colabfold-cuda producer commit: {commit!r}')
+        return COLABFOLD_CUDA_DIALECT, COLABFOLD_CUDA_PRODUCER
+    if dialect is not None:
+        raise ValueError(f'unsupported native producer dialect: {dialect!r}')
+    return None, PINNED_PRODUCER
 
 
 def _json(raw):
@@ -156,9 +186,11 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False)
                     or binding['size_bytes'] != len(snapshots['structure'])
                     or binding['published_relative_path'] != _key(root, design.pdb_path)):
                 raise ValueError('foreign native publication binding')
-            matches.append(binding)
+            matches.append((binding, pub))
     if len(matches) != 1:
         raise ValueError('missing selected native publication')
+    binding, matched_pub = matches[0]
+    dialect, producer_version = _resolve_dialect_and_producer(native, binding, matched_pub)
     selected = dict(
         design_id=design.id,
         publication_root=root,
@@ -166,12 +198,12 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False)
         artifacts=dict(artifacts),
         block=dict(candidate_id=native['producer_output_key'], document_id=native['producer_output_key']),
         source_kind='mmcif',
-        producer_version=PINNED_PRODUCER,
+        producer_dialect=dialect,
+        producer_version=producer_version,
     )
     if not confidence:
         return selected
-    names = opendde_confidence_names(Path(native['producer_output_key']).name)
-    binding = matches[0]
+    names = opendde_confidence_names(Path(native['producer_output_key']).name, dialect=dialect)
     descriptors = binding.get('confidence')
     returned = None if descriptors is not None else _return_artifacts(job, root)
     for kind, name in names.items():
@@ -195,33 +227,71 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False)
     if scalar_only:
         return selected
     selected['native'] = derive_native_identity(
-        snapshots['structure'], selected['snapshots']['pae'], snapshots['metrics'], selected['block']
+        snapshots['structure'], selected['snapshots']['pae'], snapshots['metrics'], selected['block'],
+        dialect=dialect,
     )
     return selected
 
 
-def derive_native_identity(source, full_raw, summary_raw, binding):
+def derive_native_identity(source, full_raw, summary_raw, binding, *, dialect=None):
     """Reconstruct pinned full-CIF order and check native atom/token/asym maps."""
     from Bio.PDB.MMCIF2Dict import MMCIF2Dict
     cif = MMCIF2Dict(StringIO(source.decode('utf-8')))
     full, summary = _json(full_raw), _json(summary_raw)
-    fields = (
-        'id', 'label_atom_id', 'auth_atom_id', 'type_symbol', 'label_comp_id', 'auth_comp_id',
+    if dialect == COLABFOLD_CUDA_DIALECT:
+        is_cf = True
+    elif dialect is None and 'atom_plddts' in full and 'pae' in full and 'atom_plddt' not in full:
+        is_cf = True
+    elif dialect is not None:
+        raise ValueError(f'unsupported native producer dialect: {dialect!r}')
+    else:
+        is_cf = False
+
+    required_fields = (
+        'id', 'label_atom_id', 'type_symbol', 'label_comp_id',
         'label_asym_id', 'auth_asym_id', 'label_entity_id', 'label_seq_id', 'auth_seq_id',
         'pdbx_PDB_ins_code', 'label_alt_id', 'pdbx_PDB_model_num', 'B_iso_or_equiv',
     )
-    columns = {key: cif['_atom_site.' + key] for key in fields}
+    columns = {key: cif['_atom_site.' + key] for key in required_fields}
+    columns['auth_atom_id'] = cif.get('_atom_site.auth_atom_id', columns['label_atom_id'])
+    columns['auth_comp_id'] = cif.get('_atom_site.auth_comp_id', columns['label_comp_id'])
     count = len(columns['id'])
     if not count or any(len(v) != count for v in columns.values()):
         raise ValueError('invalid native atom-site shape')
     if columns['id'] != [str(i + 1) for i in range(count)]:
         raise ValueError('reordered native atom positions')
-    values = full['atom_plddt']
-    atom_map, asym = full['atom_to_token_idx'], full['token_asym_id']
-    if (len(values) != count or len(atom_map) != count
-            or any(type(v) not in (float, int) or not math.isfinite(v) or not 0 <= v <= 1 for v in values)
-            or any(type(i) is not int or i < 0 for i in atom_map + asym)):
-        raise ValueError('invalid native confidence vector/map')
+
+    if is_cf:
+        raw_plddts = full['atom_plddts']
+        if (not isinstance(raw_plddts, list) or len(raw_plddts) != count
+                or any(type(v) not in (float, int) or not math.isfinite(v) or not 0 <= v <= 100 for v in raw_plddts)):
+            raise ValueError('invalid colabfold-cuda atom_plddts vector')
+        values = [float(v) / 100.0 for v in raw_plddts]
+        atom_chain_ids = full.get('atom_chain_ids')
+        if atom_chain_ids is not None:
+            if not isinstance(atom_chain_ids, list) or len(atom_chain_ids) != count:
+                raise ValueError('invalid colabfold-cuda atom_chain_ids vector')
+        token_chain_ids = full['token_chain_ids']
+        token_res_ids = full['token_res_ids']
+        if (not isinstance(token_chain_ids, list) or not isinstance(token_res_ids, list)
+                or len(token_chain_ids) != len(token_res_ids) or not token_chain_ids
+                or any(not isinstance(c, str) or not c.strip() for c in token_chain_ids)
+                or any(type(r) is not int or r < 1 for r in token_res_ids)):
+            raise ValueError('invalid colabfold-cuda token axis metadata')
+        atom_map, asym = None, None
+        bfactor_tol = 0.015
+    else:
+        values = full['atom_plddt']
+        atom_map, asym = full['atom_to_token_idx'], full['token_asym_id']
+        if (len(values) != count or len(atom_map) != count
+                or any(type(v) not in (float, int) or not math.isfinite(v) or not 0 <= v <= 1 for v in values)
+                or any(type(i) is not int or i < 0 for i in atom_map + asym)):
+            raise ValueError('invalid native confidence vector/map')
+        atom_chain_ids = None
+        token_chain_ids = None
+        token_res_ids = None
+        bfactor_tol = 0.005051
+
     polymer = dict(zip(cif.get('_entity_poly.entity_id', []), cif.get('_entity_poly.type', []), strict=True))
     atom_rows, tokens, chains = [], [], {}
     expected_map, expected_asym = [], []
@@ -236,6 +306,8 @@ def derive_native_identity(source, full_raw, summary_raw, binding):
                 or row['label_comp_id'] != row['auth_comp_id']
                 or clean(row['label_alt_id']) or row['pdbx_PDB_model_num'] != '1'):
             raise ValueError('unsupported native atom identity')
+        if atom_chain_ids is not None and atom_chain_ids[i] not in (chain, auth):
+            raise ValueError('colabfold-cuda atom_chain_ids disagrees with CIF chain')
         if chain not in chains:
             chains[chain] = (len(chains), auth, entity)
         chain_index, expected_auth, expected_entity = chains[chain]
@@ -272,13 +344,27 @@ def derive_native_identity(source, full_raw, summary_raw, binding):
             expected_asym.append(chain_index)
         expected_map.append(len(tokens) - 1)
         bfactor = float(row['B_iso_or_equiv'])
-        if not math.isfinite(bfactor) or abs(bfactor / 100 - values[i]) > 0.005051:
+        if not math.isfinite(bfactor) or abs(bfactor / 100 - values[i]) > bfactor_tol:
             raise ValueError('native atom confidence/CIF disagreement')
-    if atom_map != expected_map or asym != expected_asym:
-        raise ValueError('native token/chain mapping disagrees with source contract')
+
+    if is_cf:
+        if len(token_chain_ids) != len(tokens):
+            raise ValueError('colabfold-cuda token_chain_ids length disagrees with CIF tokens')
+        for idx, tok in enumerate(tokens):
+            if token_chain_ids[idx] not in (tok['label_asym_id'], tok['auth_asym_id']):
+                raise ValueError('colabfold-cuda token_chain_ids disagrees with CIF token chain')
+            if token_res_ids[idx] not in (tok['auth_seq_id'], tok['label_seq_id']):
+                raise ValueError('colabfold-cuda token_res_ids disagrees with CIF token residue')
+        pae = full['pae']
+        pae_matrix_key = 'pae'
+    else:
+        if atom_map != expected_map or asym != expected_asym:
+            raise ValueError('native token/chain mapping disagrees with source contract')
+        pae = full['token_pair_pae']
+        pae_matrix_key = 'token_pair_pae'
+
     n = len(tokens)
-    pae = full['token_pair_pae']
-    if (len(pae) != n or any(len(row) != n for row in pae)
+    if (not isinstance(pae, list) or len(pae) != n or any(not isinstance(row, list) or len(row) != n for row in pae)
             or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for row in pae for v in row)):
         raise ValueError('invalid native token PAE')
     axis = lambda rows: dict(binding, source_sha256=hashlib.sha256(source).hexdigest(), residues=rows)
@@ -300,6 +386,7 @@ def derive_native_identity(source, full_raw, summary_raw, binding):
         token_axis=axis(tokens),
         atom_values=values,
         pae=pae,
+        pae_matrix_key=pae_matrix_key,
         chain_index_map=chain_map,
         chains_ptm={str(i): v for i, v in enumerate(summary['chain_ptm'])},
         pair_chains_iptm={
@@ -339,9 +426,11 @@ def native_ipsae_artifact(selected):
         positions.append(token['index'])
     if not residues or len(set(positions)) != len(positions):
         raise ValueError('unsupported native residue token mapping')
+    matrix_key = native.get('pae_matrix_key', 'token_pair_pae')
+    artifact_format = 'confidence_json' if matrix_key == 'pae' else 'opendde_full_json'
     evidence = dict(
         artifact_sha256=selected['artifacts']['pae']['sha256'],
-        matrix_key='token_pair_pae',
+        matrix_key=matrix_key,
         row_axis=native['token_axis'],
         column_axis=native['token_axis'],
         native_token_positions=positions,
@@ -349,8 +438,8 @@ def native_ipsae_artifact(selected):
     )
     return AlignedErrorArtifact(
         path=Path(selected['artifacts']['pae']['path']),
-        format='opendde_full_json',
-        matrix_key='token_pair_pae',
+        format=artifact_format,
+        matrix_key=matrix_key,
         matrix=np.asarray(native['pae'], dtype=float)[np.ix_(positions, positions)],
         residues=residues,
         row_positions=tuple(range(len(residues))),
@@ -449,6 +538,7 @@ async def verified_scalar_metrics(design, session):
         _json(selected['snapshots']['metrics']),
         dict(selected['block'], artifact_sha256=selected['artifacts']['metrics']['sha256']),
         producer_version=selected.get('producer_version', PINNED_PRODUCER),
+        dialect=selected.get('producer_dialect'),
     )
 
 
@@ -479,11 +569,12 @@ def scalar_records_from_publication(design, job, read):
                     or binding['sha256'] != artifacts['structure']['sha256']
                     or _key(root, artifacts['structure']['path']) != binding['published_relative_path']):
                 raise ValueError('foreign scalar document binding')
-            matches.append(binding)
+            matches.append((binding, publication))
     if len(matches) != 1:
         raise ValueError('missing selected scalar publication')
-    binding = matches[0]
-    relative = str(Path(binding['published_relative_path']).parent / opendde_confidence_names(Path(key).name)['metrics'])
+    binding, matched_pub = matches[0]
+    dialect, producer_version = _resolve_dialect_and_producer(native, binding, matched_pub)
+    relative = str(Path(binding['published_relative_path']).parent / opendde_confidence_names(Path(key).name, dialect=dialect)['metrics'])
     descriptor = (binding.get('confidence') or {}).get('metrics')
     if descriptor is None:
         returned = read(None, returned=(job, root))
@@ -495,18 +586,34 @@ def scalar_records_from_publication(design, job, read):
     return scalar_records(
         read(artifacts['metrics']),
         dict(candidate_id=key, document_id=key, artifact_sha256=artifacts['metrics']['sha256']),
+        producer_version=producer_version,
+        dialect=dialect,
     )
 
 
-def scalar_records(summary, source, *, producer_version=PINNED_PRODUCER):
+def scalar_records(summary, source, *, producer_version=PINNED_PRODUCER, dialect=None):
     if not isinstance(summary, dict):
         raise ValueError('invalid native summary')
+    is_cf = (
+        dialect == COLABFOLD_CUDA_DIALECT
+        or producer_version == COLABFOLD_CUDA_PRODUCER
+        or (dialect is None and 'mean_plddt' in summary and 'plddt' not in summary)
+    )
+    eff_producer = COLABFOLD_CUDA_PRODUCER if (is_cf and producer_version == PINNED_PRODUCER) else producer_version
     records = []
     for descriptor in SCALAR_DESCRIPTORS:
         key = descriptor['metric_key']
-        value = summary.get(key)
+        if is_cf and key == 'plddt' and 'plddt' not in summary and 'mean_plddt' in summary:
+            present = True
+            value = summary.get('mean_plddt')
+        elif is_cf and key == 'disorder' and 'disorder' not in summary and 'fraction_disordered' in summary:
+            present = True
+            value = summary.get('fraction_disordered')
+        else:
+            present = key in summary
+            value = summary.get(key)
         state, reason = 'ok', None
-        if key not in summary:
+        if not present:
             state, reason = 'unavailable', 'not_reported'
         elif value is None:
             state, reason = 'unavailable', 'native_null'
@@ -519,14 +626,17 @@ def scalar_records(summary, source, *, producer_version=PINNED_PRODUCER):
               or (key == 'has_clash' and not 0 <= value <= 1)
               or (key == 'gpde' and value < 0)):
             state, reason = 'invalid', 'out_of_range'
-        records.append(dict(
+        rec = dict(
             descriptor,
-            producer_version=producer_version,
+            producer_version=eff_producer,
             state=state,
             value=value if state == 'ok' else None,
             reason_code=reason,
             source=source,
-        ))
+        )
+        if is_cf:
+            rec['derivation_version'] = COLABFOLD_CUDA_DIALECT
+        records.append(rec)
     return records
 
 

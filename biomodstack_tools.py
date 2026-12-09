@@ -360,6 +360,7 @@ _STORE_SELECTORS = {
     "opendde.sif": "BMS_OPENDDE_CONTAINER_PATH",
     "confornets-canonical.sif": "BMS_CM_CONFORNETS_CONTAINER_PATH",
     "bioemu2.sif": "BMS_BIOEMU2_CONTAINER_PATH",
+    "colabfold_cuda.sif": "BMS_COLABFOLD_CUDA_CONTAINER_PATH",
     "pytorch_frustratometer.sif": "BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF",
     "msa_engines.sif": "BMS_RUNTIME_IMAGE_MSA_ENGINES_SIF",
     "dorado.sif": "BMS_NGS_RUNTIME_SIF",

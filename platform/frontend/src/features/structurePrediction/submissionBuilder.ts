@@ -9,6 +9,7 @@ import {
     openddeChemistryErrors,
     openddeSettingsErrors,
 } from '../../components/openddeChemistry';
+import { isExecutionTargetPool } from '../../lib/api';
 import { MSA_POLICY } from '../../lib/msaPolicy';
 import {
     buildBoltzCpSubmitParams,
@@ -20,6 +21,31 @@ import { sanitizeSequenceInput } from './helpers';
 import { buildTemplateDraftParams, type StructureTemplateParamsInput } from './draftParamsBuilder';
 
 export { buildTemplateDraftParams, type StructureTemplateParamsInput };
+
+export function resolveStructureRequestedGpuCount(input: {
+    isBoltzCpLaunch: boolean;
+    boltzCpSizeCp?: number;
+    bcpRequestedSizeCp?: number;
+    usesOpendde: boolean;
+    openddeCpSize?: number;
+    usesBoltz: boolean;
+    isBoltzApi?: boolean;
+    boltzGpuCount?: number;
+    usesProtenix: boolean;
+    protenixGpuCount?: number;
+    usesEsmFold2: boolean;
+    esmfold2GpuCount?: number;
+}): number {
+    if (input.isBoltzCpLaunch) {
+        return Math.max(1, Math.min(16, Math.trunc(Number(input.boltzCpSizeCp ?? input.bcpRequestedSizeCp ?? 4)) || 1));
+    }
+    let count = 1;
+    if (input.usesOpendde) count = Math.max(count, Math.min(8, Math.trunc(Number(input.openddeCpSize ?? 1)) || 1));
+    if (input.usesBoltz && !input.isBoltzApi) count = Math.max(count, Math.min(16, Math.trunc(Number(input.boltzGpuCount ?? 1)) || 1));
+    if (input.usesProtenix) count = Math.max(count, Math.min(16, Math.trunc(Number(input.protenixGpuCount ?? 1)) || 1));
+    if (input.usesEsmFold2) count = Math.max(count, Math.min(16, Math.trunc(Number(input.esmfold2GpuCount ?? 1)) || 1));
+    return count;
+}
 
 export interface StructureSubmissionInput extends StructureTemplateParamsInput {
     currentTemplateParams: Record<string, UntypedApiValue>;
@@ -82,7 +108,7 @@ export function buildStructureSubmission(
         params.esmf_distogram_conditioning = input.esmDistograms;
         const error = esmfold2SettingsError(input.esmfold2Settings);
         if (error) throw new Error(error);
-        for (const key of Object.keys(buildEsmfold2Params(input.esmfold2Settings))) params[key] = input.currentTemplateParams[key];
+        for (const [key, value] of Object.entries(buildEsmfold2Params(input.esmfold2Settings))) params[key] = input.currentTemplateParams[key] ?? value;
         if (typeof input.initialValues?.workflow_adapter === 'string' && input.initialValues.workflow_adapter.trim()) {
             params.workflow_adapter = input.initialValues.workflow_adapter.trim();
         }
@@ -95,6 +121,7 @@ export function buildStructureSubmission(
         params.boltz_num_samples = input.boltzNumSamples;
         params.boltz_use_potentials = input.boltzUsePotentials;
         params.boltz_max_parallel_samples = input.boltzMaxParallelSamples;
+        if (!input.isBoltzApi) params.boltz_gpu_count = input.boltzGpuCount ?? 1;
         params.boltz_target_geometry_mode = input.boltzTargetGeometryMode;
         if (input.boltzMethod) params.boltz_method = input.boltzMethod;
     }
@@ -121,6 +148,7 @@ export function buildStructureSubmission(
         params.protenix_n_sample = input.protenixNSample;
         params.protenix_n_step = input.protenixNStep;
         params.protenix_n_cycle = input.protenixNCycle;
+        params.protenix_gpu_count = input.protenixGpuCount ?? 1;
         params.protenix_use_msa = input.protenixUseMsa;
         if (input.savedProtenixUseTemplate !== undefined) params.protenix_use_template = input.savedProtenixUseTemplate;
         params.protenix_msa_backend = input.msaBackend;
@@ -226,6 +254,25 @@ export function buildStructureSubmission(
     const launchContextActive = Boolean(new URLSearchParams(window.location.search).get('launch_context_id'));
     const pinnedIncludesLockGpus = Object.prototype.hasOwnProperty.call(input.initialValues || {}, 'lock_gpus');
     const pinnedIncludesAllowRetries = Object.prototype.hasOwnProperty.call(input.initialValues || {}, 'allow_retries');
+    const isPoolTarget = isExecutionTargetPool(input.executionTargetId);
+    const requestedGpuCount = resolveStructureRequestedGpuCount({
+        isBoltzCpLaunch: input.isBoltzCpLaunch,
+        boltzCpSizeCp: input.boltzCpSizeCp,
+        bcpRequestedSizeCp: input.bcpRequestedSizeCp,
+        usesOpendde: input.usesOpendde,
+        openddeCpSize: input.openddeSettings.opendde_cp_size,
+        usesBoltz: input.usesBoltz,
+        isBoltzApi: input.isBoltzApi,
+        boltzGpuCount: input.boltzGpuCount,
+        usesProtenix: input.usesProtenix,
+        protenixGpuCount: input.protenixGpuCount,
+        usesEsmFold2: input.usesEsmFold2,
+        esmfold2GpuCount: input.esmfold2Settings.esmfold2_gpu_count,
+    });
+    const effectivePinnedGpus = isPoolTarget ? [] : input.pinnedGpus;
+    const effectivePinnedGpu = !isPoolTarget && requestedGpuCount <= 1 && effectivePinnedGpus.length === 1
+        ? effectivePinnedGpus[0]
+        : null;
     const jobRequest = {
         source_structure: input.continuationSource,
         name: input.jobName,
@@ -235,11 +282,11 @@ export function buildStructureSubmission(
         params: {
             ...params,
             target_source: input.targetSource || undefined,
-            pinned_gpus: input.pinnedGpus.length > 0 ? input.pinnedGpus : undefined,
-            lock_gpus: launchContextActive && !pinnedIncludesLockGpus ? undefined : input.lockGpus && input.pinnedGpus.length > 0,
+            pinned_gpus: effectivePinnedGpus.length > 0 ? effectivePinnedGpus : undefined,
+            lock_gpus: launchContextActive && !pinnedIncludesLockGpus ? undefined : input.lockGpus && effectivePinnedGpus.length > 0,
             allow_retries: launchContextActive && !pinnedIncludesAllowRetries ? undefined : input.allowRetries,
         },
-        pinned_gpu: input.pinnedGpus.length === 1 ? input.pinnedGpus[0] : null,
+        pinned_gpu: effectivePinnedGpu,
     };
     return { jobRequest, remoteComponents, remotePrimaryChainId, targetConditioningRequested };
 }

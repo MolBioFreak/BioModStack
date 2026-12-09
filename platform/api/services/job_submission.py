@@ -1592,16 +1592,19 @@ async def _create_job(
         job_data.execution_target_id = target_id_str
         is_pool_execution_target = is_execution_target_pool(target_id_str)
         requires_remote_contract = True
+        from services.sharded_gpu_policy import normalize_gpu_id_list, resolve_requested_gpu_count
+        req_pinned_gpus = normalize_gpu_id_list((job_data.params or {}).get("pinned_gpus"))
+        req_gpu_count = resolve_requested_gpu_count(job_data.model_id, job_data.params)
         if is_pool_execution_target:
             if execution_parent is not None:
                 raise HTTPException(
                     status_code=422,
                     detail="Child execution_target_id must match the parent Job",
                 )
-            if job_data.pinned_gpu is not None:
+            if job_data.pinned_gpu is not None or req_pinned_gpus:
                 raise HTTPException(
                     status_code=422,
-                    detail="pinned_gpu cannot be used with a worker pool target",
+                    detail="pinned_gpu / pinned_gpus cannot be used with a worker pool target",
                 )
         else:
             selected_execution_target = await session.get(
@@ -1614,13 +1617,23 @@ async def _create_job(
                     status_code=422,
                     detail="execution_target_id is not an active ready execution target",
                 )
+            target_gpu_count = int((selected_execution_target.capabilities or {}).get("gpu_count") or 0)
+            if req_gpu_count > 1 and target_gpu_count > 0 and req_gpu_count > target_gpu_count:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Requested {req_gpu_count} GPUs exceeds target '{target_id_str}' capacity (gpu_count={target_gpu_count})",
+                )
             if job_data.pinned_gpu is not None:
-                target_gpu_count = int((selected_execution_target.capabilities or {}).get("gpu_count") or 0)
                 if job_data.pinned_gpu < 0 or job_data.pinned_gpu >= target_gpu_count:
                     raise HTTPException(
                         status_code=422,
                         detail=f"pinned_gpu {job_data.pinned_gpu} is outside target '{target_id_str}' GPU inventory (gpu_count={target_gpu_count})",
                     )
+            if req_pinned_gpus and any(g < 0 or g >= target_gpu_count for g in req_pinned_gpus):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"pinned_gpus {req_pinned_gpus} is outside target '{target_id_str}' GPU inventory (gpu_count={target_gpu_count})",
+                )
         if execution_parent is not None:
             if not inherited_source_revision or not inherited_source_tree:
                 raise HTTPException(
@@ -3553,7 +3566,7 @@ async def create_resumed_job(
             "data_root", "code_root", "weights_root", "container_dir", "msa_cache_dir",
         }
         hardware_keys = {
-            "pinned_gpus", "gpu_ids", "bcp_gpu_ids", "gpu_id", "gpu_device",
+            "pinned_gpus", "gpu_ids", "bcp_gpu_ids", "opendde_gpu_ids", "gpu_id", "gpu_device",
             "cuda_visible_devices", "CUDA_VISIBLE_DEVICES", "msa_preferred_gpu_ids",
             "msa_excluded_gpus",
         }

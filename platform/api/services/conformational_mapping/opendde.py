@@ -7,8 +7,10 @@ import importlib.util
 import json
 import mimetypes
 import os
+import gzip
 import shutil
 import stat
+import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -33,6 +35,30 @@ OPENDDE_UPSTREAM_COMMIT = "19bd569566c62e19879f1fd7cf77b55490336b69"
 OPENDDE_KERNEL_COMMIT = "badbf50812aabb98b92ad6efd80d4df21275a0b3fce3a18cc5b24ff0c9c68b2f"
 OPENDDE_WEIGHTS_LICENSE = "OpenDDE-v2 Community License"
 OPENDDE_CODE_LICENSE = "Apache-2.0"
+COLABFOLD_CUDA_UPSTREAM_COMMIT = "90e9d96421f9a1f404b6d632426c96536f898285"
+COLABFOLD_CUDA_OPENDDE_BLOB_RELPATH = "af3am-opendde_v2/opendde_v2.int8.bin.zst"
+
+
+def is_colabfold_cuda_runtime(runtime: Mapping[str, Any]) -> bool:
+    return str(runtime.get("runtime_backend") or "").strip().lower() == "colabfold_cuda"
+
+
+def validate_colabfold_cuda_build_provenance(prov: Any) -> None:
+    if not isinstance(prov, Mapping):
+        raise OpenDDEMappingError("colabfold_cuda build_provenance must be an object")
+    if prov.get("schema") != "bms.colabfold_cuda.build_provenance.v1":
+        raise OpenDDEMappingError(f"unexpected colabfold_cuda provenance schema: {prov.get('schema')!r}")
+    if str(prov.get("upstream_commit") or "").lower() != COLABFOLD_CUDA_UPSTREAM_COMMIT:
+        raise OpenDDEMappingError("colabfold_cuda BUILD_PROVENANCE upstream_commit mismatch")
+    if prov.get("upstream_modified") is not False:
+        raise OpenDDEMappingError("colabfold_cuda BUILD_PROVENANCE requires upstream_modified=False")
+    binaries = prov.get("binary_sha256")
+    if not isinstance(binaries, Mapping):
+        raise OpenDDEMappingError("colabfold_cuda BUILD_PROVENANCE missing binary_sha256 map")
+    for req_bin in ("cf-af3", "featurise"):
+        digest = binaries.get(req_bin)
+        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+            raise OpenDDEMappingError(f"colabfold_cuda BUILD_PROVENANCE missing valid digest for {req_bin}")
 
 
 class OpenDDEMappingError(ValueError):
@@ -681,8 +707,96 @@ def build_sealed_opendde_runtime_attestation(
     return sealed
 
 
+def _validate_colabfold_cuda_opendde_runtime_attestation(runtime: Mapping[str, Any]) -> None:
+    if (
+        runtime.get("schema_name") != "cm_opendde_runtime_attestation"
+        or runtime.get("schema_version") != 1
+        or runtime.get("status") != "observed_and_verified"
+        or not is_colabfold_cuda_runtime(runtime)
+        or runtime.get("v2_only") is not True
+        or runtime.get("model_version") != "opendde_v2"
+        or runtime.get("checkpoint_name") != OPENDDE_V2_CHECKPOINT_NAME
+        or runtime.get("model_id") != "opendde_v2"
+        or runtime.get("weights_license") != OPENDDE_WEIGHTS_LICENSE
+        or runtime.get("code_license") != OPENDDE_CODE_LICENSE
+    ):
+        raise OpenDDEMappingError("OpenDDE v2 colabfold_cuda runtime attestation violates v2-only or license contract")
+    claimed = runtime.get("attestation_sha256")
+    if not isinstance(claimed, str) or not SHA256_RE.fullmatch(claimed):
+        raise OpenDDEMappingError("OpenDDE v2 colabfold_cuda attestation_sha256 is malformed")
+    attested = {k: v for k, v in runtime.items() if k != "attestation_sha256"}
+    if canonical_sha256(attested) != claimed:
+        raise OpenDDEMappingError("OpenDDE v2 colabfold_cuda observed runtime attestation digest mismatch")
+    prov = runtime.get("build_provenance")
+    validate_colabfold_cuda_build_provenance(prov)
+
+    image = runtime.get("runtime_image")
+    exec_snap = runtime.get("execution_snapshot")
+    checkpoint = runtime.get("checkpoint")
+    wrapper = runtime.get("wrapper")
+    if not all(isinstance(x, Mapping) for x in (image, exec_snap, checkpoint, wrapper)):
+        raise OpenDDEMappingError("OpenDDE v2 colabfold_cuda runtime attestation components are malformed")
+    assert isinstance(image, Mapping) and isinstance(exec_snap, Mapping)
+    assert isinstance(checkpoint, Mapping) and isinstance(wrapper, Mapping)
+
+    image_sha = image.get("sha256")
+    ckpt_sha = checkpoint.get("sha256")
+    wrap_sha = wrapper.get("sha256")
+    if not all(isinstance(v, str) and SHA256_RE.fullmatch(v) for v in (image_sha, ckpt_sha, wrap_sha)):
+        raise OpenDDEMappingError("OpenDDE v2 colabfold_cuda observed runtime digests are malformed")
+    if checkpoint.get("relative_path") != COLABFOLD_CUDA_OPENDDE_BLOB_RELPATH:
+        raise OpenDDEMappingError(
+            f"OpenDDE v2 colabfold_cuda checkpoint path must be {COLABFOLD_CUDA_OPENDDE_BLOB_RELPATH}"
+        )
+    exec_receipt = exec_snap.get("receipt")
+    if (
+        not isinstance(exec_receipt, Mapping)
+        or str(exec_receipt.get("runtime_backend") or "").strip().lower() != "colabfold_cuda"
+        or exec_receipt.get("checkpoint_sha256") != ckpt_sha
+        or exec_receipt.get("wrapper_sha256") != wrap_sha
+        or exec_snap.get("checkpoint_sha256") != ckpt_sha
+        or exec_snap.get("wrapper_sha256") != wrap_sha
+    ):
+        raise OpenDDEMappingError("OpenDDE v2 colabfold_cuda execution snapshot receipt disagrees with observed digests")
+    global_artifacts = runtime.get("global_artifacts")
+    if (
+        not isinstance(global_artifacts, list)
+        or {item.get("semantic_role") for item in global_artifacts if isinstance(item, Mapping)} != _OPENDDE_RUNTIME_GLOBAL_ROLES
+        or len(global_artifacts) != len(_OPENDDE_RUNTIME_GLOBAL_ROLES)
+    ):
+        raise OpenDDEMappingError("OpenDDE v2 colabfold_cuda global artifact roles are incomplete")
+    global_paths: set[str] = set()
+    for item in global_artifacts:
+        if not isinstance(item, Mapping) or not isinstance(item.get("relative_path"), str):
+            raise OpenDDEMappingError("OpenDDE v2 colabfold_cuda global artifact record is malformed")
+        _relative(item["relative_path"])
+        if item["relative_path"] in global_paths:
+            raise OpenDDEMappingError("OpenDDE v2 colabfold_cuda global artifact paths are duplicated")
+        global_paths.add(item["relative_path"])
+    cmd = runtime.get("command")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
+        raise OpenDDEMappingError("OpenDDE v2 colabfold_cuda command must be a nonempty list of strings")
+    prov_digest = canonical_sha256(prov)
+    expected_identity = (
+        f"colabfold-cuda-sif-sha256:{image_sha}"
+        f"+checkpoint-sha256:{ckpt_sha}"
+        f"+cf-provenance-sha256:{prov_digest}"
+        f"+wrapper-sha256:{wrap_sha}"
+    )
+    if (
+        runtime.get("container_digest") != f"sha256:{image_sha}"
+        or runtime.get("checkpoint_sha256") != ckpt_sha
+        or str(runtime.get("backend_commit") or "").lower() != COLABFOLD_CUDA_UPSTREAM_COMMIT
+        or runtime.get("runtime_identity") != expected_identity
+    ):
+        raise OpenDDEMappingError("OpenDDE v2 colabfold_cuda flat runtime identity differs from observed components")
+
+
 def validate_opendde_runtime_attestation(runtime: Mapping[str, Any]) -> None:
     """Reject forged, v1, unverified, or mismatched OpenDDE v2 runtime attestations."""
+    if is_colabfold_cuda_runtime(runtime):
+        _validate_colabfold_cuda_opendde_runtime_attestation(runtime)
+        return
 
     required = {
         "schema_name",
@@ -1071,3 +1185,378 @@ def finalize_opendde(
         shutil.rmtree(temporary, ignore_errors=True)
         raise
     return native, ensemble
+
+
+def _sanitize_a3m_text(text: str) -> str:
+    """Sanitize '.', NUL bytes, and empty '>' headers in ephemeral task-local A3M strings only."""
+    cleaned = text.replace("\x00", "")
+    out_lines: list[str] = []
+    seq_idx = 0
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            out_lines.append(line)
+            continue
+        if line.startswith(">"):
+            header = line[1:].strip() or f"seq_{seq_idx}"
+            seq_idx += 1
+            out_lines.append(f">{header}")
+            continue
+        seq = line.replace(".", "").replace(" ", "").replace("\t", "")
+        if seq:
+            out_lines.append(seq)
+    return ("\n".join(out_lines) + "\n") if out_lines else ""
+
+
+def _read_a3m_file(path: Path) -> str:
+    if path.suffix.lower() == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _opendde_task_to_af3_job(task: Mapping[str, Any], *, seed: int, use_msa: bool) -> dict[str, Any]:
+    """Translate an OpenDDE v2 CM task into an ephemeral AF3 job JSON for cf-af3."""
+    af3_sequences: list[dict[str, Any]] = []
+    entity_copy_to_chain: dict[tuple[str, int], str] = {}
+    for entity_idx, item in enumerate(task.get("sequences") or [], start=1):
+        if "proteinChain" in item:
+            p = item["proteinChain"]
+            ids = list(p["id"]) if isinstance(p.get("id"), list) else [str(p.get("id") or f"A{entity_idx}")]
+            entry: dict[str, Any] = {
+                "id": ids if len(ids) > 1 else ids[0],
+                "sequence": str(p["sequence"]),
+                "templates": [],
+            }
+            if p.get("modifications"):
+                entry["modifications"] = [
+                    {
+                        "ptmType": str(m["ptmType"]).removeprefix("CCD_"),
+                        "ptmPosition": int(m["ptmPosition"]),
+                    }
+                    for m in p["modifications"]
+                ]
+            if use_msa:
+                unpaired = p.get("unpairedMsa")
+                paired = p.get("pairedMsa")
+                if unpaired is None and p.get("unpairedMsaPath"):
+                    unpaired = _read_a3m_file(Path(p["unpairedMsaPath"]))
+                if paired is None and p.get("pairedMsaPath"):
+                    paired = _read_a3m_file(Path(p["pairedMsaPath"]))
+                msa_info = p.get("msa") if isinstance(p.get("msa"), Mapping) else {}
+                pre_dir = msa_info.get("precomputed_msa_dir")
+                if isinstance(pre_dir, str) and pre_dir.strip():
+                    pre_path = Path(pre_dir)
+                    if unpaired is None and (pre_path / "non_pairing.a3m").is_file():
+                        unpaired = _read_a3m_file(pre_path / "non_pairing.a3m")
+                    if paired is None and (pre_path / "pairing.a3m").is_file():
+                        paired = _read_a3m_file(pre_path / "pairing.a3m")
+                if isinstance(unpaired, str) and unpaired.strip():
+                    entry["unpairedMsa"] = _sanitize_a3m_text(unpaired)
+                if isinstance(paired, str) and paired.strip():
+                    entry["pairedMsa"] = _sanitize_a3m_text(paired)
+            af3_sequences.append({"protein": entry})
+            for copy_idx, cid in enumerate(ids, start=1):
+                entity_copy_to_chain[(str(entity_idx), copy_idx)] = str(cid)
+        elif "dnaSequence" in item:
+            d = item["dnaSequence"]
+            ids = list(d["id"]) if isinstance(d.get("id"), list) else [str(d.get("id") or f"D{entity_idx}")]
+            entry = {"id": ids if len(ids) > 1 else ids[0], "sequence": str(d["sequence"])}
+            if d.get("modifications"):
+                entry["modifications"] = [
+                    {
+                        "modificationType": str(m["modificationType"]).removeprefix("CCD_"),
+                        "basePosition": int(m["basePosition"]),
+                    }
+                    for m in d["modifications"]
+                ]
+            af3_sequences.append({"dna": entry})
+            for copy_idx, cid in enumerate(ids, start=1):
+                entity_copy_to_chain[(str(entity_idx), copy_idx)] = str(cid)
+        elif "rnaSequence" in item:
+            r = item["rnaSequence"]
+            ids = list(r["id"]) if isinstance(r.get("id"), list) else [str(r.get("id") or f"R{entity_idx}")]
+            entry = {"id": ids if len(ids) > 1 else ids[0], "sequence": str(r["sequence"])}
+            if r.get("modifications"):
+                entry["modifications"] = [
+                    {
+                        "modificationType": str(m["modificationType"]).removeprefix("CCD_"),
+                        "basePosition": int(m["basePosition"]),
+                    }
+                    for m in r["modifications"]
+                ]
+            af3_sequences.append({"rna": entry})
+            for copy_idx, cid in enumerate(ids, start=1):
+                entity_copy_to_chain[(str(entity_idx), copy_idx)] = str(cid)
+        elif "ligand" in item:
+            lig = item["ligand"]
+            ids = list(lig["id"]) if isinstance(lig.get("id"), list) else [str(lig.get("id") or f"L{entity_idx}")]
+            raw_lig = str(lig["ligand"])
+            entry = {"id": ids if len(ids) > 1 else ids[0]}
+            if raw_lig.startswith("CCD_"):
+                entry["ccdCodes"] = [raw_lig.removeprefix("CCD_")]
+            else:
+                entry["smiles"] = raw_lig
+            af3_sequences.append({"ligand": entry})
+            for copy_idx, cid in enumerate(ids, start=1):
+                entity_copy_to_chain[(str(entity_idx), copy_idx)] = str(cid)
+        elif "ion" in item:
+            ion = item["ion"]
+            ids = list(ion["id"]) if isinstance(ion.get("id"), list) else [str(ion.get("id") or f"I{entity_idx}")]
+            code = str(ion["ion"]).removeprefix("CCD_")
+            af3_sequences.append({"ligand": {"id": ids if len(ids) > 1 else ids[0], "ccdCodes": [code]}})
+            for copy_idx, cid in enumerate(ids, start=1):
+                entity_copy_to_chain[(str(entity_idx), copy_idx)] = str(cid)
+
+    job: dict[str, Any] = {
+        "name": str(task["name"]),
+        "modelSeeds": [int(seed)],
+        "sequences": af3_sequences,
+        "dialect": "alphafold3",
+        "version": 1,
+    }
+    bonds = []
+    for b in task.get("covalent_bonds") or []:
+        c1 = entity_copy_to_chain[(str(b["entity1"]), int(b["copy1"]))]
+        c2 = entity_copy_to_chain[(str(b["entity2"]), int(b["copy2"]))]
+        bonds.append([[c1, int(b["position1"]), str(b["atom1"])], [c2, int(b["position2"]), str(b["atom2"])]])
+    if bonds:
+        job["bondedAtomPairs"] = bonds
+    return job
+
+
+def prepare_colabfold_cuda_execution_snapshot(
+    *,
+    registry_path: Path,
+    weights_root: Path,
+    wrapper: Path,
+    runtime_root: Path,
+    receipt_path: Path,
+) -> dict[str, Any]:
+    """Verify staged colabfold-cuda OpenDDE v2 .int8.bin.zst logically (zero copy) and snapshot wrapper."""
+    registry = json.loads(_stable_file_bytes(registry_path).decode("utf-8"))
+    model_id = str(registry.get("model_id") or "").strip().lower()
+    if "v1" in model_id or (model_id and model_id not in {"opendde_v2", "opendde"}):
+        raise OpenDDEMappingError(f"OpenDDE v2-only policy rejected registry model_id {registry.get('model_id')!r}")
+    rel_raw = str(registry.get("checkpoint_relative_path") or COLABFOLD_CUDA_OPENDDE_BLOB_RELPATH)
+    rel = _relative(rel_raw)
+    if rel != COLABFOLD_CUDA_OPENDDE_BLOB_RELPATH:
+        raise OpenDDEMappingError(f"OpenDDE v2 colabfold_cuda requires {COLABFOLD_CUDA_OPENDDE_BLOB_RELPATH}, got {rel!r}")
+    cf_root = weights_root.resolve(strict=True)
+    ckpt_path = cf_root / Path(*PurePosixPath(rel).parts)
+    raw_done = Path(f"{ckpt_path}.raw") / "done"
+    if not ckpt_path.is_file() or ckpt_path.is_symlink() or not raw_done.is_file():
+        raise OpenDDEMappingError(f"colabfold_cuda OpenDDE v2 weights unavailable: {ckpt_path}")
+    ckpt_sha, ckpt_bytes = _stable_file_measurement(ckpt_path)
+    expected_ckpt = str(registry.get("checkpoint_sha256") or "")
+    if expected_ckpt and ckpt_sha != expected_ckpt:
+        raise OpenDDEMappingError("colabfold_cuda OpenDDE v2 blob SHA256 disagrees with registry")
+    if runtime_root.exists() or runtime_root.is_symlink():
+        raise OpenDDEMappingError(f"execution snapshot root already exists: {runtime_root}")
+    runtime_root.mkdir(parents=True)
+    wrapper_dest = runtime_root / "bms-wrapper" / wrapper.name
+    wrapper_dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(wrapper, wrapper_dest)
+    os.chmod(wrapper_dest, 0o444)
+    wrap_sha, wrap_bytes = _stable_file_measurement(wrapper_dest)
+    receipt: dict[str, Any] = {
+        "schema_name": "cm_opendde_execution_snapshot",
+        "schema_version": 1,
+        "status": "verified_before_execution",
+        "runtime_backend": "colabfold_cuda",
+        "checkpoint_sha256": ckpt_sha,
+        "wrapper_sha256": wrap_sha,
+        "checkpoint": {
+            "source_path": rel,
+            "snapshot_path": rel,
+            "expected_sha256": ckpt_sha,
+            "verified_snapshot": {"sha256": ckpt_sha, "bytes": ckpt_bytes, "logical_reference_only": True},
+        },
+        "wrapper": {
+            "source_path": str(wrapper),
+            "snapshot_path": str(wrapper_dest),
+            "verified_snapshot": {"sha256": wrap_sha, "bytes": wrap_bytes},
+        },
+    }
+    _atomic_json(receipt_path, receipt)
+    return receipt
+
+
+def build_colabfold_cuda_opendde_runtime_attestation(
+    *,
+    registry: Mapping[str, Any],
+    image_receipt_path: Path,
+    runtime_image: Path,
+    checkpoint: Path,
+    build_provenance: Mapping[str, Any],
+    wrapper: Path,
+    execution_receipt_path: Path,
+    command: Sequence[str],
+    global_artifacts: Sequence[Mapping[str, Any]],
+    started_at: str,
+    completed_at: str | None = None,
+) -> dict[str, Any]:
+    """Build and verify a sealed colabfold_cuda cm_opendde_runtime_attestation_v1."""
+    validate_colabfold_cuda_build_provenance(build_provenance)
+    img_sha, img_bytes = _stable_file_measurement(runtime_image)
+    img_receipt_bytes = _stable_file_bytes(image_receipt_path)
+    img_receipt_doc = json.loads(img_receipt_bytes.decode("utf-8"))
+    ckpt_sha, ckpt_bytes = _stable_file_measurement(checkpoint)
+    wrap_sha, wrap_bytes = _stable_file_measurement(wrapper)
+    exec_bytes = _stable_file_bytes(execution_receipt_path)
+    exec_doc = json.loads(exec_bytes.decode("utf-8"))
+    if registry.get("container_digest") != f"sha256:{img_sha}":
+        raise OpenDDEMappingError("colabfold_cuda OpenDDE v2 container_digest mismatch")
+    if registry.get("checkpoint_sha256") and registry.get("checkpoint_sha256") != ckpt_sha:
+        raise OpenDDEMappingError("colabfold_cuda OpenDDE v2 checkpoint_sha256 mismatch")
+    prov = dict(build_provenance)
+    prov_digest = canonical_sha256(prov)
+    runtime_identity = (
+        f"colabfold-cuda-sif-sha256:{img_sha}"
+        f"+checkpoint-sha256:{ckpt_sha}"
+        f"+cf-provenance-sha256:{prov_digest}"
+        f"+wrapper-sha256:{wrap_sha}"
+    )
+    completed = completed_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    unsigned: dict[str, Any] = {
+        "schema_name": "cm_opendde_runtime_attestation",
+        "schema_version": 1,
+        "status": "observed_and_verified",
+        "runtime_backend": "colabfold_cuda",
+        "model_version": "opendde_v2",
+        "checkpoint_name": OPENDDE_V2_CHECKPOINT_NAME,
+        "weights_license": OPENDDE_WEIGHTS_LICENSE,
+        "code_license": OPENDDE_CODE_LICENSE,
+        "v2_only": True,
+        "runtime_image": {
+            "sha256": img_sha,
+            "bytes": img_bytes,
+            "measurement": "in_container_sha256",
+            "host_observed_source": dict(img_receipt_doc.get("observed_source") or {"sha256": img_sha}),
+            "host_verified_snapshot": dict(img_receipt_doc.get("verified_snapshot") or {"sha256": img_sha, "bytes": img_bytes}),
+            "receipt": {
+                "schema_name": "cm_runtime_image_receipt",
+                "schema_version": 1,
+                "status": "verified_immutable_snapshot",
+                "sha256": hashlib.sha256(img_receipt_bytes).hexdigest(),
+                "bytes": len(img_receipt_bytes),
+            },
+        },
+        "execution_snapshot": {
+            "checkpoint_sha256": ckpt_sha,
+            "wrapper_sha256": wrap_sha,
+            "receipt_sha256": hashlib.sha256(exec_bytes).hexdigest(),
+            "receipt_bytes": len(exec_bytes),
+            "receipt": exec_doc,
+        },
+        "build_provenance": prov,
+        "checkpoint": {
+            "sha256": ckpt_sha,
+            "bytes": ckpt_bytes,
+            "relative_path": COLABFOLD_CUDA_OPENDDE_BLOB_RELPATH,
+        },
+        "wrapper": {
+            "relative_path": wrapper.name,
+            "sha256": wrap_sha,
+            "bytes": wrap_bytes,
+        },
+        "backend_version": str(registry.get("backend_version") or "2.0.0"),
+        "backend_commit": COLABFOLD_CUDA_UPSTREAM_COMMIT,
+        "runtime_identity": runtime_identity,
+        "container_digest": f"sha256:{img_sha}",
+        "checkpoint_sha256": ckpt_sha,
+        "model_id": "opendde_v2",
+        "started_at": started_at,
+        "completed_at": completed,
+        "command": list(command),
+        "global_artifacts": [dict(item) for item in global_artifacts],
+    }
+    sealed = {**unsigned, "attestation_sha256": canonical_sha256(unsigned)}
+    validate_opendde_runtime_attestation(sealed)
+    return sealed
+
+
+def run_colabfold_cuda_opendde_ensemble(
+    *,
+    request: Mapping[str, Any],
+    input_json_path: Path,
+    native_root: Path,
+    cf_weights_dir: Path,
+    ccd_path: Path | None = None,
+    cf_af3_bin: str = "cf-af3",
+) -> None:
+    """Run untouched cf-af3 --model=opendde_v2 on :ro weights into canonical predictions/ tree."""
+    _assert_v2_only_request(request)
+    tasks = json.loads(input_json_path.read_text(encoding="utf-8"))
+    if not isinstance(tasks, list) or not tasks:
+        raise OpenDDEMappingError("prepared OpenDDE input JSON must be a nonempty list")
+    rp = request["runtime_policy"]
+    fp = request["feature_policy"]
+    use_default = bool(rp.get("use_default_params", True))
+    n_cycle = 10 if use_default else int(rp.get("n_cycle", 10))
+    n_step = 200 if use_default else int(rp.get("n_step", 200))
+    recycles = max(0, n_cycle - 1)
+    samples = int(request["samples_per_seed"])
+    use_msa = bool(fp.get("protein_msa_enabled", False))
+    root = native_root.resolve()
+    predictions_root = root / "predictions"
+    predictions_root.mkdir(parents=True, exist_ok=True)
+    scratch = root / ".cf_af3_scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+    ccd_cache = scratch / "ccd_cache"
+    ccd_cache.mkdir(parents=True, exist_ok=True)
+
+    try:
+        for task in tasks:
+            target_id = str(task["name"])
+            for seed in request["ordered_seeds"]:
+                seed_int = int(seed)
+                af3_job = _opendde_task_to_af3_job(task, seed=seed_int, use_msa=use_msa)
+                job_file = scratch / f"{target_id}_seed_{seed_int}.json"
+                job_file.write_text(json.dumps(af3_job, indent=2), encoding="utf-8")
+                out_dir_tmp = scratch / f"{target_id}_seed_{seed_int}_out"
+                out_dir_tmp.mkdir(parents=True, exist_ok=True)
+                out_stem = out_dir_tmp / target_id
+                out_cif = out_dir_tmp / f"{target_id}.cif"
+                cmd = [
+                    cf_af3_bin,
+                    f"--job={job_file}",
+                    "--model=opendde_v2",
+                    f"--weights-dir={cf_weights_dir}",
+                    f"--ccd-dir={ccd_cache}",
+                    f"--samples={samples}",
+                    f"--seed={seed_int}",
+                    f"--recycles={recycles}",
+                    f"--steps={n_step}",
+                    f"--out={out_cif}",
+                ]
+                if ccd_path is not None and ccd_path.is_file():
+                    cmd.append(f"--ccd={ccd_path}")
+                proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+                if proc.returncode != 0:
+                    raise OpenDDEMappingError(
+                        f"cf-af3 opendde_v2 failed (exit {proc.returncode}) for {target_id} seed {seed_int}: {proc.stderr[-1000:]}"
+                    )
+                dest_dir = predictions_root / target_id / f"seed_{seed_int}" / "predictions"
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                for sample_idx in range(samples):
+                    if samples == 1:
+                        src_cif = out_cif
+                        src_sum = Path(f"{out_stem}_summary_confidences.json")
+                        src_full = Path(f"{out_stem}_confidences.json")
+                    else:
+                        src_cif = Path(f"{out_stem}_sample{sample_idx}.cif")
+                        src_sum = Path(f"{out_stem}_sample{sample_idx}_summary_confidences.json")
+                        src_full = Path(f"{out_stem}_sample{sample_idx}_confidences.json")
+                    for src_p, dst_p in (
+                        (src_cif, dest_dir / f"{target_id}_sample_{sample_idx}.cif"),
+                        (src_sum, dest_dir / f"{target_id}_summary_confidence_sample_{sample_idx}.json"),
+                        (src_full, dest_dir / f"{target_id}_full_data_sample_{sample_idx}.json"),
+                    ):
+                        if not src_p.is_file():
+                            raise OpenDDEMappingError(f"cf-af3 missing expected OpenDDE output {src_p}")
+                        shutil.copyfile(src_p, dst_p)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)

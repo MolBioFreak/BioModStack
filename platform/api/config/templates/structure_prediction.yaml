@@ -406,6 +406,39 @@ user_params:
       param: pred_method
       values: [opendde]
 
+  - name: boltz_gpu_count
+    label: '[Boltz-2] Sharded GPU Count'
+    type: integer
+    default: 1
+    minimum: 1
+    maximum: 16
+    description: Single-host multi-GPU sharding via colabfold-cuda (1 = single GPU, 2-16 = sharded across GPUs on one host)
+    condition:
+      param: pred_method
+      values: [boltz, boltz_protenix]
+
+  - name: protenix_gpu_count
+    label: '[Protenix V2] Sharded GPU Count'
+    type: integer
+    default: 1
+    minimum: 1
+    maximum: 16
+    description: Single-host multi-GPU sharding via colabfold-cuda (1 = single GPU, 2-16 = sharded trunk, diffusion, and confidence)
+    condition:
+      param: pred_method
+      values: [protenix, boltz_protenix]
+
+  - name: esmfold2_gpu_count
+    label: '[ESMFold2] Sharded GPU Count'
+    type: integer
+    default: 1
+    minimum: 1
+    maximum: 16
+    description: Single-host multi-GPU trunk sharding via colabfold-cuda (1 = single GPU, 2-16 = sharded across GPUs on one host)
+    condition:
+      param: pred_method
+      values: [esmfold2]
+
   # === Parallelization / Stress Test ===
   - name: num_parallel_jobs
     label: Parallel Jobs

@@ -1882,6 +1882,7 @@ async def ingest_esmfold2_results(
                 sample_id = str(combined_payload.get("sample_id") or "").strip()
             structure_path = (
                 _resolve_existing_child_path(final_root, combined_payload.get("cif"))
+                or _resolve_existing_child_path(final_root, combined_payload.get("pdb"))
                 or _resolve_existing_child_path(final_root, combined_payload.get("structure_path"))
                 or (final_root / f"{sample_id}.cif" if sample_id and (final_root / f"{sample_id}.cif").exists() else None)
                 or (final_root / f"{sample_id}.mmcif" if sample_id and (final_root / f"{sample_id}.mmcif").exists() else None)
@@ -5689,6 +5690,8 @@ async def ingest_loose_files(
         if search_dir.name in {"pdb_files", "predictions", "validated_designs", "collected"}:
             for json_path in search_dir.rglob("*_summary_confidence_sample_*.json"):
                 protenix_jsons.add(json_path)
+            for json_path in search_dir.rglob("*_summary_confidences.json"):
+                protenix_jsons.add(json_path)
             for sub in search_dir.iterdir():
                 if sub.is_dir():
                     conf_json = sub / "confidence.json"
@@ -5696,6 +5699,8 @@ async def ingest_loose_files(
                         protenix_jsons.add(conf_json)
         else:
             for json_path in search_dir.glob("*_summary_confidence_sample_*.json"):
+                protenix_jsons.add(json_path)
+            for json_path in search_dir.glob("*_summary_confidences.json"):
                 protenix_jsons.add(json_path)
             conf_json = search_dir / "confidence.json"
             if conf_json.exists():
@@ -5710,9 +5715,12 @@ async def ingest_loose_files(
                 # New format:
                 #   <name>_summary_confidence_sample_<rank>.json
                 #   <name>_sample_<rank>.cif
-                if "_summary_confidence_sample_" in stem:
-                    base_name, sample_rank = stem.rsplit("_summary_confidence_sample_", 1)
-                    design_name = f"{base_name}_sample_{sample_rank}"
+                if "_summary_confidence_sample_" in stem or stem.endswith("_summary_confidences"):
+                    if "_summary_confidence_sample_" in stem:
+                        base_name, sample_rank = stem.rsplit("_summary_confidence_sample_", 1)
+                        design_name = f"{base_name}_sample_{sample_rank}"
+                    else:
+                        design_name = stem[: -len("_summary_confidences")]
                     candidate = json_file.with_name(f"{design_name}.cif")
                     if not candidate.exists():
                         candidate = json_file.with_name(f"{design_name}.pdb")
@@ -5766,6 +5774,12 @@ async def ingest_loose_files(
                     metrics.get('full_plddt')
                     or metrics.get('complex_plddt')
                     or metrics.get('plddt')
+                    if (
+                        metrics.get('full_plddt') is not None
+                        or metrics.get('complex_plddt') is not None
+                        or metrics.get('plddt') is not None
+                    )
+                    else metrics.get('mean_plddt')
                 )
                 if plddt is not None and plddt <= 1.0:
                     plddt = plddt * 100.0
@@ -5794,6 +5808,8 @@ async def ingest_loose_files(
                 disorder = metrics.get('disorder')
                 if disorder is None:
                     disorder = metrics.get('full_disorder_prob_mean')
+                if disorder is None:
+                    disorder = metrics.get('fraction_disordered')
                 num_recycles = metrics.get('num_recycles')
                 rmsd_overall = metrics.get('rmsd_overall') or metrics.get('protenix_overall_rmsd')
                 rmsd_binder = metrics.get('rmsd_binder') or metrics.get('protenix_binder_rmsd')

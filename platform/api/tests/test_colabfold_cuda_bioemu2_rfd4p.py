@@ -1,0 +1,842 @@
+"""Tests for colabfold-cuda BioEmu2 (Step 5B), RFD4-Proteina (Step 6A), and CM attestations."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import uuid
+import pytest
+from fastapi import HTTPException
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from services.colabfold_cuda_policy import (  # noqa: E402
+    COLABFOLD_CUDA_COMMIT,
+    COLABFOLD_CUDA_CPP_COMMIT,
+)
+from services.conformational_mapping import bioemu2 as cm_bioemu2  # noqa: E402
+from services.conformational_mapping import opendde as cm_opendde  # noqa: E402
+from services.conformational_mapping import protenix as cm_protenix  # noqa: E402
+from services.conformational_mapping import submission as cm_submission  # noqa: E402
+from services.conformational_mapping.bioemu2_contract import BIOEMU2_BACKEND, BIOEMU2_MODEL_ID  # noqa: E402
+from services.conformational_mapping.contracts import canonical_sha256  # noqa: E402
+from services import rfd4_proteina_results  # noqa: E402
+
+
+def _load_script(name: str):
+    path = SCRIPTS_DIR / name
+    spec = importlib.util.spec_from_file_location(f"test_mod_{path.stem}", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _valid_cf_provenance() -> dict:
+    return {
+        "schema": "bms.colabfold_cuda.build_provenance.v1",
+        "upstream_repo": "https://github.com/sokrypton/colabfold-cuda",
+        "upstream_commit": COLABFOLD_CUDA_COMMIT,
+        "cpp_submodule_commit": COLABFOLD_CUDA_CPP_COMMIT,
+        "upstream_modified": False,
+        "cuda_archs": ["sm_75", "sm_80", "sm_86", "sm_89", "sm_90a", "sm_120"],
+        "ports": ["cf-af3", "cf-ef2", "cf-bioemu2", "cf-rfd4p"],
+        "featurisers": ["af3-featurise", "ef2-featurise", "bioemu2-featurise", "rfd4p-featurise", "fetch-weights"],
+        "nvcc_version": "Build cuda_12.9",
+        "binary_sha256": {
+            "cf-af3": "1" * 64,
+            "cf-bioemu2": "2" * 64,
+            "cf-ef2": "3" * 64,
+            "cf-rfd4p": "4" * 64,
+            "featurise": "5" * 64,
+            "rfd4p-featurise": "6" * 64,
+        },
+    }
+
+
+def _sample_pdb_text(offset_x: float = 0.0) -> str:
+    return (
+        "REMARK   1 BioEmu2 (bioemu2-preview): no confidence head\n"
+        f"ATOM      1  N   MET A   1    {1.0 + offset_x:8.3f}   0.000   0.000  1.00  0.00           N\n"
+        f"ATOM      2  CA  MET A   1    {2.0 + offset_x:8.3f}   0.000   0.000  1.00  0.00           C\n"
+        f"ATOM      3  N   ALA A   2    {3.0 + offset_x:8.3f}   1.000   0.000  1.00  0.00           N\n"
+        f"ATOM      4  CA  ALA A   2    {4.0 + offset_x:8.3f}   1.000   0.000  1.00  0.00           C\n"
+        f"ATOM      5  N   GLY A   3    {5.0 + offset_x:8.3f}   0.000   1.000  1.00  0.00           N\n"
+        f"ATOM      6  CA  GLY A   3    {6.0 + offset_x:8.3f}   0.000   1.000  1.00  0.00           C\n"
+        "END\n"
+    )
+
+
+def _sample_mmcif_text(chain: str = "A", res_codes: tuple[str, ...] = ("MET", "ALA", "GLY")) -> str:
+    lines = [
+        "data_test_model",
+        "#",
+        "loop_",
+        "_atom_site.group_PDB",
+        "_atom_site.id",
+        "_atom_site.type_symbol",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_alt_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.label_asym_id",
+        "_atom_site.label_entity_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.pdbx_PDB_ins_code",
+        "_atom_site.auth_seq_id",
+        "_atom_site.auth_comp_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.auth_atom_id",
+        "_atom_site.B_iso_or_equiv",
+        "_atom_site.occupancy",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.pdbx_PDB_model_num",
+    ]
+    atom_id = 1
+    for res_idx, comp in enumerate(res_codes, start=1):
+        lines.append(
+            f"ATOM {atom_id} N N . {comp} {chain} 1 {res_idx} . {res_idx} {comp} {chain} N 90.0 1.0 {res_idx * 1.5:.3f} 0.000 0.000 1"
+        )
+        atom_id += 1
+        lines.append(
+            f"ATOM {atom_id} C CA . {comp} {chain} 1 {res_idx} . {res_idx} {comp} {chain} CA 90.0 1.0 {res_idx * 1.5 + 0.5:.3f} 1.000 0.000 1"
+        )
+        atom_id += 1
+    lines.append("#")
+    return "\n".join(lines) + "\n"
+
+
+def _sample_snapshot(target_id: str = "target_pep", seq: str = "MAG") -> dict:
+    return {
+        "schema_name": "cm_complex_snapshot",
+        "schema_version": 1,
+        "target_id": target_id,
+        "source_format": "mmcif",
+        "source_sha256": "a" * 64,
+        "entities": [
+            {
+                "source_entity_id": "1",
+                "entity_type": "protein",
+                "sequence": seq,
+                "count": 1,
+                "ordered_instance_ids": ["A"],
+                "modifications": [],
+            }
+        ],
+        "bonds": [],
+        "instance_mappings": [
+            {
+                "source_entity_id": "1",
+                "source_instance_id": "A",
+                "output_entity_id": "1",
+                "output_label_asym_id": "A",
+                "output_auth_asym_id": "A",
+            }
+        ],
+    }
+
+
+def _stage_cf_weights(tmp_path: Path, model_key: str, subdir: str, blob_name: str) -> tuple[Path, Path, str]:
+    weights_root = tmp_path / "weights"
+    cf_dir = weights_root / "colabfold_cuda" / subdir
+    cf_dir.mkdir(parents=True, exist_ok=True)
+    blob = cf_dir / blob_name
+    payload = f"fake-cf-blob-{model_key}".encode("utf-8")
+    blob.write_bytes(payload)
+    raw_dir = Path(f"{blob}.raw")
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / "done").write_text("ok\n", encoding="utf-8")
+    return weights_root, blob, hashlib.sha256(payload).hexdigest()
+
+
+# =====================================================================
+# 1. submission.py colabfold_cuda runtime_registry & retry sealing
+# =====================================================================
+
+
+def test_submission_runtime_registry_colabfold_cuda_all_three_backends(tmp_path: Path, monkeypatch) -> None:
+    container_dir = tmp_path / "containers"
+    container_dir.mkdir()
+    cf_sif = container_dir / "colabfold_cuda.sif"
+    cf_sif.write_bytes(b"fake-colabfold-cuda-sif")
+    cf_sif_sha = hashlib.sha256(cf_sif.read_bytes()).hexdigest()
+
+    weights_root, _, bio_sha = _stage_cf_weights(tmp_path, "bioemu2", "af3am-bioemu2", "bioemu2.int8.bin.zst")
+    _, _, ptx_sha = _stage_cf_weights(tmp_path, "protenix2", "af3am-protenix2", "protenix2.int8.bin.zst")
+    _, _, od_sha = _stage_cf_weights(tmp_path, "opendde_v2", "af3am-opendde_v2", "opendde_v2.int8.bin.zst")
+
+    monkeypatch.setattr(cm_submission, "get_container_dir", lambda: container_dir)
+    monkeypatch.setattr(cm_submission, "get_weights_root", lambda: weights_root)
+    monkeypatch.setenv("BMS_COLABFOLD_CUDA_CONTAINER_PATH", str(cf_sif))
+
+    # BioEmu2 with physicality_filter_mode="no_filter" -> colabfold_cuda (no PyTorch .ckpt needed!)
+    bio_req = {"backend": BIOEMU2_BACKEND, "bioemu2": {"physicality_filter_mode": "no_filter"}}
+    bio_reg = cm_submission.runtime_registry(BIOEMU2_BACKEND, run_frustratometer=False, request_payload=bio_req)
+    assert bio_reg["runtime_backend"] == "colabfold_cuda"
+    assert bio_reg["container_digest"] == f"sha256:{cf_sif_sha}"
+    assert bio_reg["checkpoint_sha256"] == bio_sha
+    assert bio_reg["checkpoint_relative_path"] == "af3am-bioemu2/bioemu2.int8.bin.zst"
+    assert bio_reg["backend_commit"] == COLABFOLD_CUDA_COMMIT
+
+    # BioEmu2 with physicality_filter_mode="high_quality" -> falls back to PyTorch (503 since PyTorch SIF absent)
+    bio_phys_req = {"backend": BIOEMU2_BACKEND, "bioemu2": {"physicality_filter_mode": "high_quality"}}
+    with pytest.raises(HTTPException) as exc:
+        cm_submission.runtime_registry(BIOEMU2_BACKEND, run_frustratometer=False, request_payload=bio_phys_req)
+    assert exc.value.status_code == 503
+
+    # Protenix unconstrained -> colabfold_cuda (no PyTorch .pt needed!)
+    ptx_req = {"backend": "protenix_v2_ensemble", "feature_policy": {"templates_enabled": False}}
+    ptx_reg = cm_submission.runtime_registry("protenix_v2_ensemble", run_frustratometer=False, request_payload=ptx_req)
+    assert ptx_reg["runtime_backend"] == "colabfold_cuda"
+    assert ptx_reg["checkpoint_sha256"] == ptx_sha
+    assert ptx_reg["checkpoint_relative_path"] == "af3am-protenix2/protenix2.int8.bin.zst"
+
+    # Protenix with templates_enabled=True -> falls back to PyTorch
+    with pytest.raises(HTTPException) as exc:
+        cm_submission.runtime_registry(
+            "protenix_v2_ensemble",
+            run_frustratometer=False,
+            request_payload={"backend": "protenix_v2_ensemble", "feature_policy": {"templates_enabled": True}},
+        )
+    assert exc.value.status_code == 503
+
+    # OpenDDE v2 cp_size=1 -> colabfold_cuda
+    od_req = {"backend": "opendde_v2_ensemble", "opendde": {"cp_size": 1, "checkpoint": "opendde_v2"}}
+    od_reg = cm_submission.runtime_registry("opendde_v2_ensemble", run_frustratometer=False, request_payload=od_req)
+    assert od_reg["runtime_backend"] == "colabfold_cuda"
+    assert od_reg["checkpoint_sha256"] == od_sha
+    assert od_reg["checkpoint_relative_path"] == "af3am-opendde_v2/opendde_v2.int8.bin.zst"
+    assert od_reg["weights_license"] == "OpenDDE-v2 Community License"
+
+    # OpenDDE v2 cp_size=2 -> falls back to PyTorch
+    with pytest.raises(HTTPException) as exc:
+        cm_submission.runtime_registry(
+            "opendde_v2_ensemble",
+            run_frustratometer=False,
+            request_payload={"backend": "opendde_v2_ensemble", "opendde": {"cp_size": 2}},
+        )
+    assert exc.value.status_code == 503
+
+    # seal_cm_submission_runtime_and_retry_authority reads cm_request_v1.json and seals registry
+    seal_root = tmp_path / "seal_root"
+    seal_root.mkdir()
+    (seal_root / "cm_request_v1.json").write_text(json.dumps(bio_req), encoding="utf-8")
+    (seal_root / "cm_complex_snapshots_v1.json").write_text(json.dumps([_sample_snapshot()]), encoding="utf-8")
+    reg_out, retry_auth = cm_submission.seal_cm_submission_runtime_and_retry_authority(
+        root=seal_root,
+        backend=BIOEMU2_BACKEND,
+        run_frustratometer=False,
+    )
+    assert reg_out["runtime_backend"] == "colabfold_cuda"
+    assert "cm_runtime_registry_v1.json" in retry_auth["files"]
+
+
+# =====================================================================
+# 2. BioEmu2 colabfold-cuda adapter + bioemu2.py finalization
+# =====================================================================
+
+
+def test_bioemu2_cf_a3m_sanitization_ephemeral_only() -> None:
+    adapter = _load_script("run_cf_bioemu2_adapter.py")
+    raw = ">\nM.A..G\x00\n>hit_1\nM-A.G\x00\n"
+    cleaned = adapter.sanitize_a3m_text(raw)
+    assert "\x00" not in cleaned
+    assert "." not in cleaned
+    assert ">seq_0\nMAG\n>hit_1\nM-AG\n" == cleaned
+
+
+def _make_fake_bioemu2_bins(bin_dir: Path) -> tuple[Path, Path]:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    feat = bin_dir / "bioemu2-featurise"
+    feat.write_text(
+        """#!/usr/bin/env python3
+import json, pathlib, sys
+work = pathlib.Path(sys.argv[1])
+work.mkdir(parents=True, exist_ok=True)
+assert "--no-weights" in sys.argv, f"missing --no-weights: {sys.argv}"
+(work / "argv.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    feat.chmod(0o755)
+
+    cf = bin_dir / "cf-bioemu2"
+    cf.write_text(
+        """#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+work = pathlib.Path(args[0])
+feat_argv = json.loads((work / "argv.json").read_text(encoding="utf-8"))
+assert not any(a.startswith("--mode=") for a in args), f"direct mode must not pass --mode: {args}"
+samples = int([a.split("=", 1)[1] for a in args if a.startswith("--samples=")][0])
+out_pdb = pathlib.Path([a.split("=", 1)[1] for a in args if a.startswith("--out=")][0])
+prop_steps = 1
+for fa in feat_argv:
+    if fa.startswith("--propagation-steps="):
+        prop_steps = int(fa.split("=", 1)[1])
+total = samples * prop_steps
+for i in range(total):
+    p = out_pdb if i == 0 else out_pdb.with_name(f"{out_pdb.stem}_sample-{i}{out_pdb.suffix}")
+    dx = float(i + 1) * 0.25
+    p.write_text(
+        "REMARK   1 BioEmu2 (bioemu2-preview): no confidence head\\n"
+        f"ATOM      1  N   MET A   1    {1.0 + dx:8.3f}   0.000   0.000  1.00  0.00           N\\n"
+        f"ATOM      2  CA  MET A   1    {2.0 + dx:8.3f}   0.000   0.000  1.00  0.00           C\\n"
+        f"ATOM      3  N   ALA A   2    {3.0 + dx:8.3f}   1.000   0.000  1.00  0.00           N\\n"
+        f"ATOM      4  CA  ALA A   2    {4.0 + dx:8.3f}   1.000   0.000  1.00  0.00           C\\n"
+        f"ATOM      5  N   GLY A   3    {5.0 + dx:8.3f}   0.000   1.000  1.00  0.00           N\\n"
+        f"ATOM      6  CA  GLY A   3    {6.0 + dx:8.3f}   0.000   1.000  1.00  0.00           C\\n"
+        "END\\n",
+        encoding="utf-8",
+    )
+out_pdb.with_name(f"{out_pdb.stem}_confidences.json").write_text('{"contact_probs": [[1.0]]}', encoding="utf-8")
+out_pdb.with_name(f"{out_pdb.stem}_summary_confidences.json").write_text('{"ptm": null}', encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    cf.chmod(0o755)
+    return feat, cf
+
+
+@pytest.mark.parametrize("mode_kind", ["equilibrium", "rollout"])
+def test_bioemu2_cf_adapter_and_finalizer_end_to_end(tmp_path: Path, mode_kind: str) -> None:
+    adapter = _load_script("run_cf_bioemu2_adapter.py")
+    weights_root, _blob, blob_sha = _stage_cf_weights(tmp_path, "bioemu2", "af3am-bioemu2", "bioemu2.int8.bin.zst")
+    cf_weights_dir = weights_root / "colabfold_cuda"
+    prov_path = tmp_path / "BUILD_PROVENANCE.json"
+    prov_path.write_text(json.dumps(_valid_cf_provenance()), encoding="utf-8")
+
+    preflight = tmp_path / "preflight"
+    req_dir = preflight / "request"
+    req_dir.mkdir(parents=True)
+    req_id = str(uuid.uuid4())
+    snapshot = _sample_snapshot()
+    snapshots = [snapshot]
+
+    bio_cfg: dict = {
+        "mode": "equilibrium",
+        "sampler_preset": "default",
+        "num_steps": 20,
+        "physicality_filter_mode": "no_filter",
+        "compute_pairwise_rmsd": True,
+        "contacts": [
+            {"chain_a": "A", "residue_a": 1, "chain_b": "A", "residue_b": 3, "max_distance_angstrom": 10.0}
+        ],
+    }
+    x0_summary = None
+    if mode_kind == "rollout":
+        x0_src = req_dir / "registered" / "x0_0.cif"
+        x0_src.parent.mkdir(parents=True, exist_ok=True)
+        x0_bytes = _sample_mmcif_text().encode("utf-8")
+        x0_src.write_bytes(x0_bytes)
+        x0_sha = hashlib.sha256(x0_bytes).hexdigest()
+        bio_cfg["sampling_kind"] = "propagation"
+        bio_cfg["propagation"] = {
+            "propagation_mode": "rollout",
+            "lag_time_ns": 1.0,
+            "rollout_steps": 2,
+            "x0_sources": [
+                {
+                    "x0_index": 0,
+                    "source_id": "src-x0",
+                    "staged_path": "registered/x0_0.cif",
+                    "content_sha256": x0_sha,
+                    "x0_candidate_id": None,
+                    "x0_source_request_id": None,
+                    "label": "x0_init",
+                }
+            ],
+        }
+        staged_x0 = cm_bioemu2.stage_bioemu2_x0_sources(req_dir, bio_cfg, out_dir=preflight)
+        assert staged_x0 is not None
+        x0_doc, x0_summary = staged_x0
+        (preflight / "x0_plan.json").write_text(json.dumps(x0_doc), encoding="utf-8")
+
+    request = {
+        "schema_name": "cm_request",
+        "schema_version": 1,
+        "request_id": req_id,
+        "request_sha256": "b" * 64,
+        "backend": BIOEMU2_BACKEND,
+        "targets": [{"target_id": "target_pep", "target_order": 0}],
+        "ordered_seeds": [42],
+        "samples_per_seed": 2,
+        "feature_policy": {"mode": "features_disabled_control_v1", "protein_msa_enabled": False, "templates_enabled": False, "rna_msa_enabled": False},
+        "bioemu2": bio_cfg,
+    }
+    (req_dir / "cm_request_v1.json").write_text(json.dumps(request), encoding="utf-8")
+    (req_dir / "cm_complex_snapshots_v1.json").write_text(json.dumps(snapshots), encoding="utf-8")
+
+    cm_bioemu2.prepare_bioemu2_execution_snapshot(
+        weights_root=cf_weights_dir,
+        runner_script=SCRIPTS_DIR / "run_cf_bioemu2_adapter.py",
+        runtime_root=preflight / "execution-snapshot",
+        receipt_path=preflight / "cm_bioemu2_execution_snapshot_v1.json",
+        expected_checkpoint_sha256=blob_sha,
+        x0_plan=x0_summary,
+        runtime_backend="colabfold_cuda",
+    )
+
+    feat_bin, cf_bin = _make_fake_bioemu2_bins(tmp_path / "fake_bin")
+    native_out = tmp_path / "native_bioemu2"
+    att = adapter.run_cf_bioemu2_conformational_mapping(
+        preflight_dir=preflight,
+        cf_weights_root=cf_weights_dir,
+        out_dir=native_out,
+        provenance_path=prov_path,
+        featurise_bin=str(feat_bin),
+        cf_bioemu2_bin=str(cf_bin),
+    )
+    assert att["runtime_backend"] == "colabfold_cuda"
+    assert att["backend_commit"] == COLABFOLD_CUDA_COMMIT
+    # Confirm no samples.xtc or physicality.json was required or fabricated
+    assert not list(native_out.rglob("samples.xtc"))
+    assert not list(native_out.rglob("physicality.json"))
+
+    canonical_out = tmp_path / "canonical_bioemu2"
+    native_manifest, ensemble_manifest = cm_bioemu2.finalize_bioemu2_ensemble(
+        request, snapshots, native_out, canonical_out, att
+    )
+    expected_count = 2 if mode_kind == "equilibrium" else 6  # 2 trajectories x (step 0 + 2 steps)
+    assert len(ensemble_manifest["candidates"]) == expected_count
+    assert ensemble_manifest["terminal_status"] == "complete"
+    pdb_files = [f for f in native_manifest["files"] if f["media_type"] == "chemical/x-pdb"]
+    assert len(pdb_files) >= (2 if mode_kind == "equilibrium" else 4)
+    if mode_kind == "rollout":
+        assert (native_out / "bioemu2_rollout_rmsd_v1.json").is_file()
+
+    # Tampered BUILD_PROVENANCE (upstream_modified=True) must fail closed
+    tampered = dict(att)
+    tampered["build_provenance"] = {**att["build_provenance"], "upstream_modified": True}
+    tampered_body = {k: v for k, v in tampered.items() if k != "attestation_sha256"}
+    tampered["attestation_sha256"] = canonical_sha256(tampered_body)
+    with pytest.raises(cm_bioemu2.BioEmu2MappingError, match="upstream_modified=False"):
+        cm_bioemu2.finalize_bioemu2_ensemble(request, snapshots, native_out, tmp_path / "canon_bad", tampered)
+
+
+# =====================================================================
+# 3. Protenix & OpenDDE colabfold_cuda CM attestation + finalization
+# =====================================================================
+
+
+def _make_fake_cf_af3(bin_dir: Path) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    cf = bin_dir / "cf-af3"
+    cf.write_text(
+        f"""#!/usr/bin/env python3
+import pathlib, sys
+args = sys.argv[1:]
+samples = int([a.split("=", 1)[1] for a in args if a.startswith("--samples=")][0])
+out_cif = pathlib.Path([a.split("=", 1)[1] for a in args if a.startswith("--out=")][0])
+cif_text = {_sample_mmcif_text()!r}
+for k in range(samples):
+    if samples == 1:
+        p_cif = out_cif
+        p_sum = out_cif.with_name(f"{{out_cif.stem}}_summary_confidences.json")
+        p_full = out_cif.with_name(f"{{out_cif.stem}}_confidences.json")
+    else:
+        p_cif = out_cif.with_name(f"{{out_cif.stem}}_sample{{k}}.cif")
+        p_sum = out_cif.with_name(f"{{out_cif.stem}}_sample{{k}}_summary_confidences.json")
+        p_full = out_cif.with_name(f"{{out_cif.stem}}_sample{{k}}_confidences.json")
+    p_cif.write_text(cif_text, encoding="utf-8")
+    p_sum.write_text('{{"ptm": 0.75, "iptm": 0.0, "ranking_score": 0.5}}', encoding="utf-8")
+    p_full.write_text('{{"atom_plddts": [90.0, 90.0]}}', encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    cf.chmod(0o755)
+    return cf
+
+
+def test_protenix_and_opendde_cf_cm_attestation_and_finalization(tmp_path: Path) -> None:
+    cf_af3 = _make_fake_cf_af3(tmp_path / "cf_bin")
+    sif = tmp_path / "colabfold_cuda.sif"
+    sif.write_bytes(b"fake-cf-sif")
+    sif_sha = hashlib.sha256(sif.read_bytes()).hexdigest()
+    img_receipt = tmp_path / "runtime-image-receipt.json"
+    img_receipt.write_text(
+        json.dumps(
+            {
+                "schema_name": "cm_runtime_image_receipt",
+                "schema_version": 1,
+                "status": "verified_immutable_snapshot",
+                "observed_source": {"sha256": sif_sha},
+                "verified_snapshot": {"sha256": sif_sha, "bytes": sif.stat().st_size},
+            }
+        ),
+        encoding="utf-8",
+    )
+    prov = _valid_cf_provenance()
+    snapshots = [_sample_snapshot()]
+    req_id = str(uuid.uuid4())
+
+    # --- Protenix v2 colabfold_cuda ---
+    w_ptx, blob_ptx, sha_ptx = _stage_cf_weights(tmp_path / "p", "protenix2", "af3am-protenix2", "protenix2.int8.bin.zst")
+    ptx_reg = {
+        "runtime_backend": "colabfold_cuda",
+        "container_digest": f"sha256:{sif_sha}",
+        "checkpoint_sha256": sha_ptx,
+        "checkpoint_relative_path": "af3am-protenix2/protenix2.int8.bin.zst",
+        "backend_version": "protenix-v2",
+        "model_id": "protenix-v2",
+    }
+    ptx_reg_path = tmp_path / "p" / "reg.json"
+    ptx_reg_path.write_text(json.dumps(ptx_reg), encoding="utf-8")
+    ptx_exec_receipt = tmp_path / "p" / "exec-receipt.json"
+    cm_protenix.prepare_colabfold_cuda_execution_snapshot(
+        registry_path=ptx_reg_path,
+        weights_root=w_ptx / "colabfold_cuda",
+        wrapper=SCRIPTS_DIR / "finalize_protenix_conformational_mapping.py",
+        runtime_root=tmp_path / "p" / "exec-snap",
+        receipt_path=ptx_exec_receipt,
+    )
+    ptx_req = {
+        "schema_name": "cm_request",
+        "schema_version": 1,
+        "request_id": req_id,
+        "request_sha256": "c" * 64,
+        "backend": "protenix_v2_ensemble",
+        "targets": [{"target_id": "target_pep", "target_order": 0}],
+        "ordered_seeds": [7],
+        "samples_per_seed": 2,
+        "feature_policy": {"mode": "features_disabled_control_v1", "protein_msa_enabled": False, "templates_enabled": False, "rna_msa_enabled": False},
+        "runtime_policy": {"use_default_params": False, "n_cycle": 3, "n_step": 20},
+    }
+    ptx_bundle = cm_protenix.build_protenix_runtime_bundle(ptx_req, snapshots)
+    ptx_native = tmp_path / "p" / "native_protenix"
+    (ptx_native / "runtime").mkdir(parents=True)
+    ptx_in = tmp_path / "p" / "in.json"
+    ptx_in.write_text(json.dumps(ptx_bundle["input"]), encoding="utf-8")
+    cm_protenix.run_colabfold_cuda_protenix_ensemble(
+        request=ptx_req,
+        input_json_path=ptx_in,
+        native_root=ptx_native,
+        cf_weights_dir=w_ptx / "colabfold_cuda",
+        cf_af3_bin=str(cf_af3),
+    )
+    for rel, content in {
+        "runtime/input.json": ptx_bundle["input"],
+        "runtime/feature-policy.json": ptx_req["feature_policy"],
+        "runtime/config.json": ptx_req["runtime_policy"],
+        "runtime/composition-audit.json": ptx_bundle["composition_audits"],
+        "runtime/coordinate-context.json": ptx_bundle["coordinate_context"],
+        "runtime/preprocessing-record.json": {"kind": "preprocessing"},
+        "runtime/msa-record.json": {"kind": "msa_features"},
+        "runtime/template-record.json": {"kind": "template_features"},
+    }.items():
+        (ptx_native / rel).write_text(json.dumps(content), encoding="utf-8")
+    (ptx_native / "runtime/process.log").write_text("ok\n", encoding="utf-8")
+    (ptx_native / "runtime/runtime-image-receipt.json").write_bytes(img_receipt.read_bytes())
+    (ptx_native / "runtime/execution-snapshot-receipt.json").write_bytes(ptx_exec_receipt.read_bytes())
+
+    ptx_globals = [
+        {"semantic_role": role, "relative_path": rel}
+        for role, rel in (
+            ("runtime_input", "runtime/input.json"),
+            ("feature_policy", "runtime/feature-policy.json"),
+            ("log", "runtime/process.log"),
+            ("runtime_config", "runtime/config.json"),
+            ("composition_audit", "runtime/composition-audit.json"),
+            ("coordinate_ledger", "cm_protenix_coordinate_ledger_v1.jsonl"),
+            ("coordinate_context", "runtime/coordinate-context.json"),
+            ("preprocessing_record", "runtime/preprocessing-record.json"),
+            ("msa_record", "runtime/msa-record.json"),
+            ("template_record", "runtime/template-record.json"),
+            ("runtime_attestation", "runtime/protenix-runtime-attestation.json"),
+            ("runtime_image_receipt", "runtime/runtime-image-receipt.json"),
+            ("execution_snapshot_receipt", "runtime/execution-snapshot-receipt.json"),
+        )
+    ]
+    ptx_att = cm_protenix.build_colabfold_cuda_protenix_runtime_attestation(
+        registry=ptx_reg,
+        image_receipt_path=img_receipt,
+        runtime_image=sif,
+        checkpoint=blob_ptx,
+        build_provenance=prov,
+        wrapper=tmp_path / "p" / "exec-snap" / "bms-wrapper" / "finalize_protenix_conformational_mapping.py",
+        execution_receipt_path=ptx_exec_receipt,
+        command=["cf-af3", "--model=protenix2"],
+        global_artifacts=ptx_globals,
+        started_at="2026-12-09T00:00:00Z",
+    )
+    (ptx_native / "runtime/protenix-runtime-attestation.json").write_text(json.dumps(ptx_att), encoding="utf-8")
+    _ptx_nat, ptx_ens = cm_protenix.finalize_protenix(ptx_req, snapshots, ptx_native, tmp_path / "p" / "canon", ptx_att)
+    assert len(ptx_ens["candidates"]) == 2
+    assert ptx_ens["resume_descriptor"]["backend_commit"] == COLABFOLD_CUDA_COMMIT
+
+    # Tampered upstream_commit must fail closed
+    with pytest.raises(cm_protenix.ProtenixMappingError, match="upstream_commit"):
+        cm_protenix.build_colabfold_cuda_protenix_runtime_attestation(
+            registry=ptx_reg,
+            image_receipt_path=img_receipt,
+            runtime_image=sif,
+            checkpoint=blob_ptx,
+            build_provenance={**prov, "upstream_commit": "0" * 40},
+            wrapper=tmp_path / "p" / "exec-snap" / "bms-wrapper" / "finalize_protenix_conformational_mapping.py",
+            execution_receipt_path=ptx_exec_receipt,
+            command=["cf-af3"],
+            global_artifacts=ptx_globals,
+            started_at="2026-12-09T00:00:00Z",
+        )
+
+    # --- OpenDDE v2 colabfold_cuda ---
+    w_od, blob_od, sha_od = _stage_cf_weights(tmp_path / "o", "opendde_v2", "af3am-opendde_v2", "opendde_v2.int8.bin.zst")
+    od_reg = {
+        "runtime_backend": "colabfold_cuda",
+        "container_digest": f"sha256:{sif_sha}",
+        "checkpoint_sha256": sha_od,
+        "checkpoint_relative_path": "af3am-opendde_v2/opendde_v2.int8.bin.zst",
+        "backend_version": "2.0.0",
+        "model_id": "opendde_v2",
+    }
+    od_reg_path = tmp_path / "o" / "reg.json"
+    od_reg_path.write_text(json.dumps(od_reg), encoding="utf-8")
+    od_exec_receipt = tmp_path / "o" / "exec-receipt.json"
+    cm_opendde.prepare_colabfold_cuda_execution_snapshot(
+        registry_path=od_reg_path,
+        weights_root=w_od / "colabfold_cuda",
+        wrapper=SCRIPTS_DIR / "finalize_opendde_conformational_mapping.py",
+        runtime_root=tmp_path / "o" / "exec-snap",
+        receipt_path=od_exec_receipt,
+    )
+    od_req = {
+        "schema_name": "cm_request",
+        "schema_version": 1,
+        "request_id": str(uuid.uuid4()),
+        "request_sha256": "d" * 64,
+        "backend": "opendde_v2_ensemble",
+        "targets": [{"target_id": "target_pep", "target_order": 0}],
+        "ordered_seeds": [11],
+        "samples_per_seed": 2,
+        "feature_policy": {"mode": "features_disabled_control_v1", "protein_msa_enabled": False, "templates_enabled": False, "rna_msa_enabled": False},
+        "runtime_policy": {"use_default_params": False, "n_cycle": 3, "n_step": 20},
+        "opendde": {"checkpoint": "opendde_v2", "cp_size": 1},
+    }
+    od_bundle = cm_opendde.build_opendde_runtime_bundle(od_req, snapshots)
+    od_native = tmp_path / "o" / "native_opendde"
+    (od_native / "runtime").mkdir(parents=True)
+    od_in = tmp_path / "o" / "in.json"
+    od_in.write_text(json.dumps(od_bundle["input"]), encoding="utf-8")
+    cm_opendde.run_colabfold_cuda_opendde_ensemble(
+        request=od_req,
+        input_json_path=od_in,
+        native_root=od_native,
+        cf_weights_dir=w_od / "colabfold_cuda",
+        cf_af3_bin=str(cf_af3),
+    )
+    cm_opendde.emit_opendde_coordinate_ledger(
+        od_req, od_bundle["coordinate_context"], od_native, od_native / "cm_opendde_coordinate_ledger_v1.jsonl"
+    )
+    for rel, content in {
+        "runtime/input.json": od_bundle["input"],
+        "runtime/feature-policy.json": od_req["feature_policy"],
+        "runtime/config.json": {"runtime_policy": od_req["runtime_policy"], "opendde": od_req["opendde"]},
+        "runtime/composition-audit.json": od_bundle["composition_audits"],
+        "runtime/coordinate-context.json": od_bundle["coordinate_context"],
+        "runtime/preprocessing-record.json": {"kind": "preprocessing"},
+        "runtime/msa-record.json": {"kind": "msa_features"},
+        "runtime/template-record.json": {"kind": "template_features"},
+    }.items():
+        (od_native / rel).write_text(json.dumps(content), encoding="utf-8")
+    (od_native / "runtime/process.log").write_text("ok\n", encoding="utf-8")
+    (od_native / "runtime/runtime-image-receipt.json").write_bytes(img_receipt.read_bytes())
+    (od_native / "runtime/execution-snapshot-receipt.json").write_bytes(od_exec_receipt.read_bytes())
+
+    od_globals = [
+        {"semantic_role": role, "relative_path": rel}
+        for role, rel in (
+            ("runtime_input", "runtime/input.json"),
+            ("feature_policy", "runtime/feature-policy.json"),
+            ("log", "runtime/process.log"),
+            ("runtime_config", "runtime/config.json"),
+            ("composition_audit", "runtime/composition-audit.json"),
+            ("coordinate_ledger", "cm_opendde_coordinate_ledger_v1.jsonl"),
+            ("coordinate_context", "runtime/coordinate-context.json"),
+            ("preprocessing_record", "runtime/preprocessing-record.json"),
+            ("msa_record", "runtime/msa-record.json"),
+            ("template_record", "runtime/template-record.json"),
+            ("runtime_attestation", "runtime/opendde-runtime-attestation.json"),
+            ("runtime_image_receipt", "runtime/runtime-image-receipt.json"),
+            ("execution_snapshot_receipt", "runtime/execution-snapshot-receipt.json"),
+        )
+    ]
+    od_att = cm_opendde.build_colabfold_cuda_opendde_runtime_attestation(
+        registry=od_reg,
+        image_receipt_path=img_receipt,
+        runtime_image=sif,
+        checkpoint=blob_od,
+        build_provenance=prov,
+        wrapper=tmp_path / "o" / "exec-snap" / "bms-wrapper" / "finalize_opendde_conformational_mapping.py",
+        execution_receipt_path=od_exec_receipt,
+        command=["cf-af3", "--model=opendde_v2"],
+        global_artifacts=od_globals,
+        started_at="2026-12-09T00:00:00Z",
+    )
+    (od_native / "runtime/opendde-runtime-attestation.json").write_text(json.dumps(od_att), encoding="utf-8")
+    _od_nat, od_ens = cm_opendde.finalize_opendde(od_req, snapshots, od_native, tmp_path / "o" / "canon", od_att)
+    assert len(od_ens["candidates"]) == 2
+    assert od_ens["resume_descriptor"]["backend_commit"] == COLABFOLD_CUDA_COMMIT
+
+
+# =====================================================================
+# 4. RFD4-Proteina colabfold-cuda fast path + rfd4_proteina_v1 manifest
+# =====================================================================
+
+
+def test_rfd4_cf_fallback_reasons() -> None:
+    from bms_rfd4.run_cf import rfd4_cf_fallback_reasons
+
+    base_req = {
+        "mode": "generate",
+        "input": {
+            "kind": "unconditional",
+            "name": "mono50",
+            "chains": [{"chain_id": "A", "min_length": 50, "max_length": 50}],
+        },
+        "settings": {"num_replicates": 2, "seed": 42},
+    }
+    assert rfd4_cf_fallback_reasons(base_req) == []
+
+    # evaluate mode -> PyTorch
+    eval_req = {
+        "mode": "evaluate",
+        "input": {"kind": "annotated", "slots": ["s0"]},
+    }
+    assert any("mode" in r for r in rfd4_cf_fallback_reasons(eval_req))
+
+    # CFG guidance_w != 1.0 -> PyTorch
+    cfg_req = {
+        **base_req,
+        "settings": {"generation": {"args": {"guidance_w": 2.5}}},
+    }
+    assert any("cfg_guidance" in r for r in rfd4_cf_fallback_reasons(cfg_req))
+
+    # Official OF3 oracle -> PyTorch
+    of3_req = {**base_req, "oracle_parameter_family": "of3"}
+    assert any("of3" in r for r in rfd4_cf_fallback_reasons(of3_req))
+
+    # Guidance model / contract_ca -> PyTorch
+    guide_req = {**base_req, "groups": {"guidance": "contract_ca"}}
+    assert any("guidance" in r for r in rfd4_cf_fallback_reasons(guide_req))
+
+    # Beam search checkpoints -> PyTorch
+    search_req = {
+        **base_req,
+        "settings": {"search": {"checkpoints": {"step_10": {"metrics": ["m1"]}}}},
+    }
+    assert any("beam_search" in r for r in rfd4_cf_fallback_reasons(search_req))
+
+    # Foldseek/CATH/Rosetta tag -> PyTorch
+    ext_req = {**base_req, "settings": {"metrics_tags": ["rosetta_developability"]}}
+    assert any("external_evaluator" in r for r in rfd4_cf_fallback_reasons(ext_req))
+
+
+def test_rfd4_run_cf_emits_exact_rfd4_proteina_v1_manifest(tmp_path: Path) -> None:
+    from bms_rfd4.run_cf import run_cf
+
+    int8_dir = tmp_path / "model-rfd4p-int8"
+    int8_dir.mkdir()
+    (int8_dir / "manifest.json").write_text('{"shards": []}', encoding="utf-8")
+    (int8_dir / "config.json").write_text('{"layers": 14}', encoding="utf-8")
+    prov_path = tmp_path / "BUILD_PROVENANCE.json"
+    prov_path.write_text(json.dumps(_valid_cf_provenance()), encoding="utf-8")
+
+    fake_cf = tmp_path / "cf-rfd4p"
+    fake_cf.write_text(
+        f"""#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+assert any(a.startswith("--int8=") for a in args), f"missing --int8=: {{args}}"
+designs = int([a.split("=", 1)[1] for a in args if a.startswith("--designs=")][0])
+out_cif = pathlib.Path([a.split("=", 1)[1] for a in args if a.startswith("--out=")][0])
+out_met = pathlib.Path([a.split("=", 1)[1] for a in args if a.startswith("--metrics=")][0])
+cif_text = {_sample_mmcif_text()!r}
+for k in range(1, designs + 1):
+    p_cif = out_cif if k == 1 else out_cif.with_name(f"{{out_cif.stem}}_{{k}}{{out_cif.suffix}}")
+    p_met = out_met if k == 1 else out_met.with_name(f"{{out_met.stem}}_{{k}}{{out_met.suffix}}")
+    p_cif.write_text(cif_text, encoding="utf-8")
+    p_met.write_text(json.dumps({{
+        "metrics": {{
+            "amino_acid_composition.n_generated_unknown_residues": 0,
+            "amino_acid_composition.n_standard_residues": 3,
+            "amino_acid_composition.ala_fraction": 0.3333,
+        }},
+        "preOracle": {{"pass": True, "filters": {{"unknown_residue_filter": {{"pass": True}}}}}},
+    }}), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    fake_cf.chmod(0o755)
+
+    req = {
+        "mode": "generate",
+        "input": {
+            "kind": "unconditional",
+            "name": "mono50",
+            "chains": [{"chain_id": "A", "min_length": 50, "max_length": 50}],
+        },
+        "settings": {"num_replicates": 2, "seed": 42, "generation": {"args": {"nsteps": 20}}},
+    }
+    out_dir = tmp_path / "collected" / "rfd4_proteina"
+    receipt = run_cf(
+        req,
+        {},
+        out_dir,
+        int8_dir=int8_dir,
+        provenance_path=prov_path,
+        cf_rfd4p_bin=str(fake_cf),
+    )
+    assert receipt["execution_status"] == "completed"
+    assert receipt["runtime_backend"] == "colabfold_cuda"
+
+    # Verify exact compatibility with rfd4_proteina_results.py (zero changes!)
+    manifest = rfd4_proteina_results.read_manifest(out_dir / "manifest.json")
+    assert manifest["contract"] == "rfd4_proteina_v1"
+    assert manifest["model_id"] == "rfd4_proteina"
+    assert manifest["receipt"]["runtime_backend"] == "colabfold_cuda"
+    assert manifest["receipt"]["build_provenance"]["upstream_commit"] == COLABFOLD_CUDA_COMMIT
+    page = rfd4_proteina_results.page_records(manifest)
+    assert page["total"] == 2
+    assert [r["example_id"] for r in page["records"]] == ["mono50_1", "mono50_2"]
+    assert page["records"][0]["sequences"][0]["sequence"] == "MAG"
+    assert page["records"][0]["metrics"]["amino_acid_composition.n_standard_residues"] == 3
+    assert "amino_acid_composition.n_standard_residues" in page["records"][0]["metric_descriptors"]
+
+    # Every artifact member has exact SHA-256 and byte length matching disk
+    members = list(rfd4_proteina_results.artifact_members(manifest))
+    assert len(members) >= 4
+    for member in members:
+        p = out_dir / member["path"]
+        data = p.read_bytes()
+        assert member["sha256"] == hashlib.sha256(data).hexdigest()
+        assert member["size_bytes"] == len(data)
+
+
+def test_nf_modules_wire_colabfold_cuda_fast_path_with_ro_mounts() -> None:
+    bio_nf = (REPO_ROOT / "modules" / "conformational_mapping_bioemu2.nf").read_text(encoding="utf-8")
+    assert "params.use_colabfold_cuda" in bio_nf
+    assert "run_cf_bioemu2_adapter.py" in bio_nf
+    assert "--cf-weights-root /cf_weights" in bio_nf
+
+    ptx_nf = (REPO_ROOT / "modules" / "conformational_mapping_protenix.nf").read_text(encoding="utf-8")
+    assert "params.use_colabfold_cuda" in ptx_nf
+    assert "run_colabfold_cuda_protenix_ensemble" in ptx_nf
+
+    od_nf = (REPO_ROOT / "modules" / "conformational_mapping_opendde.nf").read_text(encoding="utf-8")
+    assert "params.use_colabfold_cuda" in od_nf
+    assert "run_colabfold_cuda_opendde_ensemble" in od_nf
+
+    rfd4_nf = (REPO_ROOT / "modules" / "rfd4_proteina.nf").read_text(encoding="utf-8")
+    assert "params.use_colabfold_cuda" in rfd4_nf
+    assert "bms_rfd4.run_cf" in rfd4_nf
+    assert ":/cf_weights:ro" in rfd4_nf
+    assert "--int8-dir /cf_weights/model-rfd4p-int8" in rfd4_nf

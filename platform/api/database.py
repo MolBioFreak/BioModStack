@@ -205,6 +205,7 @@ class Job(Base):
     paused = Column(Boolean, default=False)  # User manually paused this job
     pinned_gpu = Column(Integer, nullable=True)  # User override: force job to specific GPU (0-3)
     assigned_gpu = Column(Integer, nullable=True)  # Actual GPU when running
+    assigned_gpus = Column(JSON, nullable=True)  # Ordered list of assigned GPU indices when running (multi-GPU sharding/CP)
     priority = Column(Integer, default=0)  # Higher = runs first
     
     # ═══════════════════════════════════════════════════════════════════════════

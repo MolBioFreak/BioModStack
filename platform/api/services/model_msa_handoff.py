@@ -118,6 +118,7 @@ def opendde_msa_settings(params: dict) -> dict:
     system_keys = {
         'msa_cache_dir', 'msa_local_db', 'opendde_container_path',
         'opendde_weights', 'opendde_prepared_msa_dir', 'opendde_prepared_msa_sha256',
+        'opendde_cp_size', 'colabfold_cuda_container_path', 'colabfold_cuda_weights',
     }
     raw = {
         key: value for key, value in (params or {}).items()

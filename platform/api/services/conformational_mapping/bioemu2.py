@@ -62,6 +62,32 @@ class BioEmu2MappingError(ValueError):
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+COLABFOLD_CUDA_UPSTREAM_COMMIT = "90e9d96421f9a1f404b6d632426c96536f898285"
+COLABFOLD_CUDA_CPP_COMMIT = "0356327bb18325f7c4403c9d7d4f65bb9b63bbb0"
+COLABFOLD_CUDA_BIOEMU2_BLOB_RELPATH = "af3am-bioemu2/bioemu2.int8.bin.zst"
+
+
+def is_colabfold_cuda_runtime(runtime: Mapping[str, Any]) -> bool:
+    return str(runtime.get("runtime_backend") or "").strip().lower() == "colabfold_cuda"
+
+
+def validate_colabfold_cuda_build_provenance(prov: Any) -> None:
+    """Verify /opt/colabfold-cuda/BUILD_PROVENANCE.json matches untouched upstream commit."""
+    if not isinstance(prov, Mapping):
+        raise BioEmu2MappingError("colabfold_cuda build_provenance must be an object")
+    if prov.get("schema") != "bms.colabfold_cuda.build_provenance.v1":
+        raise BioEmu2MappingError(f"unexpected colabfold_cuda provenance schema: {prov.get('schema')!r}")
+    if str(prov.get("upstream_commit") or "").lower() != COLABFOLD_CUDA_UPSTREAM_COMMIT:
+        raise BioEmu2MappingError("colabfold_cuda BUILD_PROVENANCE upstream_commit mismatch")
+    if prov.get("upstream_modified") is not False:
+        raise BioEmu2MappingError("colabfold_cuda BUILD_PROVENANCE requires upstream_modified=False")
+    binaries = prov.get("binary_sha256")
+    if not isinstance(binaries, Mapping):
+        raise BioEmu2MappingError("colabfold_cuda BUILD_PROVENANCE missing binary_sha256 map")
+    for req_bin in ("cf-bioemu2", "featurise"):
+        digest = binaries.get(req_bin)
+        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+            raise BioEmu2MappingError(f"colabfold_cuda BUILD_PROVENANCE missing valid digest for {req_bin}")
 _SCHEMA_ROOT = Path(__file__).resolve().parents[4] / "schemas" / "conformational_mapping"
 _BIOEMU2_SCHEMA_FILES = {
     "cm_bioemu2_execution_snapshot_v1": "cm_bioemu2_execution_snapshot_v1.schema.json",
@@ -1579,17 +1605,65 @@ def prepare_bioemu2_execution_snapshot(
     receipt_path: Path,
     model_id: str = BIOEMU2_MODEL_ID,
     checkpoint_relpath: str = BIOEMU2_CHECKPOINT_RELPATH,
-    expected_checkpoint_sha256: str = BIOEMU2_CHECKPOINT_SHA256,
+    expected_checkpoint_sha256: str | None = BIOEMU2_CHECKPOINT_SHA256,
     expected_checkpoint_bytes: int | None = BIOEMU2_CHECKPOINT_BYTES,
     config_relpath: str = BIOEMU2_CONFIG_RELPATH,
     expected_config_sha256: str = BIOEMU2_CONFIG_SHA256,
     expected_config_bytes: int | None = BIOEMU2_CONFIG_BYTES,
     msa_plan_summary: Mapping[str, Any] | None = None,
     x0_plan: Mapping[str, Any] | None = None,
+    runtime_backend: str = "pytorch",
 ) -> dict[str, Any]:
-    """Verify sealed BioEmu2 weights by logical reference (ZERO copy of 2.05 GB checkpoint)."""
+    """Verify sealed BioEmu2 weights by logical reference (ZERO copy of checkpoint)."""
     if runtime_root.exists() or runtime_root.is_symlink():
         raise BioEmu2MappingError(f"execution snapshot root already exists: {runtime_root}")
+    if str(runtime_backend or "pytorch").strip().lower() == "colabfold_cuda":
+        cf_rel = (
+            COLABFOLD_CUDA_BIOEMU2_BLOB_RELPATH
+            if checkpoint_relpath == BIOEMU2_CHECKPOINT_RELPATH
+            else checkpoint_relpath
+        )
+        ckpt_path, ckpt_rel = _resolve_weight_member(weights_root, cf_rel)
+        raw_done = Path(f"{ckpt_path}.raw") / "done"
+        if not raw_done.is_file():
+            raise BioEmu2MappingError(f"colabfold_cuda pre-decompressed marker missing: {raw_done}")
+        ckpt_sha, ckpt_size, ckpt_stat = measure_pinned_file(ckpt_path, immutable=True, resolve_source=False)
+        if expected_checkpoint_sha256 and expected_checkpoint_sha256 != BIOEMU2_CHECKPOINT_SHA256:
+            if ckpt_sha != expected_checkpoint_sha256:
+                raise BioEmu2MappingError(
+                    f"colabfold_cuda BioEmu2 blob SHA256 mismatch: expected {expected_checkpoint_sha256}, observed {ckpt_sha}"
+                )
+        runtime_root.mkdir(parents=True, exist_ok=False)
+        wrapper_dest = runtime_root / "bms-wrapper" / runner_script.name
+        wrapper_receipt = _snapshot_wrapper_file(runner_script, wrapper_dest)
+        ckpt_block = {
+            "source_path": ckpt_rel.as_posix(),
+            "snapshot_path": ckpt_rel.as_posix(),
+            "expected_sha256": expected_checkpoint_sha256 if (expected_checkpoint_sha256 and expected_checkpoint_sha256 != BIOEMU2_CHECKPOINT_SHA256) else ckpt_sha,
+            "observed_source": _file_identity_dict(ckpt_stat, ckpt_sha, ckpt_size),
+            "verified_snapshot": {
+                "sha256": ckpt_sha,
+                "bytes": ckpt_size,
+                "mode": int(stat.S_IMODE(ckpt_stat.st_mode)),
+                "logical_reference_only": True,
+            },
+        }
+        receipt: dict[str, Any] = {
+            "schema_name": "cm_bioemu2_execution_snapshot",
+            "schema_version": 1,
+            "status": "verified_before_execution",
+            "runtime_backend": "colabfold_cuda",
+            "model_id": model_id,
+            "checkpoint": ckpt_block,
+            "config": dict(ckpt_block),
+            "wrapper": wrapper_receipt,
+        }
+        if msa_plan_summary is not None:
+            receipt["msa_plan"] = dict(msa_plan_summary)
+        if x0_plan is not None:
+            receipt["x0_plan"] = dict(x0_plan)
+        _atomic_json(receipt_path, receipt)
+        return receipt
     ckpt_path, ckpt_rel = _resolve_weight_member(weights_root, checkpoint_relpath)
     cfg_path, cfg_rel = _resolve_weight_member(weights_root, config_relpath)
 
@@ -1923,7 +1997,97 @@ def _load_run_physicality_records(path: Path) -> list[dict[str, Any]]:
     return parsed
 
 
+def _validate_colabfold_cuda_runtime_attestation(runtime: Mapping[str, Any]) -> None:
+    if (
+        runtime.get("schema_name") != "cm_bioemu2_runtime_attestation"
+        or runtime.get("schema_version") != 1
+        or runtime.get("status") != "observed_and_verified"
+        or not is_colabfold_cuda_runtime(runtime)
+    ):
+        raise BioEmu2MappingError("colabfold_cuda BioEmu2 runtime attestation header is invalid")
+    claimed_hash = runtime.get("attestation_sha256")
+    if not isinstance(claimed_hash, str) or not SHA256_RE.fullmatch(claimed_hash):
+        raise BioEmu2MappingError("colabfold_cuda BioEmu2 attestation_sha256 is malformed")
+    without_hash = {k: v for k, v in runtime.items() if k != "attestation_sha256"}
+    computed_hash = canonical_sha256(without_hash)
+    if claimed_hash != computed_hash:
+        raise BioEmu2MappingError(
+            f"BioEmu2 runtime attestation_sha256 mismatch: expected {computed_hash}, observed {claimed_hash}"
+        )
+    validate_colabfold_cuda_build_provenance(runtime.get("build_provenance"))
+    offline = runtime.get("offline_enforcement")
+    if (
+        not isinstance(offline, Mapping)
+        or offline.get("hf_hub_offline") is not True
+        or offline.get("transformers_offline") is not True
+        or offline.get("network_guard_active") is not True
+        or offline.get("blocked_network_attempts") != []
+    ):
+        raise BioEmu2MappingError("BioEmu2 colabfold_cuda runtime attestation failed offline enforcement check")
+    checkpoint = runtime.get("checkpoint")
+    if not isinstance(checkpoint, Mapping):
+        raise BioEmu2MappingError("colabfold_cuda BioEmu2 runtime attestation missing checkpoint")
+    ckpt_sha = checkpoint.get("sha256")
+    ckpt_rel = checkpoint.get("relative_path")
+    ckpt_bytes = checkpoint.get("bytes")
+    if (
+        not isinstance(ckpt_sha, str)
+        or not SHA256_RE.fullmatch(ckpt_sha)
+        or not isinstance(ckpt_rel, str)
+        or not ckpt_rel.endswith(".bin.zst")
+        or isinstance(ckpt_bytes, bool)
+        or not isinstance(ckpt_bytes, int)
+        or ckpt_bytes < 0
+    ):
+        raise BioEmu2MappingError("colabfold_cuda BioEmu2 checkpoint identity is malformed")
+    _relative(ckpt_rel)
+    if runtime.get("checkpoint_sha256") != ckpt_sha:
+        raise BioEmu2MappingError("runtime attestation checkpoint_sha256 disagrees with checkpoint.sha256")
+    image = runtime.get("runtime_image")
+    if not isinstance(image, Mapping):
+        raise BioEmu2MappingError("colabfold_cuda BioEmu2 runtime_image is malformed")
+    img_sha = image.get("sha256")
+    if not isinstance(img_sha, str) or not SHA256_RE.fullmatch(img_sha):
+        raise BioEmu2MappingError("colabfold_cuda BioEmu2 runtime_image sha256 is malformed")
+    if runtime.get("container_digest") != f"sha256:{img_sha}":
+        raise BioEmu2MappingError("colabfold_cuda BioEmu2 container_digest disagrees with runtime_image.sha256")
+    wrapper = runtime.get("executed_wrapper")
+    if (
+        not isinstance(wrapper, Mapping)
+        or not isinstance(wrapper.get("sha256"), str)
+        or not SHA256_RE.fullmatch(wrapper["sha256"])
+        or isinstance(wrapper.get("bytes"), bool)
+        or not isinstance(wrapper.get("bytes"), int)
+        or wrapper["bytes"] < 0
+    ):
+        raise BioEmu2MappingError("colabfold_cuda BioEmu2 executed_wrapper identity is malformed")
+    exec_snap = runtime.get("execution_snapshot")
+    exec_receipt = exec_snap.get("receipt") if isinstance(exec_snap, Mapping) else None
+    if (
+        not isinstance(exec_receipt, Mapping)
+        or exec_receipt.get("schema_name") != "cm_bioemu2_execution_snapshot"
+        or exec_receipt.get("schema_version") != 1
+        or exec_receipt.get("status") != "verified_before_execution"
+        or str(exec_receipt.get("runtime_backend") or "").strip().lower() != "colabfold_cuda"
+        or exec_receipt.get("checkpoint", {}).get("verified_snapshot", {}).get("logical_reference_only") is not True
+        or exec_receipt.get("checkpoint", {}).get("verified_snapshot", {}).get("sha256") != ckpt_sha
+    ):
+        raise BioEmu2MappingError("colabfold_cuda BioEmu2 execution snapshot receipt is invalid or mismatched")
+    if str(runtime.get("backend_commit") or "").lower() != COLABFOLD_CUDA_UPSTREAM_COMMIT:
+        raise BioEmu2MappingError("colabfold_cuda BioEmu2 backend_commit mismatch")
+    if not isinstance(runtime.get("backend_version"), str) or not runtime["backend_version"]:
+        raise BioEmu2MappingError("colabfold_cuda BioEmu2 backend_version missing")
+    if not isinstance(runtime.get("runtime_identity"), str) or not runtime["runtime_identity"]:
+        raise BioEmu2MappingError("colabfold_cuda BioEmu2 runtime_identity missing")
+    cmd = runtime.get("command")
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
+        raise BioEmu2MappingError("colabfold_cuda BioEmu2 command must be a nonempty string list")
+
+
 def _validate_runtime_attestation(runtime: Mapping[str, Any]) -> None:
+    if is_colabfold_cuda_runtime(runtime):
+        _validate_colabfold_cuda_runtime_attestation(runtime)
+        return
     validate_bioemu2_schema("cm_bioemu2_runtime_attestation_v1", runtime)
     claimed_hash = runtime.get("attestation_sha256")
     without_hash = {k: v for k, v in runtime.items() if k != "attestation_sha256"}
@@ -1982,7 +2146,14 @@ def finalize_bioemu2_ensemble(
     propagation_cfg = bioemu2_settings["propagation"] if is_propagation else None
     propagation_mode = str(propagation_cfg["propagation_mode"]) if propagation_cfg is not None else None
 
+    is_cf_cuda = is_colabfold_cuda_runtime(runtime_attestation)
     _validate_runtime_attestation(runtime_attestation)
+    if is_cf_cuda:
+        phys_mode_norm = str(bioemu2_settings.get("physicality_filter_mode") or "").strip().lower()
+        if phys_mode_norm not in {"no_filter", "none", "off", "disabled", ""}:
+            raise BioEmu2MappingError(
+                f"colabfold_cuda BioEmu2 fast path requires physicality_filter_mode='no_filter'/'none', got {phys_mode_norm!r}"
+            )
     if is_propagation:
         assert propagation_cfg is not None
         exec_snap_receipt = runtime_attestation.get("execution_snapshot", {}).get("receipt", {})
@@ -2053,25 +2224,36 @@ def finalize_bioemu2_ensemble(
 
         run_dir_rel = _relative(row.get("run_dir"))
         expected_run_dirs.add(run_dir_rel)
-        phys_rel = f"{run_dir_rel}/physicality.json"
-        if phys_rel not in phys_cache:
-            phys_cache[phys_rel] = _load_run_physicality_records(_native_file(root, phys_rel))
-        run_phys = phys_cache[phys_rel]
         frame_idx = int(coords["step_index"]) if propagation_mode == "rollout" else int(coords["sample_index"])
         if row.get("frame_index") is not None and row.get("frame_index") != frame_idx:
             raise BioEmu2MappingError(f"ledger frame_index disagrees with coordinate frame {frame_idx} for {stable_id}")
-        if frame_idx >= len(run_phys):
-            raise BioEmu2MappingError(f"physicality.json missing frame {frame_idx} for {stable_id}")
-        raw_entry = run_phys[frame_idx]
-        if raw_entry["status"] != physicality["status"] or raw_entry["reason"] != physicality["reason"]:
-            raise BioEmu2MappingError(
-                f"candidate physicality metadata disagrees with raw physicality.json for {stable_id}"
-            )
-        expected_checked = physicality["status"] != "not_checked"
-        if physicality["checked"] != expected_checked:
-            raise BioEmu2MappingError(
-                f"candidate physicality.checked disagrees with status {physicality['status']!r} for {stable_id}"
-            )
+        phys_rel = f"{run_dir_rel}/physicality.json"
+        phys_candidate_path = root / Path(*PurePosixPath(phys_rel).parts)
+        if is_cf_cuda and not phys_candidate_path.exists():
+            if (
+                physicality["status"] != "not_checked"
+                or physicality["checked"] is not False
+                or physicality["reason"] is not None
+            ):
+                raise BioEmu2MappingError(
+                    f"colabfold_cuda candidate without physicality.json must report status='not_checked', checked=False for {stable_id}"
+                )
+        else:
+            if phys_rel not in phys_cache:
+                phys_cache[phys_rel] = _load_run_physicality_records(_native_file(root, phys_rel))
+            run_phys = phys_cache[phys_rel]
+            if frame_idx >= len(run_phys):
+                raise BioEmu2MappingError(f"physicality.json missing frame {frame_idx} for {stable_id}")
+            raw_entry = run_phys[frame_idx]
+            if raw_entry["status"] != physicality["status"] or raw_entry["reason"] != physicality["reason"]:
+                raise BioEmu2MappingError(
+                    f"candidate physicality metadata disagrees with raw physicality.json for {stable_id}"
+                )
+            expected_checked = physicality["status"] != "not_checked"
+            if physicality["checked"] != expected_checked:
+                raise BioEmu2MappingError(
+                    f"candidate physicality.checked disagrees with status {physicality['status']!r} for {stable_id}"
+                )
 
         artifacts = row.get("artifacts")
         if row.get("nonfinite_omitted") is True:
@@ -2094,25 +2276,29 @@ def finalize_bioemu2_ensemble(
         finite_run_dirs.add(run_dir_rel)
         if not isinstance(artifacts, list) or not artifacts:
             raise BioEmu2MappingError(f"coordinate ledger row has no artifacts for {stable_id}")
-        cif_entries = [item for item in artifacts if isinstance(item, Mapping) and item.get("semantic_role") == "authoritative_cif"]
+        allowed_struct_roles = {"authoritative_cif", "authoritative_pdb"} if is_cf_cuda else {"authoritative_cif"}
+        cif_entries = [item for item in artifacts if isinstance(item, Mapping) and item.get("semantic_role") in allowed_struct_roles]
         if len(cif_entries) != 1:
-            raise BioEmu2MappingError(f"expected exactly one authoritative_cif for {stable_id}")
+            raise BioEmu2MappingError(f"expected exactly one authoritative structure artifact for {stable_id}")
         cif_item = cif_entries[0]
         cif_rel = _relative(cif_item.get("relative_path"))
         if cif_rel in referenced:
             raise BioEmu2MappingError(f"candidate artifact shared by multiple coordinates: {cif_rel}")
         referenced.add(cif_rel)
         cif_path = _native_file(root, cif_rel)
+        if not is_cf_cuda and cif_path.suffix.lower() == ".pdb":
+            raise BioEmu2MappingError(f"PyTorch BioEmu2 requires mmCIF authoritative frame, got {cif_rel}")
         cif_sha, cif_bytes, _ = measure_pinned_file(cif_path)
         if cif_sha != cif_item.get("sha256") or cif_bytes != cif_item.get("bytes"):
             raise BioEmu2MappingError(f"ledger authoritative_cif byte identity mismatch for {stable_id}")
+        struct_media_type = "chemical/x-pdb" if cif_path.suffix.lower() == ".pdb" else "chemical/x-mmcif"
 
         files.append(
             {
                 "relative_path": cif_rel,
                 "sha256": cif_sha,
                 "bytes": cif_bytes,
-                "media_type": "chemical/x-mmcif",
+                "media_type": struct_media_type,
                 "semantic_role": "authoritative_cif",
                 "candidate_id": stable_id,
                 "backend_coordinates": coords,
@@ -2134,15 +2320,22 @@ def finalize_bioemu2_ensemble(
     if not candidates:
         raise BioEmu2MappingError("BioEmu2 produced zero finite candidate structures; cannot publish an empty ensemble")
 
-    # Verify every raw per-run upstream artifact exists
-    xtc_filename = "rollout.xtc" if propagation_mode == "rollout" else "samples.xtc"
-    for run_dir_rel in sorted(expected_run_dirs):
-        req_names = ("topology.cif", xtc_filename, "physicality.json", "system.yaml") if run_dir_rel in finite_run_dirs else ("physicality.json", "system.yaml")
-        for req_name in req_names:
-            rel = f"{run_dir_rel}/{req_name}"
-            target_file = _native_file(root, rel)
-            if not target_file.is_file():
-                raise BioEmu2MappingError(f"missing raw upstream BioEmu2 artifact: {rel}")
+    # Verify every raw per-run upstream artifact exists (PyTorch mode requires topology.cif/xtc/physicality.json/system.yaml;
+    # colabfold_cuda writes PDB frames directly without samples.xtc/physicality.json when physicality filtering is disabled).
+    if not is_cf_cuda:
+        xtc_filename = "rollout.xtc" if propagation_mode == "rollout" else "samples.xtc"
+        for run_dir_rel in sorted(expected_run_dirs):
+            req_names = ("topology.cif", xtc_filename, "physicality.json", "system.yaml") if run_dir_rel in finite_run_dirs else ("physicality.json", "system.yaml")
+            for req_name in req_names:
+                rel = f"{run_dir_rel}/{req_name}"
+                target_file = _native_file(root, rel)
+                if not target_file.is_file():
+                    raise BioEmu2MappingError(f"missing raw upstream BioEmu2 artifact: {rel}")
+    else:
+        for run_dir_rel in sorted(expected_run_dirs):
+            run_dir_path = root / Path(*PurePosixPath(run_dir_rel).parts)
+            if not run_dir_path.is_dir() or run_dir_path.is_symlink():
+                raise BioEmu2MappingError(f"missing colabfold_cuda BioEmu2 run directory: {run_dir_rel}")
 
     # Verify optional pairwise CA-RMSD matrix when present
     rmsd_path = root / BIOEMU2_PAIRWISE_RMSD_FILENAME
@@ -2254,11 +2447,14 @@ def finalize_bioemu2_ensemble(
         referenced.add(rel)
         digest, size, _ = measure_pinned_file(artifact)
         suffix = artifact.suffix.lower()
-        if artifact.name in {BIOEMU2_PAIRWISE_RMSD_FILENAME, BIOEMU2_ROLLOUT_RMSD_FILENAME, "physicality.json"}:
+        if (
+            artifact.name in {BIOEMU2_PAIRWISE_RMSD_FILENAME, BIOEMU2_ROLLOUT_RMSD_FILENAME, "physicality.json"}
+            or artifact.name.endswith(("_confidences.json", "_summary_confidences.json"))
+        ):
             role = "optional_analytics"
         elif artifact.name == "system.yaml":
             role = "runtime_input"
-        elif suffix in {".xtc", ".cif", ".mmcif"}:
+        elif suffix in {".xtc", ".cif", ".mmcif", ".pdb"}:
             role = "native_state"
         elif suffix == ".a3m":
             role = "msa_record"
@@ -2267,6 +2463,7 @@ def finalize_bioemu2_ensemble(
         else:
             role = "preprocess"
         media_type = (
+            "chemical/x-pdb" if suffix == ".pdb" else
             "chemical/x-mmcif" if suffix in {".cif", ".mmcif"} else
             "application/yaml" if suffix in {".yaml", ".yml"} else
             "application/json" if suffix == ".json" else

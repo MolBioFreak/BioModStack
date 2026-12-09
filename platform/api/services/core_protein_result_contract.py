@@ -188,7 +188,17 @@ def _prepare_esmfold2_task(job, root):
     prepared = {}
     for entry in entries:
         candidate = entry['sample_id']
-        structure, structure_bytes = _artifact(root, entry.get('cif'), candidate)
+        cif_decl = entry.get('cif')
+        pdb_decl = entry.get('pdb')
+        if cif_decl is not None and pdb_decl is not None:
+            raise CandidateIntegrityError('foreign_candidate_artifact', 'conflicting structure roles in manifest', candidate)
+        if cif_decl is not None:
+            structure_role, declared_structure = 'cif', cif_decl
+        elif pdb_decl is not None:
+            structure_role, declared_structure = 'pdb', pdb_decl
+        else:
+            raise CandidateIntegrityError('candidate_artifact_missing', 'declared artifact path is required', candidate)
+        structure, structure_bytes = _artifact(root, declared_structure, candidate)
         confidence = _structure_confidence(structure_bytes, structure['path'])
         metrics, metrics_bytes = _artifact(root, entry.get('metrics'), candidate)
         try:
@@ -197,7 +207,8 @@ def _prepare_esmfold2_task(job, root):
             raise CandidateIntegrityError('candidate_metrics_invalid', 'invalid candidate metrics JSON') from exc
         if not isinstance(payload, dict) or payload.get('sample_id') != candidate:
             raise CandidateIntegrityError('foreign_candidate_id', 'metrics candidate differs from declared candidate')
-        if payload.get('cif') != entry.get('cif'):
+        other_role = 'pdb' if structure_role == 'cif' else 'cif'
+        if payload.get(structure_role) != declared_structure or payload.get(other_role) is not None:
             raise CandidateIntegrityError('foreign_candidate_artifact', 'metrics structure differs from declared structure')
         from services.esmfold2_scientific_consumer import scalar_block
         block = scalar_block(payload, candidate_id=candidate, document_id=entry['metrics'],

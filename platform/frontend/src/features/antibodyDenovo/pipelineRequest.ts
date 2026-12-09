@@ -234,6 +234,8 @@ export const buildPipelineWorkflowRequest = (
             protenix_anchor_strict: input.qualitySettings.protenix_anchor_strict,
             protenix_enable_cache: input.qualitySettings.protenix_enable_cache,
             protenix_enable_fusion: input.qualitySettings.protenix_enable_fusion,
+            boltz_gpu_count: input.qualitySettings.boltz_gpu_count ?? 1,
+            protenix_gpu_count: input.qualitySettings.protenix_gpu_count ?? 1,
             protenix_auto_oom_retry: input.qualitySettings.protenix_auto_oom_retry,
             protenix_oom_retry_attempts: input.qualitySettings.protenix_oom_retry_attempts,
             // OpenDDE v2 structure validation settings (v2-only)

@@ -318,13 +318,13 @@ def native_resource_config(plan: dict, resources: dict, lock_path: str, source_r
             lines += [f'    cpus = {compute_cpus}']
         if target_adapted and mem_val is not None and mem_val > compute_mem:
             lines += [f'    memory = {groovy(str(compute_mem) + " B")}']
-        if comp_gpu is not None and (effective_gpu_count > 1 or (is_opendde and len(assigned_gpu_ids) > 1)):
+        if comp_gpu is not None and (effective_gpu_count > 1 or len(assigned_gpu_ids) > 1):
             if any(type(g) is not int or g < 0 for g in assigned_gpu_ids):
                 raise ValueError('multi-GPU resource binding requires nonnegative integer gpu_ids')
-            if is_opendde and effective_gpu_count > 1 and assigned_gpu_ids and len(assigned_gpu_ids) < effective_gpu_count:
-                raise ValueError('OpenDDE multi-GPU resource binding has fewer gpu_ids than required cp_size')
+            if effective_gpu_count > 1 and assigned_gpu_ids and len(assigned_gpu_ids) < effective_gpu_count:
+                raise ValueError('multi-GPU resource binding has fewer gpu_ids than required gpu_count')
             lines += ['    maxForks = 1']
-            if is_opendde and assigned_gpu_ids:
+            if assigned_gpu_ids:
                 selected_ids = assigned_gpu_ids[:effective_gpu_count] if effective_gpu_count > 1 else assigned_gpu_ids
                 gpu_csv = ','.join(str(g) for g in selected_ids)
                 lines += [f'    ext.gpu_ids = {groovy(gpu_csv)}']
@@ -335,7 +335,7 @@ def native_resource_config(plan: dict, resources: dict, lock_path: str, source_r
     # Nextflow launches apptainer tasks with `env -`; without an explicit
     # whitelist the attempt context never reaches native scripts, so they cannot
     # reach the attempt journal (generated-MSA requests, stage reports).
-    whitelist = "apptainer.envWhitelist = 'BMS_COMPONENT_CONTEXT,BMS_COMPONENT_JOB_ID,BMS_COMPONENT_OUTPUT_DIR'"
+    whitelist = "apptainer.envWhitelist = 'BMS_COMPONENT_CONTEXT,BMS_COMPONENT_JOB_ID,BMS_COMPONENT_OUTPUT_DIR,BMS_ASSIGNED_GPU_IDS,NCCL_ASYNC_ERROR_HANDLING,TORCH_NCCL_ASYNC_ERROR_HANDLING,NCCL_SHM_DISABLE'"
     # Tasks also need the attempt's artifact root at the same path (the journal
     # resolves it). The env-based bind list is wiped by the same `env -`, so bind
     # through the generated config; the value is shell-quoted for Nextflow's script.

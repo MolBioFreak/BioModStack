@@ -1,3 +1,6 @@
+import { isGenericChainPlaceholder, MAX_CHAIN_LABEL_LENGTH } from '../../lib/api/proteinChainLabels';
+import type { ModelDocumentationTopic } from '../../components/ModelDocumentationLinks';
+import type { ChainDisplayNameItem } from './types';
 import { hydrateEsmfold2Document, withoutEsmfold2Annotations } from '../../components/Esmfold2ChemistryControls';
 import type { ProtenixComponent } from '../../components/protenixChemistry';
 import type { SelectedTarget } from '../../components/TargetAntigenSelector';
@@ -140,4 +143,71 @@ export const toInitialRosterComponent = (component: ProtenixComponent, stripEsmA
         ? { ...component, id: component.id[0], copy_ids: [...component.id] }
         : component;
     return stripEsmAnnotations ? withoutEsmfold2Annotations(roster) : roster;
+};
+
+export const buildChainDisplayItems = (
+    primaryChainId: string,
+    sequenceName: string,
+    ligands: Array<{ id: string; copy_ids?: string[]; name?: string; type: string }>,
+    chainLabelOverrides: Record<string, string>,
+): ChainDisplayNameItem[] => {
+    const items: ChainDisplayNameItem[] = [];
+    const seen = new Set<string>();
+    const primaryId = (primaryChainId || 'A').trim() || 'A';
+    seen.add(primaryId);
+    const autoPrimary = !isGenericChainPlaceholder(primaryId, sequenceName) ? sequenceName.trim() : '';
+    items.push({
+        chainId: primaryId,
+        role: 'Primary',
+        type: 'protein',
+        value: chainLabelOverrides[primaryId] !== undefined ? chainLabelOverrides[primaryId] : autoPrimary,
+        placeholder: autoPrimary || `Display name for chain ${primaryId}`,
+    });
+    for (const ligand of ligands) {
+        const ids = Array.isArray(ligand.copy_ids) && ligand.copy_ids.length > 0 ? ligand.copy_ids : [ligand.id];
+        const rawLigandName = (ligand.name || '').trim();
+        const autoLigandName = rawLigandName
+            && !isGenericChainPlaceholder(ligand.id, rawLigandName)
+            && !/^Protein Chain \(\d+aa\)$/i.test(rawLigandName)
+            ? rawLigandName
+            : '';
+        for (const rawId of ids) {
+            const cid = String(rawId || '').trim();
+            if (!cid || seen.has(cid)) continue;
+            seen.add(cid);
+            items.push({
+                chainId: cid,
+                role: ligand.type === 'protein' || ligand.type === 'peptide' ? 'Partner' : ligand.type.toUpperCase(),
+                type: ligand.type,
+                value: chainLabelOverrides[cid] !== undefined ? chainLabelOverrides[cid] : autoLigandName,
+                placeholder: autoLigandName || `Display name for chain ${cid}`,
+            });
+        }
+    }
+    return items;
+};
+
+export const buildResolvedChainLabels = (chainDisplayItems: ChainDisplayNameItem[]): Record<string, string> => {
+    const result: Record<string, string> = {};
+    for (const item of chainDisplayItems) {
+        const trimmed = item.value.trim().slice(0, MAX_CHAIN_LABEL_LENGTH);
+        if (trimmed) result[item.chainId] = trimmed;
+    }
+    return result;
+};
+
+export const resolveStructureDocumentationTopics = (flags: {
+    isBoltzCpLaunch: boolean;
+    usesBoltz: boolean;
+    usesProtenix: boolean;
+    usesOpendde: boolean;
+    usesEsmFold2: boolean;
+}): ModelDocumentationTopic[] => {
+    if (flags.isBoltzCpLaunch) return ['fold_cp', 'boltz2'];
+    const topics: ModelDocumentationTopic[] = [];
+    if (flags.usesBoltz) topics.push('boltz2');
+    if (flags.usesProtenix) topics.push('protenix');
+    if (flags.usesOpendde) topics.push('opendde');
+    if (flags.usesEsmFold2) topics.push('esmfold2');
+    return topics.length > 0 ? topics : ['boltz2'];
 };

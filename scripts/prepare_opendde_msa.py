@@ -38,6 +38,14 @@ for _p in (str(SCRIPT_DIR), str(LIB_DIR), str(REPO_ROOT)):
 DEFAULT_COLABFOLD_API_HOST = os.getenv('BMS_COLABFOLD_API_HOST') or 'https://api.colabfold.com'
 _MAX_SEED = 2**32 - 1
 _RANK_PATTERN = re.compile(r'(?:^|_)sample_?(\d+)(?:\.[^.]+)?\Z', re.IGNORECASE)
+COLABFOLD_CUDA_AF3_DIALECT = 'colabfold_cuda_af3_v1'
+COLABFOLD_CUDA_COMMIT = '90e9d96421f9a1f404b6d632426c96536f898285'
+_OPTIONAL_PRODUCER_META_KEYS = (
+    'producer_dialect',
+    'producer_runtime_commit',
+    'runtime_backend',
+    'fp8_enabled',
+)
 
 type_map = {
     'protein': 'proteinChain',
@@ -614,15 +622,36 @@ def _canonical_relative(value: str) -> PurePosixPath:
     return path
 
 
-def opendde_confidence_names(structure_name: str) -> dict[str, str]:
+def opendde_confidence_names(structure_name: str, *, dialect: str | None = None) -> dict[str, str]:
+    if dialect == COLABFOLD_CUDA_AF3_DIALECT:
+        if not re.fullmatch(r'([^/\\]+)\.cif', structure_name):
+            raise ValueError(f'Not a native OpenDDE v2 colabfold-cuda AF3 CIF name: {structure_name!r}')
+        stem = structure_name[:-4]
+        return {
+            'metrics': f'{stem}_summary_confidences.json',
+            'pae': f'{stem}_confidences.json',
+        }
     match = re.fullmatch(r'(.+)_sample_(\d+)\.cif', structure_name)
-    if match is None:
-        raise ValueError(f'Not a native OpenDDE v2 full structure name: {structure_name!r}')
-    sample, rank = match.groups()
-    return {
-        'metrics': f'{sample}_summary_confidence_sample_{rank}.json',
-        'pae': f'{sample}_full_data_sample_{rank}.json',
-    }
+    if match is not None:
+        sample, rank = match.groups()
+        return {
+            'metrics': f'{sample}_summary_confidence_sample_{rank}.json',
+            'pae': f'{sample}_full_data_sample_{rank}.json',
+        }
+    cf_match = re.fullmatch(r'(.+?)(?:_seed\d+)?_sample(\d+)\.cif', structure_name)
+    if cf_match is not None:
+        stem = structure_name[:-4]
+        return {
+            'metrics': f'{stem}_summary_confidences.json',
+            'pae': f'{stem}_confidences.json',
+        }
+    if dialect is None and re.fullmatch(r'([^/\\]+)\.cif', structure_name):
+        stem = structure_name[:-4]
+        return {
+            'metrics': f'{stem}_summary_confidences.json',
+            'pae': f'{stem}_confidences.json',
+        }
+    raise ValueError(f'Not a native OpenDDE v2 full structure name: {structure_name!r}')
 
 
 def write_opendde_producer_publication(
@@ -635,11 +664,37 @@ def write_opendde_producer_publication(
     sequence_metadata: dict[str, Any] | None = None,
     structure_publication_dir: Path | None = None,
     run_manifest: Path | None = None,
+    producer_dialect: str | None = None,
+    producer_runtime_commit: str | None = None,
+    runtime_backend: str | None = None,
+    fp8_enabled: bool | None = None,
 ) -> dict[str, Any]:
     '''Build producer_candidates.json + producer_publication + structure_publication for OpenDDE v2.'''
     root = predictions_root.resolve(strict=True)
     if not root.is_dir():
         raise ValueError('predictions_root must be a directory')
+
+    if run_manifest is not None and run_manifest.is_file() and not run_manifest.is_symlink():
+        try:
+            rm_payload = json.loads(run_manifest.read_text(encoding='utf-8'))
+        except Exception:
+            rm_payload = None
+        if isinstance(rm_payload, dict) and (
+            rm_payload.get('runtime_backend') == 'colabfold_cuda'
+            or rm_payload.get('producer_dialect') == COLABFOLD_CUDA_AF3_DIALECT
+        ):
+            if producer_dialect is None:
+                producer_dialect = str(rm_payload.get('producer_dialect') or COLABFOLD_CUDA_AF3_DIALECT)
+            if producer_runtime_commit is None:
+                producer_runtime_commit = str(
+                    rm_payload.get('producer_runtime_commit')
+                    or rm_payload.get('upstream_commit')
+                    or COLABFOLD_CUDA_COMMIT
+                )
+            if runtime_backend is None:
+                runtime_backend = str(rm_payload.get('runtime_backend') or 'colabfold_cuda')
+            if fp8_enabled is None and rm_payload.get('fp8_enabled') is not None:
+                fp8_enabled = bool(rm_payload['fp8_enabled'])
 
     native_candidates: list[dict[str, Any]] = []
     for path in sorted(root.rglob('*'), key=lambda item: item.relative_to(root).as_posix()):
@@ -651,14 +706,26 @@ def write_opendde_producer_publication(
         if PurePosixPath(relative).as_posix() != relative:
             raise ValueError('producer output key is noncanonical')
         rank_match = _RANK_PATTERN.search(path.name)
-        native_candidates.append({
+        rank_val = int(rank_match.group(1)) if rank_match is not None else (
+            0 if producer_dialect == COLABFOLD_CUDA_AF3_DIALECT else None
+        )
+        cand_row: dict[str, Any] = {
             'producer_method': 'opendde',
             'producer_sample': producer_sample,
-            'producer_rank': int(rank_match.group(1)) if rank_match is not None else None,
+            'producer_rank': rank_val,
             'producer_output_key': relative,
             'producer_artifact_sha256': _sha256_file(path),
             'source_format': 'mmcif',
-        })
+        }
+        if producer_dialect is not None:
+            cand_row['producer_dialect'] = producer_dialect
+        if producer_runtime_commit is not None:
+            cand_row['producer_runtime_commit'] = producer_runtime_commit
+        if runtime_backend is not None:
+            cand_row['runtime_backend'] = runtime_backend
+        if fp8_enabled is not None:
+            cand_row['fp8_enabled'] = bool(fp8_enabled)
+        native_candidates.append(cand_row)
     if not native_candidates:
         raise ValueError('OpenDDE producer emitted no mmCIF structure candidates')
 
@@ -687,6 +754,7 @@ def write_opendde_producer_publication(
                     producer_output_key=prefix + '/' + row['producer_output_key'],
                     producer_artifact_sha256=row['producer_artifact_sha256'],
                     source_format=row['source_format'],
+                    **{k: row[k] for k in _OPTIONAL_PRODUCER_META_KEYS if k in row},
                 )
                 for row in native_candidates
             ],
@@ -723,6 +791,10 @@ def write_opendde_producer_publication(
             raise ValueError('publication has duplicate native destinations')
         destinations.add(destination)
         staged_sources[relative] = source
+        cand_dialect = candidate.get('producer_dialect') or producer_dialect
+        cand_commit = candidate.get('producer_runtime_commit') or producer_runtime_commit
+        cand_backend = candidate.get('runtime_backend') or runtime_backend
+        cand_fp8 = candidate.get('fp8_enabled') if 'fp8_enabled' in candidate else fp8_enabled
         binding: dict[str, Any] = {
             'producer_output_key': candidate['producer_output_key'],
             'published_relative_path': destination,
@@ -730,9 +802,25 @@ def write_opendde_producer_publication(
             'size_bytes': source.stat().st_size,
             'source_format': candidate['source_format'],
         }
-        if re.fullmatch(r'(.+)_sample_(\d+)\.cif', source.name):
+        if cand_dialect is not None:
+            binding['producer_dialect'] = cand_dialect
+        if cand_commit is not None:
+            binding['producer_runtime_commit'] = cand_commit
+        if cand_backend is not None:
+            binding['runtime_backend'] = cand_backend
+        if cand_fp8 is not None:
+            binding['fp8_enabled'] = bool(cand_fp8)
+        is_native_opendde_cif = (
+            source.suffix.lower() == '.cif'
+            and (
+                cand_dialect == COLABFOLD_CUDA_AF3_DIALECT
+                or bool(re.fullmatch(r'(.+)_sample_(\d+)\.cif', source.name))
+                or bool(re.fullmatch(r'(.+?)(?:_seed\d+)?_sample(\d+)\.cif', source.name))
+            )
+        )
+        if is_native_opendde_cif:
             confidence: dict[str, Any] = {}
-            for kind, name in opendde_confidence_names(source.name).items():
+            for kind, name in opendde_confidence_names(source.name, dialect=cand_dialect).items():
                 companion = source.with_name(name)
                 if companion.exists() and not companion.is_symlink() and companion.resolve(strict=True).is_relative_to(root):
                     raw = companion.read_bytes()
@@ -746,7 +834,7 @@ def write_opendde_producer_publication(
             binding['confidence'] = confidence
         bindings.append(binding)
 
-    for pattern in ('*confidence*.json', '*full_data*.json'):
+    for pattern in ('*confidence*.json', '*full_data*.json', '*_ranking_scores.csv'):
         for companion in root.rglob(pattern):
             if companion.is_file() and not companion.is_symlink() and companion.resolve(strict=True).is_relative_to(root):
                 staged_sources[_canonical_relative(companion.relative_to(root).as_posix())] = companion
@@ -756,7 +844,7 @@ def write_opendde_producer_publication(
         staged.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, staged)
 
-    descriptor = {
+    descriptor: dict[str, Any] = {
         'schema_name': 'structure_producer_publication',
         'schema_version': 1,
         'producer_manifest': {
@@ -765,6 +853,14 @@ def write_opendde_producer_publication(
         },
         'bindings': bindings,
     }
+    if producer_dialect is not None:
+        descriptor['producer_dialect'] = producer_dialect
+    if producer_runtime_commit is not None:
+        descriptor['producer_runtime_commit'] = producer_runtime_commit
+    if runtime_backend is not None:
+        descriptor['runtime_backend'] = runtime_backend
+    if fp8_enabled is not None:
+        descriptor['fp8_enabled'] = bool(fp8_enabled)
     dest_dir = publication_dir / manifest_digest
     dest_dir.mkdir(parents=True, exist_ok=True)
     (dest_dir / 'producer_candidates.json').write_bytes(manifest_bytes)
@@ -793,6 +889,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--published-structure-root', default=None)
     parser.add_argument('--structure-publication-dir', type=Path, default=None)
     parser.add_argument('--run-manifest', type=Path, default=None)
+    parser.add_argument('--producer-dialect', default=None)
+    parser.add_argument('--producer-runtime-commit', default=None)
+    parser.add_argument('--runtime-backend', default=None)
+    parser.add_argument('--fp8-enabled', default=None)
     parser.add_argument('--output', type=Path, default=None)
 
     parser.add_argument('--generated-service', default='', choices=['', 'opendde:generated_msa'])
@@ -823,6 +923,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         seq_meta = None
         if args.sequence_metadata_base64 is not None:
             seq_meta = json.loads(base64.b64decode(args.sequence_metadata_base64, validate=True).decode('utf-8'))
+        fp8_val: bool | None = None
+        if args.fp8_enabled is not None:
+            norm_fp8 = str(args.fp8_enabled).strip().lower()
+            if norm_fp8 in {'1', 'true', 'yes', 'on'}:
+                fp8_val = True
+            elif norm_fp8 in {'0', 'false', 'no', 'off'}:
+                fp8_val = False
+            else:
+                raise ValueError(f'Invalid --fp8-enabled value: {args.fp8_enabled!r}')
         write_opendde_producer_publication(
             predictions_root=args.predictions_root,
             output_manifest=args.output,
@@ -832,6 +941,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             producer_sample=sample,
             sequence_metadata=seq_meta,
             run_manifest=args.run_manifest,
+            producer_dialect=args.producer_dialect,
+            producer_runtime_commit=args.producer_runtime_commit,
+            runtime_backend=args.runtime_backend,
+            fp8_enabled=fp8_val,
         )
         return 0
 

@@ -217,6 +217,8 @@ export interface QueuedJob {
     paused: boolean;
     pinned_gpu: number | null;
     assigned_gpu: number | null;
+    assigned_gpus?: number[] | null;
+    requested_gpu_count?: number | null;
     display_gpu_ids: number[] | null;
     execution_target_id?: string | null;
     remote_state?: string | null;

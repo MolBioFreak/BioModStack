@@ -276,6 +276,10 @@ def parse_design_name(json_file: Path) -> tuple[str, Path]:
         design_name = f'{base_name}_sample_{sample_rank}'
         cif_path = json_file.with_name(f'{design_name}.cif')
         return design_name, cif_path
+    if stem.endswith('_summary_confidences'):
+        design_name = stem[:-len('_summary_confidences')]
+        cif_path = json_file.with_name(f'{design_name}.cif')
+        return design_name, cif_path
     design_name = json_file.parent.name
     cif_files = sorted(json_file.parent.glob('*.cif'))
     if not cif_files:
@@ -299,6 +303,11 @@ def parse_summary_identity(json_file: Path, raw_design_name: str) -> tuple[str, 
     if '_summary_confidence_sample_' in stem:
         source_design_name, sample_rank_str = stem.rsplit('_summary_confidence_sample_', 1)
         return source_design_name, sample_rank_str, True
+    if stem.endswith('_summary_confidences'):
+        cf_match = re.fullmatch(r'(.+?)(?:_seed\d+)?_sample(\d+)', raw_design_name)
+        if cf_match is not None:
+            return cf_match.group(1), cf_match.group(2), True
+        return raw_design_name, '0', True
     if '_sample_' in raw_design_name:
         source_design_name, sample_rank_str = raw_design_name.rsplit('_sample_', 1)
         return source_design_name, sample_rank_str, False
@@ -332,6 +341,9 @@ def extract_seed_token(
         match = _SEED_DIR_RE.match(part)
         if match:
             return match.group(1)
+    stem_match = re.search(r'_seed(\d+)_sample\d+', json_file.stem)
+    if stem_match:
+        return stem_match.group(1)
     return None
 
 
@@ -355,10 +367,17 @@ def find_full_data_sidecar(summary_json: Path) -> Path | None:
     candidates: list[Path] = []
     if '_summary_confidence_sample_' in summary_json.name:
         candidates.append(summary_json.with_name(summary_json.name.replace('_summary_confidence_sample_', '_full_data_sample_')))
+    if summary_json.name.endswith('_summary_confidences.json'):
+        candidates.append(
+            summary_json.with_name(
+                summary_json.name[:-len('_summary_confidences.json')] + '_confidences.json'
+            )
+        )
     stem = summary_json.stem
     candidates.extend([
         summary_json.with_name(f'{stem}_full_data.json'),
         summary_json.with_name(f'full_data_{stem}.json'),
+        summary_json.with_name(f'{stem}_confidences.json'),
         summary_json.parent / 'full_data.json',
     ])
     seen: set[str] = set()
@@ -413,9 +432,10 @@ def _augment_and_write_outputs(
     metrics['aligned_pdb'] = out_pdb.name
     metrics['source_cif'] = out_cif.name
     metrics['validation_geometry_mode'] = 'flexible'
+    is_cf_sidecar = full_data_path.name.endswith('_confidences.json')
     metrics['aligned_error_artifact'] = f'aligned_error/{out_full_data.name}'
-    metrics['aligned_error_format'] = ALIGNED_ERROR_FORMAT
-    metrics['aligned_error_matrix_key'] = ALIGNED_ERROR_MATRIX_KEY
+    metrics['aligned_error_format'] = 'confidence_json' if is_cf_sidecar else ALIGNED_ERROR_FORMAT
+    metrics['aligned_error_matrix_key'] = 'pae' if is_cf_sidecar else ALIGNED_ERROR_MATRIX_KEY
     if source_design_name is not None:
         metrics['source_design_name'] = source_design_name
     if seed is not None:
@@ -611,7 +631,10 @@ def main(argv: list[str] | None = None) -> int:
     design_files = {p.stem: p for p in args.design_dir.glob('*.pdb')}
     logger.info('Found %d design files', len(design_files))
 
-    json_files = sorted(args.opendde_dir.rglob('*_summary_confidence_sample_*.json'))
+    json_files = sorted(
+        set(args.opendde_dir.rglob('*_summary_confidence_sample_*.json'))
+        | set(args.opendde_dir.rglob('*_summary_confidences.json'))
+    )
     if not json_files:
         json_files = sorted(args.opendde_dir.rglob('confidence.json'))
     if not json_files:
@@ -682,7 +705,12 @@ def main(argv: list[str] | None = None) -> int:
                 else _fallback_disambiguator(json_file, args.opendde_dir, source_design_name)
             )
             disambig_base = f'{source_design_name}_seed_{effective_seed}'
-            if is_summary_format and sample_rank_str is not None:
+            is_cf_summary = json_file.name.endswith('_summary_confidences.json')
+            if is_cf_summary and sample_rank_str is not None:
+                output_design_name = f'{disambig_base}_sample{sample_rank_str}'
+                output_json_name = f'{output_design_name}_summary_confidences.json'
+                output_full_data_name = f'{output_design_name}_confidences.json'
+            elif is_summary_format and sample_rank_str is not None:
                 output_design_name = f'{disambig_base}_sample_{sample_rank_str}'
                 output_json_name = f'{disambig_base}_summary_confidence_sample_{sample_rank_str}.json'
                 output_full_data_name = f'{disambig_base}_full_data_sample_{sample_rank_str}.json'
@@ -693,7 +721,11 @@ def main(argv: list[str] | None = None) -> int:
             dup_idx = 2
             while output_design_name in used_output_design_names or output_json_name in used_output_json_names:
                 dedup_base = f'{disambig_base}_dup{dup_idx}'
-                if is_summary_format and sample_rank_str is not None:
+                if is_cf_summary and sample_rank_str is not None:
+                    output_design_name = f'{dedup_base}_sample{sample_rank_str}'
+                    output_json_name = f'{output_design_name}_summary_confidences.json'
+                    output_full_data_name = f'{output_design_name}_confidences.json'
+                elif is_summary_format and sample_rank_str is not None:
                     output_design_name = f'{dedup_base}_sample_{sample_rank_str}'
                     output_json_name = f'{dedup_base}_summary_confidence_sample_{sample_rank_str}.json'
                     output_full_data_name = f'{dedup_base}_full_data_sample_{sample_rank_str}.json'

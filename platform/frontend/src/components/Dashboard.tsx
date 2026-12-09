@@ -23,6 +23,7 @@ import {
     deriveStructureReorchestrateSettings,
     isLegacyEnsembleStructureJob,
     isStructureReorchestrateJob,
+    resolveReorchestrateRequiredGpus,
     type StructureReorchestrateSettings,
 } from './dashboard/reorchestrateStructureSettings';
 
@@ -615,6 +616,7 @@ export function Dashboard() {
                                     {canChooseResumeTarget ? <ExecutionTargetPicker
                                         value={resumeExecutionTargetId}
                                         onChange={changeResumeExecutionTarget}
+                                        requiredGpus={resolveReorchestrateRequiredGpus(structureReorchestrateSettings)}
                                         disabled={resumeMutation.isPending}
                                     /> : <p className="text-sm text-slate-400">Placement changes are available only for terminal structure root jobs. This continuation retains its source target.</p>}
                                     {resumeExecutionTargetId !== (resumeSettingsJob.execution_target_id ?? null) && (

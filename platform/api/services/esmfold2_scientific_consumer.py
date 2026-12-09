@@ -21,10 +21,30 @@ LEGACY_SCALAR_DIALECTS = (
         'transformers_commit': '3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf',
     },
 )
-ACCEPTED_SCALAR_DIALECTS = (SCALAR_DIALECT, *LEGACY_SCALAR_DIALECTS)
+CF_EF2_COMMIT = '90e9d96421f9a1f404b6d632426c96536f898285'
+CF_EF2_DIALECT_NAME = 'colabfold_cuda_ef2_v1'
+CF_EF2_DIALECT_DICT = {
+    'name': CF_EF2_DIALECT_NAME,
+    'colabfold_cuda_commit': CF_EF2_COMMIT,
+}
+CF_EF2_ACCEPTED_DIALECTS = (CF_EF2_DIALECT_NAME, CF_EF2_DIALECT_DICT)
+ACCEPTED_SCALAR_DIALECTS = (SCALAR_DIALECT, *LEGACY_SCALAR_DIALECTS, *CF_EF2_ACCEPTED_DIALECTS)
+
+
+def _is_cf_ef2_dialect(dialect) -> bool:
+    return dialect == CF_EF2_DIALECT_NAME or (
+        isinstance(dialect, dict) and dialect.get('name') == CF_EF2_DIALECT_NAME
+    )
 
 
 def _producer_version_for_dialect(dialect):
+    if _is_cf_ef2_dialect(dialect):
+        commit = (
+            dialect.get('colabfold_cuda_commit')
+            if isinstance(dialect, dict) and isinstance(dialect.get('colabfold_cuda_commit'), str) and dialect.get('colabfold_cuda_commit')
+            else CF_EF2_COMMIT
+        )
+        return f'colabfold-cuda@{commit}'
     if isinstance(dialect, dict):
         esm_commit = dialect.get('esm_commit')
         transformers_commit = dialect.get('transformers_commit')
@@ -40,11 +60,12 @@ PRODUCER_VERSION = _producer_version_for_dialect(SCALAR_DIALECT)
 
 def _descriptors_for_dialect(dialect):
     producer_version = _producer_version_for_dialect(dialect)
-    derivation_version = (
-        dialect['name']
-        if isinstance(dialect, dict) and isinstance(dialect.get('name'), str)
-        else SCALAR_DIALECT['name']
-    )
+    if _is_cf_ef2_dialect(dialect):
+        derivation_version = CF_EF2_DIALECT_NAME
+    elif isinstance(dialect, dict) and isinstance(dialect.get('name'), str):
+        derivation_version = dialect['name']
+    else:
+        derivation_version = SCALAR_DIALECT['name']
     return [
         dict(metric_key=key, unit='fraction' if key == 'plddt' else 'dimensionless', direction='higher_is_better',
              scope='model_token_mean' if key == 'plddt' else 'model',
@@ -245,12 +266,19 @@ def scalar_records_from_publication(design, job, read):
     entries = read(descriptor, index=('samples', 'sample_id'))
     entry = entries[design.name]
     root = Path(descriptor['path']).parent
+    cif_decl = entry.get('cif')
+    pdb_decl = entry.get('pdb')
+    if (cif_decl is not None) == (pdb_decl is not None):
+        raise ValueError('foreign scalar document binding')
+    structure_role = 'cif' if cif_decl is not None else 'pdb'
+    other_role = 'pdb' if structure_role == 'cif' else 'cif'
+    declared_structure = entry[structure_role]
     if (design.source_stage is not None
-            or artifacts['structure']['path'] != str(root / entry['cif'])
+            or artifacts['structure']['path'] != str(root / declared_structure)
             or artifacts['metrics']['path'] != str(root / entry['metrics'])):
         raise ValueError('foreign scalar document binding')
     payload = read(artifacts['metrics'])
-    if payload.get('sample_id') != design.name or payload.get('cif') != entry['cif']:
+    if payload.get('sample_id') != design.name or payload.get(structure_role) != declared_structure or payload.get(other_role) is not None:
         raise ValueError('foreign scalar companion')
     block = scalar_block(payload, candidate_id=design.name, document_id=entry['metrics'],
                          artifact_sha256=artifacts['metrics']['sha256'])
@@ -261,8 +289,9 @@ def scalar_records_from_publication(design, job, read):
 
 CONFIDENCE_DIALECT = {**SCALAR_DIALECT, 'name': 'biohub_esmfold2_native_confidence_v1'}
 ACCEPTED_CONFIDENCE_DIALECTS = tuple(
-    {**dialect, 'name': 'biohub_esmfold2_native_confidence_v1'} for dialect in ACCEPTED_SCALAR_DIALECTS
-)
+    {**dialect, 'name': 'biohub_esmfold2_native_confidence_v1'}
+    for dialect in (SCALAR_DIALECT, *LEGACY_SCALAR_DIALECTS)
+) + CF_EF2_ACCEPTED_DIALECTS
 _ERRORS = (ValueError, TypeError, KeyError, IndexError, OSError, RuntimeError, BadZipFile, EOFError)
 
 
@@ -300,6 +329,65 @@ def _unavailable(design, metric, reason):
     return ScientificViewerMetric.model_validate(unavailable_scientific_identity(design, metric, reason))
 
 
+def _pdb_residue_confidence(selected):
+    """Read cf-ef2 PDB residue B-factors (0..100 -> /100 fraction) for colabfold_cuda_ef2_v1."""
+    dialect = selected['payload'].get('scalar_dialect')
+    if selected['source_kind'] != 'pdb' or dialect not in CF_EF2_ACCEPTED_DIALECTS:
+        raise ValueError('unverified_esmfold2_pdb_confidence_dialect')
+    grouped = {}
+    selected_model = 1
+    for line in selected['snapshots']['structure'].decode('utf-8').splitlines():
+        if line.startswith('MODEL '):
+            selected_model = int(line[10:14].strip())
+            continue
+        if not line.startswith(('ATOM  ', 'HETATM')):
+            continue
+        if len(line) < 66:
+            raise ValueError('malformed_native_pdb_atom_line')
+        chain_id = line[21:22].strip()
+        auth_seq_raw = line[22:26].strip()
+        if not chain_id or not auth_seq_raw:
+            raise ValueError('missing_native_pdb_residue_identity')
+        auth_seq = int(auth_seq_raw)
+        residue_name = line[17:20].strip()
+        insertion_code = line[26:27].strip() if len(line) > 26 else ''
+        selected_altloc = line[16:17].strip() if len(line) > 16 else ''
+        value = float(line[60:66].strip()) / 100.0
+        if not math.isfinite(value) or not 0 <= value <= 1:
+            raise ValueError('invalid_native_pdb_confidence')
+        residue = dict(
+            chain_id=chain_id,
+            residue_name=residue_name,
+            insertion_code=insertion_code,
+            selected_model=selected_model,
+            selected_altloc=selected_altloc,
+            auth_asym_id=chain_id,
+            auth_seq_id=auth_seq,
+            label_asym_id=None,
+            label_seq_id=None,
+            source_entity_id=None,
+            entity_instance_id=None,
+        )
+        key = tuple(residue.values())
+        if key not in grouped:
+            grouped[key] = (residue, [value])
+        else:
+            grouped[key][1].append(value)
+    if not grouped:
+        raise ValueError('empty_native_pdb_structure')
+    residues = [dict(r, index=i) for i, (r, _) in enumerate(grouped.values())]
+    values = [sum(scores) / len(scores) for _, scores in grouped.values()]
+    axis = dict(
+        _binding(selected),
+        source_sha256=selected['artifacts']['structure']['sha256'],
+        residues=residues,
+        producer_version=_producer_version_for_dialect(dialect),
+        confidence_scope='collapsed_residue',
+        stored_units='percent',
+    )
+    return axis, values
+
+
 def _cif_residue_confidence(selected):
     """Pinned writer expands collapsed-residue pLDDT ×100 to all its atoms.
 
@@ -307,6 +395,8 @@ def _cif_residue_confidence(selected):
     author/label namespaces, heteromers, ligands, insertion codes and altlocs.
     The raw model-token mean remains independently published in scalar_block.
     """
+    if selected['source_kind'] == 'pdb':
+        return _pdb_residue_confidence(selected)
     from io import StringIO
     from Bio.PDB.MMCIF2Dict import MMCIF2Dict
     if selected['source_kind'] != 'mmcif' or selected['payload'].get('scalar_dialect') not in ACCEPTED_SCALAR_DIALECTS:

@@ -55,6 +55,8 @@ interface ProtenixSettingsPanelProps {
     setProtenixNStep: (v: number) => void;
     protenixNCycle: number;
     setProtenixNCycle: (v: number) => void;
+    protenixGpuCount?: number;
+    setProtenixGpuCount?: (v: number) => void;
 }
 
 export function ProtenixSettingsPanel({
@@ -73,6 +75,8 @@ export function ProtenixSettingsPanel({
     setProtenixNStep,
     protenixNCycle,
     setProtenixNCycle,
+    protenixGpuCount = 1,
+    setProtenixGpuCount,
 }: ProtenixSettingsPanelProps) {
     return (
         <div className="border border-slate-700/50 rounded-lg p-4 space-y-4">
@@ -124,7 +128,7 @@ export function ProtenixSettingsPanel({
                 </p>
             )}
 
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
                 <div>
                     <label className="text-xs text-slate-400 block mb-1">Seeds</label>
                     <input
@@ -167,6 +171,19 @@ export function ProtenixSettingsPanel({
                         min={1}
                         max={20}
                         className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-white text-sm"
+                    />
+                </div>
+                <div>
+                    <label className="text-xs text-content-muted block mb-1">GPUs (Sharded)</label>
+                    <input
+                        type="number"
+                        aria-label="Protenix GPUs (Sharded)"
+                        value={protenixGpuCount}
+                        onChange={(e) => setProtenixGpuCount?.(Math.max(1, Math.min(16, Number.parseInt(e.target.value, 10) || 1)))}
+                        min={1}
+                        max={16}
+                        step={1}
+                        className="w-full bg-surface border border-border-primary rounded px-2 py-1.5 text-content-primary text-sm"
                     />
                 </div>
             </div>

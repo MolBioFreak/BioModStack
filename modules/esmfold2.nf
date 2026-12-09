@@ -80,11 +80,11 @@ process ESMFold2MSAPredict {
     label 'gpu'
     stageInMode 'copy'
     publishDir "${params.out_dir}/final/esmfold2/${request.esmf_sequence_name}", mode: "${esmfold2PublishMode(workflow.workDir, params.out_dir)}", pattern: 'esmfold2_results/*'
-    publishDir "${params.out_dir}/pdb_files", mode: "${esmfold2PublishMode(workflow.workDir, params.out_dir)}", pattern: 'esmfold2_results/*.cif'
+    publishDir "${params.out_dir}/pdb_files", mode: "${esmfold2PublishMode(workflow.workDir, params.out_dir)}", pattern: 'esmfold2_results/*.{cif,pdb}'
     input:
     tuple val(producer_meta), val(request), val(source_paths), path(staged_files, stageAs: 'inputs/input??/*')
     output:
-    tuple val(producer_meta), path('esmfold2_results/*.cif'), emit: typed_cifs
+    tuple val(producer_meta), path('esmfold2_results/*.{cif,pdb}'), emit: typed_cifs
     path 'esmfold2_results/*.metrics.json', emit: metrics
     path 'esmfold2_results/*.confidence.npz', optional: true, emit: native_confidence
     path 'esmfold2_results/*.telemetry.json', emit: telemetry
@@ -96,6 +96,9 @@ process ESMFold2MSAPredict {
     def mapping = [:]
     source_paths.eachWithIndex { source, index -> mapping[source] = files[index].toString() }
     def root = task.ext.scripts_root ?: '/scripts'
+    def useColabfoldCuda = boolString(params.use_colabfold_cuda) == 'true'
+    def esmfold2GpuCount = (params.esmfold2_gpu_count ?: 1) as Integer
+    def runnerScript = useColabfoldCuda ? (root + '/run_cf_esmfold2_adapter.py') : (root + '/run_esmfold2_inference.py')
     def payload = groovy.json.JsonOutput.toJson([request: request, staged_paths: mapping]).bytes.encodeBase64().toString()
     """
     set -euo pipefail
@@ -108,10 +111,14 @@ payload = json.loads(base64.b64decode('${payload}'))
 argv, receipt = compile_workflow_request(payload['request'], payload['staged_paths'])
 Path('esmfold2_results').mkdir(exist_ok=True)
 Path('esmfold2_results/effective_settings.json').write_text(json.dumps(receipt, allow_nan=False, sort_keys=True))
+run_env = dict(os.environ, BMS_ESMFOLD2_EFFECTIVE_SETTINGS=str(Path('esmfold2_results/effective_settings.json').resolve()))
+if ${useColabfoldCuda ? 'True' : 'False'}:
+    run_env['BMS_CF_ESMFOLD2_GPU_COUNT'] = '${esmfold2GpuCount}'
+    run_env.setdefault('BMS_CF_WEIGHTS_DIR', '/cf_weights')
 subprocess.run(['python3', ${groovy.json.JsonOutput.toJson(root + '/bms_gpu_run_telemetry.py')},
     '--label', 'ESMFold2Predict', '--output-json', 'esmfold2_results/runtime.telemetry.json', '--',
-    'python3', ${groovy.json.JsonOutput.toJson(root + '/run_esmfold2_inference.py')}] + argv, check=True,
-    env=dict(os.environ, BMS_ESMFOLD2_EFFECTIVE_SETTINGS=str(Path('esmfold2_results/effective_settings.json').resolve())))
+    'python3', ${groovy.json.JsonOutput.toJson(runnerScript)}] + argv, check=True,
+    env=run_env)
 WP06PY
     """
 }
@@ -124,17 +131,17 @@ process ESMFold2Predict {
     label 'ESMFold2'
     label 'gpu'
 
-    publishDir "${params.out_dir}/final/esmfold2/${sequence_name}", mode: "${esmfold2PublishMode(workflow.workDir, params.out_dir)}", pattern: 'esmfold2_results/*.cif'
+    publishDir "${params.out_dir}/final/esmfold2/${sequence_name}", mode: "${esmfold2PublishMode(workflow.workDir, params.out_dir)}", pattern: 'esmfold2_results/*.{cif,pdb}'
     publishDir "${params.out_dir}/final/esmfold2/${sequence_name}", mode: "${esmfold2PublishMode(workflow.workDir, params.out_dir)}", pattern: 'esmfold2_results/*.json'
     publishDir "${params.out_dir}/final/esmfold2/${sequence_name}", mode: "${esmfold2PublishMode(workflow.workDir, params.out_dir)}", pattern: 'esmfold2_results/*.confidence.npz'
     publishDir "${params.out_dir}/final/esmfold2/${sequence_name}", mode: "${esmfold2PublishMode(workflow.workDir, params.out_dir)}", pattern: 'esmfold2_results/*.tsv'
-    publishDir "${params.out_dir}/pdb_files", mode: "${esmfold2PublishMode(workflow.workDir, params.out_dir)}", pattern: 'esmfold2_results/*.cif'
+    publishDir "${params.out_dir}/pdb_files", mode: "${esmfold2PublishMode(workflow.workDir, params.out_dir)}", pattern: 'esmfold2_results/*.{cif,pdb}'
 
     input:
     tuple val(producer_meta), val(sequence), val(sequence_name)
 
     output:
-    tuple val(producer_meta), path('esmfold2_results/*.cif'), emit: typed_cifs
+    tuple val(producer_meta), path('esmfold2_results/*.{cif,pdb}'), emit: typed_cifs
     path "esmfold2_results/*.metrics.json", emit: metrics
     path 'esmfold2_results/*.confidence.npz', optional: true, emit: native_confidence
     path "esmfold2_results/*.telemetry.json", emit: telemetry
@@ -166,13 +173,17 @@ process ESMFold2Predict {
     def complexArg = hasComplexComponents ? shellQuote(groovy.json.JsonOutput.toJson(complexComponents)) : "''"
     def seedArg = seed == null || seed.toString().trim().isEmpty() ? '' : "--seed ${seed}"
     def telemetryPath = shellQuote("esmfold2_results/${normalizedName}.telemetry.json")
+    def useColabfoldCuda = boolString(params.get('use_colabfold_cuda'), false) == 'true'
+    def esmfold2GpuCount = (params.get('esmfold2_gpu_count') ?: 1) as Integer
+    def runnerScript = useColabfoldCuda ? '/scripts/run_cf_esmfold2_adapter.py' : '/scripts/run_esmfold2_inference.py'
+    def cfEnvPrefix = useColabfoldCuda ? "BMS_CF_ESMFOLD2_GPU_COUNT=${esmfold2GpuCount} BMS_CF_WEIGHTS_DIR=/cf_weights " : ""
 
     """
     set -euo pipefail
-    python3 /scripts/bms_gpu_run_telemetry.py \
+    ${cfEnvPrefix}python3 /scripts/bms_gpu_run_telemetry.py \
         --label ESMFold2Predict \
         --output-json ${telemetryPath} \
-        -- python3 /scripts/run_esmfold2_inference.py \
+        -- python3 ${runnerScript} \
         --sequence ${sequenceArg} \
         --sequence-name ${shellQuote(normalizedName)} \
         --chain-id 'A' \
@@ -204,7 +215,7 @@ process ESMFold2FromPdb {
     tuple val(producer_meta), path(source_pdb), val(candidate_name)
 
     output:
-    tuple val(producer_meta), val('esmfold2'), path('esmfold2_results/*.cif'), path('esmfold2_results/*.metrics.json'), emit: typed_results
+    tuple val(producer_meta), val('esmfold2'), path('esmfold2_results/*.{cif,pdb}'), path('esmfold2_results/*.metrics.json'), emit: typed_results
 
     script:
     def modelVariant = params.get('esmf_model_variant') ?: params.get('model_variant') ?: 'fast'
@@ -215,13 +226,17 @@ process ESMFold2FromPdb {
     def numDiffusionSamples = params.get('esmf_num_diffusion_samples') ?: params.get('num_diffusion_samples') ?: 1
     def seed = params.get('esmf_seed') != null ? params.get('esmf_seed') : params.get('seed')
     def seedArg = seed == null || seed.toString().trim().isEmpty() ? '' : "--seed ${seed}"
+    def useColabfoldCuda = boolString(params.get('use_colabfold_cuda')) == 'true'
+    def esmfold2GpuCount = (params.get('esmfold2_gpu_count') ?: 1) as Integer
+    def runnerScript = useColabfoldCuda ? '/scripts/run_cf_esmfold2_adapter.py' : '/scripts/run_esmfold2_inference.py'
+    def cfEnvPrefix = useColabfoldCuda ? "BMS_CF_ESMFOLD2_GPU_COUNT=${esmfold2GpuCount} BMS_CF_WEIGHTS_DIR=/cf_weights " : ""
     """
     set -euo pipefail
     mkdir -p esmfold2_results
-    python3 /scripts/bms_gpu_run_telemetry.py \
+    ${cfEnvPrefix}python3 /scripts/bms_gpu_run_telemetry.py \
         --label ESMFold2FromPdb \
         --output-json esmfold2_results/${candidate_name}.telemetry.json \
-        -- python3 /scripts/run_esmfold2_inference.py \
+        -- python3 ${runnerScript} \
         --sequence-name ${shellQuote(candidate_name)} \
         --pdb-sequence-path ${shellQuote(source_pdb)} \
         --model-variant ${shellQuote(modelVariant)} \

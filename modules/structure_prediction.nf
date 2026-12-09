@@ -1,5 +1,6 @@
 // Structure Prediction from Sequence
 
+
 // Closed outputs retain independent names. The existing Nextflow publisher
 // also runs on cache hits; only cross-filesystem exports need new payload bytes.
 def structurepredictionPublishMode(workDir, outputDir) {
@@ -8,16 +9,20 @@ def structurepredictionPublishMode(workDir, outputDir) {
     java.nio.file.Files.getFileStore(workDir) == java.nio.file.Files.getFileStore(destination) ? 'link' : 'copy'
 }
 
+
 // Modules for predicting 3D protein structure directly from amino acid sequence
 // Supported predictors: Boltz-2, Protenix, OpenDDE v2, ESMFold2
 
+
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
+
 
 include { ProtenixPredict ; ProtenixFromComplex ; PrepProtenixComplex } from './protenix.nf'
 include { OpenDDEPredict ; OpenDDEFromComplex ; PrepOpenDDEComplex } from './opendde.nf'
 include { ESMFold2Predict } from './esmfold2.nf'
 include { ESMFold2MSAPredict; esmfold2ContractInputs; esmfold2ComponentDocument } from './esmfold2.nf'
+
 
 def resolveBooleanParam(value, defaultValue) {
     if (value == null) {
@@ -28,6 +33,7 @@ def resolveBooleanParam(value, defaultValue) {
     }
     return value.toString().equalsIgnoreCase('true')
 }
+
 
 // The task-produced manifest owns native keys; paths only prove exact membership.
 // Keep this on the existing canonical channel, before any staging/flattening.
@@ -119,6 +125,7 @@ def protenixManifestProducerOutputs(outputs, sequenceInput, expectedMethod = 'pr
     }
 }
 
+
 def canonicalProducerOutputs(outputs, producerMethod) {
     if (producerMethod in ['protenix', 'opendde']) {
         return protenixManifestProducerOutputs(outputs, true, producerMethod)
@@ -195,6 +202,7 @@ def canonicalProducerOutputs(outputs, producerMethod) {
     }
 }
 
+
 def sequenceProducerMetadata(sequence, sequenceName) {
     def sequenceValue = sequence?.toString()?.trim()
     if (!sequenceValue) {
@@ -202,6 +210,7 @@ def sequenceProducerMetadata(sequence, sequenceName) {
     }
     return producerSubmissionMetadata(sequenceName) + [producer_sequence: sequenceValue]
 }
+
 
 // Complex input has a native component document, not a synthetic single sequence.
 def producerSubmissionMetadata(sequenceName) {
@@ -220,6 +229,7 @@ def producerSubmissionMetadata(sequenceName) {
         original_submission_identity: [id: authority, name: authority],
     ]
 }
+
 
 def validateSequenceProducerMetadata(rawMetadata, sequence, sequenceName) {
     if (!(rawMetadata instanceof Map)) {
@@ -276,6 +286,7 @@ def validateSequenceProducerMetadata(rawMetadata, sequence, sequenceName) {
     return metadata
 }
 
+
 def normalizeSequenceProducerInputs(inputChannel, complexDocument = null) {
     return inputChannel.collect(flat: false).flatMap { rawRecords ->
         def records = rawRecords ?: []
@@ -318,6 +329,7 @@ def normalizeSequenceProducerInputs(inputChannel, complexDocument = null) {
     }
 }
 
+
 def boltzRosterCanonical(value) {
     if (value instanceof Map) {
         def sorted = new TreeMap()
@@ -328,9 +340,11 @@ def boltzRosterCanonical(value) {
     return value
 }
 
+
 def boltzInputDigest(byte[] bytes) {
     java.security.MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString()
 }
+
 
 // Placement resolves access only; sealed roster/request/result identity stays native.
 def portableBoltzInputPath(value) {
@@ -344,6 +358,7 @@ def portableBoltzInputPath(value) {
     }
     return output
 }
+
 
 def readBoltzLaunchAuthority() {
     if (!params.boltz_launch_authority_path || !params.boltz_launch_authority_sha256) {
@@ -366,6 +381,7 @@ def readBoltzLaunchAuthority() {
     return new JsonSlurper().parse(bytes, 'UTF-8')
 }
 
+
 def boltzTaskBindingBase64(namespace, owner) {
     if (params.protein_science_contract_revision != 1) return ''
     def authority = readBoltzLaunchAuthority()
@@ -376,6 +392,7 @@ def boltzTaskBindingBase64(namespace, owner) {
         launch_sha256: params.boltz_launch_authority_sha256.toString(), task: expected[0]]
     JsonOutput.toJson(boltzRosterCanonical(binding)).getBytes('UTF-8').encodeBase64().toString()
 }
+
 
 def checkedBoltzInputs(inputChannel, owner) {
     if (params.protein_science_contract_revision != 1) return inputChannel
@@ -481,6 +498,7 @@ def checkedBoltzInputs(inputChannel, owner) {
     }
 }
 
+
 def sequenceCanonicalProducerOutputs(outputs, producerMethod) {
     return outputs.flatMap { producerMetadata, producerManifest, produced ->
         def manifest = new JsonSlurper().parse(producerManifest)
@@ -523,6 +541,7 @@ def sequenceCanonicalProducerOutputs(outputs, producerMethod) {
         }
     }
 }
+
 
 def complexCanonicalProducerOutputs(outputs, producerMethod = 'boltz') {
     if (producerMethod in ['protenix', 'opendde']) {
@@ -580,6 +599,7 @@ def complexCanonicalProducerOutputs(outputs, producerMethod = 'boltz') {
     }
 }
 
+
 // Generate MSA using local MMseqs2 database - GPU ACCELERATED!
 // Uses ColabFold database via params.msa_local_db
 // Hybrid scheduling: GPU when available, falls back to CPU
@@ -591,13 +611,16 @@ process GenerateLocalMSA {
     publishDir "${params.out_dir}/msa", mode: 'copy', pattern: "*.a3m"
     publishDir "${params.out_dir}/msa", mode: 'copy', pattern: "*_msa_quality.json"
 
+
     input:
     tuple val(sequence), val(sequence_name)
+
 
     output:
     tuple val(sequence), val(sequence_name), path("${sequence_name}.a3m"), emit: msa
     path "*_msa_quality.json", emit: quality_report, optional: true
     path "*.log"
+
 
     script:
     def dbPath = params.msa_local_db
@@ -675,6 +698,8 @@ process GenerateLocalMSA {
 }
 
 
+
+
 process BoltzFromSequenceTask {
     label 'Boltz'
     publishDir { "${params.out_dir}/scientific/boltz/${producer_meta.producer_artifact_id}" }, mode: 'copy', pattern: 'boltz_task_binding.json', enabled: params.protein_science_contract_revision == 1
@@ -689,8 +714,10 @@ process BoltzFromSequenceTask {
     publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "predictions/*.npz", enabled: params.protein_science_contract_revision == 1, saveAs: { filename -> filename.split('/')[-1] }
     publishDir "${params.out_dir}/msa", mode: 'copy', pattern: "msa/*.a3m"
 
+
     input:
     tuple val(producer_meta), val(sequence), val(sequence_name)
+
 
     output:
     path 'boltz_task_binding.json'
@@ -700,11 +727,14 @@ process BoltzFromSequenceTask {
     path "msa/*.a3m", emit: msa, optional: true
     path "*.log"
 
+
     script:
     def recycling = (params.boltz_recycling_steps != null ? params.boltz_recycling_steps : 3)
     def sampling = (params.boltz_sampling_steps != null ? params.boltz_sampling_steps : 50)
     def numSamples = params.boltz_diffusion_samples != null ? params.boltz_diffusion_samples : (params.boltz_num_samples != null ? params.boltz_num_samples : 1)
     def producerMetadataBase64 = JsonOutput.toJson(producer_meta).bytes.encodeBase64().toString()
+    def useColabfoldCuda = resolveBooleanParam(params.use_colabfold_cuda, false)
+    def boltzGpuCount = (params.boltz_gpu_count ?: 1) as Integer
     def msaDbPath = params.msa_local_db
     def msaCacheDir = params.msa_cache_dir
     def msaThreads = Math.min((params.msa_threads ?: 48) as int, Math.max(1, (task.cpus ?: 48) as int))
@@ -714,7 +744,8 @@ process BoltzFromSequenceTask {
     """
     printf '%s' '${boltzTaskBindingBase64(producer_meta.producer_artifact_id, "BoltzFromSequenceTask")}' | base64 --decode > boltz_task_binding.json
     set -o pipefail  # Propagate exit codes through pipes
-    
+
+
     # Setup temp directories for containerized execution
     mkdir -p tmp/cache tmp/config tmp/triton tmp/cueq_triton tmp/numba yamls predictions msa
     export NUMBA_CACHE_DIR="\$PWD/tmp/numba"
@@ -723,42 +754,51 @@ process BoltzFromSequenceTask {
     export TRITON_CACHE_DIR="\$PWD/tmp/triton"
     export CUEQ_TRITON_CACHE_DIR="\$PWD/tmp/cueq_triton"
     export HOME="\$PWD/tmp"
-    
+
+
     # Write sequence to FASTA for MSA generation
     echo ">${sequence_name}" > msa/${sequence_name}.fasta
     echo "${sequence}" >> msa/${sequence_name}.fasta
-    
+
+
     # Generate MSA locally if enabled (NO API CALLS!)
     MSA_PATH=""
     if [ "${useMsa}" = "true" ]; then
         MMSEQS="${msaDbPath}/mmseqs/bin/mmseqs"
         UNIREF_DB="${msaDbPath}/uniref30_2302_db"
-        
+
+
         echo "Generating MSA locally using mmseqs at ${msaDbPath}..."
-        
+
+
         # Create query database
         \${MMSEQS} createdb msa/${sequence_name}.fasta msa/query_db
-        
+
+
         # Search against UniRef30 (split memory to avoid OOM with parallel jobs)
         mkdir -p msa/tmp
         \${MMSEQS} search msa/query_db \${UNIREF_DB} msa/result_db msa/tmp \\
             --threads ${msaThreads} -s 8.0 --max-seqs 10000 -e 0.001 --split-memory-limit ${splitMemoryLimit}
-        
+
+
         # Convert to A3M format (use mode 2 = aligned FASTA)
         \${MMSEQS} result2msa msa/query_db \${UNIREF_DB} msa/result_db msa/${sequence_name}.a3m
-        
+
+
         if [ -f "msa/${sequence_name}.a3m" ]; then
             # Strip null bytes - mmseqs adds trailing 0x00 that break Boltz parser
             tr -d '\\0' < msa/${sequence_name}.a3m > msa/${sequence_name}_clean.a3m
             mv msa/${sequence_name}_clean.a3m msa/${sequence_name}.a3m
-            
+
+
             MSA_PATH=\$(readlink -f msa/${sequence_name}.a3m)
             echo "Generated local MSA: \${MSA_PATH}"
         else
             echo "WARNING: MSA generation failed, running without MSA"
         fi
     fi
-    
+
+
     # Generate proper multi-chain YAML using Python
     # Handles colon-separated sequences (e.g., "VH_SEQ:VL_SEQ" -> chains A, B)
     python3 << 'PYEOF'
@@ -766,8 +806,10 @@ import yaml
 from pathlib import Path
 import os
 
+
 sequence_input = "${sequence}"
 sequence_name = "${sequence_name}"
+
 
 # Check if MSA was generated
 msa_path = None
@@ -779,12 +821,15 @@ else:
     # msa_path stays None - will use "empty" for single-sequence mode
     print("No MSA available - using single-sequence mode (msa: empty)")
 
+
 # Split by colon for multi-chain input
 chains = sequence_input.split(':')
 chain_ids = [chr(ord('A') + i) for i in range(len(chains))]
 
+
 # Build Boltz YAML structure
 boltz_yaml = {"version": 1, "sequences": []}
+
 
 for chain_id, chain_seq in zip(chain_ids, chains):
     entry = {
@@ -799,6 +844,7 @@ for chain_id, chain_seq in zip(chain_ids, chains):
     else:
         entry["protein"]["msa"] = "empty"  # Boltz-2 API for single-sequence mode
     boltz_yaml["sequences"].append(entry)
+
 
 # Prepared task roster supplies alignments, never a worker search.
 prepared_source = "${params.boltz_prepared_msa_dir ?: ''}"
@@ -816,66 +862,94 @@ if prepared_source:
     boltz_yaml = hydrate_prepared_boltz_task(boltz_yaml, resolve_input_path(prepared_source),
         "${params.boltz_prepared_msa_sha256 ?: ''}", task_name=sequence_name)
 
+
 # Write YAML
 yaml_path = f"yamls/{sequence_name}.yaml"
 with open(yaml_path, "w") as f:
     yaml.dump(boltz_yaml, f, default_flow_style=False)
 
+
 print(f"Generated Boltz YAML with {len(chains)} chain(s): {chain_ids}")
 print(yaml.dump(boltz_yaml, default_flow_style=False))
 PYEOF
-    
-    # Run Boltz-2 prediction (NO --use_msa_server - MSA is pre-computed!)
-    python3 ${params.code_root}/scripts/run_boltz_wrapper.py predict \\
-        ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
-        ./yamls/ \\
-        --output_format pdb \\
-        ${params.protein_science_contract_revision == 1 ? '--write_full_pae' : ''} \\
-        --diffusion_samples ${numSamples} \\
-        ${params.boltz_max_parallel_samples != null ? '--max_parallel_samples ' + params.boltz_max_parallel_samples : ''} \\
-        --recycling_steps ${recycling} \\
-        --sampling_steps ${sampling} \\
-        ${params.boltz_method ? "--method '" + params.boltz_method.toString().replace("'", "'\"'\"'") + "'" : ''} \\
-        ${params.boltz_use_potentials ? '--use_potentials' : ''} \\
-        ${params.boltz_step_scale != null ? '--step_scale ' + params.boltz_step_scale : ''} \\
-        ${params.boltz_predict_affinity ? '--sampling_steps_affinity ' + ((params.boltz_sampling_steps_affinity != null ? params.boltz_sampling_steps_affinity : 200)) + ' --diffusion_samples_affinity ' + ((params.boltz_diffusion_samples_affinity != null ? params.boltz_diffusion_samples_affinity : 5)) : ''} \\
-        ${params.boltz_affinity_mw_correction ? '--affinity_mw_correction' : ''} \\
-        --cache /boltzcache \\
-        ${params.boltz_extra_config ?: ''} \\
-        2>&1 | tee boltz_seq_${sequence_name}.log
-    
-    # Move outputs to predictions directory
-    for dir in boltz_results_yamls/predictions/*/; do
-        # Copy all model files
-        for model_file in \${dir}/*.pdb \${dir}/*.cif; do
-            if [ -f "\$model_file" ]; then cp -L -l --remove-destination "\$model_file" predictions/; fi
-        done
-        # Copy confidence JSON
-        for json_file in \${dir}/*.json; do
-            if [ -f "\$json_file" ]; then cp -L -l --remove-destination "\$json_file" predictions/; fi
-        done
-        # Copy affinity JSONs (generated when --sampling_steps_affinity is set)
-        cp -L -l --remove-destination "\${dir}"/affinity_*.json predictions/ 2>/dev/null || :
-    done
-    
-    # Output validation: fail if no structure files produced
-    if [ -z "\$(ls predictions/*.pdb predictions/*.cif 2>/dev/null)" ]; then
-        echo "ERROR: Boltz produced no output files"
-        exit 1
-    fi
 
-    python3 ${params.code_root ?: '/app'}/scripts/write_sequence_producer_manifest.py \
-        --metadata-base64 '${producerMetadataBase64}' \
-        --predictions-dir predictions \
-        --producer-method boltz \
-        ${params.protein_science_contract_revision == 1 ? '--protein-science-contract-revision 1 --boltz-native-root boltz_results_yamls' : ''} \
-        --output producer_candidates.json
+
+    if [ "${useColabfoldCuda}" = "true" ]; then
+        python3 ${params.code_root}/scripts/run_cf_boltz2_adapter.py \\
+            --input-dir ./yamls \\
+            --output-dir boltz_results_yamls/predictions \\
+            --flat-output-dir predictions \\
+            --output-format pdb \\
+            --diffusion-samples ${numSamples} \\
+            --recycling-steps ${recycling} \\
+            --sampling-steps ${sampling} \\
+            ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
+            ${params.boltz_step_scale != null ? "--step-scale " + params.boltz_step_scale : ""} \\
+            --gpu-count ${boltzGpuCount} \\
+            --bundle /cf_weights/af3am-boltz2 \\
+            --manifest-mode sequence \\
+            --metadata-base64 '${producerMetadataBase64}' \\
+            ${params.protein_science_contract_revision == 1 ? '--protein-science-contract-revision 1' : ''} \\
+            --manifest-output producer_candidates.json \\
+            2>&1 | tee boltz_seq_${sequence_name}.log
+    else
+        # Run Boltz-2 prediction (NO --use_msa_server - MSA is pre-computed!)
+        python3 ${params.code_root}/scripts/run_boltz_wrapper.py predict \\
+            ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
+            ./yamls/ \\
+            --output_format pdb \\
+            ${params.protein_science_contract_revision == 1 ? '--write_full_pae' : ''} \\
+            --diffusion_samples ${numSamples} \\
+            ${params.boltz_max_parallel_samples != null ? '--max_parallel_samples ' + params.boltz_max_parallel_samples : ''} \\
+            --recycling_steps ${recycling} \\
+            --sampling_steps ${sampling} \\
+            ${params.boltz_method ? "--method '" + params.boltz_method.toString().replace("'", "'\"'\"'") + "'" : ''} \\
+            ${params.boltz_use_potentials ? '--use_potentials' : ''} \\
+            ${params.boltz_step_scale != null ? '--step_scale ' + params.boltz_step_scale : ''} \\
+            ${params.boltz_predict_affinity ? '--sampling_steps_affinity ' + ((params.boltz_sampling_steps_affinity != null ? params.boltz_sampling_steps_affinity : 200)) + ' --diffusion_samples_affinity ' + ((params.boltz_diffusion_samples_affinity != null ? params.boltz_diffusion_samples_affinity : 5)) : ''} \\
+            ${params.boltz_affinity_mw_correction ? '--affinity_mw_correction' : ''} \\
+            --cache /boltzcache \\
+            ${params.boltz_extra_config ?: ''} \\
+            2>&1 | tee boltz_seq_${sequence_name}.log
+
+
+        # Move outputs to predictions directory
+        for dir in boltz_results_yamls/predictions/*/; do
+            # Copy all model files
+            for model_file in \${dir}/*.pdb \${dir}/*.cif; do
+                if [ -f "\$model_file" ]; then cp -L -l --remove-destination "\$model_file" predictions/; fi
+            done
+            # Copy confidence JSON
+            for json_file in \${dir}/*.json; do
+                if [ -f "\$json_file" ]; then cp -L -l --remove-destination "\$json_file" predictions/; fi
+            done
+            # Copy affinity JSONs (generated when --sampling_steps_affinity is set)
+            cp -L -l --remove-destination "\${dir}"/affinity_*.json predictions/ 2>/dev/null || :
+        done
+
+
+        # Output validation: fail if no structure files produced
+        if [ -z "\$(ls predictions/*.pdb predictions/*.cif 2>/dev/null)" ]; then
+            echo "ERROR: Boltz produced no output files"
+            exit 1
+        fi
+
+
+        python3 ${params.code_root ?: '/app'}/scripts/write_sequence_producer_manifest.py \
+            --metadata-base64 '${producerMetadataBase64}' \
+            --predictions-dir predictions \
+            --producer-method boltz \
+            ${params.protein_science_contract_revision == 1 ? '--protein-science-contract-revision 1 --boltz-native-root boltz_results_yamls' : ''} \
+            --output producer_candidates.json
+    fi
     """
 }
+
 
 workflow BoltzFromSequence {
     take:
     input_ch
+
 
     main:
     normalized_inputs = checkedBoltzInputs(normalizeSequenceProducerInputs(input_ch), 'BoltzFromSequenceTask')
@@ -904,6 +978,7 @@ workflow BoltzFromSequence {
         }
         .filter { !it.isEmpty() }
 
+
     emit:
     pdbs = pdbs
     cifs = cifs
@@ -913,6 +988,7 @@ workflow BoltzFromSequence {
     canonical_pdbs = canonical_pdbs
     canonical_cifs = canonical_cifs
 }
+
 
 // Boltz with pre-computed MSA (no rate limiting!)
 process BoltzFromSequenceWithMSATask {
@@ -928,8 +1004,10 @@ process BoltzFromSequenceWithMSATask {
     publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "predictions/*.json", saveAs: { filename -> filename.split('/')[-1] }
     publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "predictions/*.npz", enabled: params.protein_science_contract_revision == 1, saveAs: { filename -> filename.split('/')[-1] }
 
+
     input:
     tuple val(producer_meta), val(sequence), val(sequence_name), path(msa_file)
+
 
     output:
     path 'boltz_task_binding.json'
@@ -938,15 +1016,19 @@ process BoltzFromSequenceWithMSATask {
     path "predictions/*.npz", emit: native_identity_artifacts, optional: true
     path "*.log"
 
+
     script:
     def recycling = (params.boltz_recycling_steps != null ? params.boltz_recycling_steps : 3)
     def sampling = (params.boltz_sampling_steps != null ? params.boltz_sampling_steps : 50)
     def numSamples = params.boltz_diffusion_samples != null ? params.boltz_diffusion_samples : (params.boltz_num_samples != null ? params.boltz_num_samples : 1)
     def producerMetadataBase64 = JsonOutput.toJson(producer_meta).bytes.encodeBase64().toString()
+    def useColabfoldCuda = resolveBooleanParam(params.use_colabfold_cuda, false)
+    def boltzGpuCount = (params.boltz_gpu_count ?: 1) as Integer
     """
     printf '%s' '${boltzTaskBindingBase64(producer_meta.producer_artifact_id, "BoltzFromSequenceWithMSATask")}' | base64 --decode > boltz_task_binding.json
     set -o pipefail  # Propagate exit codes through pipes
-    
+
+
     # Setup temp directories for containerized execution
     mkdir -p tmp/cache tmp/config tmp/triton tmp/cueq_triton tmp/numba yamls predictions msa
     export NUMBA_CACHE_DIR="\$PWD/tmp/numba"
@@ -955,14 +1037,16 @@ process BoltzFromSequenceWithMSATask {
     export TRITON_CACHE_DIR="\$PWD/tmp/triton"
     export CUEQ_TRITON_CACHE_DIR="\$PWD/tmp/cueq_triton"
     export HOME="\$PWD/tmp"
-    
+
+
     # CRITICAL: Copy MSA file to local directory to resolve symlinks
     # Inside containers, symlinks pointing to host paths don't work
     MSA_LOCAL="msa/\$(basename ${msa_file})"
     cp -L "${msa_file}" "\$MSA_LOCAL" 2>/dev/null || cp "${msa_file}" "\$MSA_LOCAL" 2>/dev/null || true
     MSA_PATH="\$(readlink -f \$MSA_LOCAL 2>/dev/null || realpath \$MSA_LOCAL 2>/dev/null || echo '')"
     echo "MSA file: ${msa_file} -> \$MSA_PATH"
-    
+
+
     # Generate proper multi-chain YAML using Python
     # Handles colon-separated sequences (e.g., "VH_SEQ:VL_SEQ" -> chains A, B)
     python3 << PYEOF
@@ -970,9 +1054,11 @@ import yaml
 from pathlib import Path
 import os
 
+
 sequence_input = "${sequence}"
 sequence_name = "${sequence_name}"
 msa_local = os.environ.get('MSA_PATH', '') or "\$MSA_PATH"
+
 
 # Check local MSA from shell variable
 msa_path = None
@@ -990,12 +1076,15 @@ else:
     else:
         print("WARNING: No MSA file found, proceeding without MSA")
 
+
 # Split by colon for multi-chain input
 chains = sequence_input.split(':')
 chain_ids = [chr(ord('A') + i) for i in range(len(chains))]
 
+
 # Build Boltz YAML structure
 boltz_yaml = {"version": 1, "sequences": []}
+
 
 for chain_id, chain_seq in zip(chain_ids, chains):
     entry = {
@@ -1009,6 +1098,7 @@ for chain_id, chain_seq in zip(chain_ids, chains):
     if msa_path:
         entry["protein"]["msa"] = msa_path
     boltz_yaml["sequences"].append(entry)
+
 
 # Prepared task roster supplies alignments, never a worker search.
 prepared_source = "${params.boltz_prepared_msa_dir ?: ''}"
@@ -1026,64 +1116,92 @@ if prepared_source:
     boltz_yaml = hydrate_prepared_boltz_task(boltz_yaml, resolve_input_path(prepared_source),
         "${params.boltz_prepared_msa_sha256 ?: ''}", task_name=sequence_name)
 
+
 # Write YAML
 yaml_path = f"yamls/{sequence_name}.yaml"
 with open(yaml_path, "w") as f:
     yaml.dump(boltz_yaml, f, default_flow_style=False)
 
+
 print(f"Generated Boltz YAML with {len(chains)} chain(s): {chain_ids}")
 print(yaml.dump(boltz_yaml, default_flow_style=False))
 PYEOF
-    
-    # Run Boltz-2 prediction with cached MSA (NO --use_msa_server!)
-    python3 ${params.code_root}/scripts/run_boltz_wrapper.py predict \\
-        ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
-        ./yamls/ \\
-        --output_format pdb \\
-        ${params.protein_science_contract_revision == 1 ? '--write_full_pae' : ''} \\
-        --diffusion_samples ${numSamples} \\
-        ${params.boltz_max_parallel_samples != null ? '--max_parallel_samples ' + params.boltz_max_parallel_samples : ''} \\
-        --recycling_steps ${recycling} \\
-        --sampling_steps ${sampling} \\
-        ${params.boltz_method ? "--method '" + params.boltz_method.toString().replace("'", "'\"'\"'") + "'" : ''} \\
-        ${params.boltz_use_potentials ? '--use_potentials' : ''} \\
-        ${params.boltz_step_scale != null ? '--step_scale ' + params.boltz_step_scale : ''} \\
-        ${params.boltz_predict_affinity ? '--sampling_steps_affinity ' + ((params.boltz_sampling_steps_affinity != null ? params.boltz_sampling_steps_affinity : 200)) + ' --diffusion_samples_affinity ' + ((params.boltz_diffusion_samples_affinity != null ? params.boltz_diffusion_samples_affinity : 5)) : ''} \\
-        ${params.boltz_affinity_mw_correction ? '--affinity_mw_correction' : ''} \\
-        --cache /boltzcache \\
-        ${params.boltz_extra_config ?: ''} \\
-        2>&1 | tee boltz_seq_${sequence_name}.log
-    
-    # Move outputs to predictions directory
-    for dir in boltz_results_yamls/predictions/*/; do
-        for model_file in \${dir}/*.pdb \${dir}/*.cif; do
-            if [ -f "\$model_file" ]; then cp -L -l --remove-destination "\$model_file" predictions/; fi
-        done
-        for json_file in \${dir}/*.json; do
-            if [ -f "\$json_file" ]; then cp -L -l --remove-destination "\$json_file" predictions/; fi
-        done
-        # Copy affinity JSONs (generated when --sampling_steps_affinity is set)
-        cp -L -l --remove-destination "\${dir}"/affinity_*.json predictions/ 2>/dev/null || :
-    done
-    
-    # Output validation: fail if no structure files produced
-    if [ -z "\$(ls predictions/*.pdb predictions/*.cif 2>/dev/null)" ]; then
-        echo "ERROR: Boltz produced no output files"
-        exit 1
-    fi
 
-    python3 ${params.code_root ?: '/app'}/scripts/write_sequence_producer_manifest.py \
-        --metadata-base64 '${producerMetadataBase64}' \
-        --predictions-dir predictions \
-        --producer-method boltz \
-        ${params.protein_science_contract_revision == 1 ? '--protein-science-contract-revision 1 --boltz-native-root boltz_results_yamls' : ''} \
-        --output producer_candidates.json
+
+    if [ "${useColabfoldCuda}" = "true" ]; then
+        python3 ${params.code_root}/scripts/run_cf_boltz2_adapter.py \\
+            --input-dir ./yamls \\
+            --output-dir boltz_results_yamls/predictions \\
+            --flat-output-dir predictions \\
+            --output-format pdb \\
+            --diffusion-samples ${numSamples} \\
+            --recycling-steps ${recycling} \\
+            --sampling-steps ${sampling} \\
+            ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
+            ${params.boltz_step_scale != null ? "--step-scale " + params.boltz_step_scale : ""} \\
+            --gpu-count ${boltzGpuCount} \\
+            --bundle /cf_weights/af3am-boltz2 \\
+            --manifest-mode sequence \\
+            --metadata-base64 '${producerMetadataBase64}' \\
+            ${params.protein_science_contract_revision == 1 ? '--protein-science-contract-revision 1' : ''} \\
+            --manifest-output producer_candidates.json \\
+            2>&1 | tee boltz_seq_${sequence_name}.log
+    else
+        # Run Boltz-2 prediction with cached MSA (NO --use_msa_server!)
+        python3 ${params.code_root}/scripts/run_boltz_wrapper.py predict \\
+            ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
+            ./yamls/ \\
+            --output_format pdb \\
+            ${params.protein_science_contract_revision == 1 ? '--write_full_pae' : ''} \\
+            --diffusion_samples ${numSamples} \\
+            ${params.boltz_max_parallel_samples != null ? '--max_parallel_samples ' + params.boltz_max_parallel_samples : ''} \\
+            --recycling_steps ${recycling} \\
+            --sampling_steps ${sampling} \\
+            ${params.boltz_method ? "--method '" + params.boltz_method.toString().replace("'", "'\"'\"'") + "'" : ''} \\
+            ${params.boltz_use_potentials ? '--use_potentials' : ''} \\
+            ${params.boltz_step_scale != null ? '--step_scale ' + params.boltz_step_scale : ''} \\
+            ${params.boltz_predict_affinity ? '--sampling_steps_affinity ' + ((params.boltz_sampling_steps_affinity != null ? params.boltz_sampling_steps_affinity : 200)) + ' --diffusion_samples_affinity ' + ((params.boltz_diffusion_samples_affinity != null ? params.boltz_diffusion_samples_affinity : 5)) : ''} \\
+            ${params.boltz_affinity_mw_correction ? '--affinity_mw_correction' : ''} \\
+            --cache /boltzcache \\
+            ${params.boltz_extra_config ?: ''} \\
+            2>&1 | tee boltz_seq_${sequence_name}.log
+
+
+        # Move outputs to predictions directory
+        for dir in boltz_results_yamls/predictions/*/; do
+            for model_file in \${dir}/*.pdb \${dir}/*.cif; do
+                if [ -f "\$model_file" ]; then cp -L -l --remove-destination "\$model_file" predictions/; fi
+            done
+            for json_file in \${dir}/*.json; do
+                if [ -f "\$json_file" ]; then cp -L -l --remove-destination "\$json_file" predictions/; fi
+            done
+            # Copy affinity JSONs (generated when --sampling_steps_affinity is set)
+            cp -L -l --remove-destination "\${dir}"/affinity_*.json predictions/ 2>/dev/null || :
+        done
+
+
+        # Output validation: fail if no structure files produced
+        if [ -z "\$(ls predictions/*.pdb predictions/*.cif 2>/dev/null)" ]; then
+            echo "ERROR: Boltz produced no output files"
+            exit 1
+        fi
+
+
+        python3 ${params.code_root ?: '/app'}/scripts/write_sequence_producer_manifest.py \
+            --metadata-base64 '${producerMetadataBase64}' \
+            --predictions-dir predictions \
+            --producer-method boltz \
+            ${params.protein_science_contract_revision == 1 ? '--protein-science-contract-revision 1 --boltz-native-root boltz_results_yamls' : ''} \
+            --output producer_candidates.json
+    fi
     """
 }
+
 
 workflow BoltzFromSequenceWithMSA {
     take:
     input_ch
+
 
     main:
     typed_inputs = input_ch.map { producer_meta, sequence, sequence_name, msa_file ->
@@ -1107,12 +1225,14 @@ workflow BoltzFromSequenceWithMSA {
         }
         .filter { !it.isEmpty() }
 
+
     emit:
     pdbs = pdbs
     cifs = cifs
     jsons = BoltzFromSequenceWithMSATask.out.jsons
     canonical_structures = canonical_structures
 }
+
 
 // Complex prep stage: generate chain-level MSAs and Boltz YAML on host/runtime CPU label.
 // This decouples MSA scheduling from Boltz folding GPU assignment.
@@ -1123,8 +1243,10 @@ process PrepareComplexWithMSA {
     publishDir "${params.out_dir}/msa", mode: 'copy', pattern: "msa/*_msa_quality.json"
     publishDir "${params.out_dir}/msa", mode: 'copy', pattern: "msa/complex_msa_manifest.json"
 
+
     input:
     tuple val(complex_name), path(complex_json), path(msa_files)
+
 
     output:
     tuple val(complex_name), path("yamls/${complex_name}.yaml"), path("msa"), emit: prepared
@@ -1132,6 +1254,7 @@ process PrepareComplexWithMSA {
     path "msa/*_msa_quality.json", emit: quality_report, optional: true
     path "msa/complex_msa_manifest.json", emit: msa_manifest, optional: true
     path "*.log"
+
 
     script:
     def msaDbPath = params.msa_local_db
@@ -1181,9 +1304,11 @@ process PrepareComplexWithMSA {
     def msaChainTimeoutSeconds = params.msa_chain_timeout_seconds ?: 3600
     """
     set -o pipefail
-    
+
+
     mkdir -p yamls msa
-    
+
+
     # Convert JSON complex definition to Boltz-2 YAML format
     # AND generate local MSA for each protein chain
     python3 << 'PYEOF' 2>&1 | tee prep_complex_${complex_name}.log
@@ -1192,6 +1317,7 @@ import yaml
 import subprocess
 import os
 from pathlib import Path
+
 
 with open("${complex_json}") as f:
     complex_def = json.load(f)
@@ -1206,10 +1332,12 @@ if prepared_source:
     complex_def = hydrate_prepared_boltz_components(complex_def, prepared_source,
         "${params.boltz_prepared_msa_sha256 ?: ''}", task_name="${complex_name}")
 
+
 import sys
 sys.path.insert(0, "${params.code_root}/scripts")
 from lib.boltz_fidelity import component_copies, molecular_entry, task_fields
 boltz_yaml = {"version": 1, "sequences": [], **task_fields(complex_def)}
+
 
 msa_db_path = "${msaDbPath}"
 cache_dir = "${msaCacheDir}"
@@ -1266,7 +1394,9 @@ try:
 except Exception:
     fallback_msa = None
 
+
 msa_chain_timeout = None if msa_chain_timeout_seconds <= 0 else msa_chain_timeout_seconds
+
 
 # Track sequence -> MSA path mappings for homodimer support
 # Boltz-2 requires identical sequences to share the same MSA
@@ -1275,10 +1405,12 @@ msa_failures = []
 msa_records = []
 template_cif_path = None
 
+
 if fixed_target_source_path and not Path(fixed_target_source_path).exists():
     candidate = code_root / fixed_target_source_path
     if candidate.exists():
         fixed_target_source_path = str(candidate.resolve())
+
 
 if anchor_target:
     if not fixed_target_source_path:
@@ -1309,10 +1441,12 @@ if anchor_target:
     template_cif_path = str(Path(template_info["cif"]).resolve())
     print(f"Prepared fixed-target template: {template_cif_path}")
 
+
 for comp in component_copies(complex_def.get("components", [])):
     comp_type = comp.get("type", "protein")
     comp_id = comp.get("id", "A")
-    
+
+
     if comp_type == "protein":
         sequence = comp.get("sequence", "")
         entry = {"protein": {"id": [comp_id] if isinstance(comp_id, str) else comp_id, "sequence": sequence}}
@@ -1323,7 +1457,8 @@ for comp in component_copies(complex_def.get("components", [])):
             "msa_mode": None,
             "msa_path": None,
         }
-        
+
+
         # Check for pre-existing MSA path
         msa_path = comp.get("msa", comp.get("msa_path"))
         if "msa" in comp:
@@ -1353,7 +1488,8 @@ for comp in component_copies(complex_def.get("components", [])):
                 msa_file = f"msa/{complex_name}_{chain_id}.a3m"
                 # Optional shared reference sequence for cache key reuse (mutagenesis support)
                 ref_seq = comp.get("reference_sequence") or os.environ.get("MSA_REFERENCE_SEQUENCE", "")
-                
+
+
                 print(f"Generating local MSA for chain {chain_id} using run_local_msa.py...")
                 try:
                     cmd = [
@@ -1411,11 +1547,13 @@ for comp in component_copies(complex_def.get("components", [])):
                         cmd.extend(["--use-env", "1" if msa_use_env == "true" else "0"])
                     if msa_num_iterations:
                         cmd.extend(["--num-iterations", msa_num_iterations])
-                    
+
+
                     result = subprocess.run(cmd, text=True, timeout=msa_chain_timeout)
                     if result.returncode != 0:
                         raise RuntimeError(f"MSA script failed with code {result.returncode}")
-                    
+
+
                     if Path(msa_file).exists():
                         msa_resolved = str(Path(msa_file).resolve())
                         entry["protein"]["msa"] = msa_resolved
@@ -1427,7 +1565,8 @@ for comp in component_copies(complex_def.get("components", [])):
                 except Exception as e:
                     print(f"MSA generation failed for chain {chain_id}: {e}")
                     msa_failures.append(f"protein chain {chain_id}: {e}")
-        
+
+
         # Fallback policy: by default fail hard for missing protein-chain MSA when use_msa=true.
         if "msa" not in entry["protein"]:
             if use_msa and not msa_allow_empty_fallback:
@@ -1443,6 +1582,7 @@ for comp in component_copies(complex_def.get("components", [])):
                 record["msa_mode"] = "empty"
                 print(f"No MSA available for chain {comp_id} - using single-sequence mode")
 
+
         if anchor_target and template_cif_path:
             entry_chain_ids = entry["protein"]["id"] if isinstance(entry["protein"]["id"], list) else [entry["protein"]["id"]]
             for chain_id in entry_chain_ids:
@@ -1456,10 +1596,12 @@ for comp in component_copies(complex_def.get("components", [])):
                     })
                     record["anchored_template_cif"] = template_cif_path
         msa_records.append(record)
-                
+
+
     elif comp_type == "ligand":
         entry = {"ligand": {"id": [comp_id] if isinstance(comp_id, str) else comp_id}}
-        
+
+
         entry = molecular_entry(comp)
     elif comp_type == "ion":
         entry = molecular_entry(comp)
@@ -1479,11 +1621,13 @@ for comp in component_copies(complex_def.get("components", [])):
             "msa_mode": None,
             "msa_path": None,
         }
-        
+
+
         # Peptides < 30 residues: use msa: empty (too short for meaningful MSA hits)
         # Peptides >= 30 residues: try MSA generation like regular proteins
         PEPTIDE_MSA_THRESHOLD = 30
-        
+
+
         if "msa" in comp or comp.get("msa_path"):
             msa_value = comp.get("msa", comp.get("msa_path"))
             entry["protein"]["msa"] = str(Path(msa_value).resolve()) if isinstance(msa_value, str) and msa_value not in ("", "empty") else msa_value
@@ -1576,11 +1720,13 @@ for comp in component_copies(complex_def.get("components", [])):
     native_entry[native_kind].update({k: v for k, v in entry[native_kind].items() if k == "msa"})
     boltz_yaml["sequences"].append(native_entry)
 
+
 if msa_failures:
     print("ERROR: Aborting complex preparation because required protein-chain MSA generation failed.")
     for msg in msa_failures:
         print(f"  - {msg}")
     raise SystemExit(2)
+
 
 manifest_payload = {
     "complex_name": complex_name,
@@ -1594,6 +1740,7 @@ manifest_payload = {
 }
 Path("msa/complex_msa_manifest.json").write_text(json.dumps(manifest_payload, indent=2), encoding="utf-8")
 
+
 yaml_path = f"yamls/{complex_name}.yaml"
 with open(yaml_path, "w") as f:
     yaml.dump(boltz_yaml, f, default_flow_style=False)
@@ -1601,12 +1748,14 @@ print(yaml.dump(boltz_yaml, default_flow_style=False))
 print(f"Prepared complex YAML: {yaml_path}")
 PYEOF
 
+
     if [ ! -f "yamls/${complex_name}.yaml" ]; then
         echo "ERROR: Failed to prepare complex YAML for ${complex_name}"
         exit 1
     fi
     """
 }
+
 
 // Boltz folding stage: consumes prepared YAML + precomputed MSAs.
 process BoltzFromComplex {
@@ -1621,8 +1770,10 @@ process BoltzFromComplex {
     publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "predictions/*.json", saveAs: { filename -> filename.split('/')[-1] }
     publishDir "${params.out_dir}/pdb_files/predictions", mode: "${structurepredictionPublishMode(workflow.workDir, params.out_dir)}", pattern: "predictions/*.npz", saveAs: { filename -> filename.split('/')[-1] }
 
+
     input:
     tuple val(complex_name), path(complex_yaml), path(msa_dir)
+
 
     output:
     path 'boltz_task_binding.json'
@@ -1632,15 +1783,19 @@ process BoltzFromComplex {
     path "predictions/*.npz", emit: npz, optional: true
     path "*.log"
 
+
     script:
     def recycling = (params.boltz_recycling_steps != null ? params.boltz_recycling_steps : 3)
     def sampling = (params.boltz_sampling_steps != null ? params.boltz_sampling_steps : 50)
     def numSamples = params.boltz_diffusion_samples != null ? params.boltz_diffusion_samples : (params.boltz_num_samples != null ? params.boltz_num_samples : 1)
     def geometryMode = params.boltz_target_geometry_mode ?: (params.boltz_anchor_target ? 'conditioned' : 'flexible')
     def producerSampleBase64 = complex_name.toString().getBytes('UTF-8').encodeBase64().toString()
+    def useColabfoldCuda = resolveBooleanParam(params.use_colabfold_cuda, false)
+    def boltzGpuCount = (params.boltz_gpu_count ?: 1) as Integer
     """
     printf '%s' '${boltzTaskBindingBase64(complex_name, "BoltzFromComplex")}' | base64 --decode > boltz_task_binding.json
     set -o pipefail
+
 
     mkdir -p tmp/cache tmp/config tmp/triton tmp/cueq_triton tmp/numba yamls predictions msa
     export NUMBA_CACHE_DIR="\$PWD/tmp/numba"
@@ -1650,45 +1805,66 @@ process BoltzFromComplex {
     export CUEQ_TRITON_CACHE_DIR="\$PWD/tmp/cueq_triton"
     export HOME="\$PWD/tmp"
 
+
     cp -L "${complex_yaml}" "yamls/${complex_name}.yaml"
     if [ -d "${msa_dir}" ]; then
         cp -L "${msa_dir}"/*.a3m msa/ 2>/dev/null || true
     fi
 
-    python3 ${params.code_root}/scripts/run_boltz_wrapper.py predict \\
-        ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
-        ./yamls/ \\
-        --output_format pdb \\
-        ${params.protein_science_contract_revision == 1 ? '--write_full_pae' : ''} \\
-        --diffusion_samples ${numSamples} \\
-        ${params.boltz_max_parallel_samples != null ? '--max_parallel_samples ' + params.boltz_max_parallel_samples : ''} \\
-        --recycling_steps ${recycling} \\
-        --sampling_steps ${sampling} \\
-        ${params.boltz_method ? "--method '" + params.boltz_method.toString().replace("'", "'\"'\"'") + "'" : ''} \\
-        ${params.boltz_use_potentials ? '--use_potentials' : ''} \\
-        ${params.boltz_step_scale != null ? '--step_scale ' + params.boltz_step_scale : ''} \\
-        ${params.boltz_predict_affinity ? '--sampling_steps_affinity ' + ((params.boltz_sampling_steps_affinity != null ? params.boltz_sampling_steps_affinity : 200)) + ' --diffusion_samples_affinity ' + ((params.boltz_diffusion_samples_affinity != null ? params.boltz_diffusion_samples_affinity : 5)) : ''} \\
-        ${params.boltz_affinity_mw_correction ? '--affinity_mw_correction' : ''} \\
-        --cache /boltzcache \\
-        ${params.boltz_extra_config ?: ''} \\
-        2>&1 | tee boltz_complex_${complex_name}.log
 
-    for dir in boltz_results_yamls/predictions/*/; do
-        for model_file in \${dir}/*.pdb \${dir}/*.cif; do
-            if [ -f "\${model_file}" ]; then cp -L -l --remove-destination "\${model_file}" predictions/; fi
+    if [ "${useColabfoldCuda}" = "true" ]; then
+        python3 ${params.code_root}/scripts/run_cf_boltz2_adapter.py \\
+            --input-dir ./yamls \\
+            --output-dir boltz_results_yamls/predictions \\
+            --flat-output-dir predictions \\
+            --output-format pdb \\
+            --diffusion-samples ${numSamples} \\
+            --recycling-steps ${recycling} \\
+            --sampling-steps ${sampling} \\
+            ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
+            ${params.boltz_step_scale != null ? "--step-scale " + params.boltz_step_scale : ""} \\
+            --gpu-count ${boltzGpuCount} \\
+            --bundle /cf_weights/af3am-boltz2 \\
+            2>&1 | tee boltz_complex_${complex_name}.log
+    else
+        python3 ${params.code_root}/scripts/run_boltz_wrapper.py predict \\
+            ${params.boltz_seed != null ? "--seed " + params.boltz_seed : ""} \\
+            ./yamls/ \\
+            --output_format pdb \\
+            ${params.protein_science_contract_revision == 1 ? '--write_full_pae' : ''} \\
+            --diffusion_samples ${numSamples} \\
+            ${params.boltz_max_parallel_samples != null ? '--max_parallel_samples ' + params.boltz_max_parallel_samples : ''} \\
+            --recycling_steps ${recycling} \\
+            --sampling_steps ${sampling} \\
+            ${params.boltz_method ? "--method '" + params.boltz_method.toString().replace("'", "'\"'\"'") + "'" : ''} \\
+            ${params.boltz_use_potentials ? '--use_potentials' : ''} \\
+            ${params.boltz_step_scale != null ? '--step_scale ' + params.boltz_step_scale : ''} \\
+            ${params.boltz_predict_affinity ? '--sampling_steps_affinity ' + ((params.boltz_sampling_steps_affinity != null ? params.boltz_sampling_steps_affinity : 200)) + ' --diffusion_samples_affinity ' + ((params.boltz_diffusion_samples_affinity != null ? params.boltz_diffusion_samples_affinity : 5)) : ''} \\
+            ${params.boltz_affinity_mw_correction ? '--affinity_mw_correction' : ''} \\
+            --cache /boltzcache \\
+            ${params.boltz_extra_config ?: ''} \\
+            2>&1 | tee boltz_complex_${complex_name}.log
+
+
+        for dir in boltz_results_yamls/predictions/*/; do
+            for model_file in \${dir}/*.pdb \${dir}/*.cif; do
+                if [ -f "\${model_file}" ]; then cp -L -l --remove-destination "\${model_file}" predictions/; fi
+            done
+            for json_file in \${dir}/*.json; do
+                if [ -f "\${json_file}" ]; then cp -L -l --remove-destination "\${json_file}" predictions/; fi
+            done
+            cp -L -l --remove-destination "\${dir}"/pae_*.npz predictions/ 2>/dev/null || :
+            cp -L -l --remove-destination "\${dir}"/affinity_*.json predictions/ 2>/dev/null || :
         done
-        for json_file in \${dir}/*.json; do
-            if [ -f "\${json_file}" ]; then cp -L -l --remove-destination "\${json_file}" predictions/; fi
-        done
-        cp -L -l --remove-destination "\${dir}"/pae_*.npz predictions/ 2>/dev/null || :
-        cp -L -l --remove-destination "\${dir}"/affinity_*.json predictions/ 2>/dev/null || :
-    done
+    fi
+
 
     if [ -z "\$(ls predictions/*.pdb predictions/*.cif 2>/dev/null)" ]; then
         echo "ERROR: Boltz produced no output files. Check log for errors."
         echo "Common causes: CCD component not found, malformed YAML, GPU OOM"
         exit 1
     fi
+
 
     if [ "${geometryMode}" != "flexible" ] && [ -n "${params.fixed_target_source_path ?: ''}" ] && [ -n "${params.fixed_target_source_chains ?: ''}" ] && [ -n "${params.target_chains ?: ''}" ]; then
         python3 ${params.code_root}/scripts/finalize_target_geometry.py \\
@@ -1702,20 +1878,33 @@ process BoltzFromComplex {
             2>&1 | tee -a boltz_complex_${complex_name}.log
     fi
 
-    python3 '${params.code_root}/scripts/write_structure_producer_manifest.py' \
-      --predictions-root predictions \
-      --producer-method boltz \
-      ${params.protein_science_contract_revision == 1 ? '--protein-science-contract-revision 1 --boltz-native-root boltz_results_yamls' : ''} \
-      --producer-sample-base64 '${producerSampleBase64}' \
-      --format pdb \
-      --output producer_candidates.json
+
+    if [ "${useColabfoldCuda}" = "true" ]; then
+        python3 ${params.code_root}/scripts/run_cf_boltz2_adapter.py \\
+            --write-manifest-only \\
+            --flat-output-dir predictions \\
+            --manifest-mode complex \\
+            --producer-sample-base64 '${producerSampleBase64}' \\
+            ${params.protein_science_contract_revision == 1 ? '--protein-science-contract-revision 1' : ''} \\
+            --manifest-output producer_candidates.json
+    else
+        python3 '${params.code_root}/scripts/write_structure_producer_manifest.py' \
+          --predictions-root predictions \
+          --producer-method boltz \
+          ${params.protein_science_contract_revision == 1 ? '--protein-science-contract-revision 1 --boltz-native-root boltz_results_yamls' : ''} \
+          --producer-sample-base64 '${producerSampleBase64}' \
+          --format pdb \
+          --output producer_candidates.json
+    fi
     """
 }
+
 
 // Workflow for structure prediction from sequence
 workflow structure_prediction_wf {
     take:
     input_ch // Channel of [sequence, sequence_name]
+
 
     main:
     def pred_method = params.pred_method ?: 'boltz'
@@ -1728,8 +1917,10 @@ workflow structure_prediction_wf {
             boltz_use_msa ? 'BoltzFromSequenceWithMSATask' : 'BoltzFromSequenceTask')
     }
 
+
     structures = channel.empty()
     canonical_structures = channel.empty()
+
 
     // Determine which predictors need MSA
     def need_boltz_msa  = (pred_method in ['boltz', 'boltz_protenix'] && boltz_use_msa)
@@ -1737,9 +1928,11 @@ workflow structure_prediction_wf {
     // Do not trigger parent GenerateLocalMSA just because Protenix MSA is enabled.
     def need_msa = need_boltz_msa
 
+
     if (need_msa) {
         def provided_msa = params.boltz_prepared_msa_dir ? file(params.boltz_prepared_msa_dir, checkIfExists: true) : (params.msa_path ? file(portableBoltzInputPath(params.msa_path)) : null)
         def hasProvidedMsa = provided_msa && provided_msa.exists()
+
 
         if (hasProvidedMsa) {
             // Use precomputed MSA (e.g., from MSA batch job)
@@ -1747,11 +1940,13 @@ workflow structure_prediction_wf {
                 tuple(producer_meta, seq, name, provided_msa)
             }
 
+
             if (pred_method == 'boltz' || pred_method == 'boltz_protenix') {
                 BoltzFromSequenceWithMSA(inputs_with_msa)
                 structures = structures.mix(BoltzFromSequenceWithMSA.out.pdbs, BoltzFromSequenceWithMSA.out.cifs)
                 canonical_structures = canonical_structures.mix(BoltzFromSequenceWithMSA.out.canonical_structures)
             }
+
 
             if (pred_method == 'protenix' || pred_method == 'boltz_protenix') {
                 // Protenix takes [sequence, name] and handles MSA internally via protenix prep
@@ -1773,12 +1968,14 @@ workflow structure_prediction_wf {
             def inputs_with_msa = typed_inputs.map { meta, seq, name -> tuple(seq, meta, name) }
                 .combine(alignments, by: 0).map { seq, meta, name, msa -> tuple(meta, seq, name, msa) }
 
+
             // STEP 3: Run predictions with cached MSA
             if (pred_method == 'boltz' || pred_method == 'boltz_protenix') {
                 BoltzFromSequenceWithMSA(inputs_with_msa)
                 structures = structures.mix(BoltzFromSequenceWithMSA.out.pdbs, BoltzFromSequenceWithMSA.out.cifs)
                 canonical_structures = canonical_structures.mix(BoltzFromSequenceWithMSA.out.canonical_structures)
             }
+
 
             if (pred_method == 'protenix' || pred_method == 'boltz_protenix') {
                 ProtenixPredict(typed_inputs.map { meta, seq, name ->
@@ -1802,6 +1999,7 @@ workflow structure_prediction_wf {
             canonical_structures = canonical_structures.mix(BoltzFromSequence.out.canonical_structures)
         }
 
+
         if (pred_method == 'protenix' || pred_method == 'boltz_protenix') {
             // Protenix handles its own MSA via built-in protenix prep or ESM
             ProtenixPredict(typed_inputs.map { meta, seq, name ->
@@ -1816,6 +2014,7 @@ workflow structure_prediction_wf {
             canonical_structures = canonical_structures.mix(protenix_canonical_outputs)
         }
 
+
         if (pred_method == 'opendde') {
             // OpenDDE v2 consumes controller-prepared Neurosnap/ColabFold MSAs
             OpenDDEPredict(typed_inputs.map { meta, seq, name ->
@@ -1829,6 +2028,7 @@ workflow structure_prediction_wf {
             )
             canonical_structures = canonical_structures.mix(opendde_canonical_outputs)
         }
+
 
         if (pred_method == 'esmfold2') {
             def esmfold2_outputs
@@ -1851,6 +2051,7 @@ workflow structure_prediction_wf {
         }
     }
 
+
     canonical_structures = canonical_structures.unique { producer_meta, predicted ->
         def producerIdentity = producer_meta.producer_artifact_id ?: producer_meta.producer_artifact_key
         def representationKey = producer_meta.producer_output_key ?: producer_meta.producer_artifact_key
@@ -1860,10 +2061,12 @@ workflow structure_prediction_wf {
         "${producer_meta.producer_method}:${producerIdentity}:${producer_meta.producer_rank}:${representationStem}:${representationDigest}"
     }
 
+
     emit:
     structures
     canonical_structures
 }
+
 
 // ─────────────────────────────────────────────────────────────────────────────
 // COMPLEX PREDICTION WORKFLOW
@@ -1872,16 +2075,20 @@ workflow structure_prediction_wf {
 // Dispatches to the appropriate predictor based on params.pred_method.
 // Input: channel of [name, complex_json, msa_file] tuples
 
+
 workflow complex_prediction_wf {
     take:
     input_ch  // Channel of [name, complex_json, msa_file]
+
 
     main:
     def pred_method = params.pred_method ?: 'boltz'
     boltz_inputs = !(pred_method in ['protenix', 'opendde']) ? checkedBoltzInputs(input_ch, 'BoltzFromComplex') : input_ch
 
+
     structures = channel.empty()
     canonical_candidates = channel.empty()
+
 
     if (pred_method == 'protenix') {
         // Convert BMS JSON → Protenix-format JSON, then predict.
@@ -1910,10 +2117,12 @@ workflow complex_prediction_wf {
         PrepareComplexWithMSA(boltz_inputs)
         BoltzFromComplex(PrepareComplexWithMSA.out.prepared)
 
+
         PrepProtenixComplex(input_ch.map { name, complexJson, msaFile ->
             tuple(name, complexJson, msaFile, params.protenix_prepared_msa_dir ? file(params.protenix_prepared_msa_dir, checkIfExists: true) : [])
         })
         ProtenixFromComplex(PrepProtenixComplex.out.protenix_json)
+
 
         boltz_candidates = complexCanonicalProducerOutputs(
             BoltzFromComplex.out.canonical_pdbs
@@ -1933,6 +2142,7 @@ workflow complex_prediction_wf {
         )
         structures = canonical_candidates.map { producer_meta, predicted -> predicted }
     }
+
 
     emit:
     structures

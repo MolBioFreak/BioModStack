@@ -22,7 +22,7 @@ import {
     type Esmfold2Distogram,
 } from '../../components/Esmfold2ChemistryControls';
 import { completeCurrentLaunchContext, fetchUserSequence, submitJob } from '../../lib/api';
-import { isGenericChainPlaceholder, MAX_CHAIN_LABEL_LENGTH } from '../../lib/api/proteinChainLabels';
+import { MAX_CHAIN_LABEL_LENGTH } from '../../lib/api/proteinChainLabels';
 import { buildMolecularDynamicsPredictionReturnRoute, parseMolecularDynamicsHandoffUserSequence } from '../../components/gen2StartingStructureState.js';
 import type { LigandEntry } from '../../components/LigandSelector';
 import { componentIdFromIndex } from '../../components/ligandSelectorData';
@@ -34,7 +34,6 @@ import {
     resolveStructureSubmitTarget,
     type StructurePredictionMode,
 } from '../../components/structurePredictionUiState.js';
-import type { ModelDocumentationTopic } from '../../components/ModelDocumentationLinks';
 import {
     openddeChemistryErrors,
     openddeSettingsErrors,
@@ -46,7 +45,10 @@ import {
 } from '../../components/openddeChemistry';
 import type { Chain } from '../../utils/pdbUtils';
 import {
+    buildChainDisplayItems,
+    buildResolvedChainLabels,
     extractInitialMutagenesisVariants,
+    resolveStructureDocumentationTopics,
     hydrateMdPredictionComposition,
     isProteinComponent,
     resolveInitialPrimaryProteinComponent,
@@ -54,8 +56,8 @@ import {
     toInitialRosterComponent,
     variantsToFastaText,
 } from './helpers';
-import { buildStructureSubmission, buildTemplateDraftParams, type StructureTemplateParamsInput } from './submissionBuilder';
-import type { ChainDisplayNameItem, ContinuationChainItem, StructurePredictionTemplateProps } from './types';
+import { buildStructureSubmission, buildTemplateDraftParams, resolveStructureRequestedGpuCount, type StructureTemplateParamsInput } from './submissionBuilder';
+import type { ContinuationChainItem, StructurePredictionTemplateProps } from './types';
 import { useBoltzApiAndMsaCache } from './useBoltzApiAndMsaCache';
 import { useStructurePredictionModelState } from './useStructurePredictionModelState';
 import { useTargetImportModal } from './useTargetImportModal';
@@ -75,8 +77,8 @@ export function useStructurePredictionController({
         launchConfig, predictor, setPredictor, gpuOptions, executionTargetId, telemetryRefusal,
         jobName, runFrustratometer, frustratometerSettings, pinnedGpus, lockGpus, allowRetries, isPlacementStale,
         boltzUseMsa, boltzRecyclingSteps, boltzSamplingSteps, boltzNumSamples, boltzUsePotentials, boltzMethod,
-        boltzMaxParallelSamples, boltzTargetGeometryMode, setBoltzTargetGeometryMode, boltzSeed, boltzConstraints, boltzProperties,
-        protenixModelWeights, protenixSeeds, protenixNSample, protenixNStep, protenixNCycle, savedProtenixUseTemplate,
+        boltzMaxParallelSamples, boltzGpuCount, boltzTargetGeometryMode, setBoltzTargetGeometryMode, boltzSeed, boltzConstraints, boltzProperties,
+        protenixModelWeights, protenixSeeds, protenixNSample, protenixNStep, protenixNCycle, protenixGpuCount, savedProtenixUseTemplate,
         protenixUseMsa, protenixTargetGeometryMode, setProtenixTargetGeometryMode, numParallelJobs,
         bcpCpTopology, bcpRequestedSizeCp, bcpOutputFormat, bcpWriteFullPae, bcpSeed, esmfold2Settings,
         initialIsOpendde, openddeSettings, setOpenddeSettings, openddeDistanceConstraint, setOpenddeDistanceConstraint,
@@ -350,53 +352,14 @@ export function useStructurePredictionController({
             : boltzCpGpuSettings.error)
     ) : undefined;
 
-    const chainDisplayItems = useMemo<ChainDisplayNameItem[]>(() => {
-        const items: ChainDisplayNameItem[] = [];
-        const seen = new Set<string>();
-        const primaryId = (primaryChainId || 'A').trim() || 'A';
-        seen.add(primaryId);
-        const autoPrimary = !isGenericChainPlaceholder(primaryId, sequenceName) ? sequenceName.trim() : '';
-        items.push({
-            chainId: primaryId,
-            role: 'Primary',
-            type: 'protein',
-            value: chainLabelOverrides[primaryId] !== undefined ? chainLabelOverrides[primaryId] : autoPrimary,
-            placeholder: autoPrimary || `Display name for chain ${primaryId}`,
-        });
-        for (const ligand of ligands) {
-            const ids = Array.isArray(ligand.copy_ids) && ligand.copy_ids.length > 0
-                ? ligand.copy_ids
-                : [ligand.id];
-            const rawLigandName = (ligand.name || '').trim();
-            const autoLigandName = rawLigandName
-                && !isGenericChainPlaceholder(ligand.id, rawLigandName)
-                && !/^Protein Chain \(\d+aa\)$/i.test(rawLigandName)
-                ? rawLigandName
-                : '';
-            for (const rawId of ids) {
-                const cid = String(rawId || '').trim();
-                if (!cid || seen.has(cid)) continue;
-                seen.add(cid);
-                items.push({
-                    chainId: cid,
-                    role: ligand.type === 'protein' || ligand.type === 'peptide' ? 'Partner' : ligand.type.toUpperCase(),
-                    type: ligand.type,
-                    value: chainLabelOverrides[cid] !== undefined ? chainLabelOverrides[cid] : autoLigandName,
-                    placeholder: autoLigandName || `Display name for chain ${cid}`,
-                });
-            }
-        }
-        return items;
-    }, [primaryChainId, sequenceName, ligands, chainLabelOverrides]);
-
-    const resolvedChainLabels = useMemo<Record<string, string>>(() => {
-        const result: Record<string, string> = {};
-        for (const item of chainDisplayItems) {
-            const trimmed = item.value.trim().slice(0, MAX_CHAIN_LABEL_LENGTH);
-            if (trimmed) result[item.chainId] = trimmed;
-        }
-        return result;
-    }, [chainDisplayItems]);
+    const chainDisplayItems = useMemo(() => buildChainDisplayItems(primaryChainId, sequenceName, ligands, chainLabelOverrides), [primaryChainId, sequenceName, ligands, chainLabelOverrides]);
+    const resolvedChainLabels = useMemo(() => buildResolvedChainLabels(chainDisplayItems), [chainDisplayItems]);
+    const requestedGpuCount = resolveStructureRequestedGpuCount({
+        isBoltzCpLaunch, boltzCpSizeCp: boltzCpGpuSettings.sizeCp, bcpRequestedSizeCp,
+        usesOpendde, openddeCpSize: openddeSettings.opendde_cp_size,
+        usesBoltz, isBoltzApi, boltzGpuCount, usesProtenix, protenixGpuCount,
+        usesEsmFold2, esmfold2GpuCount: esmfold2Settings.esmfold2_gpu_count,
+    });
 
     const templateParamsInput: StructureTemplateParamsInput = {
         initialValues, jobName, primaryInput, primarySequenceError: primaryRecord.error, sequence, sequenceName, primaryChainId, executionTargetId,
@@ -405,8 +368,8 @@ export function useStructurePredictionController({
         isBoltzCpLaunch, usesFoldCp, usesOpendde, esmfold2Settings, openddeSettings, openddeDistanceConstraint, openddeTfgConstraint, chemistryComponents, esmComponents, esmBonds, esmDistograms, sequenceAnnotationOrigins,
         bcpRequestedSizeCp, bcpOutputFormat, bcpWriteFullPae, bcpSeed, bcpCpTopology, boltzCpGpuIds: boltzCpGpuSettings.gpuIds, boltzCpSizeCp: boltzCpGpuSettings.sizeCp,
         boltzSeed, boltzConstraints, boltzProperties, boltzUseMsa, boltzRecyclingSteps, boltzSamplingSteps, boltzNumSamples, boltzUsePotentials,
-        boltzMaxParallelSamples, boltzTargetGeometryMode, boltzMethod, protenixBonds, protenixConstraint, protenixModelWeights, protenixSeeds,
-        protenixNSample, protenixNStep, protenixNCycle, protenixUseMsa, savedProtenixUseTemplate, msaBackend, protenixTargetGeometryMode,
+        boltzMaxParallelSamples, boltzGpuCount, boltzTargetGeometryMode, boltzMethod, protenixBonds, protenixConstraint, protenixModelWeights, protenixSeeds,
+        protenixNSample, protenixNStep, protenixNCycle, protenixGpuCount, protenixUseMsa, savedProtenixUseTemplate, msaBackend, protenixTargetGeometryMode,
         msaProvider, msaPreset, neurosnapMsa, colabfoldMsa, msaCacheOnly, msaAllowEmptyFallback, colabfoldEndpointConfigurable,
         colabfoldApiHost, colabfoldApiMinInterval, colabfoldApiPollInterval,
         targetSource: targetModal.targetSource, targetSourcePath: targetModal.targetSourcePath, targetSourceChainId: targetModal.targetSourceChainId,
@@ -533,15 +496,10 @@ export function useStructurePredictionController({
         if (msaForceRefresh) setMsaForceRefresh(false);
     };
 
-    const structureDocumentationTopics = useMemo<ModelDocumentationTopic[]>(() => {
-        if (isBoltzCpLaunch) return ['fold_cp', 'boltz2'];
-        const topics: ModelDocumentationTopic[] = [];
-        if (usesBoltz) topics.push('boltz2');
-        if (usesProtenix) topics.push('protenix');
-        if (usesOpendde) topics.push('opendde');
-        if (usesEsmFold2) topics.push('esmfold2');
-        return topics.length > 0 ? topics : ['boltz2'];
-    }, [isBoltzCpLaunch, usesBoltz, usesProtenix, usesOpendde, usesEsmFold2]);
+    const structureDocumentationTopics = useMemo(
+        () => resolveStructureDocumentationTopics({ isBoltzCpLaunch, usesBoltz, usesProtenix, usesOpendde, usesEsmFold2 }),
+        [isBoltzCpLaunch, usesBoltz, usesProtenix, usesOpendde, usesEsmFold2],
+    );
 
     return {
         ...modelState,
@@ -557,7 +515,7 @@ export function useStructurePredictionController({
         proteinBatchTargets, resolvedSequenceBatchComponentId, replacementError, sequenceError, predictionMode,
         resolvedPredictorSelection, predictorOptions, selectedPredictorId, isBoltzApi, isBoltzCpLaunch, submitTarget,
         usesBoltz, usesFoldCp, usesProtenix, usesOpendde, usesEsmFold2, handleOpenddeSettingsChange, handleImportOpenDDEStructure, chemistryComponents, changeChemistryComponent, chemistryErrors,
-        boltzCpPlacementError, currentTemplateParams, workflowRequest,
+        boltzCpPlacementError, requestedGpuCount, currentTemplateParams, workflowRequest,
         msaCacheLoading, msaCacheError, msaCacheReady, msaCacheSummary,
         activeBatchTargetChainId, activeBatchTargetSequence, activeBatchTargetChain, handleApplyVariantsToBatch,
         chainDisplayItems, setChainDisplayLabel, resolvedChainLabels,

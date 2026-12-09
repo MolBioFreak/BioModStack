@@ -9,7 +9,7 @@ import {
     type OpenDDETfgConstraint,
 } from '../../components/openddeChemistry';
 import { hydrateColabfoldMsaSettings, hydrateMsaProvider, hydrateNeurosnapMsaSettings, type SavedMsaProvider } from '../../lib/msaPolicy';
-import { api, fetchModelById } from '../../lib/api';
+import { api, fetchModelById, isExecutionTargetPool } from '../../lib/api';
 import { normalizeMsaHubProviders } from '../../components/msaHubTypes';
 import {
     DEFAULT_STRUCTURE_MSA_PROVIDER,
@@ -31,6 +31,10 @@ import {
 import type { TargetGeometryMode } from './types';
 
 const normalizeProtenixModel = () => 'protenix-v2';
+const clampShardedGpuCount = (raw: unknown): number => {
+    const parsed = Number.parseInt(String(raw ?? 1), 10);
+    return Number.isFinite(parsed) ? Math.max(1, Math.min(16, parsed)) : 1;
+};
 
 export function useStructurePredictionModelState(initialValues?: Record<string, UntypedApiValue>) {
     const boltzModelQuery = useQuery({ queryKey: ['model', 'boltz2'], queryFn: () => fetchModelById('boltz2') });
@@ -47,7 +51,8 @@ export function useStructurePredictionModelState(initialValues?: Record<string, 
     });
     const initialBoltzCpSizeCp = Number.parseInt(String(initialValues?.size_cp ?? initialValues?.bcp_size_cp ?? 4), 10);
     const initialBoltzCpSeed = initialValues?.esmfold2_editor_settings ? initialValues?.bcp_seed : initialValues?.seed ?? initialValues?.bcp_seed;
-    const initialPlacementMatches = (initialValues?.execution_target_id ?? null) === (executionTargetId ?? null);
+    const isPoolTarget = isExecutionTargetPool(executionTargetId);
+    const initialPlacementMatches = !isPoolTarget && (initialValues?.execution_target_id ?? null) === (executionTargetId ?? null);
     const initialGpuPinningState = resolveInitialGpuPinningState(initialPlacementMatches ? initialValues : undefined);
 
     const [jobName, setJobName] = useState(initialValues?.name || initialValues?.job_name || 'structure_prediction');
@@ -93,6 +98,7 @@ export function useStructurePredictionModelState(initialValues?: Record<string, 
     const [boltzUsePotentials, setBoltzUsePotentials] = useState(initialValues?.boltz_use_potentials ?? false);
     const [boltzMethod, setBoltzMethod] = useState(initialValues?.boltz_method || '');
     const [boltzMaxParallelSamples, setBoltzMaxParallelSamples] = useState(initialValues?.boltz_max_parallel_samples ?? 1);
+    const [boltzGpuCount, setBoltzGpuCount] = useState(() => clampShardedGpuCount(initialValues?.boltz_gpu_count));
     const [boltzTargetGeometryMode, setBoltzTargetGeometryMode] = useState<TargetGeometryMode>(
         initialValues?.boltz_target_geometry_mode || (initialValues?.boltz_anchor_target ? 'conditioned' : 'flexible'),
     );
@@ -105,6 +111,7 @@ export function useStructurePredictionModelState(initialValues?: Record<string, 
     const [protenixNSample, setProtenixNSample] = useState(initialValues?.protenix_n_sample ?? 5);
     const [protenixNStep, setProtenixNStep] = useState(initialValues?.protenix_n_step ?? 200);
     const [protenixNCycle, setProtenixNCycle] = useState(initialValues?.protenix_n_cycle ?? 10);
+    const [protenixGpuCount, setProtenixGpuCount] = useState(() => clampShardedGpuCount(initialValues?.protenix_gpu_count));
     const savedProtenixUseTemplate: boolean | undefined = initialValues?.protenix_use_template;
     const [protenixUseMsa, setProtenixUseMsa] = useState(initialValues?.protenix_use_msa ?? true);
     const [protenixTargetGeometryMode, setProtenixTargetGeometryMode] = useState<TargetGeometryMode>(
@@ -156,15 +163,15 @@ export function useStructurePredictionModelState(initialValues?: Record<string, 
 
     return {
         conditioningMethods, frustratometerIntegration: frustratometerIntegrationQuery.data,
-        launchConfig, predictor, setPredictor, gpuOptions, executionTargetId, telemetryRefusal, refreshGpuTelemetry,
+        launchConfig, predictor, setPredictor, gpuOptions, executionTargetId, isPoolTarget, telemetryRefusal, refreshGpuTelemetry,
         jobName, setJobName, runFrustratometer, updateRunFrustratometer, frustratometerSettings, setFrustratometerSettings,
         pinnedGpus, setPinnedGpus, lockGpus, setLockGpus, clearGpuPinning, isPlacementStale,
         boltzUseMsa, setBoltzUseMsa, boltzRecyclingSteps, setBoltzRecyclingSteps, boltzSamplingSteps, setBoltzSamplingSteps,
         boltzNumSamples, setBoltzNumSamples, boltzUsePotentials, setBoltzUsePotentials, boltzMethod, setBoltzMethod,
-        boltzMaxParallelSamples, setBoltzMaxParallelSamples, boltzTargetGeometryMode, setBoltzTargetGeometryMode,
+        boltzMaxParallelSamples, setBoltzMaxParallelSamples, boltzGpuCount, setBoltzGpuCount, boltzTargetGeometryMode, setBoltzTargetGeometryMode,
         boltzSeed, setBoltzSeed, boltzConstraints, setBoltzConstraints, boltzProperties, setBoltzProperties,
         protenixModelWeights, setProtenixModelWeights, protenixSeeds, setProtenixSeeds, protenixNSample, setProtenixNSample,
-        protenixNStep, setProtenixNStep, protenixNCycle, setProtenixNCycle, savedProtenixUseTemplate,
+        protenixNStep, setProtenixNStep, protenixNCycle, setProtenixNCycle, protenixGpuCount, setProtenixGpuCount, savedProtenixUseTemplate,
         protenixUseMsa, setProtenixUseMsa, protenixTargetGeometryMode, setProtenixTargetGeometryMode,
         numParallelJobs, setNumParallelJobs, bcpCpTopology, setBcpCpTopology, bcpRequestedSizeCp, setBcpRequestedSizeCp,
         bcpOutputFormat, setBcpOutputFormat, bcpWriteFullPae, setBcpWriteFullPae, bcpSeed, setBcpSeed,

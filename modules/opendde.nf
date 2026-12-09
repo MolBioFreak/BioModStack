@@ -110,6 +110,8 @@ process OpenDDEPredict {
     def msa_cache_only_flag = resolveOpenDDEBool(params, 'msa_cache_only', false) ? '--cache-only' : ''
     def producerMetadataBase64 = groovy.json.JsonOutput.toJson(producer_meta).getBytes('UTF-8').encodeBase64().toString()
     def preparedSha = (params.get('opendde_prepared_msa_sha256', '') ?: '').toString()
+    def use_cf_cuda = (params.containsKey('use_colabfold_cuda') && (params.use_colabfold_cuda == true || params.use_colabfold_cuda == 'true') && ((cp_size ?: 1) as Integer) <= 1)
+    def cf_pub_flags = use_cf_cuda ? '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit 90e9d96421f9a1f404b6d632426c96536f898285 --runtime-backend colabfold_cuda --fp8-enabled true' : ''
 
     """
     #!/bin/bash
@@ -162,37 +164,59 @@ PY
         OPENDDE_INPUT_JSON="prepared_input.json"
     fi
 
-    echo "[OPENDDE] Running OpenDDE v2 structure prediction..."
-    python3 "${params.code_root}/scripts/run_opendde_inference.py" \\
-        --weights-dir /opendde_weights \\
-        --work-cache "\$PWD/.opendde_cache" \\
-        --checkpoint "${checkpoint}" \\
-        --input "\$OPENDDE_INPUT_JSON" \\
-        --out-dir predictions/ \\
-        --seeds "${seeds}" \\
-        --sample ${n_sample} \\
-        --step ${n_step} \\
-        --cycle ${n_cycle} \\
-        --dtype "${dtype}" \\
-        --use-msa ${use_msa} \\
-        --use-template ${use_template} \\
-        --use-rna-msa ${use_rna_msa} \\
-        --layernorm-type "${layernorm_type}" \\
-        --trimul-kernel "${trimul_kernel}" \\
-        --triatt-kernel "${triatt_kernel}" \\
-        --enable-cache ${enable_cache} \\
-        --enable-fusion ${enable_fusion} \\
-        --enable-tf32 ${enable_tf32} \\
-        --deterministic ${deterministic} \\
-        --need-atom-confidence ${need_atom_conf} \\
-        --use-tfg-guidance ${use_tfg} \\
-        ${tfg_rigid_flags} \\
-        --kernel-mode "${kernel_mode}" \\
-        --low-memory ${low_memory} \\
-        --numeric-mode "${numeric_mode}" \\
-        --cp-size ${cp_size} \\
-        --manifest-out opendde_run_manifest.json \\
-        2>&1 | tee opendde_predict.log
+    if [ "${use_cf_cuda}" = "true" ]; then
+        echo "[OPENDDE] Running OpenDDE v2 structure prediction via colabfold-cuda (cf-af3 single-GPU)..."
+        python3 "${params.code_root}/scripts/run_cf_opendde_adapter.py" \\
+            --cf-weights-dir /cf_weights \\
+            --ccd /opendde_weights/common/components.cif \\
+            --work-dir "\$PWD/.cf_opendde_work" \\
+            --checkpoint "${checkpoint}" \\
+            --input "\$OPENDDE_INPUT_JSON" \\
+            --out-dir predictions/ \\
+            --seeds "${seeds}" \\
+            --sample ${n_sample} \\
+            --step ${n_step} \\
+            --cycle ${n_cycle} \\
+            --dtype "${dtype}" \\
+            --use-msa ${use_msa} \\
+            --use-template ${use_template} \\
+            --use-rna-msa ${use_rna_msa} \\
+            --cp-size ${cp_size} \\
+            --manifest-out opendde_run_manifest.json \\
+            2>&1 | tee opendde_predict.log
+    else
+        echo "[OPENDDE] Running OpenDDE v2 structure prediction..."
+        python3 "${params.code_root}/scripts/run_opendde_inference.py" \\
+            --weights-dir /opendde_weights \\
+            --work-cache "\$PWD/.opendde_cache" \\
+            --checkpoint "${checkpoint}" \\
+            --input "\$OPENDDE_INPUT_JSON" \\
+            --out-dir predictions/ \\
+            --seeds "${seeds}" \\
+            --sample ${n_sample} \\
+            --step ${n_step} \\
+            --cycle ${n_cycle} \\
+            --dtype "${dtype}" \\
+            --use-msa ${use_msa} \\
+            --use-template ${use_template} \\
+            --use-rna-msa ${use_rna_msa} \\
+            --layernorm-type "${layernorm_type}" \\
+            --trimul-kernel "${trimul_kernel}" \\
+            --triatt-kernel "${triatt_kernel}" \\
+            --enable-cache ${enable_cache} \\
+            --enable-fusion ${enable_fusion} \\
+            --enable-tf32 ${enable_tf32} \\
+            --deterministic ${deterministic} \\
+            --need-atom-confidence ${need_atom_conf} \\
+            --use-tfg-guidance ${use_tfg} \\
+            ${tfg_rigid_flags} \\
+            --kernel-mode "${kernel_mode}" \\
+            --low-memory ${low_memory} \\
+            --numeric-mode "${numeric_mode}" \\
+            --cp-size ${cp_size} \\
+            --manifest-out opendde_run_manifest.json \\
+            2>&1 | tee opendde_predict.log
+    fi
 
     first_cif="\$(find predictions/ -type f -name '*.cif' | head -n 1 || true)"
     if [ -z "\$first_cif" ]; then
@@ -204,7 +228,11 @@ PY
     fi
 
     if [ "${need_atom_conf}" = "true" ]; then
-        first_full_data="\$(find predictions/ -type f -name '*full_data*.json' | head -n 1 || true)"
+        if [ "${use_cf_cuda}" = "true" ]; then
+            first_full_data="\$(find predictions/ -type f -name '*_confidences.json' | head -n 1 || true)"
+        else
+            first_full_data="\$(find predictions/ -type f -name '*full_data*.json' | head -n 1 || true)"
+        fi
         if [ -z "\$first_full_data" ]; then
             echo "[OPENDDE] ERROR: OpenDDE v2 returned without producing any full_data confidence JSON output" | tee -a opendde_predict.log
             exit 85
@@ -223,6 +251,7 @@ PY
         --publication-dir producer_publication \\
         --published-structure-root pdb_files/predictions \\
         --run-manifest opendde_run_manifest.json \\
+        ${cf_pub_flags} \\
         --output producer_candidates.json
     find predictions/ -type f \\( -name "*.cif" -o -name "*confidence*.json" \\) | head -20 || true
     """
@@ -335,6 +364,8 @@ process OpenDDEFromComplex {
     def msa_cache_only_flag = resolveOpenDDEBool(params, 'msa_cache_only', false) ? '--cache-only' : ''
     def producerSampleBase64 = input_sample.toString().getBytes('UTF-8').encodeBase64().toString()
     def preparedSha = (params.get('opendde_prepared_msa_sha256', '') ?: '').toString()
+    def use_cf_cuda = (params.containsKey('use_colabfold_cuda') && (params.use_colabfold_cuda == true || params.use_colabfold_cuda == 'true') && ((cp_size ?: 1) as Integer) <= 1)
+    def cf_pub_flags = use_cf_cuda ? '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit 90e9d96421f9a1f404b6d632426c96536f898285 --runtime-backend colabfold_cuda --fp8-enabled true' : ''
 
     """
     #!/bin/bash
@@ -376,37 +407,59 @@ process OpenDDEFromComplex {
         OPENDDE_INPUT_JSON="prepared_input.json"
     fi
 
-    echo "[OPENDDE-COMPLEX] Running OpenDDE v2 complex prediction..."
-    python3 "${params.code_root}/scripts/run_opendde_inference.py" \\
-        --weights-dir /opendde_weights \\
-        --work-cache "\$PWD/.opendde_cache" \\
-        --checkpoint "${checkpoint}" \\
-        --input "\$OPENDDE_INPUT_JSON" \\
-        --out-dir predictions/ \\
-        --seeds "${seeds}" \\
-        --sample ${n_sample} \\
-        --step ${n_step} \\
-        --cycle ${n_cycle} \\
-        --dtype "${dtype}" \\
-        --use-msa ${use_msa} \\
-        --use-template ${use_template} \\
-        --use-rna-msa ${use_rna_msa} \\
-        --layernorm-type "${layernorm_type}" \\
-        --trimul-kernel "${trimul_kernel}" \\
-        --triatt-kernel "${triatt_kernel}" \\
-        --enable-cache ${enable_cache} \\
-        --enable-fusion ${enable_fusion} \\
-        --enable-tf32 ${enable_tf32} \\
-        --deterministic ${deterministic} \\
-        --need-atom-confidence ${need_atom_conf} \\
-        --use-tfg-guidance ${use_tfg} \\
-        ${tfg_rigid_flags} \\
-        --kernel-mode "${kernel_mode}" \\
-        --low-memory ${low_memory} \\
-        --numeric-mode "${numeric_mode}" \\
-        --cp-size ${cp_size} \\
-        --manifest-out opendde_run_manifest.json \\
-        2>&1 | tee opendde_complex.log
+    if [ "${use_cf_cuda}" = "true" ]; then
+        echo "[OPENDDE-COMPLEX] Running OpenDDE v2 complex prediction via colabfold-cuda (cf-af3 single-GPU)..."
+        python3 "${params.code_root}/scripts/run_cf_opendde_adapter.py" \\
+            --cf-weights-dir /cf_weights \\
+            --ccd /opendde_weights/common/components.cif \\
+            --work-dir "\$PWD/.cf_opendde_work" \\
+            --checkpoint "${checkpoint}" \\
+            --input "\$OPENDDE_INPUT_JSON" \\
+            --out-dir predictions/ \\
+            --seeds "${seeds}" \\
+            --sample ${n_sample} \\
+            --step ${n_step} \\
+            --cycle ${n_cycle} \\
+            --dtype "${dtype}" \\
+            --use-msa ${use_msa} \\
+            --use-template ${use_template} \\
+            --use-rna-msa ${use_rna_msa} \\
+            --cp-size ${cp_size} \\
+            --manifest-out opendde_run_manifest.json \\
+            2>&1 | tee opendde_complex.log
+    else
+        echo "[OPENDDE-COMPLEX] Running OpenDDE v2 complex prediction..."
+        python3 "${params.code_root}/scripts/run_opendde_inference.py" \\
+            --weights-dir /opendde_weights \\
+            --work-cache "\$PWD/.opendde_cache" \\
+            --checkpoint "${checkpoint}" \\
+            --input "\$OPENDDE_INPUT_JSON" \\
+            --out-dir predictions/ \\
+            --seeds "${seeds}" \\
+            --sample ${n_sample} \\
+            --step ${n_step} \\
+            --cycle ${n_cycle} \\
+            --dtype "${dtype}" \\
+            --use-msa ${use_msa} \\
+            --use-template ${use_template} \\
+            --use-rna-msa ${use_rna_msa} \\
+            --layernorm-type "${layernorm_type}" \\
+            --trimul-kernel "${trimul_kernel}" \\
+            --triatt-kernel "${triatt_kernel}" \\
+            --enable-cache ${enable_cache} \\
+            --enable-fusion ${enable_fusion} \\
+            --enable-tf32 ${enable_tf32} \\
+            --deterministic ${deterministic} \\
+            --need-atom-confidence ${need_atom_conf} \\
+            --use-tfg-guidance ${use_tfg} \\
+            ${tfg_rigid_flags} \\
+            --kernel-mode "${kernel_mode}" \\
+            --low-memory ${low_memory} \\
+            --numeric-mode "${numeric_mode}" \\
+            --cp-size ${cp_size} \\
+            --manifest-out opendde_run_manifest.json \\
+            2>&1 | tee opendde_complex.log
+    fi
 
     first_cif="\$(find predictions/ -type f -name '*.cif' | head -n 1 || true)"
     if [ -z "\$first_cif" ]; then
@@ -418,7 +471,11 @@ process OpenDDEFromComplex {
     fi
 
     if [ "${need_atom_conf}" = "true" ]; then
-        first_full_data="\$(find predictions/ -type f -name '*full_data*.json' | head -n 1 || true)"
+        if [ "${use_cf_cuda}" = "true" ]; then
+            first_full_data="\$(find predictions/ -type f -name '*_confidences.json' | head -n 1 || true)"
+        else
+            first_full_data="\$(find predictions/ -type f -name '*full_data*.json' | head -n 1 || true)"
+        fi
         if [ -z "\$first_full_data" ]; then
             echo "[OPENDDE-COMPLEX] ERROR: OpenDDE v2 returned without producing any full_data confidence JSON output" | tee -a opendde_complex.log
             exit 85
@@ -437,6 +494,7 @@ process OpenDDEFromComplex {
         --publication-dir producer_publication \\
         --published-structure-root '${params.containsKey('plr_validator_suite_active') && params.plr_validator_suite_active == true ? 'validation/opendde_v2/' + input_sample.candidate_id : 'pdb_files/predictions'}' \\
         --run-manifest opendde_run_manifest.json \\
+        ${cf_pub_flags} \\
         --output producer_candidates.json
     find predictions/ -type f \\( -name "*.cif" -o -name "*confidence*.json" \\) | head -20 || true
     """

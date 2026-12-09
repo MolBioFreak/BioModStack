@@ -5,6 +5,9 @@ export interface QueueGpuDisplayInput {
     displayGpuIds?: number[] | null;
     pinnedGpu?: number | null;
     assignedGpu?: number | null;
+    assignedGpus?: number[] | null;
+    requestedGpuCount?: number | null;
+    isPinned?: boolean;
     gpuCatalog?: GpuCatalogLike;
 }
 
@@ -44,26 +47,38 @@ export const resolveQueueGpuDisplay = ({
     displayGpuIds,
     pinnedGpu,
     assignedGpu,
+    assignedGpus,
+    requestedGpuCount,
+    isPinned,
     gpuCatalog,
 }: QueueGpuDisplayInput): QueueGpuDisplayState => {
     const normalizedDisplayGpuIds = normalizeGpuIds(displayGpuIds);
+    const normalizedAssignedGpus = normalizeGpuIds(assignedGpus);
+    const hasPinnedScalar = Number.isInteger(pinnedGpu) && Number(pinnedGpu) >= 0;
+    const hasAssignedScalar = Number.isInteger(assignedGpu) && Number(assignedGpu) >= 0;
     const gpuIds = normalizedDisplayGpuIds.length > 0
         ? normalizedDisplayGpuIds
-        : Number.isInteger(pinnedGpu)
-            ? [Number(pinnedGpu)]
-            : Number.isInteger(assignedGpu)
-                ? [Number(assignedGpu)]
-                : [];
+        : normalizedAssignedGpus.length > 0
+            ? normalizedAssignedGpus
+            : hasPinnedScalar
+                ? [Number(pinnedGpu)]
+                : hasAssignedScalar
+                    ? [Number(assignedGpu)]
+                    : [];
 
-    const pinned = gpuIds.length > 1 || Number.isInteger(pinnedGpu);
+    const autoAssignedMulti = normalizedAssignedGpus.length > 1 && !hasPinnedScalar && isPinned !== true;
+    const pinned = isPinned !== undefined
+        ? isPinned
+        : (!autoAssignedMulti && (gpuIds.length > 1 || hasPinnedScalar));
+    const reqCount = Number.isInteger(requestedGpuCount) && Number(requestedGpuCount) > 1 ? Number(requestedGpuCount) : 1;
     if (gpuIds.length === 0) {
         return {
             gpuIds,
-            isMultiGpu: false,
+            isMultiGpu: reqCount > 1,
             pinned,
-            badgeText: 'Auto',
+            badgeText: reqCount > 1 ? `Auto · ${reqCount} GPUs` : 'Auto',
             detailText: null,
-            title: null,
+            title: reqCount > 1 ? `Auto-assign ${reqCount} GPUs` : null,
         };
     }
 

@@ -92,10 +92,14 @@ const DEFAULT_PROTENIX_RUNTIME_SETTINGS: Pick<
     QualitySettings,
     | 'protenix_auto_oom_retry'
     | 'protenix_oom_retry_attempts'
+    | 'protenix_gpu_count'
+    | 'boltz_gpu_count'
     | 'colabfold_api_host'
 > = {
     protenix_auto_oom_retry: false,
     protenix_oom_retry_attempts: 2,
+    protenix_gpu_count: 1,
+    boltz_gpu_count: 1,
     colabfold_api_host: 'https://api.colabfold.com',
 };
 

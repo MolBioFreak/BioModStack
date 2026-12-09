@@ -22,7 +22,7 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
 
     return (
         <div className="bg-slate-800/30 border border-slate-700 rounded-xl p-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
-            <ExecutionTargetPicker workflowRequest={ctrl.workflowRequest} />
+            <ExecutionTargetPicker workflowRequest={ctrl.workflowRequest} requiredGpus={ctrl.requestedGpuCount} />
             {ctrl.continuationChains && (
                 <ContinuationVerificationSection
                     continuationChains={ctrl.continuationChains}
@@ -55,6 +55,8 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
                     setLockGpus={ctrl.setLockGpus}
                     boltzCpPlacementError={ctrl.boltzCpPlacementError}
                     isBoltzCpLaunch={ctrl.isBoltzCpLaunch}
+                    isPoolTarget={ctrl.isPoolTarget}
+                    requestedGpuCount={ctrl.requestedGpuCount}
                     refreshGpuTelemetry={ctrl.refreshGpuTelemetry}
                     launchConfig={ctrl.launchConfig}
                     predictorOptions={ctrl.predictorOptions}
@@ -177,6 +179,8 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
                         setBoltzNumSamples={ctrl.setBoltzNumSamples}
                         boltzMaxParallelSamples={ctrl.boltzMaxParallelSamples}
                         setBoltzMaxParallelSamples={ctrl.setBoltzMaxParallelSamples}
+                        boltzGpuCount={ctrl.boltzGpuCount}
+                        setBoltzGpuCount={ctrl.setBoltzGpuCount}
                         boltzMethod={ctrl.boltzMethod}
                         setBoltzMethod={ctrl.setBoltzMethod}
                         conditioningMethods={ctrl.conditioningMethods}
@@ -208,6 +212,8 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
                         setProtenixNStep={ctrl.setProtenixNStep}
                         protenixNCycle={ctrl.protenixNCycle}
                         setProtenixNCycle={ctrl.setProtenixNCycle}
+                        protenixGpuCount={ctrl.protenixGpuCount}
+                        setProtenixGpuCount={ctrl.setProtenixGpuCount}
                     />
                 )}
 

@@ -52,6 +52,7 @@ export interface StructureReorchestrateSettings {
         numSamples: number;
         maxParallelSamples: number;
         usePotentials: boolean;
+        gpuCount: number;
     };
     boltzCp: {
         enabled: boolean;
@@ -71,6 +72,7 @@ export interface StructureReorchestrateSettings {
         nSample: number;
         nStep: number;
         nCycle: number;
+        gpuCount: number;
     };
     opendde: OpenDDESettings;
 }
@@ -94,6 +96,7 @@ const DEFAULTS: StructureReorchestrateSettings = {
         numSamples: 1,
         maxParallelSamples: 1,
         usePotentials: false,
+        gpuCount: 1,
     },
     boltzCp: {
         enabled: false,
@@ -112,6 +115,7 @@ const DEFAULTS: StructureReorchestrateSettings = {
         nSample: 5,
         nStep: 200,
         nCycle: 10,
+        gpuCount: 1,
     },
     opendde: hydrateOpenDDESettings(),
 };
@@ -160,7 +164,7 @@ const normalizeBoltzCpSizeCp = (params: Record<string, unknown>): number => {
     return 4;
 };
 
-const normalizeProtenixModel = (_model?: string): string => 'protenix-v2';
+const normalizeProtenixModel = (): string => 'protenix-v2';
 
 const hasPredictorHints = (params: Record<string, unknown>, predictor: StructurePredictor): boolean => {
     if (predictor === 'boltz') {
@@ -171,6 +175,7 @@ const hasPredictorHints = (params: Record<string, unknown>, predictor: Structure
             'boltz_num_samples',
             'boltz_max_parallel_samples',
             'boltz_use_potentials',
+            'boltz_gpu_count',
         ].some((key) => key in params);
     }
     if (predictor === 'opendde') {
@@ -193,6 +198,7 @@ const hasPredictorHints = (params: Record<string, unknown>, predictor: Structure
         'protenix_n_sample',
         'protenix_n_step',
         'protenix_n_cycle',
+        'protenix_gpu_count',
     ].some((key) => key in params);
 };
 
@@ -254,7 +260,7 @@ const resolvePredictors = (job: StructureRetryJob): StructurePredictor[] => {
     if (isBoltzCpLaunch(job)) {
         hinted.add('fold_cp');
     }
-    if (validator.includes('esmfold2') || modelId.includes('esmfold2')) {
+    if (validator.includes('esmfold2') || modelId.includes('esmfold2') || 'esmfold2_gpu_count' in params) {
         hinted.add('esmfold2');
     }
 
@@ -296,6 +302,7 @@ export const deriveStructureReorchestrateSettings = (job: StructureRetryJob): St
             numSamples: toInteger(params.boltz_num_samples, DEFAULTS.boltz.numSamples),
             maxParallelSamples: toInteger(params.boltz_max_parallel_samples, DEFAULTS.boltz.maxParallelSamples),
             usePotentials: toBoolean(params.boltz_use_potentials, DEFAULTS.boltz.usePotentials),
+            gpuCount: Math.min(16, toInteger(params.boltz_gpu_count, DEFAULTS.boltz.gpuCount)),
         },
         boltzCp: {
             enabled: boltzCpEnabled,
@@ -310,11 +317,12 @@ export const deriveStructureReorchestrateSettings = (job: StructureRetryJob): St
 
         protenix: {
             useMsa: toBoolean(params.protenix_use_msa, DEFAULTS.protenix.useMsa),
-            modelWeights: normalizeProtenixModel(typeof params.protenix_model_weights === 'string' ? params.protenix_model_weights : undefined),
+            modelWeights: normalizeProtenixModel(),
             seeds: typeof params.protenix_seeds === 'string' && params.protenix_seeds.trim() ? params.protenix_seeds : DEFAULTS.protenix.seeds,
             nSample: toInteger(params.protenix_n_sample, DEFAULTS.protenix.nSample),
             nStep: toInteger(params.protenix_n_step, DEFAULTS.protenix.nStep),
             nCycle: toInteger(params.protenix_n_cycle, DEFAULTS.protenix.nCycle),
+            gpuCount: Math.min(16, toInteger(params.protenix_gpu_count, DEFAULTS.protenix.gpuCount)),
         },
         opendde: hydrateOpenDDESettings(params),
     };
@@ -374,6 +382,9 @@ export const buildStructureReorchestrateOverrides = (
         maybeSet('boltz_num_samples', next.boltz.numSamples, previous.boltz.numSamples);
         maybeSet('boltz_max_parallel_samples', next.boltz.maxParallelSamples, previous.boltz.maxParallelSamples);
         maybeSet('boltz_use_potentials', next.boltz.usePotentials, previous.boltz.usePotentials);
+        if (next.predictors.includes('boltz') && !next.boltzCp.enabled) {
+            maybeSet('boltz_gpu_count', Math.max(1, Math.min(16, next.boltz.gpuCount)), previous.boltz.gpuCount);
+        }
     }
 
     if (next.boltzCp.enabled) {
@@ -450,6 +461,7 @@ export const buildStructureReorchestrateOverrides = (
         maybeSet('protenix_n_sample', next.protenix.nSample, previous.protenix.nSample);
         maybeSet('protenix_n_step', next.protenix.nStep, previous.protenix.nStep);
         maybeSet('protenix_n_cycle', next.protenix.nCycle, previous.protenix.nCycle);
+        maybeSet('protenix_gpu_count', Math.max(1, Math.min(16, next.protenix.gpuCount)), previous.protenix.gpuCount);
     }
 
     if (next.predictors.includes('opendde')) {
@@ -474,4 +486,16 @@ export const buildStructureReorchestrateOverrides = (
     }
 
     return overrides;
+};
+
+export const resolveReorchestrateRequiredGpus = (settings: StructureReorchestrateSettings): number => {
+    if (settings.boltzCp.enabled) {
+        return Math.max(1, Math.min(16, settings.boltzCp.sizeCp || 1));
+    }
+    let count = 1;
+    if (settings.predictors.includes('boltz')) count = Math.max(count, Math.min(16, settings.boltz.gpuCount || 1));
+    if (settings.predictors.includes('protenix')) count = Math.max(count, Math.min(16, settings.protenix.gpuCount || 1));
+    if (settings.predictors.includes('esmfold2')) count = Math.max(count, Math.min(16, settings.esmfold2.esmfold2_gpu_count || 1));
+    if (settings.predictors.includes('opendde')) count = Math.max(count, Math.min(8, settings.opendde.opendde_cp_size || 1));
+    return count;
 };

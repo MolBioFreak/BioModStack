@@ -140,6 +140,8 @@ interface BoltzSettingsPanelProps {
     setBoltzNumSamples: (v: number) => void;
     boltzMaxParallelSamples: number;
     setBoltzMaxParallelSamples: (v: number) => void;
+    boltzGpuCount?: number;
+    setBoltzGpuCount?: (v: number) => void;
     boltzMethod: string;
     setBoltzMethod: (v: string) => void;
     conditioningMethods: string[];
@@ -173,6 +175,8 @@ export function BoltzSettingsPanel({
     setBoltzNumSamples,
     boltzMaxParallelSamples,
     setBoltzMaxParallelSamples,
+    boltzGpuCount = 1,
+    setBoltzGpuCount,
     boltzMethod,
     setBoltzMethod,
     conditioningMethods,
@@ -385,18 +389,34 @@ export function BoltzSettingsPanel({
             </div>
 
             {!isBoltzCpLaunch && (
-                <div>
-                    <label className="text-xs text-slate-400 block mb-1">Conditioning Method</label>
-                    <select
-                        value={boltzMethod}
-                        onChange={(e) => setBoltzMethod(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-white text-sm"
-                    >
-                        <option value="">None (Standard Folding)</option>
-                        {Array.from(new Set([...conditioningMethods, boltzMethod])).filter(Boolean).map((method) => (
-                            <option key={method} value={method}>{method}</option>
-                        ))}
-                    </select>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                        <label className="text-xs text-slate-400 block mb-1">Conditioning Method</label>
+                        <select
+                            value={boltzMethod}
+                            onChange={(e) => setBoltzMethod(e.target.value)}
+                            className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1.5 text-white text-sm"
+                        >
+                            <option value="">None (Standard Folding)</option>
+                            {Array.from(new Set([...conditioningMethods, boltzMethod])).filter(Boolean).map((method) => (
+                                <option key={method} value={method}>{method}</option>
+                            ))}
+                        </select>
+                    </div>
+                    <div>
+                        <label className="text-xs text-content-muted block mb-1">GPUs (Sharded)</label>
+                        <input
+                            type="number"
+                            aria-label="Boltz-2 GPUs (Sharded)"
+                            value={boltzGpuCount}
+                            onChange={(e) => setBoltzGpuCount?.(Math.max(1, Math.min(16, Number.parseInt(e.target.value, 10) || 1)))}
+                            min={1}
+                            max={16}
+                            step={1}
+                            className="w-full bg-surface border border-border-primary rounded px-2 py-1.5 text-content-primary text-sm"
+                        />
+                        <p className="mt-1 text-[11px] leading-snug text-content-muted">Single-host multi-GPU sharding via colabfold-cuda (1–16).</p>
+                    </div>
                 </div>
             )}
         </div>

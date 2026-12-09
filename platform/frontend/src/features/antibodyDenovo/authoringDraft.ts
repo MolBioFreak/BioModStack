@@ -140,11 +140,9 @@ export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, 
     const openddeDistanceConstraint = sanitizeOpenDDEDistanceConstraint(input.qualitySettings.opendde_distance_constraint);
     const openddeTfgConstraint = sanitizeOpenDDETfgConstraint(input.qualitySettings.opendde_tfg_constraint);
     const openddeTfgRigid = normalizeOpenDDETfgRigid(input.qualitySettings.opendde_tfg_rigid);
-    const {
-        binder_round: _retainedBinderRound,
-        binder_round_drafts: _retainedBinderRoundDrafts,
-        ...retainedWithoutLegacyRound
-    } = input.retainedDraft;
+    const retainedWithoutLegacyRound: Record<string, UntypedApiValue> = { ...input.retainedDraft };
+    delete retainedWithoutLegacyRound.binder_round;
+    delete retainedWithoutLegacyRound.binder_round_drafts;
     return ({
     ...(!input.isRefinementMode && !input.legacyBinderRoundMode ? retainedWithoutLegacyRound : input.retainedDraft),
     ...(!input.isRefinementMode
@@ -224,6 +222,8 @@ export const buildAuthoringDraft = (input: AuthoringDraftInput): Record<string, 
     protenix_enable_fusion: input.qualitySettings.protenix_enable_fusion,
     boltz_anchor_target: input.qualitySettings.boltz_anchor_target,
     boltz_anchor_strict: input.qualitySettings.boltz_anchor_strict,
+    boltz_gpu_count: input.qualitySettings.boltz_gpu_count ?? 1,
+    protenix_gpu_count: input.qualitySettings.protenix_gpu_count ?? 1,
     protenix_auto_oom_retry: input.qualitySettings.protenix_auto_oom_retry,
     protenix_oom_retry_attempts: input.qualitySettings.protenix_oom_retry_attempts,
     // OpenDDE v2 structure validation settings (v2-only)

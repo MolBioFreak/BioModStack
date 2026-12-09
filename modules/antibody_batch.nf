@@ -6,7 +6,7 @@ def shellQuote(value) {
 process BatchBoltzValidation {
     label 'Boltz'
     label 'gpu'
-    container "${params.container_dir}/boltz2.sif"
+    container { params.use_colabfold_cuda ? (params.colabfold_cuda_container_path ?: "${params.container_dir}/colabfold_cuda.sif") : "${params.container_dir}/boltz2.sif" }
 
     // Stage raw Boltz artifacts; alignment runs in the dedicated PyRosetta container below.
     publishDir "${params.out_dir}/run/boltz", mode: 'copy', pattern: "*.log"
@@ -192,7 +192,7 @@ process AlignBoltzValidation {
 process BatchProtenixValidation {
     label 'Protenix'
     label 'gpu'
-    container { params.protenix_container_path ?: "${params.container_dir}/protenix.sif" }
+    container { params.use_colabfold_cuda ? (params.colabfold_cuda_container_path ?: "${params.container_dir}/colabfold_cuda.sif") : (params.protenix_container_path ?: "${params.container_dir}/protenix.sif") }
 
     publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/*.pdb"
     publishDir "${params.out_dir}/pdb_files", mode: 'copy', pattern: "predictions/*.cif"
@@ -437,7 +437,7 @@ PY
 
 process BatchESMFold2Validation {
     label 'ESMFold2'
-    container "${params.container_dir}/esmfold2.sif"
+    container { params.use_colabfold_cuda ? (params.colabfold_cuda_container_path ?: "${params.container_dir}/colabfold_cuda.sif") : "${params.container_dir}/esmfold2.sif" }
     publishDir "${params.out_dir}/structure_validation/esmfold2", mode: 'copy', overwrite: true
 
     input:

@@ -215,7 +215,67 @@ def align_structures(args):
         else:
             logger.warning(f"Confidence JSON not found for {boltz_path.name}: expected {src_json}")
 
-        if design_type == 'binder':
+        is_cf_boltz2 = data.get("dialect") == "colabfold_cuda_boltz2_v1"
+        src_cf_conf = boltz_path.parent / f"{boltz_path.stem}_confidences.json"
+        if not is_cf_boltz2 and not src_pae.exists() and src_cf_conf.exists():
+            is_cf_boltz2 = True
+
+        def _opt_round(val, digits):
+            if val is None or isinstance(val, bool):
+                return None
+            return round(float(val), digits)
+
+        if is_cf_boltz2:
+            raw_plddt = data.get("complex_plddt")
+            if raw_plddt is None and data.get("mean_plddt") is not None:
+                raw_plddt = float(data["mean_plddt"]) / 100.0
+            if design_type == 'binder':
+                out_json = {
+                    "fold_id": fold_id,
+                    "seq_id": seq_id,
+                    "description": boltz_path.name,
+                    "dialect": "colabfold_cuda_boltz2_v1",
+                    "validation_geometry_mode": geometry_mode,
+                    "target_anchor_enabled": geometry_mode in {"conditioned", "frozen"},
+                    "target_anchor_strict": strict_target_rmsd is not None,
+                    "target_replaced_from_reference": geometry_mode == "frozen",
+                    "boltz_overall_rmsd": round(rmsd_data.get("boltz_overall_rmsd", 0), 2),
+                    "boltz_target_rmsd": round(rmsd_data.get("boltz_target_rmsd", 0), 2),
+                    "boltz_binder_rmsd": round(rmsd_data.get("boltz_binder_rmsd", 0), 2),
+                    "raw_target_rmsd": round(rmsd_data.get("raw_target_rmsd", 0), 2),
+                    "final_target_rmsd": round(rmsd_data.get("final_target_rmsd", 0), 2),
+                    "boltz_conf_score": None,
+                    "boltz_ptm": _opt_round(data.get("ptm"), 3),
+                    "boltz_ptm_interface": _opt_round(data.get("iptm"), 3),
+                    "boltz_plddt": _opt_round(raw_plddt, 3),
+                    "boltz_plddt_interface": None,
+                    "boltz_pde": None,
+                    "boltz_pde_interface": None,
+                    "unavailable_metrics": [
+                        "complex_pde", "complex_ipde", "complex_iplddt",
+                        "ligand_iptm", "protein_iptm", "confidence_score",
+                    ],
+                }
+            else:
+                out_json = {
+                    "fold_id": fold_id,
+                    "seq_id": seq_id,
+                    "description": boltz_path.name,
+                    "dialect": "colabfold_cuda_boltz2_v1",
+                    "validation_geometry_mode": geometry_mode,
+                    "target_anchor_enabled": geometry_mode in {"conditioned", "frozen"},
+                    "target_anchor_strict": strict_target_rmsd is not None,
+                    "boltz_overall_rmsd": round(rmsd_data.get("boltz_overall_rmsd", 0), 2),
+                    "boltz_conf_score": None,
+                    "boltz_ptm": _opt_round(data.get("ptm"), 3),
+                    "boltz_plddt": _opt_round(raw_plddt, 3),
+                    "boltz_pde": None,
+                    "unavailable_metrics": [
+                        "complex_pde", "complex_ipde", "complex_iplddt",
+                        "ligand_iptm", "protein_iptm", "confidence_score",
+                    ],
+                }
+        elif design_type == 'binder':
             out_json = {
                 "fold_id": fold_id,
                 "seq_id": seq_id,
@@ -255,13 +315,25 @@ def align_structures(args):
         if 'bms_native_source' in data:
             out_json['bms_native_source'] = data['bms_native_source']
 
-        if not src_pae.exists():
-            raise FileNotFoundError(f"Boltz PAE NPZ not found for {boltz_path.name}: expected {src_pae}")
-        copied_pae = copy_optional_file(src_pae, dst_pae)
-        if not copied_pae:
-            raise FileNotFoundError(f"Boltz PAE NPZ could not be copied for {boltz_path.name}: {src_pae}")
-        out_json['aligned_error_artifact'] = dst_pae.name
-        out_json['aligned_error_format'] = 'boltz_pae_npz'
+        if is_cf_boltz2:
+            if not src_cf_conf.exists():
+                raise FileNotFoundError(
+                    f"colabfold-cuda Boltz-2 confidences JSON not found for {boltz_path.name}: expected {src_cf_conf}"
+                )
+            dst_cf_conf = dst_json.parent / "aligned_error" / src_cf_conf.name
+            if not copy_optional_file(src_cf_conf, dst_cf_conf):
+                raise FileNotFoundError(f"colabfold-cuda Boltz-2 confidences JSON could not be copied: {src_cf_conf}")
+            out_json['aligned_error_artifact'] = f"aligned_error/{dst_cf_conf.name}"
+            out_json['aligned_error_format'] = 'confidence_json'
+            out_json['aligned_error_key'] = 'pae'
+        else:
+            if not src_pae.exists():
+                raise FileNotFoundError(f"Boltz PAE NPZ not found for {boltz_path.name}: expected {src_pae}")
+            copied_pae = copy_optional_file(src_pae, dst_pae)
+            if not copied_pae:
+                raise FileNotFoundError(f"Boltz PAE NPZ could not be copied for {boltz_path.name}: {src_pae}")
+            out_json['aligned_error_artifact'] = dst_pae.name
+            out_json['aligned_error_format'] = 'boltz_pae_npz'
 
         with open(dst_json, 'w') as f:
             json.dump(out_json, f, indent=2)

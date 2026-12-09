@@ -3312,6 +3312,31 @@ async def launch_nextflow_job(
             )
 
         try:
+            from paths import get_container_dir, get_weights_root
+            from services.colabfold_cuda_policy import (
+                resolve_colabfold_cuda_container,
+                should_use_colabfold_cuda,
+            )
+            if launch_params.get('use_colabfold_cuda') is not False:
+                _cf_ok, _cf_reasons = should_use_colabfold_cuda(
+                    model_id,
+                    launch_params,
+                    mode=mode,
+                    container_root=get_container_dir(),
+                    weights_root=get_weights_root(),
+                    require_installed=True,
+                )
+                if _cf_ok:
+                    _cf_sif = resolve_colabfold_cuda_container(get_container_dir())
+                    launch_params = {
+                        **launch_params,
+                        'use_colabfold_cuda': True,
+                        'colabfold_cuda_container_path': str(_cf_sif),
+                        'colabfold_cuda_weights': str(Path(get_weights_root()) / 'colabfold_cuda'),
+                    }
+                    logger.info('[COLABFOLD-CUDA] Job %s (%s) routed to untouched colabfold_cuda.sif fast path', job_id, model_id)
+                elif _cf_reasons and not any(r.startswith('model_not_in_colabfold_cuda_scope:') for r in _cf_reasons):
+                    logger.info('[COLABFOLD-CUDA] Job %s (%s) falling back to PyTorch SIF: %s', job_id, model_id, ', '.join(_cf_reasons))
             # Native input construction precedes MSA preparation. Reuse this
             # exact invocation afterwards; complex/batch science is not rebuilt
             # by a separate controller parser or compiled twice.
@@ -3491,15 +3516,21 @@ async def launch_nextflow_job(
                             stale_log_message="Skipped stale Nextflow Java preflight failure publication for job %s",
                         )
                 return
-            gpu_id_str = None
-            if gpu_id is not None:
+            from services.sharded_gpu_policy import normalize_gpu_id_list, resolve_assigned_gpu_ids
+            assigned_gpu_ids = normalize_gpu_id_list(launch_params.get("gpu_ids")) or resolve_assigned_gpu_ids(job)
+            if not assigned_gpu_ids and gpu_id is not None:
                 try:
-                    gpu_id_str = str(int(gpu_id))
+                    assigned_gpu_ids = [int(gpu_id)]
                 except (TypeError, ValueError):
-                    gpu_id_str = None
+                    assigned_gpu_ids = []
+            gpu_id_str = ",".join(str(g) for g in assigned_gpu_ids) if assigned_gpu_ids else None
             if gpu_id_str is not None:
                 env["CUDA_VISIBLE_DEVICES"] = gpu_id_str
-                logger.info(f"[GPU] Job {job_id} pinned to GPU {gpu_id_str} via CUDA_VISIBLE_DEVICES")
+                if len(assigned_gpu_ids) > 1:
+                    env["BMS_ASSIGNED_GPU_IDS"] = gpu_id_str
+                    env.setdefault("NCCL_ASYNC_ERROR_HANDLING", "1")
+                    env.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+                logger.info(f"[GPU] Job {job_id} pinned to GPU(s) {gpu_id_str} via CUDA_VISIBLE_DEVICES")
             else:
                 env.pop("CUDA_VISIBLE_DEVICES", None)
                 logger.info(f"[GPU] Job {job_id} has no scheduler GPU assignment; CUDA visibility cleared")
@@ -4551,7 +4582,8 @@ def _bind_prepared_protenix_plan(invocation, supplied):
     manifest = json.loads(raw)
     system_keys = {'msa_cache_dir', 'msa_local_db', 'protenix_container_path',
         'protenix_model_dir', 'protenix_download_cache_dir',
-        'protenix_prepared_msa_dir', 'protenix_prepared_msa_sha256'}
+        'protenix_prepared_msa_dir', 'protenix_prepared_msa_sha256',
+        'protenix_gpu_count', 'colabfold_cuda_container_path', 'colabfold_cuda_weights'}
     settings = apply_msa_policy('protenix', {key: value for key, value in native.items()
         if key.startswith(('msa_', 'protenix_', 'colabfold_')) and key not in system_keys})
     if manifest.get('settings') != settings:
@@ -5281,9 +5313,11 @@ def _compile_conformational_mapping_invocation(
         raise ValueError("cm_request_path is required")
     msa_params = canonical_msa_params(cm_request)
     unknown = sorted(set(params) - {
-        "cm_request_path", "gpu_id", "resume_work_dir", "run_frustratometer",
+        "cm_request_path", "gpu_id", "gpu_ids", "protenix_gpu_count",
+        "resume_work_dir", "run_frustratometer",
         "pytorch_frustratometer_container_path",
         "bioemu2_container_path", "bioemu2_weights",
+        "use_colabfold_cuda", "colabfold_cuda_container_path", "colabfold_cuda_weights",
         *msa_params,
     })
     if unknown:
@@ -7307,6 +7341,13 @@ def compile_nextflow_invocation(
         'opendde_tfg_rigid': 'opendde_tfg_rigid',
         'opendde_need_atom_confidence': 'opendde_need_atom_confidence',
         'opendde_cp_size': 'opendde_cp_size',
+        'protenix_gpu_count': 'protenix_gpu_count',
+        'boltz_gpu_count': 'boltz_gpu_count',
+        'esmfold2_gpu_count': 'esmfold2_gpu_count',
+        'gpu_ids': 'gpu_ids',
+        'use_colabfold_cuda': 'use_colabfold_cuda',
+        'colabfold_cuda_container_path': 'colabfold_cuda_container_path',
+        'colabfold_cuda_weights': 'colabfold_cuda_weights',
         'opendde_weights': 'opendde_weights',
         'opendde_container_path': 'opendde_container_path',
         'opendde_complex_components_file': 'opendde_complex_components_file',

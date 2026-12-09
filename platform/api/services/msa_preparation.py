@@ -81,7 +81,9 @@ def prepare_remote_protenix_inputs(params: dict, destination: Path) -> dict:
         input_json = scratch / 'input.json'
         input_json.write_text(json.dumps(payload))
         system_keys = {'msa_cache_dir', 'msa_local_db', 'protenix_container_path',
-                       'protenix_model_dir', 'protenix_download_cache_dir'}
+                       'protenix_model_dir', 'protenix_download_cache_dir',
+                       'protenix_gpu_count', 'boltz_gpu_count', 'esmfold2_gpu_count',
+                       'colabfold_cuda_container_path', 'colabfold_cuda_weights'}
         settings = {key: value for key, value in params.items()
                     if key.startswith(('msa_', 'protenix_', 'colabfold_'))
                     and key not in system_keys}

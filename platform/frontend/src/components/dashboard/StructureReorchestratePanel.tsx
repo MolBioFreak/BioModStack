@@ -211,6 +211,21 @@ export function StructureReorchestratePanel({
                                 disabled={disabled}
                             />
                         </label>
+                        {!settings.boltzCp.enabled && (
+                            <label className="text-sm text-content-secondary">
+                                GPUs (Sharded)
+                                <input
+                                    type="number"
+                                    aria-label="Boltz-2 GPUs (Sharded)"
+                                    min={1}
+                                    max={16}
+                                    value={settings.boltz.gpuCount}
+                                    onChange={(event) => updateBoltz({ gpuCount: Math.min(16, toPositiveInteger(event.target.value, settings.boltz.gpuCount)) })}
+                                    className="mt-1 w-full rounded border border-border-primary bg-surface px-3 py-2 text-sm text-content-primary"
+                                    disabled={disabled}
+                                />
+                            </label>
+                        )}
                     </div>
                 </div>
             )}
@@ -390,6 +405,19 @@ export function StructureReorchestratePanel({
                                 value={settings.protenix.nCycle}
                                 onChange={(event) => updateProtenix({ nCycle: toPositiveInteger(event.target.value, settings.protenix.nCycle) })}
                                 className={numberInputClass}
+                                disabled={disabled}
+                            />
+                        </label>
+                        <label className="text-sm text-content-secondary">
+                            GPUs (Sharded)
+                            <input
+                                type="number"
+                                aria-label="Protenix GPUs (Sharded)"
+                                min={1}
+                                max={16}
+                                value={settings.protenix.gpuCount}
+                                onChange={(event) => updateProtenix({ gpuCount: Math.min(16, toPositiveInteger(event.target.value, settings.protenix.gpuCount)) })}
+                                className="mt-1 w-full rounded border border-border-primary bg-surface px-3 py-2 text-sm text-content-primary"
                                 disabled={disabled}
                             />
                         </label>

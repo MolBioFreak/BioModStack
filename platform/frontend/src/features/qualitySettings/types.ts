@@ -37,6 +37,7 @@ export interface QualitySettings extends Partial<ColabfoldMsaSettings> {
     boltz_diffusion_samples_affinity: number;
     boltz_anchor_target: boolean;
     boltz_anchor_strict: boolean;
+    boltz_gpu_count?: number;
 
     // Protenix settings (structure validation)
     protenix_model_weights: string;
@@ -57,6 +58,7 @@ export interface QualitySettings extends Partial<ColabfoldMsaSettings> {
     protenix_enable_fusion: boolean;
     protenix_auto_oom_retry: boolean;
     protenix_oom_retry_attempts: number;
+    protenix_gpu_count?: number;
 
     // OpenDDE v2 settings (structure validation, v2-only)
     opendde_checkpoint: 'opendde_v2' | 'opendde_v2_co';

@@ -47,6 +47,7 @@ modes:
       - boltz_use_potentials
       - boltz_use_msa
       - boltz_method
+      - boltz_gpu_count
       - num_parallel_jobs
 
   - id: complex
@@ -74,6 +75,7 @@ modes:
       - boltz_use_potentials
       - boltz_use_msa
       - boltz_method
+      - boltz_gpu_count
       - num_parallel_jobs
 
 params:
@@ -243,6 +245,14 @@ params:
     type: string
     description: "Additional Boltz-2 parameters (e.g., '--msa_pairing_strategy complete')"
     required: false
+
+  - name: boltz_gpu_count
+    type: integer
+    description: Number of GPUs for single-host sharded Boltz-2 structure folding via colabfold-cuda (1 = single GPU, 2-16 = sharded multi-GPU; ignored for Fold-CP)
+    required: false
+    default: 1
+    minimum: 1
+    maximum: 16
 
 enabled: true
 experimental: false

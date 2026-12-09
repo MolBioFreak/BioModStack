@@ -105,6 +105,9 @@ from migrations.enable_colab_execution_targets import (
 from migrations.drop_frustrampnn_tables import (
     migrate as migrate_drop_frustrampnn_tables,
 )
+from migrations.add_jobs_assigned_gpus import (
+    migrate as migrate_add_jobs_assigned_gpus,
+)
 
 
 @dataclass
@@ -189,6 +192,7 @@ MIGRATIONS: List[Migration] = [
     Migration(52, "inline_design_json_artifacts", migrate_inline_design_json_artifacts),
     Migration(53, "enable_colab_execution_targets", migrate_enable_colab_execution_targets),
     Migration(54, "drop_frustrampnn_tables", migrate_drop_frustrampnn_tables),
+    Migration(55, "add_jobs_assigned_gpus", migrate_add_jobs_assigned_gpus),
 ]
 
 

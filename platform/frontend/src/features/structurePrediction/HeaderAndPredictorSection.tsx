@@ -28,6 +28,8 @@ interface HeaderAndPredictorSectionProps {
     setLockGpus: (lock: boolean) => void;
     boltzCpPlacementError?: string;
     isBoltzCpLaunch: boolean;
+    isPoolTarget?: boolean;
+    requestedGpuCount?: number;
     refreshGpuTelemetry: () => Promise<unknown>;
     launchConfig: ReturnType<typeof resolveStructureLaunchConfig>;
     predictorOptions: ReturnType<typeof getStructurePredictorOptions>;
@@ -57,6 +59,8 @@ export function HeaderAndPredictorSection({
     setLockGpus,
     boltzCpPlacementError,
     isBoltzCpLaunch,
+    isPoolTarget = false,
+    requestedGpuCount = 1,
     refreshGpuTelemetry,
     launchConfig,
     predictorOptions,
@@ -124,35 +128,63 @@ export function HeaderAndPredictorSection({
                 {!isBoltzApi && (
                     <div>
                         <label className="block text-sm font-medium text-slate-400 mb-2">
-                            GPU Pinning {pinnedGpus.length > 0 && <span className="text-blue-400">({pinnedGpus.length} selected)</span>}
+                            GPU Pinning {!isPoolTarget && pinnedGpus.length > 0 && <span className="text-blue-400">({pinnedGpus.length} selected)</span>}
                         </label>
-                        <div className="flex flex-wrap gap-2">
-                            <button
-                                onClick={clearGpuPinning}
-                                className={`px-3 py-2 rounded-lg font-medium text-sm transition-all ${pinnedGpus.length === 0 ? 'bg-slate-600 text-white ring-2 ring-slate-400' : 'bg-slate-800 text-slate-400 hover:bg-slate-700'}`}
-                            >
-                                Auto
-                            </button>
-                            {gpuOptions.map((gpu) => (
-                                <button
-                                    key={gpu.index}
-                                    onClick={() => setPinnedGpus((prev) => prev.includes(gpu.index) ? prev.filter((g) => g !== gpu.index) : [...prev, gpu.index].sort((a, b) => a - b))}
-                                    className={`px-3 py-2 rounded-lg font-medium text-sm transition-all ${pinnedGpus.includes(gpu.index) ? 'bg-blue-600 text-white ring-2 ring-blue-400' : 'bg-slate-800 text-slate-400 hover:bg-slate-700'}`}
-                                >
-                                    {gpu.label}
-                                </button>
-                            ))}
-                        </div>
-                        {pinnedGpus.length > 0 && (
-                            <label className="flex items-center gap-2 mt-3 cursor-pointer">
-                                <input
-                                    type="checkbox"
-                                    checked={lockGpus}
-                                    onChange={(e) => setLockGpus(e.target.checked)}
-                                    className="w-4 h-4 rounded border-slate-600 bg-slate-800 text-blue-500 focus:ring-blue-500"
-                                />
-                                <span className="text-sm text-slate-400">Lock selected GPU(s) exclusively during workflow</span>
-                            </label>
+                        {isPoolTarget ? (
+                            <div className="rounded-lg border border-border-primary bg-surface-secondary px-3 py-2 text-xs text-content-muted">
+                                GPU Pinning is disabled for worker pool targets; the scheduler assigns GPUs automatically
+                                {requestedGpuCount > 1 ? ` (${requestedGpuCount} GPUs requested)` : ''}.
+                            </div>
+                        ) : (
+                            <>
+                                <div className="flex flex-wrap gap-2">
+                                    <button
+                                        onClick={clearGpuPinning}
+                                        className={`px-3 py-2 rounded-lg font-medium text-sm transition-all ${pinnedGpus.length === 0 ? 'bg-slate-600 text-white ring-2 ring-slate-400' : 'bg-slate-800 text-slate-400 hover:bg-slate-700'}`}
+                                    >
+                                        Auto
+                                    </button>
+                                    {gpuOptions.map((gpu) => (
+                                        <button
+                                            key={gpu.index}
+                                            onClick={() => setPinnedGpus((prev) => prev.includes(gpu.index) ? prev.filter((g) => g !== gpu.index) : [...prev, gpu.index].sort((a, b) => a - b))}
+                                            className={`px-3 py-2 rounded-lg font-medium text-sm transition-all ${pinnedGpus.includes(gpu.index) ? 'bg-blue-600 text-white ring-2 ring-blue-400' : 'bg-slate-800 text-slate-400 hover:bg-slate-700'}`}
+                                        >
+                                            {gpu.label}
+                                        </button>
+                                    ))}
+                                </div>
+                                {pinnedGpus.length > 0 && (
+                                    <label className="flex items-center gap-2 mt-3 cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            checked={lockGpus}
+                                            onChange={(e) => setLockGpus(e.target.checked)}
+                                            className="w-4 h-4 rounded border-slate-600 bg-slate-800 text-blue-500 focus:ring-blue-500"
+                                        />
+                                        <span className="text-sm text-slate-400">Lock selected GPU(s) exclusively during workflow</span>
+                                    </label>
+                                )}
+                                {!isBoltzCpLaunch && requestedGpuCount > 1 && (
+                                    gpuOptions.length > 0 && gpuOptions.length < requestedGpuCount ? (
+                                        <p role="alert" className="mt-2 text-xs text-warning">
+                                            Requested {requestedGpuCount} GPUs, but the selected target currently reports {gpuOptions.length} GPU{gpuOptions.length === 1 ? '' : 's'}.
+                                        </p>
+                                    ) : pinnedGpus.length > 0 && pinnedGpus.length !== requestedGpuCount ? (
+                                        <p role="alert" className="mt-2 text-xs text-warning">
+                                            Selected {pinnedGpus.length} pinned GPU{pinnedGpus.length === 1 ? '' : 's'}, but this predictor requests {requestedGpuCount} GPUs. Select {requestedGpuCount} GPUs or switch GPU Pinning to Auto.
+                                        </p>
+                                    ) : pinnedGpus.length === 0 ? (
+                                        <p className="mt-2 text-xs text-content-muted">
+                                            Auto-assigning {requestedGpuCount} GPUs on the selected target.
+                                        </p>
+                                    ) : (
+                                        <p className="mt-2 text-xs text-content-muted">
+                                            Pinned to {requestedGpuCount} GPUs ({pinnedGpus.map((id) => `GPU ${id}`).join(', ')}).
+                                        </p>
+                                    )
+                                )}
+                            </>
                         )}
                         {boltzCpPlacementError && <p role="alert" className="mt-2 text-xs text-amber-200">{boltzCpPlacementError}</p>}
                         {isBoltzCpLaunch && <button type="button" onClick={() => { void refreshGpuTelemetry(); }} className="mt-2 rounded border border-slate-600 px-2 py-1 text-xs text-slate-200">Refresh GPU telemetry</button>}

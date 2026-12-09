@@ -184,6 +184,7 @@ function fallbackGpuEntriesForJob(job: QueuedJob, gpuCatalog: GpuCatalogLike): G
     const ids = uniqueGpuIds([
         ...(job.scheduler_candidate_gpus ?? []),
         ...(job.display_gpu_ids ?? []),
+        ...(job.assigned_gpus ?? []),
         job.pinned_gpu,
         job.assigned_gpu,
     ]);
@@ -198,24 +199,33 @@ function fallbackGpuEntriesForJob(job: QueuedJob, gpuCatalog: GpuCatalogLike): G
 function GPUBadge({
     displayGpuIds,
     assignedGpu,
+    assignedGpus,
+    requestedGpuCount,
     pinnedGpu,
     gpuCatalog,
 }: {
     displayGpuIds: number[] | null | undefined;
     assignedGpu: number | null;
+    assignedGpus?: number[] | null;
+    requestedGpuCount?: number | null;
     pinnedGpu: number | null;
     gpuCatalog: GpuCatalogLike;
 }) {
     const display = resolveQueueGpuDisplay({
         displayGpuIds,
         assignedGpu,
+        assignedGpus,
+        requestedGpuCount,
         pinnedGpu,
         gpuCatalog,
     });
     if (display.gpuIds.length === 0) {
         return (
-            <span className="px-2 py-0.5 rounded text-xs font-medium bg-slate-500/20 text-slate-400">
-                Auto
+            <span
+                className="px-2 py-0.5 rounded text-xs font-medium bg-slate-500/20 text-slate-400"
+                title={display.title || undefined}
+            >
+                {display.badgeText}
             </span>
         );
     }
@@ -800,9 +810,31 @@ function JobRow({
     const displayBatchName = getDisplayBatchName(job.batch_name);
     const gpuOptions = liveGpuOptions.length > 0 ? liveGpuOptions : fallbackGpuEntriesForJob(job, gpuCatalog);
     const candidateGpuLabel = formatGpuList(job.scheduler_candidate_gpus, gpuCatalog);
-    const launchGpuLabel = formatGpuList(job.display_gpu_ids, gpuCatalog);
+    const activeMultiGpuIds = (job.display_gpu_ids && job.display_gpu_ids.length > 0) ? job.display_gpu_ids : job.assigned_gpus;
+    const launchGpuLabel = formatGpuList(activeMultiGpuIds, gpuCatalog);
     const isMd = isMolecularDynamicsJob(job.model_id, job.mode);
     const isRemoteJob = Boolean(job.execution_target_id);
+    const remoteGpuDisplay = isRemoteJob
+        ? resolveQueueGpuDisplay({
+            displayGpuIds: job.display_gpu_ids,
+            assignedGpus: job.assigned_gpus,
+            assignedGpu: job.assigned_gpu,
+            pinnedGpu: job.pinned_gpu,
+            requestedGpuCount: job.requested_gpu_count,
+        })
+        : null;
+    const remoteGpuSuffix = remoteGpuDisplay
+        ? remoteGpuDisplay.gpuIds.length > 1
+            ? ` · ${remoteGpuDisplay.badgeText}`
+            : remoteGpuDisplay.gpuIds.length === 1
+                ? (remoteGpuDisplay.pinned && job.assigned_gpu == null && !(job.assigned_gpus && job.assigned_gpus.length > 0)
+                    ? ` · Pin GPU ${remoteGpuDisplay.gpuIds[0]}`
+                    : ` · GPU ${remoteGpuDisplay.gpuIds[0]}`)
+                : (job.requested_gpu_count && job.requested_gpu_count > 1)
+                    ? ` · ${job.requested_gpu_count} GPUs`
+                    : ''
+        : '';
+    const remoteGpuTitle = [job.execution_target_id, remoteGpuDisplay?.title].filter(Boolean).join(' · ') || undefined;
     const remoteProviderLabel =
         formatExecutionTargetPoolLabel(job.execution_target_id) ??
         formatProviderLabel(
@@ -842,14 +874,10 @@ function JobRow({
                             {isRemoteJob ? (
                                 <span
                                     className="px-2 py-0.5 rounded text-xs font-medium bg-emerald-500/20 text-emerald-300"
-                                    title={job.execution_target_id ?? undefined}
+                                    title={remoteGpuTitle}
                                 >
                                     {remoteProviderLabel}
-                                    {job.assigned_gpu !== null && job.assigned_gpu !== undefined
-                                        ? ` · GPU ${job.assigned_gpu}`
-                                        : job.pinned_gpu !== null && job.pinned_gpu !== undefined
-                                            ? ` · Pin GPU ${job.pinned_gpu}`
-                                            : ''}
+                                    {remoteGpuSuffix}
                                     {' · '}
                                     {job.remote_state || 'queued'}
                                 </span>
@@ -857,6 +885,8 @@ function JobRow({
                                 <GPUBadge
                                     displayGpuIds={job.display_gpu_ids}
                                     assignedGpu={job.assigned_gpu}
+                                    assignedGpus={job.assigned_gpus}
+                                    requestedGpuCount={job.requested_gpu_count}
                                     pinnedGpu={job.pinned_gpu}
                                     gpuCatalog={gpuCatalog}
                                 />
@@ -892,9 +922,9 @@ function JobRow({
                                 Remote: {job.remote_waiting_reason}
                             </div>
                         )}
-                        {!isRemoteJob && (job.queue_status === 'queued' || (job.display_gpu_ids?.length ?? 0) > 1) && (
+                        {!isRemoteJob && (job.queue_status === 'queued' || (activeMultiGpuIds?.length ?? 0) > 1) && (
                             <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
-                                {launchGpuLabel && (job.display_gpu_ids?.length ?? 0) > 1 && (
+                                {launchGpuLabel && (activeMultiGpuIds?.length ?? 0) > 1 && (
                                     <span className="text-slate-400">
                                         Launch GPUs: <span className="text-cyan-300">{launchGpuLabel}</span>
                                     </span>
@@ -929,7 +959,7 @@ function JobRow({
                     {/* Priority controls removed - was redundant */}
 
                     {/* Pin to GPU */}
-                    {!isRemoteJob && job.queue_status !== 'running' && onPin && (
+                    {!isRemoteJob && job.queue_status !== 'running' && (job.requested_gpu_count ?? 1) <= 1 && onPin && (
                         <div className="relative">
                             <button
                                 onClick={() => setShowPinMenu(!showPinMenu)}

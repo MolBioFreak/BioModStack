@@ -20,6 +20,7 @@ export function ConformationalMappingLauncher({
         <div className="w-full space-y-5 text-slate-200" data-bms-cm-launcher="canonical">
             <ExecutionTargetPicker
                 workflowRequest={controller.effectivePayload ? { workflow_type: 'conformational_mapping', request: controller.effectivePayload } : null}
+                requiredGpus={controller.form.backend === 'opendde_v2_ensemble' ? Math.max(1, controller.form.openddeCpSize || 1) : 1}
             />
             <header className="rounded-2xl border border-slate-700 bg-slate-900/80 p-4 sm:p-5">
                 <div className="flex flex-wrap items-start justify-between gap-4">

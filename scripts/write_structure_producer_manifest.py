@@ -17,6 +17,14 @@ _RANK_PATTERNS = {
     "boltz": re.compile(r"(?:^|_)model_?(\d+)(?:\.[^.]+)?\Z", re.IGNORECASE),
     "protenix": re.compile(r"(?:^|_)sample_?(\d+)(?:\.[^.]+)?\Z", re.IGNORECASE),
 }
+COLABFOLD_CUDA_AF3_DIALECT = "colabfold_cuda_af3_v1"
+COLABFOLD_CUDA_COMMIT = "90e9d96421f9a1f404b6d632426c96536f898285"
+_OPTIONAL_PRODUCER_META_KEYS = (
+    "producer_dialect",
+    "producer_runtime_commit",
+    "runtime_backend",
+    "fp8_enabled",
+)
 
 
 def _sha256(path: Path) -> str:
@@ -35,12 +43,16 @@ def _format_for(path: Path, allowed: tuple[str, ...]) -> str | None:
     return None
 
 
-def _producer_rank(method: str, name: str) -> int | None:
+def _producer_rank(method: str, name: str, *, dialect: str | None = None) -> int | None:
     pattern = _RANK_PATTERNS.get(method)
     if pattern is None:
         return None
     match = pattern.search(name)
-    return int(match.group(1)) if match is not None else None
+    if match is not None:
+        return int(match.group(1))
+    if method == "protenix" and dialect == COLABFOLD_CUDA_AF3_DIALECT and name.lower().endswith(".cif"):
+        return 0
+    return None
 
 
 def _installed_boltz_revision():
@@ -139,6 +151,10 @@ def build_manifest(
     formats: Iterable[str],
     protein_science_contract_revision: int | None = None,
     boltz_native_root: Path | None = None,
+    producer_dialect: str | None = None,
+    producer_runtime_commit: str | None = None,
+    runtime_backend: str | None = None,
+    fp8_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Build the exact candidate inventory owned by one predictor invocation."""
 
@@ -168,16 +184,23 @@ def build_manifest(
         if protein_science_contract_revision == 1:
             from write_sequence_producer_manifest import _regular_file_bytes
             source = _regular_file_bytes(path, root=root)
-        candidates.append(
-            {
-                "producer_method": producer_method,
-                "producer_sample": producer_sample,
-                "producer_rank": _producer_rank(producer_method, path.name),
-                "producer_output_key": relative,
-                "producer_artifact_sha256": hashlib.sha256(source).hexdigest() if source is not None else _sha256(path),
-                "source_format": source_format,
-            }
-        )
+        entry: dict[str, Any] = {
+            "producer_method": producer_method,
+            "producer_sample": producer_sample,
+            "producer_rank": _producer_rank(producer_method, path.name, dialect=producer_dialect),
+            "producer_output_key": relative,
+            "producer_artifact_sha256": hashlib.sha256(source).hexdigest() if source is not None else _sha256(path),
+            "source_format": source_format,
+        }
+        if producer_dialect is not None:
+            entry["producer_dialect"] = producer_dialect
+        if producer_runtime_commit is not None:
+            entry["producer_runtime_commit"] = producer_runtime_commit
+        if runtime_backend is not None:
+            entry["runtime_backend"] = runtime_backend
+        if fp8_enabled is not None:
+            entry["fp8_enabled"] = bool(fp8_enabled)
+        candidates.append(entry)
         if protein_science_contract_revision == 1:
             candidates[-1]["protein_science_contract_revision"] = 1
             candidates[-1]["boltz_native_identity"] = boltz_native_identity(
@@ -217,29 +240,60 @@ def sequence_manifest(manifest: dict[str, Any], metadata: dict[str, Any]) -> dic
         "candidates": [dict(metadata, producer_method=row["producer_method"],
                             producer_output_key=f"{prefix}/{row['producer_output_key']}",
                             producer_artifact_sha256=row["producer_artifact_sha256"],
-                            source_format=row["source_format"])
+                            source_format=row["source_format"],
+                            **{k: row[k] for k in _OPTIONAL_PRODUCER_META_KEYS if k in row})
                        for row in manifest["candidates"]],
     }
 
 
-def protenix_confidence_names(structure_name: str) -> dict[str, str]:
-    """Pinned DataDumper uses the identical rank for all three native outputs.
+def protenix_confidence_names(structure_name: str, *, dialect: str | None = None) -> dict[str, str]:
+    """Map a declared Protenix full CIF filename to its exact companion JSON names.
 
-    Only a producer-declared full CIF is accepted; this is not a directory scan
-    or a legacy basename fallback. Consumers must separately verify custody.
+    Supports both PyTorch DataDumper (`<stem>_sample_<rank>.cif` ->
+    `<stem>_summary_confidence_sample_<rank>.json`, `<stem>_full_data_sample_<rank>.json`)
+    and untouched colabfold-cuda AF3 dialect (`<stem>_sample<k>.cif`,
+    `<stem>_seed<s>_sample<k>.cif`, `<stem>.cif` ->
+    `<stem>_summary_confidences.json`, `<stem>_confidences.json`).
     """
+    if dialect == COLABFOLD_CUDA_AF3_DIALECT:
+        if not re.fullmatch(r"([^/\\]+)\.cif", structure_name):
+            raise ValueError("not a native colabfold-cuda AF3 full structure name")
+        stem = structure_name[:-4]
+        return {
+            "metrics": f"{stem}_summary_confidences.json",
+            "pae": f"{stem}_confidences.json",
+        }
     match = re.fullmatch(r"(.+)_sample_(\d+)\.cif", structure_name)
-    if match is None:
-        raise ValueError("not a native Protenix full structure name")
-    sample, rank = match.groups()
-    return {"metrics": f"{sample}_summary_confidence_sample_{rank}.json",
-            "pae": f"{sample}_full_data_sample_{rank}.json"}
+    if match is not None:
+        sample, rank = match.groups()
+        return {
+            "metrics": f"{sample}_summary_confidence_sample_{rank}.json",
+            "pae": f"{sample}_full_data_sample_{rank}.json",
+        }
+    cf_match = re.fullmatch(r"(.+?)(?:_seed\d+)?_sample(\d+)\.cif", structure_name)
+    if cf_match is not None:
+        stem = structure_name[:-4]
+        return {
+            "metrics": f"{stem}_summary_confidences.json",
+            "pae": f"{stem}_confidences.json",
+        }
+    if dialect is None and re.fullmatch(r"([^/\\]+)\.cif", structure_name):
+        stem = structure_name[:-4]
+        return {
+            "metrics": f"{stem}_summary_confidences.json",
+            "pae": f"{stem}_confidences.json",
+        }
+    raise ValueError("not a native Protenix full structure name")
 
 
 def write_publication(*, manifest_bytes: bytes, native_candidates: list[dict[str, Any]],
                       manifest: dict[str, Any], predictions_root: Path,
                       publication_dir: Path, published_structure_root: str,
-                      structure_publication_dir: Path | None = None) -> None:
+                      structure_publication_dir: Path | None = None,
+                      producer_dialect: str | None = None,
+                      producer_runtime_commit: str | None = None,
+                      runtime_backend: str | None = None,
+                      fp8_enabled: bool | None = None) -> None:
     """Preserve invocation and native seed/sample paths in publication custody.
 
     The unchanged manifest digest scopes separate predictor tasks; native paths
@@ -267,16 +321,41 @@ def write_publication(*, manifest_bytes: bytes, native_candidates: list[dict[str
             raise ValueError("publication has duplicate native destinations")
         destinations.add(destination)
         staged_sources[relative] = source
-        bindings.append({"producer_output_key": candidate["producer_output_key"],
-                         "published_relative_path": destination, "sha256": digest,
-                         "size_bytes": source.stat().st_size,
-                         "source_format": candidate["source_format"]})
+        cand_dialect = candidate.get("producer_dialect") or producer_dialect
+        cand_commit = candidate.get("producer_runtime_commit") or producer_runtime_commit
+        cand_backend = candidate.get("runtime_backend") or runtime_backend
+        cand_fp8 = candidate.get("fp8_enabled") if "fp8_enabled" in candidate else fp8_enabled
+        binding_row: dict[str, Any] = {
+            "producer_output_key": candidate["producer_output_key"],
+            "published_relative_path": destination,
+            "sha256": digest,
+            "size_bytes": source.stat().st_size,
+            "source_format": candidate["source_format"],
+        }
+        if cand_dialect is not None:
+            binding_row["producer_dialect"] = cand_dialect
+        if cand_commit is not None:
+            binding_row["producer_runtime_commit"] = cand_commit
+        if cand_backend is not None:
+            binding_row["runtime_backend"] = cand_backend
+        if cand_fp8 is not None:
+            binding_row["fp8_enabled"] = bool(cand_fp8)
+        bindings.append(binding_row)
         # Bind optional native confidence while the original predictor task owns
         # the files. Local and remote publishDir retain the same descriptors.
-        if candidate['producer_method'] == 'protenix' and re.fullmatch(r"(.+)_sample_(\d+)\.cif", source.name):
+        is_native_protenix_cif = (
+            candidate["producer_method"] == "protenix"
+            and source.suffix.lower() == ".cif"
+            and (
+                cand_dialect == COLABFOLD_CUDA_AF3_DIALECT
+                or bool(re.fullmatch(r"(.+)_sample_(\d+)\.cif", source.name))
+                or bool(re.fullmatch(r"(.+?)(?:_seed\d+)?_sample(\d+)\.cif", source.name))
+            )
+        )
+        if is_native_protenix_cif:
             from write_sequence_producer_manifest import _regular_file_bytes
             confidence = {}
-            for kind, name in protenix_confidence_names(source.name).items():
+            for kind, name in protenix_confidence_names(source.name, dialect=cand_dialect).items():
                 companion = source.with_name(name)
                 if companion.exists() or companion.is_symlink():
                     raw = _regular_file_bytes(companion, root=root)
@@ -284,10 +363,10 @@ def write_publication(*, manifest_bytes: bytes, native_candidates: list[dict[str
                     staged_sources[companion_relative] = companion
                     confidence[kind] = dict(published_relative_path=(target_root / companion_relative).as_posix(),
                                             sha256=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw))
-            bindings[-1]['confidence'] = confidence
+            bindings[-1]["confidence"] = confidence
     # Preserve the same optional confidence inventory in finalized-PDB mode,
     # where the CIF companions are retained but not native-CIF bindings.
-    for pattern in ("*confidence*.json", "*full_data*.json"):
+    for pattern in ("*confidence*.json", "*full_data*.json", "*_ranking_scores.csv"):
         for companion in root.rglob(pattern):
             if companion.is_file() and not companion.is_symlink():
                 staged_sources[_relative_path(companion.relative_to(root).as_posix())] = companion
@@ -295,7 +374,7 @@ def write_publication(*, manifest_bytes: bytes, native_candidates: list[dict[str
         staged = staged_root.joinpath(*relative.parts)
         staged.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, staged)
-    descriptor = {
+    descriptor: dict[str, Any] = {
         "schema_name": "structure_producer_publication", "schema_version": 1,
         "producer_manifest": {
             "relative_path": f"run/protenix/producer/{manifest_digest}/producer_candidates.json",
@@ -303,6 +382,20 @@ def write_publication(*, manifest_bytes: bytes, native_candidates: list[dict[str
         },
         "bindings": bindings,
     }
+    eff_dialect = producer_dialect or (manifest["candidates"][0].get("producer_dialect") if manifest.get("candidates") else None)
+    eff_commit = producer_runtime_commit or (manifest["candidates"][0].get("producer_runtime_commit") if manifest.get("candidates") else None)
+    eff_backend = runtime_backend or (manifest["candidates"][0].get("runtime_backend") if manifest.get("candidates") else None)
+    eff_fp8 = fp8_enabled if fp8_enabled is not None else (
+        manifest["candidates"][0].get("fp8_enabled") if manifest.get("candidates") else None
+    )
+    if eff_dialect is not None:
+        descriptor["producer_dialect"] = eff_dialect
+    if eff_commit is not None:
+        descriptor["producer_runtime_commit"] = eff_commit
+    if eff_backend is not None:
+        descriptor["runtime_backend"] = eff_backend
+    if eff_fp8 is not None:
+        descriptor["fp8_enabled"] = bool(eff_fp8)
     destination_dir = publication_dir / manifest_digest
     destination_dir.mkdir(parents=True, exist_ok=True)
     (destination_dir / "producer_candidates.json").write_bytes(manifest_bytes)
@@ -324,7 +417,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sequence-metadata-base64")
     parser.add_argument("--publication-dir", type=Path)
     parser.add_argument("--published-structure-root")
+    parser.add_argument("--producer-dialect", default=None)
+    parser.add_argument("--producer-runtime-commit", default=None)
+    parser.add_argument("--runtime-backend", default=None)
+    parser.add_argument("--fp8-enabled", default=None)
     args = parser.parse_args(argv)
+    fp8_enabled: bool | None = None
+    if args.fp8_enabled is not None:
+        norm_fp8 = str(args.fp8_enabled).strip().lower()
+        if norm_fp8 in {"1", "true", "yes", "on"}:
+            fp8_enabled = True
+        elif norm_fp8 in {"0", "false", "no", "off"}:
+            fp8_enabled = False
+        else:
+            parser.error(f"invalid --fp8-enabled boolean: {args.fp8_enabled!r}")
     if bool(args.publication_dir) != bool(args.published_structure_root):
         parser.error("publication-dir and published-structure-root must be supplied together")
     if (args.publication_dir or args.sequence_metadata_base64) and args.producer_method != "protenix":
@@ -341,6 +447,10 @@ def main(argv: list[str] | None = None) -> int:
         formats=args.formats,
         protein_science_contract_revision=args.protein_science_contract_revision,
         boltz_native_root=args.boltz_native_root,
+        producer_dialect=args.producer_dialect,
+        producer_runtime_commit=args.producer_runtime_commit,
+        runtime_backend=args.runtime_backend,
+        fp8_enabled=fp8_enabled,
     )
     native_candidates = manifest["candidates"]
     if args.sequence_metadata_base64 is not None:
@@ -351,7 +461,11 @@ def main(argv: list[str] | None = None) -> int:
         write_publication(manifest_bytes=manifest_bytes, native_candidates=native_candidates,
                           manifest=manifest, predictions_root=args.predictions_root,
                           publication_dir=args.publication_dir,
-                          published_structure_root=args.published_structure_root)
+                          published_structure_root=args.published_structure_root,
+                          producer_dialect=args.producer_dialect,
+                          producer_runtime_commit=args.producer_runtime_commit,
+                          runtime_backend=args.runtime_backend,
+                          fp8_enabled=fp8_enabled)
     args.output.write_bytes(manifest_bytes)
     return 0
 

@@ -24,7 +24,21 @@ SCALAR_DESCRIPTORS = {
 }
 
 
-def scalar_records(confidence, source, producer_version):
+def _structure_source_kind(path_value: str) -> str:
+    return 'mmcif' if Path(path_value).suffix.lower() in ('.cif', '.mmcif') else 'pdb'
+
+
+def _cf_boltz2_helpers():
+    from services import aligned_error_utils  # registers shared scripts root
+    from lib.boltz_native_identity import (
+        COLABFOLD_CUDA_BOLTZ2_DIALECT,
+        cf_boltz2_token_plddt_fractions,
+        map_cf_boltz2_summary_scalars,
+    )
+    return COLABFOLD_CUDA_BOLTZ2_DIALECT, map_cf_boltz2_summary_scalars, cf_boltz2_token_plddt_fractions
+
+
+def scalar_records(confidence, source, producer_version, *, derivation_version='boltz-native-scalar-v1'):
     import math
     from services.core_protein_scientific_contract import validate_metric
     if not isinstance(confidence, dict):
@@ -40,9 +54,17 @@ def scalar_records(confidence, source, producer_version):
             state, reason, value = 'invalid', 'outside_native_domain', None
         records.append(validate_metric(dict(metric_key=key, state=state, value=value,
             reason_code=reason, unit=unit, scope=scope, direction=direction,
-            producer_version=producer_version, derivation_version='boltz-native-scalar-v1',
+            producer_version=producer_version, derivation_version=derivation_version,
             source=source), expected_source=source))
     return records
+
+
+def cf_boltz2_scalar_records(raw_summary, chain_map, source, producer_version):
+    _, map_cf_boltz2_summary_scalars, _ = _cf_boltz2_helpers()
+    mapped = map_cf_boltz2_summary_scalars(raw_summary, chain_map)
+    return scalar_records(
+        mapped, source, producer_version, derivation_version='colabfold-cuda-boltz2-scalar-v1',
+    )
 
 
 async def verified_boltz_design(design, session) -> dict[str, Any]:
@@ -82,17 +104,29 @@ async def verified_boltz_design(design, session) -> dict[str, Any]:
                 or row.pdb_path != artifacts['structure']['path']
                 or row.json_path != artifacts['metrics']['path']
                 or row.aligned_error_path != artifacts['pae']['path']
-                or row.aligned_error_format != 'boltz_pae_npz'
+                or row.aligned_error_format != selected['native']['aligned_error']['format']
                 or row.aligned_error_key != selected['native']['aligned_error']['matrix_key']):
             raise ValueError('persisted native design binding mismatch')
         # Enrich readback only after the historical compact block and every
         # source byte were verified. Do not rewrite rows or alter replay admission.
         import json
-        selected['block'] = dict(selected['block'], metrics=scalar_records(
-            json.loads(selected['snapshots']['metrics']),
-            dict(artifact_sha256=artifacts['metrics']['sha256'],
-                 candidate_id=selected['block']['candidate_id'], document_id=selected['block']['document_id']),
-            selected['native']['provider_revision']))
+        cf_dialect, _, _ = _cf_boltz2_helpers()
+        metric_source = dict(artifact_sha256=artifacts['metrics']['sha256'],
+            candidate_id=selected['block']['candidate_id'], document_id=selected['block']['document_id'])
+        if selected['native'].get('dialect') == cf_dialect:
+            enriched_metrics = cf_boltz2_scalar_records(
+                json.loads(selected['snapshots']['metrics']),
+                selected['native']['chain_index_map'],
+                metric_source,
+                selected['native']['provider_revision'],
+            )
+        else:
+            enriched_metrics = scalar_records(
+                json.loads(selected['snapshots']['metrics']),
+                metric_source,
+                selected['native']['provider_revision'],
+            )
+        selected['block'] = dict(selected['block'], metrics=enriched_metrics)
         # All projections use the no-follow snapshots, not reopened paths.
         return dict(selected, design_id=row.id, publication_root=root, publication_receipt=receipt)
 
@@ -111,7 +145,10 @@ def scalar_records_from_publication(design, job, read):
                   document_id=design.name, artifact_sha256=artifacts['metrics']['sha256'])
     base = Path(artifacts['manifest']['path']).parent / 'predictions'
     structure_key = design.name.removeprefix(entry.get('producer_artifact_key', '') + '/')
-    if (entry['producer_method'] != 'boltz' or entry['source_format'] != 'pdb'
+    cf_dialect, _, _ = _cf_boltz2_helpers()
+    is_cf_boltz2 = isinstance(native, dict) and native.get('dialect') == cf_dialect
+    allowed_formats = ('pdb', 'mmcif') if is_cf_boltz2 else ('pdb',)
+    if (entry['producer_method'] != 'boltz' or entry['source_format'] not in allowed_formats
             or design.source_stage is not None or block['design_id'] != design.id
             or block['candidate_id'] != source['candidate_id'] or block['document_id'] != design.name
             or block['artifacts'] != artifacts
@@ -120,7 +157,12 @@ def scalar_records_from_publication(design, job, read):
             or artifacts['metrics']['path'] != str(base / native['confidence']['artifact_key'])
             or artifacts['metrics']['sha256'] != native['confidence']['artifact_sha256']):
         raise ValueError('foreign scalar document binding')
-    records = scalar_records(read(artifacts['metrics']), source, native['provider_revision'])
+    if is_cf_boltz2:
+        records = cf_boltz2_scalar_records(
+            read(artifacts['metrics']), native['chain_index_map'], source, native['provider_revision'],
+        )
+    else:
+        records = scalar_records(read(artifacts['metrics']), source, native['provider_revision'])
     # The original compact block published only these two scalars.
     for prior in block['metrics']:
         if canonical_json_bytes(prior) not in [canonical_json_bytes(record) for record in records]:
@@ -311,7 +353,8 @@ async def scientific_document(design, session):
         return None
     from services.scientific_viewer_contract import ViewerDocument
     return ViewerDocument(documentId='primary', candidateId=design.id,
-        contentSha256=selected['artifacts']['structure']['sha256'], sourceKind='pdb')
+        contentSha256=selected['artifacts']['structure']['sha256'],
+        sourceKind=_structure_source_kind(selected['artifacts']['structure']['path']))
 
 
 async def compute_persisted_native_metric(design, metric, session, *, selected=None):
@@ -330,25 +373,48 @@ async def compute_persisted_native_metric(design, metric, session, *, selected=N
         if selected['design_id'] != design.id:
             raise ValueError('foreign selected snapshot')
         native = selected['native']
+        cf_dialect, map_cf_boltz2_summary_scalars, cf_boltz2_token_plddt_fractions = _cf_boltz2_helpers()
+        is_cf_boltz2 = native.get('dialect') == cf_dialect
+        source_kind = _structure_source_kind(selected['artifacts']['structure']['path'])
         axis = native['vectors'][0]['axis']
         payload = dict(schema_name='core_protein_viewer_metric', schema_version=1,
             contract_revision=1, design_id=design.id, design_name=design.name,
             metric=metric, status='ok', reason=None,
             document=dict(documentId='primary', candidateId=design.id,
-                contentSha256=selected['artifacts']['structure']['sha256'], sourceKind='pdb'),
+                contentSha256=selected['artifacts']['structure']['sha256'], sourceKind=source_kind),
             producer_binding={k:selected['block'][k] for k in ('candidate_id','document_id')},
             axis=axis, native_positions=[r['index'] for r in axis['residues']])
         if metric == 'residue_plddt':
-            with np.load(BytesIO(selected['snapshots']['plddt']), allow_pickle=False) as data:
-                values = data['plddt'].tolist()
+            if is_cf_boltz2:
+                values = cf_boltz2_token_plddt_fractions(
+                    source=selected['snapshots']['structure'],
+                    is_cif=(source_kind == 'mmcif'),
+                    confidences=json.loads(selected['snapshots']['pae']),
+                    candidate_id=selected['block']['candidate_id'],
+                    document_id=selected['block']['document_id'],
+                )
+            else:
+                with np.load(BytesIO(selected['snapshots']['plddt']), allow_pickle=False) as data:
+                    values = data['plddt'].tolist()
             payload.update(artifact_sha256=native['vectors'][0]['artifact_sha256'], units='fraction', values=values)
             payload['metric'] = 'token_plddt' if any('label_atom_id' in r for r in payload['axis']['residues']) else 'residue_plddt'
             result = ScientificResidueMetric.model_validate(payload)
         elif metric == 'chain_metrics':
-            confidence = json.loads(selected['snapshots']['metrics'])
+            raw_metrics = json.loads(selected['snapshots']['metrics'])
+            if is_cf_boltz2:
+                mapped = map_cf_boltz2_summary_scalars(raw_metrics, native['chain_index_map'])
+                chains_ptm = mapped['chains_ptm']
+                pair_chains_iptm = mapped['pair_chains_iptm']
+                if any(v is None for v in chains_ptm.values()) or any(
+                    v is None for row in pair_chains_iptm.values() for v in row.values()
+                ):
+                    raise ValueError('incomplete_cf_boltz2_chain_metrics')
+            else:
+                chains_ptm = raw_metrics['chains_ptm']
+                pair_chains_iptm = raw_metrics['pair_chains_iptm']
             payload.update(artifact_sha256=native['confidence']['artifact_sha256'],
-                chain_index_map=native['chain_index_map'], chains_ptm=confidence['chains_ptm'],
-                pair_chains_iptm=confidence['pair_chains_iptm'], role_assignment=None,
+                chain_index_map=native['chain_index_map'], chains_ptm=chains_ptm,
+                pair_chains_iptm=pair_chains_iptm, role_assignment=None,
                 role_reason='missing_role_assignment')
             result = ScientificChainMetric.model_validate(payload)
         else:
@@ -369,14 +435,44 @@ async def compute_persisted_pae(design, params, session, *, selected=None):
         if selected['design_id'] != design.id:
             raise ValueError('foreign selected snapshot')
         native = selected['native']
+        cf_dialect, _, _ = _cf_boltz2_helpers()
+        evidence = native['aligned_error']['identity_evidence']
+        evidence = {key:evidence[key] for key in ('artifact_sha256', 'matrix_key', 'row_axis', 'column_axis')}
+        if (native.get('dialect') == cf_dialect
+                and any('label_atom_id' in r for r in evidence['row_axis']['residues'])):
+            import json
+            import numpy as np
+            from services.analysis_registry import normalize_pae_matrix_params
+            from services.scientific_viewer_contract import ScientificViewerMetric
+            conf_obj = json.loads(selected['snapshots']['pae'])
+            matrix = np.asarray(conf_obj[native['aligned_error']['matrix_key']], dtype=float)
+            n = len(evidence['row_axis']['residues'])
+            if matrix.shape != (n, n) or not np.isfinite(matrix).all() or np.any(matrix < 0):
+                raise ValueError('invalid_cf_boltz2_pae')
+            max_size = normalize_pae_matrix_params(params)['max_size']
+            indexes = list(range(0, n, max(1, (n + max_size - 1) // max_size)))
+            source_kind = _structure_source_kind(selected['artifacts']['structure']['path'])
+            projected = ScientificViewerMetric.model_validate(dict(
+                schema_name='core_protein_viewer_metric', schema_version=1, contract_revision=1,
+                design_id=design.id, design_name=design.name, metric='pae', status='ok', reason=None,
+                document=dict(documentId='primary', candidateId=design.id,
+                    contentSha256=selected['artifacts']['structure']['sha256'], sourceKind=source_kind),
+                producer_binding={key:selected['block'][key] for key in ('candidate_id','document_id')},
+                artifact_sha256=evidence['artifact_sha256'],
+                row_axis=evidence['row_axis'], column_axis=evidence['column_axis'],
+                native_row_positions=list(range(n)), native_column_positions=list(range(n)),
+                native_shape=[n, n], sampled_row_indices=indexes, sampled_column_indices=indexes,
+                pae_matrix=matrix[np.ix_(indexes, indexes)].tolist(), size=len(indexes),
+            )).model_dump()
+            _revalidate(selected['publication_root'], selected['publication_receipt'])
+            return projected, {'status': 'ok', 'native_shape': [n, n]}, None
         # Narrow transport adaptation: paths are verified descriptors, not a
         # mutation of the ORM row or a basename-derived legacy fallback.
         adapted = SimpleNamespace(id=design.id, name=design.name,
             pdb_path=selected['artifacts']['structure']['path'],
             aligned_error_path=selected['artifacts']['pae']['path'],
-            aligned_error_format='boltz_pae_npz', aligned_error_key=native['aligned_error']['matrix_key'])
-        evidence = native['aligned_error']['identity_evidence']
-        evidence = {key:evidence[key] for key in ('artifact_sha256', 'matrix_key', 'row_axis', 'column_axis')}
+            aligned_error_format=native['aligned_error']['format'],
+            aligned_error_key=native['aligned_error']['matrix_key'])
         result = _compute_pae_matrix(adapted, params, contract_revision=1,
             identity_evidence=evidence, producer_binding={key:selected['block'][key] for key in ('candidate_id','document_id')})
         # The strict loader reopens files. Do not commit a projection if any

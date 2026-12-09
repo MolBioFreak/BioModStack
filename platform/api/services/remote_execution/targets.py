@@ -3296,16 +3296,23 @@ def selected_plan_cpu_ram_requirements(plan) -> dict[str, int]:
             if type(count) is not int or count < 0:
                 count = 0
             authority_text = str(getattr(component, "authority", "") or "").lower()
-            if isinstance(gpu, dict) and "opendde" in authority_text and "opendde_cp_size" in native_params:
-                raw_cp = native_params.get("opendde_cp_size")
-                if isinstance(raw_cp, str) and raw_cp.strip().isdigit():
-                    cp_size = int(raw_cp.strip())
-                elif isinstance(raw_cp, int) and not isinstance(raw_cp, bool):
-                    cp_size = raw_cp
-                else:
-                    cp_size = 0
-                if 1 <= cp_size <= 8 and cp_size > count:
-                    count = cp_size
+            if isinstance(gpu, dict):
+                for _kw, _pname, _max_n in (
+                    ("opendde", "opendde_cp_size", 8),
+                    ("protenix", "protenix_gpu_count", 16),
+                    ("boltz", "boltz_gpu_count", 16),
+                    ("esmfold2", "esmfold2_gpu_count", 16),
+                ):
+                    if _kw in authority_text and _pname in native_params and not (_kw == "boltz" and "boltz_cp" in authority_text):
+                        raw_n = native_params.get(_pname)
+                        if isinstance(raw_n, str) and raw_n.strip().isdigit():
+                            n_val = int(raw_n.strip())
+                        elif isinstance(raw_n, int) and not isinstance(raw_n, bool):
+                            n_val = raw_n
+                        else:
+                            n_val = 0
+                        if 1 <= n_val <= _max_n and n_val > count:
+                            count = n_val
             floor = gpu.get("minimum_gpu_memory_mb", 0) if isinstance(gpu, dict) else 0
             if type(floor) is int and floor > 0:
                 minimum_gpu_memory_mb = max(minimum_gpu_memory_mb, floor)
@@ -3398,21 +3405,28 @@ def selected_plan_target_resources(target, plan, *, gpu_ids, scratch_bytes) -> d
             if type(count) is not int or count < 0:
                 raise ValueError("unresolved GPU count")
             authority_text = str(getattr(component, "authority", "") or "").lower()
-            if gpu is not None and "opendde" in authority_text and "opendde_cp_size" in native_params:
-                raw_cp = native_params.get("opendde_cp_size")
-                if isinstance(raw_cp, bool):
-                    raise ValueError("invalid opendde_cp_size")
-                if isinstance(raw_cp, str) and raw_cp.strip().isdigit():
-                    cp_size = int(raw_cp.strip())
-                elif isinstance(raw_cp, int):
-                    cp_size = raw_cp
-                else:
-                    raise ValueError("invalid opendde_cp_size")
-                if not 1 <= cp_size <= 8:
-                    raise ValueError("opendde_cp_size out of bounds (1..8)")
-                if cp_size > count:
-                    count = cp_size
-                    resource = dict(resource, gpu={**gpu, "count": count})
+            if gpu is not None:
+                for _kw, _pname, _max_n in (
+                    ("opendde", "opendde_cp_size", 8),
+                    ("protenix", "protenix_gpu_count", 16),
+                    ("boltz", "boltz_gpu_count", 16),
+                    ("esmfold2", "esmfold2_gpu_count", 16),
+                ):
+                    if _kw in authority_text and _pname in native_params and not (_kw == "boltz" and "boltz_cp" in authority_text):
+                        raw_n = native_params.get(_pname)
+                        if isinstance(raw_n, bool):
+                            raise ValueError(f"invalid {_pname}")
+                        if isinstance(raw_n, str) and raw_n.strip().isdigit():
+                            n_val = int(raw_n.strip())
+                        elif isinstance(raw_n, int):
+                            n_val = raw_n
+                        else:
+                            raise ValueError(f"invalid {_pname}")
+                        if not 1 <= n_val <= _max_n:
+                            raise ValueError(f"{_pname} out of bounds (1..{_max_n})")
+                        if n_val > count:
+                            count = n_val
+                            resource = dict(resource, gpu={**gpu, "count": count})
             floor = gpu.get("minimum_gpu_memory_mb", 0) if gpu else 0
             if type(floor) is not int or floor < 0:
                 raise ValueError("unresolved physical GPU capacity floor")

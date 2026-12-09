@@ -56,6 +56,9 @@ process ProtenixPredict {
         throw new IllegalArgumentException("Protenix is pinned to V2 weights; received ${model_name}")
     }
     def effective_model = 'protenix-v2'
+    def use_cf_cuda = (params.containsKey('use_colabfold_cuda') && (params.use_colabfold_cuda == true || params.use_colabfold_cuda == 'true'))
+    def protenix_gpu_count = ((params.get('protenix_gpu_count', 1) ?: 1) as Integer)
+    def cf_pub_flags = use_cf_cuda ? '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit 90e9d96421f9a1f404b6d632426c96536f898285 --runtime-backend colabfold_cuda --fp8-enabled true' : ''
 
     """
     #!/bin/bash
@@ -141,20 +144,38 @@ PY
     # ═══════════════════════════════════════════════════════════════════════
     # Run structure prediction
     # ═══════════════════════════════════════════════════════════════════════
-    echo "[PROTENIX] Running structure prediction..."
-    python3 ${params.code_root}/scripts/run_protenix_inference.py \\
-        --input "\$PROTENIX_INPUT_JSON" \\
-        --out_dir predictions/ \\
-        --model_name ${effective_model} \\
-        --seeds "${seeds}" \\
-        --sample ${n_sample} \\
-        --step ${n_step} \\
-        --cycle ${n_cycle} \\
-        --use_msa ${use_msa} \\
-        --use_template ${use_template} \\
-        --enable_cache ${enable_cache} \\
-        --enable_fusion ${enable_fusion} \\
-        2>&1 | tee protenix_predict.log
+    if [ "${use_cf_cuda}" = "true" ]; then
+        echo "[PROTENIX] Running structure prediction via colabfold-cuda (cf-af3, gpus=${protenix_gpu_count})..."
+        python3 ${params.code_root}/scripts/run_cf_protenix_adapter.py \\
+            --input "\$PROTENIX_INPUT_JSON" \\
+            --out-dir predictions/ \\
+            --work-dir "\$PWD/.cf_protenix_work" \\
+            --cf-weights-dir /cf_weights \\
+            --ccd /protenix_weights/common/components.cif \\
+            --model-name ${effective_model} \\
+            --seeds "${seeds}" \\
+            --sample ${n_sample} \\
+            --step ${n_step} \\
+            --cycle ${n_cycle} \\
+            --use-msa ${use_msa} \\
+            --gpus ${protenix_gpu_count} \\
+            2>&1 | tee protenix_predict.log
+    else
+        echo "[PROTENIX] Running structure prediction..."
+        python3 ${params.code_root}/scripts/run_protenix_inference.py \\
+            --input "\$PROTENIX_INPUT_JSON" \\
+            --out_dir predictions/ \\
+            --model_name ${effective_model} \\
+            --seeds "${seeds}" \\
+            --sample ${n_sample} \\
+            --step ${n_step} \\
+            --cycle ${n_cycle} \\
+            --use_msa ${use_msa} \\
+            --use_template ${use_template} \\
+            --enable_cache ${enable_cache} \\
+            --enable_fusion ${enable_fusion} \\
+            2>&1 | tee protenix_predict.log
+    fi
 
     first_cif="\$(find predictions/ -type f -name '*.cif' | head -n 1 || true)"
     if [ -z "\$first_cif" ]; then
@@ -171,7 +192,11 @@ PY
         exit 86
     fi
 
-    first_full_data="\$(find predictions/ -type f -name '*full_data*.json' | head -n 1 || true)"
+    if [ "${use_cf_cuda}" = "true" ]; then
+        first_full_data="\$(find predictions/ -type f -name '*_confidences.json' | head -n 1 || true)"
+    else
+        first_full_data="\$(find predictions/ -type f -name '*full_data*.json' | head -n 1 || true)"
+    fi
     if [ -z "\$first_full_data" ]; then
         echo "[PROTENIX] ERROR: Protenix returned without producing any full-data confidence JSON output" | tee -a protenix_predict.log
         exit 85
@@ -185,6 +210,7 @@ PY
       --format mmcif \\
       --publication-dir producer_publication \\
       --published-structure-root pdb_files/predictions \\
+      ${cf_pub_flags} \\
       --output producer_candidates.json
     find predictions/ -type f \\( -name "*.cif" -o -name "*confidence*.json" \\) | head -20 || true
     """
@@ -304,6 +330,9 @@ process ProtenixFromComplex {
     def constraintSourceTargetChains = params.fixed_target_source_chains ?: (hasExplicitEpitope ? (params.antigen_chains ?: params.target_chains ?: '') : '')
     def constraintTargetModelNumber = params.fixed_target_model_number != null ? params.fixed_target_model_number : (hasExplicitEpitope ? params.target_model_number : null)
     def effective_model = 'protenix-v2'
+    def use_cf_cuda = (params.containsKey('use_colabfold_cuda') && (params.use_colabfold_cuda == true || params.use_colabfold_cuda == 'true'))
+    def protenix_gpu_count = ((params.get('protenix_gpu_count', 1) ?: 1) as Integer)
+    def cf_pub_flags = use_cf_cuda ? '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit 90e9d96421f9a1f404b6d632426c96536f898285 --runtime-backend colabfold_cuda --fp8-enabled true' : ''
 
     """
     #!/bin/bash
@@ -390,20 +419,22 @@ process ProtenixFromComplex {
     # The wrapper prepares per-chain template-search inputs and preserves
     # explicit native hit files; the mmCIF database is configured by PROTENIX_ROOT_DIR.
     RESOLVED_CONSTRAINT_TARGET_SOURCE_PATH="${resolvedConstraintTargetSourcePath}"
-    python3 ${params.code_root}/scripts/prepare_protenix_constraints.py \\
-        --input_json "\$PROTENIX_INPUT_JSON" \\
-        --output_json protenix_input_conditioned.json \\
-        --binder_chains "${binderChainCsv}" \\
-        --predicted_target_chains "${params.target_chains ?: ''}" \\
-        --epitope_residues "${epitopeResiduesCsv}" \\
-        --target_pdb "\$RESOLVED_CONSTRAINT_TARGET_SOURCE_PATH" \\
-        --source_target_chains "${constraintSourceTargetChains}" \\
-        ${hasExplicitEpitope ? '' : '--auto-pocket-if-missing'} \\
-        --auto-pocket-max-residues ${params.protenix_auto_pocket_residue_count ?: 24} \\
-        --pocket-max-distance ${params.protenix_pocket_max_distance ?: 8.0} \\
-        ${constraintTargetModelNumber != null ? '--target_model_number ' + constraintTargetModelNumber : ''} \\
-        2>&1 | tee -a protenix_msa_prep.log
-    PROTENIX_INPUT_JSON="protenix_input_conditioned.json"
+    if [ "${use_cf_cuda}" != "true" ]; then
+        python3 ${params.code_root}/scripts/prepare_protenix_constraints.py \\
+            --input_json "\$PROTENIX_INPUT_JSON" \\
+            --output_json protenix_input_conditioned.json \\
+            --binder_chains "${binderChainCsv}" \\
+            --predicted_target_chains "${params.target_chains ?: ''}" \\
+            --epitope_residues "${epitopeResiduesCsv}" \\
+            --target_pdb "\$RESOLVED_CONSTRAINT_TARGET_SOURCE_PATH" \\
+            --source_target_chains "${constraintSourceTargetChains}" \\
+            ${hasExplicitEpitope ? '' : '--auto-pocket-if-missing'} \\
+            --auto-pocket-max-residues ${params.protenix_auto_pocket_residue_count ?: 24} \\
+            --pocket-max-distance ${params.protenix_pocket_max_distance ?: 8.0} \\
+            ${constraintTargetModelNumber != null ? '--target_model_number ' + constraintTargetModelNumber : ''} \\
+            2>&1 | tee -a protenix_msa_prep.log
+        PROTENIX_INPUT_JSON="protenix_input_conditioned.json"
+    fi
     if [ "${use_msa}" = "true" ]; then
         PROTENIX_MSA_CACHE_DIR="${params.msa_cache_dir}"
         if [ -z "\$PROTENIX_MSA_CACHE_DIR" ] || ! mkdir -p "\$PROTENIX_MSA_CACHE_DIR/.locks" 2>/dev/null; then
@@ -445,21 +476,39 @@ process ProtenixFromComplex {
     fi
 
     # Run structure prediction
-    echo "[PROTENIX-COMPLEX] Running structure prediction..."
-    python3 ${params.code_root}/scripts/run_protenix_inference.py \\
-        --input "\$PROTENIX_INPUT_JSON" \\
-        --out_dir predictions/ \\
-        --model_name ${effective_model} \\
-        --seeds "${seeds}" \\
-        --sample ${n_sample} \\
-        --step ${n_step} \\
-        --cycle ${n_cycle} \\
-        --use_msa ${use_msa} \\
-        --use_template ${use_template} \\
-        --enable_cache ${enable_cache} \\
-        --enable_fusion ${enable_fusion} \\
-        ${anchor_target ? '--allow_exact_duplicate_template_pdb_ids "$ALLOW_EXACT_DUPLICATE_TEMPLATE_PDB_IDS"' : ''} \\
-        2>&1 | tee protenix_complex.log
+    if [ "${use_cf_cuda}" = "true" ]; then
+        echo "[PROTENIX-COMPLEX] Running structure prediction via colabfold-cuda (cf-af3, gpus=${protenix_gpu_count})..."
+        python3 ${params.code_root}/scripts/run_cf_protenix_adapter.py \\
+            --input "\$PROTENIX_INPUT_JSON" \\
+            --out-dir predictions/ \\
+            --work-dir "\$PWD/.cf_protenix_work" \\
+            --cf-weights-dir /cf_weights \\
+            --ccd /protenix_weights/common/components.cif \\
+            --model-name ${effective_model} \\
+            --seeds "${seeds}" \\
+            --sample ${n_sample} \\
+            --step ${n_step} \\
+            --cycle ${n_cycle} \\
+            --use-msa ${use_msa} \\
+            --gpus ${protenix_gpu_count} \\
+            2>&1 | tee protenix_complex.log
+    else
+        echo "[PROTENIX-COMPLEX] Running structure prediction..."
+        python3 ${params.code_root}/scripts/run_protenix_inference.py \\
+            --input "\$PROTENIX_INPUT_JSON" \\
+            --out_dir predictions/ \\
+            --model_name ${effective_model} \\
+            --seeds "${seeds}" \\
+            --sample ${n_sample} \\
+            --step ${n_step} \\
+            --cycle ${n_cycle} \\
+            --use_msa ${use_msa} \\
+            --use_template ${use_template} \\
+            --enable_cache ${enable_cache} \\
+            --enable_fusion ${enable_fusion} \\
+            ${anchor_target ? '--allow_exact_duplicate_template_pdb_ids "$ALLOW_EXACT_DUPLICATE_TEMPLATE_PDB_IDS"' : ''} \\
+            2>&1 | tee protenix_complex.log
+    fi
 
     first_cif="\$(find predictions/ -type f -name '*.cif' | head -n 1 || true)"
     if [ -z "\$first_cif" ]; then
@@ -476,13 +525,17 @@ process ProtenixFromComplex {
         exit 86
     fi
 
-    first_full_data="\$(find predictions/ -type f -name '*full_data*.json' | head -n 1 || true)"
+    if [ "${use_cf_cuda}" = "true" ]; then
+        first_full_data="\$(find predictions/ -type f -name '*_confidences.json' | head -n 1 || true)"
+    else
+        first_full_data="\$(find predictions/ -type f -name '*full_data*.json' | head -n 1 || true)"
+    fi
     if [ -z "\$first_full_data" ]; then
         echo "[PROTENIX-COMPLEX] ERROR: Protenix returned without producing any full-data confidence JSON output" | tee -a protenix_complex.log
         exit 85
     fi
 
-    if [ "${protenixComplexFinalizesGeometry(params)}" = "true" ]; then
+    if [ "${use_cf_cuda}" != "true" ] && [ "${protenixComplexFinalizesGeometry(params)}" = "true" ]; then
         python3 ${params.code_root}/scripts/finalize_target_geometry.py \\
             --prediction_dir predictions \\
             --backend protenix \\
@@ -503,6 +556,7 @@ process ProtenixFromComplex {
       --format ${protenixComplexFinalizesGeometry(params) ? 'pdb' : 'mmcif'} \
       --publication-dir producer_publication \\
       --published-structure-root '${params.containsKey('plr_validator_suite_active') && params.plr_validator_suite_active == true ? 'validation/protenix_v2/' + input_sample.candidate_id : 'pdb_files/predictions'}' \\
+      ${cf_pub_flags} \\
       --output producer_candidates.json
     """
 }

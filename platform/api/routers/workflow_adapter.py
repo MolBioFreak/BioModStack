@@ -1022,6 +1022,7 @@ async def workflow_adapter_launch(
                     raise ResourceUsageEvidenceError(
                         "resource admission and dispatch authority must be paired"
                     )
+                dispatch_gpu_indices: list[int] | None = None
                 if admission is not None:
                     resource_handoff, _, (dispatch_gpu_index, dispatch_gpu_uuid) = receive_resource_authority(
                         admission, dispatch,
@@ -1030,7 +1031,12 @@ async def workflow_adapter_launch(
                         raise ResourceUsageEvidenceError(
                             "resource admission handoff binds another canonical Job"
                         )
-                    cuda_visible_devices = "" if dispatch_gpu_index is None else str(dispatch_gpu_index)
+                    raw_multi = dispatch.get("gpu_indices") if isinstance(dispatch, dict) else None
+                    if isinstance(raw_multi, list) and len(raw_multi) > 1 and all(isinstance(g, int) and not isinstance(g, bool) and g >= 0 for g in raw_multi):
+                        dispatch_gpu_indices = list(dict.fromkeys(raw_multi))
+                        cuda_visible_devices = ",".join(str(g) for g in dispatch_gpu_indices)
+                    else:
+                        cuda_visible_devices = "" if dispatch_gpu_index is None else str(dispatch_gpu_index)
             except HTTPException:
                 raise
             except ResourceUsageEvidenceError as exc:
@@ -1057,7 +1063,17 @@ async def workflow_adapter_launch(
                     dispatch_gpu_index,
                     dispatch_gpu_uuid,
                 )
-                if dispatch_gpu_index is not None:
+                if dispatch_gpu_indices:
+                    try:
+                        merged_devices: list[str] = []
+                        for idx in dispatch_gpu_indices:
+                            for dev_path in workflow_nvidia_device_allow_paths(idx):
+                                if dev_path not in merged_devices:
+                                    merged_devices.append(dev_path)
+                        allowed_physical_devices = tuple(sorted(merged_devices))
+                    except ExecutionOwnershipError as exc:
+                        raise HTTPException(status_code=503, detail=str(exc)) from exc
+                elif dispatch_gpu_index is not None:
                     try:
                         allowed_physical_devices = workflow_nvidia_device_allow_paths(
                             dispatch_gpu_index

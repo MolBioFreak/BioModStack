@@ -46,6 +46,13 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = (pr
         selectedResidues,
     });
     const { workflowRequest, validationError, clearValidationError } = controller.submission;
+    const requiredGpus = controller.structureValidator === 'opendde'
+        ? Math.max(1, controller.qualitySettings.opendde_cp_size ?? 1)
+        : controller.structureValidator === 'protenix'
+            ? Math.max(1, controller.qualitySettings.protenix_gpu_count ?? 1)
+            : controller.structureValidator === 'boltz2'
+                ? Math.max(1, controller.qualitySettings.boltz_gpu_count ?? 1)
+                : 1;
 
     if (!isRefinementMode && deNovoGenerator === 'bindcraft2') {
         return <BindCraft2WorkspacePanel controller={controller} />;
@@ -83,7 +90,7 @@ export const AntibodyDenovoTemplate: React.FC<AntibodyDenovoTemplateProps> = (pr
                         )
                     }
                     summary={<span>{deNovoGenerator ?? 'Unrecognized saved generator'} · {jobName || 'Unnamed request'}</span>}
-                    executionControls={<ExecutionTargetPicker workflowRequest={workflowRequest} />}
+                    executionControls={<ExecutionTargetPicker workflowRequest={workflowRequest} requiredGpus={requiredGpus} />}
                     submitControls={<SubmitActionBar controller={controller} />}
                     library={<TemplateLibraryModal controller={controller} />}
                 >

@@ -635,6 +635,9 @@ class OpenDDEWorkflowAdapter(WorkflowLifecycleAdapter):
     derived_bindings = (
         DerivedBinding("env", "BMS_OPENDDE_CONTAINER_PATH"),
         DerivedBinding("env", "BMS_OPENDDE_GPU_IDS"),
+        DerivedBinding("env", "BMS_ASSIGNED_GPU_IDS"),
+        DerivedBinding("env", "BMS_COLABFOLD_CUDA_CONTAINER_PATH"),
+        DerivedBinding("env", "BMS_COLABFOLD_CUDA_WEIGHTS_DIR"),
     )
 
     def matches(self, model_id: str, mode: str, params: Mapping[str, Any] | None = None) -> bool:

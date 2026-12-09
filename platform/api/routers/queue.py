@@ -69,6 +69,8 @@ class QueuedJobResponse(BaseModel):
     paused: bool
     pinned_gpu: Optional[int]
     assigned_gpu: Optional[int]
+    assigned_gpus: Optional[List[int]] = None
+    requested_gpu_count: Optional[int] = None
     display_gpu_ids: Optional[List[int]] = None
     execution_target_id: Optional[str] = None
     remote_state: Optional[str] = None
@@ -128,11 +130,24 @@ def _normalize_gpu_id_list(raw_value: Any) -> Optional[List[int]]:
 
 
 def _resolve_display_gpu_ids(job: Job) -> Optional[List[int]]:
+    from services.sharded_gpu_policy import resolve_assigned_gpu_ids
     params = getattr(job, "params", None)
     if not isinstance(params, dict):
         params = {}
 
-    for key in ("bcp_gpu_ids", "pinned_gpus", "gpu_ids"):
+    if job_uses_assigned_gpu(job) or getattr(job, "queue_status", None) in ("running", "preparing"):
+        explicit_multi = _normalize_gpu_id_list(getattr(job, "assigned_gpus", None))
+        if explicit_multi:
+            return explicit_multi
+        prov = getattr(job, "provenance", None)
+        if isinstance(prov, dict):
+            rea = prov.get("remote_execution_assignment")
+            if isinstance(rea, dict):
+                rea_ids = _normalize_gpu_id_list(rea.get("gpu_indices"))
+                if rea_ids:
+                    return rea_ids
+
+    for key in ("bcp_gpu_ids", "opendde_gpu_ids", "pinned_gpus", "gpu_ids"):
         gpu_ids = _normalize_gpu_id_list(params.get(key))
         if gpu_ids:
             return gpu_ids
@@ -352,6 +367,7 @@ def _queue_enrichment_signature(jobs: List[Job]) -> Tuple[Tuple[object, ...], ..
             job.queue_status,
             bool(job.paused),
             job.assigned_gpu,
+            tuple(getattr(job, 'assigned_gpus', None) or ()),
             job.pinned_gpu,
             job.priority,
             str(job.current_stage or ""),
@@ -535,6 +551,8 @@ async def list_queue(
             paused=job.paused,
             pinned_gpu=job.pinned_gpu,
             assigned_gpu=job.assigned_gpu if job_uses_assigned_gpu(job) else None,
+            assigned_gpus=(__import__('services.sharded_gpu_policy', fromlist=['resolve_assigned_gpu_ids']).resolve_assigned_gpu_ids(job) or None) if (job_uses_assigned_gpu(job) or job.queue_status in ('running', 'preparing')) else None,
+            requested_gpu_count=__import__('services.sharded_gpu_policy', fromlist=['resolve_requested_gpu_count']).resolve_requested_gpu_count(job.model_id, job.params),
             display_gpu_ids=_resolve_display_gpu_ids(job),
             execution_target_id=job.execution_target_id,
             remote_state=job.remote_state,
@@ -673,6 +691,14 @@ async def pin_job_to_gpu(
         # container's local nvidia-smi view.
         _validate_queue_gpu_index(request.gpu_id)
     
+    if request.gpu_id is not None:
+        from services.sharded_gpu_policy import resolve_requested_gpu_count
+        req_gpus = resolve_requested_gpu_count(job.model_id, job.params)
+        if req_gpus > 1:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Job requires {req_gpus} GPUs and cannot be pinned to a single GPU",
+            )
     job.pinned_gpu = request.gpu_id
     await session.commit()
     

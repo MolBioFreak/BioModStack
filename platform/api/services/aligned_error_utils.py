@@ -364,10 +364,13 @@ def load_aligned_error_artifact(
         if aligned_error_format in _TOKEN_PAIR_JSON_FORMATS:
             matrix = _reduce_protenix_matrix(matrix, payload, token_mask, len(residues), artifact_path)
         elif matrix.shape[0] != len(residues):
-            raise ValueError(
-                f"Aligned-error matrix size mismatch for {artifact_path}: "
-                f"matrix={matrix.shape[0]} residues={len(residues)}"
-            )
+            if token_mask.size and matrix.shape[0] == token_mask.size:
+                matrix = _reduce_atom_token_matrix(matrix, token_mask, len(residues), artifact_path)
+            else:
+                raise ValueError(
+                    f"Aligned-error matrix size mismatch for {artifact_path}: "
+                    f"matrix={matrix.shape[0]} residues={len(residues)}"
+                )
     else:
         raise ValueError(f"Unsupported aligned-error artifact format: {aligned_error_format}")
 
@@ -419,6 +422,7 @@ def detect_aligned_error_artifact(
     stems = [
         structure_stem,
         summary_stem,
+        summary_stem[: -len("_summary_confidences")] if summary_stem.endswith("_summary_confidences") else "",
         summary_stem.replace("_boltzpred", ""),
         structure_stem.replace("_boltzpred", ""),
         summary_stem.replace("confidence_", ""),
@@ -505,7 +509,30 @@ def detect_aligned_error_artifact(
                         detected_format = OPENDDE_FULL_JSON_FORMAT
                 return candidate, detected_format, "token_pair_pae"
 
+        cf_candidates = []
+        if summary.name.endswith("_summary_confidences.json"):
+            conf_name = summary.name[: -len("_summary_confidences.json")] + "_confidences.json"
+            for parent in [summary.parent, *aligned_error_parents]:
+                cf_candidates.append(parent / conf_name)
+        for stem in clean_stems:
+            for parent in [summary.parent, *aligned_error_parents]:
+                cf_candidates.append(parent / f"{stem}_confidences.json")
+        seen_cf: set[str] = set()
+        for candidate in cf_candidates:
+            candidate_str = str(candidate)
+            if candidate_str in seen_cf:
+                continue
+            seen_cf.add(candidate_str)
+            if candidate.exists() and candidate != summary:
+                return candidate, CONFIDENCE_JSON_FORMAT, "pae"
+
         if isinstance(payload, dict) and "pae" in payload:
             return summary, CONFIDENCE_JSON_FORMAT, "pae"
+
+    for parent in [*parents, *aligned_error_parents]:
+        for stem in clean_stems:
+            candidate = parent / f"{stem}_confidences.json"
+            if candidate.exists():
+                return candidate, CONFIDENCE_JSON_FORMAT, "pae"
 
     return None

@@ -27,6 +27,7 @@ IMAGE_SELECTORS = {
     'confornets-canonical.sif': ('cm_confornets_container_path', 'BMS_CM_CONFORNETS_CONTAINER_PATH'),
     'pytorch_frustratometer.sif': ('pytorch_frustratometer_container_path', 'BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF'),
     'bioemu2.sif': ('bioemu2_container_path', 'BMS_BIOEMU2_CONTAINER_PATH'),
+    'colabfold_cuda.sif': ('colabfold_cuda_container_path', 'BMS_COLABFOLD_CUDA_CONTAINER_PATH'),
 }
 
 

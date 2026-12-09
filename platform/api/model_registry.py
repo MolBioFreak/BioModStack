@@ -560,6 +560,47 @@ def native_checkpoint_dependencies(process: str, params: dict):
             compatibility_authority='model_acquisition_plan; scripts/lib/pinned_weight_layout.py'))
         blockers.append(UnresolvedField(key, 'dependency_closure', authority, reason))
 
+    if params.get('use_colabfold_cuda') is True:
+        _cf_owner = 'services.colabfold_cuda_policy:native_checkpoint_dependencies'
+        if process in {'ProtenixPredict', 'ProtenixFromComplex', 'BatchProtenixValidation',
+                       'CanonicalProtenixEnsemble', 'PrepareProtenixExecution'}:
+            dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-protenix2', 'weights',
+                'colabfold_cuda/af3am-protenix2', _cf_owner, selector='colabfold_cuda_weights',
+                selector_subpath='af3am-protenix2'))
+            dependencies.append(SelectedDependency('weights:protenix:common/components.cif', 'weights',
+                'protenix/common/components.cif', _cf_owner, selector='protenix_weights',
+                selector_subpath='common/components.cif'))
+            return tuple(dependencies), tuple(blockers)
+        if process in {'OpenDDEPredict', 'OpenDDEFromComplex', 'BatchOpenDDEValidation',
+                       'CanonicalOpenDDEEnsemble', 'PrepareOpenDDEExecution'} and int(params.get('opendde_cp_size') or 1) <= 1:
+            dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-opendde_v2', 'weights',
+                'colabfold_cuda/af3am-opendde_v2', _cf_owner, selector='colabfold_cuda_weights',
+                selector_subpath='af3am-opendde_v2'))
+            dependencies.append(SelectedDependency('weights:opendde:common/components.cif', 'weights',
+                'opendde/common/components.cif', _cf_owner, selector='opendde_weights',
+                selector_subpath='common/components.cif'))
+            return tuple(dependencies), tuple(blockers)
+        if process == 'RunBoltz':
+            dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-boltz2', 'weights',
+                'colabfold_cuda/af3am-boltz2', _cf_owner, selector='colabfold_cuda_weights',
+                selector_subpath='af3am-boltz2'))
+            dependencies.append(SelectedDependency('weights:protenix:common/components.cif', 'weights',
+                'protenix/common/components.cif', _cf_owner, selector='protenix_weights',
+                selector_subpath='common/components.cif'))
+            return tuple(dependencies), tuple(blockers)
+        if process in {'CanonicalBioEmu2Ensemble', 'PrepareBioEmu2Execution'}:
+            dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-bioemu2', 'weights',
+                'colabfold_cuda/af3am-bioemu2', _cf_owner, selector='colabfold_cuda_weights',
+                selector_subpath='af3am-bioemu2'))
+            return tuple(dependencies), tuple(blockers)
+        if process == 'RunRFD4Proteina':
+            dependencies.append(SelectedDependency('image:colabfold_cuda.sif', 'image',
+                'colabfold_cuda.sif', _cf_owner, selector='colabfold_cuda_container_path'))
+            dependencies.append(SelectedDependency('weights:colabfold_cuda:model-rfd4p-int8', 'weights',
+                'colabfold_cuda/model-rfd4p-int8', _cf_owner, selector='colabfold_cuda_weights',
+                selector_subpath='model-rfd4p-int8'))
+            return tuple(dependencies), tuple(blockers)
+
     if process == 'RunRFD4Proteina':
         dependencies.append(SelectedDependency('weights:rfd4-proteina', 'weights', 'rfd4-proteina',
             'scripts.lib.rfd4_proteina_contract:selected_dependencies', selector='rfd4_proteina_bundle'))

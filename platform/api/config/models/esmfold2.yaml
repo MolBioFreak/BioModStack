@@ -36,6 +36,7 @@ modes:
       - num_sampling_steps
       - num_diffusion_samples
       - seed
+      - esmfold2_gpu_count
   - id: predict
     name: Standalone ESMFold2 Fold
     description: Run the Biohub ESMFold2 local model path with protein, complex, nucleic-acid, ligand, PDB-sequence, and MSA inputs.
@@ -78,6 +79,7 @@ modes:
       - num_diffusion_samples
       - seed
       - device
+      - esmfold2_gpu_count
 
 params:
   - name: esmf_use_msa
@@ -331,3 +333,11 @@ params:
       - cuda
       - cpu
     hidden: true
+
+  - name: esmfold2_gpu_count
+    type: integer
+    description: Number of GPUs for single-host sharded ESMFold2/2.1 trunk folding via colabfold-cuda (1 = single GPU, 2-16 = sharded multi-GPU)
+    required: false
+    default: 1
+    minimum: 1
+    maximum: 16

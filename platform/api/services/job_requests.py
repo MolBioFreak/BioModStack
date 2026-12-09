@@ -495,6 +495,25 @@ def _normalize_frustratometer_settings(
         normalized["frustratometer_settings"] = validated
     return normalized
 
+def _normalize_sharded_gpu_params(
+    model_id: str,
+    params: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    if not isinstance(params, dict):
+        return {}
+    from services.sharded_gpu_policy import SHARDED_CUDA_PARAM_NAMES, parse_strict_gpu_count
+    normalized = dict(params)
+    for param_name in SHARDED_CUDA_PARAM_NAMES:
+        if param_name in normalized and normalized[param_name] is not None:
+            try:
+                normalized[param_name] = parse_strict_gpu_count(
+                    normalized[param_name], param_name=param_name, minimum=1, maximum=16
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return normalized
+
+
 def _normalize_boltz_cp_params_for_validation(
     model_id: str,
     params: Optional[Dict[str, Any]],
@@ -1201,6 +1220,7 @@ def normalize_job_request(job_data: JobCreate, *, registry=None, md_input_resolv
 
     # Skip validation for template jobs and mutagenesis batches
     # Mutagenesis uses mutagenesis_variants array instead of top-level sequence
+    job_data.params = _normalize_sharded_gpu_params(job_data.model_id, job_data.params)
     validation_params = _normalize_boltz_cp_params_for_validation(job_data.model_id, job_data.params)
     if job_data.model_id == "boltz_cp_experimental":
         # Persist the effective public setting for saved requests, clones and retries.

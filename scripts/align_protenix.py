@@ -13,6 +13,7 @@ import copy
 import json
 import logging
 import math
+import re
 import shutil
 import sys
 from multiprocessing import Pool
@@ -262,6 +263,10 @@ def parse_design_name(json_file: Path) -> tuple[str, Path]:
         design_name = f"{base_name}_sample_{sample_rank}"
         cif_path = json_file.with_name(f"{design_name}.cif")
         return design_name, cif_path
+    if stem.endswith("_summary_confidences"):
+        design_name = stem[: -len("_summary_confidences")]
+        cif_path = json_file.with_name(f"{design_name}.cif")
+        return design_name, cif_path
 
     # Legacy confidence.json in per-design directories.
     design_name = json_file.parent.name
@@ -275,10 +280,17 @@ def find_full_data_sidecar(summary_json: Path) -> Path | None:
     candidates: list[Path] = []
     if "_summary_confidence_sample_" in summary_json.name:
         candidates.append(summary_json.with_name(summary_json.name.replace("_summary_confidence_sample_", "_full_data_sample_")))
+    if summary_json.name.endswith("_summary_confidences.json"):
+        candidates.append(
+            summary_json.with_name(
+                summary_json.name[: -len("_summary_confidences.json")] + "_confidences.json"
+            )
+        )
     stem = summary_json.stem
     candidates.extend([
         summary_json.with_name(f"{stem}_full_data.json"),
         summary_json.with_name(f"full_data_{stem}.json"),
+        summary_json.with_name(f"{stem}_confidences.json"),
         summary_json.parent / "full_data.json",
     ])
     seen: set[str] = set()
@@ -363,8 +375,11 @@ def align_structure(args):
                     metrics["validator"] = "protenix"
                     metrics["aligned_pdb"] = out_pdb.name
                     metrics["source_cif"] = out_cif.name
+                    is_cf_sidecar = full_data_path.name.endswith("_confidences.json")
                     metrics["aligned_error_artifact"] = f"aligned_error/{out_full_data.name}"
-                    metrics["aligned_error_format"] = "protenix_full_json"
+                    metrics["aligned_error_format"] = "confidence_json" if is_cf_sidecar else "protenix_full_json"
+                    if is_cf_sidecar:
+                        metrics["aligned_error_matrix_key"] = "pae"
                     with out_json.open("w") as handle:
                         json.dump(metrics, handle, indent=2)
                     return design_name, None
@@ -453,8 +468,11 @@ def align_structure(args):
         metrics["target_anchor_enabled"] = geometry_mode in {"conditioned", "frozen"}
         metrics["target_anchor_strict"] = strict_target_rmsd is not None
         metrics["target_replaced_from_reference"] = geometry_mode == "frozen"
+        is_cf_sidecar = full_data_path.name.endswith("_confidences.json")
         metrics["aligned_error_artifact"] = f"aligned_error/{out_full_data.name}"
-        metrics["aligned_error_format"] = "protenix_full_json"
+        metrics["aligned_error_format"] = "confidence_json" if is_cf_sidecar else "protenix_full_json"
+        if is_cf_sidecar:
+            metrics["aligned_error_matrix_key"] = "pae"
 
         with out_json.open("w") as handle:
             json.dump(metrics, handle, indent=2)
@@ -491,7 +509,10 @@ def main() -> None:
         design_files[design_file.stem] = design_file
     logger.info("Found %d design files", len(design_files))
 
-    json_files = sorted(args.protenix_dir.rglob("*_summary_confidence_sample_*.json"))
+    json_files = sorted(
+        set(args.protenix_dir.rglob("*_summary_confidence_sample_*.json"))
+        | set(args.protenix_dir.rglob("*_summary_confidences.json"))
+    )
     if not json_files:
         json_files = sorted(path for path in args.protenix_dir.rglob("confidence.json"))
 
@@ -511,7 +532,7 @@ def main() -> None:
             logger.warning("Skipping %s: %s", json_file.name, exc)
             continue
 
-        base_name = design_name.rsplit("_sample_", 1)[0]
+        base_name = re.sub(r"(?:_seed\d+)?_sample_?\d+\Z", "", design_name)
         design_path = design_files.get(base_name)
         if design_path is None:
             logger.warning("No source design PDB found for %s", design_name)

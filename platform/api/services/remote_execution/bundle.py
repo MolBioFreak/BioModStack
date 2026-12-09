@@ -2703,13 +2703,16 @@ def prepare_remote_bundle(
     if is_nextflow_command:
         if "-c" not in translated_command or resource_destination not in translated_command:
             translated_command = [*translated_command, '-c', resource_destination]
+    assigned_gpu_csv = ",".join(str(value) for value in assigned_gpu_indices) if assigned_gpu_indices else None
     opendde_gpu_csv = (
-        ",".join(str(value) for value in assigned_gpu_indices)
+        assigned_gpu_csv
         if _plan_uses_opendde(native_invocation.execution_plan) and len(assigned_gpu_indices) > 1
         else None
     )
     if opendde_gpu_csv and is_nextflow_command:
         translated_command = _set_nextflow_cli_flag(translated_command, "--opendde_gpu_ids", opendde_gpu_csv)
+    if assigned_gpu_csv and len(assigned_gpu_indices) > 1 and is_nextflow_command:
+        translated_command = _set_nextflow_cli_flag(translated_command, "--gpu_ids", assigned_gpu_csv)
     effective_environment = {
         "BMS_TARGET_RESOURCES": json.dumps(resources, sort_keys=True),
         "BMS_REMOTE_ROOT": remote_root,
@@ -2718,6 +2721,7 @@ def prepare_remote_bundle(
         "BMS_WEIGHTS": shared_weights if weight_entries else f"{remote_runtime}/weights",
         **({"BMS_SHARED_WEIGHTS_ROOT": shared_weights} if weight_entries else {}),
         "BMS_CONTAINER_DIR": f"{remote_runtime}/containers",
+        "BMS_COLABFOLD_CUDA_WEIGHTS_DIR": f"{shared_weights if weight_entries else remote_runtime + '/weights'}/colabfold_cuda",
         "BMS_RUNTIME_IMAGE_STORE": f"{remote_root}/cache/runtime-images",
         "BMS_CM_API_RUNTIME_DIR": support_root,
         "BMS_API_PYTHON": f"{support_root}/venv/bin/python",
@@ -2736,7 +2740,9 @@ def prepare_remote_bundle(
         "NXF_APPTAINER_CACHEDIR": f"{remote_attempt}/apptainer-cache",
         "NXF_ANSI_LOG": "false",
         "CUDA_VISIBLE_DEVICES": ",".join(str(value) for value in assigned_gpu_indices),
+        **({"BMS_ASSIGNED_GPU_IDS": assigned_gpu_csv} if assigned_gpu_csv else {}),
         **({"BMS_OPENDDE_GPU_IDS": opendde_gpu_csv} if opendde_gpu_csv else {}),
+        **({"NCCL_ASYNC_ERROR_HANDLING": "1", "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1"} if len(assigned_gpu_indices) > 1 else {}),
     }
 
     if binding:

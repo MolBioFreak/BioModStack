@@ -217,6 +217,18 @@ export const StructureValidationSettingsSection: React.FC<StructureValidationSet
                             />
                         </div>
                     </div>
+                    <div className="max-w-xs">
+                        <label className="block text-xs text-content-muted mb-1">GPUs (Sharded)</label>
+                        <input
+                            type="number"
+                            aria-label="Protenix GPUs (Sharded)"
+                            min={1}
+                            max={16}
+                            value={settings.protenix_gpu_count ?? 1}
+                            onChange={(e) => updateSetting('protenix_gpu_count', Math.max(1, Math.min(16, Number.parseInt(e.target.value, 10) || 1)))}
+                            className="w-full bg-surface border border-border-primary rounded px-3 py-2 text-sm text-content-primary"
+                        />
+                    </div>
                 </div>
 
                 {settings.protenix_anchor_target && (
@@ -354,6 +366,19 @@ export const StructureValidationSettingsSection: React.FC<StructureValidationSet
                             Anchor Experimental Target <span className="text-xs text-slate-500">(target templates only)</span>
                         </span>
                     </label>
+                </div>
+
+                <div className="max-w-xs">
+                    <label className="block text-xs text-content-muted mb-1">GPUs (Sharded)</label>
+                    <input
+                        type="number"
+                        aria-label="Boltz-2 GPUs (Sharded)"
+                        min={1}
+                        max={16}
+                        value={settings.boltz_gpu_count ?? 1}
+                        onChange={(e) => updateSetting('boltz_gpu_count', Math.max(1, Math.min(16, Number.parseInt(e.target.value, 10) || 1)))}
+                        className="w-full bg-surface border border-border-primary rounded px-3 py-2 text-sm text-content-primary"
+                    />
                 </div>
 
                 {settings.boltz_anchor_target && (
