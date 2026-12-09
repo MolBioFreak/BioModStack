@@ -372,6 +372,186 @@ def _resolve_ccd_path(explicit: Path | None) -> Path | None:
     return None
 
 
+
+def _cif_token(value: str) -> str:
+    text = str(value)
+    if not text:
+        return "."
+    if any(ch.isspace() for ch in text) or text[0] in {"_", "#", "$", "[", "]"} or "'" in text or '"' in text:
+        if '"' not in text:
+            return f'"{text}"'
+        if "'" not in text:
+            return f"'{text}'"
+    return text
+
+
+def _build_snapshot_output_context(
+    snapshot: Mapping[str, Any],
+    *,
+    bioemu2_settings: Mapping[str, Any],
+) -> tuple[dict[str, dict[str, str]], dict[str, str]]:
+    _system_yaml, _audit, translation = snapshot_to_bioemu2_system(
+        snapshot, bioemu2_settings=bioemu2_settings
+    )
+    source_to_asym: dict[str, str] = dict(translation["source_to_asym"])
+    chain_output_map: dict[str, dict[str, str]] = {
+        str(k): dict(v) for k, v in translation["chain_output_map"].items()
+    }
+    entity_type_by_asym: dict[str, str] = {}
+    for entity in snapshot["entities"]:
+        etype = str(entity["entity_type"])
+        for inst_id in entity["ordered_instance_ids"]:
+            entity_type_by_asym[source_to_asym[str(inst_id)]] = etype
+    return chain_output_map, entity_type_by_asym
+
+
+def _write_canonical_mmcif_from_cf_pdb(
+    pdb_path: Path,
+    cif_path: Path,
+    *,
+    chain_output_map: Mapping[str, Mapping[str, str]],
+    entity_type_by_asym: Mapping[str, str],
+    block_name: str,
+) -> Path:
+    """Convert a cf-bioemu2 PDB sample to canonical mmCIF with explicit label/auth/entity identity."""
+    segments: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    with pdb_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith("ENDMDL"):
+                break
+            if line.startswith("TER"):
+                if current:
+                    segments.append(current)
+                    current = []
+                continue
+            if not (line.startswith("ATOM  ") or line.startswith("HETATM")):
+                continue
+            record = line[0:6].strip().upper()
+            atom_name = line[12:16].strip()
+            altloc = line[16:17].strip() or "."
+            resname = line[17:20].strip().upper()
+            pdb_chain = line[21:22].strip()
+            resseq = int(line[22:26].strip())
+            icode = line[26:27].strip() or "?"
+            x = float(line[30:38])
+            y = float(line[38:46])
+            z = float(line[46:54])
+            occ_txt = line[54:60].strip() if len(line) >= 60 else ""
+            bfac_txt = line[60:66].strip() if len(line) >= 66 else ""
+            occ = float(occ_txt) if occ_txt else 1.0
+            bfac = float(bfac_txt) if bfac_txt else 0.0
+            elem = (line[76:78].strip() if len(line) >= 77 else "").upper()
+            if not elem:
+                alpha = "".join(ch for ch in atom_name if ch.isalpha()).upper()
+                elem = alpha[:1] if alpha else "C"
+            row = {
+                "record": record,
+                "atom_name": atom_name,
+                "altloc": altloc,
+                "resname": resname,
+                "pdb_chain": pdb_chain,
+                "resseq": resseq,
+                "icode": icode,
+                "x": x,
+                "y": y,
+                "z": z,
+                "occ": occ,
+                "bfac": bfac,
+                "elem": elem,
+            }
+            if current and current[0]["pdb_chain"] != pdb_chain:
+                segments.append(current)
+                current = []
+            current.append(row)
+    if current:
+        segments.append(current)
+    if not segments:
+        raise BioEmu2MappingError(f"cf-bioemu2 PDB contains no ATOM/HETATM records: {pdb_path}")
+
+    ordered_asyms = list(chain_output_map.keys())
+    all_single_char = all(len(k) == 1 for k in ordered_asyms)
+    safe_block = "".join(ch if (ch.isalnum() or ch in {"_", "-"}) else "_" for ch in str(block_name or "bioemu2")) or "bioemu2"
+    lines = [
+        f"data_{safe_block}",
+        "#",
+        "loop_",
+        "_atom_site.group_PDB",
+        "_atom_site.id",
+        "_atom_site.type_symbol",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_alt_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.label_asym_id",
+        "_atom_site.label_entity_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.pdbx_PDB_ins_code",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.occupancy",
+        "_atom_site.B_iso_or_equiv",
+        "_atom_site.auth_seq_id",
+        "_atom_site.auth_comp_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.auth_atom_id",
+        "_atom_site.pdbx_PDB_model_num",
+    ]
+    atom_serial = 0
+    for seg_idx, seg in enumerate(segments):
+        pdb_chain = seg[0]["pdb_chain"]
+        if all_single_char and pdb_chain in chain_output_map:
+            asym_id = pdb_chain
+        else:
+            if seg_idx >= len(ordered_asyms):
+                raise BioEmu2MappingError(
+                    f"cf-bioemu2 PDB chain segment {seg_idx} ({pdb_chain!r}) exceeds snapshot chain count ({len(ordered_asyms)})"
+                )
+            asym_id = ordered_asyms[seg_idx]
+        meta = chain_output_map[asym_id]
+        is_polymer = entity_type_by_asym.get(asym_id, "protein") in {"protein", "dna", "rna"}
+        label_entity_id = _cif_token(meta["output_entity_id"])
+        label_asym_id = _cif_token(meta["output_label_asym_id"])
+        auth_asym_id = _cif_token(meta["output_auth_asym_id"])
+        for atom in seg:
+            atom_serial += 1
+            atom_tok = _cif_token(atom["atom_name"])
+            comp_tok = _cif_token(atom["resname"])
+            label_seq_tok = str(atom["resseq"]) if is_polymer else "."
+            lines.append(
+                " ".join(
+                    (
+                        atom["record"],
+                        str(atom_serial),
+                        _cif_token(atom["elem"]),
+                        atom_tok,
+                        _cif_token(atom["altloc"]),
+                        comp_tok,
+                        label_asym_id,
+                        label_entity_id,
+                        label_seq_tok,
+                        _cif_token(atom["icode"]),
+                        f"{atom['x']:.3f}",
+                        f"{atom['y']:.3f}",
+                        f"{atom['z']:.3f}",
+                        f"{atom['occ']:.2f}",
+                        f"{atom['bfac']:.2f}",
+                        str(atom["resseq"]),
+                        comp_tok,
+                        auth_asym_id,
+                        atom_tok,
+                        "1",
+                    )
+                )
+            )
+    lines.append("#")
+    cif_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cif_path.with_suffix(cif_path.suffix + ".tmp")
+    tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp_path, cif_path)
+    return cif_path
+
+
 def _sample_pdb_path(out_pdb: Path, flat_idx: int) -> Path:
     if flat_idx == 0:
         return out_pdb
@@ -583,6 +763,10 @@ def run_cf_bioemu2_conformational_mapping(
 
     def _record_eq_seed_outputs(target_id: str, seed: int, run_dir: Path, out_pdb: Path) -> None:
         run_dir_rel = run_dir.relative_to(out_root).as_posix()
+        chain_output_map, entity_type_by_asym = _build_snapshot_output_context(
+            snap_by_target[target_id], bioemu2_settings=bioemu2_settings
+        )
+        block_slug = bioemu2_target_storage_slug(target_id)
         for sample_idx in range(samples_per_seed):
             sample_path = _sample_pdb_path(out_pdb, sample_idx)
             if not sample_path.is_file():
@@ -613,8 +797,15 @@ def run_cf_bioemu2_conformational_mapping(
                     }
                 )
                 continue
-            sha, nbytes, _ = measure_pinned_file(sample_path)
-            rel_pdb = sample_path.relative_to(out_root).as_posix()
+            sample_cif = _write_canonical_mmcif_from_cf_pdb(
+                sample_path,
+                sample_path.with_suffix(".cif"),
+                chain_output_map=chain_output_map,
+                entity_type_by_asym=entity_type_by_asym,
+                block_name=f"{block_slug}_s{seed}_i{sample_idx}",
+            )
+            sha, nbytes, _ = measure_pinned_file(sample_cif)
+            rel_cif = sample_cif.relative_to(out_root).as_posix()
             ledger_rows.append(
                 {
                     "candidate_id": cid,
@@ -631,7 +822,7 @@ def run_cf_bioemu2_conformational_mapping(
                     "artifacts": [
                         {
                             "semantic_role": "authoritative_cif",
-                            "relative_path": rel_pdb,
+                            "relative_path": rel_cif,
                             "sha256": sha,
                             "bytes": nbytes,
                         }
@@ -797,6 +988,10 @@ def run_cf_bioemu2_conformational_mapping(
                     "seed_runs": seed_runs,
                 }
 
+            prop_chain_output_map, prop_entity_type_by_asym = _build_snapshot_output_context(
+                snapshot, bioemu2_settings=bioemu2_settings
+            )
+
             def _record_prop_seed_outputs(x0_ctx: dict[str, Any], seed: int, run_dir: Path, out_pdb: Path) -> None:
                 x0_index = x0_ctx["x0_index"]
                 x0_sha = x0_ctx["x0_sha"]
@@ -839,7 +1034,14 @@ def run_cf_bioemu2_conformational_mapping(
                                 }
                             )
                             continue
-                        sha, nbytes, _ = measure_pinned_file(sample_path)
+                        sample_cif = _write_canonical_mmcif_from_cf_pdb(
+                            sample_path,
+                            sample_path.with_suffix(".cif"),
+                            chain_output_map=prop_chain_output_map,
+                            entity_type_by_asym=prop_entity_type_by_asym,
+                            block_name=f"{slug}_x{x0_index}_s{seed}_i{sample_idx}",
+                        )
+                        sha, nbytes, _ = measure_pinned_file(sample_cif)
                         ledger_rows.append(
                             {
                                 "candidate_id": cid,
@@ -851,7 +1053,7 @@ def run_cf_bioemu2_conformational_mapping(
                                 "artifacts": [
                                     {
                                         "semantic_role": "authoritative_cif",
-                                        "relative_path": sample_path.relative_to(out_root).as_posix(),
+                                        "relative_path": sample_cif.relative_to(out_root).as_posix(),
                                         "sha256": sha,
                                         "bytes": nbytes,
                                     }
@@ -885,18 +1087,34 @@ def run_cf_bioemu2_conformational_mapping(
                             }
                             cid = bioemu2_candidate_id(coords)
                             if step_idx == 0:
-                                step_path = run_dir / f"sample_{sample_idx:04d}_step_0000{x0_path.suffix}"
-                                shutil.copyfile(x0_path, step_path)
+                                if x0_path.suffix.lower() in {".cif", ".mmcif"}:
+                                    step_path = run_dir / f"sample_{sample_idx:04d}_step_0000.cif"
+                                    shutil.copyfile(x0_path, step_path)
+                                else:
+                                    step_path = _write_canonical_mmcif_from_cf_pdb(
+                                        x0_path,
+                                        run_dir / f"sample_{sample_idx:04d}_step_0000.cif",
+                                        chain_output_map=prop_chain_output_map,
+                                        entity_type_by_asym=prop_entity_type_by_asym,
+                                        block_name=f"{slug}_x{x0_index}_s{seed}_i{sample_idx}_t0",
+                                    )
                                 is_finite = True
                                 ca_arr = x0_ca
                                 sha, nbytes, _ = measure_pinned_file(step_path)
                             else:
                                 flat_idx = sample_idx * rollout_steps + (step_idx - 1)
-                                step_path = _sample_pdb_path(out_pdb, flat_idx)
-                                if not step_path.is_file():
-                                    raise BioEmu2MappingError(f"cf-bioemu2 rollout missing {step_path}")
-                                is_finite, ca_arr = _parse_pdb_coords_and_ca(step_path)
+                                raw_step_path = _sample_pdb_path(out_pdb, flat_idx)
+                                if not raw_step_path.is_file():
+                                    raise BioEmu2MappingError(f"cf-bioemu2 rollout missing {raw_step_path}")
+                                is_finite, ca_arr = _parse_pdb_coords_and_ca(raw_step_path)
                                 if is_finite:
+                                    step_path = _write_canonical_mmcif_from_cf_pdb(
+                                        raw_step_path,
+                                        raw_step_path.with_suffix(".cif"),
+                                        chain_output_map=prop_chain_output_map,
+                                        entity_type_by_asym=prop_entity_type_by_asym,
+                                        block_name=f"{slug}_x{x0_index}_s{seed}_i{sample_idx}_t{step_idx}",
+                                    )
                                     sha, nbytes, _ = measure_pinned_file(step_path)
                             if not is_finite:
                                 traj_complete = False

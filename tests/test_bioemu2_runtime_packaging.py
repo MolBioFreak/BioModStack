@@ -361,3 +361,107 @@ def test_finalize_bioemu2_bootstraps_from_bms_code_root_when_staged(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     assert "--native-root" in proc.stdout
+
+
+def test_cf_bioemu2_pdb_to_canonical_mmcif_passes_cm_structure_normalizer(tmp_path):
+    """cf-bioemu2 PDB frames converted to canonical mmCIF must pass strict CM normalizer + snapshot binding."""
+    import importlib.util
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    api_root = str(repo_root / "platform" / "api")
+    if api_root not in sys.path:
+        sys.path.insert(0, api_root)
+
+    spec = importlib.util.spec_from_file_location(
+        "run_cf_bioemu2_adapter",
+        repo_root / "scripts" / "run_cf_bioemu2_adapter.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    from services.conformational_mapping.frustratometer_adapter import bind_cm_candidate_snapshot_bytes
+    from services.conformational_mapping.structure_normalizer import normalize_conformational_mapping_structure
+
+    # Minimal 2-residue valid PDB matching cf-bioemu2 output format
+    pdb_path = tmp_path / "cf_bioemu2.pdb"
+    pdb_path.write_text(
+        "REMARK   1 BioEmu2 (bioemu2-preview)\n"
+        "ATOM      1  N   MET A   1       0.000   0.000   0.000  1.00  0.00           N\n"
+        "ATOM      2  CA  MET A   1       1.458   0.000   0.000  1.00  0.00           C\n"
+        "ATOM      3  C   MET A   1       2.009   1.420   0.000  1.00  0.00           C\n"
+        "ATOM      4  O   MET A   1       1.251   2.390   0.000  1.00  0.00           O\n"
+        "ATOM      5  N   GLY A   2       3.320   1.550   0.000  1.00  0.00           N\n"
+        "ATOM      6  CA  GLY A   2       3.960   2.860   0.000  1.00  0.00           C\n"
+        "ATOM      7  C   GLY A   2       5.470   2.780   0.000  1.00  0.00           C\n"
+        "ATOM      8  O   GLY A   2       6.050   1.700   0.000  1.00  0.00           O\n"
+        "TER\nEND\n",
+        encoding="utf-8",
+    )
+    snapshot = {
+        "schema_name": "cm_complex_snapshot",
+        "schema_version": 1,
+        "target_id": "TEST2",
+        "target_order": 0,
+        "original_source_path": "registered_import/structures/test.cif",
+        "original_source_sha256": "0" * 64,
+        "normalized_source_sha256": "1" * 64,
+        "admission": {"atom_count": 8, "conversion_omissions": [], "token_count": 2, "token_limit": 20000},
+        "entities": [
+            {
+                "source_entity_id": "1",
+                "entity_type": "protein",
+                "sequence": "MG",
+                "count": 1,
+                "ordered_instance_ids": ["A"],
+            }
+        ],
+        "bonds": [],
+        "unsupported_fields": [],
+        "instance_mappings": [
+            {
+                "candidate_id": "cm_imp_test2",
+                "source_entity_id": "1",
+                "source_instance_id": "A",
+                "runtime_target_id": "TEST2",
+                "runtime_entity_id": "1",
+                "runtime_instance_id": "A",
+                "runtime_order": 0,
+                "output_entity_id": "1",
+                "output_label_asym_id": "A",
+                "output_auth_asym_id": "A",
+                "output_entity_order": 0,
+            }
+        ],
+    }
+
+    chain_output_map, entity_type_by_asym = mod._build_snapshot_output_context(
+        snapshot, bioemu2_settings={"mode": "structure", "num_steps": 20, "batch_size": 1}
+    )
+    cif_path = mod._write_canonical_mmcif_from_cf_pdb(
+        pdb_path,
+        tmp_path / "cf_bioemu2.cif",
+        chain_output_map=chain_output_map,
+        entity_type_by_asym=entity_type_by_asym,
+        block_name="test2_s42_i0",
+    )
+    assert cif_path.is_file()
+
+    bound = bind_cm_candidate_snapshot_bytes(
+        snapshot,
+        candidate_id="cm_be2_test2_sample0",
+        source_bytes=cif_path.read_bytes(),
+        source_suffix=cif_path.suffix,
+        source_relative_path="native/runs/test2/seed_42/cf_bioemu2.cif",
+    )
+    smap = normalize_conformational_mapping_structure(
+        input_path=cif_path,
+        output_pdb_path=tmp_path / "normalized.pdb",
+        map_path=tmp_path / "cm_structure_map_v1.json",
+        target_id="TEST2",
+        candidate_id="cm_be2_test2_sample0",
+        complex_snapshot=bound,
+    )
+    assert smap["source_format"] == "mmcif"
+    assert len(smap["rows"]) == 2
