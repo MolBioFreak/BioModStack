@@ -580,10 +580,24 @@ def native_checkpoint_dependencies(process: str, params: dict):
                 'opendde/common/components.cif', _cf_owner, selector='opendde_weights',
                 selector_subpath='common/components.cif'))
             return tuple(dependencies), tuple(blockers)
-        if process == 'RunBoltz':
+        if process in {'RunBoltz', 'BoltzFromSequenceTask', 'BoltzFromSequenceWithMSATask',
+                       'BoltzFromComplex', 'BatchBoltzValidation'}:
             dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-boltz2', 'weights',
                 'colabfold_cuda/af3am-boltz2', _cf_owner, selector='colabfold_cuda_weights',
                 selector_subpath='af3am-boltz2'))
+            dependencies.append(SelectedDependency('weights:protenix:common/components.cif', 'weights',
+                'protenix/common/components.cif', _cf_owner, selector='protenix_weights',
+                selector_subpath='common/components.cif'))
+            return tuple(dependencies), tuple(blockers)
+        if process in {'ESMFold2Predict', 'ESMFold2MSAPredict', 'BatchESMFold2Validation'}:
+            _ef2_variant = str(params.get('esmf_model_variant') or params.get('model_variant') or 'fast').strip().lower()
+            _ef2_bundle = 'af3am-esmfold2_1' if _ef2_variant == 'full' else 'af3am-esmfold2_1_fast'
+            dependencies.append(SelectedDependency(f'weights:colabfold_cuda:{_ef2_bundle}', 'weights',
+                f'colabfold_cuda/{_ef2_bundle}', _cf_owner, selector='colabfold_cuda_weights',
+                selector_subpath=_ef2_bundle))
+            dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-esmc', 'weights',
+                'colabfold_cuda/af3am-esmc', _cf_owner, selector='colabfold_cuda_weights',
+                selector_subpath='af3am-esmc'))
             dependencies.append(SelectedDependency('weights:protenix:common/components.cif', 'weights',
                 'protenix/common/components.cif', _cf_owner, selector='protenix_weights',
                 selector_subpath='common/components.cif'))
@@ -1515,21 +1529,33 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             return ()
         definition = registry.get_internal_model_definition(selected_model)
         assert definition is not None  # Managed resolution checked this definition.
+        _cf_model_active = (
+            p.get('use_colabfold_cuda') is True
+            and (
+                selected_model in {'protenix', 'boltz2', 'esmfold2'}
+                or (selected_model == 'opendde' and int(p.get('opendde_cp_size') or 1) <= 1)
+            )
+        )
         ids = []
         for ref in refs:
             if selected_model in {'protenix', 'opendde'} and ref.kind == 'weights':
                 continue  # The selected native process below owns member selection.
-            key = f'{ref.kind}:{ref.relative_path}'
+            if _cf_model_active and ref.kind == 'weights':
+                continue  # Compact colabfold_cuda weights are declared by native_checkpoint_dependencies.
+            rel_path = 'colabfold_cuda.sif' if (_cf_model_active and ref.kind == 'image' and ref.relative_path == definition.container) else ref.relative_path
+            key = f'{ref.kind}:{rel_path}'
             ids.append(key)
             selector = {'protenix.sif': 'protenix_container_path',
                         'opendde.sif': 'opendde_container_path',
+                        'colabfold_cuda.sif': 'colabfold_cuda_container_path',
                         'pytorch_frustratometer.sif': 'pytorch_frustratometer_container_path',
                         'esmfold2.sif': 'esmf_container_path',
                         'protenix': 'protenix_weights', 'opendde': 'opendde_weights',
-                        'boltz': 'boltz_models'}.get(ref.relative_path)
-            dependencies[key] = SelectedDependency(key, ref.kind, ref.relative_path,
+                        'boltz': 'boltz_models'}.get(rel_path)
+            dependencies[key] = SelectedDependency(key, ref.kind, rel_path,
                 definition.execution_authority + '; nextflow.config:process labels',
-                definition.version if ref.kind == 'image' and ref.relative_path == definition.container else
+                'colabfold-cuda' if (_cf_model_active and rel_path == 'colabfold_cuda.sif') else
+                definition.version if ref.kind == 'image' and rel_path == definition.container else
                 'protenix-v2' if selected_model == 'protenix' else
                 'opendde_v2' if selected_model == 'opendde' else None,
                 selector, 'docs/Shared_Scientific_Runtime_Images.md')
@@ -1616,19 +1642,27 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
         helpers = []
         if predictor == 'protenix':
             helpers.extend(('run_protenix_inference.py', 'prepare_protenix_msa.py', 'protenix_chemistry.py'))
+            if p.get('use_colabfold_cuda') is True:
+                helpers.extend(('run_cf_protenix_adapter.py', 'lib/cf_af3_common.py'))
             if complex_input:
                 helpers.extend(('prepare_protenix_constraints.py', 'protenix_constraint_utils.py', 'write_structure_producer_manifest.py',
                     'extract_target_templates.py', 'prepare_protenix_exact_templates.py', 'finalize_target_geometry.py'))
         elif predictor == 'opendde':
             helpers.extend(('run_opendde_inference.py', 'prepare_opendde_msa.py', 'opendde_chemistry.py', 'write_structure_producer_manifest.py'))
+            if p.get('use_colabfold_cuda') is True and int(p.get('opendde_cp_size') or 1) <= 1:
+                helpers.extend(('run_cf_opendde_adapter.py', 'lib/cf_af3_common.py'))
         elif predictor == 'boltz2':
             helpers.extend(('run_boltz_wrapper.py', 'lib/boltz_fidelity.py'))
+            if p.get('use_colabfold_cuda') is True:
+                helpers.extend(('run_cf_boltz2_adapter.py', 'lib/cf_af3_common.py'))
             helpers.append('write_structure_producer_manifest.py' if complex_input else
                            'write_sequence_producer_manifest.py')
             if complex_input:
                 helpers.extend(('extract_target_templates.py', 'finalize_target_geometry.py', 'run_local_msa.py'))
         else:
             helpers.extend(('run_esmfold2_inference.py', 'bms_gpu_run_telemetry.py'))
+            if p.get('use_colabfold_cuda') is True:
+                helpers.extend(('run_cf_esmfold2_adapter.py', 'lib/cf_af3_common.py'))
         for helper in helpers:
             key = 'source:scripts/' + helper
             dependencies[key] = SelectedDependency(key, 'support_tool', 'scripts/' + helper, source)
