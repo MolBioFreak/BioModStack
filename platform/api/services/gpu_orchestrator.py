@@ -272,11 +272,13 @@ VRAM_PROFILES = {
     'boltz': {'base': 5000, 'scale': 20},       # Boltz-2 structure prediction (~6-8GB observed)
     'boltz2': {'base': 5000, 'scale': 20},      # Canonical Boltz-2 model_id (matches 'boltz')
     'boltz_batch': {'base': 6000, 'scale': 25}, # Boltz-2 batch mode
+    'boltz_cp_experimental': {'base': 6000, 'scale': 25},  # Boltz-2 Context-Parallel multi-GPU
     'boltzgen': {'base': 5000, 'scale': 20},    # BoltzGen design
+    'boltzgen_child': {'base': 5000, 'scale': 20},  # BoltzGen child worker
     'rfantibody': {'base': 6000, 'scale': 25},  # RFantibody antibody generation
     'rfantibody_child': {'base': 6000, 'scale': 25},  # RFantibody child (same as parent)
     # ──────────────────────────────────────────────────────────────────────────
-    # MPNN VARIANTS - All share similar lightweight architecture (~2-4GB)
+    # MPNN & SEQUENCE DESIGN VARIANTS - Lightweight architecture (~2-5GB)
     # ──────────────────────────────────────────────────────────────────────────
     'fampnn': {'base': 3000, 'scale': 10},      # FAMPNN sequence design (CDR-focused)
     'fampnn_child': {'base': 3000, 'scale': 10},# FAMPNN child jobs
@@ -284,8 +286,12 @@ VRAM_PROFILES = {
     'mpnn': {'base': 2000, 'scale': 5},         # Alias for ProteinMPNN
     'protonpottsmpnn': {'base': 2000, 'scale': 5},  # CUDA preparation estimate, not measured VRAM.
     'ligandmpnn': {'base': 2500, 'scale': 8},   # LigandMPNN (ligand-aware sequence design)
+    'caliby': {'base': 4500, 'scale': 18},      # Caliby ensemble sequence design
+    'caliby_binder': {'base': 4500, 'scale': 18},  # Caliby binder sequence design
+    'caliby_experimental': {'base': 4500, 'scale': 18},  # Caliby experimental ensemble/pack
     'pytorch_frustratometer': {'base': 600, 'scale': 12},  # Measured RTX 5060 Ti: 506 MiB @ 76 res (1UBQ), 1502 MiB @ 1014 res (1HTY)
     # ──────────────────────────────────────────────────────────────────────────
+    # FOLDING & CONFORMATIONAL MAPPING (PyTorch fallbacks)
     # PROTENIX VARIANTS (PyTorch) - calibrated to live empirical measurements
     # with sequential recycles/samples (default runtime multiplier = 1.0):
     #   RTX 5060 Ti 540 tok -> 12.1 GiB (est 12.65 GiB, +4.5%)
@@ -295,10 +301,29 @@ VRAM_PROFILES = {
     'protenix': {'base': 10500, 'scale': 84},          # Protenix PyTorch base (MSA mode)
     'protenix_esm': {'base': 11800, 'scale': 88},      # Protenix PyTorch ESM2-3B (no-MSA, heavier)
     'protenix_mini_esm': {'base': 10800, 'scale': 76}, # Protenix PyTorch mini ESM (lighter no-MSA)
+    'opendde': {'base': 11500, 'scale': 85},           # OpenDDE v2 PyTorch fallback
+    'esmfold2': {'base': 8000, 'scale': 50},           # Measured RTX 5060 Ti (ESMFold2.1 fp8+bf16): 7.8-7.9 GiB @ 76 res, 8.6 GiB @ 400 res
+    'bioemu2': {'base': 7500, 'scale': 35},            # BioEmu2 PyTorch fallback
+    'confornets': {'base': 6500, 'scale': 30},         # ConforNets canonical conformational mapping
     # ──────────────────────────────────────────────────────────────────────────
-    'antibody_child': {'base': 6000, 'scale': 25},  # Antibody validation (Boltz + scoring) ~6-8GB
+    # DE NOVO BACKBONE DESIGN (PyTorch fallbacks)
+    # ──────────────────────────────────────────────────────────────────────────
+    'rfd4_proteina': {'base': 12000, 'scale': 45},     # RFD4-Proteina PyTorch fallback (colabfold_cuda uses 3500/18)
+    'disco': {'base': 10000, 'scale': 40},             # DISCO de novo backbone generation
+    'laproteina': {'base': 10000, 'scale': 40},        # La-Proteina de novo backbone generation / evaluation
+    'complexa': {'base': 12000, 'scale': 45},          # Complexa de novo binder/backbone generation
+    # ──────────────────────────────────────────────────────────────────────────
+    # DE NOVO BINDERS, ANTIBODY & REDESIGN PIPELINES (PyTorch fallbacks)
+    # ──────────────────────────────────────────────────────────────────────────
+    'bindcraft2': {'base': 11000, 'scale': 55},        # BindCraft2 AF2/hallucination campaign
+    'ppiflow': {'base': 18500, 'scale': 25},           # PPIFlow binder generation
+    'binder_refinement': {'base': 18500, 'scale': 25}, # PPIFlow binder refinement
     'maturation_child': {'base': 18500, 'scale': 25},  # PPIFlow child jobs need one-per-24/32GB GPU, not startup VRAM
-    'esmfold2': {'base': 8000, 'scale': 50},  # Measured RTX 5060 Ti (ESMFold2.1 fp8+bf16): 7.8-7.9 GiB @ 76 res, 8.6 GiB @ 400 res
+    'antibody_child': {'base': 6000, 'scale': 25},     # Antibody validation (Boltz + scoring) ~6-8GB
+    'antibody_denovo': {'base': 6500, 'scale': 25},    # Antibody de novo pipeline (PyTorch fallback)
+    'protein_design': {'base': 6500, 'scale': 25},     # De novo binder design pipeline (PyTorch fallback)
+    'region_redesign': {'base': 6500, 'scale': 25},    # Local region redesign pipeline (PyTorch fallback)
+    'binder_blind_pose': {'base': 8000, 'scale': 50},  # Binder blind pose ESMFold2 PyTorch fallback
 
     'nanopore': {'base': 12288, 'scale': 0},        # Display estimate; packing books nanopore_vram_fraction of the card
     'default': {'base': 6000, 'scale': 25},     # Conservative fallback
@@ -441,6 +466,163 @@ SCHEDULER_RESERVATION_PROFILES: Dict[str, Dict[str, Any]] = {
         'startup_reserve_mb': 600,
         'live_surge_mb': 500,
         'startup_grace_seconds': 30,
+    },
+    'boltz_cp_experimental': {
+        'peak_reserve_fraction': 0.70,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2000,
+        'startup_grace_seconds': 60,
+    },
+    # Lightweight sequence & backbone designers
+    'ligandmpnn': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1200,
+        'live_surge_mb': 900,
+        'startup_grace_seconds': 30,
+    },
+    'proteinmpnn': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1200,
+        'live_surge_mb': 900,
+        'startup_grace_seconds': 30,
+    },
+    'mpnn': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1200,
+        'live_surge_mb': 900,
+        'startup_grace_seconds': 30,
+    },
+    'protonpottsmpnn': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1200,
+        'live_surge_mb': 900,
+        'startup_grace_seconds': 30,
+    },
+    'caliby': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1800,
+        'live_surge_mb': 1200,
+        'startup_grace_seconds': 45,
+    },
+    'caliby_binder': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1800,
+        'live_surge_mb': 1200,
+        'startup_grace_seconds': 45,
+    },
+    'caliby_experimental': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1800,
+        'live_surge_mb': 1200,
+        'startup_grace_seconds': 45,
+    },
+    'rfd4_proteina': {
+        'peak_reserve_fraction': 0.70,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 2500,
+        'live_surge_mb': 1800,
+        'startup_grace_seconds': 45,
+    },
+    # Medium generators / validators
+    'boltzgen': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3200,
+        'live_surge_mb': 2200,
+        'startup_grace_seconds': 60,
+    },
+    'boltzgen_child': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3200,
+        'live_surge_mb': 2200,
+        'startup_grace_seconds': 60,
+    },
+    'confornets': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 2800,
+        'live_surge_mb': 1800,
+        'startup_grace_seconds': 60,
+    },
+    'antibody_denovo': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2200,
+        'startup_grace_seconds': 60,
+    },
+    'protein_design': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2200,
+        'startup_grace_seconds': 60,
+    },
+    'region_redesign': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2200,
+        'startup_grace_seconds': 60,
+    },
+    'binder_blind_pose': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2200,
+        'startup_grace_seconds': 60,
+    },
+    # Heavy diffusion / AF2 / flow generators
+    'bindcraft2': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2800,
+        'startup_grace_seconds': 90,
+    },
+    'disco': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2800,
+        'startup_grace_seconds': 90,
+    },
+    'laproteina': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2800,
+        'startup_grace_seconds': 90,
+    },
+    'complexa': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2800,
+        'startup_grace_seconds': 90,
+    },
+    'ppiflow': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3200,
+        'live_surge_mb': 3500,
+        'startup_grace_seconds': 75,
+    },
+    'binder_refinement': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3200,
+        'live_surge_mb': 3500,
+        'startup_grace_seconds': 75,
     },
 }
 
@@ -1257,97 +1439,343 @@ def _protenix_runtime_multiplier(params: Dict[str, Any]) -> float:
     return max(1.0, min(1.45, multiplier))
 
 
+def _resolve_de_novo_design_backend(params: Dict[str, Any]) -> str:
+    """Resolve the active de novo design backend for protein_modification_experimental."""
+    raw = str(
+        params.get("generator")
+        or params.get("pcad_backend")
+        or params.get("de_novo_backend")
+        or params.get("backend")
+        or ""
+    ).strip().lower()
+    if raw in {"rfd4_proteina", "rfd4p"}:
+        return "rfd4_proteina"
+    if raw in {"laproteina", "la_proteina", "la-proteina"}:
+        return "laproteina"
+    if raw == "complexa":
+        return "complexa"
+    if raw in {"opendde", "opendde_co", "opendde_v2", "opendde_v2_co"}:
+        return "opendde"
+    if raw == "disco":
+        return "disco"
+    return "disco"
+
+
+def _resolve_conformational_mapping_model(params: Dict[str, Any]) -> str:
+    """Resolve the active conformational_mapping engine to a calibrated profile key."""
+    cm_req: Dict[str, Any] = {}
+    raw_cm = params.get("cm_request")
+    if isinstance(raw_cm, dict):
+        cm_req = raw_cm
+    else:
+        req_path = params.get("cm_request_path")
+        if isinstance(req_path, (str, Path)) and str(req_path).strip():
+            try:
+                loaded = json.loads(Path(str(req_path)).read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cm_req = loaded
+            except Exception:
+                cm_req = {}
+
+    engine = str(
+        cm_req.get("engine")
+        or cm_req.get("backend")
+        or cm_req.get("method")
+        or params.get("cm_engine")
+        or params.get("cm_backend")
+        or params.get("engine")
+        or params.get("backend")
+        or params.get("method")
+        or ""
+    ).strip().lower()
+
+    if "confornet" in engine:
+        return "confornets"
+    if "bioemu" in engine:
+        return "bioemu2"
+    if "opendde" in engine:
+        return "opendde"
+    if "protenix" in engine:
+        return "protenix"
+    for key, resolved in (
+        ("confornets", "confornets"),
+        ("bioemu2", "bioemu2"),
+        ("opendde", "opendde"),
+        ("protenix", "protenix"),
+    ):
+        if isinstance(cm_req.get(key), dict) and cm_req.get(key):
+            return resolved
+    for key, resolved in (
+        ("bioemu2", "bioemu2"),
+        ("opendde", "opendde"),
+        ("protenix", "protenix"),
+        ("confornets", "confornets"),
+    ):
+        if isinstance(cm_req.get(key), dict):
+            return resolved
+    return "confornets"
+
+
+def _resolve_structure_prediction_model(params: Dict[str, Any]) -> str:
+    """Resolve structure_prediction / complex_prediction pred_method to a calibrated profile key."""
+    raw_pm = str(params.get("pred_method") or "boltz2").strip().lower()
+    if raw_pm in {"protenix", "protenix_v2", "protenix-v2", "protenix2", "boltz_protenix"}:
+        return "protenix"
+    if raw_pm in {"opendde", "opendde_v2", "opendde-v2", "opendde_v2_co"}:
+        return "opendde"
+    if raw_pm == "esmfold2":
+        return "esmfold2"
+    if raw_pm in {"fold_cp", "boltz_cp_experimental"}:
+        return "boltz_cp_experimental"
+    return "boltz2"
+
+
+def _normalize_scheduler_model_type(
+    model_type: Optional[str],
+    params: Optional[Any] = None,
+    *,
+    mode: Optional[str] = None,
+) -> str:
+    """Normalize a BMS model_id + mode + params to its canonical scheduler/VRAM profile key."""
+    parsed_params = _normalize_job_params(params)
+    normalized_model = str(model_type or "default").strip().lower() or "default"
+    effective_mode = str(
+        mode
+        if mode is not None
+        else (
+            parsed_params.get("mode")
+            or parsed_params.get("modification_mode")
+            or ""
+        )
+    ).strip().lower()
+
+    if effective_mode == "maturation_child":
+        return "maturation_child"
+
+    if normalized_model == "template_antibody_denovo":
+        return "antibody_denovo"
+
+    if normalized_model == "protein_local_redesign":
+        return "region_redesign"
+
+    if normalized_model == "esmfold2" and effective_mode == "blind_pose":
+        return "binder_blind_pose"
+
+    if normalized_model == "conformational_mapping":
+        return _resolve_conformational_mapping_model(parsed_params)
+
+    if normalized_model in {"structure_prediction", "complex_prediction"}:
+        return _resolve_structure_prediction_model(parsed_params)
+
+    if normalized_model == "protein_modification_experimental":
+        if (
+            effective_mode == "region_redesign"
+            or str(parsed_params.get("rfd_mode") or "").strip().lower() == "protein_local_redesign"
+        ):
+            return "region_redesign"
+        if effective_mode == "de_novo_design":
+            return _resolve_de_novo_design_backend(parsed_params)
+        if any(
+            parsed_params.get(k) not in (None, "", [], {})
+            for k in (
+                "plr_structure_validators",
+                "structure_validators",
+                "validators",
+                "validation_methods",
+                "plr_backbone_input_pdbs",
+                "plr_sequence_input_pdbs",
+                "plr_validation_input_pdbs",
+                "plr_design_chains",
+            )
+        ) or _coerce_bool(parsed_params.get("run_boltz_validation"), default=False):
+            return "region_redesign"
+        if any(
+            str(parsed_params.get(k) or "").strip()
+            for k in ("pcad_backend", "de_novo_backend", "backend", "generator")
+        ):
+            return _resolve_de_novo_design_backend(parsed_params)
+        return "region_redesign"
+
+    return normalized_model
+
+
+def _normalize_model_for_vram(
+    model_type: Optional[str],
+    params: Optional[Any] = None,
+    *,
+    mode: Optional[str] = None,
+) -> str:
+    """Normalize a BMS model_id + mode + params to its PyTorch VRAM_PROFILES key."""
+    parsed_params = _normalize_job_params(params)
+    canonical = _normalize_scheduler_model_type(model_type, parsed_params, mode=mode)
+    if canonical == "protenix":
+        return _normalize_protenix_profile(parsed_params)
+    return canonical
+
+
 def _resolve_colabfold_cuda_vram_model(
     model_type: str,
     params: Dict[str, Any],
+    *,
+    sequence_length: int = 300,
+    mode: Optional[str] = None,
 ) -> Optional[str]:
-    """Return the colabfold_cuda VRAM profile key iff this job resolves to colabfold_cuda.
+    """Return the colabfold_cuda VRAM profile key iff all active scoped models use colabfold_cuda.
 
-    Delegates fallback and installation checks to colabfold_cuda_policy as the
-    single source of truth. Any fallback predicate returns None so estimate_vram
-    safely uses the PyTorch VRAM profile.
+    Delegates workflow scoping, fallback predicates, and installation checks to
+    colabfold_cuda_policy as the single source of truth. For multi-validator
+    workflows (e.g. region_redesign, antibody_denovo, protein_design), returns
+    the COLABFOLD_CUDA_VRAM_PROFILES key with the highest estimated VRAM when
+    every active scoped model qualifies; if any active model falls back to
+    PyTorch, conservatively returns None so estimate_vram uses the PyTorch
+    workflow profile.
     """
     from services.colabfold_cuda_policy import (
+        COLABFOLD_CUDA_MODEL_FLAG_KEYS,
         colabfold_cuda_fallback_reasons,
-        resolve_effective_cf_model,
-        should_use_colabfold_cuda,
+        resolve_workflow_cf_models,
+        resolve_workflow_colabfold_cuda_flags,
     )
 
-    eff_cf_model = resolve_effective_cf_model(model_type, params)
-    if eff_cf_model is None or eff_cf_model not in COLABFOLD_CUDA_VRAM_PROFILES:
-        return None
-
-    mode = params.get("mode")
-    if colabfold_cuda_fallback_reasons(model_type, params, mode=mode):
-        return None
-
-    cm_req = params.get("cm_request") if isinstance(params.get("cm_request"), dict) else {}
-    explicit_backend = str(
-        params.get("runtime_backend") or cm_req.get("runtime_backend") or ""
-    ).strip().lower()
-    if (
-        explicit_backend == "colabfold_cuda"
-        or params.get("use_colabfold_cuda") is True
-        or params.get("colabfold_cuda_enabled") is True
-        or cm_req.get("use_colabfold_cuda") is True
-    ):
-        return eff_cf_model
-
-    try:
-        from paths import get_container_dir, get_weights_root
-        use_cf, _reasons = should_use_colabfold_cuda(
-            model_type,
-            params,
-            mode=mode,
-            container_root=get_container_dir(),
-            weights_root=get_weights_root(),
-            require_installed=True,
+    parsed_params = _normalize_job_params(params)
+    raw_model = str(model_type or "").strip().lower()
+    effective_mode = (
+        mode
+        if mode is not None
+        else (
+            parsed_params.get("mode")
+            or parsed_params.get("modification_mode")
         )
-        if use_cf:
-            return eff_cf_model
-    except Exception:
-        pass
-    return None
+    )
+    mode_norm = str(effective_mode or "").strip().lower()
+
+    policy_params = parsed_params
+    if raw_model == "protein_modification_experimental" and mode_norm == "de_novo_design":
+        if not str(parsed_params.get("generator") or "").strip() and not str(parsed_params.get("pcad_backend") or "").strip():
+            explicit_dn = str(
+                parsed_params.get("de_novo_backend") or parsed_params.get("backend") or ""
+            ).strip().lower()
+            if explicit_dn:
+                policy_params = {**parsed_params, "generator": explicit_dn}
+    elif raw_model == "conformational_mapping":
+        if (
+            not isinstance(parsed_params.get("cm_request"), dict)
+            and not str(parsed_params.get("cm_request_path") or "").strip()
+            and not str(parsed_params.get("cm_backend") or "").strip()
+            and not str(parsed_params.get("backend") or "").strip()
+        ):
+            explicit_cm = str(
+                parsed_params.get("cm_engine")
+                or parsed_params.get("engine")
+                or parsed_params.get("method")
+                or ""
+            ).strip().lower()
+            if explicit_cm:
+                policy_params = {**parsed_params, "cm_backend": explicit_cm}
+
+    eligible_models = resolve_workflow_cf_models(raw_model, policy_params, mode=effective_mode)
+    if not eligible_models or any(m not in COLABFOLD_CUDA_VRAM_PROFILES for m in eligible_models):
+        return None
+
+    for scoped_model in eligible_models:
+        if colabfold_cuda_fallback_reasons(scoped_model, policy_params, mode=effective_mode):
+            return None
+
+    cm_req = policy_params.get("cm_request") if isinstance(policy_params.get("cm_request"), dict) else {}
+    explicit_backend = str(
+        policy_params.get("runtime_backend") or cm_req.get("runtime_backend") or ""
+    ).strip().lower()
+    explicit_per_model_all = all(
+        _coerce_bool(policy_params.get(COLABFOLD_CUDA_MODEL_FLAG_KEYS[m]), default=False)
+        for m in eligible_models
+        if m in COLABFOLD_CUDA_MODEL_FLAG_KEYS
+    )
+    explicit_cf = (
+        explicit_backend == "colabfold_cuda"
+        or _coerce_bool(policy_params.get("use_colabfold_cuda"), default=False)
+        or _coerce_bool(policy_params.get("colabfold_cuda_enabled"), default=False)
+        or _coerce_bool(cm_req.get("use_colabfold_cuda"), default=False)
+        or explicit_per_model_all
+    )
+
+    if not explicit_cf:
+        try:
+            from paths import get_container_dir, get_weights_root
+            flags = resolve_workflow_colabfold_cuda_flags(
+                raw_model,
+                policy_params,
+                mode=effective_mode,
+                container_root=get_container_dir(),
+                weights_root=get_weights_root(),
+                require_installed=True,
+            )
+            active_models = flags.get("active_models") or []
+            if len(active_models) != len(eligible_models):
+                return None
+        except Exception:
+            return None
+
+    length_factor = (max(1, _coerce_int(sequence_length, 300)) / 100.0) ** 2
+    return max(
+        eligible_models,
+        key=lambda m: (
+            COLABFOLD_CUDA_VRAM_PROFILES[m]["base"]
+            + COLABFOLD_CUDA_VRAM_PROFILES[m]["scale"] * length_factor
+        ),
+    )
 
 
-def estimate_vram(model_type: str, sequence_length: int, params: Optional[Any] = None) -> int:
+def estimate_vram(
+    model_type: str,
+    sequence_length: int,
+    params: Optional[Any] = None,
+    *,
+    mode: Optional[str] = None,
+) -> int:
     """
     Estimate VRAM required for a job.
 
     Uses quadratic scaling: base + scale * (length/100)^2
     """
-    normalized_model = (model_type or "default").strip().lower()
+    raw_model = (model_type or "default").strip().lower()
     effective_length = max(1, _coerce_int(sequence_length, 300))
-    if normalized_model in {'family_msa_protein', 'family_msa_nucleic'}:
+    if raw_model in {'family_msa_protein', 'family_msa_nucleic'}:
         return 0  # Family alignment is CPU-only, including new attempts.
-    parsed_params: Dict[str, Any] = {}
-    if isinstance(params, dict):
-        parsed_params = params
-    elif isinstance(params, str):
-        try:
-            import json
-            loaded = json.loads(params)
-            if isinstance(loaded, dict):
-                parsed_params = loaded
-        except Exception:
-            parsed_params = {}
-    if normalized_model == 'protonpottsmpnn':
+    parsed_params = _normalize_job_params(params)
+    effective_mode = (
+        mode
+        if mode is not None
+        else (
+            parsed_params.get("mode")
+            or parsed_params.get("modification_mode")
+        )
+    )
+    canonical_model = _normalize_scheduler_model_type(
+        raw_model, parsed_params, mode=effective_mode
+    )
+    if canonical_model == 'protonpottsmpnn':
         from services.protonpottsmpnn_design import execution_device
-        if not str(execution_device(params if isinstance(params, dict) else None)).startswith('cuda'):
+        if not str(execution_device(parsed_params if parsed_params else None)).startswith('cuda'):
             return 0  # Preserve the CPU fast path; CUDA uses the existing allocator.
 
     runtime_multiplier = 1.0
-    profile_key = normalized_model
+    profile_key = _normalize_model_for_vram(
+        raw_model, parsed_params, mode=effective_mode
+    )
 
-    if normalized_model == "protenix":
+    if canonical_model == "protenix":
         effective_length = estimate_protenix_tokens(parsed_params, effective_length)
-        profile_key = _normalize_protenix_profile(parsed_params)
 
-    cf_model_key = _resolve_colabfold_cuda_vram_model(normalized_model, parsed_params)
+    cf_model_key = _resolve_colabfold_cuda_vram_model(
+        raw_model,
+        parsed_params,
+        sequence_length=effective_length,
+        mode=effective_mode,
+    )
     if cf_model_key is not None:
         profile = COLABFOLD_CUDA_VRAM_PROFILES[cf_model_key]
     else:
-        if normalized_model == "protenix":
+        if canonical_model == "protenix":
             runtime_multiplier = _protenix_runtime_multiplier(parsed_params)
         profile = VRAM_PROFILES.get(profile_key, VRAM_PROFILES['default'])
 
@@ -1356,7 +1784,9 @@ def estimate_vram(model_type: str, sequence_length: int, params: Optional[Any] =
 
     # Quadratic scaling for attention-based models
     length_factor = (effective_length / 100) ** 2
-    req_gpus = resolve_requested_gpu_count(normalized_model, parsed_params)
+    req_gpus = resolve_requested_gpu_count(raw_model, parsed_params)
+    if req_gpus <= 1 and canonical_model != raw_model:
+        req_gpus = resolve_requested_gpu_count(canonical_model, parsed_params)
     if req_gpus > 1:
         return resolve_sharded_per_gpu_vram_mb(
             base * runtime_multiplier,
@@ -1393,8 +1823,13 @@ def md_root_vram_estimate(params, estimate, *, selected_plan=None):
     return max(1, int(estimate or 0), *(int(row.get('gpu_memory_mb', 0)) for row in gpu_policies))
 
 
-def _scheduler_profile(model_type: str) -> Dict[str, Any]:
-    normalized_model = (model_type or "default").strip().lower()
+def _scheduler_profile(
+    model_type: str,
+    params: Optional[Any] = None,
+    *,
+    mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    normalized_model = _normalize_scheduler_model_type(model_type, params, mode=mode)
     return SCHEDULER_RESERVATION_PROFILES.get(normalized_model, {})
 
 
@@ -1430,10 +1865,11 @@ def _naive_utc(value: Any) -> datetime | None:
 
 
 def _effective_job_model_type(job: Any) -> str:
-    mode = str(getattr(job, "mode", "") or "").strip().lower()
-    if mode == "maturation_child":
-        return "maturation_child"
-    return str(getattr(job, "model_id", None) or "default").strip().lower()
+    return _normalize_scheduler_model_type(
+        getattr(job, "model_id", None),
+        getattr(job, "params", None),
+        mode=getattr(job, "mode", None),
+    )
 
 
 def _pending_job_reservation_mb(job: "JobInfo", observed_live_by_model: Dict[str, List[int]]) -> int:
@@ -1907,7 +2343,15 @@ def _remote_owner_settled_for_live_packing(
     - owner_model_type has no SCHEDULER_RESERVATION_PROFILES entry,
     - owner.started_at is missing or still inside startup_grace_seconds.
     """
-    if owner_model_type == "nanopore":
+    raw_owner_model = str(owner_model_type or "").strip().lower()
+    if raw_owner_model == "nanopore":
+        return False
+    normalized_owner_model = _normalize_scheduler_model_type(
+        raw_owner_model,
+        getattr(owner, "params", None),
+        mode=getattr(owner, "mode", None),
+    )
+    if normalized_owner_model == "nanopore":
         return False
     if getattr(owner, "queue_status", None) != "running":
         return False
@@ -1915,7 +2359,7 @@ def _remote_owner_settled_for_live_packing(
         return False
     if gpu_floor_mb > 0:
         return False
-    profile = _scheduler_profile(owner_model_type)
+    profile = _scheduler_profile(normalized_owner_model)
     if not profile:
         return False
     started_at = _to_naive_utc(getattr(owner, "started_at", None))
