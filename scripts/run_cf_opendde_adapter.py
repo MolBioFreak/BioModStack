@@ -85,6 +85,68 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def build_opendde_cf_manifest(
+    *,
+    task_results: list[dict[str, Any]],
+    first_fold_cmd: list[str],
+    checkpoint: str,
+    bundle_dir: Path,
+    ccd_path: Path,
+    dtype: str,
+    no_fp8: bool,
+    cli_seeds: Sequence[int] | None,
+    n_sample: int,
+    n_step: int,
+    n_cycle: int,
+    use_msa: bool,
+    started_at: str,
+    completed_at: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "schema_name": "opendde_run_manifest",
+        "schema_version": 1,
+        "v2_only": True,
+        "model_version": "opendde_v2",
+        "checkpoint_name": checkpoint,
+        "checkpoint_filename": "opendde_v2.int8.bin.zst",
+        "checkpoint_path": str(bundle_dir / "opendde_v2.int8.bin.zst"),
+        "weights_license": WEIGHTS_LICENSE,
+        "code_license": CODE_LICENSE,
+        "use_template": False,
+        "use_rna_msa": False,
+        "use_msa": bool(use_msa),
+        "use_tfg_guidance": False,
+        "cp_size": 1,
+        "dtype": str(dtype or "bf16").strip().lower(),
+        "kernel_mode": "auto",
+        "requested_kernel_mode": "auto",
+        "low_memory": False,
+        "numeric_mode": "default",
+        "runtime_backend": "colabfold_cuda",
+        "producer_dialect": DIALECT_AF3,
+        "producer_runtime_commit": COLABFOLD_CUDA_COMMIT,
+        "upstream_repo": COLABFOLD_CUDA_UPSTREAM_REPO,
+        "upstream_commit": COLABFOLD_CUDA_COMMIT,
+        "fp8_enabled": not bool(no_fp8),
+        "seeds": ",".join(
+            str(s) for s in (cli_seeds if cli_seeds is not None else (task_results[0]["seeds"] if task_results else [101]))
+        ),
+        "n_sample": int(n_sample),
+        "n_step": int(n_step),
+        "n_cycle": int(n_cycle),
+        "recycles": cycles_to_recycles(int(n_cycle)),
+        "update": DEFAULT_UPDATE,
+        "schedule": DEFAULT_SCHEDULE,
+        "bundle_dir": str(bundle_dir),
+        "ccd_path": str(ccd_path),
+        "cmd": list(first_fold_cmd),
+        "started_at": started_at,
+        "completed_at": completed_at or datetime.now(timezone.utc).isoformat(),
+        "returncode": 0,
+        "tasks": task_results,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     checkpoint = validate_opendde_cf_checkpoint(args.checkpoint)
@@ -151,47 +213,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             first_fold_cmd = list(result["fold_cmds"][0])
         task_results.append(result)
 
-    manifest: dict[str, Any] = {
-        "schema_name": "opendde_run_manifest",
-        "schema_version": 1,
-        "v2_only": True,
-        "model_version": "opendde_v2",
-        "checkpoint_name": checkpoint,
-        "checkpoint_filename": "opendde_v2.int8.bin.zst",
-        "checkpoint_path": str(bundle_dir / "opendde_v2.int8.bin.zst"),
-        "weights_license": WEIGHTS_LICENSE,
-        "code_license": CODE_LICENSE,
-        "use_template": False,
-        "use_rna_msa": False,
-        "use_msa": use_msa,
-        "use_tfg_guidance": False,
-        "cp_size": 1,
-        "dtype": str(args.dtype or "bf16").strip().lower(),
-        "kernel_mode": "auto",
-        "requested_kernel_mode": "auto",
-        "low_memory": False,
-        "numeric_mode": "default",
-        "runtime_backend": "colabfold_cuda",
-        "producer_dialect": DIALECT_AF3,
-        "producer_runtime_commit": COLABFOLD_CUDA_COMMIT,
-        "upstream_repo": COLABFOLD_CUDA_UPSTREAM_REPO,
-        "upstream_commit": COLABFOLD_CUDA_COMMIT,
-        "fp8_enabled": not bool(args.no_fp8),
-        "seeds": ",".join(str(s) for s in (cli_seeds if cli_seeds is not None else (task_results[0]["seeds"] if task_results else [101]))),
-        "n_sample": int(args.sample),
-        "n_step": int(args.step),
-        "n_cycle": int(args.cycle),
-        "recycles": cycles_to_recycles(int(args.cycle)),
-        "update": DEFAULT_UPDATE,
-        "schedule": DEFAULT_SCHEDULE,
-        "bundle_dir": str(bundle_dir),
-        "ccd_path": str(ccd_path),
-        "cmd": first_fold_cmd,
-        "started_at": started_at,
-        "completed_at": datetime.now(timezone.utc).isoformat(),
-        "returncode": 0,
-        "tasks": task_results,
-    }
+    manifest = build_opendde_cf_manifest(
+        task_results=task_results,
+        first_fold_cmd=first_fold_cmd,
+        checkpoint=checkpoint,
+        bundle_dir=bundle_dir,
+        ccd_path=ccd_path,
+        dtype=args.dtype,
+        no_fp8=bool(args.no_fp8),
+        cli_seeds=cli_seeds,
+        n_sample=int(args.sample),
+        n_step=int(args.step),
+        n_cycle=int(args.cycle),
+        use_msa=use_msa,
+        started_at=started_at,
+    )
     manifest_path = args.manifest_out or (out_dir / "opendde_run_manifest.json")
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")

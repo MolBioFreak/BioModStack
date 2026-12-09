@@ -595,29 +595,48 @@ def build_cf_boltz2_producer_manifest(
     }
 
 
-def run_single_yaml(
+def build_cf_boltz2_serve_server_cmd(
+    *,
+    cf_af3_bin: str,
+    bundle: Path,
+    serve_dir: Path,
+    no_fp8: bool = False,
+) -> list[str]:
+    """Build single-GPU resident `cf-af3 --family=boltz2 --serve=<dir>` command."""
+    cmd = [
+        cf_af3_bin,
+        "-",
+        f"--bundle={bundle}",
+        "--family=boltz2",
+        "--fold",
+        "--fast",
+        "--msa-draw=pass",
+    ]
+    if no_fp8:
+        cmd.append("--no-fp8")
+    cmd.append(f"--serve={serve_dir}")
+    return cmd
+
+
+def prepare_boltz2_yaml_work(
     yaml_path: Path,
     *,
-    output_dir: Path,
-    flat_output_dir: Path | None,
     output_format: str,
     recycling_steps: int,
     sampling_steps: int,
     diffusion_samples: int,
     seed: int | None,
     step_scale: float | None,
-    gpu_count: int,
-    bundle: Path,
     ccd: Path | None,
     af3_featurise_bin: str,
-    cf_af3_bin: str,
     work_root: Path,
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
+    """Translate one Boltz YAML and prepare ephemeral featurise/output paths."""
     source = yaml_path.stem
     ext = "cif" if output_format == "cif" else "pdb"
     af3_job, template_specs = translate_boltz_yaml_to_af3(yaml_path, seed=seed)
 
-    task_work = work_root / source
+    task_work = (work_root / source).resolve()
     feat_dir = task_work / "featurise_in"
     raw_out = task_work / "raw_out"
     feat_dir.mkdir(parents=True, exist_ok=True)
@@ -626,7 +645,6 @@ def run_single_yaml(
     job_json_path = task_work / f"{source}.af3.json"
     job_json_path.write_text(json.dumps(af3_job, indent=2), encoding="utf-8")
 
-    # Stage 1: af3-featurise (direct two-stage mode; NEVER touches :ro weights!)
     feat_cmd = [
         af3_featurise_bin,
         str(feat_dir),
@@ -638,33 +656,43 @@ def run_single_yaml(
         feat_cmd.append(f"--ccd={ccd}")
     if template_specs:
         feat_cmd.append(f"--template={','.join(template_specs)}")
-    print(f"[cf-boltz2] Stage 1 ({source}): {' '.join(feat_cmd)}", flush=True)
-    subprocess.run(feat_cmd, check=True)
 
-    # Stage 2: cf-af3 direct fold against :ro bundle
     fold_out = raw_out / f"{source}.{ext}"
-    fold_cmd = [
-        cf_af3_bin,
-        str(feat_dir),
-        f"--bundle={bundle}",
-        "--family=boltz2",
-        "--fold",
-        "--fast",
+    serve_flags = [
         f"--recycles={int(recycling_steps)}",
         f"--steps={int(sampling_steps)}",
         f"--samples={int(diffusion_samples)}",
         "--msa-draw=pass",
         f"--out={fold_out}",
     ]
-    if gpu_count > 1:
-        fold_cmd.append(f"--gpus={int(gpu_count)}")
     if seed is not None:
-        fold_cmd.append(f"--seeds={int(seed)}")
+        serve_flags.append(f"--seeds={int(seed)}")
     if step_scale is not None:
-        fold_cmd.append(f"--step-scale={step_scale}")
-    print(f"[cf-boltz2] Stage 2 ({source}): {' '.join(fold_cmd)}", flush=True)
-    subprocess.run(fold_cmd, check=True)
+        serve_flags.append(f"--step-scale={step_scale}")
 
+    return {
+        "source": source,
+        "ext": ext,
+        "task_work": task_work,
+        "feat_dir": feat_dir,
+        "raw_out": raw_out,
+        "fold_out": fold_out,
+        "job_json_path": job_json_path,
+        "feat_cmd": feat_cmd,
+        "serve_flags": serve_flags,
+    }
+
+
+def stage_boltz2_yaml_outputs(
+    *,
+    raw_out: Path,
+    source: str,
+    ext: str,
+    diffusion_samples: int,
+    output_dir: Path,
+    flat_output_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Rank and stage untouched cf-af3 Boltz-2 outputs for one YAML source."""
     ranked = _rank_cf_af3_samples(raw_out, source, ext, diffusion_samples)
     native_dir = output_dir / source
     native_dir.mkdir(parents=True, exist_ok=True)
@@ -692,6 +720,80 @@ def run_single_yaml(
             "provider_revision": COLABFOLD_CUDA_BOLTZ2_REVISION,
         })
     return staged_rows
+
+
+def run_single_yaml(
+    yaml_path: Path,
+    *,
+    output_dir: Path,
+    flat_output_dir: Path | None,
+    output_format: str,
+    recycling_steps: int,
+    sampling_steps: int,
+    diffusion_samples: int,
+    seed: int | None,
+    step_scale: float | None,
+    gpu_count: int,
+    bundle: Path,
+    ccd: Path | None,
+    af3_featurise_bin: str,
+    cf_af3_bin: str,
+    work_root: Path,
+) -> list[dict[str, Any]]:
+    prep = prepare_boltz2_yaml_work(
+        yaml_path,
+        output_format=output_format,
+        recycling_steps=recycling_steps,
+        sampling_steps=sampling_steps,
+        diffusion_samples=diffusion_samples,
+        seed=seed,
+        step_scale=step_scale,
+        ccd=ccd,
+        af3_featurise_bin=af3_featurise_bin,
+        work_root=work_root,
+    )
+    source = prep["source"]
+    ext = prep["ext"]
+    feat_dir = prep["feat_dir"]
+    raw_out = prep["raw_out"]
+    fold_out = prep["fold_out"]
+    feat_cmd = prep["feat_cmd"]
+
+    # Stage 1: af3-featurise (direct two-stage mode; NEVER touches :ro weights!)
+    print(f"[cf-boltz2] Stage 1 ({source}): {' '.join(feat_cmd)}", flush=True)
+    subprocess.run(feat_cmd, check=True)
+
+    # Stage 2: cf-af3 direct fold against :ro bundle
+    fold_cmd = [
+        cf_af3_bin,
+        str(feat_dir),
+        f"--bundle={bundle}",
+        "--family=boltz2",
+        "--fold",
+        "--fast",
+        f"--recycles={int(recycling_steps)}",
+        f"--steps={int(sampling_steps)}",
+        f"--samples={int(diffusion_samples)}",
+        "--msa-draw=pass",
+        f"--out={fold_out}",
+    ]
+    if gpu_count > 1:
+        fold_cmd.append(f"--gpus={int(gpu_count)}")
+    if seed is not None:
+        fold_cmd.append(f"--seeds={int(seed)}")
+    if step_scale is not None:
+        fold_cmd.append(f"--step-scale={step_scale}")
+    print(f"[cf-boltz2] Stage 2 ({source}): {' '.join(fold_cmd)}", flush=True)
+    subprocess.run(fold_cmd, check=True)
+
+    return stage_boltz2_yaml_outputs(
+        raw_out=raw_out,
+        source=source,
+        ext=ext,
+        diffusion_samples=diffusion_samples,
+        output_dir=output_dir,
+        flat_output_dir=flat_output_dir,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

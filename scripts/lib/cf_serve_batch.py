@@ -1,0 +1,1647 @@
+#!/usr/bin/env python3
+"""Stdlib single-container pipelined `--serve=<dir>` batch driver for colabfold-cuda.
+
+Drives untouched upstream `sokrypton/colabfold-cuda` (`90e9d964`) binaries
+(`cf-af3`, `cf-ef2`, `cf-bioemu2`) in direct two-step `--serve=<dir>` mode
+against read-only (`:ro`) pre-decompressed weight mounts:
+
+- Weights load onto the GPU ONCE per container invocation instead of N times.
+- CPU featurisation (`af3-featurise` / `ef2-featurise` / `bioemu2-featurise`)
+  for item `i+1` overlaps concurrently with GPU folding of item `i`.
+- Atomic `.tmp` -> `.job` handoff and `.done` / `.log` completion polling with
+  continuous liveness monitoring so crashed servers never hang.
+- Guaranteed clean `quit` + process-group `SIGTERM`/`SIGKILL` teardown in
+  `finally` so zero stray background processes survive container exit (R16).
+- Strictly single-GPU (`--gpus > 1` is incompatible with `--serve` upstream and
+  is explicitly rejected here so multi-GPU workloads stay on single-item paths).
+"""
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Mapping, Sequence
+
+SCHEMA_MANIFEST = "bms.cf_serve_batch.manifest.v1"
+SCHEMA_RECEIPT = "bms.cf_serve_batch.receipt.v1"
+SUPPORTED_FAMILIES: tuple[str, ...] = (
+    "protenix2",
+    "boltz2",
+    "opendde_v2",
+    "ef2",
+    "bioemu2",
+)
+
+_SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]+\Z")
+_SERVING_MARKER = ": serving "
+_MAX_CAPTURED_LINES = 2000
+
+
+class ServeBatchError(RuntimeError):
+    """Base error for colabfold-cuda `--serve` batch execution."""
+
+
+class ServeServerStartupError(ServeBatchError):
+    """Raised when the resident `--serve` server fails to start or become ready."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        returncode: int | None = None,
+        server_output: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.returncode = returncode
+        self.server_output = server_output
+
+
+class ServeServerCrashedError(ServeBatchError):
+    """Raised when the resident `--serve` server dies before completing a job."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        job_id: str | None = None,
+        returncode: int | None = None,
+        server_output: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.job_id = job_id
+        self.returncode = returncode
+        self.server_output = server_output
+
+
+class ServeJobTimeoutError(ServeBatchError):
+    """Raised when a submitted `--serve` job exceeds its timeout."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        job_id: str,
+        timeout: float,
+        server_output: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.job_id = job_id
+        self.timeout = timeout
+        self.server_output = server_output
+
+
+class ServeJobFailedError(ServeBatchError):
+    """Raised when a submitted `--serve` job exits with a non-zero exit code."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        job_id: str,
+        exit_code: int,
+        log_text: str = "",
+        item: Any = None,
+    ) -> None:
+        super().__init__(message)
+        self.job_id = job_id
+        self.exit_code = exit_code
+        self.log_text = log_text
+        self.item = item
+
+
+@dataclass
+class ServeSubJob:
+    """One GPU fold submission sharing a featurised directory (e.g. ef2 samples / bioemu2 seeds)."""
+
+    flags: list[str]
+    meta: Any = None
+
+
+@dataclass
+class PreparedServeJob:
+    """Featurised item payload handed from CPU `featurise_fn` to GPU `--serve` submission."""
+
+    featurised_dir: Path
+    flags: list[str] = field(default_factory=list)
+    subjobs: list[ServeSubJob] | None = None
+    cleanup_dirs: list[Path] = field(default_factory=list)
+    context: Any = None
+    subjob_results: list[tuple[ServeSubJob, int, str]] = field(default_factory=list)
+
+
+def validate_single_gpu_serve_args(cmd: Sequence[str], *, gpus: int = 1) -> None:
+    """Reject `--gpus > 1` since upstream colabfold-cuda `--serve` is single-GPU only."""
+    if isinstance(gpus, bool) or int(gpus) != 1:
+        raise ValueError(
+            f"colabfold-cuda --serve batching requires single-GPU execution (gpus=1); got gpus={gpus!r}. "
+            "Route multi-GPU workloads to the standard single-item adapter."
+        )
+    cmd_list = [str(tok) for tok in cmd]
+    for idx, token in enumerate(cmd_list):
+        if token.startswith("--gpus="):
+            raw = token.split("=", 1)[1].strip()
+            try:
+                val = int(raw)
+            except ValueError as exc:
+                raise ValueError(f"Invalid --gpus value in serve command: {token!r}") from exc
+            if val != 1:
+                raise ValueError(
+                    f"colabfold-cuda --serve mode is incompatible with --gpus={val} (single-GPU only)"
+                )
+        elif token == "--gpus":
+            if idx + 1 >= len(cmd_list):
+                raise ValueError("Missing value after --gpus in serve command")
+            raw = cmd_list[idx + 1].strip()
+            try:
+                val = int(raw)
+            except ValueError as exc:
+                raise ValueError(f"Invalid --gpus value in serve command: {raw!r}") from exc
+            if val != 1:
+                raise ValueError(
+                    f"colabfold-cuda --serve mode is incompatible with --gpus {val} (single-GPU only)"
+                )
+
+
+def can_use_serve_batch(*, gpu_count: int = 1, item_count: int = 0, eligible: bool = True) -> bool:
+    """Return True iff a batch is eligible for single-container `--serve` execution."""
+    if isinstance(gpu_count, bool):
+        return False
+    return bool(eligible) and int(gpu_count) == 1 and int(item_count) >= 2
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".tmp") if path.suffix == ".job" else path.parent / f".{path.name}.tmp"
+    encoded = text.encode("utf-8")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        view = memoryview(encoded)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError(f"Short write while writing {tmp_path}")
+            view = view[written:]
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    os.replace(tmp_path, path)
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _parse_done_exit_code(done_path: Path, *, wait_grace: float = 0.25) -> int:
+    deadline = time.monotonic() + wait_grace
+    last_raw = ""
+    while True:
+        try:
+            raw = done_path.read_text(encoding="utf-8", errors="replace").strip()
+        except FileNotFoundError:
+            raw = ""
+        last_raw = raw
+        if raw:
+            first_token = raw.splitlines()[0].strip().split()[0]
+            try:
+                return int(first_token)
+            except ValueError:
+                pass
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.01)
+    raise ServeBatchError(f"Unparseable exit code in {done_path}: {last_raw!r}")
+
+
+class ServeBatchServer:
+    """Context manager driving one resident `cf-* --serve=<dir>` GPU server subprocess."""
+
+    def __init__(
+        self,
+        server_cmd: Sequence[str],
+        *,
+        serve_dir: Path | str,
+        startup_timeout: float = 120.0,
+        shutdown_timeout: float = 10.0,
+        poll_interval: float = 0.02,
+        env: Mapping[str, str] | None = None,
+        gpus: int = 1,
+    ) -> None:
+        cmd_list = [str(tok) for tok in server_cmd]
+        if not cmd_list:
+            raise ValueError("server_cmd must not be empty")
+        validate_single_gpu_serve_args(cmd_list, gpus=gpus)
+
+        self.serve_dir = Path(serve_dir).expanduser().resolve()
+        self.startup_timeout = float(startup_timeout)
+        self.shutdown_timeout = float(shutdown_timeout)
+        self.poll_interval = max(0.005, float(poll_interval))
+        self.env = dict(env) if env is not None else None
+
+        has_serve_flag = any(tok == "--serve" or tok.startswith("--serve=") for tok in cmd_list)
+        if not has_serve_flag:
+            cmd_list.append(f"--serve={self.serve_dir}")
+        self.server_cmd: list[str] = cmd_list
+
+        self._proc: subprocess.Popen[str] | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._ready_event = threading.Event()
+        self._output_lock = threading.Lock()
+        self._output_lines: deque[str] = deque(maxlen=_MAX_CAPTURED_LINES)
+        self._closed = False
+
+    @property
+    def pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None else None
+
+    @property
+    def returncode(self) -> int | None:
+        return self._proc.poll() if self._proc is not None else None
+
+    @property
+    def is_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def captured_output(self) -> str:
+        with self._output_lock:
+            return "".join(self._output_lines)
+
+    def _drain_stdout(self, proc: subprocess.Popen[str]) -> None:
+        stream = proc.stdout
+        if stream is None:
+            return
+        try:
+            for line in stream:
+                with self._output_lock:
+                    self._output_lines.append(line)
+                if _SERVING_MARKER in line:
+                    self._ready_event.set()
+        except ValueError:
+            # Pipe closed during teardown.
+            pass
+
+    def start(self) -> ServeBatchServer:
+        if self._proc is not None:
+            return self
+        self._closed = False
+        self._ready_event.clear()
+        with self._output_lock:
+            self._output_lines.clear()
+
+        self.serve_dir.mkdir(parents=True, exist_ok=True)
+        proc_env = os.environ.copy()
+        if self.env is not None:
+            proc_env.update(self.env)
+        proc_env.setdefault("PYTHONNOUSERSITE", "1")
+
+        try:
+            proc = subprocess.Popen(
+                self.server_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=proc_env,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise ServeServerStartupError(
+                f"Failed to launch colabfold-cuda --serve server {self.server_cmd[0]!r}: {exc}",
+                returncode=None,
+                server_output="",
+            ) from exc
+
+        self._proc = proc
+        self._reader_thread = threading.Thread(
+            target=self._drain_stdout,
+            args=(proc,),
+            name=f"cf-serve-drain-{proc.pid}",
+            daemon=True,
+        )
+        self._reader_thread.start()
+
+        deadline = time.monotonic() + self.startup_timeout
+        while True:
+            if self._ready_event.is_set():
+                return self
+            rc = proc.poll()
+            if rc is not None:
+                self._join_reader(timeout=1.0)
+                output = self.captured_output
+                self._cleanup_process_handle()
+                raise ServeServerStartupError(
+                    f"colabfold-cuda --serve server exited during startup with code {rc}.\n"
+                    f"Command: {' '.join(self.server_cmd)}\nOutput:\n{output[-4000:]}",
+                    returncode=rc,
+                    server_output=output,
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                self._terminate_process_group(grace_seconds=2.0)
+                self._join_reader(timeout=1.0)
+                output = self.captured_output
+                self._cleanup_process_handle()
+                raise ServeServerStartupError(
+                    f"colabfold-cuda --serve server timed out after {self.startup_timeout:.1f}s "
+                    f"waiting for readiness marker {_SERVING_MARKER!r}.\n"
+                    f"Command: {' '.join(self.server_cmd)}\nOutput:\n{output[-4000:]}",
+                    returncode=proc.poll(),
+                    server_output=output,
+                )
+            self._ready_event.wait(timeout=min(0.05, remaining))
+
+    def submit(
+        self,
+        job_id: str,
+        featurised_dir: Path | str,
+        flags: Sequence[str],
+        *,
+        timeout: float | None = 3600.0,
+    ) -> tuple[int, str]:
+        """Atomically enqueue one featurised job and wait for `<job_id>.done`."""
+        if not job_id or not _SAFE_JOB_ID_RE.fullmatch(job_id) or job_id in {".", ".."}:
+            raise ValueError(f"Unsafe or empty serve job_id: {job_id!r}")
+        if self._proc is None:
+            raise ServeBatchError("ServeBatchServer has not been started")
+
+        rc = self._proc.poll()
+        if rc is not None:
+            self._join_reader(timeout=0.5)
+            output = self.captured_output
+            raise ServeServerCrashedError(
+                f"colabfold-cuda --serve server already exited (code {rc}) before submitting job {job_id}.\n"
+                f"Server output:\n{output[-4000:]}",
+                job_id=job_id,
+                returncode=rc,
+                server_output=output,
+            )
+
+        feat_str = str(Path(featurised_dir).expanduser().resolve())
+        if "\n" in feat_str or "\r" in feat_str:
+            raise ValueError(f"featurised_dir path must not contain newlines: {feat_str!r}")
+        lines = [feat_str]
+        for flag in flags:
+            flag_str = str(flag).strip()
+            if not flag_str:
+                continue
+            if "\n" in flag_str or "\r" in flag_str:
+                raise ValueError(f"Serve job flag must not contain newlines: {flag_str!r}")
+            lines.append(flag_str)
+        payload = "\n".join(lines) + "\n"
+
+        job_path = self.serve_dir / f"{job_id}.job"
+        done_path = self.serve_dir / f"{job_id}.done"
+        log_path = self.serve_dir / f"{job_id}.log"
+
+        # Clear any stale artifacts for this ID before atomic drop.
+        done_path.unlink(missing_ok=True)
+        log_path.unlink(missing_ok=True)
+        _atomic_write_text(job_path, payload)
+
+        start_ts = time.monotonic()
+        while True:
+            if done_path.is_file():
+                break
+            rc = self._proc.poll()
+            if rc is not None:
+                # Brief grace in case the server wrote .done immediately before exiting.
+                time.sleep(0.05)
+                if done_path.is_file():
+                    break
+                self._join_reader(timeout=1.0)
+                output = self.captured_output
+                log_tail = ""
+                if log_path.is_file():
+                    log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+                raise ServeServerCrashedError(
+                    f"colabfold-cuda --serve server died mid-batch (exit code {rc}) while running job {job_id}.\n"
+                    f"Job log:\n{log_tail}\nServer output:\n{output[-4000:]}",
+                    job_id=job_id,
+                    returncode=rc,
+                    server_output=output,
+                )
+            if timeout is not None and (time.monotonic() - start_ts) >= float(timeout):
+                output = self.captured_output
+                raise ServeJobTimeoutError(
+                    f"colabfold-cuda --serve job {job_id} timed out after {float(timeout):.1f}s.\n"
+                    f"Server output:\n{output[-4000:]}",
+                    job_id=job_id,
+                    timeout=float(timeout),
+                    server_output=output,
+                )
+            time.sleep(self.poll_interval)
+
+        exit_code = _parse_done_exit_code(done_path)
+        log_text = ""
+        if log_path.is_file():
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+
+        done_path.unlink(missing_ok=True)
+        log_path.unlink(missing_ok=True)
+        job_path.unlink(missing_ok=True)
+        return exit_code, log_text
+
+    def _terminate_process_group(self, *, grace_seconds: float) -> None:
+        proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            proc.terminate()
+        try:
+            proc.wait(timeout=max(0.2, grace_seconds))
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            proc.kill()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def _join_reader(self, *, timeout: float = 2.0) -> None:
+        if self._reader_thread is not None and self._reader_thread.is_alive():
+            self._reader_thread.join(timeout=timeout)
+
+    def _cleanup_process_handle(self) -> None:
+        proc = self._proc
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        """Send atomic `quit` job and guarantee zero surviving child processes (R16)."""
+        if self._closed:
+            return
+        self._closed = True
+        proc = self._proc
+        if proc is None:
+            return
+
+        quit_job = self.serve_dir / "quit.job"
+        quit_tmp = self.serve_dir / "quit.tmp"
+        quit_done = self.serve_dir / "quit.done"
+        quit_log = self.serve_dir / "quit.log"
+        try:
+            if proc.poll() is None:
+                try:
+                    _atomic_write_text(quit_job, "quit\n")
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=self.shutdown_timeout)
+                except subprocess.TimeoutExpired:
+                    self._terminate_process_group(grace_seconds=min(5.0, max(1.0, self.shutdown_timeout / 2.0)))
+        finally:
+            if proc.poll() is None:
+                self._terminate_process_group(grace_seconds=1.0)
+            self._join_reader(timeout=2.0)
+            self._cleanup_process_handle()
+            for p in (quit_tmp, quit_job, quit_done, quit_log):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def __enter__(self) -> ServeBatchServer:
+        return self.start()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+def _coerce_prepared_job(raw: Any) -> PreparedServeJob:
+    if isinstance(raw, PreparedServeJob):
+        return raw
+    if isinstance(raw, tuple):
+        if len(raw) == 2:
+            return PreparedServeJob(featurised_dir=Path(raw[0]), flags=list(raw[1]))
+        if len(raw) == 3:
+            return PreparedServeJob(featurised_dir=Path(raw[0]), flags=list(raw[1]), context=raw[2])
+    if isinstance(raw, Mapping) and "featurised_dir" in raw:
+        subjobs = raw.get("subjobs")
+        cleanup = raw.get("cleanup_dirs") or []
+        return PreparedServeJob(
+            featurised_dir=Path(raw["featurised_dir"]),
+            flags=list(raw.get("flags") or []),
+            subjobs=list(subjobs) if subjobs is not None else None,
+            cleanup_dirs=[Path(d) for d in cleanup],
+            context=raw.get("context"),
+        )
+    raise TypeError(
+        "featurise_fn must return PreparedServeJob, (featurised_dir, flags[, context]), "
+        f"or mapping with 'featurised_dir'; got {type(raw).__name__}"
+    )
+
+
+def _cleanup_prepared_dirs(prepared: PreparedServeJob, *, cleanup_featurised: bool) -> None:
+    targets: list[Path] = []
+    if prepared.cleanup_dirs:
+        targets.extend(prepared.cleanup_dirs)
+    elif cleanup_featurised:
+        targets.append(prepared.featurised_dir)
+    for target in targets:
+        try:
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            elif target.exists():
+                target.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def run_pipelined_batch(
+    server_cmd: Sequence[str],
+    items: Sequence[Any],
+    featurise_fn: Callable[[Any], Any],
+    finalize_fn: Callable[[Any, PreparedServeJob, int, str], Any],
+    *,
+    serve_dir: Path | str,
+    startup_timeout: float = 120.0,
+    job_timeout: float = 3600.0,
+    shutdown_timeout: float = 10.0,
+    prefetch: int = 1,
+    fail_fast: bool = True,
+    poll_interval: float = 0.02,
+    env: Mapping[str, str] | None = None,
+    cleanup_featurised: bool = True,
+    gpus: int = 1,
+) -> list[Any]:
+    """Run a deterministic pipelined batch against one resident `cf-* --serve` server.
+
+    Uses a single background worker thread (`ThreadPoolExecutor(max_workers=1)`) to
+    featurise item `i+1` on CPU while the resident GPU server folds item `i`.
+    """
+    validate_single_gpu_serve_args(server_cmd, gpus=gpus)
+    item_list = list(items)
+    if not item_list:
+        return []
+
+    prefetch_depth = max(0, int(prefetch))
+    results: list[Any] = []
+    seq_counter = 0
+
+    with ServeBatchServer(
+        server_cmd,
+        serve_dir=serve_dir,
+        startup_timeout=startup_timeout,
+        shutdown_timeout=shutdown_timeout,
+        poll_interval=poll_interval,
+        env=env,
+        gpus=gpus,
+    ) as server:
+        if prefetch_depth == 0:
+            for idx, item in enumerate(item_list):
+                try:
+                    prepared = _coerce_prepared_job(featurise_fn(item))
+                except Exception as exc:
+                    if fail_fast:
+                        raise
+                    results.append({
+                        "status": "error",
+                        "stage": "featurise",
+                        "index": idx,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
+                    continue
+                try:
+                    seq_counter, item_result = _execute_prepared_on_server(
+                        server=server,
+                        item=item,
+                        prepared=prepared,
+                        finalize_fn=finalize_fn,
+                        seq_counter=seq_counter,
+                        job_timeout=job_timeout,
+                        fail_fast=fail_fast,
+                    )
+                    results.append(item_result)
+                finally:
+                    _cleanup_prepared_dirs(prepared, cleanup_featurised=cleanup_featurised)
+            return results
+
+        pending: dict[int, Future[Any]] = {}
+        next_to_submit = 0
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cf-featurise") as executor:
+            try:
+                pending[0] = executor.submit(featurise_fn, item_list[0])
+                next_to_submit = 1
+
+                for idx, item in enumerate(item_list):
+                    fut = pending.pop(idx)
+                    try:
+                        raw_prepared = fut.result()
+                        prepared = _coerce_prepared_job(raw_prepared)
+                    except Exception as exc:
+                        if fail_fast:
+                            raise
+                        results.append({
+                            "status": "error",
+                            "stage": "featurise",
+                            "index": idx,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        })
+                        # Keep pipeline moving for subsequent items.
+                        while next_to_submit < len(item_list) and len(pending) < prefetch_depth:
+                            pending[next_to_submit] = executor.submit(featurise_fn, item_list[next_to_submit])
+                            next_to_submit += 1
+                        if (idx + 1) < len(item_list) and (idx + 1) not in pending:
+                            pending[idx + 1] = executor.submit(featurise_fn, item_list[idx + 1])
+                            next_to_submit = max(next_to_submit, idx + 2)
+                        continue
+
+                    # Schedule CPU featurisation of item i+1 BEFORE starting GPU fold of item i
+                    # so CPU featurisation overlaps directly with GPU inference.
+                    while next_to_submit < len(item_list) and len(pending) < prefetch_depth:
+                        pending[next_to_submit] = executor.submit(featurise_fn, item_list[next_to_submit])
+                        next_to_submit += 1
+
+                    try:
+                        seq_counter, item_result = _execute_prepared_on_server(
+                            server=server,
+                            item=item,
+                            prepared=prepared,
+                            finalize_fn=finalize_fn,
+                            seq_counter=seq_counter,
+                            job_timeout=job_timeout,
+                            fail_fast=fail_fast,
+                        )
+                        results.append(item_result)
+                    finally:
+                        _cleanup_prepared_dirs(prepared, cleanup_featurised=cleanup_featurised)
+            finally:
+                # Cancel queued futures and clean up any already-finished prefetched temp dirs.
+                for leftover in list(pending.values()):
+                    if not leftover.cancel():
+                        try:
+                            raw_leftover = leftover.result()
+                            _cleanup_prepared_dirs(
+                                _coerce_prepared_job(raw_leftover),
+                                cleanup_featurised=cleanup_featurised,
+                            )
+                        except Exception:
+                            pass
+
+    return results
+
+
+def _execute_prepared_on_server(
+    *,
+    server: ServeBatchServer,
+    item: Any,
+    prepared: PreparedServeJob,
+    finalize_fn: Callable[[Any, PreparedServeJob, int, str], Any],
+    seq_counter: int,
+    job_timeout: float,
+    fail_fast: bool,
+) -> tuple[int, Any]:
+    if prepared.subjobs is not None:
+        sub_results: list[tuple[ServeSubJob, int, str]] = []
+        logs: list[str] = []
+        overall_rc = 0
+        for subjob in prepared.subjobs:
+            seq_counter += 1
+            job_id = f"{seq_counter:06d}"
+            rc, log_text = server.submit(
+                job_id,
+                prepared.featurised_dir,
+                subjob.flags,
+                timeout=job_timeout,
+            )
+            sub_results.append((subjob, rc, log_text))
+            if log_text:
+                logs.append(log_text)
+            if rc != 0:
+                overall_rc = rc
+                if fail_fast:
+                    raise ServeJobFailedError(
+                        f"colabfold-cuda --serve job {job_id} failed with exit code {rc}.\n{log_text[-2000:]}",
+                        job_id=job_id,
+                        exit_code=rc,
+                        log_text=log_text,
+                        item=item,
+                    )
+                break
+        prepared.subjob_results = sub_results
+        return seq_counter, finalize_fn(item, prepared, overall_rc, "\n".join(logs))
+
+    seq_counter += 1
+    job_id = f"{seq_counter:06d}"
+    rc, log_text = server.submit(
+        job_id,
+        prepared.featurised_dir,
+        prepared.flags,
+        timeout=job_timeout,
+    )
+    if rc != 0 and fail_fast:
+        raise ServeJobFailedError(
+            f"colabfold-cuda --serve job {job_id} failed with exit code {rc}.\n{log_text[-2000:]}",
+            job_id=job_id,
+            exit_code=rc,
+            log_text=log_text,
+            item=item,
+        )
+    return seq_counter, finalize_fn(item, prepared, rc, log_text)
+
+
+# ---------------------------------------------------------------------------
+# Family-specific manifest runners (reusing exact run_cf_*_adapter helpers!)
+# ---------------------------------------------------------------------------
+
+def _ensure_scripts_on_path() -> None:
+    lib_dir = Path(__file__).resolve().parent
+    scripts_dir = lib_dir.parent
+    for p in (str(scripts_dir), str(lib_dir)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+
+def _run_af3_family_manifest(
+    manifest: Mapping[str, Any],
+    *,
+    family: str,
+    startup_timeout: float,
+    job_timeout: float,
+    prefetch: int,
+    fail_fast: bool,
+) -> dict[str, Any]:
+    _ensure_scripts_on_path()
+    import cf_af3_common as cf_common
+    import run_cf_opendde_adapter as opendde_adapter
+    import run_cf_protenix_adapter as protenix_adapter
+
+    gpus = int(manifest.get("gpus", 1))
+    validate_single_gpu_serve_args([], gpus=gpus)
+
+    if family == "protenix2":
+        model_norm = str(manifest.get("model_name") or "protenix-v2").strip().lower()
+        if model_norm not in {"protenix-v2", "protenix_v2", "protenix2"}:
+            raise ValueError(f"Protenix colabfold-cuda fast path supports protenix-v2 only; got {model_norm!r}")
+        default_seed = "42"
+        checkpoint = "protenix-v2"
+    else:
+        checkpoint = opendde_adapter.validate_opendde_cf_checkpoint(manifest.get("checkpoint", "opendde_v2"))
+        cp_size = int(manifest.get("cp_size", 1))
+        if cp_size != 1:
+            raise ValueError(f"OpenDDE v2 colabfold-cuda --serve requires cp_size=1, got {cp_size}")
+        if cf_common.parse_bool(manifest.get("use_template"), default=False):
+            raise ValueError("OpenDDE v2 colabfold-cuda enforces use_template=false")
+        if cf_common.parse_bool(manifest.get("use_rna_msa"), default=False):
+            raise ValueError("OpenDDE v2 colabfold-cuda enforces use_rna_msa=false")
+        default_seed = "101"
+
+    use_msa = cf_common.parse_bool(manifest.get("use_msa"), default=True)
+    raw_seeds = manifest.get("seeds")
+    cli_seeds = (
+        cf_common.parse_seeds(raw_seeds, default=default_seed)
+        if raw_seeds is not None and str(raw_seeds).strip()
+        else None
+    )
+    n_sample = int(manifest.get("sample", 5))
+    n_step = int(manifest.get("step", 200))
+    n_cycle = int(manifest.get("cycle", 10))
+    no_fp8 = bool(manifest.get("no_fp8", False))
+    af3_featurise_bin = str(manifest.get("af3_featurise_bin") or "af3-featurise")
+    cf_af3_bin = str(manifest.get("cf_af3_bin") or "cf-af3")
+
+    out_dir = Path(manifest["out_dir"]).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cf_weights_dir = Path(manifest.get("cf_weights_dir") or cf_common.DEFAULT_CF_WEIGHTS_DIR)
+    bundle_dir = cf_common.resolve_bundle_dir(
+        family,
+        cf_weights_dir=cf_weights_dir,
+        bundle_dir=manifest.get("bundle_dir"),
+        verify_exists=True,
+    )
+    ccd_path = cf_common.resolve_ccd_path(manifest.get("ccd"), family=family, verify_exists=True)
+
+    if manifest.get("input_json"):
+        input_path = Path(manifest["input_json"]).expanduser().resolve()
+        tasks = cf_common.load_bms_task_list(input_path)
+        input_base_dir: Path | None = input_path.parent
+    elif isinstance(manifest.get("tasks"), list) and manifest["tasks"]:
+        tasks = list(manifest["tasks"])
+        input_base_dir = Path(manifest["input_base_dir"]).resolve() if manifest.get("input_base_dir") else None
+    else:
+        raise ValueError(f"{family} serve manifest requires 'input_json' or non-empty 'tasks'")
+
+    work_dir_raw = manifest.get("work_dir")
+    if work_dir_raw:
+        work_root = Path(work_dir_raw).expanduser().resolve()
+        work_root.mkdir(parents=True, exist_ok=True)
+        temp_ctx = None
+    else:
+        temp_ctx = tempfile.TemporaryDirectory(prefix=f"cf-serve-{family}-")
+        work_root = Path(temp_ctx.name).resolve()
+
+    serve_dir = work_root / "serve"
+    serve_dir.mkdir(parents=True, exist_ok=True)
+    server_cmd = cf_common.build_cf_af3_serve_server_cmd(
+        cf_af3_bin=cf_af3_bin,
+        bundle_dir=bundle_dir,
+        family=family,
+        serve_dir=serve_dir,
+        no_fp8=no_fp8,
+    )
+    env = os.environ.copy()
+    env.setdefault("PYTHONNOUSERSITE", "1")
+    started_at = datetime.now(timezone.utc).isoformat()
+
+    def _featurise(task: dict[str, Any]) -> PreparedServeJob:
+        task_seeds = cli_seeds if cli_seeds is not None else cf_common.parse_seeds(task.get("modelSeeds"), default=default_seed)
+        prep = cf_common.prepare_cf_af3_task_work(
+            task=task,
+            family=family,
+            work_root=work_root / "tasks",
+            bundle_dir=bundle_dir,
+            ccd_path=ccd_path,
+            seeds=task_seeds,
+            n_sample=n_sample,
+            n_step=n_step,
+            n_cycle=n_cycle,
+            use_msa=use_msa,
+            gpus=1,
+            no_fp8=no_fp8,
+            featurise_bin=af3_featurise_bin,
+            cf_af3_bin=cf_af3_bin,
+            input_base_dir=input_base_dir,
+        )
+        subprocess.run(prep["featurise_cmd"], check=True, env=env, timeout=job_timeout)
+        return PreparedServeJob(
+            featurised_dir=prep["feat_dir"],
+            flags=prep["serve_flags"],
+            cleanup_dirs=[prep["feat_dir"]],
+            context=prep,
+        )
+
+    def _finalize(task: dict[str, Any], prepared: PreparedServeJob, exit_code: int, log_text: str) -> dict[str, Any]:
+        prep = prepared.context
+        if exit_code != 0:
+            return {
+                "status": "error",
+                "task_name": prep["task_name"],
+                "exit_code": exit_code,
+                "log_tail": log_text[-2000:],
+            }
+        staged_files = cf_common.stage_cf_af3_task_outputs(
+            stage_dir=prep["stage_dir"],
+            task_name=prep["task_name"],
+            seeds=prep["seeds"],
+            out_dir=out_dir,
+            family=family,
+        )
+        # Clean up staged intermediates once copied verbatim to out_dir.
+        shutil.rmtree(prep["stage_dir"], ignore_errors=True)
+        plan = dict(prep["plan"])
+        plan["staged_files"] = [str(p) for p in staged_files]
+        return plan
+
+    try:
+        item_results = run_pipelined_batch(
+            server_cmd,
+            tasks,
+            _featurise,
+            _finalize,
+            serve_dir=serve_dir,
+            startup_timeout=startup_timeout,
+            job_timeout=job_timeout,
+            prefetch=prefetch,
+            fail_fast=fail_fast,
+            env=env,
+            gpus=1,
+        )
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
+
+    completed_at = datetime.now(timezone.utc).isoformat()
+    succeeded = [r for r in item_results if r.get("status") != "error"]
+    failed = [r for r in item_results if r.get("status") == "error"]
+
+    manifest_out_raw = manifest.get("manifest_out")
+    if family == "protenix2" and manifest_out_raw:
+        adapter_manifest = protenix_adapter.build_protenix_cf_manifest(
+            task_results=succeeded,
+            bundle_dir=bundle_dir,
+            ccd_path=ccd_path,
+            gpus=1,
+            no_fp8=no_fp8,
+            cli_seeds=cli_seeds,
+            n_sample=n_sample,
+            n_step=n_step,
+            n_cycle=n_cycle,
+            use_msa=use_msa,
+            started_at=started_at,
+            completed_at=completed_at,
+        )
+        _atomic_write_json(Path(manifest_out_raw).expanduser().resolve(), adapter_manifest)
+    elif family == "opendde_v2":
+        manifest_path = (
+            Path(manifest_out_raw).expanduser().resolve()
+            if manifest_out_raw
+            else (out_dir / "opendde_run_manifest.json")
+        )
+        first_fold_cmd = list(succeeded[0]["fold_cmds"][0]) if succeeded and succeeded[0].get("fold_cmds") else []
+        adapter_manifest = opendde_adapter.build_opendde_cf_manifest(
+            task_results=succeeded,
+            first_fold_cmd=first_fold_cmd,
+            checkpoint=checkpoint,
+            bundle_dir=bundle_dir,
+            ccd_path=ccd_path,
+            dtype=str(manifest.get("dtype") or "bf16"),
+            no_fp8=no_fp8,
+            cli_seeds=cli_seeds,
+            n_sample=n_sample,
+            n_step=n_step,
+            n_cycle=n_cycle,
+            use_msa=use_msa,
+            started_at=started_at,
+            completed_at=completed_at,
+        )
+        _atomic_write_json(manifest_path, adapter_manifest)
+
+    return {
+        "family": family,
+        "server_cmd": server_cmd,
+        "item_count": len(tasks),
+        "succeeded_count": len(succeeded),
+        "failed_count": len(failed),
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "items": item_results,
+    }
+
+
+def _run_boltz2_manifest(
+    manifest: Mapping[str, Any],
+    *,
+    startup_timeout: float,
+    job_timeout: float,
+    prefetch: int,
+    fail_fast: bool,
+) -> dict[str, Any]:
+    _ensure_scripts_on_path()
+    import run_cf_boltz2_adapter as b2
+
+    gpus = int(manifest.get("gpus", manifest.get("gpu_count", 1)))
+    validate_single_gpu_serve_args([], gpus=gpus)
+
+    if manifest.get("yamls"):
+        yamls = [Path(p).expanduser().resolve() for p in manifest["yamls"]]
+    elif manifest.get("input_dir"):
+        yamls = sorted(Path(manifest["input_dir"]).expanduser().resolve().glob("*.yaml"))
+    else:
+        raise ValueError("boltz2 serve manifest requires 'input_dir' or non-empty 'yamls'")
+    if not yamls:
+        raise ValueError("No Boltz YAML files found for boltz2 serve batch")
+
+    output_dir = Path(manifest.get("output_dir") or "boltz_results_yamls/predictions").expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    flat_output_dir = (
+        Path(manifest["flat_output_dir"]).expanduser().resolve()
+        if manifest.get("flat_output_dir")
+        else None
+    )
+    if flat_output_dir is not None:
+        flat_output_dir.mkdir(parents=True, exist_ok=True)
+
+    output_format = str(manifest.get("output_format") or "pdb").strip().lower()
+    if output_format not in {"pdb", "cif"}:
+        raise ValueError(f"Unsupported Boltz output_format: {output_format!r}")
+    recycling_steps = int(manifest.get("recycling_steps", 3))
+    sampling_steps = int(manifest.get("sampling_steps", 50))
+    diffusion_samples = int(manifest.get("diffusion_samples", 1))
+    seed = int(manifest["seed"]) if manifest.get("seed") is not None else None
+    step_scale = float(manifest["step_scale"]) if manifest.get("step_scale") is not None else None
+    no_fp8 = bool(manifest.get("no_fp8", False))
+    af3_featurise_bin = str(manifest.get("af3_featurise_bin") or "af3-featurise")
+    cf_af3_bin = str(manifest.get("cf_af3_bin") or "cf-af3")
+
+    bundle = b2.resolve_bundle_path(manifest.get("bundle"))
+    ccd = b2.resolve_ccd_path(manifest.get("ccd"))
+
+    work_dir_raw = manifest.get("work_dir")
+    if work_dir_raw:
+        work_root = Path(work_dir_raw).expanduser().resolve()
+        work_root.mkdir(parents=True, exist_ok=True)
+        temp_ctx = None
+    else:
+        temp_ctx = tempfile.TemporaryDirectory(prefix="cf-serve-boltz2-")
+        work_root = Path(temp_ctx.name).resolve()
+
+    serve_dir = work_root / "serve"
+    serve_dir.mkdir(parents=True, exist_ok=True)
+    server_cmd = b2.build_cf_boltz2_serve_server_cmd(
+        cf_af3_bin=cf_af3_bin,
+        bundle=bundle,
+        serve_dir=serve_dir,
+        no_fp8=no_fp8,
+    )
+    started_at = datetime.now(timezone.utc).isoformat()
+
+    def _featurise(yaml_path: Path) -> PreparedServeJob:
+        prep = b2.prepare_boltz2_yaml_work(
+            yaml_path,
+            output_format=output_format,
+            recycling_steps=recycling_steps,
+            sampling_steps=sampling_steps,
+            diffusion_samples=diffusion_samples,
+            seed=seed,
+            step_scale=step_scale,
+            ccd=ccd,
+            af3_featurise_bin=af3_featurise_bin,
+            work_root=work_root / "tasks",
+        )
+        print(f"[cf-boltz2-serve] Stage 1 ({prep['source']}): {' '.join(prep['feat_cmd'])}", flush=True)
+        subprocess.run(prep["feat_cmd"], check=True, timeout=job_timeout)
+        return PreparedServeJob(
+            featurised_dir=prep["feat_dir"],
+            flags=prep["serve_flags"],
+            cleanup_dirs=[prep["feat_dir"]],
+            context=prep,
+        )
+
+    def _finalize(yaml_path: Path, prepared: PreparedServeJob, exit_code: int, log_text: str) -> dict[str, Any]:
+        prep = prepared.context
+        if exit_code != 0:
+            return {
+                "status": "error",
+                "source_id": prep["source"],
+                "exit_code": exit_code,
+                "log_tail": log_text[-2000:],
+            }
+        rows = b2.stage_boltz2_yaml_outputs(
+            raw_out=prep["raw_out"],
+            source=prep["source"],
+            ext=prep["ext"],
+            diffusion_samples=diffusion_samples,
+            output_dir=output_dir,
+            flat_output_dir=flat_output_dir,
+        )
+        shutil.rmtree(prep["raw_out"], ignore_errors=True)
+        return {
+            "status": "ok",
+            "source_id": prep["source"],
+            "samples": rows,
+        }
+
+    try:
+        item_results = run_pipelined_batch(
+            server_cmd,
+            yamls,
+            _featurise,
+            _finalize,
+            serve_dir=serve_dir,
+            startup_timeout=startup_timeout,
+            job_timeout=job_timeout,
+            prefetch=prefetch,
+            fail_fast=fail_fast,
+            gpus=1,
+        )
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
+
+    if manifest.get("manifest_output"):
+        manifest_mode = manifest.get("manifest_mode")
+        if not manifest_mode:
+            raise ValueError("boltz2 manifest_output requires manifest_mode ('sequence' or 'complex')")
+        manifest_dir = flat_output_dir if flat_output_dir is not None else output_dir
+        prod_manifest = b2.build_cf_boltz2_producer_manifest(
+            predictions_dir=manifest_dir,
+            manifest_mode=str(manifest_mode),
+            metadata_base64=manifest.get("metadata_base64"),
+            producer_sample=manifest.get("producer_sample"),
+            protein_science_contract_revision=manifest.get("protein_science_contract_revision"),
+        )
+        b2._atomic_write_json(Path(manifest["manifest_output"]).expanduser().resolve(), prod_manifest)
+
+    completed_at = datetime.now(timezone.utc).isoformat()
+    succeeded = [r for r in item_results if r.get("status") == "ok"]
+    failed = [r for r in item_results if r.get("status") != "ok"]
+    return {
+        "family": "boltz2",
+        "server_cmd": server_cmd,
+        "item_count": len(yamls),
+        "succeeded_count": len(succeeded),
+        "failed_count": len(failed),
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "items": item_results,
+    }
+
+
+def _run_ef2_manifest(
+    manifest: Mapping[str, Any],
+    *,
+    startup_timeout: float,
+    job_timeout: float,
+    prefetch: int,
+    fail_fast: bool,
+) -> dict[str, Any]:
+    _ensure_scripts_on_path()
+    import run_cf_esmfold2_adapter as ef2
+
+    gpus = int(manifest.get("gpus", manifest.get("gpu_count", 1)))
+    validate_single_gpu_serve_args([], gpus=gpus)
+
+    if manifest.get("validation_inputs"):
+        val_payload = json.loads(Path(manifest["validation_inputs"]).read_text(encoding="utf-8"))
+        raw_root = Path(manifest.get("raw_root") or "raw_predictions").expanduser().resolve()
+        requests = ef2.build_ef2_validation_requests(
+            val_payload["pdbs"],
+            val_payload.get("msa_files") or [],
+            val_payload.get("settings") or {},
+            raw_root,
+        )
+    elif isinstance(manifest.get("requests"), list) and manifest["requests"]:
+        requests = list(manifest["requests"])
+    else:
+        raise ValueError("ef2 serve manifest requires 'requests' or 'validation_inputs'")
+
+    parsed_items: list[tuple[dict[str, Any], argparse.Namespace, dict[str, str] | None]] = []
+    for req in requests:
+        args, expected_hashes = ef2.parse_and_validate_ef2_invocation(
+            req["argv"],
+            receipt_path=req.get("receipt"),
+        )
+        parsed_items.append((req, args, expected_hashes))
+
+    first_args = parsed_items[0][1]
+    model_variant = str(manifest.get("model_variant") or first_args.model_variant)
+    model_id_or_path = str(manifest.get("model_id_or_path") or first_args.model_id_or_path or "")
+    for _, item_args, _ in parsed_items:
+        if item_args.model_variant != first_args.model_variant or item_args.model_id_or_path != first_args.model_id_or_path:
+            raise ValueError("All items in one cf-ef2 --serve batch must share the same model_variant/model_id_or_path")
+
+    if manifest.get("fold_bundle") and manifest.get("esmc_bundle"):
+        fold_bundle = Path(manifest["fold_bundle"]).expanduser().resolve()
+        esmc_bundle = Path(manifest["esmc_bundle"]).expanduser().resolve()
+        resolved_model_id = model_id_or_path or ef2.default_model_for_variant(model_variant)
+    else:
+        weights_dir = ef2.resolve_weights_dir(manifest.get("weights_dir"))
+        fold_bundle, esmc_bundle, resolved_model_id = ef2.resolve_ef2_bundles(
+            weights_dir,
+            model_variant=model_variant,
+            model_id_or_path=model_id_or_path,
+        )
+    ccd = ef2.resolve_ccd_path(manifest.get("ccd"))
+    ef2_featurise_bin = str(manifest.get("ef2_featurise_bin") or os.environ.get("BMS_CF_EF2_FEATURISE_BIN", "ef2-featurise"))
+    cf_ef2_bin = str(manifest.get("cf_ef2_bin") or os.environ.get("BMS_CF_EF2_BIN", "cf-ef2"))
+
+    work_dir_raw = manifest.get("work_dir")
+    if work_dir_raw:
+        work_root = Path(work_dir_raw).expanduser().resolve()
+        work_root.mkdir(parents=True, exist_ok=True)
+        temp_ctx = None
+    else:
+        temp_ctx = tempfile.TemporaryDirectory(prefix="cf-serve-ef2-")
+        work_root = Path(temp_ctx.name).resolve()
+
+    serve_dir = work_root / "serve"
+    serve_dir.mkdir(parents=True, exist_ok=True)
+    server_cmd = ef2.build_cf_ef2_serve_server_cmd(
+        cf_ef2_bin=cf_ef2_bin,
+        fold_bundle=fold_bundle,
+        esmc_bundle=esmc_bundle,
+        serve_dir=serve_dir,
+    )
+    started_at = datetime.now(timezone.utc).isoformat()
+
+    def _featurise(entry: tuple[int, dict[str, Any], argparse.Namespace, dict[str, str] | None]) -> PreparedServeJob:
+        idx, _req, item_args, expected_hashes = entry
+        item_tmp = work_root / "tasks" / f"{idx:06d}_{item_args.sequence_name}"
+        item_tmp.mkdir(parents=True, exist_ok=True)
+        prep = ef2.prepare_ef2_item_work(
+            item_args,
+            expected_hashes=expected_hashes,
+            fold_bundle=fold_bundle,
+            model_id_or_path=resolved_model_id,
+            ccd=ccd,
+            ef2_featurise_bin=ef2_featurise_bin,
+            tmp_dir=item_tmp,
+        )
+        print(f"[cf-ef2-serve] Stage 1 ({item_args.sequence_name}): {' '.join(prep['feat_cmd'])}", flush=True)
+        subprocess.run(prep["feat_cmd"], check=True, timeout=job_timeout)
+        subjobs = [ServeSubJob(flags=spec["serve_flags"], meta=spec) for spec in prep["sample_specs"]]
+        return PreparedServeJob(
+            featurised_dir=prep["feat_dir"],
+            subjobs=subjobs,
+            cleanup_dirs=[item_tmp],
+            context=prep,
+        )
+
+    def _finalize(
+        entry: tuple[int, dict[str, Any], argparse.Namespace, dict[str, str] | None],
+        prepared: PreparedServeJob,
+        exit_code: int,
+        log_text: str,
+    ) -> dict[str, Any]:
+        prep = prepared.context
+        item_args = prep["args"]
+        if exit_code != 0:
+            return {
+                "status": "error",
+                "sequence_name": item_args.sequence_name,
+                "exit_code": exit_code,
+                "log_tail": log_text[-2000:],
+            }
+        item_manifest = ef2.finalize_ef2_item_outputs(prep, output_dir=Path(item_args.output_dir))
+        return {
+            "status": "ok",
+            "sequence_name": item_args.sequence_name,
+            "sample_count": item_manifest["sample_count"],
+            "output_dir": str(Path(item_args.output_dir).resolve()),
+        }
+
+    indexed_items = [(i, req, item_args, hashes) for i, (req, item_args, hashes) in enumerate(parsed_items)]
+    try:
+        item_results = run_pipelined_batch(
+            server_cmd,
+            indexed_items,
+            _featurise,
+            _finalize,
+            serve_dir=serve_dir,
+            startup_timeout=startup_timeout,
+            job_timeout=job_timeout,
+            prefetch=prefetch,
+            fail_fast=fail_fast,
+            gpus=1,
+        )
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
+
+    if manifest.get("normalize_design_dir") and manifest.get("normalize_output_dir"):
+        ef2.normalize_cf_ef2_validation_outputs(
+            design_dir=Path(manifest["normalize_design_dir"]).expanduser().resolve(),
+            raw_root=Path(manifest.get("raw_root") or "raw_predictions").expanduser().resolve(),
+            output_dir=Path(manifest["normalize_output_dir"]).expanduser().resolve(),
+        )
+
+    completed_at = datetime.now(timezone.utc).isoformat()
+    succeeded = [r for r in item_results if r.get("status") == "ok"]
+    failed = [r for r in item_results if r.get("status") != "ok"]
+    return {
+        "family": "ef2",
+        "server_cmd": server_cmd,
+        "item_count": len(indexed_items),
+        "succeeded_count": len(succeeded),
+        "failed_count": len(failed),
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "items": item_results,
+    }
+
+
+def _run_bioemu2_manifest(
+    manifest: Mapping[str, Any],
+    *,
+    startup_timeout: float,
+    job_timeout: float,
+    prefetch: int,
+    fail_fast: bool,
+) -> dict[str, Any]:
+    _ensure_scripts_on_path()
+    import run_cf_bioemu2_adapter as bio
+
+    gpus = int(manifest.get("gpus", 1))
+    validate_single_gpu_serve_args([], gpus=gpus)
+    started_at = datetime.now(timezone.utc).isoformat()
+    featurise_bin = str(manifest.get("bioemu2_featurise_bin") or "bioemu2-featurise")
+    cf_bioemu2_bin = str(manifest.get("cf_bioemu2_bin") or "cf-bioemu2")
+
+    # Mode A: Conformational Mapping preflight directory (exact custody/ledger/attestation parity).
+    if manifest.get("preflight_dir"):
+        attestation = bio.run_cf_bioemu2_conformational_mapping(
+            preflight_dir=Path(manifest["preflight_dir"]).expanduser().resolve(),
+            cf_weights_root=Path(manifest.get("cf_weights_root") or "/cf_weights").expanduser().resolve(),
+            out_dir=Path(manifest["out_dir"]).expanduser().resolve(),
+            ccd_path=Path(manifest["ccd"]).expanduser().resolve() if manifest.get("ccd") else None,
+            image_receipt_path=Path(manifest["image_receipt"]).expanduser().resolve() if manifest.get("image_receipt") else None,
+            runtime_image_path=Path(manifest["runtime_image"]).expanduser().resolve() if manifest.get("runtime_image") else None,
+            provenance_path=Path(manifest["provenance"]).expanduser().resolve() if manifest.get("provenance") else bio.DEFAULT_PROVENANCE_PATH,
+            featurise_bin=featurise_bin,
+            cf_bioemu2_bin=cf_bioemu2_bin,
+            use_serve=True,
+            serve_startup_timeout=startup_timeout,
+            serve_job_timeout=job_timeout,
+            serve_prefetch=prefetch,
+        )
+        completed_at = datetime.now(timezone.utc).isoformat()
+        return {
+            "family": "bioemu2",
+            "mode": "conformational_mapping",
+            "server_cmd": [cf_bioemu2_bin, "-", f"--weights={manifest.get('cf_weights_root') or '/cf_weights'}"],
+            "item_count": 1,
+            "succeeded_count": 1,
+            "failed_count": 0,
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "attestation_sha256": attestation.get("attestation_sha256"),
+            "items": [{"status": "ok", "out_dir": str(Path(manifest["out_dir"]).expanduser().resolve())}],
+        }
+
+    # Mode B: Direct standalone multi-target BioEmu2 batch items.
+    raw_items = manifest.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError("bioemu2 serve manifest requires 'preflight_dir' or non-empty 'items'")
+    weights_dir = Path(manifest["weights_dir"]).expanduser().resolve()
+    ccd_path = Path(manifest["ccd"]).expanduser().resolve() if manifest.get("ccd") else None
+
+    work_dir_raw = manifest.get("work_dir")
+    if work_dir_raw:
+        work_root = Path(work_dir_raw).expanduser().resolve()
+        work_root.mkdir(parents=True, exist_ok=True)
+        temp_ctx = None
+    else:
+        temp_ctx = tempfile.TemporaryDirectory(prefix="cf-serve-bioemu2-")
+        work_root = Path(temp_ctx.name).resolve()
+
+    serve_dir = work_root / "serve"
+    serve_dir.mkdir(parents=True, exist_ok=True)
+    ccd_cache = work_root / "ccd_cache"
+    ccd_cache.mkdir(parents=True, exist_ok=True)
+    server_cmd = bio.build_cf_bioemu2_serve_server_cmd(
+        cf_bioemu2_bin=cf_bioemu2_bin,
+        weights_model_dir=weights_dir,
+        serve_dir=serve_dir,
+    )
+
+    def _featurise(entry: tuple[int, dict[str, Any]]) -> PreparedServeJob:
+        idx, item = entry
+        target_id = str(item.get("target_id") or f"target_{idx:04d}")
+        feat_dir = work_root / "tasks" / f"{idx:06d}_{target_id}"
+        feat_dir.mkdir(parents=True, exist_ok=True)
+        job_json = Path(item["job_json"]).expanduser().resolve()
+        feat_cmd = [
+            featurise_bin,
+            str(feat_dir),
+            "--no-weights",
+            f"--job={job_json}",
+            f"--ccd-dir={ccd_cache}",
+        ]
+        if item.get("propagate_from"):
+            feat_cmd.extend([
+                f"--propagate-from={Path(item['propagate_from']).expanduser().resolve()}",
+                f"--lag-ns={item.get('lag_ns', 100.0)}",
+                f"--propagation-steps={int(item.get('propagation_steps', 1))}",
+            ])
+        else:
+            feat_cmd.append(f"--mode={item.get('mode', 'equilibrium')}")
+        if item.get("contacts_json"):
+            feat_cmd.append(f"--contacts={Path(item['contacts_json']).expanduser().resolve()}")
+        if ccd_path is not None:
+            feat_cmd.append(f"--ccd={ccd_path}")
+        subprocess.run(feat_cmd, check=True, timeout=job_timeout)
+
+        seeds = item.get("seeds")
+        if seeds is None:
+            seeds = [int(item.get("seed", 42))]
+        seed_list = [int(s) for s in seeds]
+        samples = int(item.get("samples", 1))
+        steps = int(item.get("steps", 200))
+        passes = int(item.get("passes", 4))
+        sampler = str(item.get("sampler") or "edm")
+        out_root_item = Path(item["out_dir"]).expanduser().resolve()
+        out_root_item.mkdir(parents=True, exist_ok=True)
+
+        subjobs: list[ServeSubJob] = []
+        for seed in seed_list:
+            seed_dir = out_root_item / f"seed_{seed}"
+            seed_dir.mkdir(parents=True, exist_ok=True)
+            out_pdb = seed_dir / "cf_bioemu2.pdb"
+            subjobs.append(
+                ServeSubJob(
+                    flags=[
+                        f"--samples={samples}",
+                        f"--steps={steps}",
+                        f"--seed={seed}",
+                        f"--passes={passes}",
+                        f"--sampler={sampler}",
+                        f"--out={out_pdb}",
+                    ],
+                    meta={"seed": seed, "out_pdb": out_pdb, "samples": samples},
+                )
+            )
+        return PreparedServeJob(
+            featurised_dir=feat_dir,
+            subjobs=subjobs,
+            cleanup_dirs=[feat_dir],
+            context={"target_id": target_id, "out_dir": out_root_item},
+        )
+
+    def _finalize(
+        entry: tuple[int, dict[str, Any]],
+        prepared: PreparedServeJob,
+        exit_code: int,
+        log_text: str,
+    ) -> dict[str, Any]:
+        ctx = prepared.context
+        if exit_code != 0:
+            return {
+                "status": "error",
+                "target_id": ctx["target_id"],
+                "exit_code": exit_code,
+                "log_tail": log_text[-2000:],
+            }
+        written: list[str] = []
+        for subjob, _rc, _log in prepared.subjob_results:
+            out_pdb = subjob.meta["out_pdb"]
+            for s_idx in range(int(subjob.meta["samples"])):
+                p = bio._sample_pdb_path(out_pdb, s_idx)
+                if not p.is_file():
+                    raise RuntimeError(f"cf-bioemu2 missing expected output {p}")
+                written.append(str(p))
+        return {
+            "status": "ok",
+            "target_id": ctx["target_id"],
+            "outputs": written,
+        }
+
+    indexed_items = list(enumerate(raw_items))
+    try:
+        item_results = run_pipelined_batch(
+            server_cmd,
+            indexed_items,
+            _featurise,
+            _finalize,
+            serve_dir=serve_dir,
+            startup_timeout=startup_timeout,
+            job_timeout=job_timeout,
+            prefetch=prefetch,
+            fail_fast=fail_fast,
+            gpus=1,
+        )
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
+
+    completed_at = datetime.now(timezone.utc).isoformat()
+    succeeded = [r for r in item_results if r.get("status") == "ok"]
+    failed = [r for r in item_results if r.get("status") != "ok"]
+    return {
+        "family": "bioemu2",
+        "mode": "direct",
+        "server_cmd": server_cmd,
+        "item_count": len(indexed_items),
+        "succeeded_count": len(succeeded),
+        "failed_count": len(failed),
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "items": item_results,
+    }
+
+
+def run_batch_manifest(
+    manifest: Mapping[str, Any],
+    *,
+    manifest_path: Path | None = None,
+    receipt_out: Path | None = None,
+    startup_timeout: float | None = None,
+    job_timeout: float | None = None,
+    prefetch: int | None = None,
+    fail_fast: bool | None = None,
+) -> dict[str, Any]:
+    """Execute a colabfold-cuda `--serve` batch manifest and emit `batch_receipt.json`."""
+    family = str(manifest.get("family") or "").strip().lower()
+    if family not in SUPPORTED_FAMILIES:
+        raise ValueError(f"Unsupported cf_serve_batch family {family!r}; expected one of {SUPPORTED_FAMILIES}")
+
+    eff_startup = float(startup_timeout if startup_timeout is not None else manifest.get("startup_timeout", 120.0))
+    eff_job = float(job_timeout if job_timeout is not None else manifest.get("job_timeout", 3600.0))
+    eff_prefetch = int(prefetch if prefetch is not None else manifest.get("prefetch", 1))
+    eff_fail_fast = bool(fail_fast if fail_fast is not None else manifest.get("fail_fast", True))
+
+    if family in {"protenix2", "opendde_v2"}:
+        body = _run_af3_family_manifest(
+            manifest,
+            family=family,
+            startup_timeout=eff_startup,
+            job_timeout=eff_job,
+            prefetch=eff_prefetch,
+            fail_fast=eff_fail_fast,
+        )
+    elif family == "boltz2":
+        body = _run_boltz2_manifest(
+            manifest,
+            startup_timeout=eff_startup,
+            job_timeout=eff_job,
+            prefetch=eff_prefetch,
+            fail_fast=eff_fail_fast,
+        )
+    elif family == "ef2":
+        body = _run_ef2_manifest(
+            manifest,
+            startup_timeout=eff_startup,
+            job_timeout=eff_job,
+            prefetch=eff_prefetch,
+            fail_fast=eff_fail_fast,
+        )
+    else:
+        body = _run_bioemu2_manifest(
+            manifest,
+            startup_timeout=eff_startup,
+            job_timeout=eff_job,
+            prefetch=eff_prefetch,
+            fail_fast=eff_fail_fast,
+        )
+
+    receipt: dict[str, Any] = {
+        "schema_name": SCHEMA_RECEIPT,
+        "schema_version": 1,
+        "runtime_backend": "colabfold_cuda",
+        "serve_mode": True,
+        "gpus": 1,
+        "manifest_path": str(manifest_path.resolve()) if manifest_path is not None else None,
+        **body,
+    }
+    if receipt_out is not None:
+        _atomic_write_json(receipt_out.expanduser().resolve(), receipt)
+    return receipt
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run a single-container pipelined colabfold-cuda --serve batch manifest."
+    )
+    parser.add_argument("--manifest", required=True, type=Path, help="Path to batch_manifest.json")
+    parser.add_argument("--receipt-out", required=True, type=Path, help="Output path for batch_receipt.json")
+    parser.add_argument("--startup-timeout", type=float, default=None)
+    parser.add_argument("--job-timeout", type=float, default=None)
+    parser.add_argument("--prefetch", type=int, default=None)
+    parser.add_argument("--no-fail-fast", action="store_true", default=False)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    manifest_path = args.manifest.expanduser().resolve()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    receipt = run_batch_manifest(
+        manifest,
+        manifest_path=manifest_path,
+        receipt_out=args.receipt_out,
+        startup_timeout=args.startup_timeout,
+        job_timeout=args.job_timeout,
+        prefetch=args.prefetch,
+        fail_fast=(False if args.no_fail_fast else None),
+    )
+    print(
+        json.dumps(
+            {
+                "schema_name": receipt["schema_name"],
+                "family": receipt["family"],
+                "item_count": receipt["item_count"],
+                "succeeded_count": receipt["succeeded_count"],
+                "failed_count": receipt["failed_count"],
+                "receipt_out": str(args.receipt_out.expanduser().resolve()),
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    return 0 if receipt["failed_count"] == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

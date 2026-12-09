@@ -378,6 +378,21 @@ def _sample_pdb_path(out_pdb: Path, flat_idx: int) -> Path:
     return out_pdb.with_name(f"{out_pdb.stem}_sample-{flat_idx}{out_pdb.suffix}")
 
 
+def build_cf_bioemu2_serve_server_cmd(
+    *,
+    cf_bioemu2_bin: str,
+    weights_model_dir: Path,
+    serve_dir: Path,
+) -> list[str]:
+    """Build single-GPU resident `cf-bioemu2 --serve=<dir>` command on :ro weights."""
+    return [
+        cf_bioemu2_bin,
+        "-",
+        f"--weights={weights_model_dir}",
+        f"--serve={serve_dir}",
+    ]
+
+
 def run_cf_bioemu2_conformational_mapping(
     *,
     preflight_dir: Path,
@@ -390,6 +405,10 @@ def run_cf_bioemu2_conformational_mapping(
     featurise_bin: str = "bioemu2-featurise",
     cf_bioemu2_bin: str = "cf-bioemu2",
     command_argv: list[str] | None = None,
+    use_serve: bool = False,
+    serve_startup_timeout: float = 120.0,
+    serve_job_timeout: float = 3600.0,
+    serve_prefetch: int = 1,
 ) -> dict[str, Any]:
     """Execute direct two-stage bioemu2-featurise + cf-bioemu2 on :ro weights and emit CM artifacts."""
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -504,127 +523,194 @@ def run_cf_bioemu2_conformational_mapping(
     rollout_entries: list[dict[str, Any]] = []
     executed_commands: list[str] = list(command_argv or [Path(__file__).name])
 
+    def _featurise_eq_target(target: Mapping[str, Any]) -> dict[str, Any]:
+        target_id = str(target["target_id"])
+        slug = bioemu2_target_storage_slug(target_id)
+        snapshot = snap_by_target[target_id]
+        af3_job, cf_contacts = _build_af3_job_from_snapshot(
+            snapshot,
+            bioemu2_settings=bioemu2_settings,
+            seed=ordered_seeds[0],
+            preflight_dir=preflight,
+            target_msa_plan=msa_targets.get(target_id),
+        )
+        job_file = scratch_root / f"{slug}_job.json"
+        job_file.write_text(json.dumps(af3_job, indent=2), encoding="utf-8")
+        contacts_file: Path | None = None
+        if cf_contacts:
+            contacts_file = scratch_root / f"{slug}_contacts.json"
+            contacts_file.write_text(json.dumps(cf_contacts, indent=2), encoding="utf-8")
+
+        work_dir = scratch_root / f"{slug}_featurised"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        feat_cmd = [
+            featurise_bin,
+            str(work_dir),
+            "--no-weights",
+            f"--job={job_file}",
+            f"--mode={sampling_mode}",
+            f"--ccd-dir={ccd_cache}",
+        ]
+        if contacts_file is not None:
+            feat_cmd.append(f"--contacts={contacts_file}")
+        if resolved_ccd is not None:
+            feat_cmd.append(f"--ccd={resolved_ccd}")
+        feat_proc = subprocess.run(feat_cmd, check=False, capture_output=True, text=True)
+        if feat_proc.returncode != 0:
+            raise BioEmu2MappingError(
+                f"bioemu2-featurise failed (exit {feat_proc.returncode}) for {target_id}: {feat_proc.stderr[-1000:]}"
+            )
+        seed_runs: list[tuple[int, Path, Path, list[str]]] = []
+        for seed in ordered_seeds:
+            run_dir = runs_root / slug / f"seed_{seed}"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            out_pdb = run_dir / "cf_bioemu2.pdb"
+            flags = [
+                f"--samples={samples_per_seed}",
+                f"--steps={num_steps}",
+                f"--seed={seed}",
+                "--passes=4",
+                f"--sampler={cf_sampler}",
+                f"--out={out_pdb}",
+            ]
+            seed_runs.append((seed, run_dir, out_pdb, flags))
+        return {
+            "target_id": target_id,
+            "slug": slug,
+            "work_dir": work_dir,
+            "seed_runs": seed_runs,
+        }
+
+    def _record_eq_seed_outputs(target_id: str, seed: int, run_dir: Path, out_pdb: Path) -> None:
+        run_dir_rel = run_dir.relative_to(out_root).as_posix()
+        for sample_idx in range(samples_per_seed):
+            sample_path = _sample_pdb_path(out_pdb, sample_idx)
+            if not sample_path.is_file():
+                raise BioEmu2MappingError(f"cf-bioemu2 did not write expected frame {sample_path}")
+            coords = {
+                "backend": BIOEMU2_BACKEND,
+                "target_id": target_id,
+                "ordered_seed": seed,
+                "sample_index": sample_idx,
+            }
+            cid = bioemu2_candidate_id(coords)
+            is_finite, ca_arr = _parse_pdb_coords_and_ca(sample_path)
+            if not is_finite:
+                ledger_rows.append(
+                    {
+                        "candidate_id": cid,
+                        "coordinates": coords,
+                        "run_dir": run_dir_rel,
+                        "frame_index": sample_idx,
+                        "physicality": {
+                            "status": "rejected",
+                            "reason": "nonfinite_coordinates",
+                            "mode": "no_filter",
+                            "checked": True,
+                        },
+                        "nonfinite_omitted": True,
+                        "artifacts": [],
+                    }
+                )
+                continue
+            sha, nbytes, _ = measure_pinned_file(sample_path)
+            rel_pdb = sample_path.relative_to(out_root).as_posix()
+            ledger_rows.append(
+                {
+                    "candidate_id": cid,
+                    "coordinates": coords,
+                    "run_dir": run_dir_rel,
+                    "frame_index": sample_idx,
+                    "physicality": {
+                        "status": "not_checked",
+                        "reason": None,
+                        "mode": "no_filter",
+                        "checked": False,
+                    },
+                    "nonfinite_omitted": False,
+                    "artifacts": [
+                        {
+                            "semantic_role": "authoritative_cif",
+                            "relative_path": rel_pdb,
+                            "sha256": sha,
+                            "bytes": nbytes,
+                        }
+                    ],
+                }
+            )
+            if ca_arr is not None:
+                pairwise_ids.append(cid)
+                pairwise_cas.append(ca_arr)
+
     try:
         if not is_propagation:
-            for target in ordered_targets:
-                target_id = str(target["target_id"])
-                slug = bioemu2_target_storage_slug(target_id)
-                snapshot = snap_by_target[target_id]
-                af3_job, cf_contacts = _build_af3_job_from_snapshot(
-                    snapshot,
-                    bioemu2_settings=bioemu2_settings,
-                    seed=ordered_seeds[0],
-                    preflight_dir=preflight,
-                    target_msa_plan=msa_targets.get(target_id),
-                )
-                job_file = scratch_root / f"{slug}_job.json"
-                job_file.write_text(json.dumps(af3_job, indent=2), encoding="utf-8")
-                contacts_file: Path | None = None
-                if cf_contacts:
-                    contacts_file = scratch_root / f"{slug}_contacts.json"
-                    contacts_file.write_text(json.dumps(cf_contacts, indent=2), encoding="utf-8")
+            if use_serve:
+                from cf_serve_batch import PreparedServeJob, ServeSubJob, run_pipelined_batch
 
-                # Stage 1: bioemu2-featurise --no-weights (NEVER standalone mode on :ro weights!)
-                work_dir = scratch_root / f"{slug}_featurised"
-                work_dir.mkdir(parents=True, exist_ok=True)
-                feat_cmd = [
-                    featurise_bin,
-                    str(work_dir),
-                    "--no-weights",
-                    f"--job={job_file}",
-                    f"--mode={sampling_mode}",
-                    f"--ccd-dir={ccd_cache}",
-                ]
-                if contacts_file is not None:
-                    feat_cmd.append(f"--contacts={contacts_file}")
-                if resolved_ccd is not None:
-                    feat_cmd.append(f"--ccd={resolved_ccd}")
-                feat_proc = subprocess.run(feat_cmd, check=False, capture_output=True, text=True)
-                if feat_proc.returncode != 0:
-                    raise BioEmu2MappingError(
-                        f"bioemu2-featurise failed (exit {feat_proc.returncode}) for {target_id}: {feat_proc.stderr[-1000:]}"
+                serve_dir = scratch_root / "serve_queue"
+                serve_dir.mkdir(parents=True, exist_ok=True)
+                server_cmd = build_cf_bioemu2_serve_server_cmd(
+                    cf_bioemu2_bin=cf_bioemu2_bin,
+                    weights_model_dir=weights_model_dir,
+                    serve_dir=serve_dir,
+                )
+
+                def _eq_feat(target: Mapping[str, Any]) -> PreparedServeJob:
+                    prep = _featurise_eq_target(target)
+                    subjobs = [
+                        ServeSubJob(flags=flags, meta=(seed, run_dir, out_pdb))
+                        for seed, run_dir, out_pdb, flags in prep["seed_runs"]
+                    ]
+                    return PreparedServeJob(
+                        featurised_dir=prep["work_dir"],
+                        subjobs=subjobs,
+                        cleanup_dirs=[prep["work_dir"]],
+                        context=prep,
                     )
 
-                # Stage 2: cf-bioemu2 direct mode per seed
-                for seed in ordered_seeds:
-                    run_dir = runs_root / slug / f"seed_{seed}"
-                    run_dir.mkdir(parents=True, exist_ok=True)
-                    out_pdb = run_dir / "cf_bioemu2.pdb"
-                    run_cmd = [
-                        cf_bioemu2_bin,
-                        str(work_dir),
-                        f"--weights={weights_model_dir}",
-                        f"--samples={samples_per_seed}",
-                        f"--steps={num_steps}",
-                        f"--seed={seed}",
-                        "--passes=4",
-                        f"--sampler={cf_sampler}",
-                        f"--out={out_pdb}",
-                    ]
-                    run_proc = subprocess.run(run_cmd, check=False, capture_output=True, text=True)
-                    if run_proc.returncode != 0:
+                def _eq_fin(
+                    _target: Mapping[str, Any],
+                    prepared: PreparedServeJob,
+                    exit_code: int,
+                    log_text: str,
+                ) -> None:
+                    prep = prepared.context
+                    if exit_code != 0:
                         raise BioEmu2MappingError(
-                            f"cf-bioemu2 failed (exit {run_proc.returncode}) for {target_id} seed {seed}: {run_proc.stderr[-1000:]}"
+                            f"cf-bioemu2 --serve failed (exit {exit_code}) for {prep['target_id']}: {log_text[-1000:]}"
                         )
-                    run_dir_rel = run_dir.relative_to(out_root).as_posix()
-                    for sample_idx in range(samples_per_seed):
-                        sample_path = _sample_pdb_path(out_pdb, sample_idx)
-                        if not sample_path.is_file():
-                            raise BioEmu2MappingError(f"cf-bioemu2 did not write expected frame {sample_path}")
-                        coords = {
-                            "backend": BIOEMU2_BACKEND,
-                            "target_id": target_id,
-                            "ordered_seed": seed,
-                            "sample_index": sample_idx,
-                        }
-                        cid = bioemu2_candidate_id(coords)
-                        is_finite, ca_arr = _parse_pdb_coords_and_ca(sample_path)
-                        if not is_finite:
-                            ledger_rows.append(
-                                {
-                                    "candidate_id": cid,
-                                    "coordinates": coords,
-                                    "run_dir": run_dir_rel,
-                                    "frame_index": sample_idx,
-                                    "physicality": {
-                                        "status": "rejected",
-                                        "reason": "nonfinite_coordinates",
-                                        "mode": "no_filter",
-                                        "checked": True,
-                                    },
-                                    "nonfinite_omitted": True,
-                                    "artifacts": [],
-                                }
+                    for subjob, _rc, _log in prepared.subjob_results:
+                        seed, run_dir, out_pdb = subjob.meta
+                        _record_eq_seed_outputs(prep["target_id"], seed, run_dir, out_pdb)
+
+                run_pipelined_batch(
+                    server_cmd,
+                    ordered_targets,
+                    _eq_feat,
+                    _eq_fin,
+                    serve_dir=serve_dir,
+                    startup_timeout=serve_startup_timeout,
+                    job_timeout=serve_job_timeout,
+                    prefetch=serve_prefetch,
+                    fail_fast=True,
+                    gpus=1,
+                )
+            else:
+                for target in ordered_targets:
+                    prep = _featurise_eq_target(target)
+                    for seed, run_dir, out_pdb, flags in prep["seed_runs"]:
+                        run_cmd = [
+                            cf_bioemu2_bin,
+                            str(prep["work_dir"]),
+                            f"--weights={weights_model_dir}",
+                            *flags,
+                        ]
+                        run_proc = subprocess.run(run_cmd, check=False, capture_output=True, text=True)
+                        if run_proc.returncode != 0:
+                            raise BioEmu2MappingError(
+                                f"cf-bioemu2 failed (exit {run_proc.returncode}) for {prep['target_id']} seed {seed}: {run_proc.stderr[-1000:]}"
                             )
-                            continue
-                        sha, nbytes, _ = measure_pinned_file(sample_path)
-                        rel_pdb = sample_path.relative_to(out_root).as_posix()
-                        ledger_rows.append(
-                            {
-                                "candidate_id": cid,
-                                "coordinates": coords,
-                                "run_dir": run_dir_rel,
-                                "frame_index": sample_idx,
-                                "physicality": {
-                                    "status": "not_checked",
-                                    "reason": None,
-                                    "mode": "no_filter",
-                                    "checked": False,
-                                },
-                                "nonfinite_omitted": False,
-                                "artifacts": [
-                                    {
-                                        "semantic_role": "authoritative_cif",
-                                        "relative_path": rel_pdb,
-                                        "sha256": sha,
-                                        "bytes": nbytes,
-                                    }
-                                ],
-                            }
-                        )
-                        if ca_arr is not None:
-                            pairwise_ids.append(cid)
-                            pairwise_cas.append(ca_arr)
+                        _record_eq_seed_outputs(prep["target_id"], seed, run_dir, out_pdb)
         else:
             assert propagation_cfg is not None
             target = ordered_targets[0]
@@ -632,11 +718,11 @@ def run_cf_bioemu2_conformational_mapping(
             slug = bioemu2_target_storage_slug(target_id)
             snapshot = snap_by_target[target_id]
             lag_time_ns = float(propagation_cfg["lag_time_ns"])
-            rollout_steps = int(propagation_cfg["rollout_steps"])
-            x0_sources = list(propagation_cfg["x0_sources"])
-            x0_plan_sources = list(x0_plan.get("sources") or [])
+            rollout_steps = int(propagation_cfg["rollout_steps"]) if propagation_mode == "rollout" else 1
+            x0_sources = list(propagation_cfg.get("x0_sources") or [])
+            x0_plan_sources = x0_plan.get("sources") if isinstance(x0_plan, Mapping) else []
             x0_snapshot_by_idx = {
-                int(entry["x0_index"]): preflight / Path(*PurePosixPath(entry["snapshot_path"]).parts)
+                int(entry["x0_index"]): preflight / Path(*PurePosixPath(str(entry["snapshot_path"])).parts)
                 for entry in x0_plan_sources
                 if isinstance(entry, Mapping) and "x0_index" in entry and "snapshot_path" in entry
             }
@@ -655,7 +741,7 @@ def run_cf_bioemu2_conformational_mapping(
                 contacts_file = scratch_root / f"{slug}_prop_contacts.json"
                 contacts_file.write_text(json.dumps(cf_contacts, indent=2), encoding="utf-8")
 
-            for x0 in x0_sources:
+            def _featurise_prop_x0(x0: Mapping[str, Any]) -> dict[str, Any]:
                 x0_index = int(x0["x0_index"])
                 x0_sha = str(x0["content_sha256"])
                 x0_cid = x0.get("x0_candidate_id")
@@ -687,15 +773,12 @@ def run_cf_bioemu2_conformational_mapping(
                     raise BioEmu2MappingError(
                         f"bioemu2-featurise propagation failed (exit {feat_proc.returncode}) for x0_{x0_index}: {feat_proc.stderr[-1000:]}"
                     )
-
+                seed_runs: list[tuple[int, Path, Path, list[str]]] = []
                 for seed in ordered_seeds:
                     run_dir = runs_root / slug / f"x0_{x0_index}" / f"seed_{seed}"
                     run_dir.mkdir(parents=True, exist_ok=True)
                     out_pdb = run_dir / "cf_bioemu2_prop.pdb"
-                    run_cmd = [
-                        cf_bioemu2_bin,
-                        str(work_dir),
-                        f"--weights={weights_model_dir}",
+                    flags = [
                         f"--samples={samples_per_seed}",
                         f"--steps={num_steps}",
                         f"--seed={seed}",
@@ -703,167 +786,246 @@ def run_cf_bioemu2_conformational_mapping(
                         "--sampler=edm",
                         f"--out={out_pdb}",
                     ]
-                    run_proc = subprocess.run(run_cmd, check=False, capture_output=True, text=True)
-                    if run_proc.returncode != 0:
-                        raise BioEmu2MappingError(
-                            f"cf-bioemu2 propagation failed (exit {run_proc.returncode}) for x0_{x0_index} seed {seed}: {run_proc.stderr[-1000:]}"
-                        )
-                    run_dir_rel = run_dir.relative_to(out_root).as_posix()
+                    seed_runs.append((seed, run_dir, out_pdb, flags))
+                return {
+                    "x0_index": x0_index,
+                    "x0_sha": x0_sha,
+                    "x0_cid": x0_cid,
+                    "x0_path": x0_path,
+                    "x0_ca": x0_ca,
+                    "work_dir": work_dir,
+                    "seed_runs": seed_runs,
+                }
 
-                    for sample_idx in range(samples_per_seed):
-                        if propagation_mode == "endpoints":
-                            sample_path = _sample_pdb_path(out_pdb, sample_idx)
-                            if not sample_path.is_file():
-                                raise BioEmu2MappingError(f"cf-bioemu2 propagation missing {sample_path}")
-                            coords = {
-                                "backend": BIOEMU2_BACKEND,
-                                "target_id": target_id,
-                                "ordered_seed": seed,
-                                "sample_index": sample_idx,
-                                "sampling_kind": "propagation",
-                                "propagation_mode": "endpoints",
-                                "x0_index": x0_index,
-                                "x0_source_sha256": x0_sha,
-                                "x0_candidate_id": x0_cid,
-                                "lag_time_ns": lag_time_ns,
-                                "step_index": 1,
-                                "time_ns": lag_time_ns,
-                            }
-                            cid = bioemu2_candidate_id(coords)
-                            is_finite, ca_arr = _parse_pdb_coords_and_ca(sample_path)
-                            if not is_finite:
-                                ledger_rows.append(
-                                    {
-                                        "candidate_id": cid,
-                                        "coordinates": coords,
-                                        "run_dir": run_dir_rel,
-                                        "frame_index": sample_idx,
-                                        "physicality": {"status": "rejected", "reason": "nonfinite_coordinates", "mode": "no_filter", "checked": True},
-                                        "nonfinite_omitted": True,
-                                        "artifacts": [],
-                                    }
-                                )
-                                continue
-                            sha, nbytes, _ = measure_pinned_file(sample_path)
+            def _record_prop_seed_outputs(x0_ctx: dict[str, Any], seed: int, run_dir: Path, out_pdb: Path) -> None:
+                x0_index = x0_ctx["x0_index"]
+                x0_sha = x0_ctx["x0_sha"]
+                x0_cid = x0_ctx["x0_cid"]
+                x0_path = x0_ctx["x0_path"]
+                x0_ca = x0_ctx["x0_ca"]
+                run_dir_rel = run_dir.relative_to(out_root).as_posix()
+
+                for sample_idx in range(samples_per_seed):
+                    if propagation_mode == "endpoints":
+                        sample_path = _sample_pdb_path(out_pdb, sample_idx)
+                        if not sample_path.is_file():
+                            raise BioEmu2MappingError(f"cf-bioemu2 propagation missing {sample_path}")
+                        coords = {
+                            "backend": BIOEMU2_BACKEND,
+                            "target_id": target_id,
+                            "ordered_seed": seed,
+                            "sample_index": sample_idx,
+                            "sampling_kind": "propagation",
+                            "propagation_mode": "endpoints",
+                            "x0_index": x0_index,
+                            "x0_source_sha256": x0_sha,
+                            "x0_candidate_id": x0_cid,
+                            "lag_time_ns": lag_time_ns,
+                            "step_index": 1,
+                            "time_ns": lag_time_ns,
+                        }
+                        cid = bioemu2_candidate_id(coords)
+                        is_finite, ca_arr = _parse_pdb_coords_and_ca(sample_path)
+                        if not is_finite:
                             ledger_rows.append(
                                 {
                                     "candidate_id": cid,
                                     "coordinates": coords,
                                     "run_dir": run_dir_rel,
                                     "frame_index": sample_idx,
-                                    "physicality": {"status": "not_checked", "reason": None, "mode": "no_filter", "checked": False},
-                                    "nonfinite_omitted": False,
-                                    "artifacts": [
-                                        {
-                                            "semantic_role": "authoritative_cif",
-                                            "relative_path": sample_path.relative_to(out_root).as_posix(),
-                                            "sha256": sha,
-                                            "bytes": nbytes,
-                                        }
-                                    ],
+                                    "physicality": {"status": "rejected", "reason": "nonfinite_coordinates", "mode": "no_filter", "checked": True},
+                                    "nonfinite_omitted": True,
+                                    "artifacts": [],
                                 }
                             )
-                            if ca_arr is not None:
-                                pairwise_ids.append(cid)
-                                pairwise_cas.append(ca_arr)
-                        else:
-                            # rollout mode: step 0 = x0 copy, steps 1..K = cf-bioemu2 flat index sample_idx*K + (step-1)
-                            traj_cids: list[str] = []
-                            traj_steps: list[int] = []
-                            traj_times: list[float] = []
-                            traj_rmsds: list[float] = []
-                            traj_complete = True
-                            for step_idx in range(0, rollout_steps + 1):
-                                time_ns = round(step_idx * lag_time_ns, 9)
-                                coords = {
-                                    "backend": BIOEMU2_BACKEND,
-                                    "target_id": target_id,
-                                    "ordered_seed": seed,
-                                    "sample_index": sample_idx,
-                                    "sampling_kind": "propagation",
-                                    "propagation_mode": "rollout",
-                                    "x0_index": x0_index,
-                                    "x0_source_sha256": x0_sha,
-                                    "x0_candidate_id": x0_cid,
-                                    "lag_time_ns": lag_time_ns,
-                                    "step_index": step_idx,
-                                    "time_ns": time_ns,
-                                }
-                                cid = bioemu2_candidate_id(coords)
-                                if step_idx == 0:
-                                    step_path = run_dir / f"traj_{sample_idx}_step_0{x0_path.suffix}"
-                                    shutil.copyfile(x0_path, step_path)
+                            continue
+                        sha, nbytes, _ = measure_pinned_file(sample_path)
+                        ledger_rows.append(
+                            {
+                                "candidate_id": cid,
+                                "coordinates": coords,
+                                "run_dir": run_dir_rel,
+                                "frame_index": sample_idx,
+                                "physicality": {"status": "not_checked", "reason": None, "mode": "no_filter", "checked": False},
+                                "nonfinite_omitted": False,
+                                "artifacts": [
+                                    {
+                                        "semantic_role": "authoritative_cif",
+                                        "relative_path": sample_path.relative_to(out_root).as_posix(),
+                                        "sha256": sha,
+                                        "bytes": nbytes,
+                                    }
+                                ],
+                            }
+                        )
+                        if ca_arr is not None:
+                            pairwise_ids.append(cid)
+                            pairwise_cas.append(ca_arr)
+                    else:
+                        traj_cids: list[str] = []
+                        traj_steps: list[int] = []
+                        traj_times: list[float] = []
+                        traj_rmsds: list[float] = []
+                        traj_complete = True
+                        for step_idx in range(rollout_steps + 1):
+                            time_ns = round(float(step_idx) * lag_time_ns, 6)
+                            coords = {
+                                "backend": BIOEMU2_BACKEND,
+                                "target_id": target_id,
+                                "ordered_seed": seed,
+                                "sample_index": sample_idx,
+                                "sampling_kind": "propagation",
+                                "propagation_mode": "rollout",
+                                "x0_index": x0_index,
+                                "x0_source_sha256": x0_sha,
+                                "x0_candidate_id": x0_cid,
+                                "lag_time_ns": lag_time_ns,
+                                "step_index": step_idx,
+                                "time_ns": time_ns,
+                            }
+                            cid = bioemu2_candidate_id(coords)
+                            if step_idx == 0:
+                                step_path = run_dir / f"sample_{sample_idx:04d}_step_0000{x0_path.suffix}"
+                                shutil.copyfile(x0_path, step_path)
+                                is_finite = True
+                                ca_arr = x0_ca
+                                sha, nbytes, _ = measure_pinned_file(step_path)
+                            else:
+                                flat_idx = sample_idx * rollout_steps + (step_idx - 1)
+                                step_path = _sample_pdb_path(out_pdb, flat_idx)
+                                if not step_path.is_file():
+                                    raise BioEmu2MappingError(f"cf-bioemu2 rollout missing {step_path}")
+                                is_finite, ca_arr = _parse_pdb_coords_and_ca(step_path)
+                                if is_finite:
                                     sha, nbytes, _ = measure_pinned_file(step_path)
-                                    ca_arr = x0_ca
-                                    is_finite = True
-                                else:
-                                    flat_idx = sample_idx * rollout_steps + (step_idx - 1)
-                                    step_path = _sample_pdb_path(out_pdb, flat_idx)
-                                    if not step_path.is_file():
-                                        raise BioEmu2MappingError(f"cf-bioemu2 rollout missing {step_path}")
-                                    is_finite, ca_arr = _parse_pdb_coords_and_ca(step_path)
-                                    if is_finite:
-                                        sha, nbytes, _ = measure_pinned_file(step_path)
-                                if not is_finite:
-                                    traj_complete = False
-                                    ledger_rows.append(
-                                        {
-                                            "candidate_id": cid,
-                                            "coordinates": coords,
-                                            "run_dir": run_dir_rel,
-                                            "frame_index": step_idx,
-                                            "physicality": {"status": "rejected", "reason": "nonfinite_coordinates", "mode": "no_filter", "checked": True},
-                                            "nonfinite_omitted": True,
-                                            "artifacts": [],
-                                        }
-                                    )
-                                    continue
+                            if not is_finite:
+                                traj_complete = False
                                 ledger_rows.append(
                                     {
                                         "candidate_id": cid,
                                         "coordinates": coords,
                                         "run_dir": run_dir_rel,
                                         "frame_index": step_idx,
-                                        "physicality": {"status": "not_checked", "reason": None, "mode": "no_filter", "checked": False},
-                                        "nonfinite_omitted": False,
-                                        "artifacts": [
-                                            {
-                                                "semantic_role": "authoritative_cif",
-                                                "relative_path": step_path.relative_to(out_root).as_posix(),
-                                                "sha256": sha,
-                                                "bytes": nbytes,
-                                            }
-                                        ],
+                                        "physicality": {"status": "rejected", "reason": "nonfinite_coordinates", "mode": "no_filter", "checked": True},
+                                        "nonfinite_omitted": True,
+                                        "artifacts": [],
                                     }
                                 )
-                                traj_cids.append(cid)
-                                traj_steps.append(step_idx)
-                                traj_times.append(time_ns)
-                                if step_idx == 0:
-                                    traj_rmsds.append(0.0)
-                                elif x0_ca is not None and ca_arr is not None and x0_ca.shape == ca_arr.shape:
-                                    traj_rmsds.append(round(float(kabsch_rmsd_angstrom(x0_ca, ca_arr)), 6))
-                                else:
-                                    traj_complete = False
-                                if ca_arr is not None:
-                                    pairwise_ids.append(cid)
-                                    pairwise_cas.append(ca_arr)
-                            if traj_complete and len(traj_cids) == rollout_steps + 1 and x0_ca is not None:
-                                rollout_entries.append(
-                                    {
-                                        "rollout_id": f"{slug}:x0={x0_index}:seed={seed}:sample={sample_idx}",
-                                        "target_id": target_id,
-                                        "x0_index": x0_index,
-                                        "x0_source_sha256": x0_sha,
-                                        "x0_candidate_id": x0_cid,
-                                        "ordered_seed": seed,
-                                        "sample_index": sample_idx,
-                                        "candidate_ids": traj_cids,
-                                        "step_indices": traj_steps,
-                                        "time_ns": traj_times,
-                                        "rmsd_to_x0_angstrom": traj_rmsds,
-                                    }
-                                )
+                                continue
+                            ledger_rows.append(
+                                {
+                                    "candidate_id": cid,
+                                    "coordinates": coords,
+                                    "run_dir": run_dir_rel,
+                                    "frame_index": step_idx,
+                                    "physicality": {"status": "not_checked", "reason": None, "mode": "no_filter", "checked": False},
+                                    "nonfinite_omitted": False,
+                                    "artifacts": [
+                                        {
+                                            "semantic_role": "authoritative_cif",
+                                            "relative_path": step_path.relative_to(out_root).as_posix(),
+                                            "sha256": sha,
+                                            "bytes": nbytes,
+                                        }
+                                    ],
+                                }
+                            )
+                            traj_cids.append(cid)
+                            traj_steps.append(step_idx)
+                            traj_times.append(time_ns)
+                            if step_idx == 0:
+                                traj_rmsds.append(0.0)
+                            elif x0_ca is not None and ca_arr is not None and x0_ca.shape == ca_arr.shape:
+                                traj_rmsds.append(round(float(kabsch_rmsd_angstrom(x0_ca, ca_arr)), 6))
+                            else:
+                                traj_complete = False
+                            if ca_arr is not None:
+                                pairwise_ids.append(cid)
+                                pairwise_cas.append(ca_arr)
+                        if traj_complete and len(traj_cids) == rollout_steps + 1 and x0_ca is not None:
+                            rollout_entries.append(
+                                {
+                                    "rollout_id": f"{slug}:x0={x0_index}:seed={seed}:sample={sample_idx}",
+                                    "target_id": target_id,
+                                    "x0_index": x0_index,
+                                    "x0_source_sha256": x0_sha,
+                                    "x0_candidate_id": x0_cid,
+                                    "ordered_seed": seed,
+                                    "sample_index": sample_idx,
+                                    "candidate_ids": traj_cids,
+                                    "step_indices": traj_steps,
+                                    "time_ns": traj_times,
+                                    "rmsd_to_x0_angstrom": traj_rmsds,
+                                }
+                            )
+
+            if use_serve:
+                from cf_serve_batch import PreparedServeJob, ServeSubJob, run_pipelined_batch
+
+                serve_dir = scratch_root / "serve_queue"
+                serve_dir.mkdir(parents=True, exist_ok=True)
+                server_cmd = build_cf_bioemu2_serve_server_cmd(
+                    cf_bioemu2_bin=cf_bioemu2_bin,
+                    weights_model_dir=weights_model_dir,
+                    serve_dir=serve_dir,
+                )
+
+                def _prop_feat(x0: Mapping[str, Any]) -> PreparedServeJob:
+                    x0_ctx = _featurise_prop_x0(x0)
+                    subjobs = [
+                        ServeSubJob(flags=flags, meta=(seed, run_dir, out_pdb))
+                        for seed, run_dir, out_pdb, flags in x0_ctx["seed_runs"]
+                    ]
+                    return PreparedServeJob(
+                        featurised_dir=x0_ctx["work_dir"],
+                        subjobs=subjobs,
+                        cleanup_dirs=[x0_ctx["work_dir"]],
+                        context=x0_ctx,
+                    )
+
+                def _prop_fin(
+                    _x0: Mapping[str, Any],
+                    prepared: PreparedServeJob,
+                    exit_code: int,
+                    log_text: str,
+                ) -> None:
+                    x0_ctx = prepared.context
+                    if exit_code != 0:
+                        raise BioEmu2MappingError(
+                            f"cf-bioemu2 --serve propagation failed (exit {exit_code}) for x0_{x0_ctx['x0_index']}: {log_text[-1000:]}"
+                        )
+                    for subjob, _rc, _log in prepared.subjob_results:
+                        seed, run_dir, out_pdb = subjob.meta
+                        _record_prop_seed_outputs(x0_ctx, seed, run_dir, out_pdb)
+
+                run_pipelined_batch(
+                    server_cmd,
+                    x0_sources,
+                    _prop_feat,
+                    _prop_fin,
+                    serve_dir=serve_dir,
+                    startup_timeout=serve_startup_timeout,
+                    job_timeout=serve_job_timeout,
+                    prefetch=serve_prefetch,
+                    fail_fast=True,
+                    gpus=1,
+                )
+            else:
+                for x0 in x0_sources:
+                    x0_ctx = _featurise_prop_x0(x0)
+                    for seed, run_dir, out_pdb, flags in x0_ctx["seed_runs"]:
+                        run_cmd = [
+                            cf_bioemu2_bin,
+                            str(x0_ctx["work_dir"]),
+                            f"--weights={weights_model_dir}",
+                            *flags,
+                        ]
+                        run_proc = subprocess.run(run_cmd, check=False, capture_output=True, text=True)
+                        if run_proc.returncode != 0:
+                            raise BioEmu2MappingError(
+                                f"cf-bioemu2 propagation failed (exit {run_proc.returncode}) for x0_{x0_ctx['x0_index']} seed {seed}: {run_proc.stderr[-1000:]}"
+                            )
+                        _record_prop_seed_outputs(x0_ctx, seed, run_dir, out_pdb)
     finally:
         shutil.rmtree(scratch_root, ignore_errors=True)
 
