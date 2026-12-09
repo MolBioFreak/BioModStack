@@ -269,3 +269,41 @@ def test_msa_policy_allows_colabfold_cuda_runtime_keys_and_excludes_from_boltz_m
     assert "colabfold_cuda_weights" not in b_msa
     assert "colabfold_cuda_container_path" not in b_msa
     assert b_msa["boltz_use_msa"] is True
+
+
+def test_structure_prediction_execution_plan_switches_image_and_weights_for_colabfold_cuda():
+    from services.nextflow import compile_nextflow_invocation
+
+    px = compile_nextflow_invocation(
+        "protenix", "predict",
+        {"sequence": "NLYIQWLKDGGPSSGRPPPS", "sequence_name": "t", "protenix_use_msa": False, "use_colabfold_cuda": True},
+        "/tmp/out",
+    )
+    px_deps = {(d.kind, d.relative_path) for d in px.execution_plan.dependencies}
+    assert ("image", "colabfold_cuda.sif") in px_deps
+    assert ("image", "protenix.sif") not in px_deps
+    assert ("weights", "colabfold_cuda/af3am-protenix2") in px_deps
+    assert ("weights", "protenix/common/components.cif") in px_deps
+
+    bz = compile_nextflow_invocation(
+        "boltz2", "predict",
+        {"sequence": "NLYIQWLKDGGPSSGRPPPS", "sequence_name": "t", "boltz_use_msa": False, "use_colabfold_cuda": True},
+        "/tmp/out",
+    )
+    bz_deps = {(d.kind, d.relative_path) for d in bz.execution_plan.dependencies}
+    assert ("image", "colabfold_cuda.sif") in bz_deps
+    assert ("image", "boltz2.sif") not in bz_deps
+    assert ("weights", "colabfold_cuda/af3am-boltz2") in bz_deps
+    assert ("weights", "boltz") not in bz_deps
+
+    ef = compile_nextflow_invocation(
+        "esmfold2", "predict",
+        {"sequence": "NLYIQWLKDGGPSSGRPPPS", "sequence_name": "t", "esmf_use_msa": False, "esmf_model_variant": "fast", "use_colabfold_cuda": True},
+        "/tmp/out",
+    )
+    ef_deps = {(d.kind, d.relative_path) for d in ef.execution_plan.dependencies}
+    assert ("image", "colabfold_cuda.sif") in ef_deps
+    assert ("image", "esmfold2.sif") not in ef_deps
+    assert ("weights", "colabfold_cuda/af3am-esmfold2_1_fast") in ef_deps
+    assert ("weights", "colabfold_cuda/af3am-esmc") in ef_deps
+    assert ("weights", "esmfold2") not in ef_deps

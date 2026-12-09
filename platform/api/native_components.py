@@ -524,20 +524,13 @@ class _NativeAnnotations:
                         image = _md_engine_image_name(self.p['md_config'])
                 elif label in {'MolecularDynamicsGromacs', 'MolecularDynamicsCpu'} and isinstance(self.p.get('md_config'), dict):
                     image = _md_engine_image_name(self.p['md_config'])
-                elif self.p.get('use_colabfold_cuda') is True and label in {'Protenix', 'Boltz', 'ESMFold2', 'BioEmu2', 'OpenDDE'}:
+                elif self.p.get('use_colabfold_cuda') is True and label in {'Protenix', 'Boltz', 'ESMFold2', 'BioEmu2', 'OpenDDE', 'RFD4Proteina'}:
                     _opendde_cp = int(self.p.get('opendde_cp_size') or 1) if label == 'OpenDDE' else 1
                     if label != 'OpenDDE' or _opendde_cp <= 1:
                         cf_label_active = True
                         image = 'colabfold_cuda.sif'
                         selector = 'colabfold_cuda_container_path'
-                        _cf_weight_map = {
-                            'Protenix': ('colabfold_cuda/af3am-protenix2', 'colabfold_cuda_weights'),
-                            'Boltz': ('colabfold_cuda/af3am-boltz2', 'colabfold_cuda_weights'),
-                            'OpenDDE': ('colabfold_cuda/af3am-opendde_v2', 'colabfold_cuda_weights'),
-                            'BioEmu2': ('colabfold_cuda/af3am-bioemu2', 'colabfold_cuda_weights'),
-                            'ESMFold2': ('colabfold_cuda', 'colabfold_cuda_weights'),
-                        }
-                        weights, weight_selector = _cf_weight_map[label]
+                        weights, weight_selector = None, None
                 deps.append(self.asset('image', image, 'nextflow.config:process.withLabel.' + label, selector))
                 if weights and native_name not in {'RunProteinPartialFlow', 'RunPPIFlowGeneration', 'RunBoltz', 'DoradoBasecall', 'PrepCanonicalConforNetsRequest', 'RunCanonicalConforNets'}:
                     deps.append(self.asset('weights', weights, authority, weight_selector))
@@ -552,11 +545,10 @@ class _NativeAnnotations:
             if native_name == owner and (path is not None or self.p.get(selector)):
                 deps.append(self.asset('weights', path, authority, selector))
         from model_registry import native_checkpoint_dependencies
-        if cf_label_active:
-            selected_weights, weight_blockers = (), ()
-        else:
-            selected_weights, weight_blockers = native_checkpoint_dependencies(native_name, self.p)
+        selected_weights, weight_blockers = native_checkpoint_dependencies(native_name, self.p)
         for dependency in selected_weights:
+            if cf_label_active and dependency.kind == 'image' and dependency.relative_path == 'colabfold_cuda.sif':
+                continue
             self.dependencies[dependency.logical_id] = dependency
             deps.append(dependency.logical_id)
         for blocker in weight_blockers:
