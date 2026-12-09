@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import inspect
 import json
 import os
@@ -289,9 +290,29 @@ def main() -> None:
         env.setdefault("HF_HUB_OFFLINE", "1")
         env.setdefault("TRANSFORMERS_OFFLINE", "1")
     cache_root = Path(env.get("XDG_CACHE_HOME") or work_dir / "cache")
-    for key, name in (("XDG_CACHE_HOME", "general"), ("TRITON_CACHE_DIR", "triton"),
-                      ("TORCH_EXTENSIONS_DIR", "torch_extensions")):
-        cache = Path(env.get(key) or (cache_root if key == "XDG_CACHE_HOME" else cache_root / name))
+    cache_root.mkdir(parents=True, exist_ok=True)
+    env["XDG_CACHE_HOME"] = str(cache_root)
+    jit_mod = None
+    try:
+        from lib import jit_cache as jit_mod
+    except Exception:
+        jit_candidate = Path(__file__).resolve().parent / "lib" / "jit_cache.py"
+        if jit_candidate.is_file():
+            spec = importlib.util.spec_from_file_location("bms_jit_cache", jit_candidate)
+            if spec is not None and spec.loader is not None:
+                jit_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(jit_mod)
+    if jit_mod is not None:
+        try:
+            jit_mod.apply_jit_cache_env(
+                env,
+                private_root=cache_root,
+                keys=("TRITON_CACHE_DIR", "TORCH_EXTENSIONS_DIR"),
+            )
+        except Exception:
+            pass
+    for key, name in (("TRITON_CACHE_DIR", "triton"), ("TORCH_EXTENSIONS_DIR", "torch_extensions")):
+        cache = Path(env.get(key) or cache_root / name)
         cache.mkdir(parents=True, exist_ok=True)
         env[key] = str(cache)
     if disco.get("cutlass_path"):

@@ -251,9 +251,15 @@ PY
     mkdir -p "\$TASK_ROOT/tmp_home" "\$TASK_ROOT/tmp_cache"
     export HOME="\$TASK_ROOT/tmp_home"
     export XDG_CACHE_HOME="\$TASK_ROOT/tmp_cache"
-    export NUMBA_CACHE_DIR="\$TASK_ROOT/tmp_cache/numba"
-    export TRITON_CACHE_DIR="\$TASK_ROOT/tmp_cache/triton"
     export MPLCONFIGDIR="\$TASK_ROOT/tmp_cache/matplotlib"
+    _bms_jit_py=\$(command -v python3 || command -v python || true)
+    if [ -n "\${_bms_jit_py}" ] && [ -f "\$CODE_ROOT/scripts/lib/jit_cache.py" ]; then
+        _bms_jit_exports=\$("\${_bms_jit_py}" "\$CODE_ROOT/scripts/lib/jit_cache.py" --private-root "\$TASK_ROOT/tmp_cache" --keys NUMBA_CACHE_DIR,TRITON_CACHE_DIR --ignore-existing-values /tmp/fold-cp-numba,/tmp/fold-cp-triton --shell-exports || true)
+        if [ -n "\${_bms_jit_exports}" ]; then eval "\${_bms_jit_exports}"; fi
+    fi
+    if [ "\${NUMBA_CACHE_DIR:-}" = "/tmp/fold-cp-numba" ] || [ -z "\${NUMBA_CACHE_DIR:-}" ]; then export NUMBA_CACHE_DIR="\$TASK_ROOT/tmp_cache/numba"; fi
+    if [ "\${TRITON_CACHE_DIR:-}" = "/tmp/fold-cp-triton" ] || [ -z "\${TRITON_CACHE_DIR:-}" ]; then export TRITON_CACHE_DIR="\$TASK_ROOT/tmp_cache/triton"; fi
+    mkdir -p "\${NUMBA_CACHE_DIR}" "\${TRITON_CACHE_DIR}" "\${MPLCONFIGDIR}"
     export BOLTZ_CACHE=/boltzcache
     export PYTHONPATH="\$REPO_PATH/src\${PYTHONPATH:+:\$PYTHONPATH}"
 

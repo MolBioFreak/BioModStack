@@ -21,7 +21,14 @@ for _p in (SCRIPT_DIR, LIB_DIR, API_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from frustratometer_contract import CONTRACT, DIRECTORY, MODEL_ID, normalize_settings
+from frustratometer_contract import (
+    BATCH_CONTRACT,
+    CONTRACT,
+    DIRECTORY,
+    MODEL_ID,
+    normalize_batch_manifest,
+    normalize_settings,
+)
 
 _SAFE_RE = re.compile(r'[^A-Za-z0-9._-]+')
 DEFAULT_API_URL = 'http://localhost:8000'
@@ -71,6 +78,101 @@ def _prepare_remote(args: argparse.Namespace) -> int:
     }
     Path(args.request_out).write_text(
         json.dumps(doc, sort_keys=True, indent=2, allow_nan=False) + chr(10),
+        encoding='utf-8',
+    )
+    return 0
+
+
+def _collect_staged_candidates(candidate_dirs: list[str] | None) -> list[tuple[dict[str, Any], Path]]:
+    staged_entries: list[tuple[dict[str, Any], Path]] = []
+    for raw_dir in sorted(candidate_dirs or []):
+        cdir = Path(raw_dir)
+        meta_file = cdir / 'candidate_meta.json'
+        if not meta_file.is_file():
+            continue
+        meta = json.loads(meta_file.read_text(encoding='utf-8'))
+        struct_candidates = [
+            p for p in sorted(cdir.iterdir())
+            if p.is_file() and p.suffix.lower() in {'.pdb', '.cif', '.mmcif', '.ent'}
+        ]
+        if not struct_candidates:
+            raise RuntimeError(f'No structure file found in staged candidate dir: {cdir}')
+        staged_entries.append((meta, struct_candidates[0]))
+    staged_entries.sort(key=lambda item: (str(item[0].get('candidate_id') or ''), item[1].name))
+    return staged_entries
+
+
+def _prepare_remote_batch(args: argparse.Namespace) -> int:
+    raw_settings = _decode_json_arg(args.settings_json, args.settings_base64, {}) or {}
+    settings = normalize_settings(raw_settings)
+    staged_entries = _collect_staged_candidates(args.candidate_dirs)
+    if not staged_entries:
+        raise RuntimeError('No candidate structures provided for PyTorch Frustratometer remote batch')
+
+    work_out = Path(args.work_out or 'batch_work')
+    if work_out.exists():
+        shutil.rmtree(work_out)
+    items_root = work_out / 'items'
+    items_root.mkdir(parents=True, exist_ok=True)
+
+    seen_ids: set[str] = set()
+    manifest_items: list[dict[str, Any]] = []
+    for idx, (meta, src_struct) in enumerate(staged_entries):
+        candidate_id = _safe_token(
+            str(meta.get('candidate_id') or f'candidate_{idx:03d}'),
+            f'candidate_{idx:03d}',
+        )
+        if candidate_id in seen_ids:
+            raise ValueError(f'Duplicate candidate_id in remote frustratometer batch: {candidate_id!r}')
+        seen_ids.add(candidate_id)
+
+        item_rel_dir = Path('items') / f'{idx:03d}_{candidate_id}'
+        item_abs_dir = work_out / item_rel_dir
+        item_abs_dir.mkdir(parents=True, exist_ok=True)
+        dest_struct = item_abs_dir / src_struct.name
+        shutil.copy2(src_struct, dest_struct)
+        data_sha = _sha256_file(dest_struct)
+
+        req_doc = {
+            'contract': CONTRACT,
+            'settings': settings,
+            'source': {
+                'requested_path': str(src_struct.resolve()),
+                'filename': dest_struct.name,
+                'sha256': data_sha,
+                'size_bytes': dest_struct.stat().st_size,
+                'source_kind': 'workflow_candidate',
+                'source_job_id': str(meta.get('parent_job_id') or args.parent_job_id or ''),
+                'metadata': meta,
+            },
+        }
+        req_file = item_abs_dir / 'prepared_request.json'
+        req_file.write_text(
+            json.dumps(req_doc, sort_keys=True, indent=2, allow_nan=False) + chr(10),
+            encoding='utf-8',
+        )
+
+        manifest_items.append({
+            'candidate_id': candidate_id,
+            'request_path': (item_rel_dir / 'prepared_request.json').as_posix(),
+            'input_path': (item_rel_dir / dest_struct.name).as_posix(),
+            'output_root': f'frustratometer_candidates/{candidate_id}',
+            'receipt_out': f'candidate_receipts/receipt_{idx:03d}_{candidate_id}.json',
+            'candidate_meta': meta,
+        })
+
+    manifest = normalize_batch_manifest({
+        'contract': BATCH_CONTRACT,
+        'settings': settings,
+        'items': manifest_items,
+        'metadata': {
+            'parent_job_id': str(args.parent_job_id or ''),
+            'parent_workflow_id': str(args.parent_workflow_id or ''),
+            'execution_mode': 'remote',
+        },
+    })
+    (work_out / 'batch_manifest.json').write_text(
+        json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False) + chr(10),
         encoding='utf-8',
     )
     return 0
@@ -318,7 +420,7 @@ def _run_local(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='PyTorch Frustratometer parent workflow fanout')
-    parser.add_argument('--mode', required=True, choices=['local', 'prepare-remote', 'candidate-receipt', 'finalize-remote'])
+    parser.add_argument('--mode', required=True, choices=['local', 'prepare-remote', 'prepare-remote-batch', 'candidate-receipt', 'finalize-remote'])
     parser.add_argument('--parent-job-id', default='')
     parser.add_argument('--parent-workflow-id', default='')
     parser.add_argument('--parent-out-dir', default='')
@@ -330,12 +432,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--input', default=None)
     parser.add_argument('--output-dir', default=None)
     parser.add_argument('--request-out', default=None)
+    parser.add_argument('--work-out', default='batch_work')
     parser.add_argument('--receipt-out', default='frustratometer_parent_receipt.json')
     parser.add_argument('--candidate-dirs', nargs='*', default=[])
     parser.add_argument('--candidate-receipts', nargs='*', default=[])
     args = parser.parse_args(argv)
     if args.mode == 'prepare-remote':
         return _prepare_remote(args)
+    if args.mode == 'prepare-remote-batch':
+        return _prepare_remote_batch(args)
     if args.mode == 'candidate-receipt':
         return _candidate_receipt(args)
     if args.mode == 'finalize-remote':

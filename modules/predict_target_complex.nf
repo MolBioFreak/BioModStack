@@ -61,12 +61,17 @@ process PredictTargetComplex {
     
     # Set up tmp directories
     mkdir -p tmp/cache tmp/config tmp/triton tmp/cueq_triton tmp/numba
-    export NUMBA_CACHE_DIR="\$PWD/tmp/numba"
     export XDG_CONFIG_HOME="\$PWD/tmp/config"
     export XDG_CACHE_HOME="\$PWD/tmp/cache"
-    export TRITON_CACHE_DIR="\$PWD/tmp/triton"
     export CUEQ_TRITON_CACHE_DIR="\$PWD/tmp/cueq_triton"
     export HOME="\$PWD/tmp"
+    _bms_jit_py=\$(command -v python3 || command -v python || true)
+    if [ -n "\${_bms_jit_py}" ] && [ -f "${params.code_root}/scripts/lib/jit_cache.py" ]; then
+        _bms_jit_exports=\$("\${_bms_jit_py}" "${params.code_root}/scripts/lib/jit_cache.py" --private-root "\$PWD/tmp" --keys TRITON_CACHE_DIR,NUMBA_CACHE_DIR,CUEQ_TRITON_CACHE_DIR --shell-exports || true)
+        if [ -n "\${_bms_jit_exports}" ]; then eval "\${_bms_jit_exports}"; fi
+    fi
+    export NUMBA_CACHE_DIR="\${NUMBA_CACHE_DIR:-\$PWD/tmp/numba}"
+    export TRITON_CACHE_DIR="\${TRITON_CACHE_DIR:-\$PWD/tmp/triton}"
     
     # Run Boltz-2 prediction
     python3 ${params.code_root}/scripts/run_boltz_wrapper.py predict \\

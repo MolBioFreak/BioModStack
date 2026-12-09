@@ -54,3 +54,31 @@ process RunPyTorchFrustratometerCandidate {
     '${params.api_python}' '${params.code_root}/scripts/run_frustratometer_parent_fanout.py' --mode candidate-receipt --meta-base64 '${metaBase64}' --output-dir pytorch_frustratometer --receipt-out candidate_receipt.json
     """
 }
+
+process RunPyTorchFrustratometerBatch {
+    tag 'pytorch-frustratometer-batch'
+    label 'gpu'
+    stageInMode 'copy'
+    errorStrategy 'terminate'
+    maxRetries 0
+    publishDir "${params.out_dir}", mode: 'copy', pattern: 'frustratometer_candidates/*'
+
+    input:
+    tuple path(batch_manifest, stageAs: 'batch_manifest.json'), path(items_dir, stageAs: 'items')
+
+    output:
+    path 'frustratometer_candidates/*', emit: candidate_outputs
+    path 'candidate_receipts/*.json', emit: candidate_receipts
+    path 'batch_receipt.json', emit: batch_receipt
+
+    script:
+    def image = System.getenv('BMS_SELECTED_IMAGE_PYTORCH_FRUSTRATOMETER_SIF') ?: params.pytorch_frustratometer_container_path ?: System.getenv('BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF') ?: "${params.container_dir}/pytorch_frustratometer.sif"
+    def launcher = System.getenv('BMS_CONTAINER_EXECUTABLE') ?: System.getenv('BMS_APPTAINER_BIN') ?: 'apptainer'
+    def gpuId = params.gpu_id != null ? params.gpu_id.toString() : '0'
+    def runner = "${params.code_root}/scripts/run_frustratometer.py"
+    def library = "${params.code_root}/scripts/lib"
+    """
+    set -euo pipefail
+    '${launcher}' exec --no-home --nv --env CUDA_DEVICE_ORDER=PCI_BUS_ID --env CUDA_VISIBLE_DEVICES=${gpuId} --bind "\$PWD:\$PWD" --bind '${runner}:/probe/run_frustratometer.py:ro' --bind '${library}:/probe/lib:ro' '${image}' /opt/venv/bin/python /probe/run_frustratometer.py --batch-manifest batch_manifest.json --batch-receipt-out batch_receipt.json --accelerator gpu --devices 1 --num-workers 0
+    """
+}
