@@ -989,7 +989,6 @@ OPTIONAL_SELECTED_RUNTIME_DEPENDENCIES: dict[str, tuple[RuntimeDependencyRef, ..
     'rfd4_proteina': (
         RuntimeDependencyRef(kind='image', relative_path='af3-open.sif'),
         RuntimeDependencyRef(kind='image', relative_path='af2-open.sif'),
-        RuntimeDependencyRef(kind='weights', relative_path='rfd4-oracles/of3'),
     ),
 }
 

@@ -46,7 +46,8 @@ def selected_oracle_assets(mode, params):
     """Selected native dependencies, not the workflow-pack family union.
 
     These logical names belong to the existing image/weight/runtime-data owners.
-    In particular OF3 is the *ported* AF3-runtime layout, never openfold3/*.pt.
+    Protenix V2 runs on colabfold-cuda CUDA kernels (colabfold_cuda.sif +
+    colabfold_cuda/af3am-protenix2 + protenix/common/components.cif).
     No resolution, acquisition, or filesystem inspection occurs here.
     """
     from scripts.lib.rfd4_proteina_contract import _PROFILE
@@ -57,6 +58,16 @@ def selected_oracle_assets(mode, params):
                 for profile in dependencies['active_oracle_profiles']}
     rows = []
     for family in sorted(families):
+        if family == 'protenix':
+            rows.extend((
+                {'kind': 'image', 'relative_path': 'colabfold_cuda.sif', 'family': 'protenix',
+                 'environment': 'PROTENIX_IMAGE'},
+                {'kind': 'weights', 'relative_path': 'colabfold_cuda/af3am-protenix2', 'family': 'protenix',
+                 'environment': 'PROTENIX_MODEL_DIR'},
+                {'kind': 'weights', 'relative_path': 'protenix/common/components.cif', 'family': 'protenix',
+                 'environment': 'PROTENIX_CCD_PATH'},
+            ))
+            continue
         prefix = 'AF2' if family == 'af2' else 'AF3'
         image = 'af2-open.sif' if family == 'af2' else 'af3-open.sif'
         rows.extend((

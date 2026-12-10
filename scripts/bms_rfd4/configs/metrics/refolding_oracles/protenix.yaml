@@ -1,0 +1,53 @@
+# Protenix V2 (colabfold-cuda) refolding oracle configurations.
+# Tags (via metrics_tags) control which oracle actually runs for each example.
+# Matches RFD4-Proteina's native AF3Oracle refolding protocol (5 recycles, 1 sample,
+# 200 diffusion steps, single-sequence unless per-chain MSAs are provided, inline
+# target structure templates on C_CRD for PPI/antibody/DNA).
+
+oracle:
+  _target_: bms_rfd4.protenix_oracle.ProtenixOracle
+  oracle_name: protenix
+  aggregation: [median]
+  frac_under_thresholds:
+    min_ipae_coi: [1, 1.5, 2]
+  required_tags_any:
+    - protenix_refolding
+    - af3_refolding
+    - unconditional_refolding
+    - motif_scaffold_refolding
+    - internal_coordinate_motif_scaffold_refolding
+    - sm_binder_refolding
+    - ame_refolding
+    - ame_no_ligand_refolding
+    - ame_original_benchmark_refolding
+    - disco_refolding
+
+oracle_ppi:
+  _target_: bms_rfd4.protenix_oracle.ProtenixOracle
+  oracle_name: protenix_ppi
+  template_query: "(sa_mask('C_CRD') | sa_mask('C_INTCRD')) & is_protein"
+  aggregation: [median]
+  frac_under_thresholds:
+    min_ipae_coi: [1, 1.5, 2]
+  required_tags_any:
+    - ppi_refolding
+    - antibody
+
+oracle_dna:
+  _target_: bms_rfd4.protenix_oracle.ProtenixOracle
+  oracle_name: protenix_dna
+  template_query: "sa_mask('C_CRD') & ~is_nucleic_acid"
+  aggregation: [median]
+  frac_under_thresholds:
+    min_ipae_coi: [1, 1.5, 2]
+  required_tags_any:
+    - dna_refolding
+
+oracle_apo:
+  _target_: bms_rfd4.protenix_oracle.ProtenixOracle
+  oracle_name: protenix_apo
+  aggregation: [median]
+  pre_oracle_transform:
+    _target_: rfproteina.metrics.oracles.pre_oracle_transform.ApoOnlyTransform
+  required_tags_any:
+    - apo_refolding

@@ -160,6 +160,28 @@ def main(source, image_sha256=None):
         return target.endswith('.Metric') or target.endswith('Transform') or any(
             b=='Metric' or (b in simple_names and is_metric(simple_names[b],(*seen,target))) for b in bases[target])
     constructors={k:v for k,v in constructors.items() if is_metric(k)}
+    # BMS replaces OF3 with the native Protenix V2 CUDA oracle (colabfold-cuda).
+    refolding_oracles = groups.get('metrics/refolding_oracles', {})
+    if 'of3' in refolding_oracles:
+        import copy as _copy
+        px_entry = _copy.deepcopy(refolding_oracles.pop('of3'))
+        px_entry['source'] = 'scripts/bms_rfd4/configs/metrics/refolding_oracles/protenix.yaml'
+        for k, v in px_entry['schema']['properties'].items():
+            props = v.get('properties', {})
+            if '_target_' in props:
+                props['_target_']['default'] = 'bms_rfd4.protenix_oracle.ProtenixOracle'
+                props['_target_']['const'] = 'bms_rfd4.protenix_oracle.ProtenixOracle'
+            if 'oracle_name' in props:
+                props['oracle_name']['default'] = {'oracle': 'protenix', 'oracle_ppi': 'protenix_ppi', 'oracle_dna': 'protenix_dna', 'oracle_apo': 'protenix_apo'}.get(k, 'protenix')
+            if k == 'oracle' and 'required_tags_any' in props:
+                d = list(props['required_tags_any'].get('default') or [])
+                if 'protenix_refolding' not in d:
+                    d.insert(0, 'protenix_refolding')
+                    props['required_tags_any']['default'] = d
+        refolding_oracles['protenix'] = px_entry
+    if 'rfproteina.metrics.oracles.af3_oracle.AF3Oracle' in constructors:
+        import copy as _copy
+        constructors['bms_rfd4.protenix_oracle.ProtenixOracle'] = _copy.deepcopy(constructors['rfproteina.metrics.oracles.af3_oracle.AF3Oracle'])
     output={'reviewed_source_revision':REVISION,'runtime_image_sha256':image_sha256,
             'source_revision':None if image_sha256 else REVISION,
             'settings':settings,'groups':groups,'constructors':constructors,'default_effective_generation':default_generation}

@@ -556,8 +556,20 @@ def colabfold_cuda_fallback_reasons(
         if _truthy(p.get("use_rosetta_developability")) or _truthy(p.get("use_foldseek")) or _truthy(p.get("use_cath")):
             reasons.append("rfd4p_external_evaluators_require_pytorch")
         oracle_family = str(p.get("oracle_parameter_family") or "").strip().lower()
-        if oracle_family == "of3":
-            reasons.append("rfd4p_official_of3_oracle_requires_pytorch")
+        if oracle_family in ("protenix", "af3"):
+            reasons.append(f"rfd4p_{oracle_family}_oracle_requires_pytorch")
+        if isinstance(rfd4_req, Mapping):
+            req_oracle_family = str(rfd4_req.get("oracle_parameter_family") or "").strip().lower()
+            if req_oracle_family in ("protenix", "af3"):
+                reasons.append(f"rfd4p_{req_oracle_family}_oracle_requires_pytorch")
+            try:
+                from scripts.lib.rfd4_proteina_contract import selected_dependencies as _rfd4_selected_deps
+                req_deps = _rfd4_selected_deps(rfd4_req)
+                active_oracles = list(req_deps.get("active_oracle_profiles") or [])
+                if active_oracles:
+                    reasons.append(f"rfd4p_external_refold_oracle_requires_pytorch:{','.join(active_oracles)}")
+            except Exception:
+                pass
         assembly = str(p.get("input_assembly") or "1").strip()
         if assembly and assembly != "1":
             reasons.append(f"rfd4p_non_unit_assembly_requires_pytorch:{assembly}")

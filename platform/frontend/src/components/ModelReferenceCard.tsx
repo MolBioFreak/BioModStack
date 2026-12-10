@@ -13,7 +13,7 @@ export function ModelReferenceCard({ model }: { model: string }) {
     });
     const reference = details.data?.engine_references?.[model] as PublicReference | undefined;
     const topicMap: Record<string, ModelDocumentationTopic[]> = {
-        rfd4_proteina: ['rfd4_proteina', 'openfold3', 'alphafold2'],
+        rfd4_proteina: ['rfd4_proteina', 'protenix', 'alphafold2'],
         disco: ['disco'],
         laproteina: ['laproteina'],
         complexa: ['complexa'],

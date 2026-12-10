@@ -148,7 +148,7 @@ describe('Model documentation registry and workflow inventory coverage', () => {
             expect.arrayContaining(['boltzgen', 'ppiflow', 'bindcraft2', 'opendde', 'pyrosetta', 'antifold', 'anarcii', 'pytorch_frustratometer']),
         );
         expect(byId.get('protein_modification_experimental')?.modelTopics).toEqual(
-            expect.arrayContaining(['rfd4_proteina', 'openfold3', 'alphafold2', 'disco', 'laproteina', 'complexa', 'opendde', 'foundry']),
+            expect.arrayContaining(['rfd4_proteina', 'protenix', 'alphafold2', 'disco', 'laproteina', 'complexa', 'opendde', 'foundry']),
         );
         expect(byId.get('family_msa_protein')?.modelTopics).toEqual(['mafft', 'muscle', 'famsa']);
         expect(byId.get('family_msa_nucleic')?.modelTopics).toEqual(['mafft', 'muscle', 'twilight']);
@@ -429,7 +429,7 @@ describe('Mounted workflow surface documentation linkouts', () => {
         });
         const hrefs = Array.from(host.querySelectorAll('a')).map((a) => a.getAttribute('href'));
         expect(hrefs).toContain('https://github.com/RosettaCommons/RFD4-Proteina');
-        expect(hrefs).toContain('https://github.com/aqlaboratory/openfold-3');
+        expect(hrefs).toContain('https://github.com/bytedance/Protenix');
         expect(hrefs).toContain('https://github.com/RosettaCommons/RFD4-Proteina/blob/main/LICENSE');
     });
 

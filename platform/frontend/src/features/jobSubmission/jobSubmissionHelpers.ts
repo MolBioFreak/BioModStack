@@ -63,7 +63,7 @@ const DIRECT_MODEL_DOCUMENTATION_TOPICS: Record<string, ModelDocumentationTopic[
     proteinmpnn: ['proteinmpnn'],
     ligandmpnn: ['ligandmpnn', 'foundry'],
     protonpottsmpnn: ['protonpottsmpnn'],
-    rfd4_proteina: ['rfd4_proteina', 'openfold3', 'alphafold2'],
+    rfd4_proteina: ['rfd4_proteina', 'protenix', 'alphafold2'],
     complexa: ['complexa'],
     laproteina: ['laproteina'],
     disco: ['disco'],
@@ -135,7 +135,7 @@ export const getModelDocumentationTopics = (model: UntypedApiValue | null | unde
     if (identity.includes('esmfold2')) return ['esmfold2'];
     if (identity.includes('protenix')) return ['protenix'];
     if (identity.includes('opendde')) return ['opendde'];
-    if (identity.includes('rfd4_proteina') || identity.includes('rfd4-proteina')) return ['rfd4_proteina', 'openfold3', 'alphafold2'];
+    if (identity.includes('rfd4_proteina') || identity.includes('rfd4-proteina')) return ['rfd4_proteina', 'protenix', 'alphafold2'];
     if (identity.includes('complexa')) return ['complexa'];
     if (identity.includes('laproteina') || identity.includes('la-proteina')) return ['laproteina'];
     if (identity.includes('disco')) return ['disco'];

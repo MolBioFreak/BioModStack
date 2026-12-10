@@ -19,10 +19,22 @@ def compose_selected_config(request, config_dir, *, bindings=None):
     groups=[]
     for group,name in request.get('groups',{}).items():
         groups.append(('+' if group=='guidance' else '')+group+'='+name)
+    refold_sel = request.get('providers', {}).get('refolding_oracles')
+    explicit_refold_profile = refold_sel['profile'] if isinstance(refold_sel, dict) else None
+    oracle_family = request.get('oracle_parameter_family')
+    use_protenix_oracle = (
+        explicit_refold_profile == 'protenix'
+        or (explicit_refold_profile is None and oracle_family != 'af3')
+    )
     for section,selection in request.get('providers',{}).items():
-        groups.append('metrics/'+section+'='+selection['profile'])
+        profile_name = 'af3' if (section == 'refolding_oracles' and selection['profile'] == 'protenix') else selection['profile']
+        groups.append('metrics/'+section+'='+profile_name)
     with initialize_config_dir(config_dir=str(Path(config_dir).resolve()),version_base='1.3'):
         cfg=compose(config_name='inference' if request['mode']=='generate' else 'evaluate',overrides=groups)
+    if use_protenix_oracle:
+        protenix_cfg_path = Path(__file__).resolve().parent / 'configs/metrics/refolding_oracles/protenix.yaml'
+        with open_dict(cfg):
+            cfg.metrics.refolding_oracles = OmegaConf.load(protenix_cfg_path)
     native_tables={'checkpoints','rewards','save_criteria','continuation_criteria','metric_thresholds',
                    'frac_under_thresholds','input_kwarg_names','term_cutoffs','terms'}
     def apply(node,values,path=()):
@@ -70,15 +82,15 @@ def write_evaluation_tasks(request, identity, destination):
 
 
 def oracle_environment(request, runtime_bindings, *, cache_root=None):
-    """Select only the requested official oracle family, through system-owned paths.
+    """Select only the requested refolding oracle family, through system-owned paths.
 
-    OF3 uses AF3Oracle and the official converted-weight provenance reader; BMS
-    does not convert weights or emulate its inference configuration.
+    Protenix V2 runs on colabfold-cuda CUDA kernels via PROTENIX_IMAGE,
+    PROTENIX_MODEL_DIR, and PROTENIX_CCD_PATH.
     """
     deps=selected_dependencies(request)
     active=set(deps['active_oracle_profiles'])
     selected={profile for profile in active if profile=='af2'}
-    for profile in active.intersection({'af3','of3'}):
+    for profile in active.intersection({'protenix','af3'}):
         selected.add(deps.get('oracle_parameter_family') or profile)
     result={}
     for family in selected:
@@ -86,6 +98,11 @@ def oracle_environment(request, runtime_bindings, *, cache_root=None):
             if request.get('oracle_parameter_family')==family:
                 raise ValueError(f'Explicit {family.upper()} oracle requires its selected runtime path binding')
             continue  # Preserve official environment defaults when not explicitly rebound.
+        if family == 'protenix':
+            for key in ('PROTENIX_IMAGE', 'PROTENIX_MODEL_DIR', 'PROTENIX_CCD_PATH'):
+                if key in runtime_bindings[family]:
+                    result[key] = str(runtime_bindings[family][key])
+            continue
         prefix='AF2' if family=='af2' else 'AF3'
         for suffix in ('IMAGE', 'MODEL_DIR', 'JAX_CACHE_DIR'):
             key=prefix+'_'+suffix
@@ -154,13 +171,33 @@ def _run(request,bindings,output,*,bundle=None,runtime_identity=None,prepared_in
             if task_csv is not None:cfg.task_csv=str(task_csv)
         (root/'requested.json').write_text(json.dumps(request,indent=2)+'\n')
         from bms_rfd4.worker_observation import observe_metrics_workers
-        with observe_metrics_workers(observer, root), observer.installed():
-            if request['mode']=='generate':
-                from rfproteina.generate import run_generation
-                run_generation(cfg,job_id=0)
-            else:
-                from rfproteina.evaluate import run_evaluate
-                run_evaluate(cfg)
+        _orig_release = None
+        _proteina_mod = None
+        if os.environ.get('PROTENIX_LAUNCHER_SOCKET_TEMPLATE'):
+            try:
+                import rfproteina.proteina as _proteina_mod
+                from bms_rfd4.protenix_oracle import release_protenix_daemon
+                _orig_release = getattr(_proteina_mod, 'release_af3_daemon', None)
+                if callable(_orig_release):
+                    def _release_both(timeout_s: float = 5.0) -> bool:
+                        r1 = _orig_release(timeout_s=timeout_s)
+                        r2 = release_protenix_daemon(timeout_s=timeout_s)
+                        return bool(r1 or r2)
+                    _proteina_mod.release_af3_daemon = _release_both
+            except Exception:
+                _orig_release = None
+                _proteina_mod = None
+        try:
+            with observe_metrics_workers(observer, root), observer.installed():
+                if request['mode']=='generate':
+                    from rfproteina.generate import run_generation
+                    run_generation(cfg,job_id=0)
+                else:
+                    from rfproteina.evaluate import run_evaluate
+                    run_evaluate(cfg)
+        finally:
+            if _proteina_mod is not None and _orig_release is not None:
+                _proteina_mod.release_af3_daemon = _orig_release
         receipt['execution_status']='completed'
     except BaseException as exc:
         receipt.update(execution_status='failed',error=f'{type(exc).__name__}: {exc}')

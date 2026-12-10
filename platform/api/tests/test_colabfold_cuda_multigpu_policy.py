@@ -152,7 +152,7 @@ def test_colabfold_cuda_fallback_predicates_all_six_models(tmp_path: Path):
     assert any("steered_propagation" in r for r in colabfold_cuda_fallback_reasons("bioemu2", {"mode": "propagation", "sampler_preset": "edm_gd"}))
     assert "esmfold2_distogram_conditioning_requires_pytorch" in colabfold_cuda_fallback_reasons("esmfold2", {"distogram_conditioning": "x"})
     assert "rfd4p_cfg_guidance_requires_pytorch" in colabfold_cuda_fallback_reasons("rfd4_proteina", {"guidance_w": 2.0})
-    assert "rfd4p_official_of3_oracle_requires_pytorch" in colabfold_cuda_fallback_reasons("rfd4_proteina", {"oracle_parameter_family": "of3"})
+    assert "rfd4p_protenix_oracle_requires_pytorch" in colabfold_cuda_fallback_reasons("rfd4_proteina", {"oracle_parameter_family": "protenix"})
     assert colabfold_cuda_fallback_reasons("rosettafold3", {})  # Skipped model
 
     # Weight readiness & SHM estimate

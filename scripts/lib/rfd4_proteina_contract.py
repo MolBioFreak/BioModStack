@@ -117,7 +117,7 @@ def _provider_schema(group):
 def parameter_schema(mode='generate'):
     if mode not in ('generate','evaluate'):raise ValueError('RFD4 mode must be generate or evaluate')
     props={'version':{'const':CONTRACT,'default':CONTRACT},'mode':{'const':mode,'default':mode},
-        'input':INPUT,'settings':_settings(mode),'oracle_parameter_family':choice('af3','of3'),
+        'input':INPUT,'settings':_settings(mode),'oracle_parameter_family':choice('protenix','af3'),
         'providers':obj({g.split('/')[-1]:_provider_schema(g)
             for g in _PROFILE['groups'] if g.startswith('metrics/')}),
         'resume_slot':nullable({**S,'x-ui-control':'file'}),
@@ -139,7 +139,7 @@ def parameter_schema(mode='generate'):
         'x-reviewed-source-revision':SOURCE_REVISION,'x-runtime-image-sha256':_PROFILE.get('runtime_image_sha256'),
         'x-default-authority':'selected official image Hydra group',
         'x-native-profiles':copy.deepcopy(_PROFILE['groups']),
-        'x-selected-default-groups':{'generation':'inference_base','recycle_strategy':'thinking_medium','metrics/refolding_oracles':'af3'} if mode=='generate' else {'metrics/refolding_oracles':'af3'},
+        'x-selected-default-groups':{'generation':'inference_base','recycle_strategy':'thinking_medium','metrics/refolding_oracles':'protenix'} if mode=='generate' else {'metrics/refolding_oracles':'protenix'},
         'x-profile':{'hf_revision':HF_REVISION,'training_and_architecture':'paired checkpoint; not editable'}})
     def annotate(node,path=''):
         node.setdefault('title',path.rsplit('.',1)[-1].replace('_',' ').capitalize() or 'RFD4 request')
@@ -257,7 +257,8 @@ def native_overlay(request, bindings=None):
 def selected_dependencies(request):
     r=normalize_request(request)
     tags=set(r.get('settings',{}).get('metrics_tags',[]))
-    selected=r.get('providers',{}).get('refolding_oracles',{'profile':'af3','overrides':{}})
+    default_oracle_profile='af3' if r.get('oracle_parameter_family')=='af3' else 'protenix'
+    selected=r.get('providers',{}).get('refolding_oracles',{'profile':default_oracle_profile,'overrides':{}})
     oracle_profiles=_PROFILE['groups']['metrics/refolding_oracles']
     declarations=oracle_profiles[selected['profile']]['schema']['properties']
     search=r.get('settings',{}).get('search') or {}
@@ -272,7 +273,7 @@ def selected_dependencies(request):
         if (not required_all or tags.issuperset(required_all)) and (not required_any or tags.intersection(required_any)) and not tags.intersection(prohibited):active.append(name)
     active_profiles=[selected['profile']] if active else []
     for extension in r.get('metric_extensions',[]):
-        family={'AF2Oracle':'af2','AF3Oracle':'af3'}.get(extension['implementation'].rsplit('.',1)[-1])
+        family={'AF2Oracle':'af2','AF3Oracle':'af3','ProtenixOracle':'protenix'}.get(extension['implementation'].rsplit('.',1)[-1])
         if family is None:continue
         kwargs=extension['kwargs']
         all_tags=set(kwargs.get('required_tags_all') or [])
@@ -285,7 +286,7 @@ def selected_dependencies(request):
         if tags.issuperset(all_tags) and (not any_tags or tags.intersection(any_tags)) and not tags.intersection(prohibited):
             active_profiles.append(family);active.append(extension['name'])
     return {'primary':'rfd4_proteina','providers':{k:v['profile'] for k,v in r.get('providers',{}).items()},
-            'oracle_parameter_family':r.get('oracle_parameter_family', selected['profile'] if selected['profile'] in ('af3','of3') else None),
+            'oracle_parameter_family':r.get('oracle_parameter_family', selected['profile'] if selected['profile'] in ('protenix','af3') else None),
             'active_oracle_profiles':list(dict.fromkeys(active_profiles)),'active_oracle_names':active,
             'metric_extensions':[e['implementation'] for e in r.get('metric_extensions',[])],
             'metrics_tags':r.get('settings',{}).get('metrics_tags',[]),'search':search,'source_slots':source_slots(r)}

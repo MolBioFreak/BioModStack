@@ -88,13 +88,13 @@ def rfd4_cf_fallback_reasons(
         reasons.append("rfd4p_trajectory_saving_requires_pytorch")
 
     oracle_family = str(req.get("oracle_parameter_family") or "").strip().lower()
-    if oracle_family == "of3":
-        reasons.append("rfd4p_official_of3_oracle_requires_pytorch")
+    if oracle_family in ("protenix", "af3"):
+        reasons.append(f"rfd4p_{oracle_family}_oracle_requires_pytorch")
 
     providers = req.get("providers") or {}
     refold_profile = str((providers.get("refolding_oracles") or {}).get("profile") or "").strip().lower()
-    if refold_profile == "of3":
-        reasons.append("rfd4p_official_of3_oracle_requires_pytorch")
+    if refold_profile in ("protenix", "af3", "af2") and (req.get("settings") or {}).get("metrics_tags"):
+        reasons.append(f"rfd4p_{refold_profile}_oracle_requires_pytorch")
 
     deps = selected_dependencies(req)
     active_oracles = list(deps.get("active_oracle_profiles") or [])
@@ -109,7 +109,7 @@ def rfd4_cf_fallback_reasons(
         t_low = str(tag).lower()
         if any(tok in t_low for tok in ("rosetta", "foldseek", "cath", "developability")):
             reasons.append(f"rfd4p_external_evaluator_tag_requires_pytorch:{tag}")
-    if oracle_runtime and any(k in oracle_runtime for k in ("of3", "foldseek")):
+    if oracle_runtime and any(k in oracle_runtime for k in ("protenix", "af3", "af2", "foldseek")):
         reasons.append("rfd4p_external_oracle_runtime_requires_pytorch")
 
     inp = req.get("input") or {}

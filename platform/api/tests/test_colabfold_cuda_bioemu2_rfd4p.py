@@ -720,9 +720,9 @@ def test_rfd4_cf_fallback_reasons() -> None:
     }
     assert any("cfg_guidance" in r for r in rfd4_cf_fallback_reasons(cfg_req))
 
-    # Official OF3 oracle -> PyTorch
-    of3_req = {**base_req, "oracle_parameter_family": "of3"}
-    assert any("of3" in r for r in rfd4_cf_fallback_reasons(of3_req))
+    # Protenix V2 CUDA oracle -> runs inside rfd4_proteina.sif + host protenix_daemon
+    px_req = {**base_req, "oracle_parameter_family": "protenix"}
+    assert any("protenix" in r for r in rfd4_cf_fallback_reasons(px_req))
 
     # Guidance model / contract_ca -> PyTorch
     guide_req = {**base_req, "groups": {"guidance": "contract_ca"}}

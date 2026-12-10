@@ -13,10 +13,10 @@ from _remote_fixtures import package, compile_native
 @pytest.mark.asyncio
 @pytest.mark.parametrize('cache_binding', [False, True])
 @pytest.mark.parametrize('model_id,profile,tags', [
-    ('rfd4_proteina', 'of3', None), ('rfd4_proteina', 'af2', None),
-    ('rfd4_proteina', 'af3', None), ('rfd4_proteina', 'af3', []),
-    ('protein_modification_experimental', 'of3', None),
-    ('rfd4_proteina', 'af3', ['cath']),
+    ('rfd4_proteina', 'protenix', None), ('rfd4_proteina', 'af2', None),
+    ('rfd4_proteina', 'af3', None), ('rfd4_proteina', 'protenix', []),
+    ('protein_modification_experimental', 'protenix', None),
+    ('rfd4_proteina', 'protenix', ['cath']),
 ])
 async def test_actual_selected_registry_and_remote_bundle(package, tmp_path, monkeypatch, model_id, profile, tags, cache_binding):
     from services.remote_execution import bundle
@@ -55,7 +55,8 @@ async def test_actual_selected_registry_and_remote_bundle(package, tmp_path, mon
     expected = service.selected_oracle_assets('generate', p)
     logical_ids = {row.logical_id for row in invocation.execution_plan.dependencies}
     assert {row['kind'] + ':' + row['relative_path'] for row in expected}.issubset(logical_ids)
-    assert ('weights:rfd4-oracles/of3' in logical_ids) == (profile == 'of3')
+    assert ('weights:colabfold_cuda/af3am-protenix2' in logical_ids) == (profile == 'protenix' and tags is None)
+    assert ('weights:protenix/common/components.cif' in logical_ids) == (profile == 'protenix' and tags is None)
     prepared = bundle.prepare_remote_bundle(job=job, target=target, command=command,
                                            native_invocation=invocation)
     assert prepared.envelope.environment['XDG_CACHE_HOME'] == expected_cache
@@ -70,10 +71,12 @@ async def test_actual_selected_registry_and_remote_bundle(package, tmp_path, mon
         assert set(runtime['foldseek']) == {'FOLDSEEK_EXEC', 'CATH_FOLDSEEK_DB', 'CATH_DOMAIN_LIST'}
         assert all('/materialized/runtime/data/' in path for path in runtime['foldseek'].values())
     else:
-        prefix = 'AF2' if profile == 'af2' else 'AF3'
+        prefix = 'PROTENIX' if profile == 'protenix' else ('AF2' if profile == 'af2' else 'AF3')
         assert set(runtime) == {profile}
         assert '/cache/runtime-images/objects/sha256/' in runtime[profile][prefix + '_IMAGE']
         assert '/cache/artifacts/v1/weights/' in runtime[profile][prefix + '_MODEL_DIR']
+        if profile == 'protenix':
+            assert '/cache/artifacts/v1/weights/' in runtime[profile]['PROTENIX_CCD_PATH']
         assert str(roots['data']) not in json.dumps(runtime)
         assert not any('JAX_CACHE' in key for values in runtime.values() for key in values)
     assert 'BMS_RFD4_ORACLE_RUNTIME' not in p
@@ -84,9 +87,14 @@ async def test_actual_selected_registry_and_remote_bundle(package, tmp_path, mon
     local_runtime = json.loads(local_environment['BMS_RFD4_ORACLE_RUNTIME'])
     assert set(local_runtime) == set(runtime)
     if tags is None:
-        prefix = 'AF2' if profile == 'af2' else 'AF3'
-        assert local_runtime[profile][prefix + '_MODEL_DIR'] == str(roots['weights'] / ('alphafold' if profile == 'af2' else 'rfd4-oracles/' + profile))
-        assert local_runtime[profile][prefix + '_IMAGE'] == str(roots['containers'] / ('af2-open.sif' if profile == 'af2' else 'af3-open.sif'))
+        if profile == 'protenix':
+            assert local_runtime['protenix']['PROTENIX_MODEL_DIR'] == str(roots['weights'] / 'colabfold_cuda/af3am-protenix2')
+            assert local_runtime['protenix']['PROTENIX_CCD_PATH'] == str(roots['weights'] / 'protenix/common/components.cif')
+            assert local_runtime['protenix']['PROTENIX_IMAGE'] == str(roots['containers'] / 'colabfold_cuda.sif')
+        else:
+            prefix = 'AF2' if profile == 'af2' else 'AF3'
+            assert local_runtime[profile][prefix + '_MODEL_DIR'] == str(roots['weights'] / ('alphafold' if profile == 'af2' else 'rfd4-oracles/' + profile))
+            assert local_runtime[profile][prefix + '_IMAGE'] == str(roots['containers'] / ('af2-open.sif' if profile == 'af2' else 'af3-open.sif'))
     assert 'JAX_CACHE' not in json.dumps(local_runtime)
 
 
@@ -107,6 +115,7 @@ async def test_actual_source_free_preparation_seam(tmp_path, monkeypatch, active
     monkeypatch.setattr(paths, 'get_data_root', lambda: tmp_path / 'data')
     monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(tmp_path / 'image-store'))
     monkeypatch.delenv('BMS_RUNTIME_IMAGE_AF3_OPEN_SIF', raising=False)
+    monkeypatch.delenv('BMS_COLABFOLD_CUDA_CONTAINER_PATH', raising=False)
     physical = assets_on_disk(tmp_path, p)
     expected = service.resolve_oracle_runtime('generate', p, resolved_assets=physical)
     job = SimpleNamespace(model_id='rfd4_proteina', mode='generate', params=p)

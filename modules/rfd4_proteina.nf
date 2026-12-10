@@ -50,9 +50,11 @@ process RunRFD4Proteina {
     def destination = quote("${params.out_dir}/collected/rfd4_proteina")
     // Host-side refolding-oracle launcher daemons (upstream *_LAUNCHER_SOCKET_TEMPLATE contract): rfproteina's own
     // fallback spawns the daemon inside this container, where nested `apptainer run` fails on rented workers.
-    // Only a resolved AF3/OF3 or AF2 runtime adds anything; otherwise the script below is exactly as before.
-    def af3Family = ['af3', 'of3'].find { name -> oracleRuntime[name]?.AF3_IMAGE && oracleRuntime[name]?.AF3_MODEL_DIR }
+    // Only a resolved PROTENIX, AF3, or AF2 runtime adds anything; otherwise the script below is exactly as before.
+    def protenixRt = oracleRuntime['protenix']
+    def af3Family = (oracleRuntime['af3']?.AF3_IMAGE && oracleRuntime['af3']?.AF3_MODEL_DIR) ? 'af3' : null
     def hostDaemons = []
+    if (protenixRt?.PROTENIX_IMAGE && protenixRt?.PROTENIX_MODEL_DIR && protenixRt?.PROTENIX_CCD_PATH) hostDaemons << "bms_oracle_start PROTENIX ${quote(protenixRt.PROTENIX_IMAGE)} ${quote(protenixRt.PROTENIX_MODEL_DIR)} ${quote(protenixRt.PROTENIX_CCD_PATH)} --lazy-warmup"
     if (af3Family) hostDaemons << "bms_oracle_start AF3 ${quote(oracleRuntime[af3Family].AF3_IMAGE)} ${quote(oracleRuntime[af3Family].AF3_MODEL_DIR)} --lazy-warmup"
     if (oracleRuntime['af2']?.AF2_IMAGE && oracleRuntime['af2']?.AF2_MODEL_DIR) hostDaemons << "bms_oracle_start AF2 ${quote(oracleRuntime['af2'].AF2_IMAGE)} ${quote(oracleRuntime['af2'].AF2_MODEL_DIR)}"
     def daemonSetup = hostDaemons ? """
@@ -63,7 +65,7 @@ process RunRFD4Proteina {
 
     // Route eligible generation jobs to untouched colabfold_cuda.sif (cf-rfd4p --int8=...) on :ro weights;
     // keep evaluate, preview_settings, CFG/guidance, beam search, Foldseek/CATH/Rosetta, pair_conditions,
-    // and official AF2/AF3/OF3 refolding oracles automatically on rfd4_proteina.sif.
+    // and Protenix V2 / AF2 / AF3 refolding oracles automatically on rfd4_proteina.sif.
     def cfImage = params.colabfold_cuda_container_path ?: (System.getenv('BMS_COLABFOLD_CUDA_CONTAINER_PATH') ?: (System.getenv('BMS_SELECTED_IMAGE_COLABFOLD_CUDA_SIF') ?: "${params.container_dir}/colabfold_cuda.sif"))
     def cfWeights = params.colabfold_cuda_weights ?: "${params.weights_root}/colabfold_cuda"
     def cfInt8Dir = new File(cfWeights.toString(), 'model-rfd4p-int8')
@@ -75,7 +77,7 @@ process RunRFD4Proteina {
     def gwOk = (gwVal == null) || (!(gwVal instanceof Boolean) && Math.abs((gwVal as Double) - 1.0d) <= 1.0e-6d)
     def hasPairConds = (reqObj instanceof Map && reqObj.input instanceof Map && reqObj.input.kind == 'condition_spec' &&
         (reqObj.input.examples instanceof List) && reqObj.input.examples.any { it instanceof Map && it.pair_conditions })
-    def hasExtEvalTag = reqTags.any { t -> t.contains('rosetta') || t.contains('foldseek') || t.contains('cath') || t.contains('developability') || t.contains('refold') || t.contains('oracle') }
+    def hasExtEvalTag = reqTags.any { t -> t.contains('rosetta') || t.contains('foldseek') || t.contains('cath') || t.contains('developability') || t.contains('refold') || t.contains('oracle') || t == 'antibody' }
     def inlineProfile = (reqObj instanceof Map && reqObj.providers instanceof Map && reqObj.providers.inline_metrics instanceof Map) ?
         (reqObj.providers.inline_metrics.profile?.toString()?.toLowerCase() ?: '') : ''
     def refoldProfile = (reqObj instanceof Map && reqObj.providers instanceof Map && reqObj.providers.refolding_oracles instanceof Map) ?
@@ -94,13 +96,14 @@ process RunRFD4Proteina {
         !(reqSearch.save_rollouts) &&
         gwOk &&
         (((reqGenArgs.save_trajectory_every ?: 0) as Integer) <= 0) &&
-        (reqObj.oracle_parameter_family?.toString()?.toLowerCase() != 'of3') &&
-        (refoldProfile != 'of3') &&
+        !(reqObj.oracle_parameter_family?.toString()?.toLowerCase() in ['protenix', 'af3']) &&
         (inlineProfile != 'developability_metrics') &&
         !hasPairConds &&
         !hasExtEvalTag &&
         hostDaemons.isEmpty() &&
-        !oracleRuntime.containsKey('of3') &&
+        !oracleRuntime.containsKey('protenix') &&
+        !oracleRuntime.containsKey('af3') &&
+        !oracleRuntime.containsKey('af2') &&
         !oracleRuntime.containsKey('foldseek') &&
         new File(cfImage.toString()).isFile() &&
         new File(cfInt8Dir, 'manifest.json').isFile() &&

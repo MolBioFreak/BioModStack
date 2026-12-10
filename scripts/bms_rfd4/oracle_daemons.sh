@@ -1,13 +1,15 @@
-# Host-side AF3/OF3/AF2 refolding-oracle launcher daemons for modules/rfd4_proteina.nf.
-# Sourced only when the resolved oracle runtime has an AF3/OF3 or AF2 family. Same contract as upstream's
-# emit_af3_daemon_block/emit_af2_daemon_block (RFD4-Proteina scripts/common.sh): the daemon runs on the HOST,
-# the container only receives <PREFIX>_LAUNCHER_SOCKET_TEMPLATE and talks to it over a Unix socket.
+# Host-side PROTENIX/AF3/AF2 refolding-oracle launcher daemons for modules/rfd4_proteina.nf.
+# Sourced only when the resolved oracle runtime has a PROTENIX, AF3, or AF2 family.
+# Same contract as upstream's *_LAUNCHER_SOCKET_TEMPLATE: each daemon runs on the host,
+# keeps one warm oracle worker on the task's GPU (cf-af3 --serve for Protenix V2 CUDA,
+# or upstream AF3/AF2 worker), and accepts fold/prewarm/release/shutdown requests over a Unix socket.
 # Everything is best effort: if a daemon cannot start, the command line is left as it would be without one.
 
 BMS_ORACLE_ARGS=()
 BMS_ORACLE_PIDS=()
 BMS_ORACLE_SOCKETS=()
 BMS_ORACLE_DIR=''
+BMS_ORACLE_EXTRACTED=0
 
 bms_oracle_stop() {
   local sock pid
@@ -34,6 +36,8 @@ bms_oracle_kill_tree() {
 bms_oracle_begin() {
   local executable="$1" image="$2" code_root="$3" gpu="${4%%,*}"
   BMS_ORACLE_EXECUTABLE="$executable"
+  BMS_ORACLE_IMAGE="$image"
+  BMS_ORACLE_CODE_ROOT="$code_root"
   BMS_ORACLE_HELPER="$code_root/scripts/bms_rfd4/oracle_daemons.py"
   BMS_ORACLE_GPU="$gpu"
   BMS_ORACLE_PYTHON=/usr/bin/python3
@@ -45,9 +49,6 @@ bms_oracle_begin() {
   trap 'exit 130' INT
   trap 'exit 129' HUP
   mkdir -p oracle_daemon
-  # The daemon scripts are the image's own rfproteina/{af3,af2} sources (host-python safe, no torch).
-  "$executable" exec --no-home --bind "$PWD:$PWD" --bind "$code_root/scripts:/bms/scripts:ro" "$image" \
-    python /bms/scripts/bms_rfd4/oracle_daemons.py extract "$PWD/oracle_daemon" || true
   if [ "$(basename "$executable")" != apptainer ]; then
     # Rented workers have no usable root apptainer; the daemon's nested `apptainer run|exec` goes to the same
     # launcher the task itself uses. Weights stay read-only, as in the task command.
@@ -56,13 +57,14 @@ bms_oracle_begin() {
 #!/bin/bash
 # Take this shim's own directory off PATH so the launcher (and any other caller) sees the real apptainer.
 here="$(cd "$(dirname "$0")" && pwd)"
-PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v -x -F "$here" | paste -sd: -)"; export PATH
+PATH="$(printf '%s' "$PATH" | tr ':' '
+' | grep -v -x -F "$here" | paste -sd: -)"; export PATH
 sub="$1"; shift
 # Only run|exec go to the task launcher; everything else (e.g. `sif list`, which the launcher itself calls) is real apptainer.
 case "$sub" in run|exec) ;; *) exec apptainer "$sub" "$@" ;; esac
 args=()
 for a in "$@"; do
-  for m in "${AF3_MODEL_DIR:-}" "${AF2_MODEL_DIR:-}"; do
+  for m in "${AF3_MODEL_DIR:-}" "${AF2_MODEL_DIR:-}" "${PROTENIX_MODEL_DIR:-}"; do
     if [ -n "$m" ] && [ "$a" = "$m:$m" ]; then a="$m:$m:ro"; fi
   done
   args+=("$a")
@@ -77,26 +79,45 @@ BMS_ORACLE_SHIM
   BMS_ORACLE_WATCH=$!
 }
 
-# bms_oracle_start PREFIX(AF3|AF2) IMAGE MODEL_DIR [extra serve flags]
+bms_oracle_extract_upstream() {
+  [ "$BMS_ORACLE_EXTRACTED" -eq 0 ] || return 0
+  BMS_ORACLE_EXTRACTED=1
+  # The AF3/AF2 daemon scripts are the image's own rfproteina/{af3,af2} sources (host-python safe, no torch).
+  "$BMS_ORACLE_EXECUTABLE" exec --no-home --bind "$PWD:$PWD" --bind "$BMS_ORACLE_CODE_ROOT/scripts:/bms/scripts:ro" "$BMS_ORACLE_IMAGE"     python /bms/scripts/bms_rfd4/oracle_daemons.py extract "$PWD/oracle_daemon" || true
+}
+
+# bms_oracle_start PREFIX(PROTENIX|AF3|AF2) IMAGE MODEL_DIR [CCD_PATH for PROTENIX] [extra serve flags]
 bms_oracle_start() {
-  local prefix="$1" image="$2" model="$3" lower pid sock cache
+  local prefix="$1" image="$2" model="$3" lower pid sock cache ccd="" script=""
   shift 3
   [ -n "$BMS_ORACLE_DIR" ] || return 0
   lower="$(printf '%s' "$prefix" | tr 'A-Z' 'a-z')"
-  [ -f "oracle_daemon/$lower/${lower}_daemon.py" ] || return 0
+  if [ "$prefix" = PROTENIX ]; then
+    ccd="$1"; shift 1
+    script="$BMS_ORACLE_CODE_ROOT/scripts/bms_rfd4/protenix_daemon.py"
+    [ -f "$script" ] || return 0
+  else
+    bms_oracle_extract_upstream
+    script="$PWD/oracle_daemon/$lower/${lower}_daemon.py"
+    [ -f "$script" ] || return 0
+    cache="$PWD/oracle_daemon/cache/$lower/jax"
+    mkdir -p "$cache" || return 0
+  fi
   sock="$BMS_ORACLE_DIR/${lower}_daemon_rank0.sock"
-  cache="$PWD/oracle_daemon/cache/$lower/jax"
-  mkdir -p "$cache" || return 0
   (
-    export "${prefix}_IMAGE=$image" "${prefix}_MODEL_DIR=$model" "${prefix}_JAX_CACHE_DIR=$cache"
+    export "${prefix}_IMAGE=$image" "${prefix}_MODEL_DIR=$model"
+    if [ "$prefix" = PROTENIX ]; then
+      export "PROTENIX_CCD_PATH=$ccd"
+    else
+      export "${prefix}_JAX_CACHE_DIR=$cache"
+    fi
     # Binds the daemon's container needs beyond its weights/cache/script dir: the task directory (/tmp is added
-    # by the daemon itself, and is where AF3Oracle/AF2Oracle write their manifests and fold outputs).
+    # by the daemon itself, and is where the oracle writes its manifests and fold outputs).
     export APPTAINER_BIND_PATHS="$PWD:$PWD" CUDA_DEVICE_ORDER=PCI_BUS_ID
     gpu_flag=()
     [ -z "$BMS_ORACLE_GPU" ] || [ "$BMS_ORACLE_GPU" != "${BMS_ORACLE_GPU//[!0-9]/}" ] || gpu_flag=(--gpu-device "$BMS_ORACLE_GPU")
     [ ! -d "$PWD/oracle_daemon/bin" ] || export PATH="$PWD/oracle_daemon/bin:$PATH"
-    exec "$BMS_ORACLE_PYTHON" "$PWD/oracle_daemon/$lower/${lower}_daemon.py" serve --skip-if-no-env \
-      --socket-path "$sock" ${gpu_flag[@]+"${gpu_flag[@]}"} "$@"
+    exec "$BMS_ORACLE_PYTHON" "$script" serve --skip-if-no-env       --socket-path "$sock" ${gpu_flag[@]+"${gpu_flag[@]}"} "$@"
   ) >"$PWD/oracle_daemon_$lower.log" 2>&1 &
   pid=$!
   BMS_ORACLE_PIDS+=("$pid")

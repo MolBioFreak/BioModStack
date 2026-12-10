@@ -61,7 +61,7 @@ export const WORKFLOW_MODEL_INVENTORY: WorkflowModelInventoryEntry[] = [
         workflowId: 'protein_modification_experimental',
         label: 'De Novo Design',
         modelTopics: [
-            'rfd4_proteina', 'openfold3', 'alphafold2', 'disco', 'laproteina', 'complexa', 'opendde',
+            'rfd4_proteina', 'alphafold2', 'disco', 'laproteina', 'complexa', 'opendde',
             'proteinmpnn', 'fampnn', 'ligandmpnn', 'foundry', 'caliby', 'protonpottsmpnn',
             'protenix', 'boltz2', 'esmfold2',
         ],
