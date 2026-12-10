@@ -5,7 +5,7 @@ import asyncio
 from pathlib import Path
 from urllib.parse import urlparse
 
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from experiment_migrations import run_all
@@ -32,6 +32,10 @@ def create_experiment_engine(url: str | None = None):
     if engine.dialect.name == "sqlite":
         @event.listens_for(engine.sync_engine, "connect")
         def _configure_experiment_sqlite(dbapi_connection, _connection_record):
+            # Disable pysqlite implicit transactions so SQLAlchemy emits explicit BEGIN
+            # before SAVEPOINT (begin_nested()); otherwise RELEASE SAVEPOINT commits
+            # inner writes directly to disk even when the outer transaction rolls back.
+            dbapi_connection.isolation_level = None
             register_sqlite_sha256(dbapi_connection)
             cursor = dbapi_connection.cursor()
             try:
@@ -40,6 +44,10 @@ def create_experiment_engine(url: str | None = None):
                 cursor.execute("PRAGMA busy_timeout=30000")
             finally:
                 cursor.close()
+
+        @event.listens_for(engine.sync_engine, "begin")
+        def _begin_experiment_sqlite(conn):
+            conn.exec_driver_sql("BEGIN")
     return engine
 
 
@@ -59,11 +67,33 @@ def create_experiment_session_factory(engine):
     )
 
 
+_EXPERIMENT_PERF_INDEX_STATEMENTS = (
+    # Non-manifest performance indexes (ix_perf_* prefix is intentionally outside
+    # experiment_migrations._schema_definition_manifest ix_experiment_*/ux_experiment_* scope).
+    ("CREATE INDEX IF NOT EXISTS ix_perf_run_groups_state_updated "
+     "ON run_groups (state, updated_at DESC)"),
+    ("CREATE INDEX IF NOT EXISTS ix_perf_run_attempts_late_output "
+     "ON run_attempts (workflow_run_id, resource_id) "
+     "WHERE state IN ('completed', 'failed', 'cancelled') "
+     "AND json_extract(terminal_receipt_json, '$.output_evidence') IS NOT NULL"),
+)
+
+
+async def ensure_experiment_perf_indexes(engine=None) -> None:
+    target_engine = engine or experiment_engine
+    if target_engine.dialect.name != "sqlite":
+        return
+    async with target_engine.begin() as conn:
+        for stmt in _EXPERIMENT_PERF_INDEX_STATEMENTS:
+            await conn.execute(text(stmt))
+
+
 async def init_experiment_db() -> None:
     path = _sqlite_path_from_url(get_experiment_db_url())
     if path is None:
         raise RuntimeError("global experiment persistence currently requires a SQLite URL")
     await asyncio.to_thread(run_all, path, verify_data=False)
+    await ensure_experiment_perf_indexes(experiment_engine)
 
 
 async def get_experiment_session():

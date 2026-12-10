@@ -424,10 +424,11 @@ async def invalidate_vast_inventory(session: AsyncSession) -> None:
         await session.commit()
 
 
-async def run_vast_inventory_refresh(session_factory, stop: asyncio.Event, *, wait=None) -> None:
+async def run_vast_inventory_refresh(session_factory, stop: asyncio.Event, *, wait=None, invalidate: bool = True) -> None:
     """API-lifespan-owned refresh; no provider mutations and no GET side effects."""
-    async with session_factory() as session:
-        await invalidate_vast_inventory(session)
+    if invalidate:
+        async with session_factory() as session:
+            await invalidate_vast_inventory(session)
     while not stop.is_set():
         try:
             async with session_factory() as session:
@@ -469,10 +470,11 @@ async def invalidate_colab_inventory(session: AsyncSession) -> None:
     _write_empty_inventory_checked_at("colab", None)
 
 
-async def run_colab_inventory_refresh(session_factory, stop: asyncio.Event, *, wait=None) -> None:
+async def run_colab_inventory_refresh(session_factory, stop: asyncio.Event, *, wait=None, invalidate: bool = True) -> None:
     """Worker-owned Colab inventory refresh; no provider mutations and no GET side effects."""
-    async with session_factory() as session:
-        await invalidate_colab_inventory(session)
+    if invalidate:
+        async with session_factory() as session:
+            await invalidate_colab_inventory(session)
     was_configured = colab_client.is_configured()
     while not stop.is_set():
         try:
@@ -521,10 +523,11 @@ async def invalidate_gcp_inventory(session: AsyncSession) -> None:
     _write_empty_inventory_checked_at("gcp", None)
 
 
-async def run_gcp_inventory_refresh(session_factory, stop: asyncio.Event, *, wait=None) -> None:
+async def run_gcp_inventory_refresh(session_factory, stop: asyncio.Event, *, wait=None, invalidate: bool = True) -> None:
     """Worker-owned GCP inventory refresh; no provider mutations and no GET side effects."""
-    async with session_factory() as session:
-        await invalidate_gcp_inventory(session)
+    if invalidate:
+        async with session_factory() as session:
+            await invalidate_gcp_inventory(session)
     was_configured = gcp_client.is_configured()
     while not stop.is_set():
         try:
@@ -879,6 +882,7 @@ def runtime_target_query():
     return status_query(include_observations=False).add_columns(
         func.json_extract(metadata, "$.managed_boot_id").label("status_managed_boot_id"),
         func.json_extract(metadata, "$.artifact_inventory.selection").label("status_artifact_selection"),
+        func.json_extract(metadata, "$.runtime_inventory").label("status_runtime_inventory"),
     )
 
 
@@ -886,6 +890,7 @@ def _runtime_target_row(row):
     data = dict(row)
     managed_boot_id = data.pop("status_managed_boot_id", None)
     artifact_selection_raw = data.pop("status_artifact_selection", None)
+    runtime_inventory_raw = data.pop("status_runtime_inventory", None)
     target = _status_row(data)
     if managed_boot_id is not None:
         target.provider_metadata["managed_boot_id"] = managed_boot_id
@@ -898,6 +903,17 @@ def _runtime_target_row(row):
             )
             if isinstance(selection, dict):
                 target.provider_metadata["artifact_inventory"] = {"selection": selection}
+        except (ValueError, TypeError):
+            pass
+    if runtime_inventory_raw is not None:
+        try:
+            rt_inv = (
+                json.loads(runtime_inventory_raw)
+                if isinstance(runtime_inventory_raw, str)
+                else runtime_inventory_raw
+            )
+            if isinstance(rt_inv, dict):
+                target.provider_metadata["runtime_inventory"] = rt_inv
         except (ValueError, TypeError):
             pass
     return target
@@ -1610,7 +1626,12 @@ async def _refresh_colab_targets(session: AsyncSession) -> ExecutionTargetInvent
             updated_at=now,
         ).execution_options(synchronize_session=False))
         await session.commit()
-        if ep:
+        was_already_inactive_absent = (
+            not bool(row_active)
+            and row_state == "inactive"
+            and prev_present in (False, 0, "false")
+        )
+        if ep and not was_already_inactive_absent:
             try:
                 from .colab_proxy_bridge import colab_control_master
                 await colab_control_master.close_master(ep)

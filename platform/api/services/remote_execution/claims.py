@@ -3,7 +3,7 @@
 No status is evidence of release. Only the existing quiescent release owners
 mark an assignment released, including terminal and preparing Jobs.
 """
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, literal_column, or_, select
 from database import ExecutionTarget, Job
 
 POLICY = "vram_packing"
@@ -13,11 +13,11 @@ IDENTITY_FIELDS = ("host", "port", "username", "remote_root", "host_key_sha256")
 def shared_claim_clause():
     return and_(
         Job.execution_target_id.is_not(None),
-        func.json_extract(Job.provenance, "$.remote_execution_assignment.policy") == POLICY,
-        func.json_extract(Job.provenance, "$.remote_execution_assignment.lease_id").is_not(None),
-        func.json_extract(Job.provenance, "$.remote_execution_assignment.execution_target_id") == Job.execution_target_id,
-        func.json_extract(Job.provenance, "$.remote_execution_assignment.root_job_id") == Job.id,
-        func.json_extract(Job.provenance, "$.remote_execution_assignment.released_at").is_(None),
+        func.json_extract(Job.provenance, literal_column("'$.remote_execution_assignment.policy'")) == literal_column("'vram_packing'"),
+        func.json_extract(Job.provenance, literal_column("'$.remote_execution_assignment.lease_id'")).is_not(None),
+        func.json_extract(Job.provenance, literal_column("'$.remote_execution_assignment.execution_target_id'")) == Job.execution_target_id,
+        func.json_extract(Job.provenance, literal_column("'$.remote_execution_assignment.root_job_id'")) == Job.id,
+        func.json_extract(Job.provenance, literal_column("'$.remote_execution_assignment.released_at'")).is_(None),
     )
 
 

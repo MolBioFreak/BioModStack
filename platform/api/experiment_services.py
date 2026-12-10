@@ -3100,18 +3100,79 @@ def _is_remote_results_awaiting_input(job: Any, status: str) -> bool:
     )
 
 
+_BULKY_RUNTIME_METADATA_KEYS = frozenset({
+    "execution_plan_approval",
+    "core_protein_requested_params",
+    "_family_msa_requested",
+    "roster",
+    "complex_components",
+    "unpairedmsa",
+    "pairedmsa",
+    "msa_a3m",
+    "a3m",
+    "sequences",
+    "input_sequences",
+    "input_identities",
+    "native_generation_manifest",
+})
+_RUNTIME_METADATA_STRING_LIMIT = 16 * 1024
+_RUNTIME_METADATA_SUBTREE_LIMIT = 32 * 1024
+
+
+def _compact_large_runtime_value(value: Any) -> dict[str, Any]:
+    raw = canonical_json(value).encode("utf-8")
+    summary: dict[str, Any] = {
+        "_omitted_large_value": True,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size_bytes": len(raw),
+        "type": type(value).__name__,
+    }
+    if isinstance(value, dict):
+        for keep_key in ("schema", "approval_digest", "plan_sha256", "digest", "sha256", "count", "total_count"):
+            keep_val = value.get(keep_key)
+            if isinstance(keep_val, (str, int, float, bool)) and len(str(keep_val)) <= 256:
+                summary[keep_key] = keep_val
+        plan = value.get("plan")
+        if isinstance(plan, dict) and isinstance(plan.get("plan_sha256"), str) and "plan_sha256" not in summary:
+            summary["plan_sha256"] = plan["plan_sha256"]
+    elif isinstance(value, list):
+        summary["length"] = len(value)
+    return summary
+
+
 def _public_runtime_metadata(value: Any) -> Any:
-    """Remove filesystem/process launch details from durable public receipts."""
+    """Remove filesystem/process launch details and bound oversized blobs in durable public receipts."""
+    if isinstance(value, str):
+        encoded = value.encode("utf-8")
+        if len(encoded) > _RUNTIME_METADATA_STRING_LIMIT:
+            return {
+                "_omitted_large_value": True,
+                "sha256": hashlib.sha256(encoded).hexdigest(),
+                "size_bytes": len(encoded),
+                "type": "str",
+            }
+        return value
     if isinstance(value, dict):
         result: dict[str, Any] = {}
         for key, child in value.items():
             normalized = str(key).lower()
             if any(token in normalized for token in ("path", "directory", "output_dir", "command", "executable")):
                 continue
-            result[str(key)] = _public_runtime_metadata(child)
+            if normalized in _BULKY_RUNTIME_METADATA_KEYS and isinstance(child, (dict, list, str)):
+                if len(canonical_json(child).encode("utf-8")) > 4096:
+                    result[str(key)] = _compact_large_runtime_value(child)
+                    continue
+            cleaned = _public_runtime_metadata(child)
+            if isinstance(cleaned, (dict, list)) and len(canonical_json(cleaned).encode("utf-8")) > _RUNTIME_METADATA_SUBTREE_LIMIT:
+                result[str(key)] = _compact_large_runtime_value(cleaned)
+            else:
+                result[str(key)] = cleaned
         return result
     if isinstance(value, list):
-        return [_public_runtime_metadata(child) for child in value]
+        cleaned_list = [_public_runtime_metadata(child) for child in value]
+        if len(canonical_json(cleaned_list).encode("utf-8")) > _RUNTIME_METADATA_SUBTREE_LIMIT:
+            return _compact_large_runtime_value(cleaned_list)
+        return cleaned_list
     return value
 
 

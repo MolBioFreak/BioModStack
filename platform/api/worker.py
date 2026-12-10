@@ -228,22 +228,36 @@ class WorkerRuntime:
                 if gcp_client.is_configured():
                     await invalidate_gcp_inventory(inventory_session)
             self._vast_inventory_stop = asyncio.Event()
+            import inspect as _inspect
+            def _inv_kwargs(fn, val: bool) -> dict[str, bool]:
+                try:
+                    return {"invalidate": val} if "invalidate" in _inspect.signature(fn).parameters else {}
+                except (TypeError, ValueError):
+                    return {}
             self._vast_inventory_task = asyncio.create_task(
-                run_vast_inventory_refresh(async_session, self._vast_inventory_stop),
+                run_vast_inventory_refresh(async_session, self._vast_inventory_stop, **_inv_kwargs(run_vast_inventory_refresh, False)),
                 name="vast-inventory-refresh",
             )
             # Always start Colab refresh loop so credentials added after worker
             # startup are picked up automatically on the next 60s tick.
             self._colab_inventory_stop = asyncio.Event()
             self._colab_inventory_task = asyncio.create_task(
-                run_colab_inventory_refresh(async_session, self._colab_inventory_stop),
+                run_colab_inventory_refresh(
+                    async_session,
+                    self._colab_inventory_stop,
+                    **_inv_kwargs(run_colab_inventory_refresh, not colab_client.is_configured()),
+                ),
                 name="colab-inventory-refresh",
             )
             # Always start GCP refresh loop so gcp.env credentials added after
             # worker startup are picked up automatically on the next 60s tick.
             self._gcp_inventory_stop = asyncio.Event()
             self._gcp_inventory_task = asyncio.create_task(
-                run_gcp_inventory_refresh(async_session, self._gcp_inventory_stop),
+                run_gcp_inventory_refresh(
+                    async_session,
+                    self._gcp_inventory_stop,
+                    **_inv_kwargs(run_gcp_inventory_refresh, not gcp_client.is_configured()),
+                ),
                 name="gcp-inventory-refresh",
             )
             self._remote_telemetry_stop = asyncio.Event()
@@ -410,7 +424,7 @@ async def run_launch_context_recovery_once(
 ) -> tuple[int, int, int]:
     """Recover stale launch-context claims, drain managed dispatches, and reconcile active run groups."""
     import time
-    from sqlalchemy import case, exists, select
+    from sqlalchemy import case, exists, func, literal_column, select
     from experiment_models import (
         ExperimentLineageEdge,
         ExperimentRunAttempt,
@@ -495,8 +509,8 @@ async def run_launch_context_recovery_once(
                     )
                     .where(
                         ExperimentRunGroup.state.in_(("completed", "failed", "cancelled")),
-                        ExperimentRunAttempt.state.in_(("completed", "failed", "cancelled")),
-                        ExperimentRunAttempt.terminal_receipt_json.like('%"output_evidence"%'),
+                        ExperimentRunAttempt.state.in_((literal_column("'completed'"), literal_column("'failed'"), literal_column("'cancelled'"))),
+                        func.json_extract(ExperimentRunAttempt.terminal_receipt_json, literal_column("'$.output_evidence'")).is_not(None),
                         ~exists(
                             select(1).where(
                                 ExperimentLineageEdge.source_resource_id == ExperimentRunAttempt.resource_id,

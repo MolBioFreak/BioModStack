@@ -663,17 +663,22 @@ async def reconcile_selected(session, experiments, root_id, round_id, *, retry=F
 
 async def recover_rounds(session_factory, experiment_session_factory):
     """Existing scheduler recovery, including remote-return completion."""
-    from sqlalchemy import func, or_
+    from sqlalchemy import func, literal_column, or_
     from services.analysis_autorun import recently_settled, schedule_viewer_minimum_analyses_for_job
     async with session_factory() as session:
         roots = list(await session.scalars(select(Job.id).where(
-            Job.status == 'completed', or_(
-                Job.provenance[REQUEST]['enabled'].as_boolean().is_(True),
-                Job.provenance[SEQUENCE_REQUEST]['enabled'].as_boolean().is_(True)),
-            func.coalesce(Job.provenance[PROGRESS]['state'].as_string(), 'pending').not_in(
-                ['completed', 'completed_with_errors', 'cancelled', 'generation_only']))))
+            Job.status == literal_column("'completed'"),
+            or_(
+                func.json_extract(Job.provenance, literal_column("'$.binder_round_request.enabled'")) == literal_column("1"),
+                func.json_extract(Job.provenance, literal_column("'$.sequence_design_request.enabled'")) == literal_column("1"),
+            ),
+            func.coalesce(func.json_extract(Job.provenance, f'$.{PROGRESS}.state'), 'pending').not_in(
+                ['completed', 'completed_with_errors', 'cancelled', 'generation_only']),
+        )))
         predictions = list(await session.scalars(select(Job.id).where(
-            Job.status == 'completed', Job.provenance[STEP]['stage'].as_string() == 'prediction')))
+            Job.status == literal_column("'completed'"),
+            func.json_extract(Job.provenance, literal_column("'$.binder_round_step.stage'")) == literal_column("'prediction'"),
+        )))
     for child_id in predictions:
         if recently_settled(child_id):
             continue
@@ -682,10 +687,15 @@ async def recover_rounds(session_factory, experiment_session_factory):
         except Exception:
             logger.exception('Binder prediction analysis recovery failed for %s', child_id)
     async with session_factory() as session:
-        selected = [(job.id, r['round_id']) for job in await session.scalars(select(Job).where(
-            Job.provenance[PROGRESS]['selected_rounds'].as_string().is_not(None)))
-            for r in progress_of(job).get('selected_rounds', [])
-            if r['state'] not in {'completed', 'completed_with_errors'}]
+        selected_rows = (await session.execute(select(Job.id, Job.provenance).where(
+            func.json_extract(Job.provenance, literal_column("'$.binder_round_progress.selected_rounds'")).is_not(None)
+        ))).all()
+        selected = [
+            (job_id, r['round_id'])
+            for job_id, prov in selected_rows
+            for r in ((prov or {}).get(PROGRESS) or {}).get('selected_rounds', [])
+            if r['state'] not in {'completed', 'completed_with_errors'}
+        ]
     from services.binder_selected_round import reconcile
     for root_id, round_id in selected:
         try:

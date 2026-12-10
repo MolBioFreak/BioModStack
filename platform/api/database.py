@@ -2394,6 +2394,42 @@ async def _ensure_remote_hotpath_indexes(conn):
          "WHERE execution_target_id IS NOT NULL "
          "AND status IN ('failed', 'cancelled') "
          "AND json_extract(provenance, '$.remote_diagnostics.state') = 'returning'"),
+        ("CREATE INDEX IF NOT EXISTS ix_execution_targets_active "
+         "ON execution_targets (active, state)"),
+        ("CREATE INDEX IF NOT EXISTS ix_execution_targets_leased_nonnull "
+         "ON execution_targets (leased_job_id) "
+         "WHERE leased_job_id IS NOT NULL"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_model_status "
+         "ON jobs (model_id, status)"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_queue_sched "
+         "ON jobs (queue_status, paused, priority DESC, created_at)"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_status_awaiting "
+         "ON jobs (status, awaiting_input)"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_mutation_seed_pending "
+         "ON jobs (batch_id) "
+         "WHERE batch_id IS NOT NULL "
+         "AND json_extract(params, '$.mutation_seed_refinement_trigger') IS NOT NULL"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_target_started_at "
+         "ON jobs (execution_target_id, started_at) "
+         "WHERE execution_target_id IS NOT NULL"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_target_claimed_at "
+         "ON jobs (execution_target_id, json_extract(provenance, '$.remote_execution_assignment.claimed_at')) "
+         "WHERE execution_target_id IS NOT NULL "
+         "AND json_extract(provenance, '$.remote_execution_assignment.claimed_at') IS NOT NULL"),
+        ("CREATE INDEX IF NOT EXISTS ix_analysis_runs_dispatch "
+         "ON analysis_runs (status, resource_class, queued_at, id)"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_binder_recovery_roots "
+         "ON jobs (status) "
+         "WHERE status = 'completed' "
+         "AND (json_extract(provenance, '$.binder_round_request.enabled') = 1 "
+         "OR json_extract(provenance, '$.sequence_design_request.enabled') = 1)"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_binder_recovery_predictions "
+         "ON jobs (status) "
+         "WHERE status = 'completed' "
+         "AND json_extract(provenance, '$.binder_round_step.stage') = 'prediction'"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_binder_recovery_selected "
+         "ON jobs (id) "
+         "WHERE json_extract(provenance, '$.binder_round_progress.selected_rounds') IS NOT NULL"),
     )
     for stmt in statements:
         await conn.execute(text(stmt))

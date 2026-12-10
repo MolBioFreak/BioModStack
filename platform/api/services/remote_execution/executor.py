@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import ExecutionTarget, Job, async_session
@@ -691,7 +691,15 @@ async def _launch_remote_job_owned(
     start_requested = False
     fenced = False
     try:
-        target = await get_ready_target(session, str(job.execution_target_id))
+        from . import targets as _targets_mod
+        _use_compact_target = (
+            get_ready_target is _targets_mod._default_get_ready_target
+            and _targets_mod.get_ready_target is _targets_mod._default_get_ready_target
+        )
+        if _use_compact_target:
+            target = await _targets_mod.get_ready_target_compact(session, str(job.execution_target_id))
+        else:
+            target = await get_ready_target(session, str(job.execution_target_id))
         connection = RemoteConnection.from_target(target)
         def target_generation(row):
             return (RemoteConnection.from_target(row), row.host_key_sha256, row.activated_at,
@@ -703,11 +711,18 @@ async def _launch_remote_job_owned(
         admitted_generation = target_generation(target)
 
         async def refresh_admission_target():
-            nonlocal fenced
+            nonlocal target, fenced
             # Bundle hashing/transfer can outlive the inventory freshness window.
             # Read its current DB observation, but never adopt another attachment
             # or lease merely because that newer generation is itself ready.
-            await session.refresh(target)
+            if _use_compact_target:
+                refreshed = await _get_compact_target_or_none(session, str(job.execution_target_id))
+                if refreshed is None:
+                    fenced = True
+                    raise RemoteExecutionError("Remote target attachment or lease changed during preparation")
+                target = refreshed
+            else:
+                await session.refresh(target)
             if target_generation(target) != admitted_generation:
                 fenced = True
                 raise RemoteExecutionError("Remote target attachment or lease changed during preparation")
@@ -856,16 +871,50 @@ async def _launch_remote_job_owned(
             async def check_fence():
                 nonlocal fenced
                 async with async_session() as authority:
-                    current = await authority.get(Job, job_id)
-                    owner = await authority.get(ExecutionTarget, target_id)
-                    valid = (current is not None and owner is not None
-                        and (current.status, current.queue_status, current.remote_state) == ("queued", "preparing", "staging")
-                        and current.remote_attempt_id == attempt_id
-                        and current.nextflow_run_id == run_id and current.execution_target_id == target_id
-                        and job_has_claim(owner, current)
-                        and (bool(shared_assignment(current)) or owner.lease_acquired_at == lease_epoch)
-                        and target_generation(owner) == admitted_generation
-                        and dict((current.provenance or {}).get("remote_execution_assignment") or {}) == assignment)
+                    job_row = (await authority.execute(
+                        select(
+                            Job.id,
+                            Job.status,
+                            Job.queue_status,
+                            Job.remote_state,
+                            Job.remote_attempt_id,
+                            Job.nextflow_run_id,
+                            Job.execution_target_id,
+                            func.json_extract(Job.provenance, "$.remote_execution_assignment").label("assignment_json"),
+                        ).where(Job.id == job_id)
+                    )).mappings().one_or_none()
+                    owner = await _get_compact_target_or_none(authority, target_id)
+                    if job_row is None or owner is None:
+                        valid = False
+                    else:
+                        raw_assign = job_row["assignment_json"]
+                        if isinstance(raw_assign, str):
+                            try:
+                                current_assign = json.loads(raw_assign)
+                            except ValueError:
+                                current_assign = {}
+                        elif isinstance(raw_assign, dict):
+                            current_assign = raw_assign
+                        else:
+                            current_assign = {}
+                        if not isinstance(current_assign, dict):
+                            current_assign = {}
+                        from types import SimpleNamespace as _NS
+                        current_proxy = _NS(
+                            id=job_row["id"],
+                            execution_target_id=job_row["execution_target_id"],
+                            provenance={"remote_execution_assignment": current_assign} if current_assign else {},
+                        )
+                        valid = (
+                            (job_row["status"], job_row["queue_status"], job_row["remote_state"]) == ("queued", "preparing", "staging")
+                            and job_row["remote_attempt_id"] == attempt_id
+                            and job_row["nextflow_run_id"] == run_id
+                            and job_row["execution_target_id"] == target_id
+                            and job_has_claim(owner, current_proxy)
+                            and (bool(shared_assignment(current_proxy)) or owner.lease_acquired_at == lease_epoch)
+                            and target_generation(owner) == admitted_generation
+                            and current_assign == assignment
+                        )
                 if not valid:
                     fenced = True
                     raise RemoteExecutionError("Remote staging attempt or lease was superseded")
@@ -1323,7 +1372,7 @@ async def _service_remote_external_inputs(session, job, status) -> None:
     selected = [row for row in authority.get('external_services', []) if generated_msa_service_supported(row)]
     if not selected or status.state != 'running':
         return
-    target = await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
+    target = await _get_compact_target_or_none(session, str(job.execution_target_id))
     if target is None:
         raise RemoteExecutionError('External service target is unavailable')
     connection, attempt_dir = _connection_for_attempt(target, job)
@@ -1335,7 +1384,7 @@ async def _service_remote_external_inputs(session, job, status) -> None:
 
     async def check_fence():
         await session.refresh(job)
-        current_target = (await session.execute(select(ExecutionTarget).where(
+        current_target = (await session.execute(select(ExecutionTarget.id).where(
             target_claim_authority(job)))).scalar_one_or_none()
         current = canonical_bytes({key: getattr(job, key) for key in
             ('status', 'queue_status', 'remote_attempt_id', 'nextflow_run_id', 'execution_target_id',

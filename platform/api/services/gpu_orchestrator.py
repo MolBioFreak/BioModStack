@@ -141,7 +141,7 @@ async def _persist_pre_spawn_launch_failure(
     completed_at: datetime | str,
 ) -> bool | None:
     """CAS one exact pre-spawn terminal projection against the observed Job."""
-    from sqlalchemy import update
+    from sqlalchemy import update, literal_column
     from database import Job
 
     original_params = _normalize_job_params(getattr(job, "params", None))
@@ -3015,7 +3015,7 @@ async def _reserve_remote_capacity(
     this same admission owner before their existing complete Job transition.
     """
     import uuid
-    from sqlalchemy import func, select, update, or_
+    from sqlalchemy import func, literal_column, select, update, or_
     from database import ExecutionTarget, Job
     from services.remote_execution.claims import POLICY, IDENTITY_FIELDS, outstanding_claim_clause
     from services.remote_execution.targets import INVENTORY_MAX_AGE_SECONDS, remote_target_telemetry
@@ -3103,10 +3103,23 @@ async def _reserve_remote_capacity(
     )
     claims: List[Any] = []
     if vram_estimate_mb or partition["max_concurrent_jobs"] is not None or has_host_telemetry:
-        claims = (await session.execute(select(Job).where(
-            Job.execution_target_id == str(target.id), Job.id != str(job.id),
-            outstanding_claim_clause(),
-        ).execution_options(populate_existing=True))).scalars().all()
+        from services.remote_execution.claims import shared_claim_clause as _shared_claim_clause
+        _shared_ids = list((await session.execute(select(Job.id).where(
+            Job.execution_target_id == str(target.id),
+            Job.id != str(job.id),
+            _shared_claim_clause(),
+        ))).scalars().all())
+        _leased_id = (await session.execute(select(ExecutionTarget.leased_job_id).where(
+            ExecutionTarget.id == str(target.id),
+            ExecutionTarget.leased_job_id.is_not(None),
+            ExecutionTarget.leased_job_id != str(job.id),
+        ))).scalar_one_or_none()
+        _claim_ids = list(dict.fromkeys(_shared_ids + ([str(_leased_id)] if _leased_id else [])))
+        if _claim_ids:
+            claims = (await session.execute(select(Job).where(
+                Job.id.in_(_claim_ids),
+                Job.execution_target_id == str(target.id),
+            ).execution_options(populate_existing=True))).scalars().all()
         if partition["max_concurrent_jobs"] is not None and len(claims) >= partition["max_concurrent_jobs"]:
             return None
 
@@ -3252,11 +3265,41 @@ async def _reserve_remote_capacity(
         # Released claims still contribute their last launch during cooldown.
         cooldown_ms = max(0, int(global_policy.get("cooldown_ms", 0) or 0))
         cutoff = now - timedelta(milliseconds=cooldown_ms)
-        recent = (await session.execute(select(Job).where(
-            Job.execution_target_id == str(target.id), Job.id != str(job.id),
-            or_(Job.started_at >= cutoff,
-                Job.provenance["remote_execution_assignment"]["claimed_at"].as_string() >= cutoff.isoformat()),
-        ).execution_options(populate_existing=True))).scalars().all() if cooldown_ms else []
+        recent: List[Any] = []
+        if cooldown_ms:
+            from types import SimpleNamespace as _CooldownNS
+            _cutoff_iso = cutoff.isoformat()
+            _recent_by_id: Dict[str, Any] = {}
+            for _stmt in (
+                select(
+                    Job.id, Job.started_at, Job.assigned_gpu,
+                    func.json_extract(Job.provenance, "$.remote_execution_assignment").label("assign_json"),
+                ).where(
+                    Job.execution_target_id == str(target.id),
+                    Job.id != str(job.id),
+                    Job.started_at >= cutoff,
+                ),
+                select(
+                    Job.id, Job.started_at, Job.assigned_gpu,
+                    func.json_extract(Job.provenance, "$.remote_execution_assignment").label("assign_json"),
+                ).where(
+                    Job.execution_target_id == str(target.id),
+                    Job.id != str(job.id),
+                    func.json_extract(Job.provenance, literal_column("'$.remote_execution_assignment.claimed_at'")).is_not(None),
+                    func.json_extract(Job.provenance, literal_column("'$.remote_execution_assignment.claimed_at'")) >= _cutoff_iso,
+                ),
+            ):
+                for _rid, _rsa, _rag, _rassign in (await session.execute(_stmt)).all():
+                    if str(_rid) in _recent_by_id:
+                        continue
+                    _parsed_assign = json.loads(_rassign) if isinstance(_rassign, str) else (_rassign if isinstance(_rassign, dict) else {})
+                    _recent_by_id[str(_rid)] = _CooldownNS(
+                        id=_rid,
+                        started_at=_rsa,
+                        assigned_gpu=_rag,
+                        provenance={"remote_execution_assignment": _parsed_assign} if _parsed_assign else {},
+                    )
+            recent = list(_recent_by_id.values())
         last_launch: Dict[int, datetime] = {}
         for owner in {str(owner.id): owner for owner in [*recent, *claims]}.values():
             assignment = (owner.provenance or {}).get("remote_execution_assignment") or {}
@@ -4726,15 +4769,80 @@ class GPUOrchestrator:
                 or_(Job.parent_job_id.is_(None), Job.queue_status != "pending_msa")
             ]
             
-            result = await session.execute(
-                select(Job).where(
-                    and_(*base_conditions)
-                ).order_by(
-                    Job.priority.desc(),
-                    Job.created_at
-                )
+            from services.remote_execution import targets as _pending_targets_mod
+            _can_prefilter_pending = (
+                _pending_targets_mod.list_ready_targets is _pending_targets_mod._default_list_ready_targets
+                and _pending_targets_mod.get_ready_target is _pending_targets_mod._default_get_ready_target
             )
-            pending_jobs = result.scalars().all()
+            if _can_prefilter_pending:
+                _light_rows = (await session.execute(
+                    select(
+                        Job.id,
+                        Job.execution_target_id,
+                        Job.parent_job_id,
+                        Job.remote_state,
+                        Job.model_id,
+                    ).where(
+                        and_(*base_conditions)
+                    ).order_by(
+                        Job.priority.desc(),
+                        Job.created_at,
+                    )
+                )).all()
+                _has_explicit_remote = any(
+                    bool(r[1]) and not _pending_targets_mod.is_execution_target_pool(r[1])
+                    for r in _light_rows
+                )
+                _ready_target_ids: set[str] = set()
+                if _has_explicit_remote:
+                    _ready_target_ids = {
+                        str(t.id) for t in await _pending_targets_mod.list_ready_targets_compact(session)
+                    }
+                _selected_ids: list[str] = []
+                _waiting_cap_per_target: dict[str, int] = {}
+                _MAX_WAITING_HYDRATE_PER_TARGET = 32
+                for _jid, _tid, _pid, _rstate, _mid in _light_rows:
+                    if not _tid or _pid is not None or _mid == "molecular_dynamics":
+                        _selected_ids.append(str(_jid))
+                        continue
+                    _tid_str = str(_tid)
+                    if _pending_targets_mod.is_execution_target_pool(_tid_str):
+                        if _rstate in ("waiting_target", "waiting_remote_capacity"):
+                            _cnt = _waiting_cap_per_target.get(_tid_str, 0)
+                            if _cnt >= _MAX_WAITING_HYDRATE_PER_TARGET:
+                                continue
+                            _waiting_cap_per_target[_tid_str] = _cnt + 1
+                        _selected_ids.append(str(_jid))
+                        continue
+                    if _tid_str not in _ready_target_ids:
+                        if _rstate == "waiting_target":
+                            continue
+                        _selected_ids.append(str(_jid))
+                        continue
+                    if _rstate == "waiting_remote_capacity":
+                        _cnt = _waiting_cap_per_target.get(_tid_str, 0)
+                        if _cnt >= _MAX_WAITING_HYDRATE_PER_TARGET:
+                            continue
+                        _waiting_cap_per_target[_tid_str] = _cnt + 1
+                    _selected_ids.append(str(_jid))
+                if _selected_ids:
+                    _hydrated = {
+                        str(j.id): j
+                        for j in (await session.execute(select(Job).where(Job.id.in_(_selected_ids)))).scalars().all()
+                    }
+                    pending_jobs = [_hydrated[jid] for jid in _selected_ids if jid in _hydrated]
+                else:
+                    pending_jobs = []
+            else:
+                result = await session.execute(
+                    select(Job).where(
+                        and_(*base_conditions)
+                    ).order_by(
+                        Job.priority.desc(),
+                        Job.created_at
+                    )
+                )
+                pending_jobs = result.scalars().all()
 
             inherited_remote_jobs = []
             rejected_target_drift_jobs = []
@@ -4853,15 +4961,39 @@ class GPUOrchestrator:
                     nonlocal pool_claim_counts, remote_active_job_counts
                     if pool_claim_counts is not None and remote_active_job_counts is not None:
                         return
-                    existing_claims = (await session.execute(
-                        select(Job.execution_target_id, Job.assigned_gpus, Job.assigned_gpu, Job.provenance).where(
+                    from database import ExecutionTarget as _ExecTarget
+                    from services.remote_execution.claims import shared_claim_clause as _shared_claim_clause
+                    shared_rows = (await session.execute(
+                        select(Job.id, Job.execution_target_id, Job.assigned_gpus, Job.assigned_gpu, Job.provenance).where(
                             Job.execution_target_id.is_not(None),
-                            outstanding_claim_clause(),
+                            _shared_claim_clause(),
                         )
                     )).all()
+                    legacy_pairs = (await session.execute(
+                        select(_ExecTarget.id, _ExecTarget.leased_job_id).where(
+                            _ExecTarget.leased_job_id.is_not(None)
+                        )
+                    )).all()
+                    claims_by_id = {str(r[0]): r for r in shared_rows}
+                    missing_legacy_ids = [
+                        str(leased_jid)
+                        for _tid, leased_jid in legacy_pairs
+                        if leased_jid and str(leased_jid) not in claims_by_id
+                    ]
+                    if missing_legacy_ids:
+                        legacy_rows = (await session.execute(
+                            select(Job.id, Job.execution_target_id, Job.assigned_gpus, Job.assigned_gpu, Job.provenance).where(
+                                Job.id.in_(missing_legacy_ids),
+                                Job.execution_target_id.is_not(None),
+                            )
+                        )).all()
+                        legacy_tid_by_jid = {str(ljid): str(tid) for tid, ljid in legacy_pairs if ljid}
+                        for row in legacy_rows:
+                            if str(row[1]) == legacy_tid_by_jid.get(str(row[0])):
+                                claims_by_id[str(row[0])] = row
                     pool_claim_counts = {}
                     remote_active_job_counts = {}
-                    for claimed_tid, c_gpus, c_gpu, c_prov in existing_claims:
+                    for _cid, claimed_tid, c_gpus, c_gpu, c_prov in claims_by_id.values():
                         key = str(claimed_tid)
                         used_ids = resolve_assigned_gpu_ids({"assigned_gpus": c_gpus, "assigned_gpu": c_gpu, "provenance": c_prov})
                         pool_claim_counts[key] = pool_claim_counts.get(key, 0) + max(1, len(used_ids))
@@ -5575,7 +5707,16 @@ class GPUOrchestrator:
             backoff_map.pop(remote_id, None)
         except Exception as exc:
             msg = str(exc)
-            if "Remote SSH connection or authentication failed" in msg or "FOREIGN KEY constraint failed" in msg:
+            _TRANSIENT_RECONCILE_BACKOFF_TOKENS = (
+                "Remote SSH connection or authentication failed",
+                "FOREIGN KEY constraint failed",
+                "Remote attempt staging is not ready for restart recovery",
+                "Colab runtime is no longer assigned",
+                "Colab SSH ControlMaster failed to establish",
+                "absent from the owned-runtime inventory",
+                "Execution target is not active",
+            )
+            if any(tok in msg for tok in _TRANSIENT_RECONCILE_BACKOFF_TOKENS):
                 backoff_map[remote_id] = time.monotonic() + 60.0
             logger.warning("[REMOTE COMPLETION] Job %s remains pending reconciliation: %s", remote_id, exc)
 
@@ -5591,7 +5732,7 @@ class GPUOrchestrator:
         import subprocess
         
         try:
-            from sqlalchemy import and_, func, or_, select
+            from sqlalchemy import and_, func, literal_column, or_, select
             from database import Job, Design
             from services.nextflow import maybe_trigger_mutation_seed_refinement
             from services.binder_round import recover_rounds
@@ -5613,10 +5754,10 @@ class GPUOrchestrator:
                 # params test reject rows before the large provenance column is read on every cycle.
                 pending_batches = select(Job.batch_id).where(
                     Job.batch_id.is_not(None),
-                    Job.params["mutation_seed_refinement_trigger"].as_string().is_not(None),
-                    func.coalesce(Job.params["_mutation_seed_refinement_triggered"].as_boolean(), False).is_(False),
+                    func.json_extract(Job.params, literal_column("'$.mutation_seed_refinement_trigger'")).is_not(None),
+                    func.coalesce(func.json_extract(Job.params, literal_column("'$._mutation_seed_refinement_triggered'")), 0) == 0,
                     (Job.job_phase == 'msa_generation') |
-                    Job.provenance['mutation_seed_expansion'].as_string().is_not(None),
+                    func.json_extract(Job.provenance, literal_column("'$.mutation_seed_expansion'")).is_not(None),
                 )
                 representatives = await recovery_session.execute(select(func.min(Job.id)).where(
                     Job.batch_id.in_(pending_batches),
@@ -5634,71 +5775,101 @@ class GPUOrchestrator:
                 # Existing-attempt reconciliation alone may release these leases.
                 from database import ExecutionTarget
                 from services.remote_execution.claims import shared_claim_clause
-                # Split each remote-owner predicate into its own UNION branch so
-                # SQLite resolves every branch via its narrow partial index instead
-                # of scanning hundreds of MB of historical jobs.provenance every 3s.
+                # Execute each narrow indexed branch independently (never SQL UNION,
+                # which causes SQLite MERGE to full-scan sqlite_autoindex_jobs_1)
+                # and skip full Job ORM hydration for remote jobs.
                 active_target_exists = select(ExecutionTarget.id).where(
                     ExecutionTarget.id == Job.execution_target_id,
                     ExecutionTarget.active.is_(True),
                     ExecutionTarget.state != "inactive",
                 ).correlate(Job).exists()
-                by_queue_status = select(Job.id).where(Job.queue_status.in_(("running", "cancelling", "preparing")))
-                by_review_gate = select(Job.id).where(
-                    Job.status == "awaiting_input", Job.awaiting_input.is_(True),
-                    Job.queue_status != "cancelling",
-                    Job.awaiting_payload["component_checkpoint"].as_string().is_not(None),
-                    or_(Job.execution_target_id.is_(None), active_target_exists),
-                )
-                by_remote_shared_claim = select(Job.id).where(
-                    Job.execution_target_id.is_not(None),
-                    shared_claim_clause(),
-                )
-                by_remote_legacy_lease = select(Job.id).where(
-                    Job.execution_target_id.is_not(None),
-                    select(ExecutionTarget.id).where(
-                        ExecutionTarget.id == Job.execution_target_id,
-                        ExecutionTarget.leased_job_id == Job.id,
-                    ).correlate(Job).exists(),
-                )
-                by_remote_perm_delete = select(Job.id).where(
-                    Job.execution_target_id.is_not(None),
-                    func.json_extract(Job.params, "$.permanent_delete_cleanup") == 1,
-                )
-                by_remote_returning = select(Job.id).where(
-                    Job.execution_target_id.is_not(None),
-                    Job.status != "cancelled",
-                    or_(
-                        Job.remote_state == "returning",
-                        and_(
-                            Job.remote_state == "results_available",
-                            func.json_extract(Job.params, "$.remote_result_policy") == "automatic",
-                            active_target_exists,
-                        ),
-                    ),
-                )
-                by_remote_diag_returning = select(Job.id).where(
-                    Job.execution_target_id.is_not(None),
-                    Job.status.in_(("failed", "cancelled")),
-                    func.json_extract(Job.provenance, "$.remote_diagnostics.state") == "returning",
-                )
-                result = await session.execute(
-                    select(Job).where(
-                        Job.id.in_(
-                            by_queue_status.union(
-                                by_remote_shared_claim,
-                                by_remote_legacy_lease,
-                                by_remote_perm_delete,
-                                by_remote_returning,
-                                by_remote_diag_returning,
-                                by_review_gate,
-                            )
-                        )
-                    )
-                )
-                running_jobs = result.scalars().all()
+                remote_id_set: set[str] = set()
+                local_id_set: set[str] = set()
 
-                remote_ids = [str(job.id) for job in running_jobs if job.execution_target_id]
-                running_jobs = [job for job in running_jobs if not job.execution_target_id]
+                for _jid, _tid in (await session.execute(
+                    select(Job.id, Job.execution_target_id).where(
+                        Job.queue_status.in_(("running", "cancelling", "preparing"))
+                    )
+                )).all():
+                    (remote_id_set if _tid else local_id_set).add(str(_jid))
+
+                for _jid, _tid in (await session.execute(
+                    select(Job.id, Job.execution_target_id).where(
+                        Job.status == "awaiting_input",
+                        Job.awaiting_input.is_(True),
+                        Job.queue_status != "cancelling",
+                        func.json_extract(Job.awaiting_payload, "$.component_checkpoint").is_not(None),
+                        or_(Job.execution_target_id.is_(None), active_target_exists),
+                    )
+                )).all():
+                    (remote_id_set if _tid else local_id_set).add(str(_jid))
+
+                for _jid in (await session.scalars(
+                    select(Job.id).where(
+                        Job.execution_target_id.is_not(None),
+                        shared_claim_clause(),
+                    )
+                )).all():
+                    remote_id_set.add(str(_jid))
+
+                # Inverted legacy-lease lookup via ix_execution_targets_leased_job_id
+                _legacy_pairs = (await session.execute(
+                    select(ExecutionTarget.id, ExecutionTarget.leased_job_id).where(
+                        ExecutionTarget.leased_job_id.is_not(None)
+                    )
+                )).all()
+                if _legacy_pairs:
+                    _legacy_jids = [str(ljid) for _tid, ljid in _legacy_pairs if ljid]
+                    _legacy_tid_by_jid = {str(ljid): str(tid) for tid, ljid in _legacy_pairs if ljid}
+                    for _jid, _tid in (await session.execute(
+                        select(Job.id, Job.execution_target_id).where(
+                            Job.id.in_(_legacy_jids),
+                            Job.execution_target_id.is_not(None),
+                        )
+                    )).all():
+                        if str(_tid) == _legacy_tid_by_jid.get(str(_jid)):
+                            remote_id_set.add(str(_jid))
+
+                for _jid in (await session.scalars(
+                    select(Job.id).where(
+                        Job.execution_target_id.is_not(None),
+                        func.json_extract(Job.params, literal_column("'$.permanent_delete_cleanup'")) == literal_column("1"),
+                    )
+                )).all():
+                    remote_id_set.add(str(_jid))
+
+                for _jid in (await session.scalars(
+                    select(Job.id).where(
+                        Job.execution_target_id.is_not(None),
+                        Job.remote_state.in_((literal_column("'results_available'"), literal_column("'returning'"))),
+                        Job.status != "cancelled",
+                        or_(
+                            Job.remote_state == "returning",
+                            and_(
+                                Job.remote_state == "results_available",
+                                func.json_extract(Job.params, "$.remote_result_policy") == "automatic",
+                                active_target_exists,
+                            ),
+                        ),
+                    )
+                )).all():
+                    remote_id_set.add(str(_jid))
+
+                for _jid in (await session.scalars(
+                    select(Job.id).where(
+                        Job.execution_target_id.is_not(None),
+                        Job.status.in_((literal_column("'failed'"), literal_column("'cancelled'"))),
+                        func.json_extract(Job.provenance, literal_column("'$.remote_diagnostics.state'")) == literal_column("'returning'"),
+                    )
+                )).all():
+                    remote_id_set.add(str(_jid))
+
+                remote_ids = sorted(remote_id_set)
+                running_jobs = (
+                    list((await session.execute(select(Job).where(Job.id.in_(local_id_set)))).scalars().all())
+                    if local_id_set
+                    else []
+                )
                 backoff_map = getattr(self, "_remote_reconcile_backoff", None)
                 now_reconcile = time.monotonic()
                 for remote_id in remote_ids:
