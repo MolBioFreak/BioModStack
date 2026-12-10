@@ -86,6 +86,18 @@ async def ensure_experiment_perf_indexes(engine=None) -> None:
     async with target_engine.begin() as conn:
         for stmt in _EXPERIMENT_PERF_INDEX_STATEMENTS:
             await conn.execute(text(stmt))
+        stat_tbl = (await conn.execute(text(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'"
+        ))).scalar_one_or_none()
+        needs_analyze = stat_tbl is None
+        if not needs_analyze:
+            has_perf_stat = (await conn.execute(text(
+                "SELECT 1 FROM sqlite_stat1 WHERE idx='ix_perf_run_attempts_late_output' LIMIT 1"
+            ))).scalar_one_or_none()
+            needs_analyze = has_perf_stat is None
+        if needs_analyze:
+            await conn.execute(text("PRAGMA analysis_limit=400"))
+            await conn.execute(text("ANALYZE"))
 
 
 async def init_experiment_db() -> None:

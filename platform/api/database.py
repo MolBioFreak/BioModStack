@@ -2405,6 +2405,8 @@ async def _ensure_remote_hotpath_indexes(conn):
          "ON jobs (queue_status, paused, priority DESC, created_at)"),
         ("CREATE INDEX IF NOT EXISTS ix_jobs_status_awaiting "
          "ON jobs (status, awaiting_input)"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_awaiting_true "
+         "ON jobs (id) WHERE awaiting_input = 1"),
         ("CREATE INDEX IF NOT EXISTS ix_jobs_mutation_seed_pending "
          "ON jobs (batch_id) "
          "WHERE batch_id IS NOT NULL "
@@ -2433,6 +2435,23 @@ async def _ensure_remote_hotpath_indexes(conn):
     )
     for stmt in statements:
         await conn.execute(text(stmt))
+    # Populate sqlite_stat1 so SQLite picks tiny partial indexes (e.g.
+    # ix_jobs_active_remote_claim) over broader indexes on the same leading column.
+    stat_tbl = (await conn.execute(text(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'"
+    ))).scalar_one_or_none()
+    needs_analyze = stat_tbl is None
+    if not needs_analyze:
+        has_claim_stat = (await conn.execute(text(
+            "SELECT 1 FROM sqlite_stat1 WHERE idx='ix_jobs_active_remote_claim' LIMIT 1"
+        ))).scalar_one_or_none()
+        has_started_stat = (await conn.execute(text(
+            "SELECT 1 FROM sqlite_stat1 WHERE idx='ix_jobs_target_started_at' LIMIT 1"
+        ))).scalar_one_or_none()
+        needs_analyze = (has_claim_stat is None or has_started_stat is None)
+    if needs_analyze:
+        await conn.execute(text("PRAGMA analysis_limit=400"))
+        await conn.execute(text("ANALYZE"))
 
 
 async def _ensure_sqlite_indexes(conn):

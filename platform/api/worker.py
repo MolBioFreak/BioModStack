@@ -480,7 +480,7 @@ async def run_launch_context_recovery_once(
         active_groups = list(
             (
                 await experiment_session.execute(
-                    select(ExperimentRunGroup.workspace_id, ExperimentRunGroup.resource_id)
+                    select(ExperimentRunGroup.workspace_id, ExperimentRunGroup.resource_id, ExperimentRunGroup.generation)
                     .where(
                         ExperimentRunGroup.state.in_(
                             ("dispatch_pending", "partially_dispatched", "dispatched", "queued", "running")
@@ -497,7 +497,7 @@ async def run_launch_context_recovery_once(
         late_output_groups = list(
             (
                 await experiment_session.execute(
-                    select(ExperimentRunGroup.workspace_id, ExperimentRunGroup.resource_id)
+                    select(ExperimentRunGroup.workspace_id, ExperimentRunGroup.resource_id, ExperimentRunGroup.generation)
                     .distinct()
                     .join(
                         ExperimentWorkflowRun,
@@ -524,21 +524,22 @@ async def run_launch_context_recovery_once(
                 )
             ).all()
         )
-    active_group_ids = {rg_id for _, rg_id in active_groups}
-    groups_to_reconcile = list(dict.fromkeys([*active_groups, *late_output_groups]))
+    active_group_ids = {rg_id for _, rg_id, _ in active_groups}
+    seen_rg_ids: set[str] = set()
+    groups_to_reconcile: list[tuple[str, str, int | None]] = []
+    for ws_id, rg_id, rg_gen in [*active_groups, *late_output_groups]:
+        if rg_id in seen_rg_ids:
+            continue
+        seen_rg_ids.add(rg_id)
+        groups_to_reconcile.append((ws_id, rg_id, rg_gen))
     now_mono = time.monotonic()
-    for workspace_id, run_group_id in groups_to_reconcile:
+    for workspace_id, run_group_id, before_gen in groups_to_reconcile:
+        if _cooldown is not None:
+            entry = _cooldown.get(run_group_id)
+            if entry is not None and entry[0] == before_gen and entry[1] > now_mono:
+                continue
         is_active = run_group_id in active_group_ids
         async with experiment_session_factory() as experiment_session:
-            before_gen = await experiment_session.scalar(
-                select(ExperimentRunGroup.generation).where(
-                    ExperimentRunGroup.resource_id == run_group_id
-                )
-            )
-            if _cooldown is not None:
-                entry = _cooldown.get(run_group_id)
-                if entry is not None and entry[0] == before_gen and entry[1] > now_mono:
-                    continue
             async with async_session() as core_session:
                 try:
                     updated_group = await reconcile_run_group(
