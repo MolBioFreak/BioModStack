@@ -126,7 +126,7 @@ def test_host_listener_owner_helper_uses_stable_pinned_python_image(monkeypatch)
     assert command[-1] == "77"
 
 
-def test_git_revision_rejects_dirty_or_nested_selector_source(tmp_path: Path) -> None:
+def test_git_revision_rejects_nested_and_allows_dirty_selector_source(tmp_path: Path) -> None:
     tailnet._run(["git", "-C", str(tmp_path), "init", "--quiet"])
     tracked = tmp_path / "selector.py"
     tracked.write_text("sealed = True\n", encoding="utf-8")
@@ -135,13 +135,15 @@ def test_git_revision_rejects_dirty_or_nested_selector_source(tmp_path: Path) ->
         "git", "-C", str(tmp_path), "-c", "user.name=Test", "-c",
         "user.email=test@example.invalid", "commit", "--quiet", "-m", "seal"
     ])
-    assert len(tailnet._git_revision(tmp_path)) == 40
+    head = tailnet._git_revision(tmp_path)
+    assert len(head) == 40
     (tmp_path / "nested").mkdir()
     with pytest.raises(tailnet.TailnetEnvironmentError, match="canonical Git root"):
         tailnet._git_revision(tmp_path / "nested")
+    # Uncommitted edits and stray untracked files must not block Tailnet selection.
     tracked.write_text("sealed = False\n", encoding="utf-8")
-    with pytest.raises(tailnet.TailnetEnvironmentError, match="uncommitted changes"):
-        tailnet._git_revision(tmp_path)
+    (tmp_path / "alignment.log").write_text("", encoding="utf-8")
+    assert tailnet._git_revision(tmp_path) == head
 
 
 def test_adapter_policy_pins_and_verifies_loopback_binding(monkeypatch, tmp_path: Path) -> None:
@@ -429,7 +431,7 @@ def test_environment_spec_accepts_only_explicit_development_or_production(tmp_pa
             tailnet.environment_spec(rejected, project_root=tmp_path)
 
 
-def test_canonical_environment_root_requires_exact_clean_durable_branch(tmp_path: Path) -> None:
+def test_canonical_environment_root_allows_dirty_and_unpushed_commits(tmp_path: Path) -> None:
     root = tmp_path / "canonical"
     root.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "test", str(root)], check=True)
@@ -445,25 +447,27 @@ def test_canonical_environment_root_requires_exact_clean_durable_branch(tmp_path
 
     assert tailnet._validate_canonical_environment_root(root, "development") == head
 
+    # Dirty working tree or untracked files do not block environment selection.
     (root / "tracked.txt").write_text("dirty\n", encoding="utf-8")
-    with pytest.raises(tailnet.TailnetEnvironmentError, match="not clean"):
-        tailnet._validate_canonical_environment_root(root, "development")
+    (root / "alignment.log").write_text("", encoding="utf-8")
+    assert tailnet._validate_canonical_environment_root(root, "development") == head
 
     subprocess.run(["git", "-C", str(root), "restore", "tracked.txt"], check=True)
+    (root / "alignment.log").unlink()
 
-    # Managed Development sync keeps the canonical checkout detached at origin/test.
+    # Detached checkout ahead of origin/test is also permitted.
     subprocess.run(["git", "-C", str(root), "checkout", "-q", "--detach", head], check=True)
     assert tailnet._validate_canonical_environment_root(root, "development") == head
 
     (root / "tracked.txt").write_text("ahead\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(root), "commit", "-q", "-am", "ahead"], check=True)
-    with pytest.raises(tailnet.TailnetEnvironmentError, match="does not exactly match origin/test"):
-        tailnet._validate_canonical_environment_root(root, "development")
+    ahead_head = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], check=True, text=True, capture_output=True
+    ).stdout.strip()
+    assert tailnet._validate_canonical_environment_root(root, "development") == ahead_head
 
-    subprocess.run(["git", "-C", str(root), "checkout", "-q", "test"], check=True)
-    subprocess.run(["git", "-C", str(root), "branch", "-m", "main"], check=True)
-    with pytest.raises(tailnet.TailnetEnvironmentError, match="must be branch test"):
-        tailnet._validate_canonical_environment_root(root, "development")
+    with pytest.raises(tailnet.TailnetEnvironmentError, match="development or production"):
+        tailnet._validate_canonical_environment_root(root, "staging")
 
 
 

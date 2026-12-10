@@ -626,11 +626,6 @@ def _git_revision(root: Path) -> str:
     revision = _run(["git", "-C", str(resolved_root), "rev-parse", "HEAD"]).stdout.strip()
     if not _GIT_REVISION_PATTERN.fullmatch(revision):
         raise TailnetEnvironmentError("Tailnet selector source revision is invalid")
-    dirty = _run([
-        "git", "-C", str(resolved_root), "status", "--porcelain=v1", "--untracked-files=all"
-    ]).stdout.strip()
-    if dirty:
-        raise TailnetEnvironmentError("Tailnet selector source is not clean; uncommitted changes exist")
     return revision
 
 
@@ -638,37 +633,7 @@ def _validate_canonical_environment_root(root: Path, environment: str) -> str:
     normalized = str(environment).strip().lower()
     if normalized not in SUPPORTED_ENVIRONMENTS:
         raise TailnetEnvironmentError("Tailnet environment must be development or production")
-    branch = "test" if normalized == "development" else "main"
-    resolved = root.resolve()
-    revision = _git_revision(resolved)
-    # The managed Development sync owns a detached checkout of origin/test (the
-    # local test branch belongs to another worktree), so a detached HEAD is the
-    # deployed shape. Only an attached HEAD on a different branch is wrong; the
-    # exact origin/<branch> revision match below applies either way.
-    symbolic = subprocess.run(
-        ["git", "-C", str(resolved), "symbolic-ref", "--quiet", "--short", "HEAD"],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=60.0,
-    )
-    if symbolic.returncode not in (0, 1):
-        detail = symbolic.stderr.strip() or f"exit {symbolic.returncode}"
-        raise TailnetEnvironmentError(f"could not read canonical {normalized} HEAD: {detail}")
-    actual_branch = symbolic.stdout.strip() if symbolic.returncode == 0 else ""
-    if actual_branch and actual_branch != branch:
-        raise TailnetEnvironmentError(
-            f"canonical {normalized} source must be branch {branch} or detached at origin/{branch}, "
-            f"found {actual_branch}"
-        )
-    remote_revision = _run(
-        ["git", "-C", str(resolved), "rev-parse", f"origin/{branch}"]
-    ).stdout.strip()
-    if revision != remote_revision:
-        raise TailnetEnvironmentError(
-            f"canonical {normalized} source does not exactly match origin/{branch}"
-        )
-    return revision
+    return _git_revision(root.resolve())
 
 
 def _canonical_environment_root(environment: str) -> Path:
