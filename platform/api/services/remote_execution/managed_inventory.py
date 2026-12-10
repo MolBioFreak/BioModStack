@@ -129,15 +129,141 @@ def endpoint_digest(target):
         target.remote_root, target.host_key_sha256)).encode()).hexdigest()
 
 
+def compact_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Persist full manifest bytes in content-addressed storage; keep compact ref in SQLite."""
+    if not isinstance(manifest, dict):
+        return manifest
+    if 'artifacts' not in manifest:
+        return dict(manifest)
+    from . import manifest_store
+    artifacts = manifest.get('artifacts') or []
+    digest = release_digest(manifest)
+    stored_sha, _ = manifest_store.put_json(manifest)
+    compact: dict[str, Any] = {
+        'schema': 'bms.compact-manifest-ref.v1',
+        'selection': manifest.get('selection'),
+        'source_revision': manifest.get('source_revision'),
+        'source_tree': manifest.get('source_tree'),
+        'release_sha256': digest,
+        'manifest_sha256': stored_sha,
+        'artifact_count': len(artifacts),
+        'total_bytes': sum(int(r.get('size_bytes') or 0) for r in artifacts if isinstance(r, dict)),
+    }
+    if 'critical' in manifest:
+        compact['critical'] = manifest['critical']
+    return compact
+
+
+def hydrate_manifest(raw: Any) -> dict[str, Any] | None:
+    """Load a manifest from inline legacy JSON or content-addressed disk store."""
+    if not isinstance(raw, dict):
+        return None
+    if 'artifacts' in raw:
+        return raw
+    digest = raw.get('manifest_sha256')
+    if not isinstance(digest, str):
+        return None
+    from . import manifest_store
+    loaded = manifest_store.get_json(digest)
+    if not isinstance(loaded, dict) or 'artifacts' not in loaded:
+        return None
+    return loaded
+
+
+def compact_release_capability(release: ManagedRelease | dict[str, Any]) -> dict[str, Any]:
+    """Store critical_runtime capability summary without inlining multi-thousand-file rosters."""
+    raw = release.model_dump(mode='json') if hasattr(release, 'model_dump') else dict(release)
+    artifacts = raw.pop('artifacts', None)
+    if isinstance(artifacts, list):
+        from . import manifest_store
+        digest, _ = manifest_store.put_json(artifacts)
+        raw['artifact_count'] = len(artifacts)
+        raw['artifacts_sha256'] = digest
+    return raw
+
+
+def _release_witness_artifacts(release_dict: dict[str, Any], raw_artifacts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Extract only the handful of witness entries required by project_native_readiness."""
+    selection = release_dict.get('selection') or {}
+    prefixes: list[str] = ['containers/rfantibody.sif']
+    if selection.get('kind') == 'model' and selection.get('model_id'):
+        from model_registry import model_runtime_dependencies
+        try:
+            for dep in model_runtime_dependencies(selection['model_id']):
+                prefix = (
+                    'containers/' if dep.kind == 'image'
+                    else 'data/' if dep.kind == 'runtime_data'
+                    else 'weights/'
+                ) + dep.relative_path
+                if prefix not in prefixes:
+                    prefixes.append(prefix)
+        except ValueError:
+            pass
+    witnesses: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for prefix in prefixes:
+        is_weight = prefix.startswith('weights/')
+        is_rf = prefix == 'containers/rfantibody.sif'
+        best = None
+        for row in raw_artifacts:
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get('name') or '')
+            matched = (name == prefix) or (is_weight and name.startswith(prefix + '/'))
+            if not matched:
+                continue
+            if not is_rf and row.get('state') != 'verified':
+                continue
+            if best is None or (row.get('state') == 'verified' and best.get('state') != 'verified'):
+                best = row
+                if best.get('state') == 'verified':
+                    break
+        if best is not None:
+            key = (best.get('name'), best.get('sha256'), best.get('size_bytes'), best.get('state'))
+            if key not in seen:
+                seen.add(key)
+                witnesses.append(dict(best))
+    return witnesses
+
+
+def compact_managed_inventory_payload(manifests: list[dict[str, Any]], observation: ManagedInventory | dict[str, Any], endpoint_sha256: str) -> dict[str, Any]:
+    """Build compact SQLite managed_inventory payload backed by content-addressed disk rosters."""
+    from . import manifest_store
+    obs_dict = observation.model_dump(mode='json') if hasattr(observation, 'model_dump') else dict(observation)
+    compact_releases = []
+    for rel in obs_dict.get('releases', []):
+        rel_copy = dict(rel)
+        raw_artifacts = rel_copy.pop('artifacts', None)
+        if isinstance(raw_artifacts, list):
+            artifacts_sha, _ = manifest_store.put_json(raw_artifacts)
+            rel_copy['artifact_count'] = len(raw_artifacts)
+            rel_copy['artifacts_sha256'] = artifacts_sha
+            rel_copy['artifact_witnesses'] = _release_witness_artifacts(rel_copy, raw_artifacts)
+        compact_releases.append(rel_copy)
+    obs_dict['releases'] = compact_releases
+    return dict(
+        manifests=[compact_manifest(m) for m in manifests],
+        observation=obs_dict,
+        endpoint_sha256=endpoint_sha256,
+    )
+
+
 def saved_manifests(target):
     """Existing endpoint-bound manifests, including the attached critical release."""
     metadata = target.provider_metadata or {}
     endpoint = endpoint_digest(target)
     previous = metadata.get('managed_inventory') or {}
-    manifests = list(previous.get('manifests', [])) if previous.get('endpoint_sha256') == endpoint else []
-    critical = metadata.get('critical_runtime_manifest')
-    if critical and metadata.get('critical_runtime_endpoint_sha256') == endpoint:
-        manifests = [m for m in manifests if m['selection'] != critical['selection']] + [critical]
+    raw_manifests = list(previous.get('manifests', [])) if previous.get('endpoint_sha256') == endpoint else []
+    manifests = []
+    for item in raw_manifests:
+        hydrated = hydrate_manifest(item)
+        if hydrated is not None:
+            manifests.append(hydrated)
+    critical_raw = metadata.get('critical_runtime_manifest')
+    if critical_raw and metadata.get('critical_runtime_endpoint_sha256') == endpoint:
+        critical = hydrate_manifest(critical_raw)
+        if critical is not None:
+            manifests = [m for m in manifests if m['selection'] != critical['selection']] + [critical]
     return manifests
 
 
@@ -425,44 +551,53 @@ async def read_inventory_summary(session, target_id, *, header=None):
             and not failed and str(observed_boot) == boot)
         params = _observation_parameters(target_id, header)
         rows = (await session.execute(text("""
-            SELECT json_remove(r.value, '$.artifacts', '$.image_reference'),
-                   json_array_length(r.value, '$.artifacts'), r.key
+            SELECT json_remove(r.value, '$.artifacts', '$.image_reference',
+                               '$.artifact_count', '$.artifacts_sha256', '$.artifact_witnesses'),
+                   coalesce(json_extract(r.value, '$.artifact_count'),
+                            json_array_length(r.value, '$.artifacts'), 0),
+                   json_extract(r.value, '$.artifact_witnesses'),
+                   r.key
         """ + _SAVED_RELEASES + ' ORDER BY CAST(r.key AS INTEGER)'), params)).all()
         releases = []
-        for payload, count, index in rows:
+        for payload, count, witnesses_raw, index in rows:
             value = json.loads(payload)
             native = value.pop('native_readiness', None)
-            release = ManagedReleaseSummary.model_validate(dict(value, artifact_count=count))
-            # Only a dependency witness per required prefix and the RFantibody
-            # image is needed for the existing native projection, never all names.
-            prefixes = []
-            if release.selection.kind == 'model':
-                from model_registry import model_runtime_dependencies
-                try:
-                    prefixes = [
-                        (
-                            'containers/' if d.kind == 'image'
-                            else 'data/' if d.kind == 'runtime_data'
-                            else 'weights/'
-                        ) + d.relative_path
-                        for d in model_runtime_dependencies(release.selection.model_id)
-                    ]
-                except ValueError:
-                    pass
+            release = ManagedReleaseSummary.model_validate(dict(value, artifact_count=int(count or 0)))
             witnesses = []
-            for prefix in dict.fromkeys(['containers/rfantibody.sif', *prefixes]):
-                witness = (await session.execute(text("""
-                    SELECT (SELECT a.value FROM json_each(r.value, '$.artifacts') a
-                        WHERE (json_extract(a.value, '$.name') = :prefix OR
-                            (:weight = 1 AND substr(json_extract(a.value, '$.name'), 1,
-                                length(:prefix) + 1) = :prefix || '/'))
-                          AND (:rf = 1 OR json_extract(a.value, '$.state') = 'verified')
-                        ORDER BY (json_extract(a.value, '$.state') = 'verified') DESC LIMIT 1)
-                """ + _SAVED_RELEASES + ' AND r.key = :release_index'),
-                    params | dict(release_index=index, prefix=prefix, weight=prefix.startswith('weights/'),
-                                  rf=prefix == 'containers/rfantibody.sif'))).scalar()
-                if witness:
-                    witnesses.append(ManagedArtifact.model_validate_json(witness))
+            if witnesses_raw is not None:
+                parsed_witnesses = json.loads(witnesses_raw) if isinstance(witnesses_raw, str) else witnesses_raw
+                if isinstance(parsed_witnesses, list):
+                    witnesses = [ManagedArtifact.model_validate(item) for item in parsed_witnesses]
+            else:
+                # Legacy inline row: query only a dependency witness per required prefix
+                # and the RFantibody image, never all names.
+                prefixes = []
+                if release.selection.kind == 'model':
+                    from model_registry import model_runtime_dependencies
+                    try:
+                        prefixes = [
+                            (
+                                'containers/' if d.kind == 'image'
+                                else 'data/' if d.kind == 'runtime_data'
+                                else 'weights/'
+                            ) + d.relative_path
+                            for d in model_runtime_dependencies(release.selection.model_id)
+                        ]
+                    except ValueError:
+                        pass
+                for prefix in dict.fromkeys(['containers/rfantibody.sif', *prefixes]):
+                    witness = (await session.execute(text("""
+                        SELECT (SELECT a.value FROM json_each(r.value, '$.artifacts') a
+                            WHERE (json_extract(a.value, '$.name') = :prefix OR
+                                (:weight = 1 AND substr(json_extract(a.value, '$.name'), 1,
+                                    length(:prefix) + 1) = :prefix || '/'))
+                              AND (:rf = 1 OR json_extract(a.value, '$.state') = 'verified')
+                            ORDER BY (json_extract(a.value, '$.state') = 'verified') DESC LIMIT 1)
+                    """ + _SAVED_RELEASES + ' AND r.key = :release_index'),
+                        params | dict(release_index=index, prefix=prefix, weight=prefix.startswith('weights/'),
+                                      rf=prefix == 'containers/rfantibody.sif'))).scalar()
+                    if witness:
+                        witnesses.append(ManagedArtifact.model_validate_json(witness))
             stub = ManagedRelease.model_construct(**{key: getattr(release, key) for key in
                 ('selection', 'critical', 'release_sha256', 'source_revision', 'source_tree', 'state')},
                 artifacts=witnesses, native_readiness=None)
@@ -498,22 +633,43 @@ async def read_inventory_artifacts(session, target_id, observation_id, release_s
     if not summary or summary.observation_id != observation_id or release is None:
         raise ExecutionTargetError('Saved inventory observation or release changed; reload saved observation')
     params = _observation_parameters(target_id, header) | dict(release_sha256=release_sha256, offset=offset, limit=limit)
-    rows = (await session.execute(text('''
-        SELECT a.value FROM execution_targets t,
-            json_each(t.provider_metadata, '$.managed_inventory.observation.releases') r,
-            json_each(r.value, '$.artifacts') a
+    artifacts_sha = (await session.execute(text('''
+        SELECT json_extract(r.value, '$.artifacts_sha256') FROM execution_targets t,
+            json_each(t.provider_metadata, '$.managed_inventory.observation.releases') r
         WHERE t.id = :target_id
           AND json_extract(t.provider_metadata, '$.managed_inventory.observation.observed_at') = :observed_at
           AND json_extract(t.provider_metadata, '$.managed_inventory.observation.boot_id') = :boot_id
           AND json_extract(t.provider_metadata, '$.managed_inventory.endpoint_sha256') = :endpoint
           AND json_extract(r.value, '$.release_sha256') = :release_sha256
-        ORDER BY CAST(a.key AS INTEGER) LIMIT :limit OFFSET :offset
-    '''), params)).scalars().all()
+        LIMIT 1
+    '''), params)).scalar_one_or_none()
+    if isinstance(artifacts_sha, str) and artifacts_sha:
+        from . import manifest_store
+        try:
+            all_artifacts = manifest_store.get_json(artifacts_sha)
+        except ValueError as exc:
+            raise ExecutionTargetError('Saved inventory artifact manifest is invalid; refresh inventory') from exc
+        if not isinstance(all_artifacts, list):
+            raise ExecutionTargetError('Saved inventory artifacts unavailable; refresh inventory')
+        page_items = [ManagedArtifact.model_validate(item) for item in all_artifacts[offset:offset + limit]]
+    else:
+        rows = (await session.execute(text('''
+            SELECT a.value FROM execution_targets t,
+                json_each(t.provider_metadata, '$.managed_inventory.observation.releases') r,
+                json_each(r.value, '$.artifacts') a
+            WHERE t.id = :target_id
+              AND json_extract(t.provider_metadata, '$.managed_inventory.observation.observed_at') = :observed_at
+              AND json_extract(t.provider_metadata, '$.managed_inventory.observation.boot_id') = :boot_id
+              AND json_extract(t.provider_metadata, '$.managed_inventory.endpoint_sha256') = :endpoint
+              AND json_extract(r.value, '$.release_sha256') = :release_sha256
+            ORDER BY CAST(a.key AS INTEGER) LIMIT :limit OFFSET :offset
+        '''), params)).scalars().all()
+        page_items = [ManagedArtifact.model_validate_json(row) for row in rows]
     if _observation_parameters(target_id, await _saved_header(session, target_id)) != _observation_parameters(target_id, header):
         raise ExecutionTargetError('Saved inventory observation changed; reload saved observation')
     return ManagedInventoryArtifactPage(observation_id=observation_id, release_sha256=release_sha256,
         offset=offset, limit=limit, total=release.artifact_count,
-        artifacts=[ManagedArtifact.model_validate_json(row) for row in rows])
+        artifacts=page_items)
 
 
 def project_inventory(target):
@@ -525,16 +681,34 @@ def project_inventory(target):
     try:
         # Native readiness is an optional derived section. Malformed/old native
         # telemetry must not hide otherwise valid immutable asset inventory.
+        from . import manifest_store
         payload = dict(raw['observation'])
         native = [r.get('native_readiness') for r in payload['releases']]
-        payload['releases'] = [dict(r, native_readiness=None) for r in payload['releases']]
+        hydrated_releases = []
+        for r in payload['releases']:
+            rel = dict(r, native_readiness=None)
+            if 'artifacts' not in rel and isinstance(rel.get('artifacts_sha256'), str):
+                loaded_artifacts = manifest_store.get_json(rel['artifacts_sha256'])
+                if not isinstance(loaded_artifacts, list):
+                    return None
+                rel['artifacts'] = loaded_artifacts
+            for compact_key in ('artifact_count', 'artifacts_sha256', 'artifact_witnesses'):
+                rel.pop(compact_key, None)
+            hydrated_releases.append(rel)
+        payload['releases'] = hydrated_releases
+        hydrated_manifests = []
+        for item in raw['manifests']:
+            hydrated = hydrate_manifest(item)
+            if hydrated is None:
+                return None
+            hydrated_manifests.append(hydrated)
         observation = ManagedInventory.model_validate(payload)
         for release, value in zip(observation.releases, native, strict=True):
             try:
                 release.native_readiness = NativeReadiness.model_validate(value) if value is not None else None
             except ValueError:
                 pass
-        validate_observation(observation, raw['manifests'])
+        validate_observation(observation, hydrated_manifests)
         when = observation.observed_at
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)

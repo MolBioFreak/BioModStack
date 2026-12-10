@@ -59,12 +59,80 @@ from urllib.parse import quote, urlsplit
 
 SERVICES = {"colabfold_api": "https://api.colabfold.com",
             "neurosnap_api": "https://neurosnap.ai/api"}
+DEFAULT_NEUROSNAP_MAX_CONCURRENT = 2
+ACTIVE_SLOTS_SCHEMA = "bms.msa-active-slots.v1"
+
+
+def neurosnap_max_concurrent() -> int:
+    """Bounded Neurosnap concurrency cap (default 2, minimum 1). ColabFold stays single-slot."""
+    raw = os.environ.get("BMS_NEUROSNAP_MAX_CONCURRENT", "").strip()
+    if not raw:
+        return DEFAULT_NEUROSNAP_MAX_CONCURRENT
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_NEUROSNAP_MAX_CONCURRENT
+
+
+def load_active_bindings(active_path: Path) -> dict[str, dict]:
+    """Read legacy single-slot or multi-slot active.json into {request_digest: binding}."""
+    if not active_path.exists():
+        return {}
+    data = _load(active_path)
+    if data is None:
+        return {}
+    if isinstance(data, dict):
+        if isinstance(data.get("bindings"), dict):
+            result: dict[str, dict] = {}
+            for key, value in data["bindings"].items():
+                if not isinstance(key, str) or not isinstance(value, dict) or value.get("request_digest") != key:
+                    raise ReconciliationRequired("invalid active provider slot state; reconcile manually")
+                result[key] = value
+            return result
+        if isinstance(data.get("request_digest"), str):
+            return {data["request_digest"]: data}
+    raise ReconciliationRequired("invalid active provider state; reconcile manually")
+
+
+def save_active_bindings(active_path: Path, bindings: dict[str, dict]) -> None:
+    if not bindings:
+        _atomic(active_path, _json(None))
+    else:
+        _atomic(active_path, _json({"schema": ACTIVE_SLOTS_SCHEMA, "bindings": bindings}))
+
+
+def digest_lock_path(root: Path, provider: str, digest: str) -> Path:
+    return _directory(root / f"{provider}-digests") / f"{digest}.lock"
+
+
+def is_digest_lock_held(root: Path, provider: str, digest: str) -> bool:
+    """Non-blocking probe: True iff a live worker currently holds this digest's exclusive flock."""
+    lock_file = root / f"{provider}-digests" / f"{digest}.lock"
+    if not lock_file.exists():
+        return False
+    try:
+        fd = os.open(lock_file, os.O_RDWR | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
 REVISION = "bms-msa-api-v1"
 MAX_BYTES = 256 * 1024 * 1024
 
 
 class MSAAPIError(RuntimeError):
     """Sanitized failure; remote response bodies/credentials are never included."""
+
+
+class _NeurosnapActiveLimitRejected(MSAAPIError):
+    """Definite HTTP 400 pre-admission active-job-limit rejection (no remote job created)."""
 
 
 class MSATransportError(MSAAPIError):
@@ -390,6 +458,7 @@ class ClientConfig:
     safe_attempts: int = 3
     timeout: tuple[float, float] = (6.1, 30)
     max_bytes: int = MAX_BYTES
+    neurosnap_max_concurrent: int | None = None
 
 
 class MSAClient:
@@ -405,7 +474,10 @@ class MSAClient:
                 or not 0 <= self.config.poll_seconds <= 60
                 or not 1 <= self.config.max_bytes <= MAX_BYTES
                 or len(self.config.timeout) != 2
-                or any(not 0 < x <= 120 for x in self.config.timeout)):
+                or any(not 0 < x <= 120 for x in self.config.timeout)
+                or (self.config.neurosnap_max_concurrent is not None
+                    and (type(self.config.neurosnap_max_concurrent) is not int
+                         or self.config.neurosnap_max_concurrent < 1))):
             raise MSAAPIError("invalid bounded client configuration")
         self.transport = transport or RequestsTransport()
         self.sleep = sleep
@@ -418,11 +490,44 @@ class MSAClient:
             event.wait(seconds)
             _check_preparation_stop()
 
-    @contextmanager
-    def _authority(self, provider):
+    def _controller_root(self) -> Path:
         root = self.config.controller_root or Path(os.environ.get(
             "BMS_MSA_API_STATE_ROOT", str(Path.home() / ".cache/biomodstack/msa-api-controller")))
-        root = _directory(root)
+        return _directory(root)
+
+    def _neurosnap_cap(self) -> int:
+        if self.config.neurosnap_max_concurrent is not None:
+            return self.config.neurosnap_max_concurrent
+        return neurosnap_max_concurrent()
+
+    @contextmanager
+    def _registry_lock(self, provider: str):
+        root = self._controller_root()
+        fd = os.open(root / f"{provider}-registry.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield root, root / (provider + "-active.json")
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def _authority(self, provider, digest: str | None = None):
+        root = self._controller_root()
+        if provider == "neurosnap_api" and digest is not None:
+            lock_path = digest_lock_path(root, provider, digest)
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise PendingMSA(
+                        "provider controller busy; requests are serialized",
+                        operation={"provider": provider, "request_digest": digest, "retry_after_seconds": 3},
+                    ) from None
+                yield root / (provider + "-active.json")
+            finally:
+                os.close(fd)
+            return
         fd = os.open(root / (provider + ".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             try:
@@ -497,6 +602,15 @@ class MSAClient:
                     raise MSAAPIError("provider response contained credential material")
                 if response.status == 200:
                     return response.body
+                if (
+                    provider == "neurosnap_api"
+                    and method == "POST"
+                    and response.status == 400
+                    and "maximum number of active jobs" in response.body.decode("utf-8", errors="ignore").lower()
+                ):
+                    raise _NeurosnapActiveLimitRejected(
+                        "neurosnap active job limit reached; retry later"
+                    )
                 if response.status not in (408, 429, 500, 502, 503, 504) or method != 'GET':
                     raise MSAAPIError(f"provider HTTP {response.status}; existing state retained")
             delay = min(60, self.config.poll_seconds * 2 ** attempt)
@@ -538,20 +652,72 @@ class MSAClient:
                         sequences=sequences, settings=effective)
         return identity, _hash(_json(identity))
 
+    def _neurosnap_check_capacity_locked(self, root: Path, bindings: dict[str, dict], digest: str) -> None:
+        cap = self._neurosnap_cap()
+        if digest in bindings or len(bindings) < cap:
+            return
+        other_digests = [d for d in bindings if d != digest]
+        if other_digests and all(is_digest_lock_held(root, "neurosnap_api", d) for d in other_digests):
+            raise PendingMSA(
+                "neurosnap concurrency limit reached; waiting for active slot",
+                operation={
+                    "provider": "neurosnap_api",
+                    "retry_after_seconds": 3,
+                    "max_concurrent": cap,
+                    "active_count": len(bindings),
+                },
+            )
+        raise ReconciliationRequired("another provider operation is pending; reconcile it first")
+
+    def _neurosnap_register_binding(self, binding: dict, *, state_write: tuple[Path, bytes] | None = None) -> None:
+        digest = binding["request_digest"]
+        with self._registry_lock("neurosnap_api") as (root, active_path):
+            bindings = load_active_bindings(active_path)
+            existing = bindings.get(digest)
+            if existing is not None and existing != binding:
+                raise ReconciliationRequired("another provider operation is pending; reconcile it first")
+            self._neurosnap_check_capacity_locked(root, bindings, digest)
+            if state_write is not None:
+                _atomic(state_write[0], state_write[1])
+            bindings[digest] = binding
+            save_active_bindings(active_path, bindings)
+
+    def _neurosnap_clear_binding(self, binding: dict) -> None:
+        digest = binding["request_digest"]
+        with self._registry_lock("neurosnap_api") as (_root, active_path):
+            bindings = load_active_bindings(active_path)
+            if bindings.get(digest) == binding:
+                bindings.pop(digest, None)
+                save_active_bindings(active_path, bindings)
+
     def _ticket(self, *, provider, role, sequences, settings, digest, entry, state, active, headers):
         tickets = state.setdefault("tickets", {})
         ticket = tickets.get(role)
         binding = dict(request_digest=digest, cache_entry=str(entry), role=role)
-        current_active = _load(active) if active.exists() else None
-        if current_active is not None and current_active != binding and not (ticket and ticket.get("phase") == "complete"):
-            raise ReconciliationRequired("another provider operation is pending; reconcile it first")
+        is_concurrent = provider == "neurosnap_api"
+        if is_concurrent:
+            if not (ticket and ticket.get("phase") == "complete"):
+                with self._registry_lock(provider) as (root, active_path):
+                    bindings = load_active_bindings(active_path)
+                    existing = bindings.get(digest)
+                    if existing is not None and existing != binding:
+                        raise ReconciliationRequired("another provider operation is pending; reconcile it first")
+                    self._neurosnap_check_capacity_locked(root, bindings, digest)
+            current_active = None
+        else:
+            current_active = _load(active) if active.exists() else None
+            if current_active is not None and current_active != binding and not (ticket and ticket.get("phase") == "complete"):
+                raise ReconciliationRequired("another provider operation is pending; reconcile it first")
         if ticket is None:
             _check_preparation_stop()
             # Both records precede POST. A crash in either window fails closed.
             ticket = {"phase": "submitting", "submitted_at": _now()}
             tickets[role] = ticket
-            _atomic(entry / "state.json", _json(state))
-            _atomic(active, _json(binding))
+            if is_concurrent:
+                self._neurosnap_register_binding(binding, state_write=(entry / "state.json", _json(state)))
+            else:
+                _atomic(entry / "state.json", _json(state))
+                _atomic(active, _json(binding))
             if provider == "colabfold_api":
                 unique = list(dict.fromkeys(sequences))
                 query = "".join(f">{101+i}\n{seq}\n" for i, seq in enumerate(unique))
@@ -575,6 +741,18 @@ class MSAClient:
                 remote_id = result.get("id") if provider == "colabfold_api" and isinstance(result, dict) else result
                 if not isinstance(remote_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", remote_id):
                     raise MSAAPIError("invalid remote ID")
+            except _NeurosnapActiveLimitRejected:
+                tickets.pop(role, None)
+                state_path = entry / "state.json"
+                if not tickets:
+                    state_path.unlink(missing_ok=True)
+                else:
+                    _atomic(state_path, _json(state))
+                self._neurosnap_clear_binding(binding)
+                raise PendingMSA(
+                    "neurosnap active job limit reached; retry later",
+                    operation={"provider": "neurosnap_api", "retry_after_seconds": 5},
+                ) from None
             except Exception:
                 raise ReconciliationRequired("submission outcome ambiguous/rejected; never automatically resubmit") from None
             ticket.update(remote_id=remote_id, phase="polling")
@@ -586,11 +764,16 @@ class MSAClient:
         if not isinstance(remote_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", remote_id):
             raise ReconciliationRequired("invalid stored remote ID")
         if ticket["phase"] == "terminal":
-            if current_active == binding:
+            if is_concurrent:
+                self._neurosnap_clear_binding(binding)
+            elif current_active == binding:
                 _atomic(active, _json(None))
             raise MSAAPIError("remote job terminated without usable output")
         if ticket["phase"] != "complete":
-            _atomic(active, _json(binding))
+            if is_concurrent:
+                self._neurosnap_register_binding(binding)
+            else:
+                _atomic(active, _json(binding))
             for poll in range(self.config.max_polls):
                 path = "/ticket/" if provider == "colabfold_api" else "/job/status/"
                 result = self._get_json(provider, path + remote_id, headers)
@@ -598,12 +781,18 @@ class MSAClient:
                 if status in ("COMPLETE", "completed"):
                     ticket.update(phase="complete", completed_at=_now())
                     _atomic(entry / "state.json", _json(state))
-                    _atomic(active, _json(None))
+                    if is_concurrent:
+                        self._neurosnap_clear_binding(binding)
+                    else:
+                        _atomic(active, _json(None))
                     break
                 if status in ("ERROR", "failed", "deleted", "cancelled"):
                     ticket.update(phase="terminal", terminal_status=status)
                     _atomic(entry / "state.json", _json(state))
-                    _atomic(active, _json(None))
+                    if is_concurrent:
+                        self._neurosnap_clear_binding(binding)
+                    else:
+                        _atomic(active, _json(None))
                     raise MSAAPIError("remote job terminated without usable output")
                 if status not in ("PENDING", "RUNNING", "pending", "running"):
                     raise PendingMSA("unknown provider status; existing ID retained")
@@ -611,6 +800,8 @@ class MSAClient:
                     self._pause(self.config.poll_seconds)
             else:
                 raise PendingMSA("poll budget exhausted; resume with the same request")
+        elif is_concurrent:
+            self._neurosnap_clear_binding(binding)
         elif current_active == binding:
             _atomic(active, _json(None))
         return remote_id
@@ -811,7 +1002,7 @@ class MSAClient:
         if provider == "colabfold_api":
             from biomodstack_msa_controller import require_controller_submission
             require_controller_submission(SERVICES[provider])
-        with self._authority(provider) as active:
+        with self._authority(provider, digest=digest if provider == "neurosnap_api" else None) as active:
             if (entry / "manifest.json").exists():
                 return self._replay(entry, identity, digest)
             state_path = entry / "state.json"
@@ -868,20 +1059,20 @@ class MSAClient:
         requests = [self._identity(group, provider, settings) for group in groups]
         if provider != "neurosnap_api":
             raise MSAAPIError("ColabFold remote cancellation is not documented; retain ticket")
-        with self._authority(provider):
-            results = {}
-            for identity, digest in requests:
-                if digest in results:
-                    continue
+        results = {}
+        for identity, digest in requests:
+            if digest in results:
+                continue
+            with self._authority(provider, digest=digest):
                 try:
                     entry = _directory(Path(cache_root) / provider / digest, create=not multichain)
                 except MSACacheMiss:
                     results[digest] = {"status": "not_submitted"}
                     continue
                 results[digest] = self._cancel_ticket(entry, identity, credential_file)
-            if multichain:
-                return {"chains": [results[digest] for _, digest in requests]}
-            return results[digest]
+        if multichain:
+            return {"chains": [results[digest] for _, digest in requests]}
+        return results[requests[0][1]]
 
     def _cancel_ticket(self, entry, identity, credential_file):
         state = _load(entry / "state.json")

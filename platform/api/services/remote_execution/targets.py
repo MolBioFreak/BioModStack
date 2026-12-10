@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, cast, overload
 
-from sqlalchemy import Integer, case, exists, func, or_, select, update, text
+from sqlalchemy import Integer, and_, case, exists, func, or_, select, update, text
 from sqlalchemy.exc import IntegrityError
 from types import SimpleNamespace
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -369,6 +369,41 @@ async def list_ready_targets(session: AsyncSession) -> list[ExecutionTarget]:
     return [row for row in rows if target_eligible(row)]
 
 
+def _is_unchanged_absent_target(
+    *,
+    active: Any,
+    state: Any,
+    last_error: Any,
+    inv_status: Any,
+    inv_present: Any,
+    inv_running: Any,
+    expected_error: str,
+) -> bool:
+    """Return True when an absent target already records the exact inactive absent state."""
+    return (
+        not bool(active)
+        and state == "inactive"
+        and last_error == expected_error
+        and inv_status == "complete"
+        and inv_present in (False, 0, "false")
+        and inv_running in (False, 0, "false")
+    )
+
+
+def _settled_inactive_absent_clause():
+    """SQL predicate matching idle or dismissed targets already marked inactive and absent."""
+    metadata = ExecutionTarget.provider_metadata
+    return and_(
+        ExecutionTarget.active.is_(False),
+        ExecutionTarget.state == "inactive",
+        metadata["inventory"]["present"].as_boolean().is_(False),
+        or_(
+            func.coalesce(metadata["dismissed_from_list"].as_boolean(), False).is_(True),
+            target_idle_clause(),
+        ),
+    )
+
+
 async def invalidate_vast_inventory(session: AsyncSession) -> None:
     """Invalidate current knowledge, never historical presence or attempt evidence."""
     _write_session_empty_inventory_checked_at(session, None)
@@ -378,7 +413,9 @@ async def invalidate_vast_inventory(session: AsyncSession) -> None:
     # transaction, rather than loaded and re-serialized on the event loop.
     pending = (await session.scalars(select(ExecutionTarget.id).where(
         ExecutionTarget.provider == "vast",
-        func.coalesce(func.json_extract(metadata, "$.inventory.status"), "") != "unknown"))).all()
+        func.coalesce(func.json_extract(metadata, "$.inventory.status"), "") != "unknown",
+        ~_settled_inactive_absent_clause(),
+    ))).all()
     for identifier in pending:
         await session.execute(update(ExecutionTarget).where(ExecutionTarget.id == identifier).values(
             provider_metadata=func.json_set(metadata, "$.inventory", func.json_patch(
@@ -413,6 +450,7 @@ async def invalidate_colab_inventory(session: AsyncSession) -> None:
     pending = (await session.scalars(select(ExecutionTarget.id).where(
         ExecutionTarget.provider == "colab",
         func.coalesce(func.json_extract(metadata, "$.inventory.status"), "") != "unknown",
+        ~_settled_inactive_absent_clause(),
     ))).all()
     unknown_patch = json.dumps({"status": "unknown"}, separators=(",", ":"))
     for identifier in pending:
@@ -464,6 +502,7 @@ async def invalidate_gcp_inventory(session: AsyncSession) -> None:
     pending = (await session.scalars(select(ExecutionTarget.id).where(
         ExecutionTarget.provider == "gcp",
         func.coalesce(func.json_extract(metadata, "$.inventory.status"), "") != "unknown",
+        ~_settled_inactive_absent_clause(),
     ))).all()
     unknown_patch = json.dumps({"status": "unknown"}, separators=(",", ":"))
     for identifier in pending:
@@ -538,9 +577,21 @@ def observed_artifact_inventory(target, *, compact=False):
         return None
     raw = dict(stored)
     binding = raw.pop("endpoint_sha256", None)
+    artifacts_sha = raw.pop("artifacts_sha256", None)
     if compact:
         raw["artifact_count"] = raw.get("artifact_count", len(raw.get("artifacts", [])))
         raw.pop("artifacts", None)
+    else:
+        raw.pop("artifact_count", None)
+        if "artifacts" not in raw and isinstance(artifacts_sha, str):
+            from . import manifest_store
+            try:
+                loaded = manifest_store.get_json(artifacts_sha)
+            except ValueError:
+                return None
+            if not isinstance(loaded, list):
+                return None
+            raw["artifacts"] = loaded
     identity = (target.host, target.port, target.username, target.remote_root, target.host_key_sha256)
     try:
         observation = (ArtifactInventoryStatus if compact else ObservedArtifactInventory).model_validate(raw)
@@ -585,10 +636,21 @@ def _target_response(target: Any, *, details: bool = False) -> ExecutionTargetRe
         progress_by_job.setdefault(legacy_progress["job_id"], legacy_progress)
     job_progress = [progress_by_job[key] for key in active_job_ids if key in progress_by_job]
     preload = metadata.get("preload")
-    if not details and isinstance(preload, dict):
-        preload = {key: value for key, value in preload.items() if key not in {"artifacts", "artifact_progress"}}
-        preload["artifact_summary"] = metadata.get("preload_artifact_summary") or artifact_summary(metadata.get("preload", {}))
-        preload["cached_artifact_count"] = metadata.get("preload_cached_artifact_count", len(metadata.get("preload", {}).get("artifacts", [])))
+    if isinstance(preload, dict):
+        if not details:
+            raw_preload = preload
+            preload = {key: value for key, value in raw_preload.items() if key not in {
+                "artifacts", "artifact_progress", "artifacts_sha256", "artifact_progress_sha256",
+                "artifacts_count", "artifact_progress_count",
+            }}
+            preload["artifact_summary"] = metadata.get("preload_artifact_summary") or artifact_summary(raw_preload)
+            preload["cached_artifact_count"] = metadata.get(
+                "preload_cached_artifact_count",
+                raw_preload.get("artifacts_count", len(raw_preload.get("artifacts", []))),
+            )
+        else:
+            from .preloading import hydrate_preload_dict
+            preload = hydrate_preload_dict(preload)
     return (ExecutionTargetDetails if details else ExecutionTargetResponse).model_validate(dict(
         artifact_inventory=observed_artifact_inventory(target, compact=not details),
         setup=(target.provider_metadata or {}).get("setup"),
@@ -770,8 +832,10 @@ def status_query(*, include_observations=True):
     if include_observations:
         columns.extend((preload.label("status_preload"), inventory.label("status_inventory"), summary.label("status_summary"),
             func.coalesce(func.json_extract(metadata, "$.preload_cached_artifact_count"),
+                          func.json_extract(metadata, "$.preload.artifacts_count"),
                           func.json_array_length(metadata, "$.preload.artifacts")).label("cached_count"),
-            func.json_array_length(metadata, "$.artifact_inventory.artifacts").label("inventory_count")))
+            func.coalesce(func.json_extract(metadata, "$.artifact_inventory.artifact_count"),
+                          func.json_array_length(metadata, "$.artifact_inventory.artifacts")).label("inventory_count")))
     # Sampling does not emit target status; it needs only endpoint/runtime identity
     # and the existing telemetry-eligibility evidence, never legacy aggregates.
     return select(*columns)
@@ -911,6 +975,7 @@ async def artifact_page(session, identifier, *, offset=0, limit=100, operation_i
     items = (select(func.coalesce(func.json_group_array(func.json(page.c.value)), "[]"))
              .correlate(ExecutionTarget).scalar_subquery())
     query = select(items.label("items"),
+        func.json_extract(ExecutionTarget.provider_metadata, path + "_sha256").label("items_sha256"),
         func.coalesce(func.json_array_length(ExecutionTarget.provider_metadata, path), 0).label("total_count"),
         func.json_extract(ExecutionTarget.provider_metadata, prefix + ".operation_id").label("operation_id"),
         func.coalesce(func.json_extract(ExecutionTarget.provider_metadata, "$.preload.sequence"), 0).label("sequence")
@@ -920,7 +985,21 @@ async def artifact_page(session, identifier, *, offset=0, limit=100, operation_i
         raise ExecutionTargetError("Execution target does not exist")
     if is_preload and row["operation_id"] != operation_id:
         raise ExecutionTargetError("Preload operation does not exist")
-    value = dict(items=json.loads(row["items"]), total_count=row["total_count"], offset=offset,
+    items_sha = row["items_sha256"]
+    if isinstance(items_sha, str) and items_sha:
+        from . import manifest_store
+        try:
+            all_items = manifest_store.get_json(items_sha)
+        except ValueError as exc:
+            raise ExecutionTargetError("Stored artifact page is invalid") from exc
+        if not isinstance(all_items, list):
+            raise ExecutionTargetError("Stored artifact page is invalid")
+        page_items = all_items[offset:offset + limit]
+        total_count = len(all_items)
+    else:
+        page_items = json.loads(row["items"])
+        total_count = row["total_count"]
+    value = dict(items=page_items, total_count=total_count, offset=offset,
                  limit=limit, operation_id=row["operation_id"])
     if is_preload:
         value["sequence"] = row["sequence"]
@@ -1187,18 +1266,38 @@ async def _refresh_vast_targets(session: AsyncSession) -> ExecutionTargetInvento
             ExecutionTarget.host,
             ExecutionTarget.port,
             ExecutionTarget.host_key_sha256,
+            ExecutionTarget.active,
+            ExecutionTarget.state,
+            ExecutionTarget.last_error,
             func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host"),
             func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.status"),
             func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.present"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.running"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.dismissed_from_list"),
+            (~target_idle_clause()).label("has_claims"),
         ).where(ExecutionTarget.provider == "vast")
     )).all()
-    for identifier, row_host, row_port, row_key, att_host, att_port, prev_present in existing_vast_rows:
+    for (
+        identifier, row_host, row_port, row_key, row_active, row_state, row_last_error,
+        att_host, att_port, prev_status, prev_present, prev_running, dismissed, has_claims,
+    ) in existing_vast_rows:
         if identifier in present_ids:
             continue
         endpoints = _collect_vast_host_port_candidates(row_host, row_port, att_host, att_port)
         all_absent_endpoints.update(endpoints)
         if row_key is not None and prev_present not in (False, 0, "false"):
             absent_prune_candidates.update(endpoints)
+        if _is_unchanged_absent_target(
+            active=row_active,
+            state=row_state,
+            last_error=row_last_error,
+            inv_status=prev_status,
+            inv_present=prev_present,
+            inv_running=prev_running,
+            expected_error="Absent from complete owned Vast inventory",
+        ) and (bool(dismissed) or not bool(has_claims)):
+            continue
         # Same values as before, written without loading the row's historical evidence.
         await session.execute(update(ExecutionTarget).where(ExecutionTarget.id == identifier).values(
             provider_metadata=func.json_set(ExecutionTarget.provider_metadata, "$.inventory", func.json(json.dumps(absent))),
@@ -1470,11 +1569,34 @@ async def _refresh_colab_targets(session: AsyncSession) -> ExecutionTargetInvent
     present_ids = {target_id("colab", instance.provider_instance_id) for instance in inventory.instances}
     absent = {"status": "complete", "present": False, "running": False, "checked_at": now.isoformat()}
     existing_colab_rows = (await session.execute(
-        select(ExecutionTarget.id, ExecutionTarget.provider_instance_id)
-        .where(ExecutionTarget.provider == "colab")
+        select(
+            ExecutionTarget.id,
+            ExecutionTarget.provider_instance_id,
+            ExecutionTarget.active,
+            ExecutionTarget.state,
+            ExecutionTarget.last_error,
+            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.status"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.present"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.running"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.dismissed_from_list"),
+            (~target_idle_clause()).label("has_claims"),
+        ).where(ExecutionTarget.provider == "colab")
     )).all()
-    for identifier, ep in existing_colab_rows:
+    for (
+        identifier, ep, row_active, row_state, row_last_error,
+        prev_status, prev_present, prev_running, dismissed, has_claims,
+    ) in existing_colab_rows:
         if identifier in present_ids:
+            continue
+        if _is_unchanged_absent_target(
+            active=row_active,
+            state=row_state,
+            last_error=row_last_error,
+            inv_status=prev_status,
+            inv_present=prev_present,
+            inv_running=prev_running,
+            expected_error="Absent from complete owned Colab inventory",
+        ) and (bool(dismissed) or not bool(has_claims)):
             continue
         await session.execute(update(ExecutionTarget).where(ExecutionTarget.id == identifier).values(
             provider_metadata=func.json_set(
@@ -1992,18 +2114,38 @@ async def _refresh_gcp_targets(session: AsyncSession) -> ExecutionTargetInventor
             ExecutionTarget.host,
             ExecutionTarget.port,
             ExecutionTarget.host_key_sha256,
+            ExecutionTarget.active,
+            ExecutionTarget.state,
+            ExecutionTarget.last_error,
             func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host"),
             func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.status"),
             func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.present"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.running"),
+            func.json_extract(ExecutionTarget.provider_metadata, "$.dismissed_from_list"),
+            (~target_idle_clause()).label("has_claims"),
         ).where(ExecutionTarget.provider == "gcp")
     )).all()
-    for identifier, row_host, row_port, row_key, att_host, att_port, prev_present in existing_gcp_rows:
+    for (
+        identifier, row_host, row_port, row_key, row_active, row_state, row_last_error,
+        att_host, att_port, prev_status, prev_present, prev_running, dismissed, has_claims,
+    ) in existing_gcp_rows:
         if identifier in present_ids:
             continue
         endpoints = _collect_vast_host_port_candidates(row_host, row_port, att_host, att_port)
         all_absent_endpoints.update(endpoints)
         if row_key is not None and prev_present not in (False, 0, "false"):
             prune_candidates.update(endpoints)
+        if _is_unchanged_absent_target(
+            active=row_active,
+            state=row_state,
+            last_error=row_last_error,
+            inv_status=prev_status,
+            inv_present=prev_present,
+            inv_running=prev_running,
+            expected_error="Absent from complete owned GCP inventory",
+        ) and (bool(dismissed) or not bool(has_claims)):
+            continue
         await session.execute(update(ExecutionTarget).where(ExecutionTarget.id == identifier).values(
             provider_metadata=func.json_set(
                 func.coalesce(ExecutionTarget.provider_metadata, "{}"),
@@ -3049,14 +3191,15 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
             "message": "Remote worker ready; analytics available",
             "updated_at": now.isoformat(),
         }
-        managed_inv_payload = dict(
-            manifests=manifests,
-            observation=readback.model_dump(mode="json"),
-            endpoint_sha256=endpoint_sha256,
+        compact_crit_manifest = managed_inventory.compact_manifest(manifest)
+        managed_inv_payload = managed_inventory.compact_managed_inventory_payload(
+            manifests,
+            readback,
+            endpoint_sha256,
         )
         caps_patch = {
             "readiness": probe,
-            "critical_runtime": critical_release.model_dump(mode="json"),
+            "critical_runtime": managed_inventory.compact_release_capability(critical_release),
             "critical_runtime_binding": binding,
         }
         existing_gpu_count = int((target.capabilities or {}).get("gpu_count") or 0)
@@ -3088,7 +3231,7 @@ async def finish_activation(session: AsyncSession, identifier: str) -> Execution
                     func.coalesce(ExecutionTarget.provider_metadata, "{}"),
                     "$.attachment", func.json(json.dumps({**attachment, "telemetry": True})),
                     "$.managed_boot_id", boot,
-                    "$.critical_runtime_manifest", func.json(json.dumps(manifest)),
+                    "$.critical_runtime_manifest", func.json(json.dumps(compact_crit_manifest)),
                     "$.managed_inventory", func.json(json.dumps(managed_inv_payload)),
                     "$.critical_runtime_endpoint_sha256", endpoint_sha256,
                     "$.setup", func.json(json.dumps(ready_setup)),

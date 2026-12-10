@@ -1418,7 +1418,8 @@ def _attach_execution_approval(provenance_payload, job_data, job_params, output_
                 'mode': execution_preview['request']['mode'],
                 'params': execution_preview['request']['params'],
                 'output_dir': execution_preview['plan']['native_parameters_json']['out_dir']}
-        provenance_payload['execution_plan_approval'] = {
+        from services.remote_execution.manifest_store import compact_execution_plan_approval
+        provenance_payload['execution_plan_approval'] = compact_execution_plan_approval({
             'approval_digest': execution_preview['approval_digest'],
             'plan_sha256': execution_preview['plan']['plan_sha256'],
             'plan': execution_preview['plan'],
@@ -1429,7 +1430,7 @@ def _attach_execution_approval(provenance_payload, job_data, job_params, output_
             'declared_expansions': execution_preview.get('declared_expansions', []),
             **({'expansion_approval': execution_preview['expansion_approval']}
                if 'expansion_approval' in execution_preview else {}),
-        }
+        })
 
 
 async def _persist_submitted_job(session, job, job_data, job_params, successor_source, successor_request_digest,

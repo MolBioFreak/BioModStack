@@ -15,6 +15,7 @@ Hard invariants:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from dataclasses import replace as _replace_dc
 from datetime import datetime, timezone
 import hashlib
@@ -23,8 +24,9 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import threading
 from types import SimpleNamespace
-from typing import Any, Sequence
+from typing import Any, Awaitable, Callable, Sequence
 import uuid
 
 from sqlalchemy import func, select, update
@@ -57,6 +59,9 @@ _HEX_CHARS = frozenset("0123456789abcdef")
 _ACTIVE_PRESTAGE_TASKS: dict[str, tuple[str, asyncio.Task[Any]]] = {}
 _FAILED_PRESTAGE_COOLDOWN: dict[tuple[str, str], float] = {}
 _PRESTAGE_FAILURE_COOLDOWN_SECONDS = 60.0
+_PRESTAGE_CHECK_FENCE: contextvars.ContextVar[Callable[[], Awaitable[None]] | None] = (
+    contextvars.ContextVar("bms_prestage_check_fence", default=None)
+)
 
 
 async def _load_compact_target(session: AsyncSession, target_id: str):
@@ -487,17 +492,108 @@ def _build_prestage_job_proxy(
         remote_state=job.remote_state,
         remote_attempt_id=None,
         nextflow_run_id=None,
+        retry_count=getattr(job, "retry_count", 0) or 0,
         created_at=getattr(job, "created_at", None),
     )
+
+
+def _manifest_has_cold_cache_miss(manifest_path: Path) -> bool:
+    """Return True when a prepared MSA manifest recorded a cold miss (`cache_hit: false`)."""
+    if not manifest_path.is_file():
+        return False
+    try:
+        text = manifest_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return '"cache_hit": false' in text
+
+
+async def _prepare_prestage_msa_on_controller(
+    model_id: str,
+    params: dict[str, Any],
+    destination: Path,
+    *,
+    native_invocation: Any = None,
+    check_fence: Callable[[], Awaitable[None]] | None = None,
+) -> dict[str, Any]:
+    """Prepare controller-owned hosted MSA during background pre-staging without DB writes.
+
+    Mirrors nextflow._prepare_launch_msa_on_controller while polling check_fence()
+    so cancellation, claim acquisition, or target changes abort promptly. After a
+    cold provider fetch populates the persistent MSA cache, re-packages once from
+    the warm cache (0 HTTP calls) so prepared-msa/msa-inputs.json records
+    `cache_hit: true` and matches launch-time bundle hashes bit-for-bit.
+    """
+    from biomodstack_msa_api import ClientConfig, PendingMSA, preparation_stop_scope
+    from services.model_msa_handoff import prepare_launch_msa
+
+    bindings = {"native_invocation": native_invocation} if native_invocation is not None else {}
+
+    async def _run_prepare_once() -> dict[str, Any]:
+        if check_fence is not None:
+            await check_fence()
+        stop = threading.Event()
+        with preparation_stop_scope(stop):
+            task = asyncio.create_task(
+                asyncio.to_thread(prepare_launch_msa, model_id, params, destination, **bindings)
+            )
+        try:
+            while not task.done():
+                done, _ = await asyncio.wait({task}, timeout=1.0)
+                if not done and check_fence is not None:
+                    await check_fence()
+            return await asyncio.shield(task)
+        except BaseException:
+            stop.set()
+            if not task.done():
+                try:
+                    await asyncio.shield(task)
+                except BaseException:
+                    pass
+            raise
+
+    while True:
+        try:
+            prepared = await _run_prepare_once()
+            break
+        except PendingMSA as exc:
+            raw_delay = (exc.operation or {}).get("retry_after_seconds", ClientConfig().poll_seconds)
+            try:
+                delay = float(raw_delay)
+            except (TypeError, ValueError):
+                delay = float(ClientConfig().poll_seconds)
+            delay = min(15.0, max(0.5, delay))
+            remaining = delay
+            while remaining > 0:
+                step = min(1.0, remaining)
+                await asyncio.sleep(step)
+                remaining -= step
+                if check_fence is not None:
+                    await check_fence()
+
+    # If this pre-stage just populated the cache (cold fetch -> cache_hit: false),
+    # re-seal prepared-msa once immediately from the warm persistent cache so
+    # prepared-msa/msa-inputs.json is bit-identical to launch-time cache replay.
+    if _manifest_has_cold_cache_miss(destination / "msa-inputs.json"):
+        try:
+            prepared = await _run_prepare_once()
+        except PendingMSA:
+            pass
+    return prepared
 
 
 async def _compile_prestage_invocation(
     job_proxy: Any,
 ) -> tuple[list[str], Any, dict[str, str]]:
     """Compile the native Nextflow invocation matching nextflow.launch_job."""
+    from component_runtime import canonical_bytes
+    from paths import get_container_dir, get_weights_root
+    from services.boltz_launch_authority import build_authority as build_boltz_authority, transport as boltz_transport
+    from services.colabfold_cuda_policy import resolve_workflow_colabfold_cuda_flags
     from services.core_protein_scientific_contract import workflow_params
     from services.nextflow import (
         _apply_protenix_preflight,
+        _bind_protenix_msa_transport,
         _is_opendde_job,
         _is_protenix_job,
         _resolve_launch_gpu_id,
@@ -505,26 +601,117 @@ async def _compile_prestage_invocation(
         needs_component_runtime,
     )
 
+    check_fence = _PRESTAGE_CHECK_FENCE.get()
     model_id = str(job_proxy.model_id or "")
+    mode = str(getattr(job_proxy, "mode", None) or "")
     output_dir = str(job_proxy.child_output_dir or job_proxy.output_dir)
     launch_params = workflow_params(job_proxy, dict(job_proxy.params or {}))
+    prov = job_proxy.provenance if isinstance(job_proxy.provenance, dict) else {}
+    checkpoint_resume = bool(
+        prov.get("component_md_resume")
+        or prov.get("component_checkpoint_resume")
+        or prov.get("component_retry")
+    )
     is_protenix = _is_protenix_job(model_id, launch_params)
     is_opendde = _is_opendde_job(model_id, launch_params)
     if is_protenix:
         launch_params, _notes = _apply_protenix_preflight(launch_params)
+
+    cf_res = resolve_workflow_colabfold_cuda_flags(
+        model_id,
+        launch_params,
+        mode=mode,
+        container_root=get_container_dir(),
+        weights_root=get_weights_root(),
+        require_installed=True,
+    )
+    if cf_res.get("params_updates"):
+        launch_params = {**launch_params, **cf_res["params_updates"]}
+
     gpu_id = _resolve_launch_gpu_id(job_proxy, launch_params, model_id)
     if gpu_id is not None:
         launch_params["gpu_id"] = gpu_id
 
-    invocation = await asyncio.to_thread(
-        compile_job_nextflow_invocation,
-        job_proxy,
-        launch_params,
-        output_dir,
+    prepared_invocation = None
+    msa_params = launch_params
+    is_opendde_co_launch = (
+        model_id == "protein_modification_experimental"
+        and str(launch_params.get("pcad_backend") or launch_params.get("generator") or "").strip().lower() == "opendde_co"
     )
-    if needs_component_runtime(invocation):
-        raise _PrestageSkipped("Component-runtime workflows require an admitted lease_id")
-    await asyncio.to_thread(invocation.materialize_inputs, Path(output_dir))
+    if not checkpoint_resume and (
+        model_id in {"protenix", "opendde", "boltz2", "boltz_cp_experimental"} or is_opendde_co_launch
+    ):
+        prepared_invocation = await asyncio.to_thread(
+            compile_job_nextflow_invocation,
+            job_proxy,
+            launch_params,
+            output_dir,
+        )
+        if needs_component_runtime(prepared_invocation):
+            raise _PrestageSkipped("Component-runtime workflows require an admitted lease_id")
+        await asyncio.to_thread(prepared_invocation.materialize_inputs, Path(output_dir))
+        msa_params = {**launch_params, **prepared_invocation.native_parameters}
+
+    if not checkpoint_resume and model_id not in {"family_msa_protein", "family_msa_nucleic"}:
+        prepared_params = await _prepare_prestage_msa_on_controller(
+            model_id,
+            msa_params,
+            Path(output_dir) / "prepared-msa",
+            native_invocation=prepared_invocation,
+            check_fence=check_fence,
+        )
+        if model_id == "esmfold2" and "esmf_msa_preparation" in prepared_params:
+            prepared_params = {k: v for k, v in prepared_params.items() if k != "esmf_msa_preparation"}
+        if prepared_invocation is None:
+            launch_params = prepared_params
+        else:
+            launch_params = {
+                **launch_params,
+                **{
+                    key: prepared_params[key]
+                    for key in (
+                        "protenix_prepared_msa_dir",
+                        "protenix_prepared_msa_sha256",
+                        "opendde_prepared_msa_dir",
+                        "opendde_prepared_msa_sha256",
+                        "boltz_prepared_msa_dir",
+                        "boltz_prepared_msa_sha256",
+                        "bcp_input_path",
+                    )
+                    if key in prepared_params
+                },
+            }
+
+    if prepared_invocation is None:
+        invocation = await asyncio.to_thread(
+            compile_job_nextflow_invocation,
+            job_proxy,
+            launch_params,
+            output_dir,
+        )
+        if needs_component_runtime(invocation):
+            raise _PrestageSkipped("Component-runtime workflows require an admitted lease_id")
+        await asyncio.to_thread(invocation.materialize_inputs, Path(output_dir))
+    else:
+        invocation = _bind_protenix_msa_transport(prepared_invocation, launch_params)
+
+    # Mirror nextflow._compile_launch_nextflow_invocation read-only Boltz authority transport.
+    boltz_authority = await asyncio.to_thread(build_boltz_authority, job_proxy, list(invocation.command))
+    if boltz_authority is not None:
+        authority_transport = await asyncio.to_thread(boltz_transport, boltz_authority)
+        compiled_transport = {
+            "protein_science_contract_revision": 1,
+            **{
+                flag.removeprefix("--"): value
+                for flag, value in zip(authority_transport[::2], authority_transport[1::2])
+            },
+        }
+        final_command = list(invocation.command) + ["--protein_science_contract_revision", "1"] + authority_transport
+        invocation = _replace_dc(
+            invocation,
+            command=tuple(final_command),
+            native_parameters_json=canonical_bytes({**invocation.native_parameters, **compiled_transport}),
+        )
 
     remote_environment: dict[str, str] = {"NXF_ANSI_LOG": "false"}
     if is_protenix or is_opendde:
@@ -795,9 +982,13 @@ async def prestage_remote_job(
                 raise _PrestageAborted("Queued job or remote target state changed during pre-staging")
 
         await check_fence()
-        command, native_invocation, remote_environment = await _compile_prestage_invocation(
-            job_proxy
-        )
+        fence_token = _PRESTAGE_CHECK_FENCE.set(check_fence)
+        try:
+            command, native_invocation, remote_environment = await _compile_prestage_invocation(
+                job_proxy
+            )
+        finally:
+            _PRESTAGE_CHECK_FENCE.reset(fence_token)
         await check_fence()
         await _verify_remote_runner(connection, target)
         await check_fence()

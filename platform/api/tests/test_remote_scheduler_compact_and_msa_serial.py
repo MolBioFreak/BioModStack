@@ -240,6 +240,7 @@ def test_msa_preparation_serializes_active_polling_drains_orphan_and_preserves_s
     cred.write_text('dummy-key', encoding='utf-8')
 
     monkeypatch.setenv('BMS_MSA_API_STATE_ROOT', str(state_root))
+    monkeypatch.setenv('BMS_NEUROSNAP_MAX_CONCURRENT', '1')
     monkeypatch.setattr(msa_provider_setup, 'cache_root', lambda: cache_root)
     monkeypatch.setattr(msa_provider_setup, 'credential_file', lambda: cred)
 
@@ -299,3 +300,94 @@ def test_msa_preparation_serializes_active_polling_drains_orphan_and_preserves_s
     monkeypatch.setattr(msa_api, 'prepare_msa', real_conflict)
     with pytest.raises(msa_api.ReconciliationRequired, match='another provider operation is pending'):
         msa_preparation.prepare_model_msa(sequences=[seq_b], params=params)
+
+
+def test_msa_preparation_allows_parallel_neurosnap_up_to_cap_and_drains_orphan_at_cap(tmp_path, monkeypatch):
+    import biomodstack_msa_api as msa_api
+    from services import msa_preparation, msa_provider_setup
+
+    state_root = tmp_path / 'controller'
+    state_root.mkdir()
+    cache_root = tmp_path / 'msa_cache'
+    cred = tmp_path / 'ns.key'
+    cred.write_text('dummy-key', encoding='utf-8')
+    cred.chmod(0o600)
+
+    monkeypatch.setenv('BMS_MSA_API_STATE_ROOT', str(state_root))
+    monkeypatch.setenv('BMS_NEUROSNAP_MAX_CONCURRENT', '2')
+    monkeypatch.setattr(msa_provider_setup, 'cache_root', lambda: cache_root)
+    monkeypatch.setattr(msa_provider_setup, 'credential_file', lambda: cred)
+
+    seq_a = 'ACDEFGHIKLMNPQRSTVWY' * 2
+    seq_b = 'WYVTSRQPNMLKIHGFEDCA' * 2
+    seq_c = 'MNPQRSTVWYACDEFGHIKL' * 2
+    params = {'msa_provider': 'neurosnap_api'}
+    settings = msa_provider_setup.provider_settings(params)
+    client = msa_api.MSAClient()
+    ident_a, digest_a = client._identity([seq_a], 'neurosnap_api', settings)
+    ident_b, digest_b = client._identity([seq_b], 'neurosnap_api', settings)
+    entry_a = cache_root / 'neurosnap_api' / digest_a
+    entry_b = cache_root / 'neurosnap_api' / digest_b
+    entry_a.mkdir(parents=True)
+    entry_b.mkdir(parents=True)
+
+    active_file = state_root / 'neurosnap_api-active.json'
+    binding_a = {'request_digest': digest_a, 'cache_entry': str(entry_a), 'role': 'unpaired'}
+    binding_b = {'request_digest': digest_b, 'cache_entry': str(entry_b), 'role': 'unpaired'}
+    (entry_a / 'state.json').write_text(json.dumps({
+        'identity': ident_a, 'request_digest': digest_a,
+        'tickets': {'unpaired': {'phase': 'polling', 'remote_id': 'job-a'}},
+    }), encoding='utf-8')
+    (entry_b / 'state.json').write_text(json.dumps({
+        'identity': ident_b, 'request_digest': digest_b,
+        'tickets': {'unpaired': {'phase': 'polling', 'remote_id': 'job-b'}},
+    }), encoding='utf-8')
+
+    # Case 1: 1 active slot (< cap=2) -> seq_b runs immediately without blocking
+    msa_api.save_active_bindings(active_file, {digest_a: binding_a})
+    calls = []
+    def fake_prepare_msa(**kwargs):
+        if kwargs.get('cache_only'):
+            raise msa_api.MSACacheMiss()
+        calls.append(kwargs['sequences'])
+        if kwargs['sequences'] == [seq_b]:
+            msa_api.save_active_bindings(active_file, {digest_a: binding_a})
+        return {'provider': 'neurosnap_api', 'request_digest': 'ok', 'artifacts': [], 'provenance': {}, 'cache_hit': False}
+
+    monkeypatch.setattr(msa_api, 'prepare_msa', fake_prepare_msa)
+    msa_preparation._mark_provider_poll_inflight('neurosnap_api', digest_a)
+    try:
+        res = msa_preparation.prepare_model_msa(sequences=[seq_b], params=params)
+        assert res['request_digest'] == 'ok'
+        assert calls == [[seq_b]]
+
+        # Case 2: 2 live active slots (== cap=2) -> seq_c raises PendingMSA
+        msa_api.save_active_bindings(active_file, {digest_a: binding_a, digest_b: binding_b})
+        msa_preparation._mark_provider_poll_inflight('neurosnap_api', digest_b)
+        with pytest.raises(msa_api.PendingMSA, match='serialized'):
+            msa_preparation.prepare_model_msa(sequences=[seq_c], params=params)
+
+        # Case 3: 1 live + 1 orphaned polling slot (== cap=2) -> drains orphan seq_b then runs seq_c
+        msa_preparation._clear_provider_poll_inflight('neurosnap_api', {digest_b})
+        calls.clear()
+        res = msa_preparation.prepare_model_msa(sequences=[seq_c], params=params)
+        assert calls == [[seq_b], [seq_c]]
+        assert res['request_digest'] == 'ok'
+    finally:
+        msa_preparation._clear_provider_poll_inflight('neurosnap_api', {digest_a, digest_b})
+
+    # Case 4: 2 ambiguous submitting slots (== cap=2) -> fail closed with ReconciliationRequired
+    for entry, ident, digest in ((entry_a, ident_a, digest_a), (entry_b, ident_b, digest_b)):
+        (entry / 'state.json').write_text(json.dumps({
+            'identity': ident, 'request_digest': digest,
+            'tickets': {'unpaired': {'phase': 'submitting'}},
+        }), encoding='utf-8')
+    msa_api.save_active_bindings(active_file, {digest_a: binding_a, digest_b: binding_b})
+    def fail_conflict(**kwargs):
+        if kwargs.get('cache_only'):
+            raise msa_api.MSACacheMiss()
+        raise msa_api.ReconciliationRequired('another provider operation is pending; reconcile it first')
+
+    monkeypatch.setattr(msa_api, 'prepare_msa', fail_conflict)
+    with pytest.raises(msa_api.ReconciliationRequired, match='another provider operation is pending'):
+        msa_preparation.prepare_model_msa(sequences=[seq_c], params=params)

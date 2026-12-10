@@ -92,30 +92,46 @@ def prepare_remote_protenix_inputs(params: dict, destination: Path) -> dict:
 
 
 _INFLIGHT_PROVIDER_POLLS_LOCK = __import__('threading').Lock()
-_INFLIGHT_PROVIDER_POLLS: dict[str, tuple[str, float]] = {}
+_INFLIGHT_PROVIDER_POLLS: dict[tuple[str, str], float] = {}
 _INFLIGHT_POLL_TTL_SECONDS = 45.0
 
 
-def _msa_active_path(provider: str) -> Path:
+def _msa_state_root() -> Path:
     import os
-    root = Path(os.environ.get(
+    return Path(os.environ.get(
         'BMS_MSA_API_STATE_ROOT',
         str(Path.home() / '.cache/biomodstack/msa-api-controller'),
     ))
-    return root / f'{provider}-active.json'
 
 
-def _read_active_polling_ticket(provider: str) -> tuple[dict, dict] | None:
-    """Return (binding, state) ONLY when active.json points to a durable polling ticket."""
+def _msa_active_path(provider: str) -> Path:
+    return _msa_state_root() / f'{provider}-active.json'
+
+
+def _read_active_bindings(provider: str) -> dict[str, dict]:
+    """Read legacy single-slot or multi-slot active.json into {digest: binding}."""
     active = _msa_active_path(provider)
     if not active.exists():
-        return None
+        return {}
     try:
-        binding = json.loads(active.read_text(encoding='utf-8'))
+        data = json.loads(active.read_text(encoding='utf-8'))
     except (OSError, ValueError):
-        return None
-    if not isinstance(binding, dict):
-        return None
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if isinstance(data.get('bindings'), dict):
+        result: dict[str, dict] = {}
+        for key, value in data['bindings'].items():
+            if isinstance(key, str) and isinstance(value, dict) and value.get('request_digest') == key:
+                result[key] = value
+        return result
+    if isinstance(data.get('request_digest'), str):
+        return {data['request_digest']: data}
+    return {}
+
+
+def _read_polling_state_for_binding(provider: str, binding: dict) -> dict | None:
+    """Return state ONLY when binding points to a durable polling ticket with remote_id."""
     digest = binding.get('request_digest')
     cache_entry = binding.get('cache_entry')
     role = binding.get('role')
@@ -141,31 +157,61 @@ def _read_active_polling_ticket(provider: str) -> tuple[dict, dict] | None:
     identity = state.get('identity')
     if not isinstance(identity, dict) or identity.get('provider') != provider:
         return None
-    return binding, state
+    return state
+
+
+def _read_active_polling_tickets(provider: str) -> list[tuple[dict, dict]]:
+    tickets: list[tuple[dict, dict]] = []
+    for binding in _read_active_bindings(provider).values():
+        state = _read_polling_state_for_binding(provider, binding)
+        if state is not None:
+            tickets.append((binding, state))
+    return tickets
+
+
+def _read_active_polling_ticket(provider: str) -> tuple[dict, dict] | None:
+    """Return (binding, state) ONLY when active.json has a durable polling ticket."""
+    tickets = _read_active_polling_tickets(provider)
+    return tickets[0] if tickets else None
 
 
 def _mark_provider_poll_inflight(provider: str, digest: str) -> None:
     import time
     with _INFLIGHT_PROVIDER_POLLS_LOCK:
-        _INFLIGHT_PROVIDER_POLLS[provider] = (digest, time.monotonic() + _INFLIGHT_POLL_TTL_SECONDS)
+        _INFLIGHT_PROVIDER_POLLS[(provider, digest)] = time.monotonic() + _INFLIGHT_POLL_TTL_SECONDS
 
 
 def _clear_provider_poll_inflight(provider: str, digests: set[str]) -> None:
     with _INFLIGHT_PROVIDER_POLLS_LOCK:
-        current = _INFLIGHT_PROVIDER_POLLS.get(provider)
-        if current is not None and current[0] in digests:
-            _INFLIGHT_PROVIDER_POLLS.pop(provider, None)
+        for digest in digests:
+            _INFLIGHT_PROVIDER_POLLS.pop((provider, digest), None)
+
+
+def _is_provider_poll_inflight(provider: str, digest: str) -> bool:
+    import time
+    from biomodstack_msa_api import is_digest_lock_held
+    now = time.monotonic()
+    with _INFLIGHT_PROVIDER_POLLS_LOCK:
+        expires = _INFLIGHT_PROVIDER_POLLS.get((provider, digest), 0.0)
+        if expires > now:
+            return True
+        if expires:
+            _INFLIGHT_PROVIDER_POLLS.pop((provider, digest), None)
+    return provider == 'neurosnap_api' and is_digest_lock_held(_msa_state_root(), provider, digest)
 
 
 def _claim_orphan_poll_slot(provider: str, digest: str) -> bool:
     """Atomically claim draining ownership for an orphaned polling ticket."""
     import time
+    from biomodstack_msa_api import is_digest_lock_held
+    if provider == 'neurosnap_api' and is_digest_lock_held(_msa_state_root(), provider, digest):
+        return False
     now = time.monotonic()
     with _INFLIGHT_PROVIDER_POLLS_LOCK:
-        current = _INFLIGHT_PROVIDER_POLLS.get(provider)
-        if current is not None and current[1] > now and current[0] == digest:
+        expires = _INFLIGHT_PROVIDER_POLLS.get((provider, digest), 0.0)
+        if expires > now:
             return False
-        _INFLIGHT_PROVIDER_POLLS[provider] = (digest, now + _INFLIGHT_POLL_TTL_SECONDS)
+        _INFLIGHT_PROVIDER_POLLS[(provider, digest)] = now + _INFLIGHT_POLL_TTL_SECONDS
         return True
 
 
@@ -181,57 +227,77 @@ def _own_msa_request_digests(sequences: list[str], provider: str, settings: dict
 
 
 def _coordinate_active_provider_operation(*, provider: str, own_digests: set[str], credential_path: Path | None) -> None:
-    """Wait for sibling in-flight polling ops or safely drain orphaned polling tickets."""
-    from biomodstack_msa_api import MSAAPIError, PendingMSA, prepare_msa
-    active_info = _read_active_polling_ticket(provider)
-    if active_info is None:
+    """Coordinate bounded concurrent Neurosnap slots and safely drain orphaned polling tickets."""
+    from biomodstack_msa_api import MSAAPIError, PendingMSA, neurosnap_max_concurrent, prepare_msa
+    bindings = _read_active_bindings(provider)
+    if not bindings:
         return
-    binding, state = active_info
-    active_digest = binding['request_digest']
-    if active_digest in own_digests:
+    if any(digest in bindings for digest in own_digests):
         return
-    if not _claim_orphan_poll_slot(provider, active_digest):
+    cap = neurosnap_max_concurrent() if provider == 'neurosnap_api' else 1
+    if len(bindings) < cap:
+        return
+    # Capacity is full: look for an orphaned durable polling ticket to drain (GET only),
+    # or wait if siblings are actively polling. Ambiguous submitting tickets stay fail-closed.
+    other_polling = []
+    any_live_sibling = False
+    for active_digest, binding in bindings.items():
+        if active_digest in own_digests:
+            continue
+        state = _read_polling_state_for_binding(provider, binding)
+        if state is None:
+            if _is_provider_poll_inflight(provider, active_digest):
+                any_live_sibling = True
+            continue
+        if _is_provider_poll_inflight(provider, active_digest):
+            any_live_sibling = True
+            continue
+        other_polling.append((active_digest, binding, state))
+    for active_digest, binding, state in other_polling:
+        if not _claim_orphan_poll_slot(provider, active_digest):
+            any_live_sibling = True
+            continue
+        entry_path = Path(binding['cache_entry'])
+        identity = state['identity']
+        if entry_path.parent.name != provider or entry_path.name != active_digest:
+            _clear_provider_poll_inflight(provider, {active_digest})
+            continue
+        orphan_cache_root = entry_path.parent.parent
+        orphan_seqs = identity.get('sequences')
+        orphan_settings = identity.get('settings')
+        if not isinstance(orphan_seqs, list) or not isinstance(orphan_settings, dict):
+            _clear_provider_poll_inflight(provider, {active_digest})
+            continue
+        try:
+            prepare_msa(
+                sequences=orphan_seqs,
+                provider=provider,
+                settings=orphan_settings,
+                cache_root=orphan_cache_root,
+                credential_file=credential_path if provider == 'neurosnap_api' else None,
+            )
+        except PendingMSA as exc:
+            _mark_provider_poll_inflight(provider, active_digest)
+            retry_after = (exc.operation or {}).get('retry_after_seconds', 3)
+            raise PendingMSA(
+                'draining pending provider operation before starting next request',
+                operation={'provider': provider, 'retry_after_seconds': retry_after},
+            ) from None
+        except MSAAPIError:
+            # If the orphaned remote ticket terminated cleanly, biomodstack_msa_api
+            # has already cleared its slot; proceed when a slot is free.
+            _clear_provider_poll_inflight(provider, {active_digest})
+            if len(_read_active_bindings(provider)) >= cap:
+                raise
+            return
+        else:
+            _clear_provider_poll_inflight(provider, {active_digest})
+            return
+    if any_live_sibling:
         raise PendingMSA(
             'another provider operation is actively polling; serialized',
-            operation={'provider': provider, 'retry_after_seconds': 3},
+            operation={'provider': provider, 'retry_after_seconds': 3, 'max_concurrent': cap, 'active_count': len(bindings)},
         )
-    # Orphaned durable polling ticket (e.g. sibling cancelled or worker restarted).
-    # Poll/drain it via GET only (never resubmits) so its cached result is kept
-    # and active.json clears cleanly before this request submits.
-    entry_path = Path(binding['cache_entry'])
-    identity = state['identity']
-    if entry_path.parent.name != provider or entry_path.name != active_digest:
-        _clear_provider_poll_inflight(provider, {active_digest})
-        return
-    orphan_cache_root = entry_path.parent.parent
-    orphan_seqs = identity.get('sequences')
-    orphan_settings = identity.get('settings')
-    if not isinstance(orphan_seqs, list) or not isinstance(orphan_settings, dict):
-        _clear_provider_poll_inflight(provider, {active_digest})
-        return
-    try:
-        prepare_msa(
-            sequences=orphan_seqs,
-            provider=provider,
-            settings=orphan_settings,
-            cache_root=orphan_cache_root,
-            credential_file=credential_path if provider == 'neurosnap_api' else None,
-        )
-    except PendingMSA as exc:
-        _mark_provider_poll_inflight(provider, active_digest)
-        retry_after = (exc.operation or {}).get('retry_after_seconds', 3)
-        raise PendingMSA(
-            'draining pending provider operation before starting next request',
-            operation={'provider': provider, 'retry_after_seconds': retry_after},
-        ) from None
-    except MSAAPIError:
-        # If the orphaned remote ticket terminated cleanly, biomodstack_msa_api
-        # has already cleared active.json; proceed with our request.
-        _clear_provider_poll_inflight(provider, {active_digest})
-        if _read_active_polling_ticket(provider) is not None:
-            raise
-    else:
-        _clear_provider_poll_inflight(provider, {active_digest})
 
 
 def prepare_model_msa(*, sequences: list[str], params: dict) -> dict:
@@ -268,14 +334,17 @@ def prepare_model_msa(*, sequences: list[str], params: dict) -> dict:
     try:
         result = prepare_msa(**arguments)
     except PendingMSA:
-        active_info = _read_active_polling_ticket(provider)
-        if active_info is not None and active_info[0]['request_digest'] in own_digests:
-            _mark_provider_poll_inflight(provider, active_info[0]['request_digest'])
+        for binding, _state in _read_active_polling_tickets(provider):
+            if binding['request_digest'] in own_digests:
+                _mark_provider_poll_inflight(provider, binding['request_digest'])
         raise
     except ReconciliationRequired as exc:
         if 'another provider operation is pending' in str(exc):
-            active_info = _read_active_polling_ticket(provider)
-            if active_info is not None and active_info[0]['request_digest'] not in own_digests:
+            other_polling = [
+                b for b, _s in _read_active_polling_tickets(provider)
+                if b['request_digest'] not in own_digests
+            ]
+            if other_polling:
                 raise PendingMSA(
                     'another provider operation is actively polling; serialized',
                     operation={'provider': provider, 'retry_after_seconds': 3},

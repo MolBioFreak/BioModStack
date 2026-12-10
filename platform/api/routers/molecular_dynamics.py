@@ -818,7 +818,14 @@ async def reorchestrate_failed_md_run(job_id: str, command: LifecycleCommand,
         if parent.execution_target_id:
             from component_runtime import canonical_bytes
             from services.job_requests import ApprovedExecutionPlan
-            approved = (parent.provenance or {}).get('execution_plan_approval') or {}
+            from services.remote_execution.manifest_store import hydrate_execution_plan_approval
+            try:
+                approved = hydrate_execution_plan_approval(
+                    (parent.provenance or {}).get('execution_plan_approval'),
+                    require_plan=True,
+                ) or {}
+            except ValueError:
+                approved = {}
             if not approved.get('approval_digest') or not isinstance(approved.get('plan'), dict):
                 raise HTTPException(status_code=409, detail='Remote MD re-orchestration requires its retained approved plan; launch a new typed preview')
             approved_plan = ApprovedExecutionPlan(canonical_bytes(job_data.model_dump(mode='json')),

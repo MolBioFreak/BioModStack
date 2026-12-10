@@ -419,7 +419,14 @@ async def retry_md_analysis(job_id: str, session: AsyncSession = Depends(get_ses
 
     approved = None
     if parent.execution_target_id:
-        approved = (parent.provenance or {}).get('execution_plan_approval') or {}
+        from services.remote_execution.manifest_store import hydrate_execution_plan_approval
+        try:
+            approved = hydrate_execution_plan_approval(
+                (parent.provenance or {}).get('execution_plan_approval'),
+                require_plan=True,
+            ) or {}
+        except ValueError:
+            approved = {}
         plan = approved.get('plan') or {}
         templates = (plan.get('metadata') or {}).get('dynamic_templates') or []
         if (not approved.get('approval_digest') or plan.get('complete') is not True

@@ -226,15 +226,33 @@ async def publish_native_generation(session, job, output_path):
                           if len(matching_records) == 1 and key in matching_records[0]}
         provenance = {'model_id': job.model_id, 'native_document': {
             **declared_roles, 'path': relative, 'sha256': info['sha256'], 'producer_model_id': model}}
+        legacy_provenance = None
         if relative == name:
-            provenance['native_generation_manifest'] = manifest
+            from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, put_json
+            manifest_blob_sha, _ = put_json(manifest, namespace=NATIVE_GENERATION_NAMESPACE)
+            legacy_provenance = {**provenance, 'native_generation_manifest': manifest, 'publication': receipt}
+            provenance['native_generation_manifest_summary'] = {
+                'schema': 'bms.native-generation-manifest-summary.v1',
+                'contract': contract,
+                'model_id': model,
+                'manifest_sha256': info['sha256'],
+                'manifest_blob_sha256': manifest_blob_sha,
+                'record_count': len(manifest['records']) if isinstance(manifest.get('records'), list) else None,
+                'artifact_count': len(manifest.get('artifacts', [])),
+                'execution_status': manifest.get('execution_status'),
+                'population_completeness': manifest.get('population_completeness'),
+            }
             provenance['publication'] = receipt
         suffix = structure_suffix(Path(relative))
         media_type = 'chemical/x-pdb' if suffix == '.pdb' else 'chemical/x-mmcif' if '.cif' in suffix or '.mmcif' in suffix else 'application/octet-stream'
         expected = (str(native / relative), info['sha256'], info['bytes'], provenance)
         artifact = owned.get(relative)
         if artifact is not None:
-            if (artifact.storage_path, artifact.sha256, artifact.bytes, artifact.provenance) != expected:
+            same_meta = (artifact.storage_path, artifact.sha256, artifact.bytes) == expected[:3]
+            same_prov = artifact.provenance == provenance or (
+                legacy_provenance is not None and artifact.provenance == legacy_provenance
+            )
+            if not (same_meta and same_prov):
                 raise ValueError('Registered native artifact changed')
         else:
             artifact = JobArtifact(id=identity, owner_job_id=job.id, attempt=attempt,
@@ -267,7 +285,28 @@ async def read_published_generation_page(job, session, *, offset=0, limit=100):
             or receipt['attempt'] != (job.retry_count or 0)
             or receipt['manifest_sha256'] != index.sha256):
         raise ValueError('Native publication identity changed')
-    manifest = index.provenance['native_generation_manifest']
+    index_prov = index.provenance or {}
+    if 'native_generation_manifest' in index_prov:
+        manifest = index_prov['native_generation_manifest']
+    else:
+        summary = index_prov.get('native_generation_manifest_summary')
+        blob_sha = summary.get('manifest_blob_sha256') if isinstance(summary, dict) else None
+        manifest = None
+        if isinstance(blob_sha, str) and blob_sha:
+            from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, get_json
+            manifest = get_json(blob_sha, namespace=NATIVE_GENERATION_NAMESPACE)
+        if manifest is None:
+            import hashlib
+            from services.bindcraft2_publication import _regular
+            storage_file = Path(index.storage_path)
+            _, raw = _regular(storage_file.parent, storage_file.name)
+            if hashlib.sha256(raw).hexdigest() != index.sha256:
+                raise ValueError('Native publication manifest bytes changed')
+            manifest = (_cad_manifest(storage_file.parent, raw, model)
+                        if model in _CAD_NATIVE_MODELS and contract != 'laproteina_evaluation_v1'
+                        else json.loads(raw))
+        if not isinstance(manifest, dict) or manifest.get('contract') != contract or manifest.get('model_id') != model:
+            raise ValueError('Native publication manifest is invalid')
     records = []
     total = 0
     populations = {}
@@ -388,7 +427,10 @@ async def native_result_counts(session, job_ids):
                [*PUBLICATIONS.values(), ('collected/laproteina_evaluation', 'manifest.json', '')]}
     rows = await session.execute(
         select(JobArtifact.owner_job_id, JobArtifact.attempt,
-               func.json_array_length(JobArtifact.provenance, '$.native_generation_manifest.records'))
+               func.coalesce(
+                   func.json_extract(JobArtifact.provenance, '$.native_generation_manifest_summary.record_count'),
+                   func.json_array_length(JobArtifact.provenance, '$.native_generation_manifest.records'),
+               ))
         .where(JobArtifact.owner_job_id.in_(ids), JobArtifact.logical_path.in_(indexes)))
     best = {}
     for job_id, attempt, count in rows.all():

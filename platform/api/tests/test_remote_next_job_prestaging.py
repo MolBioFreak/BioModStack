@@ -1764,3 +1764,220 @@ async def test_r13_orchestrator_pool_jobs_prestage_across_busy_targets(
             assert "remote_prestaged_attempt" not in (p3.provenance or {})
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_r13_protenix_hosted_msa_prestage_compiles_complete_plan_and_matches_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 4: Queued Protenix hosted-MSA jobs pre-stage with complete plan and bit-exact launch match."""
+    from biomodstack_msa_handoff import digest as msa_digest
+    from services import msa_preparation, msa_provider_setup
+    from services.nextflow import (
+        _apply_protenix_preflight,
+        _bind_protenix_msa_transport,
+        _resolve_launch_gpu_id,
+        compile_job_nextflow_invocation,
+    )
+    from services.colabfold_cuda_policy import resolve_workflow_colabfold_cuda_flags
+    from services.core_protein_scientific_contract import workflow_params
+    from services.model_msa_handoff import prepare_launch_msa
+    from paths import get_container_dir, get_weights_root
+
+    engine, session_factory = await _make_db(tmp_path, "protenix_prestage.db")
+    seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+    a3m_path = tmp_path / "cached-chain-0.a3m"
+    a3m_path.write_text(f">query\n{seq}\n>hit1\n{seq}\n", encoding="utf-8")
+    a3m_sha = msa_digest(a3m_path.read_bytes())
+
+    # Simulate real MSAClient cache lifecycle: first call is a cold fetch (cache_hit=False),
+    # all subsequent calls replay from the warm persistent cache (cache_hit=True, 0 network).
+    provider_calls: list[bool] = []
+    def fake_prepare_model_msa(*, sequences, params):
+        is_warm = len(provider_calls) > 0
+        provider_calls.append(is_warm)
+        return {
+            "provider": "neurosnap_api",
+            "request_digest": "d" * 64,
+            "provenance": {"service": "https://neurosnap.ai/api", "retrieved_at": "2026-01-01T00:00:00Z"},
+            "cache_hit": is_warm,
+            "artifacts": [{"chain_index": 0, "role": "unpaired", "path": str(a3m_path), "sha256": a3m_sha}],
+        }
+
+    monkeypatch.setattr(msa_preparation, "prepare_model_msa", fake_prepare_model_msa)
+    monkeypatch.setattr(msa_provider_setup, "selected_provider", lambda _p: "neurosnap_api")
+
+    out_running = tmp_path / "results" / "job-running"
+    out_queued = tmp_path / "results" / "job-protenix-queued"
+    out_running.mkdir(parents=True, exist_ok=True)
+    out_queued.mkdir(parents=True, exist_ok=True)
+
+    queued_params = {
+        "sequence": seq,
+        "sequence_name": "protenix_prestage_test",
+        "protenix_use_msa": True,
+        "msa_provider": "neurosnap_api",
+        "protenix_n_sample": 1,
+        "remote_result_policy": "manual",
+    }
+
+    async with session_factory() as session:
+        session.add(_make_target("vast:1"))
+        session.add(_make_active_job("job-running", target_id="vast:1", output_dir=str(out_running)))
+        session.add(
+            Job(
+                id="job-protenix-queued",
+                name="protenix-queued",
+                model_id="protenix",
+                mode="predict",
+                params=dict(queued_params),
+                status="queued",
+                queue_status="queued",
+                paused=False,
+                vram_estimate_mb=12000,
+                output_dir=str(out_queued),
+                execution_target_id="vast:1",
+                provenance={"scientific_contract_revision": 1},
+            )
+        )
+        await session.commit()
+
+    # Exercise REAL _compile_prestage_invocation (NOT monkeypatched!) inside prestage_remote_job.
+    staged_bundles: dict[str, PreparedRemoteBundle] = {}
+
+    bundle_counter = 0
+
+    def fake_prepare_bundle(**kw):
+        nonlocal bundle_counter
+        bundle_counter += 1
+        inv = kw["native_invocation"]
+        assert inv.execution_plan is not None
+        assert inv.execution_plan.complete is True, f"Plan incomplete: {inv.execution_plan.blockers}"
+        assert "--protenix_prepared_msa_dir" in kw["command"]
+        assert "--protenix_prepared_msa_sha256" in kw["command"]
+        msa_manifest_path = Path(out_queued) / "prepared-msa" / "msa-inputs.json"
+        assert msa_manifest_path.is_file()
+        bundle = _make_real_bundle(
+            tmp_path / f"stage-{bundle_counter}",
+            job=kw["job"],
+            target=kw["target"],
+            attempt_id=kw["attempt_id"],
+            command=list(kw["command"]),
+            input_bytes=msa_manifest_path.read_bytes(),
+            source_rev=SOURCE_REV,
+            source_tree=SOURCE_TREE,
+        )
+        staged_bundles[kw["attempt_id"]] = bundle
+        return bundle
+
+    async def fake_run_remote(_conn, argv, **_kw):
+        if "prepare" in argv:
+            return CommandResult(returncode=0, stdout=json.dumps({"boot_id": BOOT_ID_1}), stderr="")
+        return CommandResult(returncode=0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(prestaging_module, "current_source_identity", lambda: (SOURCE_REV, SOURCE_TREE))
+    from component_runtime import SourceIdentity
+    monkeypatch.setattr("services.remote_execution.bundle.current_source_identity", lambda *a, **kw: (SOURCE_REV, SOURCE_TREE))
+    monkeypatch.setattr(SourceIdentity, "from_checkout", classmethod(lambda cls, _root: cls(SOURCE_REV, SOURCE_TREE)))
+    monkeypatch.setattr(prestaging_module, "prepare_remote_bundle", fake_prepare_bundle)
+    monkeypatch.setattr(executor_module, "_verify_remote_runner", lambda *_a, **_kw: asyncio.sleep(0))
+    monkeypatch.setattr(executor_module, "_stage_bundle", lambda *_a, **_kw: asyncio.sleep(0))
+    monkeypatch.setattr(prestaging_module, "run_remote", fake_run_remote)
+
+    receipt = await prestaging_module.prestage_remote_job(
+        session_factory,
+        job_id="job-protenix-queued",
+        target_id="vast:1",
+        gpu_ids=[0],
+    )
+    assert receipt is not None
+    # Cold fetch + immediate warm cache re-seal -> 2 calls, manifest records cache_hit: true
+    assert provider_calls == [False, True]
+    manifest_on_disk = json.loads((out_queued / "prepared-msa" / "msa-inputs.json").read_text(encoding="utf-8"))
+    assert manifest_on_disk["provenance"]["cache_hit"] is True
+
+    # Verify queued job state was NEVER mutated by pre-staging
+    async with session_factory() as session:
+        qjob = await session.get(Job, "job-protenix-queued")
+        target = await session.get(ExecutionTarget, "vast:1")
+        assert qjob is not None and target is not None
+        assert qjob.status == "queued"
+        assert qjob.queue_status == "queued"
+        assert qjob.assigned_gpu is None
+        assert qjob.remote_state is None
+        assert qjob.remote_attempt_id is None
+        assert (qjob.provenance or {}).get(prestaging_module.PRESTAGED_ATTEMPT_PROVENANCE_KEY) == receipt
+
+        # Now simulate launch-time nextflow compilation for this exact job and verify
+        # match_prestaged_bundle achieves a bit-exact fast-path hit!
+        launch_params = workflow_params(qjob, {**dict(qjob.params or {}), "gpu_id": 0})
+        launch_params, _ = _apply_protenix_preflight(launch_params)
+        cf = resolve_workflow_colabfold_cuda_flags(
+            "protenix", launch_params, mode="predict",
+            container_root=get_container_dir(), weights_root=get_weights_root(), require_installed=True,
+        )
+        if cf.get("params_updates"):
+            launch_params = {**launch_params, **cf["params_updates"]}
+        launch_gpu = _resolve_launch_gpu_id(qjob, launch_params, "protenix")
+        if launch_gpu is not None:
+            launch_params["gpu_id"] = launch_gpu
+        prep_inv = compile_job_nextflow_invocation(qjob, launch_params, str(out_queued))
+        prep_inv.materialize_inputs(out_queued)
+        prepared = prepare_launch_msa(
+            "protenix", {**launch_params, **prep_inv.native_parameters},
+            out_queued / "prepared-msa", native_invocation=prep_inv,
+        )
+        launch_params = {
+            **launch_params,
+            **{k: prepared[k] for k in ("protenix_prepared_msa_dir", "protenix_prepared_msa_sha256") if k in prepared},
+        }
+        launch_inv = _bind_protenix_msa_transport(prep_inv, launch_params)
+        qjob.assigned_gpu = 0
+        launch_bundle = fake_prepare_bundle(
+            job=qjob,
+            target=target,
+            command=list(launch_inv.command),
+            native_invocation=launch_inv,
+            environment={"NXF_ANSI_LOG": "false", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"},
+            attempt_id=receipt["attempt_id"],
+        )
+        matched = prestaging_module.match_prestaged_bundle(receipt, launch_bundle)
+        assert matched is not None, "Launch-time Protenix bundle did not match pre-staged receipt bit-for-bit"
+        assert matched.envelope_sha256 == receipt["envelope_sha256"]
+
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_r13_prestage_msa_aborts_cleanly_when_fence_breaks_during_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 4: Cancelling/claiming a queued job while pre-staging waits on PendingMSA aborts cleanly."""
+    from biomodstack_msa_api import PendingMSA
+    from services import model_msa_handoff
+
+    calls = 0
+    fence_checks = 0
+
+    def fake_prepare_launch_msa(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise PendingMSA("waiting", operation={"retry_after_seconds": 0.5})
+
+    async def breaking_fence():
+        nonlocal fence_checks
+        fence_checks += 1
+        if fence_checks >= 2:
+            raise prestaging_module._PrestageAborted("job claimed during MSA wait")
+
+    monkeypatch.setattr(model_msa_handoff, "prepare_launch_msa", fake_prepare_launch_msa)
+
+    with pytest.raises(prestaging_module._PrestageAborted, match="job claimed during MSA wait"):
+        await prestaging_module._prepare_prestage_msa_on_controller(
+            "protenix",
+            {"sequence": "ACDEFGHIKLMNPQRSTVWY"},
+            tmp_path / "prepared-msa",
+            check_fence=breaking_fence,
+        )
+    assert calls == 1
+    assert fence_checks >= 2

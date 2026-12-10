@@ -5591,7 +5591,7 @@ class GPUOrchestrator:
         import subprocess
         
         try:
-            from sqlalchemy import select, func
+            from sqlalchemy import and_, func, or_, select
             from database import Job, Design
             from services.nextflow import maybe_trigger_mutation_seed_refinement
             from services.binder_round import recover_rounds
@@ -5637,11 +5637,17 @@ class GPUOrchestrator:
                 # Split each remote-owner predicate into its own UNION branch so
                 # SQLite resolves every branch via its narrow partial index instead
                 # of scanning hundreds of MB of historical jobs.provenance every 3s.
+                active_target_exists = select(ExecutionTarget.id).where(
+                    ExecutionTarget.id == Job.execution_target_id,
+                    ExecutionTarget.active.is_(True),
+                    ExecutionTarget.state != "inactive",
+                ).correlate(Job).exists()
                 by_queue_status = select(Job.id).where(Job.queue_status.in_(("running", "cancelling", "preparing")))
                 by_review_gate = select(Job.id).where(
                     Job.status == "awaiting_input", Job.awaiting_input.is_(True),
                     Job.queue_status != "cancelling",
                     Job.awaiting_payload["component_checkpoint"].as_string().is_not(None),
+                    or_(Job.execution_target_id.is_(None), active_target_exists),
                 )
                 by_remote_shared_claim = select(Job.id).where(
                     Job.execution_target_id.is_not(None),
@@ -5660,7 +5666,15 @@ class GPUOrchestrator:
                 )
                 by_remote_returning = select(Job.id).where(
                     Job.execution_target_id.is_not(None),
-                    Job.remote_state.in_(("results_available", "returning")),
+                    Job.status != "cancelled",
+                    or_(
+                        Job.remote_state == "returning",
+                        and_(
+                            Job.remote_state == "results_available",
+                            func.json_extract(Job.params, "$.remote_result_policy") == "automatic",
+                            active_target_exists,
+                        ),
+                    ),
                 )
                 by_remote_diag_returning = select(Job.id).where(
                     Job.execution_target_id.is_not(None),

@@ -1102,11 +1102,33 @@ async def remote_live_logs(session: AsyncSession, job: Job, *, tail: int = 200) 
     return dict(payload, nextflow_log_source='remote_live', remote_attempt_identity=identity)
 
 
-async def _finish_remote_cancellation(session: AsyncSession, job: Job, status=None) -> bool:
+def _target_confirmed_absent_inactive(target: Any) -> bool:
+    """Return True only when target is absent or confirmed inactive+absent in complete inventory."""
+    if target is None:
+        return True
+    if bool(getattr(target, "active", False)) or getattr(target, "state", None) != "inactive":
+        return False
+    meta = getattr(target, "provider_metadata", None) or {}
+    inv = meta.get("inventory") if isinstance(meta, dict) else None
+    return isinstance(inv, dict) and inv.get("status") == "complete" and inv.get("present") is False
+
+
+async def _finish_remote_cancellation(
+    session: AsyncSession,
+    job: Job,
+    status=None,
+    *,
+    allow_absent_target: bool = False,
+) -> bool:
     target = (await _get_compact_target_or_none(session, str(job.execution_target_id))
               if job.execution_target_id else None)
     leased = job_has_claim(target, job)
-    if job.remote_attempt_id and leased and (status is None or not getattr(status, "quiescent", False)):
+    if (
+        not allow_absent_target
+        and job.remote_attempt_id
+        and leased
+        and (status is None or not getattr(status, "quiescent", False))
+    ):
         return False
     if not await cancel_local_result_transfer(job, guard_owned=True):
         return False
@@ -1131,6 +1153,7 @@ async def _finish_remote_cancellation(session: AsyncSession, job: Job, status=No
                 (status is not None and status.state in TERMINAL_REMOTE_STATES and status.quiescent)
                 or cancellation_receipt.get("remote_stop_verified") is True
             ),
+            **({"target_absent": True} if allow_absent_target else {}),
         }
     )
     params["cancellation_receipt"] = cancellation_receipt
@@ -1167,9 +1190,14 @@ async def reconcile_remote_job(session: AsyncSession, job: Job, *, background_ta
     # Release the observation guard before entering the same reservation lane
     # used by manual pulls. Refresh persisted authority, including revocation.
     job = await session.get(Job, job_id, populate_existing=True)
-    if (job is None or job.remote_state not in {"results_available", "returning"}
+    if (job is None or job.status == "cancelled"
+            or job.remote_state not in {"results_available", "returning"}
             or not automatic_result_return_enabled(job)):
         return changed
+    if job.execution_target_id:
+        pull_target = await _get_compact_target_or_none(session, str(job.execution_target_id))
+        if pull_target is None or not pull_target.active or pull_target.state == "inactive":
+            return changed
     from fastapi import BackgroundTasks
 
     tasks = background_tasks if background_tasks is not None else BackgroundTasks()
@@ -1337,6 +1365,15 @@ async def _reconcile_remote_job_owned(session: AsyncSession, job: Job) -> bool:
             return await _finish_remote_cancellation(session, job) or changed
         if not job_has_claim(target, job) or not job.remote_attempt_id:
             return changed
+        if _target_confirmed_absent_inactive(target):
+            if job.status == "cancelled":
+                return await _finish_remote_cancellation(
+                    session, job, allow_absent_target=True
+                ) or changed
+            released = await _publish_remote_transition(
+                session, job, {"remote_state": job.remote_state}, release_lease=True
+            )
+            return released or changed
         identity = _pull_identity(job)
         try:
             observed = await remote_status(session, job)
@@ -1402,6 +1439,15 @@ async def _reconcile_remote_job_owned(session: AsyncSession, job: Job) -> bool:
             return await _finish_remote_cancellation(session, job)
         if job.queue_status == "preparing" and _preparation_expired(job):
             return await fail_remote_prestart(session, job, "Remote preparation expired before durable attempt identity")
+        return False
+    reconcile_target = await _get_compact_target_or_none(session, expected_target_id)
+    if job.queue_status == "cancelling" and _target_confirmed_absent_inactive(reconcile_target):
+        return await _finish_remote_cancellation(session, job, allow_absent_target=True)
+    if (
+        job.status == "awaiting_input"
+        and job.queue_status == "completed"
+        and (reconcile_target is None or not reconcile_target.active or reconcile_target.state == "inactive")
+    ):
         return False
     try:
         status = await remote_status(session, job)

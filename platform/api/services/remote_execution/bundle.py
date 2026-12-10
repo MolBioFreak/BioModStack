@@ -1037,6 +1037,13 @@ def verify_approved_native_inputs(job: Any, runtime_references: dict[str, dict[s
     approval = (getattr(job, 'provenance', None) or {}).get('execution_plan_approval')
     if approval is None:
         return  # Existing internal component/source authority is not a public preview.
+    from .manifest_store import hydrate_execution_plan_approval
+    try:
+        approval = hydrate_execution_plan_approval(approval, require_inputs=True)
+    except ValueError as exc:
+        raise RemoteBundleError('Remote input approval lacks retained byte authority; re-preview the job') from exc
+    if not isinstance(approval, dict):
+        raise RemoteBundleError('Remote input approval lacks retained byte authority; re-preview the job')
     request = approval.get('input_request')
     expected = approval.get('input_identities')
     if not isinstance(request, dict) or not isinstance(expected, list):

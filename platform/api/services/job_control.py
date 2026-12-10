@@ -608,24 +608,37 @@ async def cancel_job_lineage(
         if remote_fence:
             # Terminal UI publication cannot acquire a changed attempt.
             predicates.extend(getattr(Job, field) == value for field, value in remote_fence.items())
+        terminal_values = dict(
+            status=JobStatus.CANCELLED.value,
+            queue_status="cancelled",
+            paused=False,
+            assigned_gpu=None,
+            awaiting_input=False,
+            awaiting_stage=None,
+            awaiting_payload={},
+            retry_count=0,
+            current_stage=None,
+            stage_progress=None,
+            completed_at=terminal_time,
+            error_message=job.error_message or error_message,
+            params=params,
+        )
+        if job.execution_target_id:
+            if not job.remote_attempt_id and not job.nextflow_run_id:
+                terminal_values["remote_state"] = "cancelled"
+            elif job.remote_state in {"results_available", "result_pull_failed", "returning"}:
+                from services.remote_execution.claims import job_has_claim
+                from services.remote_execution.targets import get_compact_target, ExecutionTargetError
+                try:
+                    cancel_target = await get_compact_target(session, str(job.execution_target_id))
+                except ExecutionTargetError:
+                    cancel_target = None
+                if not job_has_claim(cancel_target, job):
+                    terminal_values["remote_state"] = "cancelled"
         terminalized = await session.execute(
             update(Job)
             .where(*predicates)
-            .values(
-                status=JobStatus.CANCELLED.value,
-                queue_status="cancelled",
-                paused=False,
-                assigned_gpu=None,
-                awaiting_input=False,
-                awaiting_stage=None,
-                awaiting_payload={},
-                retry_count=0,
-                current_stage=None,
-                stage_progress=None,
-                completed_at=terminal_time,
-                error_message=job.error_message or error_message,
-                params=params,
-            )
+            .values(**terminal_values)
             .execution_options(synchronize_session=False)
         )
         if terminalized.rowcount != 1:
