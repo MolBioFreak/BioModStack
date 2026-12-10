@@ -5,7 +5,7 @@
 # - nvidia/cuda:12.9.1-runtime-ubuntu24.04 (final runtime stage: libcublas/libcublasLt, no nvcc/PyTorch/JAX)
 # - https://github.com/sokrypton/colabfold-cuda @ b3b5187eb624132aa8ab1593cad1dd4793c9d7d9
 #   with submodule sokrypton/colabfold-cpp @ f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23
-# - apptainer/patches/colabfold_cuda/*.patch (patch_set_sha256: de8c049560d5ced46c561585ad74e463b82a5e4d53a0e14e35348869c15b04ac)
+# - apptainer/patches/colabfold_cuda/*.patch (patch_set_sha256: b0beef8af34d9975c4a3e6e8da8036f9febaaedebb7a7103df5ded7f21fbb150)
 # Ships binaries: cf-af3, cf-ef2, cf-bioemu2, cf-rfd4p, and native featurisers.
 # Model weights and CCD are kept separate and bind-mounted read-only at runtime.
 
@@ -19,6 +19,7 @@ Stage: build
     apptainer/patches/colabfold_cuda/0003-cf-ef2-gpu-fp8-quant-towerlent-compact-esmc-vec.patch /opt/bms-patches/0003-cf-ef2-gpu-fp8-quant-towerlent-compact-esmc-vec.patch
     apptainer/patches/colabfold_cuda/0004-cf-bioemu2-vram-leaks-condbatch-cap-fp8-room.patch /opt/bms-patches/0004-cf-bioemu2-vram-leaks-condbatch-cap-fp8-room.patch
     apptainer/patches/colabfold_cuda/0005-cf-rfd4p-vram-encoder-cycle0-shared-pairbias.patch /opt/bms-patches/0005-cf-rfd4p-vram-encoder-cycle0-shared-pairbias.patch
+    apptainer/patches/colabfold_cuda/0006-cf-af3-protenix2-v3-flash8-shortpair-tmsa.patch /opt/bms-patches/0006-cf-af3-protenix2-v3-flash8-shortpair-tmsa.patch
 
 %post
     set -eu
@@ -72,12 +73,18 @@ Stage: build
     git -C /build/colabfold-cuda apply --check "/opt/bms-patches/0005-cf-rfd4p-vram-encoder-cycle0-shared-pairbias.patch"
     git -C /build/colabfold-cuda apply "/opt/bms-patches/0005-cf-rfd4p-vram-encoder-cycle0-shared-pairbias.patch"
     git -C /build/colabfold-cuda apply --reverse --check "/opt/bms-patches/0005-cf-rfd4p-vram-encoder-cycle0-shared-pairbias.patch"
+    printf '%s  %s\n' "40c9bc9dfb563eed388149c80793e6654b282b948f1ef6475cc5d2a005b5c6c4" "/opt/bms-patches/0006-cf-af3-protenix2-v3-flash8-shortpair-tmsa.patch" | sha256sum -c -
+    git -C /build/colabfold-cuda apply --check "/opt/bms-patches/0006-cf-af3-protenix2-v3-flash8-shortpair-tmsa.patch"
+    git -C /build/colabfold-cuda apply "/opt/bms-patches/0006-cf-af3-protenix2-v3-flash8-shortpair-tmsa.patch"
+    git -C /build/colabfold-cuda apply --reverse --check "/opt/bms-patches/0006-cf-af3-protenix2-v3-flash8-shortpair-tmsa.patch"
 
     # Build patched upstream ports for Turing through Blackwell (sm_75..sm_120 + PTX 120)
     export PATH="/usr/local/cuda/bin:${PATH}"
     cd /build/colabfold-cuda
     mkdir -p /build/tmp
+    chmod 1777 /build/tmp
     export TMPDIR=/build/tmp
+    sed -i 's|/tmp/localfold-cuda-build|/build/tmp/localfold-cuda-build|g' build.sh
     # Build one port at a time so multi-arch nvcc --threads 0 stays well within 32 GB host RAM
     for port in af3 ef2 bioemu2 rfd4p; do
         bash build.sh --archs="${CUDA_ARCHS}" --cuda-home=/usr/local/cuda "${port}"
@@ -111,13 +118,14 @@ prov = {
     "upstream_commit": "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9",
     "cpp_submodule_commit": "f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23",
     "upstream_modified": True,
-    "bms_patch_set_sha256": "de8c049560d5ced46c561585ad74e463b82a5e4d53a0e14e35348869c15b04ac",
+    "bms_patch_set_sha256": "b0beef8af34d9975c4a3e6e8da8036f9febaaedebb7a7103df5ded7f21fbb150",
     "bms_patches": [
         {"file": "0001-shared-sm120-spills-bank-conflicts-compact-weights.patch", "sha256": "7f912bca9bf3652fd2781ce4ece20629172091f34d3cb822e4be430125b9dd29"},
         {"file": "0002-cf-af3-protenix2-fp8-256-and-vram-fixes.patch", "sha256": "8926c9428d95fdc4c320a68f45e084ff5502fdb6e272a8efa67110214d35cbed"},
         {"file": "0003-cf-ef2-gpu-fp8-quant-towerlent-compact-esmc-vec.patch", "sha256": "387b9abdcc55fcf5cf8a672e18650812c47ac08b6491bdf2153eeacf204cb823"},
         {"file": "0004-cf-bioemu2-vram-leaks-condbatch-cap-fp8-room.patch", "sha256": "432ab72444652ccd36e38f39b4a7901f4deec08da048f033738676a4fadf2d26"},
         {"file": "0005-cf-rfd4p-vram-encoder-cycle0-shared-pairbias.patch", "sha256": "7f1db118d6bc62f8766421baa4c5b73d6f39128d8b1d5d2e1c642649408b058d"},
+        {"file": "0006-cf-af3-protenix2-v3-flash8-shortpair-tmsa.patch", "sha256": "40c9bc9dfb563eed388149c80793e6654b282b948f1ef6475cc5d2a005b5c6c4"},
     ],
     "cuda_archs": ["sm_75", "sm_80", "sm_86", "sm_89", "sm_90a", "sm_120"],
     "ports": ["cf-af3", "cf-ef2", "cf-bioemu2", "cf-rfd4p"],
@@ -574,8 +582,8 @@ prov = json.loads(Path("/opt/colabfold-cuda/BUILD_PROVENANCE.json").read_text(en
 assert prov["upstream_commit"] == "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
 assert prov["cpp_submodule_commit"] == "f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23"
 assert prov["upstream_modified"] is True
-assert prov["bms_patch_set_sha256"] == "de8c049560d5ced46c561585ad74e463b82a5e4d53a0e14e35348869c15b04ac"
-assert len(prov["bms_patches"]) == 5
+assert prov["bms_patch_set_sha256"] == "b0beef8af34d9975c4a3e6e8da8036f9febaaedebb7a7103df5ded7f21fbb150"
+assert len(prov["bms_patches"]) == 6
 for name, expected in prov["binary_sha256"].items():
     p = Path("/opt/colabfold-cuda/bin") / name
     assert p.is_file(), f"Missing {p}"

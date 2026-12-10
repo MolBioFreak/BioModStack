@@ -1,0 +1,491 @@
+diff --git a/af3/src/af3.cu b/af3/src/af3.cu
+index 3e5e512..1923bed 100644
+--- a/af3/src/af3.cu
++++ b/af3/src/af3.cu
+@@ -674,6 +674,11 @@ static int foldMain(int argc, char** argv) {
+     // rows), and on CASP17 12er (947 tokens, 10,000 rows) the trunk's 32.75 GB of MSA-sized scratch, taken while the
+     // card had the room, left the distogram's contacts 0.27 GB short on a 40 GB A100 (pairToF32 releases it only for
+     // a pair near the card's limit); the next trunk sizes its own again
++    if (!sharded(t) && t.msa) {
++      releaseScratch({ "trunk.msa", "msaatt.", "opm.", "gopm." });
++      t.msa = nullptr;
++      trimPool();
++    }
+     if ((size_t)t.S * t.n > pairs) releaseScratch();
+     if (mg::WORLD > 1 && !sharded(t) && !repl) {   // the trunk done on every rank: the others leave, rank 0 folds on alone
+       mg::SPLIT = nullptr;
+diff --git a/af3/src/common.cuh b/af3/src/common.cuh
+index 51a2edc..a90731a 100644
+--- a/af3/src/common.cuh
++++ b/af3/src/common.cuh
+@@ -2896,7 +2896,8 @@ void linearStrided(const T* X, size_t ldx, size_t sx, TY* Y, size_t ldy, size_t
+   if (lenW(w) != (size_t)in * out) {
+     fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
+   }
+-  CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, rows, in, &one, Wh(w), cudaType<T>(), out, 0,
++  const void* wt = std::is_same_v<T, __nv_bfloat16> ? (const void*)Wbf(w) : (const void*)Wh(w);
++  CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, rows, in, &one, wt, cudaType<T>(), out, 0,
+                                 X, cudaType<T>(), (long long)ldx, (long long)sx, &beta, Y, cudaType<TY>(), (long long)ldy,
+                                 (long long)sy, batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+ }
+diff --git a/af3/src/flash.cuh b/af3/src/flash.cuh
+index 134b68e..42078b7 100644
+--- a/af3/src/flash.cuh
++++ b/af3/src/flash.cuh
+@@ -1665,9 +1665,62 @@ __global__ void __launch_bounds__(256) fp8VtK(const uint8_t* __restrict__ V8, ui
+     *reinterpret_cast<uint4*>(Vt8 + (r * W + hd) * (size_t)NK + k0 + p0) = make_uint4(w[0], w[1], w[2], w[3]);
+   }
+ }
+-template <int WARPS, int BK, int MT, int RR, bool SPEC = false>
++// Fused K8 + pre-transposed Vt8 e4m3 packing from cuBLAS FP16 qkvg [rows][n][4*W] for wide (C != 128) D=32 tracks:
++// reads K (+W) and V (+2*W) in one coalesced pass, writing K8 [rows][n][W] and Vt8 [rows][W][NK] in flash8's exact order.
++__global__ void __launch_bounds__(256) qkvgToKv8VtK(const half* __restrict__ qkvg, uint8_t* __restrict__ K8,
++    uint8_t* __restrict__ Vt8, int n, int NK, int W) {
++#if LF_FP8_DEVICE
++  constexpr int LD = 65;
++  extern __shared__ __align__(16) unsigned char vs[];             // [W][LD]
++  const size_t r = blockIdx.y; const int k0 = blockIdx.x * 64, W8 = W / 8;
++  for (int u = threadIdx.x; u < 64 * W8; u += 256) {
++    int lk = u / W8, c = (u % W8) * 8, pos = k0 + lk;
++    int g = lk & 31, p = (lk & 32) + (g & 16) + ((g & 15) < 8 ? ((g & 7) >> 1) * 4 + (g & 1) : ((g & 7) >> 1) * 4 + 2 + (g & 1));
++    if (pos < n) {
++      const half* rowBase = qkvg + (r * n + pos) * (size_t)(4 * W);
++      uint4 kv = *reinterpret_cast<const uint4*>(rowBase + W + c);
++      uint32_t k01 = e4m3x2(kv.x) | (e4m3x2(kv.y) << 16);
++      uint32_t k23 = e4m3x2(kv.z) | (e4m3x2(kv.w) << 16);
++      *reinterpret_cast<uint2*>(K8 + (r * n + pos) * (size_t)W + c) = make_uint2(k01, k23);
++      uint4 vv = *reinterpret_cast<const uint4*>(rowBase + 2 * W + c);
++      uint32_t v01 = e4m3x2(vv.x) | (e4m3x2(vv.y) << 16);
++      uint32_t v23 = e4m3x2(vv.z) | (e4m3x2(vv.w) << 16);
++      vs[(c + 0) * LD + p] = (unsigned char)(v01 & 0xFFu);
++      vs[(c + 1) * LD + p] = (unsigned char)((v01 >> 8) & 0xFFu);
++      vs[(c + 2) * LD + p] = (unsigned char)((v01 >> 16) & 0xFFu);
++      vs[(c + 3) * LD + p] = (unsigned char)(v01 >> 24);
++      vs[(c + 4) * LD + p] = (unsigned char)(v23 & 0xFFu);
++      vs[(c + 5) * LD + p] = (unsigned char)((v23 >> 8) & 0xFFu);
++      vs[(c + 6) * LD + p] = (unsigned char)((v23 >> 16) & 0xFFu);
++      vs[(c + 7) * LD + p] = (unsigned char)(v23 >> 24);
++    } else {
++#pragma unroll
++      for (int i = 0; i < 8; ++i) vs[(c + i) * LD + p] = 0;
++    }
++  }
++  __syncthreads();
++  for (int u = threadIdx.x; u < W * 4; u += 256) {
++    int hd = u >> 2, p0 = (u & 3) * 16;
++    uint32_t w[4];
++#pragma unroll
++    for (int q = 0; q < 4; ++q) {
++      uint32_t x = 0;
++#pragma unroll
++      for (int b = 0; b < 4; ++b) x |= (uint32_t)vs[hd * LD + p0 + q * 4 + b] << (8 * b);
++      w[q] = x;
++    }
++    *reinterpret_cast<uint4*>(Vt8 + (r * W + hd) * (size_t)NK + k0 + p0) = make_uint4(w[0], w[1], w[2], w[3]);
++  }
++#endif
++}
++inline void qkvgToKv8Vt(const half* qkvg, uint8_t* K8, uint8_t* Vt8, int n, int NK, int W, size_t rows) {
++  static LF_TLS int smAttr = 0;
++  if (65 * W > smAttr) { smemAttr(qkvgToKv8VtK, 65 * W); smAttr = 65 * W; }
++  qkvgToKv8VtK<<<dim3(NK / 64, (unsigned)rows), 256, 65 * W, STREAM>>>(qkvg, K8, Vt8, n, NK, W);
++}
++template <int WARPS, int BK, int MT, int RR, bool SPEC = false, class OT = half, bool TR_OUT = false>
+ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restrict__ qkvg, const uint8_t* __restrict__ K8,
+-    const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, half* __restrict__ out, int n, int NK,
++    const uint8_t* __restrict__ Vt8, const half* __restrict__ bias, int biasStride, OT* __restrict__ out, int n, int NK,
+     int heads, size_t rows, float scale, const float* __restrict__ qBias, int sw) {
+ #if LF_FP8_DEVICE
+   constexpr int D = 32, BQ = 16 * MT * WARPS, NT = WARPS * RR * 32, NTR = WARPS * 32, LDB = BK + 8;
+@@ -1845,16 +1898,17 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
+ #pragma unroll
+     for (int et = 0; et < D / 8; ++et) {
+       int e = et * 8 + tig * 2;
+-      if (live && i0 < n) {
+-        float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i0 * (4 * W) + 3 * W + e));
+-        *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) =
+-          __floats2half2_rn(o[mt][et][0] / l0 / (1.f + __expf(-a.x)), o[mt][et][1] / l0 / (1.f + __expf(-a.y)));
+-      }
+-      if (live && i1 < n) {
+-        float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i1 * (4 * W) + 3 * W + e));
+-        *reinterpret_cast<half2*>(out + (rl * n + i1) * (size_t)W + h * D + e) =
+-          __floats2half2_rn(o[mt][et][2] / l1 / (1.f + __expf(-a.x)), o[mt][et][3] / l1 / (1.f + __expf(-a.y)));
+-      }
++      auto store2 = [&](int i, float v0, float v1) {
++        float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i * (4 * W) + 3 * W + e));
++        float x0 = v0 / (1.f + __expf(-a.x)), x1 = v1 / (1.f + __expf(-a.y));
++        size_t dst = (TR_OUT ? ((size_t)i * rows + rl) : (rl * n + i)) * (size_t)W + h * D + e;
++        if constexpr (std::is_same_v<OT, __nv_bfloat16>)
++          *reinterpret_cast<__nv_bfloat162*>(out + dst) = __floats2bfloat162_rn(x0, x1);
++        else
++          *reinterpret_cast<half2*>(out + dst) = __floats2half2_rn(x0, x1);
++      };
++      if (live && i0 < n) store2(i0, o[mt][et][0] / l0, o[mt][et][1] / l0);
++      if (live && i1 < n) store2(i1, o[mt][et][2] / l1, o[mt][et][3] / l1);
+     }
+   }
+ #endif
+@@ -1882,11 +1936,11 @@ inline bool fp8Attn() {
+ // (its geometry swept on Colab's RTX PRO 6000, --bench-grid at 1,000 / 2,000 tokens: 4 warps, one query tile, 3 rows
+ // 2.04 / 14.65 ms; 2 warps two tiles 3 rows 2.24 / 14.20, 4 warps 2 rows 2.18 / 15.74, 8 warps 2.33 / 19.44, 6 rows
+ // 7.62 / 67.6 - every geometry byte-identical. Kept)
+-inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
+-                      int heads, size_t rows, float scale, const float* qBias, int spec = -1, bool vtDone = false,
+-                      bool tc = true) {
+-  // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped; tc false: flash8 (mma.sync) where
+-  // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
++template <class OT = half, bool TR_OUT = false>
++inline void flash8RunAs(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, OT* out, int n,
++                        int heads, size_t rows, float scale, const float* qBias, int spec = -1, bool vtDone = false,
++                        bool tc = true) {
++  // vtDone: V8 is flash8's transposed V already (gridInK's vt8 or qkvgToKv8Vt), and fp8VtK is skipped
+   constexpr int WARPS = 4, BK = 64, MT = 1, RR = 3, BQ = 16 * MT * WARPS;
+   const int W = heads * 32, NK = (n + 63) / 64 * 64;
+   const uint8_t* Vt8 = V8;
+@@ -1897,19 +1951,26 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
+     fp8VtK<<<dim3(NK / 64, (unsigned)rows), 256, 65 * W, STREAM>>>(V8, vt, n, NK, W);
+     Vt8 = vt;
+   }
+-  if (tc && tc5a::ready()) { tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias); return; }
++  if constexpr (std::is_same_v<OT, half> && !TR_OUT) {
++    if (tc && tc5a::ready()) { tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias); return; }
++  }
+   const int bytes = 2 * (RR * (BK * 32 + 32 * BK) + BQ * (BK + 8) * 2);
+   static LF_TLS bool attr = false;
+   dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
+   const int sw = n >= 3500 ? 4 : 0;      // (flashGrid2RRun's block order)
+   if (spec > 0 || (spec < 0 && n >= 1024)) {
+     static LF_TLS bool attrS = false;
+-    if (!attrS) { smemAttr((flash8<WARPS, BK, MT, RR, true>), bytes); attrS = true; }
+-    flash8<WARPS, BK, MT, RR, true><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
++    if (!attrS) { smemAttr((flash8<WARPS, BK, MT, RR, true, OT, TR_OUT>), bytes); attrS = true; }
++    flash8<WARPS, BK, MT, RR, true, OT, TR_OUT><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
+     return;
+   }
+-  if (!attr) { smemAttr((flash8<WARPS, BK, MT, RR>), bytes); attr = true; }
+-  flash8<WARPS, BK, MT, RR><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
++  if (!attr) { smemAttr((flash8<WARPS, BK, MT, RR, false, OT, TR_OUT>), bytes); attr = true; }
++  flash8<WARPS, BK, MT, RR, false, OT, TR_OUT><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
++}
++inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
++                      int heads, size_t rows, float scale, const float* qBias, int spec = -1, bool vtDone = false,
++                      bool tc = true) {
++  flash8RunAs<half, false>(qkvg, K8, V8, bias, stride, out, n, heads, rows, scale, qBias, spec, vtDone, tc);
+ }
+ // the register-staged form (see flashGridHalf's REG) where the device has no cp.async - before Ampere, a T4
+ inline bool flashRegStaged() { return ccMajor() < 8; }
+@@ -2044,7 +2105,7 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
+   if (rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108) return false;
+   const size_t W = (size_t)heads * D;
+   const size_t rs = (size_t)n * 4 * W, ps = 4 * W;
+-  const size_t ors = trOut ? W : (size_t)n * W, ops = trOut ? (size_t)n * W : W;
++  const size_t ors = trOut ? W : (size_t)n * W, ops = trOut ? (size_t)rows * W : W;
+   if (D == 16 && rows >= 32 && fitsSmem(2 * fa2Stage<16, 2, 48, 2, 2>())) {
+     flashGrid2RRun<16, 2, 48, 2, 2, false, false, OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
+     return true;
+diff --git a/af3/src/pairtrack.cuh b/af3/src/pairtrack.cuh
+index 96516a6..1d6dc70 100644
+--- a/af3/src/pairtrack.cuh
++++ b/af3/src/pairtrack.cuh
+@@ -679,6 +679,64 @@ inline void rowOut16(const half* gathered, float* pair, size_t rows, int Wd, int
+   }
+ }
+ // LN of pair rows [r0, r0 + rows) into out (the pair f32 or, under PAIR16, bf16)
++template <class TI, class TO, int C_CONST = 0>
++__global__ void __launch_bounds__(256, C_CONST >= 384 ? 4 : 8)
++gatherTransposedLnK(const TI* __restrict__ pair, TO* __restrict__ out, int n, size_t r0, size_t rows, int C,
++                    const float* __restrict__ scale, const float* __restrict__ offset) {
++  size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
++  int lane = threadIdx.x & 31;
++  size_t total = rows * (size_t)n;
++  if (row >= total) return;
++  size_t r = r0 + row / (size_t)n, j = row % (size_t)n;
++  if constexpr (C_CONST > 0) {
++    constexpr int K = C_CONST / 32;
++    const TI* x = pair + (j * (size_t)n + r) * C_CONST;
++    TO* y = out + row * C_CONST;
++    float xv[K], s = 0, ss = 0;
++#pragma unroll
++    for (int k = 0; k < K; ++k) xv[k] = toF(x[lane + k * 32]);
++#pragma unroll
++    for (int k = 0; k < K; ++k) { s += xv[k]; ss += xv[k] * xv[k]; }
++#pragma unroll
++    for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
++    float mean = s / C_CONST, inv = rsqrtf(ss / C_CONST - mean * mean + 1e-5f);
++#pragma unroll
++    for (int k = 0; k < K; ++k) {
++      int c = lane + k * 32;
++      xv[k] = (xv[k] - mean) * inv * __ldg(scale + c) + __ldg(offset + c);
++    }
++#pragma unroll
++    for (int k = 0; k < K; ++k) y[lane + k * 32] = fromF<TO>(xv[k]);
++    return;
++  }
++  const TI* x = pair + (j * (size_t)n + r) * C;
++  TO* y = out + row * C;
++  float s = 0, ss = 0;
++  for (int c = lane; c < C; c += 32) { float v = toF(x[c]); s += v; ss += v * v; }
++  for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
++  float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
++  for (int c = lane; c < C; c += 32)
++    y[c] = fromF<TO>((toF(x[c]) - mean) * inv * __ldg(scale + c) + __ldg(offset + c));
++}
++template <class TI, class TO>
++inline void launchGatherTransposedLn(const TI* pair, TO* out, int n, size_t r0, size_t rows, int C,
++                                     const float* scale, const float* offset) {
++  unsigned nb = (unsigned)((rows * (size_t)n + 7) / 8);
++  switch (C) {
++    case 64: gatherTransposedLnK<TI, TO, 64><<<nb, 256, 0, STREAM>>>(pair, out, n, r0, rows, 64, scale, offset); return;
++    case 128: gatherTransposedLnK<TI, TO, 128><<<nb, 256, 0, STREAM>>>(pair, out, n, r0, rows, 128, scale, offset); return;
++    case 256: gatherTransposedLnK<TI, TO, 256><<<nb, 256, 0, STREAM>>>(pair, out, n, r0, rows, 256, scale, offset); return;
++    case 384: gatherTransposedLnK<TI, TO, 384><<<nb, 256, 0, STREAM>>>(pair, out, n, r0, rows, 384, scale, offset); return;
++    case 512: gatherTransposedLnK<TI, TO, 512><<<nb, 256, 0, STREAM>>>(pair, out, n, r0, rows, 512, scale, offset); return;
++    default: gatherTransposedLnK<TI, TO, 0><<<nb, 256, 0, STREAM>>>(pair, out, n, r0, rows, C, scale, offset); return;
++  }
++}
++template <class TO>
++inline void gatherTransposedLnPairRows(const float* pair, size_t r0, TO* out, int n, size_t rows, int C,
++                                       const std::string& scale, const std::string& offset) {
++  WITH_PAIR_T(launchGatherTransposedLn<PT, TO>(
++    reinterpret_cast<const PT*>(pair), out, n, r0, rows, C, W(scale), W(offset)));
++}
+ template <class TO>
+ inline void lnPairRows(const float* pair, size_t r0, TO* out, size_t rows, int C, const std::string& scale,
+                        const std::string& offset) {
+@@ -1953,7 +2011,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int
+   // at 8,300 tokens, the template stack's attention 1,072 launches a pass, and capping at 256 split n = 261 (5CAJ, Wd 256)
+   // into 256 + 5 rows and OpenDDE's n = 522 structural subtokens into 256 + 256 + 10 rows (protenix2 trunk 747.8 -> 704.3 ms,
+   // opendde trunk 1288.2 -> 1228.1 ms, intellifold2 trunk 1937.3 -> 1891.9 ms)
+-  const size_t perRow = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8));
++  const bool useF8 = fast && D == 32 && n >= 640 && (MASK_ALL_ONES || !mask) && !FLASH_QHI && fp8Attn() && (Wd % 16 == 0) && fitsSmem(65 * Wd);
++  const size_t f8Row = useF8 ? (size_t)2 * Wd : 0;
++  const size_t perRow = (size_t)n * (5 * Wd * sizeof(T) + f8Row + C * (sizeof(T) + (PAIR16 && !outBias ? 0 : 4)));
+   size_t maxR = shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
+   R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
+   float scale = 1.f / sqrtf((float)D);
+@@ -1963,19 +2023,12 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int
+     const T* act = streamNorm ? nullptr : norm + r0 * n * C;
+     if (streamNorm) {
+       T* g = scratch<T>("grid.act", prs * C);
+-      // (a bf16 pair's rows, or the column direction's gathered in the pair's own element - 2 bytes or 4 - and
+-      // normed by the kernel that reads that element)
+-      const int elem = PAIR16 ? 2 : 4;
+-      const float* src = PAIR16 ? nullptr : pair + r0 * n * C;
+-      size_t srcRow = r0 * n;
+       if (tr) {
+-        float* g32 = scratch<float>("grid.act32", prs * C);
+-        if (C * elem % 16) { fprintf(stderr, "grid attention: %d channels are not 16-byte rows\n", C); lfExit(1); }
+-        gatherTransposedK<<<blocks(prs * C * elem / 16), 256, 0, STREAM>>>(pair, g32, n, C, r0, rows, elem);
+-        src = g32; srcRow = 0;
++        gatherTransposedLnPairRows<T>(pair, r0, g, n, rows, C, pre + ".actNormScale", pre + ".actNormOffset");
++      } else {
++        if (PAIR16) lnPairRows<T>(pair, r0 * n, g, prs, C, pre + ".actNormScale", pre + ".actNormOffset");
++        else layerNorm2<float, T>(pair + r0 * n * C, g, prs, C, pre + ".actNormScale", pre + ".actNormOffset");
+       }
+-      if (PAIR16) lnPairRows<T>(tr ? src : pair, srcRow, g, prs, C, pre + ".actNormScale", pre + ".actNormOffset");
+-      else layerNorm2<float, T>(src, g, prs, C, pre + ".actNormScale", pre + ".actNormOffset");
+       act = g;
+     }
+     T* qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);   // padding: the last query block
+@@ -1991,16 +2044,64 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int
+     if (gateBias) addGateBiasK<T><<<blocks(prs * Wd), 256, 0, STREAM>>>(qkvgOut, gateBias, prs, Wd);
+     if constexpr (std::is_same_v<T, half>) {
+       const float* m = MASK_ALL_ONES ? nullptr : mask;
+-      const bool trOut = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
+-      if (PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
++      const bool colTr = tr && !RESIDUAL_UNTRANSPOSED;
++      const bool wholeCol = colTr && r0 == 0 && rows == (size_t)n;
++      if (useF8) {
++        const int NK = (n + 63) / 64 * 64;
++        uint8_t* k8 = scratch<uint8_t>("grid.k8", prs * Wd);
++        uint8_t* vt8 = scratch<uint8_t>("grid.vt8", rows * (size_t)Wd * NK);
++        qkvgToKv8Vt(qkvgOut, k8, vt8, n, NK, Wd, rows);
++        if (PAIR16 && !outBias) {
++          using B16 = __nv_bfloat16;
++          B16* g16 = scratch<B16>("grid.gathered", prs * Wd);
++          if (colTr) {
++            flash8RunAs<B16, true>(qkvgOut, k8, vt8, bias, stride, g16, n, heads, rows, scale, nullptr, -1, true);
++            if (wholeCol)
++              linear<B16, B16>(g16, reinterpret_cast<B16*>(into(pair)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
++            else
++              linearStrided<B16, B16>(g16, Wd, (size_t)rows * Wd, reinterpret_cast<B16*>(into(pair)) + r0 * C,
++                                      C, (size_t)n * C, (int)rows, n, Wd, C, pre + ".outputProjection", 1.f);
++          } else {
++            flash8RunAs<B16, false>(qkvgOut, k8, vt8, bias, stride, g16, n, heads, rows, scale, nullptr, -1, true);
++            linear<B16, B16>(g16, reinterpret_cast<B16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
++          }
++          continue;
++        }
++        if (!PAIR16 && !outBias && wholeCol) {
++          half* gh = scratch<half>("grid.gathered", prs * Wd);
++          flash8RunAs<half, true>(qkvgOut, k8, vt8, bias, stride, gh, n, heads, rows, scale, nullptr, -1, true);
++          linear<half, float>(gh, into(pair), prs, Wd, C, pre + ".outputProjection", false, 1.f);
++          continue;
++        }
++        half* gathered = scratch<half>("grid.gathered", prs * Wd);
++        flash8RunAs<half, false>(qkvgOut, k8, vt8, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, true);
++        if (!tr && !outBias) { linearIntoPairRows<half>(gathered, into(pair), r0 * n, prs, Wd, C, pre + ".outputProjection"); continue; }
++        if (tr && !outBias && RESIDUAL_UNTRANSPOSED) { linearIntoPairRows<half>(gathered, into(pair), r0 * n, prs, Wd, C, pre + ".outputProjection"); continue; }
++        if (tr && !outBias && !PAIR16) {
++          linearStrided<half, float>(gathered, Wd, (size_t)n * Wd, into(pair) + r0 * C, (size_t)n * C, C, n, (int)rows, Wd, C, pre + ".outputProjection", 1.f);
++          continue;
++        }
++        float* o = scratch<float>("grid.out", prs * C);
++        linear<half, float>(gathered, o, prs, Wd, C, pre + ".outputProjection");
++        if (outBias) addBiasK<<<blocks(prs * C), 256, 0, STREAM>>>(o, outBias, prs, C);
++        WITH_PAIR_T(addGridK<PT, float><<<blocks(prs * C / 4), 256, 0, STREAM>>>(into(pair), o, n, C, r0, rows, colTr));
++        continue;
++      }
++      if (PAIR16 && !outBias) {
+         using B16 = __nv_bfloat16;
+         B16* g16 = scratch<B16>("grid.gathered", prs * Wd);
+-        if (flashGrid2RDirect<B16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut)) {
+-          linear<B16, B16>(g16, reinterpret_cast<B16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
++        if (flashGrid2RDirect<B16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, colTr)) {
++          if (!colTr)
++            linear<B16, B16>(g16, reinterpret_cast<B16*>(pairRow(into(pair), r0 * n, C)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
++          else if (wholeCol)
++            linear<B16, B16>(g16, reinterpret_cast<B16*>(into(pair)), prs, Wd, C, pre + ".outputProjection", false, 1.f);
++          else
++            linearStrided<B16, B16>(g16, Wd, (size_t)rows * Wd, reinterpret_cast<B16*>(into(pair)) + r0 * C,
++                                    C, (size_t)n * C, (int)rows, n, Wd, C, pre + ".outputProjection", 1.f);
+           continue;
+         }
+       }
+-      if (!PAIR16 && !outBias && trOut) {
++      if (!PAIR16 && !outBias && wholeCol) {
+         half* gh = scratch<half>("grid.gathered", prs * Wd);
+         if (flashGrid2RDirect<half>(qkvgOut, bias, stride, m, gh, n, heads, D, rows, scale, true)) {
+           linear<half, float>(gh, into(pair), prs, Wd, C, pre + ".outputProjection", false, 1.f);
+@@ -2042,6 +2143,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int
+     if (outBias) addBiasK<<<blocks(prs * C), 256, 0, STREAM>>>(o, outBias, prs, C);
+     WITH_PAIR_T(addGridK<PT, float><<<blocks(prs * C / 4), 256, 0, STREAM>>>(into(pair), o, n, C, r0, rows, tr && !RESIDUAL_UNTRANSPOSED));
+   }
++  if (streamNorm) releaseScratch({ "grid.act", "grid.qkvg", "grid.gathered", "grid.k8", "grid.vt8", "grid.out16" });
+   if (mg::splitting(pair)) mg::exchange(tr && !RESIDUAL_UNTRANSPOSED, n, C, PAIR16 ? 2 : 4, n, 1);
+ }
+ 
+diff --git a/af3/src/trunk.cuh b/af3/src/trunk.cuh
+index 3d6473f..0c5aaca 100644
+--- a/af3/src/trunk.cuh
++++ b/af3/src/trunk.cuh
+@@ -687,7 +687,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16
+     CK(cudaMemsetAsync(t.pair, 0, slab, STREAM));
+   } else {
+   t.pair = pairAlloc(); t.single = dalloc((size_t)t.n * t.Cs);
+-  t.msa = dalloc((size_t)t.S * t.n * t.Cm);
++  t.msa = nullptr;
+   // on a card short of room the recycled pair is the pair itself, re-embedded in place (embed): no second
+   // pair-sized tensor - 9 GB at 4192 tokens - and the first pass starts from a zeroed pair
+   t.inPlaceRecycle = shortPair(pairs, t.C);
+@@ -793,7 +793,8 @@ inline void freeTrunk(Trunk& t) {
+     for (void* p : {(void*)t.hostRows, (void*)t.hostDeletion, (void*)t.hostMask, (void*)t.hostQuery}) CK(cudaFreeHost(p));
+     if (t.hostPaired) { CK(cudaFreeHost(t.hostPaired)); t.hostPaired = nullptr; }
+   }
+-  for (void* p : {(void*)t.pair, (void*)t.single, (void*)t.msa, (void*)t.targetFeat, (void*)t.pairMask,
++  if (!sharded(t) && t.msa) { releaseScratch({ "trunk.msa" }); t.msa = nullptr; }
++  for (void* p : {(void*)t.pair, (void*)t.single, (void*)t.targetFeat, (void*)t.pairMask,
+                   (void*)t.prevSingle})
+     if (p) { CK(cudaFree(p)); ++MEM_GEN; }
+   t = Trunk{};
+@@ -1062,6 +1063,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
+     float* fromSingle = scratch<float>("emb.fromTarget", (size_t)n * t.Cm);
+     linear<float, float>(t.single, fromSingle, n, t.Cs, t.Cm, E + "extraMsaTargetFeat");
+     size_t rows = (size_t)t.S * n;
++    if (!sharded(t)) t.msa = scratch<float>("trunk.msa", std::max<size_t>(1, rows * t.Cm));
+     if (lenW(E + "msaActivations") != (size_t)41 * t.Cm) { fprintf(stderr, "chai's msa features are not 41 wide\n"); lfExit(1); }
+     int chains = 1;
+     { const int* asym = M.i("batch.features.asymId"); for (int k = 0; k < n; ++k) chains = std::max(chains, asym[k] + 1); }
+@@ -1080,6 +1082,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
+   float* fromTarget = scratch<float>("emb.fromTarget", (size_t)n * t.Cm);
+   linear<float, float>(t.targetFeat, fromTarget, n, t.F, t.Cm, E + "extraMsaTargetFeat");
+   size_t rows = (size_t)t.S * n;
++  if (!sharded(t)) t.msa = scratch<float>("trunk.msa", std::max<size_t>(1, rows * t.Cm));
+   int msaWidth = (int)(lenW(E + "msaActivations") / t.Cm);
+   if (msaWidth != 34 && msaWidth != 35) { fprintf(stderr, "msa feature width %d\n", msaWidth); lfExit(1); }
+   msaEmbedK<<<blocks((t.Cm & 3) == 0 ? (rows * (t.Cm >> 2)) : (rows * t.Cm)), 256, 0, STREAM>>>(t.msaRows, t.deletion, W(E + "msaActivations"),
+@@ -2047,8 +2050,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
+     msaFromHeads<T>(oh, gate, gated, sc, n, heads, d);
+     linear<T, float>(gated, t.msa + (size_t)s0 * n * Cm, cr, Wd, Cm, pre + ".outputProjection", false, 1.f);
+   }
+-  // (on a card short of room its pair-sized buffers go now, before the block's pair track allocates)
+-  if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
++  // (release pair-sized MSA attention scratch before the block's pair track allocates whenever not graph-captured)
++  if (shortPair(pairs, C) || t.native || t.mcOn) releaseScratch({ "msaatt." });
+ }
+ 
+ template <class T>
+@@ -2064,10 +2067,10 @@ void msaBlock(Trunk& t, int k) {
+     // (short of room, each module's scratch given back once it is done, as the other stacks' are: held, the grouped
+     // outer product's five 0.42 GB rows sat beside the pair updates' and chai-1 ran out in its triangle at 1,600 tokens
+     // under a T4's 15 GB, 97% of its line - 2026-12-01)
+-    const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
+-    if (shortHere) releaseScratch({ "gopm." });
++    const bool freeHere = shortPair((size_t)t.n * t.n, t.C) || ((t.native || t.mcOn) && (size_t)t.n * t.n * t.C >= (256ULL << 20));
++    if (freeHere) releaseScratch({ "gopm." });
+     msaAttention<T>(t, B + ".msaAttention1", B + ".msaTransition"); stage("msa.attention+transition");
+-    if (shortHere) releaseScratch({ "msaatt." });
++    if (freeHere) releaseScratch({ "msaatt." });
+     LEVER_FLOOR -= pairRoom;
+     PAIR16 = t.p16;
+     parallelPairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4,
+@@ -2098,9 +2101,10 @@ void msaBlock(Trunk& t, int k) {
+   PAIR16 = t.p16;
+   // (a sharded rank short of room: the MSA side's scratch given back before the pair's updates - held into the triangle
+   // it was 3.7 GB of a simulated rank of 4's out-of-memory at 12,350 tokens; the pool keeps its pages for them)
++  const bool freeHere = shortPair((size_t)t.n * t.n, t.C) || ((t.native || t.mcOn) && (size_t)t.n * t.n * t.C >= (256ULL << 20));
+   if (sharded(t) && shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "msaatt.", "opm." });
+   if (sharded(t)) sh::pairUpdates<T>(*t.zS, t.zTS, "sh.zT", t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
+-  else pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, shortPair((size_t)t.n * t.n, t.C));
++  else pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, freeHere);
+   PAIR16 = false;
+ }
+ 
+@@ -2486,7 +2490,8 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n,
+ 
+ template <class T>
+ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
+-                       int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr) {
++                       int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr,
++                       bool forceReleaseBetween = false) {
+   if (M.flag("trunk.dialect.parallelPairformer")) {
+     // the single track reads the pair ENTERING the block: kept in par.base by the pair updates
+     parallelPairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, { PairUpdate::TriOut, PairUpdate::TriIn,
+@@ -2496,7 +2501,7 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const
+                    extraBias); stage("single");
+     return;
+   }
+-  pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair((size_t)n * n, C));
++  pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, forceReleaseBetween || shortPair((size_t)n * n, C));
+   singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");
+ }
+ template <class T>
+@@ -2507,8 +2512,9 @@ void pairformerBlock(Trunk& t, int k) {
+     singleTrack<T>(t.single, t.pair, t.seqMask, t.n, t.C, t.Cs, B, nullptr, t.shardLo); stage("single");
+     return;
+   }
++  const bool freeBetween = (t.native || t.mcOn) && (size_t)t.n * t.n * t.C >= (256ULL << 20);
+   pairformerBlockAt<T>(t.pair, t.single, t.pairMask, t.seqMask, t.n, t.C, t.Cs,
+-                       "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide);
++                       "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide, nullptr, freeBetween);
+ }
+ 
+ // Mol-1's width adapters (PairformerWidthAdapter): pair rows through a bias-free linear into a pair of another width
+@@ -2814,7 +2820,16 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
+     releaseScratch({ "trunk.zBack" });
+   });
+   memReport("  trunk: MSA stack");
+-  if (tight) releaseScratch({ "msaatt.", "opm.", "gopm.", "trunk.zBeforeMsa", "trib." });
++  const bool freeStages = tight || t.native || t.mcOn;
++  if (freeStages) {
++    releaseScratch({ "msaatt.", "opm.", "gopm.", "trunk.zBeforeMsa", "trib." });
++    if (!sharded(t) && t.msa) {
++      const bool bigMsa = (size_t)t.S * t.n * t.Cm * 4 >= (256ULL << 20);
++      releaseScratch({ "trunk.msa" });
++      t.msa = nullptr;
++      if (bigMsa) trimPool();
++    }
++  }
+   onSeam("z_after_msa", t.pair, pairs * t.C);
+   int blocks_ = 0; while (M.has("trunk.pairformerBlocks." + std::to_string(blocks_) + ".singleChannels")) ++blocks_;
+   int mixer = 0; while (M.has("trunk.pairMixerBlocks." + std::to_string(mixer) + ".singleChannels")) ++mixer;
