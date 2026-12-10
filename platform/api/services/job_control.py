@@ -145,6 +145,60 @@ async def finalize_permanent_delete_cleanup(session: AsyncSession, job_id: str) 
             return False
         job = await session.get(Job, job_id, populate_existing=True)
         await cleanup_permanent_delete_outputs(session, job)
+        from database import (
+            ConformationalMappingArtifact,
+            ConformationalMappingLandscapeRow,
+            ConformationalMappingRecord,
+            ConformationalMappingRequest,
+            ConformationalMappingStateLandscapeAnalysisHeader,
+            ConformationalMappingStateLandscapeAnalysisPair,
+            ConformationalMappingStateLandscapeAnalysisRow,
+            ViewerSnapshotRecord,
+        )
+        cm_request_ids = list((
+            await session.scalars(
+                select(ConformationalMappingRequest.request_id).where(
+                    ConformationalMappingRequest.job_id == job_id
+                )
+            )
+        ).all())
+        if cm_request_ids:
+            await session.execute(
+                ConformationalMappingStateLandscapeAnalysisRow.__table__.delete().where(
+                    ConformationalMappingStateLandscapeAnalysisRow.request_id.in_(cm_request_ids)
+                )
+            )
+            await session.execute(
+                ConformationalMappingStateLandscapeAnalysisPair.__table__.delete().where(
+                    ConformationalMappingStateLandscapeAnalysisPair.request_id.in_(cm_request_ids)
+                )
+            )
+            await session.execute(
+                ConformationalMappingStateLandscapeAnalysisHeader.__table__.delete().where(
+                    ConformationalMappingStateLandscapeAnalysisHeader.request_id.in_(cm_request_ids)
+                )
+            )
+            await session.execute(
+                ConformationalMappingArtifact.__table__.delete().where(
+                    ConformationalMappingArtifact.request_id.in_(cm_request_ids)
+                )
+            )
+            await session.execute(
+                ConformationalMappingLandscapeRow.__table__.delete().where(
+                    ConformationalMappingLandscapeRow.request_id.in_(cm_request_ids)
+                )
+            )
+            await session.execute(
+                ConformationalMappingRecord.__table__.delete().where(
+                    ConformationalMappingRecord.request_id.in_(cm_request_ids)
+                )
+            )
+            await session.execute(
+                ConformationalMappingRequest.__table__.delete().where(
+                    ConformationalMappingRequest.request_id.in_(cm_request_ids)
+                )
+            )
+        await session.execute(ViewerSnapshotRecord.__table__.delete().where(ViewerSnapshotRecord.job_id == job_id))
         await session.execute(Design.__table__.delete().where(Design.job_id == job_id))
         await session.delete(job)
         await session.commit()

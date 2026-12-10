@@ -406,9 +406,11 @@ _LAUNCH_CONTEXT_CLAIM_STALE_AFTER = timedelta(minutes=5)
 async def run_launch_context_recovery_once(
     *,
     limit: int = 10,
+    _cooldown: dict[str, tuple[int | None, float]] | None = None,
 ) -> tuple[int, int, int]:
     """Recover stale launch-context claims, drain managed dispatches, and reconcile active run groups."""
-    from sqlalchemy import exists, select
+    import time
+    from sqlalchemy import case, exists, select
     from experiment_models import (
         ExperimentLineageEdge,
         ExperimentRunAttempt,
@@ -470,7 +472,10 @@ async def run_launch_context_recovery_once(
                             ("dispatch_pending", "partially_dispatched", "dispatched", "queued", "running")
                         )
                     )
-                    .order_by(ExperimentRunGroup.updated_at.asc())
+                    .order_by(
+                        case((ExperimentRunGroup.state.in_(("running", "dispatch_pending")), 0), else_=1),
+                        ExperimentRunGroup.updated_at.desc(),
+                    )
                     .limit(bounded)
                 )
             ).all()
@@ -505,16 +510,23 @@ async def run_launch_context_recovery_once(
                 )
             ).all()
         )
+    active_group_ids = {rg_id for _, rg_id in active_groups}
     groups_to_reconcile = list(dict.fromkeys([*active_groups, *late_output_groups]))
+    now_mono = time.monotonic()
     for workspace_id, run_group_id in groups_to_reconcile:
+        is_active = run_group_id in active_group_ids
         async with experiment_session_factory() as experiment_session:
+            before_gen = await experiment_session.scalar(
+                select(ExperimentRunGroup.generation).where(
+                    ExperimentRunGroup.resource_id == run_group_id
+                )
+            )
+            if _cooldown is not None:
+                entry = _cooldown.get(run_group_id)
+                if entry is not None and entry[0] == before_gen and entry[1] > now_mono:
+                    continue
             async with async_session() as core_session:
                 try:
-                    before_gen = await experiment_session.scalar(
-                        select(ExperimentRunGroup.generation).where(
-                            ExperimentRunGroup.resource_id == run_group_id
-                        )
-                    )
                     updated_group = await reconcile_run_group(
                         experiment_session,
                         core_session,
@@ -524,7 +536,13 @@ async def run_launch_context_recovery_once(
                     linked_late = bool(experiment_session.info.pop("_reconcile_linked_late_outputs", False))
                     if updated_group.generation != before_gen or linked_late:
                         await experiment_session.commit()
+                        if _cooldown is not None:
+                            _cooldown.pop(run_group_id, None)
+                    elif _cooldown is not None:
+                        _cooldown[run_group_id] = (before_gen, now_mono + (30.0 if is_active else 600.0))
                 except Exception as exc:
+                    if _cooldown is not None:
+                        _cooldown[run_group_id] = (before_gen, now_mono + 600.0)
                     logger.warning("[WORKER] Run group reconciliation failed for %s: %s", run_group_id, exc)
     return (
         int(report["scanned_count"]),
@@ -538,9 +556,10 @@ async def _run_launch_context_recovery_loop(
     *,
     poll_interval: float = 2.0,
 ) -> None:
+    reconcile_cooldown: dict[str, tuple[int | None, float]] = {}
     while not stop_event.is_set():
         try:
-            await run_launch_context_recovery_once()
+            await run_launch_context_recovery_once(_cooldown=reconcile_cooldown)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

@@ -33,7 +33,14 @@ from .bundle import (
     resolve_job_result_contract,
 )
 from .contracts import RemoteAttemptStatus, RemoteResultManifest
-from .targets import ExecutionTargetError, get_ready_target
+from .targets import ExecutionTargetError, get_compact_target, get_ready_target
+
+
+async def _get_compact_target_or_none(session: AsyncSession, execution_target_id: str):
+    try:
+        return await get_compact_target(session, str(execution_target_id))
+    except ExecutionTargetError:
+        return None
 from .claims import job_has_claim, shared_assignment, target_claim_authority, job_claim_authority
 from .transport import (
     RemoteConnection,
@@ -996,7 +1003,7 @@ async def remote_status(
 ) -> RemoteAttemptStatus:
     if not job.execution_target_id or not job.remote_attempt_id:
         raise RemoteExecutionError("Job has no complete remote attempt identity")
-    target = await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
+    target = await _get_compact_target_or_none(session, str(job.execution_target_id))
     if target is None:
         raise RemoteExecutionError("Remote execution target record is missing")
     connection, attempt_dir = _connection_for_attempt(target, job)
@@ -1062,7 +1069,7 @@ async def remote_live_logs(session: AsyncSession, job: Job, *, tail: int = 200) 
     observed = await remote_status(session, job, recover_staging=False, include_activity=False)
     if observed.state in TERMINAL_REMOTE_STATES:
         raise RemoteExecutionError('Remote attempt is terminal; retained result logs are not yet available')
-    target = await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
+    target = await _get_compact_target_or_none(session, str(job.execution_target_id))
     if target is None:
         raise RemoteExecutionError('Remote execution target record is missing')
     connection, attempt_dir = _connection_for_attempt(target, job)
@@ -1080,7 +1087,7 @@ async def remote_live_logs(session: AsyncSession, job: Job, *, tail: int = 200) 
     ], timeout=30)
     # A retry/reattachment while SSH was in flight must not expose predecessor logs.
     await session.refresh(job)
-    target = await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
+    target = await _get_compact_target_or_none(session, str(job.execution_target_id))
     if (ownership != (job.execution_target_id, job.remote_attempt_id, job.status)
             or receipt != ((job.provenance or {}).get('remote_execution_receipt') or {})
             or target is None or _connection_for_attempt(target, job) != (connection, attempt_dir)):
@@ -1096,7 +1103,7 @@ async def remote_live_logs(session: AsyncSession, job: Job, *, tail: int = 200) 
 
 
 async def _finish_remote_cancellation(session: AsyncSession, job: Job, status=None) -> bool:
-    target = (await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
+    target = (await _get_compact_target_or_none(session, str(job.execution_target_id))
               if job.execution_target_id else None)
     leased = job_has_claim(target, job)
     if job.remote_attempt_id and leased and (status is None or not getattr(status, "quiescent", False)):
@@ -1315,7 +1322,7 @@ async def _reconcile_remote_job_owned(session: AsyncSession, job: Job) -> bool:
         return await _accept_component_retry(session, job, pending, edge, observed)
     if job.status in {"completed", "failed", "cancelled"}:
         changed = await _recover_diagnostic_return(session, job)
-        target = await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
+        target = await _get_compact_target_or_none(session, str(job.execution_target_id))
         if job.status == "cancelled" and not job.remote_attempt_id:
             if job.nextflow_run_id and (job.params or {}).get("cancellation_receipt", {}).get("remote_stop_verified") is not True:
                 # A run id without an attempt cannot be correlated to an
@@ -1355,7 +1362,7 @@ async def _reconcile_remote_job_owned(session: AsyncSession, job: Job) -> bool:
             return changed
         await session.rollback()
         job = await session.get(Job, job_id, populate_existing=True)
-        target = await session.get(ExecutionTarget, str(identity["execution_target_id"]), populate_existing=True)
+        target = await _get_compact_target_or_none(session, str(identity["execution_target_id"]))
         if (job is None or _pull_identity(job) != identity or
                 job.status not in {"completed", "failed", "cancelled"} or
                 not job_has_claim(target, job)):
@@ -1481,7 +1488,7 @@ async def _reconcile_remote_job_owned(session: AsyncSession, job: Job) -> bool:
             # A prior start effect is ambiguous. Observation/cancellation only;
             # a prepared snapshot is not proof the command never arrived.
             return False
-        target = await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
+        target = await _get_compact_target_or_none(session, str(job.execution_target_id))
         if target is None:
             raise RemoteExecutionError("Remote execution target record is missing")
         connection, attempt_dir = _connection_for_attempt(target, job)
@@ -1648,7 +1655,7 @@ async def cancel_remote_job(job: Job, *, graceful_timeout_seconds: float = 30.0,
         return False
     local_quiescent = await cancel_local_result_transfer(job, timeout=min(5.0, graceful_timeout_seconds), guard_owned=guard_owned)
     async with async_session() as session:
-        target = await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
+        target = await _get_compact_target_or_none(session, str(job.execution_target_id))
         if target is None:
             return False
         try:

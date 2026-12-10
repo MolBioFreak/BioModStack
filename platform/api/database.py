@@ -2366,6 +2366,37 @@ async def init_db():
 
     async with engine.begin() as conn:
         await ensure_project_job_cards_tables(conn)
+        if engine.dialect.name == "sqlite":
+            await _ensure_remote_hotpath_indexes(conn)
+
+
+async def _ensure_remote_hotpath_indexes(conn):
+    """Install SQLite partial expression indexes for 3s worker remote-claim/prestage polls."""
+    statements = (
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_active_remote_claim "
+         "ON jobs (execution_target_id) "
+         "WHERE execution_target_id IS NOT NULL "
+         "AND json_extract(provenance, '$.remote_execution_assignment.policy') = 'vram_packing' "
+         "AND json_extract(provenance, '$.remote_execution_assignment.lease_id') IS NOT NULL "
+         "AND json_extract(provenance, '$.remote_execution_assignment.released_at') IS NULL"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_prestaged_target_id "
+         "ON jobs (json_extract(provenance, '$.remote_prestaged_attempt.execution_target_id')) "
+         "WHERE json_extract(provenance, '$.remote_prestaged_attempt.execution_target_id') IS NOT NULL"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_permanent_delete_cleanup "
+         "ON jobs (execution_target_id) "
+         "WHERE execution_target_id IS NOT NULL "
+         "AND json_extract(params, '$.permanent_delete_cleanup') = 1"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_remote_state_active "
+         "ON jobs (remote_state) "
+         "WHERE remote_state IN ('results_available', 'returning')"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_remote_diag_returning "
+         "ON jobs (status) "
+         "WHERE execution_target_id IS NOT NULL "
+         "AND status IN ('failed', 'cancelled') "
+         "AND json_extract(provenance, '$.remote_diagnostics.state') = 'returning'"),
+    )
+    for stmt in statements:
+        await conn.execute(text(stmt))
 
 
 async def _ensure_sqlite_indexes(conn):

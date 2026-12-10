@@ -5560,6 +5560,10 @@ class GPUOrchestrator:
         """One control task per Job; a slow sibling cannot block its target."""
         from services.remote_execution.executor import reconcile_remote_job
         from database import Job
+        backoff_map = getattr(self, "_remote_reconcile_backoff", None)
+        if backoff_map is None:
+            backoff_map = {}
+            self._remote_reconcile_backoff = backoff_map
         try:
             async with self.db_session_factory() as session:
                 job = await session.get(Job, remote_id)
@@ -5568,7 +5572,11 @@ class GPUOrchestrator:
                     if (job.params or {}).get("permanent_delete_cleanup") is True:
                         from services.job_control import finalize_permanent_delete_cleanup
                         await finalize_permanent_delete_cleanup(session, remote_id)
+            backoff_map.pop(remote_id, None)
         except Exception as exc:
+            msg = str(exc)
+            if "Remote SSH connection or authentication failed" in msg or "FOREIGN KEY constraint failed" in msg:
+                backoff_map[remote_id] = time.monotonic() + 60.0
             logger.warning("[REMOTE COMPLETION] Job %s remains pending reconciliation: %s", remote_id, exc)
 
     async def check_job_completions(self):
@@ -5625,37 +5633,65 @@ class GPUOrchestrator:
                 # Terminal host rows are not proof that remote writers stopped.
                 # Existing-attempt reconciliation alone may release these leases.
                 from database import ExecutionTarget
-                from services.remote_execution.claims import outstanding_claim_clause
-                leased_owner = outstanding_claim_clause()
-                # Preparing claims are durable work, not scheduler-claimable jobs.
-                # The same three conditions as one OR, as a union of two selects: the queue_status
-                # index answers the first, so the large provenance column is read only for the
-                # few jobs that have a remote execution target.
+                from services.remote_execution.claims import shared_claim_clause
+                # Split each remote-owner predicate into its own UNION branch so
+                # SQLite resolves every branch via its narrow partial index instead
+                # of scanning hundreds of MB of historical jobs.provenance every 3s.
                 by_queue_status = select(Job.id).where(Job.queue_status.in_(("running", "cancelling", "preparing")))
                 by_review_gate = select(Job.id).where(
                     Job.status == "awaiting_input", Job.awaiting_input.is_(True),
                     Job.queue_status != "cancelling",
                     Job.awaiting_payload["component_checkpoint"].as_string().is_not(None),
                 )
-                by_remote_owner = select(Job.id).where(
+                by_remote_shared_claim = select(Job.id).where(
                     Job.execution_target_id.is_not(None),
-                    leased_owner
-                    | Job.params["permanent_delete_cleanup"].as_boolean().is_(True)
-                    | (Job.remote_state == "results_available")
-                    | (Job.remote_state == "returning")
-                    | (
-                        Job.status.in_(("failed", "cancelled"))
-                        & (Job.provenance["remote_diagnostics"]["state"].as_string() == "returning")
-                    ),
+                    shared_claim_clause(),
+                )
+                by_remote_legacy_lease = select(Job.id).where(
+                    Job.execution_target_id.is_not(None),
+                    select(ExecutionTarget.id).where(
+                        ExecutionTarget.id == Job.execution_target_id,
+                        ExecutionTarget.leased_job_id == Job.id,
+                    ).correlate(Job).exists(),
+                )
+                by_remote_perm_delete = select(Job.id).where(
+                    Job.execution_target_id.is_not(None),
+                    func.json_extract(Job.params, "$.permanent_delete_cleanup") == 1,
+                )
+                by_remote_returning = select(Job.id).where(
+                    Job.execution_target_id.is_not(None),
+                    Job.remote_state.in_(("results_available", "returning")),
+                )
+                by_remote_diag_returning = select(Job.id).where(
+                    Job.execution_target_id.is_not(None),
+                    Job.status.in_(("failed", "cancelled")),
+                    func.json_extract(Job.provenance, "$.remote_diagnostics.state") == "returning",
                 )
                 result = await session.execute(
-                    select(Job).where(Job.id.in_(by_queue_status.union(by_remote_owner, by_review_gate)))
+                    select(Job).where(
+                        Job.id.in_(
+                            by_queue_status.union(
+                                by_remote_shared_claim,
+                                by_remote_legacy_lease,
+                                by_remote_perm_delete,
+                                by_remote_returning,
+                                by_remote_diag_returning,
+                                by_review_gate,
+                            )
+                        )
+                    )
                 )
                 running_jobs = result.scalars().all()
 
                 remote_ids = [str(job.id) for job in running_jobs if job.execution_target_id]
                 running_jobs = [job for job in running_jobs if not job.execution_target_id]
+                backoff_map = getattr(self, "_remote_reconcile_backoff", None)
+                now_reconcile = time.monotonic()
                 for remote_id in remote_ids:
+                    if backoff_map is not None:
+                        retry_after = backoff_map.get(remote_id, 0.0)
+                        if retry_after > now_reconcile:
+                            continue
                     task = self._remote_reconciliation_tasks.get(remote_id)
                     if task is None or task.done():
                         self._remote_reconciliation_tasks[remote_id] = asyncio.create_task(

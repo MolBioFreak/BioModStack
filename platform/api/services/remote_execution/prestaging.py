@@ -27,7 +27,7 @@ from types import SimpleNamespace
 from typing import Any, Sequence
 import uuid
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import ExecutionTarget, Job, async_session
@@ -55,6 +55,16 @@ _HEX_CHARS = frozenset("0123456789abcdef")
 # Per-target active background pre-staging task registry:
 # target_id -> (job_id, asyncio.Task)
 _ACTIVE_PRESTAGE_TASKS: dict[str, tuple[str, asyncio.Task[Any]]] = {}
+_FAILED_PRESTAGE_COOLDOWN: dict[tuple[str, str], float] = {}
+_PRESTAGE_FAILURE_COOLDOWN_SECONDS = 60.0
+
+
+async def _load_compact_target(session: AsyncSession, target_id: str):
+    from .targets import ExecutionTargetError, get_compact_target
+    try:
+        return await get_compact_target(session, str(target_id))
+    except ExecutionTargetError:
+        return None
 
 
 class _PrestageSkipped(Exception):
@@ -685,7 +695,7 @@ async def prestage_remote_job(
     try:
         async with factory() as session:
             job = await session.get(Job, str(job_id), populate_existing=True)
-            target = await session.get(ExecutionTarget, str(target_id), populate_existing=True)
+            target = await _load_compact_target(session, str(target_id))
             if not _is_job_queued_for_prestage(job):
                 return None
             if (
@@ -758,7 +768,7 @@ async def prestage_remote_job(
         async def check_fence() -> None:
             async with factory() as authority:
                 cur_job = await authority.get(Job, str(job_id), populate_existing=True)
-                cur_target = await authority.get(ExecutionTarget, str(target_id), populate_existing=True)
+                cur_target = await _load_compact_target(authority, str(target_id))
                 cur_caps = (
                     cur_target.capabilities
                     if cur_target is not None and isinstance(cur_target.capabilities, dict)
@@ -846,7 +856,7 @@ async def prestage_remote_job(
         new_provenance[PRESTAGED_ATTEMPT_PROVENANCE_KEY] = receipt
 
         async with factory() as session:
-            cur_target = await session.get(ExecutionTarget, str(target_id), populate_existing=True)
+            cur_target = await _load_compact_target(session, str(target_id))
             if (
                 cur_target is None
                 or not cur_target.active
@@ -904,6 +914,8 @@ async def prestage_remote_job(
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        import time
+        _FAILED_PRESTAGE_COOLDOWN[(str(target_id), str(job_id))] = time.monotonic() + _PRESTAGE_FAILURE_COOLDOWN_SECONDS
         logger.warning(
             "[REMOTE PRESTAGE] Best-effort pre-staging failed for job %s on %s (leaving queued untouched): %s",
             job_id,
@@ -934,7 +946,7 @@ async def _find_target_prestaged_jobs(
     rows = (
         await session.execute(
             select(Job).where(
-                Job.provenance[PRESTAGED_ATTEMPT_PROVENANCE_KEY]["execution_target_id"].as_string()
+                func.json_extract(Job.provenance, f"$.{PRESTAGED_ATTEMPT_PROVENANCE_KEY}.execution_target_id")
                 == str(target.id)
             )
         )
@@ -1134,6 +1146,10 @@ async def maybe_schedule_remote_prestaging(
         target_id = str(getattr(target, "id", "") or "")
         job_id = str(getattr(job, "id", "") or "")
         if not target_id or not job_id or target_id in checked_targets or job_id in scheduled_jobs:
+            continue
+        import time
+        cooldown_until = _FAILED_PRESTAGE_COOLDOWN.get((target_id, job_id), 0.0)
+        if cooldown_until > time.monotonic():
             continue
         checked_targets.add(target_id)
         task = await maybe_schedule_remote_prestage(
