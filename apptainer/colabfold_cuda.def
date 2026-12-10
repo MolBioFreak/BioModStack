@@ -5,7 +5,7 @@
 # - nvidia/cuda:12.9.1-runtime-ubuntu24.04 (final runtime stage: libcublas/libcublasLt, no nvcc/PyTorch/JAX)
 # - https://github.com/sokrypton/colabfold-cuda @ b3b5187eb624132aa8ab1593cad1dd4793c9d7d9
 #   with submodule sokrypton/colabfold-cpp @ f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23
-# - apptainer/patches/colabfold_cuda/*.patch (patch_set_sha256: d064d82fc01a13edc9ac5ba0bbb8794cb3246568a3b114a76b4a57135b0b415d)
+# - apptainer/patches/colabfold_cuda/*.patch (patch_set_sha256: de8c049560d5ced46c561585ad74e463b82a5e4d53a0e14e35348869c15b04ac)
 # Ships binaries: cf-af3, cf-ef2, cf-bioemu2, cf-rfd4p, and native featurisers.
 # Model weights and CCD are kept separate and bind-mounted read-only at runtime.
 
@@ -56,7 +56,7 @@ Stage: build
     git -C /build/colabfold-cuda apply --check "/opt/bms-patches/0001-shared-sm120-spills-bank-conflicts-compact-weights.patch"
     git -C /build/colabfold-cuda apply "/opt/bms-patches/0001-shared-sm120-spills-bank-conflicts-compact-weights.patch"
     git -C /build/colabfold-cuda apply --reverse --check "/opt/bms-patches/0001-shared-sm120-spills-bank-conflicts-compact-weights.patch"
-    printf '%s  %s\n' "e26472decdabf6bbc8a4705f05d836f9e89b78c009c1cd0e9d03ed246ed86a90" "/opt/bms-patches/0002-cf-af3-protenix2-fp8-256-and-vram-fixes.patch" | sha256sum -c -
+    printf '%s  %s\n' "8926c9428d95fdc4c320a68f45e084ff5502fdb6e272a8efa67110214d35cbed" "/opt/bms-patches/0002-cf-af3-protenix2-fp8-256-and-vram-fixes.patch" | sha256sum -c -
     git -C /build/colabfold-cuda apply --check "/opt/bms-patches/0002-cf-af3-protenix2-fp8-256-and-vram-fixes.patch"
     git -C /build/colabfold-cuda apply "/opt/bms-patches/0002-cf-af3-protenix2-fp8-256-and-vram-fixes.patch"
     git -C /build/colabfold-cuda apply --reverse --check "/opt/bms-patches/0002-cf-af3-protenix2-fp8-256-and-vram-fixes.patch"
@@ -111,10 +111,10 @@ prov = {
     "upstream_commit": "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9",
     "cpp_submodule_commit": "f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23",
     "upstream_modified": True,
-    "bms_patch_set_sha256": "d064d82fc01a13edc9ac5ba0bbb8794cb3246568a3b114a76b4a57135b0b415d",
+    "bms_patch_set_sha256": "de8c049560d5ced46c561585ad74e463b82a5e4d53a0e14e35348869c15b04ac",
     "bms_patches": [
         {"file": "0001-shared-sm120-spills-bank-conflicts-compact-weights.patch", "sha256": "7f912bca9bf3652fd2781ce4ece20629172091f34d3cb822e4be430125b9dd29"},
-        {"file": "0002-cf-af3-protenix2-fp8-256-and-vram-fixes.patch", "sha256": "e26472decdabf6bbc8a4705f05d836f9e89b78c009c1cd0e9d03ed246ed86a90"},
+        {"file": "0002-cf-af3-protenix2-fp8-256-and-vram-fixes.patch", "sha256": "8926c9428d95fdc4c320a68f45e084ff5502fdb6e272a8efa67110214d35cbed"},
         {"file": "0003-cf-ef2-gpu-fp8-quant-towerlent-compact-esmc-vec.patch", "sha256": "387b9abdcc55fcf5cf8a672e18650812c47ac08b6491bdf2153eeacf204cb823"},
         {"file": "0004-cf-bioemu2-vram-leaks-condbatch-cap-fp8-room.patch", "sha256": "432ab72444652ccd36e38f39b4a7901f4deec08da048f033738676a4fadf2d26"},
         {"file": "0005-cf-rfd4p-vram-encoder-cycle0-shared-pairbias.patch", "sha256": "7f1db118d6bc62f8766421baa4c5b73d6f39128d8b1d5d2e1c642649408b058d"},
@@ -574,7 +574,7 @@ prov = json.loads(Path("/opt/colabfold-cuda/BUILD_PROVENANCE.json").read_text(en
 assert prov["upstream_commit"] == "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
 assert prov["cpp_submodule_commit"] == "f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23"
 assert prov["upstream_modified"] is True
-assert prov["bms_patch_set_sha256"] == "d064d82fc01a13edc9ac5ba0bbb8794cb3246568a3b114a76b4a57135b0b415d"
+assert prov["bms_patch_set_sha256"] == "de8c049560d5ced46c561585ad74e463b82a5e4d53a0e14e35348869c15b04ac"
 assert len(prov["bms_patches"]) == 5
 for name, expected in prov["binary_sha256"].items():
     p = Path("/opt/colabfold-cuda/bin") / name
@@ -595,5 +595,5 @@ PY
 
 %labels
     Author BioModStack
-    Version b3b5187e-bms-v1
+    Version b3b5187e-bms-v2
     Description "sokrypton/colabfold-cuda b3b5187e + verified BMS kernel/VRAM patch set (cf-af3, cf-ef2, cf-bioemu2, cf-rfd4p) for sm_75..sm_120 on CUDA 12.9 runtime"

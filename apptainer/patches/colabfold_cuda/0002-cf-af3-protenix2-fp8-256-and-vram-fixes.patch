@@ -1,22 +1,26 @@
-From 554e006ef6637f1fed9ef1837a9e1d5aeb072de3 Mon Sep 17 00:00:00 2001
+From b2b840552ffe990f0388169a6e214d5a1a66b4c4 Mon Sep 17 00:00:00 2001
 From: BioModStack Patch Builder <bms-builder@local>
-Date: Wed, 9 Dec 2026 18:54:13 -0600
-Subject: [PATCH 2/5] Unlock C=256 FP8 for Protenix v2 and fix cf-af3 VRAM
- leaks and foldFits
+Date: Wed, 9 Dec 2026 22:46:33 -0600
+Subject: [PATCH] Unlock C=256 FP8 triangle input for Protenix v2 and fix
+ cf-af3 VRAM leaks and foldFits
 
+Keeps Protenix v2 C=256 pair transition on stock FP16/BF16 transitionUpK +
+linear<B16,B16> (live 3,219-row deep-MSA DRT4 verification proved tf8 FP8
+transition caused -0.070 ipTM drift, whereas stock FP16/BF16 transition +
+triIn8_256 + VRAM fixes restored 0.7292 ipTM / 0.7344 ranking / 0.920 A
+vs cryo-EM 9VDO while preserving 50% tri.whole VRAM reduction).
 ---
- af3/src/af3.cu         | 26 +++++++++-----
- af3/src/confidence.cuh |  4 +--
- af3/src/diffusion.cuh  | 16 ++++++---
- af3/src/fp8host.cuh    | 80 +++++++++++++++++++++++++++++++++++++-----
- af3/src/pairtrack.cuh  | 25 ++++++-------
- af3/src/trunk.cuh      | 23 +++++++-----
- build.sh               |  3 +-
- 7 files changed, 130 insertions(+), 47 deletions(-)
- mode change 100644 => 100755 build.sh
+ af3/src/af3.cu         | 26 +++++++++++++++++---------
+ af3/src/confidence.cuh |  4 ++--
+ af3/src/diffusion.cuh  | 16 ++++++++++++----
+ af3/src/fp8host.cuh    | 19 +++++++++++++++++--
+ af3/src/pairtrack.cuh  | 25 +++++++++++--------------
+ af3/src/trunk.cuh      | 23 +++++++++++++++--------
+ build.sh               |  3 ++-
+ 7 files changed, 76 insertions(+), 40 deletions(-)
 
 diff --git a/af3/src/af3.cu b/af3/src/af3.cu
-index 49f05222434440cf23f3ac1cdd8861f6602d6718..3e5e51236cf3ec39d7766043786d8fe79589275a 100644
+index 49f0522..3e5e512 100644
 --- a/af3/src/af3.cu
 +++ b/af3/src/af3.cu
 @@ -79,7 +79,7 @@ static bool openddeFits(int tokens, bool fast) {
@@ -90,7 +94,7 @@ index 49f05222434440cf23f3ac1cdd8861f6602d6718..3e5e51236cf3ec39d7766043786d8fe7
          ck.plddt = std::move(dc.plddt);
          ck.pae = std::move(dc.pae); ck.pde = std::move(dc.pde);
 diff --git a/af3/src/confidence.cuh b/af3/src/confidence.cuh
-index a9a27ede9b1c15023cf2fe97000df08ba83efcd7..d04453a39871ac0347a4a9f8d1f2b841d7390939 100644
+index a9a27ed..d04453a 100644
 --- a/af3/src/confidence.cuh
 +++ b/af3/src/confidence.cuh
 @@ -697,7 +697,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
@@ -112,7 +116,7 @@ index a9a27ede9b1c15023cf2fe97000df08ba83efcd7..d04453a39871ac0347a4a9f8d1f2b841
    // chunked, each chunk's logits are taken down to their expectations at once, so they are a chunk's and not the
    // whole matrix's - [pairs, 64] f32 is TWICE a 128-channel f32 pair (25.6 GB at 10,000 tokens)
 diff --git a/af3/src/diffusion.cuh b/af3/src/diffusion.cuh
-index 6d5959dc1b7523ad6ceeb0f34fd482eea0412151..6d93813d96f91b6685a3bbacc90a6954cb6857f0 100644
+index 6d5959d..6d93813 100644
 --- a/af3/src/diffusion.cuh
 +++ b/af3/src/diffusion.cuh
 @@ -998,7 +998,7 @@ inline void prepareTransformer(const float* pairCond, int n) {
@@ -146,50 +150,23 @@ index 6d5959dc1b7523ad6ceeb0f34fd482eea0412151..6d93813d96f91b6685a3bbacc90a6954
  }
  // several GPUs, the tokens split (one sample): this rank's rows [lo, hi) of k and v (qkvg's columns [Wd, 3Wd)) written into
 diff --git a/af3/src/fp8host.cuh b/af3/src/fp8host.cuh
-index 57a53eaf596a988bc11039696af6a9515d83e47d..b24361aef0da92b255145d463d87d2edf40545de 100644
+index 57a53ea..6daf61b 100644
 --- a/af3/src/fp8host.cuh
 +++ b/af3/src/fp8host.cuh
-@@ -4,6 +4,8 @@
+@@ -4,6 +4,7 @@
  // "The pair track on e4m3 MMAs, on an FP8 card").
  #pragma once
  #include "fp8pair.h"
 +#include "../../ef2/src/fp8tri.h"
-+#include "../../ef2/src/transf8.cuh"
  
  namespace f8a {
  using F8 = __nv_fp8_e4m3;
-@@ -87,24 +89,84 @@ inline bool gridIn8(const std::string& pre, const std::string& wq, const float*
+@@ -87,11 +88,24 @@ inline bool gridIn8(const std::string& pre, const std::string& wq, const float*
                  b ? b->wt : nullptr, b ? b->inv / XN_SCALE : 0.f, bias, heads, stride, swap, qb, kv8, nullptr, wlo, whi, STREAM);
    return true;
  }
 -inline bool triIn8Applies(int C) { return on() && C == 128 && fitsSmem(triIn8Smem()); }
 -// the triangle multiplication's input through triIn8K (a and b e4m3, t2 f16 or e4m3): false where it does not apply
-+// GPU layout + quantization of [C][2*I] f16 W1 into tf8::transitionUpF8K's [I/NC][2][NC][C] e4m3 chunks (zero CPU stall)
-+__global__ void f8aTrans1Tf8K(const half* __restrict__ w1, __nv_fp8_e4m3* __restrict__ out, int C, int I, float s) {
-+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-+  size_t total = (size_t)C * 2 * I;
-+  if (t >= total) return;
-+  constexpr int NC = tf8::NC;
-+  int k = (int)(t % C);
-+  size_t row = t / C;
-+  int n = (int)(row % NC);
-+  size_t grp = row / NC;
-+  int h = (int)(grp & 1);
-+  int j = (int)(grp >> 1);
-+  float v = __half2float(w1[(size_t)k * (2 * I) + (size_t)h * I + (size_t)j * NC + n]) * s;
-+  out[t] = __nv_fp8_e4m3(v);
-+}
-+inline const E4& trans1Tf8(const std::string& key, const half* w1, int C, int I) {
-+  auto& c = cache();
-+  auto it = c.find(key);
-+  if (it != c.end()) return it->second;
-+  size_t n = (size_t)C * 2 * I;
-+  E4 r; const float s = scaleOf(w1, n, r.inv);
-+  F8* o = poolAllocT<F8>(n);
-+  f8aTrans1Tf8K<<<blocks(n), 256, 0, STREAM>>>(w1, o, C, I, s);
-+  r.wt = o;
-+  return c[key] = r;
-+}
 +inline bool triIn8Applies(int C) {
 +  if (!on()) return false;
 +  if (C == 128) return fitsSmem(triIn8Smem());
@@ -211,49 +188,16 @@ index 57a53eaf596a988bc11039696af6a9515d83e47d..b24361aef0da92b255145d463d87d2ed
    const E4& w = triTiles8(pre + ".triIn#8", wt, C);
    Rect r; r.i0 = rm.i0; r.J = rm.J; r.j0 = rm.j0; r.size = rm.size; r.T = rm.T; r.ab0 = rm.ab0; r.ab1 = rm.ab1;
    launchTriIn8(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), w.wt, w.inv / XN_SCALE, a, b, t2, t2e4m3,
-                n, np, cs, r, STREAM);
+@@ -99,6 +113,7 @@ inline bool triIn8(const std::string& pre, const half* wt, const float* pair, co
    return true;
  }
--// the pair transition x += SwiGLU(LN(x) W1) W2 at C 128 through pairTransition8K's SwiGLU form; false where it does not apply
-+// the pair transition x += SwiGLU(LN(x) W1) W2 at C=128 (pairTransition8K) or C=256 (tf8::transitionUpF8K + fp8GemmTN)
+ // the pair transition x += SwiGLU(LN(x) W1) W2 at C 128 through pairTransition8K's SwiGLU form; false where it does not apply
++// (C=256 Protenix v2 intentionally stays on stock FP16/BF16 transitionUpK + linear<B16,B16>: tf8::transitionUpF8K caused -0.070 ipTM drift on deep-MSA DRT4)
  inline bool transition8(float* x, size_t rows, int C, int I, const std::string& pre) {
--  constexpr int WM = 8;
--  if (!on() || C != 128 || I % 32 || !fitsSmem(transition8Smem(WM))) return false;
--  const E4& w1 = weight(pre + ".transition1#8", Wh(pre + ".transition1"), C, 2 * I);     // [2 I][C]: a's rows then b's
--  launchTransition8(PAIR16, WM, x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), w1.wt, Wh(pre + ".transition2"), rows, I,
--                    w1.inv / XN_SCALE, STREAM);
--  return true;
-+  if (!on()) return false;
-+  if (C == 128) {
-+    constexpr int WM = 8;
-+    if (I % 32 || !fitsSmem(transition8Smem(WM))) return false;
-+    const E4& w1 = weight(pre + ".transition1#8", Wh(pre + ".transition1"), C, 2 * I);     // [2 I][C]: a's rows then b's
-+    launchTransition8(PAIR16, WM, x, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), w1.wt, Wh(pre + ".transition2"), rows, I,
-+                      w1.inv / XN_SCALE, STREAM);
-+    return true;
-+  }
-+  if (C == 256 && PAIR16 && tf8::BUILT && (I % tf8::NC) == 0 && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && fitsSmem(tf8::smem())) {
-+    const E4& w1 = trans1Tf8(pre + ".transition1#tf8", Wh(pre + ".transition1"), C, I);
-+    const E4& w2 = weight(pre + ".transition2#8", Wh(pre + ".transition2"), I, C);
-+    static LF_TLS bool attr = false;
-+    if (!attr) { smemAttr((tf8::transitionUpF8K<__nv_bfloat16>), (int)tf8::smem()); attr = true; }
-+    const size_t budget = shortPair(rows, C) ? (CHUNK / 2) : std::min<size_t>(rows * I, (size_t)256 << 20);
-+    const size_t rowsPer = std::max<size_t>(tf8::R, (budget / I) / tf8::R * tf8::R);
-+    F8* gm = scratch<F8>("tr.gated8", std::min(rowsPer, rows) * I);
-+    for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
-+      size_t r = std::min(rowsPer, rows - r0);
-+      __nv_bfloat16* rp = reinterpret_cast<__nv_bfloat16*>(x) + r0 * C;
-+      tf8::transitionUpF8K<__nv_bfloat16><<<(unsigned)((r + tf8::R - 1) / tf8::R), 32 * tf8::WARPS, tf8::smem(), STREAM>>>(
-+        reinterpret_cast<float*>(rp), W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), w1.wt, w1.inv, gm, r, I);
-+      fp8GemmTN(C, (int)r, I, w2.inv, w2.wt, I, 0, gm, I, 0, rp, C, 0, 1, CUDA_R_16BF, 1.f);
-+    }
-+    return true;
-+  }
-+  return false;
- }
- }  // namespace f8a
+   constexpr int WM = 8;
+   if (!on() || C != 128 || I % 32 || !fitsSmem(transition8Smem(WM))) return false;
 diff --git a/af3/src/pairtrack.cuh b/af3/src/pairtrack.cuh
-index daceae08491a032b2071346d2f5bd02cb7a24419..96516a62c307f07269a631f1b837bc4cb863a49d 100644
+index daceae0..96516a6 100644
 --- a/af3/src/pairtrack.cuh
 +++ b/af3/src/pairtrack.cuh
 @@ -1130,8 +1130,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
@@ -312,7 +256,7 @@ index daceae08491a032b2071346d2f5bd02cb7a24419..96516a62c307f07269a631f1b837bc4c
        int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
        for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
 diff --git a/af3/src/trunk.cuh b/af3/src/trunk.cuh
-index 40a36c598a62250c4a0a9052fdcaa9cda2163acc..3d6473f043ab8776d91d39fad8cfa59d6afa4d37 100644
+index 40a36c5..3d6473f 100644
 --- a/af3/src/trunk.cuh
 +++ b/af3/src/trunk.cuh
 @@ -492,7 +492,7 @@ constexpr double CONF_FIT_TIMES = 1.19;
@@ -360,7 +304,7 @@ index 40a36c598a62250c4a0a9052fdcaa9cda2163acc..3d6473f043ab8776d91d39fad8cfa59d
        onehotK<<<blocks((size_t)n * 31), 256, 0, STREAM>>>(Idev(S + "aatype"), oh, n, 31);   // on the device: capturable
        linear<float, float>(oh, row, n, 31, Ct, P + "templatePairEmbedding2");
 diff --git a/build.sh b/build.sh
-index 93ece91060d7803b62c8f564416b6714570a0480..b5b668b14eb6611034c42d9a053f538d305a190b
+index 93ece91..b5b668b 100644
 --- a/build.sh
 +++ b/build.sh
 @@ -144,6 +144,7 @@ for port in "${ports[@]}"; do
@@ -380,3 +324,6 @@ index 93ece91060d7803b62c8f564416b6714570a0480..b5b668b14eb6611034c42d9a053f538d
    # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own)
    [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
    ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
+-- 
+2.56.0
+

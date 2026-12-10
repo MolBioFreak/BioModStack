@@ -31,7 +31,7 @@ from lib.rfd4_proteina_contract import (
 from bms_rfd4.metric_definitions import descriptors as metric_descriptors
 
 COLABFOLD_CUDA_UPSTREAM_COMMIT = "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
-COLABFOLD_CUDA_PATCH_SET_SHA256 = "d064d82fc01a13edc9ac5ba0bbb8794cb3246568a3b114a76b4a57135b0b415d"
+COLABFOLD_CUDA_PATCH_SET_SHA256 = "de8c049560d5ced46c561585ad74e463b82a5e4d53a0e14e35348869c15b04ac"
 DEFAULT_PROVENANCE_PATH = Path("/opt/colabfold-cuda/BUILD_PROVENANCE.json")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 

@@ -17,7 +17,7 @@
     "id": "MIT",
     "url": "https://github.com/sokrypton/colabfold-cuda/blob/b3b5187eb624132aa8ab1593cad1dd4793c9d7d9/LICENSE"
   },
-  "notes": "Compiles sokrypton/colabfold-cuda (commit b3b5187eb624132aa8ab1593cad1dd4793c9d7d9, submodule cpp f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23) + versioned BMS kernel/VRAM patch set (d064d82fc01a) for sm_75..sm_120 in a multi-stage CUDA 12.9 runtime container (no PyTorch or JAX). Model weights are kept separate by license and pre-decompressed into .raw/ shards for read-only runtime bind mounts. Reuses staged Protenix/OpenDDE components.cif via --ccd=.",
+  "notes": "Compiles sokrypton/colabfold-cuda (commit b3b5187eb624132aa8ab1593cad1dd4793c9d7d9, submodule cpp f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23) + versioned BMS kernel/VRAM patch set (de8c049560d5) for sm_75..sm_120 in a multi-stage CUDA 12.9 runtime container (no PyTorch or JAX). Model weights are kept separate by license and pre-decompressed into .raw/ shards for read-only runtime bind mounts. Reuses staged Protenix/OpenDDE components.cif via --ccd=.",
   "images": [
     {
       "filename": "colabfold_cuda.sif",
@@ -36,7 +36,7 @@
           "argv": [
             "python3",
             "-c",
-            "import json, pathlib; d = json.loads(pathlib.Path('/opt/colabfold-cuda/BUILD_PROVENANCE.json').read_text()); assert d['upstream_commit'] == 'b3b5187eb624132aa8ab1593cad1dd4793c9d7d9' and d['upstream_modified'] is True and d['bms_patch_set_sha256'] == 'd064d82fc01a13edc9ac5ba0bbb8794cb3246568a3b114a76b4a57135b0b415d'"
+            "import json, pathlib; d = json.loads(pathlib.Path('/opt/colabfold-cuda/BUILD_PROVENANCE.json').read_text()); assert d['upstream_commit'] == 'b3b5187eb624132aa8ab1593cad1dd4793c9d7d9' and d['upstream_modified'] is True and d['bms_patch_set_sha256'] == 'de8c049560d5ced46c561585ad74e463b82a5e4d53a0e14e35348869c15b04ac'"
           ]
         }
       ]

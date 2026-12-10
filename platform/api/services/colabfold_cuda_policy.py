@@ -19,7 +19,7 @@ from services.sharded_gpu_policy import resolve_requested_gpu_count
 COLABFOLD_CUDA_UPSTREAM_REPO = "https://github.com/sokrypton/colabfold-cuda"
 COLABFOLD_CUDA_COMMIT = "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
 COLABFOLD_CUDA_CPP_COMMIT = "f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23"
-COLABFOLD_CUDA_PATCH_SET_SHA256 = "d064d82fc01a13edc9ac5ba0bbb8794cb3246568a3b114a76b4a57135b0b415d"
+COLABFOLD_CUDA_PATCH_SET_SHA256 = "de8c049560d5ced46c561585ad74e463b82a5e4d53a0e14e35348869c15b04ac"
 COLABFOLD_CUDA_SIF_NAME = "colabfold_cuda.sif"
 
 # Dialect identifiers for strict scientific output consumers
