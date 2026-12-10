@@ -702,3 +702,183 @@ async def test_item5b_native_generation_manifest_not_inlined_and_legacy_compatib
         }
 
     await engine.dispose()
+
+# ============================================================================
+# Staging Acceleration: trimmed source archive, lock-free parallel extract_source,
+# single-stream tar-over-SSH attempt staging, and inline small runtime files
+# ============================================================================
+
+def test_staging_accel_source_archive_paths_excludes_non_worker_trees() -> None:
+    from services.remote_execution import bundle
+
+    paths = set(bundle._SOURCE_ARCHIVE_PATHS)
+    assert '.' in paths
+    for excluded in (
+        ':(exclude,glob)artifacts/android/*.apk',
+        ':(exclude)platform/api/tests',
+        ':(exclude)platform/frontend',
+        ':(exclude)docs',
+        ':(exclude)docker',
+        ':(exclude)packages',
+    ):
+        assert excluded in paths
+    # Worker runtime trees must remain included
+    for kept in ('modules', 'workflows', 'scripts', 'config', 'platform/api/tools', 'main.nf'):
+        assert f':(exclude){kept}' not in paths
+
+
+def test_staging_accel_extract_source_parallel_and_isolated(tmp_path: Path) -> None:
+    import io
+    import os
+    import tarfile
+    import threading
+    import time
+    from tools import bms_artifact_cache as ac
+
+    incoming = tmp_path / 'cache' / 'incoming'
+    incoming.mkdir(parents=True, exist_ok=True)
+    tar_path = incoming / 'src.tar.gz'
+    expected: dict[str, tuple[bytes, int]] = {}
+    with tarfile.open(tar_path, 'w:gz') as tf:
+        for i in range(40):
+            rel = f'pkg_{i % 4}/file_{i:02d}.py'
+            data = (f'print({i})' + chr(10)).encode('utf-8')
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(data)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(data))
+            expected[rel] = (data, 0o644)
+        sh_data = b'#!/bin/sh' + bytes([10]) + b'echo ok' + bytes([10])
+        sh_info = tarfile.TarInfo(name='bin/run.sh')
+        sh_info.size = len(sh_data)
+        sh_info.mode = 0o755
+        tf.addfile(sh_info, io.BytesIO(sh_data))
+        expected['bin/run.sh'] = (sh_data, 0o755)
+
+    raw = tar_path.read_bytes()
+    item = {'sha256': hashlib.sha256(raw).hexdigest(), 'size_bytes': len(raw)}
+    cache = ac.Cache(tmp_path / 'cache')
+    cache.ingest(item, tar_path)
+
+    # Pre-warm unpacked store once, then verify 2 concurrent extract_source calls
+    # succeed cleanly with independent private inodes and verified manifests.
+    dest_warm = tmp_path / 'warm'
+    res_warm = cache.extract_source(item, dest_warm, immutable=True)
+    assert res_warm['state'] == 'ready'
+
+    results: dict[str, dict[str, Any]] = {}
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(2)
+
+    def _worker(tag: str, dest: Path) -> None:
+        try:
+            barrier.wait(timeout=5)
+            results[tag] = cache.extract_source(item, dest, immutable=True)
+        except BaseException as exc:
+            errors.append(exc)
+
+    dest_a = tmp_path / 'attempt_a'
+    dest_b = tmp_path / 'attempt_b'
+    t1 = threading.Thread(target=_worker, args=('a', dest_a))
+    t2 = threading.Thread(target=_worker, args=('b', dest_b))
+    t1.start()
+    t2.start()
+    t1.join(timeout=15)
+    t2.join(timeout=15)
+    assert not errors, errors
+    assert results['a']['state'] == 'ready'
+    assert results['b']['state'] == 'ready'
+    assert (dest_a / '.bms-source-verified.json').is_file()
+    assert (dest_b / '.bms-source-verified.json').is_file()
+
+    for rel, (data, mode) in expected.items():
+        pa = dest_a / rel
+        pb = dest_b / rel
+        assert pa.read_bytes() == data
+        assert pb.read_bytes() == data
+        assert (os.stat(pa).st_mode & 0o777) == (mode & 0o555)
+        assert (os.stat(pb).st_mode & 0o777) == (mode & 0o555)
+        assert os.stat(pa).st_ino != os.stat(pb).st_ino
+
+    # Mutating one attempt must not affect the sibling attempt
+    os.chmod(dest_a / 'pkg_0/file_00.py', 0o644); (dest_a / 'pkg_0/file_00.py').write_bytes(b'mutated')
+    assert (dest_b / 'pkg_0/file_00.py').read_bytes() == expected['pkg_0/file_00.py'][0]
+
+
+@pytest.mark.asyncio
+async def test_staging_accel_single_stream_executor_and_inline_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from services.remote_execution import cache as cache_mod, executor as exec_mod, transport as transport_mod
+    from services.remote_execution.bundle import TransferPlan
+
+    remote_calls: list[list[str]] = []
+    rsync_calls: list[tuple[Path, str]] = []
+
+    async def _local_run_remote(connection, argv, *, timeout=60, input_bytes=None, env=None):
+        remote_calls.append(list(argv))
+        proc = subprocess.run(argv, input=input_bytes, capture_output=True, check=True)
+        return SimpleNamespace(stdout=proc.stdout.decode('utf-8', 'replace'), stderr=proc.stderr.decode('utf-8', 'replace'), returncode=0)
+
+    async def _local_rsync(connection, source, destination, **kwargs):
+        rsync_calls.append((Path(source), str(destination)))
+
+    # Patch BOTH module and transport module with the same callables so identity check enables fast stream
+    monkeypatch.setattr(transport_mod, 'run_remote', _local_run_remote)
+    monkeypatch.setattr(transport_mod, 'rsync_to_remote', _local_rsync)
+    monkeypatch.setattr(exec_mod, 'run_remote', _local_run_remote)
+    monkeypatch.setattr(exec_mod, 'rsync_to_remote', _local_rsync)
+    async def _noop_stage_cached(**kwargs):
+        return None
+    monkeypatch.setattr(cache_mod, 'stage_cached_bundle', _noop_stage_cached)
+
+    local_attempt = tmp_path / 'local_attempt'
+    (local_attempt / 'bundle').mkdir(parents=True)
+    (local_attempt / 'bundle' / 'manifest.json').write_text('{"ok":true}', encoding='utf-8')
+    run_sh = local_attempt / 'bundle' / 'launch.sh'
+    run_sh.write_text('#!/bin/sh' + chr(10) + 'echo hi' + chr(10), encoding='utf-8')
+    run_sh.chmod(0o755)
+
+    local_in = tmp_path / 'in_small.json'
+    local_in.write_text('{"seq":"ACDEF"}', encoding='utf-8')
+
+    remote_root = tmp_path / 'remote'
+    remote_attempt = str(remote_root / 'jobs/j1/attempts/a1')
+    remote_source = str(remote_root / 'cache/src')
+    remote_runtime = str(remote_root / 'cache/rt')
+    (remote_root / 'cache/src').mkdir(parents=True)
+    (remote_root / 'cache/rt').mkdir(parents=True)
+
+    fake_bundle = SimpleNamespace(
+        local_attempt_dir=local_attempt,
+        remote_attempt_dir=remote_attempt,
+        remote_source_dir=remote_source,
+        remote_runtime_dir=remote_runtime,
+        input_transfers=[
+            TransferPlan(
+                source=local_in,
+                remote_destination=remote_attempt + '/bundle/inputs/in_small.json',
+            )
+        ],
+    )
+    fake_conn = SimpleNamespace(remote_root=str(remote_root))
+
+    async def _noop_fence():
+        return None
+
+    await exec_mod._stage_bundle(fake_conn, fake_bundle, check_fence=_noop_fence)
+
+    # Entire attempt + small input + symlinks delivered in ONE run_remote call, zero rsync!
+    assert len(remote_calls) == 1
+    assert rsync_calls == []
+    staged_manifest = Path(remote_attempt) / 'bundle/manifest.json'
+    staged_sh = Path(remote_attempt) / 'bundle/launch.sh'
+    staged_in = Path(remote_attempt) / 'bundle/inputs/in_small.json'
+    assert staged_manifest.read_text(encoding='utf-8') == '{"ok":true}'
+    assert (staged_sh.stat().st_mode & 0o777) == 0o755
+    assert staged_in.read_text(encoding='utf-8') == '{"seq":"ACDEF"}'
+    assert (Path(remote_attempt) / 'bundle/source').is_symlink()
+    assert str((Path(remote_attempt) / 'bundle/source').readlink()) == remote_source
+    assert (Path(remote_attempt) / 'bundle/runtime').is_symlink()
+    assert str((Path(remote_attempt) / 'bundle/runtime').readlink()) == remote_runtime

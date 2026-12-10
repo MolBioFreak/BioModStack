@@ -16,7 +16,7 @@ import tempfile
 from typing import Any
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-COMPACT_ARTIFACT_INLINE_LIMIT = 64
+COMPACT_ARTIFACT_INLINE_LIMIT = 128
 
 
 def is_sha256_hex(value: Any) -> bool:

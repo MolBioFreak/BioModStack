@@ -46,6 +46,14 @@ def compact_preload_dict(progress: PreloadProgress | dict) -> dict:
     return raw
 
 
+def compact_preload_json(progress: PreloadProgress) -> str:
+    """Serialize preload JSON, keeping small inline rosters on model_dump_json()."""
+    limit = manifest_store.COMPACT_ARTIFACT_INLINE_LIMIT
+    if len(progress.artifacts) <= limit and len(progress.artifact_progress) <= limit:
+        return progress.model_dump_json()
+    return json.dumps(compact_preload_dict(progress))
+
+
 def hydrate_preload_dict(raw: dict) -> dict:
     """Hydrate a compact or legacy preload dict into the strict PreloadProgress wire shape."""
     data = dict(raw)
@@ -368,10 +376,9 @@ class PreloadController:
                 artifact_progress=[dict(r.model_dump(), state="pending") for r in preview.artifacts] if independent else [])
             retry_fence = ([ExecutionTarget.provider_metadata["preload"]["operation_id"].as_string() == retry_operation_id]
                            if retry_operation_id is not None else [])
-            compact_start = compact_preload_dict(progress)
             admitted = await session.execute(update(ExecutionTarget).where(admission_clause(target), *retry_fence).values(
                 provider_metadata=func.json_set(ExecutionTarget.provider_metadata, "$.preload",
-                    func.json(json.dumps(compact_start)),
+                    func.json(compact_preload_json(progress)),
                     "$.preload_artifact_summary", func.json(json.dumps(artifact_summary(progress))),
                     "$.preload_cached_artifact_count", len(progress.artifacts))).execution_options(synchronize_session=False))
             if admitted.rowcount != 1:
@@ -400,8 +407,7 @@ class PreloadController:
         if not progress.cancel_requested:
             fence.append(func.coalesce(ExecutionTarget.provider_metadata["preload"]["cancel_requested"].as_boolean(), False).is_(False))
         if delta is None:
-            compact_payload = compact_preload_dict(progress)
-            metadata = func.json_set(ExecutionTarget.provider_metadata, "$.preload", func.json(json.dumps(compact_payload)))
+            metadata = func.json_set(ExecutionTarget.provider_metadata, "$.preload", func.json(compact_preload_json(progress)))
         else:
             metadata = ExecutionTarget.provider_metadata
             if len(progress.artifact_progress) > manifest_store.COMPACT_ARTIFACT_INLINE_LIMIT:

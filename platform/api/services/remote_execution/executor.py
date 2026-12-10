@@ -42,6 +42,10 @@ async def _get_compact_target_or_none(session: AsyncSession, execution_target_id
     except ExecutionTargetError:
         return None
 from .claims import job_has_claim, shared_assignment, target_claim_authority, job_claim_authority
+import io
+import stat
+import tarfile
+from . import transport as _transport
 from .transport import (
     RemoteConnection,
     RemoteTransportError,
@@ -248,37 +252,134 @@ async def _stage_bundle(
         if parent not in seen_dirs:
             seen_dirs.add(parent)
             mkdir_dirs.append(parent)
-    await run_remote(connection, ["mkdir", "-p", *mkdir_dirs])
-    await rsync_to_remote(
-        connection,
-        bundle.local_attempt_dir,
-        bundle.remote_attempt_dir,
-        delete=False,
+    def _collect_tar_bundle_stream() -> tuple[bytes, list[Any]] | None:
+        max_stream_bytes = 32 * 1024 * 1024
+        total_bytes = 0
+        items: list[tuple[Path, str, int]] = []
+        fallback: list[Any] = []
+        attempt_posix = PurePosixPath(bundle.remote_attempt_dir)
+
+        def _scan_path(local_src: Path, remote_dst: str) -> tuple[bool, list[tuple[Path, str, int]], int]:
+            src = local_src.resolve()
+            collected: list[tuple[Path, str, int]] = []
+            size_acc = 0
+            try:
+                st = os.lstat(src)
+            except OSError:
+                return False, [], 0
+            if stat.S_ISLNK(st.st_mode):
+                return False, [], 0
+            if stat.S_ISREG(st.st_mode):
+                if total_bytes + st.st_size > max_stream_bytes:
+                    return False, [], 0
+                return True, [(src, remote_dst, st.st_mode & 0o777)], st.st_size
+            if not stat.S_ISDIR(st.st_mode):
+                return False, [], 0
+            for root_dir, dirnames, filenames in os.walk(src, followlinks=False):
+                dirnames.sort()
+                filenames.sort()
+                root_path = Path(root_dir)
+                for dname in dirnames:
+                    if (root_path / dname).is_symlink():
+                        return False, [], 0
+                for fname in filenames:
+                    fpath = root_path / fname
+                    fst = os.lstat(fpath)
+                    if not stat.S_ISREG(fst.st_mode):
+                        return False, [], 0
+                    size_acc += fst.st_size
+                    if total_bytes + size_acc > max_stream_bytes:
+                        return False, [], 0
+                    rel = fpath.relative_to(src).as_posix()
+                    collected.append((fpath, remote_dst.rstrip('/') + '/' + rel, fst.st_mode & 0o777))
+            return True, collected, size_acc
+
+        ok_attempt, attempt_items, attempt_size = _scan_path(bundle.local_attempt_dir, bundle.remote_attempt_dir)
+        if not ok_attempt:
+            return None
+        items.extend(attempt_items)
+        total_bytes += attempt_size
+        for transfer in bundle.input_transfers:
+            dst_posix = PurePosixPath(transfer.remote_destination)
+            if not dst_posix.is_absolute() or '..' in dst_posix.parts or not dst_posix.is_relative_to(attempt_posix):
+                fallback.append(transfer)
+                continue
+            ok_t, t_items, t_size = _scan_path(transfer.source, transfer.remote_destination)
+            if ok_t:
+                items.extend(t_items)
+                total_bytes += t_size
+            else:
+                fallback.append(transfer)
+
+        buf = io.BytesIO()
+        mode_str = 'w:gz' if total_bytes >= 64 * 1024 else 'w'
+        compress_kw = {'compresslevel': 1} if mode_str == 'w:gz' else {}
+        with tarfile.open(fileobj=buf, mode=mode_str, **compress_kw) as tf:
+            for local_file, remote_path, fmode in items:
+                rel_arc = remote_path.lstrip('/')
+                info = tarfile.TarInfo(name=rel_arc)
+                data = local_file.read_bytes()
+                info.size = len(data)
+                info.mode = fmode
+                tf.addfile(info, io.BytesIO(data))
+        return buf.getvalue(), fallback
+
+    can_stream_inputs = (
+        connection is not None
+        and getattr(connection, 'provision_operation_id', None) is None
+        and run_remote is _transport.run_remote
+        and rsync_to_remote is _transport.rsync_to_remote
     )
-    for transfer in bundle.input_transfers:
+    streamed = await asyncio.to_thread(_collect_tar_bundle_stream) if can_stream_inputs else None
+    if streamed is not None:
+        tar_bytes, fallback_transfers = streamed
+        extract_script = "import io,json,os,pathlib,sys,tarfile\nmeta=json.loads(sys.argv[1])\nallowed_root=pathlib.Path(meta['attempt_dir'])\nfor d in meta['mkdir_dirs']:\n p=pathlib.Path(d)\n if not p.is_absolute() or '..' in p.parts:\n  raise RuntimeError('unsafe mkdir path')\n p.mkdir(parents=True,exist_ok=True)\nraw=sys.stdin.buffer.read()\nif raw:\n with tarfile.open(fileobj=io.BytesIO(raw),mode='r:*') as tf:\n  for m in tf.getmembers():\n   if not m.isfile():\n    raise RuntimeError('unsafe tar member')\n   dst=pathlib.Path('/'+m.name)\n   if '..' in dst.parts or not dst.is_relative_to(allowed_root):\n    raise RuntimeError('tar member escapes attempt root')\n   dst.parent.mkdir(parents=True,exist_ok=True)\n   tmp=dst.with_name('.stage-'+dst.name+'-'+str(os.getpid()))\n   fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)\n   try:\n    with tf.extractfile(m) as src:\n     while chunk:=src.read(1048576):\n      view=memoryview(chunk)\n      while view:\n       n=os.write(fd,view)\n       view=view[n:]\n    os.fchmod(fd,m.mode&0o777)\n   finally:\n    os.close(fd)\n   os.replace(tmp,dst)\nfor src_link,dst_link in meta['symlinks']:\n lp=pathlib.Path(dst_link)\n if not lp.is_absolute() or '..' in lp.parts or not lp.is_relative_to(allowed_root):\n  raise RuntimeError('unsafe symlink path')\n lp.parent.mkdir(parents=True,exist_ok=True)\n tmp_link=lp.with_name('.lnk-'+lp.name+'-'+str(os.getpid()))\n try:\n  os.unlink(tmp_link)\n except FileNotFoundError:\n  pass\n os.symlink(src_link,tmp_link)\n os.replace(tmp_link,lp)\n"
+        meta_json = json.dumps({
+            'attempt_dir': bundle.remote_attempt_dir,
+            'mkdir_dirs': mkdir_dirs,
+            'symlinks': [
+                [bundle.remote_source_dir, bundle.remote_attempt_dir + '/bundle/source'],
+                [bundle.remote_runtime_dir, bundle.remote_attempt_dir + '/bundle/runtime'],
+            ],
+        })
         await check_fence()
-        await rsync_to_remote(connection, transfer.source, transfer.remote_destination)
-    await check_fence()
-    await asyncio.gather(
-        run_remote(
+        await run_remote(connection, ['python3', '-c', extract_script, meta_json], input_bytes=tar_bytes, timeout=300)
+        for transfer in fallback_transfers:
+            await check_fence()
+            await rsync_to_remote(connection, transfer.source, transfer.remote_destination)
+        await check_fence()
+    else:
+        await run_remote(connection, ['mkdir', '-p', *mkdir_dirs])
+        await rsync_to_remote(
             connection,
-            [
-                "ln",
-                "-sfn",
-                bundle.remote_source_dir,
-                f"{bundle.remote_attempt_dir}/bundle/source",
-            ],
-        ),
-        run_remote(
-            connection,
-            [
-                "ln",
-                "-sfn",
-                bundle.remote_runtime_dir,
-                f"{bundle.remote_attempt_dir}/bundle/runtime",
-            ],
-        ),
-    )
+            bundle.local_attempt_dir,
+            bundle.remote_attempt_dir,
+            delete=False,
+        )
+        for transfer in bundle.input_transfers:
+            await check_fence()
+            await rsync_to_remote(connection, transfer.source, transfer.remote_destination)
+        await check_fence()
+        await asyncio.gather(
+            run_remote(
+                connection,
+                [
+                    'ln',
+                    '-sfn',
+                    bundle.remote_source_dir,
+                    bundle.remote_attempt_dir + '/bundle/source',
+                ],
+            ),
+            run_remote(
+                connection,
+                [
+                    'ln',
+                    '-sfn',
+                    bundle.remote_runtime_dir,
+                    bundle.remote_attempt_dir + '/bundle/runtime',
+                ],
+            ),
+        )
 
 
 async def _cached_ont_work_attempt(session, job):

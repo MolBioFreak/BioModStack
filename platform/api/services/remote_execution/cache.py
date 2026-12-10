@@ -17,6 +17,8 @@ from paths import get_code_root, get_data_root
 from .bundle import (CacheTransferArtifact, cache_transfer_artifacts, uncached_runtime_transfers, current_source_identity,
                      compile_remote_dependencies, _runtime_assets, _records_for_source, _published_runtime_records,
                      _staged_source_archive, _is_runtime_image, verify_selected_runtime_hashes, verify_selected_preparation_inputs)
+import base64
+from . import transport as _transport
 from .transport import RemoteHelperError, run_remote, rsync_to_remote
 from .images import image_reference
 from . import hf_assets
@@ -604,8 +606,48 @@ for extra in sys.argv[2:]:
   raise RuntimeError('unsafe runtime directory')
  target.mkdir(mode=0o700,parents=True,exist_ok=True)
 """
+    inline_uncached = []
+    rsync_uncached = list(uncached)
+    if (
+        uncached
+        and connection is not None
+        and getattr(connection, 'provision_operation_id', None) is None
+        and run_remote is _transport.run_remote
+        and rsync_to_remote is _transport.rsync_to_remote
+    ):
+        cand_inline = []
+        cand_bytes = 0
+        cand_rest = []
+        for transfer in uncached:
+            try:
+                st = os.lstat(transfer.source)
+            except OSError:
+                cand_rest.append(transfer)
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_size <= 512 * 1024 and cand_bytes + st.st_size <= 1024 * 1024:
+                cand_inline.append((transfer, st.st_mode & 0o777))
+                cand_bytes += st.st_size
+            else:
+                cand_rest.append(transfer)
+        if cand_inline:
+            inline_uncached = cand_inline
+            rsync_uncached = cand_rest
+    inline_payload = None
+    if inline_uncached:
+        script += "\nimport base64,json,os\nfor item in json.loads(sys.stdin.buffer.read()):\n dst=pathlib.Path(item['destination'])\n if not dst.is_absolute() or '..' in dst.parts or not dst.is_relative_to(runtime_dir):\n  raise RuntimeError('unsafe uncached destination')\n dst.parent.mkdir(mode=0o700,parents=True,exist_ok=True)\n data=base64.b64decode(item['data'])\n tmp=dst.with_name(dst.name+'.tmp.'+str(os.getpid()))\n fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)\n try:\n  view=memoryview(data)\n  while view:\n   n=os.write(fd,view)\n   view=view[n:]\n  os.fchmod(fd,int(item['mode']))\n finally:\n  os.close(fd)\n os.replace(tmp,dst)\n"
+        inline_payload = json.dumps([
+            {
+                'destination': tr.remote_destination,
+                'mode': mode,
+                'data': base64.b64encode(tr.source.read_bytes()).decode('ascii'),
+            }
+            for tr, mode in inline_uncached
+        ]).encode('utf-8')
     await check_fence()
-    await run_remote(connection, ['python3', '-c', script, generation, *uncached_parents])
+    if inline_payload is not None:
+        await run_remote(connection, ['python3', '-c', script, generation, *uncached_parents], input_bytes=inline_payload)
+    else:
+        await run_remote(connection, ['python3', '-c', script, generation, *uncached_parents])
     links = [{'artifact': {'sha256': record.sha256, 'size_bytes': record.size_bytes},
               'destination': bundle.remote_runtime_dir.rstrip('/') + '/' + record.relative_path.removeprefix('runtime/'),
               'target': record.link_target}
@@ -615,7 +657,7 @@ for extra in sys.argv[2:]:
     helper = await _install_helper(connection, check_fence)
     transferable = cache_transfer_artifacts(bundle)
     receipts = []
-    for transfer in uncached:
+    for transfer in rsync_uncached:
         await check_fence()
         await rsync_to_remote(connection, transfer.source, transfer.remote_destination)
         await check_fence()

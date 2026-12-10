@@ -1927,7 +1927,20 @@ def _relocate_python_runtime(source: Path, destination: Path, remote_destination
 # Keep the policy at this single archive owner; historical envelopes retain
 # their bound archive records and need not adopt a newer projection.
 SOURCE_MEMBERSHIP_POLICY = 'bms.execution-source.v1'
-_SOURCE_ARCHIVE_PATHS = ('.', ':(exclude,glob)artifacts/android/*.apk')
+_SOURCE_ARCHIVE_PATHS = (
+    '.',
+    ':(exclude,glob)artifacts/android/*.apk',
+    ':(exclude)platform/api/tests',
+    ':(exclude)platform/frontend',
+    ':(exclude)platform/mobile-cordova',
+    ':(exclude)platform/mobile-tauri',
+    ':(exclude)platform/desktop-tauri',
+    ':(exclude)platform/desktop-electron',
+    ':(exclude)docs',
+    ':(exclude)tests',
+    ':(exclude)docker',
+    ':(exclude)packages',
+)
 
 # Digest and member inventory have one process-owned, revision-keyed lifetime.
 _SOURCE_ARCHIVE_DIGESTS: dict[str, tuple[str, tuple[RemoteFileRecord, ...]]] = {}

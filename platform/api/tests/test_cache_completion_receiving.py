@@ -115,13 +115,13 @@ async def test_cache_completion_receiving_real_source_launch_prewarm_lossless_an
     warm_source, = [a for a in prewarmed if a.role == 'source']
     # One revision-keyed shared archive, privately staged for both consumers.
     assert archive_commands == [['git', 'archive', '--format=tar.gz', '-6',
-        job.execution_source_revision, '--', '.', ':(exclude,glob)artifacts/android/*.apk']]
+        job.execution_source_revision, '--', *bundle._SOURCE_ARCHIVE_PATHS]]
     assert launch_source.source != warm_source.source
     assert (roots['data'] / 'remote-execution/source-archives' /
             (job.execution_source_revision + '.tar.gz')).read_bytes() == launch_source.source.read_bytes()
     compressed = launch_source.source.read_bytes()
-    raw = REAL_RUN(['git', 'archive', '--format=tar', 'HEAD', '--', '.',
-                   ':(exclude,glob)artifacts/android/*.apk'], cwd=REPO,
+    raw = REAL_RUN(['git', 'archive', '--format=tar', 'HEAD', '--',
+                   *bundle._SOURCE_ARCHIVE_PATHS], cwd=REPO,
                    check=True, capture_output=True).stdout
     assert gzip.decompress(compressed) == raw
     assert compressed == warm_source.source.read_bytes()
@@ -141,7 +141,7 @@ async def test_cache_completion_receiving_real_source_launch_prewarm_lossless_an
     with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
         expected = {m.name for m in archive.getmembers() if m.isfile()}
         source = Path(prepared.remote_source_dir)
-        assert {p.relative_to(source).as_posix() for p in source.rglob('*') if p.is_file()} == expected | {'.bms-source.tar.gz'}
+        assert {p.relative_to(source).as_posix() for p in source.rglob('*') if p.is_file()} == expected | {'.bms-source.tar.gz', '.bms-source-verified.json'}
         for member in archive.getmembers():
             if member.isfile():
                 local = source / member.name

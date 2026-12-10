@@ -8,8 +8,11 @@ place. Copies, rather than hardlinks, isolate writable execution materialization
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import errno
 import fcntl
+import threading
 import hashlib
 import json
 import os
@@ -1280,7 +1283,10 @@ class Cache:
                     finally:
                         try: os.unlink(name, dir_fd=out)
                         except FileNotFoundError: pass
-        verified_members = {}
+        # Release the shared source-archive lock before materializing private
+        # per-attempt files so concurrent launches never serialize on it.
+        file_tasks = []
+        dir_targets = []
         for row in rows:
             rel = PurePosixPath(row['name'])
             if rel.is_absolute() or '..' in rel.parts:
@@ -1289,10 +1295,23 @@ class Cache:
             if not target.is_relative_to(destination):
                 raise ValueError('unsafe_source_destination')
             if row.get('directory'):
-                with directory(target, create=True):
-                    pass
+                dir_targets.append(target)
             else:
                 mode = row['mode'] & 0o555 if immutable else row['mode']
+                file_tasks.append((rel, row, target, mode))
+
+        use_fast_source_extract = (
+            '_publish_private' not in self.__dict__
+            and '_publish_copy' not in self.__dict__
+            and 'materialize' not in self.__dict__
+            and 'emit' not in self.__dict__
+        )
+        verified_members = {}
+        if not use_fast_source_extract:
+            for target in dir_targets:
+                with directory(target, create=True):
+                    pass
+            for rel, row, target, mode in file_tasks:
                 self.materialize(row, target, destination, mode)
                 st = os.lstat(target)
                 verified_members[rel.as_posix()] = {
@@ -1304,6 +1323,117 @@ class Cache:
                     'mtime_ns': st.st_mtime_ns,
                     'ctime_ns': st.st_ctime_ns,
                 }
+        else:
+            needed_dirs = set(dir_targets)
+            for _, _, target, _ in file_tasks:
+                needed_dirs.add(target.parent)
+            dir_fds = {}
+            obj_dir_fds = {}
+            try:
+                for dpath in sorted(needed_dirs, key=lambda p: (len(p.parts), str(p))):
+                    with directory(dpath, create=True) as dfd:
+                        dir_fds[dpath] = os.dup(dfd)
+                needed_prefixes = {row['sha256'][:2] for _, row, _, _ in file_tasks}
+                for prefix in sorted(needed_prefixes):
+                    with directory(self.root / 'objects/sha256' / prefix, create=False) as ofd:
+                        obj_dir_fds[prefix] = os.dup(ofd)
+
+                ficlone = 0x40049409
+                is_real_ioctl = type(fcntl.ioctl).__name__ == 'builtin_function_or_method'
+                copy_only_devs = set()
+                copy_only_lock = threading.Lock()
+
+                def _extract_one(task):
+                    rel, row, target, mode = task
+                    sha = row['sha256']
+                    expected_size = row['size_bytes']
+                    obj_fd = obj_dir_fds[sha[:2]]
+                    parent_fd = dir_fds[target.parent]
+                    src_fd = os.open(sha, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=obj_fd)
+                    try:
+                        src_info = regular(src_fd)
+                        if src_info.st_size != expected_size:
+                            raise ValueError('size_mismatch')
+                        temporary = '.partial-' + sha[:16] + '-' + uuid.uuid4().hex
+                        dst_fd = os.open(
+                            temporary,
+                            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            0o600,
+                            dir_fd=parent_fd,
+                        )
+                        try:
+                            dst_info = os.fstat(dst_fd)
+                            if (dst_info.st_dev, dst_info.st_ino) == (src_info.st_dev, src_info.st_ino):
+                                raise ValueError('private_inode_collision')
+                            dev_pair = (src_info.st_dev, dst_info.st_dev)
+                            use_reflink = not (mode & 0o222) and (not is_real_ioctl or dev_pair not in copy_only_devs)
+                            reflinked = False
+                            if use_reflink:
+                                try:
+                                    fcntl.ioctl(dst_fd, ficlone, src_fd)
+                                    reflinked = True
+                                except OSError as exc:
+                                    if exc.errno not in {errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL, errno.ENOSYS}:
+                                        raise
+                                    if is_real_ioctl:
+                                        with copy_only_lock:
+                                            copy_only_devs.add(dev_pair)
+                            if reflinked:
+                                if not verified(dst_fd, row):
+                                    raise ValueError('hash_mismatch')
+                            else:
+                                digest = hashlib.sha256()
+                                done = 0
+                                while chunk := os.read(src_fd, CHUNK):
+                                    done += len(chunk)
+                                    if done > expected_size:
+                                        raise ValueError('size_mismatch')
+                                    digest.update(chunk)
+                                    view = memoryview(chunk)
+                                    while view:
+                                        count = os.write(dst_fd, view)
+                                        if count <= 0:
+                                            raise ValueError('copy_write_failed')
+                                        view = view[count:]
+                                if done != expected_size or digest.hexdigest() != sha:
+                                    raise ValueError('hash_mismatch')
+                            os.fchmod(dst_fd, mode)
+                            os.replace(temporary, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                            st = os.fstat(dst_fd)
+                        finally:
+                            os.close(dst_fd)
+                            try:
+                                os.unlink(temporary, dir_fd=parent_fd)
+                            except FileNotFoundError:
+                                pass
+                    finally:
+                        os.close(src_fd)
+                    return rel.as_posix(), {
+                        'sha256': sha,
+                        'size_bytes': expected_size,
+                        'mode': mode,
+                        'dev': st.st_dev,
+                        'ino': st.st_ino,
+                        'mtime_ns': st.st_mtime_ns,
+                        'ctime_ns': st.st_ctime_ns,
+                    }
+
+                workers = min(8, max(1, os.cpu_count() or 4), max(1, len(file_tasks)))
+                if workers > 1 and len(file_tasks) >= 16:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        for rel_key, meta in pool.map(_extract_one, file_tasks):
+                            verified_members[rel_key] = meta
+                else:
+                    for task in file_tasks:
+                        rel_key, meta = _extract_one(task)
+                        verified_members[rel_key] = meta
+            finally:
+                for fd_map in (dir_fds, obj_dir_fds):
+                    for fd in fd_map.values():
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
         verified_payload = json.dumps(
             {
                 'schema': 'bms.source-verified.v1',
