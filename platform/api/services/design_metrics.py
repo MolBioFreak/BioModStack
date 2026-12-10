@@ -482,3 +482,155 @@ def build_design_metric_completeness(subject: Any, *, job: Any = None) -> Dict[s
             **({"paper_rank_reason_code": strict_rank["record"]["reason_code"]} if strict_rank else {}),
         },
     }
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Unified Metric Extractors & Normalized Table Wiring
+# ═════════════════════════════════════════════════════════════════════════════
+
+
+def extract_and_apply_design_metrics(
+    design: Any,
+    *,
+    job: Any = None,
+    model_id: Optional[str] = None,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """Run the unified model extractor on ``design`` and populate core scalar columns (hasattr-guarded)."""
+    from services.metric_extractors.registry import apply_core_design_scalars, extract_design_metrics
+
+    extracted = extract_design_metrics(design, job=job, model_id=model_id)
+    updated = apply_core_design_scalars(design, extracted.core_scalars, overwrite=overwrite)
+    return {
+        "updated_columns": sorted(updated.keys()),
+        "core_scalars": dict(extracted.core_scalars),
+        "design_metrics": list(extracted.design_metrics),
+        "producer_version": extracted.producer_version,
+    }
+
+
+async def sync_design_metrics_to_db(
+    session: Any,
+    design: Any,
+    *,
+    job: Any = None,
+    model_id: Optional[str] = None,
+    overwrite_core: bool = False,
+    update_design_columns: bool = True,
+    commit: bool = False,
+) -> Dict[str, Any]:
+    """Extract and persist both core Design scalars and normalized design_metrics rows."""
+    from services.metric_extractors.registry import sync_design_metrics
+
+    return await sync_design_metrics(
+        session,
+        design,
+        job=job,
+        model_id=model_id,
+        overwrite_core=overwrite_core,
+        update_design_columns=update_design_columns,
+        commit=commit,
+    )
+
+
+async def sync_job_metrics_to_db(
+    session: Any,
+    job: Any,
+    *,
+    designs: Optional[List[Any]] = None,
+    commit: bool = False,
+) -> Dict[str, Any]:
+    """Extract and persist normalized job_metrics rows for a Job."""
+    from services.metric_extractors.registry import sync_job_metrics
+
+    return await sync_job_metrics(session, job, designs=designs, commit=commit)
+
+
+async def load_normalized_design_metrics(
+    session: Any,
+    design_id: str,
+    *,
+    namespace: Optional[str] = None,
+    include_metadata: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """Load normalized metrics grouped by namespace for a single design."""
+    from metric_models import query_design_metrics_grouped
+
+    grouped = await query_design_metrics_grouped(
+        session,
+        [str(design_id)],
+        namespace=namespace,
+        include_metadata=include_metadata,
+        tolerate_missing_table=True,
+    )
+    return grouped.get(str(design_id), {})
+
+
+async def load_normalized_design_metrics_batch(
+    session: Any,
+    design_ids: Iterable[str],
+    *,
+    namespace: Optional[str] = None,
+    include_metadata: bool = False,
+) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """Batch-load normalized metrics grouped by design_id -> namespace -> metric_key."""
+    from metric_models import query_design_metrics_grouped
+
+    return await query_design_metrics_grouped(
+        session,
+        design_ids,
+        namespace=namespace,
+        include_metadata=include_metadata,
+        tolerate_missing_table=True,
+    )
+
+
+async def load_normalized_job_metrics(
+    session: Any,
+    job_id: str,
+    *,
+    namespace: Optional[str] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Load normalized job_metrics grouped by namespace for a Job."""
+    from metric_models import query_job_metrics_grouped
+
+    grouped = await query_job_metrics_grouped(
+        session,
+        [str(job_id)],
+        namespace=namespace,
+        tolerate_missing_table=True,
+    )
+    return grouped.get(str(job_id), {})
+
+
+def build_unified_metric_summary(
+    design: Any,
+    *,
+    job: Any = None,
+    normalized_metrics: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Combine core Design scalars, extended Lane-3 scalars, and normalized namespace metrics."""
+    from services.metric_extractors.registry import CORE_DESIGN_SCALAR_COLUMNS, extract_design_metrics
+
+    core: Dict[str, Any] = {}
+    for col in CORE_DESIGN_SCALAR_COLUMNS:
+        val = _value_from_subject(design, col)
+        if val is not None:
+            core[col] = val
+    extracted = extract_design_metrics(design, job=job)
+    for col, val in extracted.core_scalars.items():
+        core.setdefault(col, val)
+    namespaces: Dict[str, Dict[str, Any]] = {
+        str(ns): dict(vals) for ns, vals in (normalized_metrics or {}).items() if isinstance(vals, Mapping)
+    }
+    for row in extracted.design_metrics:
+        ns = str(row.get("namespace") or "")
+        mk = str(row.get("metric_key") or "")
+        if not ns or not mk:
+            continue
+        bucket = namespaces.setdefault(ns, {})
+        bucket.setdefault(mk, row.get("value_num") if row.get("value_num") is not None else row.get("value_text"))
+    return {
+        "core_scalars": core,
+        "namespaces": namespaces,
+    }

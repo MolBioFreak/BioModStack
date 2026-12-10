@@ -30,6 +30,9 @@ from services.cdr_annotator import extract_sequence_from_pdb
 from services.stage_review import REVIEWABLE_STAGES, load_review_gate_snapshot
 from services.result_contracts import REVIEW_CONTRACT_VERSION, build_review_artifact_manifest, resolve_result_contract
 from services.design_metrics import build_design_metric_completeness, build_design_metric_provenance
+from metric_models import query_design_metrics, query_design_metrics_grouped, query_job_metrics
+from services.metric_extractors.heavy_arrays import load_residue_plddt
+from services.metric_extractors.registry import CORE_DESIGN_SCALAR_COLUMNS, EXTENDED_DESIGN_SCALAR_COLUMNS
 from antibody_pipeline_contract import infer_antibody_artifact_class_from_stage, normalize_antibody_artifact_class
 
 
@@ -209,11 +212,19 @@ class DesignResponse(BaseModel):
     metric_provenance: Optional[Dict[str, Any]] = None
     metric_completeness: Optional[Dict[str, Any]] = None
     ipsae: Optional[float] = None
+    ipsae_min: Optional[float] = None
     ipsae_binder_to_target: Optional[float] = None
     ipsae_target_to_binder: Optional[float] = None
     ipsae_d0chn: Optional[float] = None
     ipsae_d0dom: Optional[float] = None
     ipsae_chain_pair: Optional[str] = None
+    pdockq: Optional[float] = None
+    pdockq2: Optional[float] = None
+    lis: Optional[float] = None
+    ranking_score: Optional[float] = None
+    buried_sasa: Optional[float] = None
+    interface_ddg: Optional[float] = None
+    normalized_metrics: Optional[Dict[str, Dict[str, Any]]] = None
     
     # Per-residue metrics (for charts)
     residue_plddt: Optional[List[float]] = None
@@ -791,6 +802,7 @@ DESIGN_LIST_LOAD_ONLY_COLUMNS = (
     Design.selected_loop_scope,
     Design.provenance,
     Design.created_at,
+    *(getattr(Design, _ext_col) for _ext_col in EXTENDED_DESIGN_SCALAR_COLUMNS if hasattr(Design, _ext_col)),
 )
 
 BACKBONE_SUMMARY_LOAD_ONLY_COLUMNS = (
@@ -1850,6 +1862,7 @@ def _design_to_response(
     include_fampnn_structure_fallback: bool = False,
     job: Optional[Job] = None,
     scalar_only: bool = False,
+    normalized_metrics: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> DesignResponse:
     state = sa_inspect(design)
     unloaded = set(state.unloaded)
@@ -2049,6 +2062,20 @@ def _design_to_response(
     if design.producer_model_id:
         provenance["producer_model_id"] = design.producer_model_id
     data["provenance"] = provenance or None
+    if normalized_metrics:
+        data["normalized_metrics"] = normalized_metrics
+        for _ext_col in EXTENDED_DESIGN_SCALAR_COLUMNS:
+            if data.get(_ext_col) is not None:
+                continue
+            for _ns_vals in normalized_metrics.values():
+                if not isinstance(_ns_vals, dict):
+                    continue
+                _cand = _ns_vals.get(_ext_col)
+                if isinstance(_cand, (int, float)) and not isinstance(_cand, bool) and math.isfinite(float(_cand)):
+                    data[_ext_col] = float(_cand)
+                    break
+    else:
+        data["normalized_metrics"] = None
     return DesignResponse.model_validate(data)
 
 
@@ -2714,6 +2741,7 @@ async def list_designs(
                 else_=0.0,
             ),
         ),
+        **{_ext_col: getattr(Design, _ext_col) for _ext_col in EXTENDED_DESIGN_SCALAR_COLUMNS if hasattr(Design, _ext_col)},
     }
     
     order_col = sort_field_map.get(sort_by, Design.created_at)
@@ -2882,8 +2910,13 @@ async def list_designs(
     query = query.limit(limit).offset(offset)
     designs = list((await session.execute(query)).scalars())
     owners = await owning_jobs(session, designs)
+    normalized_map = await query_design_metrics_grouped(
+        session,
+        [d.id for d in designs],
+        tolerate_missing_table=True,
+    )
     responses = await run_in_threadpool(
-        lambda: [_design_to_response(d, job=owners.get(d.job_id)) for d in designs])
+        lambda: [_design_to_response(d, job=owners.get(d.job_id), normalized_metrics=normalized_map.get(d.id)) for d in designs])
     bc2_documents = {}
     for owner in owners.values():
         if owner.model_id == 'bindcraft2':
@@ -3121,8 +3154,18 @@ async def get_design(
         if design.job_id not in lineage_job_ids:
             raise HTTPException(status_code=404, detail="Design not found in requested Job lineage")
     owners = await owning_jobs(session, [design])
-    response = await run_in_threadpool(_design_to_response, design, include_fampnn_structure_fallback=True,
-                                   job=owners.get(design.job_id))
+    normalized_map = await query_design_metrics_grouped(
+        session,
+        [design.id],
+        tolerate_missing_table=True,
+    )
+    response = await run_in_threadpool(
+        _design_to_response,
+        design,
+        include_fampnn_structure_fallback=True,
+        job=owners.get(design.job_id),
+        normalized_metrics=normalized_map.get(design.id),
+    )
     if owners.get(design.job_id) and owners[design.job_id].model_id == 'bindcraft2':
         from services.bindcraft2_scientific_consumer import scientific_document
         response.scientific_structure_document = await scientific_document(
@@ -3276,10 +3319,37 @@ async def get_residue_metrics(
         from services.boltz_scientific_consumer import retained_cp_metric
         return retained_cp_metric(design, owner, 'residue_plddt')
 
-    if not design.residue_plddt:
+    design_unloaded = set(sa_inspect(design).unloaded)
+    plddt_values = None if "residue_plddt" in design_unloaded else design.residue_plddt
+    if not plddt_values:
+        design_snapshot = {
+            "id": design.id,
+            "job_id": design.job_id,
+            "residue_plddt": plddt_values,
+            "pdb_path": None if "pdb_path" in design_unloaded else design.pdb_path,
+            "json_path": None if "json_path" in design_unloaded else design.json_path,
+            "confidence_metrics": None if "confidence_metrics" in design_unloaded else design.confidence_metrics,
+        }
+        owner_output_dir = None
+        if owner is not None:
+            owner_unloaded = set(sa_inspect(owner).unloaded)
+            if "output_dir" in owner_unloaded:
+                owner_output_dir = await session.scalar(select(Job.output_dir).where(Job.id == owner.id))
+            else:
+                owner_output_dir = owner.output_dir
+        job_snapshot = (
+            {"id": owner.id, "output_dir": owner_output_dir}
+            if owner is not None
+            else None
+        )
+        plddt_values = await run_in_threadpool(
+            load_residue_plddt,
+            design_snapshot,
+            job=job_snapshot,
+        )
+    if not plddt_values:
         raise HTTPException(status_code=404, detail="No per-residue data available for this design")
     
-    plddt_values = design.residue_plddt
     residue_numbers = list(range(1, len(plddt_values) + 1))
     
     return ResidueMetrics(
@@ -3289,6 +3359,76 @@ async def get_residue_metrics(
         plddt=plddt_values,
         length=len(plddt_values)
     )
+
+
+@router.get("/{design_id}/metrics")
+async def get_design_normalized_metrics(
+    design_id: str,
+    namespace: Optional[str] = Query(None, description="Optional metric namespace filter"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Return core scalar metrics and normalized design_metrics rows for a design."""
+    result = await session.execute(select(Design).where(Design.id == design_id))
+    design = result.scalar_one_or_none()
+    if not design:
+        raise HTTPException(status_code=404, detail="Design not found")
+    rows = await query_design_metrics(
+        session,
+        design_id=design.id,
+        namespace=namespace,
+        tolerate_missing_table=True,
+    )
+    namespaces: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        bucket = namespaces.setdefault(row.namespace, {})
+        bucket[row.metric_key] = row.value_num if row.value_num is not None else row.value_text
+    core_scalars: Dict[str, Any] = {}
+    for col in CORE_DESIGN_SCALAR_COLUMNS:
+        if hasattr(design, col):
+            val = getattr(design, col, None)
+            if val is not None:
+                core_scalars[col] = val
+    return {
+        "design_id": design.id,
+        "job_id": design.job_id,
+        "core_scalars": core_scalars,
+        "namespaces": namespaces,
+        "metrics": [row.to_dict() for row in rows],
+    }
+
+
+@router.get("/by-job/{job_id}/metrics")
+async def get_job_normalized_metrics(
+    job_id: str,
+    namespace: Optional[str] = Query(None, description="Optional metric namespace filter"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Return normalized job_metrics rows for a job."""
+    job_result = await session.execute(select(Job).where(Job.id == job_id))
+    job = job_result.scalar_one_or_none()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    rows = await query_job_metrics(
+        session,
+        job_id=job.id,
+        namespace=namespace,
+        tolerate_missing_table=True,
+    )
+    namespaces: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        bucket = namespaces.setdefault(row.namespace, {})
+        bucket[row.metric_key] = {
+            "value_num": row.value_num,
+            "value_text": row.value_text,
+            "summary_json": row.summary_json,
+            "analysis_run_id": row.analysis_run_id,
+        }
+    return {
+        "job_id": job.id,
+        "model_id": job.model_id,
+        "namespaces": namespaces,
+        "metrics": [row.to_dict() for row in rows],
+    }
 
 
 @router.get("/{design_id}/chain-metrics", response_model=Union[ScientificViewerMetric, ScientificChainMetric, Dict[str, Any]])
@@ -3432,8 +3572,13 @@ async def get_designs_for_job(
     # Count total
     total = (await session.execute(count_query)).scalar()
     owners = await owning_jobs(session, designs)
+    normalized_map = await query_design_metrics_grouped(
+        session,
+        [d.id for d in designs],
+        tolerate_missing_table=True,
+    )
     responses = await run_in_threadpool(
-        lambda: [_design_to_response(d, job=owners.get(d.job_id)) for d in designs])
+        lambda: [_design_to_response(d, job=owners.get(d.job_id), normalized_metrics=normalized_map.get(d.id)) for d in designs])
     bc2_documents = {}
     for owner in owners.values():
         if owner.model_id == 'bindcraft2':
