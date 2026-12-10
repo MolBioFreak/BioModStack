@@ -975,7 +975,6 @@ def test_start_selected_environment_probes_only_selected_runtime_and_never_start
 ) -> None:
     probes: list[tuple[str, bool]] = []
     waits: list[str] = []
-    policies: list[tuple[Path, str]] = []
     health_payload = {
         "status": "healthy",
         "liveness": {"alive": True},
@@ -996,13 +995,7 @@ def test_start_selected_environment_probes_only_selected_runtime_and_never_start
     )
     monkeypatch.setattr(tailnet, "wait_for_http", waits.append)
     monkeypatch.setattr(tailnet, "_validated_production_tailnet_proxy", lambda root: {"validated": True})
-    monkeypatch.setattr(
-        tailnet,
-        "_install_adapter_control_policy",
-        lambda root, runtime_revision, ledger=None: (
-            policies.append((root, runtime_revision)) or "owner@example.com"
-        ),
-    )
+    monkeypatch.setattr(tailnet, "_tailnet_owner_login", lambda: "owner@example.com")
     monkeypatch.setattr(
         tailnet,
         "_adapter_identity_policy_matches",
@@ -1022,7 +1015,6 @@ def test_start_selected_environment_probes_only_selected_runtime_and_never_start
         (development.api_health_url, True),
     ]
     assert waits == [development.frontend_url, development.api_health_url]
-    assert policies == [(development_control_root.resolve(), "c" * 40)]
 
     probes.clear()
     waits.clear()
@@ -1037,7 +1029,6 @@ def test_start_selected_environment_probes_only_selected_runtime_and_never_start
         (production.api_health_url, True),
     ]
     assert waits == [production.frontend_url, production.api_health_url]
-    assert policies[-1] == (development_control_root.resolve(), "c" * 40)
 
 
 def test_production_tailnet_proxy_requires_exact_read_only_config(monkeypatch, tmp_path: Path) -> None:
@@ -2112,3 +2103,24 @@ def test_install_operator_development_frontend_honors_configured_node_and_trusts
     ).read_text(encoding="utf-8")
     assert f"ExecStart={custom_node.resolve()} " in dropin
     assert custom_node.resolve() in tailnet._trusted_node_executables(tmp_path)
+
+
+def test_http_selector_does_not_restart_its_own_stale_adapter(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(tailnet, "CANONICAL_DEVELOPMENT_ROOT", tmp_path)
+    monkeypatch.setattr(tailnet, "_wait_for_healthy_api", lambda url: None)
+    monkeypatch.setattr(tailnet, "_git_revision", lambda root: "a" * 40)
+    monkeypatch.setattr(tailnet, "_tailnet_owner_login", lambda: "operator@example.com")
+    monkeypatch.setattr(tailnet, "_adapter_identity_policy_matches", lambda *args, **kwargs: False)
+    monkeypatch.setattr(tailnet, "_host_user_systemd_dir", lambda: tmp_path)
+    (tmp_path / tailnet.WORKFLOW_ADAPTER_SERVICE).touch()
+    monkeypatch.setattr(tailnet, "daemon_reload", lambda **kwargs: None)
+
+    def unexpected_restart(*args, **kwargs):
+        pytest.fail("HTTP launch tried to restart the adapter serving its request")
+
+    monkeypatch.setattr(tailnet, "run_systemctl", unexpected_restart)
+    spec = tailnet.environment_spec("development", project_root=tmp_path)
+    with pytest.raises(tailnet.TailnetEnvironmentError, match="outside the launch request") as exc:
+        tailnet._start_selected_environment(spec, tmp_path)
+    assert not exc.value.service_ownership_mutations
+    assert not (tmp_path / f"{tailnet.WORKFLOW_ADAPTER_SERVICE}.d").exists()

@@ -1202,24 +1202,16 @@ def _start_selected_environment(spec: EnvironmentSpec, root: Path) -> set[str]:
     mutations: set[str] = set()
     try:
         # Everything below this boundary can mutate service files or process state.
-        allowed_login = _install_adapter_control_policy(
-            control_root, control_revision, mutations
-        )
+        # The adapter owns this HTTP request. Its service lifecycle belongs to
+        # the external Tailnet installer and Development deployment, never to
+        # this transaction: restarting here drops the response and deadlocks
+        # graceful shutdown while the request waits for systemctl.
         if not _adapter_identity_policy_matches(
-            control_root, allowed_login, runtime_revision=control_revision
+            control_root, _tailnet_owner_login(), runtime_revision=control_revision
         ):
-            adapter_unit = _host_user_systemd_dir() / WORKFLOW_ADAPTER_SERVICE
-            if not adapter_unit.is_file():
-                raise TailnetEnvironmentError("managed workflow-adapter systemd unit is not installed")
-            mutations.add("adapter_service")
-            daemon_reload(project_root=control_root)
-            run_systemctl(
-                "restart", WORKFLOW_ADAPTER_SERVICE, project_root=control_root
+            raise TailnetEnvironmentError(
+                "Tailnet selector service needs to be reconciled outside the launch request"
             )
-            if not _wait_for_adapter_policy(
-                control_root, allowed_login, control_revision
-            ):
-                raise TailnetEnvironmentError("workflow adapter did not restart from canonical authenticated source")
         if spec.runtime_mode == DEV_RUNTIME_MODE:
             _install_operator_development_frontend(root, mutations)
             if not _dev_frontend_matches_root(spec, root):
