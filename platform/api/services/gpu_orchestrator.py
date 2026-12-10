@@ -755,25 +755,8 @@ def _read_successful_child_wait_result(work_dir: Optional[str]) -> Optional[Dict
 
 
 def _write_recovered_gate_snapshot(job: Any) -> None:
-    if not getattr(job, "output_dir", None):
-        return
-    awaiting_stage = getattr(job, "awaiting_stage", None)
-    awaiting_payload = getattr(job, "awaiting_payload", None)
-    if not awaiting_stage or not isinstance(awaiting_payload, dict):
-        return
-
-    gate_file = Path(job.output_dir) / "gates" / f"gate_{awaiting_stage}.json"
-    gate_file.parent.mkdir(parents=True, exist_ok=True)
-    gate_file.write_text(
-        json.dumps(
-            {
-                "awaiting_stage": awaiting_stage,
-                "awaiting_payload": awaiting_payload,
-                "written_at": datetime.utcnow().isoformat() + "Z",
-            },
-            indent=2,
-        )
-    )
+    from services.stage_review import write_gate_snapshot
+    write_gate_snapshot(job)
 
 
 def _is_post_rfantibody_gate_requested(job: Any) -> bool:
@@ -1116,9 +1099,14 @@ def _reconcile_terminal_history_without_process(
     age_seconds: float,
     stale_fail_after_seconds: float,
 ) -> bool:
-    if history_status == "OK" and not gate_present and not getattr(job, "awaiting_input", False):
+    raw_stage = str(getattr(job, "awaiting_stage", None) or "").strip() or None
+    has_checkpoint = bool((getattr(job, "awaiting_payload", None) or {}).get("component_checkpoint"))
+    valid_gate = bool(gate_present or getattr(job, "awaiting_input", False)) and bool(raw_stage or has_checkpoint)
+    if history_status == "OK" and not valid_gate:
         job.status = "completed"
         job.queue_status = "completed"
+        job.awaiting_input = False
+        job.awaiting_stage = None
         job.paused = False
         job.assigned_gpu = None
         job.assigned_gpus = None
@@ -1133,15 +1121,16 @@ def _reconcile_terminal_history_without_process(
         )
         return True
 
-    if history_status == "OK" or gate_present or getattr(job, "awaiting_input", False):
+    if valid_gate:
         job.status = "awaiting_input"
         job.queue_status = "completed"
+        job.awaiting_input = True
         job.paused = False
         job.assigned_gpu = None
         job.assigned_gpus = None
         job.error_message = None
-        if getattr(job, "awaiting_stage", None):
-            job.current_stage = job.awaiting_stage
+        if raw_stage:
+            job.current_stage = raw_stage
         logger.info(
             f"[COMPLETION] {job.name} reconciled as awaiting input "
             f"(no process found, age: {age_seconds:.0f}s, "

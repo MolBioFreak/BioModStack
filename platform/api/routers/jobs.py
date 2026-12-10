@@ -1574,6 +1574,17 @@ async def launch_antibody_iteration_from_designs(
         'selection_dir': launch_selection_dir, 'selected_design_count': len(ordered_designs),
     })
     launched_job = await submit_job(launch_request, background_tasks, session)
+    if source_job.awaiting_input and source_job.awaiting_stage != "remote_results" and not (source_job.awaiting_payload or {}).get("component_checkpoint"):
+        from services.stage_review import close_review_gate
+        source_job.decision_history = [*(source_job.decision_history or []), {
+            "stage": source_job.awaiting_stage,
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "new_job_id": launched_job.id,
+            "action": action,
+            "resume_mode": "antibody_iteration",
+        }]
+        close_review_gate(source_job)
+        await session.commit()
     selection_source_note = (
         f" using saved dataset '{saved_filter_set.name}'"
         if saved_filter_set is not None and not _normalize_design_ids(request.design_ids)

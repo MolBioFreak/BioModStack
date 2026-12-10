@@ -643,6 +643,9 @@ async def cancel_job_lineage(
         )
         if terminalized.rowcount != 1:
             terminal_conflicts.append(str(job.id))
+        else:
+            from services.stage_review import remove_owned_gate_snapshots
+            remove_owned_gate_snapshots(job)
 
     if terminal_conflicts:
         await session.rollback()
@@ -1167,6 +1170,8 @@ async def resume_workflow_job(job_id, session, request, from_stage, background_t
             "resume_mode": "spawn_refinement",
         })
         job.decision_history = history
+        from services.stage_review import close_review_gate
+        close_review_gate(job)
         await session.commit()
 
         return {

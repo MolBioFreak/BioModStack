@@ -29,11 +29,18 @@ import type {
 
 export const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
 export const getRfReviewSetLabel = (value: RfReviewSet | null | undefined) => value === 'raw' ? 'Raw' : value === 'filtered' ? 'Screened' : 'No Set';
+const isActiveAwaitingReviewJob = (job: Job | null | undefined): boolean => {
+    if (!job) return false;
+    if (job.status === 'completed' || job.status === 'cancelled' || job.status === 'failed') return false;
+    return Boolean(job.awaiting_input) || job.status === 'awaiting_input';
+};
 export const isStageReviewJob = (job: Job | null | undefined): boolean =>
-    ['post_rfantibody', 'post_boltzgen', 'post_ppiflow_generator', 'post_fampnn', 'post_caliby', 'post_structure_validation']
+    isActiveAwaitingReviewJob(job)
+    && ['post_rfantibody', 'post_boltzgen', 'post_ppiflow_generator', 'post_fampnn', 'post_caliby', 'post_structure_validation']
         .includes(String(job?.awaiting_stage || job?.current_stage || '').toLowerCase());
 export const isPostRfantibodyStage = (job: Job | null | undefined): boolean =>
-    String(job?.awaiting_stage || job?.current_stage || '').toLowerCase() === 'post_rfantibody';
+    isActiveAwaitingReviewJob(job)
+    && String(job?.awaiting_stage || job?.current_stage || '').toLowerCase() === 'post_rfantibody';
 
 export const normalizeLoopScopeLabel = (value: unknown): string | null => {
     if (Array.isArray(value)) {

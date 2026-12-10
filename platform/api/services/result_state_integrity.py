@@ -861,12 +861,34 @@ async def repair_result_state(session: AsyncSession, *, apply: bool = False) -> 
                 clear_completed_at=True,
                 clear_assigned_gpu=True,
             )
+        elif job.status == "awaiting_input" and not job.awaiting_input:
+            code = "split_brain_awaiting_input"
+            if job.queue_status == "completed" and (not job_expects_design_results(job) or design_counts.get(str(job.id), 0) > 0):
+                detail = "cleared stale awaiting_input status on completed job with awaiting_input=False"
+                after.update(
+                    status="completed",
+                    queue_status="completed",
+                    awaiting_input=False,
+                    awaiting_stage=None,
+                    awaiting_payload={},
+                    current_stage="Complete",
+                )
+            else:
+                _set_integrity_failure(
+                    after,
+                    job,
+                    error="State repair: split-brain awaiting_input status with awaiting_input=False",
+                    partial=design_counts.get(str(job.id), 0) > 0,
+                    design_count=design_counts.get(str(job.id), 0),
+                )
+                detail = "split-brain awaiting_input row had no usable completed results; marked explicit integrity failure"
         elif job.awaiting_input and not (job.awaiting_payload or {}):
             from services.stage_review import load_review_gate_snapshot
 
             stage, payload = load_review_gate_snapshot(
                 job.child_output_dir or job.output_dir,
                 job.awaiting_stage,
+                job_id=str(job.id),
             )
             code = "missing_awaiting_payload"
             detail = "restored awaiting review payload from the persisted gate snapshot"

@@ -111,6 +111,7 @@ async def _hydrate_review_job(_session: AsyncSession, job: Optional[Job]) -> Opt
     gate_stage, _gate_payload = load_review_gate_snapshot(
         job.child_output_dir or job.output_dir,
         job.awaiting_stage,
+        job_id=str(job.id),
     )
     review_stage = str(job.awaiting_stage or gate_stage or "").strip().lower()
     return review_stage if job.awaiting_input and review_stage in REVIEWABLE_STAGES else None

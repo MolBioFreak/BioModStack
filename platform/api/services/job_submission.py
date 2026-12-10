@@ -1457,6 +1457,8 @@ async def _persist_submitted_job(session, job, job_data, job_params, successor_s
             'from_stage': _awaiting_stage_to_resume_hint(review_source.awaiting_stage) or 'generator',
             'approval_digest': execution_preview['approval_digest'],
         }]
+        from services.stage_review import close_review_gate
+        close_review_gate(review_source)
     if is_md_launch:
         await create_md_run(
             session,
@@ -3728,6 +3730,8 @@ async def create_resumed_job(
             "applied_overrides": sorted(param_overrides.keys()),
         })
         job.decision_history = history
+        from services.stage_review import close_review_gate
+        close_review_gate(job)
 
     if new_job.model_id == "nanopore":
         _retain_ont_replay_lineage(job, new_job)

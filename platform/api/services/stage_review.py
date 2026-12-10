@@ -541,6 +541,25 @@ def job_result_output_dir(job: Job) -> str | None:
     return getattr(job, "child_output_dir", None) or job.output_dir
 
 
+def _safe_gate_job_token(job_id: Optional[str]) -> Optional[str]:
+    token = str(job_id or "").strip()
+    if not token:
+        return None
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", token)
+
+
+def _gate_snapshot_matches_job(gate_data: Any, job_id: Optional[str]) -> bool:
+    if not isinstance(gate_data, dict):
+        return False
+    if gate_data.get("closed") is True:
+        return False
+    expected = str(job_id or "").strip()
+    owner = str(gate_data.get("job_id") or "").strip()
+    if expected and owner and owner != expected:
+        return False
+    return True
+
+
 def gate_file_for_stage(job: Job) -> Optional[Path]:
     output_dir = job_result_output_dir(job)
     if not output_dir or not job.awaiting_stage:
@@ -551,9 +570,113 @@ def gate_file_for_stage(job: Job) -> Optional[Path]:
     return output_path / "gates" / f"gate_{job.awaiting_stage}.json"
 
 
+def job_scoped_gate_file_for_stage(job: Job) -> Optional[Path]:
+    output_dir = job_result_output_dir(job)
+    token = _safe_gate_job_token(getattr(job, "id", None))
+    if not output_dir or not job.awaiting_stage or not token:
+        return None
+    output_path = resolve_output_dir(output_dir)
+    if not output_path:
+        return None
+    return output_path / "gates" / f"gate_{job.awaiting_stage}_{token}.json"
+
+
+def write_gate_snapshot(job: Any) -> Optional[Path]:
+    awaiting_stage = getattr(job, "awaiting_stage", None)
+    awaiting_payload = getattr(job, "awaiting_payload", None)
+    if not awaiting_stage or not isinstance(awaiting_payload, dict):
+        return None
+    legacy_file = gate_file_for_stage(job)
+    scoped_file = job_scoped_gate_file_for_stage(job)
+    if legacy_file is None and scoped_file is None:
+        return None
+    snapshot = {
+        "job_id": str(getattr(job, "id", "") or "").strip() or None,
+        "awaiting_stage": awaiting_stage,
+        "awaiting_payload": awaiting_payload,
+        "written_at": datetime.utcnow().isoformat() + "Z",
+    }
+    encoded = json.dumps(snapshot, indent=2)
+    if scoped_file is not None:
+        scoped_file.parent.mkdir(parents=True, exist_ok=True)
+        scoped_file.write_text(encoded)
+    if legacy_file is not None:
+        legacy_file.parent.mkdir(parents=True, exist_ok=True)
+        legacy_file.write_text(encoded)
+    return scoped_file or legacy_file
+
+
+def remove_owned_gate_snapshots(job: Any, stage: Optional[str] = None) -> None:
+    output_dir = job_result_output_dir(job)
+    if not output_dir:
+        return
+    output_path = resolve_output_dir(output_dir)
+    if output_path is None:
+        return
+    gate_dir = output_path / "gates"
+    if not gate_dir.exists():
+        return
+    job_id = str(getattr(job, "id", "") or "").strip() or None
+    token = _safe_gate_job_token(job_id)
+    target_stage = str(stage or getattr(job, "awaiting_stage", None) or "").strip().lower()
+    candidates: list[Path] = []
+    if target_stage:
+        if token:
+            candidates.append(gate_dir / f"gate_{target_stage}_{token}.json")
+        candidates.append(gate_dir / f"gate_{target_stage}.json")
+    else:
+        if token:
+            candidates.extend(sorted(gate_dir.glob(f"gate_*_{token}.json")))
+        candidates.extend(sorted(gate_dir.glob("gate_*.json")))
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate in seen or not candidate.exists():
+            continue
+        seen.add(candidate)
+        gate_data = _read_json(candidate)
+        owner = str(gate_data.get("job_id") or "").strip() if isinstance(gate_data, dict) else ""
+        if job_id and owner and owner != job_id:
+            continue
+        try:
+            candidate.unlink()
+        except OSError:
+            pass
+
+
+def close_review_gate(job: Any, *, completed_at: Optional[datetime] = None) -> bool:
+    # Close a local interactive review gate after continuation without touching remote_results or component checkpoints.
+    if job is None:
+        return False
+    stage = str(getattr(job, "awaiting_stage", None) or "").strip().lower()
+    payload = getattr(job, "awaiting_payload", None)
+    if stage == "remote_results":
+        return False
+    if isinstance(payload, dict) and payload.get("component_checkpoint"):
+        return False
+    if not bool(getattr(job, "awaiting_input", False)) and str(getattr(job, "status", "") or "") != "awaiting_input":
+        return False
+    if isinstance(payload, dict) and getattr(job, "saved_selection_sets", None) is None:
+        raw_sets = payload.get("review_filter_sets")
+        if isinstance(raw_sets, list) and raw_sets:
+            job.saved_selection_sets = list(raw_sets)
+    remove_owned_gate_snapshots(job, stage=stage or None)
+    job.status = "completed"
+    job.queue_status = "completed"
+    job.awaiting_input = False
+    job.awaiting_stage = None
+    job.awaiting_payload = {}
+    job.current_stage = "Complete"
+    job.stage_progress = None
+    if getattr(job, "completed_at", None) is None:
+        job.completed_at = completed_at or datetime.utcnow()
+    return True
+
+
 def load_review_gate_snapshot(
     output_dir: str | None,
     stage: str | None = None,
+    *,
+    job_id: str | None = None,
 ) -> tuple[Optional[str], dict]:
     output_path = resolve_output_dir(output_dir)
     if output_path is None:
@@ -565,6 +688,11 @@ def load_review_gate_snapshot(
 
     candidate_paths: list[Path] = []
     normalized_stage = str(stage or "").strip().lower()
+    token = _safe_gate_job_token(job_id)
+    if token:
+        if normalized_stage:
+            candidate_paths.append(gate_dir / f"gate_{normalized_stage}_{token}.json")
+        candidate_paths.extend(sorted(gate_dir.glob(f"gate_*_{token}.json")))
     if normalized_stage:
         candidate_paths.append(gate_dir / f"gate_{normalized_stage}.json")
     candidate_paths.extend(sorted(gate_dir.glob("gate_*.json")))
@@ -580,7 +708,7 @@ def load_review_gate_snapshot(
         seen.add(resolved)
 
         gate_data = _read_json(candidate)
-        if not gate_data:
+        if not _gate_snapshot_matches_job(gate_data, job_id):
             continue
 
         payload = gate_data.get("awaiting_payload")
@@ -610,8 +738,20 @@ def nextflow_history_status(job: Job) -> str:
 
 
 def has_stage_gate(job: Job) -> bool:
-    gate_file = gate_file_for_stage(job)
-    return bool(gate_file and gate_file.exists())
+    if str(getattr(job, "status", "") or "").strip().lower() in {"completed", "failed", "cancelled"}:
+        return False
+    if not getattr(job, "awaiting_stage", None):
+        return False
+    job_id = str(getattr(job, "id", "") or "").strip() or None
+    for gate_file in (job_scoped_gate_file_for_stage(job), gate_file_for_stage(job)):
+        if gate_file is None or not gate_file.exists():
+            continue
+        gate_data = _read_json(gate_file)
+        if gate_data is None:
+            continue
+        if _gate_snapshot_matches_job(gate_data, job_id):
+            return True
+    return False
 
 
 def _load_screening_rows(output_dir: str | None) -> Tuple[dict[str, dict], dict[int, dict]]:
