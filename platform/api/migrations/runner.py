@@ -108,6 +108,9 @@ from migrations.drop_frustrampnn_tables import (
 from migrations.add_jobs_assigned_gpus import (
     migrate as migrate_add_jobs_assigned_gpus,
 )
+from migrations.add_design_universal_metrics import (
+    migrate as migrate_add_design_universal_metrics,
+)
 
 
 @dataclass
@@ -193,6 +196,7 @@ MIGRATIONS: List[Migration] = [
     Migration(53, "enable_colab_execution_targets", migrate_enable_colab_execution_targets),
     Migration(54, "drop_frustrampnn_tables", migrate_drop_frustrampnn_tables),
     Migration(55, "add_jobs_assigned_gpus", migrate_add_jobs_assigned_gpus),
+    Migration(56, "add_design_universal_metrics", migrate_add_design_universal_metrics),
 ]
 
 

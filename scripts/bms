@@ -6,7 +6,7 @@ api_root="$repo_root/platform/api"
 source "$repo_root/scripts/configuration_read_guard.sh"
 python_bin="${BMS_API_PYTHON:-$api_root/.venv/bin/python}"
 if [[ ! -x "$python_bin" ]]; then
-  python_bin="python"
+  python_bin="python3"
 fi
 
 usage() {
@@ -14,6 +14,10 @@ usage() {
 Usage:
   bms api-image preflight
   bms api-image plan
+  bms db init [options]
+  bms db doctor [options]
+  bms db backup [options]
+  bms db gc-blobs [options]
 EOF
 }
 
@@ -47,10 +51,24 @@ export BMS_DOCKER_COMPOSE_PROJECT="${BMS_DOCKER_COMPOSE_PROJECT:-${COMPOSE_PROJE
 
 tool="${1:-}"
 action="${2:-}"
+
+if [[ "$tool" == "db" ]]; then
+  case "$action" in
+    init|doctor|backup|gc-blobs|-h|--help)
+      shift
+      PYTHONPATH="$api_root:$repo_root${PYTHONPATH:+:$PYTHONPATH}" "$python_bin" "$api_root/cli_db.py" "$@"
+      exit $?
+      ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
+  esac
+fi
+
 if [[ "$tool" != "api-image" || "$action" != "preflight" && "$action" != "plan" || $# -ne 2 ]]; then
   usage >&2
   exit 2
 fi
 
-PYTHONPATH="$api_root" \
-  "$python_bin" "$repo_root/scripts/bms_api_image_proof.py" "$action"
+PYTHONPATH="$api_root" "$python_bin" "$repo_root/scripts/bms_api_image_proof.py" "$action"

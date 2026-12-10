@@ -270,7 +270,11 @@ def get_db_path() -> Path:
 
 
 def get_db_url() -> str:
-    return os.getenv("DATABASE_URL") or f"sqlite+aiosqlite:///{get_db_path()}"
+    return (
+        os.getenv("BMS_DATABASE_URL")
+        or os.getenv("DATABASE_URL")
+        or f"sqlite+aiosqlite:///{get_db_path()}"
+    )
 
 
 def get_experiment_db_path() -> Path:

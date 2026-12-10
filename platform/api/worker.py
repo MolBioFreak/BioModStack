@@ -26,8 +26,9 @@ for _p in (str(_REPO_ROOT), str(_API_ROOT)):
         sys.path.insert(0, _p)
 
 from biomodstack_runtime_profile import install_feature_enabled
-from database import async_session, init_db
-from experiment_database import experiment_session_factory, init_experiment_db
+from database import Job, async_session, engine as core_engine, init_db
+from db_dialect import run_sqlite_maintenance
+from experiment_database import experiment_engine, experiment_session_factory, init_experiment_db
 from paths import get_data_root
 from readiness import http_readiness
 from runtime_policy import workflow_launch_block_detail, workflow_launches_allowed
@@ -156,6 +157,8 @@ class WorkerRuntime:
         self._remote_telemetry_task: asyncio.Task[None] | None = None
         self._launch_context_stop: asyncio.Event | None = None
         self._launch_context_task: asyncio.Task[None] | None = None
+        self._sqlite_maintenance_stop: asyncio.Event | None = None
+        self._sqlite_maintenance_task: asyncio.Task[None] | None = None
         self._started = False
 
     def _claim_single_owner_lock(self) -> None:
@@ -311,6 +314,14 @@ class WorkerRuntime:
                 name="launch-context-recovery",
             )
             logger.info("[WORKER] Launch-context recovery/binding loop started")
+
+            # Loop group 6: Periodic SQLite WAL checkpoint & daily PRAGMA optimize.
+            self._sqlite_maintenance_stop = asyncio.Event()
+            self._sqlite_maintenance_task = asyncio.create_task(
+                _run_sqlite_maintenance_loop(self._sqlite_maintenance_stop),
+                name="sqlite-maintenance",
+            )
+            logger.info("[WORKER] SQLite maintenance loop started")
             self._started = True
         except Exception:
             await self.stop()
@@ -339,6 +350,8 @@ class WorkerRuntime:
                 self._gcp_inventory_stop.set()
             if self._launch_context_stop is not None:
                 self._launch_context_stop.set()
+            if self._sqlite_maintenance_stop is not None:
+                self._sqlite_maintenance_stop.set()
             poll_tasks = [
                 task
                 for task in (
@@ -347,6 +360,7 @@ class WorkerRuntime:
                     self._colab_inventory_task,
                     self._gcp_inventory_task,
                     self._launch_context_task,
+                    self._sqlite_maintenance_task,
                 )
                 if task is not None
             ]
@@ -359,11 +373,13 @@ class WorkerRuntime:
             self._colab_inventory_task = None
             self._gcp_inventory_task = None
             self._launch_context_task = None
+            self._sqlite_maintenance_task = None
             self._remote_telemetry_stop = None
             self._vast_inventory_stop = None
             self._colab_inventory_stop = None
             self._gcp_inventory_stop = None
             self._launch_context_stop = None
+            self._sqlite_maintenance_stop = None
 
             if _orchestrator is not None:
                 await _orchestrator.stop()
@@ -583,6 +599,95 @@ async def _run_launch_context_recovery_loop(
             await asyncio.wait_for(stop_event.wait(), timeout=poll_interval)
         except asyncio.TimeoutError:
             pass
+
+
+_SQLITE_MAINTENANCE_INTERVAL_SECONDS = 300.0
+_SQLITE_OPTIMIZE_INTERVAL_SECONDS = 86_400.0
+_ACTIVE_JOB_QUEUE_STATUSES = ("running", "cancelling", "preparing", "queued", "pending_msa")
+
+
+async def _has_active_jobs(session_factory=None) -> bool:
+    from sqlalchemy import select
+
+    sf = session_factory or async_session
+    async with sf() as session:
+        row = (
+            await session.execute(
+                select(Job.id)
+                .where(Job.queue_status.in_(_ACTIVE_JOB_QUEUE_STATUSES))
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return row is not None
+
+
+async def run_sqlite_maintenance_once(
+    *,
+    db_engine=None,
+    exp_engine=None,
+    session_factory=None,
+    last_optimize_mono: float | None = None,
+    now_mono: float | None = None,
+    optimize_interval_seconds: float = _SQLITE_OPTIMIZE_INTERVAL_SECONDS,
+) -> tuple[dict[str, object], float]:
+    """Run one non-blocking SQLite maintenance pass (PASSIVE or idle TRUNCATE + daily optimize)."""
+    import time
+
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    should_optimize = (
+        last_optimize_mono is None
+        or (now - last_optimize_mono) >= max(0.0, float(optimize_interval_seconds))
+    )
+    try:
+        idle = not await _has_active_jobs(session_factory=session_factory)
+    except Exception as exc:
+        logger.warning("[WORKER] Active-job check failed before SQLite maintenance; using PASSIVE: %s", exc)
+        idle = False
+
+    target_core = db_engine or core_engine
+    target_exp = exp_engine if exp_engine is not None else experiment_engine
+    report: dict[str, object] = {"idle": idle, "optimized": should_optimize}
+    try:
+        report["core"] = await run_sqlite_maintenance(target_core, idle=idle, optimize=should_optimize)
+    except Exception as exc:
+        logger.warning("[WORKER] Core SQLite maintenance failed: %s", exc)
+        report["core"] = {"error": str(exc)}
+    if target_exp is not None:
+        try:
+            report["experiments"] = await run_sqlite_maintenance(target_exp, idle=idle, optimize=should_optimize)
+        except Exception as exc:
+            logger.warning("[WORKER] Experiment SQLite maintenance failed: %s", exc)
+            report["experiments"] = {"error": str(exc)}
+    next_optimize_mono = now if should_optimize else last_optimize_mono
+    return report, float(next_optimize_mono if next_optimize_mono is not None else now)
+
+
+async def _run_sqlite_maintenance_loop(
+    stop_event: asyncio.Event,
+    *,
+    interval_seconds: float = _SQLITE_MAINTENANCE_INTERVAL_SECONDS,
+    optimize_interval_seconds: float = _SQLITE_OPTIMIZE_INTERVAL_SECONDS,
+) -> None:
+    import time
+
+    last_optimize_mono: float | None = time.monotonic()
+    wait_seconds = max(1.0, float(interval_seconds))
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=wait_seconds)
+            break
+        except asyncio.TimeoutError:
+            pass
+        try:
+            report, last_optimize_mono = await run_sqlite_maintenance_once(
+                last_optimize_mono=last_optimize_mono,
+                optimize_interval_seconds=optimize_interval_seconds,
+            )
+            logger.debug("[WORKER] SQLite maintenance pass complete: %s", report)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("[WORKER] SQLite maintenance loop error: %s", exc)
 
 
 async def run_worker() -> None:

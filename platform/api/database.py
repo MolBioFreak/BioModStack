@@ -16,12 +16,21 @@ import os
 import sqlite3
 import uuid
 from paths import get_db_path, get_db_url
+from db_dialect import (
+    apply_sqlite_pragmas,
+    create_bms_async_engine,
+    install_row_size_guard,
+    json_text,
+    resolve_database_url,
+    run_sqlite_maintenance,
+    write_transaction,
+)
 from migrations.sqlite_sha256 import register_sqlite_sha256
 
 
-# Database path - resolved via paths helper (supports env overrides)
+# Database path - resolved via db_dialect / paths helper (honors BMS_DATABASE_URL)
 DEFAULT_DB_PATH = get_db_path()
-DATABASE_URL = get_db_url()
+DATABASE_URL = resolve_database_url()
 current_launch_context_id: ContextVar[str | None] = ContextVar("bms_launch_context_id", default=None)
 LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY = "launch_context_binding"
 LAUNCH_CONTEXT_BINDING_PROVENANCE_SCHEMA = "bms.launch-context-core-binding.v1"
@@ -58,11 +67,11 @@ def _canonical_sqlite_json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
-engine_kwargs: dict[str, object] = {"echo": False}
-if DATABASE_URL.startswith("sqlite"):
-    engine_kwargs["connect_args"] = {"timeout": 30}
-    engine_kwargs["json_serializer"] = _canonical_sqlite_json
-engine = create_async_engine(DATABASE_URL, **engine_kwargs)
+engine = create_bms_async_engine(
+    DATABASE_URL,
+    json_serializer=_canonical_sqlite_json,
+    register_sha256=True,
+)
 
 # Opt-in statement statistics. Statement work runs on aiosqlite worker threads,
 # so a Python profile shows an idle event loop and cannot name the query.
@@ -103,25 +112,12 @@ if _sql_stats_seconds > 0:
 
     threading.Thread(target=_sql_stats_report, daemon=True, name="bms-sql-stats").start()
 
-if engine.dialect.name == "sqlite":
-    @event.listens_for(engine.sync_engine, "connect")
-    def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):
-        """SQLite foreign-key constraints and deterministic manifest hashing per connection."""
-        register_sqlite_sha256(dbapi_connection)
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute("PRAGMA foreign_keys=ON")
-            cursor.execute("PRAGMA synchronous=FULL")
-            cursor.execute("PRAGMA busy_timeout=30000")
-        finally:
-            cursor.close()
-
-
 async_session = sessionmaker(
     engine,
     class_=AsyncSession,
     expire_on_commit=False,
 )
+install_row_size_guard(async_session)
 
 Base = declarative_base()
 
@@ -1204,43 +1200,21 @@ def _bind_new_jobs_to_launch_context(session: Session, _flush_context, _instance
             record.provenance = provenance
 
 
-class ScientificArtifactJSON(TypeDecorator):
-    """JSON column that resolves governed Parquet references on ORM reads."""
-
-    impl = JSON
-    cache_ok = True
-
-    def process_bind_param(self, value, dialect):
-        if value is None:
-            return value
-        if isinstance(value, dict) and value.get("schema") in {
-            "bms.scientific-artifact-reference.v1",
-            "bms.scientific-artifact-row-reference.v1",
-        }:
-            return value
-        encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=True).encode("utf-8")
-        if len(encoded) > _SCIENTIFIC_JSON_INLINE_LIMIT:
-            raise ValueError("oversized scientific JSON must be published as a governed artifact reference")
-        return value
-
-    def process_result_value(self, value, dialect):
-        if isinstance(value, str):
-            try:
-                value = json.loads(value)
-            except json.JSONDecodeError:
-                return value
-        if isinstance(value, dict) and value.get("schema") in {
-            "bms.scientific-artifact-reference.v1",
-            "bms.scientific-artifact-row-reference.v1",
-        }:
-            from services.scientific_artifacts import resolve_json_value
-            return resolve_json_value(value)
-        return value
+# Retired Parquet TypeDecorator fallback; retained as a plain JSON alias for import compatibility.
+ScientificArtifactJSON = JSON
 
 
 class Design(Base):
     """Individual protein design result."""
     __tablename__ = "designs"
+    __table_args__ = (
+        Index("ix_designs_job_id_ipsae", "job_id", "ipsae"),
+        Index("ix_designs_job_id_iptm", "job_id", "iptm"),
+        Index("ix_designs_job_id_plddt_overall", "job_id", "plddt_overall"),
+        Index("ix_designs_job_id_pae_interaction", "job_id", "pae_interaction"),
+        Index("ix_designs_job_id_ranking_score", "job_id", "ranking_score"),
+        Index("ix_designs_producer_model_passed_screen", "producer_model_id", "passed_screen"),
+    )
     
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     job_id = Column(String(36), ForeignKey("jobs.id"), nullable=False, index=True)
@@ -1324,6 +1298,15 @@ class Design(Base):
     ipsae_chain_pair = Column(String(64), nullable=True)
     ipsae_pae_cutoff = Column(Float, nullable=True)
     ipsae_dist_cutoff = Column(Float, nullable=True)
+
+    # Universal cross-model interface / ranking metrics (indexed for fast screening)
+    ipsae_min = Column(Float, nullable=True)
+    pdockq = Column(Float, nullable=True)
+    pdockq2 = Column(Float, nullable=True)
+    lis = Column(Float, nullable=True)
+    ranking_score = Column(Float, nullable=True)
+    buried_sasa = Column(Float, nullable=True)
+    interface_ddg = Column(Float, nullable=True)
     
     # Binding Affinity (Boltz-2)
     affinity_score = Column(Float, nullable=True)  # log(IC50)
@@ -2366,8 +2349,22 @@ async def init_db():
 
     async with engine.begin() as conn:
         await ensure_project_job_cards_tables(conn)
+        await _ensure_design_universal_metric_indexes(conn)
         if engine.dialect.name == "sqlite":
             await _ensure_remote_hotpath_indexes(conn)
+
+
+async def _ensure_design_universal_metric_indexes(conn):
+    """Install portable composite indexes on designs for both SQLite and PostgreSQL."""
+    for stmt in (
+        "CREATE INDEX IF NOT EXISTS ix_designs_job_id_ipsae ON designs (job_id, ipsae)",
+        "CREATE INDEX IF NOT EXISTS ix_designs_job_id_iptm ON designs (job_id, iptm)",
+        "CREATE INDEX IF NOT EXISTS ix_designs_job_id_plddt_overall ON designs (job_id, plddt_overall)",
+        "CREATE INDEX IF NOT EXISTS ix_designs_job_id_pae_interaction ON designs (job_id, pae_interaction)",
+        "CREATE INDEX IF NOT EXISTS ix_designs_job_id_ranking_score ON designs (job_id, ranking_score)",
+        "CREATE INDEX IF NOT EXISTS ix_designs_producer_model_passed_screen ON designs (producer_model_id, passed_screen)",
+    ):
+        await conn.execute(text(stmt))
 
 
 async def _ensure_remote_hotpath_indexes(conn):
