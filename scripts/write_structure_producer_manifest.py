@@ -18,7 +18,7 @@ _RANK_PATTERNS = {
     "protenix": re.compile(r"(?:^|_)sample_?(\d+)(?:\.[^.]+)?\Z", re.IGNORECASE),
 }
 COLABFOLD_CUDA_AF3_DIALECT = "colabfold_cuda_af3_v1"
-COLABFOLD_CUDA_COMMIT = "90e9d96421f9a1f404b6d632426c96536f898285"
+COLABFOLD_CUDA_COMMIT = "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
 _OPTIONAL_PRODUCER_META_KEYS = (
     "producer_dialect",
     "producer_runtime_commit",

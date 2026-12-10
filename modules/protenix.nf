@@ -69,7 +69,7 @@ process ProtenixPredict {
     def effective_model = 'protenix-v2'
     def use_cf_cuda = useColabfoldCudaForProtenix(params)
     def protenix_gpu_count = ((params.get('protenix_gpu_count', 1) ?: 1) as Integer)
-    def cf_pub_flags = use_cf_cuda ? '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit 90e9d96421f9a1f404b6d632426c96536f898285 --runtime-backend colabfold_cuda --fp8-enabled true' : ''
+    def cf_pub_flags = use_cf_cuda ? '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit b3b5187eb624132aa8ab1593cad1dd4793c9d7d9 --runtime-backend colabfold_cuda --fp8-enabled true' : ''
 
     """
     #!/bin/bash
@@ -351,7 +351,7 @@ process ProtenixFromComplex {
     def effective_model = 'protenix-v2'
     def use_cf_cuda = useColabfoldCudaForProtenix(params)
     def protenix_gpu_count = ((params.get('protenix_gpu_count', 1) ?: 1) as Integer)
-    def cf_pub_flags = use_cf_cuda ? '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit 90e9d96421f9a1f404b6d632426c96536f898285 --runtime-backend colabfold_cuda --fp8-enabled true' : ''
+    def cf_pub_flags = use_cf_cuda ? '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit b3b5187eb624132aa8ab1593cad1dd4793c9d7d9 --runtime-backend colabfold_cuda --fp8-enabled true' : ''
 
     """
     #!/bin/bash
@@ -625,7 +625,7 @@ process ProtenixPredictBatch {
     }
     def effective_model = 'protenix-v2'
     def batchEntriesBase64 = groovy.json.JsonOutput.toJson(batch_entries).getBytes('UTF-8').encodeBase64().toString()
-    def cf_pub_flags = '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit 90e9d96421f9a1f404b6d632426c96536f898285 --runtime-backend colabfold_cuda --fp8-enabled true'
+    def cf_pub_flags = '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit b3b5187eb624132aa8ab1593cad1dd4793c9d7d9 --runtime-backend colabfold_cuda --fp8-enabled true'
 
     """
     #!/bin/bash
@@ -795,7 +795,7 @@ process ProtenixFromComplexBatch {
         [sample: batch_samples[idx].toString(), json_path: jsonFiles[idx].toString()]
     }
     def batchPayloadBase64 = groovy.json.JsonOutput.toJson(batchPayload).getBytes('UTF-8').encodeBase64().toString()
-    def cf_pub_flags = '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit 90e9d96421f9a1f404b6d632426c96536f898285 --runtime-backend colabfold_cuda --fp8-enabled true'
+    def cf_pub_flags = '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit b3b5187eb624132aa8ab1593cad1dd4793c9d7d9 --runtime-backend colabfold_cuda --fp8-enabled true'
 
     """
     #!/bin/bash

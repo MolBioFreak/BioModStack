@@ -21,7 +21,7 @@ LEGACY_SCALAR_DIALECTS = (
         'transformers_commit': '3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf',
     },
 )
-CF_EF2_COMMIT = '90e9d96421f9a1f404b6d632426c96536f898285'
+CF_EF2_COMMIT = 'b3b5187eb624132aa8ab1593cad1dd4793c9d7d9'
 CF_EF2_DIALECT_NAME = 'colabfold_cuda_ef2_v1'
 CF_EF2_DIALECT_DICT = {
     'name': CF_EF2_DIALECT_NAME,

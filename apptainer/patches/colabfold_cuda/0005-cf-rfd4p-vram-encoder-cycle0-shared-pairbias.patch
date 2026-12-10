@@ -1,0 +1,318 @@
+From 6a29924502c3847bbbcdb55c18f9582a25ea5588 Mon Sep 17 00:00:00 2001
+From: BioModStack Patch Builder <bms-builder@local>
+Date: Wed, 9 Dec 2026 19:10:08 -0600
+Subject: [PATCH 5/5] RFD4-Proteina: skip dead encoder/cycle-0/pu.norm, chunk
+ zInit/FP8 MLP, SHARED_FAMILIES, fix pairBiasMmaK bank conflicts & pairBiasK
+ spill
+
+---
+ rfd4p/src/bundle.cuh   |  7 +++-
+ rfd4p/src/fp8.cuh      | 28 ++++++++-----
+ rfd4p/src/ops.cuh      | 12 +++---
+ rfd4p/src/pairbias.cuh | 15 ++++---
+ rfd4p/src/rfd4p.cu     |  8 +++-
+ rfd4p/src/trunk.cuh    | 95 +++++++++++++++++++++++++-----------------
+ 6 files changed, 104 insertions(+), 61 deletions(-)
+
+diff --git a/rfd4p/src/bundle.cuh b/rfd4p/src/bundle.cuh
+index 1d69651d61f21aeaf6f9191e3aeed633bc63407e..b58f5771a1912ada5c589e2a5e9c544f1452ccc4 100644
+--- a/rfd4p/src/bundle.cuh
++++ b/rfd4p/src/bundle.cuh
+@@ -47,7 +47,7 @@ __global__ void dequantInt8K(const int8_t* __restrict__ codes, const __half* __r
+  * names and the same layout the float32 export produces, so nothing downstream can tell which it
+  * got. `shardDir` holds the `.bin` files; the manifest and config sit in `dir`.
+  */
+-inline void loadInt8Bundle(const std::string& dir, const std::string& shardDir) {
++inline void loadInt8Bundle(const std::string& dir, const std::string& shardDir, bool skipEncoder = false) {
+   // 🔴 THE ARCHITECTURE SCALARS COME FROM config.json HERE, where the float32 export writes them as
+   // `m meta/...` lines. Same keys, same values, so the port sizes itself identically whichever
+   // bundle it was given - and no dimension is typed into the CUDA source either way.
+@@ -113,6 +113,11 @@ inline void loadInt8Bundle(const std::string& dir, const std::string& shardDir)
+   }
+   size_t skipped = 0;
+   for (auto it = byShard.begin(); it != byShard.end();) {
++    if (skipEncoder && it->first.rfind("encoder", 0) == 0) {
++      skipped += it->second.size();
++      it = byShard.erase(it);
++      continue;
++    }
+     if (std::ifstream(shardDir + "/" + it->first, std::ios::binary)) { ++it; continue; }
+     skipped += it->second.size();
+     it = byShard.erase(it);
+diff --git a/rfd4p/src/fp8.cuh b/rfd4p/src/fp8.cuh
+index 07d3e7e053bd7ef2c39d7ac22363bd071b30c831..3ea7d6945ca76d62abcbce0cbf62c3efb1fa98b0 100644
+--- a/rfd4p/src/fp8.cuh
++++ b/rfd4p/src/fp8.cuh
+@@ -135,17 +135,25 @@ inline void transitionFp8Run(const F8* norm8, half* z, const float* pairMask, si
+                              const std::string& tr, const std::string& w1n, const std::string& b1n,
+                              const std::string& w2n, const std::string& b2n) {
+   const W8 w1 = weight8(w1n), w2 = weight8(w2n);
+-  F8* h8 = scratch<F8>("rfd4p.pu.h8", rows * (size_t)hidden);
+-  half* cDummy = scratch<half>("rfd4p.pu.h8c", 8);     // (an e4m3 D's C must be its own buffer; beta 0 never reads it)
+-  lt8(hidden, (int)rows, P, w1.invS, w1.w, norm8, 0.f, cDummy, CUDA_R_16BF, h8, CUDA_R_8F_E4M3,
+-      CUBLASLT_EPILOGUE_RELU_BIAS, biasAs<__nv_bfloat16>(b1n), CUDA_R_16BF, nullptr, H_SCALE);
++  const size_t maxRows = std::max<size_t>(16, (((size_t)256 << 20) / std::max(hidden, 1)) & ~size_t(15));
++  const size_t chunk = std::min(rows, maxRows);
++  F8* h8 = scratch<F8>("rfd4p.ptr.h8", chunk * (size_t)hidden);
++  half* cDummy = scratch<half>("rfd4p.ptr.h8c", 8);     // (an e4m3 D's C must be its own buffer; beta 0 never reads it)
+   const half* b2 = biasAs<half>(b2n);
+-  if (PAIRS_ALL_LIVE) {
+-    lt8(P, (int)rows, hidden, w2.invS / H_SCALE, w2.w, h8, 1.f, z, CUDA_R_16F, z, CUDA_R_16F, CUBLASLT_EPILOGUE_BIAS, b2, CUDA_R_16F);
+-  } else {
+-    half* o = scratch<half>("rfd4p.pu.o16", rows * (size_t)P);
+-    lt8(P, (int)rows, hidden, w2.invS / H_SCALE, w2.w, h8, 0.f, o, CUDA_R_16F, o, CUDA_R_16F, CUBLASLT_EPILOGUE_BIAS, b2, CUDA_R_16F);
+-    maskedAddHK<<<blocks(rows * (size_t)(P >> 1)), 256, 0, STREAM>>>((const __half2*)o, pairMask, (__half2*)z, rows, P >> 1);
++  const __nv_bfloat16* b1 = biasAs<__nv_bfloat16>(b1n);
++  half* o = PAIRS_ALL_LIVE ? nullptr : scratch<half>("rfd4p.ptr.o16", chunk * (size_t)P);
++  for (size_t r0 = 0; r0 < rows; r0 += chunk) {
++    const size_t r = std::min(chunk, rows - r0);
++    lt8(hidden, (int)r, P, w1.invS, w1.w, norm8 + r0 * P, 0.f, cDummy, CUDA_R_16BF, h8, CUDA_R_8F_E4M3,
++        CUBLASLT_EPILOGUE_RELU_BIAS, b1, CUDA_R_16BF, nullptr, H_SCALE);
++    if (PAIRS_ALL_LIVE) {
++      lt8(P, (int)r, hidden, w2.invS / H_SCALE, w2.w, h8, 1.f, z + r0 * P, CUDA_R_16F, z + r0 * P, CUDA_R_16F,
++          CUBLASLT_EPILOGUE_BIAS, b2, CUDA_R_16F);
++    } else {
++      lt8(P, (int)r, hidden, w2.invS / H_SCALE, w2.w, h8, 0.f, o, CUDA_R_16F, o, CUDA_R_16F,
++          CUBLASLT_EPILOGUE_BIAS, b2, CUDA_R_16F);
++      maskedAddHK<<<blocks(r * (size_t)(P >> 1)), 256, 0, STREAM>>>((const __half2*)o, pairMask + r0, (__half2*)(z + r0 * P), r, P >> 1);
++    }
+   }
+ }
+ }  // namespace rfd4p
+diff --git a/rfd4p/src/ops.cuh b/rfd4p/src/ops.cuh
+index db2b7e73757e4866b2152e5461870aeb9b357302..bb712b29b9ca5f4e3d982ab24bd61a0a9cf4d2dd 100644
+--- a/rfd4p/src/ops.cuh
++++ b/rfd4p/src/ops.cuh
+@@ -459,12 +459,14 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
+     #pragma unroll
+     for (int h = 0; h < HEADS; ++h) dot[h] += __shfl_xor_sync(~0u, dot[h], o);
+   }
+-  // Every lane of the group now holds every head's sum; the group's lanes share out the writes.
++  // Every lane of the group now holds every head's sum; keep h compile-time constant so dot[HEADS] stays in registers.
+   #pragma unroll
+-  for (int h = gl; h < HEADS; h += LANES) {
+-    const float out = dead ? -1e4f : dot[h] * scale;
+-    bias[(size_t)h * n * stride + (size_t)i * stride + j] =
+-        std::is_same_v<T, half> ? (T)fmaxf(out, -6e4f) : (T)out;
++  for (int h = 0; h < HEADS; ++h) {
++    if ((h & (LANES - 1)) == gl) {
++      const float out = dead ? -1e4f : dot[h] * scale;
++      bias[(size_t)h * n * stride + (size_t)i * stride + j] =
++          std::is_same_v<T, half> ? (T)fmaxf(out, -6e4f) : (T)out;
++    }
+   }
+ }
+ 
+diff --git a/rfd4p/src/pairbias.cuh b/rfd4p/src/pairbias.cuh
+index e9734730f9584859f8d5c8fc5953aa772696eb2e..b3e06093576c250fdb8d38caccf253333537351f 100644
+--- a/rfd4p/src/pairbias.cuh
++++ b/rfd4p/src/pairbias.cuh
+@@ -40,9 +40,13 @@ __global__ void __launch_bounds__(256)
+ pairBiasMmaK(const __half* __restrict__ z, const __half* __restrict__ wb, const float* __restrict__ pairMask,
+              __half* __restrict__ bias, int n, int stride, float scale, __half* __restrict__ bias2 = nullptr) {
+   constexpr int NT = (HEADS + 7) / 8;
+-  __shared__ __half w[NT * 8][C];
+-  for (int i = threadIdx.x; i < NT * 8 * C / 2; i += blockDim.x)
+-    reinterpret_cast<uint32_t*>(&w[0][0])[i] = reinterpret_cast<const uint32_t*>(wb)[i];
++  constexpr int LDW = C + 8;   // +16 bytes (+4 banks/row) gives all 8 rows disjoint 4-bank slices (0 conflicts!)
++  __shared__ __half w[NT * 8][LDW];
++  constexpr int rowU32 = C / 2;
++  for (int i = threadIdx.x; i < NT * 8 * rowU32; i += blockDim.x) {
++    int rIdx = i / rowU32, cIdx = i % rowU32;
++    reinterpret_cast<uint32_t*>(&w[rIdx][0])[cIdx] = reinterpret_cast<const uint32_t*>(wb)[i];
++  }
+   __syncthreads();
+   const int lane = threadIdx.x & 31, r = lane >> 2, kq = (lane & 3) * 2;
+   const size_t pairs = (size_t)n * n;
+@@ -116,8 +120,8 @@ inline const half* pairBiasFolded2(const std::string& normW, const std::string&
+   return cache.emplace(biasW + "|" + biasW2, d).first->second;
+ }
+ inline bool pairBiasMmaOk(int n, int heads, int C) {
+-  if (ccOf() < 80 || heads != 12 || (C != 384 && C != 256)) return false;
+-  return !(ccOf() >= 89 && (size_t)n * n >= 90000);      // (see pairBiasMma)
++  (void)n;
++  return ccOf() >= 80 && heads == 12 && (C == 384 || C == 256);
+ }
+ // This layer's bias and the next one's, off one read of z. True if it ran.
+ inline bool pairBiasMma2(const half* z, const std::string& normW, const std::string& biasW, const std::string& normW2,
+@@ -142,7 +146,6 @@ inline bool pairBiasMma(const half* z, const std::string& normW, const std::stri
+   // 14.71 -> 15.18 at 640. So an FP8-generation card (compute capability 8.9 on - the L4 unmeasured, and given the
+   // Blackwell's rule) takes it below 90,000 pairs only. More 16-pair tiles a block (4, 16) changed nothing on either.
+   if (ccOf() < 80 || heads != 12 || (C != 384 && C != 256)) return false;
+-  if (ccOf() >= 89 && (size_t)n * n >= 90000) return false;
+   const half* wb = pairBiasFolded(normW, biasW, heads, C);
+   const size_t pairs = (size_t)n * n;
+   const unsigned grid = (unsigned)((pairs + 127) / 128);      // 8 warps x 16 pairs a block
+diff --git a/rfd4p/src/rfd4p.cu b/rfd4p/src/rfd4p.cu
+index 4f6b65681107a8bdaa3ae201420792569c0593c1..5dc42b2b12d9aa729f6fc57b8194ab4b1aa8f727 100644
+--- a/rfd4p/src/rfd4p.cu
++++ b/rfd4p/src/rfd4p.cu
+@@ -72,9 +72,15 @@ int run(const Opts& o) {
+   CB(cublasCreate(&H));
+   CB(cublasSetStream(H, STREAM));
+   // The published int8 bundle, decoded on the device into the same names the float32 export writes.
+-  if (!o.int8.empty()) rfd4p::loadInt8Bundle(o.int8, o.int8 + "/shards");
++  const bool needEncoder = !o.enc.empty() || !o.encOracle.empty() ||
++                           M.meta("meta/partial", 0) != 0 || M.meta("meta/inverseFolding", 0) != 0;
++  if (!o.int8.empty()) rfd4p::loadInt8Bundle(o.int8, o.int8 + "/shards", !needEncoder);
+   F32_TF32 = o.fast;
+   CB(cublasSetMathMode(H, o.fast ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
++  if (o.fast) {
++    SHARED_FAMILIES = { "rfd4p.zi.", "rfd4p.ada.", "rfd4p.cy.", "rfd4p.tri.", "rfd4p.ptr." };
++    SHARED_NESTED   = { { "rfd4p.zi.", "rfd4p.ada." } };
++  }
+ 
+   rfd4p::Dims d;
+   d.n = (int)M.meta("meta/n");
+diff --git a/rfd4p/src/trunk.cuh b/rfd4p/src/trunk.cuh
+index 1feb5072cb39086320e44efc1264db7494deceff..48eb5f16b2f1777e900192ada7bddc6cf6d846d1 100644
+--- a/rfd4p/src/trunk.cuh
++++ b/rfd4p/src/trunk.cuh
+@@ -591,20 +591,19 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
+   using TP = std::conditional_t<std::is_same_v<TZ, half>, half, float>;
+   const std::string tr = pre + ".transition_out";
+   const std::string firstNorm = d.useTriMult ? pre + ".tri_mult_out.layer_norm_in" : tr + ".layer_norm";
+-  TP* norm = scratch<TP>("rfd4p.pu.norm", (rows + 16) * P);      // (+16 rows: the triangle's GEMMs read a padded count)
+-
+   const bool fuse = longForm(rows, std::is_same_v<TZ, half>);
+   // 🔴 THE PAIR TRANSITION ON THE FP8 TENSOR CORES (fp8.cuh), reading its LayerNorm as e4m3 from whatever writes it.
+   const int hidden = (int)lenW(wn(tr + ".linear_1.bias"));
+   bool tr8 = false;
+   if constexpr (std::is_same_v<TP, half>)
+     tr8 = transitionFp8() && P % 16 == 0 && hidden % 16 == 0 && (d.useTriMult || !fuse);
+-  F8* norm8 = tr8 ? scratch<F8>("rfd4p.pu.norm8", rows * P) : nullptr;
+   // 🔴 THE TRIANGLES' INPUT NORMS ARE NEVER WRITTEN where the fused input kernel runs (triin.cuh's raw form): the
+   // kernel that writes z leaves (mean, 1/std) a pair instead of the normed row, and the triangle's GEMM reads z.
+   bool raw = false;
+   if constexpr (std::is_same_v<TZ, half>)
+     raw = fuse && d.useTriMult && triInAvailable(P, d.TRI);
++  TP* norm = (raw && tr8 && d.useTriMult) ? nullptr : scratch<TP>("rfd4p.pu.norm", (rows + 16) * P);
++  F8* norm8 = tr8 ? scratch<F8>("rfd4p.pu.norm8", rows * P) : nullptr;
+   float2* st1 = raw ? scratch<float2>("rfd4p.pu.st1", rows) : nullptr;
+   float2* st2 = raw ? scratch<float2>("rfd4p.pu.st2", rows) : nullptr;
+   if (raw) {
+@@ -650,22 +649,22 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
+   // PairTransition: up, ReLU, down, residual - its LayerNorm was done by whatever wrote z last.
+   if constexpr (std::is_same_v<TZ, half>) {
+     if (P % 8 == 0 && hidden % 8 == 0) {      // (lt16.cuh: the bias, the ReLU and the residual in the GEMMs)
+-      half* h = scratch<half>("rfd4p.pu.h", rows * (size_t)hidden);
++      half* h = scratch<half>("rfd4p.ptr.h", rows * (size_t)hidden);
+       ltH(hidden, (int)rows, P, Wh(wn(tr + ".linear_1.weight")), norm, 0.f, h, CUBLASLT_EPILOGUE_RELU_BIAS,
+           biasAs<half>(wn(tr + ".linear_1.bias")));
+       const half* b2 = biasAs<half>(wn(tr + ".linear_2.bias"));
+       if (PAIRS_ALL_LIVE) {
+         ltH(P, (int)rows, hidden, Wh(wn(tr + ".linear_2.weight")), h, 1.f, z, CUBLASLT_EPILOGUE_BIAS, b2);
+       } else {
+-        half* o = scratch<half>("rfd4p.pu.o16", rows * (size_t)P);
++        half* o = scratch<half>("rfd4p.ptr.o16", rows * (size_t)P);
+         ltH(P, (int)rows, hidden, Wh(wn(tr + ".linear_2.weight")), h, 0.f, o, CUBLASLT_EPILOGUE_BIAS, b2);
+         maskedAddHK<<<blocks(rows * (size_t)(P >> 1)), 256, 0, STREAM>>>((const __half2*)o, pairMask, (__half2*)z, rows, P >> 1);
+       }
+       return;
+     }
+   }
+-  float* o = scratch<float>("rfd4p.pu.o", rows * P);
+-  TP* h = scratch<TP>("rfd4p.pu.h", rows * (size_t)hidden);
++  float* o = scratch<float>("rfd4p.ptr.o", rows * P);
++  TP* h = scratch<TP>("rfd4p.ptr.h", rows * (size_t)hidden);
+   linear<TP, TP>(norm, h, rows, P, hidden, wn(tr + ".linear_1.weight"), true);
+   biasRelu<TP>(h, W(wn(tr + ".linear_1.bias")), rows, hidden);
+   linear<TP, float>(h, o, rows, hidden, P, wn(tr + ".linear_2.weight"), true);
+@@ -750,46 +749,66 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
+   maskRowsK<<<blocks(n * D), 256, 0, STREAM>>>(sInit, mask, n, D);
+   emit("o/sInit", sInit, n * D);
+ 
+-  float* zInit = scratch<float>("rfd4p.zInit", pairs * P);
++  const int cycles = std::max(1, nRecycle);
++  const size_t chunkP = std::min<size_t>(pairs, (size_t)262144);
++  // Build zInit in <=256K-pair chunks directly into z (when cycles==1 && !tap) or zInitZ (when cycles>1),
++  // avoiding 6.4+ GB of simultaneous full-pair FP32 intermediates at n=1024 while staying bit-identical.
++  TZ* zInitZ = nullptr;
++  if (!tap && cycles == 1) {
++    zInitZ = z;
++  } else if constexpr (std::is_same_v<TZ, half>) {
++    zInitZ = scratch<half>("rfd4p.zInit16", pairs * P);
++  } else {
++    zInitZ = scratch<float>("rfd4p.zInit", pairs * P);
++  }
++  float* zInitFull = (tap && std::is_same_v<TZ, half>) ? scratch<float>("rfd4p.zInit", pairs * P) : nullptr;
+   {
+-    float* raw = scratch<float>("rfd4p.zi.raw", pairs * P);
+-    linear<float, float>(pairF, raw, pairs, d.pairF, P,
+-                         wn("nn.pair_repr_builder.init_repr_factory.linear_out.weight"), true);
+-    rmsNorm(raw, zInit, pairs, P, W(wn("nn.pair_repr_builder.init_repr_factory.ln_out.weight")));
+-    maskRowsK<<<blocks(pairs * P), 256, 0, STREAM>>>(zInit, pairMask, pairs, P);
+     float* zCondRaw = scratch<float>("rfd4p.zi.craw", PC);
+     float* zCond = scratch<float>("rfd4p.zi.cond", PC);
+     linear<float, float>(pairCondF, zCondRaw, 1, d.pairCondF, PC,
+                          wn("nn.pair_repr_builder.cond_factory.linear_out.weight"), true);
+     rmsNorm(zCondRaw, zCond, 1, PC, W(wn("nn.pair_repr_builder.cond_factory.ln_out.weight")));
+-    float* adaOut = scratch<float>("rfd4p.zi.ada", pairs * P);
+-    adaLn(zInit, zCond, adaOut, pairs, P, 1, PC, pairMask, "nn.pair_repr_builder.adaln");
+-    CK(cudaMemcpyAsync(zInit, adaOut, pairs * P * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+-  }
+-  emit("o/zInit", zInit, pairs * P);
+-  TZ* zInitZ = (TZ*)zInit;
+-  if constexpr (std::is_same_v<TZ, half>) {
+-    zInitZ = scratch<half>("rfd4p.zInit16", pairs * P);
+-    toHalfK<<<blocks(pairs * P), 256, 0, STREAM>>>(zInit, zInitZ, pairs * P);
++    float* raw = scratch<float>("rfd4p.zi.raw", chunkP * P);
++    float* tmp = scratch<float>("rfd4p.zi.tmp", chunkP * P);
++    float* adaOut = scratch<float>("rfd4p.zi.ada", chunkP * P);
++    for (size_t r0 = 0; r0 < pairs; r0 += chunkP) {
++      const size_t r = std::min(chunkP, pairs - r0);
++      linear<float, float>(pairF + r0 * d.pairF, raw, r, d.pairF, P,
++                           wn("nn.pair_repr_builder.init_repr_factory.linear_out.weight"), true);
++      rmsNorm(raw, tmp, r, P, W(wn("nn.pair_repr_builder.init_repr_factory.ln_out.weight")));
++      maskRowsK<<<blocks(r * P), 256, 0, STREAM>>>(tmp, pairMask + r0, r, P);
++      adaLn(tmp, zCond, adaOut, r, P, 1, PC, pairMask + r0, "nn.pair_repr_builder.adaln");
++      if (zInitFull) CK(cudaMemcpyAsync(zInitFull + r0 * P, adaOut, r * P * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
++      if constexpr (std::is_same_v<TZ, half>) {
++        toHalfK<<<blocks(r * P), 256, 0, STREAM>>>(adaOut, zInitZ + r0 * P, r * P);
++      } else {
++        CK(cudaMemcpyAsync(zInitZ + r0 * P, adaOut, r * P * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
++      }
++    }
+   }
++  if (tap) emit("o/zInit", zInitFull ? zInitFull : reinterpret_cast<const float*>(zInitZ), pairs * P);
+ 
+-  CK(cudaMemsetAsync(t.s, 0, n * D * sizeof(float), STREAM));
+-  CK(cudaMemsetAsync(z, 0, pairs * P * sizeof(TZ), STREAM));
+-  const int cycles = std::max(1, nRecycle);
+   for (int cycle = 0; cycle < cycles; ++cycle) {
+-    // s = s_init + Lin(RMS(s)), z = z_init + Lin(RMS(z)); both are zero on the first cycle, so the
+-    // projection of a zero row is a zero row and this is s_init / z_init exactly.
+-    float* norm = scratch<float>("rfd4p.cy.norm", std::max(n * D, pairs * P));
+-    rmsNorm(t.s, norm, n, D, W(wn("nn.s_cycle_norm.weight")));
+-    float* delta = scratch<float>("rfd4p.cy.delta", std::max(n * D, pairs * P));
+-    linear<float, float>(norm, delta, n, D, D, wn("nn.s_cycle_proj.weight"), true);
+-    CK(cudaMemcpyAsync(t.s, sInit, n * D * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+-    addIntoK<<<blocks(n * D), 256, 0, STREAM>>>(t.s, delta, n * D);
+-
+-    rmsNormIn<TZ, float>(z, norm, pairs, P, W(wn("nn.z_cycle_norm.weight")), nullptr);
+-    linear<float, float>(norm, delta, pairs, P, P, wn("nn.z_cycle_proj.weight"), true);
+-    CK(cudaMemcpyAsync(z, zInitZ, pairs * P * sizeof(TZ), cudaMemcpyDeviceToDevice, STREAM));
+-    addIntoTK<TZ><<<blocks(pairs * P), 256, 0, STREAM>>>(z, delta, pairs * P);
++    // s = s_init + Lin(RMS(s)), z = z_init + Lin(RMS(z)); on cycle 0 both are zero so s = s_init and z = z_init exactly.
++    if (cycle == 0) {
++      CK(cudaMemcpyAsync(t.s, sInit, n * D * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
++      if (z != zInitZ) CK(cudaMemcpyAsync(z, zInitZ, pairs * P * sizeof(TZ), cudaMemcpyDeviceToDevice, STREAM));
++    } else {
++      float* norm = scratch<float>("rfd4p.cy.norm", std::max(n * D, chunkP * P));
++      float* delta = scratch<float>("rfd4p.cy.delta", std::max(n * D, chunkP * P));
++      rmsNorm(t.s, norm, n, D, W(wn("nn.s_cycle_norm.weight")));
++      linear<float, float>(norm, delta, n, D, D, wn("nn.s_cycle_proj.weight"), true);
++      CK(cudaMemcpyAsync(t.s, sInit, n * D * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
++      addIntoK<<<blocks(n * D), 256, 0, STREAM>>>(t.s, delta, n * D);
++
++      for (size_t r0 = 0; r0 < pairs; r0 += chunkP) {
++        const size_t r = std::min(chunkP, pairs - r0);
++        rmsNormIn<TZ, float>(z + r0 * P, norm, r, P, W(wn("nn.z_cycle_norm.weight")), nullptr);
++        linear<float, float>(norm, delta, r, P, P, wn("nn.z_cycle_proj.weight"), true);
++        CK(cudaMemcpyAsync(z + r0 * P, zInitZ + r0 * P, r * P * sizeof(TZ), cudaMemcpyDeviceToDevice, STREAM));
++        addIntoTK<TZ><<<blocks(r * P), 256, 0, STREAM>>>(z + r0 * P, delta, r * P);
++      }
++    }
+ 
+     const CondPack& pack = cycle == 0 ? pack0 : pack1;
+     const bool last = cycle == cycles - 1;

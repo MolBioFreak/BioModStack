@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stdlib single-container pipelined `--serve=<dir>` batch driver for colabfold-cuda.
 
-Drives untouched upstream `sokrypton/colabfold-cuda` (`90e9d964`) binaries
+Drives untouched upstream `sokrypton/colabfold-cuda` (`b3b5187e`) binaries
 (`cf-af3`, `cf-ef2`, `cf-bioemu2`) in direct two-step `--serve=<dir>` mode
 against read-only (`:ro`) pre-decompressed weight mounts:
 

@@ -50,7 +50,7 @@ from run_esmfold2_inference import (
 )
 
 COLABFOLD_CUDA_EF2_DIALECT = "colabfold_cuda_ef2_v1"
-COLABFOLD_CUDA_COMMIT = "90e9d96421f9a1f404b6d632426c96536f898285"
+COLABFOLD_CUDA_COMMIT = "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
 
 _DEFAULT_WEIGHTS_CANDIDATES = (
     "/cf_weights",
@@ -860,39 +860,15 @@ def should_use_ef2_no_fp8(
     explicit_no_fp8: bool = False,
     gpu_profile: tuple[int | None, int | None, int | None] | None = None,
 ) -> tuple[bool, str | None]:
-    """Return (use_no_fp8, reason) to work around upstream cf-ef2 sharded.cuh:278 crash.
+    """Return (use_no_fp8, reason).
 
-    Upstream cf-ef2 crashes on Ada/Blackwell (cc >= 8.9, cc != 9.0) whenever the sharded
-    trunk runs with FP8 enabled (--gpus > 1, or single-GPU splitOne when
-    18 * T^2 * 256 * 4 > free_vram_room). On non-FP8 cards (Ampere/Hopper), upstream
-    already disables FP8 so no flag is needed.
+    Upstream b3b5187 fixed the sharded.cuh:278 FP8 crash and BMS Patch 3 unlocks
+    towerLent + ef2Pair16 (6x) on Ada/Blackwell, so --no-fp8 is only enabled when
+    explicitly requested via --no-fp8 or BMS_CF_ESMFOLD2_NO_FP8.
     """
+    _ = (gpu_count, total_tokens, model_id_or_path, gpu_profile)
     if explicit_no_fp8 or _env_truthy("BMS_CF_ESMFOLD2_NO_FP8"):
         return True, "explicit_no_fp8"
-
-    cc_int, free_bytes, total_bytes = gpu_profile if gpu_profile is not None else query_ef2_gpu_profile()
-    is_fp8_hw = (cc_int is None) or (cc_int >= 89 and cc_int != 90)
-    if not is_fp8_hw:
-        return False, None
-
-    if int(gpu_count) > 1:
-        return True, "multigpu_sharded_fp8_workaround"
-
-    model_lower = str(model_id_or_path or "").lower()
-    is_small = ("300m" in model_lower) or ("600m" in model_lower)
-    base_bytes = EF2_SMALL_BASE_BYTES if is_small else EF2_6B_BASE_BYTES
-    tokens = max(0, int(total_tokens))
-
-    if free_bytes is not None and total_bytes is not None:
-        spare = total_bytes // 20
-        room = max(0, int(free_bytes) - base_bytes - spare)
-        need = EF2_SHORT_PAIR_TIMES * (tokens * tokens) * EF2_PAIR_CHANNELS * 4
-        if need > room:
-            return True, f"shortpair_fp8_workaround(tokens={tokens})"
-        return False, None
-
-    if (not is_small) and tokens > EF2_CONSERVATIVE_6B_TOKEN_CLIFF:
-        return True, f"shortpair_fp8_conservative_workaround(tokens={tokens})"
     return False, None
 
 

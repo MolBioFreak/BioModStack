@@ -35,7 +35,8 @@ OPENDDE_UPSTREAM_COMMIT = "19bd569566c62e19879f1fd7cf77b55490336b69"
 OPENDDE_KERNEL_COMMIT = "badbf50812aabb98b92ad6efd80d4df21275a0b3fce3a18cc5b24ff0c9c68b2f"
 OPENDDE_WEIGHTS_LICENSE = "OpenDDE-v2 Community License"
 OPENDDE_CODE_LICENSE = "Apache-2.0"
-COLABFOLD_CUDA_UPSTREAM_COMMIT = "90e9d96421f9a1f404b6d632426c96536f898285"
+COLABFOLD_CUDA_UPSTREAM_COMMIT = "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
+COLABFOLD_CUDA_PATCH_SET_SHA256 = "d064d82fc01a13edc9ac5ba0bbb8794cb3246568a3b114a76b4a57135b0b415d"
 COLABFOLD_CUDA_OPENDDE_BLOB_RELPATH = "af3am-opendde_v2/opendde_v2.int8.bin.zst"
 
 
@@ -50,8 +51,12 @@ def validate_colabfold_cuda_build_provenance(prov: Any) -> None:
         raise OpenDDEMappingError(f"unexpected colabfold_cuda provenance schema: {prov.get('schema')!r}")
     if str(prov.get("upstream_commit") or "").lower() != COLABFOLD_CUDA_UPSTREAM_COMMIT:
         raise OpenDDEMappingError("colabfold_cuda BUILD_PROVENANCE upstream_commit mismatch")
-    if prov.get("upstream_modified") is not False:
-        raise OpenDDEMappingError("colabfold_cuda BUILD_PROVENANCE requires upstream_modified=False")
+    mod = prov.get("upstream_modified")
+    if mod is True:
+        if str(prov.get("bms_patch_set_sha256") or "").lower() != COLABFOLD_CUDA_PATCH_SET_SHA256:
+            raise OpenDDEMappingError("colabfold_cuda BUILD_PROVENANCE requires upstream_modified=False or pinned bms_patch_set_sha256")
+    elif mod is not False:
+        raise OpenDDEMappingError("colabfold_cuda BUILD_PROVENANCE requires upstream_modified=False or pinned bms_patch_set_sha256")
     binaries = prov.get("binary_sha256")
     if not isinstance(binaries, Mapping):
         raise OpenDDEMappingError("colabfold_cuda BUILD_PROVENANCE missing binary_sha256 map")

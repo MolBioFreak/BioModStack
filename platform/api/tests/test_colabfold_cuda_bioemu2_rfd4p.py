@@ -840,3 +840,40 @@ def test_nf_modules_wire_colabfold_cuda_fast_path_with_ro_mounts() -> None:
     assert "bms_rfd4.run_cf" in rfd4_nf
     assert ":/cf_weights:ro" in rfd4_nf
     assert "--int8-dir /cf_weights/model-rfd4p-int8" in rfd4_nf
+
+
+def test_pinned_bms_patch_set_provenance_accepted_and_tampered_rejected():
+    from services.colabfold_cuda_policy import COLABFOLD_CUDA_PATCH_SET_SHA256
+    from services.conformational_mapping import bioemu2 as cm_be2, opendde as cm_odde, protenix as cm_ptx
+    from bms_rfd4 import run_cf as rfd4_cf
+
+    valid_patched = {
+        "schema": "bms.colabfold_cuda.build_provenance.v1",
+        "upstream_repo": "https://github.com/sokrypton/colabfold-cuda",
+        "upstream_commit": cm_be2.COLABFOLD_CUDA_UPSTREAM_COMMIT,
+        "cpp_submodule_commit": cm_be2.COLABFOLD_CUDA_CPP_COMMIT,
+        "upstream_modified": True,
+        "bms_patch_set_sha256": COLABFOLD_CUDA_PATCH_SET_SHA256,
+        "binary_sha256": {
+            "cf-af3": "0" * 64,
+            "cf-ef2": "1" * 64,
+            "cf-bioemu2": "2" * 64,
+            "cf-rfd4p": "3" * 64,
+            "featurise": "4" * 64,
+            "rfd4p-featurise": "5" * 64,
+        },
+    }
+    cm_be2.validate_colabfold_cuda_build_provenance(valid_patched)
+    cm_odde.validate_colabfold_cuda_build_provenance(valid_patched)
+    cm_ptx.validate_colabfold_cuda_build_provenance(valid_patched)
+    rfd4_cf.validate_colabfold_cuda_rfd4p_provenance(valid_patched)
+
+    bad_patched = {**valid_patched, "bms_patch_set_sha256": "f" * 64}
+    for fn, err in [
+        (cm_be2.validate_colabfold_cuda_build_provenance, cm_be2.BioEmu2MappingError),
+        (cm_odde.validate_colabfold_cuda_build_provenance, cm_odde.OpenDDEMappingError),
+        (cm_ptx.validate_colabfold_cuda_build_provenance, cm_ptx.ProtenixMappingError),
+        (rfd4_cf.validate_colabfold_cuda_rfd4p_provenance, ValueError),
+    ]:
+        with pytest.raises(err, match="upstream_modified=False"):
+            fn(bad_patched)

@@ -62,8 +62,9 @@ class BioEmu2MappingError(ValueError):
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
-COLABFOLD_CUDA_UPSTREAM_COMMIT = "90e9d96421f9a1f404b6d632426c96536f898285"
-COLABFOLD_CUDA_CPP_COMMIT = "0356327bb18325f7c4403c9d7d4f65bb9b63bbb0"
+COLABFOLD_CUDA_UPSTREAM_COMMIT = "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
+COLABFOLD_CUDA_CPP_COMMIT = "f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23"
+COLABFOLD_CUDA_PATCH_SET_SHA256 = "d064d82fc01a13edc9ac5ba0bbb8794cb3246568a3b114a76b4a57135b0b415d"
 COLABFOLD_CUDA_BIOEMU2_BLOB_RELPATH = "af3am-bioemu2/bioemu2.int8.bin.zst"
 
 
@@ -79,8 +80,12 @@ def validate_colabfold_cuda_build_provenance(prov: Any) -> None:
         raise BioEmu2MappingError(f"unexpected colabfold_cuda provenance schema: {prov.get('schema')!r}")
     if str(prov.get("upstream_commit") or "").lower() != COLABFOLD_CUDA_UPSTREAM_COMMIT:
         raise BioEmu2MappingError("colabfold_cuda BUILD_PROVENANCE upstream_commit mismatch")
-    if prov.get("upstream_modified") is not False:
-        raise BioEmu2MappingError("colabfold_cuda BUILD_PROVENANCE requires upstream_modified=False")
+    mod = prov.get("upstream_modified")
+    if mod is True:
+        if str(prov.get("bms_patch_set_sha256") or "").lower() != COLABFOLD_CUDA_PATCH_SET_SHA256:
+            raise BioEmu2MappingError("colabfold_cuda BUILD_PROVENANCE requires upstream_modified=False or pinned bms_patch_set_sha256")
+    elif mod is not False:
+        raise BioEmu2MappingError("colabfold_cuda BUILD_PROVENANCE requires upstream_modified=False or pinned bms_patch_set_sha256")
     binaries = prov.get("binary_sha256")
     if not isinstance(binaries, Mapping):
         raise BioEmu2MappingError("colabfold_cuda BUILD_PROVENANCE missing binary_sha256 map")

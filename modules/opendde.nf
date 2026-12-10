@@ -126,7 +126,7 @@ process OpenDDEPredict {
     def producerMetadataBase64 = groovy.json.JsonOutput.toJson(producer_meta).getBytes('UTF-8').encodeBase64().toString()
     def preparedSha = (params.get('opendde_prepared_msa_sha256', '') ?: '').toString()
     def use_cf_cuda = useColabfoldCudaForOpenDDE(params)
-    def cf_pub_flags = use_cf_cuda ? '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit 90e9d96421f9a1f404b6d632426c96536f898285 --runtime-backend colabfold_cuda --fp8-enabled true' : ''
+    def cf_pub_flags = use_cf_cuda ? '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit b3b5187eb624132aa8ab1593cad1dd4793c9d7d9 --runtime-backend colabfold_cuda --fp8-enabled true' : ''
 
     """
     #!/bin/bash
@@ -380,7 +380,7 @@ process OpenDDEFromComplex {
     def producerSampleBase64 = input_sample.toString().getBytes('UTF-8').encodeBase64().toString()
     def preparedSha = (params.get('opendde_prepared_msa_sha256', '') ?: '').toString()
     def use_cf_cuda = useColabfoldCudaForOpenDDE(params)
-    def cf_pub_flags = use_cf_cuda ? '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit 90e9d96421f9a1f404b6d632426c96536f898285 --runtime-backend colabfold_cuda --fp8-enabled true' : ''
+    def cf_pub_flags = use_cf_cuda ? '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit b3b5187eb624132aa8ab1593cad1dd4793c9d7d9 --runtime-backend colabfold_cuda --fp8-enabled true' : ''
 
     """
     #!/bin/bash
@@ -564,7 +564,7 @@ process OpenDDEPredictBatch {
     def msa_cache_only_flag = resolveOpenDDEBool(params, 'msa_cache_only', false) ? '--cache-only' : ''
     def preparedSha = (params.get('opendde_prepared_msa_sha256', '') ?: '').toString()
     def batchEntriesBase64 = groovy.json.JsonOutput.toJson(batch_entries).getBytes('UTF-8').encodeBase64().toString()
-    def cf_pub_flags = '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit 90e9d96421f9a1f404b6d632426c96536f898285 --runtime-backend colabfold_cuda --fp8-enabled true'
+    def cf_pub_flags = '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit b3b5187eb624132aa8ab1593cad1dd4793c9d7d9 --runtime-backend colabfold_cuda --fp8-enabled true'
 
     """
     #!/bin/bash
@@ -757,7 +757,7 @@ process OpenDDEFromComplexBatch {
         [sample: batch_samples[idx].toString(), json_path: jsonFiles[idx].toString()]
     }
     def batchPayloadBase64 = groovy.json.JsonOutput.toJson(batchPayload).getBytes('UTF-8').encodeBase64().toString()
-    def cf_pub_flags = '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit 90e9d96421f9a1f404b6d632426c96536f898285 --runtime-backend colabfold_cuda --fp8-enabled true'
+    def cf_pub_flags = '--producer-dialect colabfold_cuda_af3_v1 --producer-runtime-commit b3b5187eb624132aa8ab1593cad1dd4793c9d7d9 --runtime-backend colabfold_cuda --fp8-enabled true'
 
     """
     #!/bin/bash

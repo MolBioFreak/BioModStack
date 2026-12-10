@@ -1,0 +1,110 @@
+From 8d89ac6cbca3c22cfcd6f4126edc3be627d37e5c Mon Sep 17 00:00:00 2001
+From: BioModStack Patch Builder <bms-builder@local>
+Date: Wed, 9 Dec 2026 19:03:46 -0600
+Subject: [PATCH 4/5] BioEmu2: fix ftri.a leak, free dead d.p/d.z, cap greedy
+ condBatch, accurate FP8 room
+
+---
+ bioemu2/src/denoise.cuh   | 12 ++++++++++--
+ bioemu2/src/fasttrunk.cuh |  7 +++++--
+ bioemu2/src/sampler.cuh   |  6 +++++-
+ bioemu2/src/trunk.cuh     |  3 ++-
+ 4 files changed, 22 insertions(+), 6 deletions(-)
+
+diff --git a/bioemu2/src/denoise.cuh b/bioemu2/src/denoise.cuh
+index cd1515dd8114fd517e2265acd6473d82d231bf7c..6d1e77faef50111b3ce372f3d3204545cfed9266 100644
+--- a/bioemu2/src/denoise.cuh
++++ b/bioemu2/src/denoise.cuh
+@@ -195,17 +195,18 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
+   const size_t wb = (size_t)N * WK * Ha, tbn = (size_t)Ht * Pn;
+   auto align64 = [](size_t n) { return (n + 63) & ~size_t(63); };
+   const bool keepTbias = Pn <= ((size_t)1 << 20) && roomFor(tbn * d.layers * 4 + Pn * C * 4 * 2);
++  const bool scratchP = !tap;
+   const size_t offZ     = 0;
+   const size_t offQ0    = ownZ ? 0 : (offZ + align64(Pn * C));
+   const size_t offP     = offQ0    + align64((size_t)N * Ca);
+-  const size_t offWbias = offP     + align64((size_t)N * WK * 16);
++  const size_t offWbias = offP     + (scratchP ? 0 : align64((size_t)N * WK * 16));
+   const size_t offSc0   = offWbias + align64(wb * d.layers);
+   const size_t offA0    = offSc0   + align64((size_t)T * Dt);
+   const size_t offTbias = offA0    + align64((size_t)T * Dt);
+   d.buf   = dalloc(offTbias + (keepTbias ? align64(tbn * d.layers) : 0));
+   d.z     = ownZ ? const_cast<float*>(zTrunk) : (d.buf + offZ);
+   d.q0    = d.buf + offQ0;
+-  d.p     = d.buf + offP;
++  d.p     = scratchP ? scratch<float>("be2.sc.p", (size_t)N * WK * 16) : (d.buf + offP);
+   d.wbias = d.buf + offWbias;
+   d.sc0   = d.buf + offSc0;
+   d.a0    = d.buf + offA0;
+@@ -274,8 +275,15 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
+     wbPtrs.projZ[l] = PL(ab + "proj_z/weight", l);
+   }
+   windowBiasBatch(d.p, wbPtrs, d.wbias, N, Ha, d.layers);
++  if (scratchP) { releaseScratch({ "be2.sc.p" }); d.p = nullptr; }
+   if (d.tbias) {
+     tokenBiasAll(d.z, P(tb + "norm_z/weight"), P(tb + "proj_z/weight"), d.tbias, T, C, Ht, d.layers);
++    if (d.ownZ && !tap && d.z) {
++      CK(cudaStreamSynchronize(STREAM));
++      CK(cudaFree(d.z));
++      d.z = nullptr;
++      d.ownZ = false;
++    }
+   }
+   // the single conditioner's sigma-free half
+   float* si = scratch<float>("be2.sc.si", (size_t)T * Wi);
+diff --git a/bioemu2/src/fasttrunk.cuh b/bioemu2/src/fasttrunk.cuh
+index 8fee6059fed88ef2bcb56c9391c886443951919d..2e28065c62d7f85c8f45f7b0d3f7b2d77a1cb863 100644
+--- a/bioemu2/src/fasttrunk.cuh
++++ b/bioemu2/src/fasttrunk.cuh
+@@ -126,8 +126,11 @@ inline void trimulFast(float* z, const std::string& p, int l, bool outgoing) {
+   const int T = D_.T, C = 256;
+   const std::string Tn = ef2Triangle(p, l, !outgoing);
+   if (shortPair((size_t)T * T, C)) {
+-    int Lp = (T + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
+-    if (!roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
++    const bool f8 = bf16Mma() && fp8Tensor();
++    int Lp = f8 ? ((T + 15) / 16 * 16) : ((T + 7) / 8 * 8);
++    size_t plane = (size_t)Lp * Lp;
++    size_t wantTri = f8 ? (5 * plane * C) : (5 * plane * C * 2);
++    if (!roomFor(wantTri, { "ftri.a", "ftri.b", "ftri.t2", "ftri.a8", "ftri.b8", "ftri.t28", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
+       releaseScratch({ "ftri.", "ftr.", "be2.pwa.", "be2.opm.", "be2.tr.", "be2.ie.", "be2.cl.", "be2.pt.", "be2.zi." });
+       if (T >= BIOEMU2_FUSED_MIN && fused256Fits() && bf16Mma()) {
+         triangleBlockedFusedEf2(z, nullptr, T, C, Tn, outgoing);
+diff --git a/bioemu2/src/sampler.cuh b/bioemu2/src/sampler.cuh
+index 2bc65d94841c4e92820c86b9d46f63fff0459fb9..71893452a7eda37f14c14f61b61251d8491549b4 100644
+--- a/bioemu2/src/sampler.cuh
++++ b/bioemu2/src/sampler.cuh
+@@ -385,7 +385,11 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
+   // (and computeStepCondBatch's four normalised inputs a layer, be2.dn.cnhAll / cnAll: they grow with the batch too)
+   const size_t normBytes = (size_t)4 * (d.T + 1) * Dt * (GEMM_HALF ? 2 : 4);
+   const size_t perStepCondBytes = (size_t)d.layers * ((condAStride + condTStride + cqcStride + cscStride) * 4 + normBytes);
+-  while (condBatch > 1 && !roomFor((size_t)condBatch * perStepCondBytes + (1ull << 30))) condBatch >>= 1;
++  // Cap per-batch conditioning cache to <= 512 MiB (and <= 16 steps for single-sample runs) so long step schedules
++  // do not greedily consume 6-8 GB of VRAM for a < 2 ms conditioning projection.
++  const size_t condCapBytes = (size_t)512 << 20;
++  if (n == 1) condBatch = std::min(condBatch, 16);
++  while (condBatch > 1 && ((size_t)condBatch * perStepCondBytes > condCapBytes || !roomFor((size_t)condBatch * perStepCondBytes + (1ull << 30)))) condBatch >>= 1;
+   float* condAAll = scratch<float>("be2.dn.condA", (size_t)d.layers * condBatch * condAStride);
+   float* condTAll = scratch<float>("be2.dn.condT", (size_t)d.layers * condBatch * condTStride);
+   float* cqcAll   = scratch<float>("be2.dn.cqc",   (size_t)d.layers * condBatch * cqcStride);
+diff --git a/bioemu2/src/trunk.cuh b/bioemu2/src/trunk.cuh
+index 144b0b40131907b175c682f0df3b994290ee2ee1..6b00c618605f47179aec397f3537ea90dcb61e75 100644
+--- a/bioemu2/src/trunk.cuh
++++ b/bioemu2/src/trunk.cuh
+@@ -457,7 +457,7 @@ inline void trunkPass(const float* sInputs, int Si, const float* sInit, const fl
+     linear(sInputs, P(SE + "z_init_2/weight"), ziCols, T, Si, C);
+   }
+   if (FAST) {
+-    half* znh = reinterpret_cast<half*>(scratch<__nv_bfloat16>("ftri.a", pChunk * C));
++    half* znh = scratch<half>("be2.rec.znh", pChunk * C);
+     const half* wRec = halfMirror<half>(P(SE + "z_recycle/weight"), (size_t)C * C);
+     for (size_t r0 = 0; r0 < Pn; r0 += pChunk) {
+       size_t r = std::min(pChunk, Pn - r0);
+@@ -466,6 +466,7 @@ inline void trunkPass(const float* sInputs, int Si, const float* sInit, const fl
+       else zInitRows(z + r0 * C, ziRows, ziCols, T, C, r0, r);
+       linearPre<half>(znh, wRec, z + r0 * C, r, C, C, 1.f);
+     }
++    releaseScratch({ "be2.rec.znh" });
+   } else {
+     float* zn = scratch<float>("be2.tri.zn", pChunk * C);       // (shares the triangle's: spent before it runs)
+     for (size_t r0 = 0; r0 < Pn; r0 += pChunk) {

@@ -509,17 +509,15 @@ def test_esmfold2_no_fp8_policy_across_gpus_and_lengths(monkeypatch) -> None:
     monkeypatch.delenv("BMS_CF_ESMFOLD2_NO_FP8", raising=False)
     # RTX 5060 Ti (cc=120, 14.5 GiB free / 16.3 GiB total)
     rtx5060ti = (120, int(14.5 * 1024**3), int(16.3 * 1024**3))
+    # Upstream b3b5187 fixed sharded.cuh:278 and BMS Patch 3 unlocked towerLent/ef2Pair16 on Ada/Blackwell:
+    # FP8 stays enabled automatically across lengths and GPU counts unless explicitly disabled.
     assert cf_ef2.should_use_ef2_no_fp8(gpu_count=1, total_tokens=393, model_id_or_path="ef2.1-fast", gpu_profile=rtx5060ti) == (False, None)
-    use_600, reason_600 = cf_ef2.should_use_ef2_no_fp8(gpu_count=1, total_tokens=600, model_id_or_path="ef2.1-fast", gpu_profile=rtx5060ti)
-    assert use_600 is True and "shortpair" in (reason_600 or "")
-    use_mgpu, reason_mgpu = cf_ef2.should_use_ef2_no_fp8(gpu_count=2, total_tokens=200, model_id_or_path="ef2.1-fast", gpu_profile=rtx5060ti)
-    assert use_mgpu is True and reason_mgpu == "multigpu_sharded_fp8_workaround"
+    assert cf_ef2.should_use_ef2_no_fp8(gpu_count=1, total_tokens=600, model_id_or_path="ef2.1-fast", gpu_profile=rtx5060ti) == (False, None)
+    assert cf_ef2.should_use_ef2_no_fp8(gpu_count=2, total_tokens=200, model_id_or_path="ef2.1-fast", gpu_profile=rtx5060ti) == (False, None)
 
-    # L40S 48 GiB (cc=89, 46 GiB free / 48 GiB total): keeps FP8 at 900 aa, switches past cliff
     l40s = (89, int(46 * 1024**3), int(48 * 1024**3))
     assert cf_ef2.should_use_ef2_no_fp8(gpu_count=1, total_tokens=900, model_id_or_path="ef2.1-fast", gpu_profile=l40s) == (False, None)
-    use_l40s_hi, _ = cf_ef2.should_use_ef2_no_fp8(gpu_count=1, total_tokens=1600, model_id_or_path="ef2.1-fast", gpu_profile=l40s)
-    assert use_l40s_hi is True
+    assert cf_ef2.should_use_ef2_no_fp8(gpu_count=1, total_tokens=1600, model_id_or_path="ef2.1-fast", gpu_profile=l40s) == (False, None)
 
     # Hopper H100 (cc=90) and Ampere A100 (cc=80): upstream already disables FP8
     assert cf_ef2.should_use_ef2_no_fp8(gpu_count=2, total_tokens=1200, model_id_or_path="ef2.1-fast", gpu_profile=(90, 75 * 1024**3, 80 * 1024**3)) == (False, None)
@@ -660,7 +658,8 @@ while True:
     assert sum(1 for e in ev1 if e["event"] == "serve_job") == 3
     assert json.loads((out_single / "manifest.json").read_text(encoding="utf-8"))["sample_count"] == 3
 
-    # Single long target (600 aa) on 16 GiB Blackwell -> 1 resident --serve server WITH --no-fp8!
+    # Single long target (600 aa) on 16 GiB Blackwell -> 1 resident --serve server keeping FP8 (no --no-fp8);
+    # explicit --no-fp8 still propagates cleanly when requested.
     trace.unlink()
     out_long = tmp_path / "ef2_long_2"
     subprocess.run(
@@ -687,7 +686,7 @@ while True:
     ev2 = [json.loads(ln) for ln in trace.read_text(encoding="utf-8").splitlines()]
     starts2 = [e for e in ev2 if e["event"] == "serve_start"]
     assert len(starts2) == 1
-    assert "--no-fp8" in starts2[0]["argv"]
+    assert "--no-fp8" not in starts2[0]["argv"]
     assert sum(1 for e in ev2 if e["event"] == "serve_job") == 2
 
 

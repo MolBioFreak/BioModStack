@@ -230,7 +230,7 @@ def verify_boltz_native_identity(claimed: Any, **snapshots) -> dict[str, Any]:
 
 
 COLABFOLD_CUDA_BOLTZ2_DIALECT = "colabfold_cuda_boltz2_v1"
-COLABFOLD_CUDA_BOLTZ2_REVISION = "90e9d96421f9a1f404b6d632426c96536f898285"
+COLABFOLD_CUDA_BOLTZ2_REVISION = "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
 COLABFOLD_CUDA_BOLTZ2_UNAVAILABLE_SCALARS = (
     "complex_pde",
     "complex_ipde",
