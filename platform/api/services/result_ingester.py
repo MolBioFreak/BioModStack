@@ -1194,14 +1194,15 @@ def _job_stage_context(job: Optional[Job]) -> Dict[str, Any]:
     selection_manifest_path = None
     selection_dir = params.get("selected_input_dir") or params.get("iteration_selection_dir")
     manifest_candidate = params.get("selected_input_manifest") or params.get("source_selection_manifest_path")
+    from services.storage_paths import resolve_storage_path, to_relative_storage_path
     if manifest_candidate:
         try:
-            selection_manifest_path = Path(str(manifest_candidate)).expanduser()
+            selection_manifest_path = resolve_storage_path(str(manifest_candidate))
         except Exception:
             selection_manifest_path = None
     elif selection_dir:
         try:
-            selection_manifest_path = Path(str(selection_dir)).expanduser() / "selection_manifest.json"
+            selection_manifest_path = resolve_storage_path(str(selection_dir)) / "selection_manifest.json"
         except Exception:
             selection_manifest_path = None
     if selection_manifest_path:
@@ -1302,6 +1303,22 @@ def _job_stage_context(job: Optional[Job]) -> Dict[str, Any]:
         }
     review_contract_source = "job_identity" if review_profile_id else None
 
+    portable_manifest_path = (
+        to_relative_storage_path(selection_manifest_path) if selection_manifest_path else None
+    )
+    portable_selection_dir = (
+        to_relative_storage_path(selection_dir) if selection_dir else None
+    )
+    compact_selection_manifest = None
+    if isinstance(selection_manifest, dict):
+        compact_selection_manifest = {
+            k: v for k, v in selection_manifest.items() if k != "designs"
+        }
+        if isinstance(selection_manifest.get("designs"), list):
+            compact_selection_manifest["design_count"] = len(selection_manifest["designs"])
+        if portable_manifest_path:
+            compact_selection_manifest["manifest_path"] = portable_manifest_path
+
     provenance = {
         "job_id": getattr(job, "id", None),
         "job_name": getattr(job, "name", None),
@@ -1318,10 +1335,10 @@ def _job_stage_context(job: Optional[Job]) -> Dict[str, Any]:
         "source_stage_job_id": source_stage_job_id,
         "source_stage_family": source_stage_family,
         "source_stage_mode": source_stage_mode,
-        "source_selection_manifest_path": str(selection_manifest_path) if selection_manifest_path else None,
+        "source_selection_manifest_path": portable_manifest_path,
         "source_selection_count": source_selection_count,
-        "selected_input_dir": str(selection_dir) if selection_dir else None,
-        "selected_input_manifest": str(selection_manifest_path) if selection_manifest_path else None,
+        "selected_input_dir": portable_selection_dir,
+        "selected_input_manifest": portable_manifest_path,
         "selected_input_artifact_class": selected_input_artifact_class,
         "selected_input_schema_version": selected_input_schema_version,
         "artifact_class": artifact_class,
@@ -1334,7 +1351,7 @@ def _job_stage_context(job: Optional[Job]) -> Dict[str, Any]:
         "ppiflow_stage_target": params.get("ppiflow_stage_target"),
         "ppiflow_stage_mode": params.get("ppiflow_stage_mode"),
         "stage_settings": stage_settings,
-        "selection_manifest": selection_manifest,
+        "selection_manifest": compact_selection_manifest,
     }
     if round_step is not None:
         # The server-owned handoff is an identity link, not inherited numerical
@@ -3288,6 +3305,23 @@ async def _ingest_public_sequence_results(job: Job, output_path: Path, session: 
     return created
 
 
+def _resolve_ingester_output_dir(output_dir: str) -> Path:
+    from services.storage_paths import resolve_storage_path
+    try:
+        resolved = resolve_storage_path(output_dir)
+        if resolved.exists():
+            return resolved
+    except ValueError:
+        resolved = None
+    output_path = Path(output_dir)
+    if output_path.is_absolute():
+        candidate = resolve_runtime_data_path(output_path)
+        if candidate.exists() or resolved is None:
+            return candidate
+        return resolved
+    return resolved if resolved is not None else (get_data_root() / output_dir)
+
+
 async def _publish_primary_results(
     job_id: str,
     job: Optional[Job],
@@ -3306,9 +3340,7 @@ async def _publish_primary_results(
         job_id, output_dir, session, epitope_residues,
     )
     if model_id == "protenix" and job is not None:
-        output_path = Path(output_dir)
-        output_path = (resolve_runtime_data_path(output_path) if output_path.is_absolute()
-                       else get_data_root() / output_dir)
+        output_path = _resolve_ingester_output_dir(output_dir)
         await _ingest_protenix_primary_publications(job, output_path, session)
     job_params = job.params if (job is not None and isinstance(job.params, dict)) else {}
     is_opendde_job = (
@@ -3317,9 +3349,7 @@ async def _publish_primary_results(
         or str(job_params.get("pcad_backend") or "").strip().lower() == "opendde_co"
     )
     if is_opendde_job and job is not None:
-        output_path = Path(output_dir)
-        output_path = (resolve_runtime_data_path(output_path) if output_path.is_absolute()
-                       else get_data_root() / output_dir)
+        output_path = _resolve_ingester_output_dir(output_dir)
         await _ingest_opendde_primary_publications(job, output_path, session)
     await session.flush()
     if closeout is not None and job is not None:
@@ -3352,9 +3382,7 @@ async def ingest_job_results(
         closeout = None
         if current_job is not None:
             from services.result_contracts import antibody_pipeline_closeout
-            native_root = Path(output_dir)
-            native_root = (resolve_runtime_data_path(native_root) if native_root.is_absolute()
-                           else get_data_root() / output_dir)
+            native_root = _resolve_ingester_output_dir(output_dir)
             closeout = antibody_pipeline_closeout(current_job, native_root)
         count = await _publish_primary_results(
             job_id, current_job, output_dir, session, epitope_residues, closeout,
@@ -3390,12 +3418,8 @@ async def _ingest_job_results(
     Returns:
         Number of designs ingested
     """
-    # Resolve relative paths to absolute using data root
-    output_path = Path(output_dir)
-    if output_path.is_absolute():
-        output_path = resolve_runtime_data_path(output_path)
-    else:
-        output_path = get_data_root() / output_dir
+    # Resolve relative or legacy paths using active storage root
+    output_path = _resolve_ingester_output_dir(output_dir)
 
     with session.no_autoflush:
         job_result = await session.execute(select(Job).where(Job.id == job_id))
@@ -6361,7 +6385,7 @@ async def get_job_summary_metrics(output_dir: str) -> dict:
     """
     Read success_metrics.json for job summary stats.
     """
-    metrics_path = Path(output_dir) / "results" / "success_metrics.json"
+    metrics_path = _resolve_ingester_output_dir(output_dir) / "results" / "success_metrics.json"
     
     if not metrics_path.exists():
         return {}

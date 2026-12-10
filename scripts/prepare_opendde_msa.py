@@ -338,11 +338,36 @@ def summarize_payload(payload: List[Dict[str, Any]]) -> Dict[str, int]:
     }
 
 
+def _resolve_msa_storage_path(raw: str) -> Path:
+    candidate = Path(raw)
+    if candidate.is_absolute() and candidate.exists():
+        return candidate
+    try:
+        api_root = str(Path(__file__).resolve().parents[1] / 'platform' / 'api')
+        if api_root not in sys.path:
+            sys.path.insert(0, api_root)
+        from services.storage_paths import resolve_storage_path
+        resolved = resolve_storage_path(raw)
+        if resolved.exists() or not candidate.is_absolute():
+            return resolved
+    except Exception:
+        pass
+    return candidate
+
+
+def _copy_or_gunzip_a3m(src: Path, dst: Path) -> None:
+    raw = src.read_bytes()
+    if src.suffix.lower() == '.gz' or raw.startswith(b'\x1f\x8b'):
+        dst.write_bytes(gzip.decompress(raw))
+    else:
+        shutil.copy2(src, dst)
+
+
 def _existing_msa_paths(chain: Dict[str, Any]) -> Tuple[Path | None, Path | None]:
     paired = chain.get('pairedMsaPath')
     unpaired = chain.get('unpairedMsaPath')
-    paired_path = Path(paired) if isinstance(paired, str) and paired.strip() else None
-    unpaired_path = Path(unpaired) if isinstance(unpaired, str) and unpaired.strip() else None
+    paired_path = _resolve_msa_storage_path(paired) if isinstance(paired, str) and paired.strip() else None
+    unpaired_path = _resolve_msa_storage_path(unpaired) if isinstance(unpaired, str) and unpaired.strip() else None
     return paired_path, unpaired_path
 
 
@@ -354,13 +379,17 @@ def _hydrate_precomputed_msa_dir(chain: Dict[str, Any]) -> None:
     precomputed_dir = msa_info.get('precomputed_msa_dir')
     if not isinstance(precomputed_dir, str) or not precomputed_dir.strip():
         return
-    precomputed_path = Path(precomputed_dir)
-    pairing = precomputed_path / 'pairing.a3m'
-    non_pairing = precomputed_path / 'non_pairing.a3m'
-    if pairing.exists() and not chain.get('pairedMsaPath'):
-        chain['pairedMsaPath'] = str(pairing.resolve())
-    if non_pairing.exists() and not chain.get('unpairedMsaPath'):
-        chain['unpairedMsaPath'] = str(non_pairing.resolve())
+    precomputed_path = _resolve_msa_storage_path(precomputed_dir)
+    for fname in ('pairing.a3m', 'pairing.a3m.gz'):
+        pairing = precomputed_path / fname
+        if pairing.exists() and not chain.get('pairedMsaPath'):
+            chain['pairedMsaPath'] = str(pairing.resolve())
+            break
+    for fname in ('non_pairing.a3m', 'non_pairing.a3m.gz'):
+        non_pairing = precomputed_path / fname
+        if non_pairing.exists() and not chain.get('unpairedMsaPath'):
+            chain['unpairedMsaPath'] = str(non_pairing.resolve())
+            break
 
 
 def all_protein_chains_have_msa(payload: List[Dict[str, Any]]) -> bool:
@@ -393,11 +422,11 @@ def _materialize_precomputed_dirs(payload: List[Dict[str, Any]], base_dir: Path)
         target_dir.mkdir(parents=True, exist_ok=True)
         if unpaired_path is not None and unpaired_path.is_file():
             dst = target_dir / 'non_pairing.a3m'
-            shutil.copy2(unpaired_path, dst)
+            _copy_or_gunzip_a3m(unpaired_path, dst)
             chain['unpairedMsaPath'] = str(dst)
         if paired_path is not None and paired_path.is_file():
             dst = target_dir / 'pairing.a3m'
-            shutil.copy2(paired_path, dst)
+            _copy_or_gunzip_a3m(paired_path, dst)
             chain['pairedMsaPath'] = str(dst)
         chain['msa'] = {'precomputed_msa_dir': str(target_dir)}
 

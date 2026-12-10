@@ -1600,8 +1600,9 @@ def _iter_import_metric_names(design: Design) -> List[str]:
         if key_text:
             metric_names.append(key_text)
 
+    from services.storage_blobs import hydrate_if_blob_ref
     for record in _import_payload_records(design):
-        raw_evaluations = record.get("raw_evaluations")
+        raw_evaluations = hydrate_if_blob_ref(record.get("raw_evaluations"))
         if isinstance(raw_evaluations, list):
             for evaluation in raw_evaluations:
                 if not isinstance(evaluation, dict):
@@ -3276,10 +3277,10 @@ async def get_residue_metrics(
         from services.boltz_scientific_consumer import retained_cp_metric
         return retained_cp_metric(design, owner, 'residue_plddt')
 
-    if not design.residue_plddt:
+    from services.storage_blobs import hydrate_if_blob_ref
+    plddt_values = hydrate_if_blob_ref(design.residue_plddt)
+    if not plddt_values:
         raise HTTPException(status_code=404, detail="No per-residue data available for this design")
-    
-    plddt_values = design.residue_plddt
     residue_numbers = list(range(1, len(plddt_values) + 1))
     
     return ResidueMetrics(

@@ -4145,11 +4145,13 @@ def compile_controller_opendde_input(params: Dict[str, Any]) -> list:
 def build_job_nextflow_command(job, params, output_dir, *, compiled_parameters=None,
                                materialize_inputs=True, native_invocations=None):
     """Compatibility rendering of the same persisted-Job native invocation."""
-    invocation = compile_job_nextflow_invocation(job, params, output_dir)
+    from services.storage_paths import resolve_storage_path
+    resolved_output_dir = str(resolve_storage_path(output_dir)) if output_dir else output_dir
+    invocation = compile_job_nextflow_invocation(job, params, resolved_output_dir)
     if native_invocations is not None:
         native_invocations[:] = [invocation]
     if materialize_inputs:
-        invocation.materialize_inputs(Path(output_dir))
+        invocation.materialize_inputs(Path(resolved_output_dir))
     if compiled_parameters is not None:
         compiled_parameters.clear()
         compiled_parameters.update(invocation.native_parameters)
@@ -4255,6 +4257,10 @@ def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: b
     from paths import get_code_root
     from services.core_protein_scientific_contract import workflow_params
 
+    from services.storage_blobs import hydrate_if_blob_ref
+    from services.storage_paths import resolve_storage_path
+    if output_dir:
+        output_dir = str(resolve_storage_path(output_dir))
     source = SourceIdentity.from_checkout(get_code_root())
     pinned_revision = getattr(job, 'execution_source_revision', None)
     pinned_tree = getattr(job, 'execution_source_tree', None)
@@ -4264,7 +4270,7 @@ def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: b
                 return _compile_retained_ont_invocation(job, params, output_dir,
                     SourceIdentity(pinned_revision, pinned_tree), preview_only=_preview_only)
             raise ValueError('Job source identity changed; explicit re-preview is required')
-    requested = (job.provenance or {}).get('core_protein_requested_params')
+    requested = hydrate_if_blob_ref((job.provenance or {}).get('core_protein_requested_params'))
     # Preserve request identity separately from the existing native provenance
     # input. Supplying a new requested_params fallback to the native compiler
     # would change its legacy scientific transport flags.
@@ -4888,11 +4894,21 @@ def _component_native_settings(invocation, requested, prior_provenance=None):
     from copy import deepcopy
     from types import SimpleNamespace
     from services import core_protein_scientific_contract as science
+    from services.storage_blobs import compact_large_value, hydrate_if_blob_ref
     params = json.loads(invocation.effective_json)
     provenance = dict(prior_provenance or {})
     for key in (science.REVISION_KEY, 'fampnn_analysis_declaration'):
         provenance.pop(key, None)
-    provenance['core_protein_requested_params'] = deepcopy(requested)
+    sel_manifest = provenance.get('selection_manifest')
+    if isinstance(sel_manifest, dict) and 'designs' in sel_manifest:
+        compact_sel = {k: v for k, v in sel_manifest.items() if k != 'designs'}
+        if isinstance(sel_manifest.get('designs'), list):
+            compact_sel['design_count'] = len(sel_manifest['designs'])
+        provenance['selection_manifest'] = compact_sel
+    hydrated_requested = hydrate_if_blob_ref(requested)
+    provenance['core_protein_requested_params'] = compact_large_value(
+        deepcopy(hydrated_requested), threshold_bytes=8192
+    )
     revision = params.pop(science.REVISION_KEY, None)
     declaration = params.pop('fampnn_analysis_declaration', None)
     if revision is not None:
@@ -5210,8 +5226,9 @@ def compile_component_retry_invocation(context, *, component_id, operation_id,
     # Preserve bound metadata when the compiler relocates generated config inputs.
     params['md_config'] = _native_plan_metadata_settings('molecular_dynamics', params)['md_config']
     params['work_dir'] = str(work / 'work')
-    requested = deepcopy(parent.get('provenance', {}).get(
-        'core_protein_requested_params', parent['params']))
+    from services.storage_blobs import hydrate_if_blob_ref
+    requested = deepcopy(hydrate_if_blob_ref(parent.get('provenance', {}).get(
+        'core_protein_requested_params', parent['params'])))
     resources = context['resources']
     gpu_id = resources.get('gpu_id')
     gpu_ids = resources.get('gpu_ids') or ([] if gpu_id is None else [gpu_id])

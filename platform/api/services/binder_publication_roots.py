@@ -37,12 +37,13 @@ def returned_native_root(job):
 
 
 def publication_root(job, supplied=None):
+    from services.storage_paths import resolve_storage_path
     owned = returned_native_root(job)
     if owned is None:
         if not job.output_dir:
             raise ValueError('Native publication has no Job output owner')
-        owned = Path(job.output_dir).absolute()
-    root = Path(supplied).absolute() if supplied is not None else owned
+        owned = resolve_storage_path(job.output_dir).absolute()
+    root = resolve_storage_path(supplied).absolute() if supplied is not None else owned
     if root != owned or any(p.is_symlink() for p in (root, *root.parents)):
         raise ValueError('Native publication root differs from Job owner')
     return root
@@ -59,9 +60,20 @@ def relocate_native_path(job, root, path):
     # stale runtime path on an ordinary local Job still fails model containment.
     if returned_native_root(job) != root:
         return path
+    from services.storage_paths import resolve_storage_path
     receipt = (job.provenance or {}).get('remote_execution_receipt') or {}
     origins = [job.output_dir, receipt.get('native_output_directory')]
     for origin in origins:
-        if origin and path.is_relative_to(Path(origin)):
-            return root / path.relative_to(Path(origin))
+        if not origin:
+            continue
+        origin_path = Path(origin)
+        candidates = [origin_path]
+        if not origin_path.is_absolute():
+            try:
+                candidates.append(resolve_storage_path(origin))
+            except ValueError:
+                pass
+        for candidate in candidates:
+            if candidate.is_absolute() and path.is_relative_to(candidate):
+                return root / path.relative_to(candidate)
     return path  # Existing model containment check rejects an unrelated root.

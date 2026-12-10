@@ -362,8 +362,9 @@ def prepare_receipt(job, root: Path, path: Path):
     if payload.get('schema_name') == 'opendde_run_manifest' or payload.get('model') == 'opendde':
         if type(payload.get('schema_version')) is not int or payload['schema_version'] != 1:
             raise ValueError('invalid execution receipt revision')
+        from services.storage_blobs import hydrate_if_blob_ref
         manifest = payload.get('manifest', payload)
-        original = (job.provenance or {}).get(REQUEST_KEY)
+        original = hydrate_if_blob_ref((job.provenance or {}).get(REQUEST_KEY))
         if not isinstance(original, dict):
             original = dict(getattr(job, 'parameters', None) or {})
         projection = resolve_opendde_execution_settings(
@@ -372,7 +373,8 @@ def prepare_receipt(job, root: Path, path: Path):
         return {'artifact': evidence, 'receipt': projection}
     if type(payload.get('schema_version')) is not int or payload['schema_version'] != 1 or type(payload.get('core_protein_scientific_contract')) is not int or payload['core_protein_scientific_contract'] != 1:
         raise ValueError('invalid execution receipt revision')
-    original = (job.provenance or {}).get(REQUEST_KEY)
+    from services.storage_blobs import hydrate_if_blob_ref
+    original = hydrate_if_blob_ref((job.provenance or {}).get(REQUEST_KEY))
     if not isinstance(original, dict):
         raise ValueError('missing trusted request origin')
     model = payload['model']

@@ -793,9 +793,41 @@ def _should_screen_rfantibody_for_recovery(job: Any) -> bool:
     return False
 
 
+def _resolve_job_output_dir(raw_output_dir: Optional[str]) -> Optional[str]:
+    if not raw_output_dir:
+        return None
+    from services.storage_paths import resolve_storage_path
+    try:
+        return str(resolve_storage_path(raw_output_dir))
+    except ValueError:
+        return str(raw_output_dir)
+
+
+def _hydrate_job_requested_params(job: Any) -> Any:
+    from services.storage_blobs import hydrate_if_blob_ref
+    prov = getattr(job, "provenance", None)
+    if not isinstance(prov, dict):
+        return None
+    return hydrate_if_blob_ref(prov.get("core_protein_requested_params"))
+
+
+def _compact_child_provenance(provenance: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Ensure child provenance never copies a parent selection_manifest.designs array."""
+    if not isinstance(provenance, dict):
+        return {}
+    out = dict(provenance)
+    sel = out.get("selection_manifest")
+    if isinstance(sel, dict) and "designs" in sel:
+        compact = {k: v for k, v in sel.items() if k != "designs"}
+        if isinstance(sel.get("designs"), list):
+            compact["design_count"] = len(sel["designs"])
+        out["selection_manifest"] = compact
+    return out
+
+
 def _recover_rfantibody_screening_outputs(job: Any, raw_dir: Path) -> Optional[Path]:
     params = getattr(job, "params", None)
-    output_dir = getattr(job, "output_dir", None)
+    output_dir = _resolve_job_output_dir(getattr(job, "output_dir", None))
     if not isinstance(params, dict) or not output_dir:
         return None
     if not _should_screen_rfantibody_for_recovery(job):
@@ -895,7 +927,7 @@ def _recover_rfantibody_parent_after_child_wait(job: Any, child_wait_success: Di
     lost the launcher/API before CollectChildOutputs and the post-RF gate ran.
     """
     params = getattr(job, "params", None)
-    output_dir = getattr(job, "output_dir", None)
+    output_dir = _resolve_job_output_dir(getattr(job, "output_dir", None))
     if not isinstance(params, dict) or not output_dir:
         return None
     if not is_antibody_pipeline_mode(getattr(job, "mode", "")):
@@ -1166,7 +1198,7 @@ def _reconcile_terminal_history_without_process(
         return False
 
     bootstrap_artifacts_present = False
-    output_dir = getattr(job, "child_output_dir", None) or getattr(job, "output_dir", None)
+    output_dir = _resolve_job_output_dir(getattr(job, "child_output_dir", None) or getattr(job, "output_dir", None))
     if output_dir:
         try:
             out_dir = Path(output_dir)
@@ -2942,7 +2974,8 @@ def _remote_job_cpu_ram_requirements(job: Any) -> tuple[int, int]:
         if isinstance(cpus, int) and cpus > 0 and isinstance(mem, int) and mem > 0:
             return cpus, mem
     from services.remote_execution.targets import selected_plan_cpu_ram_requirements
-    approval = prov.get("execution_plan_approval") if isinstance(prov, dict) else None
+    from services.storage_blobs import hydrate_if_blob_ref
+    approval = hydrate_if_blob_ref(prov.get("execution_plan_approval")) if isinstance(prov, dict) else None
     if isinstance(approval, dict) and isinstance(approval.get("plan"), dict):
         parsed = selected_plan_cpu_ram_requirements(approval["plan"])
         if parsed["cpus"] > 0 or parsed["memory_bytes"] > 0:
@@ -4900,12 +4933,13 @@ class GPUOrchestrator:
             for job in pending_jobs:
                 if (job.model_id == 'molecular_dynamics' and job.mode == 'simulate'
                         and job.vram_estimate_mb in (None, 0)):
+                    from services.storage_blobs import hydrate_if_blob_ref
                     params = _normalize_job_params(job.params)
-                    approval = (job.provenance or {}).get('execution_plan_approval') or {}
+                    approval = hydrate_if_blob_ref((job.provenance or {}).get('execution_plan_approval')) or {}
                     estimate = job.vram_estimate_mb or estimate_vram(
                         job.model_id, job.sequence_length or 300, params)
                     job.vram_estimate_mb = md_root_vram_estimate(params, estimate,
-                        selected_plan=approval.get('plan'))
+                        selected_plan=approval.get('plan') if isinstance(approval, dict) else None)
             if session.new or session.dirty or session.deleted:
                 await session.commit()
 
@@ -5315,7 +5349,7 @@ class GPUOrchestrator:
                             model_id=job.model_id,
                             mode=job.mode,
                             params=claimed_params,
-                            output_dir=job.child_output_dir or job.output_dir,
+                            output_dir=_resolve_job_output_dir(job.child_output_dir or job.output_dir),
                         )
                         if not isinstance(remote_launch, asyncio.Task):
                             await remote_launch
@@ -5413,7 +5447,7 @@ class GPUOrchestrator:
                     try:
                         await self.launch_nextflow_job(
                             job_id=job.id, model_id=job.model_id, mode=job.mode, params=dict(params),
-                            output_dir=job.child_output_dir or job.output_dir,
+                            output_dir=_resolve_job_output_dir(job.child_output_dir or job.output_dir),
                         )
                         logger.info("[LAUNCH CPU] %s", job.name)
                     except Exception as exc:
@@ -5530,7 +5564,7 @@ class GPUOrchestrator:
                         model_id=job.model_id,
                         mode=job.mode,
                         params=scheduler_params,
-                        output_dir=job.child_output_dir or job.output_dir
+                        output_dir=_resolve_job_output_dir(job.child_output_dir or job.output_dir)
                     )
 
                     if _gpu_quick_enable(gpu_id, config):
@@ -5906,7 +5940,7 @@ class GPUOrchestrator:
                 # spawn/wait parents cannot be stranded when the code-root history
                 # lacks a child run.
                 for job in running_jobs:
-                    run_dir = resolve_nextflow_run_dir(job.child_output_dir or job.output_dir)
+                    run_dir = resolve_nextflow_run_dir(_resolve_job_output_dir(job.child_output_dir or job.output_dir))
                     if not run_dir:
                         continue
                     status_token = nextflow_history_status_for_run_dir(run_dir, str(job.id))
@@ -6034,7 +6068,7 @@ class GPUOrchestrator:
                                 if "waitfor" in current_stage_name and "children" in current_stage_name:
                                     child_wait_success = _read_successful_child_wait_result(job.stage_work_dir)
 
-                            result_output_dir = job.child_output_dir or job.output_dir
+                            result_output_dir = _resolve_job_output_dir(job.child_output_dir or job.output_dir)
                             failure_reason = history_note if history_outcome == "failed" else None
                             if failure_reason is None and job.error_message:
                                 failure_reason = str(job.error_message)
@@ -6167,7 +6201,7 @@ class GPUOrchestrator:
                                     await _finalize_recovered_success(
                                         job,
                                         session,
-                                        job.child_output_dir or job.output_dir,
+                                        _resolve_job_output_dir(job.child_output_dir or job.output_dir),
                                         snapshot_history=False,
                                         gate_present=gate_present,
                                         age_seconds=age_seconds,

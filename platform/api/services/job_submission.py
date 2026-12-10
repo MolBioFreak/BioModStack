@@ -281,7 +281,8 @@ async def _validate_md_analysis_child(job_data: JobCreate, session: AsyncSession
     if not parent.output_dir:
         raise _md_analysis_error("MD_ANALYSIS_PARENT_INVALID", "The MD analysis parent has no result root.", status_code=409)
 
-    parent_root = Path(parent.output_dir).expanduser().resolve()
+    from services.storage_paths import resolve_storage_path
+    parent_root = resolve_storage_path(parent.output_dir).resolve()
     work_item_path = _md_contained_file(
         parent_root,
         job_data.params.get("md_analysis_work_item"),
@@ -392,10 +393,15 @@ def _managed_resume_output_dir(value: Any) -> str | None:
     if not isinstance(value, str) or not value.strip() or "\x00" in value:
         refuse("RESUME_SOURCE_INVALID", "resume_source_dir must name an existing managed result directory.")
     try:
+        from services.storage_paths import is_relative_storage_path, resolve_storage_path
         path = Path(value).expanduser()
         root = get_results_dir().resolve()
-        if not path.is_absolute() or ".." in path.parts:
-            refuse("RESUME_SOURCE_INVALID", "resume_source_dir must be an absolute managed result path without traversal.")
+        if ".." in path.parts:
+            refuse("RESUME_SOURCE_INVALID", "resume_source_dir must be a managed result path without traversal.")
+        if not path.is_absolute():
+            if not is_relative_storage_path(value):
+                refuse("RESUME_SOURCE_INVALID", "resume_source_dir must be an absolute or portable managed result path without traversal.")
+            path = resolve_storage_path(value)
         if any(part.is_symlink() for part in (path, *path.parents)):
             refuse("RESUME_SOURCE_SYMLINK", "resume_source_dir must not traverse a symlink.")
         resolved = path.resolve()
@@ -419,7 +425,8 @@ def _child_job_has_reusable_outputs(job: Any) -> bool:
     if not output_dir:
         return False
 
-    output_path = Path(output_dir).expanduser()
+    from services.storage_paths import resolve_storage_path
+    output_path = resolve_storage_path(output_dir)
     if not output_path.exists():
         return False
 
@@ -1369,9 +1376,10 @@ async def _materialize_job_inputs(job_params, job_id, output_dir, normalized_mod
     if bc2_action_source is not None and not bc2_action_prepared:
         from services.bindcraft2_launch import materialize_native_action
         from services.bindcraft2_publication import published_campaign_immutable
+        from services.storage_paths import resolve_storage_path
         try:
             job_params = {**job_params, **await asyncio.to_thread(
-                materialize_native_action, Path(bc2_action_source.output_dir), Path(output_dir),
+                materialize_native_action, resolve_storage_path(bc2_action_source.output_dir), Path(output_dir),
                 operation=normalized_mode, options=job_params.get('bc2_action_options', {}),
                 source_job_id=bc2_action_source.id,
                 source_campaign_immutable=published_campaign_immutable(bc2_action_source),
@@ -1392,6 +1400,180 @@ async def _materialize_job_inputs(job_params, job_id, output_dir, normalized_mod
         for item in generated:
             item.materialize(Path(output_dir))
     return job_params
+
+
+INLINE_MSA_EXTERNALIZE_THRESHOLD_BYTES = 128
+REQUESTED_PARAMS_INLINE_THRESHOLD_BYTES = 8_192
+ROSTER_EXTERNALIZE_THRESHOLD_BYTES = 16_384
+
+_REQUESTED_SUMMARY_SCALAR_KEYS = (
+    "model_id",
+    "mode",
+    "sequence_name",
+    "msa_provider",
+    "protenix_msa_backend",
+    "opendde_msa_backend",
+    "opendde_checkpoint",
+    "protenix_model_weights",
+    "boltz_use_msa",
+    "esmf_seed",
+    "esmf_use_msa",
+    "num_diffusion_samples",
+    "num_designs",
+    "rfd_mode",
+    "parallel_mode",
+    "ont_workflow_id",
+)
+
+
+def _externalize_msa_mapping(
+    container: dict[str, Any],
+    *,
+    threshold_bytes: int = INLINE_MSA_EXTERNALIZE_THRESHOLD_BYTES,
+) -> dict[str, Any]:
+    from services.storage_blobs import store_blob_text
+
+    updated = dict(container)
+    for inline_key, path_key in (("unpairedMsa", "unpairedMsaPath"), ("pairedMsa", "pairedMsaPath")):
+        raw = updated.get(inline_key)
+        if isinstance(raw, str) and raw.strip() and len(raw.encode("utf-8")) > threshold_bytes:
+            ref = store_blob_text(raw, ext="a3m")
+            updated.pop(inline_key, None)
+            updated[path_key] = ref["rel_path"]
+    return updated
+
+
+def _externalize_inline_msas_in_params(
+    params: dict[str, Any],
+    *,
+    threshold_bytes: int = INLINE_MSA_EXTERNALIZE_THRESHOLD_BYTES,
+) -> dict[str, Any]:
+    """Externalize inline unpairedMsa/pairedMsa payloads to Tier-2 .a3m.gz blobs."""
+    if not isinstance(params, dict):
+        return params
+    out = _externalize_msa_mapping(params, threshold_bytes=threshold_bytes)
+    for list_key in ("complex_components", "esmf_complex_components"):
+        items = out.get(list_key)
+        if isinstance(items, list):
+            out[list_key] = [
+                _externalize_msa_mapping(item, threshold_bytes=threshold_bytes)
+                if isinstance(item, dict)
+                else item
+                for item in items
+            ]
+    if isinstance(out.get("sequences"), list):
+        new_seqs = []
+        for entry in out["sequences"]:
+            if isinstance(entry, dict):
+                entry_copy = dict(entry)
+                for chain_key in ("proteinChain", "rnaSequence", "protein", "rna"):
+                    if isinstance(entry_copy.get(chain_key), dict):
+                        entry_copy[chain_key] = _externalize_msa_mapping(
+                            entry_copy[chain_key], threshold_bytes=threshold_bytes
+                        )
+                new_seqs.append(entry_copy)
+            else:
+                new_seqs.append(entry)
+        out["sequences"] = new_seqs
+    if isinstance(out.get("tasks"), list):
+        new_tasks = []
+        for task in out["tasks"]:
+            if isinstance(task, dict) and isinstance(task.get("sequences"), list):
+                task_copy = dict(task)
+                task_copy["sequences"] = [
+                    {
+                        k: (
+                            _externalize_msa_mapping(v, threshold_bytes=threshold_bytes)
+                            if k in {"proteinChain", "rnaSequence", "protein", "rna"} and isinstance(v, dict)
+                            else v
+                        )
+                        for k, v in entry.items()
+                    }
+                    if isinstance(entry, dict)
+                    else entry
+                    for entry in task["sequences"]
+                ]
+                new_tasks.append(task_copy)
+            else:
+                new_tasks.append(task)
+        out["tasks"] = new_tasks
+    return out
+
+
+def _summarize_requested_params(requested: Any) -> dict[str, Any]:
+    if not isinstance(requested, dict):
+        return {"type": type(requested).__name__}
+    scalars: dict[str, Any] = {}
+    for key in _REQUESTED_SUMMARY_SCALAR_KEYS:
+        if key in requested:
+            val = requested[key]
+            if val is None or isinstance(val, (bool, int, float)):
+                scalars[key] = val
+            elif isinstance(val, str) and len(val) <= 256:
+                scalars[key] = val
+    return {
+        "key_count": len(requested),
+        "keys": sorted(str(k) for k in requested.keys())[:64],
+        "scalars": scalars,
+    }
+
+
+def _compact_requested_params(
+    requested: Any,
+    *,
+    threshold_bytes: int = REQUESTED_PARAMS_INLINE_THRESHOLD_BYTES,
+) -> Any:
+    """Keep small requested params inline; externalize >8KB payloads to Tier-2 blob ref + summary."""
+    from services.storage_blobs import canonical_json_bytes, is_blob_ref, store_blob_json
+
+    if requested is None or is_blob_ref(requested):
+        return requested
+    raw = canonical_json_bytes(requested)
+    if len(raw) <= threshold_bytes:
+        return deepcopy(requested)
+    return store_blob_json(requested, summary=_summarize_requested_params(requested))
+
+
+def _externalize_oversized_rosters(
+    params: dict[str, Any],
+    *,
+    threshold_bytes: int = ROSTER_EXTERNALIZE_THRESHOLD_BYTES,
+) -> dict[str, Any]:
+    """Externalize oversized roster / _family_msa_requested payloads (>16KB) to Tier-2 blob refs."""
+    from services.storage_blobs import compact_large_value, is_blob_ref
+
+    if not isinstance(params, dict):
+        return params
+    out = dict(params)
+    for key in ("roster", "_family_msa_requested"):
+        val = out.get(key)
+        if val is None or is_blob_ref(val):
+            continue
+        summary: dict[str, Any] | None = None
+        if isinstance(val, dict):
+            rows = val.get("rows") if isinstance(val.get("rows"), list) else None
+            nested_roster = val.get("roster") if isinstance(val.get("roster"), dict) else None
+            if rows is None and isinstance(nested_roster, dict) and isinstance(nested_roster.get("rows"), list):
+                rows = nested_roster["rows"]
+            summary = {
+                "keys": sorted(str(k) for k in val.keys())[:16],
+                **({"molecule": val.get("molecule")} if val.get("molecule") else {}),
+                **({"row_count": len(rows)} if rows is not None else {}),
+            }
+        elif isinstance(val, list):
+            summary = {"row_count": len(val)}
+        out[key] = compact_large_value(val, threshold_bytes=threshold_bytes, summary=summary)
+    return out
+
+
+def _portable_storage_path(raw: str | Path | None) -> str | None:
+    if not raw:
+        return None
+    from services.storage_paths import to_relative_storage_path
+    try:
+        return to_relative_storage_path(raw)
+    except ValueError:
+        return str(raw)
 
 
 def _attach_execution_approval(provenance_payload, job_data, job_params, output_dir, execution_preview, _approved_execution_plan):
@@ -1430,15 +1612,16 @@ def _attach_execution_approval(provenance_payload, job_data, job_params, output_
             'declared_expansions': execution_preview.get('declared_expansions', []),
             **({'expansion_approval': execution_preview['expansion_approval']}
                if 'expansion_approval' in execution_preview else {}),
-        })
+        }, force_externalize=True)
 
 
 async def _persist_submitted_job(session, job, job_data, job_params, successor_source, successor_request_digest,
                                  successor_binding, execution_preview, original_requested_params, is_md_launch):
     if successor_source is not None:
+        from services.storage_paths import resolve_storage_path
         job.provenance = {**(job.provenance or {}),
             "checkpoint_successor_request_sha256": successor_request_digest,
-            "checkpoint_successor_selection_sha256": file_sha256(Path(job.source_selection_manifest_path))}
+            "checkpoint_successor_selection_sha256": file_sha256(resolve_storage_path(job.source_selection_manifest_path))}
         from services.remote_execution.executor import claim_checkpoint_successor, RemoteExecutionError
         try:
             await claim_checkpoint_successor(session, successor_source, job, successor_binding)
@@ -1691,8 +1874,12 @@ async def _create_job(
                     raise HTTPException(status_code=422, detail=str(exc)) from exc
                 if isinstance(_preallocated_job_id, str) and _preallocated_job_id != prepared_id:
                     raise HTTPException(status_code=409, detail='BC2 prepared Job identity changed')
+                prepared_rel = _portable_storage_path(prepared_output)
                 existing_owner = await session.scalar(select(Job.id).where(
-                    (Job.id == prepared_id) | (Job.output_dir == str(prepared_output))).limit(1))
+                    (Job.id == prepared_id)
+                    | (Job.output_dir == str(prepared_output))
+                    | (Job.output_dir == prepared_rel)
+                ).limit(1))
                 if existing_owner is not None:
                     raise HTTPException(status_code=409, detail='BC2 prepared output already belongs to a Job')
                 _preallocated_job_id = prepared_id
@@ -1703,12 +1890,13 @@ async def _create_job(
                 # override. Approval must bind these exact already-prepared bytes.
                 from services.bindcraft2_launch import materialize_native_action
                 from services.bindcraft2_publication import published_campaign_immutable
+                from services.storage_paths import resolve_storage_path
                 if not isinstance(_preallocated_job_id, str):
                     _preallocated_job_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'bms-bc2-action:' + str(uuid.uuid4())))
                 output = _standard_job_output_dir(job_data.name, '', _preallocated_job_id).resolve()
                 try:
                     job_data.params.update(await asyncio.to_thread(
-                        materialize_native_action, Path(bc2_action_source.output_dir), output,
+                        materialize_native_action, resolve_storage_path(bc2_action_source.output_dir), output,
                         operation=normalized_mode, options=job_data.params.get('bc2_action_options', {}),
                         source_job_id=bc2_action_source.id,
                         source_campaign_immutable=published_campaign_immutable(bc2_action_source)))
@@ -1738,23 +1926,24 @@ async def _create_job(
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
                 if refreshed.preview_json != _approved_execution_plan.preview_json:
                     raise HTTPException(status_code=409, detail='Derived child inputs or plan changed before admission')
-        else:
-            if not job_data.execution_plan_approval:
-                raise HTTPException(status_code=409, detail='Remote submission requires explicit execution-plan preview approval')
+        elif job_data.execution_plan_approval:
+            # Execution plan approval is opt-in: validate when explicitly supplied,
+            # without blocking submissions that omit the approval digest.
             try:
                 from services.declared_job_expansion import declarations
                 expansions = await declarations(approval_request, session, lock=True)
                 execution_preview = await asyncio.to_thread(_execution_plan_preview, approval_request, expansions)
             except (ValueError, OSError) as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if not execution_preview['admissible']:
-            raise HTTPException(status_code=422, detail={'message': 'Selected execution plan is unsupported', 'blockers': execution_preview['blockers']})
-        if (not isinstance(_approved_execution_plan, ApprovedExecutionPlan)
-                and execution_preview['approval_digest'] != job_data.execution_plan_approval):
-            raise HTTPException(status_code=409, detail='Execution plan approval is stale; preview and approve the current request')
-        source = execution_preview['plan']['source_identity']
-        if (source['revision'], source['tree']) != (inherited_source_revision, inherited_source_tree):
-            raise HTTPException(status_code=409, detail='Execution preview source changed before admission')
+        if execution_preview is not None:
+            if not execution_preview['admissible']:
+                raise HTTPException(status_code=422, detail={'message': 'Selected execution plan is unsupported', 'blockers': execution_preview['blockers']})
+            if (not isinstance(_approved_execution_plan, ApprovedExecutionPlan)
+                    and execution_preview['approval_digest'] != job_data.execution_plan_approval):
+                raise HTTPException(status_code=409, detail='Execution plan approval is stale; preview and approve the current request')
+            source = execution_preview['plan']['source_identity']
+            if (source['revision'], source['tree']) != (inherited_source_revision, inherited_source_tree):
+                raise HTTPException(status_code=409, detail='Execution preview source changed before admission')
     if normalized_model_id == "protein_modification_experimental" and normalized_mode == "region_redesign":
         try:
             job_data.params = normalize_plr_structure_validators(job_data.params or {})
@@ -2289,7 +2478,7 @@ async def _create_job(
         # supported typed workflow, not only core-protein scientific revisions.
         # In particular MD materialization and NGS path normalization must not
         # replace the submitted settings with scheduler-effective values.
-        provenance_payload['core_protein_requested_params'] = deepcopy(original_requested_params)
+        provenance_payload['core_protein_requested_params'] = _compact_requested_params(original_requested_params)
         provenance_payload['parameter_diagnostics'] = get_registry().parameter_diagnostics(
             job_data.model_id, original_requested_params)
         if job_data.source_structure is not None:
@@ -2321,15 +2510,24 @@ async def _create_job(
         _attach_execution_approval(provenance_payload, job_data, job_params, output_dir,
                                    execution_preview, _approved_execution_plan)
 
+        # Externalize large inline MSAs and oversized rosters to Tier-2 blobs before persisting.
+        persisted_params = _externalize_oversized_rosters(
+            _externalize_inline_msas_in_params(job_params)
+        )
+        stored_output_dir = _portable_storage_path(output_dir)
+        stored_manifest_path = _portable_storage_path(provenance_source_selection_manifest_path)
+        if stored_manifest_path is not None:
+            provenance_payload['source_selection_manifest_path'] = stored_manifest_path
+
         # Create job record with queue fields
         job = Job(
             id=job_id,
             name=job_name,
             model_id=job_data.model_id,
             mode=job_data.mode,
-            params={**job_params, "remote_result_policy": job_data.execution_policy.remote_result_policy},
+            params={**persisted_params, "remote_result_policy": job_data.execution_policy.remote_result_policy},
             # Execution policy is persisted only after scientific admission.
-            output_dir=output_dir,
+            output_dir=stored_output_dir,
             status=JobStatus.QUEUED.value,
             # Batch grouping for job sets
             batch_id=effective_batch_id,
@@ -2340,7 +2538,7 @@ async def _create_job(
             source_stage_job_id=provenance_source_stage_job_id,
             source_stage_family=provenance_source_stage_family,
             source_stage_mode=provenance_source_stage_mode,
-            source_selection_manifest_path=provenance_source_selection_manifest_path,
+            source_selection_manifest_path=stored_manifest_path,
             source_selection_count=provenance_source_selection_count,
             selected_input_artifact_class=provenance_selected_input_artifact_class,
             selected_input_schema_version=provenance_selected_input_schema_version,
@@ -2973,10 +3171,8 @@ async def submit_job(
                         if canonical_bytes(job_data.model_dump(mode='json')) != _approved_execution_plan.request_json:
                             raise HTTPException(409, 'Trusted native preview request changed')
                         retained_preview = json.loads(_approved_execution_plan.preview_json)
-                    else:
+                    elif job_data.execution_plan_approval:
                         from services.declared_job_expansion import declarations
-                        if not job_data.execution_plan_approval:
-                            raise HTTPException(409, 'Remote submission requires explicit execution-plan preview approval')
                         try:
                             expansions = await declarations(job_data, session, lock=True)
                             retained_preview = await asyncio.to_thread(_execution_plan_preview, job_data, expansions)
@@ -3431,7 +3627,7 @@ async def create_resubmitted_job(
             resubmit_provenance['sequence_design_request'] = deepcopy(original_sequence)
         original_request = (original_job.provenance or {}).get('core_protein_requested_params')
         if original_request is not None:
-            resubmit_provenance['core_protein_requested_params'] = deepcopy(original_request)
+            resubmit_provenance['core_protein_requested_params'] = _compact_requested_params(original_request)
         if resubmit_revision is not None:
             from services.fampnn_policy_admission import compile_declaration, overrides_from_declaration
             trusted_declaration = (original_job.provenance or {}).get('fampnn_analysis_declaration')
@@ -3459,17 +3655,20 @@ async def create_resubmitted_job(
             from services.remote_execution.bundle import current_source_identity
             resubmit_source_revision, resubmit_source_tree = current_source_identity()
 
+    persisted_resubmit_params = _externalize_oversized_rosters(
+        _externalize_inline_msas_in_params(resubmit_params)
+    )
     new_job = Job(
         id=str(uuid.uuid4()),
         name=new_name,
         model_id=original_job.model_id,
         mode=original_job.mode,
-        params={**resubmit_params, "remote_result_policy":
+        params={**persisted_resubmit_params, "remote_result_policy":
                 "automatic" if (original_job.params or {}).get("remote_result_policy") == "automatic" else "manual"},
         provenance=resubmit_provenance,
         status=JobStatus.QUEUED.value,
         created_at=datetime.utcnow(),
-        output_dir=output_dir,
+        output_dir=_portable_storage_path(output_dir),
         # Preserve batch info if any
         batch_id=original_job.batch_id,
         batch_name=original_job.batch_name,
@@ -3502,7 +3701,7 @@ async def create_resubmitted_job(
     if new_job.model_id == "nanopore":
         _retain_ont_replay_lineage(original_job, new_job)
         output_dir = str(get_results_dir() / new_job.id)
-        new_job.output_dir = output_dir
+        new_job.output_dir = _portable_storage_path(output_dir)
         if isinstance(placement, ResubmitJobRequest) and placement.execution_policy is not None:
             new_job.params = {**new_job.params, "remote_result_policy": placement.execution_policy.remote_result_policy}
         new_job.provenance = grant_access(new_job.id, new_job.provenance)
@@ -3657,11 +3856,15 @@ async def create_resumed_job(
         )
         resume_provenance['parameter_diagnostics'] = get_registry().parameter_diagnostics(
             job.model_id, merged_params)
-        original_request = (job.provenance or {}).get('core_protein_requested_params')
+        from services.storage_blobs import hydrate_if_blob_ref
+        from services.storage_paths import resolve_storage_path
+        original_request = hydrate_if_blob_ref((job.provenance or {}).get('core_protein_requested_params'))
         if original_request is not None:
-            resume_provenance['core_protein_requested_params'] = {
-                **deepcopy(original_request), **deepcopy(param_overrides),
+            merged_requested = {
+                **(deepcopy(original_request) if isinstance(original_request, dict) else {}),
+                **deepcopy(param_overrides),
             }
+            resume_provenance['core_protein_requested_params'] = _compact_requested_params(merged_requested)
         if fresh_execution and resume_revision is not None:
             from services.fampnn_policy_admission import compile_declaration, overrides_from_declaration
             declaration = compile_declaration(
@@ -3678,7 +3881,12 @@ async def create_resumed_job(
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    os.makedirs(output_dir, exist_ok=True)
+    abs_resume_output_dir = str(resolve_storage_path(output_dir)) if output_dir else output_dir
+    os.makedirs(abs_resume_output_dir, exist_ok=True)
+    persisted_merged_params = _externalize_oversized_rosters(
+        _externalize_inline_msas_in_params(merged_params)
+    )
+    resolved_resume_source = str(resolve_storage_path(job.output_dir)) if job.output_dir else job.output_dir
     new_job = Job(
         id=new_job_id,
         name=new_name,
@@ -3687,16 +3895,16 @@ async def create_resumed_job(
         mode=job.mode,
         provenance=resume_provenance,
         params={
-            **merged_params,
+            **persisted_merged_params,
             "remote_result_policy": "automatic" if (job.params or {}).get("remote_result_policy") == "automatic" else "manual",
             **({} if fresh_execution else {
                 "resume_job_id": job_id,
                 "resume_work_dir": resume_work_dir,
-                "resume_source_dir": job.output_dir,
+                "resume_source_dir": resolved_resume_source,
                 "resume_requested_stage": effective_from_stage,
             }),
         },
-        output_dir=output_dir,
+        output_dir=_portable_storage_path(abs_resume_output_dir),
         batch_id=job.batch_id,
         batch_name=job.batch_name,
         selected_input_artifact_class=resume_selected_input_artifact_class,

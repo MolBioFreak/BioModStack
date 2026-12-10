@@ -281,6 +281,13 @@ def _resolve_msa_file(raw_path: Any, base_dir: Path | None) -> Path | None:
         alt = base_dir / p
         if alt.is_file():
             return alt
+    try:
+        from services.storage_paths import resolve_storage_path
+        resolved = resolve_storage_path(raw_path.strip())
+        if resolved.is_file():
+            return resolved
+    except Exception:
+        pass
     raise FileNotFoundError(f"Referenced MSA file does not exist: {raw_path}")
 
 

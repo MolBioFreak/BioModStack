@@ -33,10 +33,14 @@ def _resolve_requested_design_count(job: Job) -> Optional[int]:
 def resolve_output_dir(output_dir: str) -> Optional[Path]:
     if not output_dir:
         return None
-    output_path = Path(output_dir)
-    if output_path.is_absolute():
-        return output_path
-    return get_data_root() / output_dir
+    from services.storage_paths import resolve_storage_path
+    try:
+        return resolve_storage_path(output_dir)
+    except ValueError:
+        output_path = Path(output_dir)
+        if output_path.is_absolute():
+            return output_path
+        return get_data_root() / output_dir
 
 
 def _review_candidate_count(job: Job) -> Optional[int]:

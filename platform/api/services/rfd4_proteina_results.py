@@ -243,12 +243,16 @@ async def publish_native_generation(session, job, output_path):
                 'population_completeness': manifest.get('population_completeness'),
             }
             provenance['publication'] = receipt
+        from services.storage_paths import to_relative_storage_path
         suffix = structure_suffix(Path(relative))
         media_type = 'chemical/x-pdb' if suffix == '.pdb' else 'chemical/x-mmcif' if '.cif' in suffix or '.mmcif' in suffix else 'application/octet-stream'
-        expected = (str(native / relative), info['sha256'], info['bytes'], provenance)
+        abs_storage = str(native / relative)
+        rel_storage = to_relative_storage_path(abs_storage)
+        expected = (rel_storage, info['sha256'], info['bytes'], provenance)
         artifact = owned.get(relative)
         if artifact is not None:
-            same_meta = (artifact.storage_path, artifact.sha256, artifact.bytes) == expected[:3]
+            same_path = artifact.storage_path in {rel_storage, abs_storage}
+            same_meta = same_path and (artifact.sha256, artifact.bytes) == expected[1:3]
             same_prov = artifact.provenance == provenance or (
                 legacy_provenance is not None and artifact.provenance == legacy_provenance
             )
@@ -285,26 +289,29 @@ async def read_published_generation_page(job, session, *, offset=0, limit=100):
             or receipt['attempt'] != (job.retry_count or 0)
             or receipt['manifest_sha256'] != index.sha256):
         raise ValueError('Native publication identity changed')
+    from services.storage_blobs import hydrate_if_blob_ref
+    from services.storage_paths import resolve_storage_path
     index_prov = index.provenance or {}
     if 'native_generation_manifest' in index_prov:
-        manifest = index_prov['native_generation_manifest']
+        manifest = hydrate_if_blob_ref(index_prov['native_generation_manifest'])
     else:
-        summary = index_prov.get('native_generation_manifest_summary')
-        blob_sha = summary.get('manifest_blob_sha256') if isinstance(summary, dict) else None
         manifest = None
-        if isinstance(blob_sha, str) and blob_sha:
-            from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, get_json
-            manifest = get_json(blob_sha, namespace=NATIVE_GENERATION_NAMESPACE)
-        if manifest is None:
+        storage_file = resolve_storage_path(index.storage_path)
+        if storage_file.is_file():
             import hashlib
             from services.bindcraft2_publication import _regular
-            storage_file = Path(index.storage_path)
             _, raw = _regular(storage_file.parent, storage_file.name)
             if hashlib.sha256(raw).hexdigest() != index.sha256:
                 raise ValueError('Native publication manifest bytes changed')
             manifest = (_cad_manifest(storage_file.parent, raw, model)
                         if model in _CAD_NATIVE_MODELS and contract != 'laproteina_evaluation_v1'
                         else json.loads(raw))
+        if manifest is None:
+            summary = index_prov.get('native_generation_manifest_summary')
+            blob_sha = summary.get('manifest_blob_sha256') if isinstance(summary, dict) else None
+            if isinstance(blob_sha, str) and blob_sha:
+                from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, get_json
+                manifest = get_json(blob_sha, namespace=NATIVE_GENERATION_NAMESPACE)
         if not isinstance(manifest, dict) or manifest.get('contract') != contract or manifest.get('model_id') != model:
             raise ValueError('Native publication manifest is invalid')
     records = []
@@ -340,13 +347,16 @@ async def read_published_generation_page(job, session, *, offset=0, limit=100):
         if relative in seen or info is None or (artifact.sha256, artifact.bytes) != (info['sha256'], info['bytes']):
             raise ValueError('Native artifact identity changed')
         seen.add(relative)
+        resolved_art = resolve_storage_path(artifact.storage_path)
         try:
-            download = '/api/files/download/' + quote(to_allowed_relative(Path(artifact.storage_path)), safe='/')
+            rel_allowed = to_allowed_relative(resolved_art)
+            download = '/api/files/download/' + quote(rel_allowed, safe='/')
         except ValueError:
+            rel_allowed = None
             download = None
         artifacts.append({'path': artifact.logical_path, 'bytes': artifact.bytes, 'download_url': download,
                           'artifact_id': artifact.id, 'sha256': artifact.sha256,
-                          'source_path': to_allowed_relative(Path(artifact.storage_path)) if download else None,
+                          'source_path': rel_allowed,
                           'role': member_metadata.get(relative, {}).get('role'),
                           'relations': copy.deepcopy(member_metadata.get(relative, {}).get('relations', []))})
         if relative in needed:

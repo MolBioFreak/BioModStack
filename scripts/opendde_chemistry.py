@@ -454,8 +454,12 @@ def resolve_ligand_file(value: str) -> Path:
 
 
 def resolve_managed_aux_file(value: str, *, allowed_suffixes: tuple[str, ...], field_name: str) -> Path:
-    from paths import resolve_allowed_path
-    source = resolve_allowed_path(value)
+    if str(value).strip().startswith('blobs/sha256/'):
+        from services.storage_paths import resolve_storage_path
+        source = resolve_storage_path(value)
+    else:
+        from paths import resolve_allowed_path
+        source = resolve_allowed_path(value)
     suffix = ''.join(source.suffixes[-2:]).lower() if source.name.lower().endswith('.a3m.gz') else source.suffix.lower()
     if not source.is_file() or suffix not in allowed_suffixes:
         exts = '/'.join(s.lstrip('.') for s in allowed_suffixes)

@@ -1215,11 +1215,14 @@ def _sanitize_a3m_text(text: str) -> str:
     return ("\n".join(out_lines) + "\n") if out_lines else ""
 
 
-def _read_a3m_file(path: Path) -> str:
-    if path.suffix.lower() == ".gz":
-        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as handle:
-            return handle.read()
-    return path.read_text(encoding="utf-8", errors="replace")
+def _read_a3m_file(path: Path | str) -> str:
+    from services.storage_paths import resolve_storage_path
+
+    resolved = resolve_storage_path(path)
+    raw = resolved.read_bytes()
+    if resolved.suffix.lower() == ".gz" or raw.startswith(b"\x1f\x8b"):
+        return gzip.decompress(raw).decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace")
 
 
 def _opendde_task_to_af3_job(task: Mapping[str, Any], *, seed: int, use_msa: bool) -> dict[str, Any]:
@@ -1253,11 +1256,18 @@ def _opendde_task_to_af3_job(task: Mapping[str, Any], *, seed: int, use_msa: boo
                 msa_info = p.get("msa") if isinstance(p.get("msa"), Mapping) else {}
                 pre_dir = msa_info.get("precomputed_msa_dir")
                 if isinstance(pre_dir, str) and pre_dir.strip():
-                    pre_path = Path(pre_dir)
-                    if unpaired is None and (pre_path / "non_pairing.a3m").is_file():
-                        unpaired = _read_a3m_file(pre_path / "non_pairing.a3m")
-                    if paired is None and (pre_path / "pairing.a3m").is_file():
-                        paired = _read_a3m_file(pre_path / "pairing.a3m")
+                    from services.storage_paths import resolve_storage_path
+                    pre_path = resolve_storage_path(pre_dir)
+                    if unpaired is None:
+                        for cand in (pre_path / "non_pairing.a3m", pre_path / "non_pairing.a3m.gz"):
+                            if cand.is_file():
+                                unpaired = _read_a3m_file(cand)
+                                break
+                    if paired is None:
+                        for cand in (pre_path / "pairing.a3m", pre_path / "pairing.a3m.gz"):
+                            if cand.is_file():
+                                paired = _read_a3m_file(cand)
+                                break
                 if isinstance(unpaired, str) and unpaired.strip():
                     entry["unpairedMsa"] = _sanitize_a3m_text(unpaired)
                 if isinstance(paired, str) and paired.strip():

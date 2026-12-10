@@ -1,9 +1,9 @@
 """Content-addressed on-disk store for bulk remote manifests and provenance blobs.
 
-Keeps execution_targets and jobs/job_artifacts SQLite rows compact (<100 KB) by
-externalizing multi-thousand-entry artifact rosters and large approval payloads
-under controller state while preserving SHA-256 verification and legacy inline
-read compatibility.
+Delegates default-root writes to the unified gzipped Tier-2 blob store
+(``services.storage_blobs`` under ``$BMS_DATA_DIR/blobs/sha256/<aa>/<sha256>.json.gz``)
+while keeping transparent read and SHA-256 verification compatibility for legacy
+uncompressed refs under ``$BMS_DATA_DIR/remote-execution/<namespace>/v1``.
 """
 from __future__ import annotations
 
@@ -15,6 +15,9 @@ import re
 import tempfile
 from typing import Any
 
+from services import storage_blobs
+from services.storage_paths import get_data_dir
+
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMPACT_ARTIFACT_INLINE_LIMIT = 128
 
@@ -24,15 +27,29 @@ def is_sha256_hex(value: Any) -> bool:
 
 
 def store_root(*, namespace: str = "manifest-store") -> Path:
-    from paths import get_data_root
-    return get_data_root() / "remote-execution" / namespace / "v1"
+    """Legacy namespace root retained for backward-compatible reads and explicit-root callers."""
+    return get_data_dir() / "remote-execution" / namespace / "v1"
+
+
+def _legacy_blob_path(digest: str, *, root: Path | None = None, namespace: str = "manifest-store") -> Path:
+    if not is_sha256_hex(digest):
+        raise ValueError("Invalid content-addressed blob digest")
+    base = root if root is not None else store_root(namespace=namespace)
+    return base / digest[:2] / f"{digest}.json"
 
 
 def _blob_path(digest: str, *, root: Path | None = None, namespace: str = "manifest-store") -> Path:
     if not is_sha256_hex(digest):
         raise ValueError("Invalid content-addressed blob digest")
-    base = root if root is not None else store_root(namespace=namespace)
-    return base / digest[:2] / f"{digest}.json"
+    if root is not None:
+        return _legacy_blob_path(digest, root=root, namespace=namespace)
+    unified = storage_blobs.blob_path(digest, ext="json")
+    if unified.exists() or unified.is_symlink():
+        return unified
+    legacy = _legacy_blob_path(digest, namespace=namespace)
+    if legacy.exists() or legacy.is_symlink():
+        return legacy
+    return unified
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
@@ -41,9 +58,13 @@ def canonical_json_bytes(payload: Any) -> bytes:
 
 def put_json(payload: Any, *, root: Path | None = None, namespace: str = "manifest-store") -> tuple[str, int]:
     """Persist canonical JSON content-addressed by SHA-256. Returns (sha256, bytes)."""
+    if root is None:
+        ref = storage_blobs.store_blob_json(payload)
+        return str(ref["sha256"]), int(ref["size_bytes"])
+
     data = canonical_json_bytes(payload)
     digest = hashlib.sha256(data).hexdigest()
-    dest = _blob_path(digest, root=root, namespace=namespace)
+    dest = _legacy_blob_path(digest, root=root, namespace=namespace)
     if dest.exists() and not dest.is_symlink():
         try:
             if dest.stat().st_size == len(data):
@@ -70,9 +91,22 @@ def put_json(payload: Any, *, root: Path | None = None, namespace: str = "manife
 
 def get_json(digest: Any, *, root: Path | None = None, namespace: str = "manifest-store") -> Any | None:
     """Load and SHA-256-verify a content-addressed JSON blob, or return None if absent."""
+    if storage_blobs.is_blob_ref(digest):
+        try:
+            return storage_blobs.load_blob_json(digest)
+        except FileNotFoundError:
+            return None
     if not is_sha256_hex(digest):
         return None
-    path = _blob_path(digest, root=root, namespace=namespace)
+
+    if root is None:
+        unified = storage_blobs.blob_path(digest, ext="json")
+        if unified.is_symlink():
+            raise ValueError("Refusing symlink in content-addressed manifest store")
+        if unified.is_file():
+            return storage_blobs.load_blob_json(digest, ext="json")
+
+    path = _legacy_blob_path(digest, root=root, namespace=namespace)
     if path.is_symlink():
         raise ValueError("Refusing symlink in content-addressed manifest store")
     if not path.is_file():
@@ -90,8 +124,12 @@ PROVENANCE_STORE_NAMESPACE = "provenance-store"
 NATIVE_GENERATION_NAMESPACE = "native-generation-manifests"
 
 
-def _compact_plan_dict(plan: dict[str, Any]) -> dict[str, Any]:
-    plan_sha, _ = put_json(plan, namespace=PROVENANCE_STORE_NAMESPACE)
+def _compact_plan_dict(plan: dict[str, Any], *, data_dir: str | Path | None = None) -> dict[str, Any]:
+    if data_dir is not None:
+        plan_ref = storage_blobs.store_blob_json(plan, data_dir=data_dir)
+        plan_sha = str(plan_ref["sha256"])
+    else:
+        plan_sha, _ = put_json(plan, namespace=PROVENANCE_STORE_NAMESPACE)
     raw_meta = plan.get("metadata") if isinstance(plan.get("metadata"), dict) else {}
     compact_meta: dict[str, Any] = {}
     for key in ("static_components", "dynamic_templates", "complete", "dependency_closure_complete", "blockers"):
@@ -123,16 +161,39 @@ def _compact_plan_dict(plan: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
-def compact_execution_plan_approval(approval: dict[str, Any]) -> dict[str, Any]:
-    """Externalize multi-MB execution_plan_approval fields while keeping small approvals inline."""
+def compact_execution_plan_approval(
+    approval: dict[str, Any],
+    *,
+    force_externalize: bool = False,
+    data_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Externalize execution_plan_approval fields to Tier-2 storage blobs.
+
+    When ``force_externalize=True`` (used at submission and backfill boundaries),
+    bulky ``plan``, ``input_request``, and non-empty ``input_identities`` are
+    always externalized so jobs.provenance never embeds duplicate copies of
+    request/plan JSON.
+    """
     if not isinstance(approval, dict):
         return approval
-    if len(canonical_json_bytes(approval)) <= APPROVAL_TOTAL_INLINE_LIMIT:
+    if storage_blobs.is_blob_ref(approval):
         return approval
+    if not force_externalize and len(canonical_json_bytes(approval)) <= APPROVAL_TOTAL_INLINE_LIMIT:
+        return approval
+
+    def _store(payload: Any) -> str:
+        if data_dir is not None:
+            return str(storage_blobs.store_blob_json(payload, data_dir=data_dir)["sha256"])
+        sha, _ = put_json(payload, namespace=PROVENANCE_STORE_NAMESPACE)
+        return sha
+
     out = dict(approval)
     identities = out.get("input_identities")
-    if isinstance(identities, list) and len(canonical_json_bytes(identities)) > APPROVAL_FIELD_INLINE_LIMIT:
-        id_sha, _ = put_json(identities, namespace=PROVENANCE_STORE_NAMESPACE)
+    if isinstance(identities, list) and (
+        (force_externalize and len(identities) > 0)
+        or len(canonical_json_bytes(identities)) > APPROVAL_FIELD_INLINE_LIMIT
+    ):
+        id_sha = _store(identities)
         out.pop("input_identities", None)
         out["input_identities_sha256"] = id_sha
         out["input_identities_count"] = len(identities)
@@ -140,8 +201,10 @@ def compact_execution_plan_approval(approval: dict[str, Any]) -> dict[str, Any]:
             int(r.get("size_bytes") or 0) for r in identities if isinstance(r, dict)
         )
     req = out.get("input_request")
-    if isinstance(req, dict) and len(canonical_json_bytes(req)) > APPROVAL_FIELD_INLINE_LIMIT:
-        req_sha, _ = put_json(req, namespace=PROVENANCE_STORE_NAMESPACE)
+    if isinstance(req, dict) and not isinstance(req.get("input_request_sha256"), str) and (
+        force_externalize or len(canonical_json_bytes(req)) > APPROVAL_FIELD_INLINE_LIMIT
+    ):
+        req_sha = _store(req)
         params_sha = hashlib.sha256(canonical_json_bytes(req.get("params"))).hexdigest()
         out["input_request"] = {
             "schema": "bms.compact-input-request-ref.v1",
@@ -152,8 +215,10 @@ def compact_execution_plan_approval(approval: dict[str, Any]) -> dict[str, Any]:
             "input_request_sha256": req_sha,
         }
     plan = out.get("plan")
-    if isinstance(plan, dict) and len(canonical_json_bytes(plan)) > APPROVAL_FIELD_INLINE_LIMIT:
-        out["plan"] = _compact_plan_dict(plan)
+    if isinstance(plan, dict) and not isinstance(plan.get("plan_blob_sha256"), str) and (
+        force_externalize or len(canonical_json_bytes(plan)) > APPROVAL_FIELD_INLINE_LIMIT
+    ):
+        out["plan"] = _compact_plan_dict(plan, data_dir=data_dir)
     return out
 
 
@@ -162,27 +227,57 @@ def hydrate_execution_plan_approval(
     *,
     require_inputs: bool = False,
     require_plan: bool = False,
+    data_dir: str | Path | None = None,
 ) -> dict[str, Any] | None:
-    """Hydrate externalized execution_plan_approval blobs from content-addressed provenance store."""
+    """Hydrate externalized execution_plan_approval blobs from Tier-2 or legacy provenance store."""
+    if storage_blobs.is_blob_ref(approval):
+        try:
+            approval = storage_blobs.load_blob_json(approval, data_dir=data_dir)
+        except FileNotFoundError as exc:
+            raise ValueError("Approved execution plan blob is unavailable") from exc
     if not isinstance(approval, dict):
         return None
+
+    def _load(sha: str) -> Any | None:
+        if data_dir is not None:
+            try:
+                return storage_blobs.load_blob_json(sha, ext="json", data_dir=data_dir)
+            except FileNotFoundError:
+                return None
+        return get_json(sha, namespace=PROVENANCE_STORE_NAMESPACE)
+
     out = dict(approval)
     if require_inputs:
         if "input_identities" not in out and isinstance(out.get("input_identities_sha256"), str):
-            loaded = get_json(out["input_identities_sha256"], namespace=PROVENANCE_STORE_NAMESPACE)
+            loaded = _load(out["input_identities_sha256"])
+            if not isinstance(loaded, list):
+                raise ValueError("Approved input identities blob is unavailable")
+            out["input_identities"] = loaded
+        elif storage_blobs.is_blob_ref(out.get("input_identities")):
+            loaded = storage_blobs.hydrate_if_blob_ref(out["input_identities"], data_dir=data_dir)
             if not isinstance(loaded, list):
                 raise ValueError("Approved input identities blob is unavailable")
             out["input_identities"] = loaded
         req = out.get("input_request")
-        if isinstance(req, dict) and isinstance(req.get("input_request_sha256"), str) and "params" not in req:
-            loaded_req = get_json(req["input_request_sha256"], namespace=PROVENANCE_STORE_NAMESPACE)
+        if storage_blobs.is_blob_ref(req):
+            loaded_req = storage_blobs.hydrate_if_blob_ref(req, data_dir=data_dir)
+            if not isinstance(loaded_req, dict):
+                raise ValueError("Approved input request blob is unavailable")
+            out["input_request"] = loaded_req
+        elif isinstance(req, dict) and isinstance(req.get("input_request_sha256"), str) and "params" not in req:
+            loaded_req = _load(req["input_request_sha256"])
             if not isinstance(loaded_req, dict):
                 raise ValueError("Approved input request blob is unavailable")
             out["input_request"] = loaded_req
     if require_plan:
         plan = out.get("plan")
-        if isinstance(plan, dict) and isinstance(plan.get("plan_blob_sha256"), str):
-            loaded_plan = get_json(plan["plan_blob_sha256"], namespace=PROVENANCE_STORE_NAMESPACE)
+        if storage_blobs.is_blob_ref(plan):
+            loaded_plan = storage_blobs.hydrate_if_blob_ref(plan, data_dir=data_dir)
+            if not isinstance(loaded_plan, dict):
+                raise ValueError("Approved execution plan blob is unavailable")
+            out["plan"] = loaded_plan
+        elif isinstance(plan, dict) and isinstance(plan.get("plan_blob_sha256"), str):
+            loaded_plan = _load(plan["plan_blob_sha256"])
             if not isinstance(loaded_plan, dict):
                 raise ValueError("Approved execution plan blob is unavailable")
             out["plan"] = loaded_plan

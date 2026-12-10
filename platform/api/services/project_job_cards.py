@@ -3082,7 +3082,8 @@ async def save_job_as_card(
         payload_kind = "core_job"
         model_id = str(job.model_id)
         mode = str(job.mode)
-        requested_params = provenance.get("core_protein_requested_params")
+        from services.storage_blobs import hydrate_if_blob_ref
+        requested_params = hydrate_if_blob_ref(provenance.get("core_protein_requested_params"))
         raw_source_params = copy.deepcopy(requested_params) if isinstance(requested_params, dict) and requested_params else job_params
         clean_params = _strip_runtime_keys_recursive(raw_source_params)
         if not isinstance(clean_params, dict):

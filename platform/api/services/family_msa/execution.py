@@ -14,8 +14,17 @@ from bms_alignment import AlignmentRequest
 from bms_alignment.native import compile_mafft, prepare_mafft_inputs
 
 
+def _hydrate_family_msa_payload(payload: dict) -> dict:
+    from services.storage_blobs import hydrate_if_blob_ref
+    return {
+        key: hydrate_if_blob_ref(value) if key in {'roster', '_family_msa_requested'} else value
+        for key, value in payload.items()
+    }
+
+
 def compile_command(payload: dict, executable: str, input_path: str) -> list[str]:
-    request = AlignmentRequest.model_validate({key: value for key, value in payload.items() if key != '_family_msa_requested'})
+    hydrated = _hydrate_family_msa_payload(payload)
+    request = AlignmentRequest.model_validate({key: value for key, value in hydrated.items() if key != '_family_msa_requested'})
     if request.settings.engine != 'mafft':
         raise ValueError('compile_command is MAFFT-only; use the native engine adapter')
     return compile_mafft(request, executable, input_path)
@@ -63,6 +72,7 @@ async def run_owned_job(job_id: str, payload: dict, output_dir: str, session_fac
             argv = [sys.executable, str(Path(__file__).with_name('operation_worker.py')), str(work), job_id]
             runtime = {'kind': 'owned-python-operation'}
         else:
+            payload = _hydrate_family_msa_payload(payload)
             request = AlignmentRequest.model_validate({key: payload[key] for key in ('roster', 'settings')})
             if request.settings.engine == 'mafft':
                 input_file, native_roster, focus_report = prepare_mafft_inputs(request, work)

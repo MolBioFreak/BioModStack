@@ -1236,7 +1236,8 @@ def _native_md_materialization_matches(job, expected, actual):
     """
     from copy import deepcopy
     from services.md.launch_contract import INPUT_FILE_FIELDS, V2_SERVER_RESOLVED_CHEMISTRY_FIELDS
-    requested = (job.provenance or {}).get('core_protein_requested_params')
+    from services.storage_blobs import hydrate_if_blob_ref
+    requested = hydrate_if_blob_ref((job.provenance or {}).get('core_protein_requested_params'))
     if not isinstance(requested, dict) or not all(requested.get(k) == v for k, v in expected.items()):
         return False
     try:
@@ -1393,7 +1394,8 @@ async def validate_bound_job(
             # Job creation resolves MSA "auto" through the shared policy while
             # retaining the operator request. Compare requested and effective
             # values at their respective owners, without relaxing other fields.
-            requested = provenance.get("core_protein_requested_params")
+            from services.storage_blobs import hydrate_if_blob_ref
+            requested = hydrate_if_blob_ref(provenance.get("core_protein_requested_params"))
             if isinstance(requested, dict) and all(
                 key in requested and requested[key] == value
                 for key, value in expected_job_params.items()
@@ -1420,7 +1422,8 @@ async def validate_bound_job(
                 # materializes YAML into its owned input directory. Compare
                 # request to request and effective values to the same compiler;
                 # a generated transport path is not an operator setting change.
-                requested = (job.provenance or {}).get("core_protein_requested_params")
+                from services.storage_blobs import hydrate_if_blob_ref
+                requested = hydrate_if_blob_ref((job.provenance or {}).get("core_protein_requested_params"))
                 try:
                     effective = compile_boltzgen_settings(expected_job_params, mode=job.mode)
                 except ValueError:

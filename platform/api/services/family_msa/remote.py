@@ -41,8 +41,10 @@ def build_remote_family_msa_inputs(payload: dict[str, Any]) -> tuple[dict[str, b
     """
     if payload.get("managed_operation"):
         raise ValueError("Managed family alignment operations run locally on Project resources")
+    from services.storage_blobs import hydrate_if_blob_ref
     request = AlignmentRequest.model_validate(
-        {key: payload[key] for key in ("roster", "settings") if key in payload}
+        {key: (hydrate_if_blob_ref(payload[key]) if key == "roster" else payload[key])
+         for key in ("roster", "settings") if key in payload}
     )
     settings = request.settings
     files: dict[str, bytes] = {}
@@ -147,7 +149,11 @@ async def ingest_remote_family_msa_results(session: Any, job: Any, local_output:
         raise ValueError("Remote family alignment engine-result.json is missing")
     engine_result = json.loads(engine_result_path.read_text(encoding="utf-8"))
 
-    payload = dict(job.params or {})
+    from services.storage_blobs import hydrate_if_blob_ref
+    payload = {
+        k: (hydrate_if_blob_ref(v) if k in {"roster", "_family_msa_requested"} else v)
+        for k, v in dict(job.params or {}).items()
+    }
     request = AlignmentRequest.model_validate(
         {key: payload[key] for key in ("roster", "settings") if key in payload}
     )
