@@ -873,15 +873,19 @@ def _list_local_gpus_safe() -> list[dict[str, Any]]:
 
 
 async def _list_remote_targets_readonly(core_session: AsyncSession) -> list[dict[str, Any]]:
-    rows = (
-        await core_session.scalars(
-            select(ExecutionTarget).order_by(
-                ExecutionTarget.active.desc(),
-                ExecutionTarget.updated_at.desc(),
-                ExecutionTarget.id.asc(),
+    from services.remote_execution.targets import runtime_target_query, _runtime_target_row
+    rows = [
+        _runtime_target_row(row)
+        for row in (
+            await core_session.execute(
+                runtime_target_query().order_by(
+                    ExecutionTarget.active.desc(),
+                    ExecutionTarget.updated_at.desc(),
+                    ExecutionTarget.id.asc(),
+                )
             )
-        )
-    ).all()
+        ).mappings()
+    ]
     items: list[dict[str, Any]] = []
     for t in rows:
         meta = t.provider_metadata if isinstance(t.provider_metadata, dict) else {}

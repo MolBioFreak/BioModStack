@@ -3015,7 +3015,7 @@ async def _reserve_remote_capacity(
     this same admission owner before their existing complete Job transition.
     """
     import uuid
-    from sqlalchemy import select, update, or_
+    from sqlalchemy import func, select, update, or_
     from database import ExecutionTarget, Job
     from services.remote_execution.claims import POLICY, IDENTITY_FIELDS, outstanding_claim_clause
     from services.remote_execution.targets import INVENTORY_MAX_AGE_SECONDS, remote_target_telemetry
@@ -3034,7 +3034,7 @@ async def _reserve_remote_capacity(
             telemetry = None
     await _begin_immediate_if_sqlite(session, release_clean_read_tx=False)
     now = datetime.utcnow()
-    locked = await session.execute(update(ExecutionTarget).where(
+    target_where = (
         ExecutionTarget.id == str(target.id),
         *(getattr(ExecutionTarget, key) == value for key, value in identity.items()),
         ExecutionTarget.active.is_(True), ExecutionTarget.state == "ready",
@@ -3044,15 +3044,53 @@ async def _reserve_remote_capacity(
         ExecutionTarget.provider_metadata["inventory"]["checked_at"].as_string() >=
             (now - timedelta(seconds=INVENTORY_MAX_AGE_SECONDS)).isoformat(),
         ExecutionTarget.provider_metadata["inventory"]["checked_at"].as_string() <= now.isoformat(),
-    ).values(updated_at=now).execution_options(synchronize_session=False))
-    if locked.rowcount != 1:
-        return None
-
-    fresh_metadata = (await session.execute(
-        select(ExecutionTarget.provider_metadata).where(ExecutionTarget.id == str(target.id))
-    )).scalar_one_or_none()
-    if fresh_metadata is None:
-        fresh_metadata = getattr(target, "provider_metadata", None)
+    )
+    bind = getattr(session, "bind", None)
+    if bind is None and hasattr(session, "get_bind"):
+        try:
+            bind = session.get_bind()
+        except Exception:
+            bind = None
+    is_sqlite = getattr(getattr(bind, "dialect", None), "name", None) == "sqlite"
+    if is_sqlite:
+        # BEGIN IMMEDIATE already holds the SQLite writer lock. Verify target
+        # eligibility and read only partition/boot keys without rewriting the
+        # multi-MB ExecutionTarget row into the WAL on rejected capacity checks.
+        meta_row = (await session.execute(
+            select(
+                func.json_extract(ExecutionTarget.provider_metadata, "$.partition"),
+                func.json_extract(ExecutionTarget.provider_metadata, "$.managed_boot_id"),
+            ).where(*target_where)
+        )).first()
+        if meta_row is None:
+            return None
+    else:
+        locked = await session.execute(update(ExecutionTarget).where(
+            *target_where
+        ).values(updated_at=now).execution_options(synchronize_session=False))
+        if locked.rowcount != 1:
+            return None
+        meta_row = (await session.execute(
+            select(
+                func.json_extract(ExecutionTarget.provider_metadata, "$.partition"),
+                func.json_extract(ExecutionTarget.provider_metadata, "$.managed_boot_id"),
+            ).where(ExecutionTarget.id == str(target.id))
+        )).first()
+    raw_partition = meta_row[0] if meta_row is not None else None
+    raw_boot_id = meta_row[1] if meta_row is not None else None
+    if isinstance(raw_partition, str):
+        try:
+            raw_partition = json.loads(raw_partition)
+        except (ValueError, TypeError):
+            raw_partition = None
+    fresh_metadata = {
+        "partition": raw_partition,
+        "managed_boot_id": raw_boot_id,
+    }
+    if raw_partition is None and raw_boot_id is None:
+        fallback_meta = getattr(target, "provider_metadata", None)
+        if isinstance(fallback_meta, dict):
+            fresh_metadata = fallback_meta
     partition = extract_partition_policy(fresh_metadata)
 
     selected = list(gpu_ids)
@@ -3331,6 +3369,12 @@ async def _reserve_remote_capacity(
             devices=[dict(gpu_index=row["index"], gpu_uuid=row["uuid"],
                           memory_total_mb=row.get("memory_total_mb"), memory_used_mb=row.get("memory_used_mb"))
                      for row in selected_rows])
+    if is_sqlite:
+        locked = await session.execute(update(ExecutionTarget).where(
+            *target_where
+        ).values(updated_at=now).execution_options(synchronize_session=False))
+        if locked.rowcount != 1:
+            return None
     snapshot["target_identity"] = identity
     return dict(schema="bms.remote-execution-assignment.v1", execution_target_id=str(target.id),
         root_job_id=str(job.id), lease_id=uuid.uuid4().hex, target_identity=identity,
@@ -3349,15 +3393,16 @@ async def _claim_remote_job(
     admission_snapshot: Dict[str, Any] | None = None,
     target_id_override: str | None = None,
     current_source: Any = _UNSET_CURRENT_SOURCE,
+    target: Any | None = None,
 ) -> Dict[str, Any] | None:
     """Atomically claim one Job for its persisted or pooled remote execution target."""
     from sqlalchemy import update
     from database import ExecutionTarget, Job
     from services.execution_ownership import attach_scheduler_gpu_assignment
     from services.remote_execution.claims import outstanding_claim_clause
+    from services.remote_execution import targets as targets_mod
     from services.remote_execution.targets import (
         ExecutionTargetError,
-        get_ready_target,
         is_execution_target_pool,
     )
 
@@ -3368,10 +3413,14 @@ async def _claim_remote_job(
     resolved_target_id = str(target_id_override or ("" if from_pool else expected_target_id)).strip()
     if not resolved_target_id or is_execution_target_pool(resolved_target_id):
         return None
-    try:
-        target = await get_ready_target(session, resolved_target_id)
-    except ExecutionTargetError:
-        return None
+    if target is None or str(getattr(target, "id", "")) != resolved_target_id:
+        try:
+            if targets_mod.get_ready_target is targets_mod._default_get_ready_target:
+                target = await targets_mod.get_ready_target_compact(session, resolved_target_id)
+            else:
+                target = await targets_mod.get_ready_target(session, resolved_target_id)
+        except ExecutionTargetError:
+            return None
     snapshot = dict(admission_snapshot or {})
     if "telemetry" not in snapshot:
         from services.remote_execution.targets import remote_target_telemetry
@@ -4771,19 +4820,52 @@ class GPUOrchestrator:
             if remote_jobs:
                 from sqlalchemy import update
                 from services.remote_execution.claims import outstanding_claim_clause
+                from services.remote_execution import targets as targets_mod
                 from services.remote_execution.targets import (
-                    get_ready_target,
                     is_any_worker_pool,
                     is_execution_target_pool,
-                    list_ready_targets,
                     remote_target_telemetry,
                 )
 
+                async def _load_ready_targets() -> list[Any]:
+                    if targets_mod.list_ready_targets is targets_mod._default_list_ready_targets:
+                        return await targets_mod.list_ready_targets_compact(session)
+                    return await targets_mod.list_ready_targets(session)
+
+                async def _load_ready_target(target_id: str) -> Any:
+                    if targets_mod.get_ready_target is targets_mod._default_get_ready_target:
+                        return await targets_mod.get_ready_target_compact(session, target_id)
+                    return await targets_mod.get_ready_target(session, target_id)
+
                 remote_telemetry_cache: dict[str, dict[str, Any]] = {}
                 cached_ready_targets: list[Any] | None = None
+                cached_explicit_targets: dict[str, Any] = {}
+                cached_explicit_target_errors: dict[str, Exception] = {}
                 pool_claim_counts: dict[str, int] | None = None
+                remote_active_job_counts: dict[str, int] | None = None
+                exhausted_capacity_sigs: set[tuple[Any, ...]] = set()
+                prestage_target_ids: set[str] = set()
+                prestage_target_counts: dict[str, int] = {}
                 handled_remote_ids: set[str] = set()
                 prestage_candidates: list[dict[str, Any]] = []
+
+                async def _ensure_remote_claim_counts() -> None:
+                    nonlocal pool_claim_counts, remote_active_job_counts
+                    if pool_claim_counts is not None and remote_active_job_counts is not None:
+                        return
+                    existing_claims = (await session.execute(
+                        select(Job.execution_target_id, Job.assigned_gpus, Job.assigned_gpu, Job.provenance).where(
+                            Job.execution_target_id.is_not(None),
+                            outstanding_claim_clause(),
+                        )
+                    )).all()
+                    pool_claim_counts = {}
+                    remote_active_job_counts = {}
+                    for claimed_tid, c_gpus, c_gpu, c_prov in existing_claims:
+                        key = str(claimed_tid)
+                        used_ids = resolve_assigned_gpu_ids({"assigned_gpus": c_gpus, "assigned_gpu": c_gpu, "provenance": c_prov})
+                        pool_claim_counts[key] = pool_claim_counts.get(key, 0) + max(1, len(used_ids))
+                        remote_active_job_counts[key] = remote_active_job_counts.get(key, 0) + 1
                 current_remote_source: Any = _UNSET_CURRENT_SOURCE
                 if any(_can_rebind_queued_remote_source(rjob) for rjob in remote_jobs):
                     from services.remote_execution.bundle import RemoteBundleError, current_source_identity
@@ -4803,6 +4885,9 @@ class GPUOrchestrator:
                     return remote_telemetry_cache[tid]
 
                 async def _mark_remote_waiting(job_obj: Any, *, state: str, message: str) -> None:
+                    truncated = message[:1500]
+                    if job_obj.remote_state == state and job_obj.error_message == truncated:
+                        return
                     with session.no_autoflush:
                         await session.execute(update(Job).where(
                             Job.id == str(job_obj.id),
@@ -4817,7 +4902,7 @@ class GPUOrchestrator:
                             ~outstanding_claim_clause(),
                         ).values(
                             remote_state=state,
-                            error_message=message[:1500],
+                            error_message=truncated,
                         ).execution_options(synchronize_session=False))
                         await session.commit()
                         await session.refresh(job_obj)
@@ -4871,19 +4956,8 @@ class GPUOrchestrator:
                     if is_execution_target_pool(job.execution_target_id):
                         allow_local_overflow = is_any_worker_pool(job.execution_target_id)
                         if cached_ready_targets is None:
-                            cached_ready_targets = await list_ready_targets(session)
-                        if pool_claim_counts is None:
-                            existing_claims = (await session.execute(
-                                select(Job.execution_target_id, Job.assigned_gpus, Job.assigned_gpu, Job.provenance).where(
-                                    Job.execution_target_id.is_not(None),
-                                    outstanding_claim_clause(),
-                                )
-                            )).all()
-                            pool_claim_counts = {}
-                            for claimed_tid, c_gpus, c_gpu, c_prov in existing_claims:
-                                key = str(claimed_tid)
-                                used_ids = resolve_assigned_gpu_ids({"assigned_gpus": c_gpus, "assigned_gpu": c_gpu, "provenance": c_prov})
-                                pool_claim_counts[key] = pool_claim_counts.get(key, 0) + max(1, len(used_ids))
+                            cached_ready_targets = await _load_ready_targets()
+                        await _ensure_remote_claim_counts()
 
                         if not cached_ready_targets:
                             if not allow_local_overflow:
@@ -4952,10 +5026,12 @@ class GPUOrchestrator:
                                 vram_estimate_mb=int(vram),
                                 admission_snapshot=admission_snapshot,
                                 target_id_override=str(cand.id),
+                                target=cand,
                                 **claim_kwargs,
                             )
                             if claimed_params is not None:
                                 pool_claim_counts[str(cand.id)] = pool_claim_counts.get(str(cand.id), 0) + required_gpus
+                                remote_active_job_counts[str(cand.id)] = remote_active_job_counts.get(str(cand.id), 0) + 1
                                 break
 
                         if claimed_params is None:
@@ -4980,8 +5056,11 @@ class GPUOrchestrator:
                                     state="waiting_remote_capacity",
                                     message="Waiting for available capacity across ready remote targets",
                                 )
+                                max_pool_prestage_per_target = max(1, len(eligible_candidates))
                                 for _rank, cand, _cand_telemetry in eligible_candidates:
-                                    if pool_claim_counts.get(str(cand.id), 0) > 0:
+                                    cand_id = str(cand.id)
+                                    if pool_claim_counts.get(cand_id, 0) > 0 and prestage_target_counts.get(cand_id, 0) < max_pool_prestage_per_target:
+                                        prestage_target_counts[cand_id] = prestage_target_counts.get(cand_id, 0) + 1
                                         prestage_candidates.append({
                                             "target": cand,
                                             "job": job,
@@ -4994,34 +5073,54 @@ class GPUOrchestrator:
                         handled_remote_ids.add(job.id)
                     else:
                         handled_remote_ids.add(job.id)
-                        try:
-                            target = await get_ready_target(session, str(job.execution_target_id))
-                        except Exception as exc:
-                            job.remote_state = "waiting_target"
-                            job.error_message = str(exc)[:1500]
-                            await session.commit()
+                        explicit_tid = str(job.execution_target_id)
+                        if explicit_tid in cached_explicit_targets:
+                            target = cached_explicit_targets[explicit_tid]
+                        elif explicit_tid in cached_explicit_target_errors:
+                            exc = cached_explicit_target_errors[explicit_tid]
+                            msg = str(exc)[:1500]
+                            if job.remote_state != "waiting_target" or job.error_message != msg:
+                                job.remote_state = "waiting_target"
+                                job.error_message = msg
+                                await session.commit()
                             continue
+                        else:
+                            try:
+                                target = await _load_ready_target(explicit_tid)
+                                cached_explicit_targets[explicit_tid] = target
+                            except Exception as exc:
+                                cached_explicit_target_errors[explicit_tid] = exc
+                                msg = str(exc)[:1500]
+                                if job.remote_state != "waiting_target" or job.error_message != msg:
+                                    job.remote_state = "waiting_target"
+                                    job.error_message = msg
+                                    await session.commit()
+                                continue
                         capabilities = target.capabilities if isinstance(target.capabilities, dict) else {}
                         gpu_count = int(capabilities.get("gpu_count") or 0)
                         if gpu_consuming and gpu_count < required_gpus:
-                            job.remote_state = "waiting_remote_gpu"
-                            job.error_message = f"Job requires {required_gpus} GPUs, exceeding target capacity ({gpu_count})"
-                            await session.commit()
+                            msg = f"Job requires {required_gpus} GPUs, exceeding target capacity ({gpu_count})"
+                            if job.remote_state != "waiting_remote_gpu" or job.error_message != msg:
+                                job.remote_state = "waiting_remote_gpu"
+                                job.error_message = msg
+                                await session.commit()
                             continue
                         if any(gpu_id < 0 or gpu_id >= gpu_count for gpu_id in requested_remote_gpus):
-                            job.remote_state = "waiting_remote_gpu"
-                            job.error_message = "Pinned remote GPU is outside the active target inventory"
-                            await session.commit()
+                            msg = "Pinned remote GPU is outside the active target inventory"
+                            if job.remote_state != "waiting_remote_gpu" or job.error_message != msg:
+                                job.remote_state = "waiting_remote_gpu"
+                                job.error_message = msg
+                                await session.commit()
                             continue
                         admission_snapshot: Dict[str, Any] = {}
                         telemetry = await _get_telemetry(target)
                         if gpu_consuming:
                             if not telemetry.get("available"):
-                                job.remote_state = "waiting_remote_telemetry"
-                                job.error_message = str(
-                                    telemetry.get("error") or "Remote GPU telemetry is unavailable"
-                                )[:1500]
-                                await session.commit()
+                                msg = str(telemetry.get("error") or "Remote GPU telemetry is unavailable")[:1500]
+                                if job.remote_state != "waiting_remote_telemetry" or job.error_message != msg:
+                                    job.remote_state = "waiting_remote_telemetry"
+                                    job.error_message = msg
+                                    await session.commit()
                                 continue
                             admission_snapshot = {"telemetry": telemetry}
                         elif telemetry.get("available"):
@@ -5030,35 +5129,62 @@ class GPUOrchestrator:
                             key: getattr(target, key)
                             for key in ("host", "port", "username", "remote_root", "host_key_sha256")
                         }
-                        # Ensure session is clean before _claim_remote_job so
-                        # _begin_immediate_if_sqlite always acquires BEGIN IMMEDIATE.
-                        if session.new or session.dirty or session.deleted:
-                            await session.commit()
-                        claim_kwargs_explicit: Dict[str, Any] = {}
-                        if current_remote_source is not _UNSET_CURRENT_SOURCE:
-                            claim_kwargs_explicit["current_source"] = current_remote_source
-                        claimed_params = await _claim_remote_job(
-                            session,
-                            job,
-                            gpu_id=remote_gpu,
-                            gpu_ids=requested_remote_gpus,
-                            vram_estimate_mb=int(vram),
-                            admission_snapshot=admission_snapshot,
-                            **claim_kwargs_explicit,
+                        await _ensure_remote_claim_counts()
+                        partition_policy = extract_partition_policy(getattr(target, "provider_metadata", None))
+                        max_conc = partition_policy.get("max_concurrent_jobs")
+                        req_cpus_hint, req_ram_hint = _remote_job_cpu_ram_requirements(job)
+                        cap_sig = (
+                            explicit_tid,
+                            str(job.model_id or ""),
+                            int(vram),
+                            int(required_gpus),
+                            tuple(requested_remote_gpus),
+                            req_cpus_hint,
+                            req_ram_hint,
                         )
+                        if (
+                            (max_conc is not None and remote_active_job_counts.get(explicit_tid, 0) >= max_conc)
+                            or cap_sig in exhausted_capacity_sigs
+                        ):
+                            claimed_params = None
+                        else:
+                            # Ensure session is clean before _claim_remote_job so
+                            # _begin_immediate_if_sqlite always acquires BEGIN IMMEDIATE.
+                            if session.new or session.dirty or session.deleted:
+                                await session.commit()
+                            claim_kwargs_explicit: Dict[str, Any] = {}
+                            if current_remote_source is not _UNSET_CURRENT_SOURCE:
+                                claim_kwargs_explicit["current_source"] = current_remote_source
+                            claimed_params = await _claim_remote_job(
+                                session,
+                                job,
+                                gpu_id=remote_gpu,
+                                gpu_ids=requested_remote_gpus,
+                                vram_estimate_mb=int(vram),
+                                admission_snapshot=admission_snapshot,
+                                target=target,
+                                **claim_kwargs_explicit,
+                            )
+                            if claimed_params is not None:
+                                remote_active_job_counts[explicit_tid] = remote_active_job_counts.get(explicit_tid, 0) + 1
+                                pool_claim_counts[explicit_tid] = pool_claim_counts.get(explicit_tid, 0) + required_gpus
+                            else:
+                                exhausted_capacity_sigs.add(cap_sig)
                         if claimed_params is None:
                             await _mark_remote_waiting(
                                 job,
                                 state="waiting_remote_capacity",
                                 message="Waiting for available target placement and resource capacity",
                             )
-                            prestage_candidates.append({
-                                "target": target,
-                                "job": job,
-                                "requested_gpu_ids": list(requested_remote_gpus),
-                                "required_gpus": required_gpus,
-                                "gpu_consuming": gpu_consuming,
-                            })
+                            if explicit_tid not in prestage_target_ids:
+                                prestage_target_ids.add(explicit_tid)
+                                prestage_candidates.append({
+                                    "target": target,
+                                    "job": job,
+                                    "requested_gpu_ids": list(requested_remote_gpus),
+                                    "required_gpus": required_gpus,
+                                    "gpu_consuming": gpu_consuming,
+                                })
                             continue
                     remote_gpu = job.assigned_gpu
                     await session.commit()

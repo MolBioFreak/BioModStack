@@ -91,13 +91,155 @@ def prepare_remote_protenix_inputs(params: dict, destination: Path) -> dict:
         return prepare_protenix_inputs(config, input_json, destination, settings)
 
 
+_INFLIGHT_PROVIDER_POLLS_LOCK = __import__('threading').Lock()
+_INFLIGHT_PROVIDER_POLLS: dict[str, tuple[str, float]] = {}
+_INFLIGHT_POLL_TTL_SECONDS = 45.0
+
+
+def _msa_active_path(provider: str) -> Path:
+    import os
+    root = Path(os.environ.get(
+        'BMS_MSA_API_STATE_ROOT',
+        str(Path.home() / '.cache/biomodstack/msa-api-controller'),
+    ))
+    return root / f'{provider}-active.json'
+
+
+def _read_active_polling_ticket(provider: str) -> tuple[dict, dict] | None:
+    """Return (binding, state) ONLY when active.json points to a durable polling ticket."""
+    active = _msa_active_path(provider)
+    if not active.exists():
+        return None
+    try:
+        binding = json.loads(active.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(binding, dict):
+        return None
+    digest = binding.get('request_digest')
+    cache_entry = binding.get('cache_entry')
+    role = binding.get('role')
+    if not (isinstance(digest, str) and isinstance(cache_entry, str) and isinstance(role, str)):
+        return None
+    entry_path = Path(cache_entry)
+    state_path = entry_path / 'state.json'
+    if not state_path.exists():
+        return None
+    try:
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(state, dict) or state.get('request_digest') != digest:
+        return None
+    ticket = (state.get('tickets') or {}).get(role)
+    if not isinstance(ticket, dict):
+        return None
+    # Only durable remote-ID polling tickets may be waited on or drained.
+    # Ambiguous submitting tickets (no durable remote_id) must keep failing closed.
+    if ticket.get('phase') != 'polling' or not isinstance(ticket.get('remote_id'), str) or not ticket.get('remote_id'):
+        return None
+    identity = state.get('identity')
+    if not isinstance(identity, dict) or identity.get('provider') != provider:
+        return None
+    return binding, state
+
+
+def _mark_provider_poll_inflight(provider: str, digest: str) -> None:
+    import time
+    with _INFLIGHT_PROVIDER_POLLS_LOCK:
+        _INFLIGHT_PROVIDER_POLLS[provider] = (digest, time.monotonic() + _INFLIGHT_POLL_TTL_SECONDS)
+
+
+def _clear_provider_poll_inflight(provider: str, digests: set[str]) -> None:
+    with _INFLIGHT_PROVIDER_POLLS_LOCK:
+        current = _INFLIGHT_PROVIDER_POLLS.get(provider)
+        if current is not None and current[0] in digests:
+            _INFLIGHT_PROVIDER_POLLS.pop(provider, None)
+
+
+def _claim_orphan_poll_slot(provider: str, digest: str) -> bool:
+    """Atomically claim draining ownership for an orphaned polling ticket."""
+    import time
+    now = time.monotonic()
+    with _INFLIGHT_PROVIDER_POLLS_LOCK:
+        current = _INFLIGHT_PROVIDER_POLLS.get(provider)
+        if current is not None and current[1] > now and current[0] == digest:
+            return False
+        _INFLIGHT_PROVIDER_POLLS[provider] = (digest, now + _INFLIGHT_POLL_TTL_SECONDS)
+        return True
+
+
+def _own_msa_request_digests(sequences: list[str], provider: str, settings: dict) -> set[str]:
+    from biomodstack_msa_api import MSAClient
+    client = MSAClient()
+    try:
+        if provider == 'neurosnap_api' and isinstance(sequences, list) and len(sequences) > 1:
+            return {client._identity([seq], provider, settings)[1] for seq in sequences}
+        return {client._identity(sequences, provider, settings)[1]}
+    except Exception:
+        return set()
+
+
+def _coordinate_active_provider_operation(*, provider: str, own_digests: set[str], credential_path: Path | None) -> None:
+    """Wait for sibling in-flight polling ops or safely drain orphaned polling tickets."""
+    from biomodstack_msa_api import MSAAPIError, PendingMSA, prepare_msa
+    active_info = _read_active_polling_ticket(provider)
+    if active_info is None:
+        return
+    binding, state = active_info
+    active_digest = binding['request_digest']
+    if active_digest in own_digests:
+        return
+    if not _claim_orphan_poll_slot(provider, active_digest):
+        raise PendingMSA(
+            'another provider operation is actively polling; serialized',
+            operation={'provider': provider, 'retry_after_seconds': 3},
+        )
+    # Orphaned durable polling ticket (e.g. sibling cancelled or worker restarted).
+    # Poll/drain it via GET only (never resubmits) so its cached result is kept
+    # and active.json clears cleanly before this request submits.
+    entry_path = Path(binding['cache_entry'])
+    identity = state['identity']
+    if entry_path.parent.name != provider or entry_path.name != active_digest:
+        _clear_provider_poll_inflight(provider, {active_digest})
+        return
+    orphan_cache_root = entry_path.parent.parent
+    orphan_seqs = identity.get('sequences')
+    orphan_settings = identity.get('settings')
+    if not isinstance(orphan_seqs, list) or not isinstance(orphan_settings, dict):
+        _clear_provider_poll_inflight(provider, {active_digest})
+        return
+    try:
+        prepare_msa(
+            sequences=orphan_seqs,
+            provider=provider,
+            settings=orphan_settings,
+            cache_root=orphan_cache_root,
+            credential_file=credential_path if provider == 'neurosnap_api' else None,
+        )
+    except PendingMSA as exc:
+        _mark_provider_poll_inflight(provider, active_digest)
+        retry_after = (exc.operation or {}).get('retry_after_seconds', 3)
+        raise PendingMSA(
+            'draining pending provider operation before starting next request',
+            operation={'provider': provider, 'retry_after_seconds': retry_after},
+        ) from None
+    except MSAAPIError:
+        # If the orphaned remote ticket terminated cleanly, biomodstack_msa_api
+        # has already cleared active.json; proceed with our request.
+        _clear_provider_poll_inflight(provider, {active_digest})
+        if _read_active_polling_ticket(provider) is not None:
+            raise
+    else:
+        _clear_provider_poll_inflight(provider, {active_digest})
+
+
 def prepare_model_msa(*, sequences: list[str], params: dict) -> dict:
     """All model adapters share the same provider client and persistent cache."""
-    from biomodstack_msa_api import prepare_msa
+    from biomodstack_msa_api import MSACacheMiss, PendingMSA, ReconciliationRequired, prepare_msa
     from services.msa_provider_setup import (
         cache_root, credential_file, provider_settings, selected_provider,
     )
-    from biomodstack_msa_api import MSACacheMiss
     from services.msa_provider_setup import controller_config_path
     from biomodstack_msa_controller import prepare
     provider = selected_provider(params)
@@ -111,12 +253,36 @@ def prepare_model_msa(*, sequences: list[str], params: dict) -> dict:
     except MSACacheMiss:
         if params.get('msa_cache_only') in (True, 'true', '1', 1):
             raise
+    own_digests = _own_msa_request_digests(sequences, provider, arguments['settings'])
     if provider == 'colabfold_api':
         request = {**arguments, 'cache_root': str(arguments['cache_root'])}
         return prepare(controller_config_path(), request,
                        lambda: prepare_msa(**arguments), resume_same_request=True)
-    arguments['credential_file'] = credential_file()
-    return prepare_msa(**arguments)
+    cred_path = credential_file()
+    arguments['credential_file'] = cred_path
+    _coordinate_active_provider_operation(
+        provider=provider,
+        own_digests=own_digests,
+        credential_path=cred_path,
+    )
+    try:
+        result = prepare_msa(**arguments)
+    except PendingMSA:
+        active_info = _read_active_polling_ticket(provider)
+        if active_info is not None and active_info[0]['request_digest'] in own_digests:
+            _mark_provider_poll_inflight(provider, active_info[0]['request_digest'])
+        raise
+    except ReconciliationRequired as exc:
+        if 'another provider operation is pending' in str(exc):
+            active_info = _read_active_polling_ticket(provider)
+            if active_info is not None and active_info[0]['request_digest'] not in own_digests:
+                raise PendingMSA(
+                    'another provider operation is actively polling; serialized',
+                    operation={'provider': provider, 'retry_after_seconds': 3},
+                ) from None
+        raise
+    _clear_provider_poll_inflight(provider, own_digests)
+    return result
 
 def replay_model_msa(*, sequences: list[str], params: dict) -> dict:
     """Use the native provider cache without credentials or submission."""

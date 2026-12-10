@@ -809,6 +809,71 @@ def _status_row(row):
     return SimpleNamespace(**value, provider_metadata=metadata, capabilities=capabilities)
 
 
+def runtime_target_query():
+    """Compact SQL projection for scheduler/runtime callers (never loads multi-MB manifests)."""
+    metadata = ExecutionTarget.provider_metadata
+    return status_query(include_observations=False).add_columns(
+        func.json_extract(metadata, "$.managed_boot_id").label("status_managed_boot_id"),
+        func.json_extract(metadata, "$.artifact_inventory.selection").label("status_artifact_selection"),
+    )
+
+
+def _runtime_target_row(row):
+    data = dict(row)
+    managed_boot_id = data.pop("status_managed_boot_id", None)
+    artifact_selection_raw = data.pop("status_artifact_selection", None)
+    target = _status_row(data)
+    if managed_boot_id is not None:
+        target.provider_metadata["managed_boot_id"] = managed_boot_id
+    if artifact_selection_raw is not None:
+        try:
+            selection = (
+                json.loads(artifact_selection_raw)
+                if isinstance(artifact_selection_raw, str)
+                else artifact_selection_raw
+            )
+            if isinstance(selection, dict):
+                target.provider_metadata["artifact_inventory"] = {"selection": selection}
+        except (ValueError, TypeError):
+            pass
+    return target
+
+
+async def get_compact_target(session: AsyncSession, execution_target_id: str) -> Any:
+    """Compact read of one target without loading multi-MB manifest/artifact JSON blobs."""
+    row = (
+        await session.execute(
+            runtime_target_query().where(ExecutionTarget.id == execution_target_id)
+        )
+    ).mappings().one_or_none()
+    if row is None:
+        raise ExecutionTargetError("Execution target does not exist")
+    return _runtime_target_row(row)
+
+
+async def get_ready_target_compact(session: AsyncSession, execution_target_id: str) -> Any:
+    """Compact admission read for scheduler/runtime paths."""
+    target = await get_compact_target(session, execution_target_id)
+    if not target_eligible(target):
+        raise ExecutionTargetError("Execution target is not active and ready")
+    return target
+
+
+async def list_ready_targets_compact(session: AsyncSession) -> list[Any]:
+    """Compact admission listing of active ready targets without bulk JSON decoding."""
+    rows = [
+        _runtime_target_row(row)
+        for row in (
+            await session.execute(
+                runtime_target_query()
+                .where(ExecutionTarget.active.is_(True), ExecutionTarget.state == "ready")
+                .order_by(ExecutionTarget.id.asc())
+            )
+        ).mappings()
+    ]
+    return [row for row in rows if target_eligible(row)]
+
+
 async def _status_rows(session, *, identifier=None, order=False):
     query = status_query()
     if identifier is not None:
@@ -984,6 +1049,10 @@ async def get_ready_target(session: AsyncSession, execution_target_id: str) -> E
     if not target_eligible(target):
         raise ExecutionTargetError("Execution target is not active and ready")
     return target
+
+
+_default_get_ready_target = get_ready_target
+_default_list_ready_targets = list_ready_targets
 
 
 def blocking_job_clause():

@@ -2061,8 +2061,14 @@ async def _prepare_launch_msa_on_controller(session, job, model_id, params, dest
             if (observed != authority or job.status != 'queued'
                     or job.queue_status != 'preparing' or job.remote_state not in {'preparing', 'staging'}):
                 raise asyncio.CancelledError()
+            from types import SimpleNamespace
+            from sqlalchemy import select as sa_select
             from database import ExecutionTarget
-            target = await session.get(ExecutionTarget, job.execution_target_id, populate_existing=True)
+            target_row = (await session.execute(
+                sa_select(ExecutionTarget.id, ExecutionTarget.leased_job_id)
+                .where(ExecutionTarget.id == job.execution_target_id)
+            )).first()
+            target = SimpleNamespace(id=target_row[0], leased_job_id=target_row[1]) if target_row is not None else None
             from services.remote_execution.claims import job_has_claim
             if target is None or not job_has_claim(target, job):
                 raise asyncio.CancelledError()
