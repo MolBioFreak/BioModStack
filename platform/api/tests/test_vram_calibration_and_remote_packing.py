@@ -192,6 +192,32 @@ def test_colabfold_cuda_vram_profile_protenix_and_pytorch_fallback(tmp_path: Pat
     assert cf_1411_32g <= int(32607 * 0.90) - 2048
     assert cf_1411_32g * 2 > int(32607 * 0.90) - 2048
 
+    # Large-N shortPair on 96 GiB RTX PRO 6000 (Protenix-2 V3 foldFits ~12.2 MiB/(100 tok)^2):
+    # 5,554-token MYO5A+12CaM holoenzyme fits solo under 0.90*97887-2048 (86,050 MiB) while blocking 2x,
+    # and 4,352 tokens with 1,024-row MSA fits on a 40 GiB A100 matching upstream trunk.cuh measurements.
+    cf_5554_96g = estimate_vram(
+        "protenix",
+        5554,
+        {
+            "use_colabfold_cuda": True,
+            "msa_neurosnap_max_sequences": 1500,
+            "complex_components": [
+                {"type": "protein", "sequence": "M" * 1855, "count": 2},
+                {"type": "protein", "sequence": "A" * 149, "count": 12},
+            ],
+        },
+        gpu_capacity_mb=97887,
+    )
+    assert int(55.0 * 1024) <= cf_5554_96g <= int(97887 * 0.90) - 2048
+    assert cf_5554_96g * 2 > int(97887 * 0.90) - 2048
+    cf_4352_40g = estimate_vram(
+        "protenix",
+        4352,
+        {"use_colabfold_cuda": True, "msa_neurosnap_max_sequences": 1024},
+        gpu_capacity_mb=40960,
+    )
+    assert cf_4352_40g <= 40960
+
     # Same 1,442-token job with PyTorch fallback predicates estimates ~26-28 GiB (> 1.8x 16 GiB shortPair).
     for fallback_params in (
         {"use_colabfold_cuda": True, "constraint": [{"type": "contact"}]},

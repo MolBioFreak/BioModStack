@@ -705,7 +705,7 @@ def test_calibrated_colabfold_cuda_vram_profiles_prevent_16gb_oom() -> None:
     assert COLABFOLD_CUDA_VRAM_PROFILES["rfd4_proteina"] == {"base": 2850, "scale": 178}
 
     # Tight-card (shortPair == True) calibrated profiles preserving 16 GiB compatibility
-    assert COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES["protenix"] == {"base": 6800, "scale": 28}
+    assert COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES["protenix"] == {"base": 4300, "scale": 16}
     assert COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES["boltz"] == {"base": 5000, "scale": 20}
     assert COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES["boltz2"] == {"base": 5000, "scale": 20}
     assert COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES["opendde"] == {"base": 9800, "scale": 100}

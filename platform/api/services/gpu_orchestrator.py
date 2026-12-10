@@ -373,7 +373,7 @@ COLABFOLD_CUDA_VRAM_PROFILES: Dict[str, Dict[str, int]] = {
 # engages SCRATCH_DIRECT, bf16 pair storage, chunked confidence head, and host
 # parking (af3/src/common.cuh:1604-1613, ef2/src/ef2.cu:509).
 COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES: Dict[str, Dict[str, int]] = {
-    'protenix': {'base': 6800, 'scale': 28},
+    'protenix': {'base': 4300, 'scale': 16},
     'boltz': {'base': 5000, 'scale': 20},
     'boltz2': {'base': 5000, 'scale': 20},
     'opendde': {'base': 9800, 'scale': 100},
@@ -1880,15 +1880,45 @@ def _colabfold_cuda_vram_components(
         short_profile = COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES[cf_model_key]
         short_base = float(short_profile["base"])
         short_act = float(short_profile["scale"]) * length_factor
-        if cf_model_key == "protenix" and n_gpus == 1:
+        if cf_model_key == "protenix":
             use_msa = _coerce_bool(parsed_params.get("protenix_use_msa", True), default=True)
-            if use_msa and gpu_capacity_mb is not None and gpu_capacity_mb > 0:
-                # On >=24-48 GiB cards in shortPair, t.msa (permanent f32) + roomFor optional
-                # whole levers still claim ~4500 + 23*lf + 3.8*N when the card has headroom,
-                # whereas on tight 16 GiB cards roomFor refuses those levers (bounded by short_base).
-                short_msa_total = 4500.0 + 23.0 * length_factor + 3.8 * float(eff_len)
-                if short_msa_total <= (0.80 * float(gpu_capacity_mb) - 1500.0) and short_msa_total > (short_base + short_act):
-                    return 4500.0, 23.0 * length_factor + 3.8 * float(eff_len)
+            if use_msa:
+                # Separate linear MSA memory (~480 B/tok/row in trunk.cuh:472, capped at
+                # ~3.45 MiB/tok for uncapped ~7,600-row Neurosnap MSAs) from the true V3
+                # shortPair quadratic floor (~16 MiB/(100 tok)^2 vs foldFits 12.2 MiB/(100 tok)^2).
+                msa_cap = _coerce_int(
+                    parsed_params.get("msa_neurosnap_max_sequences")
+                    or parsed_params.get("protenix_max_msa_seqs")
+                    or parsed_params.get("max_msa_seqs"),
+                    0,
+                )
+                comps = parsed_params.get("complex_components")
+                if isinstance(comps, list):
+                    unique_proteins = max(
+                        1,
+                        len({
+                            str(c.get("sequence") or "").strip().upper()
+                            for c in comps
+                            if isinstance(c, dict)
+                            and str(c.get("type") or "").strip().lower() == "protein"
+                            and str(c.get("sequence") or "").strip()
+                        }),
+                    )
+                else:
+                    unique_proteins = 1
+                if 0 < msa_cap < 10000:
+                    est_rows = min(7600, max(256, msa_cap * unique_proteins))
+                    msa_per_tok = min(3.45, max(0.50, float(est_rows) * 0.00055))
+                else:
+                    msa_per_tok = 3.45
+                short_base += msa_per_tok * float(eff_len)
+                if n_gpus == 1 and gpu_capacity_mb is not None and gpu_capacity_mb > 0:
+                    # On >=24-96 GiB cards in shortPair with spare headroom, roomFor optional
+                    # whole levers still claim ~4500 + 23*lf + 3.8*N until free room tightens,
+                    # whereas near the card limit roomFor declines them and stays at the floor above.
+                    short_msa_total = 4500.0 + 23.0 * length_factor + 3.8 * float(eff_len)
+                    if short_msa_total <= (0.80 * float(gpu_capacity_mb) - 1500.0) and short_msa_total > (short_base + short_act):
+                        return 4500.0, 23.0 * length_factor + 3.8 * float(eff_len)
         return short_base, short_act
 
     wide_profile = COLABFOLD_CUDA_VRAM_PROFILES[cf_model_key]
