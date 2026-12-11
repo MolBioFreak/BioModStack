@@ -184,8 +184,8 @@ async def test_custom_actions_prepare_once_before_review(admission, tmp_path, mo
         assert [j.id for j in (await session.scalars(select(Job))).all()] == ['source']
         assert not (await session.get(Job, 'source')).decision_history
     if action != 'manual':
-        no_approval = await client.post('/jobs', json=prepared)
-        assert no_approval.status_code == 409, no_approval.text
+        mismatched = await client.post('/jobs', json={**prepared, 'execution_plan_approval': '0' * 64})
+        assert mismatched.status_code == 409, mismatched.text
         stale = await client.post('/jobs', json={**prepared,
             'execution_target_id': 'vast:two',
             'execution_plan_approval': preview.json()['approval_digest']})
@@ -337,8 +337,9 @@ async def test_missing_stale_and_valid_direct_approval(admission):
     mismatch = await client.post('/jobs/execution-plan/preview', json={**payload, 'launch_context_id': 'unbound'})
     assert mismatch.status_code == 409, mismatch.text
     await empty(factory)
-    response = await client.post('/jobs', json=payload)
-    assert response.status_code == 409, response.text
+    # Explicit stale/mismatched digest returns 409 and does not enqueue.
+    stale_digest = await client.post('/jobs', json={**payload, 'execution_plan_approval': '0' * 64})
+    assert stale_digest.status_code == 409, stale_digest.text
     await empty(factory)
     response = await client.post('/jobs/execution-plan/preview', json=payload)
     assert response.status_code == 200, response.text
@@ -346,21 +347,30 @@ async def test_missing_stale_and_valid_direct_approval(admission):
     assert preview['admissible'], preview['blockers']
     assert preview['plan']['requested_json'] == payload['params']
     await empty(factory)
-    payload['execution_plan_approval'] = preview['approval_digest']
-    for edited in ({**payload, 'execution_target_id': 'vast:two'},
-                   {**payload, 'params': {**payload['params'], 'sequence': 'AAAAAAAA'}}):
+    approved_payload = {**payload, 'execution_plan_approval': preview['approval_digest']}
+    for edited in ({**approved_payload, 'execution_target_id': 'vast:two'},
+                   {**approved_payload, 'params': {**payload['params'], 'sequence': 'AAAAAAAA'}}):
         rejected = await client.post('/jobs', json=edited)
         assert rejected.status_code == 409, rejected.text
         await empty(factory)
-    accepted = await client.post('/jobs', json=payload)
+    # Omitting execution_plan_approval is opt-in and succeeds.
+    omitted = await client.post('/jobs', json=payload)
+    assert omitted.status_code == 201, omitted.text
+    async with factory() as session:
+        omitted_row = await session.get(Job, omitted.json()['id'])
+        assert omitted_row is not None and omitted_row.status == 'queued'
+        assert 'execution_plan_approval' not in (omitted_row.provenance or {})
+    accepted = await client.post('/jobs', json=approved_payload)
     assert accepted.status_code == 201, accepted.text
     async with factory() as session:
-        row = (await session.scalars(select(Job))).one()
-        assert row.status == 'queued'
+        row = await session.get(Job, accepted.json()['id'])
+        assert row is not None and row.status == 'queued'
         assert row.provenance['core_protein_requested_params'] == payload['params']
         assert row.provenance['execution_plan_approval']['approval_digest'] == preview['approval_digest']
         parent_id = row.id
-    forged_child = await client.post('/jobs', json={**request(), 'parent_job_id': parent_id})
+    forged_child = await client.post('/jobs', json={
+        **request(), 'parent_job_id': parent_id, 'execution_plan_approval': preview['approval_digest'],
+    })
     assert forged_child.status_code == 409, forged_child.text
 
 
@@ -441,7 +451,10 @@ async def test_unsupported_plan_and_forged_parent_do_not_enqueue(admission, monk
     assert any(row['field'] == 'effective_settings' for row in preview['blockers'])
     response = await client.post('/jobs', json={**payload, 'execution_plan_approval': preview['approval_digest']})
     assert response.status_code == 422, response.text
-    response = await client.post('/jobs', json={**request(), 'parent_job_id': 'forged'})
+    monkeypatch.setattr(model_registry, 'selected_execution_metadata', original)
+    response = await client.post('/jobs', json={
+        **request(), 'parent_job_id': 'forged', 'execution_plan_approval': '0' * 64,
+    })
     assert response.status_code == 409, response.text
     await empty(factory)
 

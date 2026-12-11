@@ -33,11 +33,11 @@ from services.scientific_artifacts import (
     ScientificArtifactError,
     artifact_reference,
     count_rows,
-    publish_json_payload,
     publish_table_rows,
     query_rows,
-    resolve_json_value,
+    resolve_json_value as _legacy_resolve_json_value,
 )
+from services.storage_blobs import compact_large_value, hydrate_if_blob_ref, is_blob_ref
 
 from .bioemu2_contract import BIOEMU2_BACKEND, BioEmu2ContractError, parse_bioemu2_nonfinite_omitted_candidate_ids
 from .contracts import (
@@ -434,6 +434,24 @@ def _stable_file_measurement(
         os.close(parent_fd)
 
 
+def _encode_cm_record_payload(payload: Mapping[str, Any]) -> Any:
+    """Store compact CM record JSON inline or externalize oversized payloads via storage_blobs."""
+    return compact_large_value(dict(payload))
+
+
+def resolve_json_value(value: object, *, root: Path | str | None = None) -> Any:
+    """Resolve inline JSON, Tier-2 storage_blobs refs, or legacy scientific-artifact refs."""
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return value
+        value = parsed
+    if is_blob_ref(value):
+        return hydrate_if_blob_ref(value)
+    return _legacy_resolve_json_value(value, root=root)
+
+
 async def _replace_record(
     session: AsyncSession,
     request_id: str,
@@ -457,19 +475,11 @@ async def _replace_record(
         if existing.content_sha256 != digest:
             raise ConformationalPersistenceError("record identity conflicts with previously ingested bytes")
         return
-    artifact_reference = await publish_json_payload(
-        session,
-        owner_kind="conformational_mapping_record",
-        owner_id=f"{request_id}:{record_type}:{record_key}",
-        role="payload",
-        schema_id=f"bms.cm.{record_type}.v1",
-        payload=payload,
-        source_sha256=digest,
-    )
+    stored_payload = _encode_cm_record_payload(payload)
     session.add(
         ConformationalMappingRecord(
             id=str(uuid.uuid4()), request_id=request_id, record_type=record_type,
-            record_key=record_key, content_sha256=digest, payload_json=artifact_reference,
+            record_key=record_key, content_sha256=digest, payload_json=stored_payload,
         )
     )
 
@@ -537,15 +547,7 @@ async def persist_bioemu2_mds_record(
                 )
             )
             await session.flush()
-            artifact_ref = await publish_json_payload(
-                session,
-                owner_kind="conformational_mapping_record",
-                owner_id=f"{request_id}:bioemu2_mds:{record_key}:{digest[:16]}",
-                role="payload",
-                schema_id="bms.cm.bioemu2_mds.v1",
-                payload=payload,
-                source_sha256=digest,
-            )
+            stored_payload = _encode_cm_record_payload(payload)
             session.add(
                 ConformationalMappingRecord(
                     id=str(uuid.uuid4()),
@@ -553,7 +555,7 @@ async def persist_bioemu2_mds_record(
                     record_type="bioemu2_mds",
                     record_key=record_key,
                     content_sha256=digest,
-                    payload_json=artifact_ref,
+                    payload_json=stored_payload,
                 )
             )
             await session.flush()
@@ -596,15 +598,7 @@ async def persist_bioemu2_convergence_record(
                 )
             )
             await session.flush()
-            artifact_ref = await publish_json_payload(
-                session,
-                owner_kind="conformational_mapping_record",
-                owner_id=f"{request_id}:bioemu2_convergence:{record_key}:{digest[:16]}",
-                role="payload",
-                schema_id="bms.cm.bioemu2_convergence.v1",
-                payload=payload,
-                source_sha256=digest,
-            )
+            stored_payload = _encode_cm_record_payload(payload)
             session.add(
                 ConformationalMappingRecord(
                     id=str(uuid.uuid4()),
@@ -612,7 +606,7 @@ async def persist_bioemu2_convergence_record(
                     record_type="bioemu2_convergence",
                     record_key=record_key,
                     content_sha256=digest,
-                    payload_json=artifact_ref,
+                    payload_json=stored_payload,
                 )
             )
             await session.flush()
@@ -646,15 +640,7 @@ async def supersede_cm_analysis_bundle(
     ):
         record_key = str(payload.get("analysis_id") or "0")
         digest = canonical_sha256(payload)
-        artifact_ref = await publish_json_payload(
-            session,
-            owner_kind="conformational_mapping_record",
-            owner_id=f"{request_id}:{record_type}:{record_key}:{digest[:16]}",
-            role="payload",
-            schema_id=f"bms.cm.{record_type}.v1",
-            payload=payload,
-            source_sha256=digest,
-        )
+        stored_payload = _encode_cm_record_payload(payload)
         session.add(
             ConformationalMappingRecord(
                 id=str(uuid.uuid4()),
@@ -662,7 +648,7 @@ async def supersede_cm_analysis_bundle(
                 record_type=record_type,
                 record_key=record_key,
                 content_sha256=digest,
-                payload_json=artifact_ref,
+                payload_json=stored_payload,
             )
         )
     await session.flush()

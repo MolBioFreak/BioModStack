@@ -407,7 +407,7 @@ def _strict_aligned_error_fields(
 
     artifact_path, artifact_format, artifact_key = detected
     fields: Dict[str, Any] = {
-        "aligned_error_path": str(artifact_path),
+        "aligned_error_path": _portable_design_path(artifact_path),
         "aligned_error_format": artifact_format,
         "aligned_error_key": artifact_key,
     }
@@ -1545,7 +1545,7 @@ async def _resolve_parent_design_lineage(
             result = await session.execute(
                 select(Design).options(
                     load_only(*_SOURCE_LINEAGE_LOAD_ONLY_COLUMNS)
-                ).where(Design.pdb_path == source_pdb_path,
+                ).where(Design.pdb_path.in_(list({source_pdb_path, _portable_design_path(source_pdb_path) or source_pdb_path})),
                         Design.job_id == source_stage_job_id)
             )
             matches = result.scalars().all()
@@ -1967,8 +1967,12 @@ async def ingest_esmfold2_results(
 
         design_fields = {
             "producer_model_id": "esmfold2",
-            "pdb_path": str(structure_path),
-            "json_path": str(metrics_path) if metrics_path else (str(manifest_path) if manifest_path.exists() else None),
+            "pdb_path": str(structure_path) if strict else _portable_design_path(structure_path),
+            "json_path": (
+                (str(metrics_path) if metrics_path else (str(manifest_path) if manifest_path.exists() else None))
+                if strict
+                else (_portable_design_path(metrics_path) if metrics_path else (_portable_design_path(manifest_path) if manifest_path.exists() else None))
+            ),
             "stage_family": "esmfold2",
             "stage_mode": job_context.get("stage_mode") or "predict",
             "artifact_group": "esmfold2",
@@ -2010,6 +2014,7 @@ async def ingest_esmfold2_results(
             persisted_job.provenance = {**persisted_job.provenance,
                 "core_protein_execution_settings": receipt["execution_settings"]}
     if created > 0 and commit:
+        await _finalize_ingested_designs(session, job_id, job=persisted_job, output_path=output_path)
         await session.commit()
         print(f"[Ingester] Ingested {created} ESMFold2 designs for job {job_id}")
     return created
@@ -2503,7 +2508,13 @@ async def _validate_protein_design_primary_rows(
     if {str(row.id) for row in rows} != set(metadata):
         raise CanonicalPublicationError("canonical primary Design candidate set conflicts with publication")
     for row in rows:
-        if row.pdb_path != physical_paths[str(row.id)]:
+        expected_pdb_path = physical_paths[str(row.id)]
+        row_resolved = _resolve_design_path(row.pdb_path)
+        expected_resolved = _resolve_design_path(expected_pdb_path)
+        if (
+            row.pdb_path != expected_pdb_path
+            and (row_resolved is None or expected_resolved is None or row_resolved.resolve() != expected_resolved.resolve())
+        ):
             raise CanonicalPublicationError("canonical primary Design source path conflicts with publication")
         _assert_protein_design_metadata_replay(row, metadata[str(row.id)])
     session.info.setdefault("protein_design_primary_prevalidated", set()).add(job_id)
@@ -2583,8 +2594,11 @@ async def _ingest_protenix_primary_publications(
     rows_by_path: dict[Path, list[Design]] = {}
     for row in rows:
         if row.pdb_path:
-            path = Path(row.pdb_path)
-            rows_by_path.setdefault((path if path.is_absolute() else output_root / path).resolve(), []).append(row)
+            resolved_row_path = _resolve_design_path(row.pdb_path)
+            if resolved_row_path is None or not resolved_row_path.exists():
+                raw_p = Path(row.pdb_path)
+                resolved_row_path = raw_p if raw_p.is_absolute() else output_root / raw_p
+            rows_by_path.setdefault(resolved_row_path.resolve(), []).append(row)
     prepared: dict[str, tuple[Design, dict[str, Any], dict[str, Any]]] = {}
     inventory = []
     seen_keys: set[str] = set()
@@ -2625,7 +2639,8 @@ async def _ingest_protenix_primary_publications(
             design = matches[0]
             if design.name in prepared:
                 raise RuntimeError("Protenix primary Design identity is duplicated")
-            metrics, _ = artifact(design.json_path)
+            metrics_resolved = _resolve_design_path(design.json_path)
+            metrics, _ = artifact(str(metrics_resolved) if metrics_resolved is not None else design.json_path)
             artifacts = {"structure": structure, "metrics": metrics}
             provenance = design.provenance if isinstance(design.provenance, dict) else {}
             prior = provenance.get("native_producer")
@@ -2850,8 +2865,11 @@ async def _ingest_opendde_primary_publications(
     rows_by_path: dict[Path, list[Design]] = {}
     for row in rows:
         if row.pdb_path:
-            path = Path(row.pdb_path)
-            rows_by_path.setdefault((path if path.is_absolute() else output_root / path).resolve(), []).append(row)
+            resolved_row_path = _resolve_design_path(row.pdb_path)
+            if resolved_row_path is None or not resolved_row_path.exists():
+                raw_p = Path(row.pdb_path)
+                resolved_row_path = raw_p if raw_p.is_absolute() else output_root / raw_p
+            rows_by_path.setdefault(resolved_row_path.resolve(), []).append(row)
     prepared: dict[str, tuple[Design, dict[str, Any], dict[str, Any], Optional[tuple[dict[str, Any], Path]]]] = {}
     inventory = []
     seen_keys: set[str] = set()
@@ -2892,7 +2910,8 @@ async def _ingest_opendde_primary_publications(
             design = matches[0]
             if design.name in prepared:
                 raise RuntimeError("OpenDDE primary Design identity is duplicated")
-            metrics, _ = artifact(design.json_path)
+            metrics_resolved = _resolve_design_path(design.json_path)
+            metrics, _ = artifact(str(metrics_resolved) if metrics_resolved is not None else design.json_path)
             artifacts = {"structure": structure, "metrics": metrics}
             provenance = design.provenance if isinstance(design.provenance, dict) else {}
             prior = provenance.get("native_producer")
@@ -3293,7 +3312,7 @@ async def _ingest_public_sequence_results(job: Job, output_path: Path, session: 
         }
         design = Design(
             id=str(uuid.uuid5(uuid.NAMESPACE_URL, f'bms:sequence-design:{job.id}:{name}')),
-            job_id=job.id, name=name, pdb_path=str(structure), json_path=str(metrics),
+            job_id=job.id, name=name, pdb_path=_portable_design_path(structure), json_path=_portable_design_path(metrics),
             stage_family=job.model_id, stage_mode=job.mode, producer_model_id=job.model_id, **fields,
             provenance=provenance, confidence_metrics={job.model_id: native_metrics},
             mpnn_score=safe_float(native_metrics.get('score')) if job.model_id == 'proteinmpnn' else None,
@@ -3320,6 +3339,162 @@ def _resolve_ingester_output_dir(output_dir: str) -> Path:
             return candidate
         return resolved
     return resolved if resolved is not None else (get_data_root() / output_dir)
+
+
+def _portable_design_path(raw: Any) -> Optional[str]:
+    if not raw:
+        return None
+    from services.storage_paths import to_relative_storage_path
+    try:
+        return to_relative_storage_path(raw)
+    except ValueError:
+        return str(raw)
+
+
+def _resolve_design_path(raw: Any) -> Optional[Path]:
+    if not raw:
+        return None
+    from services.storage_paths import resolve_storage_path
+    try:
+        return resolve_storage_path(raw)
+    except ValueError:
+        return Path(str(raw))
+
+
+def _is_under_active_data_root(path: Optional[Path]) -> bool:
+    if os.getenv("BMS_DATA_DIR", "").strip():
+        return True
+    if path is None:
+        return False
+    try:
+        return path.resolve().is_relative_to(get_data_root().resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _save_ingested_heavy_arrays(
+    job_id: str,
+    entries: Dict[str, Dict[str, Any]],
+    *,
+    output_path: Optional[Path] = None,
+) -> Optional[Path]:
+    if not entries:
+        return None
+    from services.metric_extractors import heavy_arrays
+
+    if _is_under_active_data_root(output_path):
+        return heavy_arrays.save_job_design_arrays(str(job_id), entries, merge=True)
+    if output_path is not None and output_path.is_dir():
+        target = output_path / heavy_arrays.SIDECAR_FILENAME
+        existing_payload = heavy_arrays._read_gzip_json(target) or {}
+        existing_designs = (
+            dict(existing_payload.get("designs"))
+            if isinstance(existing_payload.get("designs"), dict)
+            else {}
+        )
+        for design_id, fields in entries.items():
+            bucket = existing_designs.setdefault(str(design_id), {})
+            for k, v in fields.items():
+                if v is not None:
+                    bucket[str(k)] = v
+        payload = {
+            "schema_version": heavy_arrays.SIDECAR_SCHEMA_VERSION,
+            "job_id": str(job_id),
+            "designs": existing_designs,
+        }
+        return heavy_arrays._atomic_write_gzip_json(target, payload)
+    return None
+
+
+async def _finalize_ingested_designs(
+    session: AsyncSession,
+    job_id: str,
+    *,
+    job: Optional[Job] = None,
+    output_path: Optional[Path] = None,
+    sync_metrics: bool = True,
+) -> None:
+    """Offload residue_plddt to heavy_arrays sidecar and sync unified metrics to DB."""
+    from services.design_metrics import (
+        extract_and_apply_design_metrics,
+        sync_design_metrics_to_db,
+        sync_job_metrics_to_db,
+    )
+    from services.metric_extractors import heavy_arrays
+
+    await session.flush()
+    if job is None:
+        job = await session.get(Job, job_id)
+    designs = list(
+        (
+            await session.execute(
+                select(Design).where(
+                    Design.job_id == job_id,
+                    Design.source_stage.is_(None),
+                )
+            )
+        ).scalars()
+    )
+
+    # 1. Offload per-residue residue_plddt (and heavy arrays) to per-job compressed sidecar
+    sidecar_entries: Dict[str, Dict[str, Any]] = {}
+    designs_to_clear_plddt: List[Design] = []
+    for design in designs:
+        entry: Dict[str, Any] = {}
+        raw_plddt = getattr(design, "residue_plddt", None)
+        if isinstance(raw_plddt, (list, tuple)) and len(raw_plddt) > 0:
+            normalized = heavy_arrays._normalize_plddt_sequence(raw_plddt)
+            if normalized:
+                entry["residue_plddt"] = normalized
+                designs_to_clear_plddt.append(design)
+        cm = design.confidence_metrics if isinstance(design.confidence_metrics, dict) else None
+        if cm is not None:
+            if isinstance(cm.get("interface_residues"), dict) and cm["interface_residues"]:
+                entry["interface_residues"] = dict(cm["interface_residues"])
+            pb = cm.get("proteinbase")
+            if isinstance(pb, dict) and isinstance(pb.get("raw_evaluations"), list) and pb["raw_evaluations"]:
+                entry["proteinbase_raw_evaluations"] = list(pb["raw_evaluations"])
+        if entry:
+            sidecar_entries[str(design.id)] = entry
+
+    if sidecar_entries:
+        saved_path = _save_ingested_heavy_arrays(job_id, sidecar_entries, output_path=output_path)
+        if saved_path is not None:
+            for design in designs_to_clear_plddt:
+                design.residue_plddt = None
+
+    if not sync_metrics:
+        return
+
+    # 2. Extract and apply universal Design scalar columns + sync normalized design_metrics rows
+    is_strict_contract_v1 = False
+    if job is not None:
+        try:
+            from services.core_protein_scientific_contract import revision_for_job
+            is_strict_contract_v1 = revision_for_job(job) == 1
+        except Exception:
+            is_strict_contract_v1 = False
+
+    model_id = str(getattr(job, "model_id", None) or "").strip().lower()
+    preserve_strict_null_scalars = is_strict_contract_v1 and model_id in {
+        "esmfold2",
+        "boltzgen",
+        "boltzgen_child",
+    }
+
+    for design in designs:
+        if not preserve_strict_null_scalars:
+            extract_and_apply_design_metrics(design, job=job, overwrite=False)
+        await sync_design_metrics_to_db(
+            session,
+            design,
+            job=job,
+            update_design_columns=not preserve_strict_null_scalars,
+            commit=False,
+        )
+
+    if job is not None:
+        await sync_job_metrics_to_db(session, job, designs=designs, commit=False)
 
 
 async def _publish_primary_results(
@@ -3351,6 +3526,13 @@ async def _publish_primary_results(
     if is_opendde_job and job is not None:
         output_path = _resolve_ingester_output_dir(output_dir)
         await _ingest_opendde_primary_publications(job, output_path, session)
+    resolved_output_path = _resolve_ingester_output_dir(output_dir)
+    await _finalize_ingested_designs(
+        session,
+        job_id,
+        job=job,
+        output_path=resolved_output_path,
+    )
     await session.flush()
     if closeout is not None and job is not None:
         job.provenance = {**(job.provenance or {}),
@@ -3841,8 +4023,8 @@ async def _ingest_job_results(
                         producer_model_id=_fampnn_producer_identity(fam_payload, structure_path),
                         job_id=job_id,
                         name=design_name,
-                        pdb_path=str(structure_path) if structure_path else None,
-                        json_path=str(fam_json_path) if fam_json_path and fam_json_path.exists() else None,
+                        pdb_path=_portable_design_path(structure_path) if structure_path else None,
+                        json_path=_portable_design_path(fam_json_path) if fam_json_path and fam_json_path.exists() else None,
                         
                         # Backbone grouping
                         backbone_id=parse_backbone_id(design_name),
@@ -4260,9 +4442,9 @@ def _verify_maturation_comparison_binding(design: "Design", job: "Job", score_da
             raise ValueError("maturation comparison evidence missing for full-domain metrics")
         return
     try:
-        candidate_path = Path(design.pdb_path)
+        candidate_path = _resolve_design_path(design.pdb_path) or Path(design.pdb_path)
         candidate = candidate_path.read_bytes()
-        reference = Path(design.source_pdb_path).read_bytes()
+        reference = (_resolve_design_path(design.source_pdb_path) or Path(design.source_pdb_path)).read_bytes()
         request_bytes = Path(str(candidate_path) + ".comparison.json").read_bytes()
         request = canonical_json_loads(request_bytes)
     except (OSError, TypeError, ValueError) as exc:
@@ -4365,7 +4547,7 @@ def _inherit_source_design_metrics(
     same_structure = False
     if source_design is not None and structure_path and getattr(source_design, "pdb_path", None):
         try:
-            same_structure = file_sha256(structure_path) == file_sha256(Path(source_design.pdb_path))
+            same_structure = file_sha256(structure_path) == file_sha256(_resolve_design_path(source_design.pdb_path) or Path(source_design.pdb_path))
         except OSError:
             pass
     # Lineage is not fresh evidence for modified coordinates or sequence. Keep
@@ -4469,7 +4651,7 @@ def _persist_ppiflow_rank_evidence(
         raise ValueError("invalid maturation score document")
     source_hash = hashlib.sha256(score_snapshot).hexdigest()
     try:
-        structure_hash = hashlib.sha256(Path(design.pdb_path).read_bytes()).hexdigest()
+        structure_hash = hashlib.sha256((_resolve_design_path(design.pdb_path) or Path(design.pdb_path)).read_bytes()).hexdigest()
     except (OSError, TypeError):
         structure_hash = None
     binding = {"candidate_id": design.name, "document_id": "primary",
@@ -4701,7 +4883,7 @@ async def ingest_maturation_data(
         if epitope_residues and design.id not in geometry_applied_design_ids:
             try:
                 geometry_metrics = compute_contact_geometry_metrics(
-                    pdb_path=Path(design.pdb_path),
+                    pdb_path=_resolve_design_path(design.pdb_path) or Path(design.pdb_path),
                     epitope_residues=epitope_residues,
                     antibody_chain=design.detected_antibody_chains or antibody_chain_hint,
                     target_chain=design.detected_target_chain or target_chain_hint,
@@ -4714,12 +4896,13 @@ async def ingest_maturation_data(
                 print(f"[Ingester] Failed PPIFlow contact-geometry scoring for {design.name}: {exc}")
             geometry_applied_design_ids.add(design.id)
 
-        fam_json_path = _find_fampnn_sidecar_path(Path(design.pdb_path), output_path)
+        resolved_mat_pdb = _resolve_design_path(design.pdb_path) or Path(design.pdb_path)
+        fam_json_path = _find_fampnn_sidecar_path(resolved_mat_pdb, output_path)
         fam_payload = _load_json_payload(fam_json_path)
-        fam_metrics = _extract_fampnn_metrics(fam_payload, Path(design.pdb_path))
+        fam_metrics = _extract_fampnn_metrics(fam_payload, resolved_mat_pdb)
         fampnn_record = _build_fampnn_payload(fam_payload, fam_metrics)
         if fam_json_path and not design.json_path:
-            design.json_path = str(fam_json_path)
+            design.json_path = _portable_design_path(fam_json_path)
         if fam_metrics.get("avg_psce") is not None:
             design.fampnn_psce = fam_metrics["avg_psce"]
         if fam_metrics.get("binder_length") is not None:
@@ -4746,7 +4929,7 @@ async def ingest_maturation_data(
             else None
         )
         structure_cdr_lengths = _coalesce_cdr_lengths(
-            _parse_hlt_cdr_lengths(Path(design.pdb_path) if design.pdb_path else None),
+            _parse_hlt_cdr_lengths(_resolve_design_path(design.pdb_path) if design.pdb_path else None),
             _parse_source_cdr_lengths(
                 provenance_ppiflow.get("source_pdb_path") if isinstance(provenance_ppiflow, dict) else None
             ),
@@ -4967,8 +5150,8 @@ async def ingest_published_maturation_structures(
             id=str(uuid.uuid4()),
             job_id=job_id,
             name=design_name,
-            pdb_path=str(structure_path),
-            json_path=str(fam_json_path) if fam_json_path else None,
+            pdb_path=_portable_design_path(structure_path),
+            json_path=_portable_design_path(fam_json_path) if fam_json_path else None,
             backbone_id=parse_backbone_id(design_name),
             **_design_lineage_fields(job_context, lineage),
             producer_model_id="ppiflow",
@@ -5000,6 +5183,7 @@ async def ingest_published_maturation_structures(
         created += 1
 
     if created > 0 and commit:
+        await _finalize_ingested_designs(session, job_id, job=current_job, output_path=output_path)
         await session.commit()
         print(f"[Ingester] Backfilled {created} published maturation structures for job {job_id}")
 
@@ -5126,8 +5310,8 @@ async def ingest_collected_ppiflow_structures(
             id=str(uuid.uuid4()),
             job_id=job_id,
             name=design_name,
-            pdb_path=str(structure_path),
-            json_path=str(fam_json_path) if fam_json_path and fam_json_path.exists() else None,
+            pdb_path=_portable_design_path(structure_path),
+            json_path=_portable_design_path(fam_json_path) if fam_json_path and fam_json_path.exists() else None,
             backbone_id=parse_backbone_id(design_name),
             **_design_lineage_fields(
                 job_context,
@@ -5166,6 +5350,7 @@ async def ingest_collected_ppiflow_structures(
         created += 1
 
     if created > 0 and commit:
+        await _finalize_ingested_designs(session, job_id, job=current_job, output_path=output_path)
         await session.commit()
         print(f"[Ingester] Backfilled {created} collected PPIFlow structures for job {job_id}")
 
@@ -5287,7 +5472,7 @@ async def ingest_loose_files(
             fields["artifact_schema_version"] = 1 if fields["artifact_class"] else None
             design = Design(
                 id=str(uuid.uuid4()), job_id=job_id, name=structure_path.stem,
-                pdb_path=str(structure_path), json_path=str(json_path),
+                pdb_path=_portable_design_path(structure_path), json_path=_portable_design_path(json_path),
                 producer_model_id=producer,
                 stage_family=producer or current_model_id,
                 stage_mode=payload.get("stage_mode") or current_mode,
@@ -5311,6 +5496,7 @@ async def ingest_loose_files(
             existing_documents.add(str(structure_path.resolve()))
             created += 1
         if created and commit:
+            await _finalize_ingested_designs(session, job_id, job=current_job, output_path=output_path)
             await session.commit()
         return created
 
@@ -5615,8 +5801,8 @@ async def ingest_loose_files(
                     id=str(uuid.uuid4()),
                     job_id=job_id,
                     name=design_name,
-                    pdb_path=str(structure_path),
-                    json_path=str(json_file) if json_file else (str(fam_json_path) if fam_json_path.exists() else None),
+                    pdb_path=_portable_design_path(structure_path),
+                    json_path=_portable_design_path(json_file) if json_file else (_portable_design_path(fam_json_path) if fam_json_path.exists() else None),
                     producer_model_id="boltz_cp_experimental" if is_fold_cp else "boltz2",
                     
                     # Backbone grouping
@@ -5890,8 +6076,8 @@ async def ingest_loose_files(
                     id=str(uuid.uuid4()),
                     job_id=job_id,
                     name=design_name,
-                    pdb_path=str(structure_path),
-                    json_path=str(json_file),
+                    pdb_path=_portable_design_path(structure_path),
+                    json_path=_portable_design_path(json_file),
 
                     backbone_id=parse_backbone_id(design_name),
                     **_design_lineage_fields(
@@ -5968,7 +6154,7 @@ async def ingest_loose_files(
         else:
             structure_paths = []
             existing_documents = {
-                str(Path(path).resolve()) for path in (await session.scalars(
+                str((_resolve_design_path(path) or Path(path)).resolve()) for path in (await session.scalars(
                     select(Design.pdb_path).where(Design.job_id == job_id,
                                                   Design.source_stage.is_(None))
                 )).all() if path
@@ -6098,8 +6284,8 @@ async def ingest_loose_files(
                     id=str(uuid.uuid4()),
                     job_id=job_id,
                     name=design_name,
-                    pdb_path=str(structure_path),
-                    json_path=str(fam_json_path) if fam_json_path and fam_json_path.exists() else None,
+                    pdb_path=_portable_design_path(structure_path),
+                    json_path=_portable_design_path(fam_json_path) if fam_json_path and fam_json_path.exists() else None,
                     
                     backbone_id=parse_backbone_id(design_name),
                     **_design_lineage_fields(
@@ -6160,6 +6346,7 @@ async def ingest_loose_files(
 
     if (designs_created > 0 or designs_enriched > 0) and commit:
         try:
+            await _finalize_ingested_designs(session, job_id, job=current_job, output_path=output_path)
             await session.commit()
             print(f"[Ingester] Ingested {designs_created} designs from loose files for job {job_id}")
         except Exception as e:

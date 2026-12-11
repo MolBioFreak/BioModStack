@@ -13,7 +13,10 @@ import logging
 import uuid
 
 from fastapi import BackgroundTasks, HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import Boolean, select, update
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.visitors import InternalTraversal
 
 from database import Design, Job
 from schemas import BinderRoundRequest, BinderRoundStepReference, JobCreate, SequenceDesignRequest
@@ -661,24 +664,68 @@ async def reconcile_selected(session, experiments, root_id, round_id, *, retry=F
     return (await read_selected(session, root, round_id=round_id))[0]
 
 
+class _JsonBoolTrue(ColumnElement[bool]):
+    """Portable JSON boolean == true predicate preserving SQLite partial-index match."""
+
+    type = Boolean()
+    inherit_cache = True
+    _traverse_internals = [("expr", InternalTraversal.dp_clauseelement)]
+
+    def __init__(self, expr: ColumnElement[Any]) -> None:
+        self.expr = expr
+
+
+@compiles(_JsonBoolTrue)
+@compiles(_JsonBoolTrue, "sqlite")
+def _compile_json_bool_true_sqlite(element: _JsonBoolTrue, compiler, **kw) -> str:
+    return f"{compiler.process(element.expr, **kw)} = 1"
+
+
+@compiles(_JsonBoolTrue, "postgresql")
+def _compile_json_bool_true_postgresql(element: _JsonBoolTrue, compiler, **kw) -> str:
+    return f"({compiler.process(element.expr, **kw)} IN ('true', '1'))"
+
+
+def binder_recovery_roots_query():
+    from sqlalchemy import func, literal_column, or_
+    from db_dialect import json_text
+
+    return select(Job.id).where(
+        Job.status == literal_column("'completed'"),
+        or_(
+            _JsonBoolTrue(json_text(Job.provenance, "binder_round_request", "enabled")),
+            _JsonBoolTrue(json_text(Job.provenance, "sequence_design_request", "enabled")),
+        ),
+        func.coalesce(json_text(Job.provenance, PROGRESS, "state"), "pending").not_in(
+            ["completed", "completed_with_errors", "cancelled", "generation_only"]
+        ),
+    )
+
+
+def binder_recovery_predictions_query():
+    from sqlalchemy import literal_column
+    from db_dialect import json_text
+
+    return select(Job.id).where(
+        Job.status == literal_column("'completed'"),
+        json_text(Job.provenance, "binder_round_step", "stage") == literal_column("'prediction'"),
+    )
+
+
+def binder_recovery_selected_query():
+    from db_dialect import json_text
+
+    return select(Job.id, Job.provenance).where(
+        json_text(Job.provenance, "binder_round_progress", "selected_rounds").is_not(None)
+    )
+
+
 async def recover_rounds(session_factory, experiment_session_factory):
     """Existing scheduler recovery, including remote-return completion."""
-    from sqlalchemy import func, literal_column, or_
     from services.analysis_autorun import recently_settled, schedule_viewer_minimum_analyses_for_job
     async with session_factory() as session:
-        roots = list(await session.scalars(select(Job.id).where(
-            Job.status == literal_column("'completed'"),
-            or_(
-                func.json_extract(Job.provenance, literal_column("'$.binder_round_request.enabled'")) == literal_column("1"),
-                func.json_extract(Job.provenance, literal_column("'$.sequence_design_request.enabled'")) == literal_column("1"),
-            ),
-            func.coalesce(func.json_extract(Job.provenance, f'$.{PROGRESS}.state'), 'pending').not_in(
-                ['completed', 'completed_with_errors', 'cancelled', 'generation_only']),
-        )))
-        predictions = list(await session.scalars(select(Job.id).where(
-            Job.status == literal_column("'completed'"),
-            func.json_extract(Job.provenance, literal_column("'$.binder_round_step.stage'")) == literal_column("'prediction'"),
-        )))
+        roots = list(await session.scalars(binder_recovery_roots_query()))
+        predictions = list(await session.scalars(binder_recovery_predictions_query()))
     for child_id in predictions:
         if recently_settled(child_id):
             continue
@@ -687,9 +734,7 @@ async def recover_rounds(session_factory, experiment_session_factory):
         except Exception:
             logger.exception('Binder prediction analysis recovery failed for %s', child_id)
     async with session_factory() as session:
-        selected_rows = (await session.execute(select(Job.id, Job.provenance).where(
-            func.json_extract(Job.provenance, literal_column("'$.binder_round_progress.selected_rounds'")).is_not(None)
-        ))).all()
+        selected_rows = (await session.execute(binder_recovery_selected_query())).all()
         selected = [
             (job_id, r['round_id'])
             for job_id, prov in selected_rows

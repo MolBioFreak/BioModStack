@@ -74,8 +74,14 @@ def _json(raw):
 
 
 def _key(root, path):
-    path = Path(path)
-    return path.relative_to(root).as_posix() if path.is_absolute() else path.as_posix()
+    p = Path(path)
+    if not p.is_absolute():
+        from services.storage_paths import resolve_storage_path
+        try:
+            return resolve_storage_path(p).resolve().relative_to(Path(root).resolve()).as_posix()
+        except ValueError:
+            return p.as_posix()
+    return p.relative_to(root).as_posix()
 
 
 def _checked(root, descriptor):
@@ -111,6 +117,18 @@ def _return_artifacts(job, root):
     return result
 
 
+def _same_storage_path(left: str | None, right: str | None) -> bool:
+    if left == right:
+        return True
+    if not left or not right:
+        return False
+    from services.storage_paths import resolve_storage_path
+    try:
+        return resolve_storage_path(left).resolve() == resolve_storage_path(right).resolve()
+    except (OSError, ValueError):
+        return False
+
+
 def verify_publication(job, design, root, *, confidence=True, scalar_only=False):
     """No DB mutation, inference or retrospective publication of discovered files."""
     if (job.model_id != 'protenix' or revision_for_job(job) != 1
@@ -126,8 +144,8 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False)
     published = job.provenance['core_protein_candidate_publication']['candidates'][design.name]
     required = ('structure', 'metrics') if confidence else ('structure',)
     if (any(artifacts.get(key) != published.get(key) for key in required)
-            or design.pdb_path != artifacts['structure']['path']
-            or (confidence and design.json_path != artifacts['metrics']['path'])):
+            or not _same_storage_path(design.pdb_path, artifacts['structure']['path'])
+            or (confidence and not _same_storage_path(design.json_path, artifacts['metrics']['path']))):
         raise ValueError('foreign persisted native candidate')
     snapshots = {key: _checked(root, artifacts[key])[1] for key in required}
     if artifacts['structure']['sha256'] != native['producer_artifact_sha256']:
