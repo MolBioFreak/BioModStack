@@ -12,6 +12,8 @@ from pathlib import Path
 from services.msa_provider_credentials import (
     PROVIDER_DESCRIPTORS, PROVIDER_IDS, credential_state,
     credential_file as _provider_credential_file,
+    saved_endpoint as _provider_saved_endpoint,
+    saved_endpoint_path as _provider_saved_endpoint_path,
 )
 
 PROVIDERS = PROVIDER_IDS
@@ -20,6 +22,110 @@ NEUROSNAP_FIELDS = frozenset({
     "msa_neurosnap_max_sequences", "msa_neurosnap_force_uppercase",
     "msa_neurosnap_pad_sequences",
 })
+
+
+def _read_saved_colabfold_endpoint() -> str | None:
+    """Read custom saved ColabFold endpoint if configured via msa_provider_credentials."""
+    try:
+        configured = _provider_saved_endpoint("colabfold_api")
+    except (KeyError, ValueError, OSError):
+        configured = None
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
+    try:
+        path = _provider_saved_endpoint_path("colabfold_api")
+        info = path.lstat()
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and not info.st_mode & 0o022 and 1 <= info.st_size <= 4096):
+            value = path.read_text(encoding="ascii").strip()
+            return value or None
+    except (OSError, UnicodeError, KeyError, ValueError):
+        return None
+    return None
+
+
+def resolve_colabfold_endpoint(
+    *,
+    endpoint: str | None = None,
+    params: dict | None = None,
+) -> str:
+    """Resolve and validate the ColabFold-compatible MSA endpoint URL.
+
+    Priority:
+      1. explicit ``endpoint`` argument or ``params['colabfold_api_host']``
+      2. saved custom endpoint for ``colabfold_api``
+      3. ``BMS_COLABFOLD_API_URL`` environment variable
+      4. default ``https://api.colabfold.com``
+    """
+    from biomodstack_msa_api import PUBLIC_COLABFOLD_ENDPOINT, validate_colabfold_endpoint
+
+    candidate: str | None = None
+    if endpoint is not None:
+        if not isinstance(endpoint, str):
+            raise ValueError("ColabFold endpoint must be a string")
+        if endpoint.strip():
+            candidate = endpoint.strip()
+    if candidate is None and isinstance(params, dict):
+        for key in ("colabfold_api_host", "colabfold_endpoint"):
+            raw = params.get(key)
+            if raw is not None:
+                if not isinstance(raw, str):
+                    raise ValueError(f"{key} must be a string")
+                if raw.strip():
+                    candidate = raw.strip()
+                    break
+    if candidate is None:
+        candidate = _read_saved_colabfold_endpoint()
+    if candidate is None:
+        env_val = os.environ.get("BMS_COLABFOLD_API_URL", "").strip()
+        if env_val:
+            candidate = env_val
+    if candidate is None:
+        candidate = PUBLIC_COLABFOLD_ENDPOINT
+    return validate_colabfold_endpoint(candidate)
+
+
+def resolve_provider_endpoint(
+    provider: str,
+    *,
+    endpoint: str | None = None,
+    params: dict | None = None,
+) -> str:
+    """Resolve and validate the target endpoint for any supported MSA provider."""
+    from biomodstack_msa_api import resolve_service_url
+    if provider == "colabfold_api":
+        return resolve_colabfold_endpoint(endpoint=endpoint, params=params)
+    return resolve_service_url(provider, endpoint)
+
+
+def resolve_colabfold_batch_size_option(
+    params: dict | None = None,
+    *,
+    endpoint: str | None = None,
+    batch_size: int | None = None,
+) -> tuple[int, int, int]:
+    """Return (effective, recommended, max_allowed) batch size for ColabFold requests."""
+    from biomodstack_msa_api import resolve_colabfold_batch_size
+
+    resolved_endpoint = resolve_colabfold_endpoint(endpoint=endpoint, params=params)
+    chosen = batch_size
+    if chosen is None and isinstance(params, dict):
+        for key in ("colabfold_batch_size", "colabfold_api_batch_size", "msa_batch_size"):
+            raw = params.get(key)
+            if raw is not None and raw != "":
+                if isinstance(raw, bool):
+                    raise ValueError(f"{key} must be a positive integer")
+                if isinstance(raw, str):
+                    try:
+                        chosen = int(raw.strip())
+                    except ValueError:
+                        raise ValueError(f"{key} must be a positive integer") from None
+                elif isinstance(raw, int):
+                    chosen = raw
+                else:
+                    raise ValueError(f"{key} must be a positive integer")
+                break
+    return resolve_colabfold_batch_size(resolved_endpoint, chosen)
 
 
 def selected_provider(params: dict) -> str:
@@ -153,12 +259,19 @@ def provider_readiness() -> dict:
         errors = list(blockers)
         configured = None
         if provider == "colabfold_api":
-            from biomodstack_msa_controller import validate_controller_config
+            from biomodstack_msa_api import MSAAPIError, is_public_colabfold_endpoint
             try:
-                config = validate_controller_config(controller_config_path())
-                _directory_blockers('ColabFold controller state', Path(config['state_dir']), errors)
-            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
-                errors.append(COLABFOLD_NOT_ENABLED)
+                resolved_cf = resolve_colabfold_endpoint()
+            except (MSAAPIError, ValueError) as exc:
+                resolved_cf = None
+                errors.append(str(exc))
+            if resolved_cf is not None and is_public_colabfold_endpoint(resolved_cf):
+                from biomodstack_msa_controller import validate_controller_config
+                try:
+                    config = validate_controller_config(controller_config_path())
+                    _directory_blockers('ColabFold controller state', Path(config['state_dir']), errors)
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                    errors.append(COLABFOLD_NOT_ENABLED)
         if provider == "neurosnap_api":
             try:
                 configured = _credential_configured()
@@ -205,9 +318,15 @@ def preflight_msa_provider(model_id: str, params: dict) -> None:
     from biomodstack_msa_policy import requires_msa_search
     if not requires_msa_search(model_id, params) and not _cache_only_search(model_id, params):
         return
-    from biomodstack_msa_api import validate_settings
+    from biomodstack_msa_api import MSAAPIError, is_public_colabfold_endpoint, validate_settings
     provider = selected_provider(params)
     validate_settings(provider, provider_settings(params))
+    resolved_endpoint = None
+    if provider == "colabfold_api":
+        try:
+            resolved_endpoint = resolve_colabfold_endpoint(params=params)
+        except MSAAPIError as exc:
+            raise ValueError(str(exc)) from None
     observation = inspect_msa_cache(model_id, params)
     if observation['state'] == 'ready':
         return
@@ -216,6 +335,21 @@ def preflight_msa_provider(model_id: str, params: dict) -> None:
             raise ValueError('MSA provider cache miss for native request roster')
         # Uncompiled input cannot be certified here; launch preparation remains
         # authoritative, but credentials cannot make a cache-only request ready.
+        return
+    if provider == "colabfold_api" and resolved_endpoint is not None and not is_public_colabfold_endpoint(resolved_endpoint):
+        # Custom private ColabFold-compatible MSA endpoint (e.g. GCP MMseqs2-GPU)
+        # does not require the public api.colabfold.com controller toggle, but still
+        # verifies local cache/controller-state directory safety.
+        blockers: list[str] = []
+        try:
+            roots = [('MSA cache', cache_root()), ('MSA controller state', Path(os.environ.get(
+                'BMS_MSA_API_STATE_ROOT', str(Path.home() / '.cache/biomodstack/msa-api-controller'))))]
+            for label, root in roots:
+                _directory_blockers(label, root, blockers)
+        except (OSError, ValueError):
+            blockers.append("MSA cache/controller state configuration is invalid")
+        if blockers:
+            raise ValueError("; ".join(blockers))
         return
     readiness = provider_readiness()["providers"][provider]
     if not readiness["configured"]:
