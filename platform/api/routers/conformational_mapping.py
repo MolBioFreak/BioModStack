@@ -2048,6 +2048,7 @@ async def launch_resampling(
     source_job = await session.get(Job, source_record.job_id)
     if source_job is None or not source_job.output_dir:
         raise HTTPException(status_code=409, detail="canonical source job is missing")
+    from paths import resolve_runtime_data_path
     snapshot_path = resolve_runtime_data_path(source_job.output_dir) / "cm_complex_snapshots_v1.json"
     root: Path | None = None
     root_created = False

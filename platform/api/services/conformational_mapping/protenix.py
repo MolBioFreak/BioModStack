@@ -1060,9 +1060,11 @@ def _protenix_task_to_af3_job(task: Mapping[str, Any], *, seed: int, use_msa: bo
                 unpaired = p.get("unpairedMsa")
                 paired = p.get("pairedMsa")
                 if unpaired is None and p.get("unpairedMsaPath"):
-                    unpaired = _read_a3m_file(Path(p["unpairedMsaPath"]))
+                    from services.storage_paths import resolve_storage_path
+                    unpaired = _read_a3m_file(resolve_storage_path(p["unpairedMsaPath"]))
                 if paired is None and p.get("pairedMsaPath"):
-                    paired = _read_a3m_file(Path(p["pairedMsaPath"]))
+                    from services.storage_paths import resolve_storage_path
+                    paired = _read_a3m_file(resolve_storage_path(p["pairedMsaPath"]))
                 msa_info = p.get("msa") if isinstance(p.get("msa"), Mapping) else {}
                 pre_dir = msa_info.get("precomputed_msa_dir")
                 if isinstance(pre_dir, str) and pre_dir.strip():

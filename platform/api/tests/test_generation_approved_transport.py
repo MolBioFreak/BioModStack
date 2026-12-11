@@ -148,7 +148,7 @@ async def test_approved_prepared_directory_reaches_real_bundle(
     monkeypatch.setattr(bundle, 'verify_approved_native_inputs', observe_verification)
     dispatch = bundle.prepare_remote_bundle(job=job, target=selected_target,
         command=list(invocation.command), native_invocation=invocation)
-    expected_members = job.provenance['execution_plan_approval']['input_identities']
+    expected_members = hydrated_approval['input_identities']
     assert inventory_checks and expected_members
     for member in expected_members:
         # No absent-key skip may conceal a copy/approval identity mismatch.

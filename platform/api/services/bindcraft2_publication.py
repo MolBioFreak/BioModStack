@@ -42,6 +42,17 @@ def _same_bc2_path(left, right) -> bool:
     return same_storage_path(left, right)
 
 
+def hydrated_bc2_publication(job: Job | None) -> dict | None:
+    if job is None:
+        return None
+    raw = (job.provenance or {}).get("bindcraft2_native_publication")
+    if raw is None:
+        return None
+    from services.storage_blobs import hydrate_if_blob_ref
+    val = hydrate_if_blob_ref(raw)
+    return val if isinstance(val, dict) else None
+
+
 def published_campaign_immutable(job: Job) -> bool:
     """Custody hint for action seeding, never an admission/success predicate.
 
@@ -52,7 +63,7 @@ def published_campaign_immutable(job: Job) -> bool:
     Native actions/resume allocate another Job root, and completed Jobs are not
     eligible for the generic in-place resume endpoint.
     """
-    receipt = (job.provenance or {}).get('bindcraft2_native_publication')
+    receipt = hydrated_bc2_publication(job)
     return bool(job.model_id == 'bindcraft2' and job.status == 'completed'
         and not job.awaiting_input and not job.paused and job.output_dir
         # Generic cache resume deliberately reuses a failed ancestor's output
@@ -73,7 +84,7 @@ def native_campaign_root(job: Job, root: Path, campaign_root: Path | None = None
     native project_folder. Old flat publications have no such declaration.
     The publication receipt wins on reopen/replay, including historical jobs.
     """
-    previous = (job.provenance or {}).get("bindcraft2_native_publication")
+    previous = hydrated_bc2_publication(job)
     if campaign_root is None:
         if previous is not None:
             campaign_root = root / previous.get("campaign_root", ".")
@@ -220,7 +231,7 @@ async def _publication_source(job: Job, session, previous: dict | None) -> dict 
     if not source_id:
         return None
     source = await session.get(Job, source_id)
-    publication = (source.provenance or {}).get("bindcraft2_native_publication", {}) if source else {}
+    publication = (hydrated_bc2_publication(source) or {}) if source else {}
     source_root = (source.lineage_root_job_id or publication.get("source", {}).get("lineage_root_job_id") or source.id) if source else job.id
     return {"job_id": source_id,
             "lineage_root_job_id": job.lineage_root_job_id or source_root,
@@ -329,7 +340,7 @@ async def publish_native_results(job: Job, root: Path, session, *, commit: bool 
     publication_root(job, root)
     owned_root = root
     root = native_campaign_root(job, owned_root, campaign_root)
-    previous = (job.provenance or {}).get("bindcraft2_native_publication")
+    previous = hydrated_bc2_publication(job)
     legacy = previous is not None and "inventory_version" not in previous
     observations_only = previous.get("observations_only", False) if previous is not None else observations_only
     observations = {}  # request-local hashes, never a cross-request verification cache
@@ -417,7 +428,7 @@ async def read_published_native_results(job: Job, session) -> tuple[NativePublic
     """Reopen only if every registered artifact still matches the sealed receipt."""
     if job.model_id != "bindcraft2":
         raise PublicationError("not a BC2 job")
-    receipt = (job.provenance or {}).get("bindcraft2_native_publication")
+    receipt = hydrated_bc2_publication(job)
     if not isinstance(receipt, dict) or receipt.get("schema") != _SCHEMA:
         raise PublicationError("BC2 publication missing")
     from paths import resolve_runtime_data_path
@@ -470,7 +481,7 @@ async def read_published_native_results(job: Job, session) -> tuple[NativePublic
 
 async def verify_selected_native_designs(job: Job, session, designs) -> None:
     """Selected custody is independent of unrelated campaign evidence."""
-    receipt = (job.provenance or {}).get("bindcraft2_native_publication")
+    receipt = hydrated_bc2_publication(job)
     if job.model_id != "bindcraft2" or not isinstance(receipt, dict) or receipt.get("schema") != _SCHEMA:
         raise PublicationError("BC2 publication missing")
     from paths import resolve_runtime_data_path

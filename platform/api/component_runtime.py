@@ -507,8 +507,8 @@ class NativeInvocation:
     def materialize_inputs(self, root: Path) -> None:
         target_root = Path(root)
         if not target_root.is_absolute() and '..' not in target_root.parts:
-            from services.storage_paths import resolve_storage_path
-            target_root = resolve_storage_path(target_root)
+            from paths import resolve_runtime_data_path
+            target_root = resolve_runtime_data_path(target_root)
         for item in self.generated_inputs:
             item.materialize(target_root)
 

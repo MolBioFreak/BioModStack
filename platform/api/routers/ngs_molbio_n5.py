@@ -30,7 +30,7 @@ from experiment_models import (
     ExperimentWorkflowPreparation,
     ExperimentWorkflowRun,
 )
-from experiment_services import ExperimentServiceError, IdempotencyConflict, NotFound, RevisionConflict, ValidationFailure
+from experiment_services import ExperimentServiceError, IdempotencyConflict, NotFound, RevisionConflict, ValidationFailure, load_experiment_json
 from molbio_database import get_molbio_session
 from molbio_models import (
     MolecularDocument,
@@ -204,7 +204,7 @@ def _bounded_response(document: dict[str, Any], maximum: int = 256 * 1024) -> di
 
 
 def _member_doc(row: ExperimentDatasetRevisionMember) -> dict[str, Any]:
-    value = json.loads(row.value_json)
+    value = load_experiment_json(row.value_json)
     return {**value, "canonical_member_sha256": row.content_sha256, "size_bytes": row.size_bytes}
 
 
@@ -217,7 +217,7 @@ async def _dataset_domain_kind(
 ) -> str:
     domain = await session.get(ExperimentAggregateHead, domain_id)
     revision = await session.get(ExperimentRevision, domain.current_revision_id if domain else "")
-    payload = json.loads(revision.canonical_payload) if revision else {}
+    payload = load_experiment_json(revision.canonical_payload) if revision else {}
     if payload.get("domain_kind") == "protein_in_silico":
         await require_protein_domain_hierarchy(
             session, project_id=project_id, experiment_id=experiment_id, domain_id=domain_id,
@@ -549,7 +549,7 @@ async def _hub_revision_rows(session: AsyncSession, ids: list[str]) -> dict[str,
 
 def _hub_acknowledgement(row: ExperimentExternalEntityReceipt) -> dict[str, Any]:
     try:
-        value = json.loads(row.acknowledgement_json or "{}")
+        value = load_experiment_json(row.acknowledgement_json) if row.acknowledgement_json else {}
     except (TypeError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
@@ -884,7 +884,7 @@ async def project_hub(
     activity_items = []
     for row in activities:
         try:
-            body = json.loads(row.payload_json)
+            body = load_experiment_json(row.payload_json)
         except (TypeError, ValueError):
             body = {}
         sequence_id = body.get("sequence_id") if isinstance(body, dict) else None
@@ -1079,7 +1079,7 @@ async def edit_project_hub_plasmid_info(
             native,
             global_domain_experiment_id=domain_id,
             global_domain_experiment_revision_id=selected.global_domain_experiment_revision_id,
-            payload=json.loads(selected.canonical_payload),
+            payload=load_experiment_json(selected.canonical_payload),
             members=next_members,
             expected_head_generation=payload.expected_state_head_generation,
             parent_revision_id=selected.id,
@@ -1117,9 +1117,9 @@ async def state_revisions(project_id: str, experiment_id: str, domain_id: str, c
         await require_domain_hierarchy(session, project_id, experiment_id, domain_id)
         scope = f"state-revisions:{project_id}:{domain_id}"
         rows = await _native_rows(native, MolBioNGSDomainStateRevision, domain_id=domain_id, identity="id", cursor=cursor, limit=limit, scope=scope, columns=(
-            MolBioNGSDomainStateRevision.id, MolBioNGSDomainStateRevision.revision_number, MolBioNGSDomainStateRevision.binding_revision_id, MolBioNGSDomainStateRevision.payload_sha256, MolBioNGSDomainStateRevision.membership_graph_sha256, MolBioNGSDomainStateRevision.created_at,
+            MolBioNGSDomainStateRevision.id, MolBioNGSDomainStateRevision.revision_number, MolBioNGSDomainStateRevision.binding_receipt_id, MolBioNGSDomainStateRevision.payload_sha256, MolBioNGSDomainStateRevision.membership_graph_sha256, MolBioNGSDomainStateRevision.created_at,
         ))
-        return _bounded_response({"schema": "bms.ngs-molbio.state-revision-list.v1", **_native_page(rows, scope=scope, limit=limit, identity="id", document=lambda row: {"state_revision_id": row.id, "revision_number": row.revision_number, "binding_revision_id": row.binding_revision_id, "payload_sha256": row.payload_sha256, "membership_graph_sha256": row.membership_graph_sha256, "reopen_uri": f"/molbio-ngs/domain-experiments/{domain_id}?state_revision_id={row.id}", "created_at": row.created_at})})
+        return _bounded_response({"schema": "bms.ngs-molbio.state-revision-list.v1", **_native_page(rows, scope=scope, limit=limit, identity="id", document=lambda row: {"state_revision_id": row.id, "revision_number": row.revision_number, "binding_revision_id": row.binding_receipt_id, "payload_sha256": row.payload_sha256, "membership_graph_sha256": row.membership_graph_sha256, "reopen_uri": f"/molbio-ngs/domain-experiments/{domain_id}?state_revision_id={row.id}", "created_at": row.created_at})})
     except ExperimentServiceError as exc:
         raise _error(exc) from exc
 
@@ -1165,7 +1165,7 @@ async def _receipt_collection(session: AsyncSession, *, project_id: str, domain_
     if anchor:
         statement = statement.where(or_(ExperimentExternalEntityReceipt.created_at < anchor[0], (ExperimentExternalEntityReceipt.created_at == anchor[0]) & (ExperimentExternalEntityReceipt.id < anchor[1])))
     rows = list((await session.scalars(statement)).unique().all())
-    return _native_page(rows, scope=scope, limit=limit, identity="id", document=lambda row: {"receipt_id": row.id, "entity_kind": row.entity_kind, "entity_id": row.entity_id, "native_revision_or_generation": row.generation_or_revision, "content_digest": row.content_digest, "availability": row.availability, "reopen_uri": json.loads(row.acknowledgement_json or "{}").get("reopen_uri"), "created_at": row.created_at})
+    return _native_page(rows, scope=scope, limit=limit, identity="id", document=lambda row: {"receipt_id": row.id, "entity_kind": row.entity_kind, "entity_id": row.entity_id, "native_revision_or_generation": row.generation_or_revision, "content_digest": row.content_digest, "availability": row.availability, "reopen_uri": (load_experiment_json(row.acknowledgement_json) if row.acknowledgement_json else {}).get("reopen_uri"), "created_at": row.created_at})
 
 
 @router.get(D + "/operations")
@@ -1197,7 +1197,7 @@ async def comparisons(project_id: str, experiment_id: str, domain_id: str, curso
         if anchor:
             statement = statement.where(or_(ExperimentDomainAdapterReceipt.created_at < anchor[0], (ExperimentDomainAdapterReceipt.created_at == anchor[0]) & (ExperimentDomainAdapterReceipt.resource_id < anchor[1])))
         rows = list((await session.scalars(statement)).all())
-        return _bounded_response({"schema": "bms.ngs-molbio.comparison-list.v1", **_native_page(rows, scope=scope, limit=limit, identity="resource_id", document=lambda row: {"comparison_receipt_id": row.resource_id, "adapter_id": row.adapter_id, "normalized_request_sha256": row.normalized_request_sha256, "receipt": json.loads(row.receipt_json), "created_at": row.created_at})})
+        return _bounded_response({"schema": "bms.ngs-molbio.comparison-list.v1", **_native_page(rows, scope=scope, limit=limit, identity="resource_id", document=lambda row: {"comparison_receipt_id": row.resource_id, "adapter_id": row.adapter_id, "normalized_request_sha256": row.normalized_request_sha256, "receipt": load_experiment_json(row.receipt_json), "created_at": row.created_at})})
     except ExperimentServiceError as exc:
         raise _error(exc) from exc
 
@@ -1275,7 +1275,7 @@ async def attempt_detail(project_id: str, experiment_id: str, domain_id: str, at
             domain_id=domain_id,
             attempt_id=attempt_id,
         )
-        return _bounded_response({"schema": "bms.run-attempt-detail.v1", "attempt_id": attempt.resource_id, "workflow_run_id": attempt.workflow_run_id, "preparation_id": attempt.preparation_id, "attempt_number": attempt.attempt_number, "canonical_job_id": attempt.scheduler_job_id, "state": attempt.state, "runtime_identity": json.loads(attempt.runtime_identity_json) if attempt.runtime_identity_json else None, "terminal_receipt": json.loads(attempt.terminal_receipt_json) if attempt.terminal_receipt_json else None, "created_at": attempt.created_at})
+        return _bounded_response({"schema": "bms.run-attempt-detail.v1", "attempt_id": attempt.resource_id, "workflow_run_id": attempt.workflow_run_id, "preparation_id": attempt.preparation_id, "attempt_number": attempt.attempt_number, "canonical_job_id": attempt.scheduler_job_id, "state": attempt.state, "runtime_identity": load_experiment_json(attempt.runtime_identity_json) if attempt.runtime_identity_json else None, "terminal_receipt": load_experiment_json(attempt.terminal_receipt_json) if attempt.terminal_receipt_json else None, "created_at": attempt.created_at})
     except ExperimentServiceError as exc:
         raise _error(exc) from exc
 
@@ -1381,7 +1381,7 @@ async def attempt_validation_detail(
                 "validator_version": validation.validator_version,
                 "input_graph_sha256": validation.input_graph_sha256,
                 "outcome": validation.outcome,
-                "receipt": json.loads(validation.receipt_json),
+                "receipt": load_experiment_json(validation.receipt_json),
                 "receipt_sha256": validation.receipt_sha256,
                 "created_at": validation.created_at,
             },
@@ -1420,7 +1420,7 @@ async def audit(project_id: str, experiment_id: str, domain_id: str, cursor: str
         if anchor:
             statement = statement.where(or_(ExperimentAuditEvent.created_at < anchor[0], (ExperimentAuditEvent.created_at == anchor[0]) & (ExperimentAuditEvent.id < anchor[1])))
         rows = list((await session.scalars(statement)).all())
-        return _bounded_response({"schema": "bms.retained-audit-list.v1", **_native_page(rows, scope=scope, limit=limit, identity="id", document=lambda row: {"audit_id": row.id, "resource_id": row.resource_id, "event_type": row.event_type, "generation": row.generation, "payload": json.loads(row.payload_json), "created_at": row.created_at})})
+        return _bounded_response({"schema": "bms.retained-audit-list.v1", **_native_page(rows, scope=scope, limit=limit, identity="id", document=lambda row: {"audit_id": row.id, "resource_id": row.resource_id, "event_type": row.event_type, "generation": row.generation, "payload": load_experiment_json(row.payload_json), "created_at": row.created_at})})
     except ExperimentServiceError as exc:
         raise _error(exc) from exc
 

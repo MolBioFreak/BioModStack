@@ -253,14 +253,19 @@ def materialize_native_action(source_output_dir: Path, output_dir: Path, *, oper
 
 def read_campaign_receipt(output_dir: Path) -> dict:
     """Exact job-owned settings and digest readback, without reparsing result scores."""
-    path = Path(output_dir).resolve() / 'bindcraft2' / 'compilation.json'
+    from paths import resolve_runtime_data_path
+    from services.storage_paths import same_storage_path
+    path = resolve_runtime_data_path(output_dir) / 'bindcraft2' / 'compilation.json'
     if not path.is_relative_to(get_results_dir().resolve()):
         raise ValueError('BC2 output is outside managed results')
     compiled = json.loads(path.read_text())
     if compiled.get('upstream_commit') != PIN or compiled.get('effective_sha256') != hashlib.sha256(_canonical(compiled['effective_settings'])).hexdigest():
         raise ValueError('BC2 persisted effective settings digest differs')
-    if (compiled['native_request'].get('project_folder') != str(path.parent / 'campaign')
-            and compiled.get('placement', {}).get('original_project_folder') != str(path.parent / 'campaign')):
+    expected_campaign = path.parent / 'campaign'
+    proj_folder = compiled['native_request'].get('project_folder')
+    orig_folder = compiled.get('placement', {}).get('original_project_folder')
+    if (not (proj_folder and same_storage_path(proj_folder, expected_campaign))
+            and not (orig_folder and same_storage_path(orig_folder, expected_campaign))):
         raise ValueError('BC2 receipt is not bound to this output')
     return {'upstream_commit': PIN, 'requested_settings': compiled['requested_settings'],
             'effective_settings': compiled['effective_settings'], 'effective_sha256': compiled['effective_sha256'],

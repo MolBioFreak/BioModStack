@@ -528,8 +528,11 @@ def load_proteinbase_raw_evaluations(
     cm = _attr_or_key(design, "confidence_metrics")
     if isinstance(cm, Mapping):
         pb = cm.get("proteinbase")
-        if isinstance(pb, Mapping) and isinstance(pb.get("raw_evaluations"), list):
-            return list(pb["raw_evaluations"])
+        if isinstance(pb, Mapping) and pb.get("raw_evaluations") is not None:
+            from services.storage_blobs import hydrate_if_blob_ref
+            hydrated_evals = hydrate_if_blob_ref(pb.get("raw_evaluations"))
+            if isinstance(hydrated_evals, list):
+                return list(hydrated_evals)
 
     job_id = _attr_or_key(design, "job_id") or _attr_or_key(job, "id")
     design_id = _attr_or_key(design, "id")

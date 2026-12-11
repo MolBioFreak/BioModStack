@@ -4,7 +4,7 @@ Axes retain producer candidate/document identity. ``document`` explicitly maps
 that trusted source to the selected Design/StructureDocumentRef namespace. No
 producer is asked to predict a database Design ID.
 """
-from typing import Literal
+from typing import Optional, Literal
 from pydantic import BaseModel, ConfigDict, model_validator
 
 
@@ -160,8 +160,8 @@ class ScientificAtomMetric(NativeMetricBase):
 class ScientificChainMetric(NativeMetricBase):
     metric: Literal['chain_metrics']
     chain_index_map: list[NativeChain]
-    chains_ptm: dict[str, float]
-    pair_chains_iptm: dict[str, dict[str, float]]
+    chains_ptm: dict[str, Optional[float]]
+    pair_chains_iptm: dict[str, dict[str, Optional[float]]]
     role_assignment: None
     role_reason: Literal['missing_role_assignment']
 
@@ -171,7 +171,7 @@ class ScientificChainMetric(NativeMetricBase):
         if isinstance(v, dict):
             values = list(v.get('chains_ptm', {}).values())
             values += [n for row in v.get('pair_chains_iptm', {}).values() for n in row.values()]
-            if any(type(n) not in (int, float) for n in values):
+            if any(n is not None and type(n) not in (int, float) for n in values):
                 raise ValueError('non-numeric native score')
         return v
 
@@ -183,8 +183,8 @@ class ScientificChainMetric(NativeMetricBase):
                 or names != {r.chain_id for r in self.axis.residues}
                 or set(self.chains_ptm) != keys or set(self.pair_chains_iptm) != keys
                 or any(set(row) != keys for row in self.pair_chains_iptm.values())
-                or any(not 0 <= v <= 1 for v in self.chains_ptm.values())
-                or any(not 0 <= v <= 1 for row in self.pair_chains_iptm.values() for v in row.values())):
+                or any(v is not None and not 0 <= v <= 1 for v in self.chains_ptm.values())
+                or any(v is not None and not 0 <= v <= 1 for row in self.pair_chains_iptm.values() for v in row.values())):
             raise ValueError('invalid native chain metric')
         return self
 

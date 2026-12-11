@@ -296,22 +296,22 @@ async def read_published_generation_page(job, session, *, offset=0, limit=100):
         manifest = hydrate_if_blob_ref(index_prov['native_generation_manifest'])
     else:
         manifest = None
-        storage_file = resolve_storage_path(index.storage_path)
-        if storage_file.is_file():
-            import hashlib
-            from services.bindcraft2_publication import _regular
-            _, raw = _regular(storage_file.parent, storage_file.name)
-            if hashlib.sha256(raw).hexdigest() != index.sha256:
-                raise ValueError('Native publication manifest bytes changed')
-            manifest = (_cad_manifest(storage_file.parent, raw, model)
-                        if model in _CAD_NATIVE_MODELS and contract != 'laproteina_evaluation_v1'
-                        else json.loads(raw))
+        summary = index_prov.get('native_generation_manifest_summary')
+        blob_sha = summary.get('manifest_blob_sha256') if isinstance(summary, dict) else None
+        if isinstance(blob_sha, str) and blob_sha:
+            from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, get_json
+            manifest = get_json(blob_sha, namespace=NATIVE_GENERATION_NAMESPACE)
         if manifest is None:
-            summary = index_prov.get('native_generation_manifest_summary')
-            blob_sha = summary.get('manifest_blob_sha256') if isinstance(summary, dict) else None
-            if isinstance(blob_sha, str) and blob_sha:
-                from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, get_json
-                manifest = get_json(blob_sha, namespace=NATIVE_GENERATION_NAMESPACE)
+            storage_file = resolve_storage_path(index.storage_path)
+            if storage_file.is_file():
+                import hashlib
+                from services.bindcraft2_publication import _regular
+                _, raw = _regular(storage_file.parent, storage_file.name)
+                if hashlib.sha256(raw).hexdigest() != index.sha256:
+                    raise ValueError('Native publication manifest bytes changed')
+                manifest = (_cad_manifest(storage_file.parent, raw, model)
+                            if model in _CAD_NATIVE_MODELS and contract != 'laproteina_evaluation_v1'
+                            else json.loads(raw))
         if not isinstance(manifest, dict) or manifest.get('contract') != contract or manifest.get('model_id') != model:
             raise ValueError('Native publication manifest is invalid')
     records = []

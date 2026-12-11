@@ -2494,6 +2494,13 @@ def prepare_remote_bundle(
         raw_output = resolve_lexical_storage_path(raw_output_str, data_dir=data_root)
     except ValueError as exc:
         raise RemoteBundleError("Remote Job output must remain under BMS-managed storage") from exc
+    if not Path(raw_output_str).expanduser().is_absolute() and not raw_output.exists():
+        results_root = get_results_dir().resolve()
+        rel_parts = Path(raw_output_str).parts
+        if rel_parts and rel_parts[0] == results_root.name:
+            alt_output = resolve_lexical_storage_path(raw_output_str, data_dir=results_root.parent)
+            if alt_output.exists():
+                raw_output = alt_output
     local_output = raw_output.resolve()
     if raw_output.is_symlink() or Path(os.path.abspath(str(raw_output))) != local_output:
         raise RemoteBundleError("Remote Job output path cannot traverse symlinks")

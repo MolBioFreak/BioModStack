@@ -132,6 +132,14 @@ def resolve_runtime_data_path(path: str | Path) -> Path:
         if remapped.exists():
             return remapped
 
+    try:
+        from services.storage_paths import rebase_legacy_path
+        rebased = rebase_legacy_path(str(candidate), data_dir=current_data_root)
+        if rebased is not None and rebased.exists():
+            return rebased
+    except Exception:
+        pass
+
     return candidate
 
 

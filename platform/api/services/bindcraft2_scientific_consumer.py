@@ -85,7 +85,8 @@ async def scalar_projections(designs, job, session):
 async def selected_document(design, session, *, artifact_id=None, target_state=None):
     job = await session.get(Job, design.job_id)
     await verify_selected_native_designs(job, session, [design])
-    receipt = job.provenance['bindcraft2_native_publication']
+    from services.bindcraft2_publication import hydrated_bc2_publication
+    receipt = hydrated_bc2_publication(job) or {}
     binding, primary = _binding(receipt, design)
     if artifact_id is not None or target_state is not None:
         from services.binder_diagnostic_selection import selected_document as resolve_document, CandidateDocument
@@ -97,7 +98,8 @@ async def selected_document(design, session, *, artifact_id=None, target_state=N
         if identity['artifact_sha256'] != primary['sha256']:
             raise ValueError('changed_native_document')
     else:
-        root = native_campaign_root(job, Path(receipt['root']))
+        from paths import resolve_runtime_data_path
+        root = native_campaign_root(job, resolve_runtime_data_path(receipt['root']))
         _, raw = _regular(root, primary['logical_path'].removeprefix('bindcraft2/native/'))
     if hashlib.sha256(raw).hexdigest() != primary['sha256']:
         raise ValueError('changed_native_document')
@@ -142,7 +144,8 @@ def document(design, primary):
 async def scientific_documents(designs, job, session):
     try:
         await verify_selected_native_designs(job, session, designs)
-        receipt = job.provenance['bindcraft2_native_publication']
+        from services.bindcraft2_publication import hydrated_bc2_publication
+        receipt = hydrated_bc2_publication(job) or {}
         return {d.id: document(d, _binding(receipt, d)[1]) for d in designs}
     except ERRORS:
         return {d.id: None for d in designs}

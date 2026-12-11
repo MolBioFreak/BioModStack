@@ -586,7 +586,11 @@ def documents(source, design):
     key = {'ppiflow': 'ppiflow_generation_publication',
            'boltzgen': 'boltzgen_generation_publication'}.get(
                getattr(source, 'model_id', None), 'bindcraft2_native_publication')
-    publication = (getattr(source, 'provenance', None) or {}).get(key) or {}
+    from services.storage_blobs import hydrate_if_blob_ref
+    _raw_pub = (getattr(source, 'provenance', None) or {}).get(key)
+    publication = hydrate_if_blob_ref(_raw_pub) if _raw_pub is not None else {}
+    if not isinstance(publication, dict):
+        publication = {}
     rows = next((row.get('structures', []) for row in publication.get('candidates', [])
                  if row.get('design_id') == design.id), [])
     # Use the existing governed file transport, not viewer-local artifact IDs.
@@ -599,7 +603,8 @@ def documents(source, design):
         if relative is None and str(doc.get('logical_path', '')).startswith('bindcraft2/native/'):
             relative = doc['logical_path'].removeprefix('bindcraft2/native/')
         if publication.get('root') and relative:
-            path = Path(publication['root']) / publication.get('campaign_root', '.') / relative
+            from paths import resolve_runtime_data_path
+            path = resolve_runtime_data_path(publication['root']) / publication.get('campaign_root', '.') / relative
             try:
                 item['download_url'] = '/api/files/download/' + quote(to_allowed_relative(path), safe='/')
             except ValueError:

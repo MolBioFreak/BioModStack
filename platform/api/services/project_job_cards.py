@@ -2709,6 +2709,10 @@ async def _cleanup_unstarted_core_job(
     # Delete child designs/jobs first, then root (only non-retained rows)
     children = [m for m in lineage if str(m.id) != str(job_id)]
     root_members = [m for m in lineage if str(m.id) == str(job_id)]
+    from metric_models import delete_design_metrics_for_job_ids, delete_job_metrics_for_job_ids
+    _all_member_ids = [str(m.id) for m in [*children, *root_members]]
+    await delete_design_metrics_for_job_ids(core_session, _all_member_ids)
+    await delete_job_metrics_for_job_ids(core_session, [mid for mid in _all_member_ids if mid not in retained_ids])
     for member in [*children, *root_members]:
         await core_session.execute(Design.__table__.delete().where(Design.job_id == member.id))
         if str(member.id) not in retained_ids:

@@ -27,7 +27,7 @@ for _p in (str(_REPO_ROOT), str(_API_ROOT)):
 
 from biomodstack_runtime_profile import install_feature_enabled
 from database import Job, async_session, engine as core_engine, init_db
-from db_dialect import run_sqlite_maintenance
+from db_dialect import json_text, run_sqlite_maintenance
 from experiment_database import experiment_engine, experiment_session_factory, init_experiment_db
 from paths import get_data_root
 from readiness import http_readiness
@@ -526,7 +526,7 @@ async def run_launch_context_recovery_once(
                     .where(
                         ExperimentRunGroup.state.in_(("completed", "failed", "cancelled")),
                         ExperimentRunAttempt.state.in_((literal_column("'completed'"), literal_column("'failed'"), literal_column("'cancelled'"))),
-                        func.json_extract(ExperimentRunAttempt.terminal_receipt_json, literal_column("'$.output_evidence'")).is_not(None),
+                        json_text(ExperimentRunAttempt.terminal_receipt_json, "output_evidence").is_not(None),
                         ~exists(
                             select(1).where(
                                 ExperimentLineageEdge.source_resource_id == ExperimentRunAttempt.resource_id,

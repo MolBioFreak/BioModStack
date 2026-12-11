@@ -284,7 +284,7 @@ async def bulk_scalar_projections(designs, owners, session):
             key = (str(job.output_dir), descriptor['path'], descriptor['sha256'])
             if key not in cache:
                 path = Path(descriptor['path'])
-                path = resolve_runtime_data_path(path) if path.is_absolute() else get_data_root() / path
+                path = resolve_runtime_data_path(path)
                 root = resolve_runtime_data_path(job.output_dir)
                 observed, value = scalar_read(root, path.relative_to(root).as_posix())
                 if observed['sha256'] != descriptor['sha256']:
@@ -620,7 +620,7 @@ async def partition_rows(designs, owners, session, projections=None):
         if not native_scalar_owner(owners.get(design.job_id)):
             legacy.append(design)
         else:
-            value = projections[design.id] if projections is not None else await persisted_projection(design, session)
+            value = projections[design.id] if (projections is not None and design.id in projections) else await persisted_projection(design, session)
             grouped.setdefault(value['cohort_key'], []).append((design.id, value))
     return legacy, grouped
 

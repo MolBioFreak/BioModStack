@@ -1569,7 +1569,8 @@ def _extract_proteinbase(design: Any, job: Any, cm: Mapping[str, Any], out: Extr
         if length_aa is not None:
             out.add_core("binder_length", length_aa)
             out.add_design_metric("proteinbase", "length_aa", length_aa, unit="residues")
-        raw_evals = pb.get("raw_evaluations")
+        from services.storage_blobs import hydrate_if_blob_ref
+        raw_evals = hydrate_if_blob_ref(pb.get("raw_evaluations")) if pb.get("raw_evaluations") is not None else None
         if isinstance(raw_evals, list):
             out.add_design_metric("proteinbase", "evaluation_count", len(raw_evals), unit="count")
             for ev in raw_evals:
@@ -1969,7 +1970,9 @@ def extract_job_metrics(job: Any, *, designs: Optional[Sequence[Any]] = None) ->
 
     # BindCraft2 job-level campaign stats & summary.csv
     if model_id == "bindcraft2":
-        pub = prov_map.get("bindcraft2_native_publication")
+        from services.storage_blobs import hydrate_if_blob_ref
+        _raw_bc2_pub = prov_map.get("bindcraft2_native_publication")
+        pub = hydrate_if_blob_ref(_raw_bc2_pub) if _raw_bc2_pub is not None else None
         if isinstance(pub, Mapping) and isinstance(pub.get("arms"), list):
             totals: Dict[str, float] = {}
             for arm in pub["arms"]:
