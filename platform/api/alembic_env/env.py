@@ -17,7 +17,8 @@ for _path in (str(_REPO_ROOT), str(_API_ROOT)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from database import Base  # noqa: E402
+from database import Base
+import metric_models  # noqa: F401  # noqa: E402
 from db_dialect import (  # noqa: E402
     configure_engine_dialect,
     is_sqlite_url,

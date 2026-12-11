@@ -3320,14 +3320,10 @@ async def get_residue_metrics(
         from services.boltz_scientific_consumer import retained_cp_metric
         return retained_cp_metric(design, owner, 'residue_plddt')
 
-<<<<<<< HEAD
-    from services.storage_blobs import hydrate_if_blob_ref
-    plddt_values = hydrate_if_blob_ref(design.residue_plddt)
-    if not plddt_values:
-        raise HTTPException(status_code=404, detail="No per-residue data available for this design")
-=======
     design_unloaded = set(sa_inspect(design).unloaded)
-    plddt_values = None if "residue_plddt" in design_unloaded else design.residue_plddt
+    from services.storage_blobs import hydrate_if_blob_ref
+    raw_plddt = None if "residue_plddt" in design_unloaded else design.residue_plddt
+    plddt_values = hydrate_if_blob_ref(raw_plddt) if raw_plddt is not None else None
     if not plddt_values:
         design_snapshot = {
             "id": design.id,
@@ -3357,7 +3353,6 @@ async def get_residue_metrics(
     if not plddt_values:
         raise HTTPException(status_code=404, detail="No per-residue data available for this design")
     
->>>>>>> repair/lane2-metrics
     residue_numbers = list(range(1, len(plddt_values) + 1))
     
     return ResidueMetrics(

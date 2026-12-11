@@ -2328,6 +2328,12 @@ def _attest_sqlite_startup(db_path: str) -> None:
         _attest_sqlite_migration_40(db_path, connection=connection)
 
 
+try:
+    import metric_models as _metric_models  # noqa: F401 - register DesignMetric/JobMetric on Base.metadata
+except Exception:
+    _metric_models = None
+
+
 async def init_db():
     """Require an already migrated authoritative core database before startup."""
     if engine.dialect.name == "sqlite":
