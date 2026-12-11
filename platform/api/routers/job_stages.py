@@ -233,7 +233,8 @@ def _iter_saved_review_filter_sets(job: Optional[Job]) -> List[SavedReviewFilter
 
 def _anchor_dorado_demux_products(job: Job) -> dict[str, Any]:
     from services.ont_ngs_completion import prepare_dorado_demux_products
-    root = Path(str(job.output_dir or "")).expanduser()
+    from paths import resolve_runtime_data_path
+    root = resolve_runtime_data_path(str(job.output_dir or ""))
     return prepare_dorado_demux_products(job, read_root=root, persisted_root=root.absolute())
 
 

@@ -52,6 +52,11 @@ PROTEIN_STATS_REQUIRED_TOOLS: tuple[str, ...] = (
 _METRIC_ALIASES: dict[str, str] = {
     "ipsae_t2b": "ipsae_target_to_binder",
     "ipsae_b2t": "ipsae_binder_to_target",
+    "min_ipsae": "ipsae_min",
+    "boltz2_min_ipsae": "ipsae_min",
+    "pDockQ": "pdockq",
+    "pDockQ2": "pdockq2",
+    "LIS": "lis",
 }
 
 METRIC_METADATA: dict[str, dict[str, Any]] = {
@@ -122,6 +127,13 @@ METRIC_METADATA: dict[str, dict[str, Any]] = {
             "returns null for monomers, 1x1 matrices, or out-of-bounds indices)."
         ),
     },
+    "ipsae_min": {"label": "ipSAE (min)", "lower_is_better": False, "provenance_note": "Minimum directional ipSAE across interface directions."},
+    "pdockq": {"label": "pDockQ", "lower_is_better": False, "provenance_note": None},
+    "pdockq2": {"label": "pDockQ2", "lower_is_better": False, "provenance_note": None},
+    "lis": {"label": "LIS", "lower_is_better": False, "provenance_note": "Local Interaction Score across predicted interface."},
+    "ranking_score": {"label": "Ranking Score", "lower_is_better": False, "provenance_note": None},
+    "buried_sasa": {"label": "Buried SASA", "lower_is_better": False, "provenance_note": None},
+    "interface_ddg": {"label": "Interface ddG", "lower_is_better": True, "provenance_note": None},
 }
 
 _METRIC_CANDIDATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -164,6 +176,13 @@ _METRIC_CANDIDATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("pair_chains_iptm",),
         ("pair_chains_iptm", "chain_pair_iptm"),
     ),
+    "ipsae_min": (("ipsae_min",), ("ipsae_min", "boltz2_min_ipsae", "min_ipsae")),
+    "pdockq": (("pdockq",), ("pdockq", "boltz2_pdockq", "pDockQ")),
+    "pdockq2": (("pdockq2",), ("pdockq2", "boltz2_pdockq2", "pDockQ2")),
+    "lis": (("lis",), ("lis", "boltz2_lis", "LIS")),
+    "ranking_score": (("ranking_score", "conf_score"), ("ranking_score", "confidence_score")),
+    "buried_sasa": (("buried_sasa",), ("buried_sasa", "dSASA", "dsasa")),
+    "interface_ddg": (("interface_ddg",), ("interface_ddg", "dG_separated", "ddg")),
 }
 
 _SEED_NUM_RE = re.compile(

@@ -1052,7 +1052,7 @@ async def get_cohort_structural_compare_aligned_cif(
     job = (await session.execute(select(Job).where(Job.id == target_jid))).scalar_one_or_none()
 
     raw_path = Path(str(design.pdb_path or "")).expanduser()
-    structure_path = resolve_runtime_data_path(raw_path) if raw_path.is_absolute() else raw_path.resolve()
+    structure_path = resolve_runtime_data_path(raw_path)
     if not structure_path.exists():
         raise HTTPException(status_code=404, detail="Structure file not found on disk")
 
@@ -1256,7 +1256,7 @@ async def get_structural_cross_analysis_aligned_cif(
     job = (await session.execute(select(Job).where(Job.id == target_jid))).scalar_one_or_none()
 
     raw_path = Path(str(design.pdb_path or "")).expanduser()
-    structure_path = resolve_runtime_data_path(raw_path) if raw_path.is_absolute() else raw_path.resolve()
+    structure_path = resolve_runtime_data_path(raw_path)
     if not structure_path.exists():
         raise HTTPException(status_code=404, detail="Structure file not found on disk")
 

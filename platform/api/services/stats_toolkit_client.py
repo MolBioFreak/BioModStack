@@ -130,7 +130,13 @@ def translate_local_parquet_path(local_path: str | Path) -> str | None:
         return None
     candidate = Path(raw_local)
     if not candidate.is_absolute():
-        return None
+        try:
+            from paths import resolve_runtime_data_path
+            candidate = resolve_runtime_data_path(raw_local)
+        except Exception:
+            return None
+        if not candidate.is_absolute():
+            return None
     resolved_target = Path(os.path.realpath(candidate))
 
     mappings: list[tuple[Path, str]] = []

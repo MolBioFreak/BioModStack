@@ -514,7 +514,8 @@ def scalar_records_from_publication(design, job, read):
     from services.core_protein_result_contract import _persisted_candidate_artifacts
     if (job.provenance or {}).get('external_import', {}).get('provider') == 'protenix_native':
         from services.external_imports.protenix import verify_imported_publication
-        selected = verify_imported_publication(job, design, Path(job.output_dir), scalar_only=True)
+        from paths import resolve_runtime_data_path
+        selected = verify_imported_publication(job, design, resolve_runtime_data_path(job.output_dir), scalar_only=True)
         return scalar_records(_json(selected['snapshots']['metrics']),
             dict(selected['block'], artifact_sha256=selected['artifacts']['metrics']['sha256']),
         producer_version=selected.get('producer_version', PINNED_PRODUCER))

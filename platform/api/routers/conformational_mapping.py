@@ -631,8 +631,9 @@ async def register_reusable_run_artifact(
                 "format": _registered_source_format(existing.relative_path),
                 "metadata": existing.metadata_json, "authority_receipt": authority}
     try:
-        root = Path(job.output_dir).resolve(strict=True)
-        path = Path(artifact.storage_path).resolve(strict=True)
+        from paths import resolve_runtime_data_path
+        root = resolve_runtime_data_path(job.output_dir).resolve(strict=True)
+        path = resolve_runtime_data_path(artifact.storage_path).resolve(strict=True)
         relative = path.relative_to(root).as_posix()
     except (OSError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=409, detail="selected completed-run artifact is outside its job authority") from exc
@@ -1984,7 +1985,8 @@ async def prepare_mutagenesis_handoff(
     job = await session.get(Job, source_record.job_id if source_record else "")
     if job is None:
         raise HTTPException(status_code=409, detail="canonical source job is missing")
-    snapshot_path = Path(job.output_dir) / "cm_complex_snapshots_v1.json"
+    from paths import resolve_runtime_data_path
+    snapshot_path = resolve_runtime_data_path(job.output_dir) / "cm_complex_snapshots_v1.json"
     try:
         snapshots = json.loads(snapshot_path.read_text(encoding="utf-8"))
         selected_result = next(

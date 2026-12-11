@@ -1486,7 +1486,7 @@ async def _compute_job_confornets_mds(
     from services.stats_toolkit_client import get_stats_toolkit_client
     if not job.output_dir:
         raise ValueError("ConforNets job has no output directory")
-    out = Path(job.output_dir)
+    out = resolve_runtime_data_path(job.output_dir)
     csv_path = find_confornets_pairwise_rmsd_csv(out, output_path=out)
     if csv_path is None or not csv_path.is_file():
         raise ValueError("ConforNets pairwise RMSD matrix is absent")

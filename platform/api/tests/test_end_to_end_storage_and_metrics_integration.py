@@ -764,3 +764,35 @@ def test_e2e_postgresql_ddl_and_hot_queries_compile_zero_errors() -> None:
         assert "SELECT " in sql, f"{name} did not compile to SELECT: {sql}"
         for token in sqlite_only_tokens:
             assert token not in sql, f"{name} leaked SQLite-only {token} in PG SQL: {sql}"
+
+
+def test_viewer_relative_paths_blob_residue_plddt_and_stats_metrics(tmp_path: Path, monkeypatch) -> None:
+    from paths import resolve_runtime_data_path
+    from routers.designs import _design_to_response
+    from services import protein_advanced_stats as pas
+    from database import Design, Job
+
+    monkeypatch.setenv("BMS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("BMS_DATA", str(tmp_path))
+    cif = tmp_path / "bms_results" / "job_rel" / "sample.cif"
+    cif.parent.mkdir(parents=True, exist_ok=True)
+    cif.write_text("data_test", encoding="utf-8")
+    resolved = resolve_runtime_data_path("bms_results/job_rel/sample.cif")
+    assert resolved == cif.resolve()
+
+    # Blob-ref residue_plddt must NOT trigger DesignResponse ValidationError
+    job = Job(id="j-rel", name="j-rel", model_id="protenix", mode="complex", params={}, output_dir="bms_results/job_rel")
+    des = Design(
+        id="d-rel", job_id="j-rel", name="s0", pdb_path="bms_results/job_rel/sample.cif",
+        plddt_overall=88.5, iptm=0.79, ipsae=0.72, ipsae_min=0.68, pdockq=0.51, lis=0.62, ranking_score=0.84,
+        residue_plddt={"__bms_blob_ref__": True, "sha256": "a" * 64, "summary": {"length": 120}},
+    )
+    resp = _design_to_response(des, job=job)
+    assert resp.residue_plddt is None
+    assert resp.ranking_score == pytest.approx(0.84)
+    assert resp.ipsae_min == pytest.approx(0.68)
+
+    # Centralized protein_advanced_stats exposes all newly promoted universal Design metrics
+    for m in ("ipsae_min", "pdockq", "pdockq2", "lis", "ranking_score", "buried_sasa", "interface_ddg"):
+        assert m in pas.METRIC_METADATA
+        assert m in pas._METRIC_CANDIDATES

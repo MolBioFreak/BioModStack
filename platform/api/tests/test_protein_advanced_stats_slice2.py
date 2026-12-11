@@ -401,7 +401,8 @@ def test_metric_expansion_metadata_aliases_and_pair_iptm_ab() -> None:
         "complex_ipde",
         "pair_iptm_AB",
     }
-    assert set(METRIC_METADATA.keys()) == expected_12
+    expected_universal = expected_12 | {"ipsae_min", "pdockq", "pdockq2", "lis", "ranking_score", "buried_sasa", "interface_ddg"}
+    assert set(METRIC_METADATA.keys()) == expected_universal
     assert is_lower_is_better_metric("complex_ipde") is True
     assert is_lower_is_better_metric("pae") is True
     assert is_lower_is_better_metric("rmsd") is True
@@ -462,14 +463,14 @@ def test_capabilities_includes_new_required_tools_and_metrics_catalog() -> None:
     assert "inference.factorial_anova" in ready.available_tools
     assert ready.missing_tools == []
     catalog_by_key = {entry.metric: entry for entry in ready.metrics_catalog}
-    assert len(catalog_by_key) == 12
+    assert len(catalog_by_key) == 19
     assert catalog_by_key["complex_ipde"].lower_is_better is True
     assert "ipsae_t2b" in catalog_by_key["ipsae_target_to_binder"].aliases
     assert "ipsae_b2t" in catalog_by_key["ipsae_binder_to_target"].aliases
 
     offline = discover_capabilities(SchemaStrictFakeStatsToolkitClient(unavailable_on={"health_ready"}))
     assert offline.stats_toolkit_status == "unavailable"
-    assert len(offline.metrics_catalog) == 12
+    assert len(offline.metrics_catalog) == 19
 
 
 # ---------------------------------------------------------------------------

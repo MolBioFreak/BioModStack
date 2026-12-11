@@ -395,7 +395,7 @@ def normalize_structural_cross_analysis_params(raw: dict[str, Any] | None) -> di
 
 def _resolve_structure_path(path_str: str | None) -> Path:
     raw = Path(str(path_str or "")).expanduser()
-    return resolve_runtime_data_path(raw) if raw.is_absolute() else raw.resolve()
+    return resolve_runtime_data_path(raw)
 
 
 def _residue_one_letter(res_name: str) -> str:

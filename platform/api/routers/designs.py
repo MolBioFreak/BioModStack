@@ -2077,6 +2077,9 @@ def _design_to_response(
                     break
     else:
         data["normalized_metrics"] = None
+    if isinstance(data.get("residue_plddt"), dict):
+        # Externalized Tier-2 blob ref is served lazily via /{design_id}/residue-metrics
+        data["residue_plddt"] = None
     return DesignResponse.model_validate(data)
 
 
