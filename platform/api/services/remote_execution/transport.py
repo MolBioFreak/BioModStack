@@ -19,12 +19,19 @@ import time
 import uuid
 import weakref
 
-from .result_generation import durable_json, transfer_marker, transfer_handoff, launch_generation
+from .result_generation import (
+    begin_transfer,
+    durable_json,
+    end_transfer,
+    launch_generation,
+    transfer_handoff,
+    transfer_marker,
+)
 from .transfer_supervisor import SCHEMA, process_identity
 from dataclasses import dataclass
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
-from typing import AsyncIterator, Sequence
+from typing import AsyncIterator, Awaitable, Callable, Sequence, TypeVar
 
 from paths import get_data_root
 from tools.bms_artifact_cache import REQUEST_CODES as CACHE_REQUEST_CODES
@@ -282,6 +289,253 @@ _AUTH_OR_HOSTKEY_FAILURE_MARKERS = (
     "permission denied",
     "offending key",
 )
+DEFAULT_RESULT_CHUNK_MAX_BYTES = 50 * 1024 * 1024
+DEFAULT_RESULT_CHUNK_MAX_FILES = 80
+DEFAULT_RESULT_RSYNC_MAX_ATTEMPTS = 3
+DEFAULT_RESULT_RSYNC_RETRY_BACKOFF_SECONDS = 1.5
+RSYNC_RESULT_COMPRESS_LEVEL = 1
+RSYNC_RESULT_SKIP_COMPRESS = (
+    "gz/bz2/xz/zst/zip/png/jpg/jpeg/webp/mp4/sif/npz/h5/parquet"
+)
+_RSYNC_TRANSIENT_RETURN_CODES = frozenset({12, 20, 23, 30, 35, 255})
+_NON_RETRYABLE_TRANSFER_STDERR_MARKERS = (
+    *_AUTH_OR_HOSTKEY_FAILURE_MARKERS,
+    "authentication failed",
+    "no supported authentication methods",
+    "too many authentication failures",
+    "no space left on device",
+    "disk quota exceeded",
+    "enospc",
+    "read-only file system",
+    "operation not permitted",
+    "link_stat",
+    "file has vanished",
+    "max-size",
+)
+_TRANSIENT_TRANSPORT_STDERR_MARKERS = (
+    *_STALE_MUX_STDERR_MARKERS,
+    "mux_client_request_session",
+    "could not resolve hostname colab-runtime",
+    "connection unexpectedly closed",
+    "unexpectedly closed",
+    "broken pipe",
+    "connection reset by peer",
+    "connection reset",
+    "connection closed by remote host",
+    "connection closed",
+    "connection timed out",
+    "operation timed out",
+    "io timeout",
+    "timeout in data send/receive",
+    "websocket",
+    "colab_proxy_bridge",
+    "unexpected end of file",
+    "unexpected eof",
+    "error in rsync protocol data stream",
+    "unexplained error (code 255)",
+    "packet_write_wait",
+    "kex_exchange_identification",
+    "network is unreachable",
+    "software caused connection abort",
+)
+_COLAB_CREDENTIAL_REFRESH_MARKERS = (
+    "http 401",
+    "http 403",
+    "http 429",
+    "proxy token",
+    "unauthorized",
+    "forbidden",
+)
+_RSYNC_TEMP_NAME_RE = re.compile(r"^\.(.+)\.[A-Za-z0-9]{6}$", re.DOTALL)
+_ArtifactT = TypeVar("_ArtifactT")
+
+
+def result_chunk_max_bytes() -> int:
+    raw = os.getenv("BMS_REMOTE_RESULT_CHUNK_MAX_BYTES", "").strip()
+    if not raw:
+        return DEFAULT_RESULT_CHUNK_MAX_BYTES
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_RESULT_CHUNK_MAX_BYTES
+    return value if value > 0 else DEFAULT_RESULT_CHUNK_MAX_BYTES
+
+
+def result_chunk_max_files() -> int:
+    raw = os.getenv("BMS_REMOTE_RESULT_CHUNK_MAX_FILES", "").strip()
+    if not raw:
+        return DEFAULT_RESULT_CHUNK_MAX_FILES
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_RESULT_CHUNK_MAX_FILES
+    return value if value > 0 else DEFAULT_RESULT_CHUNK_MAX_FILES
+
+
+def _result_rsync_max_attempts() -> int:
+    raw = os.getenv("BMS_REMOTE_RESULT_RSYNC_MAX_ATTEMPTS", "").strip()
+    if not raw:
+        return DEFAULT_RESULT_RSYNC_MAX_ATTEMPTS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_RESULT_RSYNC_MAX_ATTEMPTS
+    return value if value >= 1 else DEFAULT_RESULT_RSYNC_MAX_ATTEMPTS
+
+
+def _result_rsync_retry_backoff_seconds() -> float:
+    raw = os.getenv("BMS_REMOTE_RESULT_RSYNC_RETRY_BACKOFF_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_RESULT_RSYNC_RETRY_BACKOFF_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_RESULT_RSYNC_RETRY_BACKOFF_SECONDS
+    return max(0.0, value)
+
+
+def partition_artifact_chunks(
+    artifacts: Sequence[_ArtifactT],
+    *,
+    size_getter: Callable[[_ArtifactT], int] | None = None,
+    max_chunk_bytes: int | None = None,
+    max_chunk_files: int | None = None,
+) -> list[list[_ArtifactT]]:
+    """Partition artifacts into deterministic byte- and count-bounded chunks.
+
+    A single artifact larger than max_chunk_bytes gets its own 1-artifact chunk
+    so oversized files are never dropped or bundled with unrelated files.
+    """
+    if not artifacts:
+        return []
+    byte_budget = (
+        int(max_chunk_bytes)
+        if max_chunk_bytes is not None and int(max_chunk_bytes) > 0
+        else result_chunk_max_bytes()
+    )
+    file_budget = (
+        int(max_chunk_files)
+        if max_chunk_files is not None and int(max_chunk_files) > 0
+        else result_chunk_max_files()
+    )
+    get_size = (
+        size_getter
+        if size_getter is not None
+        else (lambda item: max(0, int(getattr(item, "size_bytes", 0))))
+    )
+    chunks: list[list[_ArtifactT]] = []
+    current: list[_ArtifactT] = []
+    current_bytes = 0
+    for item in artifacts:
+        size = max(0, int(get_size(item)))
+        if size > byte_budget:
+            if current:
+                chunks.append(current)
+                current = []
+                current_bytes = 0
+            chunks.append([item])
+            continue
+        if current and (len(current) >= file_budget or current_bytes + size > byte_budget):
+            chunks.append(current)
+            current = []
+            current_bytes = 0
+        current.append(item)
+        current_bytes += size
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _is_non_retryable_transfer_stderr(stderr: str) -> bool:
+    lowered = (stderr or "").lower()
+    return any(marker in lowered for marker in _NON_RETRYABLE_TRANSFER_STDERR_MARKERS)
+
+
+def _has_transient_transport_stderr(stderr: str) -> bool:
+    lowered = (stderr or "").lower()
+    return any(marker in lowered for marker in _TRANSIENT_TRANSPORT_STDERR_MARKERS)
+
+
+def _cleanup_orphaned_rsync_temps(destination: Path, relative_paths: Sequence[str]) -> None:
+    """Remove unrenamed rsync temp files (.name.XXXXXX) for declared targets after quiescence."""
+    declared_set = set(relative_paths)
+    by_parent: dict[str, set[str]] = {}
+    for rel in relative_paths:
+        posix = PurePosixPath(rel)
+        if posix.is_absolute() or ".." in posix.parts or not posix.parts:
+            continue
+        parent_rel = posix.parent.as_posix()
+        by_parent.setdefault("" if parent_rel == "." else parent_rel, set()).add(posix.name)
+    dest_resolved = destination.resolve()
+    for parent_rel, names in by_parent.items():
+        parent_dir = destination / parent_rel if parent_rel else destination
+        try:
+            if parent_dir.is_symlink() or not parent_dir.is_dir():
+                continue
+            resolved_parent = parent_dir.resolve()
+            if resolved_parent != dest_resolved and dest_resolved not in resolved_parent.parents:
+                continue
+            for entry in parent_dir.iterdir():
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                match = _RSYNC_TEMP_NAME_RE.fullmatch(entry.name)
+                if match is None or match.group(1) not in names:
+                    continue
+                entry_rel = f"{parent_rel}/{entry.name}" if parent_rel else entry.name
+                if entry_rel in declared_set:
+                    continue
+                entry.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+async def _recover_selected_rsync_transport(
+    connection: RemoteConnection,
+    *,
+    returncode: int,
+    stderr: str = "",
+    attempt: int = 0,
+) -> bool:
+    """Classify a failed selected-rsync attempt and reset stale transport if retryable."""
+    if returncode not in _RSYNC_TRANSIENT_RETURN_CODES:
+        return False
+    if _is_non_retryable_transfer_stderr(stderr):
+        return False
+    has_transient_marker = _has_transient_transport_stderr(stderr)
+    if _is_colab_connection(connection):
+        from .colab_proxy_bridge import colab_control_master
+
+        master_alive = True
+        if not has_transient_marker:
+            try:
+                master_alive = await colab_control_master.is_connection_master_alive(connection)
+            except Exception:
+                master_alive = False
+        if not has_transient_marker and master_alive:
+            return False
+        endpoint = _require_colab_endpoint(connection)
+        await colab_control_master.close_master(endpoint)
+        lowered = (stderr or "").lower()
+        force_refresh = attempt >= 1 or any(
+            marker in lowered for marker in _COLAB_CREDENTIAL_REFRESH_MARKERS
+        )
+        try:
+            from .colab import ensure_fresh_proxy_credentials
+
+            await ensure_fresh_proxy_credentials(endpoint, force_refresh=force_refresh)
+        except Exception:
+            # Best-effort pre-refresh; ensure_master() also validates/refreshes
+            # credentials and surfaces genuine runtime/auth failures.
+            pass
+        return True
+
+    if await _recover_stale_mux_socket(connection, stderr=stderr):
+        return True
+    if not has_transient_marker:
+        return False
+    if ssh_control_socket_path(connection, create=False) is not None:
+        await cleanup_ssh_control_socket(connection, graceful_exit=True)
+    return True
 
 
 def _ssh_multiplex_enabled() -> bool:
@@ -538,6 +792,8 @@ async def _colab_master_died_before_connect(
     if not _is_colab_connection(connection):
         return False
     lowered = stderr.lower()
+    if any(marker in lowered for marker in _AUTH_OR_HOSTKEY_FAILURE_MARKERS):
+        return False
     if any(
         marker in lowered
         for marker in (
@@ -1154,6 +1410,7 @@ async def rsync_selected_from_remote(
     *,
     max_file_bytes: int,
     timeout: float = 3600,
+    before_retry: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     dest_arg = str(destination.resolve()) + "/"
@@ -1167,16 +1424,21 @@ async def rsync_selected_from_remote(
         # The result collector has already fenced this generation. Other
         # selected-download users retain their existing transport contract.
         owned_transfer = launch_generation(destination) is not None or transfer_marker(destination).exists()
-        max_attempts = 2 if _can_retry_mux_or_colab(connection, owned=owned_transfer) else 1
+        max_attempts = _result_rsync_max_attempts()
+        backoff_base = _result_rsync_retry_backoff_seconds()
 
-        async def run_selected(argv):
+        async def run_selected(argv: list[str]) -> CommandResult:
             if owned_transfer:
                 return await _run_owned(argv, destination, timeout=timeout)
             return await _run(argv, timeout=timeout)
 
-        async with _connection_channel_slot(connection):
-            for attempt in range(max_attempts):
+        for attempt in range(max_attempts):
+            if attempt > 0 and before_retry is not None:
+                await before_retry()
+            async with _connection_channel_slot(connection):
                 ssh_base = await _ssh_base_for_connection(connection)
+                if attempt > 0 and owned_transfer:
+                    begin_transfer(destination)
                 ssh_command = " ".join(shlex.quote(value) for value in ssh_base[:-1])
                 remote_source = (
                     f"{ssh_base[-1]}:{source.rstrip('/')}/"
@@ -1191,6 +1453,9 @@ async def rsync_selected_from_remote(
                         "--no-group",
                         "--partial",
                         "--protect-args",
+                        "--compress",
+                        f"--compress-level={RSYNC_RESULT_COMPRESS_LEVEL}",
+                        f"--skip-compress={RSYNC_RESULT_SKIP_COMPRESS}",
                         "--from0",
                         f"--files-from={list_path}",
                         f"--max-size={int(max_file_bytes)}",
@@ -1200,13 +1465,27 @@ async def rsync_selected_from_remote(
                         dest_arg,
                     ],
                 )
-                if (
-                    result.returncode in (12, 255)
-                    and attempt + 1 < max_attempts
-                    and await _should_retry_transport(connection, stderr=result.stderr)
-                ):
-                    continue
+            if result.returncode == 0:
                 break
+            if attempt + 1 >= max_attempts:
+                break
+            can_retry = await _recover_selected_rsync_transport(
+                connection,
+                returncode=result.returncode,
+                stderr=result.stderr,
+                attempt=attempt,
+            )
+            if not can_retry:
+                break
+            # Prove prior owned writer quiescence before any retry can spawn a
+            # new writer; a missing receipt raises GenerationError and retains
+            # the ownership fence on disk.
+            if owned_transfer:
+                end_transfer(destination)
+            _cleanup_orphaned_rsync_temps(destination, relative_paths)
+            delay = backoff_base * (attempt + 1)
+            if delay > 0:
+                await asyncio.sleep(delay)
     finally:
         if list_path is not None:
             list_path.unlink(missing_ok=True)
