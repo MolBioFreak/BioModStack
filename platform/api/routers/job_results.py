@@ -1171,8 +1171,9 @@ async def list_structure_files(
                 from services.remote_execution.executor import retrieve_remote_checkpoint_review
                 root = await retrieve_remote_checkpoint_review(session, job, checkpoint)
             else:
-                context = json.loads(Path((job.provenance or {})['component_context_path']).read_text())
-                root = Path(context['artifact_root'])
+                context_path = resolve_runtime_data_path((job.provenance or {})['component_context_path'])
+                context = json.loads(context_path.read_text())
+                root = resolve_runtime_data_path(context['artifact_root'])
             artifacts = []
             for item in checkpoint['artifacts']:
                 path = ResultReference(**item).resolve(root)
@@ -1194,7 +1195,10 @@ async def list_structure_files(
     
     # Find all PDB files
     for pdb_file in output_path.glob("**/*.pdb"):
-        rel_path = to_allowed_relative(pdb_file)
+        try:
+            rel_path = to_allowed_relative(pdb_file)
+        except ValueError:
+            continue
         structures.append({
             "name": pdb_file.stem,
             "filename": pdb_file.name,
@@ -1205,7 +1209,10 @@ async def list_structure_files(
     
     # Find all CIF files
     for cif_file in output_path.glob("**/*.cif"):
-        rel_path = to_allowed_relative(cif_file)
+        try:
+            rel_path = to_allowed_relative(cif_file)
+        except ValueError:
+            continue
         structures.append({
             "name": cif_file.stem,
             "filename": cif_file.name,

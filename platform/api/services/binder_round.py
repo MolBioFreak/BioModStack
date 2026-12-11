@@ -50,7 +50,10 @@ async def lock_root(session, root_id):
 
 
 def progress_of(root):
-    return deepcopy((root.provenance or {}).get(PROGRESS) or
+    from services.storage_blobs import hydrate_if_blob_ref
+
+    raw = hydrate_if_blob_ref((root.provenance or {}).get(PROGRESS))
+    return deepcopy(raw if isinstance(raw, dict) else
                     {'schema_version': 1, 'state': 'pending', 'steps': {}, 'errors': {}})
 
 
@@ -720,6 +723,15 @@ def binder_recovery_selected_query():
     )
 
 
+def binder_recovery_compacted_progress_query():
+    from db_dialect import json_text
+    from services.storage_blobs import BLOB_REF_KEY
+
+    return select(Job.id, Job.provenance).where(
+        _JsonBoolTrue(json_text(Job.provenance, PROGRESS, BLOB_REF_KEY))
+    )
+
+
 async def recover_rounds(session_factory, experiment_session_factory):
     """Existing scheduler recovery, including remote-return completion."""
     from services.analysis_autorun import recently_settled, schedule_viewer_minimum_analyses_for_job
@@ -733,14 +745,23 @@ async def recover_rounds(session_factory, experiment_session_factory):
             schedule_viewer_minimum_analyses_for_job(child_id)
         except Exception:
             logger.exception('Binder prediction analysis recovery failed for %s', child_id)
+    from services.storage_blobs import hydrate_if_blob_ref
     async with session_factory() as session:
-        selected_rows = (await session.execute(binder_recovery_selected_query())).all()
-        selected = [
-            (job_id, r['round_id'])
-            for job_id, prov in selected_rows
-            for r in ((prov or {}).get(PROGRESS) or {}).get('selected_rounds', [])
-            if r['state'] not in {'completed', 'completed_with_errors'}
-        ]
+        selected_rows = list((await session.execute(binder_recovery_selected_query())).all())
+        seen_selected_ids = {job_id for job_id, _ in selected_rows}
+        compacted_rows = (await session.execute(binder_recovery_compacted_progress_query())).all()
+        for job_id, prov in compacted_rows:
+            if job_id not in seen_selected_ids:
+                selected_rows.append((job_id, prov))
+                seen_selected_ids.add(job_id)
+        selected = []
+        for job_id, prov in selected_rows:
+            hydrated = hydrate_if_blob_ref((prov or {}).get(PROGRESS))
+            if not isinstance(hydrated, dict):
+                continue
+            for r in hydrated.get('selected_rounds', []):
+                if isinstance(r, dict) and r.get('state') not in {'completed', 'completed_with_errors'}:
+                    selected.append((job_id, r['round_id']))
     from services.binder_selected_round import reconcile
     for root_id, round_id in selected:
         try:

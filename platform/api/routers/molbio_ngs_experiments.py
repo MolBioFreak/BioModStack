@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from experiment_database import get_experiment_session
+from experiment_services import load_experiment_json
 from database import get_session
 from molbio_database import get_molbio_session
 from molbio_ngs_database import get_molbio_ngs_session
@@ -624,7 +625,7 @@ def _sample_revision_response(
         parent_revision_id=revision.parent_revision_id,
         schema_name=revision.schema_name,
         schema_version=revision.schema_version,
-        payload=SampleRevisionPayload.model_validate(json.loads(revision.canonical_payload)),
+        payload=SampleRevisionPayload.model_validate(load_experiment_json(revision.canonical_payload)),
         payload_sha256=revision.payload_sha256,
         created_at=revision.created_at,
         created_by=revision.created_by,
@@ -667,7 +668,7 @@ def _reference_revision_response(
         parent_revision_id=revision.parent_revision_id,
         schema_name=revision.schema_name,
         schema_version=revision.schema_version,
-        payload=ReferenceRevisionPayload.model_validate(json.loads(revision.canonical_payload)),
+        payload=ReferenceRevisionPayload.model_validate(load_experiment_json(revision.canonical_payload)),
         payload_sha256=revision.payload_sha256,
         canonical_fasta_sha256=revision.canonical_fasta_sha256,
         canonical_fasta_size_bytes=revision.canonical_fasta_size_bytes,

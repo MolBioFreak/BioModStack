@@ -127,7 +127,8 @@ async def _load_alignment_inputs(entries, read, artifact_id):
     receipts = [x for x in entries if x['role'] == 'receipt']
     if not selected or len(receipts) != 1:
         raise HTTPException(404, detail='Alignment document not found')
-    receipt = json.loads(await read(receipts[0]['id']))
+    from services.family_msa.execution import _hydrate_blob_tree
+    receipt = _hydrate_blob_tree(json.loads(await read(receipts[0]['id'])))
     requested = receipt['requested']
     roster = requested['roster']['rows']
     fasta = (await read(artifact_id)).decode('utf-8')
@@ -188,7 +189,8 @@ async def comparison_roster(entries, read, artifact_id):
     from bms_alignment.models import Row, SequenceSet
     doc = await document(entries, read, artifact_id)
     receipt_entry = next(x for x in entries if x['role'] == 'receipt')
-    receipt = json.loads(await read(receipt_entry['id']))
+    from services.family_msa.execution import _hydrate_blob_tree
+    receipt = _hydrate_blob_tree(json.loads(await read(receipt_entry['id'])))
     roster = receipt['requested']['roster']
     original = {row['row_id']: row for row in roster['rows']}
     rows = []

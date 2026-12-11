@@ -185,17 +185,14 @@ async def retained_path(session: AsyncSession, artifact: ExperimentArtifact) -> 
 def _install_job_blob(path_value, expected_sha256, expected_size, root):
     """Open beneath the physical root and verify the exact streamed snapshot."""
     from services.global_experiments.adapters import (
-        AdapterError, _open_canonical_root, _open_directory_at, _same_file_identity, _sha256,
+        AdapterError, _open_canonical_root, _open_directory_at, _relative_under_canonical_root, _same_file_identity, _sha256,
     )
     digest = _sha256(expected_sha256, "artifact sha256") if expected_sha256 is not None else None
     if not isinstance(path_value, str) or not path_value.strip() or path_value != path_value.strip():
         raise AdapterError("source_contract_invalid", "native artifact path is unavailable")
     root = Path(root).expanduser()
-    candidate = Path(path_value).expanduser()
     try:
-        relative = candidate.relative_to(root) if candidate.is_absolute() else candidate
-        if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
-            raise ValueError("native artifact path traverses its canonical root")
+        relative = _relative_under_canonical_root(path_value, root)
         directory_fd = _open_canonical_root(root)
         try:
             for component in relative.parts[:-1]:
@@ -258,7 +255,7 @@ async def retain_job_artifact(
     does not change the Job or imply that a complete result was attached.
     """
     from database import Job, JobArtifact
-    from services.job_result_roots import resolve_persisted_job_result_root
+    from services.global_experiments.adapters import _resolve_persisted_job_result_root_compat
 
     job = await core_session.get(Job, job_id)
     source = await core_session.get(JobArtifact, artifact_id)
@@ -270,7 +267,7 @@ async def retain_job_artifact(
         from services.binder_publication_roots import publication_root
         root = publication_root(job)
     else:
-        root = resolve_persisted_job_result_root(job)
+        root = _resolve_persisted_job_result_root_compat(job)
     installed = await asyncio.to_thread(
         _install_job_blob, source.storage_path, source.sha256, source.bytes, root,
     )

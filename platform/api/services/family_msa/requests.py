@@ -22,11 +22,8 @@ def prepare_request(payload: dict) -> tuple[str, dict]:
         operation = ManagedOperation.model_validate(payload['managed_operation'])
         model = MODEL_PROTEIN if operation.request.molecule == 'protein' else MODEL_NUCLEIC
         return model, {'managed_operation': operation.model_dump(mode='json')}
-    from services.storage_blobs import hydrate_if_blob_ref
-    hydrated_payload = {
-        key: hydrate_if_blob_ref(value) if key in {'roster', '_family_msa_requested'} else value
-        for key, value in payload.items()
-    }
+    from services.family_msa.execution import _hydrate_family_msa_payload
+    hydrated_payload = _hydrate_family_msa_payload(payload)
     requested = hydrated_payload.get('_family_msa_requested', hydrated_payload)
     request = AlignmentRequest.model_validate({key: value for key, value in hydrated_payload.items() if key != '_family_msa_requested'})
     model = MODEL_PROTEIN if request.roster.molecule == 'protein' else MODEL_NUCLEIC

@@ -54,6 +54,7 @@ from experiment_services import (
     create_domain_experiment,
     create_global_experiment,
     create_project,
+    load_experiment_json,
     new_id,
     public_workflow_payload,
     restore_aggregate,
@@ -456,7 +457,7 @@ async def _payload(session: AsyncSession, head: ExperimentAggregateHead) -> dict
     if not head.current_revision_id:
         return {}
     revision = await session.get(ExperimentRevision, head.current_revision_id)
-    return json.loads(revision.canonical_payload) if revision is not None else {}
+    return load_experiment_json(revision.canonical_payload) if revision is not None else {}
 
 
 def _require_current_contract(payload: dict[str, Any], *, aggregate_kind: str) -> None:
@@ -605,7 +606,7 @@ async def _list_json(
             exposed_kind=exposed_kind,
             storage_kind=storage_kind,
             parent_id=parent_id,
-            payload=json.loads(canonical_payload) if canonical_payload is not None else {},
+            payload=load_experiment_json(canonical_payload) if canonical_payload is not None else {},
         )
         for head, canonical_payload in page
     ]
@@ -693,7 +694,7 @@ async def _records(
 
 
 def _revision_json(revision: ExperimentRevision) -> dict[str, Any]:
-    payload = json.loads(revision.canonical_payload)
+    payload = load_experiment_json(revision.canonical_payload)
     return {
         "id": revision.resource_id,
         "subject_id": revision.subject_id,
@@ -708,7 +709,7 @@ def _revision_json(revision: ExperimentRevision) -> dict[str, Any]:
         ),
         "payload_sha256": revision.payload_sha256,
         "dependency_graph_sha256": revision.dependency_graph_sha256,
-        "provenance": json.loads(revision.provenance_json),
+        "provenance": load_experiment_json(revision.provenance_json),
         "created_at": revision.created_at,
     }
 
@@ -940,7 +941,7 @@ async def search_projects(
     capabilities = resolve_hub_capabilities(request)
     summary_counts = await get_projects_summary_counts(session, native_session if capabilities["has_ngs_ont"] else None, molbio_session, project_ids)
     for head, payload_text in page:
-        item = await _head_json(session, head, exposed_kind="project", storage_kind="workspace", payload=json.loads(payload_text))
+        item = await _head_json(session, head, exposed_kind="project", storage_kind="workspace", payload=load_experiment_json(payload_text))
         item["has_ngs_molbio_links"] = head.aggregate_id in linked_project_ids
         item["active_experiment_count"] = int(active_counts.get(head.aggregate_id, 0))
         item["unresolved_failure_count"] = int(blocked_counts.get(head.aggregate_id, 0)) + int(failed_run_counts.get(head.aggregate_id, 0))

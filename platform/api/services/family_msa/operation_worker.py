@@ -15,6 +15,7 @@ async def compute(work, job_id, session_factory):
     from services.family_msa.publication import retain_artifact
     from services.family_msa.results import project_result_data, comparison_roster
     from experiment_models import ExperimentAggregateHead, ExperimentRevision
+    from experiment_services import load_experiment_json, verify_experiment_json_digest
     from bms_alignment import compare, ensemble_support
     from bms_alignment.bundle import make_bundle
     operation = ManagedOperation.model_validate(json.loads((work / 'operation.json').read_text()))
@@ -25,8 +26,8 @@ async def compute(work, job_id, session_factory):
         revision = await session.get(ExperimentRevision, operation.request_revision_id) if operation.request_revision_id else None
         expected = {'schema': 'bms.family-msa.operation.v1', 'job_id': job_id, **operation.model_dump(mode='json', exclude={'request_revision_id'})}
         if (not head or head.workspace_id != operation.project_id or not revision or revision.subject_id != head.aggregate_id
-                or json.loads(revision.canonical_payload) != expected
-                or hashlib.sha256(revision.canonical_payload.encode()).hexdigest() != revision.payload_sha256):
+                or load_experiment_json(revision.canonical_payload) != expected
+                or not verify_experiment_json_digest(revision.canonical_payload, revision.payload_sha256)):
             raise ValueError('Managed operation Project request binding changed')
         async def source(receipt_id):
             return await project_result_data(session, operation.project_id, receipt_id)

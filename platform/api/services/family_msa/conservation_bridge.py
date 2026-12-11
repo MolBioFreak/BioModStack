@@ -100,7 +100,8 @@ def _derive_receipt_title(
 ) -> str:
     ack: dict[str, Any] = {}
     try:
-        parsed_ack = json.loads(receipt.acknowledgement_json or '{}')
+        from experiment_services import load_experiment_json
+        parsed_ack = load_experiment_json(receipt.acknowledgement_json or '{}')
         if isinstance(parsed_ack, dict):
             ack = parsed_ack
     except (ValueError, TypeError):
@@ -171,7 +172,8 @@ async def _load_verified_msa(
         raise HTTPException(404, detail='Alignment receipt metadata not found')
 
     try:
-        native_receipt = json.loads(await read(receipt_entries[0]['id']))
+        from services.family_msa.execution import _hydrate_blob_tree
+        native_receipt = _hydrate_blob_tree(json.loads(await read(receipt_entries[0]['id'])))
         requested, roster_rows, fasta, row_map, direction = await _load_alignment_inputs(
             entries, read, selected['id']
         )

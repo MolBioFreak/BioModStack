@@ -1747,8 +1747,8 @@ async def _resolve_hierarchy_references(
         ):
             raise ValidationFailure("hierarchy receipt reference has no durable server verification authority")
         try:
-            acknowledgement = json.loads(receipt.acknowledgement_json or "{}")
-        except json.JSONDecodeError as exc:
+            acknowledgement = load_experiment_json(receipt.acknowledgement_json or "{}")
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
             raise ValidationFailure("hierarchy receipt acknowledgement is malformed") from exc
         expected_acknowledgement = {
             "schema": "bms.global.external-entity-receipt.v1",
@@ -2469,8 +2469,8 @@ async def append_research_record(
             raise ValidationFailure("source receipt has no persisted server verification authority")
         for receipt in receipts:
             try:
-                acknowledgement = json.loads(receipt.acknowledgement_json or "{}")
-            except json.JSONDecodeError as exc:
+                acknowledgement = load_experiment_json(receipt.acknowledgement_json or "{}")
+            except (json.JSONDecodeError, OSError, ValueError) as exc:
                 raise ValidationFailure("source receipt acknowledgement is invalid") from exc
             if (
                 acknowledgement.get("schema") != "bms.global.external-entity-receipt.v1"
@@ -2583,7 +2583,7 @@ async def derive_dataset_revision(
     members = []
     for ordinal in ordinals:
         row = by_ordinal[ordinal]
-        value = json.loads(row.value_json)
+        value = load_experiment_json(row.value_json)
         # Wrap rather than mutate source values, including scalar values.
         value = {"schema": "bms.dataset-derived-member.v1", "source_value": value,
                  "origin": {"revision_id": parent_revision_id,

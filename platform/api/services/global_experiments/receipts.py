@@ -93,7 +93,7 @@ async def _reconcile_native_receipt_lineage(
             return
         for receipt in receipts:
             try:
-                acknowledgement = json.loads(receipt.acknowledgement_json)
+                acknowledgement = load_experiment_json(receipt.acknowledgement_json)
             except json.JSONDecodeError:
                 continue
             metadata = acknowledgement.get("metadata")
@@ -172,7 +172,7 @@ async def _reconcile_native_receipt_lineage(
                     )
                 related = candidates[0]
                 try:
-                    related_acknowledgement = json.loads(related.acknowledgement_json)
+                    related_acknowledgement = load_experiment_json(related.acknowledgement_json)
                 except json.JSONDecodeError as exc:
                     raise ValidationFailure("native lineage target acknowledgement is invalid") from exc
                 related_metadata = related_acknowledgement.get("metadata")
@@ -276,7 +276,7 @@ async def _retain_manual_alignment(experiment_session, core_session, external):
     """
     if external.entity_kind != 'family_msa_job_result':
         return
-    acknowledgement = json.loads(external.acknowledgement_json)
+    acknowledgement = load_experiment_json(external.acknowledgement_json)
     if acknowledgement['metadata'].get('retained_artifacts'):
         return
     from experiment_models import ExperimentArtifact
@@ -546,7 +546,7 @@ async def reverify_source_receipt(
     from services.global_experiments.adapters import TypedCoreJobResultAdapter
     if isinstance(adapter, TypedCoreJobResultAdapter):
         try:
-            acknowledgement = json.loads(persisted.acknowledgement_json or "{}")
+            acknowledgement = load_experiment_json(persisted.acknowledgement_json or "{}")
             metadata = acknowledgement.get("metadata") or {}
             scope = metadata.get("result_scope")
         except (ValueError, AttributeError) as exc:

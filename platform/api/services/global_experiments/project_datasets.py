@@ -362,7 +362,7 @@ async def verify_protein_dataset_member(
     if attached is None:
         raise ValidationFailure("Dataset member belongs to another Domain or is not attached")
     try:
-        persisted = json.loads(receipt.acknowledgement_json or "{}")
+        persisted = load_experiment_json(receipt.acknowledgement_json or "{}")
         fresh = await registry.get(receipt.verification_authority).verify(
             core_session, receipt.entity_id
         )
@@ -667,7 +667,7 @@ async def browse_structure_sources(session, core_session, *, project_id=None, da
         members = select(ExperimentDatasetRevisionMember).where(ExperimentDatasetRevisionMember.revision_id == revision_id)
         if not receipt_id:
             return await page(members.order_by(ExperimentDatasetRevisionMember.ordinal), lambda row: {
-                **context, "kind": "resource", "name": json.loads(row.value_json).get("metadata", {}).get("display_label") or row.semantic_identity,
+                **context, "kind": "resource", "name": load_experiment_json(row.value_json).get("metadata", {}).get("display_label") or row.semantic_identity,
                 "receipt_id": row.semantic_identity})
         member = await session.scalar(members.where(ExperimentDatasetRevisionMember.semantic_identity == receipt_id))
         if member is None:
@@ -702,12 +702,12 @@ async def browse_structure_sources(session, core_session, *, project_id=None, da
     context["receipt_id"] = receipt_id
     adapter = registry.get(receipt.verification_authority)
     fresh = await adapter.verify(core_session, receipt.entity_id)
-    persisted = json.loads(receipt.acknowledgement_json or "{}")
+    persisted = load_experiment_json(receipt.acknowledgement_json or "{}")
     fields = ("store_id", "entity_kind", "entity_id", "entity_revision_id", "content_digest", "contract_digest", "verifier_id", "reopen_uri")
     if any(fresh.get(key) != persisted.get(key) for key in fields):
         raise ValidationFailure("Project resource differs from its attached native revision")
     if dataset_id:
-        bound = json.loads(member.value_json)
+        bound = load_experiment_json(member.value_json)
         if (bound.get("native_content_sha256") != fresh.get("content_digest")
                 or str(bound.get("native_revision_or_generation")) != str(fresh.get("entity_revision_id"))):
             raise ValidationFailure("Dataset member differs from its pinned native revision")

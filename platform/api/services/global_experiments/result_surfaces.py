@@ -93,7 +93,8 @@ def _reopen_route(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _acknowledgement(receipt: ExperimentExternalEntityReceipt) -> dict[str, Any]:
     try:
-        payload = json.loads(receipt.acknowledgement_json)
+        from experiment_services import load_experiment_json
+        payload = load_experiment_json(receipt.acknowledgement_json)
     except (TypeError, json.JSONDecodeError) as exc:
         raise ValidationFailure("stored verification acknowledgement is malformed") from exc
     if not isinstance(payload, dict) or payload.get("schema") != "bms.global.external-entity-receipt.v1":

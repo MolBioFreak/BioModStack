@@ -821,7 +821,7 @@ def _materialize_substitution_seed_selection(
     fixed_positions_by_pdb: Dict[str, str] = {}
 
     for idx, variant in enumerate(variants, start=1):
-        source_path = Path(str(variant["source_pdb_path"]))
+        source_path = resolve_runtime_data_path(str(variant["source_pdb_path"]))
         safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(variant["name"]))[:120]
         dest_path = selection_dir / f"{idx:03d}_{safe_name}.pdb"
         _write_mutated_seed_pdb(
@@ -1732,7 +1732,7 @@ async def _prepare_resequence_job(request: ResequenceLaunchRequest, session: Asy
                 retained_mode = retained.get("designer_mode")
                 if "designer_settings" not in request.model_fields_set and retained_template and same_designer:
                     retained_bytes = resolve_allowed_path(
-                        to_allowed_relative(Path(retained_template)) if Path(retained_template).is_absolute()
+                        to_allowed_relative(resolve_runtime_data_path(retained_template)) if Path(retained_template).is_absolute()
                         else retained_template).read_bytes()
                     native_template = json.loads(retained_bytes)
                     retained_mode = retained_mode or native_template.get("mode") or (
@@ -2113,9 +2113,7 @@ async def continue_protein_local_review(
 
     selection_dir = _materialize_protein_local_selection(job, job, selected_designs, "continue_review")
     source_stage_payload = _derive_source_stage_payload(job, selected_designs, selection_dir)
-    output_path = Path(job.output_dir)
-    if not output_path.is_absolute():
-        output_path = get_data_root() / output_path
+    output_path = resolve_output_dir(job.output_dir) or (get_data_root() / Path(job.output_dir))
     region_manifest_path = output_path / "inputs" / "protein_local_redesign" / "region_manifest.json"
     param_overrides: Dict[str, Any] = {
         **source_stage_payload,

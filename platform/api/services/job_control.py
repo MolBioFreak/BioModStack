@@ -110,7 +110,7 @@ async def cleanup_permanent_delete_outputs(session: AsyncSession, job: Job) -> N
     protected.extend((_controlled_root("BMS_EXPERIMENT_ARTIFACT_ROOT", "experiment-artifacts").resolve(),
                       artifact_root().resolve()))
     for raw in candidates:
-        path = Path(raw)
+        path = resolve_output_dir(raw) or Path(raw)
         if any(path == other or path in other.parents or other in path.parents for other in protected):
             continue
         try:
@@ -665,7 +665,10 @@ async def cancel_job_lineage(
             # and won terminal publication. Observe bytes without success handling.
             from services.nextflow import observe_local_terminal_binder_results
 
-            await observe_local_terminal_binder_results(session, str(job.id), job.output_dir)
+            resolved_output = resolve_output_dir(job.output_dir)
+            await observe_local_terminal_binder_results(
+                session, str(job.id), str(resolved_output) if resolved_output is not None else job.output_dir
+            )
 
     if before_terminal_commit is not None:
         await before_terminal_commit()

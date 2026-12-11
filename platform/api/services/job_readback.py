@@ -6,7 +6,7 @@ from typing import Optional, List, Dict, Any, Literal
 from pathlib import Path
 from database import Job, Design, ConformationalMappingRequest
 from services.job_stage_progress import project_execution_stages
-from paths import get_data_root, to_allowed_relative
+from paths import get_data_root, resolve_runtime_data_path, to_allowed_relative
 from schemas import JobResponse, JobStatus
 from schemas import BinderNavigationJob
 from services.binder_navigation_jobs import navigation_columns, navigation_job
@@ -106,6 +106,19 @@ def _stage_output_exists(output_path: Optional[Path], output_value: str) -> bool
     candidates: List[Path] = []
     if raw.is_absolute():
         candidates.append(raw)
+        try:
+            resolved_abs = resolve_runtime_data_path(output_value)
+            if resolved_abs != raw:
+                candidates.append(resolved_abs)
+        except Exception:
+            pass
+        try:
+            from services.storage_paths import resolve_storage_path
+            resolved_storage = resolve_storage_path(output_value)
+            if resolved_storage != raw and resolved_storage not in candidates:
+                candidates.append(resolved_storage)
+        except Exception:
+            pass
     else:
         candidates.append(get_data_root() / output_value)
         if output_path is not None:

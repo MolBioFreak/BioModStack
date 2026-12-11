@@ -17,6 +17,7 @@ from experiment_services import (
     dump_compact_experiment_json,
     experiment_json_equal,
     hydrate_experiment_payload,
+    is_canonical_json_text,
     load_experiment_json,
 )
 from experiment_models import (
@@ -1242,8 +1243,7 @@ def _native_md_materialization_matches(job, expected, actual):
     """
     from copy import deepcopy
     from services.md.launch_contract import INPUT_FILE_FIELDS, V2_SERVER_RESOLVED_CHEMISTRY_FIELDS
-    from services.storage_blobs import hydrate_if_blob_ref
-    requested = hydrate_if_blob_ref((job.provenance or {}).get('core_protein_requested_params'))
+    requested = hydrate_experiment_payload((job.provenance or {}).get('core_protein_requested_params'))
     if not isinstance(requested, dict) or not all(requested.get(k) == v for k, v in expected.items()):
         return False
     try:
@@ -1400,8 +1400,7 @@ async def validate_bound_job(
             # Job creation resolves MSA "auto" through the shared policy while
             # retaining the operator request. Compare requested and effective
             # values at their respective owners, without relaxing other fields.
-            from services.storage_blobs import hydrate_if_blob_ref
-            requested = hydrate_if_blob_ref(provenance.get("core_protein_requested_params"))
+            requested = hydrate_experiment_payload(provenance.get("core_protein_requested_params"))
             if isinstance(requested, dict) and all(
                 key in requested and requested[key] == value
                 for key, value in expected_job_params.items()
@@ -1428,8 +1427,7 @@ async def validate_bound_job(
                 # materializes YAML into its owned input directory. Compare
                 # request to request and effective values to the same compiler;
                 # a generated transport path is not an operator setting change.
-                from services.storage_blobs import hydrate_if_blob_ref
-                requested = hydrate_if_blob_ref((job.provenance or {}).get("core_protein_requested_params"))
+                requested = hydrate_experiment_payload((job.provenance or {}).get("core_protein_requested_params"))
                 try:
                     effective = compile_boltzgen_settings(expected_job_params, mode=job.mode)
                 except ValueError:
@@ -1964,8 +1962,14 @@ async def publish_consumed_launch_context_bindings(
             continue
         try:
             raw_binding = str(context.binding_receipt_json)
-            decoded_binding = json.loads(raw_binding)
-            if type(decoded_binding) is not dict or _canonical_json(decoded_binding) != raw_binding:
+            if not is_canonical_json_text(raw_binding):
+                raise LaunchContextError(
+                    "launch_context_binding_invalid",
+                    "Consumed launch context binding receipt is not canonical.",
+                    status_code=409,
+                )
+            decoded_binding = load_experiment_json(raw_binding)
+            if type(decoded_binding) is not dict:
                 raise LaunchContextError(
                     "launch_context_binding_invalid",
                     "Consumed launch context binding receipt is not canonical.",

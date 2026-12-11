@@ -26,9 +26,8 @@ from services.family_msa.results import (
     unavailable,
 )
 from services.family_msa.shared import SharedState
-from services.global_experiments.adapters import AdapterError, _read_verified_file, registry
+from services.global_experiments.adapters import AdapterError, _read_verified_file, _resolve_persisted_job_result_root_compat, registry
 from services.global_experiments.result_surfaces import _acknowledgement, _validate_persisted_authority
-from services.job_result_roots import resolve_persisted_job_result_root
 
 router = APIRouter(prefix='/api/family-msa', tags=['family-msa-results'])
 
@@ -53,7 +52,8 @@ async def list_project_alignments(request: Request, project_id: str, after: str 
             receipts = [entry for entry in entries if entry['role'] == 'receipt']
             if len(receipts) != 1:
                 raise ValueError('missing receipt')
-            native = json.loads(await read(receipts[0]['id']))
+            from services.family_msa.execution import _hydrate_blob_tree
+            native = _hydrate_blob_tree(json.loads(await read(receipts[0]['id'])))
             roster = native['requested']['roster']
             labels = [r['header'] for r in roster['rows'][:3]]
             item['label'] = ' / '.join(label[:100] for label in labels)
@@ -221,7 +221,7 @@ async def job_result(request, session, job_id):
         if artifact is None or artifact.owner_job_id != job_id:
             raise HTTPException(404, detail='Artifact not found')
         try:
-            _, data = _read_verified_file(artifact.storage_path, artifact.sha256, artifact.bytes, canonical_root=resolve_persisted_job_result_root(job))
+            _, data = _read_verified_file(artifact.storage_path, artifact.sha256, artifact.bytes, canonical_root=_resolve_persisted_job_result_root_compat(job))
         except AdapterError as exc:
             raise unavailable(exc) from exc
         return data
@@ -379,7 +379,8 @@ async def submit_operation(request: Request, project_id: str, payload: Operation
         source_molecule = None
         try:
             if len(receipts) == 1:
-                source_molecule = json.loads(await read(receipts[0]['id']))['requested']['roster']['molecule']
+                from services.family_msa.execution import _hydrate_blob_tree
+                source_molecule = _hydrate_blob_tree(json.loads(await read(receipts[0]['id'])))['requested']['roster']['molecule']
         except (ValueError, KeyError, TypeError, UnicodeError):
             source_molecule = None
         if source_molecule in ('protein', 'dna', 'rna') and payload.molecule != source_molecule:

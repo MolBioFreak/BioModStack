@@ -66,7 +66,7 @@ from services.ont_barcode_batches import BarcodeBatchError, get_reference_set
 from services.result_contracts import resolve_result_contract
 from services.sequence_qc_manifest import SequenceQcManifestError, load_sequence_qc_manifest
 from services.ont_run_control import TERMINAL_RUN_STATES, _valid_terminal_manifest, terminal_artifact_roots
-from services.job_result_roots import resolve_persisted_job_result_root
+from services.job_result_roots import JobResultRootError, resolve_persisted_job_result_root
 from services.molbio_ngs_member_receipts import (
     ExternalMemberReceipt,
     resolve_approved_comparison_panel_receipt,
@@ -260,6 +260,71 @@ def _open_canonical_root(root: Path) -> int:
         raise
 
 
+def _resolve_persisted_job_result_root_compat(job: Any) -> Path:
+    """Resolve persisted job result root supporting portable $BMS_DATA_DIR-relative paths."""
+    try:
+        return resolve_persisted_job_result_root(job)
+    except JobResultRootError:
+        raw = getattr(job, "child_output_dir", None) or getattr(job, "output_dir", None)
+        if not isinstance(raw, str) or not raw.strip():
+            raise
+        from types import SimpleNamespace
+        from services.storage_paths import _strip_legacy_prefix, get_data_dir
+
+        declared = Path(raw.strip()).expanduser()
+        if any(part in {"", ".", ".."} for part in declared.parts if part != declared.anchor):
+            raise
+        base = get_data_dir()
+        if not declared.is_absolute():
+            candidate = base / declared
+            return resolve_persisted_job_result_root(SimpleNamespace(output_dir=str(candidate), child_output_dir=None))
+        rel = _strip_legacy_prefix(declared, data_dir=base)
+        if rel:
+            candidate = base / rel
+            return resolve_persisted_job_result_root(SimpleNamespace(output_dir=str(candidate), child_output_dir=None))
+        raise
+
+
+def _relative_under_canonical_root(path_value: str, canonical_root: Path) -> Path:
+    """Resolve path_value lexically relative to canonical_root without following symlinks."""
+    root = Path(canonical_root).expanduser()
+    candidate = Path(path_value).expanduser()
+    if any(part in {"", ".", ".."} for part in candidate.parts if part != candidate.anchor):
+        raise ValueError("native artifact path traverses its canonical root")
+    if candidate.is_absolute():
+        try:
+            relative = candidate.relative_to(root)
+        except ValueError:
+            root_resolved = root.resolve()
+            try:
+                relative = candidate.relative_to(root_resolved)
+            except ValueError:
+                from services.storage_paths import _strip_legacy_prefix, get_data_dir
+                base = get_data_dir()
+                rel_from_legacy = _strip_legacy_prefix(candidate, data_dir=base)
+                if not rel_from_legacy:
+                    raise
+                rebased_lexical = base / rel_from_legacy
+                try:
+                    relative = rebased_lexical.relative_to(root_resolved)
+                except ValueError:
+                    relative = rebased_lexical.relative_to(root)
+    else:
+        from services.storage_paths import get_data_dir
+        base = get_data_dir()
+        lexical_under_data = base / candidate
+        try:
+            relative = lexical_under_data.relative_to(root.resolve())
+        except ValueError:
+            try:
+                relative = lexical_under_data.relative_to(root)
+            except ValueError:
+                relative = candidate
+    if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
+        raise ValueError("native artifact path traverses its canonical root")
+    return relative
+
+
 def _read_verified_file(
     path_value: Any,
     expected_sha256: Any = None,
@@ -271,14 +336,8 @@ def _read_verified_file(
     if not isinstance(path_value, str) or not path_value.strip() or path_value != path_value.strip():
         raise AdapterError("source_contract_invalid", "native artifact path is unavailable")
     root = Path(canonical_root).expanduser()
-    candidate = Path(path_value).expanduser()
     try:
-        if candidate.is_absolute():
-            relative = candidate.relative_to(root)
-        else:
-            relative = candidate
-        if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
-            raise ValueError("native artifact path traverses its canonical root")
+        relative = _relative_under_canonical_root(path_value, root)
 
         directory_fd = _open_canonical_root(root)
         try:
@@ -479,7 +538,8 @@ class CoreProteinResultAdapter:
             raise AdapterError("source_contract_unavailable", "design review contract cannot be resolved")
         manifest = design.review_artifact_manifest
         if design.review_contract_source not in {"producer", "review"} or not isinstance(manifest, dict):
-            publication = (job.provenance or {}).get("core_protein_candidate_publication")
+            from services.storage_blobs import hydrate_if_blob_ref
+            publication = hydrate_if_blob_ref((job.provenance or {}).get("core_protein_candidate_publication"))
             if not isinstance(publication, dict) or design.source_stage is not None:
                 raise AdapterError("source_contract_unavailable", "design has no authoritative review/producer manifest")
             # Native-only ingested Designs have no legacy review receipt. Bind
@@ -495,7 +555,7 @@ class CoreProteinResultAdapter:
                 native = verify_publication(job, design, artifact_root, confidence=False)
                 authoritative = native["artifacts"]["structure"]
             else:
-                artifact_root = resolve_persisted_job_result_root(job)
+                artifact_root = _resolve_persisted_job_result_root_compat(job)
                 from services.core_protein_scientific_contract import revision_for_job
                 if job.model_id in {"boltz", "boltz2"} and revision_for_job(job) == 1 and design.source_stage is None:
                     from services.boltz_scientific_consumer import verified_boltz_design
@@ -621,15 +681,16 @@ class _ConformationalMappingAdapter:
         if str(request.status) == "completed" and (not records or not artifacts):
             raise AdapterError("source_contract_unavailable", "completed conformational-mapping result is incomplete")
         try:
-            artifact_root = resolve_persisted_job_result_root(job)
+            artifact_root = _resolve_persisted_job_result_root_compat(job)
         except (OSError, ValueError) as exc:
             raise AdapterError(
                 "source_contract_unavailable",
                 "conformational-mapping result root is unavailable",
             ) from exc
         record_digests: list[dict[str, str]] = []
+        from services.storage_blobs import hydrate_if_blob_ref
         for record in records:
-            observed = cm_canonical_sha256(record.payload_json)
+            observed = cm_canonical_sha256(hydrate_if_blob_ref(record.payload_json))
             if observed != _sha256(record.content_sha256, "conformational-mapping record digest"):
                 raise AdapterError("source_digest_mismatch", "conformational-mapping record digest is invalid")
             record_digests.append({"record_type": record.record_type, "record_key": record.record_key, "sha256": observed})
@@ -1171,7 +1232,7 @@ class NgsReferenceSetAdapter:
 
 def _sequence_qc_manifest_path(job: Job) -> Path:
     try:
-        root = resolve_persisted_job_result_root(job)
+        root = _resolve_persisted_job_result_root_compat(job)
     except ValueError as exc:
         raise AdapterError("source_contract_invalid", "NGS job result root is invalid") from exc
     params = job.params if isinstance(job.params, dict) else {}
@@ -1231,7 +1292,7 @@ class SequenceQcReferenceAdapter:
         if not isinstance(expected_input_mode, str) or not expected_input_mode:
             raise AdapterError("source_contract_invalid", "sequence-QC Job has no canonical input_mode")
         try:
-            result_root = resolve_persisted_job_result_root(job)
+            result_root = _resolve_persisted_job_result_root_compat(job)
             _, manifest_bytes = _read_verified_file(
                 str(manifest_path),
                 None,
@@ -1314,7 +1375,7 @@ class NgsAlignmentViewerReferenceAdapter:
                 source_reference_sha256=str(job.params.get("reference_sequence_sha256") or ""),
                 workflow_id=str(job.params.get("ont_workflow_id") or job.params.get("workflow_id") or ""),
                 input_mode=str(job.params.get("ont_input_mode") or job.params.get("input_mode") or ""),
-                job_output_dir=job.child_output_dir or job.output_dir,
+                job_output_dir=str(resolve_runtime_data_path(job.child_output_dir or job.output_dir)) if (job.child_output_dir or job.output_dir) else None,
             )
         except (AlignmentSessionError, OSError, ValueError) as exc:
             raise AdapterError("source_contract_unavailable", "native NGS alignment sessions could not be validated") from exc
@@ -1514,7 +1575,7 @@ class NgsPooledAssignmentReleaseAdapter:
         if assignment_job is None:
             raise AdapterError("source_contract_invalid", "pooled assignment release has no persisted Job")
         try:
-            root = resolve_persisted_job_result_root(assignment_job)
+            root = _resolve_persisted_job_result_root_compat(assignment_job)
         except ValueError as exc:
             raise AdapterError("source_contract_invalid", "pooled assignment result root is invalid") from exc
         summary_sha = _sha256(release.assignment_summary_sha256, "assignment summary digest")
@@ -1708,7 +1769,7 @@ class NgsAnalysisReferenceAdapter(SequenceQcReferenceAdapter):
             raise AdapterError("entity_not_found", "NGS analysis job does not exist")
         params = dict(job.params or {})
         try:
-            root = resolve_persisted_job_result_root(job)
+            root = _resolve_persisted_job_result_root_compat(job)
             artifacts = await run_in_threadpool(
                 build_ngs_package_artifacts, job.id, native_outputs=True, job_output_dir=root,
             )
@@ -2872,7 +2933,8 @@ class TypedCoreJobResultAdapter:
                 "source_contract_unavailable",
                 "typed core Job has no successful producer-native result authority",
             )
-        publication = (job.provenance or {}).get("core_protein_candidate_publication")
+        from services.storage_blobs import hydrate_if_blob_ref
+        publication = hydrate_if_blob_ref((job.provenance or {}).get("core_protein_candidate_publication"))
         expected = None
         if publication is not None and not legacy_all_designs:
             if not isinstance(publication, dict) or not isinstance(publication.get("candidates"), dict):

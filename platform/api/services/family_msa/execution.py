@@ -14,10 +14,21 @@ from bms_alignment import AlignmentRequest
 from bms_alignment.native import compile_mafft, prepare_mafft_inputs
 
 
+def _hydrate_blob_tree(value):
+    from services.storage_blobs import hydrate_if_blob_ref, is_blob_ref
+
+    if is_blob_ref(value):
+        return _hydrate_blob_tree(hydrate_if_blob_ref(value))
+    if isinstance(value, dict):
+        return {k: _hydrate_blob_tree(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_hydrate_blob_tree(item) for item in value]
+    return value
+
+
 def _hydrate_family_msa_payload(payload: dict) -> dict:
-    from services.storage_blobs import hydrate_if_blob_ref
     return {
-        key: hydrate_if_blob_ref(value) if key in {'roster', '_family_msa_requested'} else value
+        key: _hydrate_blob_tree(value) if key in {'roster', '_family_msa_requested'} else value
         for key, value in payload.items()
     }
 
@@ -53,7 +64,9 @@ async def run_owned_job(job_id: str, payload: dict, output_dir: str, session_fac
         original_run_id = job.nextflow_run_id
         original_retry = job.retry_count
     # A unique directory also isolates re-entry after an interrupted attempt.
-    work = Path(output_dir).resolve() / 'family_msa' / f'attempt-{attempt}-{uuid.uuid4().hex}'
+    from services.job_readback import resolve_output_dir
+    resolved_output_root = (resolve_output_dir(output_dir) or Path(output_dir)).resolve()
+    work = resolved_output_root / 'family_msa' / f'attempt-{attempt}-{uuid.uuid4().hex}'
     work.mkdir(parents=True)
     input_file = work / 'input.fasta'
     output = work / 'alignment.fasta'
@@ -207,7 +220,7 @@ async def run_owned_job(job_id: str, payload: dict, output_dir: str, session_fac
                     for chunk in iter(lambda: stream.read(1024 * 1024), b''):
                         digest.update(chunk)
                 artifact = JobArtifact(id=str(uuid.uuid4()), owner_job_id=job_id, attempt=attempt,
-                    logical_path=str(path.relative_to(Path(output_dir).resolve())), storage_path=str(path),
+                    logical_path=str(path.relative_to(resolved_output_root)), storage_path=str(path),
                     sha256=digest.hexdigest(), bytes=path.stat().st_size, media_type=media_type,
                     provenance={'role': role, 'run_identity': run_identity,
                                 **({'retained_resource_id': publication['retained_resource_id']}
@@ -225,7 +238,7 @@ async def run_owned_job(job_id: str, payload: dict, output_dir: str, session_fac
             logging.getLogger(__name__).exception('family MSA result manifest unavailable for %s', job_id)
         else:
             session.add(JobArtifact(id=str(uuid.uuid4()), owner_job_id=job_id, attempt=attempt,
-                logical_path=str(manifest_path.relative_to(Path(output_dir).resolve())),
+                logical_path=str(manifest_path.relative_to(resolved_output_root)),
                 storage_path=str(manifest_path), sha256=hashlib.sha256(manifest_data).hexdigest(),
                 bytes=len(manifest_data), media_type='application/json',
                 provenance={'role': 'result_manifest', 'run_identity': run_identity}))
