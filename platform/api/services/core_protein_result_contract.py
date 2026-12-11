@@ -308,6 +308,18 @@ def retained_usable_candidate_count(rows, root) -> int:
     return count
 
 
+def _same_storage_path(left: str | None, right: str | None) -> bool:
+    if left == right:
+        return True
+    if not left or not right:
+        return False
+    from services.storage_paths import resolve_storage_path
+    try:
+        return resolve_storage_path(left).resolve() == resolve_storage_path(right).resolve()
+    except (OSError, ValueError):
+        return False
+
+
 def _persisted_candidate_artifacts(receipt, row):
     """One persisted candidate binding policy for publication and selected reads."""
     artifacts = receipt['candidates'].get(row.name)
@@ -319,7 +331,7 @@ def _persisted_candidate_artifacts(receipt, row):
         native_extra = native_extra or (receipt['summary'].get('stage_id') == 'boltzgen' and role == 'native')
         native_extra = native_extra or (receipt['summary'].get('stage_id') == 'esmfold2' and role == 'native_confidence')
         field = row.pdb_path if role == 'structure' else row.json_path
-        if not native_extra and field != evidence['path']:
+        if not native_extra and not _same_storage_path(field, evidence['path']):
             raise CandidateIntegrityError('candidate_publication_mismatch', 'persisted artifact identity differs from declaration')
     return artifacts
 

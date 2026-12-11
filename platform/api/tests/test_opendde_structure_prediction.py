@@ -709,12 +709,14 @@ def test_opendde_publication_ingestion_and_scientific_consumer(tmp_path: Path, m
             assert doc is not None and doc.sourceKind == 'mmcif'
 
             # Tampering published CIF fails closed
-            Path(design.pdb_path).write_bytes(cif_bytes + b'\n# tampered\n')
+            from services.storage_paths import resolve_storage_path
+            resolved_pdb = resolve_storage_path(design.pdb_path)
+            resolved_pdb.write_bytes(cif_bytes + b'\n# tampered\n')
             with pytest.raises(ValueError, match='changed native publication artifact'):
                 consumer.verify_publication(refreshed_job, design, job_dir)
 
             # v1 provenance fails closed
-            Path(design.pdb_path).write_bytes(cif_bytes)
+            resolved_pdb.write_bytes(cif_bytes)
             refreshed_job.provenance = {
                 **refreshed_job.provenance,
                 'opendde_v2_provenance': {'v2_only': False, 'model_version': 'opendde_v1', 'checkpoint_name': 'opendde_v1'},

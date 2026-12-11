@@ -80,6 +80,7 @@ from services.conformational_mapping.persistence import (
     paged_state_landscape_analysis_rows,
     persist_derived_record,
     register_prepared_request,
+    resolve_json_value,
     resolve_state_landscape_analysis_projection,
     state_landscape_analysis_artifact,
     state_landscape_analysis_pair_summaries,
@@ -107,8 +108,8 @@ from services.scientific_artifacts import (
     query_json_envelope_page,
     require_artifact_reference,
     resolve_json_envelope_fields,
-    resolve_json_value,
 )
+from services.storage_blobs import hydrate_if_blob_ref, is_blob_ref
 from schemas import ExecutionPolicy
 from services.remote_execution.targets import ExecutionTargetError, submission_target_fields
 from services.job_control import cancel_job_lineage
@@ -2634,6 +2635,19 @@ def _bounded_cm_record_payload(
                 "payload_omitted": True,
                 "reason": "legacy inline scientific payload exceeds the bounded response limit",
             }, {}, None
+        parsed = _cm_record_mapping(raw)
+        if parsed is not None and is_blob_ref(parsed):
+            if int(parsed.get("size_bytes") or 0) > _CM_RESULT_INLINE_MAX_BYTES:
+                return {
+                    "schema_name": "bms.scientific-artifact-reference",
+                    "schema_version": 1,
+                    "payload_omitted": True,
+                    "content_sha256": parsed.get("sha256"),
+                    "reason": "externalized scientific payload exceeds the bounded response limit",
+                }, {}, None
+            return hydrate_if_blob_ref(parsed), {}, None
+        if parsed is not None:
+            return parsed, {}, None
         return resolve_json_value(raw), {}, None
 
     artifact = _cm_record_artifact_descriptor(reference)

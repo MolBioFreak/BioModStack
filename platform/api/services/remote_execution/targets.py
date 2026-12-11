@@ -14,7 +14,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, cast, overload
 
-from sqlalchemy import Integer, and_, case, exists, func, or_, select, update, text
+from sqlalchemy import BigInteger, Boolean, Integer, String, and_, case, exists, func, or_, select, update, text
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.visitors import InternalTraversal
+from db_dialect import json_text
 from sqlalchemy.exc import IntegrityError
 from types import SimpleNamespace
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -413,7 +417,7 @@ async def invalidate_vast_inventory(session: AsyncSession) -> None:
     # transaction, rather than loaded and re-serialized on the event loop.
     pending = (await session.scalars(select(ExecutionTarget.id).where(
         ExecutionTarget.provider == "vast",
-        func.coalesce(func.json_extract(metadata, "$.inventory.status"), "") != "unknown",
+        func.coalesce(json_text(metadata, "inventory", "status"), "") != "unknown",
         ~_settled_inactive_absent_clause(),
     ))).all()
     for identifier in pending:
@@ -450,7 +454,7 @@ async def invalidate_colab_inventory(session: AsyncSession) -> None:
     metadata = ExecutionTarget.provider_metadata
     pending = (await session.scalars(select(ExecutionTarget.id).where(
         ExecutionTarget.provider == "colab",
-        func.coalesce(func.json_extract(metadata, "$.inventory.status"), "") != "unknown",
+        func.coalesce(json_text(metadata, "inventory", "status"), "") != "unknown",
         ~_settled_inactive_absent_clause(),
     ))).all()
     unknown_patch = json.dumps({"status": "unknown"}, separators=(",", ":"))
@@ -503,7 +507,7 @@ async def invalidate_gcp_inventory(session: AsyncSession) -> None:
     metadata = ExecutionTarget.provider_metadata
     pending = (await session.scalars(select(ExecutionTarget.id).where(
         ExecutionTarget.provider == "gcp",
-        func.coalesce(func.json_extract(metadata, "$.inventory.status"), "") != "unknown",
+        func.coalesce(json_text(metadata, "inventory", "status"), "") != "unknown",
         ~_settled_inactive_absent_clause(),
     ))).all()
     unknown_patch = json.dumps({"status": "unknown"}, separators=(",", ":"))
@@ -776,27 +780,227 @@ def artifact_summary(preload):
                 total_bytes=total_bytes, verified_bytes=verified_bytes)
 
 
-def _json_object(column, keys, prefix=""):
-    args = []
+def _escape_sql_str(value: str) -> str:
+    return value.replace("'", "''")
+
+
+def _pg_jsonb_path(col_sql: str, keys: tuple[str, ...]) -> str:
+    expr = f"({col_sql})::jsonb"
     for key in keys:
-        path = f"$.{prefix}{key}"
-        # json_extract alone turns JSON booleans into SQLite 0/1. Preserve the
-        # original scalar wire types, especially provider/readiness observations.
-        value = case((func.json_type(column, path) == "true", func.json("true")),
-                     (func.json_type(column, path) == "false", func.json("false")),
-                     else_=func.json_extract(column, path))
-        args.extend((key, value))
-    return func.json_object(*args)
+        expr = f"({expr} -> '{_escape_sql_str(key)}')"
+    return expr
+
+
+class _PortableJsonObject(ColumnElement[str]):
+    """Dialect-portable SQL JSON object projection preserving scalar wire types."""
+
+    type = String()
+    inherit_cache = True
+    _traverse_internals = [
+        ("element", InternalTraversal.dp_clauseelement),
+        ("keys", InternalTraversal.dp_plain_obj),
+        ("prefix_parts", InternalTraversal.dp_plain_obj),
+    ]
+
+    def __init__(self, column: Any, keys: tuple[str, ...], prefix: str = "") -> None:
+        self.element = column
+        self.keys = tuple(str(k) for k in keys)
+        self.prefix_parts = tuple(p for p in str(prefix or "").strip(".").split(".") if p)
+
+
+@compiles(_PortableJsonObject)
+@compiles(_PortableJsonObject, "sqlite")
+def _compile_portable_json_object_sqlite(element: _PortableJsonObject, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    prefix = ".".join(element.prefix_parts) + "." if element.prefix_parts else ""
+    parts: list[str] = []
+    for key in element.keys:
+        escaped_key = _escape_sql_str(key)
+        path = _escape_sql_str(f"$.{prefix}{key}")
+        parts.append(
+            f"'{escaped_key}', CASE WHEN json_type({col_sql}, '{path}') = 'true' THEN json('true') "
+            f"WHEN json_type({col_sql}, '{path}') = 'false' THEN json('false') "
+            f"ELSE json_extract({col_sql}, '{path}') END"
+        )
+    return f"json_object({', '.join(parts)})"
+
+
+@compiles(_PortableJsonObject, "postgresql")
+def _compile_portable_json_object_postgresql(element: _PortableJsonObject, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    parts: list[str] = []
+    for key in element.keys:
+        escaped_key = _escape_sql_str(key)
+        path_expr = _pg_jsonb_path(col_sql, (*element.prefix_parts, key))
+        parts.append(f"'{escaped_key}', {path_expr}")
+    return f"jsonb_build_object({', '.join(parts)})::text"
+
+
+class _PortableJsonGroupArray(ColumnElement[str]):
+    type = String()
+    inherit_cache = True
+    _traverse_internals = [("element", InternalTraversal.dp_clauseelement)]
+
+    def __init__(self, expr: Any) -> None:
+        self.element = expr
+
+
+@compiles(_PortableJsonGroupArray)
+@compiles(_PortableJsonGroupArray, "sqlite")
+def _compile_json_group_array_sqlite(element: _PortableJsonGroupArray, compiler, **kw) -> str:
+    return f"json_group_array({compiler.process(element.element, **kw)})"
+
+
+@compiles(_PortableJsonGroupArray, "postgresql")
+def _compile_json_group_array_postgresql(element: _PortableJsonGroupArray, compiler, **kw) -> str:
+    return f"COALESCE(json_agg({compiler.process(element.element, **kw)}), '[]'::json)::text"
+
+
+class _PortableJsonIsObject(ColumnElement[bool]):
+    type = Boolean()
+    inherit_cache = True
+    _traverse_internals = [
+        ("element", InternalTraversal.dp_clauseelement),
+        ("keys", InternalTraversal.dp_plain_obj),
+    ]
+
+    def __init__(self, column: Any, *keys: str) -> None:
+        self.element = column
+        self.keys = tuple(keys)
+
+
+@compiles(_PortableJsonIsObject)
+@compiles(_PortableJsonIsObject, "sqlite")
+def _compile_json_is_object_sqlite(element: _PortableJsonIsObject, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    path = _escape_sql_str("$" + "".join(f".{k}" for k in element.keys))
+    return f"json_type({col_sql}, '{path}') = 'object'"
+
+
+@compiles(_PortableJsonIsObject, "postgresql")
+def _compile_json_is_object_postgresql(element: _PortableJsonIsObject, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    return f"jsonb_typeof({_pg_jsonb_path(col_sql, element.keys)}) = 'object'"
+
+
+class _PortableJsonInt(ColumnElement[int]):
+    type = BigInteger()
+    inherit_cache = True
+    _traverse_internals = [
+        ("element", InternalTraversal.dp_clauseelement),
+        ("keys", InternalTraversal.dp_plain_obj),
+    ]
+
+    def __init__(self, column: Any, *keys: str) -> None:
+        self.element = column
+        self.keys = tuple(keys)
+
+
+@compiles(_PortableJsonInt)
+@compiles(_PortableJsonInt, "sqlite")
+def _compile_json_int_sqlite(element: _PortableJsonInt, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    path = _escape_sql_str("$" + "".join(f".{k}" for k in element.keys))
+    return f"json_extract({col_sql}, '{path}')"
+
+
+@compiles(_PortableJsonInt, "postgresql")
+def _compile_json_int_postgresql(element: _PortableJsonInt, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    if len(element.keys) == 1:
+        leaf = _escape_sql_str(element.keys[0])
+        text_expr = f"(({col_sql})::jsonb ->> '{leaf}')"
+    else:
+        parent = _pg_jsonb_path(col_sql, element.keys[:-1])
+        leaf = _escape_sql_str(element.keys[-1])
+        text_expr = f"({parent} ->> '{leaf}')"
+    return f"NULLIF({text_expr}, '')::bigint"
+
+
+class _PortableJsonArrayLength(ColumnElement[int]):
+    type = BigInteger()
+    inherit_cache = True
+    _traverse_internals = [
+        ("element", InternalTraversal.dp_clauseelement),
+        ("keys", InternalTraversal.dp_plain_obj),
+    ]
+
+    def __init__(self, column: Any, *keys: str) -> None:
+        self.element = column
+        self.keys = tuple(keys)
+
+
+@compiles(_PortableJsonArrayLength)
+@compiles(_PortableJsonArrayLength, "sqlite")
+def _compile_json_array_length_sqlite(element: _PortableJsonArrayLength, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    path = _escape_sql_str("$" + "".join(f".{k}" for k in element.keys))
+    return f"json_array_length({col_sql}, '{path}')"
+
+
+@compiles(_PortableJsonArrayLength, "postgresql")
+def _compile_json_array_length_postgresql(element: _PortableJsonArrayLength, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    arr = _pg_jsonb_path(col_sql, element.keys)
+    return f"CASE WHEN jsonb_typeof({arr}) = 'array' THEN jsonb_array_length({arr})::bigint ELSE NULL END"
+
+
+class _PortablePreloadSummary(ColumnElement[str]):
+    type = String()
+    inherit_cache = True
+    _traverse_internals = [("element", InternalTraversal.dp_clauseelement)]
+
+    def __init__(self, column: Any) -> None:
+        self.element = column
+
+
+@compiles(_PortablePreloadSummary)
+@compiles(_PortablePreloadSummary, "sqlite")
+def _compile_preload_summary_sqlite(element: _PortablePreloadSummary, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    return (
+        f"coalesce(json_extract({col_sql}, '$.preload_artifact_summary'), "
+        f"(SELECT json_object('total_count', count(*), "
+        f"'verified_count', coalesce(sum(CASE WHEN json_extract(value, '$.state') = 'verified' "
+        f"OR path = '$.preload.artifacts' THEN 1 ELSE 0 END), 0), "
+        f"'total_bytes', coalesce(sum(json_extract(value, '$.size_bytes')), 0), "
+        f"'verified_bytes', coalesce(sum(CASE WHEN json_extract(value, '$.state') = 'verified' "
+        f"OR path = '$.preload.artifacts' THEN json_extract(value, '$.size_bytes') ELSE 0 END), 0)) "
+        f"FROM json_each({col_sql}, "
+        f"CASE WHEN coalesce(json_array_length({col_sql}, '$.preload.artifact_progress'), 0) > 0 "
+        f"THEN '$.preload.artifact_progress' ELSE '$.preload.artifacts' END)))"
+    )
+
+
+@compiles(_PortablePreloadSummary, "postgresql")
+def _compile_preload_summary_postgresql(element: _PortablePreloadSummary, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    prog = f"(({col_sql})::jsonb -> 'preload' -> 'artifact_progress')"
+    arts = f"(({col_sql})::jsonb -> 'preload' -> 'artifacts')"
+    has_prog = f"(CASE WHEN jsonb_typeof({prog}) = 'array' THEN jsonb_array_length({prog}) ELSE 0 END > 0)"
+    return (
+        f"COALESCE((({col_sql})::jsonb -> 'preload_artifact_summary'), "
+        f"(SELECT jsonb_build_object('total_count', count(*), "
+        f"'verified_count', COALESCE(sum(CASE WHEN (elem ->> 'state') = 'verified' OR src = 'artifacts' THEN 1 ELSE 0 END), 0), "
+        f"'total_bytes', COALESCE(sum(NULLIF(elem ->> 'size_bytes', '')::bigint), 0), "
+        f"'verified_bytes', COALESCE(sum(CASE WHEN (elem ->> 'state') = 'verified' OR src = 'artifacts' THEN NULLIF(elem ->> 'size_bytes', '')::bigint ELSE 0 END), 0)) "
+        f"FROM (SELECT elem, CASE WHEN {has_prog} THEN 'progress' ELSE 'artifacts' END AS src "
+        f"FROM jsonb_array_elements(CASE WHEN {has_prog} THEN {prog} ELSE COALESCE({arts}, '[]'::jsonb) END) AS elem) AS _bms_preload_items))::text"
+    )
+
+
+def _json_object(column, keys, prefix=""):
+    return _PortableJsonObject(column, tuple(keys), prefix)
 
 
 def _shared_job_ids_query():
-    return select(func.json_group_array(Job.id)).where(
+    return select(_PortableJsonGroupArray(Job.id)).where(
         Job.execution_target_id == ExecutionTarget.id, shared_claim_clause(),
     ).correlate(ExecutionTarget).scalar_subquery()
 
 
 def status_query(*, include_observations=True):
-    """SQLite projects scalar metadata before any Python JSON/ORM decoding.
+    """Dialect-portable SQL projection of scalar target metadata before Python decoding.
 
     New publications carry exact aggregates. Legacy rows use SQL JSON aggregates,
     never full receipt decoding, validation, a migration or a status-time write.
@@ -805,25 +1009,14 @@ def status_query(*, include_observations=True):
     columns = [column for column in table.c if column.name not in
                {"capabilities", "provider_metadata"}]
     metadata = ExecutionTarget.provider_metadata
-    preload = case((func.json_type(metadata, "$.preload") == "object",
+    preload = case((_PortableJsonIsObject(metadata, "preload"),
         _json_object(metadata, (key for key in PreloadStatus.model_fields
                                if key not in {"artifact_summary", "cached_artifact_count"}), "preload.")))
-    inventory = case((func.json_type(metadata, "$.artifact_inventory") == "object",
+    inventory = case((_PortableJsonIsObject(metadata, "artifact_inventory"),
         _json_object(metadata, (*[key for key in ArtifactInventoryStatus.model_fields if key != "artifact_count"],
                                "endpoint_sha256"), "artifact_inventory.")))
     # COALESCE is lazy in SQLite: current publications do not enumerate receipts.
-    summary = func.coalesce(func.json_extract(metadata, "$.preload_artifact_summary"), text("""
-        (SELECT json_object('total_count', count(*),
-            'verified_count', coalesce(sum(CASE WHEN json_extract(value, '$.state') = 'verified'
-                OR path = '$.preload.artifacts' THEN 1 ELSE 0 END), 0),
-            'total_bytes', coalesce(sum(json_extract(value, '$.size_bytes')), 0),
-            'verified_bytes', coalesce(sum(CASE WHEN json_extract(value, '$.state') = 'verified'
-                OR path = '$.preload.artifacts'
-                THEN json_extract(value, '$.size_bytes') ELSE 0 END), 0))
-         FROM json_each(execution_targets.provider_metadata,
-            CASE WHEN coalesce(json_array_length(execution_targets.provider_metadata, '$.preload.artifact_progress'), 0) > 0
-            THEN '$.preload.artifact_progress' ELSE '$.preload.artifacts' END))
-    """))
+    summary = _PortablePreloadSummary(metadata)
     capabilities = _json_object(ExecutionTarget.capabilities, STATUS_CAPABILITY_KEYS)
     readiness = _json_object(ExecutionTarget.capabilities, STATUS_READINESS_KEYS, "readiness.")
     runtime = _json_object(ExecutionTarget.capabilities, STATUS_RUNTIME_KEYS, "critical_runtime.")
@@ -834,11 +1027,11 @@ def status_query(*, include_observations=True):
                                  if include_observations else ("inventory", "setup", "attachment", "partition", "colab", "gcp")).label("status_metadata")))
     if include_observations:
         columns.extend((preload.label("status_preload"), inventory.label("status_inventory"), summary.label("status_summary"),
-            func.coalesce(func.json_extract(metadata, "$.preload_cached_artifact_count"),
-                          func.json_extract(metadata, "$.preload.artifacts_count"),
-                          func.json_array_length(metadata, "$.preload.artifacts")).label("cached_count"),
-            func.coalesce(func.json_extract(metadata, "$.artifact_inventory.artifact_count"),
-                          func.json_array_length(metadata, "$.artifact_inventory.artifacts")).label("inventory_count")))
+            func.coalesce(_PortableJsonInt(metadata, "preload_cached_artifact_count"),
+                          _PortableJsonInt(metadata, "preload", "artifacts_count"),
+                          _PortableJsonArrayLength(metadata, "preload", "artifacts")).label("cached_count"),
+            func.coalesce(_PortableJsonInt(metadata, "artifact_inventory", "artifact_count"),
+                          _PortableJsonArrayLength(metadata, "artifact_inventory", "artifacts")).label("inventory_count")))
     # Sampling does not emit target status; it needs only endpoint/runtime identity
     # and the existing telemetry-eligibility evidence, never legacy aggregates.
     return select(*columns)
@@ -880,9 +1073,9 @@ def runtime_target_query():
     """Compact SQL projection for scheduler/runtime callers (never loads multi-MB manifests)."""
     metadata = ExecutionTarget.provider_metadata
     return status_query(include_observations=False).add_columns(
-        func.json_extract(metadata, "$.managed_boot_id").label("status_managed_boot_id"),
-        func.json_extract(metadata, "$.artifact_inventory.selection").label("status_artifact_selection"),
-        func.json_extract(metadata, "$.runtime_inventory").label("status_runtime_inventory"),
+        json_text(metadata, "managed_boot_id").label("status_managed_boot_id"),
+        json_text(metadata, "artifact_inventory", "selection").label("status_artifact_selection"),
+        json_text(metadata, "runtime_inventory").label("status_runtime_inventory"),
     )
 
 
@@ -1241,9 +1434,9 @@ async def _prune_unowned_vast_host_keys(
         ExecutionTarget.port,
         ExecutionTarget.active,
         ExecutionTarget.host_key_sha256,
-        func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host"),
-        func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port"),
-        func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.present"),
+        json_text(ExecutionTarget.provider_metadata, "attachment", "host"),
+        json_text(ExecutionTarget.provider_metadata, "attachment", "port"),
+        json_text(ExecutionTarget.provider_metadata, "inventory", "present"),
     ).where(ExecutionTarget.provider != "colab")
     if exclude_target_id is not None:
         stmt = stmt.where(ExecutionTarget.id != exclude_target_id)
@@ -1285,12 +1478,12 @@ async def _refresh_vast_targets(session: AsyncSession) -> ExecutionTargetInvento
             ExecutionTarget.active,
             ExecutionTarget.state,
             ExecutionTarget.last_error,
-            func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.status"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.present"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.running"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.dismissed_from_list"),
+            json_text(ExecutionTarget.provider_metadata, "attachment", "host"),
+            json_text(ExecutionTarget.provider_metadata, "attachment", "port"),
+            json_text(ExecutionTarget.provider_metadata, "inventory", "status"),
+            json_text(ExecutionTarget.provider_metadata, "inventory", "present"),
+            json_text(ExecutionTarget.provider_metadata, "inventory", "running"),
+            json_text(ExecutionTarget.provider_metadata, "dismissed_from_list"),
             (~target_idle_clause()).label("has_claims"),
         ).where(ExecutionTarget.provider == "vast")
     )).all()
@@ -1591,10 +1784,10 @@ async def _refresh_colab_targets(session: AsyncSession) -> ExecutionTargetInvent
             ExecutionTarget.active,
             ExecutionTarget.state,
             ExecutionTarget.last_error,
-            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.status"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.present"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.running"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.dismissed_from_list"),
+            json_text(ExecutionTarget.provider_metadata, "inventory", "status"),
+            json_text(ExecutionTarget.provider_metadata, "inventory", "present"),
+            json_text(ExecutionTarget.provider_metadata, "inventory", "running"),
+            json_text(ExecutionTarget.provider_metadata, "dismissed_from_list"),
             (~target_idle_clause()).label("has_claims"),
         ).where(ExecutionTarget.provider == "colab")
     )).all()
@@ -1890,10 +2083,10 @@ async def _upsert_gcp_target(
             ExecutionTarget.active,
             ExecutionTarget.state,
             ExecutionTarget.host_key_sha256,
-            func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host").label("att_host"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port").label("att_port"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.gcp.gcp_instance_id").label("prev_gcp_id"),
-            func.json_extract(ExecutionTarget.capabilities, "$.gcp_instance_id").label("prev_cap_gcp_id"),
+            json_text(ExecutionTarget.provider_metadata, "attachment", "host").label("att_host"),
+            json_text(ExecutionTarget.provider_metadata, "attachment", "port").label("att_port"),
+            json_text(ExecutionTarget.provider_metadata, "gcp", "gcp_instance_id").label("prev_gcp_id"),
+            json_text(ExecutionTarget.capabilities, "gcp_instance_id").label("prev_cap_gcp_id"),
         ).where(ExecutionTarget.id == identifier)
 
     existing = (await session.execute(_existing_query())).mappings().one_or_none()
@@ -2138,12 +2331,12 @@ async def _refresh_gcp_targets(session: AsyncSession) -> ExecutionTargetInventor
             ExecutionTarget.active,
             ExecutionTarget.state,
             ExecutionTarget.last_error,
-            func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.status"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.present"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.inventory.running"),
-            func.json_extract(ExecutionTarget.provider_metadata, "$.dismissed_from_list"),
+            json_text(ExecutionTarget.provider_metadata, "attachment", "host"),
+            json_text(ExecutionTarget.provider_metadata, "attachment", "port"),
+            json_text(ExecutionTarget.provider_metadata, "inventory", "status"),
+            json_text(ExecutionTarget.provider_metadata, "inventory", "present"),
+            json_text(ExecutionTarget.provider_metadata, "inventory", "running"),
+            json_text(ExecutionTarget.provider_metadata, "dismissed_from_list"),
             (~target_idle_clause()).label("has_claims"),
         ).where(ExecutionTarget.provider == "gcp")
     )).all()
@@ -2249,8 +2442,8 @@ async def start_gcp_instance(
                 ExecutionTarget.id,
                 ExecutionTarget.host,
                 ExecutionTarget.port,
-                func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host").label("att_host"),
-                func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port").label("att_port"),
+                json_text(ExecutionTarget.provider_metadata, "attachment", "host").label("att_host"),
+                json_text(ExecutionTarget.provider_metadata, "attachment", "port").label("att_port"),
             ).where(ExecutionTarget.id == identifier)
         )).mappings().one_or_none()
         old_candidates: set[tuple[str, int]] = set()
@@ -2356,8 +2549,8 @@ async def _stop_or_delete_gcp_instance(
                 ExecutionTarget.id,
                 ExecutionTarget.host,
                 ExecutionTarget.port,
-                func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.host").label("att_host"),
-                func.json_extract(ExecutionTarget.provider_metadata, "$.attachment.port").label("att_port"),
+                json_text(ExecutionTarget.provider_metadata, "attachment", "host").label("att_host"),
+                json_text(ExecutionTarget.provider_metadata, "attachment", "port").label("att_port"),
             ).where(ExecutionTarget.id == identifier)
         )).mappings().one_or_none()
         row_exists = existing is not None
@@ -2582,7 +2775,7 @@ async def update_target_partition(
     row = (await session.execute(
         select(
             ExecutionTarget.id,
-            func.json_extract(ExecutionTarget.provider_metadata, "$.partition").label("partition_json"),
+            json_text(ExecutionTarget.provider_metadata, "partition").label("partition_json"),
         ).where(ExecutionTarget.id == execution_target_id)
     )).mappings().one_or_none()
     if row is None:
