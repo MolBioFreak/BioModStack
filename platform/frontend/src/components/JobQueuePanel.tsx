@@ -24,6 +24,15 @@ import {
     type QueuedJob,
 } from '../lib/api';
 import { useSystemStatus } from '../lib/useSystemStatus';
+import {
+    cancelMsaPrefetchOperation,
+    computePrefetchProgressPercent,
+    formatPrefetchEta,
+    listMsaPrefetchOperations,
+    MSA_PREFETCH_POLL_INTERVAL_MS,
+    startMsaPrefetch,
+    type MsaPrefetchOperation,
+} from '../lib/msaPrefetchApi';
 import { jobPollingInterval } from '../lib/queryPolling';
 import { isCategoryVisible } from '../lib/jobCategories';
 import { useJobCategoryVisibility } from '../lib/useJobCategoryVisibility';
@@ -335,6 +344,8 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
     const queryClient = useQueryClient();
     const [expanded, setExpanded] = useState(true);
     const [showCancelled, setShowCancelled] = useState(false);
+    const [prefetchNotice, setPrefetchNotice] = useState<string | null>(null);
+    const [prefetchError, setPrefetchError] = useState<string | null>(null);
     const [categoryVisibility, setCategoryVisibility] = useJobCategoryVisibility('queue', { ngs: true, alignments: true });
     // Keep elapsed badges roughly fresh without repainting the whole panel every second.
     const [elapsedNowMs, setElapsedNowMs] = useState(() => Date.now());
@@ -360,6 +371,59 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
         refetchIntervalInBackground: false,
         refetchOnWindowFocus: false,
         enabled: showCancelled,
+    });
+
+    const { data: prefetchOperations = [] } = useQuery({
+        queryKey: ['msaPrefetchOperations'],
+        queryFn: async ({ signal }) => {
+            try {
+                return await listMsaPrefetchOperations(signal);
+            } catch {
+                return [];
+            }
+        },
+        refetchInterval: (query) => {
+            const ops = query.state.data ?? [];
+            const hasRunning = ops.some((op) => op.status === 'running');
+            return hasRunning ? MSA_PREFETCH_POLL_INTERVAL_MS : jobPollingInterval(10000, query);
+        },
+        refetchIntervalInBackground: false,
+        refetchOnWindowFocus: false,
+        retry: false,
+    });
+
+    const startQueuePrefetchMutation = useMutation({
+        mutationFn: () => startMsaPrefetch({ queued_all: true }),
+        onSuccess: (operation) => {
+            setPrefetchError(null);
+            if (operation.status === 'completed') {
+                setPrefetchNotice(`MSAs cached: ${operation.cached}/${operation.total_unique}`);
+            } else {
+                setPrefetchNotice(null);
+            }
+            queryClient.setQueryData<MsaPrefetchOperation[]>(['msaPrefetchOperations'], (previous = []) => [
+                operation,
+                ...previous.filter((item) => item.operation_id !== operation.operation_id),
+            ]);
+            void queryClient.invalidateQueries({ queryKey: ['msaPrefetchOperations'] });
+        },
+        onError: (error: unknown) => {
+            setPrefetchError(error instanceof Error ? error.message : 'Failed to start queued MSA prefetch.');
+        },
+    });
+
+    const cancelQueuePrefetchMutation = useMutation({
+        mutationFn: (operationId: string) => cancelMsaPrefetchOperation(operationId),
+        onSuccess: (result) => {
+            setPrefetchError(null);
+            queryClient.setQueryData<MsaPrefetchOperation[]>(['msaPrefetchOperations'], (previous = []) =>
+                previous.map((item) => (item.operation_id === result.operation.operation_id ? result.operation : item)),
+            );
+            void queryClient.invalidateQueries({ queryKey: ['msaPrefetchOperations'] });
+        },
+        onError: (error: unknown) => {
+            setPrefetchError(error instanceof Error ? error.message : 'Failed to cancel MSA prefetch.');
+        },
     });
 
     const { data: systemData } = useSystemStatus();
@@ -490,6 +554,9 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
     const pausedJobs = visibleQueue.filter(j => j.queue_status === 'paused' || j.paused);
     const queuedJobs = visibleQueue.filter(j => j.queue_status === 'queued' && !j.paused);
     const pendingMsaJobs = visibleQueue.filter(j => j.queue_status === 'pending_msa');
+    const runningPrefetchOps = prefetchOperations.filter((op) => op.status === 'running');
+    const hasQueuedForPrefetch = queuedJobs.length > 0 || pendingMsaJobs.length > 0 || stats.queued > 0;
+    const showPrefetchStrip = runningPrefetchOps.length > 0 || hasQueuedForPrefetch;
     const awaitingJobs = visibleQueue.filter(j => remoteResultsState(j));
     const hiddenClearableCount = queue.filter(j =>
         !isMolecularDynamicsJob(j.model_id, j.mode)
@@ -586,6 +653,62 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
 
             {expanded && (
                 <div id="bms-gpu-queue-content" className="p-3">
+                    {!showCancelled && showPrefetchStrip && (
+                        <div
+                            data-testid="queue-msa-prefetch-strip"
+                            className="mb-2.5 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-3 py-2 space-y-1.5 text-xs"
+                        >
+                            {runningPrefetchOps.length > 0 ? (
+                                runningPrefetchOps.map((op) => {
+                                    const eta = formatPrefetchEta(op.eta_seconds);
+                                    const pct = computePrefetchProgressPercent(op);
+                                    return (
+                                        <div key={op.operation_id} className="space-y-1">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                                <span className="text-[var(--text-primary)]">
+                                                    Prefetching MSAs: {op.completed}/{op.missing} ({op.cached}/{op.total_unique})
+                                                    {eta ? `, ETA ${eta}` : ''}
+                                                </span>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => cancelQueuePrefetchMutation.mutate(op.operation_id)}
+                                                    disabled={cancelQueuePrefetchMutation.isPending}
+                                                    className="px-2 py-0.5 rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)] hover:bg-[var(--bg-primary)] text-[var(--text-primary)] disabled:opacity-50"
+                                                >
+                                                    Cancel
+                                                </button>
+                                            </div>
+                                            <div className="h-1.5 w-full rounded bg-[var(--bg-primary)] overflow-hidden">
+                                                <div
+                                                    className="h-full bg-sky-500/80 transition-all"
+                                                    style={{ width: `${pct}%` }}
+                                                />
+                                            </div>
+                                        </div>
+                                    );
+                                })
+                            ) : (
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-[var(--text-secondary)]">
+                                        {prefetchNotice || 'Pre-warm MSAs for queued jobs before GPU launch.'}
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={() => startQueuePrefetchMutation.mutate()}
+                                        disabled={startQueuePrefetchMutation.isPending}
+                                        className="px-2.5 py-1 rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)] hover:bg-[var(--bg-primary)] text-[var(--text-primary)] disabled:opacity-50"
+                                    >
+                                        {startQueuePrefetchMutation.isPending ? 'Starting...' : 'Prefetch queued MSAs'}
+                                    </button>
+                                </div>
+                            )}
+                            {prefetchError && (
+                                <p role="alert" className="text-[var(--error)]">
+                                    {prefetchError}
+                                </p>
+                            )}
+                        </div>
+                    )}
                     {showCancelled ? (
                         /* Cancelled Jobs Tab */
                         <div>

@@ -104,6 +104,14 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
                     batchEntriesPreview={ctrl.batchEntriesPreview}
                     sequenceBatchInput={ctrl.sequenceBatchInput}
                     setSequenceBatchInput={ctrl.setSequenceBatchInput}
+                    batchFormat={ctrl.batchFormat}
+                    batchChainCount={ctrl.batchChainCount}
+                    batchUniqueMonomerCount={ctrl.batchUniqueMonomerCount}
+                    showBatchChunkingControls={ctrl.showBatchChunkingControls}
+                    sequenceBatchAutoSplit={ctrl.sequenceBatchAutoSplit}
+                    setSequenceBatchAutoSplit={ctrl.setSequenceBatchAutoSplit}
+                    sequenceBatchChunkSize={ctrl.sequenceBatchChunkSize}
+                    setSequenceBatchChunkSize={ctrl.setSequenceBatchChunkSize}
                 />
 
                 {ctrl.targetModal.targetSource && (
@@ -248,6 +256,8 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
                         colabfoldEndpointConfigurable={ctrl.colabfoldEndpointConfigurable}
                         colabfoldApiHost={ctrl.colabfoldApiHost}
                         setColabfoldApiHost={ctrl.setColabfoldApiHost}
+                        colabfoldBatchSize={ctrl.colabfoldBatchSize}
+                        setColabfoldBatchSize={ctrl.setColabfoldBatchSize}
                         colabfoldApiMinInterval={ctrl.colabfoldApiMinInterval}
                         setColabfoldApiMinInterval={ctrl.setColabfoldApiMinInterval}
                         colabfoldApiPollInterval={ctrl.colabfoldApiPollInterval}
@@ -258,6 +268,10 @@ export function StructurePredictionTemplate(props: StructurePredictionTemplatePr
                         setMsaForceRefresh={ctrl.setMsaForceRefresh}
                         msaAllowEmptyFallback={ctrl.msaAllowEmptyFallback}
                         setMsaAllowEmptyFallback={ctrl.setMsaAllowEmptyFallback}
+                        msaPrefetchFirst={ctrl.msaPrefetchFirst}
+                        setMsaPrefetchFirst={ctrl.setMsaPrefetchFirst}
+                        hasBatchEntries={ctrl.hasBatchEntries}
+                        msaPrefetch={ctrl.msaPrefetch}
                     />
                 )}
 

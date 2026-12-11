@@ -9,6 +9,7 @@ import {
     type OpenDDETfgConstraint,
 } from '../../components/openddeChemistry';
 import { hydrateColabfoldMsaSettings, hydrateMsaProvider, hydrateNeurosnapMsaSettings, type SavedMsaProvider } from '../../lib/msaPolicy';
+import { clampColabfoldBatchSize, DEFAULT_COLABFOLD_API_HOST, DEFAULT_COLABFOLD_BATCH_SIZE } from '../../lib/msaPrefetchApi';
 import { api, fetchModelById, isExecutionTargetPool } from '../../lib/api';
 import { normalizeMsaHubProviders } from '../../components/msaHubTypes';
 import {
@@ -141,7 +142,11 @@ export function useStructurePredictionModelState(initialValues?: Record<string, 
     const [msaBackend, setMsaBackend] = useState<string>(initialValues?.protenix_msa_backend ?? msaProvider);
     const [colabfoldMsa, setColabfoldMsa] = useState(() => hydrateColabfoldMsaSettings(initialValues ?? {}));
     const [neurosnapMsa, setNeurosnapMsa] = useState(() => hydrateNeurosnapMsaSettings(initialValues ?? {}));
-    const [colabfoldApiHost, setColabfoldApiHost] = useState<string>(initialValues?.colabfold_api_host || 'https://api.colabfold.com');
+    const [colabfoldApiHost, setColabfoldApiHost] = useState<string>(initialValues?.colabfold_api_host || DEFAULT_COLABFOLD_API_HOST);
+    const [colabfoldBatchSize, setColabfoldBatchSize] = useState<number>(() =>
+        clampColabfoldBatchSize(initialValues?.colabfold_batch_size, DEFAULT_COLABFOLD_BATCH_SIZE),
+    );
+    const [msaPrefetchFirst, setMsaPrefetchFirst] = useState<boolean>(Boolean(initialValues?.msa_prefetch_first ?? false));
     const [colabfoldApiMinInterval, setColabfoldApiMinInterval] = useState<number>(initialValues?.colabfold_api_min_interval ?? 6);
     const [colabfoldApiPollInterval, setColabfoldApiPollInterval] = useState<number>(initialValues?.colabfold_api_poll_interval ?? 6);
     const msaHubProvidersQuery = useQuery({
@@ -182,7 +187,9 @@ export function useStructurePredictionModelState(initialValues?: Record<string, 
         showMsaOptions, setShowMsaOptions, msaPreset, msaForceRefresh, setMsaForceRefresh,
         msaCacheOnly, setMsaCacheOnly, msaAllowEmptyFallback, setMsaAllowEmptyFallback,
         msaProvider, setMsaProvider, msaBackend, setMsaBackend, colabfoldMsa, setColabfoldMsa, neurosnapMsa, setNeurosnapMsa,
-        colabfoldApiHost, setColabfoldApiHost, colabfoldApiMinInterval, setColabfoldApiMinInterval,
+        colabfoldApiHost, setColabfoldApiHost, colabfoldBatchSize, setColabfoldBatchSize,
+        msaPrefetchFirst, setMsaPrefetchFirst,
+        colabfoldApiMinInterval, setColabfoldApiMinInterval,
         colabfoldApiPollInterval, setColabfoldApiPollInterval, colabfoldEndpointConfigurable,
         boltzCpGpuSettings, boltzQualityState,
     };

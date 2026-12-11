@@ -1,3 +1,11 @@
+import { useRef, useState } from 'react';
+import {
+    AUTO_CHUNK_THRESHOLD,
+    DEFAULT_APO_CHUNK_SIZE,
+    formatBatchJobChunkPreview,
+    parseBulkSequenceInput,
+    type BulkBatchFormat,
+} from '../../lib/bulkBatchParser';
 import { predictionSequences } from '../../lib/predictionSequences';
 import { StructureMutagenesisPanel } from '../../components/StructureMutagenesisPanel';
 import type { Chain } from '../../utils/pdbUtils';
@@ -41,6 +49,14 @@ interface SequenceAndBatchSectionProps {
     batchEntriesPreview: Array<{ name: string; sequence: string }>;
     sequenceBatchInput: string;
     setSequenceBatchInput: (input: string) => void;
+    batchFormat?: BulkBatchFormat;
+    batchChainCount?: number;
+    batchUniqueMonomerCount?: number;
+    showBatchChunkingControls?: boolean;
+    sequenceBatchAutoSplit?: boolean;
+    setSequenceBatchAutoSplit?: (enabled: boolean) => void;
+    sequenceBatchChunkSize?: number;
+    setSequenceBatchChunkSize?: (size: number) => void;
 }
 
 export function SequenceAndBatchSection({
@@ -80,7 +96,43 @@ export function SequenceAndBatchSection({
     batchEntriesPreview,
     sequenceBatchInput,
     setSequenceBatchInput,
+    batchChainCount = 0,
+    batchUniqueMonomerCount = 0,
+    showBatchChunkingControls,
+    sequenceBatchAutoSplit = true,
+    setSequenceBatchAutoSplit,
+    sequenceBatchChunkSize = DEFAULT_APO_CHUNK_SIZE,
+    setSequenceBatchChunkSize,
 }: SequenceAndBatchSectionProps) {
+    const batchFileInputRef = useRef<HTMLInputElement | null>(null);
+    const [batchImportStatus, setBatchImportStatus] = useState<string | null>(null);
+    const [batchImportError, setBatchImportError] = useState<string | null>(null);
+    const shouldShowChunkControls = showBatchChunkingControls ?? batchEntriesPreview.length > AUTO_CHUNK_THRESHOLD;
+
+    const handleBatchFileChange = async (file: File | null) => {
+        if (!file) return;
+        setBatchImportError(null);
+        setBatchImportStatus(null);
+        try {
+            const text = await file.text();
+            const parsed = parseBulkSequenceInput(text, { prefix: sequenceBatchPrefix, filename: file.name });
+            setSequenceBatchInput(text);
+            if (parsed.error) {
+                setBatchImportError(parsed.error);
+            } else {
+                const count = parsed.entries.length;
+                const multiNote = parsed.chainCount > 1
+                    ? ` (${parsed.chainCount} chains/row, ${parsed.uniqueSequences.length} unique monomers)`
+                    : '';
+                setBatchImportStatus(
+                    `Loaded ${count} ${count === 1 ? 'sequence' : 'sequences'} from ${file.name}${multiNote}`,
+                );
+            }
+        } catch (error: unknown) {
+            setBatchImportError(error instanceof Error ? error.message : 'Failed to read uploaded sequence file.');
+        }
+    };
+
     return (
         <>
             <div>
@@ -215,10 +267,43 @@ export function SequenceAndBatchSection({
                         defaultOpen={defaultMutagenesisOpen}
                     />
                     <div className="border border-slate-700/50 rounded-lg p-4 space-y-4">
-                        <div>
-                            <h3 className="text-sm font-semibold text-slate-200">Sequence Matrix Batch</h3>
-                            <p className="text-xs text-slate-500">FASTA or one sequence per line; launches one job per entry.</p>
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div>
+                                <h3 className="text-sm font-semibold text-slate-200">Sequence Matrix Batch</h3>
+                                <p className="text-xs text-slate-500">FASTA, CSV/TSV, or one sequence per line.</p>
+                            </div>
+                            <div className="flex items-center gap-2">
+                                <input
+                                    ref={batchFileInputRef}
+                                    type="file"
+                                    accept=".fasta,.fa,.faa,.fna,.csv,.tsv,.tab,.txt"
+                                    aria-label="Import FASTA or CSV batch file"
+                                    className="hidden"
+                                    onChange={(e) => {
+                                        const file = e.target.files?.[0] ?? null;
+                                        void handleBatchFileChange(file);
+                                        e.target.value = '';
+                                    }}
+                                />
+                                <button
+                                    type="button"
+                                    onClick={() => batchFileInputRef.current?.click()}
+                                    className="px-2.5 py-1 rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)] hover:bg-[var(--bg-secondary)] text-[var(--text-primary)] text-xs transition-colors"
+                                >
+                                    Import FASTA / CSV
+                                </button>
+                            </div>
                         </div>
+                        {batchImportStatus && (
+                            <p role="status" className="text-xs text-[var(--text-secondary)]">
+                                {batchImportStatus}
+                            </p>
+                        )}
+                        {batchImportError && (
+                            <p role="alert" className="text-xs text-[var(--error)]">
+                                {batchImportError}
+                            </p>
+                        )}
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                             <div>
                                 <label className="text-xs text-slate-400 block mb-1">Default Name Prefix</label>
@@ -257,13 +342,50 @@ export function SequenceAndBatchSection({
                         <textarea
                             value={sequenceBatchInput}
                             onChange={(e) => setSequenceBatchInput(e.target.value)}
-                            placeholder={'>sample_001\nQVQLVESGGGLVQ...\n>sample_002\nQVQLVESGGGLVQ...\n\nor:\nseq_003: QVQLVESGGGLVQ...'}
+                            placeholder={'>sample_001\nQVQLVESGGGLVQ...\n>sample_002\nQVQLVESGGGLVQ...\n\nor CSV / TSV:\nname,sequence\nsample_003,QVQLVESGGGLVQ...'}
                             rows={7}
                             className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2.5 text-white text-sm font-mono resize-y focus:ring-2 focus:ring-blue-500 outline-none"
                         />
+                        {shouldShowChunkControls && setSequenceBatchChunkSize && (
+                            <div className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2 flex flex-wrap items-center justify-between gap-3 text-xs">
+                                <div className="flex flex-wrap items-center gap-3">
+                                    <label className="flex items-center gap-1.5 text-[var(--text-primary)] cursor-pointer">
+                                        <input
+                                            type="checkbox"
+                                            checked={sequenceBatchAutoSplit}
+                                            onChange={(e) => setSequenceBatchAutoSplit?.(e.target.checked)}
+                                            className="w-3.5 h-3.5 rounded border-[var(--border-primary)] bg-[var(--bg-primary)]"
+                                        />
+                                        <span>Auto-split into batches</span>
+                                    </label>
+                                    <label className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+                                        <span>Chunk size</span>
+                                        <input
+                                            type="number"
+                                            aria-label="Chunk size"
+                                            min={1}
+                                            max={500}
+                                            step={1}
+                                            disabled={!sequenceBatchAutoSplit}
+                                            value={sequenceBatchChunkSize}
+                                            onChange={(e) => setSequenceBatchChunkSize(Math.max(1, Math.min(500, Number.parseInt(e.target.value, 10) || 1)))}
+                                            className="w-16 rounded border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)] disabled:opacity-50"
+                                        />
+                                    </label>
+                                </div>
+                                <span className="text-[var(--text-secondary)] font-medium">
+                                    {formatBatchJobChunkPreview(batchEntriesPreview.length, sequenceBatchChunkSize, sequenceBatchAutoSplit)}
+                                </span>
+                            </div>
+                        )}
                         {batchEntriesPreview.length > 0 && (
                             <div className="text-xs text-slate-400 bg-slate-900/50 border border-slate-800 rounded-lg px-3 py-2">
                                 Batch varies chain {activeBatchTargetChainId}; single-sequence fanout ignored.
+                                {batchChainCount > 1 && (
+                                    <span className="ml-2 text-[var(--text-muted)]">
+                                        Multi-chain input: {batchChainCount} chains/row ({batchUniqueMonomerCount} unique monomers).
+                                    </span>
+                                )}
                             </div>
                         )}
                     </div>
