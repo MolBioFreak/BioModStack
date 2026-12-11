@@ -647,7 +647,8 @@ def resolve_runtime_paths(
 
     normalized_profile = normalize_install_profile(profile if profile is not None else load_install_profile())
 
-    data_root = _resolve_path(env["BMS_DATA"]) if env.get("BMS_DATA") else None
+    raw_data_root = env.get("BMS_DATA") or env.get("BMS_DATA_DIR") or env.get("BMS_DATA_ROOT")
+    data_root = _resolve_path(raw_data_root) if raw_data_root else None
     if data_root is None:
         profile_data_root = normalized_profile.get("data_root")
         if isinstance(profile_data_root, str) and profile_data_root.strip():

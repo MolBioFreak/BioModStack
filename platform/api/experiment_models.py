@@ -6,7 +6,7 @@ import hashlib
 import json
 from typing import Any
 
-from sqlalchemy import Boolean, Column, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import Boolean, Column, ForeignKey, Index, Integer, String, Text, UniqueConstraint, desc, text
 from sqlalchemy.orm import declarative_base, reconstructor
 
 
@@ -19,6 +19,10 @@ def _timestamp() -> str:
 
 class ExperimentResource(ExperimentBase):
     __tablename__ = "resources"
+    __table_args__ = (
+        Index("ix_experiment_resources_workspace_kind", "workspace_id", "kind", "archived_at"),
+        Index("ix_experiment_resources_owner", "lifecycle_owner_id", "kind"),
+    )
 
     id = Column(String(128), primary_key=True)
     kind = Column(String(64), nullable=False)
@@ -30,6 +34,10 @@ class ExperimentResource(ExperimentBase):
 
 class ExperimentAggregateHead(ExperimentBase):
     __tablename__ = "aggregate_heads"
+    __table_args__ = (
+        Index("ix_experiment_aggregate_heads_workspace_kind", "workspace_id", "aggregate_kind", "lifecycle_state"),
+        Index("ix_experiment_aggregate_heads_dataset_kind", "workspace_id", "parent_id", "dataset_kind", "lifecycle_state"),
+    )
 
     aggregate_id = Column(String(128), ForeignKey("resources.id"), primary_key=True)
     aggregate_kind = Column(String(32), nullable=False)
@@ -54,6 +62,7 @@ class ExperimentRevision(ExperimentBase):
     __table_args__ = (
         UniqueConstraint("subject_id", "revision_number"),
         UniqueConstraint("subject_id", "payload_sha256", "dependency_graph_sha256"),
+        Index("ix_experiment_revisions_subject", "subject_id", "revision_number"),
     )
 
     resource_id = Column(String(128), ForeignKey("resources.id"), primary_key=True)
@@ -75,6 +84,15 @@ class ExperimentRevision(ExperimentBase):
 
 class ExperimentRevisionEdge(ExperimentBase):
     __tablename__ = "revision_edges"
+    __table_args__ = (
+        Index(
+            "ux_experiment_domain_parent_global_revision",
+            "revision_id",
+            unique=True,
+            sqlite_where=text("role = 'parent_global_revision'"),
+            postgresql_where=text("role = 'parent_global_revision'"),
+        ),
+    )
 
     revision_id = Column(String(128), ForeignKey("revisions.resource_id"), primary_key=True)
     target_resource_id = Column(String(128), ForeignKey("resources.id"), primary_key=True)
@@ -106,7 +124,11 @@ class ExperimentWorkflowRevisionEdge(ExperimentBase):
 
 class ExperimentLineageEdge(ExperimentBase):
     __tablename__ = "lineage_edges"
-    __table_args__ = (UniqueConstraint("source_resource_id", "target_resource_id", "edge_mode", "edge_key"),)
+    __table_args__ = (
+        UniqueConstraint("source_resource_id", "target_resource_id", "edge_mode", "edge_key"),
+        Index("ix_experiment_lineage_edges_source", "source_resource_id", "edge_mode"),
+        Index("ix_experiment_lineage_edges_target", "target_resource_id", "edge_mode"),
+    )
 
     id = Column(String(128), primary_key=True)
     workspace_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
@@ -120,6 +142,9 @@ class ExperimentLineageEdge(ExperimentBase):
 
 class ExperimentWorkflowDraft(ExperimentBase):
     __tablename__ = "workflow_drafts"
+    __table_args__ = (
+        Index("ix_experiment_workflow_drafts_workflow", "workflow_id"),
+    )
 
     resource_id = Column(String(128), ForeignKey("resources.id"), primary_key=True)
     workflow_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
@@ -149,6 +174,9 @@ class ExperimentDatasetRevisionMember(ExperimentBase):
 
 class ExperimentWorkflowPreparation(ExperimentBase):
     __tablename__ = "workflow_preparations"
+    __table_args__ = (
+        Index("ix_experiment_preparations_workspace_status", "workspace_id", "validation_status", "created_at"),
+    )
 
     resource_id = Column(String(128), ForeignKey("resources.id"), primary_key=True)
     workspace_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
@@ -172,6 +200,9 @@ class ExperimentWorkflowPlanAuthority(ExperimentBase):
     """Immutable Domain revision and capability contract pinned by one Plan."""
 
     __tablename__ = "workflow_plan_authority"
+    __table_args__ = (
+        Index("ix_experiment_workflow_plan_authority_scope", "workspace_id", "domain_experiment_id", "created_at", "workflow_id"),
+    )
 
     workflow_id = Column(String(128), ForeignKey("aggregate_heads.aggregate_id"), primary_key=True)
     workspace_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
@@ -219,7 +250,11 @@ class ExperimentWorkflowSetupContext(ExperimentBase):
 
 class ExperimentRunGroup(ExperimentBase):
     __tablename__ = "run_groups"
-    __table_args__ = (UniqueConstraint("workspace_id", "launch_idempotency_key"),)
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "launch_idempotency_key"),
+        Index("ix_experiment_run_groups_workspace_state", "workspace_id", "state", "created_at"),
+        Index("ix_perf_run_groups_state_updated", "state", desc("updated_at")),
+    )
 
     resource_id = Column(String(128), ForeignKey("resources.id"), primary_key=True)
     workspace_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
@@ -245,7 +280,10 @@ class ExperimentRunGroupPreparation(ExperimentBase):
 
 class ExperimentWorkflowRun(ExperimentBase):
     __tablename__ = "workflow_runs"
-    __table_args__ = (UniqueConstraint("run_group_id", "preparation_id", "node_id"),)
+    __table_args__ = (
+        UniqueConstraint("run_group_id", "preparation_id", "node_id"),
+        Index("ix_experiment_workflow_runs_group_state", "run_group_id", "state"),
+    )
 
     resource_id = Column(String(128), ForeignKey("resources.id"), primary_key=True)
     workspace_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
@@ -264,7 +302,11 @@ class ExperimentWorkflowRun(ExperimentBase):
 
 class ExperimentRunAttempt(ExperimentBase):
     __tablename__ = "run_attempts"
-    __table_args__ = (UniqueConstraint("workflow_run_id", "attempt_number"), UniqueConstraint("scheduler_job_id"))
+    __table_args__ = (
+        UniqueConstraint("workflow_run_id", "attempt_number"),
+        UniqueConstraint("scheduler_job_id"),
+        Index("ix_experiment_run_attempts_preparation", "preparation_id", "created_at"),
+    )
 
     resource_id = Column(String(128), ForeignKey("resources.id"), primary_key=True)
     workspace_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
@@ -288,7 +330,10 @@ class ExperimentRunAttempt(ExperimentBase):
 
 class ExperimentDispatchOutbox(ExperimentBase):
     __tablename__ = "dispatch_outbox"
-    __table_args__ = (UniqueConstraint("event_type", "run_attempt_id"),)
+    __table_args__ = (
+        UniqueConstraint("event_type", "run_attempt_id"),
+        Index("ix_experiment_outbox_status_created", "status", "created_at"),
+    )
 
     id = Column(String(128), primary_key=True)
     workspace_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
@@ -310,6 +355,9 @@ class ExperimentDispatchOutbox(ExperimentBase):
 
 class ExperimentRunEvent(ExperimentBase):
     __tablename__ = "run_events"
+    __table_args__ = (
+        Index("ux_experiment_run_events_idempotency", "workflow_run_id", "idempotency_key", unique=True),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     workspace_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
@@ -395,6 +443,10 @@ class ExperimentExternalEntityReceipt(ExperimentBase):
 
 class ExperimentResearchRecord(ExperimentBase):
     __tablename__ = "research_records"
+    __table_args__ = (
+        Index("ix_experiment_research_records_subject_created", "subject_resource_id", "created_at", "resource_id"),
+        Index("ix_experiment_research_records_workspace_kind", "workspace_id", "record_kind", "created_at"),
+    )
 
     resource_id = Column(String(128), ForeignKey("resources.id"), primary_key=True)
     workspace_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
@@ -409,6 +461,10 @@ class ExperimentResearchRecord(ExperimentBase):
 
 class ExperimentDomainAdapterReceipt(ExperimentBase):
     __tablename__ = "domain_adapter_receipts"
+    __table_args__ = (
+        Index("ix_experiment_domain_adapter_receipts_domain_created", "domain_experiment_id", "created_at", "resource_id"),
+        Index("ix_experiment_domain_adapter_receipts_workspace", "workspace_id", "created_at"),
+    )
 
     resource_id = Column(String(128), ForeignKey("resources.id"), primary_key=True)
     workspace_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
@@ -425,6 +481,17 @@ class ExperimentLaunchContext(ExperimentBase):
     """Short-lived server-owned handoff from a Domain Experiment to a typed launcher."""
 
     __tablename__ = "launch_contexts"
+    __table_args__ = (
+        Index("ix_experiment_launch_contexts_state_expiry", "state", "expires_at"),
+        Index("ix_experiment_launch_contexts_domain_issued", "domain_experiment_id", "issued_at"),
+        Index(
+            "ux_experiment_launch_context_attempt",
+            "run_attempt_id",
+            unique=True,
+            sqlite_where=text("run_attempt_id IS NOT NULL"),
+            postgresql_where=text("run_attempt_id IS NOT NULL"),
+        ),
+    )
 
     launch_context_id = Column(String(128), primary_key=True)
     project_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
@@ -435,7 +502,7 @@ class ExperimentLaunchContext(ExperimentBase):
     preparation_id = Column(
         String(128), ForeignKey("workflow_preparations.resource_id"), nullable=True
     )
-    run_attempt_id = Column(String(128), ForeignKey("run_attempts.resource_id"), nullable=True, unique=True)
+    run_attempt_id = Column(String(128), ForeignKey("run_attempts.resource_id"), nullable=True)
     contract_version = Column(String(16), nullable=False, default="1")
     normalized_request_sha256 = Column(String(64), nullable=True)
     validation_receipt_id = Column(String(128), ForeignKey("resources.id"), nullable=True)
@@ -501,6 +568,9 @@ class ExperimentValidation(ExperimentBase):
 
 class ExperimentAuditEvent(ExperimentBase):
     __tablename__ = "audit_events"
+    __table_args__ = (
+        Index("ix_experiment_audit_events_resource", "resource_id", "created_at"),
+    )
 
     id = Column(String(128), primary_key=True)
     workspace_id = Column(String(128), ForeignKey("resources.id"), nullable=False)
@@ -515,6 +585,9 @@ class ExperimentOperationalReceipt(ExperimentBase):
     """Bounded provenance pointer for backup, export, restoration, and audit operations."""
 
     __tablename__ = "operational_receipts"
+    __table_args__ = (
+        Index("ix_experiment_operational_receipts_kind_time", "operation_kind", "occurred_at", "receipt_id"),
+    )
 
     receipt_id = Column(String(128), primary_key=True)
     operation_kind = Column(String(64), nullable=False)

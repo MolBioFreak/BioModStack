@@ -25,6 +25,7 @@ def upgrade() -> None:
     if op is None:
         raise RuntimeError("alembic is required to execute migrations")
     from database import Base
+    import metric_models  # noqa: F401 - guarantee metric tables are registered on Base.metadata
 
     bind = op.get_bind()
     Base.metadata.create_all(bind=bind, checkfirst=True)
@@ -35,6 +36,7 @@ def downgrade() -> None:
     if op is None:
         raise RuntimeError("alembic is required to execute migrations")
     from database import Base
+    import metric_models  # noqa: F401 - guarantee metric tables are registered on Base.metadata
 
     bind = op.get_bind()
     Base.metadata.drop_all(bind=bind, checkfirst=True)

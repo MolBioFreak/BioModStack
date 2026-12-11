@@ -4,11 +4,11 @@ Database models and initialization for BioModStack Control Platform.
 Uses SQLAlchemy with async SQLite.
 """
 
-from sqlalchemy import CheckConstraint, Column, String, Text, Integer, Float, Boolean, DateTime, Index, JSON, LargeBinary, ForeignKey, ForeignKeyConstraint, UniqueConstraint, text, event, func, inspect, select
+from sqlalchemy import CheckConstraint, Column, String, Text, Integer, Float, Boolean, DateTime, Index, JSON, LargeBinary, ForeignKey, ForeignKeyConstraint, UniqueConstraint, desc, text, event, func, inspect, select
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import Session, sessionmaker, declarative_base, relationship
 from sqlalchemy.types import TypeDecorator
-from datetime import datetime
+from datetime import datetime, timezone
 from contextvars import ContextVar
 import asyncio
 import json
@@ -128,18 +128,36 @@ class LenientSQLiteDateTime(TypeDecorator):
     SQLAlchemy's SQLite ``DateTime`` processor accepts its own emitted
     ``YYYY-MM-DD HH:MM:SS.ffffff`` form but rejects rows imported as
     ``YYYY-MM-DDTHH:MM:SS.ffffffZ``. One such imported job row must not brick
-    the whole jobs list.
+    the whole jobs list. On PostgreSQL (and other non-SQLite dialects) this
+    compiles to native ``DateTime`` (``TIMESTAMP WITHOUT TIME ZONE``).
     """
 
     impl = String
     cache_ok = True
 
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "sqlite":
+            return dialect.type_descriptor(String())
+        return dialect.type_descriptor(DateTime())
+
     def process_bind_param(self, value, dialect):
         if value is None:
             return None
+        if dialect.name == "sqlite":
+            if isinstance(value, datetime):
+                return value.isoformat(sep=" ")
+            return str(value)
         if isinstance(value, datetime):
-            return value.isoformat(sep=" ")
-        return str(value)
+            dt = value
+        else:
+            raw = str(value)
+            try:
+                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
 
     def process_result_value(self, value, dialect):
         if value is None or isinstance(value, datetime):
@@ -154,6 +172,31 @@ class LenientSQLiteDateTime(TypeDecorator):
 class Job(Base):
     """Pipeline job record."""
     __tablename__ = "jobs"
+    __table_args__ = (
+        Index("ix_jobs_queue_status", "queue_status"),
+        Index("ix_jobs_model_status", "model_id", "status"),
+        Index("ix_jobs_queue_sched", "queue_status", "paused", desc("priority"), "created_at"),
+        Index("ix_jobs_status_awaiting", "status", "awaiting_input"),
+        Index(
+            "ix_jobs_awaiting_true",
+            "id",
+            sqlite_where=text("awaiting_input = 1"),
+            postgresql_where=text("awaiting_input IS TRUE"),
+        ),
+        Index(
+            "ix_jobs_remote_state_active",
+            "remote_state",
+            sqlite_where=text("remote_state IN ('results_available', 'returning')"),
+            postgresql_where=text("remote_state IN ('results_available', 'returning')"),
+        ),
+        Index(
+            "ix_jobs_target_started_at",
+            "execution_target_id",
+            "started_at",
+            sqlite_where=text("execution_target_id IS NOT NULL"),
+            postgresql_where=text("execution_target_id IS NOT NULL"),
+        ),
+    )
     
     id = Column(String(36), primary_key=True)
     name = Column(String(255), nullable=False)
@@ -261,8 +304,14 @@ class ExecutionTarget(Base):
             name="uq_execution_target_provider_instance",
         ),
         CheckConstraint("length(trim(provider)) > 0", name="ck_execution_target_provider"),
-
         Index("ix_execution_targets_provider_state", "provider", "state"),
+        Index("ix_execution_targets_active", "active", "state"),
+        Index(
+            "ix_execution_targets_leased_nonnull",
+            "leased_job_id",
+            sqlite_where=text("leased_job_id IS NOT NULL"),
+            postgresql_where=text("leased_job_id IS NOT NULL"),
+        ),
     )
 
     id = Column(String(160), primary_key=True)
@@ -302,7 +351,7 @@ class OntInstrumentRun(Base):
             "(terminal_artifact_manifest IS NULL) = (terminal_artifact_manifest_sha256 IS NULL)",
             name="ck_ont_run_terminal_manifest_pair",
         ),
-        UniqueConstraint("external_registration_key", name="uq_ont_run_external_registration_key"),
+        Index("uq_ont_run_external_registration_key", "external_registration_key", unique=True),
     )
 
     id = Column(String(80), primary_key=True)
@@ -612,7 +661,7 @@ class OntSignalMappingProfile(Base):
         CheckConstraint("calibration_artifact_id IS NOT NULL", name="ck_ont_signal_profile_calibration_required"),
         CheckConstraint("primary_alignment_policy = 'primary_only'", name="ck_ont_signal_profile_primary_only"),
         CheckConstraint("minimum_mapq = 0", name="ck_ont_signal_profile_mapq_zero"),
-        CheckConstraint("include_supplementary = 0", name="ck_ont_signal_profile_no_supplementary"),
+        CheckConstraint("NOT include_supplementary", name="ck_ont_signal_profile_no_supplementary"),
         CheckConstraint("read_set_selection = 'immutable_full_set'", name="ck_ont_signal_profile_full_set"),
         UniqueConstraint(
             "basecall_model_id", "molecule_type", "kmer_length", "signal_move_offset",
@@ -830,7 +879,8 @@ class OntSignalManualReview(Base):
     __tablename__ = "ont_signal_manual_reviews"
     __table_args__ = (
         Index("uq_ont_signal_manual_review_root", "comparison_job_id", unique=True,
-              sqlite_where=text("predecessor_review_id IS NULL")),
+              sqlite_where=text("predecessor_review_id IS NULL"),
+              postgresql_where=text("predecessor_review_id IS NULL")),
     )
     id = Column(String(96), primary_key=True)
     comparison_job_id = Column(String(96), ForeignKey("ont_signal_comparison_jobs.id", ondelete="RESTRICT"), nullable=False, index=True)
@@ -1468,6 +1518,9 @@ def _refresh_inferred_design_review_contract_before_update(_mapper, _connection,
 class AnalysisRun(Base):
     """Persisted on-demand analysis run for a design or job subject."""
     __tablename__ = "analysis_runs"
+    __table_args__ = (
+        Index("ix_analysis_runs_dispatch", "status", "resource_class", "queued_at", "id"),
+    )
 
     id = Column(String(36), primary_key=True)
     subject_kind = Column(String(32), nullable=False, index=True)
@@ -1876,7 +1929,14 @@ class MdReplicaRun(Base):
     __tablename__ = "md_replica_runs"
     __table_args__ = (
         UniqueConstraint("md_job_id", "replica_index", "attempt", name="uq_md_replica_attempt"),
-        Index("uq_md_replica_active", "md_job_id", "replica_index", unique=True, sqlite_where=text("active = 1")),
+        Index(
+            "uq_md_replica_active",
+            "md_job_id",
+            "replica_index",
+            unique=True,
+            sqlite_where=text("active = 1"),
+            postgresql_where=text("active IS TRUE"),
+        ),
     )
     id = Column(String(36), primary_key=True)
     child_job_id = Column(String(36), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=True, unique=True)
@@ -1993,6 +2053,7 @@ class ProjectJobCard(Base):
             "source_setup_context_id",
             unique=True,
             sqlite_where=text("source_setup_context_id IS NOT NULL"),
+            postgresql_where=text("source_setup_context_id IS NOT NULL"),
         ),
     )
 

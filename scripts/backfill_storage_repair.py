@@ -287,7 +287,7 @@ def _transform_job_params(
                 new_tasks.append(task)
         out["tasks"] = new_tasks
 
-    for roster_key in ("roster", "_family_msa_requested"):
+    for roster_key in ("roster", "_family_msa_requested", "_frustrampnn_child_v1"):
         val = out.get(roster_key)
         if val is None or storage_blobs.is_blob_ref(val):
             continue
@@ -423,7 +423,7 @@ def _transform_job_provenance(
             if len(storage_blobs.canonical_json_bytes(val)) > ROSTER_THRESHOLD_BYTES:
                 out[roster_key] = sink.store_json(val)
                 stats["rosters"] += 1
-    for bulk_key in ("binder_round_progress", "bindcraft2_native_publication", "frustrampnn_child"):
+    for bulk_key in ("binder_round_progress", "bindcraft2_native_publication", "frustrampnn_child", "core_protein_candidate_publication"):
         val = out.get(bulk_key)
         if val is not None and not storage_blobs.is_blob_ref(val):
             if len(storage_blobs.canonical_json_bytes(val)) > 32768:
@@ -562,6 +562,7 @@ def run_backfill(
         "requested_params_externalized": 0,
         "inline_msas_externalized": 0,
         "rosters_externalized": 0,
+        "stage_outputs_externalized": 0,
         "job_artifacts_scanned": 0,
         "job_artifacts_updated": 0,
         "native_manifests_externalized": 0,
@@ -579,7 +580,11 @@ def run_backfill(
         "db_bytes_after": db_bytes_before,
     }
 
-    conn = sqlite3.connect(str(target_db), timeout=60.0)
+    if apply:
+        conn = sqlite3.connect(str(target_db), timeout=60.0)
+    else:
+        conn = sqlite3.connect(f"file:{target_db}?mode=ro", uri=True, timeout=60.0)
+        conn.execute("PRAGMA query_only = ON")
     conn.row_factory = sqlite3.Row
     try:
         tables = _existing_tables(conn)
@@ -591,7 +596,7 @@ def run_backfill(
                 c for c in ("output_dir", "child_output_dir", "source_selection_manifest_path", "msa_manifest_path", "stage_work_dir")
                 if c in cols
             ]
-            select_cols = ["rowid", *[c for c in ("params", "provenance") if c in cols], *path_cols]
+            select_cols = ["rowid", *[c for c in ("params", "provenance", "stage_outputs") if c in cols], *path_cols]
             last_rowid = 0
             while True:
                 rows = conn.execute(
@@ -645,6 +650,32 @@ def run_backfill(
                                 set_cols.append("provenance = ?")
                                 set_vals.append(new_s)
 
+                    if "stage_outputs" in cols and row["stage_outputs"] is not None:
+                        raw_so = row["stage_outputs"]
+                        parsed_so = _safe_json_loads(raw_so)
+                        if isinstance(parsed_so, dict):
+                            new_so = dict(parsed_so)
+                            so_changed = False
+                            for sk, sv in list(new_so.items()):
+                                if sv is None or storage_blobs.is_blob_ref(sv):
+                                    continue
+                                if len(storage_blobs.canonical_json_bytes(sv)) > 32768:
+                                    so_summary = (
+                                        {"key": str(sk), "count": len(sv)}
+                                        if isinstance(sv, (list, dict))
+                                        else {"key": str(sk)}
+                                    )
+                                    new_so[sk] = sink.store_json(sv, summary=so_summary)
+                                    report["stage_outputs_externalized"] += 1
+                                    so_changed = True
+                            if so_changed:
+                                old_s = raw_so if isinstance(raw_so, str) else _json_dumps(parsed_so)
+                                new_s = _json_dumps(new_so)
+                                report["payload_bytes_before"] += len(old_s.encode("utf-8"))
+                                report["payload_bytes_after"] += len(new_s.encode("utf-8"))
+                                set_cols.append("stage_outputs = ?")
+                                set_vals.append(new_s)
+
                     for pc in path_cols:
                         rel, changed = _relativize(row[pc], data_dir=resolved_data_dir, legacy_roots=legacy_roots)
                         if changed:
@@ -686,36 +717,47 @@ def run_backfill(
                     if "provenance" in cols and row["provenance"] is not None:
                         raw_prov = row["provenance"]
                         parsed_prov = _safe_json_loads(raw_prov)
-                        if isinstance(parsed_prov, dict) and isinstance(parsed_prov.get("native_generation_manifest"), dict):
-                            manifest = parsed_prov["native_generation_manifest"]
-                            if not storage_blobs.is_blob_ref(manifest):
-                                m_ref = sink.store_json(manifest)
-                                new_prov = dict(parsed_prov)
-                                new_prov.pop("native_generation_manifest", None)
-                                existing_summary = new_prov.get("native_generation_manifest_summary")
-                                summary = dict(existing_summary) if isinstance(existing_summary, dict) else {}
-                                summary.setdefault("schema", "bms.native-generation-manifest-summary.v1")
-                                if "contract" in manifest:
-                                    summary.setdefault("contract", manifest.get("contract"))
-                                if "model_id" in manifest:
-                                    summary.setdefault("model_id", manifest.get("model_id"))
-                                if "sha256" in cols and row["sha256"]:
-                                    summary.setdefault("manifest_sha256", row["sha256"])
-                                summary["manifest_blob_sha256"] = m_ref["sha256"]
-                                if isinstance(manifest.get("records"), list):
-                                    summary["record_count"] = len(manifest["records"])
-                                if isinstance(manifest.get("artifacts"), list):
-                                    summary["artifact_count"] = len(manifest["artifacts"])
-                                if "execution_status" in manifest:
-                                    summary.setdefault("execution_status", manifest.get("execution_status"))
-                                if "population_completeness" in manifest:
-                                    summary.setdefault("population_completeness", manifest.get("population_completeness"))
-                                new_prov["native_generation_manifest_summary"] = summary
+                        if isinstance(parsed_prov, dict):
+                            new_prov = dict(parsed_prov)
+                            ja_prov_changed = False
+                            if isinstance(new_prov.get("native_generation_manifest"), dict):
+                                manifest = new_prov["native_generation_manifest"]
+                                if not storage_blobs.is_blob_ref(manifest):
+                                    m_ref = sink.store_json(manifest)
+                                    new_prov.pop("native_generation_manifest", None)
+                                    existing_summary = new_prov.get("native_generation_manifest_summary")
+                                    summary = dict(existing_summary) if isinstance(existing_summary, dict) else {}
+                                    summary.setdefault("schema", "bms.native-generation-manifest-summary.v1")
+                                    if "contract" in manifest:
+                                        summary.setdefault("contract", manifest.get("contract"))
+                                    if "model_id" in manifest:
+                                        summary.setdefault("model_id", manifest.get("model_id"))
+                                    if "sha256" in cols and row["sha256"]:
+                                        summary.setdefault("manifest_sha256", row["sha256"])
+                                    summary["manifest_blob_sha256"] = m_ref["sha256"]
+                                    if isinstance(manifest.get("records"), list):
+                                        summary["record_count"] = len(manifest["records"])
+                                    if isinstance(manifest.get("artifacts"), list):
+                                        summary["artifact_count"] = len(manifest["artifacts"])
+                                    if "execution_status" in manifest:
+                                        summary.setdefault("execution_status", manifest.get("execution_status"))
+                                    if "population_completeness" in manifest:
+                                        summary.setdefault("population_completeness", manifest.get("population_completeness"))
+                                    new_prov["native_generation_manifest_summary"] = summary
+                                    report["native_manifests_externalized"] += 1
+                                    ja_prov_changed = True
+                            native_seqs = new_prov.get("native_sequences")
+                            if native_seqs is not None and not storage_blobs.is_blob_ref(native_seqs):
+                                if len(storage_blobs.canonical_json_bytes(native_seqs)) > 32768:
+                                    ns_summary = {"count": len(native_seqs)} if isinstance(native_seqs, (list, dict)) else None
+                                    new_prov["native_sequences"] = sink.store_json(native_seqs, summary=ns_summary)
+                                    report["rosters_externalized"] += 1
+                                    ja_prov_changed = True
+                            if ja_prov_changed:
                                 old_s = raw_prov if isinstance(raw_prov, str) else _json_dumps(parsed_prov)
                                 new_s = _json_dumps(new_prov)
                                 report["payload_bytes_before"] += len(old_s.encode("utf-8"))
                                 report["payload_bytes_after"] += len(new_s.encode("utf-8"))
-                                report["native_manifests_externalized"] += 1
                                 set_cols.append("provenance = ?")
                                 set_vals.append(new_s)
 
@@ -741,7 +783,7 @@ def run_backfill(
         # 3. designs table
         if "designs" in tables:
             cols = _table_columns(conn, "designs")
-            path_cols = [c for c in ("pdb_path", "json_path", "source_pdb_path") if c in cols]
+            path_cols = [c for c in ("pdb_path", "json_path", "source_pdb_path", "aligned_error_path", "frustration_csv_path", "antifold_logits_path") if c in cols]
             extra_cols = [
                 c for c in ("provenance", "pae_matrix", "residue_plddt", "confidence_metrics")
                 if c in cols
@@ -783,6 +825,13 @@ def run_backfill(
                                 new_prov["selection_manifest"] = compact_sel
                                 report["selection_manifests_compacted"] += 1
                                 prov_changed = True
+                            ppiflow_val = new_prov.get("ppiflow")
+                            if ppiflow_val is not None and not storage_blobs.is_blob_ref(ppiflow_val):
+                                if len(storage_blobs.canonical_json_bytes(ppiflow_val)) > 32768:
+                                    pf_summary = {"keys": sorted(str(k) for k in ppiflow_val.keys())[:16]} if isinstance(ppiflow_val, dict) else None
+                                    new_prov["ppiflow"] = sink.store_json(ppiflow_val, summary=pf_summary)
+                                    report["rosters_externalized"] += 1
+                                    prov_changed = True
                             for pk in _PROVENANCE_PATH_KEYS:
                                 if pk in new_prov:
                                     rel, changed = _relativize(new_prov[pk], data_dir=resolved_data_dir, legacy_roots=legacy_roots)
@@ -877,6 +926,9 @@ def run_backfill(
             ("conformational_mapping_sources", ("storage_root",)),
             ("input_files", ("directory",)),
             ("external_result_imports", ("source_path", "normalized_manifest_path")),
+            ("molbio_ngs_receipts", ("reference_snapshot_path",)),
+            ("ngs_reference_set_manifests", ("manifest_path",)),
+            ("ont_signal_mapping_artifacts", ("managed_relative_path",)),
         ):
             if table not in tables:
                 continue
