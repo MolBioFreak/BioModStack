@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import AnalysisRun, Design, Job
+import metric_models  # noqa: F401  # Ensure design_metrics/job_metrics register on Base.metadata
 from paths import get_analysis_cache_dir, resolve_allowed_path, to_allowed_relative
 from services.analysis_registry import (
     COHORT_STRUCTURAL_COMPARE_ANALYSIS,
@@ -822,3 +823,76 @@ def serialize_analysis_run(
 async def get_analysis_run_by_id(session: AsyncSession, run_id: str) -> AnalysisRun | None:
     result = await session.execute(select(AnalysisRun).where(AnalysisRun.id == run_id))
     return result.scalar_one_or_none()
+
+
+async def sync_completed_analysis_run(
+    session: AsyncSession,
+    run: AnalysisRun,
+    *,
+    result_payload: Any = None,
+    summary_payload: Any = None,
+    update_design_columns: bool = True,
+    overwrite_core: bool = False,
+    commit: bool = False,
+) -> dict[str, Any]:
+    """Sync a completed AnalysisRun back into Design core columns + design_metrics/job_metrics.
+
+    Runs within the caller's existing transaction when ``commit=False``.
+    """
+    from services.metric_extractors.registry import sync_analysis_run_metrics
+
+    return await sync_analysis_run_metrics(
+        session,
+        run,
+        result_payload=result_payload,
+        summary_payload=summary_payload,
+        update_design_columns=update_design_columns,
+        overwrite_core=overwrite_core,
+        commit=commit,
+    )
+
+
+async def complete_analysis_run(
+    session: AsyncSession,
+    run: AnalysisRun,
+    *,
+    summary_record: dict[str, Any],
+    result_payload: Any = None,
+    inline_payload: Any = None,
+    artifact_manifest: Optional[dict[str, Any]] = None,
+    design_updates: Optional[dict[str, Any]] = None,
+    update_design_columns: bool = True,
+    overwrite_core: bool = False,
+    completed_at: Optional[datetime] = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Mark an AnalysisRun completed and sync its metrics atomically in the same transaction."""
+    ts = completed_at or datetime.utcnow()
+    if run.subject_kind == "design" and design_updates and update_design_columns:
+        design_result = await session.execute(select(Design).where(Design.id == run.subject_id))
+        design = design_result.scalar_one_or_none()
+        if design is not None:
+            for field, value in design_updates.items():
+                if hasattr(design, field):
+                    setattr(design, field, value)
+
+    run.summary_json = summary_record
+    run.result_inline_json = inline_payload
+    run.status = "completed"
+    run.completed_at = ts
+    run.last_accessed_at = ts
+    if artifact_manifest is not None:
+        run.artifact_manifest = artifact_manifest
+
+    sync_report = await sync_completed_analysis_run(
+        session,
+        run,
+        result_payload=result_payload,
+        summary_payload=summary_record,
+        update_design_columns=update_design_columns,
+        overwrite_core=overwrite_core,
+        commit=False,
+    )
+    if commit:
+        await session.commit()
+    return sync_report

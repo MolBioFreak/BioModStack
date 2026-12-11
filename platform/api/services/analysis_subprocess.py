@@ -1229,6 +1229,7 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
         design_updates: dict[str, Any] | None = None
         inline_payload = None
         stats_run: dict[str, Any] | None = None
+        is_contract_v1_spatial = False
         if run.subject_kind == "design":
             design_result = await session.execute(select(Design).where(Design.id == run.subject_id))
             design = design_result.scalar_one_or_none()
@@ -1244,6 +1245,7 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
             if run.analysis_type in {CHAIN_METRICS_ANALYSIS, PAE_MATRIX_ANALYSIS, IPSAE_INTERFACE_ANALYSIS}:
                 from services.analysis_registry import scientific_contract_revision
                 if await scientific_contract_revision(design, session) == 1:
+                    is_contract_v1_spatial = True
                     from services.core_protein_scientific_contract import verified_native_spatial_design
                     try:
                         native_selection = await verified_native_spatial_design(design, session)
@@ -1394,20 +1396,18 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
             result_path = resolve_allowed_path(str(manifest["result_json"]))
             _write_json(result_path, result_payload)
 
-        if run.subject_kind == "design" and design_updates:
-            design_result = await session.execute(select(Design).where(Design.id == run.subject_id))
-            design = design_result.scalar_one_or_none()
-            if design is not None:
-                for field, value in design_updates.items():
-                    setattr(design, field, value)
-
-        run.summary_json = summary_record
-        run.result_inline_json = inline_payload
-        run.status = "completed"
-        run.completed_at = completed_at
-        run.last_accessed_at = completed_at
-        run.artifact_manifest = manifest
-        await session.commit()
+        await _analysis_runs_mod.complete_analysis_run(
+            session,
+            run,
+            summary_record=summary_record,
+            result_payload=result_payload,
+            inline_payload=inline_payload,
+            artifact_manifest=manifest,
+            design_updates=design_updates,
+            update_design_columns=not is_contract_v1_spatial,
+            completed_at=completed_at,
+            commit=True,
+        )
     return 0
 
 
