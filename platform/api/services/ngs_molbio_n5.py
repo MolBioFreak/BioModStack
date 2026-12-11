@@ -871,15 +871,10 @@ async def persist_payload_audit_operational_receipt(
             raise ValidationFailure("payload audit operational receipt binding conflict")
         return existing_native[0]
 
+    from db_dialect import insert_ignore
+
     await session.execute(
-        text(
-            "INSERT OR IGNORE INTO operational_receipts "
-            "(receipt_id, operation_kind, workspace_id, native_identity, state, receipt_json, "
-            "receipt_sha256, source_revision, occurred_at, verified_at) "
-            "VALUES (:receipt_id, :operation_kind, :workspace_id, :native_identity, :state, "
-            ":receipt_json, :receipt_sha256, :source_revision, :occurred_at, :verified_at)"
-        ),
-        expected,
+        insert_ignore(ExperimentOperationalReceipt.__table__, expected, target=session)
     )
     persisted = await session.get(ExperimentOperationalReceipt, receipt_id)
     if persisted is None or any(getattr(persisted, field) != value for field, value in expected.items()):

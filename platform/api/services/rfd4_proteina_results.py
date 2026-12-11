@@ -430,6 +430,7 @@ async def native_result_counts(session, job_ids):
     """Registered native record counts per Job; absent publication stays absent (never zero-filled)."""
     from sqlalchemy import func, select
     from database import JobArtifact
+    from db_dialect import json_array_length, json_int
     ids = [str(i) for i in job_ids]
     if not ids:
         return {}
@@ -438,8 +439,8 @@ async def native_result_counts(session, job_ids):
     rows = await session.execute(
         select(JobArtifact.owner_job_id, JobArtifact.attempt,
                func.coalesce(
-                   func.json_extract(JobArtifact.provenance, '$.native_generation_manifest_summary.record_count'),
-                   func.json_array_length(JobArtifact.provenance, '$.native_generation_manifest.records'),
+                   json_int(JobArtifact.provenance, 'native_generation_manifest_summary', 'record_count'),
+                   json_array_length(JobArtifact.provenance, 'native_generation_manifest', 'records'),
                ))
         .where(JobArtifact.owner_job_id.in_(ids), JobArtifact.logical_path.in_(indexes)))
     best = {}

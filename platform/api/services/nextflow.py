@@ -87,6 +87,9 @@ async def publish_terminal_job_changes(
         or (snapshot.get("awaiting_payload") not in (None, {}) and not gate_to_review)
     ):
         return 0
+    from db_dialect import is_sqlite_dialect
+
+    sqlite_backend = is_sqlite_dialect(session)
     predicates = [Job.id == job_id]
     for index, (field, value) in enumerate(snapshot.items()):
         column = columns[field]
@@ -94,8 +97,8 @@ async def publish_terminal_job_changes(
             parameter_name = f"snapshot_json_{index}"
             expected_json = json.dumps(value, sort_keys=True, separators=(",", ":"))
             column_name = f'jobs."{field}"'
-            predicates.append(
-                text(
+            if sqlite_backend:
+                json_predicate = text(
                     f"""
                     (
                       ({column_name} IS NULL AND json_type(:{parameter_name}) = 'null')
@@ -124,7 +127,19 @@ async def publish_terminal_job_changes(
                     )
                     """
                 ).bindparams(bindparam(parameter_name, expected_json))
-            )
+            else:
+                json_predicate = text(
+                    f"""
+                    (
+                      ({column_name} IS NULL AND CAST(:{parameter_name} AS jsonb) = 'null'::jsonb)
+                      OR (
+                        {column_name} IS NOT NULL
+                        AND ({column_name})::jsonb = CAST(:{parameter_name} AS jsonb)
+                      )
+                    )
+                    """
+                ).bindparams(bindparam(parameter_name, expected_json))
+            predicates.append(json_predicate)
         else:
             predicates.append(column.is_(None) if value is None else column == value)
     result = await session.execute(

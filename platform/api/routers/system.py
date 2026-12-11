@@ -674,7 +674,24 @@ async def cleanup_work_directory(request: Request, days: int = 30):
 async def get_db_info(request: Request):
     _require_local_admin(request)
     def _read_db_info() -> DbInfo:
-        db_path = get_db_path()
+        from db_dialect import (
+            is_sqlite_url,
+            redact_database_url,
+            resolve_database_url,
+            sqlite_path_from_url,
+        )
+
+        active_url = resolve_database_url()
+        if not is_sqlite_url(active_url):
+            return DbInfo(
+                path=redact_database_url(active_url),
+                exists=True,
+                size_bytes=0,
+                journal_mode=None,
+                busy_timeout_ms=None,
+            )
+
+        db_path = sqlite_path_from_url(active_url) or get_db_path()
         if not db_path.exists():
             return DbInfo(
                 path=str(db_path),

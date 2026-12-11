@@ -132,21 +132,46 @@ def resolve_ccd_path(
             raise FileNotFoundError(f"Explicit CCD components.cif not found: {candidate}")
         return candidate
 
+    weights_roots: list[Path] = []
+    for env_key in ("BMS_WEIGHTS_ROOT", "BMS_WEIGHTS_DIR"):
+        raw_val = os.environ.get(env_key, "").strip()
+        if raw_val:
+            weights_roots.append(Path(raw_val).expanduser())
+    for env_key in ("BMS_DATA_ROOT", "BMS_DATA_DIR", "BMS_DATA"):
+        raw_val = os.environ.get(env_key, "").strip()
+        if raw_val:
+            weights_roots.append(Path(raw_val).expanduser() / "weights")
+    weights_roots.append(Path.home() / ".biomodstack" / "weights")
+
+    env_ccd = os.environ.get("BMS_CF_CCD_PATH", "").strip()
+    extra_prefix = [Path(env_ccd).expanduser()] if env_ccd else []
     if family == "opendde_v2":
         search_order = (
+            *extra_prefix,
             Path("/opendde_weights/common/components.cif"),
             Path("/protenix_weights/common/components.cif"),
             Path("/cf_weights/common/components.cif"),
-            Path("/mnt/BioModStack/weights/opendde/common/components.cif"),
-            Path("/mnt/BioModStack/weights/protenix/common/components.cif"),
+            Path("/weights/opendde/common/components.cif"),
+            Path("/weights/protenix/common/components.cif"),
+            *(
+                root / rel
+                for root in weights_roots
+                for rel in ("opendde/common/components.cif", "protenix/common/components.cif")
+            ),
         )
     else:
         search_order = (
+            *extra_prefix,
             Path("/protenix_weights/common/components.cif"),
             Path("/opendde_weights/common/components.cif"),
             Path("/cf_weights/common/components.cif"),
-            Path("/mnt/BioModStack/weights/protenix/common/components.cif"),
-            Path("/mnt/BioModStack/weights/opendde/common/components.cif"),
+            Path("/weights/protenix/common/components.cif"),
+            Path("/weights/opendde/common/components.cif"),
+            *(
+                root / rel
+                for root in weights_roots
+                for rel in ("protenix/common/components.cif", "opendde/common/components.cif")
+            ),
         )
     for candidate in search_order:
         if candidate.is_file():

@@ -479,19 +479,23 @@ class PreloadController:
                     # at the repeated transport fence.
                     columns = ('id', 'host', 'port', 'username', 'remote_root',
                                'host_key_sha256', 'active', 'state')
+                    from db_dialect import json_text
+
                     row = (await session.execute(select(
                         *(getattr(ExecutionTarget, key) for key in columns),
-                        func.json_extract(ExecutionTarget.provider_metadata, '$.inventory'),
-                        func.json_extract(ExecutionTarget.provider_metadata, '$.preload.operation_id'),
-                        func.json_extract(ExecutionTarget.provider_metadata, '$.preload.phase'),
-                        func.json_extract(ExecutionTarget.provider_metadata, '$.preload.cancel_requested'),
+                        json_text(ExecutionTarget.provider_metadata, 'inventory'),
+                        json_text(ExecutionTarget.provider_metadata, 'preload', 'operation_id'),
+                        json_text(ExecutionTarget.provider_metadata, 'preload', 'phase'),
+                        json_text(ExecutionTarget.provider_metadata, 'preload', 'cancel_requested'),
                     ).where(ExecutionTarget.id == target_id))).one_or_none()
                     if row is None:
                         raise ExecutionTargetError("Worker identity or activity changed during preload")
                     target = SimpleNamespace(**dict(zip(columns, row[:len(columns)])),
                         provider_metadata={'inventory': json.loads(row[len(columns)] or '{}')})
                     inventory = target.provider_metadata['inventory']
-                    current = dict(operation_id=row[-3], phase=row[-2], cancel_requested=row[-1])
+                    raw_cancel = row[-1]
+                    cancel_requested = raw_cancel not in (None, False, 0, "", "0", "false", "False")
+                    current = dict(operation_id=row[-3], phase=row[-2], cancel_requested=cancel_requested)
                     if current.get("cancel_requested"):
                         raise asyncio.CancelledError()
                     if (not target.active or target.state != "ready" or not inventory_fresh(target)
@@ -573,10 +577,12 @@ class PreloadController:
                     if admitted_plan is None:
                         target = TargetSnapshot.capture(await get_target(session, target_id))
                     else:
+                        from db_dialect import json_text
+
                         row = (await session.execute(select(
                             ExecutionTarget.provider,
                             ExecutionTarget.provider_instance_id,
-                            func.json_extract(ExecutionTarget.capabilities, '$.critical_runtime_binding'),
+                            json_text(ExecutionTarget.capabilities, 'critical_runtime_binding'),
                         ).where(ExecutionTarget.id == target_id))).one_or_none()
                         provider_name, instance_id = _resolve_target_provider(
                             target_id,

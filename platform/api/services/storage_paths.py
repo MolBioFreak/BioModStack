@@ -3,7 +3,7 @@
 Persisted database rows should store POSIX paths relative to the active
 $BMS_DATA_DIR (for example ``bms_results/<job>``, ``blobs/sha256/<aa>/<sha>.a3m.gz``)
 so relocating the data directory across hosts or disks does not invalidate
-historical records. Legacy absolute paths (such as ``/home/dalab/.biomodstack-dev/...``)
+historical records. Legacy absolute paths (such as ``/home/example/.biomodstack-dev/...``)
 are transparently rebased onto the active data directory on read.
 """
 from __future__ import annotations
@@ -14,15 +14,13 @@ import re
 from typing import Sequence
 
 _DEFAULT_LEGACY_ROOTS: tuple[str, ...] = (
-    "/home/dalab/.biomodstack-dev",
-    "/home/dalab/.biomodstack",
     "/var/lib/biomodstack",
     "/srv/biomodstack-dev",
     "/srv/biomodstack",
 )
 
 # Matches any user home .biomodstack or .biomodstack-* prefix, e.g.
-# /home/dalab/.biomodstack-dev/bms_results/foo -> group('rel') = 'bms_results/foo'
+# /home/example/.biomodstack-dev/bms_results/foo -> group('rel') = 'bms_results/foo'
 _HOME_BMS_LEGACY_RE = re.compile(
     r"^/(?:home|Users)/[^/]+/\.biomodstack(?:-[^/]+)?(?:/(?P<rel>.*))?$"
 )
@@ -146,8 +144,8 @@ def rebase_legacy_path(
 
     Examples::
 
-        rebase_legacy_path("/home/dalab/.biomodstack-dev/bms_results/job1", data_dir="/mnt/bms")
-        # -> Path("/mnt/bms/bms_results/job1")
+        rebase_legacy_path("/home/example/.biomodstack-dev/bms_results/job1", data_dir="/data/bms")
+        # -> Path("/data/bms/bms_results/job1")
 
     Relative paths are resolved under ``data_dir``. External paths outside any
     recognized legacy data root are returned unchanged.
@@ -226,7 +224,7 @@ def to_relative_storage_path(
             return str(path)
         return _clean_relative_posix(rel_str)
 
-    # Legacy data-dir prefix (e.g. /home/dalab/.biomodstack-dev/...)
+    # Legacy data-dir prefix (e.g. /home/example/.biomodstack-dev/...)
     legacy_rel = _strip_legacy_prefix(p, data_dir=base, legacy_roots=legacy_roots)
     if legacy_rel:
         return legacy_rel

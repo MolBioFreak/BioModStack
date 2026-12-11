@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 from typing import Any, AsyncIterator, Callable, Collection
 
-from sqlalchemy import String, event, inspect as sa_inspect, text
+from sqlalchemy import BigInteger, Boolean, JSON, String, event, inspect as sa_inspect, text
 from sqlalchemy.engine import Connection, Dialect, Engine
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.ext.asyncio import (
@@ -133,6 +133,11 @@ def _extract_dialect_name(target: Any) -> str:
     dialect = getattr(target, "dialect", None)
     if dialect is not None and hasattr(dialect, "name"):
         return str(dialect.name)
+    bind = getattr(target, "bind", None)
+    if bind is not None:
+        bind_dialect = getattr(bind, "dialect", None)
+        if bind_dialect is not None and hasattr(bind_dialect, "name"):
+            return str(bind_dialect.name)
     raise TypeError(f"Cannot determine SQL dialect from {type(target).__name__}")
 
 
@@ -383,19 +388,40 @@ def _compile_json_text_sqlite(element: JsonText, compiler, **kw) -> str:
     return f"json_extract({col_sql}, '{path}')"
 
 
-@compiles(JsonText, "postgresql")
-def _compile_json_text_postgresql(element: JsonText, compiler, **kw) -> str:
-    col_sql = compiler.process(element.element, **kw)
-    keys = element.keys
+def _pg_json_base(element_expr: Any, col_sql: str, *, force_jsonb: bool = False) -> str:
+    if force_jsonb:
+        return f"({col_sql})::jsonb"
+    col_type = getattr(element_expr, "type", None)
+    if isinstance(col_type, JSON):
+        return col_sql
+    return f"({col_sql})::jsonb"
+
+
+def _pg_json_path_expr(element_expr: Any, col_sql: str, keys: tuple[str, ...], *, force_jsonb: bool = False) -> str:
+    chain = _pg_json_base(element_expr, col_sql, force_jsonb=force_jsonb)
+    for key in keys:
+        escaped = _escape_sql_literal(key)
+        chain = f"{chain} -> '{escaped}'"
+    return chain
+
+
+def _pg_json_text_expr(element_expr: Any, col_sql: str, keys: tuple[str, ...]) -> str:
+    base = _pg_json_base(element_expr, col_sql, force_jsonb=False)
     if len(keys) == 1:
         leaf = _escape_sql_literal(keys[0])
-        return f"({col_sql} ->> '{leaf}')"
-    chain = col_sql
+        return f"({base} ->> '{leaf}')"
+    chain = base
     for intermediate in keys[:-1]:
         escaped = _escape_sql_literal(intermediate)
         chain = f"{chain} -> '{escaped}'"
     leaf = _escape_sql_literal(keys[-1])
     return f"({chain} ->> '{leaf}')"
+
+
+@compiles(JsonText, "postgresql")
+def _compile_json_text_postgresql(element: JsonText, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    return _pg_json_text_expr(element.element, col_sql, element.keys)
 
 
 def json_text(column: Any, *keys: str) -> JsonText:
@@ -407,6 +433,199 @@ def json_text(column: Any, *keys: str) -> JsonText:
         json_text(Job.provenance, '$.remote_diagnostics.state')
     """
     return JsonText(column, *keys)
+
+
+class JsonType(ColumnElement[str]):
+    """Portable SQLAlchemy expression returning JSON value type across SQLite and PostgreSQL."""
+
+    type = String()
+    inherit_cache = True
+    _traverse_internals = [
+        ("element", InternalTraversal.dp_clauseelement),
+        ("keys", InternalTraversal.dp_plain_obj),
+    ]
+
+    def __init__(self, column: Any, *keys: str) -> None:
+        self.element = column
+        self.keys = _normalize_json_keys(keys) if keys else ()
+
+
+@compiles(JsonType)
+@compiles(JsonType, "sqlite")
+def _compile_json_type_sqlite(element: JsonType, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    if not element.keys:
+        return f"json_type({col_sql})"
+    path = _escape_sql_literal(_sqlite_json_path(element.keys))
+    return f"json_type({col_sql}, '{path}')"
+
+
+@compiles(JsonType, "postgresql")
+def _compile_json_type_postgresql(element: JsonType, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    target = _pg_json_path_expr(element.element, col_sql, element.keys, force_jsonb=True)
+    return f"jsonb_typeof({target})"
+
+
+def json_type(column: Any, *keys: str) -> JsonType:
+    """Build a portable JSON type expression (SQLite json_type / PostgreSQL jsonb_typeof)."""
+    return JsonType(column, *keys)
+
+
+class JsonInt(ColumnElement[int]):
+    """Portable SQLAlchemy expression extracting an integer JSON field."""
+
+    type = BigInteger()
+    inherit_cache = True
+    _traverse_internals = [
+        ("element", InternalTraversal.dp_clauseelement),
+        ("keys", InternalTraversal.dp_plain_obj),
+    ]
+
+    def __init__(self, column: Any, *keys: str) -> None:
+        self.element = column
+        self.keys = _normalize_json_keys(keys)
+
+
+@compiles(JsonInt)
+@compiles(JsonInt, "sqlite")
+def _compile_json_int_sqlite(element: JsonInt, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    path = _escape_sql_literal(_sqlite_json_path(element.keys))
+    return f"json_extract({col_sql}, '{path}')"
+
+
+@compiles(JsonInt, "postgresql")
+def _compile_json_int_postgresql(element: JsonInt, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    text_expr = _pg_json_text_expr(element.element, col_sql, element.keys)
+    return f"NULLIF({text_expr}, '')::bigint"
+
+
+def json_int(column: Any, *keys: str) -> JsonInt:
+    """Build a portable JSON integer extraction expression."""
+    return JsonInt(column, *keys)
+
+
+class JsonArrayLength(ColumnElement[int]):
+    """Portable SQLAlchemy expression returning JSON array length across SQLite and PostgreSQL."""
+
+    type = BigInteger()
+    inherit_cache = True
+    _traverse_internals = [
+        ("element", InternalTraversal.dp_clauseelement),
+        ("keys", InternalTraversal.dp_plain_obj),
+    ]
+
+    def __init__(self, column: Any, *keys: str) -> None:
+        self.element = column
+        self.keys = _normalize_json_keys(keys) if keys else ()
+
+
+@compiles(JsonArrayLength)
+@compiles(JsonArrayLength, "sqlite")
+def _compile_json_array_length_sqlite(element: JsonArrayLength, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    if not element.keys:
+        return f"json_array_length({col_sql})"
+    path = _escape_sql_literal(_sqlite_json_path(element.keys))
+    return f"json_array_length({col_sql}, '{path}')"
+
+
+@compiles(JsonArrayLength, "postgresql")
+def _compile_json_array_length_postgresql(element: JsonArrayLength, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    arr = _pg_json_path_expr(element.element, col_sql, element.keys, force_jsonb=True)
+    return f"CASE WHEN jsonb_typeof({arr}) = 'array' THEN jsonb_array_length({arr})::bigint ELSE NULL END"
+
+
+def json_array_length(column: Any, *keys: str) -> JsonArrayLength:
+    """Build a portable JSON array-length SQL expression."""
+    return JsonArrayLength(column, *keys)
+
+
+class JsonBoolIsTrue(ColumnElement[bool]):
+    """Portable boolean-true JSON predicate preserving SQLite partial-index syntax (`= 1`)."""
+
+    type = Boolean()
+    inherit_cache = True
+    _is_implicitly_boolean = True
+    _traverse_internals = [
+        ("element", InternalTraversal.dp_clauseelement),
+        ("keys", InternalTraversal.dp_plain_obj),
+    ]
+
+    def __init__(self, column: Any, *keys: str) -> None:
+        self.element = column
+        self.keys = _normalize_json_keys(keys)
+
+
+@compiles(JsonBoolIsTrue)
+@compiles(JsonBoolIsTrue, "sqlite")
+def _compile_json_bool_is_true_sqlite(element: JsonBoolIsTrue, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    path = _escape_sql_literal(_sqlite_json_path(element.keys))
+    return f"json_extract({col_sql}, '{path}') = 1"
+
+
+@compiles(JsonBoolIsTrue, "postgresql")
+def _compile_json_bool_is_true_postgresql(element: JsonBoolIsTrue, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    text_expr = _pg_json_text_expr(element.element, col_sql, element.keys)
+    return f"({text_expr} IN ('true', '1'))"
+
+
+def json_bool_is_true(column: Any, *keys: str) -> JsonBoolIsTrue:
+    """Build a portable predicate matching JSON true/1 (preserves SQLite `= 1` partial indexes)."""
+    return JsonBoolIsTrue(column, *keys)
+
+
+class JsonBoolIsFalseOrMissing(ColumnElement[bool]):
+    """Portable boolean-false-or-missing JSON predicate across SQLite and PostgreSQL."""
+
+    type = Boolean()
+    inherit_cache = True
+    _is_implicitly_boolean = True
+    _traverse_internals = [
+        ("element", InternalTraversal.dp_clauseelement),
+        ("keys", InternalTraversal.dp_plain_obj),
+    ]
+
+    def __init__(self, column: Any, *keys: str) -> None:
+        self.element = column
+        self.keys = _normalize_json_keys(keys)
+
+
+@compiles(JsonBoolIsFalseOrMissing)
+@compiles(JsonBoolIsFalseOrMissing, "sqlite")
+def _compile_json_bool_false_or_missing_sqlite(element: JsonBoolIsFalseOrMissing, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    path = _escape_sql_literal(_sqlite_json_path(element.keys))
+    return f"coalesce(json_extract({col_sql}, '{path}'), 0) = 0"
+
+
+@compiles(JsonBoolIsFalseOrMissing, "postgresql")
+def _compile_json_bool_false_or_missing_postgresql(element: JsonBoolIsFalseOrMissing, compiler, **kw) -> str:
+    col_sql = compiler.process(element.element, **kw)
+    text_expr = _pg_json_text_expr(element.element, col_sql, element.keys)
+    return f"(COALESCE({text_expr}, 'false') IN ('false', '0', ''))"
+
+
+def json_bool_is_false_or_missing(column: Any, *keys: str) -> JsonBoolIsFalseOrMissing:
+    """Build a portable predicate matching JSON false/0/null/missing."""
+    return JsonBoolIsFalseOrMissing(column, *keys)
+
+
+def insert_ignore(table: Any, values: dict[str, Any], *, target: Any = "sqlite") -> Any:
+    """Build a portable INSERT ... ON CONFLICT DO NOTHING statement for SQLite or PostgreSQL."""
+    dialect_name = target if isinstance(target, str) and target in {"sqlite", "postgresql"} else _extract_dialect_name(target)
+    if dialect_name == "postgresql":
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        return pg_insert(table).values(**values).on_conflict_do_nothing()
+    if dialect_name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+        return sqlite_insert(table).values(**values).on_conflict_do_nothing()
+    raise ValueError(f"insert_ignore does not support dialect {dialect_name!r}")
 
 
 async def run_sqlite_maintenance(
@@ -655,7 +874,12 @@ def install_row_size_guard(
 
 __all__ = [
     "HOT_ROW_BUDGET_TABLES",
+    "JsonArrayLength",
+    "JsonBoolIsFalseOrMissing",
+    "JsonBoolIsTrue",
+    "JsonInt",
     "JsonText",
+    "JsonType",
     "ROW_SIZE_ERROR_BYTES",
     "ROW_SIZE_WARN_BYTES",
     "RowPayloadBudgetError",
@@ -672,12 +896,18 @@ __all__ = [
     "create_bms_async_engine",
     "dialect_name_from_url",
     "estimate_row_payload_bytes",
+    "insert_ignore",
     "install_row_size_guard",
     "is_postgresql_dialect",
     "is_postgresql_url",
     "is_sqlite_dialect",
     "is_sqlite_url",
+    "json_array_length",
+    "json_bool_is_false_or_missing",
+    "json_bool_is_true",
+    "json_int",
     "json_text",
+    "json_type",
     "redact_database_url",
     "resolve_database_url",
     "resolve_sqlite_synchronous",

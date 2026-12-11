@@ -161,11 +161,13 @@ async def _resolve_child_lineage_context(
     parent_params = parent_job.params if isinstance(parent_job.params, dict) else {}
     root_job_id = _coerce_nonempty_text(parent_params.get("resume_root_job_id")) or parent_id
 
+    from db_dialect import json_text
+
     lineage_result = await session.execute(
         select(Job.id).where(
             or_(
                 Job.id == root_job_id,
-                func.json_extract(Job.params, "$.resume_root_job_id") == root_job_id,
+                json_text(Job.params, "resume_root_job_id") == root_job_id,
             )
         )
     )

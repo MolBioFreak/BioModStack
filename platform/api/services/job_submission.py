@@ -3297,9 +3297,11 @@ async def submit_job(
                         "return_uri": context.return_uri,
                     })
         if exc.code == "launch_context_claimed":
+            from db_dialect import json_text
+
             context = await resolve_launch_context_for_display(experiment_session, launch_context_id)
             tagged_jobs = (await session.scalars(
-                select(Job).where(func.json_extract(Job.provenance, "$.launch_context_id") == launch_context_id).limit(2)
+                select(Job).where(json_text(Job.provenance, "launch_context_id") == launch_context_id).limit(2)
             )).all()
             if len(tagged_jobs) == 1 and context.claim_token:
                 existing_job = tagged_jobs[0]

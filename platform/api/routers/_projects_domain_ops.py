@@ -462,9 +462,11 @@ async def get_launch_context(
         document = await _launch_context_document(session, context)
         document["pinned_gpu"] = await workflow_pinned_gpu(session, context)
         if context.canonical_job_id is None:
+            from db_dialect import json_text
+
             job_ids = list((await core_session.scalars(
                 select(Job.id)
-                .where(func.json_extract(Job.provenance, "$.launch_context_id") == launch_context_id)
+                .where(json_text(Job.provenance, "launch_context_id") == launch_context_id)
                 .limit(2)
             )).all())
             if len(job_ids) == 1:

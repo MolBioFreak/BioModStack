@@ -93,21 +93,21 @@ def main(argv: list[str] | None = None) -> int:
                 connection.backup(target)
                 target.close()
                 report["backup"] = str(args.backup.expanduser())
+            # Experiments DB migration v29 dropped legacy immutability triggers;
+            # handle both modern trigger-free DBs and legacy pre-v29 DBs safely.
             ddl = {name: sql for name, sql in connection.execute(
                 "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name IN (?, ?)", _TRIGGERS)}
-            if set(ddl) != set(_TRIGGERS):
-                print(f"refused: expected triggers missing: {sorted(set(_TRIGGERS) - set(ddl))}", file=sys.stderr)
-                return 3
+            present_triggers = [name for name in _TRIGGERS if name in ddl]
             connection.execute("BEGIN IMMEDIATE")
             try:
-                for name in _TRIGGERS:
+                for name in present_triggers:
                     connection.execute(f'DROP TRIGGER "{name}"')
                 connection.execute("CREATE TEMP TABLE _drop_ids(id INTEGER PRIMARY KEY)")
                 connection.executemany("INSERT INTO _drop_ids(id) VALUES (?)", ((i,) for i in redundant))
                 deleted = connection.execute(
                     "DELETE FROM run_events WHERE id IN (SELECT id FROM _drop_ids)").rowcount
                 connection.execute("DROP TABLE _drop_ids")
-                for name in _TRIGGERS:
+                for name in present_triggers:
                     connection.execute(ddl[name])
                 if deleted != len(redundant):
                     raise RuntimeError(f"deleted {deleted}, expected {len(redundant)}")
@@ -118,11 +118,15 @@ def main(argv: list[str] | None = None) -> int:
             report["applied"] = True
             report["deleted"] = deleted
         if args.vacuum:
-            # Schema triggers call BMS SQL functions; VACUUM re-parses them.
-            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "platform" / "api"))
-            from migrations.sqlite_sha256 import register_sqlite_sha256
+            # Only legacy pre-v29 DBs retain triggers referencing sqlite_sha256.
+            has_sha256_trigger = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND lower(coalesce(sql, '')) LIKE '%sha256%' LIMIT 1"
+            ).fetchone() is not None
+            if has_sha256_trigger:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "platform" / "api"))
+                from migrations.sqlite_sha256 import register_sqlite_sha256
 
-            register_sqlite_sha256(connection)
+                register_sqlite_sha256(connection)
             connection.execute("VACUUM")
             report["vacuumed"] = True
         print(json.dumps(report, sort_keys=True))

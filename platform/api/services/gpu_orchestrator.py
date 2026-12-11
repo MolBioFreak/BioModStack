@@ -2684,7 +2684,14 @@ def _can_rebind_queued_remote_source(job: Any) -> bool:
     if isinstance(provenance, dict):
         if any(provenance.get(key) for key in _QUEUED_SOURCE_REBIND_BLOCKED_PROVENANCE):
             return False
+        from services.storage_blobs import hydrate_if_blob_ref, is_blob_ref
+
         approval = provenance.get("execution_plan_approval")
+        if is_blob_ref(approval):
+            try:
+                approval = hydrate_if_blob_ref(approval)
+            except (OSError, ValueError):
+                approval = None
         if isinstance(approval, dict) and approval.get("declared_expansions"):
             return False
     return True
@@ -2692,8 +2699,9 @@ def _can_rebind_queued_remote_source(job: Any) -> bool:
 
 async def _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_params, *, assigned_gpus=None):
     """Publish the exclusive Job owner before either local handoff."""
-    from sqlalchemy import update, func
+    from sqlalchemy import or_, update
     from database import Job
+    from db_dialect import json_type
     from services.remote_execution.targets import is_any_worker_pool
 
     if cancellation_intent_requested(job):
@@ -2748,7 +2756,7 @@ async def _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_par
         update(Job)
         .where(
             (Job.provenance == provenance if getattr(job, "provenance", None) is not None
-             else func.json_extract(Job.provenance, '$').is_(None)),
+             else or_(Job.provenance.is_(None), json_type(Job.provenance) == "null")),
             target_clause,
             *extra_where,
             Job.model_id == getattr(job, "model_id", None),
@@ -3103,14 +3111,16 @@ async def _reserve_remote_capacity(
         except Exception:
             bind = None
     is_sqlite = getattr(getattr(bind, "dialect", None), "name", None) == "sqlite"
+    from db_dialect import json_text
+
     if is_sqlite:
         # BEGIN IMMEDIATE already holds the SQLite writer lock. Verify target
         # eligibility and read only partition/boot keys without rewriting the
         # multi-MB ExecutionTarget row into the WAL on rejected capacity checks.
         meta_row = (await session.execute(
             select(
-                func.json_extract(ExecutionTarget.provider_metadata, "$.partition"),
-                func.json_extract(ExecutionTarget.provider_metadata, "$.managed_boot_id"),
+                json_text(ExecutionTarget.provider_metadata, "partition"),
+                json_text(ExecutionTarget.provider_metadata, "managed_boot_id"),
             ).where(*target_where)
         )).first()
         if meta_row is None:
@@ -3123,8 +3133,8 @@ async def _reserve_remote_capacity(
             return None
         meta_row = (await session.execute(
             select(
-                func.json_extract(ExecutionTarget.provider_metadata, "$.partition"),
-                func.json_extract(ExecutionTarget.provider_metadata, "$.managed_boot_id"),
+                json_text(ExecutionTarget.provider_metadata, "partition"),
+                json_text(ExecutionTarget.provider_metadata, "managed_boot_id"),
             ).where(ExecutionTarget.id == str(target.id))
         )).first()
     raw_partition = meta_row[0] if meta_row is not None else None
@@ -3327,7 +3337,7 @@ async def _reserve_remote_capacity(
             for _stmt in (
                 select(
                     Job.id, Job.started_at, Job.assigned_gpu,
-                    func.json_extract(Job.provenance, "$.remote_execution_assignment").label("assign_json"),
+                    json_text(Job.provenance, "remote_execution_assignment").label("assign_json"),
                 ).where(
                     Job.execution_target_id == str(target.id),
                     Job.id != str(job.id),
@@ -3335,12 +3345,12 @@ async def _reserve_remote_capacity(
                 ),
                 select(
                     Job.id, Job.started_at, Job.assigned_gpu,
-                    func.json_extract(Job.provenance, "$.remote_execution_assignment").label("assign_json"),
+                    json_text(Job.provenance, "remote_execution_assignment").label("assign_json"),
                 ).where(
                     Job.execution_target_id == str(target.id),
                     Job.id != str(job.id),
-                    func.json_extract(Job.provenance, literal_column("'$.remote_execution_assignment.claimed_at'")).is_not(None),
-                    func.json_extract(Job.provenance, literal_column("'$.remote_execution_assignment.claimed_at'")) >= _cutoff_iso,
+                    json_text(Job.provenance, "remote_execution_assignment", "claimed_at").is_not(None),
+                    json_text(Job.provenance, "remote_execution_assignment", "claimed_at") >= _cutoff_iso,
                 ),
             ):
                 for _rid, _rsa, _rag, _rassign in (await session.execute(_stmt)).all():
@@ -4800,19 +4810,19 @@ class GPUOrchestrator:
             # Build the base query for queued jobs. A typed launch-context Job
             # stays fenced until its source binding receipt is committed and
             # projected back into the canonical core record.
-            launch_context_path = "$.launch_context_id"
-            binding_path = f"$.{LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY}"
+            from db_dialect import json_text
+
             launch_context_binding_ready = or_(
-                func.json_extract(Job.provenance, launch_context_path).is_(None),
+                json_text(Job.provenance, "launch_context_id").is_(None),
                 and_(
-                    func.json_extract(Job.provenance, f"{binding_path}.schema")
+                    json_text(Job.provenance, LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY, "schema")
                     == LAUNCH_CONTEXT_BINDING_PROVENANCE_SCHEMA,
-                    func.json_extract(Job.provenance, f"{binding_path}.launch_context_id")
-                    == func.json_extract(Job.provenance, launch_context_path),
-                    func.json_extract(Job.provenance, f"{binding_path}.canonical_job_id") == Job.id,
-                    func.length(func.json_extract(Job.provenance, f"{binding_path}.run_attempt_id")) > 0,
+                    json_text(Job.provenance, LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY, "launch_context_id")
+                    == json_text(Job.provenance, "launch_context_id"),
+                    json_text(Job.provenance, LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY, "canonical_job_id") == Job.id,
+                    func.length(json_text(Job.provenance, LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY, "run_attempt_id")) > 0,
                     func.length(
-                        func.json_extract(Job.provenance, f"{binding_path}.binding_receipt_sha256")
+                        json_text(Job.provenance, LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY, "binding_receipt_sha256")
                     )
                     == 64,
                 ),
@@ -5816,12 +5826,14 @@ class GPUOrchestrator:
             async with self.db_session_factory() as recovery_session:
                 # Same predicate as before, in an order that lets the batch_id index and the cheap
                 # params test reject rows before the large provenance column is read on every cycle.
+                from db_dialect import json_bool_is_false_or_missing, json_bool_is_true, json_text
+
                 pending_batches = select(Job.batch_id).where(
                     Job.batch_id.is_not(None),
-                    func.json_extract(Job.params, literal_column("'$.mutation_seed_refinement_trigger'")).is_not(None),
-                    func.coalesce(func.json_extract(Job.params, literal_column("'$._mutation_seed_refinement_triggered'")), 0) == 0,
+                    json_text(Job.params, "mutation_seed_refinement_trigger").is_not(None),
+                    json_bool_is_false_or_missing(Job.params, "_mutation_seed_refinement_triggered"),
                     (Job.job_phase == 'msa_generation') |
-                    func.json_extract(Job.provenance, literal_column("'$.mutation_seed_expansion'")).is_not(None),
+                    json_text(Job.provenance, "mutation_seed_expansion").is_not(None),
                 )
                 representatives = await recovery_session.execute(select(func.min(Job.id)).where(
                     Job.batch_id.in_(pending_batches),
@@ -5862,7 +5874,7 @@ class GPUOrchestrator:
                         Job.status == "awaiting_input",
                         Job.awaiting_input.is_(True),
                         Job.queue_status != "cancelling",
-                        func.json_extract(Job.awaiting_payload, "$.component_checkpoint").is_not(None),
+                        json_text(Job.awaiting_payload, "component_checkpoint").is_not(None),
                         or_(Job.execution_target_id.is_(None), active_target_exists),
                     )
                 )).all():
@@ -5897,7 +5909,7 @@ class GPUOrchestrator:
                 for _jid in (await session.scalars(
                     select(Job.id).where(
                         Job.execution_target_id.is_not(None),
-                        func.json_extract(Job.params, literal_column("'$.permanent_delete_cleanup'")) == literal_column("1"),
+                        json_bool_is_true(Job.params, "permanent_delete_cleanup"),
                     )
                 )).all():
                     remote_id_set.add(str(_jid))
@@ -5911,7 +5923,7 @@ class GPUOrchestrator:
                             Job.remote_state == "returning",
                             and_(
                                 Job.remote_state == "results_available",
-                                func.json_extract(Job.params, "$.remote_result_policy") == "automatic",
+                                json_text(Job.params, "remote_result_policy") == "automatic",
                                 active_target_exists,
                             ),
                         ),
@@ -5923,7 +5935,7 @@ class GPUOrchestrator:
                     select(Job.id).where(
                         Job.execution_target_id.is_not(None),
                         Job.status.in_((literal_column("'failed'"), literal_column("'cancelled'"))),
-                        func.json_extract(Job.provenance, literal_column("'$.remote_diagnostics.state'")) == literal_column("'returning'"),
+                        json_text(Job.provenance, "remote_diagnostics", "state") == literal_column("'returning'"),
                     )
                 )).all():
                     remote_id_set.add(str(_jid))

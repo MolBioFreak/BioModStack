@@ -1780,12 +1780,14 @@ async def _recover_stale_typed_claim_candidate(
 
         job = await core_session.get(Job, attempt.scheduler_job_id)
         if job is None:
+            from db_dialect import json_text
+
             tagged_job_ids = list(
                 (
                     await core_session.execute(
                         select(Job.id)
                         .where(
-                            func.json_extract(Job.provenance, "$.launch_context_id")
+                            json_text(Job.provenance, "launch_context_id")
                             == launch_context_id
                         )
                         .order_by(Job.id)

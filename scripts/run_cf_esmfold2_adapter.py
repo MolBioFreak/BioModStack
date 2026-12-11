@@ -54,15 +54,13 @@ COLABFOLD_CUDA_COMMIT = "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
 
 _DEFAULT_WEIGHTS_CANDIDATES = (
     "/cf_weights",
-    "/mnt/BioModStack/weights/colabfold_cuda",
+    "/weights/colabfold_cuda",
 )
 _DEFAULT_CCD_CANDIDATES = (
     "/weights/protenix/common/components.cif",
     "/weights/opendde/common/components.cif",
     "/protenix_weights/common/components.cif",
     "/cf_weights/components.cif",
-    "/mnt/BioModStack/weights/protenix/common/components.cif",
-    "/mnt/BioModStack/weights/opendde/common/components.cif",
 )
 # Common modified amino acids for stdlib-only PDB parsing inside colabfold_cuda.sif
 _EXTENDED_PROTEIN_3TO1 = {
@@ -576,6 +574,20 @@ def build_ef2_job_and_msas(
     return af3_job, manifest_components, protein_chain_a3ms
 
 
+def _configured_weights_roots() -> list[Path]:
+    roots: list[Path] = []
+    for env_key in ("BMS_WEIGHTS_ROOT", "BMS_WEIGHTS_DIR"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            roots.append(Path(raw).expanduser())
+    for env_key in ("BMS_DATA_ROOT", "BMS_DATA_DIR", "BMS_DATA"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            roots.append(Path(raw).expanduser() / "weights")
+    roots.append(Path.home() / ".biomodstack" / "weights")
+    return roots
+
+
 def resolve_weights_dir(explicit: str | None = None) -> Path:
     candidates: list[str] = []
     if explicit and explicit.strip():
@@ -584,6 +596,8 @@ def resolve_weights_dir(explicit: str | None = None) -> Path:
     if env_dir:
         candidates.append(env_dir)
     candidates.extend(_DEFAULT_WEIGHTS_CANDIDATES)
+    for root in _configured_weights_roots():
+        candidates.append(str(root / "colabfold_cuda"))
     for cand in candidates:
         p = Path(cand)
         if p.is_dir():
@@ -599,6 +613,9 @@ def resolve_ccd_path(explicit: str | None = None) -> Path | None:
     if env_ccd:
         candidates.append(env_ccd)
     candidates.extend(_DEFAULT_CCD_CANDIDATES)
+    for root in _configured_weights_roots():
+        candidates.append(str(root / "protenix/common/components.cif"))
+        candidates.append(str(root / "opendde/common/components.cif"))
     for cand in candidates:
         p = Path(cand)
         if p.is_file():

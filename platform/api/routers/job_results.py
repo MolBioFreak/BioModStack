@@ -317,18 +317,27 @@ async def list_jobs(
         if parsed_job_ids:
             filters.append(Job.id.in_(parsed_job_ids))
     if q:
+        from db_dialect import is_sqlite_dialect
+
         # Dashboard search was a literal substring, not a SQL wildcard pattern.
         escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        if q_ignore_case_id:
-            # SQLite lower/NOCASE only handles ASCII. Preserve the NGS browser's
-            # Unicode lowercase literal search without materializing history.
-            connection = await session.connection()
-            await connection.run_sync(lambda conn: conn.connection.dbapi_connection.create_function(
-                "ngs_lower", 1, lambda value: str(value or "").lower(), deterministic=True))
-            filters.append(or_(func.instr(func.ngs_lower(Job.name), q.lower()) > 0,
-                               func.instr(func.ngs_lower(Job.id), q.lower()) > 0))
+        if is_sqlite_dialect(session):
+            if q_ignore_case_id:
+                # SQLite lower/NOCASE only handles ASCII. Preserve the NGS browser's
+                # Unicode lowercase literal search without materializing history.
+                connection = await session.connection()
+                await connection.run_sync(lambda conn: conn.connection.dbapi_connection.create_function(
+                    "ngs_lower", 1, lambda value: str(value or "").lower(), deterministic=True))
+                filters.append(or_(func.instr(func.ngs_lower(Job.name), q.lower()) > 0,
+                                   func.instr(func.ngs_lower(Job.id), q.lower()) > 0))
+            else:
+                filters.append(or_(Job.name.ilike(f"%{escaped}%", escape="\\"), func.instr(Job.id, q) > 0))
         else:
-            filters.append(or_(Job.name.ilike(f"%{escaped}%", escape="\\"), func.instr(Job.id, q) > 0))
+            if q_ignore_case_id:
+                filters.append(or_(Job.name.ilike(f"%{escaped}%", escape="\\"),
+                                   Job.id.ilike(f"%{escaped}%", escape="\\")))
+            else:
+                filters.append(or_(Job.name.ilike(f"%{escaped}%", escape="\\"), func.strpos(Job.id, q) > 0))
     if exclude_ngs:
         # Match ngsResultRouting.isNgsJob, including legacy missing-model rows.
         ngs_models = ("nanopore", "ont_basecall_dna", "ont_basecall_rna", "ont_plasmid_qc",
@@ -432,16 +441,18 @@ async def list_jobs(
     
     chain_labels_by_job: dict[str, dict[str, str]] = {}
     if summary and listed_job_ids:
+        from db_dialect import json_text, json_type
+
         chain_label_rows = await session.execute(
             select(
                 Job.id,
-                func.json_extract(Job.params, "$.chain_labels").label("chain_labels"),
-                func.json_extract(Job.params, "$.complex_components").label("complex_components"),
+                json_text(Job.params, "chain_labels").label("chain_labels"),
+                json_text(Job.params, "complex_components").label("complex_components"),
             ).where(
                 Job.id.in_(listed_job_ids),
                 or_(
-                    func.json_type(Job.params, "$.chain_labels") == "object",
-                    func.json_type(Job.params, "$.complex_components") == "array",
+                    json_type(Job.params, "chain_labels") == "object",
+                    json_type(Job.params, "complex_components") == "array",
                 ),
             )
         )

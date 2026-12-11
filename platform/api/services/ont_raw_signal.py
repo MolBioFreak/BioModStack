@@ -4802,7 +4802,8 @@ async def list_signal_sources(session: AsyncSession, *, experiment_group: str) -
         .order_by(OntMoveTableSource.created_at, OntMoveTableSource.id)
     )).scalars():
         moves[(move.run_id, move.observed_generation)] = move
-    source_run = func.json_extract(Job.params, "$.source_instrument_run_id")
+    from db_dialect import json_text
+    source_run = json_text(Job.params, "source_instrument_run_id")
     results: dict[str, list[dict[str, Any]]] = {}
     for job_id, name, params, created_at in (await session.execute(
         select(Job.id, Job.name, Job.params, Job.created_at)

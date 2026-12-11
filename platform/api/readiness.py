@@ -44,12 +44,9 @@ async def core_migration_readiness() -> tuple[bool, str, dict[str, Any]]:
             rows = (
                 await connection.execute(text("SELECT version, name FROM schema_migrations ORDER BY version"))
             ).all()
-            tables = {
-                str(row[0])
-                for row in (
-                    await connection.execute(text("SELECT name FROM sqlite_master WHERE type = 'table'"))
-                ).all()
-            }
+            from services.sqlite_schema_attestation import list_schema_tables
+
+            tables = await connection.run_sync(list_schema_tables)
     except Exception as exc:  # noqa: BLE001 - readiness must report degradation, not crash.
         return False, _failure_status(exc), metadata
     applied = [(int(row[0]), str(row[1])) for row in rows]

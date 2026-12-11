@@ -868,6 +868,8 @@ async def _launch_remote_job_owned(
             lease_epoch = target.lease_acquired_at
             assignment = dict((job.provenance or {}).get("remote_execution_assignment") or {})
 
+            from db_dialect import json_text
+
             async def check_fence():
                 nonlocal fenced
                 async with async_session() as authority:
@@ -880,7 +882,7 @@ async def _launch_remote_job_owned(
                             Job.remote_attempt_id,
                             Job.nextflow_run_id,
                             Job.execution_target_id,
-                            func.json_extract(Job.provenance, "$.remote_execution_assignment").label("assignment_json"),
+                            json_text(Job.provenance, "remote_execution_assignment").label("assignment_json"),
                         ).where(Job.id == job_id)
                     )).mappings().one_or_none()
                     owner = await _get_compact_target_or_none(authority, target_id)

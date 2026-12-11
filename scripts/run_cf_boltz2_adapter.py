@@ -41,12 +41,10 @@ _DEFAULT_CCD_CANDIDATES = (
     "/weights/protenix/common/components.cif",
     "/weights/opendde/common/components.cif",
     "/cf_weights/components.cif",
-    "/mnt/BioModStack/weights/protenix/common/components.cif",
-    "/mnt/BioModStack/weights/opendde/common/components.cif",
 )
 _DEFAULT_BUNDLE_CANDIDATES = (
     "/cf_weights/af3am-boltz2",
-    "/mnt/BioModStack/weights/colabfold_cuda/af3am-boltz2",
+    "/weights/colabfold_cuda/af3am-boltz2",
 )
 _MODEL_RANK_RE = re.compile(r"(?:^|_)model_?(\d+)(?:\.[^.]+)?\Z", re.IGNORECASE)
 
@@ -398,6 +396,20 @@ def translate_boltz_yaml_to_af3(
     return af3_job, template_specs
 
 
+def _configured_weights_roots() -> list[Path]:
+    roots: list[Path] = []
+    for env_key in ("BMS_WEIGHTS_ROOT", "BMS_WEIGHTS_DIR"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            roots.append(Path(raw).expanduser())
+    for env_key in ("BMS_DATA_ROOT", "BMS_DATA_DIR", "BMS_DATA"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            roots.append(Path(raw).expanduser() / "weights")
+    roots.append(Path.home() / ".biomodstack" / "weights")
+    return roots
+
+
 def resolve_ccd_path(explicit: str | None) -> Path | None:
     candidates: list[str] = []
     if explicit and explicit.strip():
@@ -406,6 +418,9 @@ def resolve_ccd_path(explicit: str | None) -> Path | None:
     if env_ccd:
         candidates.append(env_ccd)
     candidates.extend(_DEFAULT_CCD_CANDIDATES)
+    for root in _configured_weights_roots():
+        candidates.append(str(root / "protenix/common/components.cif"))
+        candidates.append(str(root / "opendde/common/components.cif"))
     for cand in candidates:
         p = Path(cand)
         if p.is_file():
@@ -424,6 +439,8 @@ def resolve_bundle_path(explicit: str | None) -> Path:
     if env_weights:
         candidates.append(str(Path(env_weights) / "af3am-boltz2"))
     candidates.extend(_DEFAULT_BUNDLE_CANDIDATES)
+    for root in _configured_weights_roots():
+        candidates.append(str(root / "colabfold_cuda/af3am-boltz2"))
     for cand in candidates:
         p = Path(cand)
         if p.is_dir():

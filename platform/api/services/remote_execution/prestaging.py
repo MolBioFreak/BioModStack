@@ -1133,12 +1133,13 @@ async def _find_target_prestaged_jobs(
     current_source: tuple[str, str] | None = None,
 ) -> tuple[str | None, list[Job]]:
     """Return (valid_prestaged_queued_job_id, stale_jobs_to_clear) for target."""
+    from db_dialect import json_text
     from .targets import is_execution_target_pool
 
     rows = (
         await session.execute(
             select(Job).where(
-                func.json_extract(Job.provenance, f"$.{PRESTAGED_ATTEMPT_PROVENANCE_KEY}.execution_target_id")
+                json_text(Job.provenance, PRESTAGED_ATTEMPT_PROVENANCE_KEY, "execution_target_id")
                 == str(target.id)
             )
         )

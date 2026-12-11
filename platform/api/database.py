@@ -25,7 +25,6 @@ from db_dialect import (
     run_sqlite_maintenance,
     write_transaction,
 )
-from migrations.sqlite_sha256 import register_sqlite_sha256
 
 
 # Database path - resolved via db_dialect / paths helper (honors BMS_DATABASE_URL)
@@ -70,7 +69,7 @@ def _canonical_sqlite_json(value: object) -> str:
 engine = create_bms_async_engine(
     DATABASE_URL,
     json_serializer=_canonical_sqlite_json,
-    register_sha256=True,
+    register_sha256=False,
 )
 
 # Opt-in statement statistics. Statement work runs on aiosqlite worker threads,
@@ -1241,7 +1240,7 @@ def _bind_new_jobs_to_launch_context(session: Session, _flush_context, _instance
                 raise ValueError("Job launch-context provenance cannot change")
             existing_job_id = session.execute(
                 select(Job.id)
-                .where(func.json_extract(Job.provenance, "$.launch_context_id") == launch_context_id)
+                .where(json_text(Job.provenance, "launch_context_id") == launch_context_id)
                 .limit(1)
             ).scalar_one_or_none()
             if existing_job_id is not None and existing_job_id != record.id:

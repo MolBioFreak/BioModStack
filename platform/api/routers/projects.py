@@ -830,17 +830,19 @@ async def search_projects(
     native_session: AsyncSession = Depends(get_molbio_ngs_session),
     molbio_session: AsyncSession = Depends(get_molbio_session),
 ) -> dict[str, Any]:
+    from db_dialect import json_text
+
     filters = [ExperimentAggregateHead.aggregate_kind == "workspace"]
     if project_scope == "global":
         filters.append(
             or_(
-                func.json_extract(ExperimentRevision.canonical_payload, "$.project_scope").is_(None),
-                func.json_extract(ExperimentRevision.canonical_payload, "$.project_scope") == "global",
+                json_text(ExperimentRevision.canonical_payload, "project_scope").is_(None),
+                json_text(ExperimentRevision.canonical_payload, "project_scope") == "global",
             )
         )
     elif project_scope == "ngs_molbio_local":
         filters.append(
-            func.json_extract(ExperimentRevision.canonical_payload, "$.project_scope") == "ngs_molbio_local"
+            json_text(ExperimentRevision.canonical_payload, "project_scope") == "ngs_molbio_local"
         )
     if archive == "active":
         filters.append(ExperimentAggregateHead.lifecycle_state != "archived")
@@ -866,9 +868,9 @@ async def search_projects(
         filters.append(
             or_(
                 ExperimentAggregateHead.display_name.ilike(pattern),
-                func.json_extract(ExperimentRevision.canonical_payload, "$.research_objective").ilike(pattern),
-                func.json_extract(ExperimentRevision.canonical_payload, "$.owner").ilike(pattern),
-                func.json_extract(ExperimentRevision.canonical_payload, "$.tags").ilike(pattern),
+                json_text(ExperimentRevision.canonical_payload, "research_objective").ilike(pattern),
+                json_text(ExperimentRevision.canonical_payload, "owner").ilike(pattern),
+                json_text(ExperimentRevision.canonical_payload, "tags").ilike(pattern),
             )
         )
     try:

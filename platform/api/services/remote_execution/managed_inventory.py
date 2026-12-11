@@ -498,8 +498,9 @@ def project_native_readiness(release, *, current, critical_ready, boot=None):
 # SQL removes manifests/artifact bodies before driver decoding; no ORM target or
 # full observation validation belongs on this routine saved-evidence path.
 async def _saved_header(session, target_id):
-    from sqlalchemy import select, func
+    from sqlalchemy import select
     from database import ExecutionTarget as T
+    from db_dialect import json_text
     from types import SimpleNamespace
     from .targets import ExecutionTargetError
     paths = ['inventory', 'managed_boot_id', 'managed_inventory.endpoint_sha256',
@@ -507,7 +508,7 @@ async def _saved_header(session, target_id):
              'managed_inventory.observation.boot_id']
     columns = [T.host, T.port, T.username, T.remote_root, T.host_key_sha256, T.active, T.state]
     row = (await session.execute(select(*columns, *[
-        func.json_extract(T.provider_metadata, '$.' + path) for path in paths
+        json_text(T.provider_metadata, '$.' + path) for path in paths
     ]).where(T.id == target_id))).first()
     if row is None:
         raise ExecutionTargetError('Execution target not found')

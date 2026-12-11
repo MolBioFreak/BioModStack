@@ -47,8 +47,16 @@ def _name(value):
 
 def stage_evidence(job):
     """The same narrow JSON fields are selected in the summary SQL query."""
+    from services.storage_blobs import hydrate_if_blob_ref, is_blob_ref
+
     provenance = _mapping(_get(job, 'provenance'))
-    plan = _mapping(_mapping(provenance.get('execution_plan_approval')).get('plan'))
+    raw_approval = provenance.get('execution_plan_approval')
+    if is_blob_ref(raw_approval):
+        try:
+            raw_approval = hydrate_if_blob_ref(raw_approval)
+        except (OSError, ValueError):
+            raw_approval = None
+    plan = _mapping(_mapping(raw_approval).get('plan'))
     metadata = _mapping(plan.get('metadata'))
     components = _get(job, 'stage_plan_components', metadata.get('static_components'))
     assignment = _mapping(provenance.get('remote_execution_assignment'))
