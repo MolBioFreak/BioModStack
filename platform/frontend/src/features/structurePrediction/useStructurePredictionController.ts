@@ -21,7 +21,7 @@ import {
     type Esmfold2ComponentSettings,
     type Esmfold2Distogram,
 } from '../../components/Esmfold2ChemistryControls';
-import { completeCurrentLaunchContext, fetchUserSequence, submitJob } from '../../lib/api';
+import { completeCurrentLaunchContext, fetchUserSequence } from '../../lib/api';
 import { MAX_CHAIN_LABEL_LENGTH } from '../../lib/api/proteinChainLabels';
 import { buildMolecularDynamicsPredictionReturnRoute, parseMolecularDynamicsHandoffUserSequence } from '../../components/gen2StartingStructureState.js';
 import type { LigandEntry } from '../../components/LigandSelector';
@@ -54,11 +54,11 @@ import {
     resolveInitialPrimaryProteinComponent,
     sanitizeSequenceInput,
     toInitialRosterComponent,
-    variantsToFastaText,
 } from './helpers';
-import { buildStructureSubmission, buildTemplateDraftParams, resolveStructureRequestedGpuCount, type StructureTemplateParamsInput } from './submissionBuilder';
+import { buildChunkedStructureJobRequests, buildStructureSubmission, buildTemplateDraftParams, resolveStructureRequestedGpuCount, submitStructureJobRequests, type StructureTemplateParamsInput } from './submissionBuilder';
 import type { ContinuationChainItem, StructurePredictionTemplateProps } from './types';
 import { useBoltzApiAndMsaCache } from './useBoltzApiAndMsaCache';
+import { useMsaPrefetchAndBatch } from './useMsaPrefetchAndBatch';
 import { useStructurePredictionModelState } from './useStructurePredictionModelState';
 import { useTargetImportModal } from './useTargetImportModal';
 
@@ -83,8 +83,8 @@ export function useStructurePredictionController({
         bcpCpTopology, bcpRequestedSizeCp, bcpOutputFormat, bcpWriteFullPae, bcpSeed, esmfold2Settings,
         initialIsOpendde, openddeSettings, setOpenddeSettings, openddeDistanceConstraint, setOpenddeDistanceConstraint,
         openddeTfgConstraint, setOpenddeTfgConstraint,
-        msaPreset, msaForceRefresh, setMsaForceRefresh, msaCacheOnly, msaAllowEmptyFallback, msaProvider, setMsaProvider, msaBackend, setMsaBackend,
-        colabfoldMsa, neurosnapMsa, colabfoldApiHost, colabfoldApiMinInterval, colabfoldApiPollInterval,
+        showMsaOptions, msaPreset, msaForceRefresh, setMsaForceRefresh, msaCacheOnly, msaAllowEmptyFallback, msaPrefetchFirst, msaProvider, setMsaProvider, msaBackend, setMsaBackend,
+        colabfoldMsa, neurosnapMsa, colabfoldApiHost, colabfoldBatchSize, colabfoldApiMinInterval, colabfoldApiPollInterval,
         colabfoldEndpointConfigurable, boltzCpGpuSettings,
     } = modelState;
 
@@ -163,11 +163,6 @@ export function useStructurePredictionController({
         [primaryChemistry, ...nativeLigands].filter((c) => c.sequence).map((c) => [protenixEntityKey(c), initialValues?.sequence_annotation_origins?.[c.id] ?? c.sequence!]),
     ));
     const [endpointRoster, setEndpointRoster] = useState<string[]>(originalComponentIds);
-    const [sequenceBatchInput, setSequenceBatchInput] = useState(() => (
-        initialValues?.sequence_batch_input || (initialMutagenesisVariants.length > 0 ? variantsToFastaText(initialMutagenesisVariants) : '')
-    ));
-    const [sequenceBatchPrefix, setSequenceBatchPrefix] = useState(initialValues?.sequence_batch_prefix || initialValues?.sequence_name || initialValues?.name || 'variant');
-    const [sequenceBatchComponentId, setSequenceBatchComponentId] = useState(initialValues?.sequence_batch_component_id || '');
 
     const [chainLabelOverrides, setChainLabelOverrides] = useState<Record<string, string>>(() => {
         const next: Record<string, string> = {};
@@ -231,19 +226,20 @@ export function useStructurePredictionController({
     };
 
     const submitMutation = useMutation({
-        mutationFn: async (data: UntypedApiValue) => submitJob(data),
+        mutationFn: (data: UntypedApiValue | UntypedApiValue[]) => submitStructureJobRequests(data, () => {
+            queryClient.invalidateQueries({ queryKey: ['jobs'] });
+            queryClient.invalidateQueries({ queryKey: ['queue'] });
+        }),
         onError: (error: UntypedApiValue) => {
             const detail = error?.response?.data?.detail;
             setLaunchError(typeof detail === 'string' ? detail : detail?.message || error?.message || 'The launch request was refused by the API.');
         },
         onSuccess: async (response) => {
             queryClient.invalidateQueries({ queryKey: ['jobs'] });
+            queryClient.invalidateQueries({ queryKey: ['queue'] });
             await navigateAfterSubmission(response.data);
         },
     });
-
-    const { entries: batchEntriesPreview, error: batchError } = useMemo(() => predictionSequences(sequenceBatchInput, 'batch', sequenceBatchPrefix), [sequenceBatchInput, sequenceBatchPrefix]);
-    const hasBatchEntries = batchEntriesPreview.length > 0;
     const hasSingleChainChemistry = Boolean(
         (primaryChemistry.count && primaryChemistry.count > 1) || primaryChemistry.copy_ids?.length || primaryChemistry.modifications?.length
         || (primaryChemistry as ProtenixComponent & { cyclic?: boolean }).cyclic || boltzConstraints?.length || boltzProperties?.length
@@ -271,10 +267,7 @@ export function useStructurePredictionController({
         { id: primaryChainId || 'A', name: `${sequenceName || 'Primary'} (${primaryChainId || 'A'})`, role: 'Primary' },
         ...ligands.filter((ligand) => ligand.type === 'protein' || ligand.type === 'peptide').map((ligand) => ({ id: ligand.id, name: `${ligand.name || ligand.id} (${ligand.id})`, role: 'Additional' })),
     ];
-    const resolvedSequenceBatchComponentId = sequenceBatchComponentId || proteinBatchTargets[0]?.id || '';
-    const replacementError = hasBatchEntries && complexMode && proteinBatchTargets.filter((target) => target.id === resolvedSequenceBatchComponentId).length !== 1
-        ? 'Select an existing, unambiguous protein component to replace.' : undefined;
-    const sequenceError = primaryRecord.error || batchError || replacementError;
+
     const predictionMode: StructurePredictionMode = complexMode ? 'complex' : 'predict';
     const resolvedPredictorSelection = resolveStructurePredictorSelection(predictionMode, predictor);
     const predictorFamilies = getPredictorFamiliesForSelection(predictionMode, predictor);
@@ -316,6 +309,17 @@ export function useStructurePredictionController({
         setOpenddeDistanceConstraint(openddeRemapped.distanceConstraint);
         setOpenddeTfgConstraint(openddeRemapped.tfgConstraint);
     }
+    const msaNeeded = (usesBoltz && !isBoltzApi && boltzUseMsa) || (usesFoldCp && boltzUseMsa) || (usesProtenix && protenixUseMsa) || (usesOpendde && openddeSettings.opendde_use_msa && openddeSettings.opendde_msa_backend !== 'none') || (usesEsmFold2 && esmfold2Settings.use_msa);
+    const batchPrefetch = useMsaPrefetchAndBatch({
+        initialValues, initialMutagenesisVariants, complexMode, proteinBatchTargets, sequence, chemistryComponents,
+        msaNeeded, showMsaOptions, msaProvider, colabfoldMsa, neurosnapMsa, colabfoldApiHost, colabfoldBatchSize,
+    });
+    const {
+        sequenceBatchInput, sequenceBatchPrefix, sequenceBatchComponentId, setSequenceBatchComponentId,
+        resolvedSequenceBatchComponentId, batchEntriesPreview, batchError, hasBatchEntries,
+        sequenceBatchAutoSplit, sequenceBatchChunkSize, batchChunkPlan, shouldAutoSplitBatch,
+    } = batchPrefetch;
+    const sequenceError = primaryRecord.error || batchError || batchPrefetch.replacementError;
     const changeChemistryComponent = (id: string, patch: Partial<ProtenixComponent>) => {
         if (patch.id !== undefined && chemistryComponents.find((c) => protenixEntityKey(c) === id)?.id === sequenceBatchComponentId) setSequenceBatchComponentId(patch.id);
         if (id === protenixEntityKey(primaryChemistry)) {
@@ -339,7 +343,6 @@ export function useStructurePredictionController({
             setMsaBackend(next.opendde_msa_backend);
         }
     };
-    const msaNeeded = (usesBoltz && !isBoltzApi && boltzUseMsa) || (usesFoldCp && boltzUseMsa) || (usesProtenix && protenixUseMsa) || (usesOpendde && openddeSettings.opendde_use_msa && openddeSettings.opendde_msa_backend !== 'none') || (usesEsmFold2 && esmfold2Settings.use_msa);
 
     useEffect(() => {
         if (['both', 'all'].includes(String(predictor)) || predictor === resolvedPredictorSelection.canonicalSelection || !resolvedPredictorSelection.valid) return;
@@ -370,11 +373,11 @@ export function useStructurePredictionController({
         boltzSeed, boltzConstraints, boltzProperties, boltzUseMsa, boltzRecyclingSteps, boltzSamplingSteps, boltzNumSamples, boltzUsePotentials,
         boltzMaxParallelSamples, boltzGpuCount, boltzTargetGeometryMode, boltzMethod, protenixBonds, protenixConstraint, protenixModelWeights, protenixSeeds,
         protenixNSample, protenixNStep, protenixNCycle, protenixGpuCount, protenixUseMsa, savedProtenixUseTemplate, msaBackend, protenixTargetGeometryMode,
-        msaProvider, msaPreset, neurosnapMsa, colabfoldMsa, msaCacheOnly, msaAllowEmptyFallback, colabfoldEndpointConfigurable,
-        colabfoldApiHost, colabfoldApiMinInterval, colabfoldApiPollInterval,
+        msaProvider, msaPreset, neurosnapMsa, colabfoldMsa, msaCacheOnly, msaAllowEmptyFallback, msaPrefetchFirst, colabfoldEndpointConfigurable,
+        colabfoldApiHost, colabfoldBatchSize, colabfoldApiMinInterval, colabfoldApiPollInterval,
         targetSource: targetModal.targetSource, targetSourcePath: targetModal.targetSourcePath, targetSourceChainId: targetModal.targetSourceChainId,
         selectedTargetModel: targetModal.selectedTargetModel, targetSourceSequence: targetModal.targetSourceSequence,
-        complexMode, buildComplexComponents, sequenceBatchInput, sequenceBatchPrefix, batchEntriesPreview, batchError, resolvedSequenceBatchComponentId,
+        complexMode, buildComplexComponents, sequenceBatchInput, sequenceBatchPrefix, sequenceBatchChunkSize, sequenceBatchAutoSplit, batchEntriesPreview, batchError, resolvedSequenceBatchComponentId,
         chainLabels: resolvedChainLabels,
     };
     const currentTemplateParams = buildTemplateDraftParams(templateParamsInput);
@@ -417,11 +420,7 @@ export function useStructurePredictionController({
         return chains.find((c) => c.id === activeBatchTargetChainId && c.sequence === sanitizeSequenceInput(activeBatchTargetSequence)) ?? null;
     }, [targetModal.activeTargetChain, activeBatchTargetChainId, activeBatchTargetSequence, targetModal.activeTargetModel, targetModal.targetStructure]);
 
-    const handleApplyVariantsToBatch = useCallback((variants: VariantSequence[], mode: 'replace' | 'append') => {
-        const fasta = variantsToFastaText(variants);
-        if (!fasta) return;
-        setSequenceBatchInput((prev: string) => (mode === 'replace' || !prev.trim() ? fasta : `${prev.trimEnd()}\n${fasta}`));
-    }, []);
+
 
     const handleSelectContinuationChain = (key: string) => {
         setContinuationChain(key);
@@ -492,7 +491,7 @@ export function useStructurePredictionController({
             return;
         }
         setLaunchError(null);
-        submitMutation.mutate(submission.jobRequest);
+        submitMutation.mutate(shouldAutoSplitBatch ? buildChunkedStructureJobRequests(submission.jobRequest, batchChunkPlan, jobName) : submission.jobRequest);
         if (msaForceRefresh) setMsaForceRefresh(false);
     };
 
@@ -503,21 +502,21 @@ export function useStructurePredictionController({
 
     return {
         ...modelState,
+        ...batchPrefetch,
         initialValues, initialMutagenesisVariants, continuationChain, continuationRecipe, continuationChains,
         handleSelectContinuationChain, handleAdoptContinuationRecipe, handleClearContinuation,
         primaryInput, sequence, sequenceName, setSequenceName, sequenceHandoffError, sequenceHandoffLoading, primaryChainId,
         esmComponents, setEsmComponents, esmBonds, setEsmBonds, esmDistograms, setEsmDistograms,
         primaryChemistry, setPrimaryChemistry, protenixBonds, setProtenixBonds, protenixConstraint, setProtenixConstraint,
         ligands, setLigands, sequenceAnnotationOrigins, setSequenceAnnotationOrigins,
-        sequenceBatchInput, setSequenceBatchInput, sequenceBatchPrefix, setSequenceBatchPrefix, setSequenceBatchComponentId,
         boltzApiStatus, boltzApiEstimate, boltzApiEstimateApproved, setBoltzApiEstimateApproved, boltzApiEstimateError, boltzApiEstimating,
-        launchError, submitMutation, boltzApiSubmitMutation, batchEntriesPreview, hasBatchEntries, complexMode,
-        proteinBatchTargets, resolvedSequenceBatchComponentId, replacementError, sequenceError, predictionMode,
+        launchError, submitMutation, boltzApiSubmitMutation, complexMode,
+        proteinBatchTargets, sequenceError, predictionMode,
         resolvedPredictorSelection, predictorOptions, selectedPredictorId, isBoltzApi, isBoltzCpLaunch, submitTarget,
         usesBoltz, usesFoldCp, usesProtenix, usesOpendde, usesEsmFold2, handleOpenddeSettingsChange, handleImportOpenDDEStructure, chemistryComponents, changeChemistryComponent, chemistryErrors,
         boltzCpPlacementError, requestedGpuCount, currentTemplateParams, workflowRequest,
         msaCacheLoading, msaCacheError, msaCacheReady, msaCacheSummary,
-        activeBatchTargetChainId, activeBatchTargetSequence, activeBatchTargetChain, handleApplyVariantsToBatch,
+        activeBatchTargetChainId, activeBatchTargetSequence, activeBatchTargetChain,
         chainDisplayItems, setChainDisplayLabel, resolvedChainLabels,
         handleSubmit, structureDocumentationTopics, targetModal,
     };

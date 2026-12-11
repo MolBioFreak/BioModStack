@@ -9,8 +9,10 @@ import {
     openddeChemistryErrors,
     openddeSettingsErrors,
 } from '../../components/openddeChemistry';
-import { isExecutionTargetPool } from '../../lib/api';
+import { isExecutionTargetPool, submitJob } from '../../lib/api';
+import { formatEntriesAsFasta, type BatchChunkPlan } from '../../lib/bulkBatchParser';
 import { MSA_POLICY } from '../../lib/msaPolicy';
+import { clampColabfoldBatchSize, DEFAULT_COLABFOLD_API_HOST } from '../../lib/msaPrefetchApi';
 import {
     buildBoltzCpSubmitParams,
     buildStructureFrustratometerSubmitParams,
@@ -187,10 +189,18 @@ export function buildStructureSubmission(
         if (input.msaForceRefresh && !input.msaCacheOnly) params.msa_force_refresh = true;
         if (input.msaCacheOnly) params.msa_cache_only = true;
         if (input.msaAllowEmptyFallback) params.msa_allow_empty_fallback = true;
-        if ((input.msaProvider === 'colabfold_api' || input.msaProvider === 'auto') && (input.colabfoldEndpointConfigurable || input.initialValues?.colabfold_api_host !== undefined)) {
-            params.colabfold_api_host = input.colabfoldApiHost.trim() || 'https://api.colabfold.com';
-            params.colabfold_api_min_interval = Math.max(0, Number(input.colabfoldApiMinInterval) || 0);
-            params.colabfold_api_poll_interval = Math.max(1, Number(input.colabfoldApiPollInterval) || 6);
+        if (input.msaPrefetchFirst) params.msa_prefetch_first = true;
+        if (input.msaProvider === 'colabfold_api' || input.msaProvider === 'auto') {
+            const trimmedHost = input.colabfoldApiHost.trim();
+            const hasCustomHost = Boolean(trimmedHost) && trimmedHost !== DEFAULT_COLABFOLD_API_HOST;
+            params.colabfold_api_host = trimmedHost || DEFAULT_COLABFOLD_API_HOST;
+            if (input.colabfoldBatchSize !== undefined && Number.isFinite(Number(input.colabfoldBatchSize))) {
+                params.colabfold_batch_size = clampColabfoldBatchSize(input.colabfoldBatchSize);
+            }
+            if (input.colabfoldEndpointConfigurable || hasCustomHost || input.initialValues?.colabfold_api_host !== undefined) {
+                params.colabfold_api_min_interval = Math.max(0, Number(input.colabfoldApiMinInterval) || 0);
+                params.colabfold_api_poll_interval = Math.max(1, Number(input.colabfoldApiPollInterval) || 6);
+            }
         }
     }
 
@@ -245,7 +255,7 @@ export function buildStructureSubmission(
     }
 
     if (batchEntries.length > 0) {
-        params.sequence_batch_entries = batchEntries;
+        params.sequence_batch_entries = batchEntries.map(({ name, sequence }) => ({ name, sequence }));
         params.sequence_batch_input = input.sequenceBatchInput;
         params.sequence_batch_prefix = input.sequenceBatchPrefix;
         if (input.complexMode) params.sequence_batch_component_id = input.resolvedSequenceBatchComponentId;
@@ -289,4 +299,66 @@ export function buildStructureSubmission(
         pinned_gpu: effectivePinnedGpu,
     };
     return { jobRequest, remoteComponents, remotePrimaryChainId, targetConditioningRequested };
+}
+
+export function buildChunkedStructureJobRequests<
+    T extends { name: string; params: Record<string, UntypedApiValue> },
+>(
+    baseJobRequest: T,
+    chunkPlan: BatchChunkPlan,
+    sharedBatchName: string,
+    sharedBatchId?: string,
+): Array<
+    Omit<T, 'params'> & {
+        batch_id: string;
+        batch_name: string;
+        params: T['params'] & {
+            sequence_batch_entries: Array<{ name: string; sequence: string }>;
+            sequence_batch_input: string;
+        };
+    }
+> {
+    const rawBatchName = (sharedBatchName || baseJobRequest.name || 'structure_prediction').trim() || 'structure_prediction';
+    const batchName = rawBatchName.slice(0, 220);
+    const batchId = sharedBatchId || crypto.randomUUID();
+    const padWidth = Math.max(2, String(chunkPlan.chunkCount).length);
+    return chunkPlan.chunks.map((chunk) => {
+        const chunkNum = String(chunk.index + 1).padStart(padWidth, '0');
+        const totalNum = String(chunk.totalChunks).padStart(padWidth, '0');
+        const entries = chunk.entries.map(({ name, sequence }) => ({ name, sequence }));
+        return {
+            ...baseJobRequest,
+            name: `${batchName}_chunk_${chunkNum}of${totalNum}`,
+            batch_id: batchId,
+            batch_name: rawBatchName,
+            params: {
+                ...baseJobRequest.params,
+                sequence_batch_entries: entries,
+                sequence_batch_input: formatEntriesAsFasta(entries),
+            },
+        };
+    });
+}
+
+export async function submitStructureJobRequests(
+    requests: UntypedApiValue | UntypedApiValue[],
+    onPartialError?: () => void,
+): Promise<Awaited<ReturnType<typeof submitJob>>> {
+    const list = Array.isArray(requests) ? requests : [requests];
+    if (list.length === 1) return submitJob(list[0]);
+    let firstResponse: Awaited<ReturnType<typeof submitJob>> | null = null;
+    for (let i = 0; i < list.length; i += 1) {
+        try {
+            const response = await submitJob(list[i], { launchContext: i === 0 });
+            if (!firstResponse) firstResponse = response;
+        } catch (error: unknown) {
+            if (i > 0) {
+                onPartialError?.();
+                const msg = error instanceof Error ? error.message : 'Request failed';
+                throw new Error(`Submitted ${i} of ${list.length} batch chunks before error: ${msg}`);
+            }
+            throw error;
+        }
+    }
+    return firstResponse!;
 }

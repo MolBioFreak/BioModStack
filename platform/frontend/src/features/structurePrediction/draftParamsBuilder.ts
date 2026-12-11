@@ -20,6 +20,7 @@ import {
     type OpenDDETfgConstraint,
 } from '../../components/openddeChemistry';
 import type { ColabfoldMsaSettings, NeurosnapMsaSettings, SavedMsaProvider } from '../../lib/msaPolicy';
+import { clampColabfoldBatchSize, DEFAULT_COLABFOLD_API_HOST } from '../../lib/msaPrefetchApi';
 import type { SelectedTarget } from '../../components/TargetAntigenSelector';
 import type { FrustratometerSettings } from '../../lib/frustratometerApi';
 import {
@@ -102,8 +103,10 @@ export interface StructureTemplateParamsInput {
     colabfoldMsa: ColabfoldMsaSettings;
     msaCacheOnly: boolean;
     msaAllowEmptyFallback: boolean;
+    msaPrefetchFirst?: boolean;
     colabfoldEndpointConfigurable: boolean;
     colabfoldApiHost: string;
+    colabfoldBatchSize?: number;
     colabfoldApiMinInterval: number;
     colabfoldApiPollInterval: number;
     targetSource: SelectedTarget | null;
@@ -119,6 +122,8 @@ export interface StructureTemplateParamsInput {
     };
     sequenceBatchInput: string;
     sequenceBatchPrefix: string;
+    sequenceBatchChunkSize?: number;
+    sequenceBatchAutoSplit?: boolean;
     batchEntriesPreview: Array<{ name: string; sequence: string }>;
     batchError?: string;
     resolvedSequenceBatchComponentId: string;
@@ -234,10 +239,18 @@ export function buildTemplateDraftParams(input: StructureTemplateParamsInput): R
     }
     if (input.msaCacheOnly) params.msa_cache_only = true;
     if (input.msaAllowEmptyFallback) params.msa_allow_empty_fallback = true;
-    if ((input.msaProvider === 'colabfold_api' || input.msaProvider === 'auto') && (input.colabfoldEndpointConfigurable || input.initialValues?.colabfold_api_host !== undefined)) {
-        params.colabfold_api_host = input.colabfoldApiHost.trim() || 'https://api.colabfold.com';
-        params.colabfold_api_min_interval = Math.max(0, Number(input.colabfoldApiMinInterval) || 0);
-        params.colabfold_api_poll_interval = Math.max(1, Number(input.colabfoldApiPollInterval) || 6);
+    if (input.msaPrefetchFirst) params.msa_prefetch_first = true;
+    if (input.msaProvider === 'colabfold_api' || input.msaProvider === 'auto') {
+        const trimmedHost = input.colabfoldApiHost.trim();
+        const hasCustomHost = Boolean(trimmedHost) && trimmedHost !== DEFAULT_COLABFOLD_API_HOST;
+        params.colabfold_api_host = trimmedHost || DEFAULT_COLABFOLD_API_HOST;
+        if (input.colabfoldBatchSize !== undefined && Number.isFinite(Number(input.colabfoldBatchSize))) {
+            params.colabfold_batch_size = clampColabfoldBatchSize(input.colabfoldBatchSize);
+        }
+        if (input.colabfoldEndpointConfigurable || hasCustomHost || input.initialValues?.colabfold_api_host !== undefined) {
+            params.colabfold_api_min_interval = Math.max(0, Number(input.colabfoldApiMinInterval) || 0);
+            params.colabfold_api_poll_interval = Math.max(1, Number(input.colabfoldApiPollInterval) || 6);
+        }
     }
 
     if (input.targetSource) {
@@ -269,9 +282,13 @@ export function buildTemplateDraftParams(input: StructureTemplateParamsInput): R
     }
 
     if (input.sequenceBatchInput) {
-        if (!input.batchError) params.sequence_batch_entries = input.batchEntriesPreview;
+        if (!input.batchError) {
+            params.sequence_batch_entries = input.batchEntriesPreview.map(({ name, sequence }) => ({ name, sequence }));
+        }
         params.sequence_batch_input = input.sequenceBatchInput;
         params.sequence_batch_prefix = input.sequenceBatchPrefix;
+        if (input.sequenceBatchChunkSize !== undefined) params.sequence_batch_chunk_size = input.sequenceBatchChunkSize;
+        if (input.sequenceBatchAutoSplit !== undefined) params.sequence_batch_auto_split = input.sequenceBatchAutoSplit;
         if (input.complexMode) params.sequence_batch_component_id = input.resolvedSequenceBatchComponentId;
     }
 
