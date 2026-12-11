@@ -206,8 +206,8 @@ class DesignResponse(BaseModel):
     disorder: Optional[float] = None
     num_recycles: Optional[int] = None
     has_clash: Optional[bool] = None
-    chains_ptm: Optional[Union[Dict[str, float], List[float]]] = None  # {"0":0.76} or [0.76, ...]
-    pair_chains_iptm: Optional[Union[Dict[str, Dict[str, float]], List[List[float]]]] = None  # matrix
+    chains_ptm: Optional[Union[Dict[str, Optional[float]], List[Optional[float]]]] = None  # {"0":0.76} or [0.76, None, ...]
+    pair_chains_iptm: Optional[Union[Dict[str, Dict[str, Optional[float]]], List[List[Optional[float]]]]] = None  # matrix
     confidence_metrics: Optional[Dict[str, Any]] = None
     metric_provenance: Optional[Dict[str, Any]] = None
     metric_completeness: Optional[Dict[str, Any]] = None

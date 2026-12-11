@@ -540,7 +540,7 @@ def build_review_artifact_manifest(design: Any) -> Dict[str, Any]:
         if text:
             candidate = Path(text).expanduser()
             try:
-                resolved = resolve_runtime_data_path(candidate) if candidate.is_absolute() else candidate.resolve()
+                resolved = resolve_runtime_data_path(candidate)
             except Exception:
                 resolved = None
         ready = bool(resolved and resolved.is_file() and metadata_ready)

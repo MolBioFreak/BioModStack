@@ -386,7 +386,7 @@ def format_model_display_label(design: Design, seed: int | None, sample: int | N
 
 def _resolve_structure_path(path_str: str | None) -> Path:
     raw = Path(str(path_str or "")).expanduser()
-    return resolve_runtime_data_path(raw) if raw.is_absolute() else raw.resolve()
+    return resolve_runtime_data_path(raw)
 
 
 async def compute_cohort_selection_signature(

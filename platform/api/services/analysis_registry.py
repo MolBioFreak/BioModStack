@@ -110,7 +110,7 @@ def _json_hash(payload: dict[str, Any]) -> str:
 
 def _structure_fingerprint(path_str: str | None) -> dict[str, Any]:
     path = Path(path_str or "").expanduser()
-    resolved = resolve_runtime_data_path(path) if path.is_absolute() else path.resolve()
+    resolved = resolve_runtime_data_path(path)
     if not resolved.exists():
         raise ValueError(f"Structure file not found: {resolved}")
     stat = resolved.stat()
