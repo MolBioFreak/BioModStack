@@ -1069,3 +1069,147 @@ async def test_g4_96gb_remote_packing_admits_2x_myosin_protenix_and_blocks_3rd(d
         a3_late = await _reserve_remote_capacity(s, j3, t, vram_estimate_mb=est_1439, gpu_ids=[0])
         assert a3_late is None
         await s.rollback()
+
+
+
+@pytest.mark.asyncio
+async def test_operator_vram_override_api_and_remote_capacity_admission(tmp_path: Path, monkeypatch):
+    """Explicit POST /api/gpu/vram-override/{job_id} lets a queued job override heuristic VRAM admission cleanly."""
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from database import Base, ExecutionTarget, Job, get_session
+    from routers.gpu import router as gpu_router
+    from services import gpu_orchestrator as go
+    from services.gpu_orchestrator import _reserve_remote_capacity, estimate_vram
+
+    db_path = tmp_path / "vram_override.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    now = datetime.utcnow()
+    tid = "colab:g4-override-test"
+    big_params = {
+        "use_colabfold_cuda_protenix": True,
+        "protenix_use_msa": True,
+        "msa_provider": "colabfold_api",
+        "complex_components": [
+            {"id": "A", "type": "protein", "sequence": "M" * 426, "count": 6},
+            {"id": "H", "type": "protein", "sequence": "A" * 650, "count": 6},
+            {"id": "R", "type": "rna", "sequence": "A" * 138, "count": 6},
+            {"id": "X", "type": "dna", "sequence": "T" * 12, "count": 6},
+            {"id": "Y", "type": "dna", "sequence": "C" * 17, "count": 6},
+            {"id": "AJ", "type": "ion", "ion": "MG", "count": 6},
+        ],
+    }
+    orig_est = estimate_vram("protenix", 426, big_params, mode="complex")
+    assert orig_est > 97887
+
+    async with factory() as s:
+        s.add(
+            ExecutionTarget(
+                id=tid,
+                provider="colab",
+                provider_instance_id="g4-override-test",
+                name="colab-g4-test",
+                host="g4.example.test",
+                port=443,
+                username="root",
+                remote_root="/opt/biomodstack",
+                host_key_sha256="a" * 64,
+                state="ready",
+                active=True,
+                capabilities={"gpu_count": 1, "gpu_vram_mb": 97887},
+                provider_metadata={
+                    "inventory": {
+                        "status": "complete",
+                        "present": True,
+                        "running": True,
+                        "checked_at": now.isoformat(),
+                    },
+                    "managed_boot_id": "boot-ovr-1",
+                },
+            )
+        )
+        s.add(
+            Job(
+                id="job-9z6z-ovr",
+                name="EcDRT3_9Z6Z",
+                model_id="protenix",
+                mode="complex",
+                status="queued",
+                queue_status="queued",
+                remote_state="waiting_remote_capacity",
+                error_message="Waiting for available target placement and resource capacity",
+                execution_target_id=tid,
+                sequence_length=426,
+                vram_estimate_mb=orig_est,
+                params=dict(big_params),
+                provenance={"source": "unit-test"},
+                created_at=now,
+            )
+        )
+        await s.commit()
+
+    tel = _gpu_telemetry(97887, 0, [])
+
+    async def fake_tel(_target):
+        return tel
+
+    monkeypatch.setattr("services.remote_execution.targets.remote_target_telemetry", fake_tel)
+    monkeypatch.setattr(
+        go,
+        "read_scheduler_config",
+        lambda: {"global": {"target_vram_fill": 0.90, "vram_safety_margin_mb": 2048}, "overrides": {}, "concurrency_limits": {}},
+    )
+
+    # 1. Without override, 7,464-token heuristic (119,188 MiB) is refused on 97,887 MiB G4
+    async with factory() as s:
+        j = await s.get(Job, "job-9z6z-ovr")
+        t = await s.get(ExecutionTarget, tid)
+        before = await _reserve_remote_capacity(s, j, t, vram_estimate_mb=orig_est, gpu_ids=[0])
+        assert before is None
+        await s.rollback()
+
+    # 2. Apply explicit override via API
+    app = FastAPI()
+    app.include_router(gpu_router, prefix="/api/gpu")
+
+    async def override_get_session():
+        async with factory() as s:
+            yield s
+
+    app.dependency_overrides[get_session] = override_get_session
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/api/gpu/vram-override/job-9z6z-ovr",
+            json={"vram_mb": 75000, "reason": "PDB 9Z6Z V3 shortPair"},
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["vram_estimate_mb"] == 75000
+        assert body["operator_vram_override_mb"] == 75000
+
+    # 3. Job state updated cleanly without touching scientific params, and remote packer now admits it
+    async with factory() as s:
+        j = await s.get(Job, "job-9z6z-ovr")
+        t = await s.get(ExecutionTarget, tid)
+        assert j.params == big_params
+        assert j.remote_state == "queued"
+        assert j.provenance["operator_vram_override_mb"] == 75000
+        assert j.provenance["operator_vram_original_estimate_mb"] == orig_est
+        admitted = await _reserve_remote_capacity(s, j, t, vram_estimate_mb=j.vram_estimate_mb, gpu_ids=[0])
+        assert admitted is not None
+        assert admitted["gpu_indices"] == [0]
+        assert admitted["admission_snapshot"]["required_per_gpu_mb"] == 75000
+        await s.rollback()
+
+    # 4. Clearing override restores original estimate
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp2 = await client.post("/api/gpu/vram-override/job-9z6z-ovr", json={"vram_mb": None})
+        assert resp2.status_code == 200, resp2.text
+        assert resp2.json()["vram_estimate_mb"] == orig_est
+        assert resp2.json()["operator_vram_override_mb"] is None
+
+    await engine.dispose()

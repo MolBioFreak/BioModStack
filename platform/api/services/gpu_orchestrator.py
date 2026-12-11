@@ -261,6 +261,28 @@ class JobInfo:
     raw_model_id: Optional[str] = None
     params: Optional[Dict[str, Any]] = None
     mode: Optional[str] = None
+    operator_vram_override_mb: Optional[int] = None
+
+
+def _operator_vram_override_mb(job: Any) -> Optional[int]:
+    """Return explicit operator VRAM reservation override (MiB) if set on job or JobInfo."""
+    raw = getattr(job, "operator_vram_override_mb", None)
+    if raw is None:
+        prov = getattr(job, "provenance", None)
+        if isinstance(prov, str):
+            try:
+                prov = json.loads(prov)
+            except (ValueError, TypeError):
+                prov = None
+        if isinstance(prov, dict):
+            raw = prov.get("operator_vram_override_mb")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (ValueError, TypeError):
+        return None
+    return val if val > 0 else None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2254,6 +2276,9 @@ def _pending_job_reservation_mb(job: "JobInfo", observed_live_by_model: Dict[str
     falling back to the profile's pending startup reserve rather than overpacking
     cold-starting GPUs.
     """
+    override_mb = _operator_vram_override_mb(job)
+    if override_mb is not None:
+        return override_mb
     profile = _scheduler_profile(job.model_type)
     peak_estimate = max(1, int(job.vram_estimate_mb or 1))
     pending_startup = _profile_startup_reserve(profile, peak_estimate, for_pending=True)
@@ -2293,6 +2318,9 @@ def _colabfold_cuda_card_adjusted_mb(
       condBatch) when the card will allocate more than the unconstrained floor.
     - Preserves synthetic test overrides when card_est == unconstrained_est.
     """
+    override_mb = _operator_vram_override_mb(job)
+    if override_mb is not None:
+        return override_mb
     if gpu_capacity_mb is None or gpu_capacity_mb <= 0:
         return base_mb
     raw_model = getattr(job, "raw_model_id", None) or getattr(job, "model_id", None)
@@ -2353,8 +2381,9 @@ def _running_job_reservation_mb(
     the full live_surge headroom above live VRAM rather than clamping shortfall
     to zero.
     """
-    peak_estimate = max(1, int(getattr(job, "vram_estimate_mb", 0) or 1))
-    if gpu_capacity_mb is not None and gpu_capacity_mb > 0:
+    override_mb = _operator_vram_override_mb(job)
+    peak_estimate = override_mb if override_mb is not None else max(1, int(getattr(job, "vram_estimate_mb", 0) or 1))
+    if override_mb is None and gpu_capacity_mb is not None and gpu_capacity_mb > 0:
         peak_estimate = _colabfold_cuda_card_adjusted_mb(job, gpu_capacity_mb, peak_estimate)
     profile = _scheduler_profile(_effective_job_model_type(job))
     if gpu_floor_mb is None:
@@ -3272,8 +3301,10 @@ async def _reserve_remote_capacity(
             getattr(job, "model_id", None), job_params_norm
         )
         req_gpus = max(1, req_gpus)
+        override_mb = _operator_vram_override_mb(job)
+        effective_vram_mb = override_mb if override_mb is not None else int(vram_estimate_mb)
         info = JobInfo(id=str(job.id), name=job.name or str(job.id),
-            model_type=_effective_job_model_type(job), vram_estimate_mb=int(vram_estimate_mb),
+            model_type=_effective_job_model_type(job), vram_estimate_mb=effective_vram_mb,
             sequence_length=job.sequence_length or 300, priority=job.priority or 0,
             pinned_gpu=None, created_at=_to_naive_utc(job.created_at) or now,
             minimum_gpu_memory_mb=requirements["minimum_gpu_memory_mb"],
@@ -3281,7 +3312,8 @@ async def _reserve_remote_capacity(
             required_gpus=req_gpus,
             raw_model_id=getattr(job, "model_id", None),
             params=job_params_norm,
-            mode=getattr(job, "mode", None))
+            mode=getattr(job, "mode", None),
+            operator_vram_override_mb=override_mb)
         info.scheduler_reservation_mb = _pending_job_reservation_mb(info, {})
 
         # Released claims still contribute their last launch during cooldown.
@@ -3962,6 +3994,9 @@ def _job_required_mb(job: Any, gpu_capacity_mb: int, config: Dict[str, Any]) -> 
         if isinstance(partition_max_vram, int) and partition_max_vram > 0:
             effective_capacity_mb = min(gpu_capacity_mb, partition_max_vram)
         return max(1, int(effective_capacity_mb * _nanopore_vram_fraction(config)))
+    override_mb = _operator_vram_override_mb(job)
+    if override_mb is not None:
+        return override_mb
     base_req = job.scheduler_reservation_mb if job.scheduler_reservation_mb is not None else job.vram_estimate_mb
     if gpu_capacity_mb > 0:
         return _colabfold_cuda_card_adjusted_mb(job, gpu_capacity_mb, int(base_req))
@@ -4405,6 +4440,7 @@ def build_queue_scheduler_diagnostics(
                 raw_model_id=getattr(job, "model_id", None),
                 params=job_params,
                 mode=getattr(job, "mode", None),
+                operator_vram_override_mb=_operator_vram_override_mb(job),
             )
         )
 
@@ -5076,8 +5112,12 @@ class GPUOrchestrator:
                         if not is_any_worker_pool(job.execution_target_id):
                             handled_remote_ids.add(job.id)
                         continue
-                    vram = (max(job.vram_estimate_mb, capacity_requirements.get("gpu_memory_mb", 0))
-                            if job.vram_estimate_mb is not None else capacity_requirements.get("gpu_memory_mb") or None)
+                    vram_override = _operator_vram_override_mb(job)
+                    if vram_override is not None:
+                        vram = vram_override
+                    else:
+                        vram = (max(job.vram_estimate_mb, capacity_requirements.get("gpu_memory_mb", 0))
+                                if job.vram_estimate_mb is not None else capacity_requirements.get("gpu_memory_mb") or None)
                     if vram is None:
                         vram = estimate_vram(
                             job.model_id or "default",
@@ -5518,6 +5558,7 @@ class GPUOrchestrator:
                     raw_model_id=job.model_id,
                     params=job_params,
                     mode=getattr(job, "mode", None),
+                    operator_vram_override_mb=_operator_vram_override_mb(job),
                 ))
             
             from sqlalchemy import text
