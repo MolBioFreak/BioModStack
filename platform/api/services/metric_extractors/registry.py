@@ -1329,63 +1329,55 @@ def _extract_ppiflow(design: Any, job: Any, cm: Mapping[str, Any], out: Extracti
 
 
 def _extract_rfantibody(design: Any, job: Any, cm: Mapping[str, Any], out: ExtractionResult) -> None:
-    """Extract RFantibody loop, hotspot, CDR, epitope/target geometry, and developability into namespace='rfantibody'."""
+    """Extract compact RFantibody headline metrics (never explode per-residue hotspots or duplicate Design metadata cols)."""
     ns = "rfantibody"
     scalar_attrs = (
         ("rfa_hotspot_covered_count", "count"),
         ("rfa_hotspot_min_distance", "angstrom"),
         ("rfa_hotspot_avg_min_distance", "angstrom"),
-        ("rfa_runtime_seconds", "seconds"),
-        ("rfa_diffusion_steps", "count"),
-        ("rfa_noise_scale_ca", None),
-        ("rfa_noise_scale_frame", None),
-        ("rfa_guide_scale", None),
-        ("rfa_plddt_initial", "percent"),
         ("rfa_plddt_final", "percent"),
         ("rfa_plddt_delta", "percent"),
-        ("rfa_plddt_selected", "percent"),
-        ("rfa_plddt_nonselected", "percent"),
         ("rfd_rog", "angstrom"),
         ("epitope_contact_count", "count"),
         ("epitope_min_distance", "angstrom"),
-        ("epitope_min_atom_distance", "angstrom"),
-        ("epitope_centroid_distance", "angstrom"),
         ("target_contact_count", "count"),
-        ("target_min_distance", "angstrom"),
-        ("target_min_atom_distance", "angstrom"),
-        ("target_centroid_distance", "angstrom"),
-        ("antibody_residue_count", "count"),
-        ("target_residue_count", "count"),
-        ("epitope_residue_count", "count"),
-        ("passed_screen", None),
-        ("binder_length", "residues"),
-        ("cdr_h1_length", "residues"),
-        ("cdr_h2_length", "residues"),
         ("cdr_h3_length", "residues"),
-        ("cdr_l1_length", "residues"),
-        ("cdr_l2_length", "residues"),
-        ("cdr_l3_length", "residues"),
         ("humanness_score", None),
+        ("passed_screen", None),
     )
     for attr_name, unit in scalar_attrs:
         val = _attr(design, attr_name)
         if val is not None:
             out.add_design_metric(ns, attr_name, val, unit=unit)
 
-    for text_attr in ("antibody_type", "cdr_h1", "cdr_h2", "cdr_h3", "cdr_l1", "cdr_l2", "cdr_l3", "detected_antibody_chains", "detected_target_chain"):
-        val = _attr(design, text_attr)
-        if val is not None:
-            out.add_design_metric(ns, text_attr, val)
-
+    # Only emit compact numeric loop headlines for CDR loops (never _screening or per-residue strings)
     rfa_loops = _attr(design, "rfa_loop_metrics")
     if isinstance(rfa_loops, Mapping):
-        for fk, fv in _flatten_numeric_dict(rfa_loops, prefix="loop"):
-            out.add_design_metric(ns, fk, fv)
+        _CDR_LOOPS = ("H1", "H2", "H3", "L1", "L2", "L3")
+        _LOOP_HEADLINE_KEYS = ("plddt", "rmsd", "epitope_contact_count", "epitope_min_distance")
+        for loop_id in _CDR_LOOPS:
+            entry = rfa_loops.get(loop_id)
+            if not isinstance(entry, Mapping):
+                continue
+            for lk in _LOOP_HEADLINE_KEYS:
+                lv = _safe_float(entry.get(lk))
+                if lv is not None:
+                    out.add_design_metric(ns, f"loop.{loop_id}.{lk}", lv)
 
+    # Aggregate summary from rfa_hotspot_metrics if scalar summary cols are absent (NEVER explode per-residue keys)
     rfa_hotspots = _attr(design, "rfa_hotspot_metrics")
     if isinstance(rfa_hotspots, Mapping):
-        for fk, fv in _flatten_numeric_dict(rfa_hotspots, prefix="hotspot"):
-            out.add_design_metric(ns, fk, fv)
+        hs_dists = [
+            d for k, v in rfa_hotspots.items()
+            if not str(k).startswith("_") and isinstance(v, Mapping)
+            for d in [_safe_float(v.get("min_distance") if v.get("min_distance") is not None else v.get("atom_min_distance"))]
+            if d is not None
+        ]
+        if hs_dists:
+            if _attr(design, "rfa_hotspot_min_distance") is None:
+                out.add_design_metric(ns, "rfa_hotspot_min_distance", min(hs_dists), unit="angstrom")
+            if _attr(design, "rfa_hotspot_avg_min_distance") is None:
+                out.add_design_metric(ns, "rfa_hotspot_avg_min_distance", sum(hs_dists) / len(hs_dists), unit="angstrom")
 
     dev_flags = _attr(design, "developability_flags")
     if isinstance(dev_flags, Mapping):
@@ -1556,19 +1548,9 @@ def _extract_proteinbase(design: Any, job: Any, cm: Mapping[str, Any], out: Extr
     out.add_core("mpnn_score", mpnn_score)
 
     for key, val, unit in (
-        ("boltz2_plddt", _normalize_plddt_percent(cm.get("boltz2_plddt")), "percent"),
         ("boltz2_complex_plddt", _normalize_plddt_percent(cm.get("boltz2_complex_plddt")), "percent"),
         ("esmfold_plddt", esmfold_plddt, "percent"),
-        ("boltz2_iptm", iptm, None),
-        ("boltz2_ptm", ptm, None),
-        ("boltz2_ipsae", ipsae, None),
-        ("boltz2_min_ipsae", ipsae_min, None),
-        ("boltz2_pdockq", pdockq, None),
-        ("boltz2_pdockq2", pdockq2, None),
-        ("boltz2_lis", lis, None),
-        ("boltz2_complex_iplddt", complex_iplddt, None),
         ("boltz2_complex_pde", complex_ipde, "angstrom"),
-        ("pae_interaction", pae_interaction, "angstrom"),
         ("proteinmpnn_score", mpnn_score, None),
         ("ipsae", ipsae, None),
         ("ipsae_min", ipsae_min, None),
@@ -2256,9 +2238,7 @@ def extract_analysis_run_metrics(
                 c2 = _safe_text(pair.get("chain_2"), max_len=16)
                 if not c1 or not c2:
                     continue
-                prefix = f"pair.{c1}_{c2}"
-                for pk in ("ipsae_d0res_max", "ipsae_d0dom_max", "ipsae_d0chn_max", "iptm_d0chn_max", "valid_pair_count"):
-                    out.add_design_metric("ipsae_interface", f"{prefix}.{pk}", pair.get(pk), analysis_run_id=run_id, design_id=subject_id)
+                break  # keep pair-level matrices on disk/analysis_runs; avoid combinatorial EAV bloat
 
     elif analysis_type == "structure_summary":
         rog = _latest_float(result_map, "gyration_radius", "rog") or _latest_float(summary, "gyration_radius", "rog")

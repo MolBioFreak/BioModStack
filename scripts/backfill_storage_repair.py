@@ -423,6 +423,12 @@ def _transform_job_provenance(
             if len(storage_blobs.canonical_json_bytes(val)) > ROSTER_THRESHOLD_BYTES:
                 out[roster_key] = sink.store_json(val)
                 stats["rosters"] += 1
+    for bulk_key in ("binder_round_progress", "bindcraft2_native_publication", "frustrampnn_child"):
+        val = out.get(bulk_key)
+        if val is not None and not storage_blobs.is_blob_ref(val):
+            if len(storage_blobs.canonical_json_bytes(val)) > 32768:
+                out[bulk_key] = sink.store_json(val)
+                stats["rosters"] += 1
 
     sel = out.get("selection_manifest")
     if isinstance(sel, dict) and "designs" in sel:

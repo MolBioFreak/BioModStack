@@ -393,7 +393,8 @@ def test_proteinbase_rfantibody_antifold_and_remaining_models(tmp_path: Path) ->
     )
     res_rfa = extract_design_metrics(rfa, model_id="rfantibody_child")
     rfa_keys = {m["metric_key"] for m in res_rfa.design_metrics if m["namespace"] == "rfantibody"}
-    assert {"loop.H3.plddt", "hotspot.A45.min_distance", "cdr_h3_length", "developability.flag_count", "humanness_score"} <= rfa_keys
+    assert {"loop.H3.plddt", "rfa_hotspot_min_distance", "rfa_hotspot_covered_count", "cdr_h3_length", "developability.flag_count", "humanness_score"} <= rfa_keys
+    assert not any(k.startswith("hotspot.") for k in rfa_keys), "per-residue hotspots must not explode EAV rows"
     af_keys = {m["metric_key"] for m in res_rfa.design_metrics if m["namespace"] == "antifold"}
     assert {"mean_perplexity", "mean_entropy", "stability_ddg_mean", "stability_stabilizing_count"} <= af_keys
 
