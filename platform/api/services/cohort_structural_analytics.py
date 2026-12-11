@@ -352,7 +352,8 @@ def parse_seed_and_sample(design: Design) -> tuple[int | None, int | None]:
     if design.name:
         text_candidates.append(str(design.name))
     if design.pdb_path:
-        pdb_p = Path(str(design.pdb_path))
+        from pathlib import PurePosixPath
+        pdb_p = PurePosixPath(str(design.pdb_path).replace("\\", "/"))
         text_candidates.append(pdb_p.stem)
         text_candidates.extend(part for part in reversed(pdb_p.parts[:-1]) if part)
 

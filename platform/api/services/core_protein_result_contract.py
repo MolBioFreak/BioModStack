@@ -421,8 +421,8 @@ async def read_addressed_native_file(job, session, publication, root, name, pref
     if len(rows) != 1:
         raise ValueError('Native registered artifact identity changed')
     row = rows[0]
-    if (row.attempt, row.storage_path, row.sha256, row.bytes) != (
-            publication['attempt'], str(root / name), info['sha256'], info['bytes']):
+    if ((row.attempt, row.sha256, row.bytes) != (publication['attempt'], info['sha256'], info['bytes'])
+            or not _same_storage_path(row.storage_path, str(root / name))):
         raise ValueError('Native registered artifact changed')
     byte_range = (record['offset'], record['bytes']) if record is not None else None
     path, raw = _regular(root, name, byte_range=byte_range)
@@ -436,11 +436,12 @@ def native_page_root(job, publication, *, schema, campaign_root):
     from pathlib import Path
     if (publication.get('schema') != schema or publication.get('job_id') != job.id
             or publication.get('campaign_root') != campaign_root
-            or not job.output_dir or publication.get('root') != str(Path(job.output_dir).absolute())
+            or not job.output_dir or not _same_storage_path(publication.get('root'), job.output_dir)
             or publication.get('attempt') != (job.retry_count or 0)
             or publication.get('remote_attempt_id') != job.remote_attempt_id):
         raise ValueError('Native publication owner, root or attempt changed')
-    output = Path(publication['root'])
+    from services.storage_paths import resolve_lexical_storage_path
+    output = resolve_lexical_storage_path(publication['root'])
     if output.is_symlink() or not output.is_dir():
         raise ValueError('Native published root unavailable')
     root = output
@@ -478,7 +479,7 @@ def verify_addressed_design_artifacts(job, row, root, *, verify_file):
                      if item.get('state') in {None, 'ready'}
                      and re.fullmatch(r'[0-9a-f]{64}', str(item.get('sha256') or ''))
                      and isinstance(item.get('path'), str)
-                     and Path(item['path']).resolve() == Path(row.pdb_path).resolve()), None)
+                     and _same_storage_path(item['path'], row.pdb_path)), None)
     if selected is None:
         raise CandidateIntegrityError('missing_candidate_declaration', 'design has no authoritative result digest')
     publication = (job.provenance or {}).get('core_protein_candidate_publication')
@@ -488,7 +489,7 @@ def verify_addressed_design_artifacts(job, row, root, *, verify_file):
             raise CandidateIntegrityError('missing_candidate_declaration', 'invalid native publication')
         native = _persisted_candidate_artifacts(publication, row)
         structure = native.get('structure')
-        if not isinstance(structure, dict) or structure.get('path') != row.pdb_path or structure.get('sha256') != selected['sha256']:
+        if not isinstance(structure, dict) or not _same_storage_path(structure.get('path'), row.pdb_path) or structure.get('sha256') != selected['sha256']:
             raise CandidateIntegrityError('candidate_publication_mismatch', 'selected structure differs from native authority')
         evidence = list(native.values()) + [candidate_manifest(publication, row.name)]
         evidence.extend(record['artifact'] for record in publication.get('execution_settings', []))

@@ -36,7 +36,8 @@ def _completed_segment_bounds(parent: Job | None, replica: MdReplicaRun) -> tupl
     if parent is None or not parent.output_dir:
         return None
     try:
-        root = Path(parent.output_dir).expanduser().resolve(strict=True)
+        from paths import resolve_runtime_data_path
+        root = resolve_runtime_data_path(parent.output_dir).resolve(strict=True)
         manifest = root / "replicas" / f"replica_{replica.replica_index}" / "manifest.json"
         if manifest.is_symlink() or not manifest.is_file():
             return None

@@ -1094,7 +1094,8 @@ def load_frustratometer_candidate_output_roots(
     """Discover per-candidate PyTorch Frustratometer output directories for a CM Job."""
 
     roots: dict[str, Path] = {}
-    base = Path(job_output_dir) if job_output_dir else None
+    from paths import resolve_runtime_data_path
+    base = resolve_runtime_data_path(job_output_dir) if job_output_dir else None
     if base is not None and base.is_dir():
         receipt_path = base / "frustratometer_parent_receipt.json"
         if receipt_path.is_file() and not receipt_path.is_symlink():
@@ -1135,7 +1136,7 @@ def load_frustratometer_candidate_output_roots(
         out_raw = getattr(child, "output_dir", None)
         if not cid or not out_raw:
             continue
-        p = Path(str(out_raw))
+        p = resolve_runtime_data_path(str(out_raw))
         target = p / DIRECTORY if (p / DIRECTORY).is_dir() else p
         if (target / "run_receipt.json").is_file() and cid not in roots:
             roots[cid] = target

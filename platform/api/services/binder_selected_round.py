@@ -214,8 +214,9 @@ async def operation_document(session, owner, ref):
     if len(matches) != 1:
         raise UnpublishedOperationDocument('Selected native document is not an exact published record')
     artifact = await session.get(JobArtifact, ref['artifact_id'])
+    from paths import resolve_runtime_data_path
     # The model reader has already checked attempt/path/hash/provenance equality.
-    return Path(artifact.storage_path), {'artifact_id': artifact.id, 'artifact_sha256': artifact.sha256,
+    return resolve_runtime_data_path(artifact.storage_path), {'artifact_id': artifact.id, 'artifact_sha256': artifact.sha256,
         'owner_job_id': owner.id, 'producer_model_id': owner.model_id,
         'lineage_root_job_id': (owner.provenance or {}).get(rounds.STEP, {}).get('root_job_id', owner.id),
         'producer_document': {'sha256': artifact.sha256, 'native_record': matches[0]}}
@@ -260,7 +261,8 @@ async def retained_native_row(session, root, owner, ref):
     if not artifact_id:
         return None
     artifact = await session.get(JobArtifact, artifact_id)
-    if artifact is None or Path(artifact.storage_path).exists():
+    from paths import resolve_runtime_data_path
+    if artifact is None or resolve_runtime_data_path(artifact.storage_path).exists():
         return None
     for row in retained_rows(root):
         if row.get('ref') != ref or not row.get('source_publication'):
@@ -397,7 +399,8 @@ async def resolve_ref(session, root, ref, *, snapshot=True, output_format="pdb")
                   '!_Ranked.csv': 'retained', 'ranked.csv': 'retained', 'accepted.csv': 'retained'}
         if name not in stages:
             raise ValueError('Select a registered native candidate table')
-        records = _rows(Path(artifact.storage_path), None, stages[name])
+        from paths import resolve_runtime_data_path
+        records = _rows(resolve_runtime_data_path(artifact.storage_path), None, stages[name])
         matches = [r for r in records if r.design == ref['native_record_id']]
         if len(matches) != 1:
             raise ValueError('Native observation identity is missing or ambiguous')
@@ -552,12 +555,14 @@ async def output_refs(session, child):
     # Registered molecular outputs not projected as Designs remain reusable.
     # OpenDDE v2-CO native publications already enumerate every canonical sample
     # via read_published_generation_page; avoid duplicating archived original/ UNK CIFs.
-    design_paths = {d.pdb_path for d in await session.scalars(select(Design).where(Design.job_id == child.id))}
+    from paths import resolve_runtime_data_path
+    design_paths = {str(resolve_runtime_data_path(d.pdb_path).resolve()) for d in await session.scalars(select(Design).where(Design.job_id == child.id)) if d.pdb_path}
     if not opendde_co_native:
         for artifact in await session.scalars(select(JobArtifact).where(JobArtifact.owner_job_id == child.id,
                 JobArtifact.attempt == (child.retry_count or 0)).order_by(JobArtifact.logical_path)):
             doc = (artifact.provenance or {}).get('native_document')
-            if doc and artifact.storage_path not in design_paths and artifact.media_type in {'chemical/x-pdb', 'chemical/x-mmcif'}:
+            art_path = str(resolve_runtime_data_path(artifact.storage_path).resolve()) if artifact.storage_path else None
+            if doc and art_path not in design_paths and artifact.media_type in {'chemical/x-pdb', 'chemical/x-mmcif'}:
                 refs.append({'kind': 'native_document', 'job_id': child.id, 'artifact_id': artifact.id})
     # One registered coordinate projection and its Design are the same source;
     # sequence rows sharing that backbone remain distinct native candidates.
@@ -565,7 +570,8 @@ async def output_refs(session, child):
     for ref in refs:
         if ref['kind'] == 'native_document':
             artifact = await session.get(JobArtifact, ref['artifact_id'])
-            if artifact is not None and artifact.storage_path in design_paths:
+            art_path = str(resolve_runtime_data_path(artifact.storage_path).resolve()) if (artifact is not None and artifact.storage_path) else None
+            if artifact is not None and art_path in design_paths:
                 continue
         unique[digest(ref)] = ref
     return list(unique.values())

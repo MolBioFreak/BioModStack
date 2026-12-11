@@ -147,6 +147,11 @@ async def _source(
     return source
 
 
+def _same_cm_path(left, right) -> bool:
+    from services.storage_paths import same_storage_path
+    return same_storage_path(left, right)
+
+
 def _verify_existing_attempt_authority(
     *,
     existing_job: Job,
@@ -170,7 +175,7 @@ def _verify_existing_attempt_authority(
         or {key: value for key, value in existing_job.params.items() if key != "remote_result_policy"} != expected_job_params
         or existing_job.execution_target_id != scheduler.get("execution_target_id")
         or ExecutionPolicy.from_params(existing_job.params) != ExecutionPolicy.model_validate(scheduler.get("execution_policy", {}))
-        or existing_job.output_dir != str(expected_output_root)
+        or not _same_cm_path(existing_job.output_dir, expected_output_root)
         or expected_output_root.is_symlink()
         or not expected_output_root.is_dir()
         or expected_request_path.is_symlink()

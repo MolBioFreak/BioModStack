@@ -721,8 +721,10 @@ async def _authorized_barcode_source(job_id: str, request: Request, session: Asy
         raise HTTPException(status_code=409, detail="Source job terminal Dorado product anchor is missing or malformed")
     if not alignment_access.request_is_authorized(request, job.id, job.provenance):
         raise HTTPException(status_code=403, detail="alignment access denied")
-    output_dir = Path(str(job.output_dir or "")).expanduser()
-    if not output_dir.is_dir():
+    from paths import resolve_runtime_data_path
+    raw_output_dir = str(job.output_dir or "").strip()
+    output_dir = resolve_runtime_data_path(raw_output_dir) if raw_output_dir else Path()
+    if not raw_output_dir or not output_dir.is_dir():
         raise HTTPException(status_code=409, detail="authoritative source result root is unavailable")
     return job, output_dir, manifest_sha256
 

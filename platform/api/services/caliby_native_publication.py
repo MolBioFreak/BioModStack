@@ -25,13 +25,12 @@ DIRECTORY = "caliby_native"
 
 def publication_root(job, root=None):
     from services.binder_publication_roots import returned_native_root
-    owned = returned_native_root(job) or Path(job.output_dir)
-    supplied = Path(root if root is not None else owned)
-    def resolve(path):
-        return resolve_runtime_data_path(path) if path.is_absolute() else get_data_root() / path
-    if resolve(supplied) != resolve(owned):
+    owned = returned_native_root(job) or resolve_runtime_data_path(job.output_dir)
+    supplied = resolve_runtime_data_path(root) if root is not None else resolve_runtime_data_path(owned)
+    owned_resolved = resolve_runtime_data_path(owned)
+    if supplied != owned_resolved:
         raise ValueError("Native publication is outside the Job output root")
-    return resolve(owned)
+    return owned_resolved
 
 
 def native_files(root: Path, directory: str) -> dict:
@@ -72,7 +71,7 @@ async def native_artifacts(job, root, directory, files, session, *, publish=Fals
                                     "remote_attempt_id": job.remote_attempt_id})
             session.add(row)
             existing[name] = row
-        elif (resolve_runtime_data_path(row.storage_path) != root / name
+        elif (resolve_runtime_data_path(row.storage_path).resolve() != (root / name).resolve()
               or any(getattr(row, key) != value for key, value in meta.items())
               or row.provenance != {"model_id": job.model_id, "mode": job.mode,
                                     "remote_attempt_id": job.remote_attempt_id}):

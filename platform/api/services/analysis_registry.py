@@ -885,7 +885,7 @@ async def build_confornets_mds_job_signature(job: Job, params: dict[str, Any], s
     from database import AnalysisRun
     from services.conformational_mapping.confornets_mds import find_confornets_pairwise_rmsd_csv
     if job.output_dir:
-        out = Path(job.output_dir)
+        out = resolve_runtime_data_path(job.output_dir)
         csv_path = find_confornets_pairwise_rmsd_csv(out, output_path=out)
         if csv_path is not None and csv_path.is_file():
             return hashlib.sha256(csv_path.read_bytes()).hexdigest()

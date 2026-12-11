@@ -523,8 +523,7 @@ async def verified_native_design(design, session, *, structure_only=False, scala
         row = await session.scalar(select(Design).where(Design.id == design.id, Design.job_id == design.job_id))
         if job is None or row is None or not job.output_dir:
             raise ValueError('missing native publication owner')
-        root = Path(job.output_dir)
-        root = resolve_runtime_data_path(root) if root.is_absolute() else get_data_root() / root
+        root = resolve_runtime_data_path(job.output_dir)
         return verify_publication(job, row, root, confidence=not structure_only, scalar_only=scalar_only)
 
 
@@ -566,8 +565,7 @@ def scalar_records_from_publication(design, job, read):
     _assert_v2_provenance(job, design)
     artifacts = _persisted_candidate_artifacts(job.provenance['core_protein_candidate_publication'], design)
     native = design.provenance['native_producer']
-    root = Path(job.output_dir)
-    root = resolve_runtime_data_path(root) if root.is_absolute() else get_data_root() / root
+    root = resolve_runtime_data_path(job.output_dir)
     key = native['producer_output_key']
     if (design.source_stage is not None or native['producer_method'] != 'opendde' or native['source_format'] != 'mmcif'
             or artifacts['structure']['sha256'] != native['producer_artifact_sha256']):

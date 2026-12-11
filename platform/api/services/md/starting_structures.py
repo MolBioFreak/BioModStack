@@ -36,7 +36,7 @@ from services.md.chemistry_catalog import (
 
 from database import Design, Job, MdRun
 from schemas import CandidateRef
-from paths import get_allowed_roots, get_inputs_dir, to_allowed_relative
+from paths import get_allowed_roots, get_inputs_dir, resolve_runtime_data_path, to_allowed_relative
 
 MAX_STARTING_STRUCTURE_BYTES = 100 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
@@ -1923,7 +1923,15 @@ async def _resolve_cm_candidate(
             "The conformational-mapping result directory is unavailable.",
             404,
         )
-    raw_root = Path(str(job.output_dir)).expanduser()
+    from services.storage_paths import resolve_lexical_storage_path
+    try:
+        raw_root = resolve_lexical_storage_path(str(job.output_dir))
+    except ValueError as exc:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            "The conformational-mapping result directory is unavailable.",
+            404,
+        ) from exc
     if raw_root.is_symlink():
         raise _error(
             "MD_STARTING_STRUCTURE_UNSAFE",
@@ -2216,7 +2224,9 @@ async def _resolve_source(
             raise _error(
                 "MD_STARTING_STRUCTURE_NOT_FOUND", "The completed Design is unavailable.", 404
             )
-        path = _require_allowed_source_path(Path(str(design.pdb_path)))
+        if not design.pdb_path:
+            raise _error("MD_STARTING_STRUCTURE_NOT_FOUND", "The completed Design structure is unavailable.", 404)
+        path = _require_allowed_source_path(resolve_runtime_data_path(str(design.pdb_path)))
         return ResolvedStartingStructure(
             source_ref=source_ref,
             path=path,
@@ -2257,9 +2267,10 @@ async def _resolve_source(
             raise _error(
                 "MD_STARTING_STRUCTURE_NOT_FOUND", "The prior MD input is unavailable.", 404
             )
-        path = Path(str(structure_path))
+        from services.storage_paths import resolve_lexical_storage_path
         try:
-            output_root = Path(str(job.output_dir)).resolve(strict=True)
+            path = resolve_lexical_storage_path(str(structure_path))
+            output_root = resolve_runtime_data_path(str(job.output_dir)).resolve(strict=True)
             resolved = path.resolve(strict=True)
             resolved.relative_to(output_root / "inputs")
         except (OSError, ValueError) as exc:
@@ -2288,8 +2299,10 @@ async def _resolve_retained_source(source_ref: StartingStructureSourceRef, sessi
     if job is None or job.model_id != "molecular_dynamics":
         raise _error("MD_STARTING_STRUCTURE_NOT_FOUND", "The retained MD source is unavailable.", 404)
     try:
-        root = Path(str(job.output_dir)).resolve(strict=True)
-    except OSError as exc:
+        if not job.output_dir:
+            raise OSError("missing output_dir")
+        root = resolve_runtime_data_path(str(job.output_dir)).resolve(strict=True)
+    except (OSError, ValueError) as exc:
         raise _error("MD_STARTING_STRUCTURE_NOT_FOUND", "The retained MD source is unavailable.", 404) from exc
     provenance = dict((job.params or {}).get("md_source_provenance") or {})
     sidecar = root / "retained_source.json"
@@ -2588,7 +2601,9 @@ async def prediction_source_candidates(
     candidates: list[PredictionSourceCandidate] = []
     for design in page_rows:
         try:
-            path = _require_allowed_source_path(Path(str(design.pdb_path)))
+            if not design.pdb_path:
+                continue
+            path = _require_allowed_source_path(resolve_runtime_data_path(str(design.pdb_path)))
             structure = read_structure_file(path)
         except StartingStructureError:
             continue

@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+from paths import resolve_runtime_data_path
 
 import pytest
 from sqlalchemy import select
@@ -204,7 +205,7 @@ async def test_native_sequence_publication_fans_out_without_fake_designs(selecte
     body = result.json()
     assert body['state'] == 'running', body
     producer = await session.get(Job, body['launched_jobs'][0]['id'])
-    folder = Path(producer.output_dir) / native.DIRECTORY
+    folder = resolve_runtime_data_path(producer.output_dir) / native.DIRECTORY
     folder.mkdir(parents=True, exist_ok=True)
     document = {'contract': native.CONTRACT, 'request': native.read_prepared_request(producer.mode, producer.params),
         'designs': [{'design_id': f'criteria0-s{i}', 'criteria_index': 0, 'native_design_id': f's{i}',
@@ -212,7 +213,7 @@ async def test_native_sequence_publication_fans_out_without_fake_designs(selecte
                     for i, sequence in enumerate(['HD', 'DE'])], 'artifacts': ['manifest.json']}
     document['source'] = document['request']['source']
     (folder / 'manifest.json').write_text(json.dumps(document))
-    await publish_native_results(producer, Path(producer.output_dir), session)
+    await publish_native_results(producer, resolve_runtime_data_path(producer.output_dir), session)
     producer.status = 'completed'
     await session.commit()
     async with setup_store() as experiments:

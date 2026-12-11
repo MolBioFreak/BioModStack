@@ -5,6 +5,7 @@ from collections import OrderedDict
 import hashlib
 import fcntl
 
+import io
 import json
 import os
 import re
@@ -1051,8 +1052,9 @@ def verify_approved_native_inputs(job: Any, runtime_references: dict[str, dict[s
     from scripts.lib.portable_inputs import discover_native_input_references
     import yaml
     try:
+        from services.storage_paths import resolve_storage_path
         current = discover_native_input_references(request['model_id'], request['mode'],
-            request['params'], (), output_dir=Path(request['output_dir']),
+            request['params'], (), output_dir=resolve_storage_path(request['output_dir'], data_dir=get_data_root()),
             allowed_roots=(get_data_root(), get_inputs_dir(), get_results_dir()),
             yaml_loader=yaml.safe_load, runtime_references=runtime_references,
             input_inventory=input_inventory)
@@ -1067,6 +1069,89 @@ def verify_approved_native_inputs(job: Any, runtime_references: dict[str, dict[s
                 raise RemoteBundleError('Approved native input changed during bundle inventory')
 
 
+_MSA_PATH_KEYS = frozenset({'unpairedMsaPath', 'pairedMsaPath', 'msa_path'})
+_MAX_DECOMPRESSED_A3M_BYTES = 128 * 1024 * 1024
+
+
+def _iter_msa_path_values(value: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in _MSA_PATH_KEYS and isinstance(item, str):
+                stripped = item.strip()
+                if stripped and stripped.lower() != 'empty':
+                    found.append(stripped)
+            elif isinstance(item, (dict, list)):
+                found.extend(_iter_msa_path_values(item))
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, (dict, list)):
+                found.extend(_iter_msa_path_values(item))
+    return found
+
+
+def _resolve_managed_input_path(
+    raw_value: str,
+    *,
+    base_dir: Path | None,
+    input_roots: tuple[Path, ...],
+) -> Path:
+    from scripts.lib.portable_inputs import _contained
+    candidate = Path(str(raw_value).strip()).expanduser()
+    if not candidate.is_absolute():
+        if base_dir is not None:
+            rel_to_base = base_dir / candidate
+            if rel_to_base.exists():
+                return _contained(rel_to_base, input_roots)
+        for root in input_roots:
+            rel_to_root = root / candidate
+            if rel_to_root.exists():
+                return _contained(rel_to_root, input_roots)
+        if base_dir is not None:
+            candidate = base_dir / candidate
+        elif input_roots:
+            candidate = input_roots[0] / candidate
+    return _contained(candidate, input_roots)
+
+
+def _stage_decompressed_a3m(
+    source_gz: Path,
+    staging_root: Path,
+    *,
+    max_bytes: int = _MAX_DECOMPRESSED_A3M_BYTES,
+) -> tuple[Path, str, int]:
+    import gzip
+    if any(part.is_symlink() for part in (source_gz, *source_gz.parents)) or not source_gz.is_file():
+        raise RemoteBundleError(f'Gzipped MSA input is unavailable or symlinked: {source_gz}')
+    gz_bytes = source_gz.read_bytes()
+    if len(gz_bytes) < 2 or gz_bytes[:2] != bytes((0x1F, 0x8B)):
+        raise RemoteBundleError(f'Gzipped MSA input is not valid gzip data: {source_gz}')
+    gz_sha256 = hashlib.sha256(gz_bytes).hexdigest()
+    gz_size = len(gz_bytes)
+    plain_name = source_gz.name[:-3] if source_gz.name.lower().endswith('.a3m.gz') else (source_gz.stem + '.a3m')
+    out_dir = staging_root / 'decompressed-msa' / hashlib.sha256(str(source_gz).encode('utf-8')).hexdigest()[:16]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    staged = out_dir / plain_name
+    total = 0
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(gz_bytes), mode='rb') as reader, staged.open('wb') as writer:
+            while True:
+                chunk = reader.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RemoteBundleError(f'Decompressed MSA exceeds {max_bytes} byte limit: {source_gz}')
+                writer.write(chunk)
+    except RemoteBundleError:
+        staged.unlink(missing_ok=True)
+        raise
+    except (OSError, EOFError, ValueError) as exc:
+        staged.unlink(missing_ok=True)
+        raise RemoteBundleError(f'Failed to decompress gzipped MSA input {source_gz}: {exc}') from exc
+    return staged, gz_sha256, gz_size
+
+
 def _input_assets(
     params: dict[str, Any],
     *,
@@ -1078,8 +1163,11 @@ def _input_assets(
     runtime_references: dict[str, dict[str, Any]] | None = None,
     selected_staging: Path | None = None,
     selected_remote_attempt: str | None = None,
+    decompressed_msa_aliases: dict[Path, tuple[Path, str, int, set[str]]] | None = None,
 ) -> list[tuple[Path, str]]:
     selected: dict[Path, str] = {}
+    msa_source_paths: set[Path] = set()
+    raw_rel_by_path: dict[Path, set[str]] = {}
     if native_invocation.model_id == 'nanopore':
         from scripts.lib.portable_inputs import NGS_OPTIONAL_INPUTS, selected_ngs_input_fields
         active = selected_ngs_input_fields(native_invocation.mode, params)
@@ -1156,6 +1244,24 @@ def _input_assets(
             )
         digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
         selected[path] = f"{digest}/{path.name}"
+    for raw_msa in _iter_msa_path_values(params):
+        raw_msa_path = Path(raw_msa).expanduser()
+        if raw_msa_path.is_absolute():
+            resolved_msa_candidate = raw_msa_path.resolve()
+            if resolved_msa_candidate in system_roots or resolved_msa_candidate in selected_runtime_paths or any(_under(resolved_msa_candidate, root) for root in runtime_roots):
+                continue
+        try:
+            resolved_msa = _resolve_managed_input_path(raw_msa, base_dir=output_dir, input_roots=input_roots)
+        except (OSError, ValueError) as exc:
+            if raw_msa.startswith('/') or raw_msa.startswith('blobs/sha256/'):
+                raise RemoteBundleError(f'Declared MSA input is unavailable or outside managed storage: {raw_msa}') from exc
+            continue
+        if resolved_msa.is_file():
+            msa_digest = hashlib.sha256(str(resolved_msa).encode('utf-8')).hexdigest()[:16]
+            selected.setdefault(resolved_msa, f'{msa_digest}/{resolved_msa.name}')
+            msa_source_paths.add(resolved_msa)
+            if not raw_msa_path.is_absolute():
+                raw_rel_by_path.setdefault(resolved_msa, set()).add(raw_msa)
     for generated in native_invocation.generated_inputs:
         candidate = output_dir / generated.relative_path
         if any(part.is_symlink() for part in (candidate, *candidate.parents)):
@@ -1233,6 +1339,11 @@ def _input_assets(
         path = Path(reference["source_path"])
         digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
         selected.setdefault(path, f"{digest}/{path.name}")
+        if reference.get("role") == "msa":
+            msa_source_paths.add(path)
+        rel_src = reference.get("relative_source_path")
+        if isinstance(rel_src, str) and rel_src:
+            raw_rel_by_path.setdefault(path, set()).add(rel_src)
     if (native_invocation.model_id == 'opendde'
             or _plan_uses_opendde(native_invocation.execution_plan)
             or str(params.get('pcad_backend') or params.get('generator') or '').strip().lower() == 'opendde_co'):
@@ -1297,10 +1408,15 @@ def _input_assets(
                     raw_comp_file = comp.get(ref_key)
                     if not isinstance(raw_comp_file, str) or not raw_comp_file.strip():
                         continue
-                    comp_path = _contained(raw_comp_file, input_roots)
+                    comp_text = raw_comp_file.strip()
+                    comp_path = _resolve_managed_input_path(comp_text, base_dir=output_dir, input_roots=input_roots)
                     if comp_path.is_file():
                         cf_digest = hashlib.sha256(str(comp_path).encode('utf-8')).hexdigest()[:16]
                         selected.setdefault(comp_path, f'{cf_digest}/{comp_path.name}')
+                        if ref_key in ('unpairedMsaPath', 'pairedMsaPath'):
+                            msa_source_paths.add(comp_path)
+                            if not Path(comp_text).is_absolute():
+                                raw_rel_by_path.setdefault(comp_path, set()).add(comp_text)
         # Discover nested ligand_file / MSA paths inside OpenDDE complex JSONs
         complex_docs = []
         for doc_key in ('complex_json_path', 'opendde_complex_components_file'):
@@ -1350,12 +1466,16 @@ def _input_assets(
                             if isinstance(rc, dict) and rc.get('unpairedMsaPath'):
                                 nested_refs.append(((item_idx, seq_key, s_idx, 'rnaSequence', 'unpairedMsaPath'), rc['unpairedMsaPath'], 'msa'))
             for child_selector, child_raw, child_role in nested_refs:
-                child_path = Path(str(child_raw))
-                if not child_path.is_absolute():
-                    child_path = doc_path.parent / child_path
-                resolved_child = _contained(child_path, input_roots)
+                raw_text = str(child_raw).strip()
+                orig_child_path = Path(raw_text)
+                child_path = orig_child_path if orig_child_path.is_absolute() else (doc_path.parent / orig_child_path)
+                resolved_child = _resolve_managed_input_path(raw_text, base_dir=doc_path.parent, input_roots=input_roots)
                 c_digest = hashlib.sha256(str(resolved_child).encode('utf-8')).hexdigest()[:16]
                 selected.setdefault(resolved_child, f'{c_digest}/{resolved_child.name}')
+                if child_role == 'msa':
+                    msa_source_paths.add(resolved_child)
+                if not orig_child_path.is_absolute():
+                    raw_rel_by_path.setdefault(resolved_child, set()).add(raw_text)
                 if references is not None and str(resolved_child) not in existing_ref_paths and resolved_child.is_file():
                     file_sha = _sha256_file(resolved_child)
                     file_size = resolved_child.stat().st_size
@@ -1373,6 +1493,8 @@ def _input_assets(
                     }
                     if os.path.abspath(str(child_path)) != str(resolved_child):
                         ref_record['reference_path'] = os.path.abspath(str(child_path))
+                    if not orig_child_path.is_absolute():
+                        ref_record['relative_source_path'] = raw_text
                     references.append(ref_record)
                     existing_ref_paths.add(str(resolved_child))
     if native_invocation.model_id == 'nanopore':
@@ -1449,6 +1571,36 @@ def _input_assets(
     # Do not transfer/hash the same bytes again as standalone child inputs.
     selected = {path: relative for path, relative in selected.items()
                 if not any(parent in selected for parent in path.parents)}
+    if selected_staging is not None:
+        for path in list(selected):
+            if (
+                path.is_file()
+                and path.name.lower().endswith('.a3m.gz')
+                and (path in msa_source_paths or 'blobs/sha256/' in path.as_posix())
+            ):
+                staged_a3m, gz_sha, gz_size = _stage_decompressed_a3m(path, selected_staging)
+                staged_sha = _sha256_file(staged_a3m)
+                staged_size = staged_a3m.stat().st_size
+                plain_name = staged_a3m.name
+                digest = hashlib.sha256(str(path).encode('utf-8')).hexdigest()[:16]
+                selected.pop(path)
+                selected[staged_a3m] = f'{digest}/{plain_name}'
+                if decompressed_msa_aliases is not None:
+                    decompressed_msa_aliases[staged_a3m] = (
+                        path,
+                        gz_sha,
+                        gz_size,
+                        set(raw_rel_by_path.get(path, set())),
+                    )
+                if references is not None:
+                    resolved_src = path.resolve()
+                    for ref in references:
+                        if ref.get('role') == 'runtime':
+                            continue
+                        if Path(ref['source_path']).resolve() == resolved_src:
+                            ref['sha256'] = staged_sha
+                            ref['size_bytes'] = staged_size
+                            ref['format'] = 'a3m'
     return [(path, relative) for path, relative in sorted(selected.items(), key=lambda item: str(item[0]))]
 
 def _stage_ligandmpnn_selection(binding: dict, staging: Path, remote_dir: str) -> Path:
@@ -1488,7 +1640,11 @@ def _stage_ligandmpnn_selection(binding: dict, staging: Path, remote_dir: str) -
 
 def _rewrite(value: str, path_map: dict[str, str]) -> str:
     candidate = PurePosixPath(value)
-    if not candidate.is_absolute() or ".." in candidate.parts:
+    if ".." in candidate.parts:
+        return value
+    if value in path_map:
+        return path_map[value]
+    if not candidate.is_absolute():
         return value
     for local, remote in sorted(path_map.items(), key=lambda item: len(item[0]), reverse=True):
         try:
@@ -1757,6 +1913,9 @@ def _write_portable_bindings(*, staging_root: Path, remote_attempt: str,
             source = transfer.source / suffix if suffix else transfer.source
             destination = transfer.remote_destination + ("/" + suffix if suffix else "")
             files[str(source)] = (destination, record)
+            if not suffix and transfer.origin is not None and not directory:
+                files[str(transfer.origin)] = (destination, record)
+                files[str(transfer.origin.resolve())] = (destination, record)
     bindings = []
     covered = set()
     for reference in references:
@@ -2327,7 +2486,14 @@ def prepare_remote_bundle(
     data_root = get_data_root().resolve()
     container_root = get_container_dir().resolve()
     weights_root = get_weights_root().resolve()
-    raw_output = Path(str(job.child_output_dir or job.output_dir)).expanduser()
+    from services.storage_paths import resolve_lexical_storage_path, to_relative_storage_path
+    raw_output_str = str(job.child_output_dir or job.output_dir or "").strip()
+    if not raw_output_str:
+        raise RemoteBundleError("Remote Job output path is missing")
+    try:
+        raw_output = resolve_lexical_storage_path(raw_output_str, data_dir=data_root)
+    except ValueError as exc:
+        raise RemoteBundleError("Remote Job output must remain under BMS-managed storage") from exc
     local_output = raw_output.resolve()
     if raw_output.is_symlink() or Path(os.path.abspath(str(raw_output))) != local_output:
         raise RemoteBundleError("Remote Job output path cannot traverse symlinks")
@@ -2609,6 +2775,7 @@ def prepare_remote_bundle(
         input_discovery_params = {key: value for key, value in input_discovery_params.items()
                                   if key not in {'resume_work_dir', 'resume_source_dir'}}
     verify_approved_native_inputs(job, runtime_references)
+    decompressed_msa_aliases: dict[Path, tuple[Path, str, int, set[str]]] = {}
     input_assets = _input_assets(
         input_discovery_params,
         native_invocation=native_invocation,
@@ -2617,6 +2784,7 @@ def prepare_remote_bundle(
         output_dir=local_output,
         references=native_references, runtime_references=runtime_references,
         selected_staging=staging_root, selected_remote_attempt=remote_attempt,
+        decompressed_msa_aliases=decompressed_msa_aliases,
     )
     input_records: list[RemoteFileRecord] = []
     input_transfers: list[TransferPlan] = []
@@ -2645,7 +2813,23 @@ def prepare_remote_bundle(
             if record.link_target is None:
                 input_hashes[str(original.resolve())] = (record.sha256, record.size_bytes)
         remote_destination = f"{remote_attempt}/bundle/{prefix}"
-        input_transfers.append(TransferPlan(path, remote_destination))
+        msa_alias = decompressed_msa_aliases.get(path)
+        if msa_alias is not None:
+            orig_gz, gz_sha, gz_size, rel_keys = msa_alias
+            input_hashes[str(orig_gz.resolve())] = (gz_sha, gz_size)
+            input_transfers.append(TransferPlan(path, remote_destination, origin=orig_gz))
+            input_path_map[str(orig_gz.resolve())] = remote_destination
+            input_path_map[str(orig_gz)] = remote_destination
+            for rel_key in rel_keys:
+                input_path_map[rel_key] = remote_destination
+            try:
+                portable_rel = to_relative_storage_path(orig_gz, data_dir=data_root)
+                if not Path(portable_rel).is_absolute():
+                    input_path_map[portable_rel] = remote_destination
+            except ValueError:
+                pass
+        else:
+            input_transfers.append(TransferPlan(path, remote_destination))
         input_path_map[str(path.resolve())] = remote_destination
         if (job.model_id, job.mode) == ('ligandmpnn', 'interface_context') and path.name == 'ligandmpnn-selection':
             original_root = Path(effective_params['interface_context_manifest']).parent

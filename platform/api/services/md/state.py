@@ -315,11 +315,12 @@ async def resume_run(
         if artifact is None:
             raise MdStateError("MD_RESUME_CHECKPOINT_UNVERIFIED", "checkpoint artifact disappeared")
         child_params = copy.deepcopy(child.params or {})
-        storage_path = Path(artifact.storage_path)
+        from paths import resolve_runtime_data_path
+        storage_path = resolve_runtime_data_path(artifact.storage_path)
         provenance = artifact.provenance if isinstance(artifact.provenance, dict) else {}
         recorded_output_dir = provenance.get("replica_output_dir")
         if isinstance(recorded_output_dir, str) and recorded_output_dir:
-            resume_output_dir = Path(recorded_output_dir)
+            resume_output_dir = resolve_runtime_data_path(recorded_output_dir)
         else:
             relative_parts = Path(checkpoint.relative_path).parts
             worker_root = storage_path
@@ -327,7 +328,7 @@ async def resume_run(
                 worker_root = worker_root.parent
             resume_output_dir = worker_root / relative_parts[0]
         child_params.update({
-            "md_resume_checkpoint": artifact.storage_path,
+            "md_resume_checkpoint": str(storage_path),
             "md_resume_checkpoint_sha256": checkpoint.sha256,
             "md_resume_output_dir": str(resume_output_dir),
             "md_resume_segment_id": continuation.id,

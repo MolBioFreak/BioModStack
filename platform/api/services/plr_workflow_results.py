@@ -7,6 +7,7 @@ import mimetypes
 import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
+from paths import resolve_runtime_data_path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -61,7 +62,11 @@ def _root_for_job(job: Any) -> Path:
     raw_root = getattr(job, "output_dir", None)
     if not isinstance(raw_root, str) or not raw_root.strip():
         raise ValueError("PLR result root is unavailable")
-    lexical_root = Path(raw_root).expanduser()
+    from services.storage_paths import resolve_lexical_storage_path
+    try:
+        lexical_root = resolve_lexical_storage_path(raw_root)
+    except ValueError as exc:
+        raise ValueError("PLR result root is unavailable") from exc
     if lexical_root.is_symlink():
         raise ValueError("PLR result root must not be a symlink")
     root = lexical_root.resolve()
@@ -71,8 +76,13 @@ def _root_for_job(job: Any) -> Path:
 
 
 def _contained_file(root: Path, raw_path: str | Path) -> Path:
+    from paths import resolve_runtime_data_path
     path = Path(raw_path).expanduser()
-    candidate = path if path.is_absolute() else root / path
+    if path.is_absolute():
+        candidate = path
+    else:
+        data_candidate = resolve_runtime_data_path(raw_path)
+        candidate = data_candidate if data_candidate.resolve().is_relative_to(root) else (root / path)
     resolved = candidate.resolve()
     try:
         relative = resolved.relative_to(root)
@@ -411,7 +421,7 @@ def build_protein_local_redesign_result_surface(job: Any, designs: Iterable[Any]
             paired = companion.get("metrics_artifact") or companion.get("confidence_artifact")
             if paired is not None:
                 item["native_metadata_artifact"] = paired
-        elif isinstance(json_path, str) and json_path.strip() and Path(json_path).is_file():
+        elif isinstance(json_path, str) and json_path.strip() and resolve_runtime_data_path(json_path).is_file():
             item["native_metadata_artifact"] = _register_artifact(
                 job_id=job_id,
                 root=root,

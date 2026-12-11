@@ -50,9 +50,12 @@ async def resolve_native_source(session, job_id: str, artifact_id: str) -> tuple
                 or structure_suffix(relative) not in {'.pdb', '.cif', '.mmcif', '.bcif',
                     '.cif.gz', '.mmcif.gz', '.cif.zst', '.mmcif.zst', '.bcif.gz', '.bcif.zst'}):
             raise HTTPException(404, 'Selected native structure not found')
+        from services.storage_paths import resolve_lexical_storage_path
         root = publication_root(owner)
         expected = root / relative
-        if Path(artifact.storage_path) != expected or any(p.is_symlink() for p in (expected, *expected.parents)):
+        lexical_storage = resolve_lexical_storage_path(artifact.storage_path)
+        if (lexical_storage.resolve() != expected.resolve()
+                or any(p.is_symlink() for p in (lexical_storage, expected, *expected.parents))):
             raise ValueError('Selected native artifact path changed')
         document = (artifact.provenance or {}).get('native_document') or {}
         if document.get('sha256', artifact.sha256) != artifact.sha256:
@@ -97,10 +100,13 @@ async def resolve_native_source(session, job_id: str, artifact_id: str) -> tuple
             or artifact.sha256 != entry['sha256'] or artifact.bytes != entry['bytes']
             or artifact.media_type not in {'chemical/x-pdb', 'chemical/x-mmcif'}):
         raise HTTPException(404, 'Selected native structure not found')
-    expected = Path(receipt['root']) / receipt.get('campaign_root', '.') / name
+    from paths import resolve_runtime_data_path
+    from services.storage_paths import same_storage_path
+    receipt_root = resolve_runtime_data_path(receipt['root'])
+    expected = receipt_root / receipt.get('campaign_root', '.') / name
     from services.binder_publication_roots import publication_root
-    publication_root(owner, receipt['root'])
-    if (Path(artifact.storage_path) != expected or Path(name).is_absolute() or '..' in Path(name).parts):
+    publication_root(owner, receipt_root)
+    if (not same_storage_path(artifact.storage_path, expected) or Path(name).is_absolute() or '..' in Path(name).parts):
         raise ValueError('Selected native artifact path changed')
     document = (artifact.provenance or {}).get('native_document')
     if document is None:
@@ -119,12 +125,12 @@ async def resolve_native_source(session, job_id: str, artifact_id: str) -> tuple
         import hashlib
         from services.bindcraft2_publication import _regular
         from services.bindcraft2_native_results import _cif_metadata
-        _, raw = _regular(Path(receipt['root']) / receipt.get('campaign_root', '.'), name)
+        _, raw = _regular(receipt_root / receipt.get('campaign_root', '.'), name)
         if len(raw) != artifact.bytes or hashlib.sha256(raw).hexdigest() != artifact.sha256:
             raise ValueError('Selected native bytes changed')
         stamp = _cif_metadata(expected, raw)
         document = {**document, **{field: stamp[field] for field in ('binder_chains', 'target_chains') if field in stamp}}
-    return Path(artifact.storage_path), {
+    return resolve_runtime_data_path(artifact.storage_path), {
         'artifact_id': artifact.id, 'artifact_sha256': artifact.sha256,
         'owner_job_id': owner.id, 'lineage_root_job_id': lineage_root,
         'source_parent_job_id': owner.parent_job_id,
@@ -156,9 +162,11 @@ async def read_native_sequence_candidates(session, owner, *, verify_bytes=False)
         import hashlib
         from scripts.sequence_design_results import _published_bytes
         from services.binder_publication_roots import publication_root
-        root = Path(artifact.storage_path).parent.parent
+        from paths import resolve_runtime_data_path
+        storage_path = resolve_runtime_data_path(artifact.storage_path)
+        root = storage_path.parent.parent
         publication_root(owner, root)
-        if root / RESULT_PATH != Path(artifact.storage_path):
+        if root / RESULT_PATH != storage_path:
             raise ValueError('Native sequence publication path changed')
         raw = _published_bytes(root, RESULT_PATH)
         if len(raw) != artifact.bytes or hashlib.sha256(raw).hexdigest() != artifact.sha256:

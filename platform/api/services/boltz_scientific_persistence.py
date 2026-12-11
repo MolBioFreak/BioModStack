@@ -166,9 +166,9 @@ def _verified_publication(job, root, *, document=None):
 
     if not isinstance(job.output_dir, str) or not job.output_dir:
         raise ValueError('missing trusted job result root')
-    owned_root = Path(job.output_dir)
-    owned_root = resolve_runtime_data_path(owned_root) if owned_root.is_absolute() else get_data_root() / owned_root
-    if root != owned_root:
+    from services.storage_paths import same_storage_path
+    owned_root = resolve_runtime_data_path(job.output_dir)
+    if not same_storage_path(root, owned_root):
         raise ValueError('foreign job result root')
     from services.boltz_launch_authority import KEY, digest, MAX_BYTES
     authority = (job.provenance or {}).get(KEY)
@@ -180,7 +180,7 @@ def _verified_publication(job, root, *, document=None):
         or authority['schema_version'] != 1 or type(authority['attempt']) is not int
         or authority['attempt'] != job.retry_count or authority['job_id'] != str(job.id)
         or authority['model_id'] != job.model_id or authority['mode'] != job.mode
-        or authority['result_root'] != str(root)
+        or not same_storage_path(authority['result_root'], root)
         or not _request_matches_launch(job, authority['request_sha256'])):
         raise ValueError('Boltz launch authority job/input binding changed')
     authority_bytes = canonical_json_bytes(authority)

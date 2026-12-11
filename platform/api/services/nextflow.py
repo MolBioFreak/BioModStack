@@ -2611,9 +2611,8 @@ async def _observe_local_terminal_binder_results(session, job_id, output_dir):
     job = await session.get(Job, job_id, populate_existing=True)
     if job is None or job.status not in {'failed', 'cancelled'} or job.execution_target_id:
         return
-    output = Path(job.child_output_dir or output_dir)
-    if not output.is_absolute():
-        output = get_data_root() / output
+    from paths import resolve_runtime_data_path
+    output = resolve_runtime_data_path(job.child_output_dir or output_dir)
     if not output.is_dir():
         return
     try:

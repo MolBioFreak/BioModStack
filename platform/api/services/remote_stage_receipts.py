@@ -236,8 +236,9 @@ async def apply_remote_stage_receipts(*, session: Any, job: Any, attempt_id: str
             or job.remote_state != "returning" or job.status in {"completed", "failed", "cancelled"}
             or job.nextflow_run_id != f"remote:{attempt_id}"):
         raise ValueError("remote stage receipts lost current pull authority")
-    expected_root = Path(job.child_output_dir or job.output_dir).resolve()
-    if Path(output_root).resolve() != expected_root:
+    from paths import resolve_runtime_data_path
+    expected_root = resolve_runtime_data_path(job.child_output_dir or job.output_dir).resolve()
+    if resolve_runtime_data_path(output_root).resolve() != expected_root:
         raise ValueError("remote stage receipt root does not match current job")
     # Domain-specific lifecycle anchors must not be replaced by generic metadata.
     from services.remote_execution.workflow_contract import get_workflow_adapter

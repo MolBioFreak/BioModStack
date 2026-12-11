@@ -1213,7 +1213,8 @@ async def ingest_result_bundle(
         artifact_id = f"cm_art_{item['sha256']}_{binding}"
         existing = await session.get(ConformationalMappingArtifact, artifact_id)
         if existing is not None:
-            if existing.storage_path != str(path):
+            from services.storage_paths import same_storage_path
+            if not same_storage_path(existing.storage_path, path):
                 raise ConformationalPersistenceError("content artifact identity conflicts with storage")
             continue
         artifacts_to_create.append((artifact_id, item, path))

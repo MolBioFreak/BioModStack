@@ -217,8 +217,10 @@ def _in_reviewed_final_dir(owner: Job, resolved: Path) -> bool:
     raw = str(parse_job_params(owner.params).get("plr_final_candidate_dir") or "").strip()
     if not raw or not owner.output_dir:
         return False
-    final_dir = Path(raw).expanduser().resolve()
-    return final_dir.is_relative_to(Path(owner.output_dir).expanduser().resolve()) and resolved.is_relative_to(final_dir)
+    from paths import resolve_runtime_data_path
+    final_dir = resolve_runtime_data_path(raw).resolve()
+    owner_root = resolve_runtime_data_path(owner.output_dir).resolve()
+    return final_dir.is_relative_to(owner_root) and resolved.is_relative_to(final_dir)
 
 
 async def _existing_designs_are_usable(
@@ -240,9 +242,14 @@ async def _existing_designs_are_usable(
         artifact_root = owner.child_output_dir or owner.output_dir or output_dir
         if not artifact_root or not str(design.name or "").strip() or not str(design.pdb_path or "").strip():
             return False
-        output_root = Path(artifact_root).expanduser().resolve()
-        pdb_path = Path(str(design.pdb_path).strip()).expanduser()
-        resolved = pdb_path.resolve() if pdb_path.is_absolute() else (output_root / pdb_path).resolve()
+        from paths import resolve_runtime_data_path
+        output_root = resolve_runtime_data_path(artifact_root).resolve()
+        raw_pdb = str(design.pdb_path).strip()
+        resolved = resolve_runtime_data_path(raw_pdb).resolve()
+        if not resolved.is_file() and not os.path.isabs(raw_pdb):
+            candidate = (output_root / raw_pdb).resolve()
+            if candidate.is_file():
+                resolved = candidate
         if not resolved.is_file() or not (
             resolved.is_relative_to(output_root) or _in_reviewed_final_dir(owner, resolved)
         ):
@@ -278,9 +285,14 @@ async def _binder_design_rows_are_authoritative(
         artifact_root = owner.child_output_dir or owner.output_dir or output_dir
         if not artifact_root:
             return False
-        output_root = Path(artifact_root).expanduser().resolve()
-        pae_path = Path(str(design.aligned_error_path)).expanduser()
-        resolved_pae = pae_path.resolve() if pae_path.is_absolute() else (output_root / pae_path).resolve()
+        from paths import resolve_runtime_data_path
+        output_root = resolve_runtime_data_path(artifact_root).resolve()
+        raw_pae = str(design.aligned_error_path).strip()
+        resolved_pae = resolve_runtime_data_path(raw_pae).resolve()
+        if not resolved_pae.is_file() and not os.path.isabs(raw_pae):
+            candidate = (output_root / raw_pae).resolve()
+            if candidate.is_file():
+                resolved_pae = candidate
         if not resolved_pae.is_relative_to(output_root) or not resolved_pae.is_file():
             return False
     return True
@@ -304,7 +316,8 @@ def _component_publication_is_usable(job: Job) -> bool:
             or not job.aggregated_by_parent):
         return False
     try:
-        root = Path(projection['artifact_root']).resolve(strict=True)
+        from paths import resolve_runtime_data_path
+        root = resolve_runtime_data_path(projection['artifact_root']).resolve(strict=True)
         references = projection['result']['references']
         if not references:
             return False
@@ -435,10 +448,8 @@ async def finalize_successful_job(
         # Interactive gates returned above. A terminal full antibody root must
         # carry its own native aggregate, never merely an arbitrary child PDB.
         from services.result_contracts import antibody_pipeline_closeout
-        from paths import resolve_runtime_data_path, get_data_root
-        native_root = Path(output_dir)
-        native_root = (resolve_runtime_data_path(native_root) if native_root.is_absolute()
-                       else get_data_root() / output_dir)
+        from paths import resolve_runtime_data_path
+        native_root = resolve_runtime_data_path(output_dir)
         antibody_closeout = antibody_pipeline_closeout(job, native_root, required=True)
         if (not job.execution_target_id
                 and job_id not in session.info.get('component_projection_verified', {})):

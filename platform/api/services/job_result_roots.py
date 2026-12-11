@@ -45,8 +45,22 @@ def _resolve_job_result_root(job: Any, *, must_exist: bool) -> Path:
     if not root.is_dir():
         raise JobResultRootError("configured results root is unavailable")
 
-    declared = Path(raw.strip()).expanduser()
-    lexical = declared.absolute() if declared.is_absolute() else root / declared
+    import os
+    from services.storage_paths import resolve_lexical_storage_path
+    cleaned_raw = raw.strip()
+    expanded_raw = os.path.expanduser(cleaned_raw)
+    if os.path.isabs(expanded_raw):
+        lexical = Path(expanded_raw).absolute()
+    else:
+        try:
+            anchored = resolve_lexical_storage_path(cleaned_raw)
+        except ValueError as exc:
+            raise JobResultRootError("persisted job result root escapes configured results") from exc
+        try:
+            anchored.relative_to(root)
+            lexical = anchored
+        except ValueError:
+            lexical = root / expanded_raw
     try:
         relative = lexical.relative_to(root)
     except ValueError as exc:

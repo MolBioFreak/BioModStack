@@ -2,6 +2,7 @@
 import asyncio
 import json
 from pathlib import Path
+from paths import resolve_runtime_data_path
 
 import pytest
 from sqlalchemy import event, select
@@ -63,14 +64,14 @@ async def test_interrupted_insertion_completed_native_child_recovers(selected, s
     if not after_commit:
         await rounds.recover_rounds(sessions, setup_store)
     producer = await session.scalar(select(Job).where(Job.model_id == 'protonpottsmpnn'))
-    folder = Path(producer.output_dir) / native.DIRECTORY
+    folder = resolve_runtime_data_path(producer.output_dir) / native.DIRECTORY
     folder.mkdir(parents=True, exist_ok=True)
     document = {'contract': native.CONTRACT, 'request': native.read_prepared_request(producer.mode, producer.params),
         'designs': [{'design_id': 'criteria0-s0', 'criteria_index': 0, 'native_design_id': 's0',
                      'native': {'binder_chain': 'A', 'canonical_sequence': 'HD'}}], 'artifacts': ['manifest.json']}
     document['source'] = document['request']['source']
     (folder / 'manifest.json').write_text(json.dumps(document))
-    await publish_native_results(producer, Path(producer.output_dir), session)
+    await publish_native_results(producer, resolve_runtime_data_path(producer.output_dir), session)
     producer.status = 'completed'
     await session.commit()
     await rounds.recover_rounds(sessions, setup_store)
@@ -124,14 +125,14 @@ async def test_publication_disposition_is_branch_local(selected, setup_store, pu
     producer = await session.scalar(select(Job).where(Job.model_id == 'protonpottsmpnn'))
     sibling = await session.scalar(select(Job).where(Job.model_id == 'proteinmpnn'))
     sibling_id = sibling.id
-    folder = Path(producer.output_dir) / native.DIRECTORY
+    folder = resolve_runtime_data_path(producer.output_dir) / native.DIRECTORY
     if publication != 'missing':
         folder.mkdir(parents=True, exist_ok=True)
         document = {'contract': native.CONTRACT, 'request': native.read_prepared_request(producer.mode, producer.params),
             'designs': [], 'artifacts': ['manifest.json']}
         document['source'] = document['request']['source']
         (folder / 'manifest.json').write_text(json.dumps(document))
-        await publish_native_results(producer, Path(producer.output_dir), session)
+        await publish_native_results(producer, resolve_runtime_data_path(producer.output_dir), session)
         if publication == 'corrupt':
             (folder / 'manifest.json').write_text('{broken')
     producer.status = sibling.status = 'completed'
@@ -179,13 +180,13 @@ async def test_corrupt_publication_does_not_block_prepared_sibling(selected, set
     assert len(retained['steps']) == 2
     assert await session.scalar(select(Job).where(Job.model_id == 'proteinmpnn')) is None
     producer = await session.scalar(select(Job).where(Job.model_id == 'protonpottsmpnn'))
-    folder = Path(producer.output_dir) / native.DIRECTORY
+    folder = resolve_runtime_data_path(producer.output_dir) / native.DIRECTORY
     folder.mkdir(parents=True, exist_ok=True)
     document = {'contract': native.CONTRACT, 'request': native.read_prepared_request(producer.mode, producer.params),
         'designs': [], 'artifacts': ['manifest.json']}
     document['source'] = document['request']['source']
     (folder / 'manifest.json').write_text(json.dumps(document))
-    await publish_native_results(producer, Path(producer.output_dir), session)
+    await publish_native_results(producer, resolve_runtime_data_path(producer.output_dir), session)
     (folder / 'manifest.json').write_text('{broken')
     producer.status = 'completed'
     await session.commit()

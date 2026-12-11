@@ -268,9 +268,14 @@ async def publish_selected(job: Job, root: Path, session) -> dict:
     if not isinstance(binding, dict) or binding.get('schema') != SCHEMA:
         raise BlindPoseError('missing persisted selected request binding')
     _verify_request_snapshots(job, binding)
-    root = root.absolute()
-    if not job.output_dir or Path(job.output_dir).absolute() != root or root.is_symlink():
+    from services.storage_paths import resolve_lexical_storage_path, same_storage_path
+    root_lex = resolve_lexical_storage_path(root)
+    if not job.output_dir or root_lex.is_symlink():
         raise BlindPoseError('job output root differs from published result root')
+    owned_lex = resolve_lexical_storage_path(job.output_dir)
+    if owned_lex.is_symlink() or owned_lex.resolve() != root_lex.resolve():
+        raise BlindPoseError('job output root differs from published result root')
+    root = root_lex.resolve()
     native, files = _result_inventory(root, binding, _requested_settings(job.params))
     previous = (job.provenance or {}).get(KEY)
     identity = {'schema': SCHEMA, 'attempt': job.retry_count or 0,
@@ -294,7 +299,8 @@ async def publish_selected(job: Job, root: Path, session) -> dict:
                             bytes=meta['bytes'], media_type='chemical/x-mmcif' if name.endswith('.cif') else 'application/json',
                             provenance={'schema': SCHEMA, 'remote_attempt_id': job.remote_attempt_id})
             session.add(a)
-        elif (a.attempt, a.storage_path, a.sha256, a.bytes) != (identity['attempt'], str(path), meta['sha256'], meta['bytes']):
+        elif ((a.attempt, a.sha256, a.bytes) != (identity['attempt'], meta['sha256'], meta['bytes'])
+              or not same_storage_path(a.storage_path, path)):
             raise BlindPoseError('registered blind pose artifact changed')
     job.provenance = {**(job.provenance or {}), KEY: identity}
     await session.flush()
@@ -307,14 +313,19 @@ async def read_selected(job: Job, session) -> dict:
         raise BlindPoseError('blind pose result not published')
     if receipt['attempt'] != (job.retry_count or 0) or receipt['remote_attempt_id'] != job.remote_attempt_id:
         raise BlindPoseError('blind pose attempt changed')
-    if not job.output_dir or Path(job.output_dir).is_symlink():
+    from services.storage_paths import resolve_lexical_storage_path, same_storage_path
+    if not job.output_dir:
         raise BlindPoseError('published result root changed')
+    owned_lex = resolve_lexical_storage_path(job.output_dir)
+    if owned_lex.is_symlink():
+        raise BlindPoseError('published result root changed')
+    owned_root = owned_lex.resolve()
     # Published binding and native components retain immutable source identity.
     # Reopening outputs consumes no launch snapshots; selected execution still
     # verifies those files at preparation and first publication.
     if (job.params or {}).get(KEY) != receipt['binding']:
         raise BlindPoseError('published selected request binding changed')
-    native, files = _result_inventory(Path(job.output_dir).absolute(), receipt['binding'],
+    native, files = _result_inventory(owned_root, receipt['binding'],
                                        _requested_settings(job.params))
     if files != receipt['files']:
         raise BlindPoseError('blind pose result bytes changed')
@@ -324,7 +335,8 @@ async def read_selected(job: Job, session) -> dict:
         raise BlindPoseError('blind pose artifact registry changed')
     for name, entry in files.items():
         a = selected['blind_pose/' + name]
-        if (a.attempt, a.storage_path, a.sha256, a.bytes) != (receipt['attempt'], str(Path(job.output_dir).absolute() / name), entry['sha256'], entry['bytes']):
+        if ((a.attempt, a.sha256, a.bytes) != (receipt['attempt'], entry['sha256'], entry['bytes'])
+                or not same_storage_path(a.storage_path, owned_root / name)):
             raise BlindPoseError('blind pose artifact registry disagrees')
     return {'publication': receipt, 'native': native,
             'source_job_id': receipt['binding']['source_job_id'],

@@ -200,7 +200,7 @@ def boltzgen_chain_roles(job, design_or_path, payload: dict | None = None) -> di
     try:
         pdb_path = resolve_runtime_data_path(Path(raw_path))
     except Exception:
-        pdb_path = Path(raw_path)
+        return None
     if not pdb_path.exists():
         return None
     pdb_seqs = _pdb_protein_chain_sequences(pdb_path)
@@ -656,4 +656,5 @@ async def selected_document(source, design, selector, session):
     else:
         identity.update(artifact_id=provenance.get('primary_artifact_id'),
                         target_state=provenance.get('primary_target_state'))
-    return Path(path), identity
+    from paths import resolve_runtime_data_path
+    return resolve_runtime_data_path(path), identity

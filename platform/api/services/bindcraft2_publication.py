@@ -37,6 +37,11 @@ _TABLES = (
 _NATIVE_DIRS = ("1_Trajectories", "2_Refolded", "3_Ranked", "trajectories", "refolded", "accepted", "workers")
 
 
+def _same_bc2_path(left, right) -> bool:
+    from services.storage_paths import same_storage_path
+    return same_storage_path(left, right)
+
+
 def published_campaign_immutable(job: Job) -> bool:
     """Custody hint for action seeding, never an admission/success predicate.
 
@@ -55,7 +60,7 @@ def published_campaign_immutable(job: Job) -> bool:
         and not (job.params or {}).get('resume_source_dir')
         and not (job.params or {}).get('resume_job_id')
         and isinstance(receipt, dict) and receipt.get('schema') == _SCHEMA
-        and receipt.get('root') == str(Path(job.output_dir).absolute())
+        and _same_bc2_path(receipt.get('root'), job.output_dir)
         and receipt.get('campaign_root') == 'bindcraft2/campaign'
         and receipt.get('attempt') == (job.retry_count or 0)
         and receipt.get('remote_attempt_id') == job.remote_attempt_id)
@@ -296,7 +301,11 @@ async def _verify_designs(job: Job, session, bindings: list[dict], root: Path) -
         raise PublicationError("BC2 persisted candidate Design identity changed")
     for row in rows:
         for key, value in expected[row.id].items():
-            if getattr(row, key) != value:
+            actual = getattr(row, key)
+            if key == "pdb_path":
+                if not _same_bc2_path(actual, value):
+                    raise PublicationError(f"BC2 persisted candidate Design lineage changed: {key}")
+            elif actual != value:
                 raise PublicationError(f"BC2 persisted candidate Design lineage changed: {key}")
 
 
@@ -309,8 +318,12 @@ async def publish_native_results(job: Job, root: Path, session, *, commit: bool 
     """
     if job.model_id != "bindcraft2":
         raise PublicationError("BC2 publication requires a persisted BC2 job")
-    root = Path(root).absolute()
+    from services.storage_paths import resolve_lexical_storage_path
+    root = resolve_lexical_storage_path(root)
     if not root.is_dir() or root.is_symlink():
+        raise PublicationError("missing or unsafe native root")
+    root = root.absolute()
+    if False:
         raise PublicationError("missing or unsafe native root")
     from services.binder_publication_roots import publication_root
     publication_root(job, root)
@@ -354,9 +367,9 @@ async def publish_native_results(job: Job, root: Path, session, *, commit: bool 
     for name, entry in inventory.items():
         key = "bindcraft2/native/" + name
         artifact = owned.get(key)
-        expected = (entry["sha256"], entry["bytes"], str(root / name))
         if artifact:
-            if (artifact.sha256, artifact.bytes, artifact.storage_path) != expected:
+            if ((artifact.sha256, artifact.bytes) != (entry["sha256"], entry["bytes"])
+                    or not _same_bc2_path(artifact.storage_path, root / name)):
                 raise PublicationError("BC2 registered artifact differs from sealed bytes")
         else:
             if previous is not None:
@@ -407,7 +420,8 @@ async def read_published_native_results(job: Job, session) -> tuple[NativePublic
     receipt = (job.provenance or {}).get("bindcraft2_native_publication")
     if not isinstance(receipt, dict) or receipt.get("schema") != _SCHEMA:
         raise PublicationError("BC2 publication missing")
-    root = Path(receipt["root"])
+    from paths import resolve_runtime_data_path
+    root = resolve_runtime_data_path(receipt["root"])
     from services.binder_publication_roots import publication_root
     publication_root(job, root)
     if not root.is_dir():
@@ -435,7 +449,7 @@ async def read_published_native_results(job: Job, session) -> tuple[NativePublic
     for name, expected in inventory.items():
         row = registered[name]
         if (row.sha256 != expected["sha256"] or row.bytes != expected["bytes"]
-                or row.storage_path != str(root / name) or row.media_type != expected["media_type"]):
+                or not _same_bc2_path(row.storage_path, root / name) or row.media_type != expected["media_type"]):
             raise PublicationError("BC2 published bytes or artifact receipt changed")
     expected_candidates = [] if receipt.get("observations_only") else _candidate_bindings(publication, {
             "bindcraft2/native/" + name: row for name, row in registered.items()}, job.id, source=receipt.get("source"))
@@ -459,7 +473,8 @@ async def verify_selected_native_designs(job: Job, session, designs) -> None:
     receipt = (job.provenance or {}).get("bindcraft2_native_publication")
     if job.model_id != "bindcraft2" or not isinstance(receipt, dict) or receipt.get("schema") != _SCHEMA:
         raise PublicationError("BC2 publication missing")
-    root = Path(receipt["root"])
+    from paths import resolve_runtime_data_path
+    root = resolve_runtime_data_path(receipt["root"])
     from services.binder_publication_roots import publication_root
     publication_root(job, root)
     if not root.is_dir():
@@ -474,7 +489,8 @@ async def verify_selected_native_designs(job: Job, session, designs) -> None:
         if binding is None or persisted is None:
             raise PublicationError("BC2 selected Design identity changed")
         fields = _design_fields(job, binding, root)
-        if any(getattr(row, key) != value for row in (design, persisted) for key, value in fields.items()):
+        if any((not _same_bc2_path(getattr(row, key), value) if key == "pdb_path" else getattr(row, key) != value)
+               for row in (design, persisted) for key, value in fields.items()):
             raise PublicationError("BC2 selected Design lineage changed")
         # Design ownership consumes its primary native document. An explicitly
         # selected alternate is verified by the existing selected-document owner.
@@ -483,7 +499,7 @@ async def verify_selected_native_designs(job: Job, session, designs) -> None:
             name = structure["logical_path"].removeprefix("bindcraft2/native/")
             info = receipt["files"].get(name)
             if (row is None or info is None or row.owner_job_id != job.id or row.attempt != receipt["attempt"]
-                    or row.logical_path != structure["logical_path"] or row.storage_path != str(root / name)
+                    or row.logical_path != structure["logical_path"] or not _same_bc2_path(row.storage_path, root / name)
                     or row.sha256 != structure["sha256"] or row.sha256 != info["sha256"]
                     or row.bytes != info["bytes"] or row.media_type != info["media_type"]):
                 raise PublicationError("BC2 selected artifact binding changed")
@@ -501,7 +517,8 @@ def native_workbench_page(page: dict, receipt: dict) -> dict:
     from urllib.parse import quote
     from paths import get_allowed_roots, to_allowed_relative
 
-    root = Path(receipt["root"]) / receipt.get("campaign_root", ".")
+    from paths import resolve_runtime_data_path
+    root = resolve_runtime_data_path(receipt["root"]) / receipt.get("campaign_root", ".")
     # Root configuration belongs to this response, not to each artifact. Keep
     # per-file resolution/containment and refresh configuration on the next read.
     try:

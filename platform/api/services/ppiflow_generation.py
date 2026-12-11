@@ -396,13 +396,19 @@ def read_ppiflow_generation_result(directory: str | Path) -> dict:
 PUBLICATION_KEY = "ppiflow_generation_publication"
 
 
+def _same_ppiflow_path(left, right) -> bool:
+    from services.storage_paths import same_storage_path
+    return same_storage_path(left, right)
+
+
 def _publication_input(job, output):
     """Only explicit producer sample snapshots enter the Design projection."""
     from services.bindcraft2_publication import _regular
     if job.model_id != "ppiflow" or job.mode not in MODES:
         raise ValueError("Not an initial PPIFlow generation Job")
-    output = Path(output).absolute()
-    if not job.output_dir or Path(job.output_dir).absolute() != output:
+    from paths import resolve_runtime_data_path
+    output = resolve_runtime_data_path(output).resolve()
+    if not job.output_dir or resolve_runtime_data_path(job.output_dir).resolve() != output:
         raise ValueError("PPIFlow publication root differs from Job")
     root = output / "ppiflow_generation"
     files = {}
@@ -510,7 +516,8 @@ async def _generation_custody(job, session, *, output=None, publish=False):
                               provenance={"model_id": "ppiflow"})
             session.add(row)
             owned[name] = row
-        elif (row.storage_path, row.sha256, row.bytes, row.attempt) != expected:
+        elif ((row.sha256, row.bytes, row.attempt) != expected[1:]
+              or not _same_ppiflow_path(row.storage_path, expected[0])):
             raise ValueError("PPIFlow registered artifact changed")
     expected_designs = [_generation_design_fields(job, record, owned[record["path"]]) for record in result["records"]]
     publication["candidates"] = [{"design_id": fields["id"], "candidate_key": record["candidate_key"],
@@ -523,8 +530,13 @@ async def _generation_custody(job, session, *, output=None, publish=False):
             raise ValueError("PPIFlow persisted candidate identity changed")
         by_id = {d.id: d for d in designs}
         for fields in expected_designs:
-            if any(getattr(by_id[fields["id"]], key) != value for key, value in fields.items()):
-                raise ValueError("PPIFlow persisted candidate lineage changed")
+            for key, value in fields.items():
+                actual = getattr(by_id[fields["id"]], key)
+                if key in ("pdb_path", "json_path"):
+                    if not _same_ppiflow_path(actual, value):
+                        raise ValueError("PPIFlow persisted candidate lineage changed")
+                elif actual != value:
+                    raise ValueError("PPIFlow persisted candidate lineage changed")
     else:
         for fields in expected_designs:
             design = Design(**fields)

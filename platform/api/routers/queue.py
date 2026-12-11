@@ -290,7 +290,9 @@ def _infer_stage_work_dir(job: Job) -> Optional[str]:
     if not output_dir or not current_stage:
         return None
 
-    log_candidates = [Path(output_dir) / "nextflow.log", Path(output_dir) / ".nextflow.log"]
+    from paths import resolve_runtime_data_path
+    output_root = resolve_runtime_data_path(output_dir)
+    log_candidates = [output_root / "nextflow.log", output_root / ".nextflow.log"]
     log_path = next((candidate for candidate in log_candidates if candidate.exists()), None)
     if log_path is None:
         return None

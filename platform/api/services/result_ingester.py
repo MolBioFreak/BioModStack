@@ -2596,8 +2596,9 @@ async def _ingest_protenix_primary_publications(
         if row.pdb_path:
             resolved_row_path = _resolve_design_path(row.pdb_path)
             if resolved_row_path is None or not resolved_row_path.exists():
-                raw_p = Path(row.pdb_path)
-                resolved_row_path = raw_p if raw_p.is_absolute() else output_root / raw_p
+                resolved_row_path = resolve_runtime_data_path(row.pdb_path)
+                if not resolved_row_path.exists() and not os.path.isabs(str(row.pdb_path)):
+                    resolved_row_path = output_root / str(row.pdb_path)
             rows_by_path.setdefault(resolved_row_path.resolve(), []).append(row)
     prepared: dict[str, tuple[Design, dict[str, Any], dict[str, Any]]] = {}
     inventory = []
@@ -2867,8 +2868,9 @@ async def _ingest_opendde_primary_publications(
         if row.pdb_path:
             resolved_row_path = _resolve_design_path(row.pdb_path)
             if resolved_row_path is None or not resolved_row_path.exists():
-                raw_p = Path(row.pdb_path)
-                resolved_row_path = raw_p if raw_p.is_absolute() else output_root / raw_p
+                resolved_row_path = resolve_runtime_data_path(row.pdb_path)
+                if not resolved_row_path.exists() and not os.path.isabs(str(row.pdb_path)):
+                    resolved_row_path = output_root / str(row.pdb_path)
             rows_by_path.setdefault(resolved_row_path.resolve(), []).append(row)
     prepared: dict[str, tuple[Design, dict[str, Any], dict[str, Any], Optional[tuple[dict[str, Any], Path]]]] = {}
     inventory = []
@@ -4442,9 +4444,9 @@ def _verify_maturation_comparison_binding(design: "Design", job: "Job", score_da
             raise ValueError("maturation comparison evidence missing for full-domain metrics")
         return
     try:
-        candidate_path = _resolve_design_path(design.pdb_path) or Path(design.pdb_path)
+        candidate_path = _resolve_design_path(design.pdb_path) or resolve_runtime_data_path(design.pdb_path)
         candidate = candidate_path.read_bytes()
-        reference = (_resolve_design_path(design.source_pdb_path) or Path(design.source_pdb_path)).read_bytes()
+        reference = (_resolve_design_path(design.source_pdb_path) or resolve_runtime_data_path(design.source_pdb_path)).read_bytes()
         request_bytes = Path(str(candidate_path) + ".comparison.json").read_bytes()
         request = canonical_json_loads(request_bytes)
     except (OSError, TypeError, ValueError) as exc:
@@ -4547,7 +4549,7 @@ def _inherit_source_design_metrics(
     same_structure = False
     if source_design is not None and structure_path and getattr(source_design, "pdb_path", None):
         try:
-            same_structure = file_sha256(structure_path) == file_sha256(_resolve_design_path(source_design.pdb_path) or Path(source_design.pdb_path))
+            same_structure = file_sha256(structure_path) == file_sha256(_resolve_design_path(source_design.pdb_path) or resolve_runtime_data_path(source_design.pdb_path))
         except OSError:
             pass
     # Lineage is not fresh evidence for modified coordinates or sequence. Keep
@@ -4651,7 +4653,7 @@ def _persist_ppiflow_rank_evidence(
         raise ValueError("invalid maturation score document")
     source_hash = hashlib.sha256(score_snapshot).hexdigest()
     try:
-        structure_hash = hashlib.sha256((_resolve_design_path(design.pdb_path) or Path(design.pdb_path)).read_bytes()).hexdigest()
+        structure_hash = hashlib.sha256((_resolve_design_path(design.pdb_path) or resolve_runtime_data_path(design.pdb_path)).read_bytes()).hexdigest()
     except (OSError, TypeError):
         structure_hash = None
     binding = {"candidate_id": design.name, "document_id": "primary",
@@ -4883,7 +4885,7 @@ async def ingest_maturation_data(
         if epitope_residues and design.id not in geometry_applied_design_ids:
             try:
                 geometry_metrics = compute_contact_geometry_metrics(
-                    pdb_path=_resolve_design_path(design.pdb_path) or Path(design.pdb_path),
+                    pdb_path=_resolve_design_path(design.pdb_path) or resolve_runtime_data_path(design.pdb_path),
                     epitope_residues=epitope_residues,
                     antibody_chain=design.detected_antibody_chains or antibody_chain_hint,
                     target_chain=design.detected_target_chain or target_chain_hint,
@@ -4896,7 +4898,7 @@ async def ingest_maturation_data(
                 print(f"[Ingester] Failed PPIFlow contact-geometry scoring for {design.name}: {exc}")
             geometry_applied_design_ids.add(design.id)
 
-        resolved_mat_pdb = _resolve_design_path(design.pdb_path) or Path(design.pdb_path)
+        resolved_mat_pdb = _resolve_design_path(design.pdb_path) or resolve_runtime_data_path(design.pdb_path)
         fam_json_path = _find_fampnn_sidecar_path(resolved_mat_pdb, output_path)
         fam_payload = _load_json_payload(fam_json_path)
         fam_metrics = _extract_fampnn_metrics(fam_payload, resolved_mat_pdb)
@@ -5647,12 +5649,14 @@ async def ingest_loose_files(
                 existing_fold_cp = fold_cp_by_path.get(str(fold_cp_structure)) if fold_cp_structure else None
                 if fold_cp_structure and not existing_fold_cp:
                     named_row = fold_cp_by_name.get(design_name)
-                    if named_row and named_row.pdb_path == str(fold_cp_structure):
+                    from services.storage_paths import same_storage_path
+                    if named_row and same_storage_path(named_row.pdb_path, fold_cp_structure):
                         existing_fold_cp = named_row
                 if design_name in ingested_names and not existing_fold_cp:
                     metric_results_found = True
                     continue
-                if existing_fold_cp and existing_fold_cp.json_path == str(json_file):
+                from services.storage_paths import same_storage_path
+                if existing_fold_cp and same_storage_path(existing_fold_cp.json_path, json_file):
                     metric_results_found = True
                     continue
 

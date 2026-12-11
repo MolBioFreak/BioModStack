@@ -332,7 +332,8 @@ def _job_root(job: MDJobRecord) -> Path:
     raw = job.child_output_dir or job.output_dir
     if not raw:
         raise MDResultError("MD_RESULTS_ABSENT", "MD job has no result directory", 404)
-    root = Path(raw).expanduser().resolve()
+    from paths import resolve_runtime_data_path
+    root = resolve_runtime_data_path(raw).resolve()
     allowed_root = Path(os.getenv("BMS_MD_RESULT_ROOT") or get_data_root()).expanduser().resolve()
     try:
         root.relative_to(allowed_root)

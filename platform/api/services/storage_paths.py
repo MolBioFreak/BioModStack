@@ -281,3 +281,63 @@ def resolve_storage_path(
         return rebased
 
     return p
+
+
+def resolve_lexical_storage_path(
+    path: str | Path,
+    *,
+    data_dir: str | Path | None = None,
+    legacy_roots: Sequence[str | Path] | None = None,
+) -> Path:
+    """Anchor a portable relative or legacy path under ``$BMS_DATA_DIR`` without following symlinks.
+
+    Preserves the lexical leaf and intermediate components so callers can enforce
+    symlink checks before calling ``.resolve()``. Traversal (``..``) in relative
+    paths is rejected.
+    """
+    raw = str(path).strip()
+    if not raw or chr(0) in raw:
+        raise ValueError("Empty or invalid storage path")
+    base = get_data_dir(data_dir)
+    p = Path(os.path.expanduser(raw))
+
+    if not p.is_absolute():
+        rel = _clean_relative_posix(raw)
+        return (base / rel) if rel else base
+
+    if p.is_symlink() or p.exists():
+        return p
+
+    rel = _strip_legacy_prefix(p, data_dir=base, legacy_roots=legacy_roots)
+    if rel is not None:
+        return (base / rel) if rel else base
+
+    return p
+
+
+def same_storage_path(
+    left: str | Path | None,
+    right: str | Path | None,
+    *,
+    data_dir: str | Path | None = None,
+) -> bool:
+    """Return True when two storage paths refer to the same resolved runtime path."""
+    if left is None or right is None:
+        return False
+    left_text = str(left).strip()
+    right_text = str(right).strip()
+    if not left_text or not right_text:
+        return False
+    if left_text == right_text:
+        return True
+    try:
+        if data_dir is not None:
+            left_resolved = resolve_storage_path(left_text, data_dir=data_dir).resolve()
+            right_resolved = resolve_storage_path(right_text, data_dir=data_dir).resolve()
+        else:
+            from paths import resolve_runtime_data_path
+            left_resolved = resolve_storage_path(resolve_runtime_data_path(left_text)).resolve()
+            right_resolved = resolve_storage_path(resolve_runtime_data_path(right_text)).resolve()
+        return left_resolved == right_resolved
+    except (OSError, ValueError):
+        return False

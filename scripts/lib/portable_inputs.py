@@ -158,8 +158,10 @@ def resolve_input_path(value, *, owner=None):
         return raw
     key = os.path.abspath(raw)
     roots = [Path(root).resolve(strict=False) for root in payload["roots"]]
+    raw_value_str = str(value).strip()
     matches = [item for item in payload.get("bindings", [])
-               if key in (item["reference"]["source_path"], item["reference"].get("reference_path"), item["path"])]
+               if key in (item["reference"]["source_path"], item["reference"].get("reference_path"), item["path"])
+               or (not Path(value).is_absolute() and raw_value_str and raw_value_str == item["reference"].get("relative_source_path"))]
     # Nextflow may stage an exact verified artifact through a task symlink.
     # Only its already-declared immutable target is accepted, never a new read.
     if not matches and raw.exists():
@@ -419,9 +421,16 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
     runtime_references = runtime_references or {}
     document_owners = document_owners or {}
     def visit(value, owner, selector, role="input", lineage=(), source_owner=None, snapshot_sha256=None):
-        raw = Path(value)
+        orig_raw = Path(value)
+        raw = orig_raw
         if not raw.is_absolute():
             raw = Path(source_owner or owner).parent / raw if owner else Path(output_dir) / raw
+            if not raw.exists():
+                for root_candidate in roots:
+                    managed_candidate = root_candidate / orig_raw
+                    if managed_candidate.exists():
+                        raw = managed_candidate
+                        break
         if role == "runtime":
             # The dependency owner has already inventoried these bytes. Never
             # enumerate a model tree as biological input acquisition.
@@ -467,6 +476,12 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
         record = dict(logical_id=logical_id, role=role, format=path.suffix.lstrip(".") or "binary", source_path=str(path), sha256=digest, size_bytes=size, owner=str(owner or "params"), lineage=list(lineage), selector=list(selector))
         if os.path.abspath(raw) != str(path):
             record["reference_path"] = os.path.abspath(raw)
+        if not orig_raw.is_absolute():
+            record["relative_source_path"] = str(value).strip()
+            if owner:
+                owner_rel = os.path.abspath(Path(owner).parent / value)
+                if owner_rel != str(path):
+                    record["reference_path"] = owner_rel
         if source_owner and not Path(value).is_absolute():
             record["reference_path"] = os.path.abspath(Path(owner).parent / value)
         records.append(record)
@@ -517,7 +532,7 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
             snapshots_path = path.parent / "cm_complex_snapshots_v1.json"
             if document.get("backend") in {"protenix_v2_ensemble", "opendde_v2_ensemble", "bioemu2_ensemble"} or snapshots_path.is_file():
                 visit(snapshots_path, path, ("complex_snapshots",), "complex-snapshots", (*lineage, logical_id))
-    keys = {"complex_json_path", "sequence_batch_json_path", "msa_path", "bcp_input_path", "input_path", "cm_request_path", "cm_coordinate_plan_path", "md_job_config", "laproteina_motif_pdb", "disco_input_json_path", "disco_ligand_sdf", "protein_cad_request", "boltz_launch_authority_path", "boltz_prepared_msa_dir", "opendde_prepared_msa_dir", "opendde_complex_components_file", "opendde_distance_constraint_file", "opendde_tfg_constraint_file"}
+    keys = {"complex_json_path", "sequence_batch_json_path", "msa_path", "unpairedMsaPath", "pairedMsaPath", "bcp_input_path", "input_path", "cm_request_path", "cm_coordinate_plan_path", "md_job_config", "laproteina_motif_pdb", "disco_input_json_path", "disco_ligand_sdf", "protein_cad_request", "boltz_launch_authority_path", "boltz_prepared_msa_dir", "opendde_prepared_msa_dir", "opendde_complex_components_file", "opendde_distance_constraint_file", "opendde_tfg_constraint_file"}
     # The CAD compiler consumes the public names and emits pcad_* slots.
     # Discover the same immutable documents after compilation so nested FILE_
     # references reach the existing portable binding owner, not a JSON rewrite.

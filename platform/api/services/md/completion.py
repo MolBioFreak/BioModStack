@@ -214,8 +214,10 @@ async def _ingest_durable_artifacts(job: MDJobRecord, session: Any, *, _inventor
             str(item.path), provenance,
         )
         if prior is not None:
-            actual = (prior.id, prior.sha256, prior.bytes, prior.storage_path, prior.provenance)
-            if actual != expected:
+            from services.storage_paths import same_storage_path
+            actual = (prior.id, prior.sha256, prior.bytes, prior.provenance)
+            expected_meta = (expected[0], expected[1], expected[2], expected[4])
+            if actual != expected_meta or not same_storage_path(prior.storage_path, expected[3]):
                 raise MDResultError(
                     "MD_COMPLETION_CONFLICT",
                     f"Durable MD artifact replay conflicts at {logical_path}",

@@ -1051,8 +1051,10 @@ async def get_cohort_structural_compare_aligned_cif(
         raise HTTPException(status_code=404, detail="Design not found")
     job = (await session.execute(select(Job).where(Job.id == target_jid))).scalar_one_or_none()
 
-    raw_path = Path(str(design.pdb_path or "")).expanduser()
-    structure_path = resolve_runtime_data_path(raw_path)
+    raw_pdb = str(design.pdb_path or "").strip()
+    if not raw_pdb:
+        raise HTTPException(status_code=404, detail="Structure file not found on disk")
+    structure_path = resolve_runtime_data_path(raw_pdb)
     if not structure_path.exists():
         raise HTTPException(status_code=404, detail="Structure file not found on disk")
 
@@ -1255,8 +1257,10 @@ async def get_structural_cross_analysis_aligned_cif(
         raise HTTPException(status_code=404, detail="Medoid design not found")
     job = (await session.execute(select(Job).where(Job.id == target_jid))).scalar_one_or_none()
 
-    raw_path = Path(str(design.pdb_path or "")).expanduser()
-    structure_path = resolve_runtime_data_path(raw_path)
+    raw_pdb = str(design.pdb_path or "").strip()
+    if not raw_pdb:
+        raise HTTPException(status_code=404, detail="Structure file not found on disk")
+    structure_path = resolve_runtime_data_path(raw_pdb)
     if not structure_path.exists():
         raise HTTPException(status_code=404, detail="Structure file not found on disk")
 

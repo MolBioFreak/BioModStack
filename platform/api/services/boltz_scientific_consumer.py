@@ -80,8 +80,7 @@ async def verified_boltz_design(design, session) -> dict[str, Any]:
             raise ValueError('missing_producer_native_axis_ledger')
         if not isinstance(job.output_dir, str) or not job.output_dir:
             raise ValueError('missing_producer_publication_root')
-        root = Path(job.output_dir)
-        root = resolve_runtime_data_path(root) if root.is_absolute() else get_data_root() / root
+        root = resolve_runtime_data_path(job.output_dir)
         row = await session.scalar(select(Design).where(
             Design.id == design.id, Design.job_id == job.id, Design.source_stage.is_(None)))
         if row is None:
@@ -99,11 +98,12 @@ async def verified_boltz_design(design, session) -> dict[str, Any]:
         confidence = row.confidence_metrics or {}
         expected = dict(selected['block'], design_id=row.id)
         artifacts = selected['artifacts']
+        from services.storage_paths import same_storage_path
         if (canonical_json_bytes(confidence.get('core_protein_scientific')) != canonical_json_bytes(expected)
                 or confidence.get('core_protein_candidate_artifacts') != artifacts
-                or row.pdb_path != artifacts['structure']['path']
-                or row.json_path != artifacts['metrics']['path']
-                or row.aligned_error_path != artifacts['pae']['path']
+                or not same_storage_path(row.pdb_path, artifacts['structure']['path'])
+                or not same_storage_path(row.json_path, artifacts['metrics']['path'])
+                or not same_storage_path(row.aligned_error_path, artifacts['pae']['path'])
                 or row.aligned_error_format != selected['native']['aligned_error']['format']
                 or row.aligned_error_key != selected['native']['aligned_error']['matrix_key']):
             raise ValueError('persisted native design binding mismatch')
@@ -177,10 +177,8 @@ def retained_cp_paths(design, job):
     if (job is None or job.id != design.job_id or job.model_id != 'boltz_cp_experimental'
             or revision_for_job(job) == 1 or not job.output_dir or not design.pdb_path):
         return None
-    root = Path(job.output_dir)
-    root = resolve_runtime_data_path(root) if root.is_absolute() else get_data_root() / root
-    structure = Path(design.pdb_path)
-    structure = resolve_runtime_data_path(structure) if structure.is_absolute() else get_data_root() / structure
+    root = resolve_runtime_data_path(job.output_dir)
+    structure = resolve_runtime_data_path(design.pdb_path)
     key = structure.relative_to(root)
     if (len(key.parts) != 5 or key.parts[:2] != ('cif_files', 'predictions')
             or not re.fullmatch(r'predictions_dp\d+_cp0', key.parts[2])):

@@ -28,7 +28,7 @@ from antibody_pipeline_contract import (
     is_antibody_pipeline_mode,
     normalize_antibody_artifact_class,
 )
-from paths import get_code_root, get_data_root, get_inputs_dir
+from paths import get_code_root, get_data_root, get_inputs_dir, resolve_runtime_data_path
 from schemas import ExecutionPolicy
 from services.job_requests import (
     _coerce_nonempty_text,
@@ -1994,7 +1994,7 @@ def _native_checkpoint_domain_follow_on(parent, stage, selection_dir, references
         **{key: value for key, value in _derive_source_stage_payload(source, designs, selection_dir).items()
            if key not in {'source_selection_count'}},
         designs=[_build_selection_manifest_item(design,
-            source_path=Path(source.output_dir) / reference.relative_path,
+            source_path=resolve_runtime_data_path(source.output_dir) / reference.relative_path,
             selection_path=selection_dir / Path(reference.relative_path).name,
             selection_entry_mode=None, extra={'checkpoint_artifact_sha256': reference.sha256})
             for design, reference in zip(designs, references)])
@@ -2006,9 +2006,7 @@ def _native_gate_resume_params(job, param_overrides: dict, effective_from_stage=
     if job.awaiting_input:
         awaiting_payload = dict(job.awaiting_payload or {})
         candidate_dir = awaiting_payload.get("candidate_dir")
-        output_path = Path(job.output_dir)
-        if not output_path.is_absolute():
-            output_path = get_data_root() / output_path
+        output_path = resolve_runtime_data_path(job.output_dir)
         if candidate_dir and _is_protein_local_redesign_job(job):
             if job.awaiting_stage == "post_rfantibody":
                 param_overrides.setdefault("plr_backbone_input_pdbs", candidate_dir)

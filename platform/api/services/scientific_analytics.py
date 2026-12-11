@@ -285,8 +285,7 @@ async def bulk_scalar_projections(designs, owners, session):
             if key not in cache:
                 path = Path(descriptor['path'])
                 path = resolve_runtime_data_path(path) if path.is_absolute() else get_data_root() / path
-                root = Path(job.output_dir)
-                root = resolve_runtime_data_path(root) if root.is_absolute() else get_data_root() / root
+                root = resolve_runtime_data_path(job.output_dir)
                 observed, value = scalar_read(root, path.relative_to(root).as_posix())
                 if observed['sha256'] != descriptor['sha256']:
                     raise ValueError('changed scalar publication artifact')

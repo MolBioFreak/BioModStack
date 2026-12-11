@@ -224,7 +224,14 @@ async def collect_remote_results(
     if target is None:
         raise RemoteCollectionPending("Remote execution target record is missing")
     connection, attempt_dir = _exec._connection_for_attempt(target, job)
-    local_output = Path(str(job.child_output_dir or job.output_dir)).expanduser()
+    from services.storage_paths import resolve_lexical_storage_path
+    raw_output = str(job.child_output_dir or job.output_dir or "").strip()
+    if not raw_output:
+        raise RemoteExecutionError("Remote result destination is missing")
+    try:
+        local_output = resolve_lexical_storage_path(raw_output, data_dir=_exec.get_data_root())
+    except ValueError as exc:
+        raise RemoteExecutionError("Remote result destination is invalid") from exc
     if any(part.is_symlink() for part in (local_output, *local_output.parents)):
         raise RemoteExecutionError("Remote result destination traverses a symlink")
     local_output = local_output.resolve()

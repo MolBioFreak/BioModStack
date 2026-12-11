@@ -89,8 +89,12 @@ def build_authority(job, command):
     params = command_params(command)
     if any(key in params for key in TRANSPORT):
         raise ValueError('Boltz launch authority transport is server-owned')
-    root = str(Path(job.output_dir).absolute())
-    if params.get('out_dir', root) != root or params.get('job_id', str(job.id)) != str(job.id):
+    from paths import resolve_runtime_data_path
+    from services.storage_paths import same_storage_path
+    if not job.output_dir:
+        raise ValueError('missing Boltz launch output directory')
+    root = str(resolve_runtime_data_path(job.output_dir).resolve())
+    if not same_storage_path(params.get('out_dir', root), root) or params.get('job_id', str(job.id)) != str(job.id):
         raise ValueError('foreign Boltz launch binding')
     attempt = job.retry_count
     if type(attempt) is not int or attempt < 0:

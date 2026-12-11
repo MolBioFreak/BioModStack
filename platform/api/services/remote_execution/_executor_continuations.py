@@ -98,8 +98,8 @@ async def _pause_md_production_unlocked(session: AsyncSession, job: Job, *, oper
         if status.state != 'paused' or not status.quiescent:
             raise RemoteExecutionError('MD worker outer writer ownership remains unresolved')
         remote_root = Path(attempt_dir) / 'results'
-        output = Path(job.output_dir)
-        if not output.is_absolute(): output = _exec.get_data_root() / output
+        from services.storage_paths import resolve_storage_path
+        output = resolve_storage_path(job.output_dir, data_dir=_exec.get_data_root())
         from services.result_ingester import ingest_component_projection
         edge = observed.get('continuation_edge') or {}
         native_output = Path((edge.get('parent_snapshot') or {}).get('output_dir', str(remote_root)))
@@ -296,7 +296,8 @@ def _completed_optional_md_retry(job, component_id):
             raise RemoteExecutionError('Retry retained root/target conflicts')
         request = runtime.request(component_id)
     else:
-        root = Path(job.child_output_dir or job.output_dir).expanduser().resolve()
+        from services.storage_paths import resolve_storage_path
+        root = resolve_storage_path(job.child_output_dir or job.output_dir, data_dir=_exec.get_data_root()).resolve()
         path = root / '.bms-components.json'
         if path.is_symlink() or not path.is_file():
             raise RemoteExecutionError('Retry retained component publication is unavailable')
@@ -766,9 +767,8 @@ async def retrieve_remote_checkpoint_review(session: AsyncSession, job: Job, che
         raise RemoteExecutionError('Declared review set is empty or exceeds the bounded 64 MiB review transfer')
     if sum(ref.size_bytes for ref in refs) > 64 * 1024 * 1024:
         optional = []  # oversized advisory scores do not prevent stage pickup
-    output = Path(job.output_dir)
-    if not output.is_absolute():
-        output = _exec.get_data_root() / output
+    from services.storage_paths import resolve_storage_path
+    output = resolve_storage_path(job.output_dir, data_dir=_exec.get_data_root())
     review_root = output / '.bms-review-import'
     review_root.mkdir(parents=True, exist_ok=True)
     destination = review_root / checkpoint['checkpoint_sha256']
@@ -843,8 +843,9 @@ async def prepare_checkpoint_successor(session: AsyncSession, job: Job, checkpoi
     if (not isinstance(selected, list) or not selected
             or any(not isinstance(p, str) for p in selected) or len(set(selected)) != len(selected)):
         raise RemoteExecutionError('Explicit nonempty unique review selection required')
+    from services.storage_paths import resolve_storage_path
     root = (await _exec.retrieve_remote_checkpoint_review(session, job, checkpoint) if job.execution_target_id
-            else Path(job.output_dir) if Path(job.output_dir).is_absolute() else _exec.get_data_root() / job.output_dir)
+            else resolve_storage_path(job.output_dir, data_dir=_exec.get_data_root()))
     refs = {r['relative_path']: ResultReference(**r) for r in checkpoint['artifacts']}
     controls = [r for r in refs.values() if r.schema == 'bms.stage-review.control.v1']
     if len(controls) != 1:
@@ -894,7 +895,7 @@ async def prepare_checkpoint_successor(session: AsyncSession, job: Job, checkpoi
             await ensure_stage_review_rows(session, job, candidate_dir=next(iter(folders)))
         rows = (await session.scalars(select(Design).where(Design.job_id == job.id,
                                                          Design.source_stage == stage))).all()
-        by_path = {Path(row.pdb_path).resolve(): row for row in rows if row.pdb_path}
+        by_path = {resolve_storage_path(row.pdb_path, data_dir=_exec.get_data_root()).resolve(): row for row in rows if row.pdb_path}
         designs = [by_path.get(ref.resolve(root)) for ref in chosen]
         if any(row is None for row in designs):
             raise RemoteExecutionError('Selected review document identity is no longer available')
@@ -996,12 +997,11 @@ async def publish_remote_review_rows(session: AsyncSession, job: Job) -> int:
         # A completed frozen projection is already durable evidence. Poll only
         # its document identities, not every artifact byte or the retired host.
         # Explicit source pickup/Continue still validates the retained files.
-        output = Path(job.output_dir)
-        if not output.is_absolute():
-            output = _exec.get_data_root() / output
+        from services.storage_paths import resolve_storage_path
+        output = resolve_storage_path(job.output_dir, data_dir=_exec.get_data_root())
         retained = output / '.bms-review-import' / checkpoint['checkpoint_sha256']
         artifacts = checkpoint.get('artifacts') or []
-        expected = {('candidate', str(retained / item['relative_path'])) for item in artifacts
+        expected = {('candidate', str((retained / item['relative_path']).resolve())) for item in artifacts
                     if item.get('schema') == 'bms.stage-review.candidate.v1'}
         candidate_dirs = {str(Path(path).parent) for _, path in expected}
         mixed_groups = any(item.get('schema') in {'bms.stage-review.raw.v1', 'bms.stage-review.filtered.v1'}
@@ -1010,7 +1010,11 @@ async def publish_remote_review_rows(session: AsyncSession, job: Job) -> int:
                 and (job.awaiting_payload or {}).get('candidate_dir') in candidate_dirs):
             rows = (await session.execute(select(Design.artifact_group, Design.pdb_path)
                 .join(Job, Job.id == Design.job_id).where(*owner, Design.source_stage == job.awaiting_stage))).all()
-            if len(rows) == len(expected) and set(rows) == expected:
+            normalized_rows = {
+                (group, str(resolve_storage_path(pdb_path, data_dir=_exec.get_data_root()).resolve()) if pdb_path else pdb_path)
+                for group, pdb_path in rows
+            }
+            if len(rows) == len(expected) and normalized_rows == expected:
                 return len(rows)
         root = await _exec.retrieve_remote_checkpoint_review(session, job, checkpoint)
         folders = sorted({(root / item['relative_path']).parent for item in checkpoint['artifacts']

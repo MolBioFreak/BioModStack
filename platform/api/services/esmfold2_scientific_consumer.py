@@ -168,8 +168,7 @@ async def _verified_publication(job_id, session):
             raise ValueError('missing_esmfold2_publication_authority')
         if not isinstance(job.output_dir, str) or not job.output_dir:
             raise ValueError('missing_producer_publication_root')
-        root = Path(job.output_dir)
-        root = resolve_runtime_data_path(root) if root.is_absolute() else get_data_root() / root
+        root = resolve_runtime_data_path(job.output_dir)
         root = _resolve_esmfold2_final_root(root, job)
         if root is None:
             raise ValueError('missing_producer_publication_root')

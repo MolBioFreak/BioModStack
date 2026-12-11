@@ -14,7 +14,7 @@ import uuid
 import os
 from datetime import datetime
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, Optional, Tuple
 
 import numpy as np
@@ -102,10 +102,8 @@ def _review_stage_identity(stage: str | None, job: Job | None = None, payload: O
 def resolve_output_dir(output_dir: str | None) -> Optional[Path]:
     if not output_dir:
         return None
-    output_path = Path(output_dir)
-    if output_path.is_absolute():
-        return output_path
-    return get_data_root() / output_dir
+    from paths import resolve_runtime_data_path
+    return resolve_runtime_data_path(output_dir)
 
 
 def resolve_review_path(path_value: Any, output_dir: str | None = None) -> Optional[Path]:
@@ -1065,8 +1063,9 @@ def _rfantibody_cdr_refresh_required(sample_pdb_path: str | None) -> bool:
     if not sample_pdb_path:
         return False
 
+    from paths import resolve_runtime_data_path
     try:
-        return bool(parse_hlt_cdr_lengths(Path(sample_pdb_path)))
+        return bool(parse_hlt_cdr_lengths(resolve_runtime_data_path(sample_pdb_path)))
     except Exception:
         return False
 
@@ -1079,8 +1078,9 @@ def _rfantibody_rog_refresh_required(
     if not sample_pdb_path:
         return False
 
+    from paths import resolve_runtime_data_path
     try:
-        return _compute_antibody_ca_rog(Path(sample_pdb_path), antibody_chain_hint) is not None
+        return _compute_antibody_ca_rog(resolve_runtime_data_path(sample_pdb_path), antibody_chain_hint) is not None
     except Exception:
         return False
 
@@ -1104,7 +1104,8 @@ def _rfantibody_review_metadata_refresh_required(
     if not sample_pdb_path:
         return False
 
-    structure_path = Path(sample_pdb_path)
+    from paths import resolve_runtime_data_path
+    structure_path = resolve_runtime_data_path(sample_pdb_path)
     screening = screening_row_for_structure(structure_path, screening_by_name, screening_by_backbone)
     if not isinstance(screening, dict):
         return False
@@ -1165,7 +1166,7 @@ def _apply_resequence_gate_scores(row: Design, job: Job, root: Optional[Path]) -
         return False
     validators = (job.params or {}).get("structure_validators")
     return apply_validator_scores(
-        row, root, row.name or Path(str(row.pdb_path)).stem,
+        row, root, row.name or PurePosixPath(str(row.pdb_path).replace("\\", "/")).stem,
         validators if isinstance(validators, (list, tuple)) else ())
 
 
@@ -1211,7 +1212,10 @@ async def publish_local_checkpoint_review_rows(session: AsyncSession, job_id: st
     if job is None or not job.awaiting_input or job.execution_target_id or not job.output_dir:
         return 0
     checkpoint = (job.awaiting_payload or {}).get("component_checkpoint") or {}
-    folders = sorted({(Path(job.output_dir) / item["relative_path"]).parent
+    output_root = resolve_output_dir(job.output_dir)
+    if output_root is None:
+        return 0
+    folders = sorted({(output_root / item["relative_path"]).parent
                       for item in checkpoint.get("artifacts", [])
                       if item.get("schema") == "bms.stage-review.candidate.v1"})
     if len(folders) != 1:
@@ -1249,8 +1253,10 @@ async def _ensure_stage_review_rows_owned(session: AsyncSession, job: Job, force
     candidate_count = len(expected_files)
     # Retain historical IDs for the exact same document when rebuilding review
     # rows, so existing child lineage does not change with the identity repair.
+    from paths import resolve_runtime_data_path
     existing_document_ids = {
-        (group, path): identity for identity, group, path in (await session.execute(
+        (group, str(resolve_runtime_data_path(path).resolve()) if path else path): identity
+        for identity, group, path in (await session.execute(
             select(Design.id, Design.artifact_group, Design.pdb_path).where(
                 Design.job_id == job.id, Design.source_stage == stage)
         )).all()
@@ -1278,7 +1284,7 @@ async def _ensure_stage_review_rows_owned(session: AsyncSession, job: Job, force
         force = True
 
     if existing_count == candidate_count and candidate_count > 0:
-        if set(existing_document_ids) != {(group, str(path)) for group, path in expected_files}:
+        if set(existing_document_ids) != {(group, str(path.resolve())) for group, path in expected_files}:
             force = True
 
     if existing_count == candidate_count and candidate_count > 0 and not force:
@@ -1567,7 +1573,7 @@ async def _ensure_stage_review_rows_owned(session: AsyncSession, job: Job, force
             ppiflow_metrics = {}
 
         review_row = Design(
-                id=existing_document_ids.get((artifact_group, str(structure_path))) or
+                id=existing_document_ids.get((artifact_group, str(structure_path.resolve()))) or
                    _review_design_id(job.id, stage, artifact_group,
                                     os.path.relpath(structure_path,
                                         resolve_output_dir(job.output_dir) or structure_path.parent)),

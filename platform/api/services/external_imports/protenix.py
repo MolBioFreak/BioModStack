@@ -102,7 +102,8 @@ def verify_imported_publication(job, design, root, *, confidence=True, scalar_on
     if len(matches) != 1:
         raise ValueError("missing native import sample")
     sample = matches[0]
-    if Path(design.pdb_path) != root / sample["structure_path"]:
+    from services.storage_paths import same_storage_path
+    if not same_storage_path(design.pdb_path, root / sample["structure_path"]):
         raise ValueError("foreign native import structure")
     inventory = {a["path"]: a for a in manifest["artifacts"]}
     paths = {"structure": sample["structure_path"]}

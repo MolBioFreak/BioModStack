@@ -604,7 +604,8 @@ async def _compile_prestage_invocation(
     check_fence = _PRESTAGE_CHECK_FENCE.get()
     model_id = str(job_proxy.model_id or "")
     mode = str(getattr(job_proxy, "mode", None) or "")
-    output_dir = str(job_proxy.child_output_dir or job_proxy.output_dir)
+    from services.storage_paths import resolve_storage_path
+    output_dir = str(resolve_storage_path(str(job_proxy.child_output_dir or job_proxy.output_dir), data_dir=get_data_root()))
     launch_params = workflow_params(job_proxy, dict(job_proxy.params or {}))
     prov = job_proxy.provenance if isinstance(job_proxy.provenance, dict) else {}
     checkpoint_resume = bool(

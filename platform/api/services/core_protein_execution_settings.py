@@ -443,9 +443,8 @@ def verify_receipts(job):
     if not isinstance(stored, list) or not stored:
         return ExecutionSettings(status='unavailable', reason='missing_execution_receipt', receipts=[])
     try:
-        from paths import get_data_root, resolve_runtime_data_path
-        root = Path(job.output_dir)
-        root = resolve_runtime_data_path(root) if root.is_absolute() else get_data_root()/root
+        from paths import resolve_runtime_data_path
+        root = resolve_runtime_data_path(job.output_dir)
         records = [prepare_receipt(job, root, Path(record['artifact']['path'])) for record in stored]
         if canonical(records) != canonical(stored):
             raise ValueError('persisted execution receipt changed')

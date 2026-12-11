@@ -258,10 +258,10 @@ def retained_scalar_records(design, job, *, scalar_read=None, manifest_indexes=N
     from services.boltz_scientific_persistence import _snapshot
     from services.boltz_scientific_consumer import scalar_records
     from services.core_protein_scientific_contract import validate_metric
+    from services.storage_paths import same_storage_path
     if job.id != design.job_id:
         raise ValueError('foreign import owner')
-    root = Path(job.output_dir)
-    root = resolve_runtime_data_path(root) if root.is_absolute() else get_data_root() / root
+    root = resolve_runtime_data_path(job.output_dir)
     if scalar_read is None:
         _, manifest_bytes = _snapshot(root, 'normalized/import-manifest.json')
         manifest = json.loads(manifest_bytes)
@@ -295,7 +295,7 @@ def retained_scalar_records(design, job, *, scalar_read=None, manifest_indexes=N
     if scalar_read is None:
         structure, _ = _snapshot(root, sample['structure_path'])
     if (len(declared) != 1 or declared[0]['sha256'] != structure['sha256']
-            or str(resolve_runtime_data_path(Path(design.pdb_path))) != structure['path']):
+            or not same_storage_path(design.pdb_path, structure['path'])):
         raise ValueError('imported sample structure binding mismatch')
     if scalar_read is None:
         artifact, content = _snapshot(root, 'artifacts/metrics.json')
