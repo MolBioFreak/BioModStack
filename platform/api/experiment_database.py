@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from db_dialect import install_row_size_guard
 from experiment_migrations import run_all
 from experiment_models import ExperimentBase
 from migrations.sqlite_sha256 import register_sqlite_sha256
@@ -57,14 +58,17 @@ experiment_session_factory = async_sessionmaker(
     class_=AsyncSession,
     expire_on_commit=False,
 )
+install_row_size_guard(experiment_session_factory)
 
 
 def create_experiment_session_factory(engine):
-    return async_sessionmaker(
+    factory = async_sessionmaker(
         engine,
         class_=AsyncSession,
         expire_on_commit=False,
     )
+    install_row_size_guard(factory)
+    return factory
 
 
 _EXPERIMENT_PERF_INDEX_STATEMENTS = (

@@ -23,6 +23,9 @@ import pytest_socket
 from pytest_socket import SocketBlockedError
 
 
+os.environ.setdefault("BMS_STRICT_ROW_BUDGET", "1")
+
+
 @pytest.fixture(autouse=True)
 def isolated_scientific_artifact_root(tmp_path, monkeypatch):
     """ORM flush hooks and inherited subprocesses must never write live artifacts."""
