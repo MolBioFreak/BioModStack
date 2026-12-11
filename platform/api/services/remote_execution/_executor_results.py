@@ -254,36 +254,42 @@ async def collect_remote_results(
                    if not _exec._safe_result_path(incoming, artifact.relative_path).is_file()]
         if missing:
             from .result_generation import begin_transfer, end_transfer
+            from .transport import partition_artifact_chunks
 
-            await session.refresh(job)
-            if ((_exec._pull_identity(job), job.status, job.queue_status, job.provenance) != transfer_authority
-                    or job.queue_status == 'cancelling'):
-                raise RemoteExecutionError('Result transfer authority changed before writer launch')
-            await session.commit()
-            begin_transfer(incoming)
-            try:
-                await _exec.rsync_selected_from_remote(
-                    connection,
-                    remote_results_dir,
-                    incoming,
-                    [artifact.relative_path for artifact in missing],
-                    max_file_bytes=max(int(artifact.size_bytes) for artifact in missing),
-                )
-            except asyncio.CancelledError:
-                # Never allow GenerationError from end_transfer to mask cancellation.
+            async def _ensure_transfer_authority() -> None:
+                await session.refresh(job)
+                if ((_exec._pull_identity(job), job.status, job.queue_status, job.provenance) != transfer_authority
+                        or job.queue_status == 'cancelling'):
+                    raise RemoteExecutionError('Result transfer authority changed before writer launch')
+                await session.commit()
+
+            for chunk in partition_artifact_chunks(missing):
+                await _ensure_transfer_authority()
+                begin_transfer(incoming)
                 try:
+                    await _exec.rsync_selected_from_remote(
+                        connection,
+                        remote_results_dir,
+                        incoming,
+                        [artifact.relative_path for artifact in chunk],
+                        max_file_bytes=max(int(artifact.size_bytes) for artifact in chunk),
+                        before_retry=_ensure_transfer_authority,
+                    )
+                except asyncio.CancelledError:
+                    # Never allow GenerationError from end_transfer to mask cancellation.
+                    try:
+                        end_transfer(incoming)
+                    except Exception:
+                        pass
+                    raise
+                except BaseException:
+                    # Durable result transport must prove descendant quiescence.
+                    # A timeout/exception alone cannot authorize marker removal;
+                    # end_transfer retains the fence if its receipt is missing.
                     end_transfer(incoming)
-                except Exception:
-                    pass
-                raise
-            except BaseException:
-                # Durable result transport must prove descendant quiescence.
-                # A timeout/exception alone cannot authorize marker removal;
-                # end_transfer retains the fence if its receipt is missing.
-                end_transfer(incoming)
-                raise
-            else:
-                end_transfer(incoming)
+                    raise
+                else:
+                    end_transfer(incoming)
         manifest = await asyncio.to_thread(_exec._verify_result_package, incoming, job, status)
     except (RemoteTransportError, RemoteExecutionError, OSError, ValueError) as exc:
         raise RemoteCollectionPending(str(exc)) from exc
