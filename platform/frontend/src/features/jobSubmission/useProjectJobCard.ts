@@ -15,6 +15,7 @@ import {
     type UpdateProjectJobCardRequest,
 } from '../../lib/api';
 import { isAntibodyPipelineMode } from '../../lib/antibodyModes';
+import { stripBlobRefsForResubmission } from '../../lib/blobRefs';
 import { normalizeResultPolicy, submissionExecutionPolicy } from '../../lib/executionPolicy';
 import {
     getProjectHub,
@@ -298,8 +299,8 @@ export function extractDraftLauncherName(draft: Record<string, unknown> | undefi
 }
 
 export function extractCardHydrationDraft(card: ProjectJobCard): Record<string, unknown> {
-    const editorState = unwrapEditorState(card.editor_state);
-    const submissionPayload = asRecord(card.submission_payload) ?? {};
+    const editorState = stripBlobRefsForResubmission(unwrapEditorState(card.editor_state));
+    const submissionPayload = stripBlobRefsForResubmission(asRecord(card.submission_payload) ?? {});
     const routeParams = parseRouteSearch(card.native_route);
     const routeTemplate = canonicalLauncherTemplateId(routeParams.get('template'));
     const executionTargetId = normalizeTargetId(card.execution_target_id);

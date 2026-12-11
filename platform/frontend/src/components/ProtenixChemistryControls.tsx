@@ -2,15 +2,28 @@ import { uploadFile, fetchModelById } from '../lib/api';
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { protenixEntityKey, type ProtenixComponent, type ProtenixBond, type ProtenixConstraint } from './protenixChemistry';
+import { formatBmsBlobRefSummary, isBmsBlobRef } from '../lib/blobRefs';
 
 const style = 'bg-slate-900 border border-slate-700 rounded px-2 py-1 text-sm w-full';
 type FieldSchema = { description?: string; default?: string | number; pattern?: string };
 function Field({ label, value, onChange, numeric = false, multiline = false, schema, step = 1 }: {
-    label: string; value: string | number | null | undefined; onChange: (value: string | number | undefined) => void; numeric?: boolean; multiline?: boolean; schema?: FieldSchema; step?: number | 'any';
+    label: string; value: unknown; onChange: (value: string | number | undefined) => void; numeric?: boolean; multiline?: boolean; schema?: FieldSchema; step?: number | 'any';
 }) {
+    if (isBmsBlobRef(value)) {
+        return (
+            <div className="block text-xs text-slate-300">
+                <div>{label}</div>
+                <div className="mt-1 flex items-center justify-between gap-2 rounded border border-slate-700 bg-slate-900/70 px-2 py-1 text-slate-300">
+                    <span className="truncate">{formatBmsBlobRefSummary(value)}</span>
+                    <button type="button" className="shrink-0 text-cyan-300 hover:underline" onClick={() => onChange(undefined)}>Clear</button>
+                </div>
+            </div>
+        );
+    }
+    const safeValue = typeof value === 'string' || typeof value === 'number' ? value : '';
     return <label title={schema?.description} className="block text-xs text-slate-300">{label}{multiline
-        ? <textarea aria-label={label} className={style} value={value ?? ''} onChange={e => onChange(e.target.value)} />
-        : <input aria-label={label} placeholder={schema?.default === undefined ? undefined : `Native default: ${schema.default}`} pattern={schema?.pattern} className={style} type={numeric ? 'number' : 'text'} step={numeric ? step : undefined} value={value ?? ''}
+        ? <textarea aria-label={label} className={style} value={safeValue} onChange={e => onChange(e.target.value)} />
+        : <input aria-label={label} placeholder={schema?.default === undefined ? undefined : `Native default: ${schema.default}`} pattern={schema?.pattern} className={style} type={numeric ? 'number' : 'text'} step={numeric ? step : undefined} value={safeValue}
             onChange={e => onChange(numeric ? (e.target.value === '' ? undefined : Number(e.target.value)) : e.target.value)} />}</label>;
 }
 

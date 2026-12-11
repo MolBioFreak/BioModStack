@@ -1,4 +1,5 @@
 import { ExecutionTargetPicker } from '../../components/ExecutionTargetPicker';
+import { sanitizeDisplayValue } from '../../lib/blobRefs';
 import type { JobSubmissionState } from './useJobSubmissionState';
 
 interface PreparedStructureConfirmViewProps {
@@ -27,7 +28,7 @@ export function PreparedStructureConfirmView({ state }: PreparedStructureConfirm
                 </section>
                 <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
                     <h2 className="text-sm font-semibold">Exact pinned scientific request</h2>
-                    <pre className="mt-3 max-h-[32rem] overflow-auto rounded-lg bg-slate-950 p-4 text-xs text-slate-300">{JSON.stringify(preparedStructureScheduler.params, null, 2)}</pre>
+                    <pre className="mt-3 max-h-[32rem] overflow-auto rounded-lg bg-slate-950 p-4 text-xs text-slate-300">{JSON.stringify(sanitizeDisplayValue(preparedStructureScheduler.params), null, 2)}</pre>
                 </section>
                 {submitPreparedStructure.error && (
                     <p role="alert" className="rounded-lg border border-red-500/40 bg-red-950/40 p-3 text-sm text-red-100">

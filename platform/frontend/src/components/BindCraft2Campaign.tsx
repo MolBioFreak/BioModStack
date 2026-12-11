@@ -6,6 +6,7 @@ import { ModelDocumentationLinks } from './ModelDocumentationLinks';
 import { nativeActionDefaults, type BC2ActionField, type BC2Actions } from '../lib/bindcraft2Lifecycle';
 import { submitNativeBinderRequest } from '../lib/nativeBinderAuthoring';
 import type { Job } from '../lib/api';
+import { sanitizeDisplayValue } from '../lib/blobRefs';
 import type { BC2CampaignPreview } from '../lib/bindcraft2AuthoringApi';
 import type { BC2Request, BC2Section } from './BindCraft2Settings';
 
@@ -225,9 +226,9 @@ export function BindCraft2Campaign({
                         </dl>
                         {missingAttempt && <button type="button" onClick={focusAttempt} className="mt-3 text-sm underline">Set required attempt limit</button>}
                         <details className="mt-3 text-xs"><summary>Value sources</summary>
-                            <p>Requested: explicit operator settings</p><pre className="overflow-auto whitespace-pre-wrap">{JSON.stringify(requestedSettings, null, 2)}</pre>
-                            <p>Inherited: {inheritedSettings ? 'selected native profile' : 'Inherited value unavailable'}</p><pre className="overflow-auto whitespace-pre-wrap">{JSON.stringify({ values: inheritedSettings, origins: inheritedOrigins }, null, 2)}</pre>
-                            <p>Current effective: {preview ? 'matching native preview' : 'not previewed'}</p>{preview && <pre className="overflow-auto whitespace-pre-wrap">{JSON.stringify(preview.effective_settings, null, 2)}</pre>}
+                            <p>Requested: explicit operator settings</p><pre className="overflow-auto whitespace-pre-wrap">{JSON.stringify(sanitizeDisplayValue(requestedSettings), null, 2)}</pre>
+                            <p>Inherited: {inheritedSettings ? 'selected native profile' : 'Inherited value unavailable'}</p><pre className="overflow-auto whitespace-pre-wrap">{JSON.stringify(sanitizeDisplayValue({ values: inheritedSettings, origins: inheritedOrigins }), null, 2)}</pre>
+                            <p>Current effective: {preview ? 'matching native preview' : 'not previewed'}</p>{preview && <pre className="overflow-auto whitespace-pre-wrap">{JSON.stringify(sanitizeDisplayValue(preview.effective_settings), null, 2)}</pre>}
                         </details>
                         <p className="mt-4 text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>{preview ? 'Showing the native compiler’s resolved settings.' : 'Preview resolves your choices against the native profiles.'}</p>
                     </section>
@@ -260,13 +261,13 @@ export function BindCraft2Campaign({
                 {messages.length > 0 && <ul className="list-disc space-y-1 pl-5 text-sm">{messages.map((message, index) => <li key={index}>{messageText(message)}</li>)}</ul>}
                 <details className="rounded-lg border p-3" style={inset}>
                     <summary className="cursor-pointer text-sm font-medium">Full compiled configuration</summary>
-                    <pre className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap text-xs leading-relaxed">{JSON.stringify(preview.effective_settings, null, 2)}</pre>
+                    <pre className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap text-xs leading-relaxed">{JSON.stringify(sanitizeDisplayValue(preview.effective_settings), null, 2)}</pre>
                     <p className="mt-3 text-xs" style={{ color: 'var(--text-secondary)' }}>Configuration identity: <code>{preview.preview_digest}</code></p>
                 </details>
             </section>}
             <details className="rounded-xl border px-4 py-3" style={surface}>
                 <summary className="cursor-pointer text-sm font-medium">Requested native settings</summary>
-                <pre className="mt-3 max-h-80 overflow-auto whitespace-pre-wrap text-xs leading-relaxed">{JSON.stringify(requestedSettings, null, 2)}</pre>
+                <pre className="mt-3 max-h-80 overflow-auto whitespace-pre-wrap text-xs leading-relaxed">{JSON.stringify(sanitizeDisplayValue(requestedSettings), null, 2)}</pre>
             </details>
             {library}
         </section>

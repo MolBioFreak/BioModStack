@@ -690,5 +690,27 @@ export const buildStructureViewerSummaryCards = ({
         });
     }
 
+    if (isFiniteNumber(selectedDesign.ipsae_min)) {
+        cards.push({ label: 'ipSAE (min)', value: selectedDesign.ipsae_min, decimals: 3, accentField: 'ipsae_min' });
+    }
+    if (isFiniteNumber(selectedDesign.pdockq)) {
+        cards.push({ label: 'pDockQ', value: selectedDesign.pdockq, decimals: 3, accentClass: 'text-teal-300' });
+    }
+    if (isFiniteNumber(selectedDesign.pdockq2)) {
+        cards.push({ label: 'pDockQ2', value: selectedDesign.pdockq2, decimals: 3, accentClass: 'text-teal-300' });
+    }
+    if (isFiniteNumber(selectedDesign.lis)) {
+        cards.push({ label: 'LIS', value: selectedDesign.lis, decimals: 3, accentClass: 'text-cyan-300' });
+    }
+    if (isFiniteNumber(selectedDesign.ranking_score)) {
+        cards.push({ label: 'Ranking Score', value: selectedDesign.ranking_score, decimals: 3, accentClass: 'text-indigo-300' });
+    }
+    if (isFiniteNumber(selectedDesign.buried_sasa)) {
+        cards.push({ label: 'Buried SASA', value: selectedDesign.buried_sasa, decimals: 1, suffix: ' Å²', accentClass: 'text-lime-300' });
+    }
+    if (isFiniteNumber(selectedDesign.interface_ddg)) {
+        cards.push({ label: 'Interface ΔΔG', value: selectedDesign.interface_ddg, decimals: 2, accentClass: 'text-emerald-300' });
+    }
+
     return cards;
 };

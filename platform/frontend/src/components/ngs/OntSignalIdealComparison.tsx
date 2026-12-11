@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { sanitizeDisplayValue } from '../../lib/blobRefs';
 
 import {
     cancelOntSignalIdealComparison,
@@ -419,7 +420,7 @@ export function OntSignalIdealComparison({
                 {preview ? <><dt>Reference FASTA digest</dt><dd className="break-all font-mono">{preview.reference_fasta_sha256}</dd><dt>Preview digest</dt><dd className="break-all font-mono">{preview.preview_digest}</dd></> : null}
                 {job ? <><dt>Comparison job</dt><dd className="break-all font-mono">{job.comparison_job_id} · {job.state}: {job.reason_code}</dd></> : null}
             </dl>
-            <pre className="mt-2 max-h-52 overflow-auto whitespace-pre-wrap break-all text-[11px]">{JSON.stringify({ preview, job }, null, 2)}</pre>
+            <pre className="mt-2 max-h-52 overflow-auto whitespace-pre-wrap break-all text-[11px]">{JSON.stringify(sanitizeDisplayValue({ preview, job }), null, 2)}</pre>
         </details>
     </section>;
 }

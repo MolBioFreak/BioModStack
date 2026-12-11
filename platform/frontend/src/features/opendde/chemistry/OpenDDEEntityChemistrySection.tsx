@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { FileBrowser } from '../../../components/FileBrowser';
 import { uploadFile } from '../../../lib/api';
+import { formatBmsBlobRefSummary, isBmsBlobRef } from '../../../lib/blobRefs';
 import {
     openddeEntityKey,
     type OpenDDEBond,
@@ -197,12 +198,24 @@ export function OpenDDEEntityChemistrySection({
                                         <div key={field} className="space-y-1">
                                             <label className={labelClass}>
                                                 {field === 'templatesPath' ? 'templatesPath (.hhr / .a3m)' : field}
-                                                {field === 'pairedMsa' || field === 'unpairedMsa' ? (
+                                                {isBmsBlobRef(component[field]) ? (
+                                                    <div className="flex items-center justify-between gap-2 rounded border border-slate-700 bg-slate-900/70 px-2 py-1 text-xs text-slate-300">
+                                                        <span className="truncate">{formatBmsBlobRefSummary(component[field])}</span>
+                                                        <button
+                                                            type="button"
+                                                            className="shrink-0 text-cyan-300 hover:underline"
+                                                            disabled={disabled}
+                                                            onClick={() => change({ [field]: undefined })}
+                                                        >
+                                                            Clear
+                                                        </button>
+                                                    </div>
+                                                ) : field === 'pairedMsa' || field === 'unpairedMsa' ? (
                                                     <textarea
                                                         aria-label={`OpenDDE entity ${entity + 1} ${field}`}
                                                         rows={2}
                                                         className={`${inputClass} font-mono`}
-                                                        value={component[field] ?? ''}
+                                                        value={typeof component[field] === 'string' ? component[field] : ''}
                                                         disabled={disabled}
                                                         onChange={(e) => change({ [field]: e.target.value })}
                                                     />
@@ -211,7 +224,7 @@ export function OpenDDEEntityChemistrySection({
                                                         <input
                                                             aria-label={`OpenDDE entity ${entity + 1} ${field}`}
                                                             className={inputClass}
-                                                            value={component[field] ?? ''}
+                                                            value={typeof component[field] === 'string' ? component[field] : ''}
                                                             disabled={disabled}
                                                             onChange={(e) => change({ [field]: e.target.value || undefined })}
                                                         />

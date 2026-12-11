@@ -1,7 +1,7 @@
 import { parseNativeResults } from '../scientificAnalytics';
 import { api, uploadFile } from './http';
 import { submitPreparedJobAction } from './jobs';
-import type { BackboneSummary, Design, DesignFilters, DesignListResponse } from './typesDesigns';
+import type { BackboneSummary, Design, DesignFilters, DesignListResponse, DesignNormalizedMetricsResponse, JobNormalizedMetricsResponse } from './typesDesigns';
 import type { Job, NativeGenerationSettingsInventory } from './typesJobs';
 import type { JobStructureSourceItemsResponse, JobStructureSourcesResponse, ProteinLocalRedesignResultSurface, StructureMaterialization, StructureSourceSelection } from './typesProteins';
 
@@ -308,6 +308,18 @@ export interface ResidueMetrics {
 
 export const fetchDesignResidueMetrics = (designId: string, document?: DesignDocumentSelection, signal?: AbortSignal) =>
     api.get<ResidueMetrics>(`/api/designs/${designId}/residue-metrics`, { params: document, signal });
+
+export const fetchDesignNormalizedMetrics = (designId: string, namespace?: string, signal?: AbortSignal) =>
+    api.get<DesignNormalizedMetricsResponse>(`/api/designs/${encodeURIComponent(designId)}/metrics`, {
+        params: namespace ? { namespace } : undefined,
+        signal,
+    });
+
+export const fetchJobNormalizedMetrics = (jobId: string, namespace?: string, signal?: AbortSignal) =>
+    api.get<JobNormalizedMetricsResponse>(`/api/designs/by-job/${encodeURIComponent(jobId)}/metrics`, {
+        params: namespace ? { namespace } : undefined,
+        signal,
+    });
 
 export interface ChainMetric {
     type: 'protein' | 'dna' | 'rna' | 'ligand' | 'unknown';

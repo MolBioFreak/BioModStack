@@ -38,9 +38,11 @@ export interface Design {
     disorder: number | null;
     num_recycles: number | null;
     has_clash: boolean | null;
-    chains_ptm: Record<string, number> | number[] | null;
-    pair_chains_iptm: Record<string, Record<string, number>> | number[][] | null;
+    chains_ptm: Record<string, number | null> | Array<number | null> | null;
+    pair_chains_iptm: Record<string, Record<string, number | null> | null> | Array<Array<number | null> | null> | null;
+    residue_plddt?: number[] | null;
     confidence_metrics: Record<string, unknown> | null;
+    normalized_metrics?: Record<string, Record<string, unknown>> | null;
     metric_provenance?: Record<string, unknown> | null;
     metric_completeness?: {
         overall_status?: string;
@@ -49,6 +51,18 @@ export interface Design {
         [key: string]: unknown;
     } | null;
     ipsae: number | null;
+    ipsae_min?: number | null;
+    ipsae_binder_to_target?: number | null;
+    ipsae_target_to_binder?: number | null;
+    ipsae_d0chn?: number | null;
+    ipsae_d0dom?: number | null;
+    ipsae_chain_pair?: string | null;
+    pdockq?: number | null;
+    pdockq2?: number | null;
+    lis?: number | null;
+    ranking_score?: number | null;
+    buried_sasa?: number | null;
+    interface_ddg?: number | null;
     // Backbone grouping & epitope analysis
     backbone_id: number | null;
     epitope_contact_count: number | null;
@@ -318,6 +332,13 @@ export type DesignSortField =
     | 'binder_probability'
     | 'fampnn_psce'
     | 'ipsae'
+    | 'ipsae_min'
+    | 'pdockq'
+    | 'pdockq2'
+    | 'lis'
+    | 'ranking_score'
+    | 'buried_sasa'
+    | 'interface_ddg'
     | 'rfa_hotspot_covered_count'
     | 'rfa_hotspot_min_distance'
     | 'rfa_hotspot_avg_min_distance'
@@ -344,6 +365,21 @@ export type DesignSortField =
     | 'fr2_contacts'
     | 'binding_tier'
     | 'is_favorite';
+
+export interface DesignNormalizedMetricsResponse {
+    design_id: string;
+    job_id: string;
+    core_scalars: Record<string, number | boolean | null>;
+    namespaces: string[];
+    metrics: Record<string, Record<string, unknown>>;
+}
+
+export interface JobNormalizedMetricsResponse {
+    job_id: string;
+    model_id: string;
+    namespaces: string[];
+    metrics: Record<string, Record<string, Record<string, unknown>>>;
+}
 
 export interface BackboneSummary {
     job_id: string;

@@ -1,4 +1,5 @@
 import { identifyProtenixComponent, protenixEntityKey, transportProtenixComponent } from '../../../components/protenixChemistry';
+import { blobRefToRelPath, safeInlineMsaString } from '../../../lib/blobRefs';
 import {
     DEFAULT_OPENDDE_SETTINGS,
     OPENDDE_DTYPES,
@@ -305,10 +306,10 @@ export function toOpenDDESequenceEntries(components: OpenDDEComponent[]): Array<
                     count,
                     id,
                     ...(modifications.length > 0 ? { modifications } : {}),
-                    ...(component.pairedMsa !== undefined ? { pairedMsa: component.pairedMsa } : {}),
-                    ...(component.unpairedMsa !== undefined ? { unpairedMsa: component.unpairedMsa } : {}),
-                    ...(component.pairedMsaPath ? { pairedMsaPath: component.pairedMsaPath } : {}),
-                    ...(component.unpairedMsaPath ? { unpairedMsaPath: component.unpairedMsaPath } : {}),
+                    ...(safeInlineMsaString(component.pairedMsa) !== undefined ? { pairedMsa: safeInlineMsaString(component.pairedMsa) } : {}),
+                    ...(safeInlineMsaString(component.unpairedMsa) !== undefined ? { unpairedMsa: safeInlineMsaString(component.unpairedMsa) } : {}),
+                    ...((component.pairedMsaPath || blobRefToRelPath(component.pairedMsa)) ? { pairedMsaPath: component.pairedMsaPath || blobRefToRelPath(component.pairedMsa) } : {}),
+                    ...((component.unpairedMsaPath || blobRefToRelPath(component.unpairedMsa)) ? { unpairedMsaPath: component.unpairedMsaPath || blobRefToRelPath(component.unpairedMsa) } : {}),
                     ...(component.templatesPath ? { templatesPath: component.templatesPath } : {}),
                     ...(component.msa?.precomputed_msa_dir ? { msa: component.msa } : {}),
                 },
@@ -337,8 +338,8 @@ export function toOpenDDESequenceEntries(components: OpenDDEComponent[]): Array<
                     count,
                     id,
                     ...(modifications.length > 0 ? { modifications } : {}),
-                    ...(component.unpairedMsa !== undefined ? { unpairedMsa: component.unpairedMsa } : {}),
-                    ...(component.unpairedMsaPath ? { unpairedMsaPath: component.unpairedMsaPath } : {}),
+                    ...(safeInlineMsaString(component.unpairedMsa) !== undefined ? { unpairedMsa: safeInlineMsaString(component.unpairedMsa) } : {}),
+                    ...((component.unpairedMsaPath || blobRefToRelPath(component.unpairedMsa)) ? { unpairedMsaPath: component.unpairedMsaPath || blobRefToRelPath(component.unpairedMsa) } : {}),
                 },
             };
         }

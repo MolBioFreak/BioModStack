@@ -1,5 +1,6 @@
 import { fetchJobById, materializeExactStructure, type StructureSourceSelection, type StructureMaterialization } from './api';
 import { mountedApplicationBase } from './sourceResultReturn';
+import { stripBlobRefsForResubmission } from './blobRefs';
 
 
 export type ContinuationRecipe = NonNullable<StructureMaterialization['native_recipe']>;
@@ -128,7 +129,7 @@ export async function repeatDeNovoSettings(jobId: string): Promise<string> {
         source_job_id: job.id, source_structure: job.source_structure,
         execution_target_id: job.execution_target_id ?? null,
         execution_policy: job.execution_policy ?? { remote_result_policy: 'manual' },
-        params: structuredClone(job.params ?? {}), binder_round: job.binder_round,
+        params: stripBlobRefsForResubmission(structuredClone(job.params ?? {})), binder_round: job.binder_round,
         sequence_design: job.sequence_design, pinned_gpu: job.pinned_gpu ?? null,
     };
     localStorage.setItem('clonedJobData', JSON.stringify(clone));

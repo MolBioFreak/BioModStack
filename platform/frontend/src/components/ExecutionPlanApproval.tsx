@@ -15,6 +15,7 @@ import {
     TableRow,
 } from './ui';
 import { formatExecutionTargetPoolLabel, type Job } from '../lib/api';
+import { formatBmsBlobRefSummary, isBmsBlobRef } from '../lib/blobRefs';
 
 export interface ExecutionPlanPreview {
     schema: 'bms.job.execution-preview.v1';
@@ -46,6 +47,9 @@ export interface ExecutionPlanPreview {
 }
 
 const settingsRows = (value: unknown, prefix = ''): Array<[string, string]> => {
+    if (isBmsBlobRef(value)) {
+        return [[prefix, formatBmsBlobRefSummary(value)]];
+    }
     if (value !== null && typeof value === 'object') {
         const entries = Object.entries(value);
         if (!entries.length) return [[prefix, Array.isArray(value) ? '(empty list)' : '(empty object)']];
@@ -56,31 +60,36 @@ const settingsRows = (value: unknown, prefix = ''): Array<[string, string]> => {
 
 function ExecutionPlanDetails({ preview }: { preview: ExecutionPlanPreview }) {
     const [showAll, setShowAll] = useState(false);
-    const requested = new Map(settingsRows(preview.plan.requested_json));
-    const effective = new Map(settingsRows(preview.plan.effective_json));
+    const staticComponents = preview.plan?.metadata?.static_components ?? [];
+    const dynamicTemplates = preview.plan?.metadata?.dynamic_templates ?? [];
+    const externalServices = preview.plan?.metadata?.external_services ?? [];
+    const deferredPreparation = preview.deferred_preparation ?? [];
+    const blockers = preview.blockers ?? [];
+    const requested = new Map(settingsRows(preview.plan?.requested_json ?? {}));
+    const effective = new Map(settingsRows(preview.plan?.effective_json ?? {}));
     const keys = [...new Set([...requested.keys(), ...effective.keys()])].sort();
     const changed = keys.filter((key) => requested.get(key) !== effective.get(key));
     return (
         <section className='space-y-2.5 text-xs text-content-primary'>
             <p>
-                <strong>{preview.request.model_id} / {preview.request.mode}</strong> → {formatExecutionTargetPoolLabel(preview.request.execution_target_id) ?? preview.request.execution_target_id}
+                <strong>{preview.request.model_id} / {preview.request.mode}</strong> → {formatExecutionTargetPoolLabel(preview.request.execution_target_id) ?? preview.request.execution_target_id ?? 'Local'}
             </p>
             <p>
-                Selected components: {[...preview.plan.metadata.static_components, ...preview.plan.metadata.dynamic_templates]
+                Selected components: {[...staticComponents, ...dynamicTemplates]
                     .map((row) => row.component_key)
                     .join(', ')}
             </p>
-            {preview.plan.metadata.external_services.map((service) => (
+            {externalServices.map((service) => (
                 <p key={service.logical_id}>
                     {service.logical_id}: {service.provider ?? 'No provider'} ({service.state})
                 </p>
             ))}
-            {preview.deferred_preparation.length > 0 && (
+            {deferredPreparation.length > 0 && (
                 <p>
-                    Input preparation remains required before execution: {preview.deferred_preparation.join(', ')}. This preview does not contact an MSA provider.
+                    Input preparation remains required before execution: {deferredPreparation.join(', ')}. This preview does not contact an MSA provider.
                 </p>
             )}
-            {!preview.admissible && preview.blockers.length === 0 && (
+            {!preview.admissible && blockers.length === 0 && (
                 <p role='alert' className='rounded-md border border-error/40 bg-error/10 px-2.5 py-1.5 text-error'>
                     The selected execution plan is incomplete and cannot be submitted.
                 </p>
@@ -121,7 +130,7 @@ function ExecutionPlanDetails({ preview }: { preview: ExecutionPlanPreview }) {
                     </details>
                 </section>
             ))}
-            {preview.blockers.map((blocker, index) => (
+            {blockers.map((blocker, index) => (
                 <p role='alert' key={index} className='rounded-md border border-error/40 bg-error/10 px-2.5 py-1.5 text-error'>
                     {blocker.reason}
                 </p>

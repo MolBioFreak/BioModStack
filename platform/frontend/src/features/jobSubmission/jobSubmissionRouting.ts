@@ -2,6 +2,7 @@ import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import { EXECUTION_TARGET_STORAGE_KEY } from '../../lib/api';
 import { isAntibodyPipelineMode } from '../../lib/antibodyModes';
 import { hydrateBinderRound } from '../../lib/binderRound';
+import { stripBlobRefsForResubmission } from '../../lib/blobRefs';
 import type { BC2ShellSourceHandoff } from '../../lib/binderShell';
 import { deNovoEditorState } from '../../lib/deNovoAuthoring';
 import { type initialExecutionPolicy, normalizeResultPolicy, setDraftExecutionPolicy } from '../../lib/executionPolicy';
@@ -67,7 +68,8 @@ export const applyClonedJobDataAction = (
         sessionStorage.removeItem(EXECUTION_TARGET_STORAGE_KEY);
     }
     window.dispatchEvent(new Event('bms:execution-target-change'));
-    data.params = fampnnUserParams(data.params || {});
+    delete data.execution_plan_approval;
+    data.params = stripBlobRefsForResubmission(fampnnUserParams(data.params || {}));
     if (['bindcraft2', 'boltzgen', 'ppiflow', 'antibody_denovo', 'template_antibody_denovo'].includes(data.model_id)
         || (data.model_id === 'opendde' && data.mode === 'design_backbone')) {
         data.params.binder_round = data.binder_round ?? null;

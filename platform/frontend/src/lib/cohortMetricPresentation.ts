@@ -27,15 +27,58 @@ export function describeCohortMetric(key: string, keys: string[] = []) {
     const p = splitCohortMetric(key);
     const name = p.measurement.toLowerCase();
     const objective = ['trajectory', 'trace'].includes(p.kind) && objectives[name] || (name.endsWith('_loss') ? `${metricLabel(p.measurement.slice(0, -5))} loss objective` : '');
-    const shortLabel = objective || ({ iptm: 'Interface confidence (iPTM)', ptm: 'Overall structure confidence (pTM)', seq_length: 'Sequence length', duration_seconds: 'Duration' }[name] ?? metricLabel(p.measurement));
-    const group = objective ? 'Optimization objectives' : ['iptm', 'ptm', 'plddt'].includes(name) ? 'Confidence' : ['seq_length', 'duration_seconds', 'rank'].includes(name) ? 'Record properties' : 'Other measurements';
+    const shortLabel = objective || ({
+        iptm: 'Interface confidence (iPTM)',
+        ptm: 'Overall structure confidence (pTM)',
+        ipsae: 'Interface scoring accuracy (ipSAE)',
+        ipsae_min: 'Symmetric min ipSAE',
+        pdockq: 'Predicted DockQ (pDockQ)',
+        pdockq2: 'Predicted DockQ2 (pDockQ2)',
+        lis: 'Local Interaction Score (LIS)',
+        ranking_score: 'Ranking score',
+        buried_sasa: 'Buried SASA (Å²)',
+        interface_ddg: 'Interface ΔΔG',
+        seq_length: 'Sequence length',
+        duration_seconds: 'Duration',
+    }[name] ?? metricLabel(p.measurement));
+    const group = objective
+        ? 'Optimization objectives'
+        : ['iptm', 'ptm', 'plddt', 'ranking_score'].includes(name)
+            ? 'Confidence'
+            : ['ipsae', 'ipsae_min', 'pdockq', 'pdockq2', 'lis', 'buried_sasa', 'interface_ddg'].includes(name)
+                ? 'Interface quality'
+                : ['seq_length', 'duration_seconds', 'rank'].includes(name)
+                    ? 'Record properties'
+                    : 'Other measurements';
     // Keep target identity whenever present: charts may compare different targets.
     const multipleTargets = new Set(keys.map(other => splitCohortMetric(other).target).filter(Boolean)).size > 1;
     const context = [p.target && (!keys.length || multipleTargets) ? metricLabel(p.target) : ''].filter(Boolean);
     const collisions = keys.filter(other => other !== key && splitCohortMetric(other).measurement !== p.measurement && metricLabel(splitCohortMetric(other).measurement) === shortLabel);
     const metric = name === 'iptm' ? 'iPTM' : name === 'ptm' ? 'pTM' : shortLabel;
     const label = `${p.phase ? `${cohortPhaseLabel(p.phase)} ${metric} (${p.reading === 'last recorded' ? 'last update' : 'peak'})` : shortLabel}${collisions.length ? ` (${p.measurement})` : ''}${context.length ? ` · ${context.join(' / ')}` : ''}`;
-    const meaning = objective ? 'An optimization objective term, not a physical count or distance.' : name === 'iptm' ? 'The model’s confidence in the interface between interacting chains.' : name === 'ptm' ? 'The model’s confidence in the overall structure.' : name === 'seq_length' ? 'The number of amino acids in the sequence.' : name === 'duration_seconds' ? 'Time spent on the attempt, in seconds.' : 'A recorded model measurement.';
+    const meaning = objective
+        ? 'An optimization objective term, not a physical count or distance.'
+        : name === 'iptm'
+            ? 'The model’s confidence in the interface between interacting chains.'
+            : name === 'ptm'
+                ? 'The model’s confidence in the overall structure.'
+                : name === 'ipsae' || name === 'ipsae_min'
+                    ? 'PAE-derived interface predicted Structural Alignment Error score (higher is better).'
+                    : name === 'pdockq' || name === 'pdockq2'
+                        ? 'Predicted DockQ interface quality score combining interface confidence and contacts (higher is better).'
+                        : name === 'lis'
+                            ? 'Local Interaction Score measuring confident inter-chain contacts from PAE (higher is better).'
+                            : name === 'ranking_score'
+                                ? 'Model-reported overall ranking score for selecting top candidates (higher is better).'
+                                : name === 'buried_sasa'
+                                    ? 'Solvent-accessible surface area buried upon complex formation, in Å².'
+                                    : name === 'interface_ddg'
+                                        ? 'Predicted interface binding free-energy change (more negative indicates stronger binding).'
+                                        : name === 'seq_length'
+                                            ? 'The number of amino acids in the sequence.'
+                                            : name === 'duration_seconds'
+                                                ? 'Time spent on the attempt, in seconds.'
+                                                : 'A recorded model measurement.';
     const reading = p.reading === 'peak recorded' ? ` Highest recorded value during ${cohortPhaseLabel(p.phase).toLowerCase()}, not necessarily the best result.` : p.reading ? ` Last recorded value during ${cohortPhaseLabel(p.phase).toLowerCase()}; not the final acceptance prediction.` : '';
     return { label, shortLabel, description: `${meaning}${reading}`, group, nativeKey: key };
 }

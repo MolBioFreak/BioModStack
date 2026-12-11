@@ -13,11 +13,23 @@ export function ResultsTableHeader() {
         displayedSortField,
         displayedSortDir,
         predictionColumns,
+        tableDesigns,
         visibleDesignIds,
         visibleSelectionRef,
         allVisibleSelected,
         someVisibleSelected,
     } = useResultsView();
+    const hasUniversalMetric = (key: 'ipsae_min' | 'pdockq' | 'pdockq2' | 'lis' | 'ranking_score' | 'buried_sasa' | 'interface_ddg') =>
+        tableDesigns.some((design) => typeof design[key] === 'number' && Number.isFinite(design[key] as number));
+    const universalMetricColumns = [
+        ...(hasUniversalMetric('ipsae_min') ? [{ key: 'ipsae_min', label: 'ipSAE Min' }] : []),
+        ...(hasUniversalMetric('pdockq') ? [{ key: 'pdockq', label: 'pDockQ' }] : []),
+        ...(hasUniversalMetric('pdockq2') ? [{ key: 'pdockq2', label: 'pDockQ2' }] : []),
+        ...(hasUniversalMetric('lis') ? [{ key: 'lis', label: 'LIS' }] : []),
+        ...(hasUniversalMetric('ranking_score') ? [{ key: 'ranking_score', label: 'Rank Score' }] : []),
+        ...(hasUniversalMetric('buried_sasa') ? [{ key: 'buried_sasa', label: 'Buried SASA' }] : []),
+        ...(hasUniversalMetric('interface_ddg') ? [{ key: 'interface_ddg', label: 'Iface ΔΔG' }] : []),
+    ];
     return (
             <thead>
                 <tr className="border-b border-slate-700">
@@ -58,6 +70,7 @@ export function ResultsTableHeader() {
                         ...(tableReviewCapabilities.interface ? [
                             { key: 'ipsae', label: 'ipSAE' },
                         ] : []),
+                        ...universalMetricColumns,
                         { key: 'plddt_overall', label: isPostRFantibodyReview ? 'RF pLDDT Glob' : 'pLDDT' },
                         ...(isPostRFantibodyReview ? [
                             { key: 'rfa_plddt_selected', label: 'RF pLDDT Sel' },

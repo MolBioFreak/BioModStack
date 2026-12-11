@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { mountedApplicationBase } from '../../lib/sourceResultReturn';
+import { sanitizeDisplayValue } from '../../lib/blobRefs';
 import { InlineStatsToolkitEmbed } from '../InlineStatsToolkitEmbed';
 import { fetchJobAnalysis, triggerJobAnalysis } from '../../lib/api';
 import { parseWorkflowResultViewState, updateWorkflowResultViewSearch } from '../frustratometer/frustratometerResultSurface';
@@ -123,7 +124,7 @@ const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
 const pct = (value: unknown): string => typeof value === 'number' && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : '—';
 const scalar = (value: unknown): string => value == null ? '—' : typeof value === 'number' && Number.isFinite(value) ? value.toFixed(5).replace(/0+$/, '').replace(/\.$/, '') : String(value);
 const shortHash = (value: unknown): string => typeof value === 'string' && value.length > 20 ? `${value.slice(0, 16)}…${value.slice(-8)}` : String(value ?? '—');
-const json = (value: unknown) => <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-5 text-slate-400">{JSON.stringify(value, null, 2)}</pre>;
+const json = (value: unknown) => <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-950 p-3 font-mono text-[11px] leading-5 text-slate-400">{JSON.stringify(sanitizeDisplayValue(value), null, 2)}</pre>;
 const EMPTY_METRIC_LAYERS: readonly MetricLayer[] = [];
 const EMPTY_OVERLAY_STRUCTURES: { id: string; structureUrl: string; format: 'cif'; label: string }[] = [];
 

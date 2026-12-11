@@ -99,14 +99,15 @@ export type ScientificNativeMetric = { status: 'unavailable'; reason: string } |
     status: 'ok'; reason: null; metric: 'residue_plddt' | 'atom_plddt' | 'token_plddt' | 'chain_metrics';
     document: StructureDocumentRef; artifactSha256: string; residues: AtomRef[];
     confidenceSource?: { producerVersion: string; scope: 'collapsed_residue'; storedUnits: 'percent' };
-    values: number[]; chains: { providerIndex: string; chainId: string; residues: AtomRef[]; ptm: number }[];
-    pairChainsIptm: Record<string, Record<string, number>>;
+    values: number[]; chains: { providerIndex: string; chainId: string; residues: AtomRef[]; ptm: number | null }[];
+    pairChainsIptm: Record<string, Record<string, number | null>>;
 };
 const nativeBaseKeys = ['schema_name','schema_version','contract_revision','design_id','design_name','metric','status','reason','document','artifact_sha256','producer_binding','axis','native_positions'];
 const fraction = (v: unknown): number => {
     if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1) throw Error('invalid native fraction');
     return v;
 };
+const nullableFraction = (v: unknown): number | null => (v === null ? null : fraction(v));
 /** Native arrays remain native fractions. Only a labeled display may use percent. */
 export function parseScientificNativeMetric(raw: unknown, expected: StructureDocumentRef | null | undefined, metric: 'residue_plddt' | 'chain_metrics', selectedCandidateId = expected?.candidateId, nativeSource?: { job_id: string; artifact_id: string }): ScientificNativeMetric {
     try {
@@ -167,9 +168,9 @@ export function parseScientificNativeMetric(raw: unknown, expected: StructureDoc
         });
         if(residues.some(r=>!names.has((r.authAsymId??r.labelAsymId)!)))throw Error('incomplete chain map');
         const keys=[...ids],ptm=exact(p.chains_ptm,keys),pairs=exact(p.pair_chains_iptm,keys);
-        const pairChainsIptm:Record<string,Record<string,number>>={};
-        for(const id of keys){const row=exact(pairs[id],keys);pairChainsIptm[id]=Object.fromEntries(keys.map(k=>[k,fraction(row[k])]));}
-        return {...base,values:[],chains:maps.map(c=>({...c,ptm:fraction(ptm[c.providerIndex])})),pairChainsIptm};
+        const pairChainsIptm:Record<string,Record<string,number|null>>={};
+        for(const id of keys){const row=exact(pairs[id],keys);pairChainsIptm[id]=Object.fromEntries(keys.map(k=>[k,nullableFraction(row[k])]));}
+        return {...base,values:[],chains:maps.map(c=>({...c,ptm:nullableFraction(ptm[c.providerIndex])})),pairChainsIptm};
     } catch(error) {return {status:'unavailable',reason:`Native metric identity unavailable: ${error instanceof Error?error.message:'invalid payload'}`};}
 }
 

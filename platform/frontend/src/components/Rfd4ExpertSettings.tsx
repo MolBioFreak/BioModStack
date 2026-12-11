@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import { api } from '../lib/api';
+import { sanitizeDisplayValue } from '../lib/blobRefs';
 import { BioXpSchemaInput } from './BioXpSchemaInput';
 import { NativeSettingsDisclosure } from './NativeSettingsDisclosure';
 import type { BioXpOperatorJsonSchema as Schema } from '../lib/bioxpClient';
@@ -89,11 +90,11 @@ export function NativeProfileSnapshot({ model, mode, request, discovery, generat
         <p className="break-all">{String(data.authority ?? 'Native snapshot authority unavailable')}. Source: {String(data.reviewed_source_revision ?? data.source_revision ?? 'not reported')}. Image: {String(data.runtime_image_sha256 ?? 'not reported')}.</p>
         <p>{String(data.scope ?? 'Profile reference only; not the combined effective configuration.')}</p>
         {groups.length > 1 && <p role="status">These are independent single-group snapshots, not the combined effective request. Native preparation resolves the combination.</p>}
-        {snapshots.map(([label, value]) => <section key={String(label)}><h4>{String(label)}</h4><pre className="whitespace-pre-wrap break-all max-h-96 overflow-auto" aria-label={`Native snapshot ${label}`}>{value === undefined ? 'Snapshot not reported for this selection.' : JSON.stringify(value, null, 2)}</pre></section>)}
+        {snapshots.map(([label, value]) => <section key={String(label)}><h4>{String(label)}</h4><pre className="whitespace-pre-wrap break-all max-h-96 overflow-auto" aria-label={`Native snapshot ${label}`}>{value === undefined ? 'Snapshot not reported for this selection.' : JSON.stringify(sanitizeDisplayValue(value), null, 2)}</pre></section>)}
         {model === 'rfd4_proteina' && <section><button type="button" disabled={busy} onClick={() => void inspect()} className="rounded border px-3 py-2">{busy ? 'Reading native composition…' : 'Read selected effective configuration'}</button>
             <p>Reads configuration only. Does not run a model.</p>
             {readback && (readback.identity !== identity || readback.generation !== generation) && <p role="status">Request changed since readback. Read again for current effective values.</p>}
-            {readback?.identity === identity && readback.generation === generation && (readback.error ? <p role="status">Native readback unavailable: {readback.error}. Requested values are unchanged.</p> : <><p className="break-all">Selected runtime: {String(readback.result?.runtime_image ?? 'not reported')}</p><pre aria-label="Selected native effective configuration" className="whitespace-pre-wrap break-all max-h-96 overflow-auto">{JSON.stringify(readback.result?.effective_config, null, 2)}</pre></>)}
+            {readback?.identity === identity && readback.generation === generation && (readback.error ? <p role="status">Native readback unavailable: {readback.error}. Requested values are unchanged.</p> : <><p className="break-all">Selected runtime: {String(readback.result?.runtime_image ?? 'not reported')}</p><pre aria-label="Selected native effective configuration" className="whitespace-pre-wrap break-all max-h-96 overflow-auto">{JSON.stringify(sanitizeDisplayValue(readback.result?.effective_config), null, 2)}</pre></>)}
         </section>}
         <p>Requested overrides</p>
         <pre className="whitespace-pre-wrap break-all max-h-64 overflow-auto" aria-label="Snapshot requested overrides">{JSON.stringify(request, null, 2)}</pre>

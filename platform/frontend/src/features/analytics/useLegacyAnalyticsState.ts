@@ -158,10 +158,17 @@ export function useLegacyAnalyticsState({
             normalizedKey === 'ligand_iptm' ||
             normalizedKey === 'pair_chains_iptm' ||
             normalizedKey === 'ipsae' ||
+            normalizedKey === 'ipsae_min' ||
             normalizedKey === 'ipsae_binder_to_target' ||
             normalizedKey === 'ipsae_target_to_binder' ||
             normalizedKey === 'ipsae_d0chn' ||
-            normalizedKey === 'ipsae_d0dom';
+            normalizedKey === 'ipsae_d0dom' ||
+            normalizedKey === 'pdockq' ||
+            normalizedKey === 'pdockq2' ||
+            normalizedKey === 'lis' ||
+            normalizedKey === 'ranking_score' ||
+            normalizedKey === 'buried_sasa' ||
+            normalizedKey === 'interface_ddg';
         if (
             !isNativeInterchainMetric
             && /(binder|interface|interaction|iptm|ipsae|affinity|epitope|target_(contact|distance)|hotspot)/.test(normalizedKey)
@@ -187,6 +194,14 @@ export function useLegacyAnalyticsState({
         const direct = (design as unknown as Record<string, unknown>)[key];
         if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
         if (typeof direct === 'boolean') return direct ? 1 : 0;
+
+        if (design.normalized_metrics && typeof design.normalized_metrics === 'object') {
+            for (const nsMetrics of Object.values(design.normalized_metrics)) {
+                if (!nsMetrics || typeof nsMetrics !== 'object') continue;
+                const candidate = (nsMetrics as Record<string, unknown>)[key];
+                if (typeof candidate === 'number' && Number.isFinite(candidate)) return candidate;
+            }
+        }
 
         const flattened = plotlyMetricsByDesign.get(design.id)?.[key];
         if (typeof flattened === 'number' && Number.isFinite(flattened)) return flattened;

@@ -1,4 +1,5 @@
 import { isGenericChainPlaceholder, MAX_CHAIN_LABEL_LENGTH } from '../../lib/api/proteinChainLabels';
+import { stripBlobRefsForResubmission } from '../../lib/blobRefs';
 import type { ModelDocumentationTopic } from '../../components/ModelDocumentationLinks';
 import type { ChainDisplayNameItem } from './types';
 import { hydrateEsmfold2Document, withoutEsmfold2Annotations } from '../../components/Esmfold2ChemistryControls';
@@ -62,7 +63,7 @@ export const resolveInitialPrimaryProteinComponent = (initialValues?: Record<str
 };
 
 export const hydrateMdPredictionComposition = (saved?: Record<string, UntypedApiValue>) => {
-    const hydrated = hydrateEsmfold2Document(structuredClone(saved));
+    const hydrated = hydrateEsmfold2Document(stripBlobRefsForResubmission(structuredClone(saved)));
     if (typeof saved?.md_exact_sequence === 'string') {
         // Use the existing composition owner's selected primary component, not
         // a backbone or a fabricated binder target. Preserve all other members.
@@ -138,10 +139,11 @@ export const extractInitialMutagenesisVariants = (raw: unknown): VariantSequence
 };
 
 export const toInitialRosterComponent = (component: ProtenixComponent, stripEsmAnnotations: boolean): ProtenixComponent => {
+    const sanitized = stripBlobRefsForResubmission(component);
     // Native ordered ID lists use the existing counted-roster representation.
-    const roster = Array.isArray(component.id)
-        ? { ...component, id: component.id[0], copy_ids: [...component.id] }
-        : component;
+    const roster = Array.isArray(sanitized.id)
+        ? { ...sanitized, id: sanitized.id[0], copy_ids: [...sanitized.id] }
+        : sanitized;
     return stripEsmAnnotations ? withoutEsmfold2Annotations(roster) : roster;
 };
 

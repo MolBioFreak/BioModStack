@@ -174,24 +174,25 @@ interface ResidueChartProps {
 }
 
 export function ResidueLineChart({ residueNumbers, plddt, designName, height = 350 }: ResidueChartProps) {
-    // Transform to Recharts format
-    const chartData = residueNumbers.map((res, i) => ({
-        residue: res,
-        plddt: plddt[i],
-    }));
+    // Transform to Recharts format, guarding against empty or non-finite values
+    const finitePlddt = plddt.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    const chartData = residueNumbers.flatMap((res, i) => {
+        const value = plddt[i];
+        return typeof value === 'number' && Number.isFinite(value) ? [{ residue: res, plddt: value }] : [];
+    });
 
     // Calculate stats
-    const avg = plddt.reduce((a, b) => a + b, 0) / plddt.length;
-    const min = Math.min(...plddt);
-    const max = Math.max(...plddt);
+    const avg = finitePlddt.length > 0 ? finitePlddt.reduce((a, b) => a + b, 0) / finitePlddt.length : null;
+    const min = finitePlddt.length > 0 ? Math.min(...finitePlddt) : null;
+    const max = finitePlddt.length > 0 ? Math.max(...finitePlddt) : null;
 
     // Count confidence regions
-    const highCount = plddt.filter(v => v >= 80).length;
-    const medCount = plddt.filter(v => v >= 60 && v < 80).length;
-    const lowCount = plddt.filter(v => v < 60).length;
+    const highCount = finitePlddt.filter(v => v >= 80).length;
+    const medCount = finitePlddt.filter(v => v >= 60 && v < 80).length;
+    const lowCount = finitePlddt.filter(v => v < 60).length;
 
     // Calculate tick interval for cleaner x-axis (every ~50 residues, or at least 10 ticks)
-    const tickInterval = Math.max(1, Math.floor(plddt.length / 10));
+    const tickInterval = Math.max(1, Math.floor(chartData.length / 10));
 
     return (
         <div className="bg-gradient-to-br from-slate-800/80 to-slate-900/90 p-6 rounded-2xl border border-slate-700/60 backdrop-blur-xl shadow-2xl">
@@ -365,20 +366,20 @@ export function ResidueLineChart({ residueNumbers, plddt, designName, height = 3
             <div className="flex items-center justify-between mt-5 pt-5 border-t border-slate-700/50">
                 <div className="flex items-center gap-4">
                     <div className="bg-blue-500/10 border border-blue-500/30 rounded-xl px-4 py-2 text-center">
-                        <div className="text-xl font-bold text-blue-400">{avg.toFixed(1)}</div>
+                        <div className="text-xl font-bold text-blue-400">{avg != null ? avg.toFixed(1) : '—'}</div>
                         <div className="text-[10px] text-blue-400/70 uppercase tracking-wider font-medium">Average</div>
                     </div>
                     <div className="bg-slate-700/30 border border-slate-600/30 rounded-xl px-4 py-2 text-center">
-                        <div className="text-xl font-bold text-slate-300">{min.toFixed(1)}</div>
+                        <div className="text-xl font-bold text-slate-300">{min != null ? min.toFixed(1) : '—'}</div>
                         <div className="text-[10px] text-slate-500 uppercase tracking-wider font-medium">Minimum</div>
                     </div>
                     <div className="bg-slate-700/30 border border-slate-600/30 rounded-xl px-4 py-2 text-center">
-                        <div className="text-xl font-bold text-slate-300">{max.toFixed(1)}</div>
+                        <div className="text-xl font-bold text-slate-300">{max != null ? max.toFixed(1) : '—'}</div>
                         <div className="text-[10px] text-slate-500 uppercase tracking-wider font-medium">Maximum</div>
                     </div>
                 </div>
                 <div className="bg-accent/10 border border-accent/30 rounded-xl px-4 py-2 text-center">
-                    <div className="text-xl font-bold text-accent">{plddt.length}</div>
+                    <div className="text-xl font-bold text-accent">{finitePlddt.length}</div>
                     <div className="text-[10px] text-accent/70 uppercase tracking-wider font-medium">Residues</div>
                 </div>
             </div>

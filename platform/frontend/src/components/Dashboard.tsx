@@ -5,6 +5,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { fetchJobs, fetchJobById, cancelJob, resubmitJob, fetchJobLogs, resumeJob, deleteJobPermanently, forceRunJob, fetchExecutionTargets, isExecutionTargetPool } from '../lib/api';
 import type { JobLogs, Job } from '../lib/api';
 import { jobPollingInterval } from '../lib/queryPolling';
+import { stripBlobRefsForResubmission } from '../lib/blobRefs';
 
 import { QuickViewer } from './QuickViewer';
 import { JobQueuePanel } from './JobQueuePanel';
@@ -486,7 +487,7 @@ export function Dashboard() {
             source_structure: detailedJob.source_structure,
             execution_target_id: detailedJob.execution_target_id ?? null,
             execution_policy: detailedJob.execution_policy ?? { remote_result_policy: 'manual' },
-            params: detailedJob.params || {},
+            params: stripBlobRefsForResubmission(detailedJob.params || {}),
             binder_round: detailedJob.binder_round,
             sequence_design: detailedJob.sequence_design,
             pinned_gpu: detailedJob.pinned_gpu ?? null,

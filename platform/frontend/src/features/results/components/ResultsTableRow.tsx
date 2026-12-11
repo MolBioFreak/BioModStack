@@ -179,6 +179,41 @@ export function ResultsTableRow({ design: d }: { design: Design }) {
                     {formatMetric(d.ipsae, 2)}
                 </td>
             )}
+            {tableDesigns.some((row) => typeof row.ipsae_min === 'number' && Number.isFinite(row.ipsae_min)) && (
+                <td className={`px-3 py-2 font-mono ${getMetricColor('ipsae_min', d.ipsae_min ?? null)}`}>
+                    {formatMetric(d.ipsae_min, 2)}
+                </td>
+            )}
+            {tableDesigns.some((row) => typeof row.pdockq === 'number' && Number.isFinite(row.pdockq)) && (
+                <td className={`px-3 py-2 font-mono ${getMetricColor('pdockq', d.pdockq ?? null)}`}>
+                    {formatMetric(d.pdockq, 2)}
+                </td>
+            )}
+            {tableDesigns.some((row) => typeof row.pdockq2 === 'number' && Number.isFinite(row.pdockq2)) && (
+                <td className={`px-3 py-2 font-mono ${getMetricColor('pdockq2', d.pdockq2 ?? null)}`}>
+                    {formatMetric(d.pdockq2, 2)}
+                </td>
+            )}
+            {tableDesigns.some((row) => typeof row.lis === 'number' && Number.isFinite(row.lis)) && (
+                <td className={`px-3 py-2 font-mono ${getMetricColor('lis', d.lis ?? null)}`}>
+                    {formatMetric(d.lis, 2)}
+                </td>
+            )}
+            {tableDesigns.some((row) => typeof row.ranking_score === 'number' && Number.isFinite(row.ranking_score)) && (
+                <td className="px-3 py-2 font-mono text-indigo-300">
+                    {formatMetric(d.ranking_score, 3)}
+                </td>
+            )}
+            {tableDesigns.some((row) => typeof row.buried_sasa === 'number' && Number.isFinite(row.buried_sasa)) && (
+                <td className="px-3 py-2 font-mono text-lime-300">
+                    {formatMetric(d.buried_sasa, 1)}
+                </td>
+            )}
+            {tableDesigns.some((row) => typeof row.interface_ddg === 'number' && Number.isFinite(row.interface_ddg)) && (
+                <td className={`px-3 py-2 font-mono ${getMetricColor('interface_ddg', d.interface_ddg ?? null)}`}>
+                    {formatMetric(d.interface_ddg, 2)}
+                </td>
+            )}
             {(nativeResults || canonicalScalars(d)) ? scalarCell(nativeTableScalars(d), ['complex_plddt', 'plddt', 'plddt_mean', 'plddt_overall']) : <td className={`px-3 py-2 font-mono ${getMetricColor('plddt_overall', d.plddt_overall)}`}>
                 {formatMetric(d.plddt_overall, 1)}
             </td>}

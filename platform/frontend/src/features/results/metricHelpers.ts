@@ -83,8 +83,17 @@ export const getMetricColor = (metric: string, value: number | null): string => 
     if (metric === 'fampnn_max_residue_psce') {
         return value <= 1.6 ? 'text-emerald-400' : value <= 2.4 ? 'text-cyan-400' : value <= 3.0 ? 'text-amber-400' : 'text-rose-400';
     }
-    if (metric === 'ipsae') {
+    if (metric === 'ipsae' || metric === 'ipsae_min') {
         return value >= 0.75 ? 'text-emerald-400' : value >= 0.55 ? 'text-amber-400' : 'text-red-400';
+    }
+    if (metric === 'pdockq' || metric === 'pdockq2') {
+        return value >= 0.5 ? 'text-emerald-400' : value >= 0.23 ? 'text-amber-400' : 'text-red-400';
+    }
+    if (metric === 'lis') {
+        return value >= 0.5 ? 'text-emerald-400' : value >= 0.2 ? 'text-amber-400' : 'text-red-400';
+    }
+    if (metric === 'interface_ddg') {
+        return value <= -20 ? 'text-emerald-400' : value <= -10 ? 'text-cyan-400' : value <= 0 ? 'text-amber-400' : 'text-red-400';
     }
     return 'text-slate-300';
 };
@@ -249,7 +258,7 @@ export const getValidationSourceDisplayName = (
     if (direct) return direct;
 
     const sourceStem = typeof design.source_pdb_path === 'string' && design.source_pdb_path.trim()
-        ? design.source_pdb_path.split('/').pop()?.replace(/\.(pdb|cif|mmcif|json)$/i, '').trim()
+        ? design.source_pdb_path.split(/[\/\\]/).pop()?.replace(/\.(pdb|cif|mmcif|json)$/i, '').trim()
         : '';
     if (sourceStem) return sourceStem;
 

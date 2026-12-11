@@ -356,6 +356,14 @@ export function buildStructureScalarMetricLayers(params: {
         { id: 'ptm', label: 'pTM', value: selectedDesign?.ptm, units: 'score', direction: 'higher_is_better', range: [0, 1], description: 'Predicted TM-score for the complete structure.' },
         { id: 'complex-iplddt', label: 'Complex ipLDDT', value: selectedDesign?.complex_iplddt, units: 'score', direction: 'higher_is_better', range: [0, 1], description: 'Complex-level interface confidence reported by the structure producer.' },
         { id: 'complex-ipde', label: 'Complex ipDE', value: selectedDesign?.complex_ipde, units: 'Å', direction: 'lower_is_better', description: 'Complex-level predicted interface distance error.' },
+        { id: 'ipsae', label: 'ipSAE', value: selectedDesign?.ipsae, units: 'score', direction: 'higher_is_better', range: [0, 1], description: 'Interface predicted Structural Alignment Error score.' },
+        { id: 'ipsae-min', label: 'ipSAE (min)', value: selectedDesign?.ipsae_min, units: 'score', direction: 'higher_is_better', range: [0, 1], description: 'Symmetric minimum directional ipSAE across the interface.' },
+        { id: 'pdockq', label: 'pDockQ', value: selectedDesign?.pdockq, units: 'score', direction: 'higher_is_better', range: [0, 1], description: 'Predicted DockQ interface quality score.' },
+        { id: 'pdockq2', label: 'pDockQ2', value: selectedDesign?.pdockq2, units: 'score', direction: 'higher_is_better', range: [0, 1], description: 'Predicted DockQ2 multimer interface quality score.' },
+        { id: 'lis', label: 'LIS', value: selectedDesign?.lis, units: 'score', direction: 'higher_is_better', range: [0, 1], description: 'Local Interaction Score from inter-chain PAE contacts.' },
+        { id: 'ranking-score', label: 'Ranking Score', value: selectedDesign?.ranking_score, units: 'score', direction: 'higher_is_better', description: 'Producer ranking score for candidate ordering.' },
+        { id: 'buried-sasa', label: 'Buried SASA', value: selectedDesign?.buried_sasa, units: 'Å²', direction: 'higher_is_better', description: 'Solvent-accessible surface area buried at the interface.' },
+        { id: 'interface-ddg', label: 'Interface ΔΔG', value: selectedDesign?.interface_ddg, units: 'REU', direction: 'lower_is_better', description: 'Predicted interface binding free-energy change (lower is better).' },
         { id: 'gyration-radius', label: 'Radius of gyration', value: structureAnalysis?.gyration_radius, units: 'Å', direction: 'neutral', description: 'Radius of gyration computed by persisted structure analysis.' },
         { id: 'residue-count', label: 'Residue count', value: structureAnalysis?.residue_count, units: 'residues', direction: 'neutral', description: 'Total residues in the persisted structure analysis.' },
         { id: 'helix-percent', label: 'Helix content', value: structureAnalysis?.secondary_structure?.helix, units: '%', direction: 'neutral', range: [0, 100], description: 'Percentage of residues assigned as helix.' },
@@ -376,8 +384,8 @@ export function buildStructureScalarMetricLayers(params: {
                 normalization: 'none',
                 ...(candidate.range ? { valueRange: candidate.range } : {}),
                 provenance: {
-                    source: candidate.id.startsWith('complex-') || candidate.id === 'ptm'
-                        ? 'Persisted structure prediction result'
+                    source: candidate.id.startsWith('complex-') || candidate.id === 'ptm' || ['ipsae', 'ipsae-min', 'pdockq', 'pdockq2', 'lis', 'ranking-score', 'buried-sasa', 'interface-ddg'].includes(candidate.id)
+                        ? 'Persisted design metric projection'
                         : 'BioModStack structure_summary analysis',
                     jobId: activeJobId,
                     artifactId: selectedDesign?.id,

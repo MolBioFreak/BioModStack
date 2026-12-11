@@ -1,8 +1,9 @@
 import type { SelectedNativeResult } from '../lib/api';
+import { formatBmsBlobRefSummary, isBmsBlobRef, sanitizeDisplayValue } from '../lib/blobRefs';
 
 type Row = Record<string, unknown>;
 const object = (value: unknown): Row => value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {};
-const display = (value: unknown) => value === undefined || value === null ? '—' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+const display = (value: unknown) => value === undefined || value === null ? '—' : isBmsBlobRef(value) ? formatBmsBlobRefSummary(value) : typeof value === 'object' ? JSON.stringify(sanitizeDisplayValue(value)) : String(value);
 
 /** Preserve every observed metric/sample, without aggregation or interpretation. */
 export function diagnosticRows(native: SelectedNativeResult): Row[] {
@@ -38,6 +39,6 @@ export default function BinderDiagnosticRawResults({ native, jobId }: { native: 
             <thead><tr>{fields.map(key => <th className="p-2 text-left" key={key}>{key.replaceAll('_', ' ')}</th>)}</tr></thead>
             <tbody>{rows.map((row, index) => <tr key={index}>{fields.map(key => <td className="p-2 align-top" key={key}>{display(row[key])}</td>)}</tr>)}</tbody>
         </table></div>
-        <details className="mt-2"><summary>Source lineage, settings and native receipt</summary><pre className="overflow-x-auto whitespace-pre-wrap text-xs">{JSON.stringify(native, null, 2)}</pre></details>
+        <details className="mt-2"><summary>Source lineage, settings and native receipt</summary><pre className="overflow-x-auto whitespace-pre-wrap text-xs">{JSON.stringify(sanitizeDisplayValue(native), null, 2)}</pre></details>
     </div>;
 }

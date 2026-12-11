@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { nativeParameterLabel } from '../lib/nativeParameterLabel';
+import { formatBmsBlobRefSummary, isBmsBlobRef } from '../lib/blobRefs';
 import { SequenceManager } from './SequenceManager';
 import { PresetSelector } from './PresetSelector';
 import { StructureInput } from './StructureInput';
@@ -154,7 +155,18 @@ export function ParamField({
             {label !== param.name && <details className="mb-2 text-xs text-slate-500"><summary>Parameter key</summary><code className="break-all">{param.name}</code></details>}
             {description && <p className="text-xs text-slate-500 mb-2">{description}</p>}
 
-            {param.type === 'boolean' ? (
+            {isBmsBlobRef(value) ? (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-700/70 bg-slate-900/60 px-3 py-2 text-xs text-slate-300">
+                    <span className="truncate">{formatBmsBlobRefSummary(value)}</span>
+                    <button
+                        type="button"
+                        onClick={() => updateParam(param.name, param.default ?? '')}
+                        className="shrink-0 text-cyan-300 hover:underline"
+                    >
+                        Clear
+                    </button>
+                </div>
+            ) : param.type === 'boolean' ? (
                 <label className="flex items-center gap-3 rounded-lg border border-slate-700/70 bg-slate-900/40 px-3 py-2.5 cursor-pointer hover:border-slate-500 transition-colors">
                     <input
                         type="checkbox"

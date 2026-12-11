@@ -2,6 +2,7 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { api, submitJob, type Job } from '../../lib/api';
 import { binderEngineSearch } from '../../lib/binderShell';
+import { stripBlobRefsForResubmission } from '../../lib/blobRefs';
 import { deNovoAuthoringEnvelope } from '../../lib/deNovoAuthoring';
 import { continuationRoleDefaults, nativeSequenceInput } from '../../lib/deNovoContinuation';
 import { initialExecutionPolicy, normalizeResultPolicy } from '../../lib/executionPolicy';
@@ -221,7 +222,7 @@ export function useJobSubmissionState() {
                 source_structure: detailedJob.source_structure,
                 execution_target_id: detailedJob.execution_target_id ?? null,
                 execution_policy: detailedJob.execution_policy ?? { remote_result_policy: 'manual' },
-                params: detailedJob.params || {},
+                params: stripBlobRefsForResubmission(detailedJob.params || {}),
                 binder_round: detailedJob.binder_round,
                 sequence_design: detailedJob.sequence_design,
                 pinned_gpu: detailedJob.pinned_gpu ?? null,

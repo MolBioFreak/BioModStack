@@ -283,6 +283,16 @@ export function useResultsDesigns(core: ResultsCoreState, jobsState: ResultsJobs
                 if (/^(binding_tier|binder_|cdr_|epitope_|target_|affinity_score|rfa_)/.test(key)) {
                     return tableReviewCapabilities.antibody;
                 }
+                if (/^(ipsae_min|pdockq|pdockq2|lis|buried_sasa|interface_ddg)$/.test(key)) {
+                    return (
+                        tableReviewCapabilities.interface
+                        || showPpiflowColumns
+                        || orderedDesigns.some((design) => {
+                            const v = (design as unknown as Record<string, unknown>)[key];
+                            return typeof v === 'number' && Number.isFinite(v);
+                        })
+                    );
+                }
                 if (/^(ipsae|iptm|ligand_iptm|rmsd_binder|rmsd_target|maturation_|ppiflow_)/.test(key)) {
                     return tableReviewCapabilities.interface || showPpiflowColumns;
                 }
@@ -293,7 +303,7 @@ export function useResultsDesigns(core: ResultsCoreState, jobsState: ResultsJobs
             .map((option) => option.value === 'plddt_overall' && isPostRFantibodyReview
                 ? { ...option, label: 'RF pLDDT' }
                 : option),
-        [isPostRFantibodyReview, showPpiflowColumns, tableReviewCapabilities],
+        [isPostRFantibodyReview, orderedDesigns, showPpiflowColumns, tableReviewCapabilities],
     );
     useEffect(() => {
         if (selectedDesign && !visibleReviewTabs.some((tab) => tab.id === activeTab)) {

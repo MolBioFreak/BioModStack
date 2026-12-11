@@ -181,6 +181,27 @@ export function buildSelectedDesignMetricCards(
         ...(selectedDesignReviewCapabilities.interface ? [
             { label: 'iPTM', value: formatMetric(selectedDesign.iptm, 2), tone: getMetricColor('ptm', selectedDesign.iptm ?? null) },
         ] : []),
+        ...(typeof selectedDesign.ipsae_min === 'number' && Number.isFinite(selectedDesign.ipsae_min) ? [
+            { label: 'ipSAE (min)', value: formatMetric(selectedDesign.ipsae_min, 3), tone: getMetricColor('ipsae_min', selectedDesign.ipsae_min) },
+        ] : []),
+        ...(typeof selectedDesign.pdockq === 'number' && Number.isFinite(selectedDesign.pdockq) ? [
+            { label: 'pDockQ', value: formatMetric(selectedDesign.pdockq, 3), tone: getMetricColor('pdockq', selectedDesign.pdockq) },
+        ] : []),
+        ...(typeof selectedDesign.pdockq2 === 'number' && Number.isFinite(selectedDesign.pdockq2) ? [
+            { label: 'pDockQ2', value: formatMetric(selectedDesign.pdockq2, 3), tone: getMetricColor('pdockq2', selectedDesign.pdockq2) },
+        ] : []),
+        ...(typeof selectedDesign.lis === 'number' && Number.isFinite(selectedDesign.lis) ? [
+            { label: 'LIS', value: formatMetric(selectedDesign.lis, 3), tone: getMetricColor('lis', selectedDesign.lis) },
+        ] : []),
+        ...(typeof selectedDesign.ranking_score === 'number' && Number.isFinite(selectedDesign.ranking_score) ? [
+            { label: 'Ranking Score', value: formatMetric(selectedDesign.ranking_score, 3), tone: 'text-indigo-300' },
+        ] : []),
+        ...(typeof selectedDesign.buried_sasa === 'number' && Number.isFinite(selectedDesign.buried_sasa) ? [
+            { label: 'Buried SASA', value: `${selectedDesign.buried_sasa.toFixed(1)} Å²`, tone: 'text-lime-300' },
+        ] : []),
+        ...(typeof selectedDesign.interface_ddg === 'number' && Number.isFinite(selectedDesign.interface_ddg) ? [
+            { label: 'Interface ΔΔG', value: selectedDesign.interface_ddg.toFixed(2), tone: getMetricColor('interface_ddg', selectedDesign.interface_ddg) },
+        ] : []),
         ...(selectedDesignSupportsAntibodyAnalysis ? [
             {
                 label: selectedDesignSource === 'rfantibody' ? rfMetricLabels.epitope : 'Epitope Contacts',

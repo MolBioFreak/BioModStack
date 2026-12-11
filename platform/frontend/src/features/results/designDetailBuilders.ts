@@ -1,4 +1,5 @@
 import type { Design, Job } from '../../lib/api';
+import { formatBmsBlobRefSummary, isBmsBlobRef } from '../../lib/blobRefs';
 import type { OutputSourceFilter } from '../../components/designOutputSource';
 import { hasExplicitBinderTargetRoles } from './metricHelpers';
 import {
@@ -177,7 +178,7 @@ export function buildSelectedDesignStageSettingsRows(
         ];
     return baseRows
         .filter(([, value]) => value !== undefined && value !== null && value !== '')
-        .map(([label, value]) => [label, Array.isArray(value) ? value.join(', ') : String(value)] as const);
+        .map(([label, value]) => [label, isBmsBlobRef(value) ? formatBmsBlobRefSummary(value) : Array.isArray(value) ? value.join(', ') : String(value)] as const);
 }
 
 export function buildSelectedDesignPpiflowSummaryRows(
@@ -218,6 +219,7 @@ export function buildSelectedDesignPpiflowSummaryRows(
         .filter(([, value]) => value !== undefined && value !== null && value !== '')
         .map(([label, value]) => {
             if (typeof value === 'boolean') return [label, value ? 'true' : 'false'] as const;
+            if (isBmsBlobRef(value)) return [label, formatBmsBlobRefSummary(value)] as const;
             if (typeof value === 'number') return [label, Number.isInteger(value) ? String(value) : value.toFixed(2)] as const;
             return [label, String(value)] as const;
         });

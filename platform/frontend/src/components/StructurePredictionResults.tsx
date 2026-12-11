@@ -13,6 +13,7 @@ import { scalarCell, usePredictionScalars, type ScalarEvidence } from './predict
 import type { MetricSelection } from '../structureViewer/metrics/metricContracts';
 import type { AtomRef } from '../structureViewer/contracts/structureIdentity';
 import { ConfidenceProfile, type ConfidenceChainMetric } from './ConfidenceProfile';
+import { sanitizeDisplayValue } from '../lib/blobRefs';
 
 export type ConfidenceStructure = ReactNode | ((selection: readonly AtomRef[], onSelection: (selection: MetricSelection) => void, companion: ReactNode) => ReactNode);
 
@@ -84,7 +85,7 @@ export function confidenceProfile(raw: unknown, design: Design): { chains: Recor
             chain.positionLabels!.push(`${position}${ref.insertionCode ?? ''}`);
             chain.length++;
         });
-        for (const chain of Object.values(chains)) chain.avg_plddt = chain.plddt.reduce((a, b) => a + b, 0) / chain.length;
+        for (const chain of Object.values(chains)) chain.avg_plddt = chain.length > 0 ? chain.plddt.reduce((a, b) => a + b, 0) / chain.length : null;
         return { chains, description: native.metric === 'token_plddt' ? 'Native polymer-residue token confidence (0–100). Exact atom-token confidence remains separately available in Structure → Metrics & tools; no atom averaging.' : native.metric === 'atom_plddt' ? 'Protein Cα-only confidence profile (0–100); no atom averaging. Native atom and non-protein evidence is available in Structure → Metrics & tools.' : 'Confidence by residue. Higher is better.' };
     }
     return { chains: {}, description: 'Legacy per-chain confidence' };
@@ -160,8 +161,8 @@ function PredictionEvidence({ design, structure, fullPaeRequested, scalars, chai
             {structure ? <section aria-label="Selected prediction structure" className="prediction-structure">{typeof structure === 'function' ? structure(inspection, acceptSelection, charts) : structure}</section> : charts}
         </div>
         {inspection.length > 0 && <div aria-label="Confidence selection" className="text-sm">{inspection.map(axisLabel).join(' × ')} <button onClick={() => setInspection([])}>Clear inspection</button></div>}
-        {nativeChain.status === 'ok' && <details><summary>Native chain-pair iPTM</summary><p>Directional entries are retained as published; no symmetrization. Diagonal entries describe one chain, not an inter-chain binding grade.</p><table><thead><tr><th>Row chain</th><th>Column chain</th><th>iPTM</th><th>Inspect</th></tr></thead><tbody>{nativeChain.chains.flatMap(a => nativeChain.chains.map(b => <tr key={`${a.providerIndex}:${b.providerIndex}`}><td>{formatChainDisplay(a.chainId, chainLabels)}</td><td>{formatChainDisplay(b.chainId, chainLabels)}</td><td>{nativeChain.pairChainsIptm[a.providerIndex][b.providerIndex]}</td><td><button onClick={() => { setRowChain(a.chainId); setColumnChain(b.chainId); setInspection([...a.residues, ...b.residues]); }}>PAE block</button></td></tr>))}</tbody></table></details>}
-        <details><summary>Raw confidence details</summary><pre className="max-h-80 overflow-auto text-xs">{JSON.stringify({ residue: residue.data, chains: chain.data, ...(tokenPae ? { paeAxes: { row: tokenPae.rowAxis, column: tokenPae.columnAxis, nativeShape: tokenPae.nativeShape, sampledRows: tokenPae.sampledRowIndices, sampledColumns: tokenPae.sampledColumnIndices } } : {}) }, null, 2)}</pre></details>
+        {nativeChain.status === 'ok' && <details><summary>Native chain-pair iPTM</summary><p>Directional entries are retained as published; no symmetrization. Diagonal entries describe one chain, not an inter-chain binding grade.</p><table><thead><tr><th>Row chain</th><th>Column chain</th><th>iPTM</th><th>Inspect</th></tr></thead><tbody>{nativeChain.chains.flatMap(a => nativeChain.chains.map(b => <tr key={`${a.providerIndex}:${b.providerIndex}`}><td>{formatChainDisplay(a.chainId, chainLabels)}</td><td>{formatChainDisplay(b.chainId, chainLabels)}</td><td>{nativeChain.pairChainsIptm[a.providerIndex]?.[b.providerIndex] ?? '—'}</td><td><button onClick={() => { setRowChain(a.chainId); setColumnChain(b.chainId); setInspection([...a.residues, ...b.residues]); }}>PAE block</button></td></tr>))}</tbody></table></details>}
+        <details><summary>Raw confidence details</summary><pre className="max-h-80 overflow-auto text-xs">{JSON.stringify(sanitizeDisplayValue({ residue: residue.data, chains: chain.data, ...(tokenPae ? { paeAxes: { row: tokenPae.rowAxis, column: tokenPae.columnAxis, nativeShape: tokenPae.nativeShape, sampledRows: tokenPae.sampledRowIndices, sampledColumns: tokenPae.sampledColumnIndices } } : {}) }), null, 2)}</pre></details>
     </>;
 }
 

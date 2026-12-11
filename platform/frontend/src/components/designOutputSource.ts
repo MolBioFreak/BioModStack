@@ -49,6 +49,12 @@ const ANALYSIS_LENS_PRIORITY: AnalysisLens[] = ['rfantibody', 'boltzgen', 'fampn
 
 const containsAny = (value: string, needles: string[]): boolean => needles.some((needle) => value.includes(needle));
 
+const normalizePathForMatch = (rawPath: string | null | undefined): string => {
+    const cleaned = String(rawPath || '').trim().replace(/\\/g, '/').toLowerCase();
+    if (!cleaned) return '';
+    return cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+};
+
 const hasMetricKeys = (design: AnalysisLensDesign, keys: string[]): boolean => {
     const metrics = design.confidence_metrics;
     return keys.some((key) => {
@@ -173,7 +179,7 @@ const isConforNetsOutputDesign = (design: OutputSourceDesign): boolean => {
     const metrics = asRecord(design.confidence_metrics);
     const provenance = asRecord(design.provenance);
     const name = String(design.name || '');
-    const path = String(design.pdb_path || '').toLowerCase();
+    const path = normalizePathForMatch(design.pdb_path);
     const modelId = String(provenance?.model_id || '').toLowerCase();
     const artifactGroup = String(design.artifact_group || '').toLowerCase();
     const stageFamily = String(design.stage_family || '').toLowerCase();
@@ -195,7 +201,7 @@ const isConforNetsOutputDesign = (design: OutputSourceDesign): boolean => {
 const isEsmFold2OutputDesign = (design: OutputSourceDesign): boolean => {
     const metrics = asRecord(design.confidence_metrics);
     const provenance = asRecord(design.provenance);
-    const path = String(design.pdb_path || '').toLowerCase();
+    const path = normalizePathForMatch(design.pdb_path);
     const artifactGroup = String(design.artifact_group || '').toLowerCase();
     const stageFamily = String(design.stage_family || '').toLowerCase();
     const sourceStageFamily = String(design.source_stage_family || '').toLowerCase();
@@ -327,7 +333,7 @@ export const inferJobOutputSource = (job: OutputSourceJob | null | undefined): O
 
 const isBoltzGenGeneratorDesign = (design: OutputSourceDesign): boolean => {
     const name = String(design.name || '').toLowerCase();
-    const path = (design.pdb_path || '').toLowerCase();
+    const path = normalizePathForMatch(design.pdb_path);
     const stageFamily = String(design.stage_family || '').toLowerCase();
     const stageMode = String(design.stage_mode || '').toLowerCase();
     const sourceStageFamily = String(design.source_stage_family || '').toLowerCase();
@@ -346,7 +352,7 @@ const isBoltzGenGeneratorDesign = (design: OutputSourceDesign): boolean => {
 };
 
 const isProteinLocalRedesignBackboneDesign = (design: OutputSourceDesign): boolean => {
-    const path = (design.pdb_path || '').toLowerCase();
+    const path = normalizePathForMatch(design.pdb_path);
     const sourceStage = String(design.source_stage || '').toLowerCase();
     const stageFamily = String(design.stage_family || '').toLowerCase();
     const stageMode = String(design.stage_mode || '').toLowerCase();
@@ -368,7 +374,7 @@ const isProteinLocalRedesignBackboneDesign = (design: OutputSourceDesign): boole
 
 export const inferDesignOutputSource = (design: OutputSourceDesign): OutputSourceFilter => {
     const name = String(design.name || '').toLowerCase();
-    const path = (design.pdb_path || '').toLowerCase();
+    const path = normalizePathForMatch(design.pdb_path);
     const sourceStage = String(design.source_stage || '').toLowerCase();
     const stageFamily = String(design.stage_family || '').toLowerCase();
     const stageMode = String(design.stage_mode || '').toLowerCase();
@@ -531,7 +537,7 @@ export const inferDesignOutputSource = (design: OutputSourceDesign): OutputSourc
 };
 
 export const inferDesignAnalysisLens = (design: AnalysisLensDesign): AnalysisLens | null => {
-    const path = (design.pdb_path || '').toLowerCase();
+    const path = normalizePathForMatch(design.pdb_path);
 
     if (inferDesignOutputSource(design) === 'imported') {
         return null;

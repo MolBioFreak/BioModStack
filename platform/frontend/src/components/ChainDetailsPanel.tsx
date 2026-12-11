@@ -43,26 +43,30 @@ const getPtmColor = (ptm: number | null | undefined): string => {
     return 'text-red-400';
 };
 
-const normalizeChainsPtm = (raw: Design['chains_ptm']): Record<string, number> => {
+const parseNullableScore = (value: unknown): number | null => {
+    if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+    const num = typeof value === 'number' ? value : Number(value);
+    return Number.isFinite(num) ? num : null;
+};
+
+const normalizeChainsPtm = (raw: Design['chains_ptm']): Record<string, number | null> => {
     if (!raw) return {};
-    const normalized: Record<string, number> = {};
+    const normalized: Record<string, number | null> = {};
     if (Array.isArray(raw)) {
         raw.forEach((value, idx) => {
-            const num = Number(value);
-            if (Number.isFinite(num)) normalized[String(idx)] = num;
+            normalized[String(idx)] = parseNullableScore(value);
         });
         return normalized;
     }
     Object.entries(raw).forEach(([idx, value]) => {
-        const num = Number(value);
-        if (Number.isFinite(num)) normalized[idx] = num;
+        normalized[idx] = parseNullableScore(value);
     });
     return normalized;
 };
 
-const normalizePairChainsIptm = (raw: Design['pair_chains_iptm']): Record<string, Record<string, number>> => {
+const normalizePairChainsIptm = (raw: Design['pair_chains_iptm']): Record<string, Record<string, number | null>> => {
     if (!raw) return {};
-    const normalized: Record<string, Record<string, number>> = {};
+    const normalized: Record<string, Record<string, number | null>> = {};
 
     if (Array.isArray(raw)) {
         raw.forEach((row, rowIdx) => {
@@ -70,8 +74,7 @@ const normalizePairChainsIptm = (raw: Design['pair_chains_iptm']): Record<string
             normalized[rowKey] = {};
             if (Array.isArray(row)) {
                 row.forEach((value, colIdx) => {
-                    const num = Number(value);
-                    if (Number.isFinite(num)) normalized[rowKey][String(colIdx)] = num;
+                    normalized[rowKey][String(colIdx)] = parseNullableScore(value);
                 });
             }
         });
@@ -82,8 +85,7 @@ const normalizePairChainsIptm = (raw: Design['pair_chains_iptm']): Record<string
         normalized[rowKey] = {};
         if (rowValue && typeof rowValue === 'object') {
             Object.entries(rowValue as Record<string, unknown>).forEach(([colKey, value]) => {
-                const num = Number(value);
-                if (Number.isFinite(num)) normalized[rowKey][colKey] = num;
+                normalized[rowKey][colKey] = parseNullableScore(value);
             });
         }
     });
@@ -102,10 +104,10 @@ export function ChainDetailsPanel(props: ChainDetailsPanelProps) {
             <h4>Chain Details ({metric.chains.length} chains)</h4>
             <div>Roles unavailable: missing_role_assignment</div>
             {metric.chains.map(chain=><div key={chain.providerIndex} data-native-chain={chain.chainId}>
-                Chain {chain.chainId} · pTM {chain.ptm.toFixed(3)} · {chain.residues.length} native positions
+                Chain {chain.chainId} · pTM {chain.ptm != null ? chain.ptm.toFixed(3) : '—'} · {chain.residues.length} native positions
             </div>)}
             <table aria-label="Directed native chain iPTM"><thead><tr><th>From / to</th>{metric.chains.map(c=><th key={c.providerIndex}>{c.chainId}</th>)}</tr></thead>
-                <tbody>{metric.chains.map(row=><tr key={row.providerIndex}><th>{row.chainId}</th>{metric.chains.map(col=><td key={col.providerIndex}>{metric.pairChainsIptm[row.providerIndex][col.providerIndex].toFixed(3)}</td>)}</tr>)}</tbody>
+                <tbody>{metric.chains.map(row=><tr key={row.providerIndex}><th>{row.chainId}</th>{metric.chains.map(col=>{const pairVal=metric.pairChainsIptm[row.providerIndex]?.[col.providerIndex]??null;return <td key={col.providerIndex}>{pairVal!=null?pairVal.toFixed(3):'—'}</td>;})}</tr>)}</tbody>
             </table>
         </section>;
     }
@@ -177,7 +179,7 @@ function LegacyChainDetailsPanel({ design, chainMetrics, isLoading, chainIdentit
     const visibleChainIds = useMemo(() => new Set(chains.map((chain) => chain.id)), [chains]);
 
     const visiblePairChainsIptm = useMemo(() => {
-        const normalized: Record<string, Record<string, number>> = {};
+        const normalized: Record<string, Record<string, number | null>> = {};
         for (const [rowIdx, contacts] of Object.entries(pairChainsIptm)) {
             if (!visibleChainIds.has(rowIdx)) continue;
             const filteredContacts = Object.fromEntries(
@@ -189,6 +191,7 @@ function LegacyChainDetailsPanel({ design, chainMetrics, isLoading, chainIdentit
         }
         return normalized;
     }, [pairChainsIptm, visibleChainIds]);
+    const matrixChainKeys = useMemo(() => Object.keys(visiblePairChainsIptm), [visiblePairChainsIptm]);
 
     if (strict && (!validLedger || Object.keys(design.chains_ptm ?? {}).some(key => chainName(key) === null))) {
         return <div role="status" className="text-xs text-amber-200 p-2">Chain metrics unavailable: missing_producer_chain_identity_ledger</div>;
@@ -246,6 +249,12 @@ function LegacyChainDetailsPanel({ design, chainMetrics, isLoading, chainIdentit
                                         </div>
                                     )}
                                     {strict && chain.ptm == null && <div>pTM unavailable: missing_native_value</div>}
+                                    {!strict && chain.ptm == null && Object.prototype.hasOwnProperty.call(chainsPtm, chain.id) && (
+                                        <div className="flex justify-between">
+                                            <span>pTM:</span>
+                                            <span className="text-slate-500" title="Not reported for this chain">—</span>
+                                        </div>
+                                    )}
                                     {chain.ptm != null && (
                                         <div className="flex justify-between">
                                             <span>pTM:</span>
@@ -290,7 +299,7 @@ function LegacyChainDetailsPanel({ design, chainMetrics, isLoading, chainIdentit
                                     <thead>
                                         <tr>
                                             <th className="px-2 py-1"></th>
-                                            {Object.keys(visiblePairChainsIptm).map(idx => (
+                                            {matrixChainKeys.map(idx => (
                                                 <th key={idx} className="px-2 py-1 text-slate-400">
                                                     {indexToLetter(idx)}
                                                 </th>
@@ -298,32 +307,37 @@ function LegacyChainDetailsPanel({ design, chainMetrics, isLoading, chainIdentit
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {Object.entries(visiblePairChainsIptm).map(([rowIdx, contacts]) => (
+                                        {matrixChainKeys.map((rowIdx) => {
+                                            const contacts = visiblePairChainsIptm[rowIdx] ?? {};
+                                            return (
                                             <tr key={rowIdx}>
                                                 <td className="px-2 py-1 text-slate-400 font-semibold">
                                                     {indexToLetter(rowIdx)}
                                                 </td>
-                                                {Object.entries(contacts).map(([colIdx, iptm]) => {
+                                                {matrixChainKeys.map((colIdx) => {
+                                                    const iptm = contacts[colIdx] ?? null;
                                                     const isOnDiagonal = rowIdx === colIdx;
-                                                    const bgOpacity = isOnDiagonal ? 0 : Math.min(iptm * 0.8, 0.6);
+                                                    const bgOpacity = isOnDiagonal || iptm == null ? 0 : Math.min(iptm * 0.8, 0.6);
                                                     return (
                                                         <td
                                                             key={colIdx}
                                                             className="px-2 py-1 text-center"
+                                                            title={iptm == null ? 'Not reported for this chain pair' : undefined}
                                                             style={{
-                                                                backgroundColor: isOnDiagonal
+                                                                backgroundColor: isOnDiagonal || iptm == null
                                                                     ? 'transparent'
                                                                     : `rgba(52, 211, 153, ${bgOpacity})`,
                                                             }}
                                                         >
-                                                            <span className={isOnDiagonal ? 'text-slate-600' : getPtmColor(iptm)}>
-                                                                {iptm.toFixed(2)}
+                                                            <span className={isOnDiagonal ? 'text-slate-600' : iptm == null ? 'text-slate-500' : getPtmColor(iptm)}>
+                                                                {iptm != null ? iptm.toFixed(2) : '—'}
                                                             </span>
                                                         </td>
                                                     );
                                                 })}
                                             </tr>
-                                        ))}
+                                            );
+                                        })}
                                     </tbody>
                                 </table>
                             </div>

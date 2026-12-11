@@ -272,7 +272,7 @@ export function useSelectedDesignDetails(core: ResultsCoreState, jobsState: Resu
     }, [selectedDesign]);
     const antibodyHasAnnotation = antibodyLoopRows.some((row) => Boolean(row.sequence));
     // Detect structure format from file extension
-    const structureFormat: 'pdb' | 'cif' = selectedDesign?.pdb_path?.endsWith('.cif') ? 'cif' : 'pdb';
+    const structureFormat: 'pdb' | 'cif' = /\.(cif|mmcif)$/i.test(selectedDesign?.pdb_path || '') ? 'cif' : 'pdb';
     const isLoading = designsLoading;
 
     // Quick stats for overview

@@ -341,7 +341,7 @@ function buildChainPairMatrix(
         }));
         const values = chains.map(row =>
             chains.map(col => {
-                const v = (fallback as Record<string, Record<string, number>>)[row.rawKey]?.[col.rawKey];
+                const v = (fallback as Record<string, Record<string, number | null> | null>)[row.rawKey]?.[col.rawKey];
                 return typeof v === 'number' && Number.isFinite(v) ? v : null;
             }),
         );
@@ -778,7 +778,7 @@ function SelectedOverview({
                     <StructureWorkbench
                         mode="compact"
                         structureUrl={`/api/designs/${design.id}/pdb`}
-                        format={design.pdb_path?.endsWith('.cif') || document?.sourceKind === 'mmcif' ? 'cif' : 'pdb'}
+                        format={/\.(cif|mmcif)$/i.test(design.pdb_path || '') || document?.sourceKind === 'mmcif' ? 'cif' : 'pdb'}
                         alphafoldView={colorMode === 'plddt' && !bound}
                         metricLayers={metricLayers}
                         activeMetricId={activeMetricId}

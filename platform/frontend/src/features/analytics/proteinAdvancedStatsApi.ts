@@ -5,11 +5,18 @@ export const PROTEIN_STATS_API_PREFIX = '/api/analytics/protein-stats';
 
 export const PROTEIN_STATS_METRICS = [
     { value: 'ipsae', label: 'ipSAE', lowerIsBetter: false },
+    { value: 'ipsae_min', label: 'ipSAE (min)', lowerIsBetter: false },
     { value: 'ipsae_target_to_binder', label: 'ipSAE (target→binder)', lowerIsBetter: false },
     { value: 'ipsae_binder_to_target', label: 'ipSAE (binder→target)', lowerIsBetter: false },
     { value: 'pair_iptm_AB', label: 'pair ipTM (A↔B)', lowerIsBetter: false },
     { value: 'iptm', label: 'ipTM', lowerIsBetter: false },
     { value: 'ptm', label: 'pTM', lowerIsBetter: false },
+    { value: 'pdockq', label: 'pDockQ', lowerIsBetter: false },
+    { value: 'pdockq2', label: 'pDockQ2', lowerIsBetter: false },
+    { value: 'lis', label: 'LIS', lowerIsBetter: false },
+    { value: 'ranking_score', label: 'Ranking Score', lowerIsBetter: false },
+    { value: 'buried_sasa', label: 'Buried SASA (Å²)', lowerIsBetter: false },
+    { value: 'interface_ddg', label: 'Interface ΔΔG (↓)', lowerIsBetter: true },
     { value: 'conf_score', label: 'Confidence Score', lowerIsBetter: false },
     { value: 'complex_ipde', label: 'complex ipDE / gPDE (↓)', lowerIsBetter: true },
     { value: 'score', label: 'Score', lowerIsBetter: false },

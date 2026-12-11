@@ -8,6 +8,7 @@ import {
     type ProjectHubWorkflowSetupItem,
 } from '../../lib/projectManager';
 import { saveJobAsProjectCard } from '../../lib/api/projectJobCards';
+import { sanitizeDisplayValue } from '../../lib/blobRefs';
 import { nativeDestination } from './ProjectWorkflowSetup';
 
 type StatusFilter = 'all' | 'open' | 'active' | 'completed' | 'failed';
@@ -375,7 +376,7 @@ export function ProjectWorkflowSetupsSection({ projectId, setups }: ProjectWorkf
                                                                             </div>
                                                                             {showRawJson && (
                                                                                 <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded border border-border-primary bg-surface p-2 font-mono text-[11px] text-content-secondary">
-                                                                                    {JSON.stringify(inspectedQuery.data.draft, null, 2)}
+                                                                                    {JSON.stringify(sanitizeDisplayValue(inspectedQuery.data.draft), null, 2)}
                                                                                 </pre>
                                                                             )}
                                                                         </>

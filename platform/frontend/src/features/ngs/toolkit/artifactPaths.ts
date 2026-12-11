@@ -19,7 +19,7 @@ export function isAllowedRelativePath(path: string): boolean {
 
 export function normalizeAllowedRelativePath(path: string | null | undefined): string | null {
     if (!path) return null;
-    const normalized = path.replace(/\\/g, '/').replace(/\/+$/, '');
+    const normalized = path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
     if (!normalized) return null;
 
     if (isAllowedRelativePath(`${normalized}/`)) {

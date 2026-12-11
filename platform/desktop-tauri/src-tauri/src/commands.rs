@@ -10,7 +10,8 @@ use crate::state::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::env;
+use std::path::{Component, Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tauri_plugin_notification::NotificationExt;
@@ -256,15 +257,115 @@ pub async fn bms_open_results_dir(
     Ok(path_str)
 }
 
-#[tauri::command]
-pub fn bms_reveal_path(app: AppHandle, path: String) -> Result<String, String> {
-    let target = PathBuf::from(path.trim());
-    if !target.exists() {
-        return Err(format!("Path does not exist: {}", target.display()));
+pub(crate) fn resolve_reveal_target(
+    raw_path: &str,
+    data_root: Option<&str>,
+    results_dir: Option<&str>,
+    project_root: &Path,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("Path is empty".to_string());
     }
-    let canonical = target
-        .canonicalize()
-        .map_err(|err| format!("Failed to resolve path {}: {err}", target.display()))?;
+    let candidate = PathBuf::from(trimmed);
+    if candidate.is_absolute() {
+        if !candidate.exists() {
+            return Err(format!("Path does not exist: {}", candidate.display()));
+        }
+        return candidate
+            .canonicalize()
+            .map_err(|err| format!("Failed to resolve path {}: {err}", candidate.display()));
+    }
+
+    let normalized_rel = trimmed.replace('\\', "/");
+    let rel_path = Path::new(&normalized_rel);
+    for component in rel_path.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Invalid relative path rejected: {trimmed}"));
+            }
+        }
+    }
+
+    let mut bases: Vec<PathBuf> = Vec::new();
+    if let Some(root) = data_root.map(str::trim).filter(|s| !s.is_empty()) {
+        bases.push(PathBuf::from(root));
+    }
+    if let Some(res) = results_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let res_path = PathBuf::from(res);
+        if let Some(parent) = res_path.parent() {
+            if !bases.iter().any(|b| b == parent) {
+                bases.push(parent.to_path_buf());
+            }
+        }
+        if !bases.iter().any(|b| b == &res_path) {
+            bases.push(res_path);
+        }
+    }
+    if !bases.iter().any(|b| b == project_root) {
+        bases.push(project_root.to_path_buf());
+    }
+
+    let stripped_bms_results = rel_path.strip_prefix("bms_results").ok();
+    for base in &bases {
+        let Ok(canonical_base) = base.canonicalize() else {
+            continue;
+        };
+        let mut attempts: Vec<PathBuf> = vec![canonical_base.join(rel_path)];
+        if let Some(stripped) = stripped_bms_results {
+            if base.file_name().and_then(|n| n.to_str()) == Some("bms_results") {
+                attempts.push(canonical_base.join(stripped));
+            }
+        }
+        for attempt in attempts {
+            if !attempt.exists() {
+                continue;
+            }
+            let canonical = attempt
+                .canonicalize()
+                .map_err(|err| format!("Failed to resolve path {}: {err}", attempt.display()))?;
+            if !canonical.starts_with(&canonical_base) {
+                return Err(format!("Relative path escapes allowed root: {trimmed}"));
+            }
+            return Ok(canonical);
+        }
+    }
+
+    Err(format!("Path does not exist: {trimmed}"))
+}
+
+#[tauri::command]
+pub async fn bms_reveal_path(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    path: String,
+) -> Result<String, String> {
+    let (mut data_root, mut results_dir) = {
+        let cache = state.endpoint.lock().unwrap();
+        (cache.data_root.clone(), cache.results_dir.clone())
+    };
+    if !Path::new(path.trim()).is_absolute() && data_root.is_none() && results_dir.is_none() {
+        let mode = state.persisted.lock().unwrap().last_runtime_mode.clone();
+        if let Ok(summary) = fetch_service_status(&state.project_root, &mode).await {
+            update_endpoint_cache(&state, &summary);
+            data_root = summary.data_root;
+            results_dir = summary.results_dir;
+        }
+    }
+    if data_root.is_none() {
+        data_root = env::var("BMS_DATA_DIR")
+            .ok()
+            .or_else(|| env::var("BMS_DATA_ROOT").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    let canonical = resolve_reveal_target(
+        &path,
+        data_root.as_deref(),
+        results_dir.as_deref(),
+        &state.project_root,
+    )?;
     if canonical.is_dir() {
         app.opener()
             .open_path(canonical.to_string_lossy().as_ref(), None::<&str>)
@@ -398,4 +499,107 @@ pub fn bms_record_route(
         state.save_persisted()?;
     }
     Ok(Some(sanitized))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolves_bms_data_dir_relative_paths_and_rejects_traversal() {
+        let root = make_temp_dir("bms-tauri-reveal");
+        let data_root = root.join("data");
+        let results_dir = data_root.join("bms_results");
+        let job_dir = results_dir.join("job_42");
+        let cif = job_dir.join("model_0.cif");
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::write(&cif, "data_test\n").unwrap();
+
+        let project_root = root.join("repo");
+        fs::create_dir_all(&project_root).unwrap();
+
+        let expected_cif = cif.canonicalize().unwrap();
+        let expected_dir = job_dir.canonicalize().unwrap();
+
+        // 1. Relative path resolved via data_root
+        let resolved = resolve_reveal_target(
+            "bms_results/job_42/model_0.cif",
+            Some(data_root.to_str().unwrap()),
+            None,
+            &project_root,
+        )
+        .unwrap();
+        assert_eq!(resolved, expected_cif);
+
+        // 2. Relative path resolved when only results_dir is cached
+        let resolved_via_results = resolve_reveal_target(
+            "bms_results/job_42",
+            None,
+            Some(results_dir.to_str().unwrap()),
+            &project_root,
+        )
+        .unwrap();
+        assert_eq!(resolved_via_results, expected_dir);
+
+        // 3. Relative path under results_dir without leading bms_results/
+        let resolved_short = resolve_reveal_target(
+            "job_42/model_0.cif",
+            Some(data_root.to_str().unwrap()),
+            Some(results_dir.to_str().unwrap()),
+            &project_root,
+        )
+        .unwrap();
+        assert_eq!(resolved_short, expected_cif);
+
+        // 4. Absolute path continues to work
+        let resolved_abs = resolve_reveal_target(
+            cif.to_str().unwrap(),
+            Some(data_root.to_str().unwrap()),
+            Some(results_dir.to_str().unwrap()),
+            &project_root,
+        )
+        .unwrap();
+        assert_eq!(resolved_abs, expected_cif);
+
+        // 5. Parent traversal is rejected
+        let err = resolve_reveal_target(
+            "../outside.txt",
+            Some(data_root.to_str().unwrap()),
+            Some(results_dir.to_str().unwrap()),
+            &project_root,
+        )
+        .unwrap_err();
+        assert!(err.contains("Invalid relative path rejected"), "unexpected err: {err}");
+
+        // 6. Symlink escaping outside data_root is rejected
+        #[cfg(unix)]
+        {
+            let outside = root.join("secret.txt");
+            fs::write(&outside, "secret").unwrap();
+            let escape_link = job_dir.join("escape.txt");
+            std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+            let esc_err = resolve_reveal_target(
+                "bms_results/job_42/escape.txt",
+                Some(data_root.to_str().unwrap()),
+                None,
+                &project_root,
+            )
+            .unwrap_err();
+            assert!(esc_err.contains("escapes allowed root"), "unexpected esc_err: {esc_err}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
