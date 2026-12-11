@@ -5322,6 +5322,14 @@ class GPUOrchestrator:
             if session.new or session.dirty or session.deleted:
                 await session.commit()
 
+            # Hold jobs that explicitly opted into pre-GPU MSA prefetch until
+            # their canonical MSA cache entries exist (never blocks normal jobs).
+            from services.msa_prefetch import is_job_held_for_msa_prefetch
+            pending_jobs = [
+                job for job in pending_jobs
+                if not is_job_held_for_msa_prefetch(job)[0]
+            ]
+
             # Remote Jobs (explicit target or worker pool) retain the canonical
             # queue and launch authority. Pool jobs bind atomically at claim time:
             # pool:any_remote never falls back to Local; pool:any_worker overflows
