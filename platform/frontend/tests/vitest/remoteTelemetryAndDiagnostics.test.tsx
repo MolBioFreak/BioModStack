@@ -114,7 +114,7 @@ describe('remoteTelemetryHistory helpers', () => {
         gpus: [],
     });
     const payload = (history: RemoteTelemetrySample[], reset = false) =>
-        ({ source: 'active_vast', available: true, target: { id: 'vast:8' }, gpus: [], history, reset }) as RemoteGpuTelemetry;
+        ({ source: 'active_remote', available: true, target: { id: 'vast:8' }, gpus: [], history, reset }) as RemoteGpuTelemetry;
 
     it('merges deltas without duplicates, bounds one hour, and clears on reset or missing target', () => {
         const merged = mergeRemoteTelemetry(payload([sample(1, 3_700_000), sample(2)]), payload([sample(2), sample(3)]));
@@ -343,7 +343,7 @@ describe('DashboardTelemetry worker and scope isolation', () => {
         const reads: Array<{ id: string; since?: string }> = [];
         const pending = new Map<string, (value: unknown) => void>();
         const payload = (id: string) => ({
-            source: 'active_vast',
+            source: 'active_remote',
             available: true,
             target: workers.find(w => w.id === id),
             gpus: [],
@@ -415,7 +415,7 @@ describe('DashboardTelemetry worker and scope isolation', () => {
         const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
         client.setQueryData(['execution-targets'], ok([worker]));
         client.setQueryData(['active-remote-gpu-telemetry', 'vast:123'], ok({
-            source: 'active_vast',
+            source: 'active_remote',
             available: true,
             target: worker,
             gpus: [],

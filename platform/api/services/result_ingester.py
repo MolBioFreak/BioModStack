@@ -9,6 +9,7 @@ from services.result_contracts import (
     _parse_job_params,
 )
 
+import asyncio
 import csv
 import copy
 import hashlib
@@ -1923,7 +1924,7 @@ async def ingest_esmfold2_results(
         seen_names.add(design_name)
 
         structure_plddt, residue_plddt = (prepared[sample_id]["structure_confidence"] if strict
-                                          else extract_plddt_from_pdb(structure_path))
+                                          else await asyncio.to_thread(extract_plddt_from_pdb, structure_path))
         native_scalars = {}
         if strict:
             native_scalars = {m['metric_key']: m['value'] for m in prepared[sample_id]['block']['metrics']}
@@ -5758,11 +5759,12 @@ async def ingest_loose_files(
                     except Exception as e:
                         print(f"[Ingester] Error parsing affinity file {affinity_file}: {e}")
 
-                # Extract per-residue pLDDT from PDB B-factors
-                _, residue_plddt = extract_plddt_from_pdb(structure_path)
-                structure_cdr_lengths = _parse_hlt_cdr_lengths(Path(structure_path))
+                # Extract per-residue pLDDT, roles, and geometry off the event loop
+                _, residue_plddt = await asyncio.to_thread(extract_plddt_from_pdb, structure_path)
+                structure_cdr_lengths = await asyncio.to_thread(_parse_hlt_cdr_lengths, Path(structure_path))
                 
-                structure_role_fields = _resolve_validation_structure_role_fields(
+                structure_role_fields = await asyncio.to_thread(
+                    _resolve_validation_structure_role_fields,
                     structure_path=Path(structure_path),
                     job_params=job_params,
                     detected_antibody_chains=detected_antibody_chains,
@@ -5771,7 +5773,8 @@ async def ingest_loose_files(
                 geometry_fields = dict(structure_role_fields)
                 if allow_validation_interface_metrics:
                     geometry_fields.update(
-                        _compute_validation_geometry_fields(
+                        await asyncio.to_thread(
+                            _compute_validation_geometry_fields,
                             structure_path=Path(structure_path),
                             job_params=job_params,
                             detected_antibody_chains=structure_role_fields.get("detected_antibody_chains"),
@@ -5813,7 +5816,8 @@ async def ingest_loose_files(
                 combined_confidence = dict(metrics) if isinstance(metrics, dict) else {}
                 if fampnn_record:
                     combined_confidence["fampnn"] = fampnn_record
-                aligned_error_fields = _strict_aligned_error_fields(
+                aligned_error_fields = await asyncio.to_thread(
+                    _strict_aligned_error_fields,
                     structure_path=Path(structure_path),
                     summary_json_path=Path(json_file) if json_file else None,
                     detected_antibody_chains=structure_role_fields.get("detected_antibody_chains"),
@@ -6052,9 +6056,9 @@ async def ingest_loose_files(
                 # backfilled into the PAE column if we want strict downstream interface scoring.
                 pae = metrics.get('complex_pae') or metrics.get('pae')
 
-                # Extract per-residue pLDDT from CIF B-factors
-                _, residue_plddt = extract_plddt_from_pdb(structure_path)
-                structure_cdr_lengths = _parse_hlt_cdr_lengths(Path(structure_path))
+                # Extract per-residue pLDDT, roles, geometry, and aligned-error off the event loop
+                _, residue_plddt = await asyncio.to_thread(extract_plddt_from_pdb, structure_path)
+                structure_cdr_lengths = await asyncio.to_thread(_parse_hlt_cdr_lengths, Path(structure_path))
 
                 plddt_binder = None
                 plddt_target = None
@@ -6066,14 +6070,16 @@ async def ingest_loose_files(
                     if plddt_target is not None and plddt_target <= 1.0:
                         plddt_target *= 100.0
 
-                structure_role_fields = _resolve_validation_structure_role_fields(
+                structure_role_fields = await asyncio.to_thread(
+                    _resolve_validation_structure_role_fields,
                     structure_path=Path(structure_path),
                     job_params=job_params,
                     detected_antibody_chains=detected_antibody_chains,
                     detected_target_chain=detected_target_chain,
                 )
                 geometry_fields = (
-                    _compute_validation_geometry_fields(
+                    await asyncio.to_thread(
+                        _compute_validation_geometry_fields,
                         structure_path=Path(structure_path),
                         job_params=job_params,
                         detected_antibody_chains=structure_role_fields.get("detected_antibody_chains"),
@@ -6088,7 +6094,8 @@ async def ingest_loose_files(
                     design_name,
                     cache=lineage_cache,
                 )
-                aligned_error_fields = _strict_aligned_error_fields(
+                aligned_error_fields = await asyncio.to_thread(
+                    _strict_aligned_error_fields,
                     structure_path=Path(structure_path),
                     summary_json_path=Path(json_file),
                     detected_antibody_chains=structure_role_fields.get("detected_antibody_chains"),
@@ -6273,17 +6280,18 @@ async def ingest_loose_files(
                     allow_structure_psce=job_context.get("stage_family") == "fampnn" and not is_fold_cp)
                 fampnn_record = _build_fampnn_payload(fam_payload, fam_metrics)
                     
-                plddt, residue_plddt = extract_plddt_from_pdb(structure_path)
+                plddt, residue_plddt = await asyncio.to_thread(extract_plddt_from_pdb, structure_path)
                 if fampnn_record and str(job_context.get("stage_family") or "").strip().lower() == "fampnn":
                     if plddt is not None and plddt <= 0:
                         plddt = None
                     if isinstance(residue_plddt, list) and not any(safe_float(value) and safe_float(value) > 0 for value in residue_plddt):
                         residue_plddt = None
-                structure_cdr_lengths = _parse_hlt_cdr_lengths(Path(structure_path))
+                structure_cdr_lengths = await asyncio.to_thread(_parse_hlt_cdr_lengths, Path(structure_path))
                 epitope_contact_count = None
                 epitope_min_distance = None
                 if epitope_residues and structure_path:
-                    epitope_contact_count, epitope_min_distance = calculate_epitope_contacts(
+                    epitope_contact_count, epitope_min_distance = await asyncio.to_thread(
+                        calculate_epitope_contacts,
                         structure_path,
                         epitope_residues,
                         antibody_chain="A",

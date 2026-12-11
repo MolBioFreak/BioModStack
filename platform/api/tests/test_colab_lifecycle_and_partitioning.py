@@ -1600,7 +1600,7 @@ async def test_telemetry_snapshot_inode_cache_pruning_and_cgroup_v2_probe(db_fac
     factory, _ = db_factory
     monkeypatch.setattr(paths_mod, "get_data_root", lambda: tmp_path)
 
-    # 1. Snapshot uses get_data_root, reports provider while keeping source='active_vast', handles inode swap & pruning close_master.
+    # 1. Snapshot uses get_data_root, reports provider with provider-neutral source='active_remote', handles inode swap & pruning close_master.
     store = telemetry_mod.RemoteTelemetry(persist=True)
     snap_path = store._snapshot_path()
     assert snap_path == tmp_path / "remote_telemetry_state.json"
@@ -1622,9 +1622,9 @@ async def test_telemetry_snapshot_inode_cache_pruning_and_cgroup_v2_probe(db_fac
 
     reloaded = telemetry_mod.RemoteTelemetry(persist=True)
     reading = reloaded.read(worker)
-    assert reading["available"] and reading["source"] == "active_vast" and reading["provider"] == "colab"
+    assert reading["available"] and reading["source"] == "active_remote" and reading["provider"] == "colab"
     none_reading = reloaded.read(None)
-    assert none_reading["source"] == "active_vast" and "provider" not in none_reading
+    assert none_reading["source"] == "active_remote" and "provider" not in none_reading
 
     # Same-size, same-mtime_ns replacement with new inode invalidates cache cleanly.
     key_str = store._key_str(key)

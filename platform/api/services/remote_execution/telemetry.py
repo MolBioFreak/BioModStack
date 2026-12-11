@@ -164,7 +164,7 @@ class RemoteTelemetry:
 
     def read(self, target, since=None, *, include_history=True):
         from .targets import _target_response, telemetry_eligible
-        base = {'source': 'active_vast', 'available': False, 'target': None, 'gpus': [],
+        base = {'source': 'active_remote', 'available': False, 'target': None, 'gpus': [],
                 'history': [], 'cursor': f'{self.epoch}:{self.sequence}', 'reset': since is None,
                 'sample_interval_seconds': INTERVAL, 'retention_seconds': HISTORY_SECONDS}
         if target is not None:

@@ -725,7 +725,7 @@ describe('remote execution operator surfaces', () => {
     it('renders namespaced read-only Vast GPU telemetry', async () => {
         const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
         client.setQueryData(['active-remote-gpu-telemetry'], response({
-            source: 'active_vast',
+            source: 'active_remote',
             available: true,
             target: readyTarget,
             observed_at: '2026-08-30T12:05:00Z',

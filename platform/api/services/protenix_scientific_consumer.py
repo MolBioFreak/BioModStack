@@ -226,16 +226,13 @@ def derive_native_identity(source, full_raw, summary_raw, binding, *, dialect=No
     confidences are checked for agreement; returned atom values are fractions.
     """
     from Bio.PDB.MMCIF2Dict import MMCIF2Dict
+    import numpy as np
+    from services.aligned_error_utils import load_native_confidence_payload
     cif = MMCIF2Dict(StringIO(source.decode('utf-8')))
-    full, summary = _json(full_raw), _json(summary_raw)
-    if dialect == COLABFOLD_CUDA_DIALECT:
-        is_cf = True
-    elif dialect is None and 'atom_plddts' in full and 'pae' in full and 'atom_plddt' not in full:
-        is_cf = True
-    elif dialect is not None:
-        raise ValueError(f'unsupported native producer dialect: {dialect!r}')
-    else:
-        is_cf = False
+    full, is_cf = load_native_confidence_payload(
+        full_raw, dialect=dialect, colabfold_dialect=COLABFOLD_CUDA_DIALECT,
+    )
+    summary = _json(summary_raw)
 
     required_fields = (
         'id', 'label_atom_id', 'type_symbol', 'label_comp_id',
@@ -352,8 +349,8 @@ def derive_native_identity(source, full_raw, summary_raw, binding, *, dialect=No
         pae_matrix_key = 'token_pair_pae'
 
     n = len(tokens)
-    if (not isinstance(pae, list) or len(pae) != n or any(not isinstance(row, list) or len(row) != n for row in pae)
-            or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for row in pae for v in row)):
+    if (not isinstance(pae, np.ndarray) or pae.ndim != 2 or pae.shape != (n, n)
+            or pae.dtype.kind not in 'iuf' or not bool(np.isfinite(pae).all()) or bool((pae < 0).any())):
         raise ValueError('invalid native token PAE')
     axis = lambda rows: dict(binding, source_sha256=hashlib.sha256(source).hexdigest(), residues=rows)
     # AddAtomArrayAnnot.unique_chain_and_add_ids (pinned parser.py3206-3226):
@@ -661,7 +658,7 @@ async def compute_persisted_pae(design, params, session, *, selected=None):
             artifact_sha256=selected['artifacts']['pae']['sha256'], row_axis=axis, column_axis=axis,
             native_row_positions=list(range(n)), native_column_positions=list(range(n)), native_shape=[n, n],
             sampled_row_indices=indexes, sampled_column_indices=indexes,
-            pae_matrix=[[matrix[i][j] for j in indexes] for i in indexes], size=len(indexes))
+            pae_matrix=(matrix[np.ix_(indexes, indexes)].tolist() if isinstance(matrix, np.ndarray) else [[matrix[i][j] for j in indexes] for i in indexes]), size=len(indexes))
     except _ERRORS:
         result = _unavailable(design, 'pae')
     payload = result.model_dump(mode='json')

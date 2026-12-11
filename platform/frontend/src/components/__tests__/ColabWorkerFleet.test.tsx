@@ -770,7 +770,7 @@ describe('ColabWorkerFleet', () => {
         window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, 'colab:m-s-abc123');
 
         const observedAge = (ageMs: number): RemoteGpuTelemetryPayload => ({
-            source: 'active_vast',
+            source: 'active_remote',
             provider: 'colab',
             available: true,
             target: colabTarget(),
@@ -846,7 +846,7 @@ describe('Provider-aware remote surfaces', () => {
         const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
         client.setQueryData(['execution-targets'], { data: [colabTarget(), vastTarget()] });
         const telemetryFor = (target: ExecutionTarget): RemoteGpuTelemetryPayload => ({
-            source: 'active_vast',
+            source: 'active_remote',
             provider: target.provider,
             available: true,
             target,
@@ -1209,7 +1209,7 @@ describe('Provider-aware remote surfaces', () => {
         });
         client.setQueryData(['active-remote-gpu-telemetry', 'vast:dual-7'], {
             data: {
-                source: 'active_vast',
+                source: 'active_remote',
                 provider: 'vast',
                 available: true,
                 target: dualVast,

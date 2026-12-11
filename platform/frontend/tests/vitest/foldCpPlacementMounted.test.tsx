@@ -19,7 +19,7 @@ vi.mock('../../src/lib/useSystemStatus', () => ({ useSystemStatus: () => ({ data
 const text = (n: ReactTestInstance): string => n.children.map(c => typeof c === 'string' ? c : text(c)).join('');
 const flush = async () => { await act(async () => { await new Promise(r => setTimeout(r, 5)); }); };
 const targets = ['one', 'two'].map(id => ({ id: `vast:${id}`, name: id, active: true, state: 'ready', capabilities: { gpu_count: 4, gpu_name: 'Synthetic GPU' } }));
-const telemetry = (id: string, indices = [0, 1, 2, 3]) => ({ source: 'active_vast', available: true,
+const telemetry = (id: string, indices = [0, 1, 2, 3]) => ({ source: 'active_remote', available: true,
     observed_at: new Date().toISOString(), target: targets.find(t => t.id === id), gpus: indices.map(index => ({
         id: `${id}:gpu:${index}`, execution_target_id: id, index, uuid: `GPU-${index}`, name: 'Synthetic GPU',
         utilization: 0, memory_used_mb: 0, memory_total_mb: 16384, temperature: 30, power_draw_w: 10,

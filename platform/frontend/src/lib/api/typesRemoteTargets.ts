@@ -328,7 +328,7 @@ export interface RemoteGpuTelemetry extends Omit<RemoteTelemetrySample, 'gpus'> 
     reset?: boolean;
     sample_interval_seconds?: number;
     history?: RemoteTelemetrySample[];
-    source: 'active_vast';
+    source: 'active_remote';
     provider?: ProviderName;
     available: boolean;
     target: ExecutionTarget | null;

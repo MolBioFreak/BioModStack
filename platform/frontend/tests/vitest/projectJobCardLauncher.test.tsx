@@ -700,7 +700,7 @@ describe('Mounted JobSubmissionView + ProjectJobCardBar round-trip', () => {
             }
             if (url === '/api/execution-targets/active/telemetry') {
                 return okAxios({
-                    source: 'active_vast',
+                    source: 'active_remote',
                     available: true,
                     observed_at: new Date().toISOString(),
                     gpus: [{ id: 'vast:w1:gpu:0', execution_target_id: 'vast:w1', index: 0, uuid: 'GPU-0', name: 'RTX 5090', utilization: 0, memory_used_mb: 0, memory_total_mb: 32768 }],

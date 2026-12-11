@@ -12,7 +12,7 @@ import { GcpWorkerFleet } from '../GcpWorkerFleet';
 const DASHBOARD_TELEMETRY_COMPACT_KEY = 'bms_dashboard_telemetry_compact_v1';
 const ALL_REMOTE_TARGETS = '__all__';
 type TelemetryPanelSize = 'micro' | 'compact' | 'standard' | 'large' | 'xlarge';
-type TelemetryScope = 'local' | 'vast' | 'combined';
+type TelemetryScope = 'local' | 'remote' | 'combined';
 const TELEMETRY_SIZE_OPTIONS: ReadonlyArray<{ value: TelemetryPanelSize; label: string; title: string }> = [
     { value: 'micro', label: 'XS', title: 'Very compact telemetry' },
     { value: 'compact', label: 'S', title: 'Compact telemetry' },
@@ -63,7 +63,7 @@ export function DashboardTelemetry({ jobs = [] }: { jobs?: Pick<Job, 'id' | 'mod
             ? (selectedTarget ? [selectedTarget] : [])
             : activeTargets.slice(0, 1));
     const hasVisibleRemoteTargets = visibleRemoteTargets.length > 0;
-    const activeVastTarget = visibleRemoteTargets.length === 1 ? visibleRemoteTargets[0] : undefined;
+    const activeRemoteTarget = visibleRemoteTargets.length === 1 ? visibleRemoteTargets[0] : undefined;
     const formatTargetLabel = (target: (typeof activeTargets)[number]) => (
         target.name?.trim() || `Instance ${target.provider_instance_id}`
     );
@@ -75,14 +75,14 @@ export function DashboardTelemetry({ jobs = [] }: { jobs?: Pick<Job, 'id' | 'mod
             const prefix = providers.size === 1 ? [...providers][0] : 'Remote';
             return `${prefix} (${activeTargets.length} workers)`;
         }
-        if (activeVastTarget) {
-            return `${formatProviderLabel(inferExecutionTargetProvider(activeVastTarget))} · ${formatTargetLabel(activeVastTarget)}`;
+        if (activeRemoteTarget) {
+            return `${formatProviderLabel(inferExecutionTargetProvider(activeRemoteTarget))} · ${formatTargetLabel(activeRemoteTarget)}`;
         }
         return 'Active Remote';
     })();
     const workerSelectValue = showingAllRemoteTargets
         ? ALL_REMOTE_TARGETS
-        : (activeVastTarget?.id ?? '');
+        : (activeRemoteTarget?.id ?? '');
 
     useEffect(() => {
         setTelemetrySize(readTelemetrySizePreference());
@@ -136,9 +136,9 @@ export function DashboardTelemetry({ jobs = [] }: { jobs?: Pick<Job, 'id' | 'mod
                         <button
                             type="button"
                             role="tab"
-                            aria-selected={scope === 'vast'}
-                            onClick={() => setScope('vast')}
-                            className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${scope === 'vast'
+                            aria-selected={scope === 'remote'}
+                            onClick={() => setScope('remote')}
+                            className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${scope === 'remote'
                                 ? 'border-[var(--success)] text-[var(--text-primary)]'
                                 : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--card-hover)]'}`}
                         >
@@ -215,18 +215,18 @@ export function DashboardTelemetry({ jobs = [] }: { jobs?: Pick<Job, 'id' | 'mod
                 <ColabWorkerFleet executionTargetsQuery={targetsQuery} compact />
                 <GcpWorkerFleet executionTargetsQuery={targetsQuery} compact />
             </div>
-            {activeVastTarget && (scope === 'vast' || scope === 'combined') && (
-                <RemotePreloadPanel key={activeVastTarget.id} target={activeVastTarget} jobs={jobs} onChanged={() => targetsQuery.refetch()} />
+            {activeRemoteTarget && (scope === 'remote' || scope === 'combined') && (
+                <RemotePreloadPanel key={activeRemoteTarget.id} target={activeRemoteTarget} jobs={jobs} onChanged={() => targetsQuery.refetch()} />
             )}
             {scope === 'local' && localTelemetry}
-            {scope === 'vast' && visibleRemoteTargets.length === 1 && (
+            {scope === 'remote' && visibleRemoteTargets.length === 1 && (
                 <RemoteGpuTelemetry
                     key={`telemetry:${visibleRemoteTargets[0].id}`}
                     executionTargetId={visibleRemoteTargets[0].id}
                     dashboardSize={telemetrySize}
                 />
             )}
-            {scope === 'vast' && visibleRemoteTargets.length > 1 && (
+            {scope === 'remote' && visibleRemoteTargets.length > 1 && (
                 <div className="space-y-5" data-bms-telemetry-remote-fleet="true">
                     {visibleRemoteTargets.map((target, index) => (
                         <section

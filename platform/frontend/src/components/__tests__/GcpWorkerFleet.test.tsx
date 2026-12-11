@@ -1282,7 +1282,7 @@ describe('GCP cross-surface parity', () => {
             }],
         });
         const telemetryFor = (target: ExecutionTarget): RemoteGpuTelemetryPayload => ({
-            source: 'active_vast',
+            source: 'active_remote',
             provider: 'gcp',
             available: true,
             target,
@@ -1346,7 +1346,7 @@ describe('GCP cross-surface parity', () => {
         client.setQueryData(['system'], { data: systemPayload });
         client.setQueryData(['active-remote-gpu-telemetry', liveGcp.id], {
             data: {
-                source: 'active_vast',
+                source: 'active_remote',
                 provider: 'gcp',
                 available: true,
                 target: liveGcp,

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import mmap
 from pathlib import Path
-from typing import Any
+import re
+from typing import Any, Collection
 
 import numpy as np
 
@@ -268,6 +270,291 @@ def validate_numeric_chain_projection(residues: list[ResidueRecord]) -> None:
         instances[residue.chain_id] = identity
 
 
+_JSON_WS_RE = re.compile(rb"[ \t\r\n]*")
+_JSON_STRING_RE = re.compile(rb'"(?:\\.|[^"\\])*"')
+_JSON_DELIM_RE = re.compile(rb'["\[\]{}]')
+_JSON_PRIMITIVE_RE = re.compile(rb"[^,\}\]\s]+")
+_JSON_NON_NUM_ROW_RE = re.compile(rb"[^0-9.\-+eE, \t\r\n]")
+_JSON_STRICT_NUM_RE = re.compile(rb"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$")
+_JSON_BAD_DOT_RE = re.compile(rb"(?<![0-9])\.|\.(?![0-9])")
+_JSON_BAD_ZERO_RE = re.compile(rb"(?<![0-9.eE+\-])0[0-9]|(?<![eE])-0[0-9]")
+_JSON_BAD_PLUS_RE = re.compile(rb"(?:^|[^eE])\+")
+
+
+def _strict_json_loads(raw: bytes | bytearray | memoryview | str) -> Any:
+    def _pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate native JSON key")
+            result[key] = value
+        return result
+
+    def _constant(_value: str) -> Any:
+        raise ValueError("nonfinite native JSON")
+
+    return json.loads(raw, object_pairs_hook=_pairs, parse_constant=_constant)
+
+
+def _skip_json_container(buf: bytes | bytearray | mmap.mmap, start: int) -> int:
+    depth = 0
+    pos = start
+    while True:
+        match = _JSON_DELIM_RE.search(buf, pos)
+        if match is None:
+            raise ValueError("Unterminated JSON container")
+        idx = match.start()
+        ch = buf[idx]
+        if ch == 34:  # '"'
+            str_match = _JSON_STRING_RE.match(buf, idx)
+            if str_match is None:
+                raise ValueError("Unterminated JSON string")
+            pos = str_match.end()
+            continue
+        if ch in (91, 123):  # '[' or '{'
+            depth += 1
+        else:  # ']' or '}'
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+        pos = idx + 1
+
+
+def _scan_json_object_spans(
+    buf: bytes | bytearray | mmap.mmap,
+    *,
+    strict_json: bool = False,
+) -> dict[str, tuple[int, int]]:
+    length = len(buf)
+    pos = _JSON_WS_RE.match(buf, 0).end()
+    if pos >= length or buf[pos : pos + 1] != b"{":
+        raise ValueError("Aligned-error JSON artifact must be a JSON object")
+    pos += 1
+    spans: dict[str, tuple[int, int]] = {}
+    first = True
+    while True:
+        pos = _JSON_WS_RE.match(buf, pos).end()
+        if pos >= length:
+            raise ValueError("Unterminated JSON object")
+        if buf[pos : pos + 1] == b"}":
+            pos += 1
+            break
+        if not first:
+            if buf[pos : pos + 1] != b",":
+                raise ValueError("Expected comma in JSON object")
+            pos = _JSON_WS_RE.match(buf, pos + 1).end()
+        first = False
+        key_match = _JSON_STRING_RE.match(buf, pos)
+        if key_match is None:
+            raise ValueError("Expected JSON string key")
+        key = json.loads(key_match.group(0))
+        if strict_json and key in spans:
+            raise ValueError("duplicate native JSON key")
+        pos = _JSON_WS_RE.match(buf, key_match.end()).end()
+        if pos >= length or buf[pos : pos + 1] != b":":
+            raise ValueError("Expected colon after JSON object key")
+        pos = _JSON_WS_RE.match(buf, pos + 1).end()
+        if pos >= length:
+            raise ValueError("Missing JSON value")
+        ch = buf[pos : pos + 1]
+        val_start = pos
+        if ch in (b"[", b"{"):
+            val_end = _skip_json_container(buf, pos)
+        elif ch == b'"':
+            str_match = _JSON_STRING_RE.match(buf, pos)
+            if str_match is None:
+                raise ValueError("Unterminated JSON string value")
+            val_end = str_match.end()
+        else:
+            prim_match = _JSON_PRIMITIVE_RE.match(buf, pos)
+            if prim_match is None:
+                raise ValueError("Invalid JSON primitive value")
+            val_end = prim_match.end()
+        spans[key] = (val_start, val_end)
+        pos = val_end
+    pos = _JSON_WS_RE.match(buf, pos).end()
+    if pos != length:
+        raise ValueError("Trailing data after JSON object")
+    return spans
+
+
+def parse_json_numeric_matrix_2d(
+    buf: bytes | bytearray | mmap.mmap,
+    start: int,
+    end: int,
+) -> np.ndarray:
+    """Parse a JSON 2D numeric array directly into float64 NumPy without Python float churn."""
+    pos = _JSON_WS_RE.match(buf, start, end).end()
+    if pos >= end or buf[pos : pos + 1] != b"[":
+        raise ValueError("Aligned-error matrix requires native numeric measurements")
+    pos += 1
+    matrix: np.ndarray | None = None
+    extra_rows: list[np.ndarray] | None = None
+    row_idx = 0
+    ncols: int | None = None
+    first = True
+    while True:
+        pos = _JSON_WS_RE.match(buf, pos, end).end()
+        if pos >= end:
+            raise ValueError("Aligned-error matrix requires native numeric measurements")
+        if buf[pos : pos + 1] == b"]":
+            pos += 1
+            break
+        if not first:
+            if buf[pos : pos + 1] != b",":
+                raise ValueError("Aligned-error matrix requires native numeric measurements")
+            pos = _JSON_WS_RE.match(buf, pos + 1, end).end()
+        first = False
+        if pos >= end or buf[pos : pos + 1] != b"[":
+            raise ValueError("Aligned-error matrix requires native numeric measurements")
+        row_start = pos + 1
+        row_end = buf.find(b"]", row_start, end)
+        if row_end < 0:
+            raise ValueError("Aligned-error matrix requires native numeric measurements")
+        row_bytes = buf[row_start:row_end]
+        if _JSON_NON_NUM_ROW_RE.search(row_bytes) is not None:
+            raise ValueError("Aligned-error matrix requires native numeric measurements")
+        stripped = row_bytes.strip()
+        if not stripped:
+            arr = np.empty(0, dtype=np.float64)
+        else:
+            if stripped[:1] == b"," or stripped[-1:] == b",":
+                raise ValueError("Aligned-error matrix requires native numeric measurements")
+            if b"+" in stripped and _JSON_BAD_PLUS_RE.search(stripped) is not None:
+                raise ValueError("Aligned-error matrix requires native numeric measurements")
+            if _JSON_BAD_DOT_RE.search(stripped) is not None or _JSON_BAD_ZERO_RE.search(stripped) is not None:
+                raise ValueError("Aligned-error matrix requires native numeric measurements")
+            last_tok = stripped.rsplit(b",", 1)[-1].strip()
+            if _JSON_STRICT_NUM_RE.match(last_tok) is None:
+                raise ValueError("Aligned-error matrix requires native numeric measurements")
+            expected = stripped.count(b",") + 1
+            arr = np.fromstring(stripped.decode("ascii"), dtype=np.float64, sep=",")
+            if arr.size != expected:
+                raise ValueError("Aligned-error matrix requires native numeric measurements")
+        if ncols is None:
+            ncols = int(arr.size)
+            if ncols > 0:
+                matrix = np.empty((ncols, ncols), dtype=np.float64)
+            else:
+                extra_rows = []
+        elif int(arr.size) != ncols:
+            raise ValueError("Aligned-error matrix requires native numeric measurements")
+        if extra_rows is not None:
+            extra_rows.append(arr)
+        elif matrix is not None and row_idx < matrix.shape[0]:
+            matrix[row_idx] = arr
+        else:
+            assert matrix is not None
+            extra_rows = [matrix[i] for i in range(row_idx)]
+            extra_rows.append(arr)
+            matrix = None
+        row_idx += 1
+        pos = row_end + 1
+    pos = _JSON_WS_RE.match(buf, pos, end).end()
+    if pos != end:
+        raise ValueError("Aligned-error matrix requires native numeric measurements")
+    if row_idx == 0:
+        return np.empty((0, 0), dtype=np.float64)
+    if extra_rows is not None:
+        return np.vstack(extra_rows) if ncols else np.empty((row_idx, 0), dtype=np.float64)
+    assert matrix is not None
+    return matrix if row_idx == matrix.shape[0] else matrix[:row_idx].copy()
+
+
+def _extract_confidence_fields_from_buffer(
+    buf: bytes | bytearray | mmap.mmap,
+    *,
+    wanted_keys: Collection[str],
+    matrix_keys: Collection[str],
+    strict_json: bool,
+) -> tuple[dict[str, Any], set[str]]:
+    spans = _scan_json_object_spans(buf, strict_json=strict_json)
+    wanted_set = set(wanted_keys)
+    matrix_set = set(matrix_keys)
+    decoder = _strict_json_loads if strict_json else json.loads
+    result: dict[str, Any] = {}
+    for key, (val_start, val_end) in spans.items():
+        if key in matrix_set:
+            result[key] = parse_json_numeric_matrix_2d(buf, val_start, val_end)
+        elif key in wanted_set:
+            result[key] = decoder(buf[val_start:val_end])
+    return result, set(spans.keys())
+
+
+def load_confidence_json_fields(
+    source: str | Path | bytes | bytearray | memoryview,
+    *,
+    wanted_keys: Collection[str] = (),
+    matrix_keys: Collection[str] = (),
+    strict_json: bool = False,
+    return_present_keys: bool = False,
+) -> dict[str, Any] | tuple[dict[str, Any], set[str]]:
+    """Selectively parse confidence JSON fields, skipping unused large matrices such as contact_probs."""
+    if isinstance(source, Path):
+        if source.stat().st_size == 0:
+            raise ValueError(f"Empty aligned-error JSON artifact: {source}")
+        with source.open("rb") as handle:
+            with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                payload, present = _extract_confidence_fields_from_buffer(
+                    mm,
+                    wanted_keys=wanted_keys,
+                    matrix_keys=matrix_keys,
+                    strict_json=strict_json,
+                )
+    else:
+        if isinstance(source, str):
+            buf: bytes | bytearray = source.encode("utf-8")
+        elif isinstance(source, memoryview):
+            buf = source.tobytes()
+        else:
+            buf = source
+        payload, present = _extract_confidence_fields_from_buffer(
+            buf,
+            wanted_keys=wanted_keys,
+            matrix_keys=matrix_keys,
+            strict_json=strict_json,
+        )
+    if return_present_keys:
+        return payload, present
+    return payload
+
+
+def load_native_confidence_payload(
+    raw: bytes | bytearray | memoryview,
+    *,
+    dialect: str | None = None,
+    colabfold_dialect: str = "colabfold_cuda_af3_v1",
+) -> tuple[dict[str, Any], bool]:
+    """Load only needed fields from native Protenix/OpenDDE/AF3 confidence JSON with strict validation."""
+    buf = raw.tobytes() if isinstance(raw, memoryview) else raw
+    spans = _scan_json_object_spans(buf, strict_json=True)
+    if dialect == colabfold_dialect:
+        is_cf = True
+    elif dialect is None and "atom_plddts" in spans and "pae" in spans and "atom_plddt" not in spans:
+        is_cf = True
+    elif dialect is not None:
+        raise ValueError(f"unsupported native producer dialect: {dialect!r}")
+    else:
+        is_cf = False
+
+    if is_cf:
+        wanted = ("atom_plddts", "atom_chain_ids", "token_chain_ids", "token_res_ids")
+        matrix_key = "pae"
+    else:
+        wanted = ("atom_plddt", "atom_to_token_idx", "token_asym_id")
+        matrix_key = "token_pair_pae"
+
+    payload: dict[str, Any] = {}
+    for key in wanted:
+        if key in spans:
+            val_start, val_end = spans[key]
+            payload[key] = _strict_json_loads(buf[val_start:val_end])
+    if matrix_key in spans:
+        val_start, val_end = spans[matrix_key]
+        payload[matrix_key] = parse_json_numeric_matrix_2d(buf, val_start, val_end)
+    return payload, is_cf
+
+
 def _load_strict_aligned_error(
     artifact_path, aligned_error_format, structure_path, matrix_key,
     candidate_id, document_id, identity_evidence, selected_model, selected_altloc,
@@ -296,16 +583,10 @@ def _load_strict_aligned_error(
                 raise ValueError(f"Aligned-error artifact is missing matrix_key {key}")
             matrix = np.asarray(payload[key])
     elif aligned_error_format in (CONFIDENCE_JSON_FORMAT, PROTENIX_FULL_JSON_FORMAT, OPENDDE_FULL_JSON_FORMAT):
-        payload = json.loads(source)
+        payload = load_confidence_json_fields(source, matrix_keys=(key,), strict_json=False)
         if key not in payload:
             raise ValueError(f"Aligned-error artifact is missing matrix_key {key}")
-        raw = payload[key]
-        # JSON booleans can disappear in a mixed float array. Validate leaf types
-        # before NumPy's common-dtype promotion, not after conversion to float.
-        if (not isinstance(raw, list) or any(not isinstance(row, list) for row in raw)
-                or any(type(value) not in (int, float) for row in raw for value in row)):
-            raise ValueError("Aligned-error matrix requires native numeric measurements")
-        matrix = np.asarray(raw)
+        matrix = payload[key]
     else:
         raise ValueError("Unsupported aligned-error artifact format")
     if matrix.dtype.kind not in "iuf":
@@ -355,11 +636,17 @@ def load_aligned_error_artifact(
         matrix = _validate_square_matrix(matrix, artifact_path)
         matrix = _reduce_atom_token_matrix(matrix, token_mask, len(residues), artifact_path)
     elif aligned_error_format in {PROTENIX_FULL_JSON_FORMAT, OPENDDE_FULL_JSON_FORMAT, CONFIDENCE_JSON_FORMAT}:
-        payload = json.loads(artifact_path.read_text())
         key = matrix_key or ("token_pair_pae" if aligned_error_format in _TOKEN_PAIR_JSON_FORMATS else "pae")
+        wanted_keys = ("token_has_frame",) if aligned_error_format in _TOKEN_PAIR_JSON_FORMATS else ()
+        payload = load_confidence_json_fields(
+            artifact_path,
+            wanted_keys=wanted_keys,
+            matrix_keys=(key,),
+            strict_json=False,
+        )
         if key not in payload:
             raise ValueError(f"Aligned-error JSON artifact {artifact_path} is missing key {key}")
-        matrix = np.asarray(payload[key], dtype=float)
+        matrix = payload[key]
         matrix = _validate_square_matrix(matrix, artifact_path)
         if aligned_error_format in _TOKEN_PAIR_JSON_FORMATS:
             matrix = _reduce_protenix_matrix(matrix, payload, token_mask, len(residues), artifact_path)
