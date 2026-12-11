@@ -35,14 +35,24 @@ def test_light_health_skips_retained_data_checks_but_reports_scope(tmp_path, mon
     assert not any("quick_check" in sql.lower() for sql in statements)
 
 
-def test_cold_light_health_checks_ledger_and_leaves_ddl_drift_to_deep_health(tmp_path):
+def test_cold_light_health_checks_ledger_and_leaves_ddl_drift_to_deep_health(tmp_path, monkeypatch):
+    from services import sqlite_schema_attestation
+
     path = tmp_path / "domain.db"
     migrations.run_all(path)
     with sqlite3.connect(path) as connection:
         connection.execute("CREATE TABLE unexpected_source (value TEXT)")
-    migrations._expected_schema_objects.cache_clear()  # simulate a fresh process
+    calls = 0
+    real_verify = sqlite_schema_attestation.verify_portable_schema
+
+    def traced_verify(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite_schema_attestation, "verify_portable_schema", traced_verify)
     light = migrations.health(path, deep=False)
-    assert migrations._expected_schema_objects.cache_info().misses == 0
+    assert calls == 0
     assert light["status"] == "healthy"
     light_attestation = light["attestation"]
     assert isinstance(light_attestation, dict)

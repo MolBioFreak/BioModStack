@@ -70,17 +70,21 @@ def get_md_preparation_runtime_lock() -> Path:
 def resolve_runtime_data_path(path: str | Path) -> Path:
     raw = Path(path).expanduser()
     if not raw.is_absolute():
+        resolved_rel: Path | None = None
         try:
             from services.storage_paths import resolve_storage_path
             resolved_rel = resolve_storage_path(str(path), data_dir=get_data_root())
-            if resolved_rel is not None:
+            if resolved_rel is not None and resolved_rel.exists():
                 return resolved_rel
         except Exception:
             pass
         rel_under_root = (get_data_root().resolve() / raw).resolve()
         if rel_under_root.exists():
             return rel_under_root
-        candidate = rel_under_root
+        cwd_candidate = raw.resolve()
+        if cwd_candidate.exists():
+            return cwd_candidate
+        candidate = resolved_rel if resolved_rel is not None else rel_under_root
     else:
         candidate = raw.resolve()
     if candidate.exists():

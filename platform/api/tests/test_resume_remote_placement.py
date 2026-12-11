@@ -626,7 +626,7 @@ def _invalid_resume_path(case, root, retained):
         return str(link)
     if case == 'traversal':
         return str(root / 'unused' / '..' / 'retained')
-    return {'relative': 'results/old', 'empty': '', 'wrong_type': 42, 'nul': 'x\x00y'}[case]
+    return {'relative': 'results/old', 'dot': '.', 'empty': '', 'wrong_type': 42, 'nul': 'x\x00y'}[case]
 
 
 @pytest.mark.parametrize('endpoint', ['/api/jobs', '/api/jobs/execution-plan/preview'])
@@ -636,7 +636,7 @@ def _invalid_resume_path(case, root, retained):
     ('prefix', 'RESUME_SOURCE_OUTSIDE_MANAGED_STORAGE'),
     ('missing', 'RESUME_SOURCE_UNAVAILABLE'), ('file', 'RESUME_SOURCE_UNAVAILABLE'),
     ('symlink', 'RESUME_SOURCE_SYMLINK'), ('traversal', 'RESUME_SOURCE_INVALID'),
-    ('relative', 'RESUME_SOURCE_INVALID'), ('empty', 'RESUME_SOURCE_INVALID'),
+    ('relative', 'RESUME_SOURCE_OUTSIDE_MANAGED_STORAGE'), ('dot', 'RESUME_SOURCE_INVALID'), ('empty', 'RESUME_SOURCE_INVALID'),
     ('wrong_type', 'RESUME_SOURCE_INVALID'), ('nul', 'RESUME_SOURCE_INVALID'),
 ])
 @pytest.mark.asyncio

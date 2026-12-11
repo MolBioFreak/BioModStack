@@ -108,10 +108,12 @@ async def test_actual_jobs_action_calls_pass_published_custody(tmp_path, monkeyp
              and node.value.args[0].id == 'materialize_native_action']
     assert len(calls) == 2  # Remote preparation and ordinary local submission.
     output = tmp_path / 'child'
+    from services.storage_paths import resolve_storage_path
     namespace = dict(asyncio=asyncio, Path=Path, bc2_action_source=source,
         output=output, output_dir=str(output), normalized_mode='rank', job_params={},
         job_data=SimpleNamespace(params={}),
         published_campaign_immutable=published_campaign_immutable,
+        resolve_storage_path=resolve_storage_path,
         materialize_native_action=partial(materialize_native_action, compiler=compiler))
     result = await eval(compile(ast.Expression(calls[callsite].value), job_submission.__file__, 'eval'), namespace)
     received = Path(result['bc2_campaign_dir']) / 'campaign' / retained.relative_to(campaign)

@@ -223,7 +223,8 @@ async def test_replay_sql_preserves_science_ancestry_without_active_old_approval
             assert replay.execution_source_tree == "c" * 40
             assert replay.params["dorado_runtime_sif"] == "/old/runtime.sif"
             assert replay.params["dorado_resolved_model_id"] == "old-model"
-            assert replay.output_dir == source.output_dir
+            from services.storage_paths import resolve_storage_path
+            assert resolve_storage_path(replay.output_dir) == resolve_storage_path(source.output_dir)
         else:
             assert "dorado_runtime_sif" not in replay.params
             assert "dorado_resolved_model_id" not in replay.params

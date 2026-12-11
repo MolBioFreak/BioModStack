@@ -180,18 +180,20 @@ async def test_http_checkpoint_successor_persist_retry_and_native_conflict(api, 
             await session.commit()
             assert await finalize_permanent_delete_cleanup(session, 'source')
         async with core() as verify:
+            from services.storage_paths import resolve_storage_path
             assert await verify.get(Job, 'source') is None
             successor = await verify.get(Job, new_id)
-            assert Path(successor.source_selection_manifest_path).is_file()
+            manifest_path = resolve_storage_path(successor.source_selection_manifest_path)
+            successor_output = resolve_storage_path(successor.output_dir)
+            assert manifest_path.is_file()
             selected = Path(successor.params['plr_final_candidate_dir'])
             assert list(selected.glob('*.pdb'))
             # Exercise the existing final receiver against the artifact-only
             # process's owned output layout after the producer row is gone.
             import shutil
             from services.result_ingester import ingest_loose_files, _job_stage_context, _resolve_parent_design_lineage
-            destination = Path(successor.output_dir) / 'final_candidates'
+            destination = successor_output / 'final_candidates'
             shutil.copytree(selected, destination)
-            manifest_path = Path(successor.source_selection_manifest_path)
             sealed_bytes = manifest_path.read_bytes()
             try:
                 manifest_path.write_bytes(sealed_bytes + b'\n')
@@ -201,12 +203,12 @@ async def test_http_checkpoint_successor_persist_retry_and_native_conflict(api, 
                 manifest_path.write_bytes(sealed_bytes)
             import asyncio
             assert await asyncio.wait_for(ingest_loose_files(
-                successor.id, Path(successor.output_dir), verify, current_job=successor), timeout=30) == 1
+                successor.id, successor_output, verify, current_job=successor), timeout=30) == 1
             await verify.commit()
             final = (await verify.scalars(select(Design).where(Design.job_id == new_id))).one()
-            manifest = json.loads(Path(successor.source_selection_manifest_path).read_text())
+            manifest = json.loads(manifest_path.read_text())
             assert final.parent_design_id == manifest['designs'][0]['design_id']
-            assert Path(final.pdb_path).is_relative_to(destination)
+            assert resolve_storage_path(final.pdb_path).is_relative_to(destination)
         readback = await client.get('/api/jobs/' + new_id)
         assert readback.status_code == 200 and readback.json()['design_count'] == 1
 

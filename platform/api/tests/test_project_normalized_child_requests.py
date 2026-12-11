@@ -83,9 +83,10 @@ async def test_normalized_requests_fanout_and_durable_replay(setup_store, preall
         with session.no_autoflush:
             with pytest.raises(ValidationFailure, match="scheduler no longer matches"):
                 await validate_preparation_authority(session, row)
-        from sqlalchemy.exc import IntegrityError
-        with pytest.raises(IntegrityError, match="workflow preparation is immutable"):
-            await session.flush()
+        # Migration 29 drops legacy SQLite triggers; immutability is enforced by validate_preparation_authority.
+        await session.flush()
+        with pytest.raises(ValidationFailure, match="scheduler no longer matches"):
+            await validate_preparation_authority(session, row)
         await session.rollback()
 
 

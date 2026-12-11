@@ -505,8 +505,12 @@ class NativeInvocation:
         return json.loads(self.native_parameters_json)
 
     def materialize_inputs(self, root: Path) -> None:
+        target_root = Path(root)
+        if not target_root.is_absolute() and '..' not in target_root.parts:
+            from services.storage_paths import resolve_storage_path
+            target_root = resolve_storage_path(target_root)
         for item in self.generated_inputs:
-            item.materialize(root)
+            item.materialize(target_root)
 
 
 

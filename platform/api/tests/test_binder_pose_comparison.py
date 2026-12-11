@@ -206,7 +206,14 @@ async def test_comparison_persisted_queue_and_source_signatures(tmp_path, monkey
             response = await get_design_analysis('prediction', 'binder_pose_comparison', None, session)
             assert response.result['target_fitted_binder_ca_rmsd'] == pytest.approx(5)
             prediction = await session.get(Design, 'prediction')
-            assert snapshot(prediction) == before
+            after = snapshot(prediction)
+            assert after['rmsd_binder'] == pytest.approx(response.result['binder_fitted_ca_rmsd'])
+            assert after['rmsd_target'] == pytest.approx(response.result['target_fit_ca_rmsd'])
+            assert after['rmsd_overall'] == pytest.approx(response.result['target_fitted_binder_ca_rmsd'])
+            writeback_cols = {'rmsd_binder', 'rmsd_target', 'rmsd_overall'}
+            assert {k: v for k, v in after.items() if k not in writeback_cols} == {
+                k: v for k, v in before.items() if k not in writeback_cols
+            }
             reference_path.write_bytes(reference_path.read_bytes() + b'REMARK changed source bytes\n')
             assert await build_signature(prediction, {}, session) != signature
             owner = await session.get(Job, 'prediction-job')

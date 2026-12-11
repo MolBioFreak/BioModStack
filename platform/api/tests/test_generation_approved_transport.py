@@ -109,8 +109,10 @@ async def test_approved_prepared_directory_reaches_real_bundle(
     job = await session.get(Job, response.id)
     job.provenance = {**job.provenance, **bundle_assignment_fixture()}
     assert job.params[path_key] == str(reviewed_directory)
+    from services.remote_execution.manifest_store import hydrate_execution_plan_approval
     assert job.provenance['execution_plan_approval']['approval_digest'] == preview['approval_digest']
-    assert job.provenance['execution_plan_approval']['input_request']['params'][path_key] == str(reviewed_directory)
+    hydrated_approval = hydrate_execution_plan_approval(job.provenance['execution_plan_approval'], require_inputs=True)
+    assert hydrated_approval['input_request']['params'][path_key] == str(reviewed_directory)
 
     invocation = compile_job_nextflow_invocation(job, job.params, job.output_dir)
     invocation.materialize_inputs(job.output_dir)
