@@ -11,7 +11,7 @@ from sqlalchemy import select
 from database import Job, JobArtifact, get_session
 from experiment_database import get_experiment_session
 from experiment_models import ExperimentArtifact, ExperimentExternalEntityReceipt, ExperimentResource, ExperimentAggregateHead, ExperimentRevision
-from experiment_services import ExperimentServiceError, ValidationFailure, create_dataset, save_dataset_revision, sha256_text
+from experiment_services import ExperimentServiceError, ValidationFailure, create_dataset, load_experiment_json, save_dataset_revision, sha256_text, verify_experiment_json_digest
 from molbio_database import get_molbio_session
 from routers._project_auth import _error, _operator_principal, _require_mutation_owner
 from services.family_msa.sources import browse_dataset_resources, freeze_dataset_resources, resolve_molecular_member, resolve_design_member
@@ -520,7 +520,7 @@ def shared_revision(head, revision):
     return {'id': head.aggregate_id, 'project_id': head.workspace_id,
             'head_generation': head.head_generation, 'revision_id': revision.resource_id,
             'revision_number': revision.revision_number, 'payload_sha256': revision.payload_sha256,
-            'state': json.loads(revision.canonical_payload)}
+            'state': load_experiment_json(revision.canonical_payload)}
 
 
 async def shared_head(session, project_id, dataset_id):
@@ -570,7 +570,7 @@ async def get_shared_state(request: Request, project_id: str, dataset_id: str, r
     revision = await session.get(ExperimentRevision, revision_id or head.current_revision_id)
     if not revision or revision.subject_id != dataset_id:
         raise HTTPException(404, detail='Shared alignment revision not found')
-    if sha256_text(revision.canonical_payload) != revision.payload_sha256:
+    if not verify_experiment_json_digest(revision.canonical_payload, revision.payload_sha256):
         raise HTTPException(409, detail='Shared alignment revision corrupt')
     return shared_revision(head, revision)
 

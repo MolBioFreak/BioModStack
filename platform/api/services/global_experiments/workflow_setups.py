@@ -30,7 +30,10 @@ from experiment_services import (
     create_domain_experiment,
     create_global_experiment,
     create_workflow,
+    dump_compact_experiment_json,
+    load_experiment_json,
     sha256_text,
+    verify_experiment_json_digest,
 )
 from services.global_experiments.launch_contexts import create_prepared_launch_context
 from services.family_msa_project_capabilities import family_msa_capability
@@ -81,9 +84,9 @@ async def _detailed_document(
 ) -> dict[str, Any]:
     project = await session.get(ExperimentAggregateHead, row.project_id)
     experiment = await session.get(ExperimentAggregateHead, row.global_experiment_id)
-    contract = json.loads(row.capability_contract_json)
+    contract = load_experiment_json(row.capability_contract_json)
     capability = contract["capability"]
-    draft = json.loads(row.draft_json)
+    draft = load_experiment_json(row.draft_json)
     if contract["parameter_schema"].get("x-bms-native-editor-draft") or (
         "editor_state" in draft and protein_setup_parameter_schema(row.capability_id).get("x-bms-native-editor-draft")
     ):
@@ -140,7 +143,7 @@ async def _replay(
         return None
     if claim.request_sha256 != request_sha256:
         raise IdempotencyConflict("idempotency key was already used with a different request")
-    return json.loads(claim.response_json)
+    return load_experiment_json(claim.response_json)
 
 
 async def _claim(
@@ -158,7 +161,7 @@ async def _claim(
             idempotency_key=key,
             request_sha256=request_sha256,
             result_resource_id=result_resource_id,
-            response_json=canonical_json(response),
+            response_json=dump_compact_experiment_json(response),
             created_at=_now(),
         )
     )
@@ -426,9 +429,9 @@ async def create_workflow_setup(
     )
     setup_context_id = f"workflow-setup:{uuid.uuid4()}"
     timestamp = _now()
-    contract_json = canonical_json(contract)
+    contract_json = dump_compact_experiment_json(contract)
     initial_draft, initial_validation_state = _materialize_draft(contract["parameter_schema"], {})
-    initial_draft_json = canonical_json(initial_draft)
+    initial_draft_json = dump_compact_experiment_json(initial_draft)
     session.add(
         ExperimentResource(
             id=setup_context_id,
@@ -506,16 +509,16 @@ async def save_workflow_setup_draft(
         raise RevisionConflict(
             f"workflow setup generation conflict: expected {expected_generation}, current {row.generation}"
         )
-    contract = json.loads(row.capability_contract_json)
-    if sha256_text(row.capability_contract_json) != row.capability_contract_sha256:
+    if not verify_experiment_json_digest(row.capability_contract_json, row.capability_contract_sha256):
         raise ValidationFailure("workflow setup capability contract digest mismatch")
+    contract = load_experiment_json(row.capability_contract_json)
     # Editor storage is separate from the immutable scientific capability
     # contract. Legacy flat drafts still use their original strict schema.
     draft_schema = contract['parameter_schema']
     if 'editor_state' in draft and not draft_schema.get('x-bms-native-editor-draft'):
         draft_schema = protein_setup_parameter_schema(row.capability_id)
     materialized, validation_state = _materialize_draft(draft_schema, draft)
-    row.draft_json = canonical_json(materialized)
+    row.draft_json = dump_compact_experiment_json(materialized)
     row.draft_sha256 = sha256_text(row.draft_json)
     row.generation += 1
     row.validation_state = validation_state
@@ -578,8 +581,8 @@ async def prepare_workflow_setup_launch(
     from experiment_models import ExperimentWorkflowDraft
 
     domain = await session.get(ExperimentAggregateHead, row.domain_experiment_id)
-    stored_draft = json.loads(row.draft_json)
-    native = json.loads(row.capability_contract_json)["parameter_schema"].get("x-bms-native-editor-draft") or (
+    stored_draft = load_experiment_json(row.draft_json)
+    native = load_experiment_json(row.capability_contract_json)["parameter_schema"].get("x-bms-native-editor-draft") or (
         "editor_state" in stored_draft and protein_setup_parameter_schema(row.capability_id).get("x-bms-native-editor-draft")
     )
     native_request = stored_draft.get("native_job_request") if native else None
@@ -607,7 +610,7 @@ async def prepare_workflow_setup_launch(
     domain_revision = await session.get(ExperimentRevision, authority.expected_domain_revision_id)
     payload = initial_workflow_plan_payload(
         plan_name=workflow.display_name, capability_contract=plan_contract,
-        domain_payload=json.loads(domain_revision.canonical_payload),
+        domain_payload=load_experiment_json(domain_revision.canonical_payload),
     )
     is_cm = plan_contract["capability"].get("workflow_family") == "conformational_mapping"
     payload["parameters"] = (dict(plan_contract["capability"]["normalized_job_request"]["params"])

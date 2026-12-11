@@ -1757,15 +1757,21 @@ def _sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+def _connect(
+    path: Path,
+    *,
+    read_only: bool = False,
+    register_sha256: bool = False,
+) -> sqlite3.Connection:
     if read_only:
         connection = sqlite3.connect(
-            f"file:{quote(str(path), safe='/')}?mode=ro", uri=True, timeout=30
+            f"file:{quote(str(path), safe=chr(47))}?mode=ro", uri=True, timeout=30
         )
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(path, timeout=30)
-    register_sqlite_sha256(connection)
+    if register_sha256:
+        register_sqlite_sha256(connection)
     connection.execute("PRAGMA foreign_keys=ON")
     if not read_only:
         connection.execute("PRAGMA journal_mode=WAL")
@@ -1774,51 +1780,91 @@ def _connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     return connection
 
 
-def _normalize_schema_sql(sql: str) -> str:
-    return re.sub(r"\s+", " ", sql.strip()).rstrip(";")
+_REQUIRED_SCHEMA_COLUMNS: dict[str, set[str]] = {
+    "molbio_ngs_schema_migrations": {"version", "name", "checksum", "description", "applied_at"},
+    "molbio_ngs_domain_states": {
+        "global_domain_experiment_id", "current_state_revision_id", "project_id",
+        "global_experiment_id", "global_domain_experiment_revision_id", "binding_receipt_id",
+        "binding_receipt_json", "binding_receipt_sha256", "head_generation",
+        "created_at", "updated_at",
+    },
+    "molbio_ngs_domain_state_revisions": {
+        "id", "global_domain_experiment_id", "global_domain_experiment_revision_id",
+        "project_id", "global_experiment_id", "binding_receipt_id",
+        "binding_receipt_json", "binding_receipt_sha256", "revision_number",
+        "parent_revision_id", "schema_name", "schema_version", "canonical_payload",
+        "payload_sha256", "membership_graph_sha256", "created_at", "created_by",
+    },
+    "molbio_ngs_member_receipts": {
+        "receipt_id", "source_store_id", "entity_kind", "entity_id",
+        "source_generation_or_revision", "content_digest", "schema_name",
+        "schema_version", "availability", "reopen_destination", "canonical_receipt",
+        "receipt_sha256", "created_at",
+    },
+    "molbio_ngs_domain_state_members": {
+        "state_revision_id", "receipt_id", "role", "ordinal",
+        "sample_revision_id", "created_at",
+    },
+    "molbio_ngs_idempotency_claims": {
+        "scope", "idempotency_key", "status", "request_sha256",
+        "result_resource_id", "response_json", "created_at", "completed_at",
+    },
+    "molbio_ngs_audit_events": {
+        "id", "global_domain_experiment_id", "resource_id", "event_type",
+        "generation", "payload_json", "payload_sha256", "created_at", "created_by",
+    },
+    "molbio_ngs_samples": {
+        "id", "global_domain_experiment_id", "current_revision_id",
+        "head_generation", "archived_at", "created_at", "updated_at",
+    },
+    "molbio_ngs_sample_revisions": {
+        "id", "sample_id", "global_domain_experiment_id", "revision_number",
+        "parent_revision_id", "schema_name", "schema_version", "canonical_payload",
+        "payload_sha256", "created_at", "created_by",
+    },
+    "molbio_ngs_reference_artifacts": {
+        "id", "reference_id", "managed_relative_path", "media_type",
+        "sha256", "size_bytes", "created_at",
+    },
+    "molbio_ngs_reference_resources": {
+        "id", "global_domain_experiment_id", "name", "current_revision_id",
+        "head_generation", "archived_at", "created_at", "updated_at",
+    },
+    "molbio_ngs_reference_revisions": {
+        "id", "reference_id", "global_domain_experiment_id", "revision_number",
+        "parent_revision_id", "artifact_id", "schema_name", "schema_version",
+        "canonical_payload", "payload_sha256", "canonical_fasta_sha256",
+        "canonical_fasta_size_bytes", "contig_manifest_sha256",
+        "normalized_sequence_sha256", "molecule_type", "topology",
+        "coordinate_contract", "source_provenance", "created_at", "created_by",
+    },
+    "molbio_ngs_evidence_assessments": {
+        "evidence_id", "global_domain_experiment_id", "state_revision_id",
+        "sample_revision_id", "ngs_job_receipt_id", "ngs_result_manifest_receipt_id",
+        "ngs_reference_revision_receipt_id", "ont_instrument_run_receipt_id",
+        "molecular_revision_receipt_id", "ngs_comparison_panel_receipt_id",
+        "assessment_rule_id", "requested_assessment", "scientific_assessment",
+        "job_lifecycle_state", "manifest_integrity", "raw_manifest_sha256",
+        "notes", "canonical_wrapper", "wrapper_sha256", "created_at", "created_by",
+    },
+}
 
-
-def _schema_objects(connection: sqlite3.Connection) -> dict[str, dict[str, str]]:
-    objects: dict[str, dict[str, str]] = {}
-    rows = connection.execute(
-        """
-        SELECT type, name, tbl_name, sql
-          FROM sqlite_master
-         WHERE type IN ('table', 'index', 'trigger')
-           AND name NOT LIKE 'sqlite_%'
-         ORDER BY type, name
-        """
-    ).fetchall()
-    for object_type, name, table_name, sql in rows:
-        normalized = _normalize_schema_sql(str(sql or ""))
-        objects[f"{object_type}:{name}"] = {
-            "type": str(object_type),
-            "name": str(name),
-            "table": str(table_name),
-            "sql_sha256": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
-        }
-    return objects
-
-
-@lru_cache(maxsize=1)
-def _expected_schema_objects() -> dict[str, dict[str, str]]:
-    connection = sqlite3.connect(":memory:")
-    register_sqlite_sha256(connection)
-    connection.execute("PRAGMA foreign_keys=ON")
-    try:
-        connection.executescript(LEDGER_SQL)
-        for version, _name, _checksum, _description, sql in _migration_registry():
-            if version in {MIGRATION_V5_VERSION, MIGRATION_V6_VERSION}:
-                connection.execute("PRAGMA foreign_keys=OFF")
-                try:
-                    connection.executescript(sql)
-                finally:
-                    connection.execute("PRAGMA foreign_keys=ON")
-            else:
-                connection.executescript(sql)
-        return _schema_objects(connection)
-    finally:
-        connection.close()
+_REQUIRED_INDEXES: set[str] = {
+    "ix_molbio_ngs_audit_domain_created",
+    "ix_molbio_ngs_domain_states_project",
+    "ix_molbio_ngs_evidence_domain_created",
+    "ix_molbio_ngs_evidence_sample_revision",
+    "ix_molbio_ngs_evidence_state_revision",
+    "ix_molbio_ngs_member_receipts_source_identity",
+    "ix_molbio_ngs_reference_resources_domain_created",
+    "ix_molbio_ngs_reference_revisions_resource_created",
+    "ix_molbio_ngs_sample_revisions_sample_created",
+    "ix_molbio_ngs_samples_domain_created",
+    "ix_molbio_ngs_state_members_identity",
+    "ix_molbio_ngs_state_revisions_domain_created",
+    "uq_molbio_ngs_sample_revision_domain_identity",
+    "uq_molbio_ngs_state_revision_domain_identity",
+}
 
 
 def _authority_coherence_errors(connection: sqlite3.Connection) -> list[dict[str, object]]:
@@ -1957,37 +2003,40 @@ def _artifact_errors(
 
 
 def attest_schema(
-    connection: sqlite3.Connection, *, artifact_root: Path | None = None,
+    connection: sqlite3.Connection,
+    *,
+    artifact_root: Path | None = None,
     verify_data: bool = True,
     verify_definitions: bool = True,
 ) -> dict[str, object]:
-    """Attest schema; optionally audit retained rows, artifact bytes, and DDL definitions.
-
-    Explicit verification, release, restore and actual migrations retain the full
-    audit. Already-migrated startup and ordinary health probes only check the
-    migration ledger without replaying expected DDL into :memory:.
-    """
+    """Attest MolBio/NGS schema via portable table/column/index and ledger checks."""
+    from services.sqlite_schema_attestation import verify_portable_schema
 
     if verify_definitions:
-        expected_objects = _expected_schema_objects()
-        actual_objects = _schema_objects(connection)
-        expected_keys = set(expected_objects)
-        actual_keys = set(actual_objects)
-        missing_objects = [expected_objects[key] for key in sorted(expected_keys - actual_keys)]
-        extra_objects = [actual_objects[key] for key in sorted(actual_keys - expected_keys)]
-        changed_objects = [
-            {
-                "type": expected_objects[key]["type"],
-                "name": expected_objects[key]["name"],
-                "table": actual_objects[key]["table"],
-                "expected_sql_sha256": expected_objects[key]["sql_sha256"],
-                "actual_sql_sha256": actual_objects[key]["sql_sha256"],
-            }
-            for key in sorted(expected_keys & actual_keys)
-            if expected_objects[key] != actual_objects[key]
+        schema_check = verify_portable_schema(
+            connection,
+            required_tables=_REQUIRED_SCHEMA_COLUMNS,
+            required_indexes=_REQUIRED_INDEXES,
+            check_unexpected_tables=True,
+        )
+        missing_objects: list[dict[str, object]] | None = [
+            {"type": "table", "name": table, "table": table}
+            for table in schema_check["missing_tables"]
+        ] + [
+            {"type": "column", "name": col, "table": table}
+            for table, cols in sorted(schema_check["missing_columns"].items())
+            for col in cols
+        ] + [
+            {"type": "index", "name": idx, "table": ""}
+            for idx in schema_check["missing_indexes"]
         ]
+        extra_objects: list[dict[str, object]] | None = [
+            {"type": "table", "name": table, "table": table}
+            for table in schema_check["unexpected_tables"]
+        ]
+        changed_objects: list[dict[str, object]] | None = []
     else:
-        missing_objects = extra_objects = changed_objects = None  # not checked
+        missing_objects = extra_objects = changed_objects = None
     try:
         ledger_rows = connection.execute(
             "SELECT version, name, checksum FROM molbio_ngs_schema_migrations ORDER BY version"
@@ -2089,6 +2138,8 @@ def run_all(db_path: str | Path, *, verify_data: bool = True) -> None:
         if rows != expected_rows[: len(rows)]:
             raise RuntimeError(f"MolBio/NGS migration ledger mismatch: {rows!r}")
         migrated = rows != expected_rows
+        if migrated and len(rows) < MIGRATION_V5_VERSION:
+            register_sqlite_sha256(connection)
         for version, name, checksum, description, migration_sql in registry[len(rows) :]:
             if version == MIGRATION_V4_VERSION:
                 _apply_v4_upgrade(connection)
@@ -2116,7 +2167,7 @@ def run_all(db_path: str | Path, *, verify_data: bool = True) -> None:
         attestation = attest_schema(
             connection,
             verify_data=verify_data or migrated,
-            verify_definitions=verify_data or migrated,
+            verify_definitions=True,
         )
         if not attestation["ok"]:
             raise sqlite3.IntegrityError(f"MolBio/NGS schema attestation failed: {attestation!r}")

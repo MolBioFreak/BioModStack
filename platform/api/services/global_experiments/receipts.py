@@ -26,6 +26,8 @@ from experiment_services import (
     ValidationFailure,
     add_audit_event,
     canonical_json,
+    dump_compact_experiment_json,
+    load_experiment_json,
     new_id,
     now,
     sha256_text,
@@ -263,7 +265,7 @@ async def _domain_payload(
     revision = await session.get(ExperimentRevision, domain.current_revision_id)
     if revision is None:
         raise ValidationFailure("Domain Experiment current revision is unavailable")
-    return project, domain, json.loads(revision.canonical_payload)
+    return project, domain, load_experiment_json(revision.canonical_payload)
 
 
 async def _retain_manual_alignment(experiment_session, core_session, external):
@@ -385,7 +387,7 @@ async def attach_verified_entity(
         )
     ).scalar_one_or_none()
     if existing is not None:
-        return json.loads(existing.receipt_json)
+        return load_experiment_json(existing.receipt_json)
     next_head_generation = expected_head_generation + 1
     cas_result = await experiment_session.execute(
         update(ExperimentAggregateHead)
@@ -478,7 +480,7 @@ async def attach_verified_entity(
             adapter_version=adapter.adapter_version,
             operation_kind=operation,
             normalized_request_sha256=request_sha256,
-            receipt_json=canonical_json(receipt),
+            receipt_json=dump_compact_experiment_json(receipt),
             created_at=now(),
         )
     )
@@ -615,7 +617,7 @@ async def reverify_source_receipt(
             adapter_version=str(adapter.adapter_version),
             operation_kind="reverify_source",
             normalized_request_sha256=request_sha256,
-            receipt_json=canonical_json(receipt),
+            receipt_json=dump_compact_experiment_json(receipt),
             created_at=verified_at.isoformat(),
         )
     )
@@ -723,7 +725,7 @@ async def verify_and_link_terminal_outputs(
     if domain is None or domain.aggregate_kind != "domain_experiment":
         raise ValidationFailure("terminal workflow owner is not a Domain Experiment")
 
-    workflow_payload = json.loads(revision.canonical_payload)
+    workflow_payload = load_experiment_json(revision.canonical_payload)
     adapter_id = str(workflow_payload.get("adapter_id") or "")
     # Launch and result adapters have distinct owners. Use the immutable Plan's
     # native result reader rather than requiring a Design-backed launch receipt.
@@ -737,13 +739,13 @@ async def verify_and_link_terminal_outputs(
         setup = await experiment_session.scalar(select(ExperimentWorkflowSetupContext).where(
             ExperimentWorkflowSetupContext.workflow_id == workflow.aggregate_id))
         if setup is not None:
-            result_ids = json.loads(setup.capability_contract_json)["capability"].get("result_adapter_ids", [])
+            result_ids = load_experiment_json(setup.capability_contract_json)["capability"].get("result_adapter_ids", [])
     native_result_ids = [value for value in result_ids or [] if value.startswith(("bms.native-binder.", "bms.family-msa.", "bms.md.result-reference."))]
     if len(native_result_ids) == 1:
         adapter_id = native_result_ids[0]
     adapter = registry.get(adapter_id)
     try:
-        binding = json.loads(attempt.external_binding_receipt_json or "{}")
+        binding = load_experiment_json(attempt.external_binding_receipt_json or "{}")
     except json.JSONDecodeError as exc:
         raise ValidationFailure("terminal attempt binding receipt is malformed") from exc
     if not isinstance(binding, dict):

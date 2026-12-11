@@ -111,6 +111,9 @@ from migrations.add_jobs_assigned_gpus import (
 from migrations.add_design_universal_metrics import (
     migrate as migrate_add_design_universal_metrics,
 )
+from migrations.drop_legacy_sqlite_triggers import (
+    migrate as migrate_drop_legacy_sqlite_triggers,
+)
 
 
 @dataclass
@@ -197,6 +200,7 @@ MIGRATIONS: List[Migration] = [
     Migration(54, "drop_frustrampnn_tables", migrate_drop_frustrampnn_tables),
     Migration(55, "add_jobs_assigned_gpus", migrate_add_jobs_assigned_gpus),
     Migration(56, "add_design_universal_metrics", migrate_add_design_universal_metrics),
+    Migration(57, "drop_legacy_sqlite_triggers", migrate_drop_legacy_sqlite_triggers),
 ]
 
 

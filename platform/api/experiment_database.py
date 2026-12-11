@@ -1,55 +1,72 @@
-"""Async SQLAlchemy access to the global experiment/workspace SQLite store."""
+"""Async SQLAlchemy access to the global experiment/workspace store (SQLite + PostgreSQL)."""
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
-from urllib.parse import urlparse
 
-from sqlalchemy import event, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from db_dialect import install_row_size_guard
+from db_dialect import (
+    HOT_ROW_BUDGET_TABLES,
+    create_bms_async_engine,
+    install_row_size_guard,
+    resolve_database_url,
+    sqlite_path_from_url,
+)
 from experiment_migrations import run_all
 from experiment_models import ExperimentBase
-from migrations.sqlite_sha256 import register_sqlite_sha256
 from paths import get_experiment_db_path, get_experiment_db_url
+
+UNIFIED_EXPERIMENT_DB_ENV = "BMS_UNIFIED_EXPERIMENT_DB"
+
+EXPERIMENT_ROW_BUDGET_TABLES = frozenset({
+    *HOT_ROW_BUDGET_TABLES,
+    "workflow_setup_contexts",
+    "idempotency_claims",
+    "workflow_drafts",
+    "revisions",
+    "workflow_plan_authority",
+    "workflow_preparations",
+    "run_events",
+    "run_attempts",
+    "validations",
+    "dispatch_outbox",
+})
+
+
+def unified_experiment_db_enabled() -> bool:
+    """Return True when experiments share the unified BMS core database URL."""
+    return os.environ.get(UNIFIED_EXPERIMENT_DB_ENV, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def resolve_experiment_database_url(url: str | None = None) -> str:
+    """Resolve the experiment store URL (dedicated SQLite default, or unified/Postgres)."""
+    if url:
+        return resolve_database_url(url, async_driver=True)
+    if unified_experiment_db_enabled():
+        return resolve_database_url(async_driver=True)
+    return resolve_database_url(get_experiment_db_url(), async_driver=True)
 
 
 def _sqlite_path_from_url(url: str) -> Path | None:
-    if not url.startswith("sqlite"):
-        return None
-    if ":///" in url:
-        return Path(url.split(":///", 1)[1]).expanduser().resolve()
-    parsed = urlparse(url)
-    return Path(parsed.path).expanduser().resolve() if parsed.path else None
+    return sqlite_path_from_url(url)
 
 
 def create_experiment_engine(url: str | None = None):
-    database_url = url or get_experiment_db_url()
-    kwargs: dict[str, object] = {"echo": False}
-    if database_url.startswith("sqlite"):
-        kwargs["connect_args"] = {"timeout": 30}
-    engine = create_async_engine(database_url, **kwargs)
-    if engine.dialect.name == "sqlite":
-        @event.listens_for(engine.sync_engine, "connect")
-        def _configure_experiment_sqlite(dbapi_connection, _connection_record):
-            # Disable pysqlite implicit transactions so SQLAlchemy emits explicit BEGIN
-            # before SAVEPOINT (begin_nested()); otherwise RELEASE SAVEPOINT commits
-            # inner writes directly to disk even when the outer transaction rolls back.
-            dbapi_connection.isolation_level = None
-            register_sqlite_sha256(dbapi_connection)
-            cursor = dbapi_connection.cursor()
-            try:
-                cursor.execute("PRAGMA foreign_keys=ON")
-                cursor.execute("PRAGMA synchronous=FULL")
-                cursor.execute("PRAGMA busy_timeout=30000")
-            finally:
-                cursor.close()
-
-        @event.listens_for(engine.sync_engine, "begin")
-        def _begin_experiment_sqlite(conn):
-            conn.exec_driver_sql("BEGIN")
-    return engine
+    """Create an AsyncEngine routed through db_dialect (WAL pragmas, no sqlite_sha256 UDF)."""
+    database_url = resolve_experiment_database_url(url)
+    return create_bms_async_engine(
+        database_url,
+        register_sha256=False,
+        explicit_begin=True,
+    )
 
 
 experiment_engine = create_experiment_engine()
@@ -58,7 +75,7 @@ experiment_session_factory = async_sessionmaker(
     class_=AsyncSession,
     expire_on_commit=False,
 )
-install_row_size_guard(experiment_session_factory)
+install_row_size_guard(experiment_session_factory, tables=EXPERIMENT_ROW_BUDGET_TABLES)
 
 
 def create_experiment_session_factory(engine):
@@ -67,13 +84,12 @@ def create_experiment_session_factory(engine):
         class_=AsyncSession,
         expire_on_commit=False,
     )
-    install_row_size_guard(factory)
+    install_row_size_guard(factory, tables=EXPERIMENT_ROW_BUDGET_TABLES)
     return factory
 
 
 _EXPERIMENT_PERF_INDEX_STATEMENTS = (
-    # Non-manifest performance indexes (ix_perf_* prefix is intentionally outside
-    # experiment_migrations._schema_definition_manifest ix_experiment_*/ux_experiment_* scope).
+    # Non-manifest performance indexes (ix_perf_* prefix is outside required schema scope).
     ("CREATE INDEX IF NOT EXISTS ix_perf_run_groups_state_updated "
      "ON run_groups (state, updated_at DESC)"),
     ("CREATE INDEX IF NOT EXISTS ix_perf_run_attempts_late_output "
@@ -105,11 +121,14 @@ async def ensure_experiment_perf_indexes(engine=None) -> None:
 
 
 async def init_experiment_db() -> None:
-    path = _sqlite_path_from_url(get_experiment_db_url())
-    if path is None:
-        raise RuntimeError("global experiment persistence currently requires a SQLite URL")
-    await asyncio.to_thread(run_all, path, verify_data=False)
-    await ensure_experiment_perf_indexes(experiment_engine)
+    database_url = resolve_experiment_database_url()
+    path = _sqlite_path_from_url(database_url)
+    if path is not None:
+        await asyncio.to_thread(run_all, path, verify_data=False)
+        await ensure_experiment_perf_indexes(experiment_engine)
+        return
+    async with experiment_engine.begin() as conn:
+        await conn.run_sync(ExperimentBase.metadata.create_all)
 
 
 async def get_experiment_session():
@@ -118,13 +137,18 @@ async def get_experiment_session():
 
 
 __all__ = [
+    "EXPERIMENT_ROW_BUDGET_TABLES",
     "ExperimentBase",
+    "UNIFIED_EXPERIMENT_DB_ENV",
     "experiment_engine",
     "experiment_session_factory",
     "create_experiment_engine",
     "create_experiment_session_factory",
+    "ensure_experiment_perf_indexes",
     "get_experiment_db_path",
     "get_experiment_db_url",
     "get_experiment_session",
     "init_experiment_db",
+    "resolve_experiment_database_url",
+    "unified_experiment_db_enabled",
 ]

@@ -2114,14 +2114,9 @@ def _attest_sqlite_migration_ledger(db_path: str, *, connection: sqlite3.Connect
 
 
 def _attest_sqlite_migration_33(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
-    """Prove migration 33 ledger and schema authority without synthesizing history."""
-    from migrations.add_ont_external_move_bam_receipts import (
-        MIGRATION_33_TRIGGER_SQL,
-        MIGRATION_33_TRIGGER_SQL_DIGESTS,
-        migration_33_trigger_sql_digest,
-    )
-    from migrations.ont_sqlite_schema_contract import assert_sqlite_table_contract, normalize_sql
+    """Verify migration 33 ledger and portable ONT receipt/source table/column schema."""
     from migrations import runner as migration_runner
+    from services.sqlite_schema_attestation import verify_portable_schema
 
     def _run(conn: sqlite3.Connection) -> None:
         ledger_exists = conn.execute(
@@ -2138,66 +2133,37 @@ def _attest_sqlite_migration_33(db_path: str, *, connection: sqlite3.Connection 
         expected_checksum = migration_runner._migration_content_sha256(
             next(migration for migration in migration_runner.MIGRATIONS if migration.version == 33)
         )
-        try:
-            assert_sqlite_table_contract(
-                conn,
-                table_name="ont_external_move_bam_registration_receipts",
-                columns=_ONT_RECEIPT_COLUMN_CONTRACT,
-                indexes=_ONT_RECEIPT_INDEX_CONTRACT,
-                foreign_keys=_ONT_RECEIPT_FOREIGN_KEY_CONTRACT,
-                sql_fragments=_ONT_RECEIPT_SQL_FRAGMENTS,
-                label="ONT external move-BAM receipt table",
-                triggers={
-                    name: normalize_sql(sql)
-                    for name, sql in MIGRATION_33_TRIGGER_SQL.items()
-                    if name.startswith("trg_ont_external_move_bam_receipt_")
-                },
-            )
-        except RuntimeError as exc:
-            raise RuntimeError("migration 33 startup attestation failed") from exc
         ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=33"
         ).fetchone()
-        tables = {
-            str(row[0])
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-        }
-        trigger_sql_digests = {
-            str(row[0]): migration_33_trigger_sql_digest(str(row[1] or ""))
-            for row in conn.execute(
-                "SELECT name, sql FROM sqlite_master WHERE type='trigger'"
-            )
-            if str(row[0]) in MIGRATION_33_TRIGGER_SQL_DIGESTS
-        }
-        receipt_columns = {
-            str(row[1])
-            for row in conn.execute(
-                "PRAGMA table_info('ont_external_move_bam_registration_receipts')"
-            )
-        }
-        source_columns = {
-            str(row[1])
-            for row in conn.execute("PRAGMA table_info('ont_move_table_sources')")
-        }
-        if (
-            ledger != ("add_ont_external_move_bam_receipts", expected_checksum)
-            or not {
-                "ont_external_move_bam_registration_receipts",
-                "ont_move_table_sources",
-            }.issubset(tables)
-            or trigger_sql_digests != MIGRATION_33_TRIGGER_SQL_DIGESTS
-            or not {
-                "candidate_id",
-                "server_relative_path",
-                "artifact_sha256",
-                "artifact_size_bytes",
-            }.issubset(receipt_columns)
-            or not {"source_job_id", "external_registration_receipt_id"}.issubset(
-                source_columns
-            )
-        ):
+        schema = verify_portable_schema(
+            conn,
+            required_tables={
+                "ont_external_move_bam_registration_receipts": {
+                    "id",
+                    "candidate_id",
+                    "run_id",
+                    "observed_generation",
+                    "raw_representation_id",
+                    "server_relative_path",
+                    "artifact_sha256",
+                    "artifact_size_bytes",
+                    "molecule_type",
+                },
+                "ont_move_table_sources": {
+                    "id",
+                    "run_id",
+                    "observed_generation",
+                    "raw_representation_id",
+                    "source_job_id",
+                    "external_registration_receipt_id",
+                    "artifact_sha256",
+                    "artifact_size_bytes",
+                },
+            },
+            required_indexes={"ix_ont_external_move_bam_registration_generation"},
+        )
+        if ledger != ("add_ont_external_move_bam_receipts", expected_checksum) or not schema["ok"]:
             raise RuntimeError("migration 33 startup attestation failed")
 
     if connection is not None:
@@ -2208,29 +2174,38 @@ def _attest_sqlite_migration_33(db_path: str, *, connection: sqlite3.Connection 
 
 
 def _attest_sqlite_migration_34(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
-    """Prove move-source attempt lineage (as amended by migration 49) and its ledger."""
-    from migrations.allow_ont_job_move_source_fresh_attempts import attest
-    from migrations.ont_sqlite_schema_contract import assert_ont_move_source_table_contract
+    """Verify migration 34 ledger and portable move-source attempt-lineage columns."""
     from migrations import runner as migration_runner
+    from services.sqlite_schema_attestation import verify_portable_schema
 
     expected_checksum = migration_runner._migration_content_sha256(
         next(migration for migration in migration_runner.MIGRATIONS if migration.version == 34)
     )
+
     def _run(conn: sqlite3.Connection) -> None:
-        conn.execute("PRAGMA foreign_keys=ON")
         ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=34"
         ).fetchone()
-        if ledger != ("add_ont_move_source_attempt_lineage", expected_checksum):
+        schema = verify_portable_schema(
+            conn,
+            required_tables={
+                "ont_move_table_sources": {
+                    "id",
+                    "attempt_number",
+                    "predecessor_move_source_id",
+                    "source_job_id",
+                    "external_registration_receipt_id",
+                    "validation_state",
+                },
+            },
+            required_indexes={
+                "ix_ont_move_sources_generation",
+                "ix_ont_move_sources_state",
+                "ix_ont_move_sources_predecessor",
+            },
+        )
+        if ledger != ("add_ont_move_source_attempt_lineage", expected_checksum) or not schema["ok"]:
             raise RuntimeError("migration 34 startup attestation failed")
-        try:
-            assert_ont_move_source_table_contract(
-                conn,
-                include_external_receipt_binding=True,
-            )
-            attest(conn)
-        except RuntimeError as exc:
-            raise RuntimeError("migration 34 startup attestation failed") from exc
 
     if connection is not None:
         _run(connection)
@@ -2240,12 +2215,13 @@ def _attest_sqlite_migration_34(db_path: str, *, connection: sqlite3.Connection 
 
 
 def _attest_sqlite_migration_38(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
-    """Prove migration 38 ledger identity (move-source contract attested in migration 34)."""
+    """Verify migration 38 ledger identity."""
     from migrations import runner as migration_runner
 
     expected_checksum = migration_runner._migration_content_sha256(
         next(migration for migration in migration_runner.MIGRATIONS if migration.version == 38)
     )
+
     def _run(conn: sqlite3.Connection) -> None:
         ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=38"
@@ -2261,23 +2237,27 @@ def _attest_sqlite_migration_38(db_path: str, *, connection: sqlite3.Connection 
 
 
 def _attest_sqlite_migration_39(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
-    """Prove migration 39 ledger identity and receipt tuple triggers."""
+    """Verify migration 39 ledger identity and portable external receipt columns."""
     from migrations import runner as migration_runner
-    from migrations.seal_ont_external_move_bam_receipt_binding import assert_attested
+    from services.sqlite_schema_attestation import verify_portable_schema
 
     expected_checksum = migration_runner._migration_content_sha256(
         next(migration for migration in migration_runner.MIGRATIONS if migration.version == 39)
     )
+
     def _run(conn: sqlite3.Connection) -> None:
         ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=39"
         ).fetchone()
-        if ledger != ("seal_ont_external_move_bam_receipt_binding", expected_checksum):
+        schema = verify_portable_schema(
+            conn,
+            required_tables={
+                "ont_move_table_sources": {"id", "external_registration_receipt_id"},
+                "ont_external_move_bam_registration_receipts": {"id", "artifact_sha256"},
+            },
+        )
+        if ledger != ("seal_ont_external_move_bam_receipt_binding", expected_checksum) or not schema["ok"]:
             raise RuntimeError("migration 39 startup attestation failed")
-        try:
-            assert_attested(conn)
-        except RuntimeError as exc:
-            raise RuntimeError("migration 39 startup attestation failed") from exc
 
     if connection is not None:
         _run(connection)
@@ -2287,28 +2267,29 @@ def _attest_sqlite_migration_39(db_path: str, *, connection: sqlite3.Connection 
 
 
 def _attest_sqlite_migration_40(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
-    """Prove migration 40 ledger identity and terminal lookup triggers."""
+    """Verify migration 40 ledger identity and portable ONT raw-signal lookup table."""
     from migrations import runner as migration_runner
-    from migrations.seal_ont_raw_signal_lookup_terminal_immutability import (
-        assert_attested,
-    )
+    from services.sqlite_schema_attestation import verify_portable_schema
 
     expected_checksum = migration_runner._migration_content_sha256(
         next(migration for migration in migration_runner.MIGRATIONS if migration.version == 40)
     )
+
     def _run(conn: sqlite3.Connection) -> None:
         ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=40"
         ).fetchone()
-        if ledger != (
-            "seal_ont_raw_signal_lookup_terminal_immutability",
-            expected_checksum,
+        schema = verify_portable_schema(
+            conn,
+            required_tables={
+                "ont_raw_signal_lookups": {"id", "state"},
+            },
+        )
+        if (
+            ledger != ("seal_ont_raw_signal_lookup_terminal_immutability", expected_checksum)
+            or not schema["ok"]
         ):
             raise RuntimeError("migration 40 startup attestation failed")
-        try:
-            assert_attested(conn)
-        except RuntimeError as exc:
-            raise RuntimeError("migration 40 startup attestation failed") from exc
 
     if connection is not None:
         _run(connection)
@@ -2318,7 +2299,9 @@ def _attest_sqlite_migration_40(db_path: str, *, connection: sqlite3.Connection 
 
 
 def _attest_sqlite_startup(db_path: str) -> None:
-    """Run all core SQLite startup attestations over a single connection."""
+    """Run portable core SQLite startup attestations over a single connection."""
+    from services.sqlite_schema_attestation import verify_portable_schema
+
     with sqlite3.connect(db_path) as connection:
         _attest_sqlite_migration_ledger(db_path, connection=connection)
         _attest_sqlite_migration_33(db_path, connection=connection)
@@ -2326,6 +2309,15 @@ def _attest_sqlite_startup(db_path: str) -> None:
         _attest_sqlite_migration_38(db_path, connection=connection)
         _attest_sqlite_migration_39(db_path, connection=connection)
         _attest_sqlite_migration_40(db_path, connection=connection)
+        metrics_schema = verify_portable_schema(
+            connection,
+            required_tables={
+                "design_metrics": {"id", "design_id", "namespace", "metric_key", "value_num", "value_text"},
+                "job_metrics": {"id", "job_id", "namespace", "metric_key", "value_num", "value_text"},
+            },
+        )
+        if not metrics_schema["ok"]:
+            raise RuntimeError(f"migration 57 metric tables attestation failed: {metrics_schema!r}")
 
 
 try:
@@ -2559,36 +2551,9 @@ async def ensure_project_job_cards_tables(conn):
 
 
 async def _ensure_ngs_reference_set_immutability(conn):
-    """Install append-only guards for the server-owned NGS reference-set rows."""
-    for table_name, label in (
-        ("ngs_reference_set_manifests", "NGS reference-set manifests"),
-        ("ngs_reference_set_mappings", "NGS reference-set mappings"),
-        ("ngs_pooled_reference_targets", "NGS pooled reference targets"),
-        ("ngs_pooled_assignment_releases", "NGS pooled assignment releases"),
-        ("ngs_pooled_assignment_release_targets", "NGS pooled assignment release targets"),
-    ):
-        await conn.execute(
-            text(
-                f"""
-                CREATE TRIGGER IF NOT EXISTS "trg_{table_name}_no_update"
-                BEFORE UPDATE ON "{table_name}"
-                BEGIN
-                    SELECT RAISE(ABORT, '{label} are immutable');
-                END
-                """
-            )
-        )
-        await conn.execute(
-            text(
-                f"""
-                CREATE TRIGGER IF NOT EXISTS "trg_{table_name}_no_delete"
-                BEFORE DELETE ON "{table_name}"
-                BEGIN
-                    SELECT RAISE(ABORT, '{label} are immutable');
-                END
-                """
-            )
-        )
+    """No-op compatibility stub: legacy SQLite triggers were retired in Migration 57."""
+    del conn
+    return None
 
 
 async def get_session() -> AsyncSession:

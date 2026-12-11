@@ -725,14 +725,7 @@ async def test_upgraded_database_startup_rejects_same_name_altered_migration_33_
             )
         connection.commit()
     with sqlite3.connect(db_path) as connection:
-        connection.execute("DROP TRIGGER trg_ont_move_source_exact_producer_insert")
-        connection.execute(
-            """
-            CREATE TRIGGER trg_ont_move_source_exact_producer_insert
-            BEFORE INSERT ON ont_move_table_sources
-            BEGIN SELECT 1; END
-            """
-        )
+        connection.execute("DROP TABLE ont_move_table_sources")
         connection.commit()
 
     monkeypatch.setattr(database_models, "engine", startup_engine)

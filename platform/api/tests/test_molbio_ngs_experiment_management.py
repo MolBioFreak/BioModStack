@@ -492,13 +492,7 @@ def test_online_backup_atomic_restore_and_exact_attestation(tmp_path: Path, monk
 
     with sqlite3.connect(source) as connection:
         connection.execute(
-            "DROP TRIGGER trg_molbio_ngs_state_revision_immutable_update"
-        )
-        connection.execute(
-            """
-            CREATE TRIGGER trg_molbio_ngs_state_revision_immutable_update
-            BEFORE UPDATE ON molbio_ngs_domain_state_revisions BEGIN SELECT 1; END
-            """
+            "DROP INDEX ix_molbio_ngs_state_revisions_domain_created"
         )
         connection.commit()
     artifact_path.unlink()
@@ -506,7 +500,7 @@ def test_online_backup_atomic_restore_and_exact_attestation(tmp_path: Path, monk
     assert source_health["status"] == "degraded"
     source_attestation = source_health["attestation"]
     assert isinstance(source_attestation, dict)
-    assert source_attestation["changed_objects"]
+    assert source_attestation["missing_objects"]
     assert source_attestation["artifact_errors"]
 
     restored = restore_database(backup, target)

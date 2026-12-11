@@ -69,7 +69,9 @@ MIGRATION_V27_VERSION = 27
 MIGRATION_V27_NAME = "retire_run_control_and_resource_admission_tables"
 MIGRATION_V28_VERSION = 28
 MIGRATION_V28_NAME = "retire_attempt_log_tables"
-LATEST_MIGRATION_VERSION = MIGRATION_V28_VERSION
+MIGRATION_V29_VERSION = 29
+MIGRATION_V29_NAME = "drop_legacy_sqlite_triggers"
+LATEST_MIGRATION_VERSION = MIGRATION_V29_VERSION
 MIGRATION_V2_CHECKSUM = "db24d1ef056e560f10eb2fe9f8ef4dac0d4e4dbe90fd0a49efed88f0d111935c"
 MIGRATION_V3_CHECKSUM = "46f1a1d28a02334e87d628070e2bd9c6d78e158caa23d583951fdc582e7b11d2"
 MIGRATION_V4_CHECKSUM = "ec2966efee9129f8890019bee0d569de2cdf8d2a9fc4bb2e05138839880f375b"
@@ -2757,7 +2759,7 @@ DELETE FROM resources WHERE kind = 'log_stream';
 """.strip()
 MIGRATION_V28_CHECKSUM = hashlib.sha256(MIGRATION_V28_SQL.encode("utf-8")).hexdigest()
 
-_MIGRATION_TRIGGER_NAMES = (
+_LEGACY_TRIGGER_NAMES = (
     "trg_experiment_resource_owner_same_workspace_insert",
     "trg_experiment_resource_owner_same_workspace_update",
     "trg_experiment_resource_identity_immutable",
@@ -2818,6 +2820,12 @@ _MIGRATION_TRIGGER_NAMES = (
     "trg_experiment_workflow_setup_terminal_immutable",
 )
 
+
+MIGRATION_V29_SQL = chr(10).join(
+    f"DROP TRIGGER IF EXISTS {chr(34)}{name}{chr(34)};" for name in _LEGACY_TRIGGER_NAMES
+)
+MIGRATION_V29_CHECKSUM = hashlib.sha256(MIGRATION_V29_SQL.encode("utf-8")).hexdigest()
+_MIGRATION_TRIGGER_NAMES: tuple[str, ...] = ()
 
 def migration_checksum() -> str:
     return MIGRATION_V10_CHECKSUM
@@ -2994,10 +3002,11 @@ def _accepted_migration_ledgers() -> tuple[list[tuple[int, str, str]], ...]:
     v26 = (MIGRATION_V26_VERSION, MIGRATION_V26_NAME, MIGRATION_V26_CHECKSUM)
     v27 = (MIGRATION_V27_VERSION, MIGRATION_V27_NAME, MIGRATION_V27_CHECKSUM)
     v28 = (MIGRATION_V28_VERSION, MIGRATION_V28_NAME, MIGRATION_V28_CHECKSUM)
+    v29 = (MIGRATION_V29_VERSION, MIGRATION_V29_NAME, MIGRATION_V29_CHECKSUM)
     v1 = (LEGACY_MIGRATION_VERSION, LEGACY_MIGRATION_NAME, LEGACY_MIGRATION_CHECKSUM)
     return (
-        [v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28],
-        [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28],
+        [v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29],
+        [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29],
     )
 
 
@@ -3205,32 +3214,32 @@ def attest_schema(
     *,
     verify_data: bool = True,
     verify_definitions: bool = True,
+    allow_extra_tables: bool | None = None,
 ) -> dict[str, object]:
-    """Verify schema/ledger and, by default, historical foreign-key integrity."""
-    missing_tables: list[str] = []
-    missing_columns: dict[str, list[str]] = {}
-    for table, columns in _REQUIRED_SCHEMA_COLUMNS.items():
-        table_exists = connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
-        ).fetchone()
-        if table_exists is None:
-            missing_tables.append(table)
-            continue
-        actual = _table_columns(connection, table)
-        missing = sorted(columns - actual)
-        if missing:
-            missing_columns[table] = missing
-    actual_indexes = {
-        row[1]
-        for table in _REQUIRED_SCHEMA_COLUMNS
-        for row in connection.execute(f'PRAGMA index_list("{table}")')
-    }
-    missing_indexes = sorted(_REQUIRED_INDEXES - actual_indexes)
-    actual_triggers = {
-        row[0]
-        for row in connection.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
-    }
-    missing_triggers = sorted(set(_MIGRATION_TRIGGER_NAMES) - actual_triggers)
+    """Verify portable experiment schema tables/columns/indexes, migration ledger, and optional FK integrity."""
+    from services.sqlite_schema_attestation import list_schema_tables, verify_portable_schema
+
+    actual_tables = list_schema_tables(connection)
+    if allow_extra_tables is None:
+        # Allow co-located core biomodstack.db tables when unified experiment DB mode is used.
+        effective_allow_extra = {"schema_migrations", "jobs"}.issubset(actual_tables)
+    else:
+        effective_allow_extra = bool(allow_extra_tables)
+
+    schema_report = verify_portable_schema(
+        connection,
+        required_tables=_REQUIRED_SCHEMA_COLUMNS,
+        required_indexes=_REQUIRED_INDEXES,
+        check_unexpected_tables=bool(verify_definitions and not effective_allow_extra),
+    )
+    missing_tables = schema_report["missing_tables"]
+    missing_columns = schema_report["missing_columns"]
+    missing_indexes = schema_report["missing_indexes"]
+    missing_triggers: list[str] = []
+    definition_errors: list[str] = [
+        f"unexpected table: {name}" for name in schema_report["unexpected_tables"]
+    ] if verify_definitions else []
+
     foreign_key_errors = (
         [list(row) for row in connection.execute("PRAGMA foreign_key_check")]
         if verify_data else None
@@ -3242,45 +3251,6 @@ def attest_schema(
         )
     ]
     ledger_valid = ledger in _accepted_migration_ledgers()
-    if verify_definitions:
-        legacy_lineage = bool(ledger and ledger[0][0] == LEGACY_MIGRATION_VERSION)
-        expected_definitions = _expected_schema_definition_manifest(legacy_lineage=legacy_lineage)
-        actual_definitions = _schema_definition_manifest(connection)
-        actual_tables = {
-            str(row[0])
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-            )
-        }
-        unexpected_tables = sorted(actual_tables - set(_REQUIRED_SCHEMA_COLUMNS))
-        missing_definitions = sorted(set(expected_definitions) - set(actual_definitions))
-        unexpected_definitions = sorted(set(actual_definitions) - set(expected_definitions))
-        mismatched_definitions = sorted(
-            name
-            for name in set(expected_definitions) & set(actual_definitions)
-            if expected_definitions[name] != actual_definitions[name]
-        )
-        definition_errors = [
-            *(f"unexpected table: {name}" for name in unexpected_tables),
-            *(f"missing definition: {name}" for name in missing_definitions),
-            *(f"unexpected definition: {name}" for name in unexpected_definitions),
-            *(f"definition digest mismatch: {name}" for name in mismatched_definitions),
-        ]
-        # V1-V10 constants remain frozen. V11-V16 are additive successors whose
-        # exact expected manifest is derived from their immutable SQL bodies.
-        frozen_manifest_checksum = _schema_manifest_checksum(expected_definitions)
-        if _schema_manifest_checksum(actual_definitions) != frozen_manifest_checksum:
-            definition_errors.append("frozen schema definition manifest checksum mismatch")
-        expected_manifest_sha = hashlib.sha256(
-            "\n".join(f"{name}:{digest}" for name, digest in sorted(expected_definitions.items())).encode("utf-8")
-        ).hexdigest()
-        actual_manifest_sha = hashlib.sha256(
-            "\n".join(f"{name}:{digest}" for name, digest in sorted(actual_definitions.items())).encode("utf-8")
-        ).hexdigest()
-    else:
-        definition_errors = []
-        expected_manifest_sha = None
-        actual_manifest_sha = None
     ok = not (
         missing_tables
         or missing_columns
@@ -3296,14 +3266,15 @@ def attest_schema(
         "missing_columns": missing_columns,
         "missing_indexes": missing_indexes,
         "missing_triggers": missing_triggers,
+        "trigger_count": int(schema_report["trigger_count"]),
         "foreign_key_errors": foreign_key_errors,
         "data_integrity_checked": verify_data,
         "definitions_checked": verify_definitions,
         "migration_ledger": [list(row) for row in ledger],
         "migration_ledger_valid": ledger_valid,
         "definition_errors": definition_errors,
-        "expected_definition_manifest_sha256": expected_manifest_sha,
-        "actual_definition_manifest_sha256": actual_manifest_sha,
+        "expected_definition_manifest_sha256": None,
+        "actual_definition_manifest_sha256": None,
     }
 
 
@@ -3311,14 +3282,12 @@ def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in connection.execute(f'PRAGMA table_xinfo("{table}")')}
 
 
-def _connect(path: Path) -> sqlite3.Connection:
+def _connect(path: Path, *, register_sha256: bool = False) -> sqlite3.Connection:
+    from db_dialect import apply_sqlite_pragmas
+
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(str(path), timeout=30)
-    register_sqlite_sha256(connection)
-    connection.execute("PRAGMA foreign_keys=ON")
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA synchronous=FULL")
-    connection.execute("PRAGMA busy_timeout=30000")
+    apply_sqlite_pragmas(connection, register_sha256=register_sha256)
     return connection
 
 
@@ -4301,6 +4270,41 @@ def _apply_v28_retire_attempt_log_tables_upgrade(connection: sqlite3.Connection)
         connection.execute("PRAGMA foreign_keys = ON")
 
 
+def _apply_v29_drop_legacy_sqlite_triggers_upgrade(connection: sqlite3.Connection) -> None:
+    """Drop all legacy SQLite triggers from experiments.db for portable storage."""
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        for statement in MIGRATION_V29_SQL.splitlines():
+            stmt = statement.strip()
+            if stmt:
+                connection.execute(stmt)
+        remaining = [
+            str(row[0])
+            for row in connection.execute(
+                f"SELECT name FROM sqlite_master WHERE type = {chr(39)}trigger{chr(39)} ORDER BY name"
+            ).fetchall()
+            if row and row[0]
+        ]
+        for trig_name in remaining:
+            quoted = chr(34) + trig_name.replace(chr(34), chr(34) * 2) + chr(34)
+            connection.execute(f"DROP TRIGGER IF EXISTS {quoted}")
+        connection.execute(
+            "INSERT INTO experiment_schema_migrations("
+            "version, name, checksum, description, applied_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                MIGRATION_V29_VERSION,
+                MIGRATION_V29_NAME,
+                MIGRATION_V29_CHECKSUM,
+                "Drop all legacy SQLite triggers for portable schema hygiene",
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        connection.commit()
+    except Exception:
+        if connection.in_transaction:
+            connection.rollback()
+        raise
+
 def run_all(db_path: str | Path, *, verify_data: bool = True) -> None:
     """Migrate and attest; schema-only reopen still fully audits actual upgrades."""
     _verify_frozen_migration_sources()
@@ -4344,6 +4348,9 @@ def run_all(db_path: str | Path, *, verify_data: bool = True) -> None:
             "SELECT version, name, checksum FROM experiment_schema_migrations ORDER BY version"
         ).fetchall()
         migrated = rows not in _accepted_migration_ledgers()
+        max_applied = max((int(r[0]) for r in rows), default=0)
+        if migrated and max_applied < MIGRATION_V25_VERSION:
+            register_sqlite_sha256(connection)
         if not rows:
             connection.executescript(MIGRATION_SQL)
             connection.execute(
@@ -4537,7 +4544,7 @@ def run_all(db_path: str | Path, *, verify_data: bool = True) -> None:
         rows = connection.execute(
             "SELECT version, name, checksum FROM experiment_schema_migrations ORDER BY version"
         ).fetchall()
-        if rows in tuple(ledger[:-7] for ledger in _accepted_migration_ledgers()):
+        if rows in tuple(ledger[:-8] for ledger in _accepted_migration_ledgers()):
             _apply_additive_migration(
                 connection, MIGRATION_V22_VERSION, MIGRATION_V22_NAME,
                 MIGRATION_V22_CHECKSUM, "Native model workflow setup routes", MIGRATION_V22_SQL,
@@ -4546,7 +4553,7 @@ def run_all(db_path: str | Path, *, verify_data: bool = True) -> None:
         rows = connection.execute(
             "SELECT version, name, checksum FROM experiment_schema_migrations ORDER BY version"
         ).fetchall()
-        if rows in tuple(ledger[:-6] for ledger in _accepted_migration_ledgers()):
+        if rows in tuple(ledger[:-7] for ledger in _accepted_migration_ledgers()):
             _apply_additive_migration(
                 connection, MIGRATION_V23_VERSION, MIGRATION_V23_NAME,
                 MIGRATION_V23_CHECKSUM, "Family MSA workflow setup routes", MIGRATION_V23_SQL,
@@ -4555,7 +4562,7 @@ def run_all(db_path: str | Path, *, verify_data: bool = True) -> None:
         rows = connection.execute(
             "SELECT version, name, checksum FROM experiment_schema_migrations ORDER BY version"
         ).fetchall()
-        if rows in tuple(ledger[:-5] for ledger in _accepted_migration_ledgers()):
+        if rows in tuple(ledger[:-6] for ledger in _accepted_migration_ledgers()):
             _apply_additive_migration(
                 connection, MIGRATION_V24_VERSION, MIGRATION_V24_NAME, MIGRATION_V24_CHECKSUM,
                 "Keep submitted Project setups editable", MIGRATION_V24_SQL,
@@ -4564,26 +4571,32 @@ def run_all(db_path: str | Path, *, verify_data: bool = True) -> None:
         rows = connection.execute(
             "SELECT version, name, checksum FROM experiment_schema_migrations ORDER BY version"
         ).fetchall()
-        if rows in tuple(ledger[:-4] for ledger in _accepted_migration_ledgers()):
+        if rows in tuple(ledger[:-5] for ledger in _accepted_migration_ledgers()):
             _apply_v25_remove_hash_udfs_upgrade(connection)
 
         rows = connection.execute(
             "SELECT version, name, checksum FROM experiment_schema_migrations ORDER BY version"
         ).fetchall()
-        if rows in tuple(ledger[:-3] for ledger in _accepted_migration_ledgers()):
+        if rows in tuple(ledger[:-4] for ledger in _accepted_migration_ledgers()):
             _apply_v26_retire_connector_upgrade(connection)
 
         rows = connection.execute(
             "SELECT version, name, checksum FROM experiment_schema_migrations ORDER BY version"
         ).fetchall()
-        if rows in tuple(ledger[:-2] for ledger in _accepted_migration_ledgers()):
+        if rows in tuple(ledger[:-3] for ledger in _accepted_migration_ledgers()):
             _apply_v27_retire_run_control_and_admissions_upgrade(connection)
             rows = connection.execute(
                 "SELECT version, name, checksum FROM experiment_schema_migrations ORDER BY version"
             ).fetchall()
 
-        if rows in tuple(ledger[:-1] for ledger in _accepted_migration_ledgers()):
+        if rows in tuple(ledger[:-2] for ledger in _accepted_migration_ledgers()):
             _apply_v28_retire_attempt_log_tables_upgrade(connection)
+            rows = connection.execute(
+                "SELECT version, name, checksum FROM experiment_schema_migrations ORDER BY version"
+            ).fetchall()
+
+        if rows in tuple(ledger[:-1] for ledger in _accepted_migration_ledgers()):
+            _apply_v29_drop_legacy_sqlite_triggers_upgrade(connection)
             rows = connection.execute(
                 "SELECT version, name, checksum FROM experiment_schema_migrations ORDER BY version"
             ).fetchall()
@@ -4597,7 +4610,7 @@ def run_all(db_path: str | Path, *, verify_data: bool = True) -> None:
         attestation = attest_schema(
             connection,
             verify_data=verify_data or migrated,
-            verify_definitions=verify_data or migrated,
+            verify_definitions=True,
         )
         if not attestation["ok"]:
             raise sqlite3.IntegrityError(f"experiment schema attestation failed: {attestation!r}")
@@ -4668,6 +4681,10 @@ __all__ = [
     "MIGRATION_V21_NAME",
     "MIGRATION_V21_SQL",
     "MIGRATION_V21_CHECKSUM",
+    "MIGRATION_V29_VERSION",
+    "MIGRATION_V29_NAME",
+    "MIGRATION_V29_SQL",
+    "MIGRATION_V29_CHECKSUM",
     "LATEST_MIGRATION_VERSION",
     "MIGRATION_V4_VERSION",
     "MIGRATION_V4_NAME",

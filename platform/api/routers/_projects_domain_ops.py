@@ -43,6 +43,8 @@ from experiment_models import (
 from experiment_services import (
     add_audit_event,
     canonical_json,
+    load_experiment_json,
+    verify_experiment_json_digest,
     ExistingJobMaterializer,
     ExperimentServiceError,
     IdempotencyConflict,
@@ -390,7 +392,7 @@ async def _launch_context_document(
         preparation = await session.get(ExperimentWorkflowPreparation, context.preparation_id)
         if preparation is not None:
             try:
-                scheduler = json.loads(preparation.scheduler_payload_json)
+                scheduler = load_experiment_json(preparation.scheduler_payload_json)
             except (TypeError, ValueError) as exc:
                 raise LaunchContextError(
                     "launch_context_preparation_invalid",
@@ -513,7 +515,7 @@ async def bind_launch_context_to_job(
         if context.state == "consumed":
             if context.canonical_job_id != payload.job_id or not context.binding_receipt_json:
                 raise LaunchContextError("launch_context_consumed", "Launch context was consumed by another Job.", status_code=409)
-            binding = json.loads(context.binding_receipt_json)
+            binding = load_experiment_json(context.binding_receipt_json)
         else:
             if context.state == "reserved" and context.claim_token:
                 claim_token = context.claim_token
@@ -657,7 +659,7 @@ def _domain_capability_authority(
     if revision is None:
         raise ValidationFailure("current Domain revision authority is unavailable")
     try:
-        payload = json.loads(revision.canonical_payload)
+        payload = load_experiment_json(revision.canonical_payload)
     except (TypeError, json.JSONDecodeError) as exc:
         raise ValidationFailure("current Domain revision authority is malformed") from exc
     if not isinstance(payload, dict) or payload.get("domain_kind") not in {"ngs_molbio", "protein_in_silico"}:
@@ -706,7 +708,7 @@ async def _is_native_protein_domain(session: AsyncSession, revision_id: str) -> 
     revision = await session.get(ExperimentRevision, revision_id)
     if revision is None:
         return False
-    payload = json.loads(revision.canonical_payload)
+    payload = load_experiment_json(revision.canonical_payload)
     # Connector-backed v2/v4 Domains retain their existing local proof, including
     # historical Protein Domains. Native setups use the global v1 hierarchy.
     return payload.get("schema") == "bms.domain-experiment.v1" and payload.get("domain_kind") == "protein_in_silico"
@@ -755,7 +757,7 @@ async def _current_preparation_launch_authority(
     proof_cache: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     try:
-        normalized_preparation = json.loads(preparation.normalized_request_json)
+        normalized_preparation = load_experiment_json(preparation.normalized_request_json)
     except (TypeError, json.JSONDecodeError) as exc:
         raise ValidationFailure("replacement_preparation_required") from exc
     if not isinstance(normalized_preparation, dict):
@@ -816,8 +818,9 @@ async def _require_v2_plan_launch_context(
         or context.preparation_id != preparation.resource_id
         or context.normalized_request_sha256 != preparation.normalized_request_sha256
         or context.validation_receipt_id != preparation.validation_resource_id
-        or context.validation_receipt_sha256
-        != hashlib.sha256(preparation.validation_receipt_json.encode("utf-8")).hexdigest()
+        or not verify_experiment_json_digest(
+            preparation.validation_receipt_json, context.validation_receipt_sha256
+        )
         or context.source_receipt_id != workflow_revision_id
     ):
         raise ValidationFailure("replacement_preparation_required")
@@ -920,7 +923,7 @@ def _revision_document(revision: ExperimentRevision) -> dict[str, Any]:
 
 
 def _preparation_document(preparation: ExperimentWorkflowPreparation) -> dict[str, Any]:
-    normalized = json.loads(preparation.normalized_request_json)
+    normalized = load_experiment_json(preparation.normalized_request_json)
     input_authority = normalized.get("input_authority")
     if isinstance(input_authority, dict):
         datasets = input_authority.get("dataset_inputs")
@@ -947,7 +950,7 @@ def _preparation_document(preparation: ExperimentWorkflowPreparation) -> dict[st
         "effective_settings": public_scheduler.get("params", {}),
         "scheduler": public_scheduler,
         "validation_receipt_id": preparation.validation_resource_id,
-        "validation": json.loads(preparation.validation_receipt_json),
+        "validation": load_experiment_json(preparation.validation_receipt_json),
         "status": preparation.validation_status,
         "expected_cardinality": preparation.expected_cardinality,
         "created_at": preparation.created_at, "prepared_at": preparation.prepared_at,
@@ -967,7 +970,7 @@ async def _run_group_document(session: AsyncSession, group: ExperimentRunGroup) 
                 "preparation_id": attempt.preparation_id, "state": attempt.state,
                 "canonical_job_id": attempt.scheduler_job_id,
                 "launch_context": context_document(context) if context else None,
-                "terminal_receipt": json.loads(attempt.terminal_receipt_json) if attempt.terminal_receipt_json else None,
+                "terminal_receipt": load_experiment_json(attempt.terminal_receipt_json) if attempt.terminal_receipt_json else None,
             })
         items.append({"run_id": run.resource_id, "preparation_id": run.preparation_id, "state": run.state, "generation": run.generation, "attempts": projected_attempts})
     return {"schema": "bms.run-group.v1", "run_group_id": group.resource_id, "request_sha256": group.request_sha256, "state": group.state, "generation": group.generation, "runs": items, "created_at": group.created_at, "updated_at": group.updated_at}
@@ -1127,14 +1130,14 @@ async def prepare_domain_plan(project_id: str, experiment_id: str, domain_id: st
             await validate_preparation_authority(
                 session, preparation, core_session=core_session
             )
-            if json.loads(preparation.normalized_request_json).get("launch_authority") != launch_authority:
+            if load_experiment_json(preparation.normalized_request_json).get("launch_authority") != launch_authority:
                 raise IdempotencyConflict("preparation replay conflicts with its immutable launch authority")
         else:
             prior = await session.scalar(select(ExperimentWorkflowPreparation).join(ExperimentRevision, ExperimentRevision.resource_id == ExperimentWorkflowPreparation.workflow_revision_id).where(ExperimentRevision.subject_id == plan_id).order_by(ExperimentWorkflowPreparation.created_at.desc(), ExperimentWorkflowPreparation.resource_id.desc()))
             prior_authority = None
             if prior is not None:
                 try:
-                    prior_authority = json.loads(prior.normalized_request_json).get("launch_authority")
+                    prior_authority = load_experiment_json(prior.normalized_request_json).get("launch_authority")
                 except (TypeError, ValueError):
                     prior_authority = None
             if (

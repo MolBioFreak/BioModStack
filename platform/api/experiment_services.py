@@ -7,6 +7,7 @@ import json
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Mapping, Protocol
 
 from sqlalchemy import and_, func, or_, select, update
@@ -181,6 +182,246 @@ def canonical_json(value: Any) -> str:
 
 def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+EXPERIMENT_COMPACT_THRESHOLD_BYTES = 16_384
+EXPERIMENT_IDEMPOTENCY_CLAIM_DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60
+_INLINE_PRESERVE_KEYS = frozenset({
+    "schema",
+    "status",
+    "workflow_revision_id",
+    "launch_authority",
+    "native_job_normalization",
+    "project_scope",
+    "research_objective",
+    "owner",
+    "tags",
+    "capability",
+    "setup_id",
+    "run_group_id",
+    "workflow_id",
+    "domain_kind",
+    "adapter_id",
+})
+
+
+def compact_experiment_payload(
+    value: Any,
+    *,
+    threshold_bytes: int = EXPERIMENT_COMPACT_THRESHOLD_BYTES,
+    data_dir: str | Path | None = None,
+) -> Any:
+    """Spill oversized subtrees into Tier-2 gzip blobs while preserving top-level keys."""
+    from services.storage_blobs import compact_large_value, is_blob_ref
+
+    if value is None or isinstance(value, (bool, int, float)) or is_blob_ref(value):
+        return value
+    encoded_len = len(canonical_json(value).encode("utf-8"))
+    if encoded_len <= threshold_bytes:
+        return value
+    if isinstance(value, str):
+        return compact_large_value(
+            value,
+            threshold_bytes=threshold_bytes,
+            ext="txt",
+            data_dir=data_dir,
+        )
+    if isinstance(value, list):
+        if len(value) <= 64 and any(isinstance(item, (dict, list, str)) for item in value):
+            compacted_list = [
+                compact_experiment_payload(
+                    item,
+                    threshold_bytes=threshold_bytes,
+                    data_dir=data_dir,
+                )
+                for item in value
+            ]
+            if len(canonical_json(compacted_list).encode("utf-8")) <= threshold_bytes:
+                return compacted_list
+        return compact_large_value(
+            value,
+            threshold_bytes=threshold_bytes,
+            ext="json",
+            data_dir=data_dir,
+        )
+    if isinstance(value, dict):
+        compacted = {
+            key: compact_experiment_payload(
+                child,
+                threshold_bytes=threshold_bytes,
+                data_dir=data_dir,
+            )
+            for key, child in value.items()
+        }
+        if len(canonical_json(compacted).encode("utf-8")) <= threshold_bytes:
+            return compacted
+        # Greedily externalize largest non-routing fields until under budget.
+        candidates: list[tuple[int, str]] = []
+        for key, child in compacted.items():
+            if str(key) in _INLINE_PRESERVE_KEYS or is_blob_ref(child):
+                continue
+            if isinstance(child, (dict, list, str)):
+                child_size = len(canonical_json(child).encode("utf-8"))
+                if child_size > 512:
+                    candidates.append((child_size, key))
+        candidates.sort(reverse=True)
+        for _, key in candidates:
+            child = compacted[key]
+            compacted[key] = compact_large_value(
+                child,
+                threshold_bytes=0,
+                ext="txt" if isinstance(child, str) else "json",
+                data_dir=data_dir,
+            )
+            if len(canonical_json(compacted).encode("utf-8")) <= threshold_bytes:
+                return compacted
+        return compact_large_value(
+            value,
+            threshold_bytes=threshold_bytes,
+            ext="json",
+            data_dir=data_dir,
+        )
+    return value
+
+
+def hydrate_experiment_payload(
+    value: Any,
+    *,
+    data_dir: str | Path | None = None,
+) -> Any:
+    """Recursively hydrate Tier-2 storage blob references inside a decoded JSON value."""
+    from services.storage_blobs import hydrate_if_blob_ref, is_blob_ref
+
+    if is_blob_ref(value):
+        hydrated = hydrate_if_blob_ref(value, data_dir=data_dir)
+        return hydrate_experiment_payload(hydrated, data_dir=data_dir)
+    if isinstance(value, dict):
+        return {
+            key: hydrate_experiment_payload(child, data_dir=data_dir)
+            for key, child in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            hydrate_experiment_payload(item, data_dir=data_dir)
+            for item in value
+        ]
+    return value
+
+
+def dump_compact_experiment_json(
+    value: Any,
+    *,
+    threshold_bytes: int = EXPERIMENT_COMPACT_THRESHOLD_BYTES,
+    data_dir: str | Path | None = None,
+) -> str:
+    """Serialize canonical JSON, spilling oversized subtrees into Tier-2 blobs."""
+    raw = canonical_json(value)
+    if len(raw.encode("utf-8")) <= threshold_bytes:
+        return raw
+    compacted = compact_experiment_payload(
+        value,
+        threshold_bytes=threshold_bytes,
+        data_dir=data_dir,
+    )
+    return canonical_json(compacted)
+
+
+def load_experiment_json(
+    raw: str | bytes | None,
+    *,
+    data_dir: str | Path | None = None,
+) -> Any:
+    """Parse JSON text and transparently hydrate any Tier-2 blob references."""
+    from services.storage_blobs import BLOB_REF_KEY
+
+    if raw is None:
+        return None
+    text_value = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    decoded = json.loads(text_value)
+    if BLOB_REF_KEY not in text_value:
+        return decoded
+    return hydrate_experiment_payload(decoded, data_dir=data_dir)
+
+
+def is_canonical_json_text(raw: str | None) -> bool:
+    """Return True if ``raw`` is strictly canonical JSON as stored."""
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        return canonical_json(json.loads(raw)) == raw
+    except (TypeError, ValueError):
+        return False
+
+
+def verify_experiment_json_digest(
+    raw_json: str | None,
+    expected_sha256: str | None,
+    *,
+    data_dir: str | Path | None = None,
+) -> bool:
+    """Verify stored JSON matches ``expected_sha256`` directly or after hydration."""
+    from services.storage_blobs import BLOB_REF_KEY
+
+    if not isinstance(raw_json, str) or not isinstance(expected_sha256, str) or not expected_sha256:
+        return False
+    if sha256_text(raw_json) == expected_sha256:
+        return True
+    if BLOB_REF_KEY not in raw_json:
+        return False
+    try:
+        hydrated = load_experiment_json(raw_json, data_dir=data_dir)
+    except (ValueError, TypeError, OSError):
+        return False
+    return sha256_text(canonical_json(hydrated)) == expected_sha256
+
+
+def experiment_json_equal(
+    left: str | None,
+    right: str | None,
+    *,
+    data_dir: str | Path | None = None,
+) -> bool:
+    """Compare two stored experiment JSON payloads directly or after hydration."""
+    from services.storage_blobs import BLOB_REF_KEY
+
+    if left == right:
+        return True
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    if BLOB_REF_KEY not in left and BLOB_REF_KEY not in right:
+        return False
+    try:
+        return load_experiment_json(left, data_dir=data_dir) == load_experiment_json(
+            right, data_dir=data_dir
+        )
+    except (ValueError, TypeError, OSError):
+        return False
+
+
+async def prune_expired_idempotency_claims(
+    session: AsyncSession,
+    *,
+    max_age_seconds: int = EXPERIMENT_IDEMPOTENCY_CLAIM_DEFAULT_TTL_SECONDS,
+    now_dt: datetime | None = None,
+    preserve_scope_prefixes: tuple[str, ...] = ("run-group-cancel:",),
+) -> int:
+    """Delete expired idempotency_claims rows while preserving permanent audit scopes."""
+    from sqlalchemy import delete as sa_delete
+
+    if max_age_seconds < 0:
+        raise ValueError("max_age_seconds must be non-negative")
+    reference = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    cutoff = (reference - timedelta(seconds=int(max_age_seconds))).isoformat()
+    conditions = [ExperimentIdempotencyClaim.created_at < cutoff]
+    for prefix in preserve_scope_prefixes:
+        if prefix:
+            conditions.append(~ExperimentIdempotencyClaim.scope.like(f"{prefix}%"))
+    result = await session.execute(
+        sa_delete(ExperimentIdempotencyClaim).where(*conditions)
+    )
+    return int(result.rowcount or 0)
 
 
 def hierarchy_dependency_graph_json(payload: dict[str, Any], references: list[dict[str, Any]]) -> str:
@@ -412,17 +653,22 @@ def decode_workflow_plan_capability_contract(
     contract_sha256: str,
 ) -> dict[str, Any]:
     """Verify and decode one immutable stored Plan capability contract."""
-    if sha256_text(contract_json) != contract_sha256:
+    if not verify_experiment_json_digest(contract_json, contract_sha256):
         raise ValidationFailure("Workflow Plan capability contract digest mismatch")
     try:
-        contract = json.loads(contract_json)
+        raw_contract = json.loads(contract_json)
     except (TypeError, json.JSONDecodeError) as exc:
         raise ValidationFailure("Workflow Plan capability contract is malformed") from exc
+    if not isinstance(raw_contract, dict) or canonical_json(raw_contract) != contract_json:
+        raise ValidationFailure("Workflow Plan capability contract is not canonical")
+    try:
+        contract = hydrate_experiment_payload(raw_contract)
+    except (TypeError, ValueError, OSError) as exc:
+        raise ValidationFailure("Workflow Plan capability contract blob hydration failed") from exc
     if (
         not isinstance(contract, dict)
         or set(contract) != {"schema", "capability", "parameter_schema", "allowed_model_modes"}
         or contract.get("schema") != "bms.workflow-plan-capability-contract.v1"
-        or canonical_json(contract) != contract_json
     ):
         raise ValidationFailure("Workflow Plan capability contract is not canonical")
     capability = contract.get("capability")
@@ -534,12 +780,12 @@ async def persist_workflow_plan_authority(
             or existing.domain_experiment_id != domain_experiment_id
             or existing.expected_domain_revision_id != expected_domain_revision_id
             or stored_contract["capability"].get("capability_id") != capability_id
-            or (native_contract is not None and canonical_json(native_contract) != existing.capability_contract_json)
+            or (native_contract is not None and stored_contract != native_contract)
         ):
             raise IdempotencyConflict("Workflow Plan authority conflicts with the immutable stored authority")
         return existing, stored_contract
     contract = native_contract if native_contract is not None else workflow_plan_capability_contract(capability_id)
-    contract_json = canonical_json(contract)
+    contract_json = dump_compact_experiment_json(contract)
     contract_sha256 = sha256_text(contract_json)
     if (
         head.workspace_id != workspace_id
@@ -568,10 +814,10 @@ async def persist_workflow_plan_authority(
     if draft is None or draft.canonical_payload != "{}":
         raise ValidationFailure("new Workflow Plan draft authority is unavailable")
     try:
-        decoded_domain_payload = json.loads(revision.canonical_payload)
-    except json.JSONDecodeError as exc:
+        decoded_domain_payload = load_experiment_json(revision.canonical_payload)
+    except (json.JSONDecodeError, ValueError, OSError) as exc:
         raise ValidationFailure("Workflow Plan Domain revision authority is malformed") from exc
-    draft.canonical_payload = canonical_json(initial_workflow_plan_payload(
+    draft.canonical_payload = dump_compact_experiment_json(initial_workflow_plan_payload(
         plan_name=head.display_name,
         capability_contract=contract,
         domain_payload=decoded_domain_payload,
@@ -643,11 +889,11 @@ def validate_workflow_payload_for_plan(
 
 
 def public_workflow_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy(payload)
+    return copy.deepcopy(hydrate_experiment_payload(payload))
 
 
 def public_preparation_scheduler(payload: dict[str, Any]) -> dict[str, Any]:
-    return copy.deepcopy(payload)
+    return copy.deepcopy(hydrate_experiment_payload(payload))
 
 
 def now() -> str:
@@ -670,7 +916,7 @@ def add_audit_event(
             resource_id=resource_id,
             event_type=event_type,
             generation=generation,
-            payload_json=canonical_json(payload),
+            payload_json=dump_compact_experiment_json(payload),
             created_at=now(),
         )
     )
@@ -1252,7 +1498,7 @@ async def save_workflow_draft(
         _validate_workflow_payload(payload)
     else:
         validate_workflow_payload_for_plan(payload, plan_authority[1])
-    draft.canonical_payload = canonical_json(payload)
+    draft.canonical_payload = dump_compact_experiment_json(payload)
     draft.generation += 1
     draft.updated_at = now()
     await session.flush()
@@ -1547,7 +1793,7 @@ async def _resolve_hierarchy_references(
         revision = await session.get(ExperimentRevision, head.current_revision_id)
         if revision is None or revision.subject_id != dataset_id:
             raise ValidationFailure("hierarchy dataset reference has no durable server revision authority")
-        if revision.payload_sha256 != sha256_text(revision.canonical_payload):
+        if not verify_experiment_json_digest(revision.canonical_payload, revision.payload_sha256):
             raise ValidationFailure("hierarchy dataset revision immutable digest does not match")
         ordinal = dataset_ordinals.get(role, 0)
         dataset_ordinals[role] = ordinal + 1
@@ -1587,7 +1833,7 @@ async def _resolve_hierarchy_references(
             or revision_resource.lifecycle_owner_id != revision.subject_id
         ):
             raise ValidationFailure("exact Dataset revision belongs to an unavailable or unauthorized hierarchy")
-        if revision.payload_sha256 != sha256_text(revision.canonical_payload):
+        if not verify_experiment_json_digest(revision.canonical_payload, revision.payload_sha256):
             raise ValidationFailure("exact Dataset revision immutable digest does not match")
         ordinal = dataset_revision_ordinals.get(role, 0)
         dataset_revision_ordinals[role] = ordinal + 1
@@ -1682,7 +1928,7 @@ async def _save_revision(
             current_revision = await session.get(ExperimentRevision, head.current_revision_id)
             if current_revision is None or current_revision.subject_id != aggregate_id:
                 raise ValidationFailure("aggregate current revision is unavailable or belongs to another aggregate")
-            current_payload = json.loads(current_revision.canonical_payload)
+            current_payload = load_experiment_json(current_revision.canonical_payload)
             if not isinstance(current_payload, dict):
                 raise ValidationFailure("aggregate current revision payload is invalid")
             previous_status = str(current_payload.get("status") or "")
@@ -1758,13 +2004,17 @@ async def _save_revision(
                 or parent_global_resource.kind != "revision"
                 or parent_global_resource.workspace_id != workspace_id
                 or parent_global_resource.lifecycle_owner_id != parent_head.aggregate_id
-                or sha256_text(parent_global_revision.canonical_payload)
-                != parent_global_revision.payload_sha256
+                or not verify_experiment_json_digest(
+                    parent_global_revision.canonical_payload,
+                    parent_global_revision.payload_sha256,
+                )
             ):
                 raise ValidationFailure(
                     "Domain Experiment parent Global revision authority is invalid"
                 )
-    payload_json = canonical_json(payload)
+    payload_json = dump_compact_experiment_json(payload)
+    payload_sha256 = sha256_text(payload_json)
+    hydrated_payload_sha256 = sha256_text(canonical_json(payload))
     graph_json = hierarchy_dependency_graph_json(payload, hierarchy_bindings)
     if aggregate_kind in {"workspace", "experiment", "domain_experiment"}:
         # Parent Global authority is part of a Domain revision's identity, even
@@ -1783,7 +2033,7 @@ async def _save_revision(
         candidates = (await session.execute(
             select(ExperimentRevision).where(
                 ExperimentRevision.subject_id == aggregate_id,
-                ExperimentRevision.payload_sha256 == sha256_text(payload_json),
+                ExperimentRevision.payload_sha256.in_({payload_sha256, hydrated_payload_sha256}),
                 ExperimentRevision.dependency_graph_sha256.in_(
                     {legacy_graph_sha256, sha256_text(graph_json)}
                 ),
@@ -1802,7 +2052,7 @@ async def _save_revision(
                 )
             )).scalars().all()
             if (
-                candidate.canonical_payload != payload_json
+                not experiment_json_equal(candidate.canonical_payload, payload_json)
                 or resource is None or resource.kind != "revision"
                 or resource.workspace_id != workspace_id
                 or resource.lifecycle_owner_id != aggregate_id
@@ -1874,9 +2124,9 @@ async def _save_revision(
                     else "1"
                 ),
                 canonical_payload=payload_json,
-                payload_sha256=sha256_text(payload_json),
+                payload_sha256=payload_sha256,
                 dependency_graph_sha256=sha256_text(graph_json),
-                provenance_json=canonical_json(provenance if provenance is not None else payload.get("provenance", {})),
+                provenance_json=dump_compact_experiment_json(provenance if provenance is not None else payload.get("provenance", {})),
                 created_at=now(),
             )
             session.add(revision)
@@ -1989,19 +2239,19 @@ async def save_workflow_revision(
     draft = result.scalar_one_or_none()
     if draft is None:
         raise NotFound(f"workflow draft not found: {workflow_id}")
-    payload = json.loads(draft.canonical_payload)
+    payload = load_experiment_json(draft.canonical_payload)
     plan_authority = await load_workflow_plan_authority(session, workflow_id, required=False)
     if plan_authority is not None:
         validate_workflow_payload_for_plan(payload, plan_authority[1])
     if reuse_current_revision and head.current_revision_id is not None:
         current = await session.get(ExperimentRevision, head.current_revision_id)
-        payload_json = canonical_json(payload)
+        payload_json = dump_compact_experiment_json(payload)
         graph_json = canonical_json({
             "nodes": payload.get("nodes", []), "edges": payload.get("edges", []), "references": [],
         })
         if (current is not None and current.subject_id == workflow_id
-                and current.canonical_payload == payload_json
-                and current.payload_sha256 == sha256_text(payload_json)
+                and experiment_json_equal(current.canonical_payload, payload_json)
+                and verify_experiment_json_digest(current.canonical_payload, current.payload_sha256)
                 and current.dependency_graph_sha256 == sha256_text(graph_json)):
             # Preparation can renew a context without inventing an identical
             # immutable revision. Still acquire the existing head CAS: a cached
@@ -2056,7 +2306,7 @@ async def archive_aggregate(
         current_revision = await session.get(ExperimentRevision, head.current_revision_id)
         if current_revision is None:
             raise ValidationFailure("hierarchy aggregate current revision is unavailable")
-        payload = json.loads(current_revision.canonical_payload)
+        payload = load_experiment_json(current_revision.canonical_payload)
         payload["status"] = "archived"
         payload["change_summary"] = "archived"
         await _save_revision(
@@ -2107,13 +2357,13 @@ async def restore_aggregate(
         archived_revision = await session.get(ExperimentRevision, head.current_revision_id)
         if archived_revision is None:
             raise ValidationFailure("hierarchy aggregate current revision is unavailable")
-        archived_payload = json.loads(archived_revision.canonical_payload)
+        archived_payload = load_experiment_json(archived_revision.canonical_payload)
         prior_revision = (
             await session.get(ExperimentRevision, archived_revision.parent_revision_id)
             if archived_revision.parent_revision_id
             else None
         )
-        prior_payload = json.loads(prior_revision.canonical_payload) if prior_revision is not None else {}
+        prior_payload = load_experiment_json(prior_revision.canonical_payload) if prior_revision is not None else {}
         lifecycle_state = str(prior_payload.get("status") or "draft")
         if lifecycle_state == "archived":
             lifecycle_state = "draft"
@@ -2376,11 +2626,11 @@ async def protein_setup_launch_authority(
             revision_id = authority.expected_domain_revision_id
         revision = await session.get(ExperimentRevision, revision_id)
         if (revision is None or revision.subject_id != head.aggregate_id
-                or sha256_text(revision.canonical_payload) != revision.payload_sha256):
+                or not verify_experiment_json_digest(revision.canonical_payload, revision.payload_sha256)):
             raise ValidationFailure("Protein setup immutable hierarchy revision is invalid")
-        payload = json.loads(revision.canonical_payload)
-        if canonical_json(payload) != revision.canonical_payload:
+        if not is_canonical_json_text(revision.canonical_payload):
             raise ValidationFailure("Protein setup hierarchy revision is not canonical")
+        payload = load_experiment_json(revision.canonical_payload)
         if prefix == "domain" and (
             payload.get("schema") != "bms.domain-experiment.v1"
             or payload.get("domain_kind") != expected_domain
@@ -2426,7 +2676,7 @@ async def prepare_workflow(
     dataset_revision_ids = bindings.get("input_dataset_revision_ids") or []
     if not isinstance(dataset_revision_ids, list):
         raise ValidationFailure("input_dataset_revision_ids must be a list")
-    payload = json.loads(revision.canonical_payload)
+    payload = load_experiment_json(revision.canonical_payload)
     plan_authority = await load_workflow_plan_authority(
         session,
         revision.subject_id,
@@ -2533,7 +2783,7 @@ async def prepare_workflow(
         normalized["native_job_normalization"] = True
     if launch_authority is not None:
         normalized["launch_authority"] = launch_authority
-    normalized_json = canonical_json(normalized)
+    normalized_json = dump_compact_experiment_json(normalized)
     validation_status = "valid" if not reasons else "invalid"
     receipt = {
         "schema": "bms.experiment.validation.v1",
@@ -2563,7 +2813,7 @@ async def prepare_workflow(
         lifecycle_owner_id=preparation_resource_id,
         resource_id=validation_resource_id,
     )
-    receipt_json = canonical_json(receipt)
+    receipt_json = dump_compact_experiment_json(receipt)
     validation = ExperimentValidation(
         resource_id=validation_resource.id,
         subject_resource_id=preparation_resource.id,
@@ -2581,7 +2831,7 @@ async def prepare_workflow(
         workflow_revision_id=workflow_revision_id,
         normalized_request_json=normalized_json,
         normalized_request_sha256=sha256_text(normalized_json),
-        scheduler_payload_json=canonical_json(scheduler_payload),
+        scheduler_payload_json=dump_compact_experiment_json(scheduler_payload),
         validation_status=validation_status,
         validation_receipt_json=receipt_json,
         validation_resource_id=validation_resource.id,
@@ -2610,26 +2860,26 @@ async def validate_preparation_authority(
     core_session: AsyncSession | None = None,
 ) -> None:
     try:
-        normalized = json.loads(preparation.normalized_request_json)
-        scheduler = json.loads(preparation.scheduler_payload_json)
-        receipt = json.loads(preparation.validation_receipt_json)
-    except (TypeError, json.JSONDecodeError) as exc:
+        normalized = load_experiment_json(preparation.normalized_request_json)
+        scheduler = load_experiment_json(preparation.scheduler_payload_json)
+        receipt = load_experiment_json(preparation.validation_receipt_json)
+    except (TypeError, ValueError, OSError) as exc:
         raise ValidationFailure("preparation validation authority is malformed") from exc
     validation = await session.get(ExperimentValidation, preparation.validation_resource_id)
     if (
         validation is None
         or validation.subject_resource_id != preparation.resource_id
         or validation.outcome != "valid"
-        or validation.receipt_json != preparation.validation_receipt_json
-        or validation.receipt_sha256 != sha256_text(validation.receipt_json)
-        or receipt != json.loads(validation.receipt_json)
+        or not experiment_json_equal(validation.receipt_json, preparation.validation_receipt_json)
+        or not verify_experiment_json_digest(validation.receipt_json, validation.receipt_sha256)
+        or receipt != load_experiment_json(validation.receipt_json)
     ):
         raise ValidationFailure("preparation does not match its immutable validation authority")
     if (
         not isinstance(normalized, dict)
         or not isinstance(scheduler, dict)
         or not isinstance(receipt, dict)
-        or sha256_text(preparation.normalized_request_json) != preparation.normalized_request_sha256
+        or not verify_experiment_json_digest(preparation.normalized_request_json, preparation.normalized_request_sha256)
         or receipt.get("status") != "valid"
         or receipt.get("workflow_revision_id") != preparation.workflow_revision_id
         or receipt.get("normalized_request_sha256") != preparation.normalized_request_sha256
@@ -2643,16 +2893,14 @@ async def validate_preparation_authority(
     if not isinstance(normalized_workflow, dict):
         raise ValidationFailure("preparation workflow authority is unavailable")
     try:
-        revision_workflow = json.loads(workflow_revision.canonical_payload)
-    except (TypeError, json.JSONDecodeError) as exc:
+        revision_workflow = load_experiment_json(workflow_revision.canonical_payload)
+    except (TypeError, ValueError, OSError) as exc:
         raise ValidationFailure("preparation workflow revision authority is malformed") from exc
-    normalized_workflow_json = canonical_json(normalized_workflow)
     if (
         not isinstance(revision_workflow, dict)
-        or canonical_json(revision_workflow) != workflow_revision.canonical_payload
-        or sha256_text(workflow_revision.canonical_payload) != workflow_revision.payload_sha256
-        or normalized_workflow_json != workflow_revision.canonical_payload
-        or sha256_text(normalized_workflow_json) != workflow_revision.payload_sha256
+        or not is_canonical_json_text(workflow_revision.canonical_payload)
+        or not verify_experiment_json_digest(workflow_revision.canonical_payload, workflow_revision.payload_sha256)
+        or normalized_workflow != revision_workflow
     ):
         raise ValidationFailure(
             "preparation workflow bytes do not match the immutable workflow revision"
@@ -3004,7 +3252,7 @@ async def create_run_group(
             lifecycle_owner_id=workflow_run.resource_id,
             resource_id=preallocated_attempt_ids.get(preparation_id),
         )
-        scheduler_payload = json.loads(preparation.scheduler_payload_json)
+        scheduler_payload = load_experiment_json(preparation.scheduler_payload_json)
         attempt = ExperimentRunAttempt(
             resource_id=attempt_resource.id,
             workspace_id=workspace_id,
@@ -3033,7 +3281,7 @@ async def create_run_group(
                 "workflow_revision_id": preparation.workflow_revision_id,
                 "scheduler": scheduler_payload,
             }
-            outbox_json = canonical_json(outbox_payload)
+            outbox_json = dump_compact_experiment_json(outbox_payload)
             session.add(
                 ExperimentDispatchOutbox(
                     id=new_id("dispatch"),
@@ -3318,8 +3566,8 @@ async def _attempt_launch_projection_is_durable(
     if len(contexts) == 1 and not outboxes:
         context = contexts[0]
         try:
-            receipt = json.loads(receipt_json)
-        except (TypeError, json.JSONDecodeError):
+            receipt = load_experiment_json(receipt_json)
+        except (TypeError, ValueError, OSError):
             return False
         return bool(
             context.contract_version == "2"
@@ -3328,9 +3576,9 @@ async def _attempt_launch_projection_is_durable(
             and context.preparation_id == attempt.preparation_id
             and context.canonical_job_id == attempt.scheduler_job_id
             and context.consumed_at is not None
-            and context.binding_receipt_json == receipt_json
+            and experiment_json_equal(context.binding_receipt_json, receipt_json)
             and isinstance(receipt, dict)
-            and canonical_json(receipt) == receipt_json
+            and is_canonical_json_text(receipt_json)
             and receipt.get("schema") == "bms.launch-context-binding.v2"
             and receipt.get("launch_context_id") == context.launch_context_id
             and receipt.get("canonical_store_id") == "core.jobs"
@@ -3352,21 +3600,21 @@ async def _attempt_launch_projection_is_durable(
     if len(outboxes) == 1 and not contexts:
         outbox = outboxes[0]
         try:
-            payload = json.loads(outbox.payload_json)
-            receipt = json.loads(receipt_json)
-        except (TypeError, json.JSONDecodeError):
+            payload = load_experiment_json(outbox.payload_json)
+            receipt = load_experiment_json(receipt_json)
+        except (TypeError, ValueError, OSError):
             return False
         if (
             outbox.status != "acknowledged"
-            or outbox.acknowledgement_json != receipt_json
+            or not experiment_json_equal(outbox.acknowledgement_json, receipt_json)
             or not isinstance(payload, dict)
             or payload.get("schema") != "bms.experiment.dispatch.v1"
-            or canonical_json(payload) != outbox.payload_json
-            or sha256_text(outbox.payload_json) != outbox.payload_sha256
+            or not is_canonical_json_text(outbox.payload_json)
+            or not verify_experiment_json_digest(outbox.payload_json, outbox.payload_sha256)
             or payload.get("attempt_id") != attempt.resource_id
             or payload.get("scheduler_job_id") != attempt.scheduler_job_id
             or not isinstance(receipt, dict)
-            or canonical_json(receipt) != receipt_json
+            or not is_canonical_json_text(receipt_json)
         ):
             return False
         external_job_id = receipt.get("external_job_id")
@@ -3440,10 +3688,10 @@ async def reconcile_run_group(
         if attempt.state in {"completed", "failed", "cancelled"}:
             # Native terminal state remains authoritative. A producer may commit
             # retained partial outputs after the first terminal projection.
-            terminal = json.loads(attempt.terminal_receipt_json or "{}")
+            terminal = load_experiment_json(attempt.terminal_receipt_json or "{}")
             if terminal.get("output_evidence") and not terminal.get("output_receipt_ids"):
                 preparation = await session.get(ExperimentWorkflowPreparation, attempt.preparation_id)
-                normalized = json.loads(preparation.normalized_request_json) if preparation else {}
+                normalized = load_experiment_json(preparation.normalized_request_json) if preparation else {}
                 terminal_job = await core_session.get(Job, attempt.scheduler_job_id)
                 native_family_msa = terminal_job is not None and terminal_job.model_id in {
                     'family_msa_protein', 'family_msa_nucleic'} and terminal_job.mode == 'family_msa'
@@ -3483,7 +3731,7 @@ async def reconcile_run_group(
         if _is_remote_results_awaiting_input(job, status):
             projected_state = "running"
             receipt = _core_job_live_receipt(job, status)
-            receipt_json = canonical_json(receipt)
+            receipt_json = dump_compact_experiment_json(receipt)
             if (
                 attempt.state == projected_state
                 and run.state == projected_state
@@ -3504,7 +3752,7 @@ async def reconcile_run_group(
                 else "failed"
             )
             preparation = await session.get(ExperimentWorkflowPreparation, attempt.preparation_id)
-            normalized = json.loads(preparation.normalized_request_json) if preparation else {}
+            normalized = load_experiment_json(preparation.normalized_request_json) if preparation else {}
             launch_authority = normalized.get("launch_authority", {})
             native_protein = launch_authority.get("schema") == "bms.protein-setup-launch-authority.v1" or (
                 job.model_id in {'family_msa_protein', 'family_msa_nucleic'} and job.mode == 'family_msa'
@@ -3551,7 +3799,7 @@ async def reconcile_run_group(
                         # terminal native Job into a running Project attempt.
                         receipt["output_evidence"] = pending_receipt
                     else:
-                        pending_json = canonical_json(pending_receipt)
+                        pending_json = dump_compact_experiment_json(pending_receipt)
                         if attempt.runtime_identity_json == pending_json:
                             continue
                         attempt.runtime_identity_json = pending_json
@@ -3560,16 +3808,16 @@ async def reconcile_run_group(
                         idempotency_key = f"core-output-pending:{attempt.scheduler_job_id}:{sha256_text(pending_json)}"
                         receipt = None
             if receipt is not None:
-                terminal_receipt_json = canonical_json(receipt)
+                terminal_receipt_json = dump_compact_experiment_json(receipt)
                 attempt.terminal_receipt_json = terminal_receipt_json
                 attempt.terminal_receipt_sha256 = sha256_text(terminal_receipt_json)
-                attempt.runtime_identity_json = canonical_json(_public_runtime_metadata(job.provenance or {}))
+                attempt.runtime_identity_json = dump_compact_experiment_json(_public_runtime_metadata(job.provenance or {}))
                 event_type = "core_terminal_projected"
                 idempotency_key = f"core-terminal:{attempt.scheduler_job_id}:{status}"
         elif status in LIVE_CORE_JOB_STATES:
             projected_state = LIVE_CORE_JOB_STATE_MAP[status]
             receipt = _core_job_live_receipt(job, status)
-            receipt_json = canonical_json(receipt)
+            receipt_json = dump_compact_experiment_json(receipt)
             if (
                 attempt.state == projected_state
                 and run.state == projected_state
@@ -3633,7 +3881,7 @@ async def reconcile_run_group(
                 resulting_generation=run.generation,
                 idempotency_key=idempotency_key,
                 event_type=event_type,
-                payload_json=canonical_json(receipt),
+                payload_json=dump_compact_experiment_json(receipt),
                 created_at=now(),
             )
         )
@@ -3749,8 +3997,8 @@ async def _retry_launch_context(
         or validation is None
         or validation.subject_resource_id != preparation.resource_id
         or validation.outcome != "valid"
-        or validation.receipt_json != preparation.validation_receipt_json
-        or validation.receipt_sha256 != sha256_text(validation.receipt_json)
+        or not experiment_json_equal(validation.receipt_json, preparation.validation_receipt_json)
+        or not verify_experiment_json_digest(validation.receipt_json, validation.receipt_sha256)
         or context.contract_version != "2"
         or context.project_id != workspace_id
         or context.global_experiment_id != global_experiment_id
@@ -3786,8 +4034,8 @@ async def _validate_bound_launch_context(
         or validation is None
         or validation.subject_resource_id != preparation.resource_id
         or validation.outcome != "valid"
-        or validation.receipt_json != preparation.validation_receipt_json
-        or validation.receipt_sha256 != sha256_text(validation.receipt_json)
+        or not experiment_json_equal(validation.receipt_json, preparation.validation_receipt_json)
+        or not verify_experiment_json_digest(validation.receipt_json, validation.receipt_sha256)
         or context.contract_version != "2"
         or context.project_id != workspace_id
         or context.global_experiment_id != authority["global_experiment_id"]
@@ -3807,13 +4055,13 @@ async def _validate_bound_launch_context(
         raise ValidationFailure("claimed launch context has no claim authority")
     if context.state == "consumed":
         try:
-            binding = json.loads(context.binding_receipt_json or "")
-        except (TypeError, json.JSONDecodeError) as exc:
+            binding = load_experiment_json(context.binding_receipt_json or "")
+        except (TypeError, ValueError, OSError) as exc:
             raise ValidationFailure("consumed launch context binding receipt is malformed") from exc
         if (
             context.canonical_job_id != attempt.scheduler_job_id
             or not isinstance(binding, dict)
-            or canonical_json(binding) != context.binding_receipt_json
+            or not is_canonical_json_text(context.binding_receipt_json)
             or binding.get("schema") != "bms.launch-context-binding.v2"
             or binding.get("launch_context_id") != context.launch_context_id
             or binding.get("canonical_job_id") != attempt.scheduler_job_id
@@ -4091,17 +4339,17 @@ def _failed_outbox_materialization_evidence(
     ):
         return None
     try:
-        acknowledgement = json.loads(acknowledgement_json)
-        payload = json.loads(row.payload_json)
-    except (TypeError, json.JSONDecodeError):
+        acknowledgement = load_experiment_json(acknowledgement_json)
+        payload = load_experiment_json(row.payload_json)
+    except (TypeError, ValueError, OSError):
         return None
     if (
         not isinstance(acknowledgement, dict)
-        or canonical_json(acknowledgement) != acknowledgement_json
+        or not is_canonical_json_text(acknowledgement_json)
         or not isinstance(payload, dict)
         or payload.get("schema") != "bms.experiment.dispatch.v1"
-        or canonical_json(payload) != row.payload_json
-        or sha256_text(row.payload_json) != row.payload_sha256
+        or not is_canonical_json_text(row.payload_json)
+        or not verify_experiment_json_digest(row.payload_json, row.payload_sha256)
         or payload.get("attempt_id") != row.run_attempt_id
     ):
         return None
@@ -4230,7 +4478,7 @@ async def _require_dispatch_eligibility(
         or payload.get("attempt_id") != attempt.resource_id
         or payload.get("scheduler_job_id") != attempt.scheduler_job_id
         or payload.get("workflow_revision_id") != preparation.workflow_revision_id
-        or canonical_json(payload.get("scheduler")) != preparation.scheduler_payload_json
+        or payload.get("scheduler") != load_experiment_json(preparation.scheduler_payload_json)
     ):
         raise DispatchFailure("dispatch lease is no longer exactly eligible for materialization")
     cancel_scope = f"run-group-cancel:{sha256_text(group.resource_id)}"
@@ -4363,12 +4611,12 @@ async def dispatch_pending_outbox(
     row_id = str(row.id)
     materialized_receipt_json: str | None = recovery_receipt_json
     try:
-        payload = json.loads(row.payload_json)
+        payload = load_experiment_json(row.payload_json)
         if (
             not isinstance(payload, dict)
             or payload.get("schema") != "bms.experiment.dispatch.v1"
-            or canonical_json(payload) != row.payload_json
-            or sha256_text(row.payload_json) != row.payload_sha256
+            or not is_canonical_json_text(row.payload_json)
+            or not verify_experiment_json_digest(row.payload_json, row.payload_sha256)
         ):
             raise DispatchFailure("dispatch payload does not match canonical durable outbox authority")
         attempt = await session.get(ExperimentRunAttempt, row.run_attempt_id)
@@ -4414,7 +4662,7 @@ async def dispatch_pending_outbox(
         await validate_preparation_authority(session, preparation, core_session=core_session)
 
         receipt = await materializer.materialize(row.run_attempt_id, payload)
-        replayed_receipt_json = canonical_json(_public_runtime_metadata(receipt))
+        replayed_receipt_json = dump_compact_experiment_json(_public_runtime_metadata(receipt))
         if recovery_receipt_json is not None and replayed_receipt_json != recovery_receipt_json:
             raise DispatchFailure("recovered Job public receipt changed during idempotent replay")
         materialized_receipt_json = replayed_receipt_json

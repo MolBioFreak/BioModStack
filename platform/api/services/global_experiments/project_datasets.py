@@ -29,6 +29,8 @@ from experiment_services import (
     archive_aggregate,
     canonical_json,
     create_dataset,
+    dump_compact_experiment_json,
+    load_experiment_json,
     now,
     restore_aggregate,
     save_dataset_revision,
@@ -179,7 +181,7 @@ async def require_protein_domain_hierarchy(
     ):
         raise NotFound("Domain Experiment not found in Global Experiment")
     revision = await session.get(ExperimentRevision, domain.current_revision_id or "")
-    payload = json.loads(revision.canonical_payload) if revision is not None else {}
+    payload = load_experiment_json(revision.canonical_payload) if revision is not None else {}
     if payload.get("domain_kind") != PROTEIN_DOMAIN_KIND:
         raise ValidationFailure("unsupported_dataset_kind")
     return project, experiment, domain
@@ -270,7 +272,7 @@ async def create_protein_dataset(
     if claim is not None:
         if claim.request_sha256 != digest:
             raise IdempotencyConflict("idempotency key was reused with a different Dataset request")
-        return json.loads(claim.response_json)
+        return load_experiment_json(claim.response_json)
     head = await create_dataset(
         session, project_id, normalized_name, dataset_kind, experiment_id=domain_id
     )
@@ -290,7 +292,7 @@ async def create_protein_dataset(
             idempotency_key=idempotency_key,
             request_sha256=digest,
             result_resource_id=head.aggregate_id,
-            response_json=canonical_json(response),
+            response_json=dump_compact_experiment_json(response),
             created_at=now(),
         )
     )
@@ -468,7 +470,7 @@ async def revise_protein_dataset(
     if claim is not None:
         if claim.request_sha256 != digest:
             raise IdempotencyConflict("idempotency key was reused with a different Dataset revision")
-        return json.loads(claim.response_json)
+        return load_experiment_json(claim.response_json)
     if head.lifecycle_state != "active":
         raise ValidationFailure("Dataset is not active")
     if head.head_generation != expected_head_generation:
@@ -518,7 +520,7 @@ async def revise_protein_dataset(
             idempotency_key=idempotency_key,
             request_sha256=digest,
             result_resource_id=revision.resource_id,
-            response_json=canonical_json(response),
+            response_json=dump_compact_experiment_json(response),
             created_at=now(),
         )
     )
@@ -580,7 +582,7 @@ async def set_protein_dataset_lifecycle(
             raise IdempotencyConflict(
                 f"idempotency key was reused with a different Dataset {operation} request"
             )
-        return json.loads(claim.response_json)
+        return load_experiment_json(claim.response_json)
     if operation == "archive":
         if head.lifecycle_state != "active":
             raise InvalidProteinDatasetLifecycle("Dataset is not active")
@@ -606,7 +608,7 @@ async def set_protein_dataset_lifecycle(
             idempotency_key=idempotency_key,
             request_sha256=digest,
             result_resource_id=dataset_id,
-            response_json=canonical_json(response),
+            response_json=dump_compact_experiment_json(response),
             created_at=now(),
         )
     )

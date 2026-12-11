@@ -703,10 +703,13 @@ async def persist_attempt_validation(
         raise ValidationFailure("validation reason must contain 1 to 1024 characters")
     if not re.fullmatch(r"[0-9a-f]{64}", input_graph_sha256):
         raise ValidationFailure("validation input graph SHA-256 is invalid")
+    from experiment_services import dump_compact_experiment_json
+
     public_receipt = _public_operational_value(dict(receipt))
-    receipt_json = canonical_json(public_receipt)
-    if len(receipt_json.encode("utf-8")) > 1024 * 1024:
+    raw_receipt_json = canonical_json(public_receipt)
+    if len(raw_receipt_json.encode("utf-8")) > 1024 * 1024:
         raise ValidationFailure("validation receipt exceeds 1 MiB")
+    receipt_json = dump_compact_experiment_json(public_receipt)
     receipt_sha256 = sha256_text(receipt_json)
     validation_id = "validation-" + hashlib.sha256(
         f"{attempt_id}\x00{name}\x00{version}\x00{input_graph_sha256}\x00{public_reason}\x00{receipt_sha256}".encode("utf-8")
