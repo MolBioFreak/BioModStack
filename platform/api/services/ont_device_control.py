@@ -25,7 +25,6 @@ from services.mk1d_reconnect import (
     ReconnectHelperUnavailable,
     request_mk1d_reconnect,
 )
-from services.ont_minknow_client import discover_minknow_devices
 from services.ont_ngs_contract import ANALYSIS_OWNER, DEVICE_CONTROL_OWNER
 
 DEVICE_CONTROL_STATUS_NOT_CONFIGURED = "not_configured"
@@ -427,7 +426,7 @@ def _device_sort_key(device: dict[str, Any]) -> tuple[int, int, str]:
 def _public_host_info(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
-    return {
+    out: dict[str, Any] = {
         "minknow_version": _safe_version(raw.get("minknow_version")),
         "bream_version": _safe_version(raw.get("bream_version")),
         "basecaller_version": _safe_version(raw.get("basecaller_version")),
@@ -435,6 +434,18 @@ def _public_host_info(raw: Any) -> dict[str, Any] | None:
         "live_basecalling_supported": raw.get("live_basecalling_supported") is True,
         "adaptive_sampling_supported": raw.get("adaptive_sampling_supported") is True,
     }
+    for opt_key in ("host_device", "can_basecall", "can_connect_to_usb_device"):
+        val = _safe_enum(raw.get(opt_key))
+        if val is not None:
+            out[opt_key] = val
+    hw = raw.get("basecalling_hardware")
+    if isinstance(hw, dict):
+        gpus = [_safe_short_str(g, max_len=128) for g in (hw.get("gpus") or []) if _safe_short_str(g, max_len=128)]
+        out["basecalling_hardware"] = {"is_gpu": hw.get("is_gpu") is True, "gpus": gpus[:16]}
+    api_port = _safe_int(raw.get("basecaller_api_port"))
+    if api_port is not None and api_port > 0:
+        out["basecaller_api_port"] = api_port
+    return out
 
 
 def _public_disk_space(raw: Any) -> dict[str, Any] | None:
@@ -486,7 +497,7 @@ def _public_device_status(discovered: dict[str, Any]) -> dict[str, Any]:
     ]
     devices.sort(key=_device_sort_key)
     implementation_status = str(discovered.get("implementation_status") or "unknown")
-    return {
+    out: dict[str, Any] = {
         "implementation_status": implementation_status,
         "host_info": _public_host_info(discovered.get("host_info")),
         "disk_space": _public_disk_space(discovered.get("disk_space")),
@@ -494,6 +505,12 @@ def _public_device_status(discovered: dict[str, Any]) -> dict[str, Any]:
         "fake_or_demo_devices": False,
         "message": _status_message(implementation_status, devices),
     }
+    raw_warnings = discovered.get("warnings")
+    if isinstance(raw_warnings, list) and raw_warnings:
+        safe_warnings = [_safe_text(w, max_len=160) for w in raw_warnings[:16] if _safe_text(w, max_len=160)]
+        if safe_warnings:
+            out["warnings"] = safe_warnings
+    return out
 
 
 def get_device_control_status() -> dict[str, Any]:
@@ -522,7 +539,11 @@ def get_device_control_status() -> dict[str, Any]:
                     "message": f"BMS host-agent ONT status unavailable: {exc}",
                 }
         else:
-            discovered = discover_minknow_devices()
+            discovered = {
+                "implementation_status": "host_agent_unavailable",
+                "live_devices": [],
+                "message": "Local MinKNOW host agent is not configured on this BMS instance.",
+            }
         return {
             "owner": DEVICE_CONTROL_OWNER,
             "analysis_owner": ANALYSIS_OWNER,

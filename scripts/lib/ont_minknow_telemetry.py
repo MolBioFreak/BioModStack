@@ -9,10 +9,33 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 import time
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+_BENIGN_GRPC_CODES = frozenset({"UNIMPLEMENTED", "FAILED_PRECONDITION", "NOT_FOUND", "CANCELLED"})
+_WARN_GRPC_CODES = frozenset({"DEADLINE_EXCEEDED", "UNAVAILABLE", "INTERNAL", "RESOURCE_EXHAUSTED", "PERMISSION_DENIED", "UNAUTHENTICATED"})
+
+
+def log_rpc_error(op: str, exc: Exception, *, warnings: list[str] | None = None) -> None:
+    """Log a MinKNOW RPC error with gRPC status classification and optional safe UI warning."""
+    code_fn = getattr(exc, "code", None)
+    code_obj = code_fn() if callable(code_fn) else None
+    code_name = str(getattr(code_obj, "name", "") or "").upper()
+    if code_name in _WARN_GRPC_CODES:
+        logger.warning("MinKNOW %s failed (%s)", op, code_name)
+        if warnings is not None:
+            entry = f"{op}: {code_name.lower()}"
+            if entry not in warnings:
+                warnings.append(entry)
+    elif code_name in _BENIGN_GRPC_CODES:
+        logger.debug("MinKNOW %s unavailable (%s)", op, code_name)
+    else:
+        logger.debug("MinKNOW %s failed (%s): %s", op, type(exc).__name__, exc)
 
 _CHART_POINTS = 240
 _MAX_REPORT_CHARS = 20 * 1024 * 1024
@@ -83,7 +106,7 @@ def enum_name(obj: Any, field_name: str, value: Any) -> str | None:
         field = descriptor.fields_by_name[field_name]
         enum_value = field.enum_type.values_by_number.get(int(value))
         return enum_value.name if enum_value is not None else None
-    except Exception:  # noqa: BLE001
+    except (AttributeError, KeyError, TypeError, ValueError):
         return None
 
 
@@ -130,7 +153,10 @@ def first_stream_messages(stream: Any, *, limit: int = 64, errors: list[Exceptio
     finally:
         cancel = getattr(stream, "cancel", None)
         if callable(cancel):
-            cancel()
+            try:
+                cancel()
+            except Exception as cancel_err:  # noqa: BLE001
+                logger.debug("Stream cancel error: %s", cancel_err)
     return messages
 
 
@@ -154,7 +180,7 @@ def _has_field(obj: Any, name: str) -> bool:
     if callable(checker):
         try:
             return bool(checker(name))
-        except Exception:  # noqa: BLE001
+        except (AttributeError, TypeError, ValueError):
             return False
     return safe_get(obj, name) is not None
 
@@ -253,8 +279,8 @@ def build_target_run_until_criteria(
     stop_norm = normalize_run_until_criteria_dict(stop_raw)
     pause_norm = normalize_run_until_criteria_dict(pause_raw)
 
-    if not stop_norm and not pause_norm and fallback_run_hours is not None:
-        stop_norm = {"runtime_seconds": int(round(float(fallback_run_hours) * 3600))}
+    if fallback_run_hours is not None and "runtime_seconds" not in stop_norm:
+        stop_norm["runtime_seconds"] = int(round(float(fallback_run_hours) * 3600))
 
     kwargs: dict[str, Any] = {}
     if stop_norm:
@@ -285,7 +311,7 @@ def unpack_criteria_values(criteria_msg: Any) -> dict[str, Any]:
         return {}
     try:
         items = dict(raw_map).items()
-    except Exception:  # noqa: BLE001
+    except (TypeError, ValueError):
         return {}
     result: dict[str, Any] = {}
     for mk_name, any_val in items:
@@ -334,8 +360,8 @@ def read_run_until_state(
                 stop_criteria = unpack_criteria_values(safe_get(messages[0], "stop_criteria"))
                 pause_criteria = unpack_criteria_values(safe_get(messages[0], "pause_criteria"))
                 found_any = True
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log_rpc_error("run_until.stream_target_criteria", exc)
 
     if not found_any and acquisition_info is not None:
         target = safe_get(acquisition_info, "target_run_until_criteria")
@@ -378,8 +404,8 @@ def read_run_until_state(
                     if candidates:
                         eta_seconds = min(candidates)
                         found_any = True
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log_rpc_error("run_until.stream_updates", exc)
 
     if not found_any:
         return None
@@ -399,10 +425,10 @@ def write_run_until_criteria(
     """Update live run-until stop and/or pause criteria for an active acquisition."""
     if not isinstance(payload, dict):
         raise ValueError("Run-until update payload must be an object")
-    has_stop = "stop_criteria" in payload
-    has_pause = "pause_criteria" in payload
+    has_stop = "stop_criteria" in payload and payload["stop_criteria"] is not None
+    has_pause = "pause_criteria" in payload and payload["pause_criteria"] is not None
     if not has_stop and not has_pause:
-        raise ValueError("Provide stop_criteria and/or pause_criteria")
+        raise ValueError("Provide stop_criteria and/or pause_criteria (use {} to clear)")
 
     stop_norm = normalize_run_until_criteria_dict(payload.get("stop_criteria")) if has_stop else None
     pause_norm = normalize_run_until_criteria_dict(payload.get("pause_criteria")) if has_pause else None
@@ -440,18 +466,67 @@ def read_length_n50(
             acquisition_run_id=acquisition_id,
             _timeout=2.0,
         )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log_rpc_error("statistics.get_read_length_n50", exc)
         return None
     n50_data = safe_get(resp, "n50_data")
     source = n50_data if n50_data is not None else resp
     estimated = _float_or_none(safe_get(source, "estimated_n50"))
     basecalled = _float_or_none(safe_get(source, "basecalled_n50"))
+    if estimated is not None and estimated <= 0:
+        estimated = None
+    if basecalled is not None and basecalled <= 0:
+        basecalled = None
     if estimated is None and basecalled is None:
         return None
     return {
         "estimated_n50": round(estimated, 2) if estimated is not None else None,
         "basecalled_n50": round(basecalled, 2) if basecalled is not None else None,
     }
+
+
+def _is_unfiltered_histogram_entry(entry: Any) -> bool:
+    filtering = list(safe_get(entry, "filtering", []) or [])
+    if not filtering:
+        return True
+    for key in filtering:
+        if any(
+            safe_get(key, attr)
+            for attr in ("barcode_name", "barcode_alias", "alignment_reference", "lamp_barcode_id")
+        ):
+            return False
+        end_reason = safe_get(key, "read_end_reason")
+        if end_reason not in (None, 0, "All", "ALL"):
+            return False
+    return True
+
+
+def select_histogram_series(data: list[Any], bucket_count: int) -> tuple[Any | None, list[int]]:
+    """Select an unfiltered histogram series explicitly, or aggregate across filtered series."""
+    if not data or bucket_count <= 0:
+        return None, []
+    for entry in data:
+        if _is_unfiltered_histogram_entry(entry):
+            vals = [int(v) for v in (safe_get(entry, "bucket_values", []) or [])][:bucket_count]
+            return entry, vals
+    if len(data) == 1:
+        vals = [int(v) for v in (safe_get(data[0], "bucket_values", []) or [])][:bucket_count]
+        return data[0], vals
+    combined = [0] * bucket_count
+    dominant_entry = data[0]
+    dominant_total = -1
+    max_len = 0
+    for entry in data:
+        vals = [int(v) for v in (safe_get(entry, "bucket_values", []) or [])][:bucket_count]
+        if len(vals) > max_len:
+            max_len = len(vals)
+        total = sum(vals)
+        if total > dominant_total:
+            dominant_total = total
+            dominant_entry = entry
+        for idx, val in enumerate(vals):
+            combined[idx] += val
+    return dominant_entry, combined[:max_len]
 
 
 def read_q_score_histogram(connection: Any, acquisition_id: str, statistics: Any) -> dict[str, Any] | None:
@@ -465,10 +540,8 @@ def read_q_score_histogram(connection: Any, acquisition_id: str, statistics: Any
     data = list(safe_get(messages[0], "histogram_data", []) or [])
     if not ranges or not data:
         return None
-    # Prefer overall/first series
-    chosen = data[0]
-    values = [int(v) for v in (safe_get(chosen, "bucket_values", []) or [])][:len(ranges)]
-    if sum(values) <= 0:
+    chosen, values = select_histogram_series(data, len(ranges))
+    if chosen is None or sum(values) <= 0:
         return None
     buckets = [
         {
@@ -496,9 +569,8 @@ def read_q_accuracy_histogram(connection: Any, acquisition_id: str, statistics: 
     data = list(safe_get(messages[0], "histogram_data", []) or [])
     if not ranges or not data:
         return None
-    chosen = data[0]
-    values = [int(v) for v in (safe_get(chosen, "bucket_values", []) or [])][:len(ranges)]
-    if sum(values) <= 0:
+    chosen, values = select_histogram_series(data, len(ranges))
+    if chosen is None or sum(values) <= 0:
         return None
     buckets = [
         {
@@ -592,25 +664,48 @@ def read_temperature_series(
     acquisition_id: str,
     statistics: Any,
     step: int,
+    *,
+    duration_seconds: int | None = None,
 ) -> list[dict[str, Any]]:
     """Device temperature over time for an acquisition."""
+    requested_stride = max(60, int(step))
     stream = connection.statistics.stream_temperature(
         acquisition_run_id=acquisition_id,
-        data_selection=statistics.DataSelection(step=max(60, int(step))),
+        data_selection=statistics.DataSelection(step=requested_stride),
         _timeout=1.5,
     )
     messages = first_stream_messages(stream, limit=1)
     if not messages:
         return []
-    packets = list(safe_get(messages[0], "temperatures", []) or [])
+    msg = messages[0]
+    packets = list(safe_get(msg, "temperatures", []) or [])
     rows: list[dict[str, Any]] = []
-    stride = max(60, int(step))
+    # MinKNOW rounds DataSelection.step down to native granularity; derive actual spacing
+    # from response data_selection.step or known acquisition duration rather than drifting.
+    actual_ds_step = safe_get(safe_get(msg, "data_selection"), "step")
+    if isinstance(actual_ds_step, (int, float)) and not isinstance(actual_ds_step, bool) and actual_ds_step > 0:
+        stride = float(actual_ds_step)
+    elif (
+        duration_seconds is not None
+        and duration_seconds > 0
+        and len(packets) > 1
+        and len(packets) * requested_stride > duration_seconds * 1.25
+    ):
+        stride = max(1.0, float(duration_seconds) / float(len(packets)))
+    else:
+        stride = float(requested_stride)
     for index, packet in enumerate(packets):
         current, target = _packet_temperature(packet)
         if current is None:
             continue
         sec_override = safe_get(packet, "seconds")
-        seconds = int(sec_override) if isinstance(sec_override, (int, float)) else (index + 1) * stride
+        if sec_override is None:
+            sec_override = safe_get(packet, "time_seconds")
+        seconds = (
+            int(sec_override)
+            if isinstance(sec_override, (int, float)) and not isinstance(sec_override, bool)
+            else int(round((index + 1) * stride))
+        )
         rows.append({"seconds": seconds, "current": current, "target": target})
     return rows[-_CHART_POINTS:]
 
@@ -643,13 +738,158 @@ def read_mux_scans(acquisition_info: Any) -> list[dict[str, Any]]:
             try:
                 for key, val in dict(raw_counts).items():
                     counts[str(key)] = int(val or 0)
-            except Exception:  # noqa: BLE001
-                pass
+            except (TypeError, ValueError):
+                logger.debug("Could not parse mux scan counts map")
         rows.append({
             "timestamp_seconds": int(safe_get(scan, "mux_scan_timestamp", 0) or 0),
             "counts": counts,
         })
     return rows
+
+
+READ_END_REASON_METADATA: dict[int, tuple[str, str, str]] = {
+    0: ("all", "All reads", "all"),
+    1: ("unknown", "Unknown", "unknown"),
+    2: ("partial", "In progress (partial)", "in_progress"),
+    3: ("mux_change", "Mux change", "mux_or_device"),
+    4: ("unblock_mux_change", "Device unblock (mux change)", "mux_or_device"),
+    5: ("signal_positive", "Signal positive (normal read end)", "normal_signal"),
+    6: ("signal_negative", "Signal negative (normal read end)", "normal_signal"),
+    7: ("data_service_unblock_mux_change", "Adaptive sampling unblock", "adaptive_unblock"),
+    8: ("analysis_config_change", "Analysis config change", "control"),
+    9: ("device_data_error", "Device data error", "mux_or_device"),
+    10: ("api_request", "Explicit API break", "control"),
+    11: ("paused", "Protocol paused", "control"),
+}
+
+_READ_END_REASON_NAME_TO_CODE: dict[str, int] = {
+    key: code for code, (key, _label, _cat) in READ_END_REASON_METADATA.items()
+}
+_READ_END_REASON_NAME_TO_CODE.update({
+    "all": 0,
+    "unknown": 1,
+    "partial": 2,
+    "muxchange": 3,
+    "unblockmuxchange": 4,
+    "signalpositive": 5,
+    "signalnegative": 6,
+    "dataserviceunblockmuxchange": 7,
+    "analysisconfigchange": 8,
+    "devicedataerror": 9,
+    "apirequest": 10,
+    "paused": 11,
+})
+
+
+def _normalize_end_reason_code(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw in READ_END_REASON_METADATA else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        code = int(text)
+        return code if code in READ_END_REASON_METADATA else None
+    norm = text.split(".")[-1].lower().replace("_", "")
+    return _READ_END_REASON_NAME_TO_CODE.get(norm)
+
+
+def read_end_reason_breakdown(
+    connection: Any,
+    acquisition_id: str,
+    statistics: Any,
+) -> list[dict[str, Any]]:
+    """Full 12-reason MinKNOW ReadEndReason breakdown (including adaptive sampling unblocks)."""
+    rows: dict[int, dict[str, Any]] = {}
+    try:
+        stream = connection.statistics.stream_acquisition_output(
+            acquisition_run_id=acquisition_id,
+            split=statistics.AcquisitionOutputSplit(read_end_reason=True),
+            _timeout=1.5,
+        )
+        messages = first_stream_messages(stream, limit=1)
+        for message in messages:
+            for group in safe_get(message, "snapshots", []) or []:
+                keys = list(safe_get(group, "filtering", []) or [])
+                if not keys:
+                    continue
+                code = _normalize_end_reason_code(safe_get(keys[0], "read_end_reason"))
+                if code is None:
+                    continue
+                snapshots = list(safe_get(group, "snapshots", []) or [])
+                if not snapshots:
+                    continue
+                latest = max(snapshots, key=lambda item: int(safe_get(item, "seconds", 0) or 0))
+                seconds = int(safe_get(latest, "seconds", 0) or 0)
+                if code in rows and rows[code]["_seconds"] > seconds:
+                    continue
+                ys = safe_get(latest, "yield_summary")
+                key, label, category = READ_END_REASON_METADATA[code]
+                rows[code] = {
+                    "_seconds": seconds,
+                    "code": code,
+                    "key": key,
+                    "label": label,
+                    "category": category,
+                    "read_count": int(safe_get(ys, "read_count", 0) or 0),
+                    "pass_reads": int(safe_get(ys, "basecalled_pass_read_count", 0) or 0),
+                    "fail_reads": int(safe_get(ys, "basecalled_fail_read_count", 0) or 0),
+                    "pass_bases": int(safe_get(ys, "basecalled_pass_bases", 0) or 0),
+                    "fail_bases": int(safe_get(ys, "basecalled_fail_bases", 0) or 0),
+                    "estimated_bases": int(safe_get(ys, "estimated_selected_bases", 0) or 0),
+                }
+    except Exception as exc:  # noqa: BLE001 - fall back to histogram split when acquisition split unavailable
+        logger.debug("stream_acquisition_output(read_end_reason) unavailable: %s", exc)
+
+    # Fallback to histogram split if acquisition split yielded no concrete end reasons.
+    concrete_codes = [c for c in rows if c != 0]
+    if not concrete_codes:
+        try:
+            stream = connection.statistics.stream_read_length_histogram(
+                acquisition_run_id=acquisition_id,
+                read_length_type=statistics.EstimatedBases,
+                bucket_value_type=statistics.ReadCounts,
+                split=statistics.ReadLengthHistogramSplit(read_end_reason=True),
+                _timeout=2.0,
+            )
+            messages = first_stream_messages(stream, limit=1)
+            if messages:
+                for entry in safe_get(messages[0], "histogram_data", []) or []:
+                    keys = list(safe_get(entry, "filtering", []) or [])
+                    if not keys:
+                        continue
+                    code = _normalize_end_reason_code(safe_get(keys[0], "read_end_reason"))
+                    if code is None or code == 0:
+                        continue
+                    total_reads = sum(int(v or 0) for v in (safe_get(entry, "bucket_values", []) or []))
+                    key, label, category = READ_END_REASON_METADATA[code]
+                    rows[code] = {
+                        "_seconds": 0,
+                        "code": code,
+                        "key": key,
+                        "label": label,
+                        "category": category,
+                        "read_count": total_reads,
+                        "pass_reads": 0,
+                        "fail_reads": 0,
+                        "pass_bases": 0,
+                        "fail_bases": 0,
+                        "estimated_bases": 0,
+                    }
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("stream_read_length_histogram(read_end_reason) unavailable: %s", exc)
+
+    selected = [item for code, item in rows.items() if code != 0] or list(rows.values())
+    total_reads = sum(max(0, int(item["read_count"])) for item in selected)
+    result: list[dict[str, Any]] = []
+    for item in sorted(selected, key=lambda r: (-int(r["read_count"]), int(r["code"]))):
+        reads = max(0, int(item["read_count"]))
+        clean = {k: v for k, v in item.items() if k != "_seconds"}
+        clean["fraction_of_reads"] = round(reads / total_reads, 4) if total_reads > 0 else 0.0
+        result.append(clean)
+    return result
 
 
 def read_alignment_summary(connection: Any, acquisition_id: str, statistics: Any) -> list[dict[str, Any]]:
@@ -721,20 +961,28 @@ def read_writer_throughput(
                 bytes_produced = int(safe_get(wo, "bytes_to_write_produced", 0) or 0)
                 bytes_failed = int(safe_get(wo, "bytes_to_write_failed", 0) or 0)
                 has_writer = True
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            log_rpc_error("statistics.stream_writer_output", exc)
 
     if not has_writer:
         return None
     ys = safe_get(acquisition_info, "yield_summary") if acquisition_info is not None else None
     reads_written = int(safe_get(ys, "read_count", 0) or 0) if ys is not None else 0
-    return {
+    raw_files = safe_get(writer, "files_written") if writer is not None else None
+    files_written = (
+        int(raw_files)
+        if isinstance(raw_files, int) and not isinstance(raw_files, bool) and raw_files >= 0
+        else None
+    )
+    result: dict[str, Any] = {
         "bytes_written": bytes_written,
         "reads_written": reads_written,
-        "files_written": 0,
         "bytes_to_write_produced": bytes_produced,
         "bytes_to_write_failed": bytes_failed,
     }
+    if files_written is not None:
+        result["files_written"] = files_written
+    return result
 
 
 def read_channel_map(connection: Any, channel_count: int | None = None) -> dict[str, Any] | None:
@@ -773,16 +1021,29 @@ def read_channel_map(connection: Any, channel_count: int | None = None) -> dict[
             first_channel=1,
             last_channel=total_channels,
             wait_for_processing=False,
-            _timeout=1.5,
+            _timeout=2.5,
         )
-        messages = first_stream_messages(stream, limit=1)
-        for msg in messages:
-            for item in safe_get(msg, "channel_states", []) or []:
-                ch = int(safe_get(item, "channel", 0) or 0)
-                if ch <= 0:
-                    continue
-                state = string_or_none(safe_get(item, "state_name")) or str(safe_get(item, "state_id", "unknown"))
-                states_by_channel[ch] = state
+        deadline = time.monotonic() + 2.5
+        try:
+            for msg in stream:
+                for item in safe_get(msg, "channel_states", []) or []:
+                    ch = int(safe_get(item, "channel", 0) or 0)
+                    if ch <= 0:
+                        continue
+                    state = string_or_none(safe_get(item, "state_name")) or str(safe_get(item, "state_id", "unknown"))
+                    states_by_channel[ch] = state
+                if len(states_by_channel) >= total_channels or time.monotonic() >= deadline:
+                    break
+        except Exception as err:  # noqa: BLE001
+            if not stream_deadline(err) and not states_by_channel and not coords:
+                return None
+        finally:
+            cancel = getattr(stream, "cancel", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception as cancel_err:  # noqa: BLE001
+                    logger.debug("Channel map stream cancel error: %s", cancel_err)
     except Exception:  # noqa: BLE001
         if not coords:
             return None
@@ -1035,8 +1296,8 @@ def list_notifications(manager: Any, *, limit: int = 200) -> dict[str, Any]:
                         "position": position,
                         "source": "notification",
                     })
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log_rpc_error("notifications.stream_notifications", exc)
 
     # 2. Manager LogService user messages
     try:
@@ -1079,8 +1340,8 @@ def list_notifications(manager: Any, *, limit: int = 200) -> dict[str, Any]:
                     "position": position,
                     "source": "user_message",
                 })
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        log_rpc_error("log.get_user_messages", exc)
 
     items.sort(key=lambda row: (row.get("created_at") or 0), reverse=True)
     return {"notifications": items[:limit], "fake_or_demo_devices": False}
@@ -1088,14 +1349,30 @@ def list_notifications(manager: Any, *, limit: int = 200) -> dict[str, Any]:
 
 def mark_notifications_read(manager: Any, ids: list[str]) -> dict[str, Any]:
     """Mark one or more MinKNOW notifications as read."""
-    clean_ids = [str(item).strip() for item in ids if str(item).strip() and not str(item).startswith("user-msg-")]
+    clean_ids: list[str] = []
+    skipped_ids: list[str] = []
+    for raw in ids:
+        nid = str(raw).strip()
+        if not nid:
+            continue
+        if nid.startswith("user-msg-"):
+            if nid not in skipped_ids:
+                skipped_ids.append(nid)
+        elif nid not in clean_ids:
+            clean_ids.append(nid)
     if clean_ids:
         svc_getter = getattr(manager, "notifications_service", None)
         notif_svc = svc_getter() if callable(svc_getter) else svc_getter
         if notif_svc is None:
             raise RuntimeError("MinKNOW notifications service is unavailable")
         notif_svc.mark_notifications_as_read(ids=clean_ids)
-    return {"marked_ids": clean_ids, "updated": True, "fake_or_demo_devices": False}
+    return {
+        "marked": len(clean_ids),
+        "marked_ids": clean_ids,
+        "skipped_ids": skipped_ids,
+        "updated": bool(clean_ids),
+        "fake_or_demo_devices": False,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1218,14 +1495,16 @@ def list_flow_cell_checks(connection: Any, position_name: str, *, count: int = 2
             resp = connection.protocol.list_protocol_runs()
             raw_ids = [str(rid) for rid in (safe_get(resp, "run_ids", []) or []) if str(rid).strip()]
             run_ids = raw_ids[-max(count * 3, 30):]
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log_rpc_error("protocol.list_protocol_runs", exc)
             return []
 
     checks: list[dict[str, Any]] = []
     for rid in run_ids:
         try:
             info = connection.protocol.get_run_info(run_id=rid)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            log_rpc_error("protocol.get_run_info", exc)
             continue
         has_pqc = _has_field(info, "pqc_result")
         pqc = safe_get(info, "pqc_result") if has_pqc else None

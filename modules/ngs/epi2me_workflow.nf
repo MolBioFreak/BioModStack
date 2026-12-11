@@ -39,7 +39,11 @@ process RunEpi2meWorkflow {
         .toString()
         .replaceAll(/[^A-Za-z0-9._-]/, "_")
     def includeOptFlag = params.epi2me_include_optional_containers == true ? '--include-optional' : ''
-    def readsFlag = (wfId == 'wf_somatic_variation' && input_format.toString() == 'bam') ? "--bam_tumor ${shellQuote(reads_input.toString())}" : (input_format.toString() == 'bam' ? "--bam ${shellQuote(reads_input.toString())}" : "--fastq ${shellQuote(reads_input.toString())}")
+    def fmt = input_format.toString().trim().toLowerCase()
+    if (wfId == 'wf_somatic_variation' && fmt != 'bam') {
+        throw new IllegalArgumentException('wf_somatic_variation requires aligned BAM input (--bam_tumor); FASTQ is not supported')
+    }
+    def readsFlag = (wfId == 'wf_somatic_variation') ? "--bam_tumor ${shellQuote(reads_input.toString())}" : (fmt == 'bam' ? "--bam ${shellQuote(reads_input.toString())}" : "--fastq ${shellQuote(reads_input.toString())}")
     def refPath = reference_fasta ? reference_fasta.toString().trim() : ''
 
     def wfArgs = []
@@ -83,8 +87,14 @@ process RunEpi2meWorkflow {
         if (params.epi2me_ref_annotation) { wfArgs << "--ref_annotation ${shellQuote(params.epi2me_ref_annotation)}" }
         if (params.epi2me_direct_rna == true) { wfArgs << '--direct_rna' }
     } else if (wfId == 'wf_single_cell') {
-        if (params.epi2me_database_dir) { wfArgs << "--ref_genome_dir ${shellQuote(params.epi2me_database_dir)}" }
-        else if (refPath) { wfArgs << "--ref_genome_dir ${shellQuote(refPath)}" }
+        if (params.epi2me_database_dir) {
+            wfArgs << "--ref_genome_dir ${shellQuote(params.epi2me_database_dir)}"
+        } else if (refPath) {
+            if (!new File(refPath).isDirectory()) {
+                throw new IllegalArgumentException("wf_single_cell requires --epi2me_database_dir pointing to a CellRanger/10x reference directory, not a single FASTA file: ${refPath}")
+            }
+            wfArgs << "--ref_genome_dir ${shellQuote(refPath)}"
+        }
         if (params.epi2me_ref_annotation) { wfArgs << "--ref_annotation ${shellQuote(params.epi2me_ref_annotation)}" }
         if (params.epi2me_kit_name) { wfArgs << "--kit_name ${shellQuote(params.epi2me_kit_name)}" }
         if (params.epi2me_kit_version) { wfArgs << "--kit_version ${shellQuote(params.epi2me_kit_version)}" }
@@ -114,26 +124,26 @@ process RunEpi2meWorkflow {
     export NXF_DOCKER_ENABLED=false
     export NXF_SINGULARITY_ENABLED=true
     export NXF_APPTAINER_ENABLED=false
-    export NXF_SINGULARITY_CACHEDIR="\$(${apiPython} ${validator} --lock ${lock} --resolve containers.cache_dir)"
     export NXF_HOME=${shellQuote(nxfHome)}
     export NXF_VER=${shellQuote(runtimeLock.nextflow.version)}
     export NXF_DIST="\${NXF_HOME}/framework"
     mkdir -p "\${NXF_HOME}" epi2me_out
 
-    ${apiPython} ${validator} \
-        --lock ${lock} \
-        ${includeOptFlag} \
-        --output runtime_provenance.json
-
+    # Single validator invocation: validates lock, writes provenance + container config in one pass.
     ${apiPython} ${validator} \
         --lock ${lock} \
         ${includeOptFlag} \
         --max-cpus ${task.cpus} \
         ${maxMemArg} \
-        --emit-container-config epi2me-container.config
+        --emit-container-config epi2me-container.config \
+        --output runtime_provenance.json
+
+    export NXF_SINGULARITY_CACHEDIR="\$(jq -r '.containers.cache_dir' runtime_provenance.json)"
+    resolved_nextflow="\$(jq -r '.nextflow.executable' runtime_provenance.json)"
+    resolved_source="\$(jq -r '.source.path' runtime_provenance.json)"
 
     set +e
-    "\${BMS_NEXTFLOW_EXECUTABLE:-\$(${apiPython} ${validator} --lock ${lock} --resolve nextflow.executable)}" -log epi2me.log run "\$(${apiPython} ${validator} --lock ${lock} --resolve source.path)" \
+    "\${BMS_NEXTFLOW_EXECUTABLE:-\${resolved_nextflow}}" -log epi2me.log run "\${resolved_source}" \
         -offline \
         -executor.cpus ${task.cpus} ${nestedMemory} \
         -profile singularity \

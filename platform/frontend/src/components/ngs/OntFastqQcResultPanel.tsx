@@ -1,5 +1,11 @@
 import { InspectablePlot } from '../InspectablePlot';
 import { Fragment, useEffect, useRef, useState } from 'react';
+import { api } from '../../lib/api';
+import {
+    stageAlignmentsFastaHandoff,
+    stageMolBioAlignmentHandoff,
+    type SaveNgsConsensusResponse,
+} from '../../lib/ngsResultRouting';
 import { fetchOntFastqQcResult, type OntResultCollection } from '../../lib/ontFastqQcResult';
 
 import type { OntSiteReview, OntSiteReviewSite } from '../../lib/ontFastqQcResult';
@@ -14,6 +20,7 @@ interface OntFastqQcResultPanelProps {
     result: OntFastqQcResult | null;
     loading: boolean;
     error: string | null;
+    projectId?: string | null;
     onOpenViewer?: (locus?: string) => void;
     onRecoverAccess?: () => void;
     recoveryPending?: boolean;
@@ -306,6 +313,7 @@ export function OntFastqQcResultPanel({
     result,
     loading,
     error,
+    projectId,
     onOpenViewer,
     onRecoverAccess,
     recoveryPending = false,
@@ -313,6 +321,10 @@ export function OntFastqQcResultPanel({
     const [pages, setPages] = useState<Partial<Record<OntResultCollection, { result: OntFastqQcResult; previousOffsets: number[] }>>>({});
     const [pageLoading, setPageLoading] = useState<Partial<Record<OntResultCollection, boolean>>>({});
     const [pageErrors, setPageErrors] = useState<Partial<Record<OntResultCollection, string>>>({});
+    const [savingConsensus, setSavingConsensus] = useState(false);
+    const [savedConsensus, setSavedConsensus] = useState<SaveNgsConsensusResponse | null>(null);
+    const [handoffBusy, setHandoffBusy] = useState<'msa' | 'molbio' | null>(null);
+    const [consensusActionError, setConsensusActionError] = useState<string | null>(null);
     const identity = result ? JSON.stringify([result.job.id, result.authority.sequence_qc_manifest_sha256, result.authority.construct_verification_manifest_sha256, result.authority.artifact_set_sha256]) : '';
     const identityRef = useRef(identity);
     identityRef.current = identity;
@@ -320,6 +332,8 @@ export function OntFastqQcResultPanel({
         setPages({});
         setPageErrors({});
         setPageLoading({});
+        setSavedConsensus(null);
+        setConsensusActionError(null);
     }, [identity]);
 
     const loadPage = async (collection: OntResultCollection, offset: number, previousOffsets: number[]) => {
@@ -429,6 +443,84 @@ export function OntFastqQcResultPanel({
     // The strip and the AB1 file come from the same per-base read counts.
     const perBaseTable = orderedArtifacts.find((artifact) => artifact.kind === 'per_base_support' && artifact.state === 'present' && artifact.url);
     const pileupAb1 = orderedArtifacts.find((artifact) => artifact.kind === 'pileup_chromatogram' && artifact.state === 'present' && artifact.url);
+    const consensusArtifact = orderedArtifacts.find((artifact) => artifact.kind === 'consensus' && artifact.state === 'present' && artifact.url);
+    const referenceArtifact = orderedArtifacts.find((artifact) => artifact.kind === 'reference_fasta' && artifact.state === 'present' && artifact.url);
+    const hasConsensusExport = Boolean(consensusArtifact) || result.summary.consensus_status === 'available' || result.summary.consensus_status === 'generated';
+    const refTopology = verification.summary.reference_topology === 'circular' ? 'circular' : 'linear';
+
+    const handleSaveConsensusToMolBio = async () => {
+        setSavingConsensus(true);
+        setConsensusActionError(null);
+        try {
+            const response = await api.post<SaveNgsConsensusResponse>('/api/molbio/sequences/from-ngs-consensus', {
+                job_id: result.job.id,
+                project_id: projectId ?? null,
+                name: `${result.job.name || result.job.id} consensus`,
+                topology: refTopology,
+                include_plannotate_annotations: true,
+            });
+            setSavedConsensus(response.data);
+        } catch (err) {
+            const detail = (err as { response?: { data?: { detail?: { message?: string } | string } } })?.response?.data?.detail;
+            setConsensusActionError(typeof detail === 'string' ? detail : detail?.message || (err instanceof Error ? err.message : 'Could not save consensus to MolBio.'));
+        } finally {
+            setSavingConsensus(false);
+        }
+    };
+
+    const handleConsensusHandoff = async (target: 'msa' | 'molbio') => {
+        if (!consensusArtifact?.url) {
+            setConsensusActionError('No published consensus FASTA artifact is available for handoff.');
+            return;
+        }
+        setHandoffBusy(target);
+        setConsensusActionError(null);
+        try {
+            const consensusResp = await api.get<string>(consensusArtifact.url, { responseType: 'text' });
+            const consensusFasta = typeof consensusResp.data === 'string' ? consensusResp.data : String(consensusResp.data ?? '');
+            if (!consensusFasta.trim()) throw new Error('Published consensus FASTA is empty.');
+            if (target === 'msa') {
+                let combinedFasta = consensusFasta.trim();
+                if (referenceArtifact?.url) {
+                    try {
+                        const refResp = await api.get<string>(referenceArtifact.url, { responseType: 'text' });
+                        const refText = typeof refResp.data === 'string' ? refResp.data.trim() : '';
+                        if (refText) combinedFasta = `${refText}\n${combinedFasta}`;
+                    } catch {
+                        // Keep consensus alone when expected reference text cannot be fetched.
+                    }
+                }
+                const href = stageAlignmentsFastaHandoff({
+                    fasta: `${combinedFasta}\n`,
+                    molecule: 'dna',
+                    sourceLabel: `FASTQ-QC consensus (${result.job.name || result.job.id})`,
+                    jobId: result.job.id,
+                    plasmidPreset: refTopology === 'circular',
+                    projectId,
+                });
+                window.location.assign(href);
+                return;
+            }
+            const seqBody = consensusFasta
+                .split(/\r?\n/)
+                .filter((line) => !line.trimStart().startsWith('>'))
+                .join('')
+                .replace(/\s+/g, '');
+            const href = stageMolBioAlignmentHandoff({
+                queryName: `${result.job.name || result.job.id} consensus`,
+                querySequence: seqBody || consensusFasta,
+                sourceJobId: result.job.id,
+                sourceLabel: result.job.name || result.job.id,
+                projectId,
+            });
+            window.location.assign(href);
+        } catch (err) {
+            setConsensusActionError(err instanceof Error ? err.message : 'Could not fetch consensus FASTA for handoff.');
+        } finally {
+            setHandoffBusy(null);
+        }
+    };
+
     const histogramX = result.read_length_histogram.bins.map((bin) => (bin.start_bp + bin.end_bp_exclusive) / 2);
     const histogramY = result.read_length_histogram.bins.map((bin) => bin.read_count);
     const coverageX = result.coverage.points.map((point) => point.position_1based);
@@ -447,17 +539,65 @@ export function OntFastqQcResultPanel({
                             Execution {result.job.status} · ont_fastq_qc · FASTQ · Job {result.job.id}
                         </div>
                     </div>
-                    {onOpenViewer && (
-                        <button
-                            type="button"
-                            onClick={() => onOpenViewer()}
-                            disabled={result.authority.alignment_readiness !== 'ready'}
-                            className="rounded border border-current/40 px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                            Open local IGV
-                        </button>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                        {hasConsensusExport && (
+                            <button
+                                type="button"
+                                onClick={() => void handleSaveConsensusToMolBio()}
+                                disabled={savingConsensus}
+                                data-testid="fastq-save-consensus-molbio"
+                                className="rounded border border-[var(--accent-primary)]/60 px-3 py-1.5 text-xs font-semibold text-[var(--accent-primary)] disabled:opacity-50"
+                            >
+                                {savingConsensus ? 'Saving…' : 'Save consensus to MolBio'}
+                            </button>
+                        )}
+                        {consensusArtifact?.url && (
+                            <>
+                                <button
+                                    type="button"
+                                    onClick={() => void handleConsensusHandoff('msa')}
+                                    disabled={handoffBusy !== null}
+                                    data-testid="fastq-send-to-alignments"
+                                    className="rounded border border-[var(--border-primary)] px-3 py-1.5 text-xs text-[var(--text-primary)] disabled:opacity-50"
+                                >
+                                    {handoffBusy === 'msa' ? 'Opening…' : 'Send to Alignments (MSA)'}
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => void handleConsensusHandoff('molbio')}
+                                    disabled={handoffBusy !== null}
+                                    data-testid="fastq-compare-in-molbio"
+                                    className="rounded border border-[var(--border-primary)] px-3 py-1.5 text-xs text-[var(--text-primary)] disabled:opacity-50"
+                                >
+                                    {handoffBusy === 'molbio' ? 'Opening…' : 'Compare in MolBio'}
+                                </button>
+                            </>
+                        )}
+                        {onOpenViewer && (
+                            <button
+                                type="button"
+                                onClick={() => onOpenViewer()}
+                                disabled={result.authority.alignment_readiness !== 'ready'}
+                                className="rounded border border-current/40 px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                                Open local IGV
+                            </button>
+                        )}
+                    </div>
                 </div>
+                {savedConsensus && (
+                    <div role="status" data-testid="fastq-saved-molbio-banner" className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--success)]/40 bg-[var(--bg-tertiary)] px-3 py-2 text-xs text-[var(--text-primary)]">
+                        <span>
+                            Saved <strong className="font-mono">{savedConsensus.name}</strong> ({savedConsensus.length.toLocaleString()} bp, {savedConsensus.feature_count} feature{savedConsensus.feature_count === 1 ? '' : 's'}{savedConsensus.project_linked ? ' · linked to project' : ''}) to MolBio.
+                        </span>
+                        <a href={savedConsensus.designer_href} className="font-semibold text-[var(--accent-primary)] underline">
+                            Open in MolBio
+                        </a>
+                    </div>
+                )}
+                {consensusActionError && (
+                    <p role="alert" className="mt-2 text-xs text-[var(--error)]">{consensusActionError}</p>
+                )}
                 {verification.reason_codes.length > 0 && (
                     <div className="mt-2 text-xs font-mono">{verification.reason_codes.join(' · ')}</div>
                 )}

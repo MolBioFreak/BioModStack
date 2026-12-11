@@ -26,6 +26,11 @@ export interface OntHostInfo {
     protocol_configuration_version?: string | null;
     live_basecalling_supported?: boolean;
     adaptive_sampling_supported?: boolean;
+    host_device?: string | null;
+    can_basecall?: string | null;
+    can_connect_to_usb_device?: string | null;
+    basecalling_hardware?: { is_gpu: boolean; gpus: string[] } | null;
+    basecaller_api_port?: number | null;
 }
 
 export interface OntDiskSpace {
@@ -144,6 +149,7 @@ export interface OntDeviceStatus {
     live_devices: OntLiveDevice[];
     fake_or_demo_devices: false;
     message?: string;
+    warnings?: string[];
 }
 
 export interface OntRunEvent {

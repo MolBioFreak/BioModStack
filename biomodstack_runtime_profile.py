@@ -134,12 +134,20 @@ _FEATURE_DEFAULTS = {
     "stats": True,
     "protein_compute": True,
 }
+_FEATURE_ALIASES = {
+    "ont": "ngs_ont",
+    "sequencing": "ngs_ont",
+    "bms_sequencing": "ngs_ont",
+}
 _FEATURE_ENV_NAMES = {
     "bioxp": "BMS_FEATURE_BIOXP",
     "molecular_dynamics": "BMS_FEATURE_MOLECULAR_DYNAMICS",
     "ngs_ont": "BMS_FEATURE_NGS_ONT",
     "stats": "BMS_FEATURE_STATS",
     "protein_compute": "BMS_FEATURE_PROTEIN_COMPUTE",
+}
+_FEATURE_ENV_ALIASES: dict[str, tuple[str, ...]] = {
+    "ngs_ont": ("BMS_FEATURE_NGS_ONT", "BMS_FEATURE_SEQUENCING"),
 }
 
 
@@ -185,7 +193,8 @@ def _normalize_optional_bool(value: object) -> bool | None:
 
 
 def _normalize_feature_key(value: object) -> str:
-    return str(value).strip().lower().replace("-", "_")
+    key = str(value).strip().lower().replace("-", "_")
+    return _FEATURE_ALIASES.get(key, key)
 
 
 def _normalize_optional_features(value: object) -> dict[str, bool] | None:
@@ -205,9 +214,96 @@ def _normalize_optional_features(value: object) -> dict[str, bool] | None:
     return normalized or None
 
 
-def _resolve_features(profile: Mapping[str, object], environ: Mapping[str, str] | None = None) -> dict[str, bool]:
+def _read_tools_sequencing_selection() -> bool | None:
+    """Backward-compatible read fallback from tools-v2/tools-v1 selection.json."""
+    config_dir = get_biomodstack_config_dir()
+    for rel in ("tools-v2/selection.json", "tools-v1/selection.json"):
+        path = config_dir / rel
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        modules = payload.get("modules")
+        if isinstance(modules, list):
+            normalized = {_normalize_feature_key(m) for m in modules if isinstance(m, str)}
+            return "ngs_ont" in normalized
+    return None
+
+
+def explicit_feature_env(feature_name: str, environ: Mapping[str, str] | None = None) -> bool | None:
+    """Return explicit environment override for a feature, or None if unset."""
+    key = _normalize_feature_key(feature_name)
+    if key not in _FEATURE_DEFAULTS:
+        raise ValueError(f"unknown BioModStack install feature: {feature_name}")
+    env = os.environ if environ is None else environ
+    env_names = _FEATURE_ENV_ALIASES.get(key, (_FEATURE_ENV_NAMES[key],))
+    for env_name in env_names:
+        raw = env.get(env_name)
+        if raw is None or str(raw).strip() == "":
+            continue
+        parsed = _normalize_optional_bool(raw)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def explicit_profile_feature(feature_name: str, profile: Mapping[str, object] | None = None) -> bool | None:
+    """Return the explicit feature boolean recorded in install_profile.json, or None."""
+    key = _normalize_feature_key(feature_name)
+    if key not in _FEATURE_DEFAULTS:
+        raise ValueError(f"unknown BioModStack install feature: {feature_name}")
+    source = _read_install_profile() if profile is None else normalize_install_profile(profile)
+    features = source.get("features")
+    if isinstance(features, Mapping) and key in features:
+        return _normalize_optional_bool(features[key])
+    return None
+
+
+def sync_module_feature_toggle(feature_name: str, enabled: bool) -> bool:
+    """Mirror a module toggle into install_profile.json when unmanaged."""
+    key = _normalize_feature_key(feature_name)
+    if key not in _FEATURE_DEFAULTS:
+        raise ValueError(f"unknown BioModStack install feature: {feature_name}")
+    config_dir = get_biomodstack_config_dir()
+    profile_path = get_install_profile_path()
+    if (config_dir / "configuration-v1").exists() or profile_path.is_symlink():
+        return False
+    existing: dict[str, object] = {}
+    if profile_path.exists():
+        try:
+            raw = json.loads(profile_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                existing = dict(raw)
+            else:
+                return False
+        except (OSError, ValueError):
+            return False
+    raw_features = existing.get("features")
+    merged_features: dict[str, object] = dict(raw_features) if isinstance(raw_features, Mapping) else {}
+    # Collapse legacy aliases if present.
+    for alias, target in _FEATURE_ALIASES.items():
+        if target == key:
+            merged_features.pop(alias, None)
+    merged_features[key] = bool(enabled)
+    existing["features"] = merged_features
+    try:
+        _atomic_write_text(profile_path, json.dumps(existing, indent=2, sort_keys=True) + "\n")
+    except OSError:
+        return False
+    return True
+
+
+def _resolve_features(
+    profile: Mapping[str, object],
+    environ: Mapping[str, str] | None = None,
+    *,
+    fallback_to_tools_selection: bool = False,
+) -> dict[str, bool]:
     env = os.environ if environ is None else environ
     resolved = dict(_FEATURE_DEFAULTS)
+    explicit_keys: set[str] = set()
     profile_features = profile.get("features")
     if isinstance(profile_features, Mapping):
         for raw_key, raw_value in profile_features.items():
@@ -217,13 +313,17 @@ def _resolve_features(profile: Mapping[str, object], environ: Mapping[str, str] 
             parsed = _normalize_optional_bool(raw_value)
             if parsed is not None:
                 resolved[key] = parsed
+                explicit_keys.add(key)
 
-    for key, env_name in _FEATURE_ENV_NAMES.items():
-        if env.get(env_name) is None:
-            continue
-        parsed = _normalize_optional_bool(env.get(env_name))
-        if parsed is not None:
-            resolved[key] = parsed
+    if fallback_to_tools_selection and "ngs_ont" not in explicit_keys:
+        tools_ont = _read_tools_sequencing_selection()
+        if tools_ont is not None:
+            resolved["ngs_ont"] = tools_ont
+
+    for key in _FEATURE_DEFAULTS:
+        env_val = explicit_feature_env(key, environ=env)
+        if env_val is not None:
+            resolved[key] = env_val
     return resolved
 
 
@@ -767,7 +867,11 @@ def resolve_runtime_paths(
     compose_project_name = env.get("COMPOSE_PROJECT_NAME") or str(
         normalized_profile.get("compose_project_name") or DEFAULT_COMPOSE_PROJECT_NAME
     )
-    features = _resolve_features(normalized_profile, environ=env)
+    features = _resolve_features(
+        normalized_profile,
+        environ=env,
+        fallback_to_tools_selection=(profile is None),
+    )
     image_selectors = {
         field: env.get(env_name) or normalized_profile.get(field)
         for field, env_name in _IMAGE_ENV_FIELDS.items()
@@ -1142,7 +1246,7 @@ def install_profile_snapshot(
 
 def resolve_install_features(profile: Mapping[str, object] | None = None) -> dict[str, bool]:
     normalized_profile = normalize_install_profile(profile if profile is not None else load_install_profile())
-    return _resolve_features(normalized_profile)
+    return _resolve_features(normalized_profile, fallback_to_tools_selection=(profile is None))
 
 
 def install_feature_enabled(feature_name: str, profile: Mapping[str, object] | None = None) -> bool:

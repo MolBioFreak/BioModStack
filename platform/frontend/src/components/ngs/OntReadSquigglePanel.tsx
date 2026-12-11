@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { InspectablePlot } from '../InspectablePlot';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../lib/api';
@@ -12,11 +12,12 @@ export interface OntReadSquiggle {
     schema: 'bms.ngs.read-squiggle.v1';
     read_id: string; pod5_file: string; read_length: number; stride: number; trimmed_samples: number;
     start_base: number; end_base: number; sample_offset: number; signal_pa: number[];
+    signal_order?: '3_prime_first' | '5_prime_first';
     bases: Array<{ index: number; base: string; sample_start: number; sample_end: number; modifications: Record<string, number> }>;
 }
 
 const WINDOW = 120;
-const BASE_COLOURS: Record<string, string> = { A: '#22c55e', C: '#3b82f6', G: '#f59e0b', T: '#ef4444' };
+const BASE_COLOURS: Record<string, string> = { A: '#22c55e', C: '#3b82f6', G: '#f59e0b', T: '#ef4444', U: '#ef4444' };
 
 function get<T>(jobId: string, path: string, params?: Record<string, unknown>): Promise<T> {
     return withAlignmentAccessRecovery(jobId, async () => (await api.get<T>(`/api/jobs/${encodeURIComponent(jobId)}/${path}`, { params })).data);
@@ -26,6 +27,10 @@ function get<T>(jobId: string, path: string, params?: Record<string, unknown>): 
 export function OntReadSquigglePanel({ jobId, requestedReadId }: { jobId: string; requestedReadId?: string }) {
     const [readId, setReadId] = useState(requestedReadId ?? '');
     const [startBase, setStartBase] = useState(0);
+    useEffect(() => {
+        setReadId(requestedReadId ?? '');
+        setStartBase(0);
+    }, [jobId, requestedReadId]);
     const reads = useQuery({
         queryKey: ['ngs-squiggle-reads', jobId],
         queryFn: () => get<{ reads: OntSquiggleReadSummary[]; total_primary_reads: number }>(jobId, 'ngs-squiggle/reads', { limit: 100 }),
@@ -93,7 +98,7 @@ export function OntReadSquigglePanel({ jobId, requestedReadId }: { jobId: string
                         className="ml-1 w-24 rounded border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 font-mono" />
                 </label>
                 <button type="button" disabled={!length || startBase + WINDOW >= length} onClick={() => setStartBase(startBase + WINDOW)} className="rounded border border-[var(--border-primary)] px-2 py-1 disabled:opacity-40">Next {WINDOW} bases ▶</button>
-                {squiggle.data && <span className="text-[var(--text-secondary)]">bases {squiggle.data.start_base + 1}–{squiggle.data.end_base} of {length.toLocaleString()} · {squiggle.data.signal_pa.length.toLocaleString()} samples · {squiggle.data.pod5_file}</span>}
+                {squiggle.data && <span className="text-[var(--text-secondary)]">bases {squiggle.data.start_base + 1}–{squiggle.data.end_base} of {length.toLocaleString()} · {squiggle.data.signal_pa.length.toLocaleString()} samples{squiggle.data.signal_order === '3_prime_first' ? ' · Direct RNA (3′→5′)' : ''} · {squiggle.data.pod5_file}</span>}
             </div>
             {squiggle.isError && <p role="alert" className="mt-2 text-sm text-[var(--warning)]">{describeNgsError(squiggle.error, 'This read could not be drawn.')}</p>}
             {squiggle.isLoading && <p className="mt-2 text-sm text-[var(--text-secondary)]">Reading signal…</p>}
@@ -104,7 +109,7 @@ export function OntReadSquigglePanel({ jobId, requestedReadId }: { jobId: string
                         data={[{ type: 'scattergl', mode: 'lines', x: figure.x, y: figure.data.signal_pa, line: { color: '#93c5fd', width: 1 }, hoverinfo: 'y', name: 'pA' }]}
                         layout={{
                             height: 320, margin: { l: 56, r: 16, t: 34, b: 40 }, showlegend: false,
-                            xaxis: { title: { text: 'Samples' }, zeroline: false }, yaxis: { title: { text: 'Current (pA)' } },
+                            xaxis: { title: { text: figure.data.signal_order === '3_prime_first' ? 'Samples (3′→5′ Direct RNA)' : 'Samples' }, zeroline: false }, yaxis: { title: { text: 'Current (pA)' } },
                             shapes: figure.shapes, annotations: figure.annotations,
                             paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)', font: { color: '#b8c4d8' },
                         }}

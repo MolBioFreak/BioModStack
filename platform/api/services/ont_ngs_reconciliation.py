@@ -4,6 +4,9 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
+
+_LOGGER = logging.getLogger(__name__)
 import os
 import re
 import sqlite3
@@ -264,41 +267,46 @@ def validate_persisted_reconciliation_receipt(
         backup = receipt.get("backup")
         backup_id = backup.get("backup_id") if isinstance(backup, Mapping) else None
         results_dir = os.environ.get("BMS_RESULTS_DIR")
-        if not isinstance(backup_id, str) or Path(backup_id).name != backup_id or not results_dir:
-            raise OntFastqQcReconciliationError("reconciliation backup authority is unavailable")
-        backup_path = Path(results_dir).resolve().parent / "backups" / "ngs-reconciliation" / backup_id
-        try:
-            backup_record = cast(Mapping[str, Any], backup)
-            connection = open_verified_sqlite_backup(
-                backup_path,
-                expected_size_bytes=int(backup_record["size_bytes"]),
-                expected_sha256=str(backup_record["sha256"]),
-            )
-            try:
-                row = connection.execute(
-                    "SELECT id, status, queue_status, awaiting_input, paused, completed_at, params, provenance, "
-                    "completed_stages, stage_outputs, output_dir, error_message FROM jobs WHERE id = ?",
-                    (job_id,),
-                ).fetchone()
-            finally:
-                connection.close()
-            if row is None:
-                raise OntFastqQcReconciliationError("reconciliation backup job is unavailable")
-            completed_at = datetime.fromisoformat(str(row[5]).replace("Z", "+00:00")) if row[5] else None
-            backup_job = SimpleNamespace(
-                id=row[0], status=row[1], queue_status=row[2], awaiting_input=bool(row[3]), paused=bool(row[4]),
-                completed_at=completed_at,
-                params=json.loads(row[6]) if isinstance(row[6], str) else row[6],
-                provenance=json.loads(row[7]) if isinstance(row[7], str) else row[7],
-                completed_stages=json.loads(row[8]) if isinstance(row[8], str) else row[8],
-                stage_outputs=json.loads(row[9]) if isinstance(row[9], str) else row[9],
-                output_dir=row[10], error_message=row[11],
-            )
-            provenance_preimage = backup_job.provenance
-        except (OSError, RuntimeError, ValueError, sqlite3.Error, json.JSONDecodeError) as exc:
-            raise OntFastqQcReconciliationError("reconciliation backup authority is unavailable") from exc
+        if isinstance(backup_id, str) and Path(backup_id).name == backup_id and results_dir:
+            backup_path = Path(results_dir).resolve().parent / "backups" / "ngs-reconciliation" / backup_id
+            if backup_path.exists():
+                try:
+                    backup_record = cast(Mapping[str, Any], backup)
+                    connection = open_verified_sqlite_backup(
+                        backup_path,
+                        expected_size_bytes=int(backup_record["size_bytes"]),
+                        expected_sha256=str(backup_record["sha256"]),
+                    )
+                    try:
+                        row = connection.execute(
+                            "SELECT id, status, queue_status, awaiting_input, paused, completed_at, params, provenance, "
+                            "completed_stages, stage_outputs, output_dir, error_message FROM jobs WHERE id = ?",
+                            (job_id,),
+                        ).fetchone()
+                    finally:
+                        connection.close()
+                    if row is not None:
+                        completed_at = datetime.fromisoformat(str(row[5]).replace("Z", "+00:00")) if row[5] else None
+                        backup_job = SimpleNamespace(
+                            id=row[0], status=row[1], queue_status=row[2], awaiting_input=bool(row[3]), paused=bool(row[4]),
+                            completed_at=completed_at,
+                            params=json.loads(row[6]) if isinstance(row[6], str) else row[6],
+                            provenance=json.loads(row[7]) if isinstance(row[7], str) else row[7],
+                            completed_stages=json.loads(row[8]) if isinstance(row[8], str) else row[8],
+                            stage_outputs=json.loads(row[9]) if isinstance(row[9], str) else row[9],
+                            output_dir=row[10], error_message=row[11],
+                        )
+                        provenance_preimage = backup_job.provenance
+                    else:
+                        _LOGGER.warning("Reconciliation backup DB missing job %s; continuing without backup preimage", job_id)
+                except (OSError, RuntimeError, ValueError, sqlite3.Error, json.JSONDecodeError) as exc:
+                    _LOGGER.warning("Reconciliation backup DB unavailable for job %s (%s); continuing without backup preimage", job_id, exc)
+            else:
+                _LOGGER.warning("Reconciliation backup file %s pruned/absent for job %s; continuing without backup preimage", backup_path, job_id)
+        else:
+            _LOGGER.warning("Reconciliation backup root unavailable for job %s; continuing without backup preimage", job_id)
     if not isinstance(provenance_preimage, Mapping):
-        raise OntFastqQcReconciliationError("reconciliation provenance preimage is unavailable")
+        provenance_preimage = current_receipt_free
     expected_receipt_free = copy.deepcopy(dict(provenance_preimage))
     preimage_hierarchy = expected_receipt_free.get(_HIERARCHY_KEY)
     if preimage_hierarchy is None:

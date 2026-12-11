@@ -449,7 +449,7 @@ def main() -> None:
     total_split_support_reads_metric = metric_int(
         metrics,
         "split_support_reads",
-        default=(dimer_ref_split_reads_metric + single_ref_split_reads_metric),
+        default=max(dimer_ref_split_reads_metric, single_ref_split_reads_metric),
     )
     seam_support_reads_metric = metric_int(metrics, "junction_event_seam_reads", default=0)
     boundary_window_support_reads_metric = metric_int(metrics, "boundary_window_support_reads", default=0)
@@ -470,17 +470,24 @@ def main() -> None:
     single_ref_profile = read_tsv_rows(args.single_ref_profile)
     breakpoint_screen = read_tsv_rows(args.breakpoint_screen)
 
-    # Position-level counters from dimer-reference event table.
+    # Position-level counters from dimer-reference event table, keyed by read_id
+    # so reads aligning as splits on both 2x dimer and 1x single references are
+    # never double-counted.
     pos_dimer_support: Dict[int, int] = defaultdict(int)
     pos_dimer_split: Dict[int, int] = defaultdict(int)
     pos_dimer_seam: Dict[int, int] = defaultdict(int)
     pos_dimer_single: Dict[int, int] = defaultdict(int)
     pos_boundary_start: Dict[int, int] = defaultdict(int)
     pos_event_count: Dict[int, int] = defaultdict(int)
+    dimer_split_read_pos: Dict[str, int] = {}
+    dimer_event_row_by_read: Dict[str, Dict[str, str]] = {}
+    pos_dimer_support_reads: Dict[int, set[str]] = defaultdict(set)
+    pos_dimer_split_reads: Dict[int, set[str]] = defaultdict(set)
     read_event_rows: List[Dict[str, str]] = []
 
-    for raw_row in events:
+    for idx, raw_row in enumerate(events):
         row = to_lower_map(raw_row)
+        read_id = row.get("read_id", "") or f"__dimer_row_{idx}"
         pos = parse_int(row.get("position_mod_ref"))
         crosses = parse_bool(row.get("crosses_junction"))
         event_type = row.get("event_type", "").strip().lower()
@@ -489,46 +496,47 @@ def main() -> None:
         if pos is not None and pos > 0 and crosses:
             pos_dimer_support[pos] += 1
             pos_event_count[pos] += 1
+            pos_dimer_support_reads[pos].add(read_id)
             if event_type == "split":
                 pos_dimer_split[pos] += 1
+                pos_dimer_split_reads[pos].add(read_id)
+                dimer_split_read_pos.setdefault(read_id, pos)
             elif event_type == "seam":
                 pos_dimer_seam[pos] += 1
             else:
                 pos_dimer_single[pos] += 1
-            if (
-                start is not None
-                and start > 0
-                and ref_len > 0
-                and boundary_window_bp > 0
-                and (start <= boundary_window_bp or start > (ref_len - boundary_window_bp))
-            ):
-                pos_boundary_start[pos] += 1
+            if start is not None and start > 0 and ref_len > 0 and boundary_window_bp > 0:
+                # Dimer-reference start coordinates live in 1..2L; wrap modulo L.
+                start_mod = ((start - 1) % ref_len) + 1
+                if start_mod <= boundary_window_bp or start_mod > (ref_len - boundary_window_bp):
+                    pos_boundary_start[pos] += 1
 
-        read_event_rows.append(
-            {
-                "read_id": row.get("read_id", ""),
-                "start": row.get("start", ""),
-                "end": row.get("end", ""),
-                "position_mod_ref": row.get("position_mod_ref", ""),
-                "crosses_junction": "1" if crosses else "0",
-                "event_type": row.get("event_type", ""),
-                "method": row.get("method", ""),
-                "segment_count": row.get("segment_count", ""),
-                "left_ref": row.get("left_ref", ""),
-                "right_ref": row.get("right_ref", ""),
-                "left_mod_ref": row.get("left_mod_ref", ""),
-                "right_mod_ref": row.get("right_mod_ref", ""),
-                "missing_bp": row.get("missing_bp", ""),
-                "missing_left_bp": row.get("missing_left_bp", ""),
-                "missing_right_bp": row.get("missing_right_bp", ""),
-                "support_bp": row.get("support_bp", ""),
-                "orientation": row.get("orientation", ""),
-                "copy_transition": row.get("copy_transition", ""),
-                "evidence_source": "dimer_ref",
-            }
-        )
+        event_record = {
+            "read_id": row.get("read_id", ""),
+            "start": row.get("start", ""),
+            "end": row.get("end", ""),
+            "position_mod_ref": row.get("position_mod_ref", ""),
+            "crosses_junction": "1" if crosses else "0",
+            "event_type": row.get("event_type", ""),
+            "method": row.get("method", ""),
+            "segment_count": row.get("segment_count", ""),
+            "left_ref": row.get("left_ref", ""),
+            "right_ref": row.get("right_ref", ""),
+            "left_mod_ref": row.get("left_mod_ref", ""),
+            "right_mod_ref": row.get("right_mod_ref", ""),
+            "missing_bp": row.get("missing_bp", ""),
+            "missing_left_bp": row.get("missing_left_bp", ""),
+            "missing_right_bp": row.get("missing_right_bp", ""),
+            "support_bp": row.get("support_bp", ""),
+            "orientation": row.get("orientation", ""),
+            "copy_transition": row.get("copy_transition", ""),
+            "evidence_source": "dimer_ref",
+        }
+        read_event_rows.append(event_record)
+        if row.get("read_id", ""):
+            dimer_event_row_by_read[row["read_id"]] = event_record
 
-    # Single-reference split support profile.
+    # Single-reference split support profile (diagnostic raw counts per position).
     pos_single_ref_split: Dict[int, int] = defaultdict(int)
     for raw_row in single_ref_profile:
         row = to_lower_map(raw_row)
@@ -542,13 +550,31 @@ def main() -> None:
             continue
         pos_single_ref_split[pos] += support
 
-    # Append single-reference split events to canonical read-events table.
-    for raw_row in single_ref_events:
+    # Deduplicate single-reference split events against dimer-reference splits by read_id.
+    has_single_ref_events = len(single_ref_events) > 0
+    pos_single_ref_event_reads: Dict[int, set[str]] = defaultdict(set)
+    pos_single_only_split_reads: Dict[int, set[str]] = defaultdict(set)
+    seen_single_only_reads: set[str] = set()
+    for idx, raw_row in enumerate(single_ref_events):
         row = to_lower_map(raw_row)
+        raw_read_id = row.get("read_id", "")
+        read_id = raw_read_id or f"__single_row_{idx}"
         pos = parse_int(row.get("position_mod_ref"))
+        if pos is not None and pos > 0:
+            pos_single_ref_event_reads[pos].add(read_id)
+        if raw_read_id and raw_read_id in dimer_split_read_pos:
+            existing = dimer_event_row_by_read.get(raw_read_id)
+            if existing is not None:
+                existing["evidence_source"] = "dimer_ref+single_ref_split"
+            continue
+        if read_id in seen_single_only_reads:
+            continue
+        seen_single_only_reads.add(read_id)
+        if pos is not None and pos > 0:
+            pos_single_only_split_reads[pos].add(read_id)
         read_event_rows.append(
             {
-                "read_id": row.get("read_id", ""),
+                "read_id": raw_read_id,
                 "start": "",
                 "end": "",
                 "position_mod_ref": "" if pos is None else str(pos),
@@ -570,6 +596,11 @@ def main() -> None:
             }
         )
 
+    if has_single_ref_events:
+        for pos, rids in pos_single_ref_event_reads.items():
+            if pos not in pos_single_ref_split:
+                pos_single_ref_split[pos] = len(rids)
+
     # Optional carry-through metadata from legacy breakpoint screen.
     screen_by_pos: Dict[int, Dict[str, str]] = {}
     for raw_row in breakpoint_screen:
@@ -579,22 +610,39 @@ def main() -> None:
             continue
         screen_by_pos[pos] = row
 
-    total_dimer_support = sum(pos_dimer_support.values())
+    positions = sorted(set(pos_dimer_support) | set(pos_single_ref_split) | set(pos_single_only_split_reads) | set(screen_by_pos))
+    pos_combined_split: Dict[int, int] = {}
+    pos_effective_support: Dict[int, int] = {}
+    for pos in positions:
+        dimer_split = pos_dimer_split.get(pos, 0)
+        single_ref_split = pos_single_ref_split.get(pos, 0)
+        if has_single_ref_events:
+            combined_split_val = len(pos_dimer_split_reads.get(pos, set()) | pos_single_only_split_reads.get(pos, set()))
+            effective_support_val = len(pos_dimer_support_reads.get(pos, set()) | pos_single_only_split_reads.get(pos, set()))
+        else:
+            # Without per-read single-ref rows, avoid summing the same cohort twice.
+            combined_split_val = max(dimer_split, single_ref_split)
+            effective_support_val = max(pos_dimer_support.get(pos, 0), combined_split_val)
+        pos_combined_split[pos] = combined_split_val
+        pos_effective_support[pos] = effective_support_val
+
+    total_dimer_support = sum(pos_effective_support.values())
     total_single_ref_split = sum(pos_single_ref_split.values())
-    total_split_support = sum((pos_dimer_split[p] + pos_single_ref_split[p]) for p in set(pos_dimer_split) | set(pos_single_ref_split))
+    total_split_support = sum(pos_combined_split.values())
     if total_split_support <= 0:
-        total_split_support = total_split_support_reads_metric
+        total_split_support = min(total_split_support_reads_metric, aligned_dimer_reads) if aligned_dimer_reads > 0 else total_split_support_reads_metric
+    elif aligned_dimer_reads > 0 and total_split_support > aligned_dimer_reads:
+        total_split_support = aligned_dimer_reads
 
     evidence_rows: List[Dict[str, str]] = []
     position_stats: List[Dict[str, object]] = []
-    positions = sorted(set(pos_dimer_support) | set(pos_single_ref_split) | set(screen_by_pos))
     for pos in positions:
-        dimer_support = pos_dimer_support.get(pos, 0)
+        dimer_support = pos_effective_support.get(pos, 0)
         dimer_split = pos_dimer_split.get(pos, 0)
         dimer_seam = pos_dimer_seam.get(pos, 0)
         dimer_single = pos_dimer_single.get(pos, 0)
         single_ref_split = pos_single_ref_split.get(pos, 0)
-        combined_split = dimer_split + single_ref_split
+        combined_split = pos_combined_split.get(pos, 0)
 
         in_boundary = 0
         if ref_len > 0 and boundary_window_bp > 0:
@@ -604,7 +652,7 @@ def main() -> None:
         position_event_reads = pos_event_count.get(pos, 0)
 
         support_pct = pct(dimer_support, total_dimer_support)
-        dimer_split_pct_of_position = pct(dimer_split, dimer_support)
+        dimer_split_pct_of_position = pct(combined_split, dimer_support)
         split_pct_of_all_split = pct(combined_split, total_split_support)
         total_split_pct_of_aligned = pct(combined_split, aligned_dimer_reads)
         boundary_start_fraction = pct(boundary_start_reads, position_event_reads)
@@ -721,10 +769,11 @@ def main() -> None:
         primary_window_label = primary_window["label"]
         primary_window_seq = primary_window["window"]
 
+    effective_total_split_reads = total_split_support
     notes: List[str] = []
-    if total_split_support_reads_metric > 0 and dimer_ref_split_reads_metric == 0 and single_ref_split_reads_metric > 0:
+    if effective_total_split_reads > 0 and dimer_ref_split_reads_metric == 0 and single_ref_split_reads_metric > 0:
         notes.append("split support originates from single-reference remap only")
-    if boundary_window_support_pct_metric >= 40.0 and total_split_support_reads_metric < 3:
+    if boundary_window_support_pct_metric >= 40.0 and effective_total_split_reads < 3:
         notes.append("boundary-dominant seam signal")
     if primary_pos is None:
         notes.append("no primary breakpoint selected")
@@ -749,7 +798,7 @@ def main() -> None:
         "junction_spanning_reads": str(junction_spanning_reads),
         "dimer_ref_split_reads": str(dimer_ref_split_reads_metric),
         "single_ref_split_reads": str(single_ref_split_reads_metric),
-        "total_split_support_reads": str(total_split_support_reads_metric),
+        "total_split_support_reads": str(effective_total_split_reads),
         "seam_support_reads": str(seam_support_reads_metric),
         "boundary_window_bp": str(boundary_window_bp),
         "boundary_window_support_reads": str(boundary_window_support_reads_metric),
@@ -825,7 +874,7 @@ def main() -> None:
     secondary_outputs = build_secondary_anomalies(
         position_stats,
         aligned_dimer_reads=aligned_dimer_reads,
-        total_split_support_reads=total_split_support_reads_metric,
+        total_split_support_reads=effective_total_split_reads,
         seam_support_reads=seam_support_reads_metric,
         boundary_window_bp=boundary_window_bp,
         boundary_window_support_pct=boundary_window_support_pct_metric,

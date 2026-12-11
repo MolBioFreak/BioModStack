@@ -65,13 +65,7 @@ export function useNanoporeSubmission({
         exactStateRevisionId,
         window.location.search,
     ]);
-    const [generation, setGeneration] = useState(() => ({ signature: requestSignature, version: 0 }));
-    let currentVersion = generation.version;
-    if (generation.signature !== requestSignature) {
-        currentVersion = generation.version + 1;
-        setGeneration({ signature: requestSignature, version: currentVersion });
-    }
-    const requestKey = String(currentVersion);
+    const requestKey = requestSignature;
     const currentRequestKey = useRef(requestKey);
     const retainedReview = useRef<{ key: string; prepared: OntNgsPreparedReview } | null>(null);
     const [review, setReview] = useState<{ key: string; prepared: OntNgsPreparedReview; finish: (approved: boolean) => void } | null>(null);

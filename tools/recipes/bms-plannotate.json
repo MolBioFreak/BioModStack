@@ -1,0 +1,69 @@
+{
+  "schema": "bms.tool-recipe.v2",
+  "id": "bms-plannotate",
+  "name": "pLannotate plasmid annotator (standalone Tier 3 container)",
+  "label": "starting-point",
+  "modules": [
+    "ont"
+  ],
+  "upstream": {
+    "homepage": "https://github.com/mmcguffi/pLannotate",
+    "also": [
+      "https://github.com/bbuchfink/diamond",
+      "https://blast.ncbi.nlm.nih.gov/"
+    ]
+  },
+  "notes": "Standalone Tier 3 OCI image built from docker/bms-plannotate.Dockerfile using docker/plannotate-conda-linux-64.lock. Keeps micromamba and BLAST/DIAMOND/Rfam databases out of the core API container; databases live externally under ${BMS_WEIGHTS}/plannotate and are mounted at /weights/plannotate.",
+  "images": [
+    {
+      "docker": {
+        "file": "docker/bms-plannotate.Dockerfile",
+        "tag": "biomodstack/bms-plannotate:2.0.0",
+        "context": ".",
+        "env": "BMS_PLANNOTATE_IMAGE"
+      },
+      "approx_size_gb": 1.5,
+      "smoke": [
+        {
+          "name": "plannotate-version",
+          "argv": [
+            "plannotate",
+            "--version"
+          ]
+        },
+        {
+          "name": "blastn-version",
+          "argv": [
+            "blastn",
+            "-version"
+          ]
+        },
+        {
+          "name": "diamond-version",
+          "argv": [
+            "diamond",
+            "version"
+          ]
+        }
+      ]
+    }
+  ],
+  "weights": [
+    {
+      "id": "plannotate-databases",
+      "required": true,
+      "approx_size_gb": 1.2,
+      "present_if": [
+        "plannotate/BLAST_dbs"
+      ],
+      "fetch": {
+        "type": "container",
+        "source": "pLannotate setupdb (upstream plasmid BLAST/DIAMOND/Rfam databases)",
+        "argv": [
+          "plannotate",
+          "setupdb"
+        ]
+      }
+    }
+  ]
+}

@@ -76,7 +76,7 @@ def _is_rna(bam_path: Path, molecule_type: str | None) -> bool:
     if molecule_type:
         return molecule_type.lower() == "rna"
     with _open_bam(bam_path) as handle:
-        return any("basecall_model=rna" in str(item.get("DS") or "") for item in handle.header.to_dict().get("RG", []))
+        return any("basecall_model=rna" in str(item.get("DS") or "").lower() for item in handle.header.to_dict().get("RG", []))
 
 
 def _pod5_files(pod5_dir: Path) -> list[Path]:
@@ -117,7 +117,8 @@ def read_squiggle(bam_path: Path, pod5_dir: Path, read_id: str, *, start_base: i
     moves = list(read.get_tag("mv"))
     stride, moves = int(moves[0]), moves[1:]
     trimmed = int(read.get_tag("ts")) if read.has_tag("ts") else 0
-    sequence = read.query_sequence or ""
+    # Dorado mv/MM tags stay in basecalled read orientation even on reverse-aligned BAM records.
+    sequence = read.get_forward_sequence() or ""
     signal, source_file = _signal_pa(pod5_dir, read_id)
     if signal is None:
         raise OntReadReportError("read signal is not in this run's POD5 input")

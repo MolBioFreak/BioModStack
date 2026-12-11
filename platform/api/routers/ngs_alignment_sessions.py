@@ -9,10 +9,8 @@ import os
 import re
 import stat
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Literal
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -24,10 +22,8 @@ import rfc8785
 
 from database import Job, OntRawSignalRepresentation, get_session
 from experiment_database import get_experiment_session
-from molbio_ngs_database import get_molbio_ngs_session
 from routers._project_auth import _authenticated_principal, _require_mutation_owner
 from ont_ngs_result_response import OntFastqQcResultResponse
-from services import alignment_access
 from services import ngs_alignment_sessions as service
 from services.ont_read_metrics import (
     OntReadMetricError,
@@ -44,9 +40,7 @@ from services.ont_ngs_results import (
     OntNgsResultError,
     build_ont_fastq_qc_result,
 )
-from services.ont_ngs_hierarchy import (
-    PROVENANCE_HIERARCHY_KEY,
-)
+PROVENANCE_HIERARCHY_KEY = "alignment_hierarchy_authority_v1"
 from services.job_result_roots import JobResultRootError, resolve_persisted_job_result_root
 from services.sequence_qc_manifest import (
     SequenceQcManifestError,
@@ -126,6 +120,12 @@ class OntAlignmentArtifactsV1(BaseModel):
     track_config: OntAlignmentArtifactV1 | None = None
 
 
+class OntAlignmentContigV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    contig: str
+    length_bp: int
+
+
 class OntAlignmentReferenceV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
     contig: str
@@ -134,6 +134,7 @@ class OntAlignmentReferenceV1(BaseModel):
     normalized_sequence_sha256: str
     fasta_sha256: str
     fai_sha256: str
+    contigs: list[OntAlignmentContigV1] | None = None
 
 
 class OntEmptyAlignmentArtifactsV1(BaseModel):
@@ -197,24 +198,6 @@ class OntAlignmentSessionDetailV1(BaseModel):
     schema_version: Literal["bms.ngs.alignment-session-detail.v1"] = Field(alias="schema")
     job_id: str
     session: OntAlignmentSessionV1
-
-
-class OntNgsRotationSuccessV1(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
-    schema_version: Literal["bms.ngs.rotation-success.v1"] = Field(alias="schema")
-    job_id: str
-    rotated: Literal[True]
-    scheme: Literal["opaque_job_capability_v1"]
-    rotation_count: int
-    expires_at: datetime
-
-
-class OntNgsCapabilityRevocationSuccessV1(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
-    schema_version: Literal["bms.ngs.capability-revocation-success.v1"] = Field(alias="schema")
-    job_id: str
-    revoked: Literal[True]
-    scheme: Literal["opaque_job_capability_v1"]
 
 
 class BinaryArtifactResponse(RootModel[bytes]):
@@ -439,14 +422,11 @@ _BINARY_RESPONSES: dict[int | str, dict[str, Any]] = {
 _PRESENTATION_BINARY_RESPONSES = {**_BINARY_RESPONSES, **_typed_errors(503)}
 
 _GOVERNED_OPENAPI_SUFFIXES = (
-    "/alignment-access/rotate",
-    "/alignment-access",
     "/alignment-sessions",
     "/ngs-result",
     "/ngs-artifacts",
     "/alignment-artifacts",
     "/alignment-session-artifacts",
-    "/preview/{kind}",
     "/presentation",
     "/presentation/{kind}",
     "/locus-slices",
@@ -621,17 +601,13 @@ def _is_canonical_fastq(job: Job) -> bool:
         ) from exc
 
 
-LOCAL_DEVELOPMENT_ADMIN_HOSTS = frozenset({"127.0.0.1", "::1"})
-
-
 async def require_alignment_job(
     job_id: str,
     request: Request,
     session: AsyncSession = Depends(get_session),
-    domain_session: AsyncSession = Depends(get_molbio_ngs_session),
     experiment_session: AsyncSession = Depends(get_experiment_session),
 ) -> Job:
-    """Authorize the exact Job without validating unrelated result sections."""
+    """Authorize the exact Job using standard BMS API auth (Decision D2)."""
     result = await session.execute(select(Job).where(Job.id == job_id))
     job = result.scalar_one_or_none()
     if job is None:
@@ -639,19 +615,6 @@ async def require_alignment_job(
             status_code=404,
             code="NGS_RESOURCE_NOT_FOUND",
             message="NGS job not found.",
-            job_id=job_id,
-            resource="result",
-        )
-    provenance = job.provenance if isinstance(job.provenance, dict) else {}
-    token = alignment_access.request_alignment_token(request, job_id)
-    if not alignment_access.capability_matches(
-        token,
-        provenance.get(alignment_access.PROVENANCE_DIGEST_KEY),
-    ):
-        raise OntNgsRouteError(
-            status_code=403,
-            code="NGS_CAPABILITY_DENIED",
-            message="Access to this job’s NGS results was denied.",
             job_id=job_id,
             resource="result",
         )
@@ -808,208 +771,6 @@ def _job_package_authority(job: Job) -> dict[str, Any]:
 
 
 
-
-
-def _require_local_development_browser(request: Request, job_id: str) -> None:
-    client_host = request.client.host if request.client is not None else None
-    secure_transport = alignment_access.secure_alignment_transport(request)
-    if (
-        not secure_transport
-        and (client_host not in LOCAL_DEVELOPMENT_ADMIN_HOSTS or os.environ.get("BMS_RUNTIME_MODE") != "dev")
-    ):
-        raise OntNgsRouteError(
-            status_code=403, code="NGS_ROTATION_ORIGIN_DENIED",
-            message="Results can only be opened from the BMS web page on this computer or its Tailnet address.",
-            job_id=job_id, resource="rotation",
-        )
-    configured = urlsplit(os.environ.get("BMS_FRONTEND_HEALTH_URL", ""))
-    supplied = urlsplit(request.headers.get("origin", ""))
-    external = urlsplit(str(request.base_url))
-    supplied_origin = (supplied.scheme, supplied.netloc)
-    configured_origin = (configured.scheme, configured.netloc)
-    external_origin = (external.scheme, external.netloc)
-    tailnet_user = request.headers.get("tailscale-user-login", "").strip()
-    selected_tailnet_origin = (
-        secure_transport
-        and supplied.scheme == "https"
-        and bool(supplied.hostname)
-        and supplied.hostname.rstrip(".").casefold().endswith(".ts.net")
-        and bool(tailnet_user)
-    )
-    allowed_origins = {
-        configured_origin,
-        external_origin if secure_transport else configured_origin,
-    }
-    if selected_tailnet_origin:
-        allowed_origins.add(supplied_origin)
-    if (
-        request.headers.get("sec-fetch-site", "").lower() != "same-origin"
-        or configured.scheme not in {"http", "https"}
-        or not configured.netloc
-        or supplied_origin not in allowed_origins
-    ):
-        raise OntNgsRouteError(
-            status_code=403, code="NGS_ROTATION_ORIGIN_DENIED",
-            message="Open these results from the BMS web page itself, not from another site or port.",
-            job_id=job_id, resource="rotation",
-        )
-
-
-@router.post(
-    "/jobs/{job_id}/alignment-access/rotate",
-    response_model=OntNgsRotationSuccessV1,
-    responses=_STANDARD_GOVERNED_ERRORS,
-)
-async def rotate_alignment_access(
-    job_id: str,
-    request: Request,
-    response: Response,
-    session: AsyncSession = Depends(get_session),
-    domain_session: AsyncSession = Depends(get_molbio_ngs_session),
-    experiment_session: AsyncSession = Depends(get_experiment_session),
-):
-    _require_local_development_browser(request, job_id)
-    result = await session.execute(select(Job).where(Job.id == job_id))
-    job = result.scalar_one_or_none()
-    if job is None:
-        raise OntNgsRouteError(
-            status_code=404, code="NGS_RESOURCE_NOT_FOUND", message="NGS job not found.",
-            job_id=job_id, resource="rotation",
-        )
-    if job.model_id != "nanopore" or job.status != "completed":
-        raise OntNgsRouteError(
-            status_code=409, code="NGS_ROTATION_INELIGIBLE",
-            message="Capability rotation requires a completed Nanopore Job.",
-            job_id=job_id, resource="rotation",
-        )
-    await _require_ngs_job_principal(request, experiment_session, job)
-    previous = job.provenance if isinstance(job.provenance, dict) else {}
-    previous_digest = previous.get(alignment_access.PROVENANCE_DIGEST_KEY)
-    revoked_authority = (
-        previous_digest is None
-        and previous.get("alignment_access_revoked") is True
-        and previous.get(alignment_access.PROVENANCE_SCHEME_KEY) == alignment_access.SCHEME
-    )
-    if not isinstance(previous_digest, str) and not revoked_authority:
-        raise OntNgsRouteError(
-            status_code=409, code="NGS_AUTHORITY_CONFLICT",
-            message="Persisted alignment capability authority is missing.",
-            job_id=job_id, resource="rotation",
-        )
-    previous_rotation_count = previous.get("alignment_access_rotation_count", 0)
-    if isinstance(previous_rotation_count, bool) or not isinstance(previous_rotation_count, int) or previous_rotation_count < 0:
-        raise OntNgsRouteError(
-            status_code=409, code="NGS_AUTHORITY_CONFLICT",
-            message="Persisted alignment capability authority is malformed.",
-            job_id=job_id, resource="rotation",
-        )
-    token, token_digest = alignment_access.issue_alignment_access_token()
-    rotation_count = previous_rotation_count + 1
-    updated = {
-        **previous,
-        alignment_access.PROVENANCE_DIGEST_KEY: token_digest,
-        alignment_access.PROVENANCE_SCHEME_KEY: alignment_access.SCHEME,
-        "alignment_access_rotation_count": rotation_count,
-    }
-    updated.pop("alignment_access_revoked", None)
-    changed = await alignment_access.rotate_alignment_authority_cas(
-        session,
-        job_id=job_id,
-        previous=previous,
-        updated=updated,
-    )
-    if not changed:
-        await session.rollback()
-        raise OntNgsRouteError(
-            status_code=409, code="NGS_CAPABILITY_ROTATION_CONFLICT",
-            message="The job changed during this request.",
-            job_id=job_id, resource="rotation",
-        )
-    await session.commit()
-    alignment_access.set_alignment_access_cookie(job_id, token, response, request)
-    return {
-        "schema": "bms.ngs.rotation-success.v1",
-        "job_id": job_id,
-        "rotated": True,
-        "scheme": alignment_access.SCHEME,
-        "rotation_count": rotation_count,
-        "expires_at": datetime.now(timezone.utc) + timedelta(minutes=30),
-    }
-
-
-@router.delete(
-    "/jobs/{job_id}/alignment-access",
-    response_model=OntNgsCapabilityRevocationSuccessV1,
-    responses=_STANDARD_GOVERNED_ERRORS,
-)
-async def revoke_alignment_access(
-    job_id: str,
-    request: Request,
-    response: Response,
-    session: AsyncSession = Depends(get_session),
-    domain_session: AsyncSession = Depends(get_molbio_ngs_session),
-    experiment_session: AsyncSession = Depends(get_experiment_session),
-):
-    _require_local_development_browser(request, job_id)
-    result = await session.execute(select(Job).where(Job.id == job_id))
-    job = result.scalar_one_or_none()
-    if job is None:
-        raise OntNgsRouteError(
-            status_code=404, code="NGS_RESOURCE_NOT_FOUND", message="NGS job not found.",
-            job_id=job_id, resource="rotation",
-        )
-    await _require_ngs_job_principal(request, experiment_session, job)
-    previous = job.provenance if isinstance(job.provenance, dict) else {}
-    token = alignment_access.request_alignment_token(request, job_id)
-    previous_digest = previous.get(alignment_access.PROVENANCE_DIGEST_KEY)
-    if token is not None and not alignment_access.capability_matches(
-        token, previous_digest if isinstance(previous_digest, str) else None,
-    ):
-        alignment_access.expire_alignment_access_cookie(job_id, response, request)
-        raise OntNgsRouteError(
-            status_code=403, code="NGS_CAPABILITY_DENIED", message="Alignment capability access was denied.",
-            job_id=job_id, resource="rotation",
-            headers={"Set-Cookie": alignment_access.alignment_access_cookie_expiration_header(job_id, request)},
-        )
-    updated = dict(previous)
-    updated.pop(alignment_access.PROVENANCE_DIGEST_KEY, None)
-    updated[alignment_access.PROVENANCE_SCHEME_KEY] = alignment_access.SCHEME
-    updated["alignment_access_revoked"] = True
-    changed = await alignment_access.rotate_alignment_authority_cas(
-        session, job_id=job_id, previous=previous, updated=updated,
-    )
-    if not changed:
-        await session.rollback()
-        current_result = await session.execute(
-            select(Job).where(Job.id == job_id).execution_options(populate_existing=True)
-        )
-        current = current_result.scalar_one_or_none()
-        current_provenance = current.provenance if current is not None and isinstance(current.provenance, dict) else {}
-        current_digest = current_provenance.get(alignment_access.PROVENANCE_DIGEST_KEY)
-        if isinstance(current_digest, str):
-            raise OntNgsRouteError(
-                status_code=409, code="NGS_CAPABILITY_ROTATION_CONFLICT",
-                message="The job changed during this request.",
-                job_id=job_id, resource="rotation",
-            )
-        if (
-            current_provenance.get("alignment_access_revoked") is not True
-            or current_provenance.get(alignment_access.PROVENANCE_SCHEME_KEY) != alignment_access.SCHEME
-        ):
-            raise OntNgsRouteError(
-                status_code=409, code="NGS_CAPABILITY_ROTATION_CONFLICT",
-                message="Alignment capability revocation was not persisted.",
-                job_id=job_id, resource="rotation",
-            )
-    else:
-        await session.commit()
-    alignment_access.expire_alignment_access_cookie(job_id, response, request)
-    return {
-        "schema": "bms.ngs.capability-revocation-success.v1",
-        "job_id": job_id,
-        "revoked": True,
-        "scheme": alignment_access.SCHEME,
-    }
 
 
 def _parse_range(value: str, size: int) -> tuple[int, int]:
@@ -1757,15 +1518,9 @@ async def _build_presentation(bam: Path, *, wait: bool, **authority):
 @asynccontextmanager
 async def _prepared_presentation(job_id: str, session_id: str, job: Job, *, wait: bool = False):
     async with _validated_pinned_result_root(job) as root:
-        session = await run_in_threadpool(
-            service.resolve_alignment_session, job_id, session_id,
+        session, bam, bam_metadata, index, index_metadata = await run_in_threadpool(
+            service.resolve_alignment_session_and_bundle, job_id, session_id,
             **_job_session_authority(job), job_output_dir=root, pinned_root_descriptor=True,
-        )
-        if not session.get("ready"):
-            raise service.AlignmentSessionError(session.get("unavailable_reason") or "alignment session unavailable")
-        bam, bam_metadata, index, index_metadata = await run_in_threadpool(
-            service.resolve_session_alignment_bundle, job_id, session_id,
-            **_job_authority(job), job_output_dir=root, pinned_root_descriptor=True,
         )
         package = await _build_presentation(
             bam, wait=wait,
@@ -1938,32 +1693,6 @@ async def get_alignment_locus_slice_artifact(job_id: str, session_id: str, slice
             if package[metadata_key].get("sha256") != artifact_sha256:
                 raise service.AlignmentSessionError("alignment locus artifact digest does not match")
             return await _serve_artifact(package[path_key], package[metadata_key], request, job_id=job_id)
-    except service.AlignmentSessionError as exc:
-        raise _http_error(exc, job_id=job_id, resource="artifact") from exc
-
-
-@router.get("/jobs/{job_id}/alignment-sessions/{session_id}/preview/{kind}", responses=_PRESENTATION_BINARY_RESPONSES)
-@router.head("/jobs/{job_id}/alignment-sessions/{session_id}/preview/{kind}", responses=_PRESENTATION_BINARY_RESPONSES)
-async def get_alignment_preview(
-    job_id: str,
-    session_id: str,
-    kind: str,
-    request: Request,
-    authorized_job: Job = Depends(require_alignment_job),
-):
-    if kind not in {"bam", "bai"}:
-        raise OntNgsRouteError(
-            status_code=404,
-            code="NGS_RESOURCE_NOT_FOUND",
-            message="The governed alignment preview was not found.",
-            job_id=job_id,
-            resource="artifact",
-        )
-    try:
-        async with _prepared_presentation(job_id, session_id, authorized_job) as (package, _pinned_result_root):
-            if kind == "bam":
-                return await _serve_artifact(package["bam_path"], package["bam_metadata"], request, job_id=job_id)
-            return await _serve_artifact(package["index_path"], package["index_metadata"], request, job_id=job_id)
     except service.AlignmentSessionError as exc:
         raise _http_error(exc, job_id=job_id, resource="artifact") from exc
 

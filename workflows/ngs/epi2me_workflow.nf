@@ -7,7 +7,7 @@ nextflow.enable.dsl = 2
 
 include { DoradoPreflight; DoradoBasecall } from '../../modules/ngs/dorado_basecall.nf'
 include { DoradoAlign } from '../../modules/ngs/dorado_align.nf'
-include { PrepareBamForAnalysis; BamToFastqForQC } from '../../modules/ngs/bam_prepare.nf'
+include { PrepareBamForAnalysis; BamToFastqForQC; isUnalignedBam } from '../../modules/ngs/bam_prepare.nf'
 include { RunEpi2meWorkflow; Epi2meWorkflowAdapter } from '../../modules/ngs/epi2me_workflow.nf'
 include { ModkitAnalysis } from '../../modules/ngs/modkit_analysis.nf'
 include { reportStage } from '../../modules/ngs/stage_reporting.nf'
@@ -47,6 +47,12 @@ workflow EPI2ME_WORKFLOW {
     def modkit_bam = null
     def source_bam_str = ''
     def source_bai_str = ''
+    def requiresAlignedBam = wfId in ['wf_human_variation', 'wf_somatic_variation']
+    def forceBamRealign = params.bam_force_realign == true
+
+    if (wfId == 'wf_somatic_variation' && has_fastq) {
+        error("wf_somatic_variation requires BAM or POD5 input (FASTQ is unsupported by EPI2ME wf-somatic-variation)")
+    }
 
     if (has_pod5) {
         def pod5_input = file(params.pod5_dir)
@@ -64,38 +70,69 @@ workflow EPI2ME_WORKFLOW {
                 "${params.out_dir}/basecall/dorado_runtime_provenance.json",
             ])
         }
-        epi2me_reads = DoradoBasecall.out.bam
-        epi2me_format = 'bam'
-        source_bam_str = "${params.out_dir}/basecall/calls.bam"
-        if (params.run_modkit == true && has_reference) {
+        def needsPod5Align = has_reference && (requiresAlignedBam || params.run_modkit == true)
+        if (needsPod5Align) {
             DoradoAlign(DoradoBasecall.out.bam, Channel.of(reference_file))
-            modkit_bam = DoradoAlign.out.aligned
+            if (requiresAlignedBam) {
+                epi2me_reads = DoradoAlign.out.aligned.map { bam, bai -> bam }
+                epi2me_format = 'bam'
+                source_bam_str = "${params.out_dir}/align/aligned.bam"
+                source_bai_str = "${params.out_dir}/align/aligned.bam.bai"
+            } else {
+                epi2me_reads = DoradoBasecall.out.bam
+                epi2me_format = 'bam'
+                source_bam_str = "${params.out_dir}/basecall/calls.bam"
+            }
+            if (params.run_modkit == true) {
+                modkit_bam = DoradoAlign.out.aligned
+            }
+        } else {
+            epi2me_reads = DoradoBasecall.out.bam
+            epi2me_format = 'bam'
+            source_bam_str = "${params.out_dir}/basecall/calls.bam"
         }
     } else if (has_bam) {
         def bam_input = file(params.bam_path)
         if (!bam_input.exists()) {
             error("BAM file not found: ${params.bam_path}")
         }
-        PrepareBamForAnalysis(Channel.of(bam_input))
-        PrepareBamForAnalysis.out.aligned.subscribe { bam, bai ->
-            reportStage(params, "bam_prepare", [
-                "${params.out_dir}/align/aligned.bam",
-                "${params.out_dir}/align/aligned.bam.bai",
-                "${params.out_dir}/align/bam_prepare.log",
-            ])
+        def bamNeedsAlign = has_reference && (forceBamRealign || isUnalignedBam(bam_input))
+        def prepared_bam = null
+        if (bamNeedsAlign) {
+            DoradoAlign(Channel.of(bam_input), Channel.of(reference_file))
+            DoradoAlign.out.aligned.subscribe { bam, bai ->
+                reportStage(params, "dorado_align", [
+                    "${params.out_dir}/align/aligned.bam",
+                    "${params.out_dir}/align/aligned.bam.bai",
+                    "${params.out_dir}/align/reference.fasta",
+                    "${params.out_dir}/align/reference.fasta.fai",
+                    "${params.out_dir}/align/align.log",
+                ])
+            }
+            prepared_bam = DoradoAlign.out.aligned
+        } else {
+            PrepareBamForAnalysis(Channel.of(bam_input))
+            PrepareBamForAnalysis.out.aligned.subscribe { bam, bai ->
+                reportStage(params, "bam_prepare", [
+                    "${params.out_dir}/align/aligned.bam",
+                    "${params.out_dir}/align/aligned.bam.bai",
+                    "${params.out_dir}/align/bam_prepare.log",
+                ])
+            }
+            prepared_bam = PrepareBamForAnalysis.out.aligned
         }
-        if (params.epi2me_convert_bam_to_fastq == true) {
-            BamToFastqForQC(PrepareBamForAnalysis.out.aligned)
+        if (params.epi2me_convert_bam_to_fastq == true && !requiresAlignedBam) {
+            BamToFastqForQC(prepared_bam)
             epi2me_reads = BamToFastqForQC.out.fastq
             epi2me_format = 'fastq'
         } else {
-            epi2me_reads = PrepareBamForAnalysis.out.aligned.map { bam, bai -> bam }
+            epi2me_reads = prepared_bam.map { bam, bai -> bam }
             epi2me_format = 'bam'
         }
         source_bam_str = "${params.out_dir}/align/aligned.bam"
         source_bai_str = "${params.out_dir}/align/aligned.bam.bai"
         if (params.run_modkit == true && has_reference) {
-            modkit_bam = PrepareBamForAnalysis.out.aligned
+            modkit_bam = prepared_bam
         }
     } else {
         def fastq_input = file(params.fastq_path)

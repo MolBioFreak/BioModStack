@@ -2202,6 +2202,190 @@ async def register_stats_toolkit_handoff(
         raise _error(exc) from exc
 
 
+class ProjectDetachRequest(StrictRequestModel):
+    target_id: str = Field(min_length=1, max_length=255)
+    kind: str | None = Field(default=None, max_length=64)
+    receipt_id: str | None = Field(default=None, max_length=128)
+    domain_experiment_id: str | None = Field(default=None, max_length=128)
+    experiment_id: str | None = Field(default=None, max_length=128)
+
+
+@_projects_router.post("/{project_id}/detach")
+async def detach_project_item(
+    project_id: str,
+    payload: ProjectDetachRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_experiment_session),
+    core_session: AsyncSession = Depends(get_core_session),
+    native_session: AsyncSession = Depends(get_molbio_ngs_session),
+) -> dict[str, Any]:
+    """Detach a non-molecular item (NGS job, ONT run, sample, reference, or alignment) from a Project.
+
+    Canonical jobs, instrument runs, and files in their source stores remain untouched.
+    """
+    from sqlalchemy import delete as sa_delete, or_ as sa_or
+    from database import ProjectJobCard
+    from experiment_models import (
+        ExperimentExternalEntityReceipt,
+        ExperimentLaunchContext,
+        ExperimentLineageEdge,
+        ExperimentRunAttempt,
+    )
+    from molbio_ngs_models import MolBioNGSReferenceResource, MolBioNGSSample
+
+    try:
+        await _require_mutation_owner(request, session, resource_id=project_id)
+        await _project(session, project_id)
+
+        removed = {
+            "receipts": 0,
+            "samples": 0,
+            "references": 0,
+            "job_cards": 0,
+            "launch_contexts": 0,
+            "run_attempts": 0,
+        }
+        kind = (payload.kind or "").strip().lower() or None
+        target_id = payload.target_id.strip()
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        # 1. Detach matching external entity receipts & their project lineage edges.
+        receipt_cond = [ExperimentExternalEntityReceipt.workspace_id == project_id]
+        if payload.receipt_id:
+            receipt_cond.append(ExperimentExternalEntityReceipt.resource_id == payload.receipt_id)
+        else:
+            receipt_cond.append(ExperimentExternalEntityReceipt.entity_id == target_id)
+        receipt_rows = (
+            await session.execute(select(ExperimentExternalEntityReceipt).where(*receipt_cond))
+        ).scalars().all()
+        if receipt_rows:
+            res_ids = [r.resource_id for r in receipt_rows]
+            await session.execute(
+                sa_delete(ExperimentLineageEdge).where(
+                    ExperimentLineageEdge.workspace_id == project_id,
+                    sa_or(
+                        ExperimentLineageEdge.target_resource_id.in_(res_ids),
+                        ExperimentLineageEdge.source_resource_id.in_(res_ids),
+                    ),
+                )
+            )
+            for row in receipt_rows:
+                await session.delete(row)
+            removed["receipts"] = len(receipt_rows)
+
+        # 2. Detach native NGS sample / reference resources by archiving membership in this project's domains.
+        if kind in {"ngs_sample", "ngs_reference"}:
+            dom_stmt = select(ExperimentAggregateHead.aggregate_id).where(
+                ExperimentAggregateHead.workspace_id == project_id,
+                ExperimentAggregateHead.aggregate_kind == "domain_experiment",
+            )
+            if payload.domain_experiment_id:
+                dom_stmt = dom_stmt.where(
+                    ExperimentAggregateHead.aggregate_id == payload.domain_experiment_id
+                )
+            dom_ids = list((await session.execute(dom_stmt)).scalars().all())
+            if dom_ids:
+                try:
+                    if kind == "ngs_sample":
+                        samples = (
+                            await native_session.execute(
+                                select(MolBioNGSSample).where(
+                                    MolBioNGSSample.global_domain_experiment_id.in_(dom_ids),
+                                    MolBioNGSSample.id == target_id,
+                                    MolBioNGSSample.archived_at.is_(None),
+                                )
+                            )
+                        ).scalars().all()
+                        for sample in samples:
+                            sample.archived_at = now_iso
+                            sample.updated_at = now_iso
+                        removed["samples"] = len(samples)
+                    elif kind == "ngs_reference":
+                        refs = (
+                            await native_session.execute(
+                                select(MolBioNGSReferenceResource).where(
+                                    MolBioNGSReferenceResource.global_domain_experiment_id.in_(dom_ids),
+                                    MolBioNGSReferenceResource.id == target_id,
+                                    MolBioNGSReferenceResource.archived_at.is_(None),
+                                )
+                            )
+                        ).scalars().all()
+                        for ref in refs:
+                            ref.archived_at = now_iso
+                            ref.updated_at = now_iso
+                        removed["references"] = len(refs)
+                except HTTPException as exc:
+                    if exc.status_code != 503:
+                        raise
+
+        # 3. Detach job-card, launch-context, and run-attempt job associations for job-backed items.
+        if kind in {None, "ngs_job", "alignment", "in_silico"}:
+            cards = (
+                await core_session.execute(
+                    select(ProjectJobCard).where(ProjectJobCard.project_id == project_id)
+                )
+            ).scalars().all()
+            for card in cards:
+                changed = False
+                if card.active_job_id == target_id:
+                    card.active_job_id = None
+                    changed = True
+                if isinstance(card.run_history_job_ids, list) and target_id in card.run_history_job_ids:
+                    card.run_history_job_ids = [jid for jid in card.run_history_job_ids if jid != target_id]
+                    changed = True
+                if changed:
+                    removed["job_cards"] += 1
+
+            lcs = (
+                await session.execute(
+                    select(ExperimentLaunchContext).where(
+                        ExperimentLaunchContext.project_id == project_id,
+                        ExperimentLaunchContext.canonical_job_id == target_id,
+                    )
+                )
+            ).scalars().all()
+            for lc in lcs:
+                lc.canonical_job_id = None
+            removed["launch_contexts"] = len(lcs)
+
+            attempts = (
+                await session.execute(
+                    select(ExperimentRunAttempt).where(
+                        ExperimentRunAttempt.workspace_id == project_id,
+                        ExperimentRunAttempt.scheduler_job_id == target_id,
+                    )
+                )
+            ).scalars().all()
+            for attempt in attempts:
+                attempt.scheduler_job_id = None
+            removed["run_attempts"] = len(attempts)
+
+        total_removed = sum(removed.values())
+        if total_removed == 0:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "not_found", "message": "Project attachment not found"},
+            )
+
+        await session.commit()
+        if removed["job_cards"]:
+            await core_session.commit()
+        if removed["samples"] or removed["references"]:
+            await native_session.commit()
+
+        return {
+            "schema": "bms.project.detach-result.v1",
+            "detached": True,
+            "project_id": project_id,
+            "target_id": target_id,
+            "kind": kind,
+            "removed": removed,
+        }
+    except ExperimentServiceError as exc:
+        await session.rollback()
+        raise _error(exc) from exc
+
+
 router = APIRouter(tags=["projects"])
 router.include_router(_projects_router)
 router.include_router(_domain_ops_router)

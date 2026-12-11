@@ -192,6 +192,17 @@ export interface OntSignalComparisonRuntimeIdentities {
     squigualiser_comparison_renderer?: OntSignalComparisonRuntimeIdentity;
 }
 
+export interface OntSignalComparisonMetrics {
+    aligned_events: number;
+    pearson_r: number | null;
+    spearman_r: number | null;
+    rmse_pa: number | null;
+    mad_pa: number | null;
+    mean_offset_pa: number | null;
+    scale_mode?: string | null;
+    strand?: string | null;
+}
+
 export interface OntSignalComparisonOutputManifest {
     schema?: 'bms.ont-signal-comparison-manifest.v1' | null;
     parents?: OntSignalComparisonParentIdentities | null;
@@ -200,6 +211,7 @@ export interface OntSignalComparisonOutputManifest {
     artifacts?: OntSignalComparisonManifestArtifact[] | null;
     producer?: OntSignalComparisonReceiptAuthority | null;
     renderer?: OntSignalComparisonReceiptAuthority | null;
+    comparison_metrics?: OntSignalComparisonMetrics | null;
 }
 
 export interface OntSignalComparisonResourceSnapshot {
@@ -249,6 +261,7 @@ export interface OntSignalComparisonJob {
     resource_snapshot: OntSignalComparisonResourceSnapshot;
     stage_receipts: OntSignalComparisonStageReceipts;
     output_manifest: OntSignalComparisonOutputManifest;
+    comparison_metrics?: OntSignalComparisonMetrics | null;
     failure_code: string | null;
     failure_message: string | null;
     artifacts: OntSignalComparisonArtifact[];

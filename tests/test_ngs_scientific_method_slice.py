@@ -61,7 +61,7 @@ def test_fastq_qc_uses_primary_logical_read_accounting() -> None:
     assert "logical_read_records=\\$((mapped_reads + unmapped_reads))" in fastq
     assert "CRITICAL_FAILURE: FASTQ_BAM_READ_ACCOUNTING_MISMATCH" in fastq
     assert 'total_alignment_records=\\$((mapped_alignment_records + unmapped_alignment_records))' in fastq
-    assert 'mapping_rate_pct=\\$(awk -v mapped="\\${mapped_reads}" -v total="\\${source_total_reads}"' in fastq
+    assert 'mapping_rate_pct=\\$(awk -v mapped="\\${mapped_reads}" -v total="\\${expected_bam_reads}"' in fastq
 
 
 def test_fastq_qc_manifest_uses_persisted_workflow_and_input_authority() -> None:
@@ -84,7 +84,7 @@ def test_dimer_manifest_binds_exact_job_identity_and_canonical_schema() -> None:
     assert "${manifestJobIdArg}" in dimer
     assert "declaredReferenceSha256" in dimer
     assert "REFERENCE_DIGEST_MISMATCH" in dimer
-    assert "${referenceSequenceSha256Arg}" in dimer
+    assert "effective_reference_sha256" in dimer
     assert "${workflowIdArg}" in dimer
     assert 'job_id="${1:?exact job_id is required}"' in manifest
     assert 'expected_source_reference_sha256="${2:?authorized source reference SHA-256 is required}"' in manifest

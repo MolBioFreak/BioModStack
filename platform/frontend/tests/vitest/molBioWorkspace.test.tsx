@@ -41,6 +41,8 @@ vi.mock('../../src/components/experiments/GlobalExperimentContext', () => ({
 }));
 
 import { MolBioToolkitV2 } from '../../src/components/MolBioToolkit/MolBioToolkitV2';
+import { AlignmentPanel } from '../../src/components/MolBioToolkit/panels/AlignmentPanel';
+import { stageMolBioAlignmentHandoff } from '../../src/lib/ngsResultRouting';
 
 const DEFAULT_TM_SETTINGS = {
     algorithm: 'nn_santalucia_hicks_2004',
@@ -257,6 +259,84 @@ describe('MolBio workspace behavioral integration', () => {
             queryClient.clear();
             host.remove();
             stubs.restore();
+        }
+    });
+
+    it('loads NGS consensus into AlignmentPanel from handoff and completed-run picker', async () => {
+        const href = stageMolBioAlignmentHandoff({
+            queryName: 'pTest consensus',
+            querySequence: 'ATGCGTACGTAGCTAG',
+            sourceJobId: 'job-ngs-42',
+        });
+        expect(href).toContain('/designer?panel=alignment');
+        const originalAdapter = api.defaults.adapter;
+        api.defaults.adapter = async (config) => {
+            const url = String(config.url ?? '');
+            const base = { status: 200, statusText: 'OK', headers: {}, config };
+            if (url.includes('/jobs/job-ngs-99/ngs-plasmid-summary')) {
+                return {
+                    ...base,
+                    data: {
+                        schema: 'bms.ngs.plasmid-summary-response.v1',
+                        job_id: 'job-ngs-99',
+                        summary: { sample: 'Clone99', consensus: { name: 'Clone99', sequence: 'GGGGTTTTCCCCAAAA' } },
+                    },
+                };
+            }
+            if (url.includes('/jobs')) {
+                return {
+                    ...base,
+                    data: {
+                        jobs: [
+                            { id: 'job-ngs-99', name: 'Clone99 QC', model_id: 'wf_clone_validation', status: 'completed' },
+                            { id: 'job-prot-1', name: 'Protein Fold', model_id: 'boltz2', status: 'completed' },
+                        ],
+                    },
+                };
+            }
+            return { ...base, data: {} };
+        };
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const root = createRoot(host);
+        try {
+            await act(async () => {
+                root.render(
+                    <AlignmentPanel
+                        sequenceData={{
+                            name: 'ExpectedPlasmid',
+                            sequence: 'ATGCGTACGTAGCTAG',
+                            circular: true,
+                            sequenceType: 'dna',
+                            features: [],
+                            primers: [],
+                        }}
+                        selection={null}
+                        onHighlight={vi.fn()}
+                        onAddFeatures={vi.fn()}
+                    />,
+                );
+            });
+            expect(host.textContent).toContain('Loaded pTest consensus from NGS run job-ngs-42.');
+            const ngsSelect = host.querySelector<HTMLSelectElement>('select[aria-label="Load NGS run consensus"]');
+            expect(ngsSelect).not.toBeNull();
+            await act(async () => {
+                ngsSelect!.click();
+                await new Promise((r) => setTimeout(r, 30));
+            });
+            expect(ngsSelect!.textContent).toContain('Clone99 QC');
+            expect(ngsSelect!.textContent).not.toContain('Protein Fold');
+            const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!;
+            await act(async () => {
+                setter.call(ngsSelect, 'job-ngs-99');
+                ngsSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+                await new Promise((r) => setTimeout(r, 30));
+            });
+            expect(host.textContent).toContain('Loaded consensus from NGS run Clone99.');
+        } finally {
+            await act(async () => root.unmount());
+            host.remove();
+            api.defaults.adapter = originalAdapter;
         }
     });
 });

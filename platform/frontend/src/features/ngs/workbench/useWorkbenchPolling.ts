@@ -1,4 +1,4 @@
-import { useCallback, useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 
 import {
     fetchOntMoveSources,
@@ -13,6 +13,7 @@ import {
 } from '../../../lib/api';
 import { secureOntSignalHtml } from '../../../components/ngs/ontSignalHtml';
 import { GOVERNED_HTML_CSP, TERMINAL_STATES, message, readHtmlBlob } from './types';
+import { useJobPoll } from './useJobPoll';
 
 interface UseWorkbenchPollingParams {
     runId: string;
@@ -57,127 +58,99 @@ export function useWorkbenchPolling({
     setError,
     refreshAuthorities,
 }: UseWorkbenchPollingParams) {
-    useEffect(() => {
-        if (!activeExternalMoveSource) return undefined;
-        const generation = identityRef.current;
-        const moveSourceId = activeExternalMoveSource.move_source_id;
-        const controller = new AbortController();
-        let inFlight = false;
-        let requestSequence = 0;
-        const poll = async () => {
-            if (inFlight || controller.signal.aborted) return;
-            inFlight = true;
-            const sequence = ++requestSequence;
-            try {
-                const payload = await fetchOntMoveSources(runId, observedGeneration, controller.signal);
-                if (
-                    controller.signal.aborted
-                    || generation !== identityRef.current
-                    || sequence !== requestSequence
-                ) return;
-                const next = payload.items.find((item) => item.move_source_id === moveSourceId);
-                setMoveSources(payload.items);
-                if (next && TERMINAL_STATES.has(next.state)) {
-                    window.clearInterval(handle);
-                    if (next.state === 'ready') {
-                        void refreshAuthorities().catch((reason) => {
-                            if (generation === identityRef.current && !controller.signal.aborted) setError(message(reason));
-                        });
-                    }
-                }
-            } catch (reason) {
-                if (!controller.signal.aborted && generation === identityRef.current) setError(message(reason));
-            } finally {
-                if (sequence === requestSequence) inFlight = false;
+    const refreshOnTerminal = (isStillActive: () => boolean) => {
+        void refreshAuthorities().catch((reason) => {
+            if (isStillActive()) setError(message(reason));
+        });
+    };
+
+    useJobPoll({
+        enabled: Boolean(activeExternalMoveSource),
+        pollKey: activeExternalMoveSource
+            ? `${runId}:${observedGeneration}:${activeExternalMoveSource.move_source_id}:${activeExternalMoveSource.state}`
+            : null,
+        identityRef,
+        fetcher: (signal) => fetchOntMoveSources(runId, observedGeneration, signal),
+        onData: (payload, isStillActive) => {
+            const moveSourceId = activeExternalMoveSource?.move_source_id;
+            const next = payload.items.find((item) => item.move_source_id === moveSourceId);
+            setMoveSources(payload.items);
+            if (next && TERMINAL_STATES.has(next.state)) {
+                if (next.state === 'ready') refreshOnTerminal(isStillActive);
+                return true;
             }
-        };
-        const handle = window.setInterval(() => {
-            void poll();
-        }, 1500);
-        return () => {
-            controller.abort();
-            window.clearInterval(handle);
-        };
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [
-        activeExternalMoveSource?.move_source_id,
-        activeExternalMoveSource?.state,
-        observedGeneration,
-        refreshAuthorities,
-        runId,
-    ]);
+            return false;
+        },
+        onError: (reason) => setError(message(reason)),
+    });
 
-    const pollMapping = useCallback((mapping: OntSignalMappingJob | null, setter: (value: OntSignalMappingJob) => void) => {
-        if (!mapping || TERMINAL_STATES.has(mapping.state)) return undefined;
-        const generation = identityRef.current;
-        const handle = window.setInterval(() => {
-            void fetchOntSignalMapping(mapping.mapping_job_id).then((next) => {
-                if (generation !== identityRef.current) return;
-                setter(next);
-                if (TERMINAL_STATES.has(next.state)) {
-                    window.clearInterval(handle);
-                    void refreshAuthorities().catch((reason) => {
-                        if (generation === identityRef.current) setError(message(reason));
-                    });
-                }
-            }).catch((reason) => {
-                if (generation === identityRef.current) setError(message(reason));
-            });
-        }, 1500);
-        return () => window.clearInterval(handle);
-    }, [identityRef, refreshAuthorities, setError]);
+    useJobPoll({
+        enabled: Boolean(readMapping && !TERMINAL_STATES.has(readMapping.state)),
+        pollKey: readMapping ? `${readMapping.mapping_job_id}:${readMapping.state}` : null,
+        identityRef,
+        fetcher: (signal) => fetchOntSignalMapping(readMapping!.mapping_job_id, signal),
+        onData: (next, isStillActive) => {
+            setReadMapping(next);
+            if (TERMINAL_STATES.has(next.state)) {
+                refreshOnTerminal(isStillActive);
+                return true;
+            }
+            return false;
+        },
+        onError: (reason) => setError(message(reason)),
+    });
 
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    useEffect(() => pollMapping(readMapping, setReadMapping), [pollMapping, readMapping?.mapping_job_id, readMapping?.state]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    useEffect(() => pollMapping(referenceMapping, setReferenceMapping), [pollMapping, referenceMapping?.mapping_job_id, referenceMapping?.state]);
+    useJobPoll({
+        enabled: Boolean(referenceMapping && !TERMINAL_STATES.has(referenceMapping.state)),
+        pollKey: referenceMapping ? `${referenceMapping.mapping_job_id}:${referenceMapping.state}` : null,
+        identityRef,
+        fetcher: (signal) => fetchOntSignalMapping(referenceMapping!.mapping_job_id, signal),
+        onData: (next, isStillActive) => {
+            setReferenceMapping(next);
+            if (TERMINAL_STATES.has(next.state)) {
+                refreshOnTerminal(isStillActive);
+                return true;
+            }
+            return false;
+        },
+        onError: (reason) => setError(message(reason)),
+    });
 
-    useEffect(() => {
-        if (!calibration || TERMINAL_STATES.has(calibration.state)) return undefined;
-        const generation = identityRef.current;
-        const handle = window.setInterval(() => {
-            void fetchOntSignalCalibration(calibration.calibration_job_id).then((next) => {
-                if (generation !== identityRef.current) return;
-                setCalibration(next);
-                if (TERMINAL_STATES.has(next.state)) {
-                    window.clearInterval(handle);
-                    void refreshAuthorities().catch((reason) => {
-                        if (generation === identityRef.current) setError(message(reason));
-                    });
-                }
-            }).catch((reason) => {
-                if (generation === identityRef.current) setError(message(reason));
-            });
-        }, 1500);
-        return () => window.clearInterval(handle);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [calibration?.calibration_job_id, calibration?.state, refreshAuthorities]);
+    useJobPoll({
+        enabled: Boolean(calibration && !TERMINAL_STATES.has(calibration.state)),
+        pollKey: calibration ? `${calibration.calibration_job_id}:${calibration.state}` : null,
+        identityRef,
+        fetcher: (signal) => fetchOntSignalCalibration(calibration!.calibration_job_id, signal),
+        onData: (next, isStillActive) => {
+            setCalibration(next);
+            if (TERMINAL_STATES.has(next.state)) {
+                refreshOnTerminal(isStillActive);
+                return true;
+            }
+            return false;
+        },
+        onError: (reason) => setError(message(reason)),
+    });
 
-    useEffect(() => {
-        if (!viewJob || TERMINAL_STATES.has(viewJob.state)) return undefined;
-        const generation = identityRef.current;
-        const viewGeneration = viewJobGenerationRef.current;
-        const viewJobId = viewJob.view_job_id;
-        const handle = window.setInterval(() => {
-            void fetchOntSignalView(viewJobId).then((next) => {
-                if (
-                    generation !== identityRef.current
-                    || viewGeneration !== viewJobGenerationRef.current
-                    || viewJobIdRef.current !== viewJobId
-                ) return;
-                replaceViewJob(next);
-                if (TERMINAL_STATES.has(next.state)) window.clearInterval(handle);
-            }).catch((reason) => {
-                if (
-                    generation === identityRef.current
-                    && viewGeneration === viewJobGenerationRef.current
-                    && viewJobIdRef.current === viewJobId
-                ) setError(message(reason));
-            });
-        }, 1500);
-        return () => window.clearInterval(handle);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [replaceViewJob, viewJob?.state, viewJob?.view_job_id]);
+    useJobPoll({
+        enabled: Boolean(viewJob && !TERMINAL_STATES.has(viewJob.state)),
+        pollKey: viewJob ? `${viewJob.view_job_id}:${viewJob.state}` : null,
+        identityRef,
+        captureGuard: () => {
+            const viewGeneration = viewJobGenerationRef.current;
+            const viewJobId = viewJob?.view_job_id ?? null;
+            return () => (
+                viewGeneration === viewJobGenerationRef.current
+                && viewJobIdRef.current === viewJobId
+            );
+        },
+        fetcher: (signal) => fetchOntSignalView(viewJob!.view_job_id, signal),
+        onData: (next) => {
+            replaceViewJob(next);
+            return TERMINAL_STATES.has(next.state);
+        },
+        onError: (reason) => setError(message(reason)),
+    });
 
     useEffect(() => {
         const requestGeneration = artifactRequestGenerationRef.current + 1;
@@ -186,28 +159,33 @@ export function useWorkbenchPolling({
         const html = readyViewJob?.output_manifest.artifacts.find((item) => item.media_type === 'text/html' && item.url);
         if (!readyViewJob || !html) {
             replaceArtifactUrl(null);
-            return;
+            return undefined;
         }
         const identityGeneration = identityRef.current;
         const viewJobId = readyViewJob.view_job_id;
-        void fetchOntSignalViewArtifact(viewJobId, html.artifact_id).then(async (blob) => {
+        const controller = new AbortController();
+        void fetchOntSignalViewArtifact(viewJobId, html.artifact_id, controller.signal).then(async (blob) => {
             if (
-                identityGeneration !== identityRef.current
+                controller.signal.aborted
+                || identityGeneration !== identityRef.current
                 || requestGeneration !== artifactRequestGenerationRef.current
             ) return;
             const source = await readHtmlBlob(blob);
             if (
-                identityGeneration !== identityRef.current
+                controller.signal.aborted
+                || identityGeneration !== identityRef.current
                 || requestGeneration !== artifactRequestGenerationRef.current
             ) return;
             const next = URL.createObjectURL(secureOntSignalHtml(source, GOVERNED_HTML_CSP));
             replaceArtifactUrl(next);
         }).catch((reason) => {
             if (
-                identityGeneration === identityRef.current
+                !controller.signal.aborted
+                && identityGeneration === identityRef.current
                 && requestGeneration === artifactRequestGenerationRef.current
             ) setError(`Bounded artifact could not be loaded: ${message(reason)}`);
         });
+        return () => controller.abort();
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [replaceArtifactUrl, viewJob?.state, viewJob?.view_job_id]);
 }

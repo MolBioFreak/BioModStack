@@ -3,7 +3,9 @@ import { createRoot } from 'react-dom/client';
 import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
+import AlignmentEditor from '../../src/components/alignments/AlignmentEditor';
 import AlignmentPage from '../../src/components/alignments/AlignmentPage';
+import { stageAlignmentsFastaHandoff } from '../../src/lib/ngsResultRouting';
 import { parseFamilyAlignmentCapabilities, parseProteinProjectCapabilityInventory } from '../../src/lib/projectManager';
 import { api } from '../../src/lib/api';
 
@@ -257,6 +259,41 @@ describe('alignment route receiver', () => {
             expect(div.querySelector('.alignment-comparison-table')).toBeNull();
         } finally {
             await act(async () => root.unmount()); client.clear(); get.mockRestore();
+        }
+    });
+    it('prefills AlignmentEditor FASTA roster from an NGS consensus handoff', async () => {
+        const href = stageAlignmentsFastaHandoff({
+            fasta: '>consensus_1\nATGCGTACGT\n',
+            molecule: 'dna',
+            sourceLabel: 'Plasmid consensus (pTest)',
+            jobId: 'job-ngs-1',
+            plasmidPreset: true,
+            projectId: 'proj-1',
+        });
+        expect(href).toContain('/alignments?');
+        expect(href).toContain('model=family_msa_nucleic');
+        expect(href).toContain('project_id=proj-1');
+        const get = vi.spyOn(api, 'get').mockRejectedValue(new Error('skip schema check'));
+        const div = document.createElement('div'); const root = createRoot(div);
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        try {
+            await act(async () => {
+                root.render(
+                    <QueryClientProvider client={client}>
+                        <MemoryRouter initialEntries={[href]}>
+                            <AlignmentEditor model="family_msa_nucleic" initialMolecule="dna" />
+                        </MemoryRouter>
+                    </QueryClientProvider>,
+                );
+            });
+            const textarea = div.querySelector<HTMLTextAreaElement>('textarea[aria-label="FASTA roster"]');
+            expect(textarea?.value).toContain('>consensus_1');
+            expect(textarea?.value).toContain('ATGCGTACGT');
+            expect(div.textContent).toContain('Loaded sequences from Plasmid consensus (pTest)');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+            get.mockRestore();
         }
     });
 });

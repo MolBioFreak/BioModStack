@@ -42,17 +42,19 @@ def test_discovery_matches_default_minknow_run_folder_layout(tmp_path: Path) -> 
     assert found["bam"] == []
 
 
-def test_discovery_still_excludes_foreign_full_id_folders(tmp_path: Path) -> None:
-    foreign = tmp_path / OTHER_RUN_ID
+def test_discovery_excludes_foreign_minknow_folders_and_keeps_exact_run_aliases(tmp_path: Path) -> None:
+    foreign = tmp_path / f"20261026_1200_MD-101234_FBA12345_{OTHER_RUN_ID[:8]}"
     foreign.mkdir()
     (foreign / "reads.pod5").write_bytes(b"pod5")
     exact = tmp_path / RUN_ID
-    exact.mkdir()
-    (exact / "reads.pod5").write_bytes(b"pod5")
+    alias = exact / "barcode01_long_sample_alias_name"
+    alias.mkdir(parents=True)
+    (alias / "reads.pod5").write_bytes(b"pod5")
 
     found = ont_minknow_host._discover_run_outputs({"output": str(tmp_path)}, RUN_ID)
-
-    assert found["pod5"] == [str(exact / "reads.pod5")]
+    assert found["pod5"] == [str(alias / "reads.pod5")]
+    exact_found = ont_minknow_host._discover_run_outputs({"output": str(exact)}, RUN_ID, exact_run_root=True)
+    assert exact_found["pod5"] == [str(alias / "reads.pod5")]
 
 
 def test_short_id_prefix_requires_exact_folder_grammar() -> None:
@@ -140,16 +142,21 @@ async def test_receipt_accepts_artifacts_sealed_under_the_runs_minknow_root(tmp_
 def test_runtime_admission_failure_marks_session_unavailable(monkeypatch, tmp_path: Path) -> None:
     from services import ngs_alignment_sessions as sessions
 
-    def _unavailable():
-        raise sessions.AlignmentSessionError("shared pinned NGS runtime snapshot is unsafe: /host/private/path")
-
-    monkeypatch.setattr(sessions, "_samtools_command", _unavailable)
     files = [tmp_path / name for name in ("a.bam", "a.bam.bai", "ref.fasta")]
     for path in files:
         path.write_bytes(b"x")
 
     valid, reason = sessions._validate_alignment_bundle(*files, "0" * 64)
-
     assert valid is False
-    assert reason == "pinned NGS samtools runtime is unavailable or does not match the Dorado lock"
-    assert "/host/private/path" not in reason
+    assert reason == "alignment bundle validation failed: truncated BAM"
+
+    # Even if pysam raises with a private host path, validation must fail closed without leaking it.
+    bgzf_eof = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
+    files[0].write_bytes(bgzf_eof)
+    def _boom(*_args, **_kwargs):
+        raise OSError("cannot open /host/private/path/a.bam")
+    monkeypatch.setattr(sessions.pysam, "AlignmentFile", _boom)
+    valid2, reason2 = sessions._validate_alignment_bundle(*files, "0" * 64)
+    assert valid2 is False
+    assert reason2 is not None and reason2.startswith("alignment bundle validation failed:")
+    assert "/host/private/path" not in reason2

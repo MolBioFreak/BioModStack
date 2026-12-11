@@ -1,4 +1,4 @@
-import type { OntRunLive, OntStopDataAction } from '../../lib/api';
+import type { OntRunLive, OntRunOutputFilesResponse, OntStopDataAction } from '../../lib/api';
 import {
     BiasVoltageTimeline,
     BoxplotTimeline,
@@ -9,6 +9,8 @@ import {
     CELL_CLASS,
     bases,
     count,
+    emptyRunUntilDraft,
+    formatBytes,
     percent,
     runTime,
     type RunUntilDraft,
@@ -95,7 +97,16 @@ export function OntRunUntilEditorPanel({
                     ['Auto-Pause Criteria', pauseDraft, setPauseDraft],
                 ] as const).map(([sectionLabel, draft, setDraft]) => (
                     <div key={sectionLabel} className="space-y-2 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2.5">
-                        <div className="font-semibold text-[var(--text-primary)]">{sectionLabel}</div>
+                        <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[var(--text-primary)]">{sectionLabel}</span>
+                            <button
+                                type="button"
+                                onClick={() => setDraft(emptyRunUntilDraft())}
+                                className="rounded border border-[var(--border-primary)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                            >
+                                Clear
+                            </button>
+                        </div>
                         <div className="grid grid-cols-2 gap-2">
                             <label className="block">Runtime (hours)
                                 <input type="number" min={0} step={0.5} value={draft.runtimeHours}
@@ -202,6 +213,129 @@ export function OntRunExtendedChartsGrid({ charts }: { charts: NonNullable<OntRu
     );
 }
 
+export function OntRunOutputBrowserPanel({
+    data,
+    isFetching,
+    error,
+    onNavigate,
+    onRefresh,
+}: {
+    data?: OntRunOutputFilesResponse;
+    isFetching: boolean;
+    error?: string | null;
+    onNavigate: (subpath: string) => void;
+    onRefresh: () => void;
+}) {
+    const crumbs = (data?.current_subpath ?? '').split('/').filter(Boolean);
+    return (
+        <div
+            data-testid="ont-run-output-browser"
+            className="space-y-2 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-3"
+        >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1 text-xs">
+                    <span className="font-semibold text-[var(--text-primary)]">Run Output Files</span>
+                    <span className="text-[var(--text-secondary)]">·</span>
+                    <button
+                        type="button"
+                        onClick={() => onNavigate('')}
+                        className="font-mono text-[11px] text-[var(--accent-primary)] hover:underline"
+                    >
+                        root
+                    </button>
+                    {crumbs.map((seg, idx) => {
+                        const target = crumbs.slice(0, idx + 1).join('/');
+                        return (
+                            <span key={target} className="inline-flex items-center gap-1">
+                                <span>/</span>
+                                <button
+                                    type="button"
+                                    onClick={() => onNavigate(target)}
+                                    className="font-mono text-[11px] text-[var(--accent-primary)] hover:underline"
+                                >
+                                    {seg}
+                                </button>
+                            </span>
+                        );
+                    })}
+                </div>
+                <button
+                    type="button"
+                    disabled={isFetching}
+                    onClick={onRefresh}
+                    className="rounded border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-50"
+                >
+                    {isFetching ? 'Refreshing…' : 'Refresh'}
+                </button>
+            </div>
+            {error ? <p className="text-[11px] text-[var(--warning)]">{error}</p> : null}
+            {!data && isFetching ? <p className="text-[11px]">Loading MinKNOW output files…</p> : null}
+            {data && !data.available ? (
+                <p className="text-[11px]">MinKNOW has not written an output folder for this run yet.</p>
+            ) : null}
+            {data?.available ? (
+                <div className="space-y-1.5">
+                    {data.parent_subpath !== null ? (
+                        <button
+                            type="button"
+                            onClick={() => onNavigate(data.parent_subpath ?? '')}
+                            className="rounded border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]"
+                        >
+                            .. (up)
+                        </button>
+                    ) : null}
+                    {data.directories.length === 0 && data.files.length === 0 ? (
+                        <p className="text-[11px]">This folder is currently empty.</p>
+                    ) : (
+                        <div className="overflow-x-auto">
+                            <table aria-label="Run output files" className="w-full border-collapse text-left text-[11px]">
+                                <thead>
+                                    <tr className="border-b border-[var(--border-primary)]">
+                                        <th className="px-2 py-1">Name</th>
+                                        <th className="px-2 py-1">Type</th>
+                                        <th className={CELL_CLASS}>Size / Items</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {data.directories.map((dir) => (
+                                        <tr key={`dir:${dir.subpath}`} className="border-b border-[var(--border-primary)] text-[var(--text-primary)]">
+                                            <td className="px-2 py-1 font-mono">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => onNavigate(dir.subpath)}
+                                                    className="text-[var(--accent-primary)] hover:underline"
+                                                >
+                                                    {dir.name}/
+                                                </button>
+                                            </td>
+                                            <td className="px-2 py-1">folder</td>
+                                            <td className={CELL_CLASS}>
+                                                {dir.file_count} files{dir.directory_count > 0 ? `, ${dir.directory_count} dirs` : ''}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                    {data.files.map((file) => (
+                                        <tr key={`file:${file.subpath}`} className="border-b border-[var(--border-primary)] text-[var(--text-primary)]">
+                                            <td className="px-2 py-1 font-mono">{file.name}</td>
+                                            <td className="px-2 py-1 uppercase">{file.kind}</td>
+                                            <td className={CELL_CLASS}>{formatBytes(file.bytes)}</td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                    {data.truncated ? (
+                        <p className="text-[10px] text-[var(--text-secondary)]">
+                            Showing bounded subset of {data.total_entries} entries in this directory.
+                        </p>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    );
+}
+
 export function OntRunLiveSummaryTables({
     data,
     barcodes,
@@ -213,6 +347,7 @@ export function OntRunLiveSummaryTables({
 }) {
     const hasMuxScans = Boolean(data.mux_scans?.length);
     const hasAlignments = Boolean(data.alignment_summary?.length);
+    const hasEndReasons = Boolean(data.end_reason_breakdown?.length);
 
     return (
         <>
@@ -300,6 +435,44 @@ export function OntRunLiveSummaryTables({
                                             <td className="px-2 py-1 font-mono">{row.barcode ?? ''}</td>
                                         ) : null}
                                         <td className={CELL_CLASS}>{count(row.read_count)}</td>
+                                        <td className={CELL_CLASS}>{count(row.pass_reads)}</td>
+                                        <td className={CELL_CLASS}>{bases(row.pass_bases)}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            ) : null}
+
+            {hasEndReasons ? (
+                <div
+                    data-testid="ont-run-end-reason-breakdown"
+                    className="space-y-1.5 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-3"
+                >
+                    <div className="font-semibold text-[var(--text-primary)]">Read End Reasons (Adaptive Sampling &amp; Signal)</div>
+                    <div className="overflow-x-auto">
+                        <table aria-label="Read end reason breakdown" className="w-full border-collapse text-left">
+                            <thead>
+                                <tr className="border-b border-[var(--border-primary)]">
+                                    <th className="px-2 py-1">End reason</th>
+                                    <th className={CELL_CLASS}>Reads</th>
+                                    <th className={CELL_CLASS}>Share</th>
+                                    <th className={CELL_CLASS}>Passed reads</th>
+                                    <th className={CELL_CLASS}>Passed bases</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {(data.end_reason_breakdown ?? []).map((row) => (
+                                    <tr key={row.code} className="border-b border-[var(--border-primary)] text-[var(--text-primary)]">
+                                        <td className="px-2 py-1">
+                                            <span className={row.category === 'adaptive_unblock' ? 'font-semibold text-[var(--accent-primary)]' : ''}>
+                                                {row.label}
+                                            </span>
+                                            <span className="ml-1.5 font-mono text-[10px] text-[var(--text-secondary)]">({row.key})</span>
+                                        </td>
+                                        <td className={CELL_CLASS}>{count(row.read_count)}</td>
+                                        <td className={CELL_CLASS}>{percent(row.fraction_of_reads)}</td>
                                         <td className={CELL_CLASS}>{count(row.pass_reads)}</td>
                                         <td className={CELL_CLASS}>{bases(row.pass_bases)}</td>
                                     </tr>

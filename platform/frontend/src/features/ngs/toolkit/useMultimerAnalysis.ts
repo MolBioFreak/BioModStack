@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { Data, Layout } from 'plotly.js';
 
 import type { Job } from '../../../lib/api';
+import type { OntMultimerBinCategory, OntMultimerSummary } from '../../../lib/ontFastqQcResult';
 import { useThemeColors, useThemePlotlyLayout } from '../../../components/useThemeColors';
 import { parseFastaRecords } from './methylationParser';
 import {
@@ -34,6 +35,34 @@ interface UseMultimerAnalysisParams {
     multimerArtifacts: MultimerArtifacts;
     selectedReferenceFastaUrl: string | null;
     toDownloadHref: (path: string, jobId?: string) => string | null;
+    authoritativeSummary?: OntMultimerSummary | null;
+}
+
+const CATEGORY_META: Record<OntMultimerBinCategory, { label: string; colorKey: 'sub' | 'monomer' | 'dimer' | 'multimer' | 'unclassified' }> = {
+    sub_monomer: { label: 'Sub-monomer / fragment', colorKey: 'sub' },
+    monomer_band: { label: 'Monomer band', colorKey: 'monomer' },
+    dimer_band: { label: 'Dimer band', colorKey: 'dimer' },
+    multimer_band: { label: 'Multimer band', colorKey: 'multimer' },
+    unclassified: { label: 'Unclassified', colorKey: 'unclassified' },
+};
+
+export function classifyReadLengthFallback(
+    value: number,
+    cutoffs: { subMonomerCutoff: number | null; dimerCutoff: number | null; trimerCutoff: number | null; tetramerCutoff: number | null },
+): OntMultimerBinCategory {
+    if (Number.isFinite(cutoffs.subMonomerCutoff as number) && value < (cutoffs.subMonomerCutoff as number)) {
+        return 'sub_monomer';
+    }
+    if (Number.isFinite(cutoffs.dimerCutoff as number) && value < (cutoffs.dimerCutoff as number)) {
+        return 'monomer_band';
+    }
+    if (Number.isFinite(cutoffs.trimerCutoff as number) && value < (cutoffs.trimerCutoff as number)) {
+        return 'dimer_band';
+    }
+    if (Number.isFinite(cutoffs.trimerCutoff as number) || Number.isFinite(cutoffs.tetramerCutoff as number)) {
+        return 'multimer_band';
+    }
+    return 'unclassified';
 }
 
 export function useMultimerAnalysis({
@@ -44,12 +73,22 @@ export function useMultimerAnalysis({
     multimerArtifacts,
     selectedReferenceFastaUrl,
     toDownloadHref,
+    authoritativeSummary,
 }: UseMultimerAnalysisParams) {
     const themeColors = useThemeColors();
     const basePlotlyLayout = useThemePlotlyLayout();
     const [multimerLoading, setMultimerLoading] = useState(false);
     const [multimerError, setMultimerError] = useState<string | null>(null);
     const [multimerReport, setMultimerReport] = useState<MultimerReportData | null>(null);
+
+    const categoryColor = useCallback((category: OntMultimerBinCategory): string => {
+        const key = CATEGORY_META[category].colorKey;
+        if (key === 'sub') return themeColors.textSecondary;
+        if (key === 'monomer') return themeColors.success;
+        if (key === 'dimer') return themeColors.warning;
+        if (key === 'multimer') return themeColors.error;
+        return themeColors.link;
+    }, [themeColors.error, themeColors.link, themeColors.success, themeColors.textSecondary, themeColors.warning]);
 
     const multimerSummaryDownloadHref = multimerArtifacts.summaryPath
         ? toDownloadHref(multimerArtifacts.summaryPath, selectedJob?.id || undefined)
@@ -73,10 +112,13 @@ export function useMultimerAnalysis({
         ? toDownloadHref(multimerArtifacts.logPath, selectedJob?.id || undefined)
         : null;
 
+    const authSummary = multimerReport?.authoritativeSummary ?? null;
     const multimerMetrics = useMemo(() => multimerReport?.metrics || {}, [multimerReport?.metrics]);
-    const expectedPlasmidSize = Number.isFinite(multimerMetrics.expected_plasmid_size)
-        ? multimerMetrics.expected_plasmid_size
-        : Number.parseFloat(String(selectedJobParams.expected_plasmid_size ?? ''));
+    const expectedPlasmidSize = authSummary?.reference_length_bp != null && Number.isFinite(authSummary.reference_length_bp)
+        ? authSummary.reference_length_bp
+        : Number.isFinite(multimerMetrics.expected_plasmid_size)
+            ? multimerMetrics.expected_plasmid_size
+            : Number.parseFloat(String(selectedJobParams.expected_plasmid_size ?? ''));
     const multimerSummaryLookup = useMemo(() => summaryTableLookup(multimerReport?.summary), [multimerReport?.summary]);
     const readMultimerMetric = useCallback((keys: string[]): number => {
         for (const key of keys) {
@@ -89,16 +131,43 @@ export function useMultimerAnalysis({
         }
         return 0;
     }, [multimerMetrics, multimerSummaryLookup]);
-    const multimerClassCounts = useMemo(() => ({
-        monomer: Math.max(0, Math.round(readMultimerMetric(['monomer_like_reads', 'monomer_reads']))),
-        dimer: Math.max(0, Math.round(readMultimerMetric(['dimer_candidate_reads', 'dimer_reads']))),
-        trimer: Math.max(0, Math.round(readMultimerMetric(['trimer_reads']))),
-        highOrder: Math.max(0, Math.round(readMultimerMetric(['multimer_candidate_reads', 'tetramer_plus_reads']))),
-    }), [readMultimerMetric]);
-    const totalClassifiedReads = useMemo(
-        () => multimerClassCounts.monomer + multimerClassCounts.dimer + multimerClassCounts.trimer + multimerClassCounts.highOrder,
-        [multimerClassCounts],
-    );
+
+    const multimerClassCounts = useMemo(() => {
+        if (authSummary && authSummary.source_mode !== 'unavailable' && authSummary.bins.length > 0) {
+            const counts = { subMonomer: 0, monomer: 0, dimer: 0, trimer: 0, highOrder: 0, unclassified: 0 };
+            for (const bin of authSummary.bins) {
+                const n = Math.max(0, Math.round(bin.count));
+                if (bin.category === 'sub_monomer') counts.subMonomer += n;
+                else if (bin.category === 'monomer_band') counts.monomer += n;
+                else if (bin.category === 'dimer_band') counts.dimer += n;
+                else if (bin.category === 'multimer_band') counts.highOrder += n;
+                else counts.unclassified += n;
+            }
+            return counts;
+        }
+        return {
+            subMonomer: Math.max(0, Math.round(readMultimerMetric(['sub_monomer_reads', 'short_fragment_reads']))),
+            monomer: Math.max(0, Math.round(readMultimerMetric(['monomer_like_reads', 'monomer_reads']))),
+            dimer: Math.max(0, Math.round(readMultimerMetric(['dimer_candidate_reads', 'dimer_reads']))),
+            trimer: Math.max(0, Math.round(readMultimerMetric(['trimer_reads']))),
+            highOrder: Math.max(0, Math.round(readMultimerMetric(['multimer_candidate_reads', 'tetramer_plus_reads']))),
+            unclassified: 0,
+        };
+    }, [authSummary, readMultimerMetric]);
+
+    const totalClassifiedReads = useMemo(() => {
+        if (authSummary && authSummary.source_mode !== 'unavailable') {
+            return Math.max(0, Math.round(authSummary.total_reads));
+        }
+        return multimerClassCounts.subMonomer + multimerClassCounts.monomer + multimerClassCounts.dimer + multimerClassCounts.trimer + multimerClassCounts.highOrder;
+    }, [authSummary, multimerClassCounts]);
+
+    const dimerSplitFraction = useMemo(() => {
+        const raw = authSummary?.dimer_split_fraction;
+        if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+        return Math.min(1, Math.max(0, raw));
+    }, [authSummary?.dimer_split_fraction]);
+
     const alignmentSummaryLookup = useMemo(() => summaryTableLookup(multimerReport?.dimerSummary), [multimerReport?.dimerSummary]);
     const readAlignmentMetric = useCallback((keys: string[]): number | null => {
         for (const key of keys) {
@@ -124,22 +193,24 @@ export function useMultimerAnalysis({
         [multimerReport?.candidates],
     );
     const hasFastqQcDetails = useMemo(() => Boolean(
-        (multimerReport?.readLengths?.length || 0) > 0
+        (authSummary && authSummary.source_mode !== 'unavailable' && (authSummary.bins.length > 0 || authSummary.total_reads > 0))
+        || (multimerReport?.readLengths?.length || 0) > 0
         || (multimerReport?.candidates?.length || 0) > 0
         || totalClassifiedReads > 0
         || multimerReport?.summary
         || multimerReport?.dimerSummary
         || consensusPreview,
-    ), [multimerReport?.readLengths, multimerReport?.candidates, totalClassifiedReads, multimerReport?.summary, multimerReport?.dimerSummary, consensusPreview]);
+    ), [authSummary, multimerReport?.readLengths, multimerReport?.candidates, totalClassifiedReads, multimerReport?.summary, multimerReport?.dimerSummary, consensusPreview]);
 
     const multimerClassLegendItems = useMemo(() => ([
-        { label: 'Monomer-like', value: multimerClassCounts.monomer, color: themeColors.success },
-        { label: 'Dimer candidate', value: multimerClassCounts.dimer, color: themeColors.warning },
-        { label: 'Trimer candidate', value: multimerClassCounts.trimer, color: themeColors.error },
-        { label: 'Higher-order', value: multimerClassCounts.highOrder, color: themeColors.accentPrimary },
+        { label: 'Sub-monomer / fragment', value: multimerClassCounts.subMonomer, color: themeColors.textSecondary },
+        { label: 'Monomer band', value: multimerClassCounts.monomer, color: themeColors.success },
+        { label: 'Dimer band', value: multimerClassCounts.dimer, color: themeColors.warning },
+        { label: 'Multimer / higher-order', value: multimerClassCounts.trimer + multimerClassCounts.highOrder, color: themeColors.error },
+        { label: 'Unclassified', value: multimerClassCounts.unclassified, color: themeColors.link },
     ]).filter((row) => Number.isFinite(row.value) && row.value > 0), [
-        multimerClassCounts.monomer, multimerClassCounts.dimer, multimerClassCounts.trimer, multimerClassCounts.highOrder,
-        themeColors.success, themeColors.warning, themeColors.error, themeColors.accentPrimary,
+        multimerClassCounts,
+        themeColors.textSecondary, themeColors.success, themeColors.warning, themeColors.error, themeColors.link,
     ]);
 
     const multimerHistogramCutoffs = useMemo(() => {
@@ -151,16 +222,35 @@ export function useMultimerAnalysis({
             return null;
         };
         const expected = Number.isFinite(expectedPlasmidSize) && expectedPlasmidSize > 0 ? expectedPlasmidSize : null;
+        const subMonomerCutoff = readMetric(['monomer_min_bp', 'sub_monomer_cutoff']) ?? (expected ? expected * 0.75 : null);
         const dimerCutoff = readMetric(['dimer_cutoff']) ?? (expected ? expected * 1.5 : null);
         const trimerCutoff = readMetric(['trimer_cutoff', 'multimer_cutoff']) ?? (expected ? expected * 2.5 : null);
         const tetramerCutoff = readMetric(['tetramer_cutoff']) ?? (expected ? expected * 3.5 : null);
-        return { dimerCutoff, trimerCutoff, tetramerCutoff };
+        return { subMonomerCutoff, dimerCutoff, trimerCutoff, tetramerCutoff };
     }, [multimerMetrics, expectedPlasmidSize]);
 
     const multimerHistogramPlotData = useMemo<Data[]>(() => {
+        if (authSummary && authSummary.source_mode !== 'unavailable' && authSummary.bins.length > 0) {
+            const centers = authSummary.bins.map((bin) => (bin.start_bp + bin.end_bp) / 2);
+            const widths = authSummary.bins.map((bin) => Math.max(1, bin.end_bp - bin.start_bp));
+            const counts = authSummary.bins.map((bin) => bin.count);
+            const colors = authSummary.bins.map((bin) => categoryColor(bin.category));
+            const labels = authSummary.bins.map((bin) => [CATEGORY_META[bin.category].label, `${bin.start_bp}-${bin.end_bp} bp`]);
+            return [{
+                type: 'bar',
+                x: centers,
+                y: counts,
+                width: widths,
+                marker: {
+                    color: colors,
+                    line: { color: themeColors.textPrimary, width: 0.6 },
+                },
+                customdata: labels,
+                hovertemplate: 'Range: %{customdata[1]}<br>Reads: %{y}<br>Band: %{customdata[0]}<extra></extra>',
+            }];
+        }
         const lengths = multimerReport?.readLengths || [];
         if (lengths.length === 0) return [];
-        const { dimerCutoff, trimerCutoff, tetramerCutoff } = multimerHistogramCutoffs;
         const minLen = Math.min(...lengths);
         const maxLen = Math.max(...lengths);
         const span = Math.max(1, maxLen - minLen);
@@ -172,33 +262,23 @@ export function useMultimerAnalysis({
             counts[idx] += 1;
         }
         const centers = counts.map((_, idx) => minLen + (idx * binWidth) + (binWidth / 2));
-        const classifyLength = (value: number): { label: string; color: string } => {
-            if (Number.isFinite(dimerCutoff as number) && value < (dimerCutoff as number)) return { label: 'Monomer-like', color: themeColors.success };
-            if (Number.isFinite(trimerCutoff as number) && value < (trimerCutoff as number)) return { label: 'Dimer candidate', color: themeColors.warning };
-            if (Number.isFinite(tetramerCutoff as number) && value < (tetramerCutoff as number)) return { label: 'Trimer candidate', color: themeColors.error };
-            if (Number.isFinite(tetramerCutoff as number)) return { label: 'Higher-order', color: themeColors.accentPrimary };
-            return { label: 'Unclassified', color: themeColors.link };
-        };
-        const classes = centers.map((center) => classifyLength(center));
+        const categories = centers.map((center) => classifyReadLengthFallback(center, multimerHistogramCutoffs));
         return [{
             type: 'bar',
             x: centers,
             y: counts,
             marker: {
-                color: classes.map((entry) => entry.color),
+                color: categories.map((cat) => categoryColor(cat)),
                 line: { color: themeColors.textPrimary, width: 0.6 },
             },
-            customdata: classes.map((entry) => [entry.label]),
-            hovertemplate: 'Length bin center: %{x:.0f} bp<br>Reads: %{y}<br>Class: %{customdata[0]}<extra></extra>',
+            customdata: categories.map((cat) => [CATEGORY_META[cat].label]),
+            hovertemplate: 'Length bin center: %{x:.0f} bp<br>Reads: %{y}<br>Band: %{customdata[0]}<extra></extra>',
         }];
-    }, [
-        multimerReport?.readLengths, multimerHistogramCutoffs,
-        themeColors.success, themeColors.warning, themeColors.error, themeColors.accentPrimary, themeColors.link, themeColors.textPrimary,
-    ]);
+    }, [authSummary, categoryColor, multimerReport?.readLengths, multimerHistogramCutoffs, themeColors.textPrimary]);
 
     const multimerHistogramLayout = useMemo<Partial<Layout>>(() => {
         const shapes: NonNullable<Layout['shapes']> = [];
-        const { dimerCutoff, trimerCutoff, tetramerCutoff } = multimerHistogramCutoffs;
+        const { subMonomerCutoff, dimerCutoff, trimerCutoff, tetramerCutoff } = multimerHistogramCutoffs;
         const addCutoff = (x: number | null, color: string, dash: 'dot' | 'dash' | 'solid', label: string) => {
             if (!Number.isFinite(x as number)) return;
             shapes.push({
@@ -212,6 +292,7 @@ export function useMultimerAnalysis({
                 name: label,
             });
         };
+        addCutoff(subMonomerCutoff, themeColors.textSecondary, 'dot', 'monomer min');
         addCutoff(dimerCutoff, themeColors.warning, 'dot', 'dimer cutoff');
         addCutoff(trimerCutoff, themeColors.error, 'dash', 'trimer cutoff');
         addCutoff(tetramerCutoff, themeColors.accentPrimary, 'solid', 'tetramer cutoff');
@@ -242,6 +323,25 @@ export function useMultimerAnalysis({
                 setMultimerLoading(false);
                 setMultimerError('Select a run to inspect multimer QC outputs.');
                 setMultimerReport(null);
+                return;
+            }
+            const hasAuthoritative = Boolean(authoritativeSummary && authoritativeSummary.source_mode !== 'unavailable');
+            if (hasAuthoritative && authoritativeSummary) {
+                setMultimerLoading(false);
+                setMultimerError(null);
+                setMultimerReport({
+                    authoritativeSummary,
+                    summary: null,
+                    metrics: {},
+                    readLengths: [],
+                    candidates: [],
+                    dimerSummary: null,
+                    dimerConsensusPreview: null,
+                    dominantDimerConsensusPreview: null,
+                    referenceName: null,
+                    referenceLength: authoritativeSummary.reference_length_bp,
+                    referenceSequence: null,
+                });
                 return;
             }
             if (isCanonicalFastqQcRun) {
@@ -354,9 +454,9 @@ export function useMultimerAnalysis({
                 }
                 if (cancelled) return;
                 setMultimerReport({
+                    authoritativeSummary: null,
                     summary, metrics, readLengths, candidates, dimerSummary,
-                    dimerJunctionRows: [], dimerJunctionClusters: [], dimerBreakpointScreenRows: [], dimerReadJunctions: [],
-                    dimerConsensusPreview, dominantDimerConsensusPreview, dominantDimerConsensusMetadata: null,
+                    dimerConsensusPreview, dominantDimerConsensusPreview,
                     referenceName, referenceLength, referenceSequence,
                 });
                 setMultimerError(warnings.length > 0 ? warnings.join(' • ') : null);
@@ -366,11 +466,16 @@ export function useMultimerAnalysis({
         };
         void loadMultimerReport();
         return () => { cancelled = true; };
-    }, [selectedJob?.id, isCanonicalFastqQcRun, shouldShowMultimerInspector, multimerArtifacts.summaryUrl, multimerArtifacts.lengthsUrl, multimerArtifacts.candidatesUrl, multimerArtifacts.dimerSummaryUrl, multimerArtifacts.dimerConsensusUrl, multimerArtifacts.dominantDimerConsensusUrl, selectedReferenceFastaUrl, multimerArtifacts.missingReason, selectedJob]);
+    }, [
+        selectedJob?.id, isCanonicalFastqQcRun, shouldShowMultimerInspector, authoritativeSummary,
+        multimerArtifacts.summaryUrl, multimerArtifacts.lengthsUrl, multimerArtifacts.candidatesUrl,
+        multimerArtifacts.dimerSummaryUrl, multimerArtifacts.dimerConsensusUrl, multimerArtifacts.dominantDimerConsensusUrl,
+        selectedReferenceFastaUrl, multimerArtifacts.missingReason, selectedJob,
+    ]);
 
     return {
-        multimerLoading, multimerError, multimerReport,
-        expectedPlasmidSize, multimerClassCounts, totalClassifiedReads, alignedReadCount,
+        multimerLoading, multimerError, multimerReport, authSummary,
+        expectedPlasmidSize, multimerClassCounts, totalClassifiedReads, dimerSplitFraction, alignedReadCount,
         consensusStatus, consensusPreview, topMultimerCandidates, hasFastqQcDetails,
         multimerClassLegendItems, multimerHistogramPlotData, multimerHistogramLayout, multimerPlotConfig,
         multimerSummaryDownloadHref, multimerLengthsDownloadHref, multimerCandidatesDownloadHref,

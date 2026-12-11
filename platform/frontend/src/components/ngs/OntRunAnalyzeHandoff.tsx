@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { requestOntBarcodeBasecallHandoff } from '../../lib/api';
+import { requestOntBarcodeBasecallHandoff, type OntRunAutoHandoffState } from '../../lib/api';
 import type { WorkflowKey } from '../../lib/nanoporeWorkflow';
 
 const ONT_ANALYZE_WORKFLOW_OPTIONS: ReadonlyArray<{ value: WorkflowKey; label: string }> = [
@@ -19,6 +19,7 @@ const ONT_ANALYZE_WORKFLOW_OPTIONS: ReadonlyArray<{ value: WorkflowKey; label: s
 
 interface OntRunAnalyzeHandoffProps {
     runId: string;
+    autoHandoff?: OntRunAutoHandoffState | null;
     onAnalyzeExistingData: (values?: Record<string, unknown>) => void;
     onErrorMessage: (message: string) => void;
 }
@@ -36,6 +37,7 @@ function handoffErrorMessage(error: unknown): string {
 
 export default function OntRunAnalyzeHandoff({
     runId,
+    autoHandoff,
     onAnalyzeExistingData,
     onErrorMessage,
 }: OntRunAnalyzeHandoffProps) {
@@ -82,6 +84,22 @@ export default function OntRunAnalyzeHandoff({
             >
                 {analyzeMutation.isPending ? 'Opening…' : 'Analyze run'}
             </button>
+            {autoHandoff?.enabled ? (
+                <span
+                    data-testid="ont-auto-handoff-badge"
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                        autoHandoff.status === 'failed'
+                            ? 'border-[color-mix(in_srgb,var(--error)_45%,transparent)] text-[var(--error)]'
+                            : 'border-[color-mix(in_srgb,var(--accent-primary)_45%,transparent)] text-[var(--accent-primary)]'
+                    }`}
+                >
+                    {autoHandoff.status === 'ready'
+                        ? `Auto-handoff ready (${autoHandoff.mode})`
+                        : autoHandoff.status === 'failed'
+                            ? `Auto-handoff failed: ${autoHandoff.error ?? 'error'}`
+                            : `Auto-handoff armed (${autoHandoff.mode})`}
+                </span>
+            ) : null}
         </div>
     );
 }

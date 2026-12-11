@@ -1,7 +1,7 @@
 {
   "baseline_source_commit": "1d41fb50300a4e574670f6a02a0345e597ac9ed4",
   "baseline_source_tree": "af85061039a5fafdcb828336f09ea6355713d1a9",
-  "content_sha256": "b943276cd6899b724807fb6f9b3b72f03894eb5bac84e91a12cb1d4572d4a0ef",
+  "content_sha256": "4e269f3789265910dde7dde62f2e92c85fe2f07225c80dcf89dba1115c8c3461",
   "entries": [
     {
       "path": "schemas/ngs_molbio/domain-experiment-v2.schema.json",
@@ -52,78 +52,6 @@
       "schema_sha256": "7807803e4010b767ad81ede5638cf37dc12caada2d408daa241169e676bda3ed"
     },
     {
-      "path": "schemas/ngs_molbio/binding-acknowledged-v1.schema.json",
-      "schema_canonical_sha256": "b2f2120cb155cb9d5876800774e8d4bb6adaa811b392206974985384a4dd5ee9",
-      "schema_id": "bms.molbio-ngs.binding-acknowledged.v1",
-      "schema_sha256": "a216f6ec79f8ab3e8daff341a88ebff965e0224aa48edf0076d4ccf4dfb6fa5e"
-    },
-    {
-      "path": "schemas/ngs_molbio/binding-health-published-v1.schema.json",
-      "schema_canonical_sha256": "6e3ddef89377473d37ae0a3321167226cd9228a1bbc61f2ef04e47f1aeb4bff3",
-      "schema_id": "bms.molbio-ngs.binding-health-published.v1",
-      "schema_sha256": "d140d43494065c09d0ff034a7f1ebbb2c261ebfcc83d24d3e4d0ee072fc39132"
-    },
-    {
-      "path": "schemas/ngs_molbio/domain-state-initialized-v1.schema.json",
-      "schema_canonical_sha256": "3da0de0fb1c9457318054c17e05e6741b068f9a0ceaa03b7b85aa5b91f0090dc",
-      "schema_id": "bms.molbio-ngs.domain-state-initialized.v1",
-      "schema_sha256": "3bd27870118da30eef5e8912726bee69196dc6f67ea5aebbedc1296f9f097f8f"
-    },
-    {
-      "path": "schemas/ngs_molbio/domain-state-revision-saved-v1.schema.json",
-      "schema_canonical_sha256": "068c8585c82ec25166a77990d5e9d082a42c0d65305df8f979ac2e3b57e1dc9e",
-      "schema_id": "bms.molbio-ngs.domain-state-revision-saved.v1",
-      "schema_sha256": "092a2da70078853a3471b13287fc6512f4e7e018b9e84517eebe0505796b4faa"
-    },
-    {
-      "path": "schemas/ngs_molbio/evidence-assessed-v1.schema.json",
-      "schema_canonical_sha256": "f1905a34fda3244d5c3cf9fa8f22c4a4dc8724d695f88af15be9870aa248f7ce",
-      "schema_id": "bms.molbio-ngs.evidence-assessed.v1",
-      "schema_sha256": "d086718c714cf769d4c8f3e652c3d5a0750add02b9531001d1cecf260b25b52e"
-    },
-    {
-      "path": "schemas/ngs_molbio/instrument-run-evidence-attached-v1.schema.json",
-      "schema_canonical_sha256": "8ef51e367eea373c20f8dc969f8843059742ea91df65f5cc3594999fcc48e1fd",
-      "schema_id": "bms.molbio-ngs.instrument-run-evidence-attached.v1",
-      "schema_sha256": "9739f2389d89ca935e75e29ae4d98d858d0084cbc319d4d0062805e6ba5d4cbb"
-    },
-    {
-      "path": "schemas/ngs_molbio/member-receipt-published-v1.schema.json",
-      "schema_canonical_sha256": "603cf4aabcf5c8b1840d3f54658a6a92c72fd94b2bc4caaa3bd12655232bd9ff",
-      "schema_id": "bms.molbio-ngs.member-receipt-published.v1",
-      "schema_sha256": "fb672e5967ff5ba5085a26f9b346b61463fd680850a5f53aa0f4be6ff98a263b"
-    },
-    {
-      "path": "schemas/ngs_molbio/reference-archived-v1.schema.json",
-      "schema_canonical_sha256": "8a62ad7e12642c6861df23578d8eaf37032824f3bba309f94b295cea1aed5f3b",
-      "schema_id": "bms.molbio-ngs.reference-archived.v1",
-      "schema_sha256": "5b2a15146282beb4bf4d2545e42c30fea7d24124fcefcf6918311b2e6e5441c7"
-    },
-    {
-      "path": "schemas/ngs_molbio/reference-created-v1.schema.json",
-      "schema_canonical_sha256": "ce7ef072782bc32370336f2a8587a670c703dd365d813bd2fcf45934bbacddb7",
-      "schema_id": "bms.molbio-ngs.reference-created.v1",
-      "schema_sha256": "d0095bb4319e4abcd0c5ff8a9b8ea4f15019476b027f1a9110848a2def6c77f0"
-    },
-    {
-      "path": "schemas/ngs_molbio/reference-revision-saved-v1.schema.json",
-      "schema_canonical_sha256": "06cc53672852911a57469b7afc0ffdfe8749ba0871389f02c003b94ead783f13",
-      "schema_id": "bms.molbio-ngs.reference-revision-saved.v1",
-      "schema_sha256": "1a8f13bfbb3779ab08feb14801ad7a7fbb772989d1d6c6a8346a15b31cc5104d"
-    },
-    {
-      "path": "schemas/ngs_molbio/sample-created-v1.schema.json",
-      "schema_canonical_sha256": "0b95410a74d3209e38602f59b93b96c0ee1c593542bbc242b97b67ed1f51fec5",
-      "schema_id": "bms.molbio-ngs.sample-created.v1",
-      "schema_sha256": "419b18b79d6fd294478a9dbca1469f3605f8652092b1e49598bf9092e6b515e4"
-    },
-    {
-      "path": "schemas/ngs_molbio/sample-revision-saved-v1.schema.json",
-      "schema_canonical_sha256": "739fdaf90dbb397acfbdc9d0bd082f9387d3d0af6f9dbd007f2757ace446268d",
-      "schema_id": "bms.molbio-ngs.sample-revision-saved.v1",
-      "schema_sha256": "9c9d57c3d9442b3b413cf9bcd601cb637370e59cafd1371ffeefac88f55cbd0f"
-    },
-    {
       "path": "schemas/ngs_molbio/ngs-molbio-experiment-v2.schema.json",
       "schema_canonical_sha256": "12737231a09e2c1638ed054d908cb3c7483d8bd909e67f6111fe7848c2428679",
       "schema_id": "bms.ngs-molbio-experiment.v2",
@@ -136,70 +64,10 @@
       "schema_sha256": "02a50037423b5b18e8df4748835575a1ce70363898f9e839cb7653a947141064"
     },
     {
-      "path": "schemas/ngs_molbio/binding-status-v1.schema.json",
-      "schema_canonical_sha256": "9ffa7fa8a2a07c90eab3a94da4302de00fc245d8099c49c4bd1c66cac68de94b",
-      "schema_id": "bms.ngs-molbio.binding-status.v1",
-      "schema_sha256": "cc13a8076ebcb1199f8540d16ef8b88b3eb54397176ef978c078ae3b8a69f6cf"
-    },
-    {
-      "path": "schemas/ngs_molbio/branch-closure-v1.schema.json",
-      "schema_canonical_sha256": "2a1e9850cbc77f8b8825443ff12bde97859a9e69b261de39d236baa975028d93",
-      "schema_id": "bms.ngs-molbio.branch-closure.v1",
-      "schema_sha256": "ece234278e7d91e731d600e2a063512a3624b1450cb2291ef38b2b5de7be3f9e"
-    },
-    {
-      "path": "schemas/ngs_molbio/capability-inventory-v1.schema.json",
-      "schema_canonical_sha256": "0eedb923ef7b56f5c38183ac390f0ccf16c3aa4d8485b418cf08408bc777580b",
-      "schema_id": "bms.ngs-molbio.capability-inventory.v1",
-      "schema_sha256": "dd46d9a7ef8b789f79f2d87db93a5775cba9653a29228eaabbb38aa6bdce8feb"
-    },
-    {
-      "path": "schemas/ngs_molbio/capability-inventory-v2.schema.json",
-      "schema_canonical_sha256": "db93eb8544ccbbc991037ec0b6e4fdf8de1d77e9bc4f250f1027eda3d88d6d72",
-      "schema_id": "bms.ngs-molbio.capability-inventory.v2",
-      "schema_sha256": "227e087b89b2e51dc7e7e734e57c74e1f8367e3346c0f62579eb9a1e471aeab6"
-    },
-    {
-      "path": "schemas/ngs_molbio/connector-acknowledgement-v1.schema.json",
-      "schema_canonical_sha256": "3713d291381651ae2043e59fbb7c903399a026cd28d5361949ec439320990d26",
-      "schema_id": "bms.ngs-molbio.connector-acknowledgement.v1",
-      "schema_sha256": "83afd1ca05ab2c0348cf0912ca2f3590c7e9e3cf47f6530868c628b72b4ba778"
-    },
-    {
-      "path": "schemas/ngs_molbio/connector-command-v1.schema.json",
-      "schema_canonical_sha256": "4ba4e62635e67fe624a7d117917026d8f6b8e0494f9a3c4c6446d53bc6611b2c",
-      "schema_id": "bms.ngs-molbio.connector-command.v1",
-      "schema_sha256": "2c8739925e7f813360ffa32401a6b04277a9f6f531943d9137506825660bb8a0"
-    },
-    {
-      "path": "schemas/ngs_molbio/connector-event-v1.schema.json",
-      "schema_canonical_sha256": "3822d4b6940928723fb4509e7a7f11b0ee3099e38cb29654956ee0b1dcc8ad5b",
-      "schema_id": "bms.ngs-molbio.connector-event.v1",
-      "schema_sha256": "55b5e8b83ea3626570bc0eff513a422e2949679166c62e0bdc8861fc4585924f"
-    },
-    {
       "path": "schemas/ngs_molbio/dataset-kind-registry-v1.schema.json",
       "schema_canonical_sha256": "efc3878d1af21e47187d6cfd361deb7b0e91cbddb9107583edbd14248bcb186d",
       "schema_id": "bms.ngs-molbio.dataset-kind-registry.v1",
       "schema_sha256": "717dabbf5c49f2e94fb4a5c332e22752285ec8ce59e4ab05805a116ad4fcfdbd"
-    },
-    {
-      "path": "schemas/ngs_molbio/deep-link-v1.schema.json",
-      "schema_canonical_sha256": "9f3d322142f21ce7dbebf2a805bfa15be631215f526aed3e1232fe37c7f16880",
-      "schema_id": "bms.ngs-molbio.deep-link.v1",
-      "schema_sha256": "939c757648d4522803f4ff17eaf5577b26717a97a6a98bcd852e45d1eb71fa2a"
-    },
-    {
-      "path": "schemas/ngs_molbio/event-registry-v1.schema.json",
-      "schema_canonical_sha256": "67173b9668d75a800341782bee3e262315073ece23405e0365ed22ff4aa0e835",
-      "schema_id": "bms.ngs-molbio.event-registry.v1",
-      "schema_sha256": "0b935960286dc59f09220ca81c1226703fbbda7129e123a52d5afab9de6f1dd5"
-    },
-    {
-      "path": "schemas/ngs_molbio/global-binding-receipt-v1.schema.json",
-      "schema_canonical_sha256": "546b4da7166453dba83d72171bf0bab254428e61ae07a0dce596946e90af6311",
-      "schema_id": "bms.ngs-molbio.global-binding-receipt.v1",
-      "schema_sha256": "ebd2c7a4909855c3255371f43283cf8d02dadc038dbda62ca12d5bd163200653"
     },
     {
       "path": "schemas/ngs_molbio/ngs-molbio-group-member-v1.schema.json",
@@ -214,40 +82,10 @@
       "schema_sha256": "112f8b10c3d5e925cbc234474b24b52c8de5a6f465751ed4b852ffdb5f0c772d"
     },
     {
-      "path": "schemas/ngs_molbio/phase-n0-verification-receipt-v1.schema.json",
-      "schema_canonical_sha256": "3274cfbee3837ae90cca6e23d84cd7c3a3ecbc531e1cf8a5e312ba01282e3b80",
-      "schema_id": "bms.ngs-molbio.phase-n0-verification-receipt.v1",
-      "schema_sha256": "ccae026b6d9eddac36dafbca12815b66eec74daf1e9aa4091708d9e3c9976439"
-    },
-    {
-      "path": "schemas/ngs_molbio/schema-registry-v1.schema.json",
-      "schema_canonical_sha256": "2730624373d3985bd2691eab34ac778cf3dd77f45e4b75e57bff8aeff1a14f76",
-      "schema_id": "bms.ngs-molbio.schema-registry.v1",
-      "schema_sha256": "409fc91bcf701d1d721a744ade316228fe6428e66bf306286d5d504740b938e7"
-    },
-    {
-      "path": "schemas/ngs_molbio/schema-registry-v2.schema.json",
-      "schema_canonical_sha256": "a3a6f6f5424d4379bc1acece62bc48c5dc16a7a7eb4d97597ddb0a9eff2c7295",
-      "schema_id": "bms.ngs-molbio.schema-registry.v2",
-      "schema_sha256": "6b3582de58b1d1b027817198c09f2a363ce37102d327be1cd569e424963b303e"
-    },
-    {
-      "path": "schemas/ngs_molbio/source-pin-v1.schema.json",
-      "schema_canonical_sha256": "2f4058e1e229286cadee7cf06de3192d9321505adf46b040008c752540198966",
-      "schema_id": "bms.ngs-molbio.source-pin.v1",
-      "schema_sha256": "e6bdc976195c14318328072bb031fd7476a125417695c5d88ca12a0a3e1eb054"
-    },
-    {
       "path": "platform/api/config/ont_signal_workbench/squigulator_ideal_comparison_schema_v1.json",
       "schema_canonical_sha256": "9fcdbd085d16e578461ae16c25a962694d696c6d178c26afc9d50d6d0e0c6a5d",
       "schema_id": "bms.ont-squigulator-ideal-comparison.v1",
       "schema_sha256": "1cb581e807162434fb6b2ce267ce4d58627849dba15f19c44c1b6ab5a1f3a313"
-    },
-    {
-      "path": "schemas/ngs_molbio/opaque-keyset-page-v1.schema.json",
-      "schema_canonical_sha256": "f9b52a9caac3dc9c28e0e90e430b10755917de27cb86232960b51fac169da955",
-      "schema_id": "bms.opaque-keyset-page.v1",
-      "schema_sha256": "6a94a39dd8df6365807cf184e4cb84da4b55dcc51b1ceed8d61ca9b826bc4e09"
     },
     {
       "path": "schemas/ngs_molbio/molbio-assembly-gibson-v1.schema.json",
@@ -286,12 +124,6 @@
       "schema_sha256": "63209d51387067d3417949fb2517e0f6269c979aa5185246d435c274bb16726e"
     },
     {
-      "path": "schemas/ngs_molbio/molbio-restriction_digest-v1.schema.json",
-      "schema_canonical_sha256": "e635cb513d08639dfc3238331074d2686d76ccdfc5dced7955d6370163a6099c",
-      "schema_id": "bms.operation-parameters.molbio.restriction_digest.v1",
-      "schema_sha256": "e797b571d5008e72f0f0833a8ba617a0876b48ef571e7ff636c3496e8217ba29"
-    },
-    {
       "path": "schemas/ngs_molbio/molbio-restriction_digest-v2.schema.json",
       "schema_canonical_sha256": "a871facc69b56a02f60325d8b2037c5f0273371b1ee80d27d4253b381412aa8b",
       "schema_id": "bms.operation-parameters.molbio.restriction_digest.v2",
@@ -326,18 +158,6 @@
       "schema_canonical_sha256": "855d79747ec2fde365561d23e0959ee7630ac005872355b5bfd947ed22260787",
       "schema_id": "bms.operation-parameters.molbio.sequence.rna_structure_analysis.v1",
       "schema_sha256": "7dff9d94b0266d0d0532377aee52b4c78c4e0464616e44a71c8b393f2d7c7dd4"
-    },
-    {
-      "path": "schemas/ngs_molbio/payload-ownership-audit-v1.schema.json",
-      "schema_canonical_sha256": "db41f6a5f802f2e65d0800d4b48d74d2437cb786468b682285787ad68167f308",
-      "schema_id": "bms.payload-ownership-audit.v1",
-      "schema_sha256": "33a2453cc73e3c6c23e129a1dee255eaa04b93e09cd13aace8650cc1347ceb28"
-    },
-    {
-      "path": "schemas/ngs_molbio/payload-ownership-manifest-v1.schema.json",
-      "schema_canonical_sha256": "d0e15640145ca5491c072890b54e51493a02f80bcd6f698f53f045413c267298",
-      "schema_id": "bms.payload-ownership-manifest.v1",
-      "schema_sha256": "117fc287debea258562e3c493b4059df1bb90f642a07f517caf206c374650875"
     },
     {
       "path": "schemas/ngs_molbio/protein-comparison-group-v1.schema.json",
@@ -398,12 +218,6 @@
       "schema_canonical_sha256": "dc3fcd515344ea02eff1bb92230e8b0775cf63a0a650c69891c56623d2ff6576",
       "schema_id": "bms.protein-target.v3",
       "schema_sha256": "a3eddcfa89d1c4d30b0dd65c95a8bb76be066d292649aafaa9be9f02e72f6a41"
-    },
-    {
-      "path": "schemas/ngs_molbio/constraint-payload-registry-v1.schema.json",
-      "schema_canonical_sha256": "27577f88d9b268da055916507b7fe0222e37d7d0bad8ea2aa490c6f3258687fb",
-      "schema_id": "bms.protein.constraint-payload-registry.v1",
-      "schema_sha256": "6914bef532b7989d644db90d3f91d2a9c6c150f24f8ee60bb7c009edabbe8e06"
     },
     {
       "path": "schemas/ngs_molbio/scientific-criterion-artifact-presence-v1.schema.json",
@@ -484,16 +298,10 @@
       "schema_sha256": "89724f1e39dbd09c42f8686ae866d0bda058cdda9c1cc0b43185b6ee00daee78"
     },
     {
-      "path": "schemas/ngs_molbio/molbio-golden-gate-workflow-request-v1.schema.json",
-      "schema_id": "bms.golden-gate-workflow-request.v1",
-      "schema_sha256": "3433de9206f6568a2d25620c4d3153af797ca22710b2913ae35e790360a5072e",
-      "schema_canonical_sha256": "2f470df0bd2b2eddb4a8d6fb43f7f735790d392bb17fca63ac41da934130dc89"
-    },
-    {
       "path": "schemas/ngs_molbio/molbio-golden-gate-workflow-save-v1.schema.json",
+      "schema_canonical_sha256": "530a78422096e0b1cc88a3a1e087968862461923c04587ad323eb26e2a7a05aa",
       "schema_id": "bms.golden-gate-workflow-save.v1",
-      "schema_sha256": "a7a0cf27345626b584368b2f4bed0a9ec2411d616ad2b14c97eb465711311bf5",
-      "schema_canonical_sha256": "530a78422096e0b1cc88a3a1e087968862461923c04587ad323eb26e2a7a05aa"
+      "schema_sha256": "a7a0cf27345626b584368b2f4bed0a9ec2411d616ad2b14c97eb465711311bf5"
     }
   ],
   "schema": "bms.ngs-molbio.schema-registry.v2",

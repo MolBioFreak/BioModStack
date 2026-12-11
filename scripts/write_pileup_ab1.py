@@ -70,7 +70,34 @@ def shares(rows: list[dict[str, str]]) -> list[dict[str, float]]:
     return out
 
 
-def build_traces(consensus: str, share_rows: list[dict[str, float]], scale: int = 1000):
+SINGLE_READ_ERROR_PRIOR = 0.04  # ~Q14 single-read nanopore accuracy floor
+
+
+def consensus_phred(base: str, share: dict[str, float], depth: int | None = None) -> int:
+    """Depth-aware consensus Phred quality combining discordance and finite-depth uncertainty."""
+    if base not in BASES:
+        return 0
+    if depth is not None and depth <= 0:
+        return 0
+    agreement = max(0.0, min(1.0, share.get(base, 0.0)))
+    discord_error = 1.0 - agreement
+    if depth is None:
+        p_err = max(discord_error, 1e-6)
+    else:
+        supporting = max(0, int(round(agreement * depth)))
+        if supporting <= 0:
+            return 0
+        depth_error = SINGLE_READ_ERROR_PRIOR ** supporting
+        p_err = max(discord_error, depth_error, 1e-6)
+    return max(0, min(60, int(round(-10.0 * math.log10(min(1.0, p_err))))))
+
+
+def build_traces(
+    consensus: str,
+    share_rows: list[dict[str, float]],
+    scale: int = 1000,
+    depths: list[int] | None = None,
+):
     count = len(consensus)
     spacing = max(1, min(10, MAX_TRACE_POINTS // count))
     half = spacing // 2
@@ -91,10 +118,10 @@ def build_traces(consensus: str, share_rows: list[dict[str, float]], scale: int 
                 if 0 <= position < points:
                     channels[base][position] += height * weight
     traces = {base: [min(32767, int(round(value))) for value in values] for base, values in channels.items()}
-    quality = bytes(
-        min(60, int(round(-10 * math.log10(max(1 - share[base], 1e-6))))) if base in BASES else 0
-        for base, share in zip(consensus, share_rows)
-    )
+    if depths is None:
+        quality = bytes(consensus_phred(base, share, None) for base, share in zip(consensus, share_rows))
+    else:
+        quality = bytes(consensus_phred(base, share, depth) for base, share, depth in zip(consensus, share_rows, depths))
     return peaks, traces, quality, spacing
 
 
@@ -193,7 +220,8 @@ def main(argv=None) -> int:
         if len(rows) != len(consensus):
             print("recounted table does not cover the consensus", file=sys.stderr)
             return 2
-    peaks, traces, quality, spacing = build_traces(consensus, shares(rows))
+    depths = [int(row["depth"]) for row in rows]
+    peaks, traces, quality, spacing = build_traces(consensus, shares(rows), depths=depths)
     write_ab1(args.out, consensus, peaks, traces, quality, args.sample)
     print(f"Wrote {args.out}: {len(consensus)} bases, {spacing} points per base, counts from the {source}")
     return 0

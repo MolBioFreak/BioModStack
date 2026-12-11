@@ -59,15 +59,16 @@ export function useIgvNavigation({
         }
     }, [igvBrowserRef, igvLoadTokenRef, selectedAlignmentSessionIdRef]);
 
-    const navigateToVerifiedLocus = useCallback((position_1based: number, end_1based: number | undefined, source: string) => {
+    const navigateToVerifiedLocus = useCallback((position_1based: number, end_1based: number | undefined, source: string, targetContig?: string) => {
         if (!selectedAlignmentSession?.ready || !selectedAlignmentSession.reference.contig) {
             setIgvError(`Cannot navigate ${source}: the selected alignment session has no authoritative reference contig.`);
             return;
         }
+        const contig = targetContig || selectedAlignmentSession.reference.contig;
         const locus = resolveBoundSessionLocus(
             selectedAlignmentSession.session_id,
             selectedAlignmentSession.session_id,
-            selectedAlignmentSession.reference.contig,
+            contig,
             position_1based,
             end_1based ?? position_1based,
         );
@@ -98,33 +99,39 @@ export function useIgvNavigation({
     }, [igvBrowserRef, igvLoadTokenRef, igvModalOpen, openIgvModal, searchOwnedIgvNavigation, selectedAlignmentSession, selectedAlignmentSessionIdRef, setIgvError]);
 
     const navigateFromSignalWorkbench = useCallback((contig: string, start_1based: number, end_1based: number, source: string) => {
-        if (!selectedAlignmentSession?.reference?.contig || contig !== selectedAlignmentSession.reference.contig) {
+        const reference = selectedAlignmentSession?.reference;
+        const allowed = reference && (
+            contig === reference.contig
+            || Boolean(reference.contigs?.some((entry) => entry.contig === contig))
+        );
+        if (!allowed) {
             setIgvError(`Cannot navigate ${source}: locus contig is not bound to the selected alignment session.`);
             return;
         }
-        navigateToVerifiedLocus(start_1based, end_1based, source);
-    }, [navigateToVerifiedLocus, selectedAlignmentSession?.reference?.contig, setIgvError]);
+        navigateToVerifiedLocus(start_1based, end_1based, source, contig);
+    }, [navigateToVerifiedLocus, selectedAlignmentSession?.reference, setIgvError]);
 
     const navigateToLocalIgvRange = useCallback((value: string, source: string) => {
-        const referenceContig = selectedAlignmentSession?.reference?.contig;
-        const referenceLength = selectedAlignmentSession?.reference?.length_bp;
+        const reference = selectedAlignmentSession?.reference;
+        const referenceContig = reference?.contig;
+        const referenceLength = reference?.length_bp;
         if (!referenceContig || typeof referenceLength !== 'number') {
             setIgvRangeError(`Cannot navigate ${source}: authoritative reference bounds are unavailable.`);
             return;
         }
-        const locus = parseLocalIgvRange(value, referenceContig, referenceLength);
+        const locus = parseLocalIgvRange(value, referenceContig, referenceLength, reference.contigs);
         if (!locus) {
             setIgvRangeError(`Range must use ${referenceContig}:start-end within 1-${referenceLength}.`);
             return;
         }
-        const coordinates = /:([0-9]+)-([0-9]+)$/.exec(locus);
+        const coordinates = /^([^:\s]+):([0-9]+)-([0-9]+)$/.exec(locus);
         if (!coordinates) {
             setIgvRangeError('Range is malformed.');
             return;
         }
         setIgvRangeInput(locus);
         setIgvRangeError(null);
-        navigateToVerifiedLocus(Number(coordinates[1]), Number(coordinates[2]), source);
+        navigateToVerifiedLocus(Number(coordinates[2]), Number(coordinates[3]), source, coordinates[1]);
     }, [navigateToVerifiedLocus, selectedAlignmentSession]);
 
     const focusReadableIgvRange = useCallback(() => {
@@ -133,13 +140,15 @@ export function useIgvNavigation({
             setIgvRangeError('Cannot focus reference bases: authoritative reference bounds are unavailable.');
             return;
         }
-        const currentStart = igvCurrentLocus?.contig === reference.contig ? igvCurrentLocus.start : 1;
-        const currentEnd = igvCurrentLocus?.contig === reference.contig ? igvCurrentLocus.end : Math.min(reference.length_bp, 100);
+        const activeContigEntry = (igvCurrentLocus && reference.contigs?.find((entry) => entry.contig === igvCurrentLocus.contig))
+            || { contig: reference.contig, length_bp: reference.length_bp };
+        const currentStart = igvCurrentLocus?.contig === activeContigEntry.contig ? igvCurrentLocus.start : 1;
+        const currentEnd = igvCurrentLocus?.contig === activeContigEntry.contig ? igvCurrentLocus.end : Math.min(activeContigEntry.length_bp, 100);
         const center = Math.floor((currentStart + currentEnd) / 2);
         let start = Math.max(1, center - 49);
-        const end = Math.min(reference.length_bp, start + 99);
+        const end = Math.min(activeContigEntry.length_bp, start + 99);
         start = Math.max(1, end - 99);
-        navigateToLocalIgvRange(`${reference.contig}:${start}-${end}`, 'Read bases');
+        navigateToLocalIgvRange(`${activeContigEntry.contig}:${start}-${end}`, 'Read bases');
     }, [igvCurrentLocus, navigateToLocalIgvRange, selectedAlignmentSession]);
 
     return {

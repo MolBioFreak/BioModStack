@@ -1,5 +1,5 @@
 {
-  "schema": "bms.tool-recipe.v1",
+  "schema": "bms.tool-recipe.v2",
   "id": "epi2me-transcriptomes",
   "name": "EPI2ME Transcriptomes runtime (wf-transcriptomes v2.0.3)",
   "label": "starting-point",
@@ -30,6 +30,23 @@
           "--lock",
           "config/ngs/epi2me/wf_transcriptomes.lock.json",
           "--check-installed"
+        ],
+        "update_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_transcriptomes.lock.json",
+          "--replace"
+        ],
+        "uninstall_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_transcriptomes.lock.json",
+          "--uninstall"
+        ],
+        "owned_dirs": [
+          "ngs/epi2me/wf-transcriptomes/v2.0.3"
         ]
       },
       "sources": [
@@ -39,6 +56,18 @@
         "docker://ontresearch/wf-transcriptomes-sqanti:sha5bd775836492699e2537ebf846098eb117191d87",
         "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
         "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"
+      ],
+      "smoke": [
+        {
+          "name": "epi2me-transcriptomes-runtime-smoke",
+          "argv": [
+            "python3",
+            "scripts/provision_epi2me_runtime.py",
+            "--lock",
+            "config/ngs/epi2me/wf_transcriptomes.lock.json",
+            "--smoke"
+          ]
+        }
       ]
     }
   ]

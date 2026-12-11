@@ -10,7 +10,10 @@ import {
     buildLocalIgvConfig,
     createGenerationBoundResourceWithTimeout,
     createIgvGenerationMount,
+    alignmentTrackAutoLoadDisposition,
     hideClippedIgvRulerLabels,
+    IGV_LOCUS_TRACK_ID,
+    IGV_LOCUS_TRACK_NAME,
     locusMatchesAlignmentSlice,
     ownsIgvLoadTerminalState,
     parseLocalIgvRange,
@@ -156,13 +159,19 @@ export function useIgvBrowserInit(
                 const referenceContig = selectedAlignmentSessionRef.current?.reference?.contig
                     || requestedLocus?.split(':', 1)[0]
                     || 'custom_reference';
+                const nativeTracks = (nativeIgv?.tracks || []).filter((track) => {
+                    if (track.type !== 'alignment') return true;
+                    const sizeBytes = (track as { size_bytes?: number | null }).size_bytes;
+                    if (typeof sizeBytes !== 'number' || !Number.isFinite(sizeBytes)) return true;
+                    return alignmentTrackAutoLoadDisposition(sizeBytes).autoLoad;
+                }).map((track) => ({ ...track, withCredentials: true }));
                 const localIgvConfig = buildLocalIgvConfig({
                     referenceId: referenceContig,
                     referenceName: referenceContig,
                     fastaUrl: igvFastaUrl,
                     faiUrl: activeIgvFaiUrl,
                     initialLocus: requestedLocus,
-                    auxiliaryTracks: nativeIgv?.tracks.map((track) => ({ ...track, withCredentials: true })) || [],
+                    auxiliaryTracks: nativeTracks,
                 });
                 igvBrowser = await createGenerationBoundResourceWithTimeout({
                     create: () => igvAny.createBrowser(igvMount, localIgvConfig),
@@ -202,7 +211,11 @@ export function useIgvBrowserInit(
                             setIgvAutoLoadAttempted(false);
                             if (typeof igvBrowser.findTracks === 'function' && typeof igvBrowser.removeTrack === 'function') {
                                 const staleTracks = igvBrowser.findTracks((track: UntypedApiValue) => (
-                                    track?.type === 'alignment' && track?.name === 'Bounded full-source locus slice'
+                                    track?.type === 'alignment' && (
+                                        track?.id === IGV_LOCUS_TRACK_ID
+                                        || track?.name === IGV_LOCUS_TRACK_NAME
+                                        || track?.name === 'Bounded full-source locus slice'
+                                    )
                                 ));
                                 for (const track of staleTracks) igvBrowser.removeTrack(track);
                             }
@@ -217,13 +230,19 @@ export function useIgvBrowserInit(
                     const trackClickHandler = (_track: unknown, popoverData: unknown) => {
                         if (!isCurrentLoad() || cancelled || igvBrowserRef.current !== igvBrowser) return;
                         const readId = resolveIgvClickedReadId(popoverData);
+                        if (!readId) return;
                         if (barcodeSignalJobId) {
-                            setClickedBarcodeRead(readId || '');
+                            setClickedBarcodeRead(readId);
                             return;
                         }
                         const activeJob = selectedJobRef.current;
                         const activeSession = selectedAlignmentSessionRef.current;
-                        if (!readId || !activeJob || !activeSession?.ready) return;
+                        if (!activeJob) return;
+                        if (!activeSession?.ready) {
+                            // Native IGV path without a governed alignment session: still capture clicked read ID.
+                            setClickedBarcodeRead(readId);
+                            return;
+                        }
                         const requestToken = readClickGuard.begin();
                         const locus = igvCurrentLocusRef.current;
                         void fetchAlignmentRead(activeJob.id, activeSession.session_id, readId, {

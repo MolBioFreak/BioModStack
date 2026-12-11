@@ -23,6 +23,7 @@ import {
     type OntSignalViewJob,
 } from '../../../lib/api';
 import {
+    alignmentReadIgvLocus,
     fetchAlignmentRead,
     fetchAlignmentReads,
     type AlignmentRead,
@@ -432,6 +433,11 @@ export function useWorkbenchActions(params: UseWorkbenchActionsParams) {
     };
 
     const locateRead = () => {
+        const locus = selectedRead ? alignmentReadIgvLocus(selectedRead) : null;
+        if (locus) {
+            onNavigateIgv(locus.contig, locus.start, locus.end, 'selected raw-signal read');
+            return;
+        }
         if (!selectedRead?.contig || !selectedRead.start_1based) {
             setError('The selected read has no governed mapped locus.');
             return;

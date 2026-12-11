@@ -63,7 +63,7 @@ function comparisonPointSize(value: number): OntSignalComparisonPointSize {
 
 function comparisonParams(value: OntSignalRenderParams): OntSignalComparisonRenderParams {
     return {
-        scale: value.scale === 'scaledpA' ? 'none' : value.scale,
+        scale: value.scale,
         point_size: comparisonPointSize(value.point_size),
         fixed_width: value.fixed_width,
         base_width: value.base_width,
@@ -92,7 +92,7 @@ export function OntSignalIdealComparison({
     renderParams, onViewerSessionChange,
 }: OntSignalIdealComparisonProps) {
     const [profileId, setProfileId] = useState<OntSignalComparisonProfileId>('dna-r10-min');
-    const [seed, setSeed] = useState(7);
+    const [seed, setSeed] = useState(1);
     const [preview, setPreview] = useState<OntSignalComparisonPreview | null>(null);
     const [job, setJob] = useState<OntSignalComparisonJob | null>(null);
     const [artifactUrl, setArtifactUrl] = useState<string | null>(null);
@@ -344,6 +344,10 @@ export function OntSignalIdealComparison({
         finally { if (generation === generationRef.current) setBusy(false); }
     };
 
+    const metrics = job?.comparison_metrics ?? job?.output_manifest?.comparison_metrics ?? null;
+    const formatMetric = (value: number | null | undefined, digits = 3, unit = '') =>
+        typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(digits)}${unit}` : '—';
+
     return <section data-testid="ont-ideal-comparison" className="space-y-3 rounded border border-[var(--border-primary)] p-3 text-xs">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h3 className="text-sm font-semibold">Ideal comparison</h3>
@@ -368,6 +372,16 @@ export function OntSignalIdealComparison({
             {!TERMINAL.has(job.state) && <button type="button" disabled={busy} onClick={() => void applyLifecycle(cancelOntSignalIdealComparison(job.comparison_job_id))} className="rounded border border-[var(--border-primary)] px-2 py-1">Cancel comparison</button>}
             {(job.state === 'failed' || job.state === 'cancelled') && job.attempt_number < 3 && <button type="button" disabled={busy} onClick={() => void applyLifecycle(createFreshOntSignalIdealComparisonAttempt(job.comparison_job_id))} className="rounded border border-[var(--border-primary)] px-2 py-1">Create fresh attempt</button>}
         </div>}
+        {metrics && (
+            <div data-testid="ont-comparison-metrics" className="flex flex-wrap gap-x-4 gap-y-1 rounded border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
+                <span>Aligned events <strong className="font-mono text-[var(--text-primary)]">{metrics.aligned_events.toLocaleString()}</strong></span>
+                <span>Pearson r <strong className="font-mono text-[var(--text-primary)]">{formatMetric(metrics.pearson_r)}</strong></span>
+                <span>Spearman ρ <strong className="font-mono text-[var(--text-primary)]">{formatMetric(metrics.spearman_r)}</strong></span>
+                <span>RMSE <strong className="font-mono text-[var(--text-primary)]">{formatMetric(metrics.rmse_pa, 2, ' pA')}</strong></span>
+                <span>MAD <strong className="font-mono text-[var(--text-primary)]">{formatMetric(metrics.mad_pa, 2, ' pA')}</strong></span>
+                <span>Mean offset <strong className="font-mono text-[var(--text-primary)]">{formatMetric(metrics.mean_offset_pa, 2, ' pA')}</strong></span>
+            </div>
+        )}
         {artifactUrl ? <div
             ref={comparisonFullscreenRef}
             data-comparison-fullscreen-owner

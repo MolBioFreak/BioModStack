@@ -7,6 +7,7 @@ import OntRunSetupDestinationSection from './OntRunSetupDestinationSection';
 import OntRunSetupKitBarcodingSection from './OntRunSetupKitBarcodingSection';
 import OntRunSetupOutputSection from './OntRunSetupOutputSection';
 import {
+    ONT_SETUP_BOUNDS,
     SUBDIR_REGEX,
     buildCriteriaFromForm,
     countNonEmpty,
@@ -19,6 +20,7 @@ import {
     parseBarcodeSamples,
     type AdaptiveMode,
     type KitCategory,
+    type MolbioRefSelection,
     type OntRunSetupWizardProps,
     type RefValidationState,
     type RunUntilFormDraft,
@@ -72,11 +74,10 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardComponentProps
     const [basecallMinReadLength, setBasecallMinReadLength] = useState('');
     const [basecallMinBases, setBasecallMinBases] = useState('');
     const [basecallMaxBases, setBasecallMaxBases] = useState('');
-    const [readSplittingMode, setReadSplittingMode] = useState<TriStateMode>('default');
-    const [readSplittingMinScore, setReadSplittingMinScore] = useState('');
     const [estimatePolyA, setEstimatePolyA] = useState(false);
 
     const [alignReference, setAlignReference] = useState<File | null>(null);
+    const [alignMolbioRef, setAlignMolbioRef] = useState<MolbioRefSelection | null>(null);
     const [alignBed, setAlignBed] = useState<File | null>(null);
     const [alignUploaded, setAlignUploaded] = useState<UploadedRefBundle | null>(null);
     const [alignValidation, setAlignValidation] = useState<RefValidationState>(INITIAL_VALIDATION);
@@ -84,9 +85,12 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardComponentProps
 
     const [adaptiveMode, setAdaptiveMode] = useState<AdaptiveMode>('');
     const [adaptiveReference, setAdaptiveReference] = useState<File | null>(null);
+    const [adaptiveMolbioRef, setAdaptiveMolbioRef] = useState<MolbioRefSelection | null>(null);
     const [adaptiveBed, setAdaptiveBed] = useState<File | null>(null);
     const [adaptiveUploaded, setAdaptiveUploaded] = useState<UploadedRefBundle | null>(null);
     const [adaptiveValidation, setAdaptiveValidation] = useState<RefValidationState>(INITIAL_VALIDATION);
+    const [autoHandoffEnabled, setAutoHandoffEnabled] = useState(false);
+    const [autoHandoffMode, setAutoHandoffMode] = useState<'plasmid_qc' | 'barcode_basecall'>('plasmid_qc');
     const [adaptiveFirstChannel, setAdaptiveFirstChannel] = useState('');
     const [adaptiveLastChannel, setAdaptiveLastChannel] = useState('');
     const [skipRejectedReads, setSkipRejectedReads] = useState(false);
@@ -110,7 +114,7 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardComponentProps
     const [outputFastqCompress, setOutputFastqCompress] = useState(true);
     const [outputBam, setOutputBam] = useState(false);
     const [outputBamPrimaryOnly, setOutputBamPrimaryOnly] = useState(false);
-    const [splitFilesByBarcode, setSplitFilesByBarcode] = useState(false);
+    const [splitFilesByBarcode, setSplitFilesByBarcode] = useState(true);
     const [splitPod5ByBarcode, setSplitPod5ByBarcode] = useState(false);
     const [pod5ReadsPerFile, setPod5ReadsPerFile] = useState('');
     const [pod5BasesPerBatch, setPod5BasesPerBatch] = useState('');
@@ -178,10 +182,10 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardComponentProps
     const activeModifications = basecallModifications.filter((id) =>
         activeBasecalling?.modified_bases.some((item) => item.id === id),
     );
-    const minQscoreError = basecallMinQscore !== '' && !(Number(basecallMinQscore) >= 0 && Number(basecallMinQscore) <= 30)
-        ? 'Minimum read Q-score must be from 0 to 30.' : '';
-    const minDuplexQscoreError = basecallDuplex && basecallMinDuplexQscore !== '' && !(Number(basecallMinDuplexQscore) >= 0 && Number(basecallMinDuplexQscore) <= 30)
-        ? 'Minimum duplex Q-score must be from 0 to 30.' : '';
+    const minQscoreError = basecallMinQscore !== '' && !(Number(basecallMinQscore) >= ONT_SETUP_BOUNDS.minQscoreMin && Number(basecallMinQscore) <= ONT_SETUP_BOUNDS.minQscoreMax)
+        ? `Minimum read Q-score must be from ${ONT_SETUP_BOUNDS.minQscoreMin} to ${ONT_SETUP_BOUNDS.minQscoreMax}.` : '';
+    const minDuplexQscoreError = basecallDuplex && basecallMinDuplexQscore !== '' && !(Number(basecallMinDuplexQscore) >= ONT_SETUP_BOUNDS.minDuplexQscoreMin && Number(basecallMinDuplexQscore) <= ONT_SETUP_BOUNDS.minDuplexQscoreMax)
+        ? `Minimum duplex Q-score must be from ${ONT_SETUP_BOUNDS.minDuplexQscoreMin} to ${ONT_SETUP_BOUNDS.minDuplexQscoreMax}.` : '';
     const subdirError = outputSubdirectory.trim() !== '' && !SUBDIR_REGEX.test(outputSubdirectory.trim())
         ? 'Output subdirectory may only use letters, numbers, ".", "_", or "-" (max 120 chars).' : '';
 
@@ -198,25 +202,39 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardComponentProps
 
     const activeAdaptiveMode = activeBasecalling && (adaptiveMode !== 'barcode_balance' || barcodingKit) ? adaptiveMode : '';
     const adaptiveNeedsReference = activeAdaptiveMode === 'enrich' || activeAdaptiveMode === 'deplete';
-    const adaptiveError = adaptiveNeedsReference && !adaptiveReference ? 'Adaptive sampling needs a reference FASTA.' : '';
+    const adaptiveError = adaptiveNeedsReference && !adaptiveReference && !adaptiveMolbioRef ? 'Adaptive sampling needs a reference FASTA or MolBio sequence.' : '';
     const adaptiveSummary = activeAdaptiveMode
         ? ` Adaptive sampling: ${activeAdaptiveMode === 'barcode_balance' ? 'balance barcodes' : activeAdaptiveMode}.` : '';
     const basecallingSummary = activeBasecalling
         ? ` Basecalling ${activeBasecalling.quality.toUpperCase()}${activeModifications.length ? `, calling ${activeModifications.join(', ')}` : ''}, minimum Q${basecallMinQscore !== '' ? basecallMinQscore : activeBasecalling.default_min_qscore ?? '?'}.`
         : !basecallingEnabled ? ' Live basecalling: off.' : '';
 
-    const handleValidateFiles = async (kind: 'alignment' | 'adaptive', refFile: File | null, bedFile: File | null) => {
-        if (!refFile) return;
+    const handleValidateFiles = async (
+        kind: 'alignment' | 'adaptive',
+        refFile: File | null,
+        molbioRef: MolbioRefSelection | null,
+        bedFile: File | null,
+    ) => {
+        if (!refFile && !molbioRef) return;
         const setState = kind === 'alignment' ? setAlignValidation : setAdaptiveValidation;
         const setUploaded = kind === 'alignment' ? setAlignUploaded : setAdaptiveUploaded;
         setState({ loading: true, result: null, error: null });
         try {
             const directory = `inputs/ont-${kind === 'alignment' ? 'alignment' : 'adaptive-sampling'}/${crypto.randomUUID()}`;
-            const refPath = (await uploadFile(directory, refFile)).data.path;
             const bedPath = bedFile ? (await uploadFile(directory, bedFile)).data.path : undefined;
-            setUploaded({ refFile, refPath, bedFile, bedPath });
-            const res = (await validateOntReference({ reference_path: refPath, ...(bedPath ? { bed_path: bedPath } : {}) })).data;
-            setState({ loading: false, result: res, error: null });
+            if (molbioRef) {
+                const res = (await validateOntReference({
+                    reference_molbio_sequence_id: molbioRef.id,
+                    ...(molbioRef.revision_id ? { reference_molbio_revision_id: molbioRef.revision_id } : {}),
+                    ...(bedPath ? { bed_path: bedPath } : {}),
+                })).data;
+                setState({ loading: false, result: res, error: null });
+            } else if (refFile) {
+                const refPath = (await uploadFile(directory, refFile)).data.path;
+                setUploaded({ refFile, refPath, bedFile, bedPath });
+                const res = (await validateOntReference({ reference_path: refPath, ...(bedPath ? { bed_path: bedPath } : {}) })).data;
+                setState({ loading: false, result: res, error: null });
+            }
         } catch (err) {
             setState({ loading: false, result: null, error: errorDetail(err, 'Reference validation failed.') });
         }
@@ -232,7 +250,7 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardComponentProps
     ]);
     const outputOverrideCount = countNonEmpty([
         !outputPod5, !outputFastq, outputFastq && !outputFastqCompress, outputBam, outputBam && outputBamPrimaryOnly,
-        splitFilesByBarcode, splitPod5ByBarcode, pod5ReadsPerFile, pod5BasesPerBatch, pod5BatchDuration,
+        !splitFilesByBarcode, splitPod5ByBarcode, pod5ReadsPerFile, pod5BasesPerBatch, pod5BatchDuration,
         fastqReadsPerFile, fastqBasesPerBatch, fastqBatchDuration, bamReadsPerFile, bamBasesPerBatch,
         bamBatchDuration, generateBulkFile, outputSubdirectory,
     ]);
@@ -245,16 +263,17 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardComponentProps
         poolOutput, barcodingKit, expansionHasBarcoding, barcodeSamples, barcodeSampleError, trimBarcodes,
         barcodesBothEnds, ignoreUnspecifiedBarcodes, basecallingEnabled, activeBasecalling, activeModifications,
         basecallMinQscore, minQscoreError, basecallModelVersion, basecallDuplex, basecallMinDuplexQscore,
-        minDuplexQscoreError, basecallMinReadLength, basecallMinBases, basecallMaxBases, readSplittingMode,
-        readSplittingMinScore, estimatePolyA, activeAdaptiveMode, adaptiveNeedsReference, adaptiveReference,
+        minDuplexQscoreError, basecallMinReadLength, basecallMinBases, basecallMaxBases,
+        estimatePolyA, activeAdaptiveMode, adaptiveNeedsReference, adaptiveReference, adaptiveMolbioRef,
         adaptiveBed, adaptiveUploaded, adaptiveError, adaptiveFirstChannel, adaptiveLastChannel, skipRejectedReads,
-        balanceBarcodesText, balanceAfterSeconds, balanceMinPercent, alignReference, alignBed, alignUploaded,
+        balanceBarcodesText, balanceAfterSeconds, balanceMinPercent, alignReference, alignMolbioRef, alignBed, alignUploaded,
         filterUnaligned, sequencingOverrideCount, activeChannelSelection, muxScanPeriod, poreReserveMode,
         groupChangePeriod, startBiasVoltage, simulationBulkFile, stopCriteriaForm, pauseCriteriaForm,
         outputOverrideCount, outputPod5, outputFastq, outputFastqCompress, outputBam, outputBamPrimaryOnly,
         splitFilesByBarcode, splitPod5ByBarcode, pod5ReadsPerFile, pod5BasesPerBatch, pod5BatchDuration,
         fastqReadsPerFile, fastqBasesPerBatch, fastqBatchDuration, bamReadsPerFile, bamBasesPerBatch,
         bamBatchDuration, generateBulkFile, bulkFileContent, outputSubdirectory, subdirError,
+        autoHandoffEnabled, autoHandoffMode,
         });
         if (!exactDomainExperimentId) {
             const { experiment_group: omittedGroup, ...standalonePayload } = payload;
@@ -347,11 +366,9 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardComponentProps
                 onChangeMinQscore={setBasecallMinQscore} minQscoreError={minQscoreError}
                 basecallMinDuplexQscore={basecallMinDuplexQscore} onChangeMinDuplexQscore={setBasecallMinDuplexQscore}
                 minDuplexQscoreError={minDuplexQscoreError} basecallMinReadLength={basecallMinReadLength}
-                onChangeMinReadLength={setBasecallMinReadLength} readSplittingMode={readSplittingMode}
-                onChangeReadSplittingMode={setReadSplittingMode} basecallMinBases={basecallMinBases}
+                onChangeMinReadLength={setBasecallMinReadLength} basecallMinBases={basecallMinBases}
                 onChangeMinBases={setBasecallMinBases} basecallMaxBases={basecallMaxBases}
-                onChangeMaxBases={setBasecallMaxBases} readSplittingMinScore={readSplittingMinScore}
-                onChangeReadSplittingMinScore={setReadSplittingMinScore} estimatePolyA={estimatePolyA}
+                onChangeMaxBases={setBasecallMaxBases} estimatePolyA={estimatePolyA}
                 onChangeEstimatePolyA={setEstimatePolyA}
             />
 
@@ -359,21 +376,25 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardComponentProps
                 hasActiveBasecalling={Boolean(activeBasecalling)} basecallingEnabled={basecallingEnabled}
                 barcodingKit={barcodingKit} channelCount={selectedOption?.channel_count}
                 activeAdaptiveMode={activeAdaptiveMode} adaptiveNeedsReference={adaptiveNeedsReference}
-                adaptiveReference={adaptiveReference} adaptiveBed={adaptiveBed} adaptiveValidation={adaptiveValidation}
+                adaptiveReference={adaptiveReference} adaptiveMolbioRef={adaptiveMolbioRef}
+                adaptiveBed={adaptiveBed} adaptiveValidation={adaptiveValidation}
                 adaptiveFirstChannel={adaptiveFirstChannel} adaptiveLastChannel={adaptiveLastChannel}
                 skipRejectedReads={skipRejectedReads} adaptiveError={adaptiveError}
                 balanceBarcodesText={balanceBarcodesText} balanceAfterSeconds={balanceAfterSeconds}
                 balanceMinPercent={balanceMinPercent} onChangeAdaptiveMode={setAdaptiveMode}
-                onChangeAdaptiveReference={(file) => { setAdaptiveReference(file); setAdaptiveUploaded(null); setAdaptiveValidation(INITIAL_VALIDATION); }}
+                onChangeAdaptiveReference={(file) => { setAdaptiveReference(file); if (file) setAdaptiveMolbioRef(null); setAdaptiveUploaded(null); setAdaptiveValidation(INITIAL_VALIDATION); }}
+                onChangeAdaptiveMolbioRef={(seq) => { setAdaptiveMolbioRef(seq); if (seq) setAdaptiveReference(null); setAdaptiveUploaded(null); setAdaptiveValidation(INITIAL_VALIDATION); }}
                 onChangeAdaptiveBed={(file) => { setAdaptiveBed(file); setAdaptiveUploaded(null); setAdaptiveValidation(INITIAL_VALIDATION); }}
-                onValidateAdaptive={() => void handleValidateFiles('adaptive', adaptiveReference, adaptiveBed)}
+                onValidateAdaptive={() => void handleValidateFiles('adaptive', adaptiveReference, adaptiveMolbioRef, adaptiveBed)}
                 onChangeAdaptiveFirstChannel={setAdaptiveFirstChannel} onChangeAdaptiveLastChannel={setAdaptiveLastChannel}
                 onChangeSkipRejectedReads={setSkipRejectedReads} onChangeBalanceBarcodesText={setBalanceBarcodesText}
                 onChangeBalanceAfterSeconds={setBalanceAfterSeconds} onChangeBalanceMinPercent={setBalanceMinPercent}
-                alignReference={alignReference} alignValidation={alignValidation} filterUnaligned={filterUnaligned}
-                onChangeAlignReference={(file) => { setAlignReference(file); setAlignUploaded(null); setAlignValidation(INITIAL_VALIDATION); }}
+                alignReference={alignReference} alignMolbioRef={alignMolbioRef}
+                alignValidation={alignValidation} filterUnaligned={filterUnaligned}
+                onChangeAlignReference={(file) => { setAlignReference(file); if (file) setAlignMolbioRef(null); setAlignUploaded(null); setAlignValidation(INITIAL_VALIDATION); }}
+                onChangeAlignMolbioRef={(seq) => { setAlignMolbioRef(seq); if (seq) setAlignReference(null); setAlignUploaded(null); setAlignValidation(INITIAL_VALIDATION); }}
                 onChangeAlignBed={(file) => { setAlignBed(file); setAlignUploaded(null); setAlignValidation(INITIAL_VALIDATION); }}
-                onValidateAlignment={() => void handleValidateFiles('alignment', alignReference, alignBed)}
+                onValidateAlignment={() => void handleValidateFiles('alignment', alignReference, alignMolbioRef, alignBed)}
                 onChangeFilterUnaligned={setFilterUnaligned}
             />
 
@@ -412,6 +433,31 @@ export default function OntRunSetupWizard(props: OntRunSetupWizardComponentProps
                 outputSubdirectories={outputSubdirectories} outputSubdirectory={outputSubdirectory}
                 onChangeOutputSubdirectory={setOutputSubdirectory} subdirError={subdirError}
             />
+
+            <div className="space-y-2 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-3 text-xs text-[var(--text-secondary)]">
+                <label className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                    <input
+                        type="checkbox"
+                        aria-label="Auto-prepare post-run analysis handoff"
+                        checked={autoHandoffEnabled}
+                        onChange={(e) => setAutoHandoffEnabled(e.target.checked)}
+                    />
+                    Auto-prepare post-run analysis handoff when sequencing completes
+                </label>
+                {autoHandoffEnabled ? (
+                    <label className="block">Handoff target
+                        <select
+                            aria-label="Auto-handoff mode"
+                            value={autoHandoffMode}
+                            onChange={(e) => setAutoHandoffMode(e.target.value as 'plasmid_qc' | 'barcode_basecall')}
+                            className="mt-1 w-full rounded border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                        >
+                            <option value="plasmid_qc">Plasmid Validation QC (passing FASTQ)</option>
+                            <option value="barcode_basecall">Barcode Basecall &amp; Demux (POD5)</option>
+                        </select>
+                    </label>
+                ) : null}
+            </div>
 
             <div className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-3 text-xs text-[var(--text-secondary)]">
                 {selectedOption

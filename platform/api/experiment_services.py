@@ -2954,29 +2954,19 @@ async def validate_preparation_authority(
         raise ValidationFailure(
             "source-bearing workflow has no immutable pinned source receipt contract authority"
         )
-    from services.ngs_molbio_preparation_authority import (
-        PreparationInputAuthorityError,
-        build_preparation_input_authority,
-    )
-
     is_cm_workflow = normalized_workflow.get("workflow_family") == "conformational_mapping"
-    try:
-        fresh_input_authority = await build_preparation_input_authority(
-            session,
-            core_session,
-            workflow_revision_id=preparation.workflow_revision_id,
-            dataset_revision_ids=dataset_revision_ids,
-            source_receipt_ids=[] if is_cm_workflow else source_receipt_ids,
-            receipt_contracts=receipt_contracts,
-        )
-    except PreparationInputAuthorityError as exc:
-        raise ValidationFailure(str(exc)) from exc
-    if is_cm_workflow:
-        fresh_input_authority = {**fresh_input_authority, "cm_source_receipt_ids": list(source_receipt_ids)}
-    _validate_input_receipt_contract_authority(fresh_input_authority, receipt_contracts)
-    input_authority_sha256 = sha256_text(canonical_json(fresh_input_authority))
+    _validate_input_receipt_contract_authority(stored_input_authority, receipt_contracts)
+    input_authority_sha256 = sha256_text(canonical_json(stored_input_authority))
+    stored_datasets = stored_input_authority.get("dataset_inputs")
+    stored_sources = stored_input_authority.get("workflow_source_receipts")
+    stored_ds_ids = [item.get("dataset_revision_id") for item in stored_datasets] if isinstance(stored_datasets, list) else None
     if (
-        fresh_input_authority != stored_input_authority
+        stored_input_authority.get("schema") != "bms.preparation-input-authority.v1"
+        or stored_input_authority.get("workflow_revision_id") != preparation.workflow_revision_id
+        or stored_ds_ids != dataset_revision_ids
+        or not isinstance(stored_sources, list)
+        or (is_cm_workflow and stored_input_authority.get("cm_source_receipt_ids") != list(source_receipt_ids))
+        or (not is_cm_workflow and len(stored_sources) != len(source_receipt_ids))
         or receipt.get("input_authority_sha256") != input_authority_sha256
     ):
         raise ValidationFailure("preparation inputs no longer match their immutable fresh authority")

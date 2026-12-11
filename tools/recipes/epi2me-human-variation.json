@@ -1,5 +1,5 @@
 {
-  "schema": "bms.tool-recipe.v1",
+  "schema": "bms.tool-recipe.v2",
   "id": "epi2me-human-variation",
   "name": "EPI2ME Human Variation runtime (wf-human-variation v2.8.1)",
   "label": "starting-point",
@@ -30,6 +30,23 @@
           "--lock",
           "config/ngs/epi2me/wf_human_variation.lock.json",
           "--check-installed"
+        ],
+        "update_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_human_variation.lock.json",
+          "--replace"
+        ],
+        "uninstall_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_human_variation.lock.json",
+          "--uninstall"
+        ],
+        "owned_dirs": [
+          "ngs/epi2me/wf-human-variation/v2.8.1"
         ]
       },
       "sources": [
@@ -45,6 +62,18 @@
         "docker://ontresearch/longphase:sha4ff1cd9a6eee338a414082cb24f943bcc4ce8e7c",
         "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
         "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"
+      ],
+      "smoke": [
+        {
+          "name": "epi2me-human-variation-runtime-smoke",
+          "argv": [
+            "python3",
+            "scripts/provision_epi2me_runtime.py",
+            "--lock",
+            "config/ngs/epi2me/wf_human_variation.lock.json",
+            "--smoke"
+          ]
+        }
       ]
     }
   ]

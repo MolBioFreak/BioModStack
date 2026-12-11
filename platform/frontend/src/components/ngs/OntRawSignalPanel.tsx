@@ -24,9 +24,9 @@ import {
     saveOntRawSignalRetention,
     uploadFile,
     type OntRawSignalSource,
-    type OntRawSignalWaveform,
 } from '../../lib/api';
 import { useGlobalExperimentContext } from '../experiments/GlobalExperimentContext';
+import { RawWaveformPlot } from './RawWaveformPlot';
 
 const READ_PAGE = 50;
 const WAVEFORM_POLL_ATTEMPTS = 130;
@@ -70,43 +70,6 @@ const TONE = {
 const BUTTON = 'rounded-lg border border-[var(--border-secondary)] bg-[var(--bg-tertiary)] px-3 py-2 text-sm text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50';
 const PRIMARY = 'rounded-lg border border-[var(--accent-primary)] px-3 py-2 text-sm font-semibold text-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-50';
 const HEADING = 'text-xs font-semibold uppercase tracking-wide text-[var(--text-secondary)]';
-
-const PLOT = { width: 720, height: 300, left: 66, right: 12, top: 12, bottom: 30 };
-
-/** One read's current trace. `samples` is the whole read, thinned evenly when it is longer than the display limit. */
-function Waveform({ wave }: { wave: OntRawSignalWaveform }) {
-    const samples = wave.samples ?? [];
-    const plot = useMemo(() => {
-        if (samples.length < 2) return null;
-        let low = Infinity;
-        let high = -Infinity;
-        for (const value of samples) { if (value < low) low = value; if (value > high) high = value; }
-        const span = high - low || 1;
-        const width = PLOT.width - PLOT.left - PLOT.right;
-        const height = PLOT.height - PLOT.top - PLOT.bottom;
-        const points = samples.map((value, index) =>
-            `${(PLOT.left + (index / (samples.length - 1)) * width).toFixed(1)},${(PLOT.top + height - ((value - low) / span) * height).toFixed(1)}`).join(' ');
-        return { low, high, points, width, height };
-    }, [samples]);
-    if (!plot) return null;
-    const total = wave.sample_count ?? samples.length;
-    return (
-        <svg role="img" aria-label="Raw electrical signal waveform" viewBox={`0 0 ${PLOT.width} ${PLOT.height}`} className="w-full">
-            <rect x={PLOT.left} y={PLOT.top} width={plot.width} height={plot.height} fill="var(--bg-primary)" stroke="var(--border-primary)" />
-            {[0.25, 0.5, 0.75].map((share) => (
-                <line key={share} x1={PLOT.left + plot.width * share} x2={PLOT.left + plot.width * share} y1={PLOT.top} y2={PLOT.top + plot.height} stroke="var(--bg-tertiary)" />
-            ))}
-            <polyline points={plot.points} fill="none" stroke="var(--accent-primary)" strokeWidth="1" />
-            <g fill="var(--text-secondary)" fontSize="14">
-                <text x={PLOT.left - 8} y={PLOT.top + 12} textAnchor="end">{plot.high.toFixed(0)} pA</text>
-                <text x={PLOT.left - 8} y={PLOT.top + plot.height} textAnchor="end">{plot.low.toFixed(0)} pA</text>
-                <text x={PLOT.left} y={PLOT.height - 8}>0</text>
-                <text x={PLOT.left + plot.width / 2} y={PLOT.height - 8} textAnchor="middle">sample</text>
-                <text x={PLOT.left + plot.width} y={PLOT.height - 8} textAnchor="end">{count(total)}</text>
-            </g>
-        </svg>
-    );
-}
 
 /** Raw signal of a Project: runs sequenced here and imported files, their BLOW5, and one read's trace. */
 export function OntRawSignalPanel({ onAnalyzeExistingData }: OntRawSignalPanelProps) {
@@ -202,9 +165,10 @@ export function OntRawSignalPanel({ onAnalyzeExistingData }: OntRawSignalPanelPr
 
     const basecalls = selected?.basecalls ?? null;
     const [bamChoice, setBamChoice] = useState('');
+    const [bamMoleculeType, setBamMoleculeType] = useState<'dna' | 'rna'>('dna');
     const [referenceChoice, setReferenceChoice] = useState('');
     const [alignmentJobId, setAlignmentJobId] = useState<string | null>(null);
-    useEffect(() => { setBamChoice(''); setReferenceChoice(''); setAlignmentJobId(null); }, [selected?.run_id]);
+    useEffect(() => { setBamChoice(''); setBamMoleculeType('dna'); setReferenceChoice(''); setAlignmentJobId(null); }, [selected?.run_id]);
     const wantsBasecalls = Boolean(selected?.blow5?.readable && (!basecalls || basecalls.state === 'failed'));
     const bamCandidates = useQuery({
         queryKey: ['ont-external-move-bam-candidates'], queryFn: fetchOntExternalMoveBamCandidates, retry: false, enabled: wantsBasecalls,
@@ -222,7 +186,7 @@ export function OntRawSignalPanel({ onAnalyzeExistingData }: OntRawSignalPanelPr
         [basecalls?.state, basecalls?.move_source_id]);
     const addBasecalls = useMutation({
         mutationFn: () => registerOntExternalMoveBamCandidate(selected!.run_id, selected!.observed_generation, {
-            candidate_id: bamChoice, raw_representation_id: selected!.blow5!.representation_id, molecule_type: 'dna',
+            candidate_id: bamChoice, raw_representation_id: selected!.blow5!.representation_id, molecule_type: bamMoleculeType,
         }),
         onSuccess: () => { setNotice(''); refreshSources(); },
         onError: (error) => setNotice(failure(error, 'The basecalls could not be added.')),
@@ -397,7 +361,7 @@ export function OntRawSignalPanel({ onAnalyzeExistingData }: OntRawSignalPanelPr
                                         {shownRead && waveformQuery.isFetching ? <p className="text-sm text-[var(--text-secondary)]">Reading the signal…</p> : null}
                                         {shownRead && waveformQuery.isError ? <p role="alert" className="text-sm text-[var(--warning)]">Signal could not be read: {failure(waveformQuery.error, 'unknown error')}</p> : null}
                                         {shownRead && wave && wave.state !== 'ready' && !waveformQuery.isFetching ? <p role="alert" className="text-sm text-[var(--warning)]">Signal could not be read: {wave.reason_code.replace(/_/g, ' ')}</p> : null}
-                                        {shownRead && wave?.state === 'ready' && !waveformQuery.isFetching ? <Waveform wave={wave} /> : null}
+                                        {shownRead && wave?.state === 'ready' && !waveformQuery.isFetching ? <RawWaveformPlot waveform={wave} variant="detailed" /> : null}
                                     </div>
                                 </div>
                             ) : (
@@ -423,10 +387,30 @@ export function OntRawSignalPanel({ onAnalyzeExistingData }: OntRawSignalPanelPr
                                             </p>
                                             {(bamCandidates.data?.items.length ?? 0) > 0 ? (
                                                 <div className="flex flex-wrap items-center gap-2">
-                                                    <select aria-label="Move-tagged BAM" value={bamChoice} onChange={(event) => setBamChoice(event.target.value)}
-                                                        className="min-w-0 flex-1 rounded-lg border border-[var(--border-secondary)] bg-[var(--bg-primary)] px-2 py-2 text-sm">
+                                                    <select
+                                                        aria-label="Move-tagged BAM"
+                                                        value={bamChoice}
+                                                        onChange={(event) => {
+                                                            const nextId = event.target.value;
+                                                            setBamChoice(nextId);
+                                                            const picked = bamCandidates.data?.items.find((item) => item.candidate_id === nextId);
+                                                            if (picked) {
+                                                                setBamMoleculeType(/rna/i.test(picked.display_name) ? 'rna' : 'dna');
+                                                            }
+                                                        }}
+                                                        className="min-w-0 flex-1 rounded-lg border border-[var(--border-secondary)] bg-[var(--bg-primary)] px-2 py-2 text-sm"
+                                                    >
                                                         <option value="">Choose a BAM on this computer…</option>
                                                         {bamCandidates.data!.items.map((item) => <option key={item.candidate_id} value={item.candidate_id}>{item.display_name} · {fileSize(item.size_bytes)}</option>)}
+                                                    </select>
+                                                    <select
+                                                        aria-label="Molecule type"
+                                                        value={bamMoleculeType}
+                                                        onChange={(event) => setBamMoleculeType(event.target.value as 'dna' | 'rna')}
+                                                        className="rounded-lg border border-[var(--border-secondary)] bg-[var(--bg-primary)] px-2 py-2 text-sm"
+                                                    >
+                                                        <option value="dna">DNA</option>
+                                                        <option value="rna">Direct RNA</option>
                                                     </select>
                                                     <button type="button" disabled={!bamChoice || addBasecalls.isPending} onClick={() => addBasecalls.mutate()} className={PRIMARY}>Add basecalls</button>
                                                 </div>

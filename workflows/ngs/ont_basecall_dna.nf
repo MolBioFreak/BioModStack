@@ -22,7 +22,12 @@ workflow ONT_BASECALL_DNA {
     println("  Reference:   ${params.reference_fasta ?: '(none)'}")
     println("  Dorado quality:${params.dorado_quality_mode ?: 'sup'}")
 
-    if (params.run_modkit == true && !params.reference_fasta) {
+    def isBarcoded = params.barcode_kit && params.barcode_kit.toString().trim()
+    def hasRef = params.reference_fasta && params.reference_fasta.toString().trim()
+    if (isBarcoded && (hasRef || params.run_modkit == true)) {
+        error("Barcoded POD5 demultiplexing (--barcode_kit) emits per-barcode unaligned BAMs and cannot be combined with --reference_fasta or --run_modkit; demultiplex first with ont_basecall_dna, then submit per-barcode BAMs to ont_plasmid_qc, ont_methylation_analysis, or ont_construct_screening.")
+    }
+    if (params.run_modkit == true && !hasRef) {
         error("Modkit methylation analysis requires --reference_fasta")
     }
     def analyzeReads = params.bam_path || params.fastq_path || (params.reference_fasta && !params.barcode_kit)

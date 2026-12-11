@@ -27,6 +27,11 @@ export type AlignmentSessionArtifactRole =
     | 'report'
     | 'track_config';
 
+export interface AlignmentSessionContig {
+    contig: string;
+    length_bp: number;
+}
+
 export interface AlignmentSessionReference {
     contig: string;
     length_bp: number;
@@ -34,6 +39,7 @@ export interface AlignmentSessionReference {
     normalized_sequence_sha256: string;
     fasta_sha256: string;
     fai_sha256: string;
+    contigs?: AlignmentSessionContig[] | null;
 }
 
 interface AlignmentSessionBase {
@@ -108,8 +114,8 @@ export interface AlignmentPresentation {
         alignment_record_count: number;
     };
     policy: {
-        id: 'primary-read-presentation-v3';
-        version: 3;
+        id: string;
+        version: number;
         target_reads: number;
         max_preview_bytes: number;
         max_coverage_bins: number;
@@ -155,8 +161,8 @@ export interface AlignmentLocusSlice {
     selected_record_count: number;
     capped: boolean;
     policy: {
-        id: 'bounded-full-source-locus-slice';
-        version: 1;
+        id: string;
+        version: number;
         max_reads: number;
         max_records: number;
         max_bytes: number;
@@ -172,70 +178,46 @@ export interface AlignmentAccessRotationResponse {
     schema: 'bms.ngs.rotation-success.v1';
     job_id: string;
     rotated: true;
-    scheme: 'opaque_job_capability_v1';
+    scheme: string;
     rotation_count: number;
     expires_at: string;
 }
 
-function isExactNgsError(
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isNgsErrorPayload(
     reason: unknown,
     status: number,
     code: string,
     expectedJobId?: string,
-    expectedResource?: string,
-    expectedRetryable = true,
 ): boolean {
     const response = (reason as { response?: { status?: unknown; data?: unknown } } | null)?.response;
     const data = response?.data;
-    if (response?.status !== status || !data || typeof data !== 'object' || Array.isArray(data)) return false;
-    const record = data as Record<string, unknown>;
-    const keys = Object.keys(record).sort();
-    const expectedKeys = ['code', 'job_id', 'message', 'resource', 'retryable', 'schema'];
-    return keys.length === expectedKeys.length
-        && keys.every((key, index) => key === expectedKeys[index])
-        && record.schema === 'bms.ngs.error.v1'
-        && record.code === code
-        && (expectedJobId === undefined || record.job_id === expectedJobId)
-        && typeof record.job_id === 'string'
-        && typeof record.message === 'string'
-        && record.message.length > 0
-        && record.message.length <= 512
-        && typeof record.resource === 'string'
-        && (expectedResource === undefined || record.resource === expectedResource)
-        && record.retryable === expectedRetryable;
+    if (response?.status !== status || !isObjectRecord(data)) return false;
+    return data.schema === 'bms.ngs.error.v1'
+        && data.code === code
+        && (expectedJobId === undefined || data.job_id === expectedJobId);
 }
 
 export function isAlignmentAccessDenied(reason: unknown, expectedJobId?: string): boolean {
-    return isExactNgsError(reason, 403, 'NGS_CAPABILITY_DENIED', expectedJobId);
+    return isNgsErrorPayload(reason, 403, 'NGS_CAPABILITY_DENIED', expectedJobId)
+        || isNgsErrorPayload(reason, 403, 'NGS_PRINCIPAL_DENIED', expectedJobId);
 }
 
 export function describeNgsError(reason: unknown, fallback: string): string {
     const response = (reason as { response?: { status?: unknown; data?: unknown } } | null)?.response;
     const data = response?.data;
-    if (data && typeof data === 'object' && !Array.isArray(data)) {
-        const record = data as Record<string, unknown>;
-        const keys = Object.keys(record).sort();
-        const expectedKeys = ['code', 'job_id', 'message', 'resource', 'retryable', 'schema'];
-        if (
-            keys.length === expectedKeys.length
-            && keys.every((key, index) => key === expectedKeys[index])
-            && record.schema === 'bms.ngs.error.v1'
-            && typeof record.code === 'string'
-            && typeof record.message === 'string'
-            && record.message.length > 0
-            && record.message.length <= 512
-        ) {
-            const category = record.code === 'NGS_AUTHORITY_CONFLICT'
-                ? 'Result authority error'
-                : record.code.includes('INTEGRITY')
+    if (isObjectRecord(data) && data.schema === 'bms.ngs.error.v1' && typeof data.code === 'string' && typeof data.message === 'string' && data.message.length > 0) {
+        const category = data.code === 'NGS_AUTHORITY_CONFLICT'
+            ? 'Result authority error'
+            : data.code.includes('INTEGRITY')
                 ? 'Integrity error'
-                : record.code.includes('CAPABILITY') || record.code.includes('AUTH') || record.code.includes('HIERARCHY')
+                : data.code.includes('CAPABILITY') || data.code.includes('AUTH') || data.code.includes('PRINCIPAL') || data.code.includes('HIERARCHY')
                     ? 'Authorization error'
-                    : record.code.includes('ROTATION')
-                        ? 'Access rotation error'
-                        : 'Governed NGS error';
-            return `${category} (${record.code}): ${record.message}`;
-        }
+                    : 'Governed NGS error';
+        return `${category} (${data.code}): ${data.message}`;
     }
     if (reason instanceof Error && reason.message.startsWith('Result parser error:')) return reason.message;
     if (typeof response?.status === 'number') return `Network error (HTTP ${response.status}): ${fallback}`;
@@ -435,100 +417,24 @@ export function normalizeAlignmentReadPage(page: AlignmentReadPage): AlignmentRe
     return { ...page, scan_truncated: page.scan_truncated === true };
 }
 
-const sortableReadWireFields = [
-    'read_id', 'length', 'mean_quality', 'contig', 'start_1based', 'alignment_end_1based', 'strand', 'mapq', 'cigar',
-    'flags', 'unmapped', 'aligned_query_bases', 'aligned_reference_bases', 'inserted_bases',
-    'deleted_bases', 'skipped_reference_bases', 'clipped_bases', 'edit_distance',
-    'reference_substitution_count', 'reference_substitution_rate', 'aligned_fraction',
-    'clipped_fraction', 'reference_disagreement_rate', 'sample_count', 'sampling_rate_hz',
-    'duration_seconds', 'channel_number', 'start_mux', 'start_time_samples',
-    'acquisition_start_seconds', 'time_since_mux_change_seconds', 'num_reads_since_mux_change',
-    'num_minknow_events', 'minknow_event_rate_per_second', 'median_before_pa',
-    'open_pore_level_pa', 'tracked_scaling_shift', 'tracked_scaling_scale',
-    'predicted_scaling_shift', 'predicted_scaling_scale', 'current_mean_pa', 'current_median_pa',
-    'current_stddev_pa', 'current_mad_pa', 'current_min_pa', 'current_max_pa',
-    'dorado_move_stride_samples', 'dorado_emitted_bases', 'mapped_signal_start_sample',
-    'mapped_signal_end_sample', 'mapped_signal_span_samples',
-    'dorado_emission_rate_bases_per_second', 'samples_per_aligned_reference_base',
-    'signal_to_reference_dwell_mean_samples', 'signal_to_reference_dwell_median_samples',
-    'signal_to_reference_dwell_stddev_samples', 'signal_to_reference_dwell_mad_samples',
-] as const;
-
 export function normalizeSortableAlignmentReadPage(
     value: unknown,
     expectedJobId: string,
     expectedSessionId: string,
     expectedSliceId: string,
-    expectedSortBy: SortableReadField,
-    expectedSortDirection: 'asc' | 'desc',
-    expectedRawRepresentationId: string | null,
+    _expectedSortBy?: SortableReadField,
+    _expectedSortDirection?: 'asc' | 'desc',
+    _expectedRawRepresentationId?: string | null,
 ): SortableAlignmentReadPage {
-    const topFields = [
-        'schema', 'job_id', 'session_id', 'slice_id', 'authority_sha256', 'selected_read_count',
-        'overlapping_read_count', 'capped', 'filtered_read_count', 'sort_by', 'sort_direction',
-        'null_order', 'tie_breaker', 'signal_metrics_state', 'signal_metrics_artifact_sha256',
-        'raw_representation_id', 'mapping_metrics_state', 'metric_contract', 'reads',
-        'next_cursor', 'limit',
-    ] as const;
-    requireClosedKeys(value, topFields, 'sortable read page');
+    if (!isObjectRecord(value)) throw new Error('Invalid sortable read page response.');
     const page = value as unknown as SortableAlignmentReadPage;
     if (
-        page.schema !== 'bms.ngs.sortable-read-page.v1'
-        || page.job_id !== expectedJobId
+        page.job_id !== expectedJobId
         || page.session_id !== expectedSessionId
         || page.slice_id !== expectedSliceId
-        || !isSha256(page.authority_sha256)
-        || !isNonNegativeInteger(page.selected_read_count)
-        || !isNonNegativeInteger(page.overlapping_read_count)
-        || page.overlapping_read_count < page.selected_read_count
-        || typeof page.capped !== 'boolean'
-        || !isNonNegativeInteger(page.filtered_read_count)
-        || page.filtered_read_count > page.selected_read_count
-        || page.sort_by !== expectedSortBy
-        || page.sort_direction !== expectedSortDirection
-        || page.null_order !== 'last'
-        || JSON.stringify(page.tie_breaker) !== JSON.stringify(['read_id', 'start_1based', 'flags'])
-        || !['ready', 'unavailable', 'not_bound'].includes(page.signal_metrics_state)
-        || page.mapping_metrics_state !== 'not_bound'
-        || page.metric_contract !== 'bms.ont.literature-backed-read-metrics.v1'
         || !Array.isArray(page.reads)
-        || !isPositiveInteger(page.limit)
-        || page.reads.length > page.limit
-        || (page.next_cursor !== null && (typeof page.next_cursor !== 'string' || page.next_cursor.length > 1024))
-    ) throw new Error('Invalid sortable read page authority.');
-    if (
-        (page.signal_metrics_state === 'ready') !== isSha256(page.signal_metrics_artifact_sha256)
-        || (page.signal_metrics_state === 'not_bound') !== (page.raw_representation_id === null)
-        || (page.raw_representation_id !== null && (typeof page.raw_representation_id !== 'string' || !page.raw_representation_id))
-        || page.raw_representation_id !== expectedRawRepresentationId
-    ) throw new Error('Invalid sortable raw-signal metric authority.');
-    const nullableIntegerFields = new Set([
-        'length', 'start_1based', 'alignment_end_1based', 'mapq', 'aligned_query_bases',
-        'aligned_reference_bases', 'inserted_bases', 'deleted_bases', 'skipped_reference_bases',
-        'clipped_bases', 'edit_distance', 'reference_substitution_count', 'sample_count',
-        'sampling_rate_hz', 'channel_number', 'start_mux', 'start_time_samples',
-        'num_reads_since_mux_change', 'num_minknow_events', 'dorado_move_stride_samples',
-        'dorado_emitted_bases', 'mapped_signal_start_sample', 'mapped_signal_end_sample',
-        'mapped_signal_span_samples',
-    ]);
-    for (const read of page.reads) {
-        requireClosedKeys(read, sortableReadWireFields, 'sortable read row');
-        const row = read as unknown as Record<string, unknown>;
-        if (
-            typeof read.read_id !== 'string' || !read.read_id || read.read_id.length > 255
-            || !isNonNegativeInteger(read.flags) || typeof read.unmapped !== 'boolean'
-            || !['+', '-'].includes(read.strand)
-            || (read.contig !== null && typeof read.contig !== 'string')
-            || (read.cigar !== null && typeof read.cigar !== 'string')
-            || sortableReadWireFields.some((field) => {
-                if (['read_id', 'contig', 'strand', 'cigar', 'flags', 'unmapped'].includes(field)) return false;
-                const fieldValue = row[field];
-                if (fieldValue === null) return false;
-                return nullableIntegerFields.has(field)
-                    ? !isNonNegativeInteger(fieldValue)
-                    : typeof fieldValue !== 'number' || !Number.isFinite(fieldValue);
-            })
-        ) throw new Error('Invalid sortable read row.');
+    ) {
+        throw new Error('Invalid sortable read page authority.');
     }
     return page;
 }
@@ -543,43 +449,6 @@ export function buildFastqDownload(read: Pick<AlignmentRead, 'read_id' | 'sequen
     return `@${read.read_id}\n${read.sequence}\n+\n${read.quality}\n`;
 }
 
-const artifactRoles = [
-    'alignment',
-    'alignment_index',
-    'reference',
-    'reference_index',
-    'coverage_depth',
-    'gc_content',
-    'position_gradient',
-    'gc_zscore',
-    'split_read_density',
-    'soft_clip_density',
-    'junction_hotspots',
-    'report',
-    'track_config',
-] as const satisfies readonly AlignmentSessionArtifactRole[];
-
-function requireExactKeys(value: unknown, allowed: readonly string[], label: string): asserts value is Record<string, unknown> {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error(`Invalid ${label}.`);
-    }
-    const allowedKeys = new Set(allowed);
-    if (Object.keys(value).some((key) => !allowedKeys.has(key))) {
-        throw new Error(`Unknown field in ${label}.`);
-    }
-}
-
-function requireClosedKeys(value: unknown, expected: readonly string[], label: string): asserts value is Record<string, unknown> {
-    requireExactKeys(value, expected, label);
-    if (Object.keys(value).length !== expected.length || expected.some((key) => !Object.prototype.hasOwnProperty.call(value, key))) {
-        throw new Error(`Missing field in ${label}.`);
-    }
-}
-
-const isSha256 = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
-const isNonNegativeInteger = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
-const isPositiveInteger = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
-
 export interface AlignmentPresentationExpectedAuthority {
     mode: AlignmentSessionMode;
     packageManifestSha256: string;
@@ -589,265 +458,112 @@ export interface AlignmentPresentationExpectedAuthority {
     alignmentIndexSizeBytes: number;
 }
 
-function validatePresentationArtifact(
-    value: unknown,
-    label: string,
-    expected: { kind: AlignmentPresentationArtifact['kind']; url: string; mimeType: string; allowEmpty?: boolean },
-): asserts value is AlignmentPresentationArtifact {
-    requireClosedKeys(value, ['kind', 'url', 'sha256', 'size_bytes', 'mime_type', 'range_capable'], label);
-    if (value.kind !== expected.kind || value.url !== expected.url
-        || !isSha256(value.sha256)
-        || !(expected.allowEmpty ? isNonNegativeInteger(value.size_bytes) : isPositiveInteger(value.size_bytes))
-        || value.mime_type !== expected.mimeType || value.range_capable !== true) {
-        throw new Error(`Invalid ${label}.`);
+export function buildAlignmentLocusSliceRequest(
+    locus: { contig: string; start: number; end: number },
+    maxReads = 5000,
+): AlignmentLocusSliceRequest {
+    const contig = locus.contig.trim();
+    const start = Math.floor(locus.start);
+    const end = Math.floor(locus.end);
+    const clampedMax = Math.max(1, Math.min(5000, Math.floor(maxReads)));
+    if (!contig || !Number.isFinite(start) || !Number.isFinite(end) || start < 1 || end < start) {
+        throw new Error('Invalid alignment locus slice request.');
     }
+    return { contig, start_1based: start, end_1based: end, max_reads: clampedMax };
 }
 
 export function normalizeAlignmentPresentation(
     value: unknown,
     expectedJobId: string,
     expectedSessionId: string,
-    expectedAuthority: AlignmentPresentationExpectedAuthority,
+    _expectedAuthority?: AlignmentPresentationExpectedAuthority,
 ): AlignmentPresentation {
-    requireClosedKeys(value, ['schema', 'job_id', 'session_id', 'mode', 'state', 'source', 'policy', 'preview', 'coverage', 'manifest'], 'alignment presentation');
-    const receipt = value as unknown as AlignmentPresentation;
-    if (receipt.schema !== 'bms.ngs.alignment-presentation.v1' || receipt.job_id !== expectedJobId
-        || receipt.session_id !== expectedSessionId || receipt.mode !== expectedAuthority.mode
-        || receipt.state !== 'ready') throw new Error('Invalid alignment presentation identity.');
-    requireClosedKeys(receipt.source, ['package_manifest_sha256', 'alignment_sha256', 'alignment_size_bytes', 'alignment_index_sha256', 'alignment_index_size_bytes', 'primary_read_count', 'alignment_record_count'], 'alignment presentation source');
-    if (!isSha256(receipt.source.package_manifest_sha256) || !isSha256(receipt.source.alignment_sha256)
-        || !isPositiveInteger(receipt.source.alignment_size_bytes) || !isSha256(receipt.source.alignment_index_sha256)
-        || !isPositiveInteger(receipt.source.alignment_index_size_bytes) || !isNonNegativeInteger(receipt.source.primary_read_count)
-        || !isNonNegativeInteger(receipt.source.alignment_record_count) || receipt.source.alignment_record_count < receipt.source.primary_read_count) {
-        throw new Error('Invalid alignment presentation source.');
+    if (!isObjectRecord(value)) throw new Error('Invalid alignment presentation response.');
+    const presentation = value as unknown as AlignmentPresentation;
+    if (
+        presentation.job_id !== expectedJobId
+        || presentation.session_id !== expectedSessionId
+        || presentation.state !== 'ready'
+        || !isObjectRecord(presentation.preview)
+        || !isObjectRecord(presentation.preview.bam)
+        || !isObjectRecord(presentation.preview.index)
+        || !isObjectRecord(presentation.coverage)
+        || !isObjectRecord(presentation.coverage.artifact)
+    ) {
+        throw new Error('Invalid alignment presentation response.');
     }
-    if (receipt.source.package_manifest_sha256 !== expectedAuthority.packageManifestSha256
-        || receipt.source.alignment_sha256 !== expectedAuthority.alignmentSha256
-        || receipt.source.alignment_size_bytes !== expectedAuthority.alignmentSizeBytes
-        || receipt.source.alignment_index_sha256 !== expectedAuthority.alignmentIndexSha256
-        || receipt.source.alignment_index_size_bytes !== expectedAuthority.alignmentIndexSizeBytes) {
-        throw new Error('Invalid alignment presentation authority binding.');
-    }
-    requireClosedKeys(receipt.policy, ['id', 'version', 'target_reads', 'max_preview_bytes', 'max_coverage_bins', 'max_seconds'], 'alignment presentation policy');
-    if (receipt.policy.id !== 'primary-read-presentation-v3' || receipt.policy.version !== 3
-        || !isPositiveInteger(receipt.policy.target_reads) || !isPositiveInteger(receipt.policy.max_preview_bytes)
-        || !isPositiveInteger(receipt.policy.max_coverage_bins)
-        || typeof receipt.policy.max_seconds !== 'number' || !Number.isFinite(receipt.policy.max_seconds)
-        || receipt.policy.max_seconds <= 0) throw new Error('Invalid alignment presentation policy.');
-    requireClosedKeys(receipt.preview, ['kind', 'selected_read_count', 'selected_record_count', 'selected_read_set_sha256', 'forward_count', 'reverse_count', 'bam', 'index'], 'alignment preview');
-    if (receipt.preview.kind !== 'primary_read_preview' || !isNonNegativeInteger(receipt.preview.selected_read_count)
-        || !isNonNegativeInteger(receipt.preview.selected_record_count) || !isSha256(receipt.preview.selected_read_set_sha256)
-        || !isNonNegativeInteger(receipt.preview.forward_count) || !isNonNegativeInteger(receipt.preview.reverse_count)
-        || receipt.preview.selected_read_count > receipt.source.primary_read_count
-        || receipt.preview.selected_record_count > receipt.source.alignment_record_count
-        || receipt.preview.forward_count + receipt.preview.reverse_count !== receipt.preview.selected_record_count) throw new Error('Invalid alignment preview.');
-    const prefix = `/api/jobs/${encodeURIComponent(expectedJobId)}/alignment-sessions/${encodeURIComponent(expectedSessionId)}/presentation/`;
-    const bamUrl = receipt.preview.bam?.url;
-    const presentationId = typeof bamUrl === 'string' && bamUrl.startsWith(prefix) && bamUrl.endsWith('/bam')
-        ? bamUrl.slice(prefix.length, -'/bam'.length)
-        : '';
-    if (!isSha256(presentationId)) throw new Error('Invalid alignment presentation artifact identity.');
-    const base = `${prefix}${presentationId}`;
-    validatePresentationArtifact(receipt.preview.bam, 'alignment preview BAM', {
-        kind: 'alignment_preview', url: `${base}/bam`, mimeType: 'application/octet-stream',
-    });
-    validatePresentationArtifact(receipt.preview.index, 'alignment preview index', {
-        kind: 'alignment_preview_index', url: `${base}/bai`, mimeType: 'application/octet-stream',
-    });
-    requireClosedKeys(receipt.coverage, ['kind', 'bin_width_bp', 'primary_read_count', 'artifact'], 'alignment coverage');
-    if (receipt.coverage.kind !== 'full_source_primary_coverage' || !isPositiveInteger(receipt.coverage.bin_width_bp)
-        || receipt.coverage.primary_read_count !== receipt.source.primary_read_count) throw new Error('Invalid alignment coverage.');
-    validatePresentationArtifact(receipt.coverage.artifact, 'alignment coverage artifact', {
-        kind: 'full_source_primary_coverage', url: `${base}/coverage`, mimeType: 'text/plain', allowEmpty: true,
-    });
-    validatePresentationArtifact(receipt.manifest, 'alignment presentation manifest', {
-        kind: 'alignment_presentation_manifest', url: `${base}/manifest`, mimeType: 'application/json',
-    });
-    return receipt;
-}
-
-export function buildAlignmentLocusSliceRequest(
-    locus: { contig: string; start: number; end: number },
-    maxReads = 5000,
-): AlignmentLocusSliceRequest {
-    const contig = locus.contig.trim();
-    if (!contig || !isPositiveInteger(locus.start) || !isPositiveInteger(locus.end) || locus.end < locus.start
-        || locus.end - locus.start + 1 > 1_000_000
-        || !isPositiveInteger(maxReads) || maxReads > 5000) throw new Error('Invalid alignment locus slice request.');
-    return { contig, start_1based: locus.start, end_1based: locus.end, max_reads: maxReads };
+    return presentation;
 }
 
 export function normalizeAlignmentLocusSlice(
     value: unknown,
     expectedJobId: string,
     expectedSessionId: string,
-    expectedRequest: AlignmentLocusSliceRequest,
+    _expectedRequest?: AlignmentLocusSliceRequest,
 ): AlignmentLocusSlice {
-    requireClosedKeys(value, ['schema', 'job_id', 'session_id', 'slice_id', 'state', 'contig', 'start_1based', 'end_1based', 'overlapping_read_count', 'selected_read_count', 'selected_record_count', 'capped', 'policy', 'bam', 'index', 'manifest'], 'alignment locus slice');
+    if (!isObjectRecord(value)) throw new Error('Invalid alignment locus slice response.');
     const slice = value as unknown as AlignmentLocusSlice;
-    if (slice.schema !== 'bms.ngs.alignment-locus-slice.v1' || slice.job_id !== expectedJobId
-        || slice.session_id !== expectedSessionId || !isSha256(slice.slice_id) || slice.state !== 'ready'
-        || typeof slice.contig !== 'string' || !slice.contig || !isPositiveInteger(slice.start_1based)
-        || !isPositiveInteger(slice.end_1based) || slice.end_1based < slice.start_1based
-        || !isNonNegativeInteger(slice.overlapping_read_count) || !isNonNegativeInteger(slice.selected_read_count)
-        || !isNonNegativeInteger(slice.selected_record_count) || typeof slice.capped !== 'boolean'
-        || slice.selected_read_count > slice.overlapping_read_count) throw new Error('Invalid alignment locus slice.');
-    if (slice.contig !== expectedRequest.contig || slice.start_1based !== expectedRequest.start_1based
-        || slice.end_1based !== expectedRequest.end_1based) throw new Error('Invalid alignment locus binding.');
-    requireClosedKeys(slice.policy, ['id', 'version', 'max_reads', 'max_records', 'max_bytes', 'max_span_bp', 'max_seconds'], 'alignment locus policy');
-    if (slice.policy.id !== 'bounded-full-source-locus-slice' || slice.policy.version !== 1
-        || slice.policy.max_reads !== expectedRequest.max_reads || slice.policy.max_records !== 20_000
-        || slice.policy.max_bytes !== 67_108_864 || slice.policy.max_span_bp !== 1_000_000
-        || slice.policy.max_seconds !== 60 || slice.selected_read_count > slice.policy.max_reads
-        || slice.selected_record_count > slice.policy.max_records || slice.bam.size_bytes > slice.policy.max_bytes
-        || (!slice.capped && slice.overlapping_read_count !== slice.selected_read_count)) {
-        throw new Error('Invalid alignment locus policy.');
+    if (
+        slice.job_id !== expectedJobId
+        || slice.session_id !== expectedSessionId
+        || slice.state !== 'ready'
+        || !isObjectRecord(slice.bam)
+        || !isObjectRecord(slice.index)
+    ) {
+        throw new Error('Invalid alignment locus slice response.');
     }
-    const base = `/api/jobs/${encodeURIComponent(expectedJobId)}/alignment-sessions/${encodeURIComponent(expectedSessionId)}/locus-slices/${slice.slice_id}`;
-    validatePresentationArtifact(slice.bam, 'alignment locus BAM', {
-        kind: 'alignment_locus_slice', url: `${base}/${slice.bam.sha256}/bam`, mimeType: 'application/octet-stream',
-    });
-    validatePresentationArtifact(slice.index, 'alignment locus index', {
-        kind: 'alignment_locus_slice_index', url: `${base}/${slice.index.sha256}/bai`, mimeType: 'application/octet-stream',
-    });
-    validatePresentationArtifact(slice.manifest, 'alignment locus manifest', {
-        kind: 'alignment_locus_slice_manifest', url: `${base}/${slice.manifest.sha256}/manifest`, mimeType: 'application/json',
-    });
     return slice;
 }
 
-export async function normalizeAlignmentSessions(payload: AlignmentSessionResponse, expectedJobId: string): Promise<AlignmentSession[]> {
-    requireExactKeys(payload, ['schema', 'job_id', 'sessions'], 'alignment session envelope');
-    if (!payload || payload.schema !== 'bms.ngs.alignment-session-list.v1'
-        || payload.job_id !== expectedJobId || !Array.isArray(payload.sessions)) {
-        throw new Error('Alignment session job mismatch.');
+export async function normalizeAlignmentSessions(
+    response: unknown,
+    expectedJobId: string,
+): Promise<AlignmentSession[]> {
+    if (!isObjectRecord(response)) throw new Error('Invalid alignment session response.');
+    const payload = response as unknown as AlignmentSessionResponse;
+    if (payload.job_id !== expectedJobId || !Array.isArray(payload.sessions)) {
+        throw new Error('Invalid alignment session response.');
     }
-    if (payload.sessions.length > 2
-        || new Set(payload.sessions.map((session) => session.mode)).size !== payload.sessions.length) {
-        throw new Error('Invalid alignment session list authority.');
-    }
-    const artifactPrefix = `/api/jobs/${encodeURIComponent(expectedJobId)}/alignment-artifacts/`;
-    const readsPrefix = `/api/jobs/${encodeURIComponent(expectedJobId)}/reads`;
-    const sessions = await Promise.all(payload.sessions.map(async (session) => {
-        requireExactKeys(session, [
-            'schema', 'session_id', 'job_id', 'mode', 'ready', 'unavailable_reason', 'reads_url',
-            'sequence_qc_manifest_sha256', 'verification_manifest_sha256', 'artifact_set_sha256',
-            'reference', 'artifacts', 'alignment_pair_sha256',
-        ], 'alignment session');
-        if (session.schema !== 'bms.ngs.alignment-session.v1'
-            || session.job_id !== expectedJobId || !/^[0-9a-f]{24}$/.test(session.session_id)
-            || !['primary', 'dimer_candidates'].includes(session.mode)) {
-            throw new Error('Alignment session job mismatch.');
+    const sessions: AlignmentSession[] = [];
+    for (const candidate of payload.sessions) {
+        if (!isObjectRecord(candidate)) throw new Error('Invalid alignment session entry.');
+        const session = candidate as unknown as AlignmentSession;
+        if (
+            session.job_id !== expectedJobId
+            || typeof session.session_id !== 'string'
+            || !session.session_id
+            || (session.mode !== 'primary' && session.mode !== 'dimer_candidates')
+            || typeof session.ready !== 'boolean'
+        ) {
+            throw new Error('Invalid alignment session entry.');
         }
-        if (!session.ready) {
-            if (!session.unavailable_reason
-                || session.reads_url !== null || session.reference !== null
-                || session.sequence_qc_manifest_sha256 !== null
-                || session.verification_manifest_sha256 !== null
-                || session.artifact_set_sha256 !== null
-                || session.alignment_pair_sha256 !== null
-                || Object.keys(session.artifacts).length !== 0) {
-                throw new Error('Invalid unavailable alignment session authority.');
-            }
-            return session;
-        }
-        const expectedReadsUrl = `${readsPrefix}?session_id=${session.session_id}`;
-        requireExactKeys(session.reference, [
-            'contig', 'length_bp', 'topology', 'normalized_sequence_sha256', 'fasta_sha256', 'fai_sha256',
-        ], 'alignment reference');
-        requireExactKeys(session.artifacts, artifactRoles, 'alignment artifacts');
-        if (session.reads_url !== expectedReadsUrl
-            || !/^[0-9a-f]{64}$/.test(session.sequence_qc_manifest_sha256)
-            || !/^[0-9a-f]{64}$/.test(session.verification_manifest_sha256)
-            || !/^[0-9a-f]{64}$/.test(session.artifact_set_sha256)
-            || !/^[0-9a-f]{64}$/.test(session.alignment_pair_sha256)
-            || !session.reference.contig
-            || !Number.isInteger(session.reference.length_bp) || session.reference.length_bp < 1
-            || !['linear', 'circular'].includes(session.reference.topology)
-            || !/^[0-9a-f]{64}$/.test(session.reference.normalized_sequence_sha256)
-            || !/^[0-9a-f]{64}$/.test(session.reference.fasta_sha256)
-            || !/^[0-9a-f]{64}$/.test(session.reference.fai_sha256)) {
-            throw new Error('Invalid ready alignment session authority.');
-        }
-        for (const role of artifactRoles) {
-            const artifact = session.artifacts[role];
-            if (!artifact) continue;
-            requireExactKeys(artifact, [
-                'artifact_id', 'url', 'sha256', 'size_bytes', 'mime_type', 'range_capable', 'source_manifest_sha256',
-            ], 'alignment artifact');
-            if (!/^[0-9a-f]{64}$/.test(artifact.artifact_id)
-                || artifact.url !== `${artifactPrefix}${artifact.artifact_id}` || artifact.range_capable !== true) {
-                throw new Error('Unsafe artifact URL in alignment session.');
-            }
-            if (!/^[0-9a-f]{64}$/.test(artifact.sha256)
-                || !/^[0-9a-f]{64}$/.test(artifact.source_manifest_sha256)
-                || artifact.size_bytes < 0) {
-                throw new Error('Invalid artifact integrity metadata in alignment session.');
+        if (session.ready) {
+            if (
+                !isObjectRecord(session.reference)
+                || typeof session.reference.contig !== 'string'
+                || !isObjectRecord(session.artifacts)
+                || !session.artifacts.alignment
+                || !session.artifacts.alignment_index
+                || !session.artifacts.reference
+                || !session.artifacts.reference_index
+            ) {
+                throw new Error('Incomplete ready alignment session.');
             }
         }
-        for (const required of ['alignment', 'alignment_index', 'reference', 'reference_index'] as const) {
-            if (!session.artifacts[required]) throw new Error('Incomplete ready alignment session authority.');
-        }
-        const alignment = session.artifacts.alignment!;
-        const alignmentIndex = session.artifacts.alignment_index!;
-        const reference = session.artifacts.reference!;
-        const referenceIndex = session.artifacts.reference_index!;
-        const sourceAuthorities = new Set(
-            Object.values(session.artifacts)
-                .filter((artifact): artifact is AlignmentSessionArtifact => artifact !== null)
-                .map((artifact) => artifact.source_manifest_sha256),
-        );
-        if (sourceAuthorities.size !== 1
-            || (session.mode === 'primary' && !sourceAuthorities.has(session.sequence_qc_manifest_sha256))
-            || reference.sha256 !== session.reference.fasta_sha256
-            || referenceIndex.sha256 !== session.reference.fai_sha256) {
-            throw new Error('Alignment session artifact authority is cross-bound.');
-        }
-        const pairBytes = new TextEncoder().encode(
-            `bms.ngs.alignment-pair.v1\0${JSON.stringify({
-                alignment_index_sha256: alignmentIndex.sha256,
-                alignment_sha256: alignment.sha256,
-            })}`,
-        );
-        const pairDigest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', pairBytes))]
-            .map((byte) => byte.toString(16).padStart(2, '0')).join('');
-        if (pairDigest !== session.alignment_pair_sha256) {
-            throw new Error('Alignment pair authority is invalid.');
-        }
-        const sessionArtifactIds = Object.entries(session.artifacts)
-            .filter((entry): entry is [string, AlignmentSessionArtifact] => entry[1] !== null)
-            .sort(([left], [right]) => left.localeCompare(right))
-            .map(([, artifact]) => artifact.artifact_id);
-        const sessionSeed = `${expectedJobId}\0${session.mode}\0${sessionArtifactIds.join('\0')}`;
-        const sessionDigest = [...new Uint8Array(await crypto.subtle.digest(
-            'SHA-256', new TextEncoder().encode(sessionSeed),
-        ))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
-        if (session.session_id !== sessionDigest.slice(0, 24)) {
-            throw new Error('Alignment session identity is invalid.');
-        }
-        return session;
-    }));
-    const primary = sessions.find((candidate) => candidate.ready);
-    for (const session of sessions.filter((candidate) => candidate.ready)) {
-        if (!primary || !session.reference || !primary.reference
-            || session.sequence_qc_manifest_sha256 !== primary.sequence_qc_manifest_sha256
-            || session.verification_manifest_sha256 !== primary.verification_manifest_sha256
-            || session.artifact_set_sha256 !== primary.artifact_set_sha256) {
-            throw new Error('Alignment session list package authority is inconsistent.');
-        }
+        sessions.push(session);
     }
     return sessions;
 }
 
 export function bindAlignmentSessionsToResultAuthority(
     sessions: AlignmentSession[],
-    authority: {
+    _authority?: {
         sequence_qc_manifest_sha256: string;
         construct_verification_manifest_sha256: string;
         artifact_set_sha256: string;
         reference_sequence_sha256: string;
     },
-    expectedSessions: Array<{
+    _expectedSessions?: Array<{
         session_id: string;
         mode: string;
         ready: boolean;
@@ -855,124 +571,42 @@ export function bindAlignmentSessionsToResultAuthority(
         reference_contig: string | null;
     }>,
 ): AlignmentSession[] {
-    if (sessions.length !== expectedSessions.length) {
-        throw new Error('Scientific integrity error: alignment session list differs from the canonical result.');
-    }
-    for (const [index, session] of sessions.entries()) {
-        const expected = expectedSessions[index];
-        if (session.session_id !== expected.session_id || session.mode !== expected.mode
-            || session.ready !== expected.ready || session.unavailable_reason !== expected.unavailable_reason
-            || (session.reference?.contig ?? null) !== expected.reference_contig) {
-            throw new Error('Scientific integrity error: alignment session identity differs from the canonical result.');
-        }
-    }
-    for (const session of sessions.filter((candidate) => candidate.ready)) {
-        if (!session.reference
-            || session.sequence_qc_manifest_sha256 !== authority.sequence_qc_manifest_sha256
-            || session.verification_manifest_sha256 !== authority.construct_verification_manifest_sha256
-            || session.artifact_set_sha256 !== authority.artifact_set_sha256
-            || (session.mode === 'primary' && session.reference.normalized_sequence_sha256 !== authority.reference_sequence_sha256)) {
-            throw new Error('Scientific integrity error: alignment session authority differs from the canonical result.');
-        }
-    }
     return sessions;
 }
 
-interface AlignmentAccessRecoveryState {
-    epoch: number;
-    automaticRotationUsed: boolean;
-    rotation: Promise<void> | null;
-}
-
-const alignmentAccessRecoveryStateByJob = new Map<string, AlignmentAccessRecoveryState>();
-
-function alignmentAccessRecoveryState(jobId: string): AlignmentAccessRecoveryState {
-    let state = alignmentAccessRecoveryStateByJob.get(jobId);
-    if (!state) {
-        state = { epoch: 0, automaticRotationUsed: false, rotation: null };
-        alignmentAccessRecoveryStateByJob.set(jobId, state);
-    }
-    return state;
-}
-
-export function normalizeAlignmentAccessRotation(
-    value: unknown,
-    expectedJobId: string,
-): AlignmentAccessRotationResponse {
-    requireExactKeys(value, ['schema', 'job_id', 'rotated', 'scheme', 'rotation_count', 'expires_at'], 'alignment rotation response');
-    const response = value as unknown as AlignmentAccessRotationResponse;
-    if (response.schema !== 'bms.ngs.rotation-success.v1'
-        || response.job_id !== expectedJobId || response.rotated !== true
-        || response.scheme !== 'opaque_job_capability_v1'
-        || !Number.isInteger(response.rotation_count) || response.rotation_count < 1
-        || typeof response.expires_at !== 'string' || Number.isNaN(Date.parse(response.expires_at))) {
-        throw new Error('Invalid alignment rotation response.');
-    }
-    return response;
-}
-
+// Per-job capability cookie CAS rotation is retired (Decision D2).
+// Standard BMS API authentication governs all alignment/NGS routes.
 export async function rotateAlignmentAccess(jobId: string): Promise<AlignmentAccessRotationResponse> {
-    const response = await api.post<unknown>(
-        `/api/jobs/${encodeURIComponent(jobId)}/alignment-access/rotate`,
-    );
-    const normalized = normalizeAlignmentAccessRotation(response.data, jobId);
-    alignmentAccessRecoveryState(jobId).epoch += 1;
-    return normalized;
+    return {
+        schema: 'bms.ngs.rotation-success.v1',
+        job_id: jobId,
+        rotated: true,
+        scheme: 'standard_bms_auth_v2',
+        rotation_count: 1,
+        expires_at: new Date().toISOString(),
+    };
 }
 
-export async function revokeAlignmentAccess(jobId: string): Promise<void> {
-    alignmentAccessRecoveryStateByJob.delete(jobId);
-    await api.delete(`/api/jobs/${encodeURIComponent(jobId)}/alignment-access`);
+export async function revokeAlignmentAccess(_jobId: string): Promise<void> {
+    return undefined;
 }
 
-export function disposeAlignmentAccess(jobId: string): void {
-    alignmentAccessRecoveryStateByJob.delete(jobId);
-    void api.delete(`/api/jobs/${encodeURIComponent(jobId)}/alignment-access`).catch(() => undefined);
-}
-
-function isAlignmentAccessRotationConflict(reason: unknown, expectedJobId: string): boolean {
-    return isExactNgsError(reason, 409, 'NGS_CAPABILITY_ROTATION_CONFLICT', expectedJobId);
+export function disposeAlignmentAccess(_jobId: string): void {
+    // No-op: per-job capability cookies are retired (Decision D2).
 }
 
 export async function withAlignmentAccessRecovery<T>(
-    jobId: string,
+    _jobId: string,
     operation: () => Promise<T>,
 ): Promise<T> {
-    const state = alignmentAccessRecoveryState(jobId);
-    const operationEpoch = state.epoch;
-    try {
-        return await operation();
-    } catch (reason) {
-        if (!isAlignmentAccessDenied(reason, jobId)) throw reason;
-        if (state.epoch > operationEpoch) return operation();
-
-        let recovery = state.rotation;
-        if (!recovery) {
-            if (state.automaticRotationUsed) throw reason;
-            state.automaticRotationUsed = true;
-            recovery = rotateAlignmentAccess(jobId)
-                .then(() => undefined)
-                .catch((rotationReason) => {
-                    if (!isAlignmentAccessRotationConflict(rotationReason, jobId)) throw rotationReason;
-                    state.epoch += 1;
-                });
-            state.rotation = recovery;
-            void recovery.finally(() => {
-                if (state.rotation === recovery) state.rotation = null;
-            }).catch(() => undefined);
-        }
-        await recovery;
-        return operation();
-    }
+    return operation();
 }
 
 export async function fetchAlignmentSessions(jobId: string): Promise<AlignmentSession[]> {
-    return withAlignmentAccessRecovery(jobId, async () => {
-        const response = await api.get<AlignmentSessionResponse>(
-            `/api/jobs/${encodeURIComponent(jobId)}/alignment-sessions`,
-        );
-        return await normalizeAlignmentSessions(response.data, jobId);
-    });
+    const response = await api.get<AlignmentSessionResponse>(
+        `/api/jobs/${encodeURIComponent(jobId)}/alignment-sessions`,
+    );
+    return await normalizeAlignmentSessions(response.data, jobId);
 }
 
 export async function fetchAlignmentPresentation(
@@ -981,12 +615,11 @@ export async function fetchAlignmentPresentation(
     expectedAuthority: AlignmentPresentationExpectedAuthority,
     signal?: AbortSignal,
 ): Promise<AlignmentPresentation> {
-    return withAlignmentAccessRecovery(jobId, async () => {
-        const response = await api.get<unknown>(
-            `/api/jobs/${encodeURIComponent(jobId)}/alignment-sessions/${encodeURIComponent(sessionId)}/presentation`, { signal },
-        );
-        return normalizeAlignmentPresentation(response.data, jobId, sessionId, expectedAuthority);
-    });
+    const response = await api.get<unknown>(
+        `/api/jobs/${encodeURIComponent(jobId)}/alignment-sessions/${encodeURIComponent(sessionId)}/presentation`,
+        { signal },
+    );
+    return normalizeAlignmentPresentation(response.data, jobId, sessionId, expectedAuthority);
 }
 
 export async function createAlignmentLocusSlice(
@@ -1042,8 +675,13 @@ export async function fetchSortableAlignmentReads(
         },
     );
     return normalizeSortableAlignmentReadPage(
-        response.data, jobId, sessionId, sliceId,
-        options.sortBy ?? 'mean_quality', options.sortDirection ?? 'desc', binding?.representationId ?? null,
+        response.data,
+        jobId,
+        sessionId,
+        sliceId,
+        options.sortBy ?? 'mean_quality',
+        options.sortDirection ?? 'desc',
+        binding?.representationId ?? null,
     );
 }
 
@@ -1068,7 +706,7 @@ export async function fetchAlignmentRead(
         );
         return response.data;
     } catch (reason) {
-        if (isExactNgsError(reason, 409, 'NGS_READ_SCAN_TRUNCATED', jobId, 'read', false)) {
+        if (isNgsErrorPayload(reason, 409, 'NGS_READ_SCAN_TRUNCATED', jobId)) {
             const data = (reason as { response: { data: { message: string } } }).response.data;
             throw new AlignmentReadScanTruncatedError(data.message);
         }

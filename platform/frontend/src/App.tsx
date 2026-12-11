@@ -3,9 +3,10 @@ import { Navigate, Routes, Route, useLocation, useParams } from 'react-router-do
 import { Layout } from './components/Layout';
 import { ExecutionPlacementProvider } from './contexts/ExecutionPlacementContext';
 import { GlobalExperimentProvider } from './components/experiments/GlobalExperimentContext';
-import NgsMolBioProjectHub from './components/molbio-ngs/NgsMolBioProjectHub';
 import { DesktopShellNotifications } from './runtime/DesktopShellNotifications';
 import { useResolvedBmsFeatures } from './runtime/installFeatures';
+
+const NgsMolBioProjectHub = lazy(() => import('./components/molbio-ngs/NgsMolBioProjectHub'));
 
 const Dashboard = lazy(() => import('./components/Dashboard').then((module) => ({ default: module.Dashboard })));
 const ProjectCmSourcePage = lazy(() => import('./components/conformationalMapping/ProjectCmSourcePage'));
@@ -112,11 +113,19 @@ function App() {
             {/* Molecular Biology Toolkit - Seqviz-based sequence editor */}
             <Route
               path="/designer"
-              element={(
-                  <div className="flex h-full min-h-0 w-full flex-col">
-                    <NgsMolBioProjectHub presentation="viewer"><MolBioToolkitV2 /></NgsMolBioProjectHub>
-                  </div>
-                )}
+              element={!bmsFeaturesResolved
+                ? <RouteLoadingFallback />
+                : bmsFeatures.ngs_ont || !bmsFeaturesKnown
+                  ? (
+                    <div className="flex h-full min-h-0 w-full flex-col">
+                      <NgsMolBioProjectHub presentation="viewer"><MolBioToolkitV2 /></NgsMolBioProjectHub>
+                    </div>
+                  )
+                  : (
+                    <div className="flex h-full min-h-0 w-full flex-col">
+                      <MolBioToolkitV2 />
+                    </div>
+                  )}
             />
             {/* NGS Data Visualization Toolkit - Nanopore-focused orchestration surface */}
             <Route

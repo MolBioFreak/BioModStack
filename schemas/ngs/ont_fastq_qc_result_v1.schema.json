@@ -240,6 +240,23 @@
         "unmapped_reads": {
           "minimum": 0,
           "type": "integer"
+        },
+        "mean_read_to_reference_length_ratio": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "unmapped_long_reads": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mean_mapped_read_length_bp": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "expected_size_source": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
         }
       },
       "required": [
@@ -948,6 +965,23 @@
         "trimer_plus_reads": {
           "minimum": 0,
           "type": "integer"
+        },
+        "mean_read_to_reference_length_ratio": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "unmapped_long_reads": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mean_mapped_read_length_bp": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "expected_size_source": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
         }
       },
       "required": [
@@ -1531,6 +1565,258 @@
           }
         }
       }
+    },
+    "methylationSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "source_mode": {
+          "enum": [
+            "modkit_pileup",
+            "read_report",
+            "unavailable"
+          ]
+        },
+        "reference_topology": {
+          "enum": [
+            "circular",
+            "linear"
+          ]
+        },
+        "codes": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "label": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "canonical_base": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "total_valid_cov": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "modified_calls": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mean_percent_modified": {
+                "maximum": 100,
+                "minimum": 0,
+                "type": "number"
+              },
+              "strands": {
+                "additionalProperties": false,
+                "properties": {
+                  "plus": {
+                    "maximum": 100,
+                    "minimum": 0,
+                    "type": "number"
+                  },
+                  "minus": {
+                    "maximum": 100,
+                    "minimum": 0,
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "code",
+              "label",
+              "canonical_base",
+              "total_valid_cov",
+              "modified_calls",
+              "mean_percent_modified",
+              "strands"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "motifs": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "motif": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "code": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "site_count": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "covered_sites": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mean_percent_modified": {
+                "maximum": 100,
+                "minimum": 0,
+                "type": "number"
+              },
+              "origin_spanning_sites": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "motif",
+              "name",
+              "code",
+              "site_count",
+              "covered_sites",
+              "mean_percent_modified",
+              "origin_spanning_sites"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "positions": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "contig": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "pos_1based": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "strand": {
+                "enum": [
+                  "+",
+                  "-"
+                ]
+              },
+              "code": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "valid_cov": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "percent_modified": {
+                "maximum": 100,
+                "minimum": 0,
+                "type": "number"
+              }
+            },
+            "required": [
+              "contig",
+              "pos_1based",
+              "strand",
+              "code",
+              "valid_cov",
+              "percent_modified"
+            ],
+            "type": "object"
+          },
+          "maxItems": 5000,
+          "type": "array"
+        }
+      },
+      "required": [
+        "source_mode",
+        "reference_topology",
+        "codes",
+        "motifs",
+        "positions"
+      ],
+      "type": "object"
+    },
+    "multimerSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "source_mode": {
+          "enum": [
+            "dimer_qc",
+            "read_lengths",
+            "unavailable"
+          ]
+        },
+        "reference_length_bp": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "bins": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "start_bp": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "end_bp": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "count": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "category": {
+                "enum": [
+                  "sub_monomer",
+                  "monomer_band",
+                  "dimer_band",
+                  "multimer_band",
+                  "unclassified"
+                ]
+              }
+            },
+            "required": [
+              "start_bp",
+              "end_bp",
+              "count",
+              "category"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "dimer_split_fraction": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "total_reads": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "source_mode",
+        "reference_length_bp",
+        "bins",
+        "dimer_split_fraction",
+        "total_reads"
+      ],
+      "type": "object"
     }
   },
   "$id": "https://biomodstack.local/schemas/ngs/ont_fastq_qc_result_v1.schema.json",
@@ -2306,6 +2592,12 @@
     },
     "site_review": {
       "$ref": "#/$defs/siteReview"
+    },
+    "methylation_summary": {
+      "$ref": "#/$defs/methylationSummary"
+    },
+    "multimer_summary": {
+      "$ref": "#/$defs/multimerSummary"
     }
   },
   "required": [

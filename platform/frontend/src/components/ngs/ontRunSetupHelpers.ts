@@ -84,6 +84,15 @@ export interface UploadedRefBundle {
     bedPath?: string;
 }
 
+export interface MolbioRefSelection {
+    id: string;
+    name: string;
+    length: number;
+    sequence_type: 'dna' | 'rna';
+    is_circular: boolean;
+    revision_id?: string | null;
+}
+
 export interface RefValidationState {
     loading: boolean;
     result: OntReferenceValidationResponse | null;
@@ -118,13 +127,25 @@ export const emptyRunUntilForm = (): RunUntilFormDraft => ({
     barcodeReadCount: '',
 });
 
+export const ONT_SETUP_BOUNDS = {
+    minQscoreMin: 0,
+    minQscoreMax: 30,
+    minDuplexQscoreMin: 0,
+    minDuplexQscoreMax: 30,
+    barcodeAliasMaxLen: 64,
+    runHoursMin: 0.5,
+    runHoursMax: 168,
+    outputSubdirMaxLen: 120,
+} as const;
+
 export const BULK_CONTENT_OPTIONS = [
     'raw',
     'events',
-    'read_table',
-    'mux_table',
+    'reads',
+    'multiplex',
     'channel_states',
     'device_metadata',
+    'device_commands',
 ] as const;
 
 export const SAMPLE_TYPE_OPTIONS: Array<{ value: OntBarcodeSampleType; label: string }> = [
@@ -135,6 +156,7 @@ export const SAMPLE_TYPE_OPTIONS: Array<{ value: OntBarcodeSampleType; label: st
 ];
 
 export const SUBDIR_REGEX = /^[A-Za-z0-9._-]{1,120}$/;
+const BARCODE_ALIAS_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
 
 export function buildCriteriaFromForm(form: RunUntilFormDraft): OntRunUntilCriteria | undefined {
     const out: OntRunUntilCriteria = {};
@@ -254,9 +276,9 @@ export function parseBarcodeSamples(
 
 export function getBarcodeSampleError(barcodeSamples: OntBarcodeSampleInput[]): string {
     return barcodeSamples.some(
-        (item) => !/^barcode\d{2,3}$/.test(item.barcode) || !/^[A-Za-z0-9_-]{1,40}$/.test(item.alias),
+        (item) => !/^barcode\d{2,3}$/.test(item.barcode) || !BARCODE_ALIAS_REGEX.test(item.alias),
     )
-        ? 'Use one line per barcode: barcode01, then a comma or tab, then a name of letters, numbers, _ or -.'
+        ? 'Use one line per barcode: barcode01, then a comma or tab, then a name of up to 64 letters, numbers, _ or -.'
         : '';
 }
 

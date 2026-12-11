@@ -48,6 +48,7 @@ export function NGSToolkit() {
         multimerArtifacts: jobs.multimerArtifacts,
         selectedReferenceFastaUrl: igv.activeIgvFastaUrl,
         toDownloadHref: jobs.toStreamHref,
+        authoritativeSummary: jobs.ontFastqQcResultState.result?.multimer_summary,
     });
     const methylation = useMethylationAnalysis({
         selectedJob: jobs.selectedJob,
@@ -55,6 +56,7 @@ export function NGSToolkit() {
         methylationArtifacts: jobs.methylationArtifacts,
         activeIgvFastaUrl: igv.activeIgvFastaUrl,
         toDownloadHref: jobs.toStreamHref,
+        authoritativeSummary: jobs.ontFastqQcResultState.result?.methylation_summary,
     });
 
     const {
@@ -72,22 +74,23 @@ export function NGSToolkit() {
                 queryClient={queryClient}
                 recoveryGenerationRef={alignmentAccessRecoveryGenerationRef}
             />
-            {(requestedJobId || requestedRunId || requestedReferenceSetId || requestedAssignmentId) && (
-                <aside className="rounded-lg border border-[var(--border-secondary)] bg-[var(--bg-secondary)] px-4 py-3 text-xs" aria-label="Exact NGS source context">
-                    {requestedJobId && <span className="mr-3">Job <code>{requestedJobId}</code></span>}
-                    {requestedRunId && (
+            {((requestedRunId && !requestedRunQuery.data)
+                || (requestedReferenceSetId && !requestedReferenceSetQuery.data)
+                || (requestedAssignmentId && requestedAssignmentQuery.data?.data.manifest_id !== requestedAssignmentId)) && (
+                <aside className="rounded-lg border border-[var(--border-secondary)] bg-[var(--bg-secondary)] px-4 py-2 text-xs text-[var(--text-secondary)]" aria-label="Exact NGS source context">
+                    {requestedRunId && !requestedRunQuery.data && (
                         <span className="mr-3">Run <code>{requestedRunId}</code>{' '}
-                            <strong>{requestedRunQuery.data ? 'loaded' : requestedRunQuery.isError ? 'unavailable' : 'loading'}</strong>
+                            <strong>{requestedRunQuery.isError ? 'unavailable' : 'loading'}</strong>
                         </span>
                     )}
-                    {requestedReferenceSetId && (
+                    {requestedReferenceSetId && !requestedReferenceSetQuery.data && (
                         <span className="mr-3">Reference set <code>{requestedReferenceSetId}</code>{' '}
-                            <strong>{requestedReferenceSetQuery.data ? 'loaded' : requestedReferenceSetQuery.isError ? 'unavailable' : 'loading'}</strong>
+                            <strong>{!requestedJobId || requestedReferenceSetQuery.isError ? 'unavailable' : 'loading'}</strong>
                         </span>
                     )}
-                    {requestedAssignmentId && (
+                    {requestedAssignmentId && requestedAssignmentQuery.data?.data.manifest_id !== requestedAssignmentId && (
                         <span>Assignment <code>{requestedAssignmentId}</code>{' '}
-                            <strong>{requestedAssignmentQuery.data?.data.manifest_id === requestedAssignmentId ? 'loaded' : requestedAssignmentQuery.isError || requestedAssignmentQuery.data ? 'unavailable' : 'loading'}</strong>
+                            <strong>{requestedAssignmentQuery.isError || requestedAssignmentQuery.data ? 'unavailable' : 'loading'}</strong>
                         </span>
                     )}
                 </aside>

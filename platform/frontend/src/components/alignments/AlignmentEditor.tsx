@@ -7,6 +7,7 @@ import { api, submitJob } from '../../lib/api';
 import { ExecutionTargetPicker } from '../ExecutionTargetPicker';
 import { ModelDocumentationLinks } from '../ModelDocumentationLinks';
 import { getLaunchContext } from '../../lib/projectManager';
+import { consumeAlignmentsFastaHandoff } from '../../lib/ngsResultRouting';
 import { errorText } from './alignmentText';
 import type { JsonObject } from '../../lib/projectManager';
 import { useProjectWorkflowSetup } from '../project-manager/ProjectWorkflowSetup';
@@ -115,7 +116,23 @@ export default function AlignmentEditor({ model, initialMolecule, onModelChange 
         }).catch(() => { if (!cancelled) console.warn('Could not compare the editor settings schema with the server.'); });
         return () => { cancelled = true; };
     }, []);
-    const [fasta,setFasta] = useState(''); const [busy,setBusy] = useState(false); const [error,setError] = useState(''); const [job,setJob] = useState(urlJob ?? '');
+    const [ngsPrefill] = useState(() => consumeAlignmentsFastaHandoff());
+    const [fasta,setFasta] = useState(() => ngsPrefill?.fasta ?? ''); const [busy,setBusy] = useState(false); const [error,setError] = useState(''); const [job,setJob] = useState(urlJob ?? '');
+    const [ngsPrefillNotice, setNgsPrefillNotice] = useState(() => ngsPrefill ? (ngsPrefill.sourceLabel || (ngsPrefill.jobId ? `NGS run ${ngsPrefill.jobId}` : 'NGS sequencing result')) : '');
+    useEffect(() => {
+        if (!ngsPrefill) return;
+        if (ngsPrefill.molecule && ngsPrefill.molecule !== molecule) {
+            setMolecule(ngsPrefill.molecule);
+        }
+        if (ngsPrefill.plasmidPreset) {
+            setPlasmidPresetOn(true);
+            setDrafts((previous) => ({
+                ...previous,
+                mafft: { ...previous.mafft, strategy: plasmidPreset.strategy, reorder: plasmidPreset.reorder },
+            }));
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
     const [datasetRows,setDatasetRows] = useState<DatasetRow[]>([]);
     const [molecularSources, setMolecularSources] = useState<string[]>(() => searchParams.getAll(MOLECULAR_ALIGNMENT_PARAM));
     const molecularQuery = useMolecularAlignmentSources(molecularSources);
@@ -279,6 +296,12 @@ export default function AlignmentEditor({ model, initialMolecule, onModelChange 
     };
     return <section aria-label="New family alignment" className="alignment-editor">
         {schemaWarning && <p role="status">{schemaWarning}</p>}
+        {ngsPrefillNotice && (
+            <p role="status" className="alignment-preset">
+                Loaded sequences from {ngsPrefillNotice}. Add additional sequences below or start alignment.{' '}
+                <button type="button" className={inputClass} onClick={() => setNgsPrefillNotice('')}>Dismiss</button>
+            </p>
+        )}
         {setup.active && !setup.setup && <p role="status">Project setup must load before editing.</p>}
         <details className="alignment-guide" open={!shelfDna}>
             <summary>How alignment works</summary>

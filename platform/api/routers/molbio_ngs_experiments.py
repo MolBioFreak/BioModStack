@@ -944,24 +944,6 @@ async def read_molbio_ngs_sample_revision(
         raise _service_http_error(exc) from exc
 
 
-@router.post("/references", deprecated=True, status_code=410)
-@router.post("/references/from-molbio-revision", deprecated=True, status_code=410)
-@router.post("/references/import-browser-entry", deprecated=True, status_code=410)
-async def retired_domain_reference_authoring() -> None:
-    """New reference authoring belongs to MolBio; historical readers stay live."""
-    raise HTTPException(status_code=410, detail={
-        "code": "domain_reference_authoring_retired",
-        "message": "Import or design a sequence in the molecular catalogue, then attach its saved revision. Existing references remain readable.",
-        "dna_import": "/api/molbio/sequences/import/commit",
-        "rna_create": "/api/sequences/",
-    })
-
-
-@router.post("/references/{reference_id}/revisions", deprecated=True, status_code=410)
-async def retired_domain_reference_revision_authoring(reference_id: str) -> None:
-    await retired_domain_reference_authoring()
-
-
 @router.get("/references", response_model=list[ReferenceResponse])
 async def list_molbio_ngs_references(
     global_domain_experiment_id: str,

@@ -30,34 +30,42 @@ function query_span(cigar,   i, c, n, span) {
     return span
 }
 
-function leading_clip(cigar,   i, c, digits) {
-    digits = ""
+function leading_clip(cigar,   i, c, digits, total) {
+    digits = ""; total = 0
     for (i = 1; i <= length(cigar); i++) {
         c = substr(cigar, i, 1)
         if (c ~ /[0-9]/) {
             digits = digits c
             continue
         }
-        if ((c == "S" || c == "H") && digits != "") return digits + 0
-        return 0
+        if ((c == "S" || c == "H") && digits != "") {
+            total += (digits + 0)
+            digits = ""
+            continue
+        }
+        return total
     }
-    return 0
+    return total
 }
 
-function trailing_clip(cigar,   i, c, digits) {
-    if (cigar == "") return 0
-    c = substr(cigar, length(cigar), 1)
-    if (c != "S" && c != "H") return 0
-    digits = ""
-    for (i = length(cigar) - 1; i >= 1; i--) {
+function trailing_clip(cigar,   i, c, digits, seen_non_clip, trail) {
+    digits = ""; seen_non_clip = 0; trail = 0
+    for (i = 1; i <= length(cigar); i++) {
         c = substr(cigar, i, 1)
         if (c ~ /[0-9]/) {
-            digits = c digits
-        } else {
-            break
+            digits = digits c
+            continue
         }
+        if (digits == "") continue
+        if (c == "S" || c == "H") {
+            if (seen_non_clip) trail += (digits + 0)
+        } else {
+            seen_non_clip = 1
+            trail = 0
+        }
+        digits = ""
     }
-    return digits == "" ? 0 : (digits + 0)
+    return trail
 }
 
 function abs(v) { return v < 0 ? -v : v }
@@ -72,7 +80,7 @@ function clear_segments(   k) {
     for (k in seg_idx) delete seg_idx[k]
 }
 
-function flush_read(   i, j, tmp, a, b, q_gap, left_ref, right_ref, support_bp, pos_mod, orientation) {
+function flush_read(   i, j, tmp, a, b, q_gap, left_ref, right_ref, support_bp, pos_mod, canonical_pos, orientation) {
     if (curr_read == "" || seg_count < 2) {
         clear_segments()
         return
@@ -102,8 +110,11 @@ function flush_read(   i, j, tmp, a, b, q_gap, left_ref, right_ref, support_bp, 
         q_gap = seg_qstart[b] - seg_qend[a] - 1
         if (abs(q_gap) > max_gap) continue
 
-        left_ref = seg_rend[a]
-        right_ref = seg_rstart[b]
+        # Pick internal junction reference coordinates according to each segment's strand:
+        # '+' walks reference increasing (exits at rend, enters at rstart);
+        # '-' walks reference decreasing (exits at rstart, enters at rend).
+        left_ref = (seg_strand[a] == "-") ? seg_rstart[a] : seg_rend[a]
+        right_ref = (seg_strand[b] == "-") ? seg_rend[b] : seg_rstart[b]
         support_bp = seg_span[a] < seg_span[b] ? seg_span[a] : seg_span[b]
         if (support_bp <= 0) continue
 
@@ -119,8 +130,12 @@ function flush_read(   i, j, tmp, a, b, q_gap, left_ref, right_ref, support_bp, 
         }
     }
 
-    if (best_support > 0 && best_right > 0) {
-        pos_mod = ((best_right - 1) % ref_len) + 1
+    if (best_support > 0 && best_left > 0 && best_right > 0) {
+        # On '-/-' reads, traversing the same tandem junction in reverse enters the
+        # '+/-reference' right-hand site at best_left; canonicalize pos_mod so '+' and '-'
+        # reads of the same breakpoint cluster at one reference coordinate.
+        canonical_pos = (seg_strand[best_a] == "-" && seg_strand[best_b] == "-") ? best_left : best_right
+        pos_mod = ((canonical_pos - 1) % ref_len) + 1
         orientation = seg_strand[best_a] "/" seg_strand[best_b]
         print curr_read, seg_count, best_left, best_right, pos_mod, best_gap, best_support, orientation, "single_ref_adjacent_split"
     }

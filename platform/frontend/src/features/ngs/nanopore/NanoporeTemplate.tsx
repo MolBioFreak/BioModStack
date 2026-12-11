@@ -158,6 +158,13 @@ export function NanoporeTemplate({ onBack, initialValues }: NanoporeTemplateProp
                             exactDomainExperimentId={state.exactDomainExperimentId}
                             molbioSequences={refs.molbioSequences}
                             molbioSequencesLoading={refs.molbioSequencesQuery.isLoading}
+                            molbioSequenceSearch={refs.molbioSequenceSearch}
+                            onMolbioSequenceSearchChange={refs.setMolbioSequenceSearch}
+                            molbioSequencesHasMore={Boolean(refs.molbioSequencesQuery.hasNextPage)}
+                            molbioSequencesFetchingMore={refs.molbioSequencesQuery.isFetchingNextPage}
+                            onLoadMoreMolbioSequences={() => void refs.molbioSequencesQuery.fetchNextPage()}
+                            includeAllLibrarySequences={refs.includeAllLibrarySequences}
+                            onIncludeAllLibrarySequencesChange={refs.setIncludeAllLibrarySequences}
                             exactStateRevisionLoading={refs.exactStateRevisionQuery.isLoading}
                             selectedMolbioSequenceId={refs.selectedMolbioSequenceId}
                             onSelectMolbioSequenceId={(sequenceId) => {

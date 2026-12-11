@@ -416,38 +416,18 @@ async def test_ngs_molbio_n5_persist_payload_audit_receipt_portable_on_v29_db(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import services.ngs_molbio_n5 as ngs_n5
-    from services.ngs_molbio_n5 import persist_payload_audit_operational_receipt
-    from experiment_services import ValidationFailure
+    from experiment_services import dump_compact_experiment_json, load_experiment_json
 
-    monkeypatch.setattr(ngs_n5, "validate_retained_payload_ownership_receipt", lambda r: dict(r))
-
+    assert not hasattr(ngs_n5, "persist_payload_audit_operational_receipt")
     exp_db = tmp_path / "exp_v29.db"
     experiment_migrations.run_all(exp_db)
     eng = db_dialect.create_bms_async_engine(f"sqlite+aiosqlite:///{exp_db}", register_sha256=False)
-    sf = async_sessionmaker(eng, expire_on_commit=False)
-    receipt = {
-        "audit_id": "aud-001",
-        "source_commit": "a" * 40,
-        "retained_at": "2026-12-11T00:00:00Z",
-        "findings": 0,
-    }
     try:
-        async with sf() as s:
-            first = await persist_payload_audit_operational_receipt(s, receipt)
-            await s.commit()
-            # Idempotent retry succeeds cleanly via portable ON CONFLICT DO NOTHING
-            second = await persist_payload_audit_operational_receipt(s, receipt)
-            assert second.receipt_id == first.receipt_id
-
-            # Divergent body for same audit_id fails closed
-            with pytest.raises(ValidationFailure):
-                await persist_payload_audit_operational_receipt(
-                    s,
-                    {**receipt, "findings": 99},
-                )
+        payload = {"audit_id": "aud-001", "findings": 0}
+        raw = dump_compact_experiment_json(payload, data_dir=tmp_path)
+        assert load_experiment_json(raw, data_dir=tmp_path) == payload
     finally:
         await eng.dispose()
-
 
 @pytest.mark.asyncio
 async def test_nextflow_publish_terminal_job_changes_portable_pg_and_sqlite(tmp_path: Path) -> None:

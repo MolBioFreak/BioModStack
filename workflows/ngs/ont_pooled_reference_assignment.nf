@@ -61,7 +61,9 @@ process ONTPooledReferenceAssignment {
 
     samtools faidx combined_intended_reference.fasta
 
-    minimap2 -a -x map-ont --secondary=yes -t ${task.cpus} \\
+    num_targets=\$(grep -c '^>' combined_intended_reference.fasta || true)
+    mm2_n=\$(( num_targets > 20 ? num_targets : 20 ))
+    minimap2 -a -x map-ont --secondary=yes -N "\${mm2_n}" -p 0.5 -t ${task.cpus} \\
         combined_intended_reference.fasta valid_reads.fastq \\
         2>pooled_reference_assignment.minimap2.log \\
         | samtools sort -@ ${task.cpus} -o pooled_assignment.bam -

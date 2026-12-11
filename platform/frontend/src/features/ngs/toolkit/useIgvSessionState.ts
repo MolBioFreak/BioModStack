@@ -239,8 +239,11 @@ export function useIgvSessionState({
     const nativeIgv = !selectedAlignmentSession && !isCanonicalFastqQcRun
         ? artifactIgvConfigs?.find((config) => config.name === nativeIgvName) || artifactIgvConfigs?.[0] : undefined;
     const nativeAlignment = nativeIgv?.tracks.find((track) => track.type === 'alignment');
-    const activeIgvBamPath = selectedAlignmentSession ? `${selectedAlignmentSession.mode}:alignment` : null;
-    const igvAlignmentLoadDisposition = alignmentTrackAutoLoadDisposition(selectedAlignmentSession?.artifacts.alignment?.size_bytes);
+    const nativeAlignmentSizeBytes = (nativeAlignment as { size_bytes?: number | null } | undefined)?.size_bytes ?? null;
+    const activeIgvBamPath = selectedAlignmentSession ? `${selectedAlignmentSession.mode}:alignment` : nativeAlignment ? `native:${nativeAlignment.name}` : null;
+    const igvAlignmentLoadDisposition = alignmentTrackAutoLoadDisposition(
+        selectedAlignmentSession?.artifacts.alignment?.size_bytes ?? nativeAlignmentSizeBytes,
+    );
     const browserAlignmentTrack: BrowserAlignmentTrackSource | null = selectedJob
         && selectedAlignmentSession?.artifacts.alignment
         && selectedAlignmentSession.artifacts.alignment_index
@@ -253,7 +256,20 @@ export function useIgvSessionState({
             presentation: igvPresentation,
             locusSlice: igvLocusSlice,
         })
-        : null;
+        : nativeAlignment && nativeAlignment.indexURL && typeof nativeAlignmentSizeBytes === 'number' && !igvAlignmentLoadDisposition.autoLoad
+            ? {
+                kind: 'full',
+                name: 'Reads',
+                bamUrl: nativeAlignment.url,
+                baiUrl: nativeAlignment.indexURL,
+                byteSize: nativeAlignmentSizeBytes,
+                selectedReadCount: null,
+                availableReadCount: null,
+                policyVersion: null,
+                capped: false,
+                fullSourceDownload: { url: nativeAlignment.url, sizeBytes: nativeAlignmentSizeBytes },
+            }
+            : null;
     const activeIgvBamUrl = selectedAlignmentSession?.artifacts.alignment?.url || nativeAlignment?.url || null;
     const activeIgvBaiPath = selectedAlignmentSession ? `${selectedAlignmentSession.mode}:alignment-index` : null;
     const activeIgvBaiUrl = selectedAlignmentSession?.artifacts.alignment_index?.url || nativeAlignment?.indexURL || null;

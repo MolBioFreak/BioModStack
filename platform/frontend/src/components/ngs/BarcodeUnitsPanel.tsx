@@ -1,9 +1,9 @@
-import { Fragment, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { ExecutionTargetPicker } from '../ExecutionTargetPicker';
 import { ExecutionPolicyControl } from '../ExecutionPolicyControl';
 import { useOntDomainSubmission } from './useOntDomainSubmission';
 import type { ExecutionPolicy } from '../../lib/executionPolicy';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
     fetchMolBioSequenceRevisions,
     fetchNucleotideSequence,
@@ -132,6 +132,7 @@ export function BarcodeUnitsPanel({ jobId, enabled, modifiedBases }: BarcodeUnit
     const [pinnedGpu, setPinnedGpu] = useState('');
     const [message, setMessage] = useState('');
     const [bulkMapping, setBulkMapping] = useState('');
+    const [sequenceSearch, setSequenceSearch] = useState('');
     const [mappingByUnit, setMappingByUnit] = useState<Record<string, BarcodeMappingDraft>>({});
     // Further sequences on a barcode that holds more than one.
     const [extraByUnit, setExtraByUnit] = useState<Record<string, BarcodeMappingDraft[]>>({});
@@ -142,14 +143,24 @@ export function BarcodeUnitsPanel({ jobId, enabled, modifiedBases }: BarcodeUnit
         enabled,
         retry: false,
     });
-    const sequencesQuery = useQuery<NucleotideSequenceListItem[]>({
-        queryKey: ['molbio-ngs-sequences'],
-        queryFn: async () => (await fetchNucleotideSequences({
-            limit: 100,
+    const trimmedSequenceSearch = sequenceSearch.trim();
+    const BARCODE_SEQUENCE_PAGE_SIZE = 100;
+    const sequencesQuery = useInfiniteQuery<NucleotideSequenceListItem[]>({
+        queryKey: ['molbio-ngs-sequences', 'dna', trimmedSequenceSearch],
+        initialPageParam: 0,
+        queryFn: async ({ pageParam }) => (await fetchNucleotideSequences({
+            limit: BARCODE_SEQUENCE_PAGE_SIZE,
+            offset: typeof pageParam === 'number' ? pageParam : 0,
+            ...(trimmedSequenceSearch ? { search: trimmedSequenceSearch } : {}),
             sequence_type: 'dna',
             sort_by: 'name',
             sort_desc: false,
         })).data,
+        getNextPageParam: (lastPage, allPages) => (
+            lastPage.length >= BARCODE_SEQUENCE_PAGE_SIZE
+                ? allPages.reduce((sum, page) => sum + page.length, 0)
+                : undefined
+        ),
         enabled: enabled && Boolean(unitsQuery.data?.some(unit => unit.unit_id !== 'unclassified')),
         staleTime: 30_000,
         retry: false,
@@ -158,7 +169,18 @@ export function BarcodeUnitsPanel({ jobId, enabled, modifiedBases }: BarcodeUnit
     const allUnits = unitsQuery.data || [];
     const units = allUnits.filter((unit) => unit.unit_id !== 'unclassified');
     const unclassifiedUnit = allUnits.find((unit) => unit.unit_id === 'unclassified');
-    const sequences = sequencesQuery.data || [];
+    const sequences = useMemo(() => {
+        const seen = new Set<string>();
+        const merged: NucleotideSequenceListItem[] = [];
+        for (const page of sequencesQuery.data?.pages ?? []) {
+            for (const seq of page) {
+                if (seen.has(seq.id)) continue;
+                seen.add(seq.id);
+                merged.push(seq);
+            }
+        }
+        return merged;
+    }, [sequencesQuery.data]);
 
     const applyBulkMapping = useMutation({
         mutationFn: async () => {
@@ -324,6 +346,27 @@ export function BarcodeUnitsPanel({ jobId, enabled, modifiedBases }: BarcodeUnit
             {unitsQuery.isLoading && <div className="text-xs text-[var(--text-secondary)]">Loading barcodes…</div>}
             {unitsQuery.isError && <div className="text-xs text-[var(--error)]">No verified barcode manifest is available.</div>}
             {sequencesQuery.isError && <div className="text-xs text-[var(--error)]">Saved MolBio sequences could not be loaded.</div>}
+            <div className="flex flex-wrap items-center gap-2">
+                <input
+                    type="search"
+                    aria-label="Filter saved DNA sequences"
+                    placeholder="Filter saved DNA sequences by name…"
+                    value={sequenceSearch}
+                    onChange={(event) => setSequenceSearch(event.target.value)}
+                    className="min-w-[14rem] flex-1 rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                    data-testid="barcode-sequence-search"
+                />
+                {sequencesQuery.hasNextPage && (
+                    <button
+                        type="button"
+                        disabled={sequencesQuery.isFetchingNextPage}
+                        onClick={() => void sequencesQuery.fetchNextPage()}
+                        className="rounded border border-[var(--border-primary)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-50"
+                    >
+                        {sequencesQuery.isFetchingNextPage ? 'Loading more…' : 'Load more sequences'}
+                    </button>
+                )}
+            </div>
             <details className="rounded border border-[var(--border-primary)] p-3">
                 <summary className="cursor-pointer text-sm font-semibold">Add barcode-to-plasmid mappings in bulk</summary>
                 <p className="mt-2 text-xs text-[var(--text-secondary)]">Paste two or three columns: barcode number, saved plasmid name or ID, optional version number or revision ID. Current versions are pinned when you apply the rows. Existing mappings stay unchanged if any row fails.</p>

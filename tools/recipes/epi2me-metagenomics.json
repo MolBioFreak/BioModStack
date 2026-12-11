@@ -1,5 +1,5 @@
 {
-  "schema": "bms.tool-recipe.v1",
+  "schema": "bms.tool-recipe.v2",
   "id": "epi2me-metagenomics",
   "name": "EPI2ME Metagenomics runtime (wf-metagenomics v2.14.2)",
   "label": "starting-point",
@@ -27,6 +27,23 @@
           "--lock",
           "config/ngs/epi2me/wf_metagenomics.lock.json",
           "--check-installed"
+        ],
+        "update_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_metagenomics.lock.json",
+          "--replace"
+        ],
+        "uninstall_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_metagenomics.lock.json",
+          "--uninstall"
+        ],
+        "owned_dirs": [
+          "ngs/epi2me/wf-metagenomics/v2.14.2"
         ]
       },
       "sources": [
@@ -35,6 +52,18 @@
         "docker://ontresearch/abricate:shad8ebf2fc3b15d43612df71170bdd4d8669fe1731",
         "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
         "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"
+      ],
+      "smoke": [
+        {
+          "name": "epi2me-metagenomics-runtime-smoke",
+          "argv": [
+            "python3",
+            "scripts/provision_epi2me_runtime.py",
+            "--lock",
+            "config/ngs/epi2me/wf_metagenomics.lock.json",
+            "--smoke"
+          ]
+        }
       ]
     }
   ]

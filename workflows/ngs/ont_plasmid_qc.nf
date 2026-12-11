@@ -11,7 +11,7 @@ nextflow.enable.dsl = 2
 
 include { DoradoPreflight; DoradoBasecall } from '../../modules/ngs/dorado_basecall.nf'
 include { DoradoAlign } from '../../modules/ngs/dorado_align.nf'
-include { PrepareBamForAnalysis; PrepareReferenceForIGV; BamToFastqForQC as Pod5BamToFastqForQC; BamToFastqForQC as BamInputToFastqForQC } from '../../modules/ngs/bam_prepare.nf'
+include { PrepareBamForAnalysis; PrepareReferenceForIGV; BamToFastqForQC as Pod5BamToFastqForQC; BamToFastqForQC as BamInputToFastqForQC; isUnalignedBam } from '../../modules/ngs/bam_prepare.nf'
 include { FastqAlign } from '../../modules/ngs/fastq_align.nf'
 include { FastqPlasmidQC as Pod5PlasmidQC; FastqPlasmidQC as BamPlasmidQC; FastqPlasmidQC as InputFastqPlasmidQC } from '../../modules/ngs/fastq_plasmid_qc.nf'
 include { FastqDimerAnalysis as Pod5DimerAnalysis; FastqDimerAnalysis as BamDimerAnalysis; FastqDimerAnalysis as InputFastqDimerAnalysis; BuildDimerCanonicalOutputs as Pod5DimerCanonicalOutputs; BuildDimerCanonicalOutputs as BamDimerCanonicalOutputs; BuildDimerCanonicalOutputs as InputFastqDimerCanonicalOutputs } from '../../modules/ngs/fastq_dimer_qc.nf'
@@ -166,7 +166,8 @@ workflow ONT_PLASMID_QC {
         }
 
         def analysis_bam = null
-        if (has_reference && forceBamRealign) {
+        def bamNeedsAlign = has_reference && (forceBamRealign || isUnalignedBam(bam_input))
+        if (bamNeedsAlign) {
             DoradoAlign(Channel.of(bam_input), Channel.of(reference_file))
             analysis_bam = DoradoAlign.out.aligned
         } else {
@@ -183,7 +184,7 @@ workflow ONT_PLASMID_QC {
             analysis_bam = PrepareBamForAnalysis.out.aligned
         }
 
-        if (has_reference) {
+        if (has_reference && !bamNeedsAlign) {
             PrepareReferenceForIGV(Channel.of(reference_file))
             PrepareReferenceForIGV.out.log.subscribe { _ignored -> }
         }

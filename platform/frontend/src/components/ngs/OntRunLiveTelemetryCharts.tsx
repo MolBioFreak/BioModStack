@@ -34,8 +34,13 @@ export function SimpleHistogram({
     const top = Math.max(1, ...buckets.map((b) => b.value));
     const total = buckets.reduce((sum, b) => sum + b.value, 0);
     const width = plotW / buckets.length;
+    const modalNote = typeof histogram.modal_q_score === 'number' && Number.isFinite(histogram.modal_q_score)
+        ? `Modal Q${histogram.modal_q_score.toFixed(1)} · `
+        : typeof histogram.modal_q_accuracy === 'number' && Number.isFinite(histogram.modal_q_accuracy)
+            ? `Modal ${histogram.modal_q_accuracy.toFixed(1)}% · `
+            : '';
     return (
-        <Chart title={title} label={label} note={`${count(total)} reads`}>
+        <Chart title={title} label={label} note={`${modalNote}${count(total)} reads`}>
             <Axes
                 yTop={count(top)}
                 yLabel=""

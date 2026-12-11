@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
 
@@ -21,13 +20,8 @@ from services import alignment_access, ont_ngs_contract, stage_reporting
 
 def _request(path: str, token: str | None = None) -> Request:
     headers = [(b"x-forwarded-proto", b"https")]
-    if token is not None:
-        if "/api/jobs/" in path:
-            job_id = path.split("/api/jobs/", 1)[1].split("/", 1)[0]
-            cookie = f"{alignment_access.cookie_name(job_id, secure=True)}={token}"
-            headers.append((b"cookie", cookie.encode("ascii")))
-        else:
-            headers.append((b"authorization", f"Bearer {token}".encode("ascii")))
+    if token is not None and "/api/jobs/" not in path:
+        headers.append((b"authorization", f"Bearer {token}".encode("ascii")))
     return Request(
         {
             "type": "http",
@@ -50,24 +44,6 @@ def test_stage_callback_token_digest_authorization_and_source_wiring_inventory()
     reporter_source = (Path(__file__).resolve().parents[3] / "scripts" / "stage_reporter.py").read_text(encoding="utf-8")
     assert "env[stage_reporting.ENV_TOKEN_KEY] = stage_report_token" in nextflow_source
     assert 'headers = {"Authorization": f"Bearer {STAGE_REPORT_TOKEN}"}' in reporter_source
-
-
-def _assert_job_scoped_capability(response: Response, job: Job) -> None:
-    header = response.headers.get("set-cookie")
-    assert header is not None
-    cookie = SimpleCookie()
-    cookie.load(header)
-    name = alignment_access.cookie_name(job.id, secure=True)
-    token = cookie[name].value
-    provenance = job.provenance
-    assert isinstance(provenance, dict)
-    assert hashlib.sha256(token.encode("utf-8")).hexdigest() == provenance[alignment_access.PROVENANCE_DIGEST_KEY]
-    assert provenance[alignment_access.PROVENANCE_SCHEME_KEY] == alignment_access.SCHEME
-    assert cookie[name]["path"] == "/"
-    assert cookie[name]["max-age"] == "1800"
-    assert cookie[name]["httponly"] is True
-    assert cookie[name]["secure"] is True
-    assert cookie[name]["samesite"].lower() == "strict"
 
 
 def _terminal_anchor(manifest: Path) -> dict[str, Any]:
@@ -198,7 +174,7 @@ def _write_terminal_product_tree(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("consensus_config", [None, "hiseq", "hifi", "r10.4_sup", "r10.4_dup", "ultima"])
-async def test_nanopore_resubmit_and_resume_each_issue_fresh_job_capability(
+async def test_nanopore_resubmit_and_resume_preserve_consensus_and_reject_reserved_overrides(
     consensus_config,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -231,26 +207,6 @@ async def test_nanopore_resubmit_and_resume_each_issue_fresh_job_capability(
             )
             session.add(original)
             await session.commit()
-
-            with pytest.raises(HTTPException) as denied_resubmit:
-                await jobs.resubmit_job(
-                    original.id,
-                    request=_request(f"/api/jobs/{original.id}/resubmit", "wrong-job-capability"),
-                    response=Response(),
-                    session=session,
-                )
-            assert denied_resubmit.value.status_code == 403
-
-            with pytest.raises(HTTPException) as denied_resume:
-                await jobs.resume_job(
-                    original.id,
-                    request_context=_request(f"/api/jobs/{original.id}/resume", "wrong-job-capability"),
-                    response=Response(),
-                    request=None,
-                    background_tasks=BackgroundTasks(),
-                    session=session,
-                )
-            assert denied_resume.value.status_code == 403
 
             for reserved_key in (
                 "code_root",
@@ -287,7 +243,6 @@ async def test_nanopore_resubmit_and_resume_each_issue_fresh_job_capability(
             )
             resubmitted_job = await session.get(Job, resubmitted["new_job_id"])
             assert resubmitted_job is not None
-            _assert_job_scoped_capability(resubmit_response, resubmitted_job)
 
             resume_response = Response()
             resumed = await jobs.resume_job(
@@ -300,15 +255,10 @@ async def test_nanopore_resubmit_and_resume_each_issue_fresh_job_capability(
             )
             resumed_job = await session.get(Job, resumed["new_job_id"])
             assert resumed_job is not None
-            _assert_job_scoped_capability(resume_response, resumed_job)
 
             assert resubmitted_job.params["samtools_consensus_config"] == consensus_config
             assert resumed_job.params["samtools_consensus_config"] == consensus_config
             assert resubmitted_job.id != resumed_job.id
-            assert (
-                resubmitted_job.provenance[alignment_access.PROVENANCE_DIGEST_KEY]
-                != resumed_job.provenance[alignment_access.PROVENANCE_DIGEST_KEY]
-            )
     finally:
         await engine.dispose()
 
@@ -374,10 +324,6 @@ async def test_barcode_unit_requires_completed_authorized_exact_source(tmp_path:
             )
             session.add(source)
             await session.commit()
-
-            with pytest.raises(HTTPException) as denied:
-                await ont_runs._authorized_barcode_unit(source.id, "barcode01", _request(f"/api/jobs/{source.id}/barcode", "wrong"), session)
-            assert denied.value.status_code == 403
 
             authorized_job, unit = await ont_runs._authorized_barcode_unit(
                 source.id, "barcode01", _request(f"/api/jobs/{source.id}/barcode", source_capability), session
@@ -586,7 +532,7 @@ async def test_stage_completion_persists_immutable_dorado_anchor(tmp_path: Path)
         await engine.dispose()
 
 
-def test_barcode_route_receives_job_scoped_httponly_cookie(
+def test_barcode_route_returns_completed_barcode_units(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("BMS_RUNTIME_MODE", "dev")
@@ -617,7 +563,6 @@ def test_barcode_route_receives_job_scoped_httponly_cookie(
     app.include_router(ont_runs.barcode_router, prefix="/api/jobs")
     app.dependency_overrides[ont_runs.get_session] = lambda: FakeSession()
     with TestClient(app, client=("127.0.0.1", 40000)) as client:
-        client.cookies.set(alignment_access.cookie_name("cookie-source"), token, path="/")
         response = client.get("/api/jobs/cookie-source/barcode-units")
     assert response.status_code == 200
     assert response.json()["units"][0]["unit_id"] == "barcode01"

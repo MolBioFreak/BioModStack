@@ -11,16 +11,20 @@ of starting, stopping, or polling physical hardware.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 from datetime import datetime, timedelta, timezone
+import gzip
 import hashlib
 import inspect
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import re
 import stat
+import tempfile
 from typing import Any
 import urllib.parse
 from uuid import uuid4
@@ -56,6 +60,8 @@ from services.ont_raw_signal import (
     stable_live_pod5_paths,
 )
 
+logger = logging.getLogger(__name__)
+
 
 RUN_STATES = frozenset({"armed", "starting", "running", "paused", "stopping", "stopped", "completed", "failed", "unknown"})
 TERMINAL_RUN_STATES = frozenset({"stopped", "completed", "failed"})
@@ -74,6 +80,8 @@ _TERMINAL_ARTIFACT_MANIFEST_FIELDS = frozenset(
     }
 )
 _TERMINAL_ARTIFACT_FIELDS = frozenset({"kind", "path", "bytes", "sha256"})
+MAX_RECORDED_OUTPUT_FILES = 100_000
+MAX_INLINE_SHA256_BYTES = 16 * 1024 * 1024
 _ALLOWED_STATE_EDGES: dict[str, frozenset[str]] = {
     "armed": frozenset({"armed", "starting", "failed", "unknown"}),
     "starting": frozenset({"starting", "running", "paused", "stopping", "stopped", "completed", "failed", "unknown"}),
@@ -132,15 +140,89 @@ def _sanitize_label(value: Any, fallback: str) -> str:
     return text[:160] if text else fallback
 
 
+# Single-source ONT run-setup validation bounds shared by API router and service
+MIN_QSCORE_MIN = 0.0
+MIN_QSCORE_MAX = 30.0
+MIN_DUPLEX_QSCORE_MIN = 0.0
+MIN_DUPLEX_QSCORE_MAX = 30.0
+BARCODE_ALIAS_MAX_LEN = 64
+RUN_HOURS_MAX = 168.0
+ALLOWED_MIN_READ_LENGTHS = frozenset({20, 200, 1000})
+MUX_SCAN_PERIOD_MIN = 0.0
+MUX_SCAN_PERIOD_MAX = 24.0
+GROUP_CHANGE_PERIOD_MIN = 0.5
+GROUP_CHANGE_PERIOD_MAX = 48.0
+START_BIAS_VOLTAGE_MIN = -300
+START_BIAS_VOLTAGE_MAX = -100
+START_BIAS_VOLTAGE_STEP = 5
+OUTPUT_SUBDIR_MAX_LEN = 120
+BULK_CHANNEL_KEYS = frozenset({
+    "raw",
+    "unprocessed_raw",
+    "events",
+    "reads",
+    "read_table",
+    "multiplex",
+    "mux_table",
+    "channel_states",
+})
+BULK_BOOL_KEYS = frozenset({
+    "device_metadata",
+    "device_commands",
+    "dynamic_analysis_config",
+    "force_all_read_metrics",
+})
+BULK_ALLOWED_KEYS = BULK_CHANNEL_KEYS | BULK_BOOL_KEYS
+BULK_KEY_ALIASES: dict[str, str] = {"read_table": "reads", "mux_table": "multiplex"}
+
 _KIT_RE = re.compile(r"^[A-Z0-9][A-Z0-9-]{2,63}$")
 _PROTOCOL_ID_RE = re.compile(r"^[A-Za-z0-9_.:/@-]{1,200}$")
 _BARCODE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
-_OUTPUT_SUBDIR_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+_BARCODE_ALIAS_RE = re.compile(rf"^[A-Za-z0-9_-]{{1,{BARCODE_ALIAS_MAX_LEN}}}$")
+_OUTPUT_SUBDIR_RE = re.compile(rf"^[A-Za-z0-9._-]{{1,{OUTPUT_SUBDIR_MAX_LEN}}}$")
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _BARCODE_SAMPLE_TYPES = frozenset({"test_sample", "positive_control", "negative_control", "no_template_control"})
 _STOP_DATA_ACTIONS = frozenset({"default", "finish_processing", "keep_all_data"})
 _REPORT_FORMATS = frozenset({"html", "json"})
+
+
+def validate_bulk_file_content_entry(raw: Any) -> str:
+    """Validate one MinKNOW bulk_file_content key or key=literal specification."""
+    token = str(raw or "").strip()
+    if not token or len(token) > 96:
+        raise ValueError("output.bulk_file_content contains an invalid entry")
+    if "=" in token:
+        raw_label, raw_val = token.split("=", 1)
+        label = raw_label.strip()
+        if label not in BULK_ALLOWED_KEYS:
+            raise ValueError(f"output.bulk_file_content contains unsupported key: {label}")
+        canonical = BULK_KEY_ALIASES.get(label, label)
+        try:
+            parsed = ast.literal_eval(raw_val.strip())
+        except (ValueError, SyntaxError) as exc:
+            raise ValueError(f"output.bulk_file_content has invalid literal for {label}") from exc
+        if canonical in BULK_BOOL_KEYS:
+            if not isinstance(parsed, bool):
+                raise ValueError(f"output.bulk_file_content '{canonical}' expects a boolean literal")
+            return f"{canonical}={parsed}"
+        if (
+            not isinstance(parsed, list)
+            or not parsed
+            or not all(
+                isinstance(rng, list)
+                and len(rng) == 2
+                and all(isinstance(v, int) and not isinstance(v, bool) for v in rng)
+                and 1 <= rng[0] <= rng[1] <= 3000
+                for rng in parsed
+            )
+        ):
+            raise ValueError(f"output.bulk_file_content '{canonical}' expects [[start,end]] channel ranges")
+        compact = "[" + ",".join(f"[{rng[0]},{rng[1]}]" for rng in parsed) + "]"
+        return f"{canonical}={compact}"
+    if token not in BULK_ALLOWED_KEYS:
+        raise ValueError(f"output.bulk_file_content contains unsupported key: {token}")
+    return BULK_KEY_ALIASES.get(token, token)
 
 _RUN_UNTIL_INT_CRITERIA: dict[str, tuple[int, int | None]] = {
     "runtime_seconds": (1, 604800),
@@ -386,8 +468,6 @@ _BASECALLING_ALLOWED_KEYS = frozenset(
         "min_read_length",
         "min_bases",
         "max_bases",
-        "enable_read_splitting",
-        "min_score_read_splitting",
         "estimate_poly_a",
     }
 )
@@ -399,7 +479,7 @@ def _basecalling_choice(value: Any, snapshot: Any) -> dict[str, Any] | None:
         return None
     if not isinstance(value, dict) or set(value) - _BASECALLING_ALLOWED_KEYS:
         raise ValueError(
-            "basecalling accepts quality, model_version, duplex, modified_bases, min_qscore, filtering, read_splitting and poly_a options"
+            "basecalling accepts quality, model_version, duplex, modified_bases, min_qscore, filtering, and poly_a options"
         )
     if "enabled" in value:
         if not isinstance(value["enabled"], bool):
@@ -460,15 +540,15 @@ def _basecalling_choice(value: Any, snapshot: Any) -> dict[str, Any] | None:
     min_qscore = value.get("min_qscore")
     if min_qscore is None:
         min_qscore = model.get("min_qscore")
-    elif isinstance(min_qscore, bool) or not isinstance(min_qscore, (int, float)) or not math.isfinite(float(min_qscore)) or not 0 <= min_qscore <= 30:
-        raise ValueError("min_qscore must be a number from 0 to 30")
+    elif isinstance(min_qscore, bool) or not isinstance(min_qscore, (int, float)) or not math.isfinite(float(min_qscore)) or not MIN_QSCORE_MIN <= float(min_qscore) <= MIN_QSCORE_MAX:
+        raise ValueError(f"min_qscore must be a number from {int(MIN_QSCORE_MIN)} to {int(MIN_QSCORE_MAX)}")
     min_duplex_qscore = value.get("min_duplex_qscore")
     if min_duplex_qscore is not None:
-        if isinstance(min_duplex_qscore, bool) or not isinstance(min_duplex_qscore, (int, float)) or not math.isfinite(float(min_duplex_qscore)) or not 0 <= min_duplex_qscore <= 30:
-            raise ValueError("min_duplex_qscore must be a number from 0 to 30")
+        if isinstance(min_duplex_qscore, bool) or not isinstance(min_duplex_qscore, (int, float)) or not math.isfinite(float(min_duplex_qscore)) or not MIN_DUPLEX_QSCORE_MIN <= float(min_duplex_qscore) <= MIN_DUPLEX_QSCORE_MAX:
+            raise ValueError(f"min_duplex_qscore must be a number from {int(MIN_DUPLEX_QSCORE_MIN)} to {int(MIN_DUPLEX_QSCORE_MAX)}")
     min_read_length = value.get("min_read_length")
     if min_read_length is not None:
-        if isinstance(min_read_length, bool) or not isinstance(min_read_length, int) or min_read_length not in {20, 200, 1000}:
+        if isinstance(min_read_length, bool) or not isinstance(min_read_length, int) or min_read_length not in ALLOWED_MIN_READ_LENGTHS:
             raise ValueError("min_read_length must be 20, 200, or 1000")
     min_bases = value.get("min_bases")
     if min_bases is not None:
@@ -480,18 +560,6 @@ def _basecalling_choice(value: Any, snapshot: Any) -> dict[str, Any] | None:
             raise ValueError("max_bases must be a non-negative integer")
     if min_bases is not None and max_bases is not None and max_bases > 0 and min_bases > max_bases:
         raise ValueError("min_bases must be less than or equal to max_bases")
-    enable_read_splitting = value.get("enable_read_splitting")
-    if enable_read_splitting is not None and not isinstance(enable_read_splitting, bool):
-        raise ValueError("enable_read_splitting must be boolean")
-    min_score_read_splitting = value.get("min_score_read_splitting")
-    if min_score_read_splitting is not None:
-        if (
-            isinstance(min_score_read_splitting, bool)
-            or not isinstance(min_score_read_splitting, (int, float))
-            or not math.isfinite(float(min_score_read_splitting))
-            or not 0 <= min_score_read_splitting <= 20
-        ):
-            raise ValueError("min_score_read_splitting must be a number from 0 to 20")
     estimate_poly_a = value.get("estimate_poly_a")
     if estimate_poly_a is not None and not isinstance(estimate_poly_a, bool):
         raise ValueError("estimate_poly_a must be boolean")
@@ -524,10 +592,6 @@ def _basecalling_choice(value: Any, snapshot: Any) -> dict[str, Any] | None:
         result["min_bases"] = min_bases
     if max_bases is not None:
         result["max_bases"] = max_bases
-    if enable_read_splitting is not None:
-        result["enable_read_splitting"] = enable_read_splitting
-    if min_score_read_splitting is not None:
-        result["min_score_read_splitting"] = min_score_read_splitting
     if estimate_poly_a is not None:
         result["estimate_poly_a"] = estimate_poly_a
     return result
@@ -546,6 +610,107 @@ def _resolve_uploaded_input_file(raw_value: Any, *, label: str) -> str | None:
     if not path.is_file():
         raise ValueError(f"{label} file was not found: {Path(relative).name}")
     return str(path)
+
+
+_MOLBIO_REF_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+async def resolve_molbio_reference_fasta(
+    sequence_id: str,
+    revision_id: str | None = None,
+    *,
+    label: str = "reference",
+) -> tuple[str, dict[str, Any]]:
+    """Resolve a MolBio sequence (+ optional revision) to a deterministic staged DNA FASTA file."""
+    from molbio_database import molbio_session  # noqa: PLC0415
+    from molbio_models import MolecularRevision, NucleotideSequence  # noqa: PLC0415
+    from paths import get_inputs_dir  # noqa: PLC0415
+    from services.nucleotide_validation import canonicalize_nucleotide_sequence  # noqa: PLC0415
+
+    seq_id = str(sequence_id or "").strip()
+    if not seq_id or not _MOLBIO_REF_ID_RE.fullmatch(seq_id):
+        raise ValueError(f"{label} MolBio sequence ID is invalid")
+    rev_id = str(revision_id or "").strip() or None
+    if rev_id is not None and not _MOLBIO_REF_ID_RE.fullmatch(rev_id):
+        raise ValueError(f"{label} MolBio revision ID is invalid")
+
+    async with molbio_session() as msession:
+        seq_row = (
+            await msession.execute(select(NucleotideSequence).where(NucleotideSequence.id == seq_id))
+        ).scalar_one_or_none()
+        rev_row = None
+        if rev_id is not None:
+            rev_row = (
+                await msession.execute(
+                    select(MolecularRevision).where(
+                        MolecularRevision.id == rev_id,
+                        MolecularRevision.document_id == seq_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if rev_row is None:
+                raise ValueError(f"{label} MolBio revision {rev_id} was not found for sequence {seq_id}")
+        else:
+            if seq_row is None:
+                raise ValueError(f"{label} MolBio sequence {seq_id} was not found")
+            rev_row = (
+                await msession.execute(
+                    select(MolecularRevision)
+                    .where(MolecularRevision.document_id == seq_id)
+                    .order_by(MolecularRevision.revision_number.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
+    if rev_row is not None and isinstance(rev_row.snapshot, dict) and rev_row.snapshot.get("sequence"):
+        snap = rev_row.snapshot
+        seq_type = str(snap.get("sequence_type") or (seq_row.sequence_type if seq_row else "dna")).lower()
+        raw_bases = str(snap.get("sequence") or "")
+        seq_name = str(snap.get("name") or (seq_row.name if seq_row else seq_id))
+        resolved_rev_id = rev_row.id
+    elif seq_row is not None:
+        seq_type = str(seq_row.sequence_type or "dna").lower()
+        raw_bases = str(seq_row.sequence or "")
+        seq_name = str(seq_row.name or seq_id)
+        resolved_rev_id = rev_row.id if rev_row is not None else None
+    else:
+        raise ValueError(f"{label} MolBio sequence {seq_id} was not found")
+
+    canonical = canonicalize_nucleotide_sequence(raw_bases, seq_type, allow_empty=False)
+    dna_bases = canonical.replace("U", "T")
+    safe_header = re.sub(r"[^A-Za-z0-9._-]+", "_", seq_name.strip())[:80] or f"molbio_{seq_id}"
+    fasta_bytes = (">" + safe_header + chr(10) + dna_bases + chr(10)).encode("ascii")
+    digest = hashlib.sha256(fasta_bytes).hexdigest()
+    safe_file_id = re.sub(r"[^A-Za-z0-9._-]+", "_", seq_id)[:48]
+    target_dir = get_inputs_dir() / "ont-molbio-references"
+    target_path = target_dir / f"{safe_file_id}_{digest[:16]}.fasta"
+
+    def _stage_fasta() -> str:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if not target_path.exists():
+            fd, tmp = tempfile.mkstemp(prefix=".molbio_ref.", dir=str(target_dir))
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(fasta_bytes)
+                    handle.flush()
+                    os.fchmod(handle.fileno(), 0o644)
+                os.replace(tmp, target_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        return str(target_path.resolve())
+
+    staged = await asyncio.to_thread(_stage_fasta)
+    return staged, {
+        "sequence_id": seq_id,
+        "revision_id": resolved_rev_id,
+        "name": _safe_short_str(seq_name, max_len=128) or safe_header,
+        "length": len(dna_bases),
+        "sha256": digest,
+    }
 
 
 _BARCODING_ALLOWED_KEYS = frozenset(
@@ -598,18 +763,44 @@ def _barcoding_choice(value: Any, snapshot: Any) -> dict[str, Any] | None:
     return result or None
 
 
-def _alignment_choice(value: Any, snapshot: Any) -> dict[str, Any] | None:
+_ALIGNMENT_ALLOWED_KEYS = frozenset(
+    {
+        "reference_path",
+        "reference_molbio_sequence_id",
+        "reference_molbio_revision_id",
+        "bed_path",
+        "filter_unaligned",
+    }
+)
+
+
+def _alignment_choice(
+    value: Any,
+    snapshot: Any,
+    *,
+    resolved_molbio_ref: tuple[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     if not value:
         return None
-    if not isinstance(value, dict) or set(value) - {"reference_path", "bed_path", "filter_unaligned"}:
-        raise ValueError("alignment accepts reference_path, bed_path, and filter_unaligned")
+    if not isinstance(value, dict) or set(value) - _ALIGNMENT_ALLOWED_KEYS:
+        raise ValueError("alignment accepts reference_path or reference_molbio_sequence_id, bed_path, and filter_unaligned")
     if isinstance(snapshot, dict) and snapshot.get("basecalling_enabled") is not True:
         raise ValueError("live alignment requires basecalling to be enabled")
-    reference = _resolve_uploaded_input_file(value.get("reference_path"), label="alignment")
+    reference = None
+    molbio_meta: dict[str, Any] | None = None
+    if resolved_molbio_ref is not None:
+        reference, molbio_meta = resolved_molbio_ref
+    elif value.get("reference_path"):
+        reference = _resolve_uploaded_input_file(value.get("reference_path"), label="alignment")
     if not reference:
-        raise ValueError("alignment requires a reference_path uploaded to BMS")
+        raise ValueError("alignment requires a reference_path uploaded to BMS or a MolBio sequence reference")
     bed = _resolve_uploaded_input_file(value.get("bed_path"), label="alignment")
     result: dict[str, Any] = {"reference_path": reference}
+    if molbio_meta is not None:
+        result["reference_molbio_sequence_id"] = molbio_meta["sequence_id"]
+        if molbio_meta.get("revision_id"):
+            result["reference_molbio_revision_id"] = molbio_meta["revision_id"]
+        result["reference_molbio_name"] = molbio_meta["name"]
     if bed:
         result["bed_path"] = bed
     if "filter_unaligned" in value and value["filter_unaligned"] is not None:
@@ -623,6 +814,8 @@ _ADAPTIVE_SAMPLING_ALLOWED_KEYS = frozenset(
     {
         "mode",
         "reference_path",
+        "reference_molbio_sequence_id",
+        "reference_molbio_revision_id",
         "bed_path",
         "first_channel",
         "last_channel",
@@ -634,21 +827,35 @@ _ADAPTIVE_SAMPLING_ALLOWED_KEYS = frozenset(
 )
 
 
-def _adaptive_sampling_choice(value: Any) -> dict[str, Any] | None:
-    """The adaptive sampling mode and its uploaded files, as absolute paths for the MinKNOW bridge."""
+def _adaptive_sampling_choice(
+    value: Any,
+    *,
+    resolved_molbio_ref: tuple[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """The adaptive sampling mode and its uploaded or MolBio-staged files, as absolute paths for the MinKNOW bridge."""
     if not value:
         return None
     if not isinstance(value, dict) or set(value) - _ADAPTIVE_SAMPLING_ALLOWED_KEYS:
-        raise ValueError("adaptive_sampling accepts mode, reference_path, bed_path, channel range, and barcode balance options")
+        raise ValueError("adaptive_sampling accepts mode, reference_path or reference_molbio_sequence_id, bed_path, channel range, and barcode balance options")
     mode = str(value.get("mode") or "")
     if mode not in {"enrich", "deplete", "barcode_balance"}:
         raise ValueError("adaptive sampling mode must be enrich, deplete or barcode_balance")
     result: dict[str, Any] = {"mode": mode}
     if mode != "barcode_balance":
-        reference = _resolve_uploaded_input_file(value.get("reference_path"), label="adaptive sampling")
+        reference = None
+        molbio_meta: dict[str, Any] | None = None
+        if resolved_molbio_ref is not None:
+            reference, molbio_meta = resolved_molbio_ref
+        elif value.get("reference_path"):
+            reference = _resolve_uploaded_input_file(value.get("reference_path"), label="adaptive sampling")
         if not reference:
-            raise ValueError("enrich and deplete need a reference FASTA")
+            raise ValueError("enrich and deplete need a reference FASTA or MolBio sequence reference")
         result["reference_path"] = reference
+        if molbio_meta is not None:
+            result["reference_molbio_sequence_id"] = molbio_meta["sequence_id"]
+            if molbio_meta.get("revision_id"):
+                result["reference_molbio_revision_id"] = molbio_meta["revision_id"]
+            result["reference_molbio_name"] = molbio_meta["name"]
         bed = _resolve_uploaded_input_file(value.get("bed_path"), label="adaptive sampling")
         if bed:
             result["bed_path"] = bed
@@ -822,15 +1029,16 @@ def _output_choice(value: Any) -> dict[str, Any] | None:
             if isinstance(val, bool) or not isinstance(val, int) or val < min_val or (max_val is not None and val > max_val):
                 raise ValueError(f"output.{key} is outside the allowed integer range")
             result[key] = val
+    for prefix in ("pod5", "fastq", "bam"):
+        if f"{prefix}_reads_per_file" in result and f"{prefix}_bases_per_batch" in result:
+            raise ValueError(f"output.{prefix}_reads_per_file and output.{prefix}_bases_per_batch are mutually exclusive")
     if "bulk_file_content" in value and value["bulk_file_content"] is not None:
         raw_content = value["bulk_file_content"]
         if not isinstance(raw_content, list) or len(raw_content) > 32:
             raise ValueError("output.bulk_file_content must be a list of up to 32 entries")
         cleaned: list[str] = []
         for item in raw_content:
-            token = str(item or "").strip()
-            if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", token):
-                raise ValueError("output.bulk_file_content contains an invalid entry")
+            token = validate_bulk_file_content_entry(item)
             if token not in cleaned:
                 cleaned.append(token)
         result["bulk_file_content"] = cleaned
@@ -859,95 +1067,36 @@ def _is_supported_device_type(device_type: Any) -> bool:
     return normalized in _SUPPORTED_DEVICE_TYPE_IDS
 
 
-_REPORT_UNIX_HOST_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_:/.-])/(?:var|opt|home|etc|tmp|mnt|usr|srv|root|proc|sys|run|dev|boot|private|Users|Volumes|Library|System)(?:/[^\s\"'<>`,)}\]\\]*)+"
-)
-_REPORT_UNIX_FULL_HOST_PATH_RE = re.compile(
-    r"^\s*/(?:var|opt|home|etc|tmp|mnt|usr|srv|root|proc|sys|run|dev|boot|private|Users|Volumes|Library|System)(?:/[^\r\n]*)?$"
-)
-_REPORT_SCRIPT_HOST_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_:/.-])/(?:var/(?:lib|log|run|tmp|spool|cache)|opt/(?:ont|minknow|local)|home/[A-Za-z0-9._-]+|etc/[A-Za-z0-9._-]+|tmp/[A-Za-z0-9._-]+|mnt/[A-Za-z0-9._-]+|usr/(?:local|share|lib|bin)|srv/[A-Za-z0-9._-]+|root/[A-Za-z0-9._-]+|Users/[A-Za-z0-9._-]+|Volumes/[A-Za-z0-9._-]+|private/(?:var|tmp|etc))(?:/[^\s\"'<>`,)}\]\\]*)*"
-)
-_REPORT_WIN_HOST_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\(?:[^\s\"'<>`,)}\]\\]+)")
-_REPORT_DATA_ASSIGN_RE = re.compile(r"((?:(?:const|let|var)\s+|window\.)reportData\s*=\s*)")
-_REPORT_SCRIPT_OR_STYLE_RE = re.compile(
-    r"(<(?:script|style)\b[^>]*>.*?</(?:script|style)>)", re.IGNORECASE | re.DOTALL
+_REPORT_DEFENSIVE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/.-])/(?:var/(?:lib|log|run|tmp|spool|cache)|opt/(?:ont|minknow|local)|home/[A-Za-z0-9._-]+|etc/[A-Za-z0-9._-]+|tmp/[A-Za-z0-9._-]+|mnt/[A-Za-z0-9._-]+|usr/(?:local|share|lib|bin)|srv/[A-Za-z0-9._-]+|root/[A-Za-z0-9._-]+|Users/[A-Za-z0-9._-]+|Volumes/[A-Za-z0-9._-]+|private/(?:var|tmp|etc))(?:/[^\s\"'<>`,)}\]\\]*)*|[A-Za-z]:\\(?:[^\s\"'<>`,)}\]\\]+)"
 )
 _REPORT_REDACTED_PATH = "<redacted-path>"
 
 
-def _scrub_report_text(text: str) -> str:
-    if not text:
-        return text
-    cleaned = _REPORT_UNIX_HOST_PATH_RE.sub(_REPORT_REDACTED_PATH, text)
-    return _REPORT_WIN_HOST_PATH_RE.sub(_REPORT_REDACTED_PATH, cleaned)
-
-
-def _scrub_report_json_string(value: str) -> str:
-    if not value:
-        return value
-    if _REPORT_UNIX_FULL_HOST_PATH_RE.fullmatch(value):
-        return _REPORT_REDACTED_PATH
-    return _scrub_report_text(value)
-
-
 def _scrub_report_json_value(value: Any) -> Any:
     if isinstance(value, str):
-        return _scrub_report_json_string(value)
+        return _REPORT_DEFENSIVE_PATH_RE.sub(_REPORT_REDACTED_PATH, value)
     if isinstance(value, list):
         return [_scrub_report_json_value(item) for item in value]
     if isinstance(value, dict):
         return {
-            (_scrub_report_json_string(k) if isinstance(k, str) else k): _scrub_report_json_value(v)
+            (_REPORT_DEFENSIVE_PATH_RE.sub(_REPORT_REDACTED_PATH, k) if isinstance(k, str) else k): _scrub_report_json_value(v)
             for k, v in value.items()
         }
     return value
 
 
 def _scrub_report_content(content: str, *, report_format: str | None = None) -> str:
+    """Defense-in-depth host-path redaction (authoritative structural scrubber lives in ont_minknow_telemetry)."""
     if not content:
         return ""
     fmt = str(report_format or "").strip().lower()
-    trimmed = content.lstrip()
-    if fmt == "json" or (not fmt and trimmed.startswith(("{", "["))):
+    if fmt == "json" or (not fmt and content.lstrip().startswith(("{", "["))):
         try:
-            parsed = json.loads(content)
+            return json.dumps(_scrub_report_json_value(json.loads(content)), ensure_ascii=False, separators=(",", ":"))
         except json.JSONDecodeError:
-            return _scrub_report_text(content)
-        return json.dumps(_scrub_report_json_value(parsed), ensure_ascii=False, separators=(",", ":"))
-    decoder = json.JSONDecoder()
-    out: list[str] = []
-    cursor = 0
-    for match in _REPORT_DATA_ASSIGN_RE.finditer(content):
-        if match.start() < cursor:
-            continue
-        json_start = match.end()
-        try:
-            parsed, json_end = decoder.raw_decode(content, json_start)
-        except json.JSONDecodeError:
-            continue
-        out.append(content[cursor:json_start])
-        dumped = (
-            json.dumps(_scrub_report_json_value(parsed), ensure_ascii=False, separators=(",", ":"))
-            .replace("</", r"<\/")
-            .replace("\u2028", "\\u2028")
-            .replace("\u2029", "\\u2029")
-        )
-        out.append(dumped)
-        cursor = json_end
-    scrubbed = "".join([*out, content[cursor:]]) if cursor else content
-    parts = _REPORT_SCRIPT_OR_STYLE_RE.split(scrubbed)
-    result: list[str] = []
-    for idx, part in enumerate(parts):
-        if not part:
-            continue
-        if idx % 2 == 1:
-            cleaned = _REPORT_SCRIPT_HOST_PATH_RE.sub(_REPORT_REDACTED_PATH, part)
-            cleaned = _REPORT_WIN_HOST_PATH_RE.sub(_REPORT_REDACTED_PATH, cleaned)
-            result.append(cleaned)
-        else:
-            result.append(_scrub_report_text(part))
-    return "".join(result)
+            pass
+    return _REPORT_DEFENSIVE_PATH_RE.sub(_REPORT_REDACTED_PATH, content)
 
 
 def _catalog_blockers(host_payload: dict[str, Any]) -> list[str]:
@@ -1660,6 +1809,66 @@ def get_hardware_check_report(check_id: str) -> dict[str, Any]:
     }
 
 
+async def validate_reference_inputs(
+    *,
+    reference_path: str | None = None,
+    reference_molbio_sequence_id: str | None = None,
+    reference_molbio_revision_id: str | None = None,
+    bed_path: str | None = None,
+) -> dict[str, Any]:
+    """Validate either an uploaded reference file or a MolBio library sequence against MinKNOW."""
+    molbio_meta: dict[str, Any] | None = None
+    if reference_molbio_sequence_id and not (reference_path and str(reference_path).strip()):
+        staged_path, molbio_meta = await resolve_molbio_reference_fasta(
+            reference_molbio_sequence_id,
+            reference_molbio_revision_id,
+            label="reference",
+        )
+        body: dict[str, Any] = {"reference_path": staged_path}
+        if bed_path is not None and str(bed_path).strip():
+            resolved_bed = _resolve_uploaded_input_file(bed_path, label="BED")
+            if resolved_bed:
+                body["bed_path"] = resolved_bed
+        host_payload = await asyncio.to_thread(request_host_agent, "POST", "/ont/validate-reference", body, timeout=30.0)
+        if not isinstance(host_payload, dict):
+            raise RuntimeError("host-agent returned non-object reference validation payload")
+        out = _format_reference_validation_response(host_payload)
+        out["molbio_reference"] = molbio_meta
+        return out
+    if not reference_path or not str(reference_path).strip():
+        raise ValueError("Provide reference_path or reference_molbio_sequence_id")
+    return await asyncio.to_thread(validate_reference_files, reference_path=reference_path, bed_path=bed_path)
+
+
+def _format_reference_validation_response(host_payload: dict[str, Any]) -> dict[str, Any]:
+    ref_raw = host_payload.get("reference") if isinstance(host_payload.get("reference"), dict) else {}
+    bed_raw = host_payload.get("bed") if isinstance(host_payload.get("bed"), dict) else None
+    ref_valid = ref_raw.get("valid") is True
+    ref_error = _safe_text(ref_raw.get("error"), max_len=280)
+    if not ref_valid and ref_raw.get("error") is not None and not ref_error:
+        ref_error = "Reference validation failed"
+    bed_out = None
+    if bed_raw is not None:
+        bed_valid = bed_raw.get("valid") is True
+        bed_error = _safe_text(bed_raw.get("error"), max_len=280)
+        if not bed_valid and bed_raw.get("error") is not None and not bed_error:
+            bed_error = "BED validation failed"
+        bed_out = {
+            "valid": bed_valid,
+            "error": bed_error,
+        }
+    return {
+        "valid": host_payload.get("valid") is True,
+        "reference": {
+            "valid": ref_valid,
+            "sequence_count": _safe_int(ref_raw.get("sequence_count")),
+            "total_length": _safe_int(ref_raw.get("total_length")),
+            "error": ref_error,
+        },
+        "bed": bed_out,
+    }
+
+
 def validate_reference_files(*, reference_path: str, bed_path: str | None = None) -> dict[str, Any]:
     """Validate uploaded reference FASTA/MMI and optional BED via MinKNOW manager."""
     resolved_ref = _resolve_uploaded_input_file(reference_path, label="reference")
@@ -1820,12 +2029,47 @@ def _open_approved_regular_file(path_value: Any, approved_roots: tuple[Path, ...
     raise ValueError("ONT artifact is outside configured MinKNOW output roots")
 
 
+def _stat_approved_regular_file(path_value: Any, approved_roots: tuple[Path, ...]) -> tuple[os.stat_result, Path]:
+    """Stat one path relative to a pinned approved-root descriptor without following links."""
+    candidate = _lexical_absolute_path(path_value)
+    if candidate is None:
+        raise ValueError("ONT artifact path is not a canonical absolute path")
+    for root in approved_roots:
+        try:
+            relative = candidate.relative_to(root)
+        except ValueError:
+            continue
+        if not relative.parts:
+            continue
+        root_fd = _open_absolute_directory_nofollow(root)
+        parent_fd = root_fd
+        try:
+            for component in relative.parts[:-1]:
+                child_fd = os.open(
+                    component,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=parent_fd,
+                )
+                if parent_fd != root_fd:
+                    os.close(parent_fd)
+                parent_fd = child_fd
+            st = os.stat(relative.parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("ONT artifact is not a regular file")
+            return st, candidate
+        finally:
+            if parent_fd != root_fd:
+                os.close(parent_fd)
+            os.close(root_fd)
+    raise ValueError("ONT artifact is outside configured MinKNOW output roots")
+
+
 def _existing_output_files(
     raw_files: Any,
     *,
     approved_roots: tuple[Path, ...] = (),
 ) -> dict[str, list[str]]:
-    """Accept only descriptor-opened regular files beneath explicit MinKNOW roots."""
+    """Accept only symlink-safe regular files beneath explicit MinKNOW roots."""
     normalized: dict[str, list[str]] = {"fastq": [], "pod5": [], "bam": []}
     if not isinstance(raw_files, dict):
         return normalized
@@ -1835,15 +2079,14 @@ def _existing_output_files(
             values = [values]
         if not isinstance(values, list):
             continue
-        for value in values[:128]:
+        for value in values[:MAX_RECORDED_OUTPUT_FILES]:
             if not isinstance(value, str) or not value.strip() or len(value) > 2048:
                 continue
             try:
-                file_fd, admitted_path = _open_approved_regular_file(value, approved_roots)
+                _st, admitted_path = _stat_approved_regular_file(value, approved_roots)
             except (OSError, ValueError):
                 continue
             else:
-                os.close(file_fd)
                 normalized[kind].append(str(admitted_path))
     for kind, paths in normalized.items():
         normalized[kind] = sorted(set(paths))
@@ -1859,37 +2102,57 @@ def _sha256_descriptor(file_fd: int) -> tuple[str, int]:
     return digest.hexdigest(), byte_count
 
 
+def _stat_fingerprint(kind: str, st: os.stat_result) -> str:
+    payload = f"stat-v1:{kind}:{int(st.st_size)}:{int(st.st_mtime_ns)}:{int(st.st_ino)}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def _terminal_artifact_manifest(
-    record: OntInstrumentRun,
+    record: OntInstrumentRun | None = None,
     *,
+    run_id: str | None = None,
+    minknow_run_id: str | None = None,
     state: str,
     observed_generation: int,
     output_files: dict[str, list[str]],
     approved_roots: tuple[Path, ...],
 ) -> tuple[dict[str, Any], str]:
-    """Bind one terminal host observation to exact readable output bytes.
+    """Bind one terminal host observation to verified readable output files.
 
-    Paths stay strictly server-side.  The public projection exposes only the
-    manifest digest and per-kind counts, while job creation receives the exact
-    verified primary input through the internal handoff.
+    Small FASTQ files (<= MAX_INLINE_SHA256_BYTES) record full content SHA-256;
+    large FASTQ, POD5, and BAM files record O(1) stat metadata fingerprints so
+    terminal sealing never blocks on multi-GB synchronous hashing.
     """
+    resolved_run_id = run_id if run_id is not None else (record.id if record is not None else "")
+    resolved_minknow_id = minknow_run_id if minknow_run_id is not None else (record.minknow_run_id if record is not None else "")
     artifacts: list[dict[str, Any]] = []
     for kind in ("fastq", "pod5", "bam"):
         for raw_path in output_files.get(kind, []):
             try:
-                file_fd, admitted_path = _open_approved_regular_file(raw_path, approved_roots)
-                try:
-                    artifact_sha256, artifact_bytes = _sha256_descriptor(file_fd)
-                finally:
-                    os.close(file_fd)
-                artifacts.append(
-                    {
-                        "kind": kind,
-                        "path": str(admitted_path),
-                        "bytes": artifact_bytes,
-                        "sha256": artifact_sha256,
-                    }
-                )
+                st, admitted_path = _stat_approved_regular_file(raw_path, approved_roots)
+                if kind in {"fastq", "pod5"} and st.st_size <= MAX_INLINE_SHA256_BYTES:
+                    file_fd, admitted_path = _open_approved_regular_file(raw_path, approved_roots)
+                    try:
+                        artifact_sha256, artifact_bytes = _sha256_descriptor(file_fd)
+                    finally:
+                        os.close(file_fd)
+                    artifacts.append(
+                        {
+                            "kind": kind,
+                            "path": str(admitted_path),
+                            "bytes": artifact_bytes,
+                            "sha256": artifact_sha256,
+                        }
+                    )
+                else:
+                    artifacts.append(
+                        {
+                            "kind": kind,
+                            "path": str(admitted_path),
+                            "bytes": int(st.st_size),
+                            "sha256": _stat_fingerprint(kind, st),
+                        }
+                    )
             except (OSError, ValueError):
                 # A host snapshot can race output retention. Preserve terminal
                 # state but withhold that unavailable artifact from handoff.
@@ -1898,8 +2161,8 @@ def _terminal_artifact_manifest(
     manifest = {
         "schema": TERMINAL_ARTIFACT_MANIFEST_SCHEMA,
         "schema_version": TERMINAL_ARTIFACT_MANIFEST_SCHEMA_VERSION,
-        "run_id": record.id,
-        "minknow_run_id_sha256": hashlib.sha256((record.minknow_run_id or "").encode("utf-8")).hexdigest(),
+        "run_id": resolved_run_id,
+        "minknow_run_id_sha256": hashlib.sha256((resolved_minknow_id or "").encode("utf-8")).hexdigest(),
         "terminal_state": state,
         "observed_generation": observed_generation,
         "artifacts": artifacts,
@@ -1966,9 +2229,44 @@ def _valid_terminal_manifest(record: OntInstrumentRun) -> tuple[dict[str, Any], 
     return manifest, artifacts
 
 
+def _fastq_bucket(path_value: str) -> str:
+    parts = {part.lower() for part in Path(path_value).parent.parts}
+    if "fastq_pass" in parts:
+        return "pass"
+    if "fastq_fail" in parts:
+        return "fail"
+    if "fastq_skip" in parts:
+        return "skip"
+    return "other"
+
+
+def _select_pass_fastq_artifacts(
+    artifacts: list[dict[str, Any]],
+    *,
+    barcode: str | None = None,
+) -> list[dict[str, Any]]:
+    """Select passing FASTQ artifacts, never substituting fastq_fail or fastq_skip."""
+    fastqs = [item for item in artifacts if isinstance(item, dict) and item.get("kind") == "fastq"]
+    if not fastqs:
+        return []
+    pass_fastqs = [item for item in fastqs if _fastq_bucket(str(item.get("path") or "")) == "pass"]
+    if pass_fastqs:
+        eligible = pass_fastqs
+    else:
+        eligible = [item for item in fastqs if _fastq_bucket(str(item.get("path") or "")) == "other"]
+    if barcode is not None and str(barcode).strip():
+        target_bc = str(barcode).strip().lower()
+        eligible = [
+            item
+            for item in eligible
+            if target_bc in {part.lower() for part in Path(str(item.get("path") or "")).parent.parts}
+        ]
+    return sorted(eligible, key=lambda item: str(item.get("path") or ""))
+
+
 def _manifest_has_fastq(record: OntInstrumentRun) -> bool:
     validated = _valid_terminal_manifest(record)
-    return bool(validated and any(artifact["kind"] == "fastq" for artifact in validated[1]))
+    return bool(validated and _select_pass_fastq_artifacts(validated[1]))
 
 
 def _terminal_manifest_response(record: OntInstrumentRun) -> dict[str, Any] | None:
@@ -2104,6 +2402,7 @@ async def _run_response(session: AsyncSession, record: OntInstrumentRun) -> dict
         "preflight": _preflight_response(preflight),
         "selected_option_id": preflight.selected_option_id if preflight else None,
         "flow_cell_identity": preflight.flow_cell_identity_sha256 if preflight else None,
+        "auto_handoff": _run_auto_handoff_state(events, record),
         "events": [_event_response(event) for event in events],
         "fake_or_demo_devices": False,
     }
@@ -2148,8 +2447,10 @@ async def _append_observation(
         existing_manifest = record.terminal_artifact_manifest
         existing_digest = record.terminal_artifact_manifest_sha256
         if existing_manifest is None and existing_digest is None and state in {"completed", "stopped"}:
-            manifest, manifest_sha256 = _terminal_artifact_manifest(
-                record,
+            manifest, manifest_sha256 = await asyncio.to_thread(
+                _terminal_artifact_manifest,
+                run_id=record.id,
+                minknow_run_id=record.minknow_run_id,
                 state=state,
                 observed_generation=next_generation,
                 output_files=normalized_output_files,
@@ -2508,7 +2809,7 @@ def _barcode_samples(
             barcode_ok = bool(match) and 1 <= int(match.group(1)) <= limit
         if (
             not barcode_ok
-            or not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", alias)
+            or not _BARCODE_ALIAS_RE.fullmatch(alias)
             or re.fullmatch(r"barcode[0-9]+", alias)
             or alias == "unclassified"
             or any(barcode == seen["barcode"] or alias == seen["alias"] for seen in samples)
@@ -2605,6 +2906,23 @@ def _allowed_relative(path: Path) -> str:
     return str(path)
 
 
+def _pod5_bucket(path_value: str) -> str:
+    parts = {part.lower() for part in Path(path_value).parent.parts}
+    if "pod5_pass" in parts:
+        return "pass"
+    if "pod5_skip" in parts:
+        return "skip"
+    if "pod5_fail" in parts:
+        return "fail"
+    return "other"
+
+
+def _common_parent_dir(paths: list[str]) -> Path | None:
+    if not paths:
+        return None
+    return Path(os.path.commonpath([str(Path(path).parent) for path in paths]))
+
+
 async def build_barcode_basecall_handoff(run_id: str) -> dict[str, Any]:
     """What the ONT form needs to basecall and demultiplex a finished run: its POD5 folder, kit and sample names."""
     async with async_session() as session:
@@ -2614,9 +2932,38 @@ async def build_barcode_basecall_handoff(run_id: str) -> dict[str, Any]:
         pod5 = [str(path) for path in (record.output_files or {}).get("pod5") or []]
         if not pod5:
             raise ValueError("this run has no POD5 files on record")
-        folder = Path(os.path.commonpath([str(Path(path).parent) for path in pod5]))
-        kit = record.kit if record.kit in _barcoding_kits() else None
-        samples = _run_barcode_samples(await _events_for_run(session, run_id)) if kit else []
+        pass_pod5 = [p for p in pod5 if _pod5_bucket(p) == "pass"]
+        skip_pod5 = [p for p in pod5 if _pod5_bucket(p) == "skip"]
+        fail_pod5 = [p for p in pod5 if _pod5_bucket(p) == "fail"]
+        other_pod5 = [p for p in pod5 if _pod5_bucket(p) == "other"]
+        pod5_pass_dir = _common_parent_dir(pass_pod5)
+        pod5_skip_dir = _common_parent_dir(skip_pod5)
+        pod5_fail_dir = _common_parent_dir(fail_pod5)
+        pod5_other_dir = _common_parent_dir(other_pod5)
+        pod5_root = _common_parent_dir(pod5)
+        primary_folder = pod5_pass_dir or pod5_skip_dir or pod5_other_dir or pod5_root
+        assert primary_folder is not None and pod5_root is not None
+
+        events = await _events_for_run(session, run_id)
+        preflight = await _preflight_for_run(session, run_id)
+        barcoding_choice = _run_barcoding_choice(events) or {}
+        barcode_kits: list[str] = []
+        raw_choice_kits = barcoding_choice.get("kits")
+        if isinstance(raw_choice_kits, list):
+            for k in raw_choice_kits:
+                cleaned = str(k or "").strip()
+                if cleaned and cleaned not in barcode_kits:
+                    barcode_kits.append(cleaned)
+        if not barcode_kits and preflight is not None and isinstance(preflight.snapshot, dict):
+            for k in preflight.snapshot.get("barcoding_kits_for_selection") or []:
+                cleaned = str(k or "").strip()
+                if cleaned and cleaned not in barcode_kits:
+                    barcode_kits.append(cleaned)
+        if not barcode_kits and record.kit in _barcoding_kits():
+            barcode_kits.append(str(record.kit))
+        kit = barcode_kits[0] if barcode_kits else None
+        recorded_samples = _run_barcode_samples(events)
+        samples = recorded_samples if (kit or recorded_samples) else []
     sheet = None
     if samples:
         # Run identifiers are left blank; the basecall reads them from the POD5 files.
@@ -2624,10 +2971,99 @@ async def build_barcode_basecall_handoff(run_id: str) -> dict[str, Any]:
         directory.mkdir(parents=True)
         sheet = directory / "samples.csv"
         sheet.write_text("experiment_id,kit,flow_cell_id,position_id,barcode,alias\n" + "".join(
-            f",{kit},,,{item['barcode']},{item['alias']}\n" for item in samples), encoding="utf-8")
-    return {"run_id": run_id, "pod5_dir": _allowed_relative(folder), "barcode_kit": kit,
-            "barcode_samples": samples, "sample_sheet": _allowed_relative(sheet.resolve()) if sheet else None,
-            "fake_or_demo_devices": False}
+            f",{kit or ''},,,{item['barcode']},{item['alias']}\n" for item in samples), encoding="utf-8")
+    return {
+        "run_id": run_id,
+        "pod5_dir": _allowed_relative(primary_folder),
+        "pod5_pass_dir": _allowed_relative(pod5_pass_dir) if pod5_pass_dir else None,
+        "pod5_skip_dir": _allowed_relative(pod5_skip_dir) if pod5_skip_dir else None,
+        "pod5_fail_dir": _allowed_relative(pod5_fail_dir) if pod5_fail_dir else None,
+        "pod5_root": _allowed_relative(pod5_root),
+        "barcode_kit": kit,
+        "barcode_kits": barcode_kits,
+        "barcode_samples": samples,
+        "sample_sheet": _allowed_relative(sheet.resolve()) if sheet else None,
+        "fake_or_demo_devices": False,
+    }
+
+
+_AUTO_HANDOFF_MODES = frozenset({"plasmid_qc", "barcode_basecall"})
+_AUTO_HANDOFF_ALLOWED_KEYS = frozenset(
+    {
+        "enabled",
+        "mode",
+        "workflow_preset",
+        "reference_molbio_sequence_id",
+        "reference_molbio_revision_id",
+        "barcode",
+    }
+)
+
+
+def _auto_handoff_choice(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - _AUTO_HANDOFF_ALLOWED_KEYS:
+        raise ValueError("auto_handoff accepts enabled, mode, workflow_preset, reference_molbio_sequence_id, reference_molbio_revision_id, and barcode")
+    enabled = value.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ValueError("auto_handoff.enabled must be boolean")
+    mode = str(value.get("mode") or "plasmid_qc").strip().lower()
+    if mode not in _AUTO_HANDOFF_MODES:
+        raise ValueError("auto_handoff.mode must be 'plasmid_qc' or 'barcode_basecall'")
+    result: dict[str, Any] = {"enabled": enabled, "mode": mode}
+    preset = _safe_short_str(value.get("workflow_preset"), max_len=64)
+    if preset:
+        result["workflow_preset"] = preset
+    seq_id = _safe_short_str(value.get("reference_molbio_sequence_id"), max_len=64)
+    if seq_id:
+        if not _MOLBIO_REF_ID_RE.fullmatch(seq_id):
+            raise ValueError("auto_handoff.reference_molbio_sequence_id is invalid")
+        result["reference_molbio_sequence_id"] = seq_id
+    rev_id = _safe_short_str(value.get("reference_molbio_revision_id"), max_len=64)
+    if rev_id:
+        if not _MOLBIO_REF_ID_RE.fullmatch(rev_id):
+            raise ValueError("auto_handoff.reference_molbio_revision_id is invalid")
+        result["reference_molbio_revision_id"] = rev_id
+    bc = _safe_short_str(value.get("barcode"), max_len=64)
+    if bc:
+        result["barcode"] = bc
+    return result
+
+
+def _run_auto_handoff_state(
+    events: list[OntInstrumentRunEvent],
+    record: OntInstrumentRun,
+) -> dict[str, Any] | None:
+    config: dict[str, Any] | None = None
+    for event in events:
+        payload = event.minknow_payload if isinstance(event.minknow_payload, dict) else {}
+        if isinstance(payload.get("auto_handoff"), dict):
+            config = dict(payload["auto_handoff"])
+    last_payload = record.last_minknow_payload if isinstance(record.last_minknow_payload, dict) else {}
+    if isinstance(last_payload.get("auto_handoff_config"), dict):
+        config = dict(last_payload["auto_handoff_config"])
+    if config is None:
+        return None
+    result = last_payload.get("auto_handoff_result") if isinstance(last_payload.get("auto_handoff_result"), dict) else None
+    enabled = config.get("enabled") is True
+    if not enabled:
+        status = "disabled"
+    elif result is not None:
+        status = str(result.get("status") or "ready")
+    else:
+        status = "armed"
+    return {
+        "enabled": enabled,
+        "mode": str(config.get("mode") or "plasmid_qc"),
+        "workflow_preset": config.get("workflow_preset"),
+        "reference_molbio_sequence_id": config.get("reference_molbio_sequence_id"),
+        "reference_molbio_revision_id": config.get("reference_molbio_revision_id"),
+        "barcode": config.get("barcode"),
+        "status": status,
+        "handoff_summary": result.get("handoff_summary") if result else None,
+        "error": result.get("error") if result else None,
+    }
 
 
 _INTENT_ALLOWED_KEYS = frozenset(
@@ -2645,6 +3081,7 @@ _INTENT_ALLOWED_KEYS = frozenset(
         "sequencing",
         "run_until",
         "output",
+        "auto_handoff",
     }
 )
 
@@ -2662,6 +3099,31 @@ async def create_run_intent(position: str, payload: dict[str, Any]) -> dict[str,
     pool_output = payload.get("pool_output")
     if pool_output is not None and not isinstance(pool_output, bool):
         raise ValueError("pool_output must be boolean")
+    auto_handoff_choice = _auto_handoff_choice(payload.get("auto_handoff"))
+
+    # Resolve optional MolBio library references BEFORE opening the main DB write lock.
+    resolved_align_molbio: tuple[str, dict[str, Any]] | None = None
+    raw_align = payload.get("alignment")
+    if isinstance(raw_align, dict) and raw_align.get("reference_molbio_sequence_id") and not raw_align.get("reference_path"):
+        resolved_align_molbio = await resolve_molbio_reference_fasta(
+            str(raw_align["reference_molbio_sequence_id"]),
+            raw_align.get("reference_molbio_revision_id"),
+            label="alignment",
+        )
+    resolved_adaptive_molbio: tuple[str, dict[str, Any]] | None = None
+    raw_adaptive = payload.get("adaptive_sampling")
+    if (
+        isinstance(raw_adaptive, dict)
+        and str(raw_adaptive.get("mode") or "") != "barcode_balance"
+        and raw_adaptive.get("reference_molbio_sequence_id")
+        and not raw_adaptive.get("reference_path")
+    ):
+        resolved_adaptive_molbio = await resolve_molbio_reference_fasta(
+            str(raw_adaptive["reference_molbio_sequence_id"]),
+            raw_adaptive.get("reference_molbio_revision_id"),
+            label="adaptive sampling",
+        )
+
     async with async_session() as session:
         # The shared opaque handle remains single-use even when several callers
         # selected it from passive catalog reads. Check expiry after lock wait.
@@ -2687,8 +3149,12 @@ async def create_run_intent(position: str, payload: dict[str, Any]) -> dict[str,
             snapshot=snapshot,
             barcoding_choice=barcoding_choice,
         )
-        alignment_choice = _alignment_choice(payload.get("alignment"), snapshot)
-        adaptive_choice = _adaptive_sampling_choice(payload.get("adaptive_sampling"))
+        alignment_choice = _alignment_choice(
+            payload.get("alignment"), snapshot, resolved_molbio_ref=resolved_align_molbio
+        )
+        adaptive_choice = _adaptive_sampling_choice(
+            payload.get("adaptive_sampling"), resolved_molbio_ref=resolved_adaptive_molbio
+        )
         sequencing_choice = _sequencing_choice(payload.get("sequencing"))
         run_until_choice = _run_until_choice(payload.get("run_until"))
         output_choice = _output_choice(payload.get("output"))
@@ -2742,6 +3208,8 @@ async def create_run_intent(position: str, payload: dict[str, Any]) -> dict[str,
             armed_payload["run_until"] = run_until_choice
         if output_choice:
             armed_payload["output"] = output_choice
+        if auto_handoff_choice:
+            armed_payload["auto_handoff"] = auto_handoff_choice
         event = OntInstrumentRunEvent(
             id=_new_event_id(),
             run_id=run_id,
@@ -3190,6 +3658,8 @@ async def update_instrument_run_until(run_id: str, payload: dict[str, Any]) -> d
     for section in ("stop_criteria", "pause_criteria"):
         if section in payload and payload[section] is not None:
             body[section] = _validate_run_until_criteria(payload[section], section=section)
+    if not body:
+        raise ValueError("Provide stop_criteria and/or pause_criteria (use {} to clear)")
     async with async_session() as session:
         record = await _load_run(session, run_id)
         if record.state not in {"starting", "running", "paused", "unknown"} or not record.minknow_run_id:
@@ -3256,7 +3726,14 @@ def _safe_histogram(raw: Any) -> dict[str, Any] | None:
         if start is None or end is None or val is None:
             continue
         buckets.append({"start": start, "end": end, "value": val})
-    return {"buckets": buckets} if buckets else None
+    if not buckets:
+        return None
+    result: dict[str, Any] = {"buckets": buckets}
+    for modal_key in ("modal_q_score", "modal_q_accuracy"):
+        modal_val = _safe_float(raw.get(modal_key))
+        if modal_val is not None:
+            result[modal_key] = modal_val
+    return result
 
 
 def _live_charts(value: Any) -> dict[str, Any]:
@@ -3327,19 +3804,54 @@ def _sanitize_alignment_summary(raw: Any) -> list[dict[str, Any]]:
     return entries
 
 
+def _sanitize_end_reason_breakdown(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    entries: list[dict[str, Any]] = []
+    for item in raw[:32]:
+        if not isinstance(item, dict):
+            continue
+        code = _safe_int(item.get("code"))
+        key = _safe_enum(item.get("key"))
+        if code is None or not key:
+            continue
+        entries.append({
+            "code": code,
+            "key": key,
+            "label": _safe_short_str(item.get("label"), max_len=128) or key,
+            "category": _safe_enum(item.get("category")) or "unknown",
+            "read_count": _safe_int(item.get("read_count")) or 0,
+            "pass_reads": _safe_int(item.get("pass_reads")) or 0,
+            "fail_reads": _safe_int(item.get("fail_reads")) or 0,
+            "pass_bases": _safe_int(item.get("pass_bases")) or 0,
+            "fail_bases": _safe_int(item.get("fail_bases")) or 0,
+            "estimated_bases": _safe_int(item.get("estimated_bases")) or 0,
+            "fraction_of_reads": round(_safe_float(item.get("fraction_of_reads")) or 0.0, 4),
+        })
+    return entries
+
+
 def _sanitize_writer_throughput(raw: Any) -> dict[str, int] | None:
     if not isinstance(raw, dict):
         return None
     bw = _safe_int(raw.get("bytes_written"))
     rw = _safe_int(raw.get("reads_written"))
     fw = _safe_int(raw.get("files_written"))
-    if bw is None and rw is None and fw is None:
+    produced = _safe_int(raw.get("bytes_to_write_produced"))
+    failed = _safe_int(raw.get("bytes_to_write_failed"))
+    if bw is None and rw is None and fw is None and produced is None and failed is None:
         return None
-    return {
+    result: dict[str, int] = {
         "bytes_written": bw or 0,
         "reads_written": rw or 0,
-        "files_written": fw or 0,
     }
+    if produced is not None:
+        result["bytes_to_write_produced"] = produced
+    if failed is not None:
+        result["bytes_to_write_failed"] = failed
+    if fw is not None:
+        result["files_written"] = fw
+    return result
 
 
 def _sanitize_read_length_n50(raw: Any) -> dict[str, float | None] | None:
@@ -3347,6 +3859,10 @@ def _sanitize_read_length_n50(raw: Any) -> dict[str, float | None] | None:
         return None
     est = _safe_float(raw.get("estimated_n50"))
     bc = _safe_float(raw.get("basecalled_n50"))
+    if est is not None and est <= 0:
+        est = None
+    if bc is not None and bc <= 0:
+        bc = None
     if est is None and bc is None:
         return None
     return {
@@ -3424,6 +3940,7 @@ def _project_live_telemetry(
         "run_until": _sanitize_run_until_state(live.get("run_until")),
         "mux_scans": _sanitize_mux_scans(live.get("mux_scans")),
         "alignment_summary": _sanitize_alignment_summary(live.get("alignment_summary")),
+        "end_reason_breakdown": _sanitize_end_reason_breakdown(live.get("end_reason_breakdown")),
         "writer_throughput": _sanitize_writer_throughput(live.get("writer_throughput")),
         "read_length_n50": _sanitize_read_length_n50(live.get("read_length_n50")),
         "totals": totals,
@@ -3433,6 +3950,11 @@ def _project_live_telemetry(
         "channel_map": _sanitize_channel_map(live.get("channel_map")) if include_channels else None,
         "fake_or_demo_devices": False,
     }
+    raw_warnings = live.get("warnings")
+    if isinstance(raw_warnings, list) and raw_warnings:
+        safe_warnings = [_safe_text(w, max_len=160) for w in raw_warnings[:16] if _safe_text(w, max_len=160)]
+        if safe_warnings:
+            projected["warnings"] = safe_warnings
     return projected
 
 
@@ -3468,7 +3990,8 @@ async def get_instrument_run_live(run_id: str, *, include_channels: bool = False
                 f"/ont/runs/{quoted}/live",
                 timeout=30.0,
             )
-    except Exception:  # noqa: BLE001 - monitoring is read-only; an unreachable MinKNOW shows as unavailable
+    except Exception as exc:  # noqa: BLE001 - monitoring is read-only; an unreachable MinKNOW shows as unavailable
+        logger.debug("Live telemetry unavailable for run %s: %s", run_id, exc)
         return empty
     if not isinstance(live, dict) or live.get("available") is not True:
         return empty
@@ -3675,8 +4198,10 @@ async def get_position_active_run_live(position: str, *, include_channels: bool 
     except HostAgentRequestError as exc:
         if exc.status_code == 404:
             raise KeyError(position) from exc
+        logger.debug("Position active live telemetry returned HTTP %s for %s", exc.status_code, position)
         return empty
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Position active live telemetry unavailable for %s: %s", position, exc)
         return empty
     if not isinstance(live, dict) or live.get("available") is not True:
         return empty
@@ -3824,6 +4349,8 @@ async def update_position_active_run_until(position: str, payload: dict[str, Any
     for section in ("stop_criteria", "pause_criteria"):
         if section in payload and payload[section] is not None:
             body[section] = _validate_run_until_criteria(payload[section], section=section)
+    if not body:
+        raise ValueError("Provide stop_criteria and/or pause_criteria (use {} to clear)")
     try:
         host_payload = await asyncio.to_thread(
             _request_position_active_run, "POST", position, "run-until", body, timeout=20.0
@@ -3879,8 +4406,9 @@ async def adopt_minknow_run(position: str, payload: dict[str, Any]) -> dict[str,
     except HostAgentRequestError as exc:
         if exc.status_code == 404:
             raise KeyError(position) from exc
-    except Exception:  # noqa: BLE001
-        pass
+        logger.debug("Position run list lookup failed during adopt for %s: HTTP %s", position, exc.status_code)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Position run list lookup unavailable during adopt for %s: %s", position, exc)
 
     observed: dict[str, Any] = {}
     try:
@@ -3924,8 +4452,8 @@ async def adopt_minknow_run(position: str, payload: dict[str, Any]) -> dict[str,
                     path = _lexical_absolute_path(opts["output_directories"].get(key))
                     if path is not None:
                         output_directories[key] = str(path)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Fallback output_directories lookup failed during adopt for %s: %s", position, exc)
 
     effective_sample = sample_id or _safe_short_str(run_meta.get("sample_id"), max_len=255)
     effective_group = experiment_group or _safe_short_str(run_meta.get("experiment_group"), max_len=255)
@@ -4024,9 +4552,28 @@ def mark_notifications_read(ids: list[str]) -> dict[str, Any]:
     host_payload = request_host_agent("POST", "/ont/notifications/mark-read", {"ids": cleaned}, timeout=15.0)
     if not isinstance(host_payload, dict):
         raise RuntimeError("host-agent returned non-object mark-read payload")
+    marked_ids_raw = host_payload.get("marked_ids")
+    skipped_ids_raw = host_payload.get("skipped_ids")
+    marked_ids = [
+        nid
+        for nid in (_safe_short_str(item, max_len=128) for item in (marked_ids_raw if isinstance(marked_ids_raw, list) else []))
+        if nid
+    ]
+    skipped_ids = [
+        nid
+        for nid in (_safe_short_str(item, max_len=128) for item in (skipped_ids_raw if isinstance(skipped_ids_raw, list) else []))
+        if nid
+    ]
     marked = _safe_int(host_payload.get("marked"))
+    if marked is None:
+        if isinstance(marked_ids_raw, list):
+            marked = len(marked_ids)
+        else:
+            marked = len(cleaned) if host_payload.get("updated") is not False else 0
     return {
-        "marked": marked if marked is not None else len(cleaned),
+        "marked": marked,
+        "marked_ids": marked_ids,
+        "skipped_ids": skipped_ids,
         "detail": _sanitize_label(host_payload.get("detail"), "Notifications marked as read."),
         "fake_or_demo_devices": False,
     }
@@ -4123,16 +4670,24 @@ async def get_instrument_run_generation(
         }
 
 
-def _bounded_host_snapshot(record: OntInstrumentRun, payload: dict[str, Any]) -> tuple[str, dict[str, list[str]], dict[str, Any]]:
+def _bounded_host_snapshot(
+    record: OntInstrumentRun | None,
+    payload: dict[str, Any],
+    *,
+    minknow_run_id: str | None = None,
+    approved_roots: tuple[Path, ...] | None = None,
+) -> tuple[str, dict[str, list[str]], dict[str, Any]]:
     """Normalize the host-agent's one-run observation before it reaches the ledger."""
+    expected_minknow_id = minknow_run_id if minknow_run_id is not None else (record.minknow_run_id if record is not None else "")
+    resolved_roots = approved_roots if approved_roots is not None else (_approved_output_roots(record) if record is not None else ())
     host_run_id = str(payload.get("minknow_run_id") or payload.get("run_id") or "").strip()
-    if host_run_id and host_run_id != record.minknow_run_id:
+    if host_run_id and host_run_id != expected_minknow_id:
         raise ValueError("host-agent run snapshot does not match the durable MinKNOW run binding")
     state = _normalized_state(payload.get("status") or payload.get("state"), fallback="unknown")
     acquisition_id = str(payload.get("acquisition_id") or "").strip() or None
     output_files = _existing_output_files(
         payload.get("output_files"),
-        approved_roots=_approved_output_roots(record),
+        approved_roots=resolved_roots,
     )
     snapshot = {
         "schema": "bms.ont.host-run-snapshot.v2",
@@ -4166,7 +4721,8 @@ async def reconcile_instrument_run(run_id: str) -> dict[str, Any]:
                     request_host_agent, "GET",
                     f"/ont/positions/{record.position_id}/start-requests/{record.id}",
                 )
-            except Exception:  # noqa: BLE001 - a missing response never authorizes another start
+            except Exception as exc:  # noqa: BLE001 - a missing response never authorizes another start
+                logger.debug("Start receipt lookup unavailable for run %s: %s", run_id, exc)
                 return await _run_response(session, record)
             if (not isinstance(receipt, dict) or receipt.get("start_request_id") != record.id
                     or receipt.get("position") != record.position_id):
@@ -4194,7 +4750,13 @@ async def reconcile_instrument_run(run_id: str) -> dict[str, Any]:
                 return await _run_response(session, record)
             host_payload = {"status": "unknown", "output_files": {"fastq": [], "pod5": [], "bam": []}}
         try:
-            state, output_files, bounded_snapshot = _bounded_host_snapshot(record, host_payload)
+            state, output_files, bounded_snapshot = await asyncio.to_thread(
+                _bounded_host_snapshot,
+                None,
+                host_payload,
+                minknow_run_id=record.minknow_run_id,
+                approved_roots=_approved_output_roots(record),
+            )
         except Exception:  # noqa: BLE001 - terminal host diagnostics must not escape or mutate state
             if record.state in TERMINAL_RUN_STATES:
                 return await _run_response(session, record)
@@ -4244,14 +4806,342 @@ async def reconcile_instrument_run(run_id: str) -> dict[str, Any]:
             minknow_payload=bounded_snapshot,
             output_files=output_files,
         )
+        should_auto_handoff = False
         if state in TERMINAL_RUN_STATES and record.terminal_artifact_manifest_sha256:
-            await register_native_pod5_generation(
-                session,
-                run_id=record.id,
-                observed_generation=record.observed_generation,
-            )
+            try:
+                await register_native_pod5_generation(
+                    session,
+                    run_id=record.id,
+                    observed_generation=record.observed_generation,
+                )
+            except ValueError as exc:
+                manifest_arts = (record.terminal_artifact_manifest or {}).get("artifacts", [])
+                has_large_pod5 = any(
+                    isinstance(a, dict) and a.get("kind") == "pod5" and int(a.get("bytes", 0) or 0) > MAX_INLINE_SHA256_BYTES
+                    for a in manifest_arts
+                )
+                if has_large_pod5:
+                    logger.warning("Skipping inline raw-signal POD5 hash seal for large POD5 run %s: %s", record.id, exc)
+                else:
+                    raise
+            if state in {"completed", "stopped"}:
+                ah_events = await _events_for_run(session, record.id)
+                ah_state = _run_auto_handoff_state(ah_events, record)
+                if ah_state is not None and ah_state.get("enabled") is True and ah_state.get("status") == "armed":
+                    should_auto_handoff = True
+        await session.commit()
+        if should_auto_handoff:
+            await _execute_auto_handoff_preparation(record.id)
+            async with async_session() as refreshed_session:
+                refreshed_record = await _load_run(refreshed_session, record.id)
+                return await _run_response(refreshed_session, refreshed_record)
+        return await _run_response(session, record)
+
+
+async def configure_run_auto_handoff(run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Configure or toggle optional post-run auto-handoff on a BMS-managed run."""
+    config = _auto_handoff_choice(payload)
+    if config is None:
+        raise ValueError("auto_handoff configuration is required")
+    async with async_session() as session:
+        record = await _load_run(session, run_id)
+        existing_payload = dict(record.last_minknow_payload) if isinstance(record.last_minknow_payload, dict) else {}
+        existing_payload["auto_handoff_config"] = config
+        if not config["enabled"]:
+            existing_payload.pop("auto_handoff_result", None)
+        record.last_minknow_payload = existing_payload
         await session.commit()
         return await _run_response(session, record)
+
+
+async def _execute_auto_handoff_preparation(run_id: str) -> None:
+    """Prepare post-run auto-handoff once a run reaches a terminal state with verified outputs."""
+    async with async_session() as session:
+        record = await _load_run(session, run_id)
+        events = await _events_for_run(session, run_id)
+        ah = _run_auto_handoff_state(events, record)
+    if ah is None or ah.get("enabled") is not True or ah.get("status") != "armed":
+        return
+    mode = str(ah.get("mode") or "plasmid_qc")
+    result_record: dict[str, Any]
+    try:
+        if mode == "barcode_basecall":
+            handoff = await build_barcode_basecall_handoff(run_id)
+            result_record = {
+                "status": "ready",
+                "handoff_summary": {
+                    "mode": "barcode_basecall",
+                    "barcode_kit": handoff.get("barcode_kit"),
+                    "barcode_kits": handoff.get("barcode_kits") or [],
+                    "has_sample_sheet": bool(handoff.get("sample_sheet")),
+                    "pod5_bucket": "pod5_pass" if handoff.get("pod5_pass_dir") else "pod5_root",
+                },
+                "error": None,
+            }
+        else:
+            seq_id = ah.get("reference_molbio_sequence_id")
+            if seq_id:
+                staged_ref, ref_meta = await resolve_molbio_reference_fasta(
+                    str(seq_id),
+                    ah.get("reference_molbio_revision_id"),
+                    label="auto-handoff reference",
+                )
+                handoff = await build_plasmid_qc_handoff(
+                    run_id,
+                    {
+                        "reference_fasta": staged_ref,
+                        **({"barcode": ah["barcode"]} if ah.get("barcode") else {}),
+                    },
+                )
+                result_record = {
+                    "status": "ready",
+                    "handoff_summary": {
+                        "mode": "plasmid_qc",
+                        "fastq_file_count": handoff.get("fastq_file_count", 1),
+                        "reference_name": ref_meta.get("name"),
+                        "reference_molbio_sequence_id": ref_meta.get("sequence_id"),
+                    },
+                    "error": None,
+                }
+            else:
+                result_record = {
+                    "status": "ready",
+                    "handoff_summary": {
+                        "mode": "plasmid_qc",
+                        "awaiting_reference_selection": True,
+                    },
+                    "error": None,
+                }
+    except Exception as exc:  # noqa: BLE001 - auto-handoff failure must never break run reconciliation
+        result_record = {
+            "status": "failed",
+            "handoff_summary": None,
+            "error": _safe_text(str(exc), max_len=240) or "Auto-handoff preparation failed",
+        }
+    async with async_session() as session:
+        record = await _load_run(session, run_id)
+        existing_payload = dict(record.last_minknow_payload) if isinstance(record.last_minknow_payload, dict) else {}
+        existing_payload["auto_handoff_result"] = result_record
+        record.last_minknow_payload = existing_payload
+        await session.commit()
+
+
+def _sanitize_output_browser_response(raw: Any, *, run_id: str | None = None, position: str | None = None) -> dict[str, Any]:
+    payload = raw if isinstance(raw, dict) else {}
+    dirs: list[dict[str, Any]] = []
+    for item in (payload.get("directories") or [])[:500]:
+        if not isinstance(item, dict):
+            continue
+        name = _safe_short_str(item.get("name"), max_len=255)
+        sub = _safe_short_str(item.get("subpath"), max_len=512)
+        if not name or not sub:
+            continue
+        dirs.append({
+            "name": name,
+            "subpath": sub,
+            "directory_count": _safe_int(item.get("directory_count")) or 0,
+            "file_count": _safe_int(item.get("file_count")) or 0,
+        })
+    files: list[dict[str, Any]] = []
+    for item in (payload.get("files") or [])[:1000]:
+        if not isinstance(item, dict):
+            continue
+        name = _safe_short_str(item.get("name"), max_len=255)
+        sub = _safe_short_str(item.get("subpath"), max_len=512)
+        if not name or not sub:
+            continue
+        files.append({
+            "name": name,
+            "subpath": sub,
+            "kind": _safe_enum(item.get("kind")) or "other",
+            "bytes": _safe_int(item.get("bytes")) or 0,
+            "mtime_epoch": _safe_float(item.get("mtime_epoch")),
+        })
+    cur = payload.get("current_subpath")
+    parent = payload.get("parent_subpath")
+    return {
+        "run_id": run_id,
+        "position": _safe_short_str(payload.get("position") or position, max_len=64),
+        "available": payload.get("available") is True,
+        "current_subpath": str(cur) if isinstance(cur, str) and ".." not in cur and not cur.startswith("/") else "",
+        "parent_subpath": str(parent) if isinstance(parent, str) and ".." not in parent and not parent.startswith("/") else None,
+        "directories": dirs,
+        "files": files,
+        "total_entries": _safe_int(payload.get("total_entries")) or (len(dirs) + len(files)),
+        "truncated": payload.get("truncated") is True,
+        "fake_or_demo_devices": False,
+    }
+
+
+async def browse_instrument_run_output_files(
+    run_id: str,
+    *,
+    subpath: str | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Browse files inside one BMS-managed run's MinKNOW output directory."""
+    async with async_session() as session:
+        record = await _load_run(session, run_id)
+        minknow_run_id = record.minknow_run_id
+        pos = record.position_id
+    if not minknow_run_id:
+        return _sanitize_output_browser_response({"available": False}, run_id=run_id, position=pos)
+    quoted = urllib.parse.quote(str(minknow_run_id), safe="")
+    params: dict[str, Any] = {"limit": max(1, min(1000, int(limit or 200)))}
+    if subpath:
+        params["subpath"] = subpath
+    query = urllib.parse.urlencode(params)
+    host_payload = await asyncio.to_thread(
+        request_host_agent, "GET", f"/ont/runs/{quoted}/output-files?{query}", timeout=20.0
+    )
+    return _sanitize_output_browser_response(host_payload, run_id=run_id, position=pos)
+
+
+def _validate_position_name(position: str) -> str:
+    cleaned = str(position or "").strip()
+    if not cleaned or not _SAFE_IDENT_RE.fullmatch(cleaned):
+        raise ValueError("invalid ONT position name")
+    return cleaned
+
+
+async def browse_position_active_run_output_files(
+    position: str,
+    *,
+    subpath: str | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Browse files inside the active MinKNOW run's output directory on one position."""
+    pos = _validate_position_name(position)
+    quoted = urllib.parse.quote(pos, safe="")
+    params: dict[str, Any] = {"limit": max(1, min(1000, int(limit or 200)))}
+    if subpath:
+        params["subpath"] = subpath
+    query = urllib.parse.urlencode(params)
+    host_payload = await asyncio.to_thread(
+        request_host_agent, "GET", f"/ont/positions/{quoted}/active-run/output-files?{query}", timeout=20.0
+    )
+    return _sanitize_output_browser_response(host_payload, position=pos)
+
+
+def manage_simulated_flow_cell(position: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Attach or detach a flow cell on a simulated MinKNOW position via DebugService."""
+    pos = _validate_position_name(position)
+    quoted = urllib.parse.quote(pos, safe="")
+    host_payload = request_host_agent(
+        "POST", f"/ont/positions/{quoted}/simulated-flow-cell", payload, timeout=20.0
+    )
+    raw = host_payload if isinstance(host_payload, dict) else {}
+    fc_raw = raw.get("flow_cell") if isinstance(raw.get("flow_cell"), dict) else {}
+    return {
+        "position": pos,
+        "action": _safe_enum(raw.get("action")) or str(payload.get("action") or ""),
+        "connected": raw.get("connected") is True,
+        "flow_cell": {
+            "present": fc_raw.get("present") is True,
+            "flow_cell_id": _safe_short_str(fc_raw.get("flow_cell_id"), max_len=64),
+            "product_code": _safe_short_str(fc_raw.get("product_code"), max_len=64),
+            "asic_id_str": _safe_short_str(fc_raw.get("asic_id_str"), max_len=64),
+            "use_count": _safe_int(fc_raw.get("use_count")),
+        },
+        "fake_or_demo_devices": False,
+    }
+
+
+def get_basecaller_introspection() -> dict[str, Any]:
+    """Return sanitized live MinKNOW/Dorado basecaller server introspection."""
+    raw = request_host_agent("GET", "/ont/basecaller", timeout=20.0)
+    payload = raw if isinstance(raw, dict) else {}
+    hw_raw = payload.get("hardware")
+    hw = None
+    if isinstance(hw_raw, dict):
+        hw = {
+            "is_gpu": hw_raw.get("is_gpu") is True,
+            "gpus": [_safe_short_str(g, max_len=128) for g in (hw_raw.get("gpus") or []) if _safe_short_str(g, max_len=128)][:16],
+        }
+    active_runs = []
+    for item in (payload.get("active_runs") or [])[:64]:
+        if isinstance(item, dict) and _safe_short_str(item.get("id"), max_len=128):
+            active_runs.append({
+                "id": _safe_short_str(item.get("id"), max_len=128),
+                "state": _safe_enum(item.get("state")) or "unknown",
+                "progress": _safe_float(item.get("progress")),
+            })
+    pp_protos = []
+    for item in (payload.get("post_processing_protocols") or [])[:64]:
+        if isinstance(item, dict) and _safe_short_str(item.get("identifier"), max_len=160):
+            pp_protos.append({
+                "identifier": _safe_short_str(item.get("identifier"), max_len=160),
+                "name": _safe_short_str(item.get("name"), max_len=160) or _safe_short_str(item.get("identifier"), max_len=160),
+            })
+    return {
+        "available": payload.get("available") is True,
+        "api_port": _safe_int(payload.get("api_port")),
+        "guppy_port": _safe_int(payload.get("guppy_port")),
+        "basecaller_version": _safe_short_str(payload.get("basecaller_version"), max_len=64),
+        "basecalling_availability": _safe_enum(payload.get("basecalling_availability")),
+        "hardware": hw,
+        "adaptive_sampling_recommended": payload.get("adaptive_sampling_recommended") if isinstance(payload.get("adaptive_sampling_recommended"), bool) else None,
+        "configs_count": _safe_int(payload.get("configs_count")) or 0,
+        "server_state": payload.get("server_state") if isinstance(payload.get("server_state"), (dict, str)) else None,
+        "client_states": payload.get("client_states")[:16] if isinstance(payload.get("client_states"), list) else [],
+        "active_runs": active_runs,
+        "post_processing_protocols": pp_protos,
+        "fake_or_demo_devices": False,
+    }
+
+
+def get_analysis_workflows_introspection() -> dict[str, Any]:
+    """Return sanitized MinKNOW AnalysisWorkflowsService proxy introspection."""
+    raw = request_host_agent("GET", "/ont/analysis-workflows", timeout=20.0)
+    payload = raw if isinstance(raw, dict) else {}
+    wfs = []
+    for item in (payload.get("workflows") or [])[:128]:
+        if not isinstance(item, dict):
+            continue
+        wf_id = _safe_short_str(item.get("id"), max_len=160)
+        if not wf_id:
+            continue
+        wfs.append({
+            "id": wf_id,
+            "name": _safe_short_str(item.get("name"), max_len=160) or wf_id,
+            "version": _safe_short_str(item.get("version"), max_len=64),
+            "description": _safe_text(item.get("description"), max_len=280),
+        })
+    return {
+        "available": payload.get("available") is True,
+        "status_code": _safe_int(payload.get("status_code")),
+        "workflows": wfs,
+        "detail": _safe_text(payload.get("detail"), max_len=240),
+        "fake_or_demo_devices": False,
+    }
+
+
+def get_position_calibration(position: str) -> dict[str, Any]:
+    """Return sanitized ADC-to-pA calibration summary for one MinKNOW position."""
+    pos = _validate_position_name(position)
+    quoted = urllib.parse.quote(pos, safe="")
+    raw = request_host_agent("GET", f"/ont/positions/{quoted}/calibration", timeout=20.0)
+    payload = raw if isinstance(raw, dict) else {}
+
+    def _clean_summary(val: Any) -> dict[str, float] | None:
+        if not isinstance(val, dict):
+            return None
+        lo = _safe_float(val.get("min"))
+        med = _safe_float(val.get("median"))
+        hi = _safe_float(val.get("max"))
+        if lo is None or med is None or hi is None:
+            return None
+        return {"min": lo, "median": med, "max": hi}
+
+    return {
+        "position": pos,
+        "has_calibration": payload.get("has_calibration") is True,
+        "digitisation": _safe_int(payload.get("digitisation")),
+        "channel_count": _safe_int(payload.get("channel_count")),
+        "offset_summary": _clean_summary(payload.get("offset_summary")),
+        "pa_range_summary": _clean_summary(payload.get("pa_range_summary")),
+        "fake_or_demo_devices": False,
+    }
 
 
 def _write_all(file_fd: int, content: bytes) -> None:
@@ -4284,9 +5174,14 @@ def _open_or_create_private_directory(parent_fd: int, component: str) -> int:
     return child_fd
 
 
-def _snapshot_selected_fastq(
-    record: OntInstrumentRun,
+def _snapshot_one_fastq(
+    *,
+    run_id: str,
+    observed_generation: int,
+    approved_roots: tuple[Path, ...],
     artifact: dict[str, Any],
+    directory_components: tuple[str, ...] | None = None,
+    filename_prefix: str = "launch",
 ) -> tuple[Path, str, int]:
     """Copy, authenticate, and atomically publish one unique immutable launch snapshot."""
     expected_sha256 = str(artifact.get("sha256") or "")
@@ -4299,18 +5194,17 @@ def _snapshot_selected_fastq(
     ):
         raise ValueError("instrument run FASTQ artifact authority is invalid")
 
-    approved_roots = _approved_output_roots(record)
     source_fd, source_path = _open_approved_regular_file(artifact.get("path"), approved_roots)
     base_root = _lexical_absolute_path(get_inputs_dir())
     if base_root is None:
         os.close(source_fd)
         raise ValueError("server-owned ONT launch snapshot root is unavailable")
 
-    run_component = hashlib.sha256(record.id.encode("utf-8")).hexdigest()
-    directory_components = (
+    run_component = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+    resolved_components = directory_components or (
         "ont_instrument_launch_snapshots",
         run_component,
-        str(record.observed_generation),
+        str(observed_generation),
         expected_sha256,
     )
     base_fd = -1
@@ -4318,19 +5212,22 @@ def _snapshot_selected_fastq(
     temp_name: str | None = None
     final_name: str | None = None
     final_linked = False
-    directory_path = base_root.joinpath(*directory_components)
+    directory_path = base_root.joinpath(*resolved_components)
     try:
+        pre_st = os.fstat(source_fd)
+        pre_stat_fp = _stat_fingerprint("fastq", pre_st)
+        use_stat_authority = expected_bytes > MAX_INLINE_SHA256_BYTES and pre_stat_fp == expected_sha256
         base_fd = _open_absolute_directory_nofollow(base_root)
         destination_fd = base_fd
-        for component in directory_components:
+        for component in resolved_components:
             child_fd = _open_or_create_private_directory(destination_fd, component)
             if destination_fd != base_fd:
                 os.close(destination_fd)
             destination_fd = child_fd
 
         unique_id = uuid4().hex
-        temp_name = f".launch-{unique_id}.partial"
-        final_name = f"launch-{unique_id}{_snapshot_suffix(source_path)}"
+        temp_name = f".{filename_prefix}-{unique_id}.partial"
+        final_name = f"{filename_prefix}-{unique_id}{_snapshot_suffix(source_path)}"
         snapshot_fd = os.open(
             temp_name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -4346,7 +5243,14 @@ def _snapshot_selected_fastq(
                 copied_bytes += len(chunk)
             os.fsync(snapshot_fd)
             copied_sha256 = digest.hexdigest()
-            if copied_bytes != expected_bytes or copied_sha256 != expected_sha256:
+            if use_stat_authority:
+                post_st = os.fstat(source_fd)
+                if (
+                    copied_bytes != expected_bytes
+                    or _stat_fingerprint("fastq", post_st) != expected_sha256
+                ):
+                    raise ValueError("instrument run FASTQ artifact is unavailable or digest-mismatched")
+            elif copied_bytes != expected_bytes or copied_sha256 != expected_sha256:
                 raise ValueError("instrument run FASTQ artifact is unavailable or digest-mismatched")
             os.fchmod(snapshot_fd, 0o400)
             os.fsync(snapshot_fd)
@@ -4364,7 +5268,7 @@ def _snapshot_selected_fastq(
         os.unlink(temp_name, dir_fd=destination_fd)
         temp_name = None
         os.fsync(destination_fd)
-        return directory_path / final_name, expected_sha256, expected_bytes
+        return directory_path / final_name, copied_sha256, copied_bytes
     except (AttributeError, NotImplementedError, OSError, ValueError) as exc:
         if destination_fd >= 0:
             if temp_name is not None:
@@ -4389,8 +5293,115 @@ def _snapshot_selected_fastq(
             os.close(base_fd)
 
 
+def _snapshot_selected_fastq(
+    record: OntInstrumentRun,
+    artifact: dict[str, Any],
+) -> tuple[Path, str, int]:
+    return _snapshot_one_fastq(
+        run_id=record.id,
+        observed_generation=record.observed_generation,
+        approved_roots=_approved_output_roots(record),
+        artifact=artifact,
+    )
+
+
+def _snapshot_selected_fastqs(
+    *,
+    run_id: str,
+    observed_generation: int,
+    approved_roots: tuple[Path, ...],
+    artifacts: list[dict[str, Any]],
+) -> tuple[Path, list[Path], str, int]:
+    """Snapshot all ordered pass FASTQ artifacts; publish a combined snapshot when >1 chunk exists."""
+    if len(artifacts) == 1:
+        single_path, sha, nbytes = _snapshot_one_fastq(
+            run_id=run_id,
+            observed_generation=observed_generation,
+            approved_roots=approved_roots,
+            artifact=artifacts[0],
+        )
+        return single_path, [single_path], sha, nbytes
+
+    batch_digest = hashlib.sha256(
+        json.dumps([str(a.get("sha256") or "") for a in artifacts]).encode("utf-8")
+    ).hexdigest()
+    run_component = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+    shared_components = (
+        "ont_instrument_launch_snapshots",
+        run_component,
+        str(observed_generation),
+        batch_digest,
+    )
+    chunk_paths: list[Path] = []
+    for idx, artifact in enumerate(artifacts):
+        snap_path, _sha, _nbytes = _snapshot_one_fastq(
+            run_id=run_id,
+            observed_generation=observed_generation,
+            approved_roots=approved_roots,
+            artifact=artifact,
+            directory_components=shared_components,
+            filename_prefix=f"chunk-{idx:04d}",
+        )
+        chunk_paths.append(snap_path)
+
+    all_gz = all(p.name.lower().endswith(".gz") for p in chunk_paths)
+    none_gz = all(not p.name.lower().endswith(".gz") for p in chunk_paths)
+    combined_suffix = ".fastq.gz" if (all_gz or not none_gz) else ".fastq"
+    parent_dir = chunk_paths[0].parent
+    unique_id = uuid4().hex
+    temp_path = parent_dir / f".launch-combined-{unique_id}.partial"
+    final_path = parent_dir / f"launch-combined-{unique_id}{combined_suffix}"
+    try:
+        if all_gz:
+            with temp_path.open("wb") as out_fh:
+                for cp in chunk_paths:
+                    with cp.open("rb") as in_fh:
+                        while blk := in_fh.read(1024 * 1024):
+                            out_fh.write(blk)
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+        elif none_gz:
+            with temp_path.open("wb") as out_fh:
+                for cp in chunk_paths:
+                    last_byte = b""
+                    with cp.open("rb") as in_fh:
+                        while blk := in_fh.read(1024 * 1024):
+                            out_fh.write(blk)
+                            last_byte = blk[-1:]
+                    if last_byte and last_byte != b"\n":
+                        out_fh.write(b"\n")
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+        else:
+            with gzip.open(temp_path, "wb") as gz_out:
+                for cp in chunk_paths:
+                    last_byte = b""
+                    opener = gzip.open if cp.name.lower().endswith(".gz") else open
+                    with opener(cp, "rb") as in_fh:
+                        while blk := in_fh.read(1024 * 1024):
+                            gz_out.write(blk)
+                            last_byte = blk[-1:]
+                    if last_byte and last_byte != b"\n":
+                        gz_out.write(b"\n")
+        digest = hashlib.sha256()
+        combined_bytes = 0
+        with temp_path.open("rb") as check_fh:
+            while blk := check_fh.read(1024 * 1024):
+                digest.update(blk)
+                combined_bytes += len(blk)
+        os.chmod(temp_path, 0o400)
+        os.link(temp_path, final_path)
+        temp_path.unlink(missing_ok=True)
+        return final_path, chunk_paths, digest.hexdigest(), combined_bytes
+    except Exception as exc:
+        temp_path.unlink(missing_ok=True)
+        final_path.unlink(missing_ok=True)
+        raise ValueError("instrument run FASTQ artifact is unavailable or digest-mismatched") from exc
+
+
 async def build_plasmid_qc_handoff(run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """Build generic plasmid-QC input only from a terminal, digested host artifact."""
+    """Build generic plasmid-QC input only from passing, terminal, verified FASTQ artifacts."""
+    barcode_filter = _safe_short_str(payload.get("barcode"), max_len=64)
     async with async_session() as session:
         record = await _load_run(session, run_id)
         if record.state not in {"completed", "stopped"}:
@@ -4403,33 +5414,47 @@ async def build_plasmid_qc_handoff(run_id: str, payload: dict[str, Any]) -> dict
             raise ValueError("instrument run has no valid terminal artifact manifest")
         manifest, artifacts = validated_manifest
         manifest_sha256 = record.terminal_artifact_manifest_sha256
-        fastq = next((item for item in artifacts if item["kind"] == "fastq"), None)
-        if not isinstance(fastq, dict):
-            raise ValueError("instrument run terminal manifest has no FASTQ artifact for plasmid QC handoff")
-        try:
-            fastq_path, artifact_sha256, artifact_bytes = _snapshot_selected_fastq(record, fastq)
-        except (AttributeError, NotImplementedError, OSError, TypeError, ValueError) as exc:
-            raise ValueError("instrument run FASTQ artifact is unavailable or digest-mismatched") from exc
-        return {
-            "model_id": "nanopore",
-            "mode": "plasmid_qc",
-            "params": {
-                "ont_workflow_id": "ont_plasmid_qc",
-                "fastq_path": str(fastq_path),
-                "reference_fasta": str(reference.resolve()),
-                "run_fastq_qc": True,
-                "run_modkit": False,
-                "modified_bases": "none",
-                "fastq_minimap2_preset": "map-ont",
-                "source_instrument_run_id": run_id,
-                "source_minknow_run_id": record.minknow_run_id,
-                "source_instrument_observed_generation": manifest["observed_generation"],
-                "source_instrument_artifact_manifest_sha256": manifest_sha256,
-                "source_instrument_artifact_sha256": artifact_sha256,
-                "source_instrument_artifact_bytes": artifact_bytes,
-            },
-            "fake_or_demo_devices": False,
-        }
+        selected_fastqs = _select_pass_fastq_artifacts(artifacts, barcode=barcode_filter)
+        if not selected_fastqs:
+            raise ValueError("instrument run terminal manifest has no passing FASTQ artifact for plasmid QC handoff")
+        observed_generation = record.observed_generation
+        manifest_observed_generation = manifest["observed_generation"]
+        minknow_run_id = record.minknow_run_id
+        approved_roots = _approved_output_roots(record)
+        resolved_ref = str(reference.resolve())
+    try:
+        fastq_path, fastq_files, artifact_sha256, artifact_bytes = await asyncio.to_thread(
+            _snapshot_selected_fastqs,
+            run_id=run_id,
+            observed_generation=observed_generation,
+            approved_roots=approved_roots,
+            artifacts=selected_fastqs,
+        )
+    except (AttributeError, NotImplementedError, OSError, TypeError, ValueError) as exc:
+        raise ValueError("instrument run FASTQ artifact is unavailable or digest-mismatched") from exc
+    return {
+        "model_id": "nanopore",
+        "mode": "plasmid_qc",
+        "fastq_files": [str(path) for path in fastq_files],
+        "fastq_pass_dir": str(fastq_path.parent),
+        "fastq_file_count": len(fastq_files),
+        "params": {
+            "ont_workflow_id": "ont_plasmid_qc",
+            "fastq_path": str(fastq_path),
+            "reference_fasta": resolved_ref,
+            "run_fastq_qc": True,
+            "run_modkit": False,
+            "modified_bases": "none",
+            "fastq_minimap2_preset": "map-ont",
+            "source_instrument_run_id": run_id,
+            "source_minknow_run_id": minknow_run_id,
+            "source_instrument_observed_generation": manifest_observed_generation,
+            "source_instrument_artifact_manifest_sha256": manifest_sha256,
+            "source_instrument_artifact_sha256": artifact_sha256,
+            "source_instrument_artifact_bytes": artifact_bytes,
+        },
+        "fake_or_demo_devices": False,
+    }
 
 
 def get_position_protocol_options(

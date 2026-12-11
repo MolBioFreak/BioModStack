@@ -80,7 +80,7 @@ process RunCloneValidation {
     def modelValidator = shellQuote("${codeRoot}/scripts/validate_clone_input_model.py")
     def validator = shellQuote("${codeRoot}/scripts/validate_wf_clone_runtime.py")
     def lock = shellQuote(lockPath)
-    def wfCloneSingularityCache = "\$(${apiPython} ${validator} --lock ${lock} --resolve containers.cache_dir)"
+    def maxMemArg = task.memory ? "--max-memory ${shellQuote(task.memory.toString())}" : ''
     def wfCloneNxfHome = (params.wf_clone_nxf_home ?: System.getenv("NXF_HOME") ?: "${System.getenv('HOME')}/.nextflow").toString()
     """
     set -euo pipefail
@@ -88,19 +88,27 @@ process RunCloneValidation {
     export NXF_OFFLINE=true
     export NXF_DISABLE_CHECK_LATEST=true
     export NXF_DOCKER_ENABLED=false
-    export NXF_SINGULARITY_CACHEDIR="${wfCloneSingularityCache}"
     export NXF_HOME=${shellQuote(wfCloneNxfHome)}
     export NXF_VER=${shellQuote(runtimeLock.nextflow.version)}
     export NXF_DIST="\${NXF_HOME}/framework"
     mkdir -p "\${NXF_HOME}"
 
+    # Single validator invocation: validates lock, writes provenance + container config, avoids multi-GB image hashing.
     ${apiPython} ${validator} \
         --lock ${lock} \
         --model "${basecallerModel}" \
         --assembly-tool "${assemblyTool}" \
+        --skip-image-hash \
+        --max-cpus ${task.cpus} \
+        ${maxMemArg} \
+        --emit-container-config wf-clone-container.config \
         --output runtime_provenance.json
 
-    # The explicit profile is a declaration, never fabricated input provenance.
+    export NXF_SINGULARITY_CACHEDIR="\$(jq -r '.containers.cache_dir' runtime_provenance.json)"
+    resolved_nextflow="\$(jq -r '.nextflow.executable' runtime_provenance.json)"
+    resolved_source="\$(jq -r '.patched_source.path' runtime_provenance.json)"
+
+    # Fast header-only informational @RG provenance inspection (never gates execution).
     ${apiPython} ${modelValidator} \
         --bam "${bam}" \
         --runtime-lock ${lock} \
@@ -109,22 +117,11 @@ process RunCloneValidation {
 
     export NXF_SINGULARITY_ENABLED=true
     export NXF_APPTAINER_ENABLED=false
-    ${apiPython} - ${shellQuote(codeRoot)} ${lock} ${shellQuote(assemblyTool)} ${shellQuote(task.cpus)} ${shellQuote(task.memory ? task.memory.toString() : '')} <<'PY'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from scripts.lib.component_adapter import wf_clone_container_config
-max_cpus = int(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4].strip() else None
-max_memory = sys.argv[5].strip() if len(sys.argv) > 5 and sys.argv[5].strip() else None
-Path('wf-clone-container.config').write_text(
-    wf_clone_container_config(sys.argv[2], sys.argv[3], max_cpus=max_cpus, max_memory=max_memory)
-)
-PY
     runtime_args=(-profile singularity -c "\$PWD/wf-clone-container.config")
 
     mkdir -p wf_clone_out
     set +e
-    "\${BMS_NEXTFLOW_EXECUTABLE:-\$(${apiPython} ${validator} --lock ${lock} --resolve nextflow.executable)}" -log wf_clone.log run "\$(${apiPython} ${validator} --lock ${lock} --resolve patched_source.path)" \
+    "\${BMS_NEXTFLOW_EXECUTABLE:-\${resolved_nextflow}}" -log wf_clone.log run "\${resolved_source}" \
         -offline \
         -executor.cpus ${task.cpus} ${nestedMemory} \
         --threads ${task.cpus} \
@@ -309,8 +306,8 @@ process HostComposition {
     # An extra figure for the summary page, never a completion condition.
     (
         samtools fastq -F 2304 -n "${aligned_bam}" > population.fastq &&
-        samtools view -h -F 4 "${aligned_bam}" | cut -f 1-6 > plasmid.sam &&
-        minimap2 -a -x map-ont --secondary=no -t ${task.cpus} host_reference.fasta population.fastq 2> host_alignment.log | cut -f 1-6 > host.sam &&
+        samtools view -h -F 4 "${aligned_bam}" > plasmid.sam &&
+        minimap2 -a -x map-ont --secondary=no -t ${task.cpus} host_reference.fasta population.fastq 2> host_alignment.log > host.sam &&
         python3 ${builder} \
             --sample "${sampleName}" \
             --reads-fastq population.fastq \

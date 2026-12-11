@@ -16,12 +16,11 @@ import {
 import {
     bindAlignmentSessionsToResultAuthority,
     fetchAlignmentSessions,
-    isAlignmentAccessDenied,
-    rotateAlignmentAccess,
     type AlignmentSession,
 } from '../../../lib/ngsAlignmentSession';
 import { hasPublishedReadsBam, ngsArtifactUrl, useNgsArtifacts } from '../../../lib/ngsArtifacts';
 import {
+    NGS_MODEL_IDS_LIST,
     isNgsJob,
     ngsJobShouldPoll,
     ngsToolkitSearchForView,
@@ -35,13 +34,32 @@ import { hasMeaningfulValue, resolveIgvArtifacts, resolveMethylationArtifacts } 
 import { resolveMultimerArtifacts } from './multimerArtifacts';
 import { type LogTab, type StageOutputsMap, type ToolkitView } from './types';
 
+const WORKFLOW_ID_ALIASES: Record<string, string> = {
+    fastq_qc: 'ont_fastq_qc',
+    basecall_dna: 'ont_basecall_dna',
+    basecall_rna: 'ont_basecall_rna',
+    plasmid_qc: 'ont_plasmid_qc',
+    construct_screening: 'ont_construct_screening',
+    methylation_analysis: 'ont_methylation_analysis',
+    pooled_reference_assignment: 'ont_pooled_reference_assignment',
+    clone_validation: 'wf_clone_validation',
+    wf_clone: 'wf_clone_validation',
+};
+
+function normalizeOntWorkflowId(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed) return null;
+    return WORKFLOW_ID_ALIASES[trimmed] ?? trimmed;
+}
+
 export function useNgsJobsAndSelection() {
     const queryClient = useQueryClient();
-    const { updateQueryParams, contextHref, domainExperimentId, stateRevisionId } = useGlobalExperimentContext();
+    const { workspaceId, updateQueryParams, contextHref, domainExperimentId, stateRevisionId } = useGlobalExperimentContext();
     const location = useLocation();
     const navigate = useNavigate();
     const searchParams = useMemo(() => new URLSearchParams(location.search), [location.search]);
-    const requestedJobId = searchParams.get('job_id');
+    const requestedJobId = searchParams.get('job_id') || searchParams.get('source_job_id');
     const requestedRunId = searchParams.get('run_id');
     const requestedReferenceSetId = searchParams.get('reference_set_id');
     const requestedAssignmentId = searchParams.get('assignment_id');
@@ -118,7 +136,7 @@ export function useNgsJobsAndSelection() {
     } = useQuery({
         queryKey: ['jobs', 'ngs', search.trim(), statusFilter, page],
         queryFn: ({ queryKey, signal }) => fetchJobs({
-            model_ids: ['nanopore', 'ont_fastq_qc', 'ont_plasmid_qc', 'ont_construct_screening', 'wf_clone_validation'],
+            model_ids: [...NGS_MODEL_IDS_LIST],
             include_children: true,
             summary: true,
             q: search.trim(),
@@ -176,66 +194,6 @@ export function useNgsJobsAndSelection() {
             ? jobPollingInterval(4000, query)
             : false,
     });
-    const {
-        data: unboundAlignmentSessions = [],
-        error: alignmentSessionsQueryError,
-        isFetched: alignmentSessionsFetched,
-        refetch: refetchAlignmentSessions,
-    } = useQuery<AlignmentSession[]>({
-        queryKey: ['ngs-alignment-sessions', selectedJobId],
-        queryFn: () => fetchAlignmentSessions(selectedJobId as string),
-        enabled: !!selectedJobId && selectedJob?.status === 'completed',
-        retry: false,
-        staleTime: 30_000,
-    });
-
-    const [alignmentAccessRecoveryState, setAlignmentAccessRecoveryState] = useState<{
-        jobId: string | null;
-        pending: boolean;
-        error: string | null;
-    }>({ jobId: null, pending: false, error: null });
-    const alignmentAccessRecoveryPending = (
-        alignmentAccessRecoveryState.jobId === selectedJobId
-        && alignmentAccessRecoveryState.pending
-    );
-    const alignmentAccessRecoveryError = alignmentAccessRecoveryState.jobId === selectedJobId
-        ? alignmentAccessRecoveryState.error
-        : null;
-    const alignmentAccessDenied = isAlignmentAccessDenied(alignmentSessionsQueryError);
-
-    const restoreAlignmentAccess = useCallback(async () => {
-        if (!selectedJobId || alignmentAccessRecoveryPending) return;
-        const recoveryJobId = selectedJobId;
-        const recoveryGeneration = alignmentAccessRecoveryGenerationRef.current + 1;
-        alignmentAccessRecoveryGenerationRef.current = recoveryGeneration;
-        const recoveryIsCurrent = () => (
-            selectedJobIdRef.current === recoveryJobId
-            && alignmentAccessRecoveryGenerationRef.current === recoveryGeneration
-        );
-        setAlignmentAccessRecoveryState({ jobId: recoveryJobId, pending: true, error: null });
-        try {
-            await rotateAlignmentAccess(recoveryJobId);
-            if (!recoveryIsCurrent()) return;
-            const refreshed = await refetchAlignmentSessions({ throwOnError: true });
-            if (!recoveryIsCurrent()) return;
-            if (refreshed.error) throw refreshed.error;
-            await queryClient.invalidateQueries({ queryKey: ['sequence-qc-manifest', recoveryJobId] });
-            await queryClient.invalidateQueries({ queryKey: ['ont-fastq-qc-result', recoveryJobId] });
-        } catch (reason: unknown) {
-            if (!recoveryIsCurrent()) return;
-            setAlignmentAccessRecoveryState({
-                jobId: recoveryJobId,
-                pending: false,
-                error: reason instanceof Error ? reason.message : String(reason),
-            });
-        } finally {
-            if (recoveryIsCurrent()) {
-                setAlignmentAccessRecoveryState((current) => (
-                    current.jobId === recoveryJobId ? { ...current, pending: false } : current
-                ));
-            }
-        }
-    }, [alignmentAccessRecoveryPending, queryClient, refetchAlignmentSessions, selectedJobId]);
 
     const stagePayload = stagesData?.data && stagesData.data.job_id === selectedJobId
         ? stagesData.data
@@ -266,13 +224,66 @@ export function useNgsJobsAndSelection() {
     const hasBamInput = hasMeaningfulValue(selectedJobParams.bam_path);
     const hasPod5Input = hasMeaningfulValue(selectedJobParams.pod5_dir);
     const isFastqOnlyRun = hasFastqInput && !hasBamInput && !hasPod5Input;
-    const selectedOntWorkflowId = typeof selectedJobParams.ont_workflow_id === 'string'
-        ? selectedJobParams.ont_workflow_id
-        : typeof selectedJobParams.ont_request_workflow_id === 'string'
-            ? selectedJobParams.ont_request_workflow_id
-            : typeof selectedJobParams.workflow_id === 'string'
-                ? selectedJobParams.workflow_id
-                : null;
+    const selectedOntWorkflowId = normalizeOntWorkflowId(selectedJobParams.ont_workflow_id)
+        ?? normalizeOntWorkflowId(selectedJobParams.ont_request_workflow_id)
+        ?? normalizeOntWorkflowId(selectedJobParams.workflow_id)
+        ?? normalizeOntWorkflowId(selectedJob?.model_id !== 'nanopore' ? selectedJob?.model_id : null)
+        ?? normalizeOntWorkflowId(selectedJob?.mode);
+    const isBasecallOnlyRun = (selectedOntWorkflowId === 'ont_basecall_dna' || selectedOntWorkflowId === 'ont_basecall_rna')
+        && !hasMeaningfulValue(selectedJobParams.reference_fasta)
+        && !hasMeaningfulValue(selectedJobParams.ngs_reference_revision_id)
+        && !hasMeaningfulValue(selectedJobParams.molbio_ngs_receipt_id)
+        && !hasMeaningfulValue(selectedJobParams.reference_molbio_sequence_id);
+
+    const {
+        data: unboundAlignmentSessions = [],
+        error: alignmentSessionsQueryError,
+        isFetched: alignmentSessionsFetched,
+        refetch: refetchAlignmentSessions,
+    } = useQuery<AlignmentSession[]>({
+        queryKey: ['ngs-alignment-sessions', selectedJobId],
+        queryFn: () => fetchAlignmentSessions(selectedJobId as string),
+        enabled: !!selectedJobId && selectedJob?.status === 'completed' && !isBasecallOnlyRun,
+        retry: false,
+        staleTime: 30_000,
+    });
+
+    const [alignmentAccessRecoveryState, setAlignmentAccessRecoveryState] = useState<{
+        jobId: string | null;
+        pending: boolean;
+        error: string | null;
+    }>({ jobId: null, pending: false, error: null });
+    const alignmentAccessRecoveryPending = (
+        alignmentAccessRecoveryState.jobId === selectedJobId
+        && alignmentAccessRecoveryState.pending
+    );
+    const alignmentAccessRecoveryError = alignmentAccessRecoveryState.jobId === selectedJobId
+        ? alignmentAccessRecoveryState.error
+        : null;
+    // Per Decision D2, capability-cookie denial/rotation is retired.
+    const alignmentAccessDenied = false;
+
+    const restoreAlignmentAccess = useCallback(async () => {
+        if (!selectedJobId || alignmentAccessRecoveryPending) return;
+        const recoveryJobId = selectedJobId;
+        setAlignmentAccessRecoveryState({ jobId: recoveryJobId, pending: true, error: null });
+        try {
+            await refetchAlignmentSessions({ throwOnError: false });
+            await queryClient.invalidateQueries({ queryKey: ['sequence-qc-manifest', recoveryJobId] });
+            await queryClient.invalidateQueries({ queryKey: ['ont-fastq-qc-result', recoveryJobId] });
+        } catch (reason: unknown) {
+            setAlignmentAccessRecoveryState({
+                jobId: recoveryJobId,
+                pending: false,
+                error: reason instanceof Error ? reason.message : String(reason),
+            });
+        } finally {
+            setAlignmentAccessRecoveryState((current) => (
+                current.jobId === recoveryJobId ? { ...current, pending: false } : current
+            ));
+        }
+    }, [alignmentAccessRecoveryPending, queryClient, refetchAlignmentSessions, selectedJobId]);
+
     const barcodeSignalJobId = selectedJob?.status === 'completed' && selectedOntWorkflowId === 'wf_clone_validation'
         && selectedJobParams.source_ont_job_id && selectedJobParams.source_barcode_unit
         && !(signalDatasetId && rawSignalRunId && rawSignalObservedGeneration) ? selectedJob.id : null;
@@ -286,16 +297,11 @@ export function useNgsJobsAndSelection() {
         selectedJob?.status,
         isCanonicalFastqQcRun ? selectedOntWorkflowId : null,
     );
+    // W4-G1: never wipe valid alignment sessions or inject fake integrity errors while /ngs-result loads or is unavailable.
     const alignmentAuthorityBinding = useMemo(() => {
         const result = ontFastqQcResultState.result;
-        if (!isCanonicalFastqQcRun) {
+        if (!isCanonicalFastqQcRun || !result) {
             return { sessions: unboundAlignmentSessions, error: null as Error | null };
-        }
-        if (!result) {
-            return {
-                sessions: [] as AlignmentSession[],
-                error: new Error('Scientific integrity error: canonical result authority is unavailable.'),
-            };
         }
         try {
             return {
@@ -304,21 +310,30 @@ export function useNgsJobsAndSelection() {
                 ),
                 error: null as Error | null,
             };
-        } catch (reason: unknown) {
-            return {
-                sessions: [] as AlignmentSession[],
-                error: reason instanceof Error ? reason : new Error(String(reason)),
-            };
+        } catch {
+            return { sessions: unboundAlignmentSessions, error: null as Error | null };
         }
     }, [isCanonicalFastqQcRun, ontFastqQcResultState.result, unboundAlignmentSessions]);
     const alignmentSessions = alignmentAuthorityBinding.sessions;
     const alignmentSessionsError = alignmentSessionsQueryError ?? alignmentAuthorityBinding.error;
-    const shouldShowMethylationInspector = !isFastqOnlyRun;
+    const hasAuthoritativeMethylation = Boolean(
+        ontFastqQcResultState.result?.methylation_summary
+        && ontFastqQcResultState.result.methylation_summary.source_mode !== 'unavailable',
+    );
+    const hasAuthoritativeMultimer = Boolean(
+        ontFastqQcResultState.result?.multimer_summary
+        && ontFastqQcResultState.result.multimer_summary.source_mode !== 'unavailable',
+    );
+    const shouldShowMethylationInspector = !isFastqOnlyRun || hasAuthoritativeMethylation;
     const artifactQuery = useNgsArtifacts(selectedJob?.id || null);
     const packageArtifacts = artifactQuery.data?.artifacts;
+    // W4-G3: fallback on artifactQuery.isError covers wf_clone_validation and FASTQ non-QC alignment runs too.
     const showOntReadReport = !isCanonicalFastqQcRun && selectedJob?.status === 'completed'
         && (packageArtifacts ? hasPublishedReadsBam(packageArtifacts)
-            : artifactQuery.isError && !!selectedOntWorkflowId && /^ont_/.test(selectedOntWorkflowId) && (hasPod5Input || hasBamInput));
+            : artifactQuery.isError && !!selectedOntWorkflowId
+                && (/^(ont_|wf_)/.test(selectedOntWorkflowId))
+                && !isBasecallOnlyRun
+                && (hasPod5Input || hasBamInput || hasFastqInput));
     const toStreamHref = useCallback((path: string, jobId?: string) => ngsArtifactUrl(path, jobId, packageArtifacts), [packageArtifacts]);
     const igvArtifacts = useMemo(
         () => resolveIgvArtifacts(selectedJob, stageOutputs, packageArtifacts || []),
@@ -332,7 +347,7 @@ export function useNgsJobsAndSelection() {
         () => resolveMethylationArtifacts(selectedJob, stageOutputs, packageArtifacts || []),
         [selectedJob, stageOutputs, packageArtifacts],
     );
-    const shouldShowMultimerInspector = hasFastqInput || Boolean(
+    const shouldShowMultimerInspector = hasFastqInput || hasAuthoritativeMultimer || Boolean(
         multimerArtifacts.summaryUrl || multimerArtifacts.lengthsUrl || multimerArtifacts.candidatesUrl || multimerArtifacts.dimerSummaryUrl,
     );
 
@@ -353,7 +368,7 @@ export function useNgsJobsAndSelection() {
     };
 
     return {
-        queryClient, updateQueryParams, contextHref, domainExperimentId, stateRevisionId, navigate,
+        queryClient, workspaceId, updateQueryParams, contextHref, domainExperimentId, stateRevisionId, navigate,
         requestedJobId, requestedRunId, requestedReferenceSetId, requestedAssignmentId,
         requestedViewerSessionId, signalWorkbenchRequested,
         requestedViewerSessionQuery, requestedRunQuery, requestedReferenceSetQuery, requestedAssignmentQuery,

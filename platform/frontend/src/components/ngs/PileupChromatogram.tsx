@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../../lib/api';
+import { withAlignmentAccessRecovery } from '../../lib/ngsAlignmentSession';
 
 /** One row of the per-base read-support table, as shares of the aligned reads. */
 export interface PileupPosition {
@@ -11,6 +12,11 @@ export interface PileupPosition {
 const BASES = ['A', 'C', 'G', 'T'] as const;
 const COLOUR: Record<string, string> = { A: '#4ade80', C: '#60a5fa', G: 'var(--text-primary)', T: '#f87171' };
 const WINDOW = 44;
+
+function inferJobIdFromUrl(url: string): string {
+    const match = /\/api\/jobs\/([^/?#]+)/.exec(url);
+    return match ? decodeURIComponent(match[1]) : '';
+}
 
 /** Parse the per-base support TSV the QC step already writes. */
 export function parsePileupTable(text: string): PileupPosition[] {
@@ -31,7 +37,25 @@ export function parsePileupTable(text: string): PileupPosition[] {
             called: (cells[index.called] || 'N').toUpperCase(),
             shares: { A: Number(cells[index.A]) / depth, C: Number(cells[index.C]) / depth, G: Number(cells[index.G]) / depth, T: Number(cells[index.T]) / depth },
         };
-    }).filter(row => Number.isInteger(row.position) && row.position > 0);
+    }).filter(row => Number.isInteger(row.position) && row.position > 0)
+        .sort((left, right) => left.position - right.position);
+}
+
+/** Locate the index in sorted rows whose genomic coordinate equals or is closest to target. */
+export function findNearestPileupRowIndex(rows: PileupPosition[], targetPosition: number): number {
+    if (rows.length === 0) return -1;
+    let lo = 0;
+    let hi = rows.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const pos = rows[mid].position;
+        if (pos === targetPosition) return mid;
+        if (pos < targetPosition) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    if (lo >= rows.length) return rows.length - 1;
+    if (hi < 0) return 0;
+    return Math.abs(rows[lo].position - targetPosition) < Math.abs(rows[hi].position - targetPosition) ? lo : hi;
 }
 
 function peakPath(rows: PileupPosition[], base: typeof BASES[number], step: number, height: number): string {
@@ -59,13 +83,14 @@ interface PileupChromatogramProps {
     ab1Url?: string | null;
     initialPosition?: number;
     coordinateLabel?: string;
+    jobId?: string;
 }
 
 /**
  * Chromatogram strip drawn from the per-base read counts. Peak height is the
  * share of aligned reads with that base: a read pileup, not a Sanger trace.
  */
-export function PileupChromatogram({ tableUrl, ab1Url, initialPosition, coordinateLabel = 'reference' }: PileupChromatogramProps) {
+export function PileupChromatogram({ tableUrl, ab1Url, initialPosition, coordinateLabel = 'reference', jobId }: PileupChromatogramProps) {
     const [rows, setRows] = useState<PileupPosition[] | null>(null);
     const [failed, setFailed] = useState(false);
     const [centre, setCentre] = useState(initialPosition && initialPosition > 0 ? initialPosition : 1);
@@ -73,34 +98,74 @@ export function PileupChromatogram({ tableUrl, ab1Url, initialPosition, coordina
     useEffect(() => {
         let current = true;
         setRows(null); setFailed(false);
-        api.get(tableUrl, { responseType: 'text', transformResponse: [(data: unknown) => data] })
+        const resolvedJobId = jobId || inferJobIdFromUrl(tableUrl);
+        const fetchTable = () => api.get(tableUrl, { responseType: 'text', transformResponse: [(data: unknown) => data] });
+        (resolvedJobId ? withAlignmentAccessRecovery(resolvedJobId, fetchTable) : fetchTable())
             .then((response) => {
                 if (!current) return;
                 const parsed = typeof response.data === 'string' ? parsePileupTable(response.data) : [];
-                if (parsed.length === 0) setFailed(true); else setRows(parsed);
+                if (parsed.length === 0) {
+                    setFailed(true);
+                } else {
+                    setRows(parsed);
+                    if (!(initialPosition && initialPosition > 0)) {
+                        setCentre(parsed[0].position);
+                        setEntry(String(parsed[0].position));
+                    }
+                }
             })
             .catch(() => { if (current) setFailed(true); });
         return () => { current = false; };
-    }, [tableUrl]);
+    }, [initialPosition, jobId, tableUrl]);
+
+    const positionIndexMap = useMemo(() => {
+        const map = new Map<number, number>();
+        if (rows) {
+            rows.forEach((row, idx) => map.set(row.position, idx));
+        }
+        return map;
+    }, [rows]);
+
     const total = rows?.length ?? 0;
-    const start = Math.max(0, Math.min(Math.max(0, total - WINDOW), centre - 1 - Math.floor(WINDOW / 2)));
+    const minPosition = rows && rows.length > 0 ? rows[0].position : 1;
+    const maxPosition = rows && rows.length > 0 ? rows[rows.length - 1].position : 1;
+    const exactIndex = positionIndexMap.get(centre);
+    const centreRowIndex = useMemo(() => {
+        if (!rows || rows.length === 0) return 0;
+        if (exactIndex !== undefined) return exactIndex;
+        return findNearestPileupRowIndex(rows, centre);
+    }, [centre, exactIndex, rows]);
+    const start = Math.max(0, Math.min(Math.max(0, total - WINDOW), centreRowIndex - Math.floor(WINDOW / 2)));
     const shown = useMemo(() => (rows ?? []).slice(start, start + WINDOW), [rows, start]);
     const go = (position: number) => {
-        if (!total) return;
-        const next = Math.max(1, Math.min(total, Math.round(position)));
-        setCentre(next); setEntry(String(next));
+        if (!rows || !total) return;
+        const clamped = Math.max(minPosition, Math.min(maxPosition, Math.round(position)));
+        setCentre(clamped); setEntry(String(clamped));
+    };
+    const stepWindow = (deltaRows: number) => {
+        if (!rows || !total) return;
+        const nextIdx = Math.max(0, Math.min(total - 1, centreRowIndex + deltaRows));
+        const nextPos = rows[nextIdx].position;
+        setCentre(nextPos); setEntry(String(nextPos));
     };
     const step = 18;
     const plotHeight = 120;
     const width = Math.max(1, shown.length) * step;
-    const selected = rows?.[centre - 1];
-    const selectedNote = selected ? (() => {
+    const selected = exactIndex !== undefined && rows ? rows[exactIndex] : null;
+    const selectedNote = (() => {
+        if (!rows || rows.length === 0) return '';
+        if (!selected) {
+            const nearest = rows[centreRowIndex];
+            return nearest
+                ? `No per-base row at ${centre.toLocaleString()} (nearest covered position: ${nearest.position.toLocaleString()}).`
+                : `No per-base row at ${centre.toLocaleString()}.`;
+        }
         const called = selected.called;
         const share = called in selected.shares ? selected.shares[called as typeof BASES[number]] : null;
         return share === null
-            ? `At ${centre.toLocaleString()}, most reads lack a base here.`
-            : `At ${centre.toLocaleString()}, ${(share * 100).toFixed(0)}% of reads carry ${called}.`;
-    })() : '';
+            ? `At ${selected.position.toLocaleString()}, most reads lack a base here.`
+            : `At ${selected.position.toLocaleString()}, ${(share * 100).toFixed(0)}% of reads carry ${called}.`;
+    })();
     return (
         <section className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-3" aria-label="Chromatogram" data-testid="pileup-chromatogram">
             <h4 className="text-sm font-semibold text-[var(--text-primary)]">Chromatogram</h4>
@@ -126,9 +191,9 @@ export function PileupChromatogram({ tableUrl, ab1Url, initialPosition, coordina
                             className="w-20 rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-2 py-1 text-[var(--text-primary)]"
                         />
                     </label>
-                    <button type="button" aria-label="Previous positions" disabled={!total || start === 0} onClick={() => go(centre - WINDOW)}
+                    <button type="button" aria-label="Previous positions" disabled={!total || start === 0} onClick={() => stepWindow(-WINDOW)}
                         className="rounded border border-[var(--border-primary)] px-2 py-1 text-[var(--text-primary)] disabled:opacity-40">◀</button>
-                    <button type="button" aria-label="Next positions" disabled={!total || start + WINDOW >= total} onClick={() => go(centre + WINDOW)}
+                    <button type="button" aria-label="Next positions" disabled={!total || start + WINDOW >= total} onClick={() => stepWindow(WINDOW)}
                         className="rounded border border-[var(--border-primary)] px-2 py-1 text-[var(--text-primary)] disabled:opacity-40">▶</button>
                     {ab1Url ? (
                         <a href={ab1Url} download data-testid="pileup-ab1-download"
@@ -167,7 +232,7 @@ export function PileupChromatogram({ tableUrl, ab1Url, initialPosition, coordina
                             ))}
                         </g>
                     </svg>
-                    <p className="text-[10px] text-[var(--text-secondary)]">Positions are in {coordinateLabel} coordinates. {total.toLocaleString()} positions.</p>
+                    <p className="text-[10px] text-[var(--text-secondary)]">Positions are in {coordinateLabel} coordinates. {total.toLocaleString()} covered positions.</p>
                 </div>
             )}
         </section>

@@ -50,7 +50,11 @@ process DoradoAlign {
     def workflowIdArg = shellQuote(params.ont_workflow_id ?: params.workflow_id ?: '')
     def inputModeArg = shellQuote(params.ont_input_mode ?: params.input_mode ?: '')
     def referenceTopologyArg = shellQuote(params.reference_topology ?: '')
-    def moleculeTypeArg = shellQuote((params.ont_molecule_type ?: '').toString().trim())
+    def moleculeType = ((params.ont_molecule_type ?: params.molecule_type ?: ((params.ont_workflow_id ?: params.workflow_id ?: '').toString().trim() == 'ont_basecall_rna' ? 'rna' : '')) as String).trim().toLowerCase()
+    def moleculeTypeArg = shellQuote(moleculeType)
+    def alignPreset = (params.dorado_align_preset ?: (moleculeType == 'rna' ? ((params.rna_align_mode ?: 'genome').toString().trim().toLowerCase() == 'transcriptome' ? 'map-ont' : 'splice') : '')).toString().trim()
+    def mm2Opts = (params.dorado_mm2_opts ?: (alignPreset == 'splice' ? '-x splice -uf -k14' : (alignPreset ? "-x ${alignPreset}" : ''))).toString().trim()
+    def mm2OptsArg = mm2Opts ? "--mm2-opts ${shellQuote(mm2Opts)}" : ''
     def emitPrimaryManifest = (
         (params.ont_input_mode ?: params.input_mode ?: '').toString().trim() == 'bam'
         && params.run_fastq_qc == false
@@ -82,29 +86,42 @@ process DoradoAlign {
     ngs_input_snapshot "${reference}" reference.snapshot.fasta ${retainedReference}
     reference_version_before="\$(stat -Lc '%s:%.9Y:%.9Z' reference.snapshot.fasta)"
     reference_raw_sha256_before="\$(sha256sum reference.snapshot.fasta | awk '{print \$1}')"
-    normalized_reference="\$(awk '
-      BEGIN { records=0; sequence="" }
+    # Validate FASTA (supports single-contig plasmids and multi-contig genomes/transcriptomes;
+    # normalizes RNA uracil U->T for minimap2/Dorado alignment and accepts IUPAC symbols).
+    awk '
+      BEGIN { records=0; seq_len=0; has_seq=0 }
       {
         line=\$0
         sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+\$/, "", line)
         if (line == "") next
-        if (substr(line,1,1) == ">") { records++; if (records > 1) exit 91; next }
-        if (records != 1) exit 92
-        sequence=sequence toupper(line)
+        if (substr(line,1,1) == ">") {
+          if (records > 0 && !has_seq) exit 93
+          records++; has_seq=0
+          print line > "reference.align.fasta"
+          next
+        }
+        if (records < 1) exit 92
+        up=toupper(line)
+        gsub(/U/, "T", up)
+        if (up !~ /^[ACGTRYSWKMBDHVN]+\$/) exit 97
+        has_seq=1; seq_len += length(up)
+        print up > "reference.align.fasta"
+        printf "%s", up > "reference.norm.seq"
       }
-      END { if (records != 1 || sequence == "") exit 93; print sequence }
-    ' reference.snapshot.fasta)" || { echo 'ERROR: reference FASTA must contain exactly one non-empty record.' >&2; exit 96; }
-    [[ "\${normalized_reference}" =~ ^[ACGTN]+\$ ]] || { echo 'ERROR: reference FASTA contains unsupported symbols.' >&2; exit 96; }
-    reference_sequence_sha256="\$(printf '%s' "\${normalized_reference}" | sha256sum | awk '{print \$1}')"
+      END { if (records < 1 || !has_seq || seq_len == 0) exit 93 }
+    ' reference.snapshot.fasta || { rc=\$?; echo "ERROR: reference FASTA validation failed (rc=\${rc})." >&2; exit 96; }
+    reference_sequence_sha256="\$(sha256sum reference.norm.seq | awk '{print \$1}')"
+    rm -f reference.norm.seq
     if [[ -n "${declaredReferenceSha256}" && "\${reference_sequence_sha256}" != "${declaredReferenceSha256}" ]]; then
         echo "ERROR: task-local reference snapshot does not match authorized reference_sequence_sha256." >&2
         exit 95
     fi
 
-    # Sort and align; preserve MM/ML methylation tags.
+    # Sort and align; preserve MM/ML methylation tags (and apply RNA spliced preset when molecule=rna).
     if [[ ${bamMinMapq} -gt 0 ]]; then
         dorado aligner \\
-            reference.snapshot.fasta \\
+            ${mm2OptsArg} \\
+            reference.align.fasta \\
             source.snapshot.bam \\
             --threads ${task.cpus} \\
             2>align.log \\
@@ -113,7 +130,8 @@ process DoradoAlign {
         echo "Applied MAPQ filter: >= ${bamMinMapq}" >> align.log
     else
         dorado aligner \\
-            reference.snapshot.fasta \\
+            ${mm2OptsArg} \\
+            reference.align.fasta \\
             source.snapshot.bam \\
             --threads ${task.cpus} \\
             2>align.log \\
@@ -166,12 +184,12 @@ process DoradoAlign {
     fi
 
     if ${emitPrimaryManifest}; then
-        bash "${codeRoot}/scripts/build_primary_alignment_session_manifest.sh" \
-            ${manifestJobIdArg} \
-            ${referenceSequenceSha256Arg} \
-            ${workflowIdArg} \
-            ${inputModeArg} \
-            qc_manifest.json \
+        bash "${codeRoot}/scripts/build_primary_alignment_session_manifest.sh" \\
+            ${manifestJobIdArg} \\
+            ${referenceSequenceSha256Arg} \\
+            ${workflowIdArg} \\
+            ${inputModeArg} \\
+            qc_manifest.json \\
             ${referenceTopologyArg}
     fi
     """

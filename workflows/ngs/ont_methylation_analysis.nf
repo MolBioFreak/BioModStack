@@ -9,8 +9,8 @@ nextflow.enable.dsl = 2
 //   BAM:  BamPrepare → ModkitPileup + ModkitSummary
 
 include { DoradoPreflight; DoradoBasecall } from '../../modules/ngs/dorado_basecall.nf'
-include { DoradoAlign as Pod5DoradoAlign } from '../../modules/ngs/dorado_align.nf'
-include { PrepareBamForAnalysis as BamPrepareBamForAnalysis; ValidateMappedBam; PrepareReferenceForIGV } from '../../modules/ngs/bam_prepare.nf'
+include { DoradoAlign as Pod5DoradoAlign; DoradoAlign as BamDoradoAlign } from '../../modules/ngs/dorado_align.nf'
+include { PrepareBamForAnalysis as BamPrepareBamForAnalysis; ValidateMappedBam; PrepareReferenceForIGV; isUnalignedBam } from '../../modules/ngs/bam_prepare.nf'
 include { ValidateModifiedBaseBam as Pod5ValidateModifiedBaseBam; ValidateModifiedBaseBam as BamValidateModifiedBaseBam; ModkitPileup as Pod5ModkitPileup; ModkitPileup as BamModkitPileup } from '../../modules/ngs/modkit_pileup.nf'
 include { ModkitSummary as Pod5ModkitSummary; ModkitSummary as BamModkitSummary } from '../../modules/ngs/modkit_summary.nf'
 
@@ -79,7 +79,7 @@ workflow ONT_METHYLATION_ANALYSIS {
             ])
         }
 
-        if (has_reference) {
+        if (has_reference && !runModkit) {
             PrepareReferenceForIGV(Channel.of(reference_file))
             PrepareReferenceForIGV.out.log.subscribe { _ignored -> }
         }
@@ -97,35 +97,48 @@ workflow ONT_METHYLATION_ANALYSIS {
         }
     }
 
-    // --- BAM input: prepare + modkit ---
+    // --- BAM input: prepare (or align uBAM) + modkit ---
     if (has_bam) {
         def bam_input = file(params.bam_path)
         if (!bam_input.exists()) {
             error("BAM file not found: ${params.bam_path}")
         }
 
-        BamPrepareBamForAnalysis(Channel.of(bam_input))
-        BamPrepareBamForAnalysis.out.aligned.subscribe { bam, bai ->
-            reportStage(params, "bam_prepare", [
-                "${params.out_dir}/align/aligned.bam",
-                "${params.out_dir}/align/aligned.bam.bai",
-                "${params.out_dir}/align/bam_prepare.log",
-                has_reference ? "${params.out_dir}/align/reference.fasta" : null,
-                has_reference ? "${params.out_dir}/align/reference.fasta.fai" : null,
-            ])
-        }
+        def bamNeedsAlign = has_reference && (params.bam_force_realign == true || isUnalignedBam(bam_input))
+        def prepared_bam = null
+        if (bamNeedsAlign) {
+            BamDoradoAlign(Channel.of(bam_input), Channel.of(reference_file))
+            BamDoradoAlign.out.aligned.subscribe { bam, bai ->
+                reportStage(params, "dorado_align", [
+                    "${params.out_dir}/align/aligned.bam",
+                    "${params.out_dir}/align/aligned.bam.bai",
+                    "${params.out_dir}/align/reference.fasta",
+                    "${params.out_dir}/align/reference.fasta.fai",
+                    "${params.out_dir}/align/align.log",
+                ])
+            }
+            prepared_bam = BamDoradoAlign.out.aligned
+        } else {
+            BamPrepareBamForAnalysis(Channel.of(bam_input))
+            BamPrepareBamForAnalysis.out.aligned.subscribe { bam, bai ->
+                reportStage(params, "bam_prepare", [
+                    "${params.out_dir}/align/aligned.bam",
+                    "${params.out_dir}/align/aligned.bam.bai",
+                    "${params.out_dir}/align/bam_prepare.log",
+                    has_reference ? "${params.out_dir}/align/reference.fasta" : null,
+                    has_reference ? "${params.out_dir}/align/reference.fasta.fai" : null,
+                ])
+            }
 
-        // Exact reference identity is validated when an expected reference is supplied.
-        // Basic quickcheck/index/mapped-read validation always runs in preparation.
-        def prepared_bam = BamPrepareBamForAnalysis.out.aligned
-        if (has_reference) {
-            ValidateMappedBam(prepared_bam, Channel.of(reference_file))
-            prepared_bam = ValidateMappedBam.out.aligned
-        }
-
-        if (has_reference) {
-            PrepareReferenceForIGV(Channel.of(reference_file))
-            PrepareReferenceForIGV.out.log.subscribe { _ignored -> }
+            // Exact reference identity is validated when an expected reference is supplied.
+            // Basic quickcheck/index/mapped-read validation always runs in preparation.
+            prepared_bam = BamPrepareBamForAnalysis.out.aligned
+            if (has_reference) {
+                ValidateMappedBam(prepared_bam, Channel.of(reference_file))
+                prepared_bam = ValidateMappedBam.out.aligned
+                PrepareReferenceForIGV(Channel.of(reference_file))
+                PrepareReferenceForIGV.out.log.subscribe { _ignored -> }
+            }
         }
 
         if (runModkit) {

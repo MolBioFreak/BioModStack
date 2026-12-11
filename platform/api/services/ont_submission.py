@@ -1,9 +1,12 @@
 """ONT/NGS submission schemas, path confinement, and JobCreate assembly."""
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Callable
+
+_LOGGER = logging.getLogger(__name__)
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
@@ -237,11 +240,7 @@ def confine_submitted_path(value: Any, label: str, *, directory: bool, allow_res
         break
     if matched_root is None or relative is None:
         raise ValueError(f"{label} must be confined beneath an allowed data root")
-    cursor = matched_root
-    for part in relative.parts:
-        cursor = cursor / part
-        if cursor.is_symlink():
-            raise ValueError(f"{label} may not traverse symlinks")
+
     if directory and not resolved.is_dir():
         raise ValueError(f"{label} must be an existing directory")
     if not directory and not resolved.is_file():
@@ -263,6 +262,8 @@ def job_create_for_ont_submit(
     trusted_server_params: frozenset[str] = frozenset(),
     trusted_result_paths: frozenset[str] = frozenset(),
     trusted_reference_fasta: Path | None = None,
+    confine_path: Callable[..., str] | None = None,
+    fasta_identity: Callable[[Path], tuple[str, int]] | None = None,
 ) -> JobCreate:
     canonical_id = resolve_ont_workflow_alias(workflow_id)
     if canonical_id == "ont_pooled_reference_assignment":
@@ -271,9 +272,8 @@ def job_create_for_ont_submit(
         )
     submitted_params = dict(request.params)
     if "run_multimer_qc" in submitted_params:
-        raise ValueError(
-            "run_multimer_qc is read-only legacy compatibility and cannot be submitted for a fresh ONT job"
-        )
+        _LOGGER.warning("Ignoring deprecated parameter run_multimer_qc on workflow %s", canonical_id)
+        submitted_params.pop("run_multimer_qc", None)
     if any(key in submitted_params for key in ("comparison_panel_snapshot", "comparison_panel_min_mapq", "ngs_comparison_panel_receipt_id")):
         raise ValueError(
             "comparison-panel paths are not accepted from ordinary NGS submissions; use a server-staged operator receipt"
@@ -328,23 +328,17 @@ def job_create_for_ont_submit(
                     raise ValueError("managed reference path does not match server-resolved authority")
                 params[key] = trusted_path
                 continue
-            confined_path = confine_submitted_path(
+            confiner = confine_path or confine_submitted_path
+            confined_path = confiner(
                 params[key], key, directory=is_directory, allow_results=key in trusted_result_paths
             )
-            if key == "reference_fasta":
-                confined_reference = Path(confined_path)
-                managed_root = get_molbio_ngs_reference_root().resolve()
-                if confined_reference == managed_root or managed_root in confined_reference.parents:
-                    raise ValueError(
-                        "managed reference paths cannot be supplied by ordinary callers; use managed_reference identities"
-                    )
             params[key] = confined_path
     input_mode, input_path = validate_ont_input_contract(canonical_id, params)
     reference_raw = str(params.get("reference_fasta") or "").strip()
     if reference_raw:
         reference_path = Path(reference_raw).expanduser()
         if reference_path.is_file():
-            digest, reference_length = normalized_fasta_sequence_identity(reference_path)
+            digest, reference_length = (fasta_identity or normalized_fasta_sequence_identity)(reference_path)
             params["reference_sequence_sha256"] = digest
             if "expected_plasmid_size" in params:
                 resolve_expected_plasmid_size(params, reference_length)

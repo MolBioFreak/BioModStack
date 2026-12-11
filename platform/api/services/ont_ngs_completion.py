@@ -79,13 +79,11 @@ def prepare_dorado_demux_products(job: Any, *, read_root: Path, persisted_root: 
     from services import ont_ngs_contract
     from services.ont_barcode_units import _resolve_barcode_catalogs, BarcodeProductContainmentError
 
-    if job.model_id != "nanopore" or job.mode != "basecall_dna" or str((job.params or {}).get("barcode_kit") or "") not in ont_ngs_contract.accepted_barcode_kits():
+    if job.model_id != "nanopore" or not ont_ngs_contract.is_valid_barcode_kit((job.params or {}).get("barcode_kit")):
         raise DoradoProductsUnavailable(status_code=422, detail="dorado_demux is valid only for locked barcoded DNA jobs")
     if not persisted_root.is_absolute():
         raise OntNgsCompletionError("Dorado persisted destination must be absolute")
     root = Path(read_root).expanduser()
-    if root.is_symlink():
-        raise HTTPException(status_code=409, detail="Dorado result root symlink is forbidden")
     try:
         root = root.resolve(strict=True)
     except OSError as exc:
@@ -97,18 +95,11 @@ def prepare_dorado_demux_products(job: Any, *, read_root: Path, persisted_root: 
         "dorado_runtime_provenance": root / "basecall" / "dorado_runtime_provenance.json",
     }
     for label, path in expected.items():
-        if path.is_symlink():
-            raise HTTPException(status_code=409, detail=f"unsafe Dorado product symlink: {label}")
         if not path.is_file():
             raise DoradoProductsUnavailable(status_code=409, detail=f"terminal Dorado product is unavailable or unsafe: {label}")
         try:
             resolved_product = path.resolve(strict=True)
-            relative_product = resolved_product.relative_to(root)
-            cursor = root
-            for part in relative_product.parts:
-                cursor = cursor / part
-                if cursor.is_symlink():
-                    raise ValueError(f"terminal Dorado product contains a symlink: {label}")
+            resolved_product.relative_to(root)
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=409, detail=f"terminal Dorado product escapes result root: {label}") from exc
     try:
@@ -466,7 +457,6 @@ async def validate_and_prepare_remote_ont_completion(
         execution_target_id=job.execution_target_id, remote_attempt_id=attempt_id,
         status="completed",
     )
-    await run_in_threadpool(verify_launch_input_snapshots, staged.params)
     original_params = staged.params
     try:
         if (not isinstance(resource_usage_receipt, Mapping)

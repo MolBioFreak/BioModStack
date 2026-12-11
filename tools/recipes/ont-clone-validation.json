@@ -1,5 +1,5 @@
 {
-  "schema": "bms.tool-recipe.v1",
+  "schema": "bms.tool-recipe.v2",
   "id": "ont-clone-validation",
   "name": "ONT plasmid validation runtime (wf-clone-validation, medaka, plannotate)",
   "label": "starting-point",
@@ -13,7 +13,7 @@
       "https://github.com/mmcguffi/pLannotate"
     ]
   },
-  "notes": "Runs scripts/provision_wf_clone_runtime.py, which pulls Oxford Nanopore's published images named in config/ngs/wf_clone_validation_v1.8.4.lock.json and builds medaka from apptainer/medaka.def. The script checks each file against the hash in the lock; an image converted on your machine can differ from that hash, and the script then stops. For Canu assembly run the script yourself with --assembly-tool canu. Not yet built from clean by us: expect to fix things. It also installs the Nextflow 25.10.0 launcher and framework jar the pipeline runs under, checked against the lock; Java 17 or later must be on the machine. The optional host reference is the public E. coli K-12 MG1655 genome from NCBI; give its path in the clone form's Host reference field, or give your own strain's FASTA there instead.",
+  "notes": "Provisions wf-clone-validation v1.8.4 via scripts/provision_wf_clone_runtime.py into the shared deduplicated container cache (${BMS_CONTAINER_DIR}/ngs/shared_cache) with hardlinked workflow cache entries, reference-counted uninstall, real container smoke checks, and Nextflow 25.10.0 offline runtime (Java 17+ required). For Canu assembly run the provisioner with --assembly-tool canu. The optional host reference is NCBI E. coli K-12 MG1655 (GCF_000005845.2).",
   "images": [
     {
       "filename": "ont-clone-v1.8.4",
@@ -29,8 +29,37 @@
           "python3",
           "-c",
           "import json,subprocess,sys,pathlib\nlock='config/ngs/wf_clone_validation_v1.8.4.lock.json'\nd=subprocess.run([sys.executable,'scripts/validate_wf_clone_runtime.py','--lock',lock,'--resolve','containers.cache_dir'],capture_output=True,text=True).stdout.strip()\nimgs=[i for i in json.load(open(lock))['containers']['images'] if i.get('assembly_tool')!='canu']\nsys.path.insert(0,'scripts')\nfrom validate_wf_clone_runtime import resolve_lock_path,resolve_nextflow_home\nimport os\nnf=json.load(open(lock))['nextflow']\nexe=pathlib.Path(os.environ.get('BMS_NEXTFLOW_EXECUTABLE') or resolve_lock_path(pathlib.Path(lock).resolve(),nf['executable']))\njar=resolve_nextflow_home()/'framework'/nf['version']/('nextflow-'+nf['version']+'-one.jar')\nsys.exit(0 if d and all((pathlib.Path(d)/i['cache_file']).is_file() for i in imgs) and exe.is_file() and jar.is_file() else 1)"
+        ],
+        "update_argv": [
+          "python3",
+          "scripts/provision_wf_clone_runtime.py",
+          "--lock",
+          "config/ngs/wf_clone_validation_v1.8.4.lock.json",
+          "--replace"
+        ],
+        "uninstall_argv": [
+          "python3",
+          "scripts/provision_wf_clone_runtime.py",
+          "--lock",
+          "config/ngs/wf_clone_validation_v1.8.4.lock.json",
+          "--uninstall"
+        ],
+        "owned_dirs": [
+          "ngs/wf-clone-validation/v1.8.4-bms.3"
         ]
       },
+      "smoke": [
+        {
+          "name": "wf-clone-runtime-smoke",
+          "argv": [
+            "python3",
+            "scripts/provision_wf_clone_runtime.py",
+            "--lock",
+            "config/ngs/wf_clone_validation_v1.8.4.lock.json",
+            "--smoke"
+          ]
+        }
+      ],
       "sources": [
         "docker://ontresearch/wf-clone-validation",
         "docker://ontresearch/medaka",

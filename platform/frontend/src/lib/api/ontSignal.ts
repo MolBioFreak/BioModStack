@@ -111,8 +111,8 @@ export const createOntSignalCalibration = (runId: string, observedGeneration: nu
     sample_count: number;
 }) => apiData(api.post<OntSignalCalibrationJob>(`${signalWorkbenchRoot}/runs/${encodeURIComponent(runId)}/generations/${observedGeneration}/calibrations`, request));
 
-export const fetchOntSignalCalibration = (calibrationJobId: string) =>
-    apiData(api.get<OntSignalCalibrationJob>(`${signalWorkbenchRoot}/calibrations/${encodeURIComponent(calibrationJobId)}`));
+export const fetchOntSignalCalibration = (calibrationJobId: string, signal?: AbortSignal) =>
+    apiData(api.get<OntSignalCalibrationJob>(`${signalWorkbenchRoot}/calibrations/${encodeURIComponent(calibrationJobId)}`, { signal }));
 
 export const cancelOntSignalCalibration = (calibrationJobId: string) =>
     apiData(api.post<OntSignalCalibrationJob>(`${signalWorkbenchRoot}/calibrations/${encodeURIComponent(calibrationJobId)}/cancel`));
@@ -127,8 +127,8 @@ export const createOntSignalMapping = (runId: string, observedGeneration: number
     alignment_session_id: string | null;
 }) => apiData(api.post<OntSignalMappingJob>(`${signalWorkbenchRoot}/runs/${encodeURIComponent(runId)}/generations/${observedGeneration}/mappings`, request));
 
-export const fetchOntSignalMapping = (mappingJobId: string) =>
-    apiData(api.get<OntSignalMappingJob>(`${signalWorkbenchRoot}/mappings/${encodeURIComponent(mappingJobId)}`));
+export const fetchOntSignalMapping = (mappingJobId: string, signal?: AbortSignal) =>
+    apiData(api.get<OntSignalMappingJob>(`${signalWorkbenchRoot}/mappings/${encodeURIComponent(mappingJobId)}`, { signal }));
 
 export const cancelOntSignalMapping = (mappingJobId: string) =>
     apiData(api.post<OntSignalMappingJob>(`${signalWorkbenchRoot}/mappings/${encodeURIComponent(mappingJobId)}/cancel`));
@@ -143,16 +143,17 @@ export const createOntSignalView = (request: {
     render_params: OntSignalRenderParams;
 }) => apiData(api.post<OntSignalViewJob>(`${signalWorkbenchRoot}/views`, request));
 
-export const fetchOntSignalView = (viewJobId: string) =>
-    apiData(api.get<OntSignalViewJob>(`${signalWorkbenchRoot}/views/${encodeURIComponent(viewJobId)}`));
+export const fetchOntSignalView = (viewJobId: string, signal?: AbortSignal) =>
+    apiData(api.get<OntSignalViewJob>(`${signalWorkbenchRoot}/views/${encodeURIComponent(viewJobId)}`, { signal }));
 
 export const cancelOntSignalView = (viewJobId: string) =>
     apiData(api.post<OntSignalViewJob>(`${signalWorkbenchRoot}/views/${encodeURIComponent(viewJobId)}/cancel`));
 
-export const fetchOntSignalViewArtifact = (viewJobId: string, artifactId: string) =>
+export const fetchOntSignalViewArtifact = (viewJobId: string, artifactId: string, signal?: AbortSignal) =>
     apiData(api.get<Blob>(`${signalWorkbenchRoot}/views/${encodeURIComponent(viewJobId)}/artifacts/${encodeURIComponent(artifactId)}`, {
         responseType: 'blob',
         withCredentials: false,
+        signal,
     }));
 
 export const previewOntSignalIdealComparison = (request: OntSignalComparisonRequest) =>

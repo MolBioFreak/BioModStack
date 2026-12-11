@@ -9,5 +9,5 @@
     "version": "0.7.0"
   },
   "wrapper": "scripts/ont_signal_comparison_runtime.py",
-  "wrapper_sha256": "b67276907768b7138af1a357229594628786975ce2f09be4e4e2b4e9dd9ec2db"
+  "wrapper_sha256": "17c4358753c1579d8256714bd607ac16e66b2aa331df8c61bc43b211507b2f8a"
 }

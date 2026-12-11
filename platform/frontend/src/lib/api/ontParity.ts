@@ -1,6 +1,6 @@
 import { api } from './http';
 import type { OntFlowCellInfo, OntTemperatureInfo, OntDeviceStatus, OntInstrumentRun, OntProtocolOptions, OntRunUntilPayload, OntPositionRefreshResponse } from './ont';
-import type { OntRunIntentPayload, OntMk1dReconnectResponse, OntPositionResetResponse, OntSimulatedDeviceResponse, OntFlowCellCheckStartResponse, OntFlowCellChecksResponse, OntHardwareCheckStartResponse, OntHardwareChecksResponse, OntHardwareCheckReportResponse, OntProtocolSelectionParams, OntReferenceValidationResponse, OntBarcodeBasecallHandoff, OntStopDataAction, OntRunUntilState, OntPositionMinknowRunsResponse, OntRunLive, OntRunReportResponse, OntNotificationsResponse, OntPositionOutputDirectoriesResponse, OntSetReadsDirectoryResponse, OntClearHistoryPayload, OntClearHistoryResponse, OntLogNotePayload, OntLogNoteResponse, OntDumpStateResponse, OntBiasVoltageResponse, OntSampleRateResponse, OntResetDeviceSettingsResponse, OntAnalysisStateResponse, OntRestartAdminServiceResponse } from './ontParityTypes';
+import type { OntRunIntentPayload, OntMk1dReconnectResponse, OntPositionResetResponse, OntSimulatedDeviceResponse, OntFlowCellCheckStartResponse, OntFlowCellChecksResponse, OntHardwareCheckStartResponse, OntHardwareChecksResponse, OntHardwareCheckReportResponse, OntProtocolSelectionParams, OntReferenceValidationResponse, OntBarcodeBasecallHandoff, OntStopDataAction, OntRunUntilState, OntPositionMinknowRunsResponse, OntRunLive, OntRunReportResponse, OntNotificationsResponse, OntPositionOutputDirectoriesResponse, OntSetReadsDirectoryResponse, OntClearHistoryPayload, OntClearHistoryResponse, OntLogNotePayload, OntLogNoteResponse, OntDumpStateResponse, OntBiasVoltageResponse, OntSampleRateResponse, OntResetDeviceSettingsResponse, OntAnalysisStateResponse, OntRestartAdminServiceResponse, OntSimulatedFlowCellPayload, OntSimulatedFlowCellResponse, OntRunOutputFilesResponse, OntRunAutoHandoffConfig, OntBasecallerIntrospectionResponse, OntAnalysisWorkflowsResponse, OntPositionCalibrationResponse } from './ontParityTypes';
 
 export const fetchOntDeviceStatus = () =>
     api.get<OntDeviceStatus>('/api/ont/devices/status');
@@ -85,8 +85,12 @@ export const fetchOntProtocolOptions = (position: string, selection: OntProtocol
         },
     });
 
-export const validateOntReference = (payload: { reference_path: string; bed_path?: string }) =>
-    api.post<OntReferenceValidationResponse>('/api/ont/validate-reference', payload);
+export const validateOntReference = (payload: {
+    reference_path?: string;
+    reference_molbio_sequence_id?: string;
+    reference_molbio_revision_id?: string;
+    bed_path?: string;
+}) => api.post<OntReferenceValidationResponse>('/api/ont/validate-reference', payload);
 
 export const createOntRunIntent = (position: string, payload: OntRunIntentPayload) =>
     api.post<OntInstrumentRun>(`/api/ont/positions/${encodeURIComponent(position)}/run-intents`, payload);
@@ -221,3 +225,31 @@ export const setOntPositionAnalysisState = (position: string, enable: boolean) =
 
 export const restartOntDeviceAdminService = () =>
     api.post<OntRestartAdminServiceResponse>('/api/ont/devices/restart-admin', { confirm: true });
+
+export const manageOntSimulatedFlowCell = (position: string, payload: OntSimulatedFlowCellPayload) =>
+    api.post<OntSimulatedFlowCellResponse>(
+        `/api/ont/positions/${encodeURIComponent(position)}/simulated-flow-cell`,
+        payload,
+    );
+
+export const fetchOntRunOutputFiles = (runId: string, options?: { subpath?: string; limit?: number }) =>
+    api.get<OntRunOutputFilesResponse>(`/api/ont/runs/${encodeURIComponent(runId)}/output-files`, {
+        params: options ? { subpath: options.subpath || undefined, limit: options.limit } : undefined,
+    });
+
+export const fetchOntPositionActiveRunOutputFiles = (position: string, options?: { subpath?: string; limit?: number }) =>
+    api.get<OntRunOutputFilesResponse>(`/api/ont/positions/${encodeURIComponent(position)}/active-run/output-files`, {
+        params: options ? { subpath: options.subpath || undefined, limit: options.limit } : undefined,
+    });
+
+export const configureOntRunAutoHandoff = (runId: string, payload: OntRunAutoHandoffConfig) =>
+    api.post<OntInstrumentRun>(`/api/ont/runs/${encodeURIComponent(runId)}/auto-handoff`, payload);
+
+export const fetchOntBasecallerIntrospection = () =>
+    api.get<OntBasecallerIntrospectionResponse>('/api/ont/basecaller');
+
+export const fetchOntAnalysisWorkflowsIntrospection = () =>
+    api.get<OntAnalysisWorkflowsResponse>('/api/ont/analysis-workflows');
+
+export const fetchOntPositionCalibration = (position: string) =>
+    api.get<OntPositionCalibrationResponse>(`/api/ont/positions/${encodeURIComponent(position)}/calibration`);

@@ -68,27 +68,27 @@ workflow ONT_FASTQ_QC {
         ])
     }
 
-    FastqDimerAnalysis(Channel.of(fastq_input), Channel.of(reference_file))
-    BuildDimerCanonicalOutputs(
-        FastqDimerAnalysis.out.summary,
-        FastqDimerAnalysis.out.junction_events,
-        FastqDimerAnalysis.out.single_ref_split_events,
-        FastqDimerAnalysis.out.single_ref_split_profile,
-        FastqDimerAnalysis.out.breakpoint_screen,
-        FastqDimerAnalysis.out.dimer_reference,
-    )
-    BuildDimerCanonicalOutputs.out.breakpoint_call.subscribe { _ignored ->
-        reportStage(params, "dimer_qc", [
-            "${params.out_dir}/multimer_qc/dimer_breakpoint_call.tsv",
-            "${params.out_dir}/multimer_qc/dimer_evidence_by_position.tsv",
-            "${params.out_dir}/multimer_qc/dimer_read_events.tsv",
-            "${params.out_dir}/multimer_qc/dimer_breakpoint_sequences.tsv",
-            "${params.out_dir}/multimer_qc/dimer_secondary_anomalies.tsv",
-            "${params.out_dir}/multimer_qc/dimer_secondary_summary.tsv",
-        ])
-    }
-
     if (runFastqQc) {
+        FastqDimerAnalysis(Channel.of(fastq_input), Channel.of(reference_file))
+        BuildDimerCanonicalOutputs(
+            FastqDimerAnalysis.out.summary,
+            FastqDimerAnalysis.out.junction_events,
+            FastqDimerAnalysis.out.single_ref_split_events,
+            FastqDimerAnalysis.out.single_ref_split_profile,
+            FastqDimerAnalysis.out.breakpoint_screen,
+            FastqDimerAnalysis.out.dimer_reference,
+        )
+        BuildDimerCanonicalOutputs.out.breakpoint_call.subscribe { _ignored ->
+            reportStage(params, "dimer_qc", [
+                "${params.out_dir}/multimer_qc/dimer_breakpoint_call.tsv",
+                "${params.out_dir}/multimer_qc/dimer_evidence_by_position.tsv",
+                "${params.out_dir}/multimer_qc/dimer_read_events.tsv",
+                "${params.out_dir}/multimer_qc/dimer_breakpoint_sequences.tsv",
+                "${params.out_dir}/multimer_qc/dimer_secondary_anomalies.tsv",
+                "${params.out_dir}/multimer_qc/dimer_secondary_summary.tsv",
+            ])
+        }
+
         FastqPlasmidQC(FastqAlign.out.aligned, Channel.of(reference_file), Channel.of(fastq_input))
         ConstructVerify(
             FastqPlasmidQC.out.reference,

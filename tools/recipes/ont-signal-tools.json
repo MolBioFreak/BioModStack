@@ -1,7 +1,7 @@
 {
-  "schema": "bms.tool-recipe.v1",
+  "schema": "bms.tool-recipe.v2",
   "id": "ont-signal-tools",
-  "name": "ONT raw signal tools (blue-crab, slow5tools, Squigualiser, Squigulator)",
+  "name": "ONT raw signal & squiggle suite (bms-ont-raw-signal, bms-ont-squiggle)",
   "label": "starting-point",
   "modules": [
     "ont"
@@ -14,43 +14,57 @@
       "https://github.com/hasindu2008/squigulator"
     ]
   },
-  "notes": "Four Docker images built from the Dockerfiles in docker/, each from public upstream releases: blue-crab 0.6.0, slow5tools 1.5.0, pyslow5 1.5.0, pod5 0.3.49, squigualiser 0.7.0, squigulator 0.5.0. They stay in Docker (or Podman); no .sif is made. The workbench uses the locally selected image and records its identity. A local build can have a different image ID.",
+  "notes": "Two consolidated Tier 2 portable OCI images built from docker/ont-signal/: bms-ont-raw-signal (blue-crab 0.6.0, slow5tools 1.5.0, pyslow5 1.5.0, pod5 0.3.49) and bms-ont-squiggle (Squigualiser 0.7.0, comparison renderer, Squigulator 0.5.0, bms-slow5-index, unified slow5tools/pyslow5 1.5.0). Works with Docker, Podman, or Apptainer without hardcoded machine-local sha256 pins.",
   "images": [
     {
       "docker": {
-        "file": "docker/ont-raw-signal.Dockerfile",
-        "tag": "biomodstack/ont-raw-signal:blue-crab-0.6.0-slow5tools-1.5.0",
+        "file": "docker/ont-signal/bms-ont-raw-signal.Dockerfile",
+        "tag": "biomodstack/bms-ont-raw-signal:1.5.0",
         "context": ".",
         "env": "BMS_ONT_SLOW5TOOLS_IMAGE"
       },
-      "approx_size_gb": 1
+      "approx_size_gb": 1,
+      "smoke": [
+        {
+          "name": "blue-crab-version",
+          "argv": ["blue-crab", "--version"]
+        },
+        {
+          "name": "slow5tools-version",
+          "argv": ["slow5tools", "--version"]
+        },
+        {
+          "name": "raw-signal-python",
+          "argv": ["python3", "-c", "import numpy, pod5, pyslow5"]
+        }
+      ]
     },
     {
       "docker": {
-        "file": "docker/ont-squigualiser.Dockerfile",
-        "tag": "biomodstack/ont-squigualiser:0.7.0",
+        "file": "docker/ont-signal/bms-ont-squiggle.Dockerfile",
+        "tag": "biomodstack/bms-ont-squiggle:0.7.0",
         "context": ".",
         "env": "BMS_ONT_SQUIGUALISER_IMAGE"
       },
-      "approx_size_gb": 1
-    },
-    {
-      "docker": {
-        "file": "docker/ont-squigualiser-comparison.Dockerfile",
-        "tag": "biomodstack/ont-squigualiser-comparison:0.7.0",
-        "context": ".",
-        "env": "BMS_ONT_SQUIGUALISER_COMPARISON_IMAGE"
-      },
-      "approx_size_gb": 1
-    },
-    {
-      "docker": {
-        "file": "docker/ont-squigulator.Dockerfile",
-        "tag": "biomodstack/ont-squigulator:0.5.0",
-        "context": ".",
-        "env": "BMS_ONT_SQUIGULATOR_IMAGE"
-      },
-      "approx_size_gb": 1
+      "approx_size_gb": 1,
+      "smoke": [
+        {
+          "name": "squigualiser-version",
+          "argv": ["squigualiser", "--version"]
+        },
+        {
+          "name": "squigulator-version",
+          "argv": ["squigulator", "--version"]
+        },
+        {
+          "name": "slow5tools-version",
+          "argv": ["slow5tools", "--version"]
+        },
+        {
+          "name": "squiggle-wrappers",
+          "argv": ["python3", "-c", "import pathlib; [pathlib.Path(p).stat() for p in ('/opt/bms/ont_signal_runtime.py','/opt/bms/ont_signal_comparison_runtime.py','/opt/bms/ont_squigulator_runtime.py')]"]
+        }
+      ]
     }
   ],
   "weights": []

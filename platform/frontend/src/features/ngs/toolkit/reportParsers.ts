@@ -1,6 +1,5 @@
-import { inferPercentScaleFromBedText, normalizeModCode } from './methylationParser';
+import { normalizeModCode } from './methylationParser';
 import {
-    RELEVANT_METHYLATION_CODES,
     type MethylationLocus,
     type MultimerCandidateRow,
     type SummaryTable,
@@ -168,9 +167,8 @@ export function removeDeprecatedSummaryFields(table: SummaryTable): SummaryTable
     return table;
 }
 
-export function parseBedTopLoci(text: string, maxRows = 12): MethylationLocus[] {
+export function parseBedTopLoci(text: string, maxRows = 24): MethylationLocus[] {
     const loci: MethylationLocus[] = [];
-    const percentScale = inferPercentScaleFromBedText(text);
     const lines = text.split(/\r?\n/);
     for (const rawLine of lines) {
         const line = rawLine.trim();
@@ -182,7 +180,7 @@ export function parseBedTopLoci(text: string, maxRows = 12): MethylationLocus[] 
         const end = Number.parseInt(cols[2] ?? '', 10);
         if (!Number.isFinite(start0) || !Number.isFinite(end)) continue;
         const code = normalizeModCode(cols[3] || '');
-        if (!RELEVANT_METHYLATION_CODES.has(code)) continue;
+        if (!code) continue;
 
         const coverageValue = Number.parseFloat(cols[9] ?? '');
         const coverage = Number.isFinite(coverageValue) ? coverageValue : null;
@@ -190,9 +188,6 @@ export function parseBedTopLoci(text: string, maxRows = 12): MethylationLocus[] 
         let percentValue = Number.parseFloat(cols[10] ?? '');
         if (!Number.isFinite(percentValue)) {
             percentValue = Number.parseFloat(cols[4] ?? '');
-        }
-        if (Number.isFinite(percentValue)) {
-            percentValue *= percentScale;
         }
         const percentModified = Number.isFinite(percentValue) ? percentValue : null;
 

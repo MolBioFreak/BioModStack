@@ -131,7 +131,7 @@ class TestEpi2meLocksAndRecipes:
         recipes = biomodstack_tools.load_recipes(REPO_ROOT)
         assert recipe_id in recipes
         recipe = recipes[recipe_id]
-        assert recipe["schema"] == "bms.tool-recipe.v1"
+        assert recipe["schema"] == "bms.tool-recipe.v2"
         assert recipe["modules"] == ["ont"]
         script_cfg = recipe["images"][0]["script"]
         assert "scripts/provision_epi2me_runtime.py" in script_cfg["argv"]

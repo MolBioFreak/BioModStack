@@ -20,7 +20,13 @@ if _SCRIPT_DIRECTORY not in sys.path:
     sys.path.insert(0, _SCRIPT_DIRECTORY)
 
 from plasmid_evidence import (
-    StructuralEvidenceUnavailable, library_prep_from_kits, linear_end_measurements, validate_structural_rows,
+    StructuralEvidenceUnavailable,
+    library_prep_from_kits,
+    linear_end_measurements,
+    sum_edge_clips,
+    valid_origin_wrap_pair as _shared_valid_origin_wrap_pair,
+    valid_origin_wrap_read_count as _shared_valid_origin_wrap_read_count,
+    validate_structural_rows,
 )
 
 CIGAR_TOKEN = re.compile(r"(\d+)([MIDNSHP=X])")
@@ -86,8 +92,7 @@ def alignment_segment(flag: int, start: int, mapq: int, cigar: str) -> dict[str,
     reference_span = sum(length for length, op in tokens if op in REFERENCE_CONSUMING)
     query_length = sum(length for length, op in tokens if op in QUERY_LENGTH_CONSUMING)
     aligned_query_length = sum(length for length, op in tokens if op in QUERY_CONSUMING and op != "S")
-    leading_clip = tokens[0][0] if tokens[0][1] in {"S", "H"} else 0
-    trailing_clip = tokens[-1][0] if tokens[-1][1] in {"S", "H"} else 0
+    leading_clip, trailing_clip = sum_edge_clips(tokens)
     query_start = leading_clip
     query_end = query_length - trailing_clip
     reverse = bool(flag & 0x10)
@@ -104,6 +109,7 @@ def alignment_segment(flag: int, start: int, mapq: int, cigar: str) -> dict[str,
         "supplementary": bool(flag & 0x800),
         "reverse": reverse,
         "mapq": mapq,
+        "cigar": cigar,
     }
 
 
@@ -114,30 +120,13 @@ def valid_origin_wrap_pair(
     reference_length: int,
     edge: int,
 ) -> bool:
-    if first["supplementary"] == second["supplementary"]:
-        return False
-    if first["reverse"] != second["reverse"] or min(first["mapq"], second["mapq"]) < MIN_SPLIT_MAPQ:
-        return False
-    if not first["clipped"] or not second["clipped"] or first["query_length"] != second["query_length"]:
-        return False
-    left, right = sorted((first, second), key=lambda segment: (segment["query_start"], segment["query_end"]))
-    if not (
-        left["query_start"] == 0
-        and left["query_end"] == right["query_start"]
-        and right["query_end"] == left["query_length"]
-        and left["query_end"] > left["query_start"]
-        and right["query_end"] > right["query_start"]
-    ):
-        return False
-    start_segments = [segment for segment in (first, second) if segment["reference_start"] <= edge + 1]
-    end_segments = [segment for segment in (first, second) if segment["reference_end"] >= reference_length - edge]
-    if len(start_segments) != 1 or len(end_segments) != 1 or start_segments[0] is end_segments[0]:
-        return False
-    start_segment = start_segments[0]
-    end_segment = end_segments[0]
-    if first["reverse"]:
-        return start_segment["query_start"] < end_segment["query_start"]
-    return end_segment["query_start"] < start_segment["query_start"]
+    return _shared_valid_origin_wrap_pair(
+        first,
+        second,
+        reference_length=reference_length,
+        edge=edge,
+        min_split_mapq=MIN_SPLIT_MAPQ,
+    )
 
 
 def valid_origin_wrap_read_count(
@@ -146,20 +135,12 @@ def valid_origin_wrap_read_count(
     reference_length: int,
     edge: int,
 ) -> int:
-    count = 0
-    for segments in segments_by_read.values():
-        if any(
-            valid_origin_wrap_pair(
-                segments[first_index],
-                segments[second_index],
-                reference_length=reference_length,
-                edge=edge,
-            )
-            for first_index in range(len(segments))
-            for second_index in range(first_index + 1, len(segments))
-        ):
-            count += 1
-    return count
+    return _shared_valid_origin_wrap_read_count(
+        segments_by_read,
+        reference_length=reference_length,
+        edge=edge,
+        min_split_mapq=MIN_SPLIT_MAPQ,
+    )
 
 
 def int_field(row: dict[str, str], *keys: str) -> int:

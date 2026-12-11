@@ -3,7 +3,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
     fetchOntInstrumentRunLive,
     fetchOntPositionActiveRunLive,
+    fetchOntPositionActiveRunOutputFiles,
     fetchOntPositionActiveRunUntil,
+    fetchOntRunOutputFiles,
     fetchOntRunUntil,
     pauseOntInstrumentRun,
     pauseOntPositionActiveRun,
@@ -21,6 +23,7 @@ import {
 import {
     OntRunExtendedChartsGrid,
     OntRunLiveSummaryTables,
+    OntRunOutputBrowserPanel,
     OntRunStopPopover,
     OntRunUntilEditorPanel,
 } from './OntRunLiveExtendedPanels';
@@ -74,6 +77,8 @@ export default function OntRunLiveStats({
     const mode = explicitMode ?? (position && !runId ? 'external' : 'active');
     const queryClient = useQueryClient();
     const [showChannelMap, setShowChannelMap] = useState(false);
+    const [showOutputBrowser, setShowOutputBrowser] = useState(false);
+    const [outputSubpath, setOutputSubpath] = useState('');
     const [showRunUntilEditor, setShowRunUntilEditor] = useState(false);
     const [showStopPopover, setShowStopPopover] = useState(false);
     const [stopDataAction, setStopDataAction] = useState<OntStopDataAction>('default');
@@ -110,6 +115,21 @@ export default function OntRunLiveStats({
             return (await fetchOntRunUntil(runId)).data;
         },
         enabled: showRunUntilEditor && (mode === 'external' ? Boolean(position) : Boolean(runId)),
+        retry: false,
+    });
+
+    const outputFilesQuery = useQuery({
+        queryKey: mode === 'external'
+            ? ['ont-position-active-run-output-files', position, outputSubpath]
+            : ['ont-run-output-files', runId, outputSubpath],
+        queryFn: async () => {
+            if (mode === 'external' && position) {
+                return (await fetchOntPositionActiveRunOutputFiles(position, outputSubpath ? { subpath: outputSubpath } : undefined)).data;
+            }
+            if (!runId) throw new Error('Run ID is required');
+            return (await fetchOntRunOutputFiles(runId, outputSubpath ? { subpath: outputSubpath } : undefined)).data;
+        },
+        enabled: showOutputBrowser && (mode === 'external' ? Boolean(position) : Boolean(runId)),
         retry: false,
     });
 
@@ -176,8 +196,8 @@ export default function OntRunLiveStats({
     const runUntilMutation = useMutation({
         mutationFn: async () => {
             const payload = {
-                stop_criteria: draftToCriteria(stopDraft),
-                pause_criteria: draftToCriteria(pauseDraft),
+                stop_criteria: draftToCriteria(stopDraft) ?? {},
+                pause_criteria: draftToCriteria(pauseDraft) ?? {},
             };
             if (mode === 'external' && position) return (await updateOntPositionActiveRunUntil(position, payload)).data;
             if (!runId) throw new Error('Run ID required');
@@ -241,9 +261,19 @@ export default function OntRunLiveStats({
     const skipped = data.fraction_skipped ?? 0;
     const waiting = Math.max(0, 1 - called - skipped);
     const passReads = totals.basecalled_pass_read_count;
-    const liveN50 = data.read_length_n50?.basecalled_n50 ?? data.read_length_n50?.estimated_n50 ?? null;
-    const liveN50Source = data.read_length_n50?.basecalled_n50 != null ? 'basecalled' : 'estimated';
-    const hasLiveN50 = typeof liveN50 === 'number' && Number.isFinite(liveN50) && liveN50 > 0;
+    const basecalledN50 = typeof data.read_length_n50?.basecalled_n50 === 'number'
+        && Number.isFinite(data.read_length_n50.basecalled_n50)
+        && data.read_length_n50.basecalled_n50 > 0
+        ? data.read_length_n50.basecalled_n50
+        : null;
+    const estimatedN50 = typeof data.read_length_n50?.estimated_n50 === 'number'
+        && Number.isFinite(data.read_length_n50.estimated_n50)
+        && data.read_length_n50.estimated_n50 > 0
+        ? data.read_length_n50.estimated_n50
+        : null;
+    const liveN50 = basecalledN50 ?? estimatedN50;
+    const liveN50Source = basecalledN50 != null ? 'basecalled' : 'estimated';
+    const hasLiveN50 = liveN50 != null;
     const barcodes = [...(data.barcodes ?? [])].sort((a, b) =>
         Number(a.barcode === 'unclassified') - Number(b.barcode === 'unclassified') || a.barcode.localeCompare(b.barcode));
 
@@ -350,6 +380,17 @@ export default function OntRunLiveStats({
                     >
                         {showChannelMap ? 'Hide Pore Map' : 'Pore Map'}
                     </button>
+                    <button
+                        type="button"
+                        onClick={() => setShowOutputBrowser((prev) => !prev)}
+                        className={`rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                            showOutputBrowser
+                                ? 'border-[var(--accent-primary)] bg-[color-mix(in_srgb,var(--accent-primary)_12%,transparent)] text-[var(--accent-primary)]'
+                                : 'border-[var(--border-primary)] bg-[var(--bg-secondary)] text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]'
+                        }`}
+                    >
+                        {showOutputBrowser ? 'Hide Output Files' : 'Output Files'}
+                    </button>
                     {onAdoptRun ? (
                         <button
                             type="button"
@@ -421,7 +462,15 @@ export default function OntRunLiveStats({
                     <span className="font-semibold text-[var(--text-primary)]">Writer throughput</span>
                     <span>Written: <strong className="text-[var(--text-primary)]">{formatBytes(data.writer_throughput.bytes_written)}</strong></span>
                     <span>Reads written: <strong className="text-[var(--text-primary)]">{count(data.writer_throughput.reads_written)}</strong></span>
-                    <span>Files written: <strong className="text-[var(--text-primary)]">{count(data.writer_throughput.files_written)}</strong></span>
+                    {typeof data.writer_throughput.bytes_to_write_produced === 'number' ? (
+                        <span>Produced: <strong className="text-[var(--text-primary)]">{formatBytes(data.writer_throughput.bytes_to_write_produced)}</strong></span>
+                    ) : null}
+                    {typeof data.writer_throughput.bytes_to_write_failed === 'number' && data.writer_throughput.bytes_to_write_failed > 0 ? (
+                        <span className="text-rose-500">Failed: <strong>{formatBytes(data.writer_throughput.bytes_to_write_failed)}</strong></span>
+                    ) : null}
+                    {typeof data.writer_throughput.files_written === 'number' ? (
+                        <span>Files written: <strong className="text-[var(--text-primary)]">{count(data.writer_throughput.files_written)}</strong></span>
+                    ) : null}
                 </div>
             ) : null}
             {data.basecalling_enabled && typeof data.fraction_basecalled === 'number'
@@ -448,6 +497,16 @@ export default function OntRunLiveStats({
                         {live.isFetching ? 'Loading channel pore map from MinKNOW…' : 'MinKNOW has no channel pore map data for this run.'}
                     </div>
                 )
+            ) : null}
+
+            {showOutputBrowser ? (
+                <OntRunOutputBrowserPanel
+                    data={outputFilesQuery.data}
+                    isFetching={outputFilesQuery.isFetching}
+                    error={outputFilesQuery.error ? errorDetail(outputFilesQuery.error, 'Could not list output files.') : null}
+                    onNavigate={(nextSubpath) => setOutputSubpath(nextSubpath)}
+                    onRefresh={() => void outputFilesQuery.refetch()}
+                />
             ) : null}
 
             <OntRunLiveSummaryTables data={data} barcodes={barcodes} passReads={passReads} />

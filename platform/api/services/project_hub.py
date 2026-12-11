@@ -45,7 +45,7 @@ from molbio_ngs_models import (
 )
 
 _CORE_STORES = {"core", "bms-core-development"}
-_NGS_MODEL_PREFIXES = ("ont", "ngs", "dorado", "epi2me", "nextflow_ngs", "nanopore", "minknow")
+_NGS_MODEL_PREFIXES = ("ont", "ngs", "dorado", "epi2me", "nextflow_ngs", "nanopore", "minknow", "wf_")
 _ALIGNMENT_MODEL_HINTS = ("align", "msa", "mmseqs", "mafft", "clustal", "muscle", "family_msa")
 _ALIGNMENT_ENTITY_KINDS = {
     "family_msa_import",
@@ -57,7 +57,19 @@ _ALIGNMENT_ENTITY_KINDS = {
     "sequence_alignment_result",
 }
 _NGS_REF_ENTITY_KINDS = {"ngs_molbio_reference_revision", "ngs_reference_revision"}
-_NGS_SAMPLE_ENTITY_KINDS = {"ngs_molbio_sample_revision", "ngs_sample_revision"}
+_NGS_SAMPLE_ENTITY_KINDS = {"ngs_molbio_sample_revision", "ngs_sample_revision", "sample_revision"}
+_ONT_RUN_ENTITY_KINDS = {"ont_instrument_run", "ont_run"}
+_NGS_JOB_ENTITY_KINDS = {
+    "ngs_job",
+    "sequence_qc_job",
+    "ngs_alignment_job",
+    "ngs_analysis_job",
+    "ngs_reference_set",
+    "ngs_expected_reference_receipt",
+    "ngs_pooled_assignment_release",
+    "ngs_result_manifest",
+    "ngs_evidence_assessment",
+}
 _ANALYTICS_ENTITY_KINDS = {"stats_toolkit_run", "analysis_run"}
 _INTERNAL_BOOKKEEPING_KINDS = {
     "ngs_molbio_domain_state",
@@ -479,6 +491,10 @@ async def get_project_sequences_payload(
 def _classify_core_job(entity_kind: str, job: Job | None) -> str:
     if entity_kind in _ALIGNMENT_ENTITY_KINDS:
         return "alignment"
+    if entity_kind in _ONT_RUN_ENTITY_KINDS:
+        return "ont_run"
+    if entity_kind in _NGS_JOB_ENTITY_KINDS:
+        return "ngs_job"
     model_id = (job.model_id or "").lower() if job is not None else ""
     mode = (job.mode or "").lower() if job is not None else ""
     if any(model_id.startswith(p) or mode.startswith(p) for p in _NGS_MODEL_PREFIXES):
@@ -488,10 +504,36 @@ def _classify_core_job(entity_kind: str, job: Job | None) -> str:
     return "in_silico"
 
 
-def _in_silico_open_href(entity_kind: str, entity_id: str, job: Job | None, ack: dict[str, Any], project_id: str) -> str:
+def _in_silico_open_href(
+    entity_kind: str,
+    entity_id: str,
+    job: Job | None,
+    ack: dict[str, Any],
+    project_id: str,
+    *,
+    bucket: str | None = None,
+) -> str:
+    resolved_bucket = bucket or _classify_core_job(entity_kind, job)
+    reopen = ack.get("reopen_uri")
+    if resolved_bucket == "ont_run":
+        if isinstance(reopen, str) and reopen.startswith("/ngs"):
+            if "section=" in reopen:
+                return reopen
+            if "?" in reopen:
+                return reopen.replace("/ngs?", "/ngs?section=instrument&", 1)
+            return f"{reopen}?section=instrument&run_id={quote(str(entity_id), safe='')}"
+        return f"/ngs?section=instrument&run_id={quote(str(entity_id), safe='')}"
+    if resolved_bucket == "ngs_job":
+        if isinstance(reopen, str) and reopen.startswith("/ngs"):
+            if "section=" in reopen or "reference_set_id=" in reopen or "assignment_id=" in reopen:
+                return reopen
+            if "job_id=" in reopen:
+                return reopen.replace("/ngs?", "/ngs?section=analyses&", 1)
+            return reopen
+        target_job_id = str(job.id) if job is not None else str(entity_id)
+        return f"/ngs?section=analyses&job_id={quote(target_job_id, safe='')}"
     if entity_kind == "conformational_mapping_source":
         return f"/projects/{quote(project_id, safe='')}/conformational-sources/{quote(entity_id, safe='')}"
-    reopen = ack.get("reopen_uri")
     if isinstance(reopen, str) and reopen.startswith("/") and not reopen.startswith("/projects/"):
         return reopen
     if entity_kind == "conformational_mapping_request":
@@ -501,6 +543,25 @@ def _in_silico_open_href(entity_kind: str, entity_id: str, job: Job | None, ack:
             return f"/designs/{job.id}"
         return f"/jobs/{job.id}"
     return f"/jobs/{entity_id}"
+
+
+def _detach_descriptor(
+    target_id: str,
+    *,
+    kind: str,
+    receipt_id: str | None = None,
+    domain_experiment_id: str = "",
+    experiment_id: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "method": "detach_project_item",
+        "kind": kind,
+        "target_id": str(target_id),
+        "receipt_id": receipt_id,
+        "domain_experiment_id": domain_experiment_id,
+        "expected_state_revision_id": "",
+        "experiment_id": experiment_id,
+    }
 
 
 def _format_seq_subtitle(item: dict[str, Any]) -> str:
@@ -523,6 +584,7 @@ async def _index_project_card_jobs_for_counts(
     project_ids: list[str],
     in_silico_ids: dict[str, set[str]],
     align_ids: dict[str, set[str]],
+    ngs_job_ids: dict[str, set[str]],
     job_cards_count: dict[str, int],
 ) -> None:
     card_rows = (
@@ -568,6 +630,8 @@ async def _index_project_card_jobs_for_counts(
             bucket = _classify_core_job("job", job)
             if bucket == "alignment":
                 align_ids[pid].add(jid)
+            elif bucket == "ngs_job":
+                ngs_job_ids[pid].add(jid)
             elif bucket == "in_silico":
                 in_silico_ids[pid].add(jid)
 
@@ -607,8 +671,11 @@ async def get_projects_summary_counts(
     in_silico_ids: dict[str, set[str]] = defaultdict(set)
     op_ids: dict[str, set[str]] = defaultdict(set)
     align_ids: dict[str, set[str]] = defaultdict(set)
+    ngs_job_ids: dict[str, set[str]] = defaultdict(set)
+    ont_run_ids: dict[str, set[str]] = defaultdict(set)
     ref_ids_from_rcpt: dict[str, set[str]] = defaultdict(set)
     sample_ids_from_rcpt: dict[str, set[str]] = defaultdict(set)
+    core_rcpt_candidates: list[tuple[str, str, str]] = []
 
     for wid, store_id, entity_kind, entity_id in receipt_rows:
         if entity_kind in _INTERNAL_BOOKKEEPING_KINDS:
@@ -617,12 +684,16 @@ async def get_projects_summary_counts(
             op_ids[wid].add(entity_id)
         elif entity_kind in _ALIGNMENT_ENTITY_KINDS:
             align_ids[wid].add(entity_id)
+        elif entity_kind in _ONT_RUN_ENTITY_KINDS:
+            ont_run_ids[wid].add(entity_id)
+        elif entity_kind in _NGS_JOB_ENTITY_KINDS:
+            ngs_job_ids[wid].add(entity_id)
         elif entity_kind in _NGS_REF_ENTITY_KINDS:
             ref_ids_from_rcpt[wid].add(entity_id)
         elif entity_kind in _NGS_SAMPLE_ENTITY_KINDS:
             sample_ids_from_rcpt[wid].add(entity_id)
         elif store_id in _CORE_STORES:
-            in_silico_ids[wid].add(entity_id)
+            core_rcpt_candidates.append((wid, entity_kind, entity_id))
 
     # 2. Domain experiments -> molbio_ngs.db current sequences, operations, samples, references
     dom_rows = (
@@ -720,19 +791,49 @@ async def get_projects_summary_counts(
         except HTTPException as exc:
             if exc.status_code != 503:
                 raise
+    async def _classify_core_summary(active_core: AsyncSession) -> None:
+        if core_rcpt_candidates:
+            candidate_eids = list({eid for _wid, _ek, eid in core_rcpt_candidates})
+            jobs_found = (
+                await active_core.execute(
+                    select(Job)
+                    .options(load_only(Job.id, Job.model_id, Job.mode))
+                    .where(Job.id.in_(candidate_eids))
+                )
+            ).scalars().all()
+            jobs_map = {str(j.id): j for j in jobs_found}
+            for wid, ek, eid in core_rcpt_candidates:
+                bucket = _classify_core_job(ek, jobs_map.get(str(eid)))
+                if bucket == "alignment":
+                    align_ids[wid].add(eid)
+                elif bucket == "ont_run":
+                    ont_run_ids[wid].add(eid)
+                elif bucket == "ngs_job":
+                    ngs_job_ids[wid].add(eid)
+                else:
+                    in_silico_ids[wid].add(eid)
+        await _index_project_card_jobs_for_counts(
+            active_core, project_ids, in_silico_ids, align_ids, ngs_job_ids, job_cards_count
+        )
+
     job_cards_count: dict[str, int] = defaultdict(int)
     if core_session is not None:
-        await _index_project_card_jobs_for_counts(
-            core_session, project_ids, in_silico_ids, align_ids, job_cards_count
-        )
+        await _classify_core_summary(core_session)
     else:
         try:
             async with core_async_session() as own_core_session:
-                await _index_project_card_jobs_for_counts(
-                    own_core_session, project_ids, in_silico_ids, align_ids, job_cards_count
-                )
+                await _classify_core_summary(own_core_session)
         except Exception:
-            pass
+            for wid, ek, eid in core_rcpt_candidates:
+                bucket = _classify_core_job(ek, None)
+                if bucket == "alignment":
+                    align_ids[wid].add(eid)
+                elif bucket == "ont_run":
+                    ont_run_ids[wid].add(eid)
+                elif bucket == "ngs_job":
+                    ngs_job_ids[wid].add(eid)
+                else:
+                    in_silico_ids[wid].add(eid)
 
     for pid in project_ids:
         # Avoid double counting sample/ref receipts when native table rows exist
@@ -742,7 +843,13 @@ async def get_projects_summary_counts(
             "in_silico": len(in_silico_ids[pid]),
             "molecular_sequences": len(seq_ids[pid]),
             "molecular_operations": len(op_ids[pid]),
-            "ngs_ont_and_alignments": total_samples + total_refs + len(align_ids[pid]),
+            "ngs_ont_and_alignments": (
+                total_samples
+                + total_refs
+                + len(align_ids[pid])
+                + len(ngs_job_ids[pid])
+                + len(ont_run_ids[pid])
+            ),
             "job_cards": int(job_cards_count[pid]),
         }
     return counts
@@ -941,7 +1048,12 @@ async def get_project_hub_payload(
                     "experiment_id": exp_id,
                     "updated_at": _iso(r.created_at),
                     "open_href": open_href,
-                    "detach": None,
+                    "detach": _detach_descriptor(
+                        r.entity_id,
+                        kind="alignment",
+                        receipt_id=r.resource_id,
+                        experiment_id=exp_id,
+                    ),
                 }
             )
             continue
@@ -1075,12 +1187,21 @@ async def get_project_hub_payload(
                 "status": str(status_val),
                 "experiment_id": exp_id,
                 "updated_at": updated_val,
-                "open_href": _in_silico_open_href(r.entity_kind, r.entity_id, job, ack, project_id),
-                "detach": None,
+                "open_href": _in_silico_open_href(r.entity_kind, r.entity_id, job, ack, project_id, bucket=bucket),
+                "detach": (
+                    _detach_descriptor(
+                        r.entity_id,
+                        kind=bucket,
+                        receipt_id=r.resource_id,
+                        experiment_id=exp_id,
+                    )
+                    if bucket in ("alignment", "ngs_job", "ont_run")
+                    else None
+                ),
             }
             if bucket == "alignment":
                 alignment_items.append(item_obj)
-            elif bucket == "ngs_job":
+            elif bucket in ("ngs_job", "ont_run"):
                 ngs_ont_items.append(item_obj)
             else:
                 in_silico_items.append(item_obj)
@@ -1194,12 +1315,16 @@ async def get_project_hub_payload(
                 "status": str(job.status or "queued"),
                 "experiment_id": card_job_exp.get(jid),
                 "updated_at": _iso(job.completed_at or job.created_at),
-                "open_href": _in_silico_open_href("job", jid, job, {}, project_id),
-                "detach": None,
+                "open_href": _in_silico_open_href("job", jid, job, {}, project_id, bucket=bucket),
+                "detach": (
+                    _detach_descriptor(jid, kind=bucket, experiment_id=card_job_exp.get(jid))
+                    if bucket in ("alignment", "ngs_job", "ont_run")
+                    else None
+                ),
             }
             if bucket == "alignment":
                 alignment_items.append(item_obj)
-            elif bucket == "ngs_job":
+            elif bucket in ("ngs_job", "ont_run"):
                 ngs_ont_items.append(item_obj)
             else:
                 in_silico_items.append(item_obj)
@@ -1360,12 +1485,16 @@ async def get_project_hub_payload(
                 "status": str(job.status or "queued"),
                 "experiment_id": attempt_job_exp.get(jid),
                 "updated_at": _iso(job.completed_at or job.created_at),
-                "open_href": _in_silico_open_href("job", jid, job, {}, project_id),
-                "detach": None,
+                "open_href": _in_silico_open_href("job", jid, job, {}, project_id, bucket=bucket),
+                "detach": (
+                    _detach_descriptor(jid, kind=bucket, experiment_id=attempt_job_exp.get(jid))
+                    if bucket in ("alignment", "ngs_job", "ont_run")
+                    else None
+                ),
             }
             if bucket == "alignment":
                 alignment_items.append(item_obj)
-            elif bucket == "ngs_job":
+            elif bucket in ("ngs_job", "ont_run"):
                 ngs_ont_items.append(item_obj)
             else:
                 in_silico_items.append(item_obj)
@@ -1479,6 +1608,7 @@ async def get_project_hub_payload(
                 desc = str(spayload.get("description") or spayload.get("platform") or "")
                 ngs_params = urlencode({
                     k: v for k, v in (
+                        ("section", "analyses"),
                         ("workspace_id", project_id),
                         ("global_experiment_id", exp_id),
                         ("domain_experiment_id", dom_id),
@@ -1496,7 +1626,12 @@ async def get_project_hub_payload(
                         "experiment_id": exp_id,
                         "updated_at": _iso(s.updated_at or s.created_at),
                         "open_href": f"/ngs?{ngs_params}",
-                        "detach": None,
+                        "detach": _detach_descriptor(
+                            s.id,
+                            kind="ngs_sample",
+                            domain_experiment_id=dom_id,
+                            experiment_id=exp_id,
+                        ),
                     }
                 )
 
@@ -1524,6 +1659,7 @@ async def get_project_hub_payload(
                 exp_id = domain_to_exp.get(dom_id)
                 ngs_params = urlencode({
                     k: v for k, v in (
+                        ("section", "analyses"),
                         ("workspace_id", project_id),
                         ("global_experiment_id", exp_id),
                         ("domain_experiment_id", dom_id),
@@ -1541,7 +1677,12 @@ async def get_project_hub_payload(
                         "experiment_id": exp_id,
                         "updated_at": _iso(ref.updated_at or ref.created_at),
                         "open_href": f"/ngs?{ngs_params}",
-                        "detach": None,
+                        "detach": _detach_descriptor(
+                            ref.id,
+                            kind="ngs_reference",
+                            domain_experiment_id=dom_id,
+                            experiment_id=exp_id,
+                        ),
                     }
                 )
 
@@ -1567,8 +1708,13 @@ async def get_project_hub_payload(
                     "status": "active",
                     "experiment_id": exp_id,
                     "updated_at": _iso(r.created_at),
-                    "open_href": f"/ngs?workspace_id={project_id}",
-                    "detach": None,
+                    "open_href": f"/ngs?section=analyses&workspace_id={quote(project_id, safe='')}&sample_id={quote(r.entity_id, safe='')}",
+                    "detach": _detach_descriptor(
+                        r.entity_id,
+                        kind="ngs_sample",
+                        receipt_id=r.resource_id,
+                        experiment_id=exp_id,
+                    ),
                 }
             )
     if not any(i["kind"] == "ngs_reference" for i in ngs_ont_items) and rcpt_ref_rows:
@@ -1588,8 +1734,13 @@ async def get_project_hub_payload(
                     "status": "active",
                     "experiment_id": exp_id,
                     "updated_at": _iso(r.created_at),
-                    "open_href": f"/ngs?workspace_id={project_id}",
-                    "detach": None,
+                    "open_href": f"/ngs?section=analyses&workspace_id={quote(project_id, safe='')}&reference_id={quote(r.entity_id, safe='')}",
+                    "detach": _detach_descriptor(
+                        r.entity_id,
+                        kind="ngs_reference",
+                        receipt_id=r.resource_id,
+                        experiment_id=exp_id,
+                    ),
                 }
             )
 

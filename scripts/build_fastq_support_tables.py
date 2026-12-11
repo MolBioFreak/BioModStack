@@ -113,7 +113,9 @@ def _record_support(
 
 
 def iter_mapped_sam_lines(bam: Path, samtools_cmd: Sequence[str]) -> Iterable[str]:
-    cmd = [*samtools_cmd, "view", "-F", "260", str(bam)]
+    # Match samtools depth -aa default (-G 0x704): exclude unmapped (0x4), secondary (0x100),
+    # QCFAIL (0x200), and DUP (0x400).
+    cmd = [*samtools_cmd, "view", "-F", "1796", str(bam)]
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -132,7 +134,13 @@ def iter_mapped_sam_lines(bam: Path, samtools_cmd: Sequence[str]) -> Iterable[st
         raise RuntimeError(f"samtools view failed (exit {return_code}) [{' '.join(cmd)}]: {stderr_text.strip()}")
 
 
-def consume_sam_record(line: str, ref_name: str, ref_len: int, support: list[PositionSupport]) -> None:
+def consume_sam_record(
+    line: str,
+    ref_name: str,
+    ref_len: int,
+    support: list[PositionSupport],
+    split_seen_positions: dict[str, set[int]] | None = None,
+) -> None:
     cols = line.split("\t")
     if len(cols) < 11:
         return
@@ -144,7 +152,8 @@ def consume_sam_record(line: str, ref_name: str, ref_len: int, support: list[Pos
         ref_pos = int(cols[3])
     except ValueError:
         return
-    if flag & 0x100:
+    # Exclude unmapped (0x4), secondary (0x100), QCFAIL (0x200), DUP (0x400).
+    if flag & 0x704:
         return
     if ref_pos <= 0 or ref_pos > ref_len:
         return
@@ -152,23 +161,44 @@ def consume_sam_record(line: str, ref_name: str, ref_len: int, support: list[Pos
     if cigar == "*":
         return
     seq = cols[9]
+    # Never fabricate N observations from omitted SAM SEQ='*'.
+    if not seq or seq == "*":
+        return
     read_pos = 0
     is_reverse = (flag & 0x10) != 0
+    read_seen: set[int] | None = None
+    if split_seen_positions is not None:
+        is_split = bool(flag & 0x800) or any(tag.startswith("SA:Z:") for tag in cols[11:])
+        if is_split:
+            read_seen = split_seen_positions.setdefault(cols[0], set())
 
     for length, op in parse_cigar(cigar):
         if op in {"M", "=", "X"}:
             for offset in range(length):
-                _record_support(support, ref_pos + offset, is_reverse, base=_base(seq, read_pos + offset))
+                pos = ref_pos + offset
+                if read_seen is not None:
+                    if pos in read_seen:
+                        continue
+                    read_seen.add(pos)
+                _record_support(support, pos, is_reverse, base=_base(seq, read_pos + offset))
             ref_pos += length
             read_pos += length
         elif op == "I":
             anchor = ref_pos - 1 if ref_pos > 1 else ref_pos
             if 1 <= anchor <= ref_len:
-                support[anchor].insertion_count += 1
+                if read_seen is None or (-anchor) not in read_seen:
+                    if read_seen is not None:
+                        read_seen.add(-anchor)
+                    support[anchor].insertion_count += 1
             read_pos += length
         elif op == "D":
             for offset in range(length):
-                _record_support(support, ref_pos + offset, is_reverse, deletion=True)
+                pos = ref_pos + offset
+                if read_seen is not None:
+                    if pos in read_seen:
+                        continue
+                    read_seen.add(pos)
+                _record_support(support, pos, is_reverse, deletion=True)
             ref_pos += length
         elif op == "N":
             ref_pos += length
@@ -183,7 +213,12 @@ def _consensus_and_fraction(item: PositionSupport, reference_base: str) -> tuple
     depth = item.depth
     if depth <= 0:
         return ("N", 0.0)  # No observation is not the expected nucleotide.
-    consensus_base, major_count = max(base_counts.items(), key=lambda kv: (kv[1], "ACGTN".index(kv[0]) * -1))
+    ref_upper = reference_base.upper() if reference_base else ""
+    # Break exact count ties in favor of reference_base rather than alphabetical A>C>G>T>N.
+    consensus_base, major_count = max(
+        base_counts.items(),
+        key=lambda kv: (kv[1], 1 if kv[0] == ref_upper else 0, "ACGTN".index(kv[0]) * -1),
+    )
     if item.deletion_count > major_count:
         consensus_base = "-"
         major_count = item.deletion_count
@@ -203,8 +238,9 @@ def build_per_base_support(
     support = [PositionSupport() for _ in range(ref_len + 1)]
     command = list(samtools_cmd or ["samtools"])
 
+    split_seen_positions: dict[str, set[int]] = {}
     for line in iter_mapped_sam_lines(bam, command):
-        consume_sam_record(line, ref_name, ref_len, support)
+        consume_sam_record(line, ref_name, ref_len, support, split_seen_positions=split_seen_positions)
 
     output_tsv.parent.mkdir(parents=True, exist_ok=True)
     with output_tsv.open("w", encoding="utf-8", newline="") as handle:
@@ -234,7 +270,7 @@ def build_per_base_support(
                     "consensus_base": consensus_base,
                     "major_allele_fraction": f"{major_fraction:.4f}",
                     "low_coverage": "true" if depth < min_depth else "false",
-                    "ambiguous": "true" if depth >= min_depth and major_fraction < ambiguous_fraction else "false",
+                    "ambiguous": "true" if depth >= min_depth and (major_fraction < ambiguous_fraction or (depth > 0 and (item.insertion_count / depth) > (1.0 - ambiguous_fraction))) else "false",
                 }
             )
 

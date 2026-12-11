@@ -1,4 +1,6 @@
-import { formatLength, type AdaptiveMode, type RefValidationState } from './ontRunSetupHelpers';
+import { useEffect, useState } from 'react';
+import { fetchNucleotideSequences, type NucleotideSequenceListItem } from '../../lib/api';
+import { formatLength, type AdaptiveMode, type MolbioRefSelection, type RefValidationState } from './ontRunSetupHelpers';
 
 interface OntRunSetupAdaptiveAlignmentSectionProps {
     hasActiveBasecalling: boolean;
@@ -8,6 +10,7 @@ interface OntRunSetupAdaptiveAlignmentSectionProps {
     activeAdaptiveMode: AdaptiveMode;
     adaptiveNeedsReference: boolean;
     adaptiveReference: File | null;
+    adaptiveMolbioRef?: MolbioRefSelection | null;
     adaptiveBed: File | null;
     adaptiveValidation: RefValidationState;
     adaptiveFirstChannel: string;
@@ -19,6 +22,7 @@ interface OntRunSetupAdaptiveAlignmentSectionProps {
     balanceMinPercent: string;
     onChangeAdaptiveMode: (mode: AdaptiveMode) => void;
     onChangeAdaptiveReference: (file: File | null) => void;
+    onChangeAdaptiveMolbioRef?: (seq: MolbioRefSelection | null) => void;
     onChangeAdaptiveBed: (file: File | null) => void;
     onValidateAdaptive: () => void;
     onChangeAdaptiveFirstChannel: (value: string) => void;
@@ -28,12 +32,148 @@ interface OntRunSetupAdaptiveAlignmentSectionProps {
     onChangeBalanceAfterSeconds: (value: string) => void;
     onChangeBalanceMinPercent: (value: string) => void;
     alignReference: File | null;
+    alignMolbioRef?: MolbioRefSelection | null;
     alignValidation: RefValidationState;
     filterUnaligned: boolean;
     onChangeAlignReference: (file: File | null) => void;
+    onChangeAlignMolbioRef?: (seq: MolbioRefSelection | null) => void;
     onChangeAlignBed: (file: File | null) => void;
     onValidateAlignment: () => void;
     onChangeFilterUnaligned: (checked: boolean) => void;
+}
+
+function MolbioReferencePicker({
+    ariaLabel,
+    selected,
+    onSelect,
+}: {
+    ariaLabel: string;
+    selected: MolbioRefSelection | null | undefined;
+    onSelect?: (seq: MolbioRefSelection | null) => void;
+}) {
+    const [open, setOpen] = useState(false);
+    const [search, setSearch] = useState('');
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const [items, setItems] = useState<NucleotideSequenceListItem[]>([]);
+
+    useEffect(() => {
+        if (!open) return;
+        if (typeof fetchNucleotideSequences !== 'function') {
+            setError('MolBio sequence library is unavailable in this environment.');
+            return;
+        }
+        let cancelled = false;
+        setLoading(true);
+        setError(null);
+        const runFetch = () => {
+            void fetchNucleotideSequences({
+                search: search.trim() || undefined,
+                limit: 50,
+                sort_by: 'updated_at',
+                sort_desc: true,
+            })
+                .then((res) => {
+                    if (cancelled) return;
+                    setItems(Array.isArray(res.data) ? res.data : []);
+                    setLoading(false);
+                })
+                .catch(() => {
+                    if (cancelled) return;
+                    setError('Could not load MolBio library sequences.');
+                    setLoading(false);
+                });
+        };
+        if (!search.trim()) {
+            runFetch();
+            return () => {
+                cancelled = true;
+            };
+        }
+        const timer = window.setTimeout(runFetch, 120);
+        return () => {
+            cancelled = true;
+            window.clearTimeout(timer);
+        };
+    }, [open, search]);
+
+    if (!onSelect) return null;
+
+    return (
+        <div className="space-y-1.5 rounded border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-[var(--text-primary)]">MolBio / Project Library Reference</span>
+                <div className="flex items-center gap-1.5">
+                    {selected ? (
+                        <button
+                            type="button"
+                            onClick={() => onSelect(null)}
+                            className="rounded border border-[var(--border-primary)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        >
+                            Clear
+                        </button>
+                    ) : null}
+                    <button
+                        type="button"
+                        aria-label={ariaLabel}
+                        onClick={() => setOpen((prev) => !prev)}
+                        className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-tertiary)]"
+                    >
+                        {open ? 'Hide Library' : 'Pick from MolBio Library'}
+                    </button>
+                </div>
+            </div>
+            {selected ? (
+                <div className="rounded border border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)] bg-[color-mix(in_srgb,var(--accent-primary)_10%,transparent)] px-2 py-1 text-[11px] text-[var(--text-primary)]">
+                    Selected: <strong>{selected.name}</strong> ({formatLength(selected.length)}, {selected.sequence_type.toUpperCase()}, {selected.is_circular ? 'circular' : 'linear'})
+                </div>
+            ) : null}
+            {open ? (
+                <div className="space-y-1.5">
+                    <input
+                        type="search"
+                        aria-label={`${ariaLabel} search`}
+                        placeholder="Search constructs by name, accession, or organism…"
+                        value={search}
+                        onChange={(e) => setSearch(e.target.value)}
+                        className="w-full rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                    />
+                    {loading ? <p className="text-[11px]">Loading MolBio sequences…</p> : null}
+                    {error ? <p className="text-[11px] text-[var(--warning)]">{error}</p> : null}
+                    {!loading && !error && items.length === 0 ? (
+                        <p className="text-[11px]">No matching sequences found in MolBio library.</p>
+                    ) : null}
+                    {!loading && items.length > 0 ? (
+                        <ul className="max-h-36 space-y-1 overflow-y-auto">
+                            {items.map((seq) => (
+                                <li key={seq.id}>
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            onSelect({
+                                                id: seq.id,
+                                                name: seq.name,
+                                                length: seq.length,
+                                                sequence_type: seq.sequence_type,
+                                                is_circular: seq.is_circular,
+                                            });
+                                            setOpen(false);
+                                        }}
+                                        className="flex w-full items-center justify-between gap-2 rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-2 py-1 text-left text-[11px] text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+                                    >
+                                        <span className="truncate font-medium">{seq.name}</span>
+                                        <span className="shrink-0 font-mono text-[10px] text-[var(--text-secondary)]">
+                                            {formatLength(seq.length)} · {seq.sequence_type.toUpperCase()}
+                                        </span>
+                                    </button>
+                                </li>
+                            ))}
+                        </ul>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    );
 }
 
 function ReferenceValidationStatus({ validation }: { validation: RefValidationState }) {
@@ -69,6 +209,7 @@ export default function OntRunSetupAdaptiveAlignmentSection({
     activeAdaptiveMode,
     adaptiveNeedsReference,
     adaptiveReference,
+    adaptiveMolbioRef,
     adaptiveValidation,
     adaptiveFirstChannel,
     adaptiveLastChannel,
@@ -79,6 +220,7 @@ export default function OntRunSetupAdaptiveAlignmentSection({
     balanceMinPercent,
     onChangeAdaptiveMode,
     onChangeAdaptiveReference,
+    onChangeAdaptiveMolbioRef,
     onChangeAdaptiveBed,
     onValidateAdaptive,
     onChangeAdaptiveFirstChannel,
@@ -88,9 +230,11 @@ export default function OntRunSetupAdaptiveAlignmentSection({
     onChangeBalanceAfterSeconds,
     onChangeBalanceMinPercent,
     alignReference,
+    alignMolbioRef,
     alignValidation,
     filterUnaligned,
     onChangeAlignReference,
+    onChangeAlignMolbioRef,
     onChangeAlignBed,
     onValidateAlignment,
     onChangeFilterUnaligned,
@@ -114,7 +258,12 @@ export default function OntRunSetupAdaptiveAlignmentSection({
                     </label>
                     {adaptiveNeedsReference ? (
                         <>
-                            <label className="block font-semibold">Reference FASTA
+                            <MolbioReferencePicker
+                                ariaLabel="Pick adaptive sampling reference from MolBio library"
+                                selected={adaptiveMolbioRef}
+                                onSelect={onChangeAdaptiveMolbioRef}
+                            />
+                            <label className="block font-semibold">Or upload Reference FASTA
                                 <input
                                     aria-label="Adaptive sampling reference"
                                     type="file"
@@ -132,7 +281,7 @@ export default function OntRunSetupAdaptiveAlignmentSection({
                                     className="mt-1 block w-full font-normal"
                                 />
                             </label>
-                            {adaptiveReference ? (
+                            {(adaptiveReference || adaptiveMolbioRef) ? (
                                 <div className="space-y-1">
                                     <button
                                         type="button"
@@ -233,10 +382,15 @@ export default function OntRunSetupAdaptiveAlignmentSection({
             {basecallingEnabled ? (
                 <details className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-3 text-xs text-[var(--text-secondary)]">
                     <summary className="cursor-pointer font-semibold text-[var(--text-primary)]">
-                        Live Alignment{alignReference ? ' (1 reference)' : ' (optional)'}
+                        Live Alignment{(alignReference || alignMolbioRef) ? ' (1 reference)' : ' (optional)'}
                     </summary>
                     <div className="mt-2.5 space-y-2">
-                        <label className="block font-semibold">Alignment Reference (FASTA / MMI)
+                        <MolbioReferencePicker
+                            ariaLabel="Pick live alignment reference from MolBio library"
+                            selected={alignMolbioRef}
+                            onSelect={onChangeAlignMolbioRef}
+                        />
+                        <label className="block font-semibold">Or upload Alignment Reference (FASTA / MMI)
                             <input
                                 aria-label="Live alignment reference"
                                 type="file"
@@ -254,7 +408,7 @@ export default function OntRunSetupAdaptiveAlignmentSection({
                                 className="mt-1 block w-full font-normal"
                             />
                         </label>
-                        {alignReference ? (
+                        {(alignReference || alignMolbioRef) ? (
                             <div className="space-y-1.5">
                                 <button
                                     type="button"

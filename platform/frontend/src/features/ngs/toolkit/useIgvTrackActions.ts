@@ -224,9 +224,10 @@ export function useIgvTrackActions(igv: IgvSessionState, selectedJob: Job | null
     useEffect(() => {
         if (!igvModalOpen || !igvReady || igvLoading || !browserAlignmentTrack
             || igvReadsTrackLoading || igvReadsTrackLoaded || igvAutoLoadAttempted || !igvBrowserRef.current) return;
+        if (browserAlignmentTrack.kind === 'full' && !igv.igvAlignmentLoadDisposition.autoLoad) return;
         setIgvAutoLoadAttempted(true);
         void handleLoadIgvReadsTrack();
-    }, [igvModalOpen, igvReady, igvLoading, browserAlignmentTrack, igvReadsTrackLoading, igvReadsTrackLoaded, igvAutoLoadAttempted, handleLoadIgvReadsTrack, igvBrowserRef, setIgvAutoLoadAttempted]);
+    }, [igvModalOpen, igvReady, igvLoading, browserAlignmentTrack, igv.igvAlignmentLoadDisposition.autoLoad, igvReadsTrackLoading, igvReadsTrackLoaded, igvAutoLoadAttempted, handleLoadIgvReadsTrack, igvBrowserRef, setIgvAutoLoadAttempted]);
 
     useEffect(() => {
         if (!igvModalOpen || !igvReady || !igvReadsTrackLoaded || igvReadsTrackLoading

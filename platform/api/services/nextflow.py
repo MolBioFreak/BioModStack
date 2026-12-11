@@ -7055,7 +7055,12 @@ def compile_nextflow_invocation(
     from services.ont_ngs_contract import EPI2ME_LABS_WORKFLOW_IDS, EPI2ME_LOCK_PATHS
     if model_id == 'nanopore' or str(effective_profile).startswith('ont_') or effective_profile == 'nanopore_methylation' or effective_profile in EPI2ME_LABS_WORKFLOW_IDS:
         effective_profile = resolve_ont_workflow_alias(effective_profile)
-        params = normalize_ont_launch_params(effective_profile, params)
+        _already_normalized = (
+            params.get('ont_workflow_id') == effective_profile
+            and params.get('manifest_contract') == 'sequence_qc.manifest.v1'
+            and (effective_profile == 'ont_fastq_qc' or bool(params.get('dorado_resolved_model_id')))
+        )
+        params = dict(params) if _already_normalized else normalize_ont_launch_params(effective_profile, params)
         params['workflow_id'] = effective_profile
         # Server-generated from the selected publication/owned POD5 version.
         params.pop('dorado_input_binding_json', None)

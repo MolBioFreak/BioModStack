@@ -7,15 +7,18 @@ It must never fabricate devices: every returned position comes from MinKNOW's
 
 from __future__ import annotations
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import random
 import re
 import shutil
+import stat
 import threading
 import time
 from typing import Any, Callable, Iterable
@@ -23,6 +26,8 @@ from uuid import uuid4
 
 from . import ont_minknow_telemetry as telemetry
 from .ont_start_receipts import claim_start, finish_start
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MINKNOW_HOST = "localhost"
 DEFAULT_MINKNOW_MANAGER_PORT = 9502
@@ -60,7 +65,40 @@ _DEVICE_TYPE_SORT_RANK: dict[str, int] = {
 _SAFE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
 _SAFE_FC_IDENTITY_RE = re.compile(r"^[A-Za-z0-9 _-]{1,64}$")
 _SAFE_SIM_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+MIN_QSCORE_MIN = 0.0
+MIN_QSCORE_MAX = 30.0
+MIN_DUPLEX_QSCORE_MIN = 0.0
+MIN_DUPLEX_QSCORE_MAX = 30.0
+BARCODE_ALIAS_MAX_LEN = 64
+RUN_HOURS_MAX = 168.0
 _ALLOWED_MIN_READ_LENGTHS = frozenset({20, 200, 1000})
+_BULK_CHANNEL_KEYS = frozenset({
+    "raw",
+    "unprocessed_raw",
+    "events",
+    "reads",
+    "read_table",
+    "multiplex",
+    "mux_table",
+    "channel_states",
+})
+_BULK_BOOL_KEYS = frozenset({
+    "device_metadata",
+    "device_commands",
+    "dynamic_analysis_config",
+    "force_all_read_metrics",
+})
+_BULK_ALLOWED_KEYS = _BULK_CHANNEL_KEYS | _BULK_BOOL_KEYS
+_BULK_KEY_ALIASES: dict[str, str] = {"read_table": "reads", "mux_table": "multiplex"}
+_POSITION_START_LOCKS_GUARD = threading.Lock()
+_POSITION_START_LOCKS: dict[str, threading.Lock] = {}
+_POLL_CACHE_LOCK = threading.Lock()
+_PQC_CACHE: dict[tuple[str, str | None], tuple[float, dict[str, Any] | None]] = {}
+_PQC_CACHE_TTL_SECONDS = 10.0
+_HOST_INFO_CACHE: dict[tuple[str, int | None], tuple[float, dict[str, Any] | None]] = {}
+_HOST_INFO_CACHE_TTL_SECONDS = 30.0
+_BARCODE_KEYS_CACHE: dict[tuple[str, ...], tuple[float, list[str]]] = {}
+_BARCODE_KEYS_CACHE_TTL_SECONDS = 60.0
 _ALLOWED_SAMPLE_TYPES = frozenset({
     "test_sample",
     "positive_control",
@@ -133,7 +171,7 @@ def _has_field(obj: Any, name: str) -> bool:
     if callable(checker):
         try:
             return bool(checker(name))
-        except Exception:  # noqa: BLE001
+        except (AttributeError, TypeError, ValueError):
             return False
     return _safe_get(obj, name) is not None
 
@@ -149,7 +187,7 @@ def _enum_name(obj: Any, field_name: str, value: Any) -> str | None:
         field = descriptor.fields_by_name[field_name]
         enum_value = field.enum_type.values_by_number.get(int(value))
         return enum_value.name if enum_value is not None else None
-    except Exception:  # noqa: BLE001 - descriptor shapes vary by protobuf runtime
+    except (AttributeError, KeyError, TypeError, ValueError):
         return None
 
 
@@ -263,8 +301,8 @@ def _extract_protocol_purpose(protocol_run: Any, explicit_purpose: str | None = 
             val = _string_or_none(_safe_get(exp_tag, "string_value"))
             if val:
                 return val
-        except Exception:  # noqa: BLE001
-            pass
+        except (AttributeError, KeyError, TypeError, ValueError):
+            logger.debug("Could not read protocol_run experiment_type tag")
     proto_id = (_string_or_none(_safe_get(protocol_run, "protocol_id")) or "").lower()
     if "platform_qc" in proto_id or "flowcell_check" in proto_id:
         return "platform_qc"
@@ -275,12 +313,30 @@ def _extract_protocol_purpose(protocol_run: Any, explicit_purpose: str | None = 
     return None
 
 
+def _extract_protocol_phase(protocol_run: Any) -> str | None:
+    """Read current protocol phase from phase_history[-1] (MinKNOW 6.1+), falling back to deprecated phase."""
+    history = list(_safe_get(protocol_run, "phase_history", []) or [])
+    if history:
+        latest = history[-1]
+        raw_hist_phase = _safe_get(latest, "phase")
+        resolved = _enum_name(latest, "phase", raw_hist_phase) or _string_or_none(raw_hist_phase)
+        if resolved:
+            return resolved
+    raw_phase = _safe_get(protocol_run, "phase")
+    if raw_phase is None:
+        return None
+    return _enum_name(protocol_run, "phase", raw_phase) or _string_or_none(raw_phase)
+
+
 def normalize_protocol_run(run: Any) -> dict[str, Any]:
     result: dict[str, Any] = {}
-    for key in ("run_id", "protocol_id", "identifier", "state", "phase", "sample_id", "experiment_group", "user_info"):
+    for key in ("run_id", "protocol_id", "identifier", "state", "sample_id", "experiment_group", "user_info"):
         value = _safe_get(run, key)
         if value is not None:
             result[key] = _enum_name(run, key, value) or _string_or_none(value) or value
+    phase_label = _extract_protocol_phase(run)
+    if phase_label is not None:
+        result["phase"] = phase_label
     text = str(run)
     lowered = text.lower()
     if "hardware" in lowered or "flowcell_check" in lowered or "platform_qc" in lowered:
@@ -319,10 +375,13 @@ def normalize_current_protocol(protocol_run: Any, *, purpose: str | None = None)
     if protocol_run is None:
         return None
     result: dict[str, Any] = {}
-    for key in ("run_id", "protocol_id", "phase", "state", "sample_id", "experiment_group"):
+    for key in ("run_id", "protocol_id", "state", "sample_id", "experiment_group"):
         value = _safe_get(protocol_run, key)
         if value is not None:
             result[key] = _enum_name(protocol_run, key, value) or _string_or_none(value) or value
+    phase_label = _extract_protocol_phase(protocol_run)
+    if phase_label is not None:
+        result["phase"] = phase_label
 
     user_info = _safe_get(protocol_run, "user_info")
     if user_info is not None:
@@ -526,7 +585,13 @@ def _read_temperature_snapshot(connection: Any, *, can_set_temperature: bool = F
     return _normalize_temperature(temp_resp, can_set_temperature=can_set_temperature, fan_speed=fan_speed)
 
 
-def normalize_position(position: Any, *, last_hardware_check: dict[str, Any] | None = None) -> dict[str, Any]:
+def normalize_position(
+    position: Any,
+    *,
+    last_hardware_check: dict[str, Any] | None = None,
+    include_history: bool = True,
+    use_cache: bool = False,
+) -> dict[str, Any]:
     position_name = _string_or_none(_safe_get(position, "name"))
     state = _string_or_none(_safe_get(position, "state"))
     running = bool(_safe_get(position, "running", False))
@@ -580,30 +645,47 @@ def normalize_position(position: Any, *, last_hardware_check: dict[str, Any] | N
         except Exception:  # noqa: BLE001 - no current protocol is a normal MinKNOW state
             current_protocol = None
 
-        try:
-            protocol_runs = normalize_protocol_runs(connection.protocol.list_protocol_runs())
-        except Exception:  # noqa: BLE001 - history availability varies by MinKNOW version/state
-            protocol_runs = []
+        if include_history:
+            try:
+                protocol_runs = normalize_protocol_runs(connection.protocol.list_protocol_runs())
+            except Exception:  # noqa: BLE001 - history availability varies by MinKNOW version/state
+                protocol_runs = []
 
-        try:
-            acquisition_runs = normalize_acquisition_runs(connection.acquisition.list_acquisition_runs())
-        except Exception:  # noqa: BLE001 - history availability varies by MinKNOW version/state
-            acquisition_runs = []
+            try:
+                acquisition_runs = normalize_acquisition_runs(connection.acquisition.list_acquisition_runs())
+            except Exception:  # noqa: BLE001 - history availability varies by MinKNOW version/state
+                acquisition_runs = []
 
-        try:
-            pqc_history = telemetry.list_flow_cell_checks(connection, position_name or "", count=1)
-            if pqc_history:
-                latest_pqc = pqc_history[0]
-                last_flow_cell_check = {
-                    "run_id": latest_pqc["run_id"],
-                    "flow_cell_id": latest_pqc.get("flow_cell_id"),
-                    "product_code": latest_pqc.get("product_code"),
-                    "passed": bool(latest_pqc.get("passed", False)),
-                    "total_pore_count": int(latest_pqc.get("total_pore_count", 0) or 0),
-                    "completed_at": latest_pqc.get("completed_at"),
-                }
-        except Exception:  # noqa: BLE001
-            last_flow_cell_check = None
+            pqc_cache_key = (position_name or "", flow_cell.get("flow_cell_id"))
+            cached_pqc_hit = False
+            if use_cache:
+                now_mono = time.monotonic()
+                with _POLL_CACHE_LOCK:
+                    cached_entry = _PQC_CACHE.get(pqc_cache_key)
+                    if cached_entry is not None and (now_mono - cached_entry[0]) < _PQC_CACHE_TTL_SECONDS:
+                        last_flow_cell_check = dict(cached_entry[1]) if cached_entry[1] is not None else None
+                        cached_pqc_hit = True
+            if not cached_pqc_hit:
+                try:
+                    pqc_history = telemetry.list_flow_cell_checks(connection, position_name or "", count=1)
+                    if pqc_history:
+                        latest_pqc = pqc_history[0]
+                        last_flow_cell_check = {
+                            "run_id": latest_pqc["run_id"],
+                            "flow_cell_id": latest_pqc.get("flow_cell_id"),
+                            "product_code": latest_pqc.get("product_code"),
+                            "passed": bool(latest_pqc.get("passed", False)),
+                            "total_pore_count": int(latest_pqc.get("total_pore_count", 0) or 0),
+                            "completed_at": latest_pqc.get("completed_at"),
+                        }
+                except Exception:  # noqa: BLE001
+                    last_flow_cell_check = None
+                if use_cache:
+                    with _POLL_CACHE_LOCK:
+                        _PQC_CACHE[pqc_cache_key] = (
+                            time.monotonic(),
+                            dict(last_flow_cell_check) if last_flow_cell_check is not None else None,
+                        )
     except Exception as exc:  # noqa: BLE001 - MinKNOW/grpc exceptions vary by version
         connection_error = _safe_grpc_detail(exc, "MinKNOW position connection error")
 
@@ -663,7 +745,7 @@ def normalize_position(position: Any, *, last_hardware_check: dict[str, Any] | N
     }
 
 
-def _collect_host_info(manager: Any) -> dict[str, Any] | None:
+def _collect_host_info(manager: Any, *, warnings: list[str] | None = None) -> dict[str, Any] | None:
     """Safely extract MinKNOW/Bream/basecaller versions and basecaller features."""
     minknow_ver = _string_or_none(_safe_get(manager, "core_version"))
     bream_ver = _string_or_none(_safe_get(manager, "bream_version"))
@@ -680,8 +762,8 @@ def _collect_host_info(manager: Any) -> dict[str, Any] | None:
                 _safe_get(ver, "basecaller_connected_version") or _safe_get(ver, "basecaller_build_version")
             )
             proto_cfg_ver = proto_cfg_ver or _string_or_none(_safe_get(ver, "protocol_configuration"))
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            telemetry.log_rpc_error("manager.get_version_info", exc, warnings=warnings)
 
     adaptive_supported = False
     live_basecalling_supported = bool(basecaller_ver)
@@ -691,12 +773,44 @@ def _collect_host_info(manager: Any) -> dict[str, Any] | None:
             adaptive_supported = bool(_safe_get(features, "is_live_basecalling_with_adaptive_sampling_recommended", False))
             if adaptive_supported:
                 live_basecalling_supported = True
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            telemetry.log_rpc_error("manager.get_basecaller_features", exc, warnings=warnings)
 
-    if not any((minknow_ver, bream_ver, basecaller_ver, proto_cfg_ver, adaptive_supported)):
+    host_device: str | None = None
+    can_basecall: str | None = None
+    can_connect_usb: str | None = None
+    basecalling_hardware: dict[str, Any] | None = None
+    basecaller_api_port: int | None = None
+    if rpc is not None:
+        describe_fn = getattr(rpc, "describe_host", None)
+        if callable(describe_fn):
+            try:
+                host_desc = describe_fn()
+                raw_hd = _safe_get(host_desc, "type_of_host_device")
+                host_device = _enum_name(host_desc, "type_of_host_device", raw_hd) or _string_or_none(raw_hd)
+                raw_cb = _safe_get(host_desc, "can_basecall")
+                can_basecall = _enum_name(host_desc, "can_basecall", raw_cb) or _string_or_none(raw_cb)
+                raw_usb = _safe_get(host_desc, "can_connect_to_usb_device")
+                can_connect_usb = _enum_name(host_desc, "can_connect_to_usb_device", raw_usb) or _string_or_none(raw_usb)
+                hw = _safe_get(host_desc, "current_basecalling_hardware")
+                if hw is not None:
+                    gpus = [str(g) for g in (_safe_get(hw, "gpus", []) or []) if str(g).strip()]
+                    basecalling_hardware = {"is_gpu": bool(_safe_get(hw, "is_gpu", False)), "gpus": gpus[:16]}
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("manager.describe_host unavailable: %s", exc)
+        bc_api_fn = getattr(rpc, "basecaller_api", None)
+        if callable(bc_api_fn):
+            try:
+                bc_api = bc_api_fn()
+                sec_port = _safe_get(bc_api, "secure")
+                if isinstance(sec_port, int) and not isinstance(sec_port, bool) and sec_port > 0:
+                    basecaller_api_port = sec_port
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("manager.basecaller_api unavailable: %s", exc)
+
+    if not any((minknow_ver, bream_ver, basecaller_ver, proto_cfg_ver, adaptive_supported, host_device)):
         return None
-    return {
+    out: dict[str, Any] = {
         "minknow_version": minknow_ver,
         "bream_version": bream_ver,
         "basecaller_version": basecaller_ver,
@@ -704,9 +818,20 @@ def _collect_host_info(manager: Any) -> dict[str, Any] | None:
         "live_basecalling_supported": live_basecalling_supported,
         "adaptive_sampling_supported": adaptive_supported,
     }
+    if host_device is not None:
+        out["host_device"] = host_device
+    if can_basecall is not None:
+        out["can_basecall"] = can_basecall
+    if can_connect_usb is not None:
+        out["can_connect_to_usb_device"] = can_connect_usb
+    if basecalling_hardware is not None:
+        out["basecalling_hardware"] = basecalling_hardware
+    if basecaller_api_port is not None:
+        out["basecaller_api_port"] = basecaller_api_port
+    return out
 
 
-def _collect_disk_space(manager: Any) -> dict[str, Any] | None:
+def _collect_disk_space(manager: Any, *, warnings: list[str] | None = None) -> dict[str, Any] | None:
     """Safely extract disk capacity/usage metrics without leaking any mount paths or filesystem IDs."""
     rpc = _safe_get(manager, "rpc")
     if rpc is None:
@@ -730,7 +855,8 @@ def _collect_disk_space(manager: Any) -> dict[str, Any] | None:
             "recommended_for_stopping": bool(_safe_get(chosen, "recommend_stop", False)),
             "recommended_for_alert": bool(_safe_get(chosen, "recommend_alert", False)),
         }
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        telemetry.log_rpc_error("manager.get_disk_space_info", exc, warnings=warnings)
         return None
 
 
@@ -795,7 +921,8 @@ def _latest_hardware_checks_by_position(
     try:
         bounded_manager = _ShortTimeoutHardwareCheckManager(manager, timeout_seconds=stream_timeout)
         checks = telemetry.list_hardware_checks(bounded_manager, count=10)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        telemetry.log_rpc_error("hardware_check.list_hardware_checks", exc)
         return by_pos
     for check in checks:
         for pos in check.get("positions") or []:
@@ -1060,7 +1187,8 @@ def _find_run_connection(
         try:
             connection = position.connect()
             info = connection.protocol.get_run_info(run_id=minknow_run_id)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            telemetry.log_rpc_error("protocol.get_run_info", exc)
             continue
         if _string_or_none(_safe_get(info, "run_id")) == minknow_run_id:
             return manager, pos_name, connection, info
@@ -1158,6 +1286,8 @@ def _query_kit_catalogs(
     manager: Any,
     connection: Any,
     product_code: str | None,
+    *,
+    listed_protocols: list[Any] | None = None,
 ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Query dynamic sequencing kits, expansion kits, and barcode kit metadata."""
     kit_catalog: list[dict[str, Any]] = []
@@ -1173,8 +1303,8 @@ def _query_kit_catalogs(
                 barcode_info_map[str(kit_name)] = {
                     "both_ends_supported": bool(_safe_get(info, "is_both_ends", False)),
                 }
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            telemetry.log_rpc_error("manager.get_barcode_kit_info", exc)
 
     get_kits_fn = getattr(manager, "get_sequencing_kits", None)
     if callable(get_kits_fn):
@@ -1233,7 +1363,11 @@ def _query_kit_catalogs(
     # (MinKNOW 6.10's experimental get_sequencing_kits returns empty barcoding_expansion_kits,
     # whereas list_protocols carries the authoritative per-(flow_cell, kit) "barcoding kits" tag).
     try:
-        listed = _safe_get(connection.protocol.list_protocols(), "protocols", []) or []
+        listed = (
+            list(listed_protocols)
+            if listed_protocols is not None
+            else (_safe_get(connection.protocol.list_protocols(), "protocols", []) or [])
+        )
         kit_by_id = {entry["id"]: entry for entry in kit_catalog}
         exp_by_id = {entry["id"]: entry for entry in expansion_kit_catalog}
         for proto in listed:
@@ -1286,22 +1420,34 @@ def _query_kit_catalogs(
         if barcode_info_map:
             for exp_entry in expansion_kit_catalog:
                 exp_entry["is_barcoding"] = exp_entry["id"] in barcode_info_map
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        telemetry.log_rpc_error("manager.get_barcode_kit_info", exc)
 
     return available_kits, kit_catalog, expansion_kit_catalog, barcode_info_map
 
 
-def _query_barcode_keys(manager: Any, barcode_kits: list[str]) -> list[str]:
+def _query_barcode_keys(manager: Any, barcode_kits: list[str], *, use_cache: bool = False) -> list[str]:
     if not barcode_kits:
         return []
+    cache_key = tuple(barcode_kits)
+    if use_cache:
+        now_mono = time.monotonic()
+        with _POLL_CACHE_LOCK:
+            cached = _BARCODE_KEYS_CACHE.get(cache_key)
+            if cached is not None and (now_mono - cached[0]) < _BARCODE_KEYS_CACHE_TTL_SECONDS:
+                return list(cached[1])
     rpc = _safe_get(manager, "rpc")
     if rpc is None:
         return []
     try:
         resp = rpc.get_barcode_keys(barcode_kit_names=barcode_kits)
-        return [str(k) for k in (_safe_get(resp, "barcode_keys", []) or []) if str(k).strip()]
-    except Exception:  # noqa: BLE001
+        keys = [str(k) for k in (_safe_get(resp, "barcode_keys", []) or []) if str(k).strip()]
+        if use_cache:
+            with _POLL_CACHE_LOCK:
+                _BARCODE_KEYS_CACHE[cache_key] = (time.monotonic(), list(keys))
+        return keys
+    except Exception as exc:  # noqa: BLE001
+        telemetry.log_rpc_error("manager.get_barcode_keys", exc)
         return []
 
 
@@ -1310,10 +1456,16 @@ def _query_available_protocols(
     connection: Any,
     product_code: str | None,
     kit: str | None,
+    *,
+    listed_protocols: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
     protocols_by_id: dict[str, dict[str, Any]] = {}
     try:
-        listed = _safe_get(connection.protocol.list_protocols(), "protocols", []) or []
+        listed = (
+            list(listed_protocols)
+            if listed_protocols is not None
+            else (_safe_get(connection.protocol.list_protocols(), "protocols", []) or [])
+        )
         for proto in listed:
             ident = _string_or_none(_safe_get(proto, "identifier"))
             if not ident:
@@ -1342,13 +1494,13 @@ def _query_available_protocols(
             try:
                 if "speed" in tags:
                     speed = int(_safe_get(tags["speed"], "int_value", 0) or 0) or None
-            except Exception:  # noqa: BLE001
-                pass
+            except (AttributeError, KeyError, TypeError, ValueError):
+                speed = None
             try:
                 if "sample rate" in tags:
                     sample_rate = int(_safe_get(tags["sample rate"], "int_value", 0) or 0) or None
-            except Exception:  # noqa: BLE001
-                pass
+            except (AttributeError, KeyError, TypeError, ValueError):
+                sample_rate = None
             protocols_by_id[ident] = {
                 "identifier": ident,
                 "name": _string_or_none(_safe_get(proto, "name")) or ident,
@@ -1356,8 +1508,8 @@ def _query_available_protocols(
                 "speed": speed,
                 "sample_rate": sample_rate,
             }
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        telemetry.log_rpc_error("protocol.list_protocols", exc)
 
     find_fn = getattr(manager, "find_protocols", None)
     if not protocols_by_id and callable(find_fn) and product_code:
@@ -1379,8 +1531,8 @@ def _query_available_protocols(
                         "speed": None,
                         "sample_rate": None,
                     }
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            telemetry.log_rpc_error("manager.find_protocols", exc)
 
     return sorted(protocols_by_id.values(), key=lambda row: row["identifier"])
 
@@ -1422,7 +1574,8 @@ def _query_output_subdirectories(manager: Any) -> list[str]:
                 ):
                     names.append(name)
         return sorted(names)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        telemetry.log_rpc_error("manager.list_protocol_output_dir_files", exc)
         return []
 
 
@@ -1470,10 +1623,16 @@ def protocol_options(
             try:
                 manager, connection = _connect_position(position, manager_factory=manager_factory)
                 product = _product_code(connection)
+                try:
+                    listed_protocols = list(_safe_get(connection.protocol.list_protocols(), "protocols", []) or [])
+                except Exception:  # noqa: BLE001
+                    listed_protocols = []
                 available_kits, kit_catalog, expansion_kit_catalog, barcode_info_map = _query_kit_catalogs(
-                    manager, connection, product
+                    manager, connection, product, listed_protocols=listed_protocols
                 )
-                available_protocols = _query_available_protocols(manager, connection, product, kit)
+                available_protocols = _query_available_protocols(
+                    manager, connection, product, kit, listed_protocols=listed_protocols
+                )
                 output_subdirectories = _query_output_subdirectories(manager)
 
                 kit_entry = next((entry for entry in kit_catalog if entry["id"] == kit), None)
@@ -1485,10 +1644,15 @@ def protocol_options(
                     if exp not in barcoding_kits_for_selection:
                         barcoding_kits_for_selection.append(exp)
 
+                use_bc_cache = manager_factory is None
                 if barcoding_kits_for_selection:
-                    barcode_names = _query_barcode_keys(manager, barcoding_kits_for_selection)
+                    barcode_names = _query_barcode_keys(
+                        manager, barcoding_kits_for_selection, use_cache=use_bc_cache
+                    )
 
-                # Build available_barcoding_kits metadata for the selected/compatible barcoding kits.
+                # Build available_barcoding_kits metadata without an N-RPC fanout loop.
+                # Barcode keys are fetched once for the selected barcoding kits (above);
+                # unselected kits reuse barcode_info_map metadata + any cached keys.
                 relevant_bkits: list[str] = []
                 for bk in barcoding_kits_for_selection:
                     if bk not in relevant_bkits and (not barcode_info_map or bk in barcode_info_map):
@@ -1505,7 +1669,14 @@ def protocol_options(
                         if exp_entry.get("is_barcoding") and exp_entry["id"] not in relevant_bkits:
                             relevant_bkits.append(exp_entry["id"])
                 for bk in relevant_bkits[:24]:
-                    bk_keys = barcode_names if [bk] == barcoding_kits_for_selection else _query_barcode_keys(manager, [bk])
+                    if [bk] == barcoding_kits_for_selection:
+                        bk_keys = list(barcode_names)
+                    elif use_bc_cache:
+                        with _POLL_CACHE_LOCK:
+                            cached_bk = _BARCODE_KEYS_CACHE.get((bk,))
+                            bk_keys = list(cached_bk[1]) if cached_bk is not None else []
+                    else:
+                        bk_keys = []
                     if barcode_info_map and bk not in barcode_info_map and not bk_keys:
                         continue
                     available_barcoding_kits.append({
@@ -1753,15 +1924,94 @@ def _on_off(value: bool) -> str:
     return "on" if value else "off"
 
 
+def _position_start_lock(position_name: str) -> threading.Lock:
+    with _POSITION_START_LOCKS_GUARD:
+        lock = _POSITION_START_LOCKS.get(position_name)
+        if lock is None:
+            lock = threading.Lock()
+            _POSITION_START_LOCKS[position_name] = lock
+        return lock
+
+
+def _format_bulk_file_content_entry(raw_entry: Any, channel_count: int) -> str:
+    """Format one bulk_file_content item into MinKNOW config_argparse key=literal syntax."""
+    token = str(raw_entry or "").strip()
+    if not token:
+        raise ValueError("bulk_file_content entries must be non-empty")
+    safe_channels = max(1, int(channel_count))
+    if "=" in token:
+        raw_label, raw_val = token.split("=", 1)
+        label = raw_label.strip()
+        if label not in _BULK_ALLOWED_KEYS:
+            raise ValueError(f"Unsupported bulk_file_content key: {label}")
+        canonical = _BULK_KEY_ALIASES.get(label, label)
+        try:
+            parsed = ast.literal_eval(raw_val.strip())
+        except (ValueError, SyntaxError) as exc:
+            raise ValueError(f"Invalid bulk_file_content value for {label}") from exc
+        if canonical in _BULK_BOOL_KEYS:
+            if not isinstance(parsed, bool):
+                raise ValueError(f"bulk_file_content '{canonical}' expects a boolean literal")
+            return f"{canonical}={parsed}"
+        if (
+            not isinstance(parsed, list)
+            or not parsed
+            or not all(
+                isinstance(rng, list)
+                and len(rng) == 2
+                and all(isinstance(v, int) and not isinstance(v, bool) for v in rng)
+                and 1 <= rng[0] <= rng[1] <= max(safe_channels, 3000)
+                for rng in parsed
+            )
+        ):
+            raise ValueError(f"bulk_file_content '{canonical}' expects [[start,end]] channel ranges")
+        compact = "[" + ",".join(f"[{rng[0]},{rng[1]}]" for rng in parsed) + "]"
+        return f"{canonical}={compact}"
+    if token not in _BULK_ALLOWED_KEYS:
+        raise ValueError(f"Unsupported bulk_file_content key: {token}")
+    canonical = _BULK_KEY_ALIASES.get(token, token)
+    if canonical in _BULK_BOOL_KEYS:
+        return f"{canonical}=True"
+    return f"{canonical}=[[1,{safe_channels}]]"
+
+
+def _dedupe_flag_group(proto_args: list[str], flag: str) -> list[str]:
+    """Keep only the last occurrence of a multi-value CLI flag group (e.g. --barcoding)."""
+    positions = [idx for idx, tok in enumerate(proto_args) if tok == flag]
+    if len(positions) <= 1:
+        return proto_args
+    drop_starts = set(positions[:-1])
+    cleaned: list[str] = []
+    i = 0
+    while i < len(proto_args):
+        if i in drop_starts:
+            i += 1
+            while i < len(proto_args) and not proto_args[i].startswith("-"):
+                i += 1
+            continue
+        cleaned.append(proto_args[i])
+        i += 1
+    return cleaned
+
+
 def _apply_output_subdirectory(
     manager: Any,
     connection: Any,
     subdirectory: str | None,
-) -> None:
-    """Create and activate an output subdirectory (or restore default output dir when omitted)."""
+) -> str | None:
+    """Create and activate an output subdirectory (or restore default output dir when omitted).
+
+    Returns the previous output directory path if mutated so callers can roll back on failure.
+    """
     instance = _safe_get(connection, "instance")
     if instance is None or not hasattr(instance, "set_output_directory"):
-        return
+        return None
+    previous_output: str | None = None
+    try:
+        current_dirs = instance.get_output_directories()
+        previous_output = _string_or_none(_safe_get(current_dirs, "output"))
+    except Exception:  # noqa: BLE001
+        previous_output = None
     default_output: str | None = None
     try:
         defaults = instance.get_default_output_directories()
@@ -1787,15 +2037,17 @@ def _apply_output_subdirectory(
             target_path = str(Path(parent) / subdirectory)
         else:
             raise ValueError("Cannot determine default MinKNOW output root for output_subdirectory")
-        instance.set_output_directory(path=str(target_path))
-    elif default_output:
+        target_str = str(target_path)
+        instance.set_output_directory(path=target_str)
+        rollback_target = previous_output or default_output
+        return rollback_target if rollback_target and rollback_target != target_str else None
+    if default_output and previous_output and previous_output != default_output:
         try:
-            current_dirs = instance.get_output_directories()
-            current_out = _string_or_none(_safe_get(current_dirs, "output"))
-            if current_out and current_out != default_output:
-                instance.set_output_directory(path=default_output)
-        except Exception:  # noqa: BLE001
-            pass
+            instance.set_output_directory(path=default_output)
+            return previous_output
+        except Exception as exc:  # noqa: BLE001
+            telemetry.log_rpc_error("instance.set_output_directory", exc)
+    return None
 
 
 def _build_barcode_user_data(tools: Any, raw_samples: list[Any]) -> list[Any] | None:
@@ -1809,6 +2061,8 @@ def _build_barcode_user_data(tools: Any, raw_samples: list[Any]) -> list[Any] | 
         alias = str(item.get("alias") or "").strip()
         if not barcode:
             continue
+        if len(alias) > BARCODE_ALIAS_MAX_LEN:
+            raise ValueError(f"Barcode alias must be at most {BARCODE_ALIAS_MAX_LEN} characters")
         kwargs: dict[str, Any] = {"barcode_name": barcode, "alias": alias}
         sample_type = _string_or_none(item.get("sample_type"))
         if sample_type:
@@ -2003,16 +2257,27 @@ def start_protocol(
             min_qscore=min_qscore,
         )
 
+        if min_qscore is not None:
+            if isinstance(min_qscore, bool) or not isinstance(min_qscore, (int, float)) or not math.isfinite(float(min_qscore)) or not MIN_QSCORE_MIN <= float(min_qscore) <= MIN_QSCORE_MAX:
+                return rejected(400, f"min_qscore must be between {int(MIN_QSCORE_MIN)} and {int(MIN_QSCORE_MAX)}")
+        if min_duplex_qscore is not None:
+            if isinstance(min_duplex_qscore, bool) or not isinstance(min_duplex_qscore, (int, float)) or not math.isfinite(float(min_duplex_qscore)) or not MIN_DUPLEX_QSCORE_MIN <= float(min_duplex_qscore) <= MIN_DUPLEX_QSCORE_MAX:
+                return rejected(400, f"min_duplex_qscore must be between {int(MIN_DUPLEX_QSCORE_MIN)} and {int(MIN_DUPLEX_QSCORE_MAX)}")
+
         # Extended basecaller options passed through config_argparse extra_args.
-        if barcoding_kits_list and ignore_unspecified_barcodes:
-            # argparse overwrites --barcoding if repeated, so include all barcoding keys together.
+        # Always override --barcoding with Python boolean literals because MinKNOW 6.10
+        # config_argparse.apply_evaluated_config_options uses ast.literal_eval() and
+        # crashes on unquoted trim_barcodes=on / require_barcodes_both_ends=on emitted
+        # by minknow_api.tools.protocols.
+        if barcoding_kits_list:
             bc_override = [
                 "--barcoding",
                 "barcoding_kits=['" + "','".join(barcoding_kits_list) + "',]",
-                "trim_barcodes=" + _on_off(trim_barcodes),
-                "require_barcodes_both_ends=" + _on_off(barcodes_both_ends),
-                "ignore_unspecified_barcodes=on",
+                f"trim_barcodes={bool(trim_barcodes)}",
+                f"require_barcodes_both_ends={bool(barcodes_both_ends)}",
             ]
+            if ignore_unspecified_barcodes:
+                bc_override.append("ignore_unspecified_barcodes=True")
             extra_args.extend(bc_override)
 
         if min_duplex_qscore is not None or min_bases is not None or max_bases is not None:
@@ -2027,25 +2292,6 @@ def start_protocol(
                 rf_args.append(f"max_bases={int(max_bases)}")
             if len(rf_args) > 1:
                 extra_args.extend(rf_args)
-
-        enable_read_splitting = (
-            bc_cfg.get("enable_read_splitting")
-            if "enable_read_splitting" in bc_cfg
-            else payload.get("enable_read_splitting")
-        )
-        min_score_rs = (
-            bc_cfg.get("min_score_read_splitting")
-            if "min_score_read_splitting" in bc_cfg
-            else payload.get("min_score_read_splitting")
-        )
-        if enable_read_splitting is not None or min_score_rs is not None:
-            rs_args = ["--read_splitting"]
-            if enable_read_splitting is not None:
-                rs_args.append("enable=" + _on_off(bool(enable_read_splitting)))
-            if min_score_rs is not None:
-                rs_args.append(f"min_score_read_splitting={float(min_score_rs)}")
-            if len(rs_args) > 1:
-                extra_args.extend(rs_args)
 
         estimate_poly_a = (
             bc_cfg.get("estimate_poly_a")
@@ -2139,6 +2385,15 @@ def start_protocol(
     bam_default = bool(modified_models or alignment_args)
     bam_enabled = bool(out_cfg.get("bam", bam_default))
 
+    for prefix in ("pod5", "fastq", "bam"):
+        rpf_val = out_cfg.get(f"{prefix}_reads_per_file")
+        bpb_val = out_cfg.get(f"{prefix}_bases_per_batch")
+        if rpf_val is not None and bpb_val is not None:
+            return rejected(
+                400,
+                f"output.{prefix}_reads_per_file and output.{prefix}_bases_per_batch are mutually exclusive in MinKNOW",
+            )
+
     def _out_args(prefix: str, enabled: bool) -> Any:
         if not enabled:
             return None
@@ -2156,6 +2411,13 @@ def start_protocol(
     fastq_args = _out_args("fastq", fastq_enabled)
     bam_args = _out_args("bam", bam_enabled)
 
+    fc_channels_raw = _safe_get(flow_cell_info, "channel_count")
+    channel_count = (
+        int(fc_channels_raw)
+        if isinstance(fc_channels_raw, int) and not isinstance(fc_channels_raw, bool) and fc_channels_raw > 0
+        else (126 if is_flongle else 512)
+    )
+
     if out_cfg:
         if "bam_only_primary_alignment" in out_cfg and out_cfg["bam_only_primary_alignment"] is not None and bam_enabled:
             extra_args.append("--bam_only_write_primary_alignment=" + _on_off(bool(out_cfg["bam_only_primary_alignment"])))
@@ -2168,9 +2430,16 @@ def start_protocol(
             extra_args.append("--generate_bulk_file=" + _on_off(gen_bulk))
             bulk_content = out_cfg.get("bulk_file_content")
             if gen_bulk and isinstance(bulk_content, list) and bulk_content:
-                clean_bulk = [str(item).strip() for item in bulk_content if str(item).strip()]
-                if clean_bulk:
-                    extra_args.extend(["--bulk_file_content", *clean_bulk])
+                try:
+                    formatted_bulk = [
+                        _format_bulk_file_content_entry(item, channel_count)
+                        for item in bulk_content
+                        if str(item or "").strip()
+                    ]
+                except ValueError as exc:
+                    return rejected(400, str(exc))
+                if formatted_bulk:
+                    extra_args.extend(["--bulk_file_content", *formatted_bulk])
 
     # Barcode user info
     try:
@@ -2186,14 +2455,6 @@ def start_protocol(
         except ValueError as exc:
             return rejected(400, str(exc))
 
-    # Output subdirectory management
-    output_subdir = _string_or_none(out_cfg.get("output_subdirectory"))
-    try:
-        _apply_output_subdirectory(manager, connection, output_subdir)
-    except (ValueError, Exception) as exc:  # noqa: BLE001
-        detail = _safe_grpc_detail(exc, "Output subdirectory could not be configured")
-        return rejected(400, detail if detail == "Output subdirectory could not be configured" else f"Output subdirectory could not be configured: {detail}")
-
     # Determine whether features require direct connection.protocol.start_protocol
     # (features that minknow_api.tools.protocols.start_protocol cannot express natively).
     pool_output = bool(payload.get("pool_output", False))
@@ -2204,98 +2465,122 @@ def start_protocol(
         or bool(extra_read_until_tokens)
     )
 
-    try:
-        if needs_direct_rpc and hasattr(connection.protocol, "start_protocol"):
-            from minknow_api import protocol_pb2  # type: ignore[import-not-found]
+    # Output subdirectory management + protocol start are serialized per position,
+    # and any global output directory mutation is rolled back if start_protocol fails.
+    output_subdir = _string_or_none(out_cfg.get("output_subdirectory"))
 
-            proto_args = tools.make_protocol_arguments(
-                basecalling=basecalling,
-                read_until=read_until,
-                pod5_arguments=pod5_args,
-                fastq_arguments=fastq_args,
-                bam_arguments=bam_args,
-                disable_active_channel_selection=bool(disable_acs) if disable_acs is not None else False,
-                mux_scan_period=mux_scan_period if mux_scan_period is not None else 1.5,
-                simulation_path=simulation_path,
-                args=extra_args or None,
-                is_flongle=is_flongle,
-            )
-            # Remove forced --fastq_data compress if fastq_compress is explicitly False.
-            if fastq_enabled and not fastq_compress:
-                cleaned_args: list[str] = []
-                i = 0
-                while i < len(proto_args):
-                    if proto_args[i] == "--fastq_data" and i + 1 < len(proto_args) and proto_args[i + 1] == "compress":
-                        i += 2
-                        continue
-                    cleaned_args.append(proto_args[i])
-                    i += 1
-                proto_args = cleaned_args
-            # Inject extra barcode_balance tokens inside the single --read_until block!
-            if extra_read_until_tokens and "--read_until" in proto_args:
-                idx = proto_args.index("--read_until") + 1
-                while idx < len(proto_args) and not proto_args[idx].startswith("-"):
-                    idx += 1
-                proto_args[idx:idx] = extra_read_until_tokens
+    def _rollback_output_dir(prev_path: str | None) -> None:
+        if not prev_path:
+            return
+        inst = _safe_get(connection, "instance")
+        if inst is not None and hasattr(inst, "set_output_directory"):
+            try:
+                inst.set_output_directory(path=prev_path)
+            except Exception as exc:  # noqa: BLE001
+                telemetry.log_rpc_error("instance.set_output_directory.rollback", exc)
 
-            user_info = protocol_pb2.ProtocolRunUserInfo()
-            sample_id = _string_or_none(payload.get("sample_id")) or ""
-            exp_group = _string_or_none(payload.get("experiment_group")) or ""
-            if sample_id:
-                user_info.sample_id.value = sample_id
-            if exp_group:
-                user_info.protocol_group_id.value = exp_group
-            if pool_output:
-                user_info.pool_output = True
-            if barcode_info:
-                user_info.barcode_user_info.extend(barcode_info)
+    with _position_start_lock(position_name):
+        try:
+            previous_output_dir = _apply_output_subdirectory(manager, connection, output_subdir)
+        except (ValueError, Exception) as exc:  # noqa: BLE001
+            detail = _safe_grpc_detail(exc, "Output subdirectory could not be configured")
+            return rejected(400, detail if detail == "Output subdirectory could not be configured" else f"Output subdirectory could not be configured: {detail}")
 
-            target_criteria = telemetry.build_target_run_until_criteria(
-                run_until_cfg,
-                fallback_run_hours=float(run_hours) if run_hours is not None else None,
-            )
-            started = connection.protocol.start_protocol(
-                identifier=protocol_id,
-                args=proto_args,
-                user_info=user_info,
-                target_run_until_criteria=target_criteria,
-            )
-            run_id = _string_or_none(_safe_get(started, "run_id"))
-        else:
-            start_kwargs: dict[str, Any] = {
-                "identifier": protocol_id,
-                "sample_id": _string_or_none(payload.get("sample_id")) or "",
-                "experiment_group": _string_or_none(payload.get("experiment_group")) or "",
-                "barcode_info": barcode_info,
-                "basecalling": basecalling,
-                "pod5_arguments": pod5_args,
-                "fastq_arguments": fastq_args,
-                "experiment_duration": float(run_hours) if run_hours is not None else 24.0,
-            }
-            if bam_args is not None:
-                start_kwargs["bam_arguments"] = bam_args
-            if read_until is not None:
-                start_kwargs["read_until"] = read_until
-            if disable_acs is not None:
-                start_kwargs["disable_active_channel_selection"] = disable_acs
-            if mux_scan_period is not None:
-                start_kwargs["mux_scan_period"] = mux_scan_period
-            if simulation_path is not None:
-                start_kwargs["simulation_path"] = simulation_path
-            if extra_args:
-                start_kwargs["args"] = extra_args
-            run_id = tools.start_protocol(connection, **start_kwargs)
-    except Exception as exc:  # noqa: BLE001
-        return finish_start(position_name, request_id, 502, {
-            "detail": _safe_grpc_detail(exc, "MinKNOW start outcome is unknown"),
-            "start_outcome": "unknown",
-        })
+        try:
+            if needs_direct_rpc and hasattr(connection.protocol, "start_protocol"):
+                from minknow_api import protocol_pb2  # type: ignore[import-not-found]
 
-    if not isinstance(run_id, str) or not run_id.strip():
-        return finish_start(position_name, request_id, 502, {
-            "detail": "MinKNOW returned no run ID; check MinKNOW before starting another run.",
-            "start_outcome": "unknown",
-        })
+                proto_args = tools.make_protocol_arguments(
+                    basecalling=basecalling,
+                    read_until=read_until,
+                    pod5_arguments=pod5_args,
+                    fastq_arguments=fastq_args,
+                    bam_arguments=bam_args,
+                    disable_active_channel_selection=bool(disable_acs) if disable_acs is not None else False,
+                    mux_scan_period=mux_scan_period if mux_scan_period is not None else 1.5,
+                    simulation_path=simulation_path,
+                    args=extra_args or None,
+                    is_flongle=is_flongle,
+                )
+                proto_args = _dedupe_flag_group(list(proto_args), "--barcoding")
+                # Remove forced --fastq_data compress if fastq_compress is explicitly False.
+                if fastq_enabled and not fastq_compress:
+                    cleaned_args: list[str] = []
+                    i = 0
+                    while i < len(proto_args):
+                        if proto_args[i] == "--fastq_data" and i + 1 < len(proto_args) and proto_args[i + 1] == "compress":
+                            i += 2
+                            continue
+                        cleaned_args.append(proto_args[i])
+                        i += 1
+                    proto_args = cleaned_args
+                # Inject extra barcode_balance tokens inside the single --read_until block!
+                if extra_read_until_tokens and "--read_until" in proto_args:
+                    idx = proto_args.index("--read_until") + 1
+                    while idx < len(proto_args) and not proto_args[idx].startswith("-"):
+                        idx += 1
+                    proto_args[idx:idx] = extra_read_until_tokens
+
+                user_info = protocol_pb2.ProtocolRunUserInfo()
+                sample_id = _string_or_none(payload.get("sample_id")) or ""
+                exp_group = _string_or_none(payload.get("experiment_group")) or ""
+                if sample_id:
+                    user_info.sample_id.value = sample_id
+                if exp_group:
+                    user_info.protocol_group_id.value = exp_group
+                if pool_output:
+                    user_info.pool_output = True
+                if barcode_info:
+                    user_info.barcode_user_info.extend(barcode_info)
+
+                target_criteria = telemetry.build_target_run_until_criteria(
+                    run_until_cfg,
+                    fallback_run_hours=float(run_hours) if run_hours is not None else None,
+                )
+                started = connection.protocol.start_protocol(
+                    identifier=protocol_id,
+                    args=proto_args,
+                    user_info=user_info,
+                    target_run_until_criteria=target_criteria,
+                )
+                run_id = _string_or_none(_safe_get(started, "run_id"))
+            else:
+                start_kwargs: dict[str, Any] = {
+                    "identifier": protocol_id,
+                    "sample_id": _string_or_none(payload.get("sample_id")) or "",
+                    "experiment_group": _string_or_none(payload.get("experiment_group")) or "",
+                    "barcode_info": barcode_info,
+                    "basecalling": basecalling,
+                    "pod5_arguments": pod5_args,
+                    "fastq_arguments": fastq_args,
+                    "experiment_duration": float(run_hours) if run_hours is not None else 24.0,
+                }
+                if bam_args is not None:
+                    start_kwargs["bam_arguments"] = bam_args
+                if read_until is not None:
+                    start_kwargs["read_until"] = read_until
+                if disable_acs is not None:
+                    start_kwargs["disable_active_channel_selection"] = disable_acs
+                if mux_scan_period is not None:
+                    start_kwargs["mux_scan_period"] = mux_scan_period
+                if simulation_path is not None:
+                    start_kwargs["simulation_path"] = simulation_path
+                if extra_args:
+                    start_kwargs["args"] = extra_args
+                run_id = tools.start_protocol(connection, **start_kwargs)
+        except Exception as exc:  # noqa: BLE001
+            _rollback_output_dir(previous_output_dir)
+            return finish_start(position_name, request_id, 502, {
+                "detail": _safe_grpc_detail(exc, "MinKNOW start outcome is unknown"),
+                "start_outcome": "unknown",
+            })
+
+        if not isinstance(run_id, str) or not run_id.strip():
+            _rollback_output_dir(previous_output_dir)
+            return finish_start(position_name, request_id, 502, {
+                "detail": "MinKNOW returned no run ID; check MinKNOW before starting another run.",
+                "start_outcome": "unknown",
+            })
     return finish_start(position_name, request_id, 201, {
         "minknow_run_id": run_id,
         "start_outcome": "accepted",
@@ -2373,6 +2658,9 @@ def begin_flow_cell_check(
 
     if not run_id:
         return 502, {"detail": "MinKNOW returned no run ID for flow cell check", "fake_or_demo_devices": False}
+    with _POLL_CACHE_LOCK:
+        for key in [k for k in _PQC_CACHE if k[0] == position_name]:
+            _PQC_CACHE.pop(key, None)
     return 201, {
         "run_id": run_id,
         "position": position_name,
@@ -2604,8 +2892,8 @@ def set_position_temperature(
     can_set = True
     try:
         can_set = bool(_safe_get(connection.device.get_device_info(), "can_set_temperature", True))
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        telemetry.log_rpc_error("device.get_device_info", exc)
     snapshot = _read_temperature_snapshot(connection, can_set_temperature=can_set)
     return 200, {
         "position": position_name,
@@ -2709,8 +2997,8 @@ def add_simulated_device(
         existing: set[str] = set()
         try:
             existing = {str(_safe_get(p, "name") or "") for p in manager.flow_cell_positions()}
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            telemetry.log_rpc_error("manager.flow_cell_positions", exc)
         for _ in range(20):
             digits = f"{random.randint(10000, 99999)}"
             candidate = f"MS{digits}" if dev_type == "minion" else (f"P2S-{digits}" if dev_type == "p2" else f"PRO-{digits}")
@@ -2768,6 +3056,595 @@ def remove_simulated_device(
     }
 
 
+def manage_simulated_flow_cell(
+    position_name: str,
+    payload: dict[str, Any],
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Attach or detach a flow cell on a MinKNOW simulated position via DebugService."""
+    action = str(payload.get("action") or "").strip().lower()
+    if action not in {"connect", "disconnect"}:
+        return 400, {"detail": "action must be 'connect' or 'disconnect'", "fake_or_demo_devices": False}
+
+    config = MinknowHostConfig.from_env()
+    try:
+        manager = (manager_factory or build_manager)(config)
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+
+    target_pos = None
+    for position in manager.flow_cell_positions():
+        if str(_safe_get(position, "name") or "") == position_name:
+            target_pos = position
+            break
+    if target_pos is None:
+        return 404, {"detail": f"MinKNOW position not found: {position_name}", "fake_or_demo_devices": False}
+
+    try:
+        connection = target_pos.connect()
+        dev_info = normalize_device_info(connection.device.get_device_info())
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "Could not connect to MinKNOW position"), "fake_or_demo_devices": False}
+
+    is_sim = bool(dev_info.get("is_simulated", False)) or bool(_safe_get(target_pos, "is_simulated", False))
+    if not is_sim:
+        return 400, {
+            "detail": "Simulated flow-cell attach/detach is only allowed on simulated MinKNOW positions",
+            "fake_or_demo_devices": False,
+        }
+
+    debug_svc = getattr(connection, "debug", None)
+    if debug_svc is None:
+        return 502, {"detail": "MinKNOW DebugService is unavailable on this position", "fake_or_demo_devices": False}
+
+    if action == "connect":
+        connect_kwargs: dict[str, Any] = {}
+        for field in ("flow_cell_id", "product_code", "asic_id_str", "adapter_id", "flow_cell_partner"):
+            val = _string_or_none(payload.get(field))
+            if val is not None:
+                if not _SAFE_FC_IDENTITY_RE.fullmatch(val):
+                    return 400, {"detail": f"Invalid {field}", "fake_or_demo_devices": False}
+                connect_kwargs[field] = val
+        if "use_count" in payload and payload["use_count"] is not None:
+            uc = payload["use_count"]
+            if isinstance(uc, bool) or not isinstance(uc, int) or not 0 <= uc <= 100:
+                return 400, {"detail": "use_count must be an integer from 0 to 100", "fake_or_demo_devices": False}
+            connect_kwargs["use_count"] = uc
+        if "product_code" not in connect_kwargs:
+            connect_kwargs["product_code"] = "FLO-MIN114"
+        if "flow_cell_id" not in connect_kwargs:
+            connect_kwargs["flow_cell_id"] = f"SIM{random.randint(10000, 99999)}"
+        try:
+            debug_svc.connect_flow_cell(**connect_kwargs)
+        except Exception as exc:  # noqa: BLE001
+            return 502, {"detail": _safe_grpc_detail(exc, "Failed to attach simulated flow cell"), "fake_or_demo_devices": False}
+    else:
+        try:
+            debug_svc.disconnect_flow_cell()
+        except Exception as exc:  # noqa: BLE001
+            return 502, {"detail": _safe_grpc_detail(exc, "Failed to detach simulated flow cell"), "fake_or_demo_devices": False}
+
+    with _POLL_CACHE_LOCK:
+        for k in [key for key in _PQC_CACHE if key[0] == position_name]:
+            _PQC_CACHE.pop(k, None)
+    try:
+        sample_rate = _safe_get(connection.device.get_sample_rate(), "sample_rate")
+    except Exception:  # noqa: BLE001
+        sample_rate = None
+    try:
+        fc = normalize_flow_cell_info(connection.device.get_flow_cell_info(), sample_rate=sample_rate)
+    except Exception:  # noqa: BLE001
+        fc = {"present": action == "connect"}
+    return 200, {
+        "position": position_name,
+        "action": action,
+        "connected": bool(fc.get("present", action == "connect")),
+        "flow_cell": fc,
+        "fake_or_demo_devices": False,
+    }
+
+
+def _classify_output_file_kind(filename: str) -> str:
+    lower = filename.lower()
+    if lower.endswith((".fastq", ".fastq.gz", ".fq", ".fq.gz")):
+        return "fastq"
+    if lower.endswith(".pod5"):
+        return "pod5"
+    if lower.endswith((".bam", ".bam.bai", ".sam", ".cram")):
+        return "bam"
+    if lower.endswith((".html", ".json", ".md")) and ("report" in lower or "duty_time" in lower or "throughput" in lower):
+        return "report"
+    if lower.endswith((".txt", ".csv", ".tsv")) and ("summary" in lower or "sample_sheet" in lower or "barcode" in lower):
+        return "summary"
+    return "other"
+
+
+def _validate_relative_subpath(raw_subpath: str | None) -> list[str]:
+    text = str(raw_subpath or "").strip()
+    if not text or text in {".", "/"}:
+        return []
+    if text.startswith("/") or "\\" in text or "\x00" in text:
+        raise ValueError("subpath must be a safe relative path within the run output directory")
+    parts: list[str] = []
+    for seg in text.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == ".." or len(seg) > 255 or any(ord(ch) < 32 for ch in seg):
+            raise ValueError("subpath contains forbidden path traversal or control characters")
+        parts.append(seg)
+    if len(parts) > 16:
+        raise ValueError("subpath nesting depth exceeds maximum of 16")
+    return parts
+
+
+def _browse_confined_directory(root_path: Path, rel_parts: list[str], *, limit: int) -> dict[str, Any]:
+    """List immediate child dirs and files under root_path/rel_parts without following symlinks."""
+    if not root_path.is_absolute():
+        raise ValueError("output root must be absolute")
+    fd_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    current_fd = os.open(os.fsencode(str(root_path)), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in rel_parts:
+            next_fd = os.open(os.fsencode(part), fd_flags, dir_fd=current_fd)
+            os.close(current_fd)
+            current_fd = next_fd
+        directories: list[dict[str, Any]] = []
+        files: list[dict[str, Any]] = []
+        prefix = "/".join(rel_parts)
+        with os.scandir(current_fd) as it:
+            for entry in it:
+                name = entry.name if isinstance(entry.name, str) else os.fsdecode(entry.name)
+                try:
+                    st = os.stat(entry.name, dir_fd=current_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                child_subpath = f"{prefix}/{name}" if prefix else name
+                if stat.S_ISDIR(st.st_mode):
+                    dir_count = 0
+                    file_count = 0
+                    try:
+                        sub_fd = os.open(entry.name, fd_flags, dir_fd=current_fd)
+                        try:
+                            with os.scandir(sub_fd) as sub_it:
+                                for idx, sub_e in enumerate(sub_it):
+                                    if idx >= 5000:
+                                        break
+                                    try:
+                                        sub_st = os.stat(sub_e.name, dir_fd=sub_fd, follow_symlinks=False)
+                                    except OSError:
+                                        continue
+                                    if stat.S_ISLNK(sub_st.st_mode):
+                                        continue
+                                    if stat.S_ISDIR(sub_st.st_mode):
+                                        dir_count += 1
+                                    elif stat.S_ISREG(sub_st.st_mode):
+                                        file_count += 1
+                        finally:
+                            os.close(sub_fd)
+                    except OSError:
+                        pass
+                    directories.append({
+                        "name": name,
+                        "subpath": child_subpath,
+                        "directory_count": dir_count,
+                        "file_count": file_count,
+                    })
+                elif stat.S_ISREG(st.st_mode):
+                    files.append({
+                        "name": name,
+                        "subpath": child_subpath,
+                        "kind": _classify_output_file_kind(name),
+                        "bytes": int(st.st_size),
+                        "mtime_epoch": round(float(st.st_mtime), 3),
+                    })
+    finally:
+        os.close(current_fd)
+
+    directories.sort(key=lambda item: item["name"].lower())
+    files.sort(key=lambda item: (-item["mtime_epoch"], item["name"].lower()))
+    total_entries = len(directories) + len(files)
+    truncated = total_entries > limit
+    if truncated:
+        kept_dirs = directories[:limit]
+        rem = max(0, limit - len(kept_dirs))
+        kept_files = files[:rem]
+    else:
+        kept_dirs = directories
+        kept_files = files
+    return {
+        "current_subpath": "/".join(rel_parts),
+        "parent_subpath": "/".join(rel_parts[:-1]) if rel_parts else None,
+        "directories": kept_dirs,
+        "files": kept_files,
+        "total_entries": total_entries,
+        "truncated": truncated,
+    }
+
+
+def browse_run_output_files(
+    minknow_run_id: str,
+    subpath: str | None = None,
+    *,
+    limit: int = 200,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Confined live/completed output file browser for one MinKNOW protocol run."""
+    requested = str(minknow_run_id or "").strip()
+    if not requested:
+        return 400, {"detail": "minknow_run_id is required", "fake_or_demo_devices": False}
+    try:
+        rel_parts = _validate_relative_subpath(subpath)
+    except ValueError as exc:
+        return 400, {"detail": str(exc), "fake_or_demo_devices": False}
+    bounded_limit = max(1, min(1000, int(limit or 200)))
+    status = _call_discover_status(manager_factory=manager_factory, include_history=False)
+    if status.get("implementation_status") != MINKNOW_STATUS_CONFIGURED:
+        return 503, {"detail": "MinKNOW is unavailable", "fake_or_demo_devices": False}
+    output_path: str | None = None
+    found_position: str | None = None
+    for device in status.get("live_devices") or []:
+        pos_name = _string_or_none(device.get("position"))
+        if not pos_name:
+            continue
+        try:
+            _mgr, conn = (
+                _connect_position(pos_name, manager_factory=manager_factory)
+                if manager_factory is not None
+                else _connect_position(pos_name)
+            )
+            info = conn.protocol.get_run_info(run_id=requested)
+        except Exception as exc:  # noqa: BLE001
+            telemetry.log_rpc_error("protocol.get_run_info", exc)
+            continue
+        if _string_or_none(_safe_get(info, "run_id")) == requested:
+            output_path = _string_or_none(_safe_get(info, "output_path"))
+            found_position = pos_name
+            break
+    if found_position is None:
+        return 404, {"detail": f"MinKNOW run not found: {requested}", "fake_or_demo_devices": False}
+    if not output_path:
+        return 200, {
+            "minknow_run_id": requested,
+            "position": found_position,
+            "available": False,
+            "current_subpath": "/".join(rel_parts),
+            "parent_subpath": "/".join(rel_parts[:-1]) if rel_parts else None,
+            "directories": [],
+            "files": [],
+            "total_entries": 0,
+            "truncated": False,
+            "fake_or_demo_devices": False,
+        }
+    root = Path(output_path)
+    if not root.exists() or not root.is_dir():
+        return 200, {
+            "minknow_run_id": requested,
+            "position": found_position,
+            "available": False,
+            "current_subpath": "/".join(rel_parts),
+            "parent_subpath": "/".join(rel_parts[:-1]) if rel_parts else None,
+            "directories": [],
+            "files": [],
+            "total_entries": 0,
+            "truncated": False,
+            "fake_or_demo_devices": False,
+        }
+    try:
+        listing = _browse_confined_directory(root, rel_parts, limit=bounded_limit)
+    except FileNotFoundError:
+        return 404, {"detail": "Output subdirectory not found", "fake_or_demo_devices": False}
+    except (NotADirectoryError, PermissionError, OSError, ValueError) as exc:
+        return 400, {"detail": _safe_grpc_detail(exc, "Cannot browse requested output subdirectory"), "fake_or_demo_devices": False}
+    return 200, {
+        "minknow_run_id": requested,
+        "position": found_position,
+        "available": True,
+        **listing,
+        "fake_or_demo_devices": False,
+    }
+
+
+def browse_active_run_output_files(
+    position_name: str,
+    subpath: str | None = None,
+    *,
+    limit: int = 200,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Confined output browser for the active protocol run on a MinKNOW position."""
+    try:
+        _mgr, conn = _connect_position(position_name, manager_factory=manager_factory)
+        current = conn.protocol.get_current_protocol_run()
+    except LookupError as exc:
+        return 404, {"detail": str(exc), "fake_or_demo_devices": False}
+    except Exception as exc:  # noqa: BLE001
+        return 404, {"detail": _safe_grpc_detail(exc, "No active run on this position"), "fake_or_demo_devices": False}
+    run_id = _string_or_none(_safe_get(current, "run_id"))
+    if not run_id:
+        return 404, {"detail": "No active run on this position", "fake_or_demo_devices": False}
+    return browse_run_output_files(run_id, subpath=subpath, limit=limit, manager_factory=manager_factory)
+
+
+def _parse_debug_json(raw: Any) -> Any:
+    text = _string_or_none(raw)
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return _safe_grpc_detail(ValueError(text), "debug state")[:500]
+    return parsed
+
+
+def inspect_basecaller_runtime(
+    *,
+    config: MinknowHostConfig | None = None,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Introspect MinKNOW's live Dorado/basecaller server, GPU substrate, models, and post-processing jobs."""
+    cfg = config or MinknowHostConfig.from_env()
+    try:
+        manager = (manager_factory or build_manager)(cfg)
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+
+    rpc = _safe_get(manager, "rpc")
+    api_port: int | None = None
+    guppy_version: str | None = _string_or_none(_safe_get(manager, "guppy_version"))
+    guppy_port: int | None = None
+    basecalling_availability: str | None = None
+    hardware: dict[str, Any] | None = None
+    adaptive_recommended: bool | None = None
+    configs_count: int = 0
+
+    if rpc is not None:
+        try:
+            bc_api = rpc.basecaller_api()
+            p = _safe_get(bc_api, "secure")
+            if isinstance(p, int) and not isinstance(p, bool) and p > 0:
+                api_port = p
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("basecaller_api unavailable: %s", exc)
+        try:
+            g_info = rpc.get_guppy_info()
+            guppy_version = _string_or_none(_safe_get(g_info, "version")) or guppy_version
+            gp = _safe_get(g_info, "port")
+            if isinstance(gp, int) and not isinstance(gp, bool) and gp > 0:
+                guppy_port = gp
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("get_guppy_info unavailable: %s", exc)
+        try:
+            desc = rpc.describe_host()
+            raw_cb = _safe_get(desc, "can_basecall")
+            basecalling_availability = _enum_name(desc, "can_basecall", raw_cb) or _string_or_none(raw_cb)
+            hw = _safe_get(desc, "current_basecalling_hardware")
+            if hw is not None:
+                hardware = {
+                    "is_gpu": bool(_safe_get(hw, "is_gpu", False)),
+                    "gpus": [str(g) for g in (_safe_get(hw, "gpus", []) or []) if str(g).strip()][:16],
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("describe_host unavailable: %s", exc)
+        try:
+            feats = rpc.get_basecaller_features()
+            adaptive_recommended = bool(_safe_get(feats, "is_live_basecalling_with_adaptive_sampling_recommended", False))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("get_basecaller_features unavailable: %s", exc)
+        try:
+            cfgs = rpc.find_basecall_configurations()
+            configs_count = len(list(_safe_get(cfgs, "configurations", []) or []))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("find_basecall_configurations unavailable: %s", exc)
+
+    server_state: Any = None
+    client_states: list[Any] = []
+    try:
+        for pos in manager.flow_cell_positions():
+            try:
+                conn = pos.connect()
+                debug_svc = getattr(conn, "debug", None)
+                if debug_svc is None:
+                    continue
+                try:
+                    raw_srv = _safe_get(debug_svc.get_basecaller_server_state(), "server_state")
+                    server_state = _parse_debug_json(raw_srv)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("debug.get_basecaller_server_state unavailable: %s", exc)
+                try:
+                    raw_clients = list(_safe_get(debug_svc.get_basecall_clients_states(), "client_state", []) or [])
+                    client_states = [item for item in (_parse_debug_json(c) for c in raw_clients[:16]) if item is not None]
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("debug.get_basecall_clients_states unavailable: %s", exc)
+                break
+            except Exception as exc:  # noqa: BLE001
+                telemetry.log_rpc_error("debug.basecaller_state", exc)
+                continue
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("position debug lookup skipped: %s", exc)
+
+    active_runs: list[dict[str, Any]] = []
+    post_processing_protocols: list[dict[str, Any]] = []
+    bc_client = None
+    try:
+        bc_attr = getattr(manager, "basecaller", None)
+        bc_client = bc_attr() if callable(bc_attr) else bc_attr
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("manager.basecaller unavailable: %s", exc)
+    if bc_client is not None:
+        bc_rpc = getattr(bc_client, "rpc", bc_client)
+        try:
+            info_stream = bc_rpc.get_info(_timeout=2.0)
+            for msg in _first_stream_messages(info_stream, limit=32):
+                for run in _safe_get(msg, "runs", []) or []:
+                    rid = _string_or_none(_safe_get(run, "id"))
+                    if not rid:
+                        continue
+                    raw_st = _safe_get(run, "state")
+                    active_runs.append({
+                        "id": rid,
+                        "state": _enum_name(run, "state", raw_st) or _string_or_none(raw_st) or "unknown",
+                        "progress": _float_or_none(_safe_get(run, "progress")),
+                    })
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("basecaller.get_info unavailable: %s", exc)
+        try:
+            pp_resp = bc_rpc.list_post_processing_protocols(_timeout=2.0)
+            for proto in list(_safe_get(pp_resp, "protocols", []) or [])[:64]:
+                pid = _string_or_none(_safe_get(proto, "identifier"))
+                if pid:
+                    post_processing_protocols.append({
+                        "identifier": pid,
+                        "name": _string_or_none(_safe_get(proto, "name")) or pid,
+                    })
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("basecaller.list_post_processing_protocols unavailable: %s", exc)
+
+    available = bool(api_port or guppy_version or server_state is not None or configs_count > 0)
+    return 200, {
+        "available": available,
+        "api_port": api_port,
+        "guppy_port": guppy_port,
+        "basecaller_version": guppy_version,
+        "basecalling_availability": basecalling_availability,
+        "hardware": hardware,
+        "adaptive_sampling_recommended": adaptive_recommended,
+        "configs_count": configs_count,
+        "server_state": server_state,
+        "client_states": client_states,
+        "active_runs": active_runs,
+        "post_processing_protocols": post_processing_protocols,
+        "fake_or_demo_devices": False,
+    }
+
+
+def inspect_analysis_workflows(
+    *,
+    config: MinknowHostConfig | None = None,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Introspect MinKNOW's AnalysisWorkflowsService proxy (/workflows)."""
+    cfg = config or MinknowHostConfig.from_env()
+    try:
+        manager = (manager_factory or build_manager)(cfg)
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+
+    aw_svc = getattr(manager, "analysis_workflows", None)
+    if aw_svc is None:
+        try:
+            for pos in manager.flow_cell_positions():
+                try:
+                    conn = pos.connect()
+                    aw_svc = getattr(conn, "analysis_workflows", None)
+                    if aw_svc is not None:
+                        break
+                except Exception as exc:  # noqa: BLE001
+                    telemetry.log_rpc_error("analysis_workflows.connect", exc)
+                    continue
+        except Exception:  # noqa: BLE001
+            aw_svc = None
+    if aw_svc is None:
+        return 200, {
+            "available": False,
+            "status_code": None,
+            "workflows": [],
+            "detail": "AnalysisWorkflowsService is not exposed by any connected MinKNOW position",
+            "fake_or_demo_devices": False,
+        }
+
+    try:
+        stream = aw_svc.proxy(api="/workflows", method=0, _timeout=3.0)
+        messages = _first_stream_messages(stream, limit=16)
+    except Exception as exc:  # noqa: BLE001
+        return 200, {
+            "available": False,
+            "status_code": None,
+            "workflows": [],
+            "detail": _safe_grpc_detail(exc, "MinKNOW analysis workflows proxy unavailable"),
+            "fake_or_demo_devices": False,
+        }
+    if not messages:
+        return 200, {
+            "available": False,
+            "status_code": None,
+            "workflows": [],
+            "detail": "No response from MinKNOW analysis workflows proxy",
+            "fake_or_demo_devices": False,
+        }
+    status_code = int(_safe_get(messages[0], "status_code", 0) or 0)
+    body_text = "".join(str(_safe_get(m, "response_body", "") or "") for m in messages)
+    workflows: list[dict[str, Any]] = []
+    if body_text.strip():
+        try:
+            parsed = json.loads(body_text)
+            raw_items = parsed if isinstance(parsed, list) else (parsed.get("workflows") or parsed.get("items") or [] if isinstance(parsed, dict) else [])
+            for entry in raw_items[:128]:
+                if not isinstance(entry, dict):
+                    continue
+                wf_id = _string_or_none(entry.get("id") or entry.get("workflow_id") or entry.get("name"))
+                if not wf_id:
+                    continue
+                workflows.append({
+                    "id": wf_id,
+                    "name": _string_or_none(entry.get("name")) or wf_id,
+                    "version": _string_or_none(entry.get("version")),
+                    "description": _string_or_none(entry.get("description")),
+                })
+        except ValueError:
+            pass
+    return 200, {
+        "available": 200 <= status_code < 300,
+        "status_code": status_code or None,
+        "workflows": workflows,
+        "detail": None if 200 <= status_code < 300 else f"MinKNOW workflows proxy returned HTTP {status_code}",
+        "fake_or_demo_devices": False,
+    }
+
+
+def get_position_calibration(
+    position_name: str,
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Read ADC-to-pA calibration summary for one MinKNOW position via DeviceService.get_calibration."""
+    try:
+        _mgr, connection = _connect_position(position_name, manager_factory=manager_factory)
+    except LookupError as exc:
+        return 404, {"detail": str(exc), "fake_or_demo_devices": False}
+    except Exception as exc:  # noqa: BLE001
+        return 503, {"detail": _safe_grpc_detail(exc, "MinKNOW is unreachable"), "fake_or_demo_devices": False}
+    try:
+        dev_info = connection.device.get_device_info()
+        channel_count = int(_safe_get(dev_info, "channel_count", 512) or 512)
+        cal = connection.device.get_calibration(first_channel=1, last_channel=max(1, channel_count))
+    except Exception as exc:  # noqa: BLE001
+        return 502, {"detail": _safe_grpc_detail(exc, "MinKNOW calibration data unavailable"), "fake_or_demo_devices": False}
+    offsets = [float(v) for v in (_safe_get(cal, "offsets", []) or []) if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    pa_ranges = [float(v) for v in (_safe_get(cal, "pa_ranges", []) or []) if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    has_cal = bool(_safe_get(cal, "has_calibration", bool(offsets or pa_ranges)))
+    digitisation = int(_safe_get(cal, "digitisation", 0) or 0) or None
+
+    def _summary(vals: list[float]) -> dict[str, float] | None:
+        if not vals:
+            return None
+        ordered = sorted(vals)
+        mid = ordered[len(ordered) // 2]
+        return {"min": round(ordered[0], 3), "median": round(mid, 3), "max": round(ordered[-1], 3)}
+
+    return 200, {
+        "position": position_name,
+        "has_calibration": has_cal,
+        "digitisation": digitisation,
+        "channel_count": len(offsets) or len(pa_ranges) or channel_count,
+        "offset_summary": _summary(offsets),
+        "pa_range_summary": _summary(pa_ranges),
+        "fake_or_demo_devices": False,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Mid-Run Controls (Pause / Resume / Mux Scan / Stop) & External Runs
 # ---------------------------------------------------------------------------
@@ -2784,7 +3661,8 @@ def _find_active_protocol_connection(
         try:
             connection = position.connect()
             current = connection.protocol.get_current_protocol_run()
-        except Exception:  # noqa: BLE001 - idle positions report no current run
+        except Exception as exc:  # noqa: BLE001 - idle positions report no current run
+            telemetry.log_rpc_error("protocol.get_current_protocol_run", exc)
             continue
         if _string_or_none(_safe_get(current, "run_id")) == minknow_run_id:
             return connection, str(_safe_get(position, "name") or "")
@@ -2918,7 +3796,8 @@ def stop_protocol(
         try:
             connection = position.connect()
             current = connection.protocol.get_current_protocol_run()
-        except Exception:  # noqa: BLE001 - idle positions report no current run
+        except Exception as exc:  # noqa: BLE001 - idle positions report no current run
+            telemetry.log_rpc_error("protocol.get_current_protocol_run", exc)
             continue
         if _string_or_none(_safe_get(current, "run_id")) != requested:
             continue
@@ -2973,7 +3852,8 @@ def active_run_live_stats(
     try:
         _manager, connection = _connect_position(position_name, manager_factory=manager_factory)
         current = connection.protocol.get_current_protocol_run()
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        telemetry.log_rpc_error("protocol.get_current_protocol_run", exc)
         return {"position": position_name, "available": False, "fake_or_demo_devices": False}
     run_id = _string_or_none(_safe_get(current, "run_id"))
     if not run_id:
@@ -3013,7 +3893,8 @@ def list_position_runs(
     for rid in run_ids[:count]:
         try:
             info = connection.protocol.get_run_info(run_id=rid)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            telemetry.log_rpc_error("protocol.get_run_info", exc)
             continue
         user_info = _safe_get(info, "user_info")
         fc = _safe_get(info, "flow_cell")
@@ -3068,8 +3949,8 @@ def _resolve_target_acquisition_id(connection: Any, info: Any) -> str | None:
                 cur_id = _string_or_none(_safe_get(cur, "run_id"))
                 if cur_id:
                     return cur_id
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                telemetry.log_rpc_error("acquisition.get_current_acquisition_run", exc)
     return acqs[-1] if acqs else None
 
 
@@ -3159,8 +4040,8 @@ def update_run_until(
                     return 200, {"minknow_run_id": requested, "position": pos_name, **updated}
             except ValueError as retry_val_exc:
                 return 400, {"detail": str(retry_val_exc), "fake_or_demo_devices": False}
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as retry_exc:  # noqa: BLE001
+                telemetry.log_rpc_error("run_until.write_retry", retry_exc)
             return 409, {
                 "detail": "Run-Until criteria cannot be updated while the acquisition is transitioning or finished; retry once sequencing is active.",
                 "fake_or_demo_devices": False,
@@ -3251,7 +4132,8 @@ def list_notifications(
     try:
         manager = (manager_factory or build_manager)(config)
         return telemetry.list_notifications(manager)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        telemetry.log_rpc_error("notifications.list_notifications", exc)
         return {"notifications": [], "fake_or_demo_devices": False}
 
 
@@ -3397,6 +4279,9 @@ def clear_protocol_history(
         connection.protocol.clear_protocol_history_data(protocol_ids=ids)
     except Exception as exc:  # noqa: BLE001
         return 502, {"detail": _safe_grpc_detail(exc, "MinKNOW refused clearing protocol history"), "fake_or_demo_devices": False}
+    with _POLL_CACHE_LOCK:
+        for key in [k for k in _PQC_CACHE if k[0] == position_name]:
+            _PQC_CACHE.pop(key, None)
     return 200, {
         "position": position_name,
         "cleared_protocol_ids": ids,
@@ -3521,8 +4406,8 @@ def set_position_bias_voltage(
         got = _float_or_none(_safe_get(connection.device.get_bias_voltage(), "bias_voltage"))
         if got is not None:
             observed = got
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        telemetry.log_rpc_error("device.get_bias_voltage", exc)
     return 200, {
         "position": position_name,
         "bias_voltage": observed,
@@ -3641,8 +4526,8 @@ def set_position_analysis_state(
         summary = connection.analysis_configuration.get_summary()
         analysis_enabled = bool(_safe_get(summary, "analysis_enabled", enable))
         basecalling_enabled = bool(_safe_get(summary, "basecalling_enabled", False))
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        telemetry.log_rpc_error("analysis_configuration.get_summary", exc)
     return 200, {
         "position": position_name,
         "analysis_enabled": analysis_enabled,
@@ -3700,8 +4585,23 @@ def _run_folder_matches(part: str, minknow_run_id: str) -> bool:
     return bool(match) and len(minknow_run_id) >= 8 and match.group(1).lower() == minknow_run_id[:8].lower()
 
 
-def _discover_run_outputs(output_directories: dict[str, Any], minknow_run_id: str) -> dict[str, list[str]]:
-    """Discover bounded regular outputs below MinKNOW-issued roots without links."""
+_MAX_FALLBACK_SCAN_DEPTH = 4
+
+
+def _discover_run_outputs(
+    output_directories: dict[str, Any],
+    minknow_run_id: str,
+    *,
+    exact_run_root: bool = False,
+) -> dict[str, list[str]]:
+    """Discover bounded regular outputs below MinKNOW-issued roots without links.
+
+    When ``exact_run_root=True`` (the root came directly from MinKNOW's
+    ``protocol.get_run_info().output_path``), every regular output under that
+    root belongs to the run — including barcode alias subfolders >= 20 chars.
+    Otherwise, fallback discovery prunes non-matching run folders and caps
+    unmatched search depth so it never crawls an unrelated archive tree.
+    """
     result: dict[str, list[str]] = {"fastq": [], "pod5": [], "bam": []}
     roots: list[Path] = []
     for key in ("output", "reads"):
@@ -3714,7 +4614,29 @@ def _discover_run_outputs(output_directories: dict[str, Any], minknow_run_id: st
     for root in roots:
         try:
             for directory, directory_names, file_names, directory_fd in os.fwalk(root, topdown=True, follow_symlinks=False):
-                directory_names[:] = sorted(directory_names)
+                rel_parts = Path(directory).relative_to(root).parts
+                matched_ancestor = exact_run_root or any(
+                    _run_folder_matches(part, minknow_run_id) for part in rel_parts
+                )
+                next_dirs: list[str] = []
+                for dname in sorted(directory_names):
+                    if dname.startswith("."):
+                        continue
+                    if not exact_run_root and not rel_parts and dname in _INTERNAL_MINKNOW_SUBDIRS:
+                        continue
+                    try:
+                        d_st = os.stat(dname, dir_fd=directory_fd, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISDIR(d_st.st_mode):
+                        continue
+                    if not matched_ancestor:
+                        if _MINKNOW_RUN_FOLDER_RE.fullmatch(dname) and not _run_folder_matches(dname, minknow_run_id):
+                            continue
+                        if len(rel_parts) >= _MAX_FALLBACK_SCAN_DEPTH and not _run_folder_matches(dname, minknow_run_id):
+                            continue
+                    next_dirs.append(dname)
+                directory_names[:] = next_dirs
                 for name in sorted(file_names):
                     if discovered >= MAX_DISCOVERED_OUTPUT_FILES:
                         return result
@@ -3728,24 +4650,16 @@ def _discover_run_outputs(output_directories: dict[str, Any], minknow_run_id: st
                     if kind is None:
                         continue
                     try:
-                        file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
-                        try:
-                            if not os.path.isfile(f"/proc/self/fd/{file_fd}"):
-                                continue
-                        finally:
-                            os.close(file_fd)
+                        f_st = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                     except OSError:
                         continue
-                    candidate = str(Path(directory) / name)
-                    relative_parts = Path(candidate).relative_to(root).parts[:-1]
-                    run_like_parts = [
-                        part for part in relative_parts
-                        if len(part) >= 20 or _MINKNOW_RUN_FOLDER_RE.fullmatch(part)
-                    ]
-                    if run_like_parts and not any(
-                        _run_folder_matches(part, minknow_run_id) for part in relative_parts
-                    ):
+                    if not stat.S_ISREG(f_st.st_mode):
                         continue
+                    if not matched_ancestor:
+                        run_like_parts = [part for part in rel_parts if _MINKNOW_RUN_FOLDER_RE.fullmatch(part)]
+                        if run_like_parts:
+                            continue
+                    candidate = str(Path(directory) / name)
                     result[kind].append(candidate)
                     discovered += 1
         except OSError:
@@ -3757,42 +4671,68 @@ def discover_status(
     *,
     config: MinknowHostConfig | None = None,
     manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+    include_history: bool = True,
 ) -> dict[str, Any]:
     config = config or MinknowHostConfig.from_env()
-    use_hw_cache = manager_factory is None
+    use_cache = manager_factory is None
     manager_factory = manager_factory or build_manager
     minknow = {"host": config.host, "manager_port": config.port}
     try:
         manager = manager_factory(config)
-        positions: Iterable[Any] = manager.flow_cell_positions()
+        positions_list = list(manager.flow_cell_positions())
         cache_key = (config.host, config.port)
         hw_by_pos: dict[str, dict[str, Any]] | None = None
-        if use_hw_cache:
-            now_mono = time.monotonic()
-            with _HARDWARE_CHECK_CACHE_LOCK:
-                cached = _HARDWARE_CHECK_CACHE.get(cache_key)
-                if cached is not None and (now_mono - cached[0]) < _HARDWARE_CHECK_CACHE_TTL_SECONDS:
-                    hw_by_pos = dict(cached[1])
-        if hw_by_pos is None:
-            hw_by_pos = _latest_hardware_checks_by_position(manager)
-            if use_hw_cache:
+        if include_history:
+            if use_cache:
+                now_mono = time.monotonic()
                 with _HARDWARE_CHECK_CACHE_LOCK:
-                    _HARDWARE_CHECK_CACHE[cache_key] = (time.monotonic(), dict(hw_by_pos))
-        live_devices = [
-            normalize_position(
-                position,
-                last_hardware_check=hw_by_pos.get(_string_or_none(_safe_get(position, "name")) or ""),
+                    cached = _HARDWARE_CHECK_CACHE.get(cache_key)
+                    if cached is not None and (now_mono - cached[0]) < _HARDWARE_CHECK_CACHE_TTL_SECONDS:
+                        hw_by_pos = dict(cached[1])
+            if hw_by_pos is None:
+                hw_by_pos = _latest_hardware_checks_by_position(manager)
+                if use_cache:
+                    with _HARDWARE_CHECK_CACHE_LOCK:
+                        _HARDWARE_CHECK_CACHE[cache_key] = (time.monotonic(), dict(hw_by_pos))
+        else:
+            hw_by_pos = {}
+
+        def _norm_one(pos: Any) -> dict[str, Any]:
+            return normalize_position(
+                pos,
+                last_hardware_check=hw_by_pos.get(_string_or_none(_safe_get(pos, "name")) or ""),
+                include_history=include_history,
+                use_cache=use_cache,
             )
-            for position in positions
-        ]
+
+        if len(positions_list) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(positions_list))) as pool:
+                live_devices = list(pool.map(_norm_one, positions_list))
+        else:
+            live_devices = [_norm_one(pos) for pos in positions_list]
         live_devices.sort(key=_device_sort_key)
         first_output_dirs = next(
             (device.get("output_directories") for device in live_devices if device.get("output_directories")),
             {},
         )
-        host_info = _collect_host_info(manager)
-        disk_space = _collect_disk_space(manager)
-        return {
+        host_info: dict[str, Any] | None = None
+        if use_cache:
+            now_mono = time.monotonic()
+            with _POLL_CACHE_LOCK:
+                cached_hi = _HOST_INFO_CACHE.get(cache_key)
+                if cached_hi is not None and (now_mono - cached_hi[0]) < _HOST_INFO_CACHE_TTL_SECONDS:
+                    host_info = dict(cached_hi[1]) if cached_hi[1] is not None else None
+        status_warnings: list[str] = []
+        if host_info is None:
+            host_info = _collect_host_info(manager, warnings=status_warnings)
+            if use_cache:
+                with _POLL_CACHE_LOCK:
+                    _HOST_INFO_CACHE[cache_key] = (
+                        time.monotonic(),
+                        dict(host_info) if host_info is not None else None,
+                    )
+        disk_space = _collect_disk_space(manager, warnings=status_warnings)
+        status_out: dict[str, Any] = {
             "implementation_status": MINKNOW_STATUS_CONFIGURED,
             "minknow": {**minknow, "output_directories": first_output_dirs},
             "host_info": host_info,
@@ -3801,6 +4741,9 @@ def discover_status(
             "fake_or_demo_devices": False,
             "message": "MinKNOW API reachable from BMS host-agent; live_devices reflects manager.flow_cell_positions().",
         }
+        if status_warnings:
+            status_out["warnings"] = status_warnings
+        return status_out
     except ModuleNotFoundError as exc:
         if exc.name and exc.name.startswith("minknow_api"):
             return {
@@ -3873,13 +4816,29 @@ def _protocol_state_to_status(raw: str) -> str:
     return _LEGACY_STATES.get(state, "unknown")
 
 
+def _call_discover_status(
+    *,
+    manager_factory: Callable[[MinknowHostConfig], Any] | None = None,
+    include_history: bool = False,
+) -> dict[str, Any]:
+    """Invoke discover_status with include_history, falling back if monkeypatched in tests."""
+    if manager_factory is not None:
+        try:
+            return discover_status(manager_factory=manager_factory, include_history=include_history)
+        except TypeError:
+            return discover_status(manager_factory=manager_factory)
+    try:
+        return discover_status(include_history=include_history)
+    except TypeError:
+        return discover_status()
+
+
 def _protocol_status_from_info(info: Any) -> str:
     raw_state = _safe_get(info, "state")
     state_label = _enum_name(info, "state", raw_state) or _string_or_none(raw_state) or ""
     status = _protocol_state_to_status(state_label)
     if status == "active":
-        raw_phase = _safe_get(info, "phase")
-        phase_label = (_enum_name(info, "phase", raw_phase) or _string_or_none(raw_phase) or "").strip().lower()
+        phase_label = (_extract_protocol_phase(info) or "").strip().lower()
         if phase_label in _PAUSED_PHASES:
             return "paused"
     return status
@@ -3927,16 +4886,16 @@ def _run_info(position_name: str, minknow_run_id: str) -> dict[str, Any] | None:
     try:
         _manager, connection = _connect_position(position_name)
         info = connection.protocol.get_run_info(run_id=minknow_run_id)
-    except Exception:  # noqa: BLE001 - unknown run ids and offline positions both raise
+    except Exception as exc:  # noqa: BLE001 - unknown run ids and offline positions both raise
+        telemetry.log_rpc_error("protocol.get_run_info", exc)
         return None
     if _string_or_none(_safe_get(info, "run_id")) != minknow_run_id:
         return None
     raw_state = _safe_get(info, "state")
-    raw_phase = _safe_get(info, "phase")
     acquisitions = [str(item) for item in (_safe_get(info, "acquisition_run_ids", []) or [])]
     return {
         "state": _enum_name(info, "state", raw_state) or _string_or_none(raw_state) or "",
-        "phase": _enum_name(info, "phase", raw_phase) or _string_or_none(raw_phase) or "",
+        "phase": _extract_protocol_phase(info) or "",
         "status": _protocol_status_from_info(info),
         "output_path": _string_or_none(_safe_get(info, "output_path")),
         "acquisition_id": acquisitions[-1] if acquisitions else None,
@@ -4091,7 +5050,7 @@ def _read_lengths(connection: Any, acquisition_id: str, statistics: Any) -> dict
     if not data:
         return None
     ranges = list(_safe_get(messages[0], "bucket_ranges", []) or [])
-    values = [int(value) for value in _safe_get(data[0], "bucket_values", []) or []][:len(ranges)]
+    chosen_data, values = telemetry.select_histogram_series(data, len(ranges))
     total = sum(values)
     if total <= 0:
         return None
@@ -4114,17 +5073,21 @@ def _read_lengths(connection: Any, acquisition_id: str, statistics: Any) -> dict
         if rejected is not None:
             bucket["rejected"] = sum(rejected[start:end])
         buckets.append(bucket)
-    return {"n50": float(_safe_get(data[0], "n50", 0) or 0), "buckets": buckets}
+    return {"n50": float(_safe_get(chosen_data, "n50", 0) or 0), "buckets": buckets}
 
 
 def _acquisition_charts(connection: Any, latest: dict[str, Any], statistics: Any) -> dict[str, Any]:
     """Series for the run graphs. Each is read on its own, so one missing series leaves the others."""
     acquisition_id, step = latest["acquisition_id"], _chart_step(latest)
+    started = int(latest.get("started_at") or 0)
+    ended = int(latest.get("ended_at") or 0) or int(time.time())
+    acq_duration = max(0, ended - started) if started > 0 else None
 
     def attempt(read: Any, default: Any) -> Any:
         try:
             return read()
-        except Exception:  # noqa: BLE001 - a series MinKNOW cannot give yet shows as empty
+        except Exception as exc:  # noqa: BLE001 - a series MinKNOW cannot give yet shows as empty
+            telemetry.log_rpc_error("statistics.chart_series", exc)
             return default
 
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -4135,7 +5098,7 @@ def _acquisition_charts(connection: Any, latest: dict[str, Any], statistics: Any
         q_accuracy = pool.submit(attempt, lambda: telemetry.read_q_accuracy_histogram(connection, acquisition_id, statistics), None)
         q_box = pool.submit(attempt, lambda: telemetry.read_basecall_boxplots(connection, acquisition_id, statistics, kind="qscore"), [])
         speed_box = pool.submit(attempt, lambda: telemetry.read_basecall_boxplots(connection, acquisition_id, statistics, kind="speed"), [])
-        temps = pool.submit(attempt, lambda: telemetry.read_temperature_series(connection, acquisition_id, statistics, step), [])
+        temps = pool.submit(attempt, lambda: telemetry.read_temperature_series(connection, acquisition_id, statistics, step, duration_seconds=acq_duration), [])
         bias = pool.submit(attempt, lambda: telemetry.read_bias_voltages(connection, acquisition_id, statistics), [])
         return {
             "pore_activity": activity.result(),
@@ -4214,7 +5177,8 @@ def _rejected_lengths(connection: Any, acquisition_id: str, statistics: Any, ran
             bucket_value_type=statistics.ReadLengths,
             split=statistics.ReadLengthHistogramSplit(read_end_reason=True), _timeout=3.0)
         messages = _first_stream_messages(stream, limit=1)
-    except Exception:  # noqa: BLE001 - the plain histogram stays useful without the split
+    except Exception as exc:  # noqa: BLE001 - the plain histogram stays useful without the split
+        telemetry.log_rpc_error("statistics.rejected_read_lengths", exc)
         return None
     if not messages:
         return None
@@ -4246,7 +5210,7 @@ def run_live_stats(
     """Read-only live & completed telemetry for one run: totals, barcodes, charts, run-until, and optional pore map."""
     requested = str(minknow_run_id or "").strip()
     result: dict[str, Any] = {"minknow_run_id": requested, "available": False, "fake_or_demo_devices": False}
-    status = discover_status(manager_factory=manager_factory) if manager_factory is not None else discover_status()
+    status = _call_discover_status(manager_factory=manager_factory, include_history=False)
     if not requested or status.get("implementation_status") != MINKNOW_STATUS_CONFIGURED:
         return result
     statistics = _statistics_module()
@@ -4261,7 +5225,8 @@ def run_live_stats(
                 else _connect_position(position_name)
             )
             info = connection.protocol.get_run_info(run_id=requested)
-        except Exception:  # noqa: BLE001 - unknown run ids and offline positions both raise
+        except Exception as exc:  # noqa: BLE001 - unknown run ids and offline positions both raise
+            telemetry.log_rpc_error("protocol.get_run_info", exc)
             continue
         if _string_or_none(_safe_get(info, "run_id")) != requested:
             continue
@@ -4274,7 +5239,8 @@ def run_live_stats(
         for acquisition_id in acquisition_ids:
             try:
                 acquisition = connection.acquisition.get_acquisition_info(run_id=acquisition_id)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                telemetry.log_rpc_error("acquisition.get_acquisition_info", exc)
                 continue
             latest_acq_info = acquisition
             summary = _safe_get(acquisition, "yield_summary")
@@ -4299,7 +5265,8 @@ def run_live_stats(
                     seen["alias"] = seen["alias"] or item["alias"]
                     for field in _YIELD_FIELDS:
                         seen[field] += item[field]
-            except Exception:  # noqa: BLE001 - totals stay useful when the per-barcode stream is unavailable
+            except Exception as exc:  # noqa: BLE001 - totals stay useful when the per-barcode stream is unavailable
+                telemetry.log_rpc_error("statistics.stream_acquisition_output.barcodes", exc)
                 barcodes_available = False
 
         channels = None
@@ -4307,42 +5274,53 @@ def run_live_stats(
         run_until_state = None
         mux_scans: list[dict[str, Any]] = []
         alignment_summary: list[dict[str, Any]] = []
+        end_reason_breakdown: list[dict[str, Any]] = []
         writer_throughput = None
         read_length_n50 = None
         channel_map = None
+        live_warnings: list[str] = []
+        warn_lock = threading.Lock()
 
         if latest is not None:
             latest_id = latest["acquisition_id"]
 
-            def _safe_call(fn: Callable[[], Any], default: Any) -> Any:
+            def _safe_call(fn: Callable[[], Any], default: Any, op: str) -> Any:
                 try:
                     return fn()
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    local_warns: list[str] = []
+                    telemetry.log_rpc_error(op, exc, warnings=local_warns)
+                    if local_warns:
+                        with warn_lock:
+                            for w in local_warns:
+                                if w not in live_warnings:
+                                    live_warnings.append(w)
                     return default
 
-            with ThreadPoolExecutor(max_workers=7) as pool:
-                f_channels = pool.submit(_safe_call, lambda: _acquisition_channels(connection, latest_id, statistics), None)
-                f_charts = pool.submit(_safe_call, lambda: _acquisition_charts(connection, latest, statistics), {})
-                f_run_until = pool.submit(_safe_call, lambda: telemetry.read_run_until_state(connection, latest_id, latest_acq_info), None)
-                f_align = pool.submit(_safe_call, lambda: telemetry.read_alignment_summary(connection, latest_id, statistics), [])
-                f_writer = pool.submit(_safe_call, lambda: telemetry.read_writer_throughput(connection, latest_id, statistics, latest_acq_info), None)
-                f_n50 = pool.submit(_safe_call, lambda: telemetry.read_length_n50(connection, latest_id, statistics), None)
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                f_channels = pool.submit(_safe_call, lambda: _acquisition_channels(connection, latest_id, statistics), None, "live.channels")
+                f_charts = pool.submit(_safe_call, lambda: _acquisition_charts(connection, latest, statistics), {}, "live.charts")
+                f_run_until = pool.submit(_safe_call, lambda: telemetry.read_run_until_state(connection, latest_id, latest_acq_info), None, "live.run_until")
+                f_align = pool.submit(_safe_call, lambda: telemetry.read_alignment_summary(connection, latest_id, statistics), [], "live.alignment")
+                f_end_reasons = pool.submit(_safe_call, lambda: telemetry.read_end_reason_breakdown(connection, latest_id, statistics), [], "live.end_reasons")
+                f_writer = pool.submit(_safe_call, lambda: telemetry.read_writer_throughput(connection, latest_id, statistics, latest_acq_info), None, "live.writer_throughput")
+                f_n50 = pool.submit(_safe_call, lambda: telemetry.read_length_n50(connection, latest_id, statistics), None, "live.read_length_n50")
                 f_ch_map = (
-                    pool.submit(_safe_call, lambda: telemetry.read_channel_map(connection, latest.get("channel_count")), None)
+                    pool.submit(_safe_call, lambda: telemetry.read_channel_map(connection, latest.get("channel_count")), None, "live.channel_map")
                     if include_channels
                     else None
                 )
-                mux_scans = _safe_call(lambda: telemetry.read_mux_scans(latest_acq_info), [])
+                mux_scans = _safe_call(lambda: telemetry.read_mux_scans(latest_acq_info), [], "live.mux_scans")
                 channels = f_channels.result()
                 charts = f_charts.result()
                 run_until_state = f_run_until.result()
                 alignment_summary = f_align.result()
+                end_reason_breakdown = f_end_reasons.result()
                 writer_throughput = f_writer.result()
                 read_length_n50 = f_n50.result()
                 channel_map = f_ch_map.result() if f_ch_map is not None else None
 
-        raw_phase = _safe_get(info, "phase")
-        protocol_phase = _enum_name(info, "phase", raw_phase) or _string_or_none(raw_phase)
+        protocol_phase = _extract_protocol_phase(info)
         result.update({
             "available": latest is not None,
             "position": position_name,
@@ -4360,10 +5338,13 @@ def run_live_stats(
             "run_until": run_until_state,
             "mux_scans": mux_scans,
             "alignment_summary": alignment_summary,
+            "end_reason_breakdown": end_reason_breakdown,
             "writer_throughput": writer_throughput,
             "read_length_n50": read_length_n50,
             "channel_map": channel_map,
         })
+        if live_warnings:
+            result["warnings"] = live_warnings
         return result
     return result
 
@@ -4372,7 +5353,7 @@ def observe_run(minknow_run_id: str) -> dict[str, Any]:
     """Return a bounded status snapshot and discovered outputs for one bound run."""
     requested = str(minknow_run_id or "").strip()
     empty = {"fastq": [], "pod5": [], "bam": []}
-    status = discover_status()
+    status = _call_discover_status(include_history=False)
     if not requested or status.get("implementation_status") != MINKNOW_STATUS_CONFIGURED:
         return {
             "found": False,
@@ -4388,7 +5369,7 @@ def observe_run(minknow_run_id: str) -> dict[str, Any]:
         if info is not None:
             output_path = info["output_path"]
             output_files = (
-                _discover_run_outputs({"output": output_path}, requested)
+                _discover_run_outputs({"output": output_path}, requested, exact_run_root=True)
                 if output_path else _discover_run_outputs(device.get("output_directories") or {}, requested)
             )
             return {

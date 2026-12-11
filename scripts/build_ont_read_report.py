@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 REPORT_SCHEMA = "bms.ngs.read-report.v1"
-REPORT_VERSION = 2
+REPORT_VERSION = 3
 QSCORE_METHOD = "base_weighted_error_probability"
 POLY_A_BIN_NT = 10
 REFERENCE_LIST_LIMIT = 50
@@ -110,80 +110,45 @@ def _motif_context(code_name: str, canonical: str, strand: int, sequence: str, i
     return None
 
 
-def _implicit_modes_from_mm(tag: str) -> set[tuple[str, int, str]]:
-    implicit: set[tuple[str, int, str]] = set()
-    for entry in tag.split(";"):
-        head = entry.split(",", 1)[0]
-        if len(head) < 3:
-            continue
-        canonical = "T" if head[0].upper() == "U" else head[0].upper()
-        strand_char = head[1]
-        if strand_char not in ("+", "-"):
-            continue
-        strand = 1 if strand_char == "-" else 0
-        codes = head[2:]
-        mode = codes[-1] if codes and codes[-1] in ".?" else "."
-        codes = codes[:-1] if codes and codes[-1] in ".?" else codes
-        if mode != "." or not codes:
-            continue
-        for code in ([codes] if codes.isdigit() else list(codes)):
-            implicit.add((canonical, strand, code))
-    return implicit
+def _new_mod_bucket() -> dict[str, int]:
+    return {
+        "called_sites": 0,
+        "canonical_base_sites": 0,
+        "threshold_emitted_sites": 0,
+        "modified_sites": 0,
+        "reads": 0,
+        "implicit_reads": 0,
+        "explicit_reads": 0,
+    }
 
 
-def _tally_modifications(
-    mods: dict[tuple[str, int, str | int], list[tuple[int, int]]],
-    forward_sequence: str,
-    implicit: set[tuple[str, int, str]],
-    totals: dict[str, dict[str, int]],
-    motifs: dict[str, dict[str, int]],
-    *,
-    rna: bool,
-) -> None:
-    if not mods:
-        return
-    sequence = forward_sequence.upper()
-    for (canonical, _strand, code), calls in mods.items():
-        strand = int(_strand)
-        sign = "-" if strand == 1 else "+"
-        code_str = str(code)
-        name = (RNA_MOD_CODE_NAMES if rna else MOD_CODE_NAMES).get(code_str, code_str)
-        key = f"{canonical}{sign}{name}"
-        probability = {position: (quality + 0.5) / 256 for position, quality in calls}
-        if (canonical, strand, code_str) in implicit and sequence:
-            if canonical == "N":
-                sites = list(range(len(sequence)))
-            else:
-                sites = [index for index, base in enumerate(sequence) if base == canonical]
-        else:
-            sites = sorted(probability)
-        entry = totals[key]
-        entry["called_sites"] += len(sites)
-        entry["modified_sites"] += sum(1 for index in sites if probability.get(index, 0.0) >= MOD_PROBABILITY_THRESHOLD)
-        entry["reads"] += 1
-        if not sequence or rna:
-            continue
-        for index in sites:
-            motif = _motif_context(name, canonical, strand, sequence, index)
-            if motif is None:
-                continue
-            bucket = motifs[f"{key}@{motif}"]
-            bucket["called_sites"] += 1
-            bucket["modified_sites"] += int(probability.get(index, 0.0) >= MOD_PROBABILITY_THRESHOLD)
+def _new_motif_bucket() -> dict[str, int]:
+    return {
+        "called_sites": 0,
+        "canonical_base_sites": 0,
+        "threshold_emitted_sites": 0,
+        "modified_sites": 0,
+    }
 
 
 def _parse_mm_ml(
     forward_sequence: str,
     mm_tag: str,
-    ml_values: list[int] | None,
-) -> tuple[dict[tuple[str, int, str], list[tuple[int, int]]], set[tuple[str, int, str]]]:
+    ml_values: Sequence[int] | None,
+) -> tuple[dict[tuple[str, int, str], list[tuple[int, int]]], dict[tuple[str, int, str], str]]:
+    """Parse SAMtags 1.7 MM/Mm + ML/Ml in original forward-read orientation.
+
+    Retains every declared (canonical, strand, code) header including zero-delta
+    entries so unmethylated reads are never dropped from canonical denominators.
+    Per SAMtags 1.7, an absent ML tag implies modification probability 1.0 (255).
+    """
     seq = forward_sequence.upper()
-    implicit = _implicit_modes_from_mm(mm_tag)
-    if not seq or not mm_tag:
-        return {}, implicit
+    if not mm_tag:
+        return {}, {}
     pos_cache: dict[str, list[int]] = {}
     all_positions: list[int] | None = None
     mods: dict[tuple[str, int, str], list[tuple[int, int]]] = {}
+    header_modes: dict[tuple[str, int, str], str] = {}
     ml_idx = 0
     ml_len = len(ml_values) if ml_values is not None else 0
 
@@ -201,13 +166,21 @@ def _parse_mm_ml(
             continue
         strand = 1 if strand_char == "-" else 0
         codes_raw = head[2:]
+        mode = codes_raw[-1] if codes_raw and codes_raw[-1] in ".?" else "."
         if codes_raw and codes_raw[-1] in ".?":
             codes_raw = codes_raw[:-1]
         if not codes_raw:
             continue
         codes = [codes_raw] if codes_raw.isdigit() else list(codes_raw)
+        for code in codes:
+            key = (canonical, strand, code)
+            # Keep '.' if seen alongside '?' for the same tuple on one read.
+            if key not in header_modes or mode == ".":
+                header_modes[key] = mode
+            mods.setdefault(key, [])
+
         deltas = [int(token) for token in parts[1:] if token != ""]
-        if not deltas:
+        if not deltas or not seq:
             continue
 
         if canonical == "N":
@@ -230,11 +203,76 @@ def _parse_mm_ml(
             seq_pos = positions[cursor]
             cursor += 1
             for code in codes:
-                quality = ml_values[ml_idx] if (ml_values is not None and ml_idx < ml_len) else -1
+                if ml_values is None:
+                    quality = 255
+                elif ml_idx < ml_len:
+                    quality = int(ml_values[ml_idx])
+                else:
+                    quality = 0
                 ml_idx += 1
-                mods.setdefault((canonical, strand, code), []).append((seq_pos, quality))
+                mods[(canonical, strand, code)].append((seq_pos, quality))
 
-    return mods, implicit
+    return mods, header_modes
+
+
+def _tally_modifications(
+    mods: dict[tuple[str, int, str], list[tuple[int, int]]],
+    forward_sequence: str,
+    header_modes: dict[tuple[str, int, str], str],
+    totals: dict[str, dict[str, int]],
+    motifs: dict[str, dict[str, int]],
+    *,
+    rna: bool,
+) -> None:
+    if not header_modes:
+        return
+    sequence = forward_sequence.upper()
+    pos_cache: dict[str, list[int]] = {}
+    all_positions: list[int] | None = None
+    for (canonical, _strand, code), mode in header_modes.items():
+        strand = int(_strand)
+        sign = "-" if strand == 1 else "+"
+        code_str = str(code)
+        name = (RNA_MOD_CODE_NAMES if rna else MOD_CODE_NAMES).get(code_str, code_str)
+        display_canonical = "U" if (rna and canonical == "T") else canonical
+        key = f"{display_canonical}{sign}{name}"
+        calls = mods.get((canonical, strand, code_str), [])
+        probability = {position: (quality + 0.5) / 256.0 for position, quality in calls}
+        if sequence:
+            if canonical == "N":
+                if all_positions is None:
+                    all_positions = list(range(len(sequence)))
+                canonical_sites = all_positions
+            else:
+                canonical_sites = pos_cache.get(canonical)
+                if canonical_sites is None:
+                    canonical_sites = [index for index, base in enumerate(sequence) if base == canonical]
+                    pos_cache[canonical] = canonical_sites
+        else:
+            canonical_sites = sorted(probability)
+        entry = totals[key]
+        entry["canonical_base_sites"] += len(canonical_sites)
+        entry["threshold_emitted_sites"] += len(probability)
+        entry["called_sites"] += len(canonical_sites)
+        entry["modified_sites"] += sum(1 for prob in probability.values() if prob >= MOD_PROBABILITY_THRESHOLD)
+        entry["reads"] += 1
+        if mode == ".":
+            entry["implicit_reads"] += 1
+        else:
+            entry["explicit_reads"] += 1
+        if not sequence or rna:
+            continue
+        for index in canonical_sites:
+            motif = _motif_context(name, canonical, strand, sequence, index)
+            if motif is None:
+                continue
+            bucket = motifs[f"{key}@{motif}"]
+            bucket["canonical_base_sites"] += 1
+            bucket["called_sites"] += 1
+            if index in probability:
+                bucket["threshold_emitted_sites"] += 1
+                if probability[index] >= MOD_PROBABILITY_THRESHOLD:
+                    bucket["modified_sites"] += 1
 
 
 def _poly_a_summary(estimated_counts: Counter[int], tagged_reads: int, reads: int) -> dict[str, Any] | None:
@@ -284,7 +322,7 @@ def _poly_a_summary(estimated_counts: Counter[int], tagged_reads: int, reads: in
 def _assemble_report(
     *,
     bam_path: Path,
-    bam_sha256: str,
+    bam_sha256: str | None,
     artifact_kind: str,
     rna: bool,
     programs: list[dict[str, Any]],
@@ -366,17 +404,19 @@ def _assemble_report(
             "method": {
                 "source": "read MM/ML tags",
                 "population": "primary reads",
-                "denominator": "called bases of the modified base type",
+                "denominator": "canonical bases of the modified base type on MM-tagged reads (threshold_emitted_sites reported separately)",
                 "filter": "none",
             },
             "by_code": [
                 {"code": key, **value,
-                 "modified_fraction": round(value["modified_sites"] / value["called_sites"], 6) if value["called_sites"] else 0.0}
+                 "modified_fraction": round(value["modified_sites"] / value["called_sites"], 6) if value["called_sites"] else 0.0,
+                 "emitted_modified_fraction": round(value["modified_sites"] / value["threshold_emitted_sites"], 6) if value["threshold_emitted_sites"] else 0.0}
                 for key, value in sorted(modifications.items())
             ],
             "by_motif": [
                 {"code": key.split("@")[0], "motif": key.split("@")[1], **value,
-                 "modified_fraction": round(value["modified_sites"] / value["called_sites"], 6) if value["called_sites"] else 0.0}
+                 "modified_fraction": round(value["modified_sites"] / value["called_sites"], 6) if value["called_sites"] else 0.0,
+                 "emitted_modified_fraction": round(value["modified_sites"] / value["threshold_emitted_sites"], 6) if value["threshold_emitted_sites"] else 0.0}
                 for key, value in sorted(motif_calls.items())
             ],
         },
@@ -388,7 +428,7 @@ def _assemble_report(
 def _build_with_pysam(
     bam_path: Path,
     *,
-    bam_sha256: str,
+    bam_sha256: str | None,
     artifact_kind: str,
     molecule_type: str | None,
 ) -> dict[str, Any]:
@@ -407,8 +447,8 @@ def _build_with_pysam(
     longest_read_bp = 0
     mapped = unmapped = secondary = supplementary = 0
     contigs: Counter[str] = Counter()
-    modifications: dict[str, dict[str, int]] = defaultdict(lambda: {"called_sites": 0, "modified_sites": 0, "reads": 0})
-    motif_calls: dict[str, dict[str, int]] = defaultdict(lambda: {"called_sites": 0, "modified_sites": 0})
+    modifications: dict[str, dict[str, int]] = defaultdict(_new_mod_bucket)
+    motif_calls: dict[str, dict[str, int]] = defaultdict(_new_motif_bucket)
     move_tagged = 0
     poly_a_estimated: Counter[int] = Counter()
     poly_a_tagged = 0
@@ -433,9 +473,9 @@ def _build_with_pysam(
             read_q: float | None = None
             if read.has_tag("qs"):
                 candidate_q = float(read.get_tag("qs"))
-                if not math.isnan(candidate_q):
+                if math.isfinite(candidate_q):
                     read_q = candidate_q
-            elif read.query_qualities is not None and len(read.query_qualities):
+            if read_q is None and read.query_qualities is not None and len(read.query_qualities):
                 errors = sum(10.0 ** (-q / 10.0) for q in read.query_qualities) / len(read.query_qualities)
                 read_q = _qscore_from_error_probability(max(errors, 1e-12))
             if read_q is not None:
@@ -462,24 +502,20 @@ def _build_with_pysam(
                 pt_value = int(read.get_tag("pt"))
                 if pt_value >= 0:
                     poly_a_estimated[pt_value] += 1
-            try:
-                mods = read.modified_bases_forward or read.modified_bases
-            except (ValueError, KeyError):
-                mods = None
-            if mods:
-                mm_tag = ""
-                if read.has_tag("MM"):
-                    mm_tag = str(read.get_tag("MM"))
-                elif read.has_tag("Mm"):
-                    mm_tag = str(read.get_tag("Mm"))
-                _tally_modifications(
-                    mods,
-                    read.get_forward_sequence() or "",
-                    _implicit_modes_from_mm(mm_tag),
-                    modifications,
-                    motif_calls,
-                    rna=rna,
-                )
+            mm_tag = ""
+            if read.has_tag("MM"):
+                mm_tag = str(read.get_tag("MM"))
+            elif read.has_tag("Mm"):
+                mm_tag = str(read.get_tag("Mm"))
+            forward_seq = read.get_forward_sequence() or ""
+            if mm_tag and forward_seq:
+                ml_values: Sequence[int] | None = None
+                if read.has_tag("ML"):
+                    ml_values = read.get_tag("ML")
+                elif read.has_tag("Ml"):
+                    ml_values = read.get_tag("Ml")
+                mods, header_modes = _parse_mm_ml(forward_seq, mm_tag, ml_values)
+                _tally_modifications(mods, forward_seq, header_modes, modifications, motif_calls, rna=rna)
 
     programs = [
         {"id": item.get("ID"), "program": item.get("PN"), "version": item.get("VN"),
@@ -571,7 +607,7 @@ def _parse_sam_header(header_text: str) -> tuple[list[dict[str, Any]], list[dict
 def _build_with_samtools(
     bam_path: Path,
     *,
-    bam_sha256: str,
+    bam_sha256: str | None,
     artifact_kind: str,
     molecule_type: str | None,
     samtools_cmd: Sequence[str],
@@ -607,8 +643,8 @@ def _build_with_samtools(
     longest_read_bp = 0
     mapped = unmapped = secondary = supplementary = 0
     contigs: Counter[str] = Counter()
-    modifications: dict[str, dict[str, int]] = defaultdict(lambda: {"called_sites": 0, "modified_sites": 0, "reads": 0})
-    motif_calls: dict[str, dict[str, int]] = defaultdict(lambda: {"called_sites": 0, "modified_sites": 0})
+    modifications: dict[str, dict[str, int]] = defaultdict(_new_mod_bucket)
+    motif_calls: dict[str, dict[str, int]] = defaultdict(_new_motif_bucket)
     move_tagged = 0
     poly_a_estimated: Counter[int] = Counter()
     poly_a_tagged = 0
@@ -661,7 +697,7 @@ def _build_with_samtools(
                 prefix = tag[:5]
                 if prefix == "qs:f:" or prefix == "qs:i:":
                     candidate_q = float(tag[5:])
-                    if not math.isnan(candidate_q):
+                    if math.isfinite(candidate_q):
                         qs_val = candidate_q
                 elif prefix == "mv:B:":
                     has_mv = True
@@ -711,8 +747,8 @@ def _build_with_samtools(
             if mm_tag and seq != "*":
                 forward_seq = seq.translate(_COMPLEMENT)[::-1] if (flag & 0x10) else seq
                 ml_values = ml_upper if ml_upper is not None else ml_lower
-                mods, implicit = _parse_mm_ml(forward_seq, mm_tag, ml_values)
-                _tally_modifications(mods, forward_seq, implicit, modifications, motif_calls, rna=rna)
+                mods, header_modes = _parse_mm_ml(forward_seq, mm_tag, ml_values)
+                _tally_modifications(mods, forward_seq, header_modes, modifications, motif_calls, rna=rna)
     except BaseException:
         proc.kill()
         proc.wait()
@@ -763,15 +799,19 @@ def build_report_from_bam(
     molecule_type: str | None = None,
     samtools_cmd: Sequence[str] = ("samtools",),
     backend: str = "auto",
+    compute_sha256_if_missing: bool = True,
 ) -> dict[str, Any]:
     if not bam_path.is_file():
         raise FileNotFoundError(f"BAM file not found: {bam_path}")
+    normalized_sha: str | None
     if bam_sha256:
         normalized_sha = bam_sha256.strip().lower()
         if not _SHA256_RE.fullmatch(normalized_sha):
             raise ValueError("bam_sha256 must be 64 lowercase hexadecimal characters")
-    else:
+    elif compute_sha256_if_missing:
         normalized_sha = _sha256_file(bam_path)
+    else:
+        normalized_sha = None
     normalized_molecule = (molecule_type or "").strip().lower() or None
 
     use_pysam = False

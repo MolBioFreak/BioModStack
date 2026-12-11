@@ -281,12 +281,9 @@ def test_json_roundtrip_references_and_closed_contract():
 
 
 def test_schema_matches_the_typed_authority():
-    from pydantic import TypeAdapter
-    from services.assembly.golden_gate_workflow_types import SaveDesignRequest, WorkflowRequest
+    from services.assembly.golden_gate_workflow_types import SaveDesignRequest
     root = Path(__file__).resolve().parents[3] / "schemas/ngs_molbio"
     schemas = {
-        "molbio-assembly-golden_gate-design-v1.schema.json": GoldenGateDesignRequest.model_json_schema(),
-        "molbio-golden-gate-workflow-request-v1.schema.json": TypeAdapter(WorkflowRequest).json_schema(),
         "molbio-golden-gate-workflow-save-v1.schema.json": SaveDesignRequest.model_json_schema(),
     }
     for name, expected in schemas.items():

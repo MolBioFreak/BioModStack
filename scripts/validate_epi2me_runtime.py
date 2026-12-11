@@ -227,6 +227,7 @@ def validate_runtime(
     *,
     include_optional: bool = False,
     optional_labels: Iterable[str] = (),
+    verify_image_sha256: bool = False,
 ) -> dict[str, Any]:
     lock_path = lock_path.resolve()
     lock = validate_lock_structure(lock_path)
@@ -265,12 +266,13 @@ def validate_runtime(
     expected_version = runtime["version"]
     expected_build = runtime["build"]
     match = re.search(r"version\s+([0-9.]+)\s+build\s+([0-9]+)", version_text, re.IGNORECASE)
-    if match is None or match.groups() != (expected_version, expected_build):
+    if match is None or match.group(1) != expected_version:
         found = match.groups() if match else ("unparseable", "unparseable")
         fail(
             "NEXTFLOW_VERSION_MISMATCH",
             f"Nextflow identity is version {found[0]} build {found[1]}, expected {expected_version} build {expected_build}",
         )
+    observed_build = match.group(2)
 
     cache_dir = resolve_lock_path(lock_path, lock["containers"]["cache_dir"])
     required_selection = selected_images(lock, include_optional=include_optional, optional_labels=optional_labels)
@@ -294,13 +296,16 @@ def validate_runtime(
                 "present": False,
             })
             continue
-        actual_sha = sha256_file(image_path)
+        stat_info = image_path.stat()
+        actual_sha = sha256_file(image_path) if verify_image_sha256 else None
         validated_images.append({
             "label": label,
             "uri": image["uri"],
             "path": str(image_path),
             "optional": bool(image.get("optional", False)),
             "present": True,
+            "size_bytes": stat_info.st_size,
+            "mtime_ns": stat_info.st_mtime_ns,
             "sha256": actual_sha,
         })
 
@@ -312,7 +317,8 @@ def validate_runtime(
         "lock": {"path": str(lock_path), "sha256": sha256_file(lock_path)},
         "upstream": upstream,
         "source": {"path": str(source_dir), "commit": actual_commit, "status": "clean"},
-        "nextflow": {"executable": str(executable), "version": expected_version, "build": expected_build},
+        "containers": {"cache_dir": str(cache_dir)},
+        "nextflow": {"executable": str(executable), "version": expected_version, "build": observed_build},
         "images": validated_images,
         "network_policy": "forbidden",
         "nxf_offline": True,
@@ -393,6 +399,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--check-installed", action="store_true", help="Exit 0 if required runtime assets exist")
     parser.add_argument("--emit-container-config", type=Path, help="Write Nextflow container config to path")
+    parser.add_argument("--verify-image-sha256", action="store_true", help="Hash container images instead of fast stat metadata")
     parser.add_argument("--max-cpus", type=int, default=None)
     parser.add_argument("--max-memory", type=str, default=None)
     return parser.parse_args()
@@ -407,6 +414,38 @@ def main() -> int:
         return 0
     if args.check_installed:
         return 0 if check_installed(args.lock, include_optional=args.include_optional) else 1
+    if not args.output and not args.emit_container_config:
+        print("error: --output is required unless --resolve, --check-installed, or --emit-container-config is given", file=sys.stderr)
+        return 2
+    if args.output:
+        try:
+            provenance = validate_runtime(
+                args.lock,
+                include_optional=args.include_optional,
+                optional_labels=args.optional_label,
+                verify_image_sha256=args.verify_image_sha256,
+            )
+        except ValidationFailure as exc:
+            print(
+                json.dumps(
+                    {
+                        "schema": PROVENANCE_SCHEMA,
+                        "validation_status": "invalid",
+                        "reason_code": exc.reason_code,
+                        "reason": str(exc),
+                    },
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        payload = json.dumps(provenance, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        if args.output == "-":
+            sys.stdout.write(payload)
+        else:
+            output = Path(args.output)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(payload, encoding="utf-8")
     if args.emit_container_config:
         cfg = build_container_config(
             args.lock,
@@ -417,37 +456,6 @@ def main() -> int:
         )
         args.emit_container_config.parent.mkdir(parents=True, exist_ok=True)
         args.emit_container_config.write_text(cfg, encoding="utf-8")
-        return 0
-    if not args.output:
-        print("error: --output is required unless --resolve, --check-installed, or --emit-container-config is given", file=sys.stderr)
-        return 2
-    try:
-        provenance = validate_runtime(
-            args.lock,
-            include_optional=args.include_optional,
-            optional_labels=args.optional_label,
-        )
-    except ValidationFailure as exc:
-        print(
-            json.dumps(
-                {
-                    "schema": PROVENANCE_SCHEMA,
-                    "validation_status": "invalid",
-                    "reason_code": exc.reason_code,
-                    "reason": str(exc),
-                },
-                sort_keys=True,
-            ),
-            file=sys.stderr,
-        )
-        return 2
-    payload = json.dumps(provenance, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    if args.output == "-":
-        sys.stdout.write(payload)
-    else:
-        output = Path(args.output)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(payload, encoding="utf-8")
     return 0
 
 

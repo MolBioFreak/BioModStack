@@ -612,3 +612,156 @@ def test_variant_projection_freezes_kind_specific_affected_intervals(
     assert projected["affected_interval_kind"] == interval_kind
     assert projected["affected_start_1based"] == affected_start
     assert projected["affected_end_1based"] == affected_end
+
+
+# --- F-06 circular homopolymer, F-33 stat-keyed single-pass cache, F-38 streaming, Contract A ---
+
+
+def test_f06_circular_homopolymer_wraps_across_origin_and_reconciles_n_count(tmp_path: Path) -> None:
+    from services import ont_ngs_results as service
+
+    # 3 As at end + 3 As at start = 6-bp circular homopolymer A6 across origin!
+    seq = "AAAGTCGTCAAA"
+    assert "homopolymer_A6" in service._site_contexts(seq, 0, circular=True)
+    assert "homopolymer_A6" in service._site_contexts(seq, len(seq) - 1, circular=True)
+    assert "homopolymer_A6" not in service._site_contexts(seq, 0, circular=False)
+
+    # All-A circle must terminate cleanly at run == len(seq)
+    assert "homopolymer_A6" in service._site_contexts("AAAAAA", 0, circular=True)
+
+    # n_count reconciled into mismatch_fraction without exceeding 1.0
+    tsv = tmp_path / "per_base_support.tsv"
+    tsv.write_text(
+        "position_1based\treference_base\tconsensus_base\tdepth\tmajor_allele_fraction\t"
+        "a_count\tc_count\tg_count\tt_count\tn_count\tdeletion_count\tinsertion_count\t"
+        "forward_depth\treverse_depth\n"
+        "1\tA\tA\t10\t0.7\t7\t0\t0\t0\t2\t1\t0\t5\t5\n",
+        encoding="utf-8",
+    )
+    review = service._load_site_review(tsv, circular=True)
+    (site,) = review["sites"]
+    assert site["mismatch_fraction"] == 0.2
+    assert site["deletion_fraction"] == 0.1
+
+
+def test_f33_single_pass_coverage_and_read_lengths_use_stat_cache(tmp_path: Path) -> None:
+    from services import ont_ngs_results as service
+
+    cov_path = tmp_path / "fastq_coverage.tsv"
+    cov_path.write_text(
+        "reference\tposition\tdepth\np1\t1\t10\np1\t2\t4\np1\t3\t12\n",
+        encoding="utf-8",
+    )
+    first = service._load_coverage(cov_path)
+    second = service._load_coverage(cov_path)
+    assert first == second
+    assert first["minimum_depth"] == 4 and first["minimum_depth_position_1based"] == 2
+
+    rl_path = tmp_path / "read_lengths.tsv"
+    rl_path.write_text("read_id\tlength_bp\nr1\t500\nr2\t3000\nr3\t6000\n", encoding="utf-8")
+    h1 = service._load_read_length_histogram(rl_path)
+    h2 = service._load_read_length_histogram(rl_path)
+    assert h1 == h2
+    assert h1["source_row_count"] == 3
+    assert sum(b["read_count"] for b in h1["bins"]) == 3
+
+
+def test_contract_a_methylation_summary_preserves_all_codes_and_circular_origin_motifs(tmp_path: Path) -> None:
+    from services import ont_ngs_results as service
+
+    # Circular 12-bp reference with origin-spanning Dam GATC (pos 11,12,1,2 -> GA|TC)
+    # and interior Dcm CCWGG (pos 4..8 -> CCAGG).
+    # 1-based: 1=T 2=C 3=T 4=C 5=C 6=A 7=G 8=G 9=T 10=T 11=G 12=A
+    ref_seq = "TCTCCAGGTTGA"
+    (tmp_path / "align").mkdir()
+    (tmp_path / "align" / "reference.fasta").write_text(f">pTest\n{ref_seq}\n", encoding="utf-8")
+    (tmp_path / "methylation").mkdir()
+    bed_lines = [
+        # Dam 6mA on origin-spanning GATC: + strand A is pos 12 (0-based 11), - strand A is pos 1 (0-based 0)
+        "pTest\t11\t12\ta\t100\t+\t11\t12\t255,0,0\t100\t92.0\t92\t8\t0\t0\t0\t0\t0",
+        "pTest\t0\t1\ta\t100\t-\t0\t1\t255,0,0\t100\t88.0\t88\t12\t0\t0\t0\t0\t0",
+        # Dcm 5mC at pos 5 (+, 0-based 4) and 5hmC / 4mC / pseU / inosine / 2OmeA (ALL codes preserved!)
+        "pTest\t4\t5\tm\t50\t+\t4\t5\t255,0,0\t50\t80.0\t40\t10\t0\t0\t0\t0\t0",
+        "pTest\t4\t5\th\t50\t+\t4\t5\t255,0,0\t50\t10.0\t5\t45\t0\t0\t0\t0\t0",
+        "pTest\t3\t4\t21839\t40\t+\t3\t4\t255,0,0\t40\t50.0\t20\t20\t0\t0\t0\t0\t0",
+        "pTest\t8\t9\t17802\t30\t+\t8\t9\t255,0,0\t30\t60.0\t18\t12\t0\t0\t0\t0\t0",
+        "pTest\t5\t6\t17596\t20\t+\t5\t6\t255,0,0\t20\t25.0\t5\t15\t0\t0\t0\t0\t0",
+        "pTest\t5\t6\t69426\t20\t-\t5\t6\t255,0,0\t20\t40.0\t8\t12\t0\t0\t0\t0\t0",
+    ]
+    (tmp_path / "methylation" / "methylation.bed").write_text("\n".join(bed_lines) + "\n", encoding="utf-8")
+
+    summary = service.build_methylation_summary(tmp_path, reference_topology="circular")
+    assert summary["source_mode"] == "modkit_pileup"
+    assert summary["reference_topology"] == "circular"
+    by_code = {c["code"]: c for c in summary["codes"]}
+    assert set(by_code) == {"a", "m", "h", "21839", "17802", "17596", "69426"}
+    assert by_code["a"]["strands"] == {"plus": 92.0, "minus": 88.0}
+    assert by_code["21839"]["label"] == "4mC"
+    assert by_code["17802"]["label"] == "pseU"
+    by_motif = {m["motif"]: m for m in summary["motifs"]}
+    assert by_motif["GATC"]["origin_spanning_sites"] == 1
+    assert by_motif["GATC"]["covered_sites"] == 1
+    assert by_motif["GATC"]["mean_percent_modified"] == 90.0
+    assert by_motif["CCWGG"]["site_count"] == 1
+    assert by_motif["CCWGG"]["covered_sites"] == 1
+
+    # Linear mode must NOT count origin-spanning GATC
+    linear = service.build_methylation_summary(tmp_path, reference_topology="linear")
+    linear_motifs = {m["motif"]: m for m in linear["motifs"]}
+    assert linear_motifs["GATC"]["origin_spanning_sites"] == 0
+    assert linear_motifs["GATC"]["site_count"] == 0
+
+    # Fallback to read_report.json when methylation.bed is absent
+    rr_root = tmp_path / "rr_only"
+    (rr_root / "align").mkdir(parents=True)
+    (rr_root / "align" / "read_report.json").write_text(
+        json.dumps({
+            "modifications": {
+                "by_code": [
+                    {"code": "C+5hmC", "called_sites": 100, "modified_sites": 15, "modified_fraction": 0.15},
+                    {"code": "U+pseU", "called_sites": 50, "modified_sites": 10, "modified_fraction": 0.20},
+                ],
+                "motifs": [],
+            }
+        }),
+        encoding="utf-8",
+    )
+    rr_summary = service.build_methylation_summary(rr_root, reference_topology="linear")
+    assert rr_summary["source_mode"] == "read_report"
+    assert {c["code"] for c in rr_summary["codes"]} == {"h", "17802"}
+
+
+def test_contract_a_multimer_summary_separates_sub_monomer_and_bounds_split_fraction(tmp_path: Path) -> None:
+    from services import ont_ngs_results as service
+
+    # Construct histogram with sub-monomer (500 bp), monomer (4000 bp), dimer (8000 bp), multimer (12000 bp) for 4000-bp plasmid
+    histogram = {
+        "bins": [
+            {"start_bp": 0, "end_bp_exclusive": 1000, "read_count": 12},
+            {"start_bp": 3500, "end_bp_exclusive": 4500, "read_count": 80},
+            {"start_bp": 7500, "end_bp_exclusive": 8500, "read_count": 15},
+            {"start_bp": 11500, "end_bp_exclusive": 12500, "read_count": 3},
+        ]
+    }
+    (tmp_path / "multimer_qc").mkdir()
+    # Deliberately test clamping even if raw non_boundary > aligned_dimer_reads from legacy TSV
+    (tmp_path / "multimer_qc" / "dimer_breakpoint_call.tsv").write_text(
+        "aligned_dimer_reads\tnon_boundary_split_reads\n20\t25\n",
+        encoding="utf-8",
+    )
+    ms = service.build_multimer_summary(tmp_path, histogram=histogram, reference_length_bp=4000)
+    assert ms["source_mode"] == "dimer_qc"
+    assert ms["reference_length_bp"] == 4000
+    assert ms["total_reads"] == 110
+    assert [b["category"] for b in ms["bins"]] == [
+        "sub_monomer", "monomer_band", "dimer_band", "multimer_band"
+    ]
+    assert ms["dimer_split_fraction"] is not None
+    assert 0.0 <= ms["dimer_split_fraction"] <= 1.0
+
+    # Verify Contract A validates cleanly against the closed JSON schema
+    fixture_path = Path(__file__).parent / "fixtures/ont_fastq_qc_result_retry3_v1.json"
+    payload = json.loads(fixture_path.read_text(encoding="utf-8"))
+    payload["methylation_summary"] = service.build_methylation_summary(tmp_path, reference_topology="circular")
+    payload["multimer_summary"] = ms
+    service.validate_ont_fastq_qc_result_contract(payload)

@@ -157,7 +157,7 @@ class TestEpi2meWave23LocksAndRecipes:
         recipes = biomodstack_tools.load_recipes(REPO_ROOT)
         assert recipe_id in recipes
         recipe = recipes[recipe_id]
-        assert recipe["schema"] == "bms.tool-recipe.v1"
+        assert recipe["schema"] == "bms.tool-recipe.v2"
         assert recipe["modules"] == ["ont"]
         assert "weights" not in recipe  # never pre-download multi-GB DBs
         script_cfg = recipe["images"][0]["script"]

@@ -32,8 +32,6 @@ export interface OntRunIntentPayload {
         min_read_length?: number;
         min_bases?: number;
         max_bases?: number;
-        enable_read_splitting?: boolean;
-        min_score_read_splitting?: number;
         estimate_poly_a?: boolean;
     };
     barcoding?: {
@@ -44,13 +42,17 @@ export interface OntRunIntentPayload {
         ignore_unspecified_barcodes?: boolean;
     };
     alignment?: {
-        reference_path: string;
+        reference_path?: string;
+        reference_molbio_sequence_id?: string;
+        reference_molbio_revision_id?: string;
         bed_path?: string;
         filter_unaligned?: boolean;
     };
     adaptive_sampling?: {
         mode: 'enrich' | 'deplete' | 'barcode_balance';
         reference_path?: string;
+        reference_molbio_sequence_id?: string;
+        reference_molbio_revision_id?: string;
         bed_path?: string;
         first_channel?: number;
         last_channel?: number;
@@ -89,6 +91,28 @@ export interface OntRunIntentPayload {
         bulk_file_content?: string[];
         output_subdirectory?: string;
     };
+    auto_handoff?: OntRunAutoHandoffConfig;
+}
+
+export interface OntRunAutoHandoffConfig {
+    enabled: boolean;
+    mode: 'plasmid_qc' | 'barcode_basecall';
+    workflow_preset?: string;
+    reference_molbio_sequence_id?: string;
+    reference_molbio_revision_id?: string;
+    barcode?: string;
+}
+
+export interface OntRunAutoHandoffState {
+    enabled: boolean;
+    mode: 'plasmid_qc' | 'barcode_basecall' | string;
+    workflow_preset?: string | null;
+    reference_molbio_sequence_id?: string | null;
+    reference_molbio_revision_id?: string | null;
+    barcode?: string | null;
+    status: 'armed' | 'ready' | 'failed' | 'disabled' | string;
+    handoff_summary?: Record<string, unknown> | null;
+    error?: string | null;
 }
 
 export interface OntMk1dReconnectResponse {
@@ -204,12 +228,24 @@ export interface OntReferenceValidationResponse {
         valid: boolean;
         error: string | null;
     } | null;
+    molbio_reference?: {
+        sequence_id: string;
+        revision_id: string | null;
+        name: string;
+        length: number;
+        sha256: string;
+    };
 }
 
 export interface OntBarcodeBasecallHandoff {
     run_id: string;
     pod5_dir: string;
+    pod5_pass_dir?: string | null;
+    pod5_skip_dir?: string | null;
+    pod5_fail_dir?: string | null;
+    pod5_root?: string | null;
     barcode_kit: string | null;
+    barcode_kits?: string[];
     barcode_samples: Array<{ barcode: string; alias: string }>;
     sample_sheet: string | null;
 }
@@ -274,6 +310,8 @@ export interface OntRunLiveReadLengths {
 
 export interface OntRunLiveHistogram {
     buckets: Array<{ start: number; end: number; value: number }>;
+    modal_q_score?: number | null;
+    modal_q_accuracy?: number | null;
 }
 
 export interface OntRunLiveBoxplotPoint {
@@ -309,10 +347,26 @@ export interface OntRunLiveAlignmentEntry {
     pass_bases: number;
 }
 
+export interface OntRunEndReasonEntry {
+    code: number;
+    key: string;
+    label: string;
+    category: string;
+    read_count: number;
+    pass_reads: number;
+    fail_reads: number;
+    pass_bases: number;
+    fail_bases: number;
+    estimated_bases: number;
+    fraction_of_reads: number;
+}
+
 export interface OntRunLiveWriterThroughput {
     bytes_written: number;
     reads_written: number;
-    files_written: number;
+    bytes_to_write_produced?: number;
+    bytes_to_write_failed?: number;
+    files_written?: number;
 }
 
 export interface OntRunLiveChannelCell {
@@ -348,6 +402,7 @@ export interface OntRunLive {
     run_until?: OntRunUntilState | null;
     mux_scans?: OntRunLiveMuxScan[];
     alignment_summary?: OntRunLiveAlignmentEntry[];
+    end_reason_breakdown?: OntRunEndReasonEntry[];
     writer_throughput?: OntRunLiveWriterThroughput | null;
     totals?: OntRunLiveYield;
     read_length_n50?: { estimated_n50?: number | null; basecalled_n50?: number | null } | null;
@@ -365,6 +420,7 @@ export interface OntRunLive {
         bias_voltages?: OntRunLiveBiasVoltagePoint[];
     };
     channel_map?: OntRunLiveChannelMap | null;
+    warnings?: string[];
 }
 
 /** Live reads, basecalled yield and per-barcode output MinKNOW reports for a run. Read-only. */
@@ -484,5 +540,91 @@ export interface OntRestartAdminServiceResponse {
     restarted?: boolean;
     accepted?: boolean;
     detail?: string;
+    fake_or_demo_devices?: false;
+}
+
+export interface OntSimulatedFlowCellPayload {
+    action: 'connect' | 'disconnect';
+    flow_cell_id?: string;
+    product_code?: string;
+    asic_id_str?: string;
+    adapter_id?: string;
+    use_count?: number;
+    flow_cell_partner?: string;
+}
+
+export interface OntSimulatedFlowCellResponse {
+    position: string;
+    action: string;
+    connected: boolean;
+    flow_cell: {
+        present: boolean;
+        flow_cell_id?: string | null;
+        product_code?: string | null;
+        asic_id_str?: string | null;
+        use_count?: number | null;
+    };
+    fake_or_demo_devices?: false;
+}
+
+export interface OntRunOutputDirectoryEntry {
+    name: string;
+    subpath: string;
+    directory_count: number;
+    file_count: number;
+}
+
+export interface OntRunOutputFileEntry {
+    name: string;
+    subpath: string;
+    kind: string;
+    bytes: number;
+    mtime_epoch: number | null;
+}
+
+export interface OntRunOutputFilesResponse {
+    run_id?: string | null;
+    position?: string | null;
+    available: boolean;
+    current_subpath: string;
+    parent_subpath: string | null;
+    directories: OntRunOutputDirectoryEntry[];
+    files: OntRunOutputFileEntry[];
+    total_entries: number;
+    truncated: boolean;
+    fake_or_demo_devices?: false;
+}
+
+export interface OntBasecallerIntrospectionResponse {
+    available: boolean;
+    api_port?: number | null;
+    guppy_port?: number | null;
+    basecaller_version?: string | null;
+    basecalling_availability?: string | null;
+    hardware?: { is_gpu: boolean; gpus: string[] } | null;
+    adaptive_sampling_recommended?: boolean | null;
+    configs_count: number;
+    server_state?: Record<string, unknown> | string | null;
+    client_states?: Array<Record<string, unknown> | string>;
+    active_runs: Array<{ id: string; state: string; progress?: number | null }>;
+    post_processing_protocols: Array<{ identifier: string; name: string }>;
+    fake_or_demo_devices?: false;
+}
+
+export interface OntAnalysisWorkflowsResponse {
+    available: boolean;
+    status_code?: number | null;
+    workflows: Array<{ id: string; name: string; version?: string | null; description?: string | null }>;
+    detail?: string | null;
+    fake_or_demo_devices?: false;
+}
+
+export interface OntPositionCalibrationResponse {
+    position: string;
+    has_calibration: boolean;
+    digitisation?: number | null;
+    channel_count?: number | null;
+    offset_summary?: { min: number; median: number; max: number } | null;
+    pa_range_summary?: { min: number; median: number; max: number } | null;
     fake_or_demo_devices?: false;
 }

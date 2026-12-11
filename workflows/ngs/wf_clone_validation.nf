@@ -11,7 +11,7 @@ nextflow.enable.dsl = 2
 
 include { DoradoPreflight; DoradoBasecall } from '../../modules/ngs/dorado_basecall.nf'
 include { DoradoAlign } from '../../modules/ngs/dorado_align.nf'
-include { PrepareBamForAnalysis; ValidateMappedBam; BamToFastqForQC; FastqToUnalignedBam } from '../../modules/ngs/bam_prepare.nf'
+include { PrepareBamForAnalysis; ValidateMappedBam; BamToFastqForQC; FastqToUnalignedBam; isUnalignedBam } from '../../modules/ngs/bam_prepare.nf'
 include { FastqAlign } from '../../modules/ngs/fastq_align.nf'
 include { FastqPlasmidQC } from '../../modules/ngs/fastq_plasmid_qc.nf'
 include { FastqDimerAnalysis; BuildDimerCanonicalOutputs } from '../../modules/ngs/fastq_dimer_qc.nf'
@@ -121,7 +121,7 @@ workflow WF_CLONE_VALIDATION {
 
         if (!has_reference) {
             assembly_reads = Channel.of(bam_input)
-        } else if (forceBamRealign) {
+        } else if (forceBamRealign || isUnalignedBam(bam_input)) {
             DoradoAlign(Channel.of(bam_input), Channel.of(reference_file))
             DoradoAlign.out.aligned.subscribe { bam, bai ->
                 reportStage(params, "dorado_align", [

@@ -32,6 +32,9 @@ import urllib.request
 
 SCHEMA = "bms.tools.v1"
 RECIPE_SCHEMA = "bms.tool-recipe.v1"
+RECIPE_SCHEMA_V2 = "bms.tool-recipe.v2"
+RECIPE_SCHEMAS = (RECIPE_SCHEMA, RECIPE_SCHEMA_V2)
+MANIFEST_SCHEMA = "bms.tool-manifest.v2"
 BLOCKED_EXIT = 3
 LABELS = ("builds-from-clean", "starting-point")
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -74,7 +77,7 @@ def _validate_recipe(recipe: dict, path: Path) -> dict:
         if not cond:
             raise ToolError("recipe_invalid", f"{path.name}: {text}")
     need(isinstance(recipe, dict), "recipe must be an object")
-    need(recipe.get("schema") == RECIPE_SCHEMA, f"schema must be {RECIPE_SCHEMA}")
+    need(recipe.get("schema") in RECIPE_SCHEMAS, f"schema must be one of {RECIPE_SCHEMAS}")
     need(recipe.get("id") == path.stem, "id must match the file name")
     need(isinstance(recipe.get("name"), str) and recipe["name"], "name is required")
     need(recipe.get("label") in LABELS, f"label must be one of {LABELS}")
@@ -106,6 +109,8 @@ def _validate_recipe(recipe: dict, path: Path) -> dict:
                  "image.docker.tag is required")
             inside(docker.get("file"), "image.docker.file")
             inside(docker.get("context", "."), "image.docker.context")
+            if docker.get("compose_file") is not None:
+                inside(docker.get("compose_file"), "image.docker.compose_file")
             if "filename" not in image:
                 image["filename"] = docker["tag"]
         else:
@@ -113,6 +118,18 @@ def _validate_recipe(recipe: dict, path: Path) -> dict:
             need(isinstance(script, dict) and isinstance(script.get("argv"), list) and script["argv"]
                  and isinstance(script.get("check_argv"), list) and script["check_argv"],
                  "image.script needs argv and check_argv")
+            if script.get("uninstall_argv") is not None:
+                need(isinstance(script["uninstall_argv"], list) and script["uninstall_argv"],
+                     "image.script.uninstall_argv must be a non-empty list")
+            if script.get("update_argv") is not None:
+                need(isinstance(script["update_argv"], list) and script["update_argv"],
+                     "image.script.update_argv must be a non-empty list")
+            if script.get("owned_dirs") is not None:
+                need(isinstance(script["owned_dirs"], list) and all(isinstance(d, str) and d for d in script["owned_dirs"]),
+                     "image.script.owned_dirs must be a list of non-empty paths")
+            if recipe.get("schema") == RECIPE_SCHEMA_V2:
+                need(bool(script.get("uninstall_argv") or script.get("owned_dirs")),
+                     "bms.tool-recipe.v2 script images require uninstall_argv or owned_dirs")
             need(isinstance(image.get("filename"), str) and image["filename"], "a script image needs a filename used as its name")
         image["sif"] = kind in ("def", "pull") or (kind == "docker" and image["filename"].endswith(".sif"))
         name = image.get("filename", "")
@@ -185,9 +202,11 @@ def locations(project_root: Path = PROJECT_ROOT) -> dict[str, Path]:
         profiles.validate_install_profile_raw(raw, admit_local_capacity=False)
         profile = profiles.normalize_install_profile(raw)
     paths = profiles.resolve_runtime_paths(project_root=project_root, profile=profile)
+    config_dir = profiles.get_biomodstack_config_dir()
     return {"container_dir": Path(str(paths["container_dir"])),
             "weights_root": Path(str(paths["weights_root"])),
-            "state_dir": profiles.get_biomodstack_config_dir() / "tools-v1"}
+            "state_dir": config_dir / "tools-v1",
+            "manifest_dir": config_dir / "tools-v2"}
 
 
 def _write_json(path: Path, value: dict) -> None:
@@ -213,6 +232,93 @@ def _read_state(state_dir: Path, tool: str) -> dict:
         return json.loads((state_dir / tool / "state.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+
+
+def manifest_dir(where: dict[str, Path]) -> Path:
+    return where.get("manifest_dir") or (where["state_dir"].parent / "tools-v2")
+
+
+def manifest_path(where: dict[str, Path], tool: str) -> Path:
+    return manifest_dir(where) / tool / "manifest.json"
+
+
+def read_manifest(where: dict[str, Path], tool: str) -> dict:
+    try:
+        data = json.loads(manifest_path(where, tool).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _other_manifests(where: dict[str, Path], exclude_tool: str) -> list[dict]:
+    root = manifest_dir(where)
+    if not root.is_dir():
+        return []
+    found = []
+    for path in sorted(root.glob("*/manifest.json")):
+        if path.parent.name == exclude_tool:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                found.append(data)
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def _sync_manifest(run: _Run, *, status_override: str | None = None) -> dict:
+    """Write unified ownership manifest under <config_dir>/tools-v2/<tool>/manifest.json."""
+    recipe, where, state = run.recipe, run.where, run.state
+    owned = dict(state.get("owned") or {})
+    bindings = list(state.get("image_store_bindings") or [])
+    owned_weights = sorted(set(state.get("owned_weights") or []))
+    weights_entries = []
+    for weight in recipe.get("weights", []):
+        present = _weight_present(weight, where["weights_root"])
+        if present or weight["id"] in owned_weights:
+            weights_entries.append({
+                "id": weight["id"],
+                "present_if": list(weight["present_if"]),
+                "owned_by_tools": weight["id"] in owned_weights,
+                "present": present,
+            })
+    scripts_meta = {}
+    docker_meta = {}
+    for image in recipe["images"]:
+        fname = image["filename"]
+        rec = owned.get(fname)
+        if image["kind"] == "script" and (fname in owned or fname in (state.get("installed") or [])):
+            scripts_meta[fname] = {
+                "installed": True,
+                "uninstall_argv": image["script"].get("uninstall_argv"),
+                "owned_dirs": image["script"].get("owned_dirs") or [],
+            }
+        elif image["kind"] == "docker" and not image["sif"] and isinstance(rec, dict):
+            docker_meta[fname] = {
+                "tag": rec.get("tag") or _docker_tag(image),
+                "image_id": rec.get("image_id"),
+                "compose_file": image["docker"].get("compose_file"),
+            }
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "tool": recipe["id"],
+        "recipe_schema": recipe.get("schema", RECIPE_SCHEMA),
+        "recipe_digest": state.get("recipe_digest") or _recipe_digest(recipe, run.project_root),
+        "status": status_override or state.get("status") or "unknown",
+        "origin": state.get("origin"),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "artifacts": {
+            "images": owned,
+            "image_store_bindings": bindings,
+            "docker_images": docker_meta,
+            "scripts": scripts_meta,
+            "weights": weights_entries,
+            "host_integrations": list(recipe.get("host_integrations") or []),
+        },
+    }
+    _write_json(manifest_path(where, recipe["id"]), manifest)
+    return manifest
 
 
 def _build_running(state_dir: Path, tool: str) -> bool:
@@ -448,15 +554,25 @@ def _activate_managed_image(run: _Run, image: dict, source: Path | None) -> Path
             expected_path = object_path(root, digest)
             published = _publish_image_locked(resolved, root, digest)
             current_entry = existing.get(selector)
+            binding = {
+                "filename": filename,
+                "selector": selector,
+                "store_root": str(store_root),
+                "lane": lane,
+                "sha256": published.parent.name,
+                "path": str(published),
+            }
             if (
                 current_entry == {"sha256": published.parent.name, "path": str(published)}
                 and published == expected_path
                 and (root / "references" / f"{lane}.env").is_file()
             ):
+                _record_store_binding(run, binding)
                 run.log(f"managed image already active: {selector} -> {published} (lane={lane})")
                 return published
             manifest = {**existing, selector: {"sha256": published.parent.name, "path": str(published)}}
             commit_release(root, lane, manifest)
+        _record_store_binding(run, binding)
         run.log(f"activated managed image {selector} -> {published} (lane={lane})")
         return published
     except Exception as exc:
@@ -464,6 +580,158 @@ def _activate_managed_image(run: _Run, image: dict, source: Path | None) -> Path
             "managed_image_activation_failed",
             f"Could not activate {filename} in managed image store {store_root}: {exc}",
         ) from exc
+
+
+def _record_store_binding(run: _Run, binding: dict) -> None:
+    bindings = [
+        b for b in (run.state.get("image_store_bindings") or [])
+        if isinstance(b, dict) and not (
+            b.get("selector") == binding["selector"]
+            and b.get("lane") == binding["lane"]
+            and b.get("store_root") == binding["store_root"]
+        )
+    ]
+    bindings.append(binding)
+    run.save(image_store_bindings=bindings)
+
+
+def _store_lifecycle_module(project_root: Path):
+    for base in (project_root, PROJECT_ROOT):
+        candidate = base / "scripts"
+        if (candidate / "lib" / "runtime_image_lifecycle.py").is_file():
+            if str(candidate) not in sys.path:
+                sys.path.insert(0, str(candidate))
+            from lib import runtime_image_lifecycle
+            return runtime_image_lifecycle
+    return None
+
+
+def _delete_unreferenced_store_object(store_root: Path, digest: str, *, where: dict[str, Path], tool: str, state: dict) -> bool:
+    """Delete .image-store/objects/sha256/<digest>/runtime.sif if unreferenced everywhere."""
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return False
+    for rel in (state.get("releases") or {}).values():
+        for img in (rel.get("images") or {}).values():
+            if isinstance(img, dict) and img.get("sha256") == digest:
+                return False
+    for lease in (state.get("leases") or {}).values():
+        if digest in (lease.get("identities") or {}):
+            return False
+    for other in _other_manifests(where, tool):
+        for b in (other.get("artifacts") or {}).get("image_store_bindings") or []:
+            if isinstance(b, dict) and b.get("sha256") == digest and b.get("store_root") == str(store_root):
+                return False
+    obj_dir = store_root / "objects" / "sha256" / digest
+    obj_file = obj_dir / "runtime.sif"
+    if not obj_file.exists() and not obj_dir.exists():
+        return False
+    try:
+        if obj_dir.exists():
+            obj_dir.chmod(0o700)
+        if obj_file.exists():
+            obj_file.chmod(0o600)
+            obj_file.unlink()
+        if obj_dir.exists():
+            try:
+                obj_dir.rmdir()
+            except OSError:
+                pass
+        return True
+    except OSError:
+        return False
+
+
+def _unbind_and_gc_managed_image(
+    run: _Run,
+    image: dict,
+    *,
+    recorded_bindings: list[dict],
+    owned_by_tools: bool,
+) -> tuple[list[str], list[str]]:
+    """Unbind selector from .image-store lane releases and GC unreferenced store objects."""
+    removed: list[str] = []
+    errors: list[str] = []
+    if not image.get("sif"):
+        return removed, errors
+    filename = str(image.get("filename") or "")
+    selector = _STORE_SELECTORS.get(filename)
+    if not selector:
+        return removed, errors
+    matching = [b for b in recorded_bindings if isinstance(b, dict) and b.get("selector") == selector]
+    if not matching and not owned_by_tools:
+        return removed, errors
+    store_roots: list[Path] = []
+    for b in matching:
+        sr = str(b.get("store_root") or "").strip()
+        if sr and Path(sr) not in store_roots:
+            store_roots.append(Path(sr))
+    default_store = _managed_image_store_root(run.where["container_dir"])
+    if default_store not in store_roots and (default_store / "references" / "state.json").is_file():
+        store_roots.append(default_store)
+    lifecycle = _store_lifecycle_module(run.project_root)
+    if lifecycle is None:
+        return removed, errors
+    for store_root in store_roots:
+        if not (store_root / "references" / "state.json").is_file():
+            continue
+        try:
+            with lifecycle.transaction(store_root) as root:
+                state = lifecycle.load_state(root)
+                candidate_digests: set[str] = {
+                    str(b["sha256"]) for b in matching
+                    if isinstance(b.get("sha256"), str) and b.get("store_root") == str(store_root)
+                }
+                changed = False
+                for lane_name in list(state["current"].keys()):
+                    rel_id = state["current"][lane_name]
+                    release = state["releases"].get(rel_id)
+                    if not isinstance(release, dict):
+                        continue
+                    images_map = dict(release.get("images") or {})
+                    if selector not in images_map:
+                        continue
+                    old_entry = images_map.pop(selector)
+                    if isinstance(old_entry, dict) and isinstance(old_entry.get("sha256"), str):
+                        candidate_digests.add(old_entry["sha256"])
+                    changed = True
+                    removed.append(f"image-store-binding:{lane_name}:{selector}")
+                    if images_map:
+                        lifecycle.commit_release(root, lane_name, images_map)
+                        state = lifecycle.load_state(root)
+                    else:
+                        state["current"].pop(lane_name, None)
+                        env_file = root / "references" / f"{lane_name}.env"
+                        env_file.unlink(missing_ok=True)
+                # Drop non-current historical releases referencing ONLY unbound candidate digests
+                # (never touching any release pinned by a current lane or an active job lease).
+                leased_digests = {
+                    d for lease in (state.get("leases") or {}).values()
+                    for d in (lease.get("identities") or {})
+                }
+                current_ids = set(state["current"].values())
+                for rel_id in list(state["releases"].keys()):
+                    if rel_id in current_ids:
+                        continue
+                    rel_imgs = (state["releases"][rel_id].get("images") or {})
+                    entry = rel_imgs.get(selector)
+                    if isinstance(entry, dict) and entry.get("sha256") in candidate_digests:
+                        if entry.get("sha256") in leased_digests:
+                            continue
+                        rel_imgs_copy = {k: v for k, v in rel_imgs.items() if k != selector}
+                        if not rel_imgs_copy:
+                            state["releases"].pop(rel_id, None)
+                            changed = True
+                        else:
+                            state["releases"][rel_id]["images"] = rel_imgs_copy
+                            changed = True
+                if changed:
+                    lifecycle.save_state(root, state)
+                for digest in sorted(candidate_digests):
+                    if _delete_unreferenced_store_object(root, digest, where=run.where, tool=run.recipe["id"], state=state):
+                        removed.append(str(root / "objects" / "sha256" / digest / "runtime.sif"))
+        except Exception as exc:
+            errors.append(f"Failed to unbind managed store image {selector} in {store_root}: {exc}")
+    return removed, errors
 
 
 def _store_image(name: str, container_dir: Path) -> Path | None:
@@ -759,8 +1027,18 @@ def _smoke(run: _Run, image: dict, path: Path | None, *, docker_ref: str | None 
     results = []
     gpu = _gpu_available()
     if not image["sif"]:
-        # A Docker image is checked where it lives, without network; a script owns its own checks.
-        checks = image.get("smoke", []) if image["kind"] == "docker" else []
+        checks = image.get("smoke", [])
+        if image["kind"] == "script":
+            for check in checks:
+                name = check.get("name") or " ".join(check["argv"][:2])
+                if check.get("gpu") and not gpu:
+                    results.append({"check": name, "image": image["filename"], "result": "skipped-no-gpu"})
+                    run.log(f"skipped (no NVIDIA GPU visible): {name}")
+                    continue
+                run.command(check["argv"], step=f"smoke:{image['filename']}:{name}", reason_code="smoke_test_failed",
+                            cwd=run.project_root)
+                results.append({"check": name, "image": image["filename"], "result": "passed"})
+            return results
         if not checks:
             return results
         docker = _docker()
@@ -860,11 +1138,21 @@ def _fetch_weights(run: _Run, selected: set[str] | None, accepted: set[str]) -> 
             # The same image BMS runs: built, adopted, or in the managed store.
             wanted = fetch.get("image") or recipe["images"][0]["filename"]
             spec = next((item for item in recipe["images"] if item["filename"] == wanted), {"filename": wanted})
-            image = _sif_path(spec, where, run.project_root) or where["container_dir"] / wanted
-            run.command([_apptainer(), "exec", "--bind", f"{where['weights_root']}:/weights", image] + fetch["argv"],
-                        step=step, reason_code="weights_download_failed")
+            if spec.get("kind") == "docker" and not spec.get("sif"):
+                docker = _docker()
+                if not docker:
+                    raise ToolError("docker_missing", "Docker or Podman is required to fetch these weights.")
+                ref = _docker_active_ref(spec)[0] or _docker_tag(spec)
+                run.command([docker, "run", "--rm", "-v", f"{where['weights_root']}:/weights", ref] + fetch["argv"],
+                            step=step, reason_code="weights_download_failed")
+            else:
+                image = _sif_path(spec, where, run.project_root) or where["container_dir"] / wanted
+                run.command([_apptainer(), "exec", "--bind", f"{where['weights_root']}:/weights", image] + fetch["argv"],
+                            step=step, reason_code="weights_download_failed")
         if not _weight_present(weight, where["weights_root"]):
             raise ToolError("weights_incomplete", f"{weight['id']} finished but expected files are missing: {weight['present_if']}")
+        owned_weights = sorted(set(run.state.get("owned_weights") or []) | {weight["id"]})
+        run.save(owned_weights=owned_weights)
 
 
 def _record_verified_images(run: _Run) -> dict[str, dict]:
@@ -881,6 +1169,7 @@ def _finish_ready(run: _Run, smoke: list[dict], origin: str) -> None:
              recipe_digest=_recipe_digest(run.recipe, run.project_root),
              verified_images=_record_verified_images(run),
              verified_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    _sync_manifest(run)
 
 
 def _guard(run: _Run, work) -> dict:
@@ -895,6 +1184,19 @@ def _guard(run: _Run, work) -> dict:
     finally:
         run.close()
     return tool_status(run.recipe, run.where, run.project_root)
+
+
+def _record_script_ownership(run: _Run, image: dict) -> None:
+    owned = dict(run.state.get("owned") or {})
+    owned[image["filename"]] = {
+        "kind": "script",
+        "uninstall_argv": list(image["script"].get("uninstall_argv") or []),
+        "owned_dirs": list(image["script"].get("owned_dirs") or []),
+    }
+    run.save(
+        owned=owned,
+        installed=sorted(set(run.state.get("installed", [])) | {image["filename"]}),
+    )
 
 
 def build_tool(recipe, where, project_root=PROJECT_ROOT, *, replace=False, weights=None,
@@ -934,7 +1236,9 @@ def build_tool(recipe, where, project_root=PROJECT_ROOT, *, replace=False, weigh
             if image["kind"] == "script":
                 run.command(image["script"]["argv"], step=step, reason_code="image_build_failed",
                             env=env, cwd=project_root)
+                smoke.extend(_smoke(run, image, None))
                 published.append(image["filename"])
+                _record_script_ownership(run, image)
                 run.save(published=list(published))
                 continue
             if image["kind"] == "docker":
@@ -1000,14 +1304,51 @@ def build_tool(recipe, where, project_root=PROJECT_ROOT, *, replace=False, weigh
                      recipe_digest=_recipe_digest(run.recipe, run.project_root),
                      verified_images=_record_verified_images(run),
                      verified_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            _sync_manifest(run)
             return
         _finish_ready(run, smoke, "built")
     return _guard(run, work)
 
 
-def _verify_locked(run: _Run) -> None:
+def _adopt_local_ownership(run: _Run, image: dict, path: Path | None) -> None:
+    owned = dict(run.state.get("owned") or {})
+    filename = image["filename"]
+    if filename in owned:
+        return
+    installed = set(run.state.get("installed", []))
+    linked = set(run.state.get("linked", []))
+    image_ids = dict(run.state.get("image_ids") or {})
+    if image["kind"] == "script":
+        _record_script_ownership(run, image)
+        return
+    if image["kind"] == "docker" and not image["sif"]:
+        ref, image_id = _docker_active_ref(image)
+        if ref:
+            owned[filename] = {"kind": "docker", "tag": ref, "image_id": image_id or ""}
+            if image_id:
+                image_ids[ref] = image_id
+            installed.add(filename)
+            run.save(owned=owned, installed=sorted(installed), image_ids=image_ids)
+        return
+    if image["sif"] and path is not None:
+        direct = run.where["container_dir"] / filename
+        if direct.is_symlink():
+            ident = _symlink_identity(direct)
+            if ident is not None:
+                owned[filename] = ident
+                linked.add(filename)
+                run.save(owned=owned, linked=sorted(linked))
+        elif direct.is_file():
+            ident = _file_identity(direct)
+            if ident is not None:
+                owned[filename] = ident
+                installed.add(filename)
+                run.save(owned=owned, installed=sorted(installed))
+
+
+def _verify_locked(run: _Run, *, adopt_local: bool = False) -> None:
     recipe, where, project_root = run.recipe, run.where, run.project_root
-    run.log("verify")
+    run.log("verify (adopt-local)" if adopt_local else "verify")
     smoke = []
     for image in recipe["images"]:
         path = _sif_path(image, where, project_root) if image["sif"] else None
@@ -1016,16 +1357,19 @@ def _verify_locked(run: _Run) -> None:
                             f"{_image_where(image, where, project_root)} is not present. Build it or adopt an existing image.")
         smoke.extend(_smoke(run, image, path))
         _activate_managed_image(run, image, path)
+        if adopt_local:
+            _adopt_local_ownership(run, image, path)
     missing = [w["id"] for w in recipe.get("weights", [])
                if w.get("required") and not _weight_present(w, where["weights_root"])]
     if missing:
         raise ToolError("weights_missing", f"Required weights are not present: {', '.join(missing)}")
-    _finish_ready(run, smoke, run.state.get("origin") or "existing")
+    origin = "adopted" if adopt_local and not run.state.get("origin") else (run.state.get("origin") or "existing")
+    _finish_ready(run, smoke, origin)
 
 
-def verify_tool(recipe, where, project_root=PROJECT_ROOT) -> dict:
+def verify_tool(recipe, where, project_root=PROJECT_ROOT, *, adopt_local: bool = False) -> dict:
     run = _Run(recipe, where, project_root)
-    return _guard(run, lambda: _verify_locked(run))
+    return _guard(run, lambda: _verify_locked(run, adopt_local=adopt_local))
 
 
 def adopt_tool(recipe, where, source: Path, project_root=PROJECT_ROOT, *, image_name=None, copy=False) -> dict:
@@ -1080,6 +1424,7 @@ def adopt_tool(recipe, where, source: Path, project_root=PROJECT_ROOT, *, image_
             installed.discard(name)
         run.save(status="adopted", origin="adopted", reason_code=None, message=None,
                  owned=owned, installed=sorted(installed), linked=sorted(linked))
+        _sync_manifest(run)
         if all(_image_present(i, where, project_root) for i in recipe["images"]):
             try:
                 _verify_locked(run)
@@ -1094,20 +1439,390 @@ def adopt_tool(recipe, where, source: Path, project_root=PROJECT_ROOT, *, image_
     return tool_status(recipe, where, project_root)
 
 
-def remove_tool(recipe, where, project_root=PROJECT_ROOT) -> dict:
-    """Remove only what this installer put in place. Adopted originals and external replacements are never deleted."""
+def _check_remove_guard(recipe: dict) -> None:
+    """Refuse removing instrument services while an active MinKNOW run is in progress."""
+    if recipe.get("remove_guard") != "minknow_active_run" and recipe.get("id") != "ont-minknow":
+        return
+    explicit_url = os.environ.get("BMS_ONT_MINKNOW_STATUS_URL", "").strip()
+    if explicit_url:
+        url = explicit_url
+    else:
+        base = os.environ.get("BMS_HOST_AGENT_URL", "http://127.0.0.1:18798").strip() or "http://127.0.0.1:18798"
+        url = base.rstrip("/") + "/ont/status"
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                return
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return
+    if not isinstance(payload, dict):
+        return
+    active = False
+    if payload.get("sequencing_active") is True:
+        active = True
+    for key in ("active_runs", "active_protocols", "running_protocols"):
+        val = payload.get(key)
+        if (isinstance(val, list) and len(val) > 0) or (isinstance(val, int) and val > 0):
+            active = True
+    status_str = str(payload.get("status") or "").strip().lower()
+    if status_str in ("running", "sequencing", "active_run"):
+        active = True
+    for key in ("positions", "flow_cells", "devices"):
+        items = payload.get(key)
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("active_run") or item.get("protocol_running"):
+                    active = True
+                for state_key in ("state", "status", "protocol_state"):
+                    sv = str(item.get(state_key) or "").strip().lower()
+                    if sv in ("running", "sequencing", "protocol_running", "active"):
+                        active = True
+    if active:
+        raise ToolError(
+            "minknow_active_run",
+            "Cannot remove ont-minknow while a MinKNOW sequencing run is active. Stop the active run first.",
+        )
+
+
+def _safe_owned_dir(rel: str, where: dict[str, Path]) -> Path | None:
+    text = str(rel or "").strip()
+    if not text:
+        return None
+    if text.startswith("weights:"):
+        base = where["weights_root"]
+        sub = text[len("weights:"):]
+    else:
+        base = where["container_dir"]
+        sub = text
+    sub_path = Path(sub)
+    if sub_path.is_absolute() or ".." in sub_path.parts or not sub_path.parts:
+        return None
+    base_abs = os.path.abspath(str(base))
+    target_abs = os.path.abspath(str(base / sub_path))
+    if not target_abs.startswith(base_abs + os.sep):
+        return None
+    return Path(target_abs)
+
+
+def _path_size_bytes(path: Path) -> int:
+    if path.is_symlink():
+        return 0
+    try:
+        if path.is_file():
+            return path.stat().st_size
+        if path.is_dir():
+            total = 0
+            for root, _dirs, files in os.walk(path):
+                for name in files:
+                    try:
+                        fp = Path(root) / name
+                        if not fp.is_symlink():
+                            total += fp.stat().st_size
+                    except OSError:
+                        pass
+            return total
+    except OSError:
+        pass
+    return 0
+
+
+def _shared_weight_rels(where: dict[str, Path], tool: str) -> set[str]:
+    rels: set[str] = set()
+    for other in _other_manifests(where, tool):
+        for entry in (other.get("artifacts") or {}).get("weights") or []:
+            if isinstance(entry, dict):
+                for rel in entry.get("present_if") or []:
+                    if isinstance(rel, str):
+                        rels.add(rel)
+    return rels
+
+
+def _prune_empty_parents(path: Path, stop_at: Path) -> None:
+    stop_abs = os.path.abspath(str(stop_at))
+    parent = path.parent
+    while os.path.abspath(str(parent)).startswith(stop_abs + os.sep):
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+
+
+def _prune_superseded_store_objects(
+    run: _Run,
+    selector: str,
+    keep_digest: str,
+    previous_bindings: list[dict],
+) -> list[str]:
+    """Prune .image-store objects superseded by an atomic update when unreferenced."""
+    pruned: list[str] = []
+    lifecycle = _store_lifecycle_module(run.project_root)
+    if lifecycle is None:
+        return pruned
+    by_store: dict[Path, set[str]] = {}
+    for b in previous_bindings:
+        if not isinstance(b, dict) or b.get("selector") != selector:
+            continue
+        old_digest = str(b.get("sha256") or "")
+        sr = str(b.get("store_root") or "").strip()
+        if old_digest and old_digest != keep_digest and sr:
+            by_store.setdefault(Path(sr), set()).add(old_digest)
+    for store_root, digests in by_store.items():
+        if not (store_root / "references" / "state.json").is_file():
+            continue
+        try:
+            with lifecycle.transaction(store_root) as root:
+                state = lifecycle.load_state(root)
+                leased_digests = {
+                    d for lease in (state.get("leases") or {}).values()
+                    for d in (lease.get("identities") or {})
+                }
+                current_ids = set(state["current"].values())
+                changed = False
+                for rel_id in list(state["releases"].keys()):
+                    if rel_id in current_ids:
+                        continue
+                    rel_imgs = state["releases"][rel_id].get("images") or {}
+                    entry = rel_imgs.get(selector)
+                    if isinstance(entry, dict) and entry.get("sha256") in digests:
+                        if entry.get("sha256") in leased_digests:
+                            continue
+                        rest = {k: v for k, v in rel_imgs.items() if k != selector}
+                        if not rest:
+                            state["releases"].pop(rel_id, None)
+                        else:
+                            state["releases"][rel_id]["images"] = rest
+                        changed = True
+                if changed:
+                    lifecycle.save_state(root, state)
+                for digest in sorted(digests):
+                    if _delete_unreferenced_store_object(root, digest, where=run.where, tool=run.recipe["id"], state=state):
+                        pruned.append(str(root / "objects" / "sha256" / digest / "runtime.sif"))
+        except Exception as exc:
+            run.log(f"warning: could not prune superseded store objects in {store_root}: {exc}")
+    return pruned
+
+
+def _staging_docker_tag(tag: str) -> str:
+    tail = tag.rsplit("/", 1)[-1]
+    if ":" in tail:
+        return f"{tag}.bms-stage-{os.getpid()}"
+    return f"{tag}:bms-stage-{os.getpid()}"
+
+
+def update_tool(
+    recipe,
+    where,
+    project_root=PROJECT_ROOT,
+    *,
+    weights=None,
+    accepted_licenses=(),
+    skip_weights: bool = False,
+) -> dict:
+    """Atomic stage -> smoke -> swap -> prune update for a tool recipe."""
+    plan = tool_plan(recipe, where, project_root, replace=True)
+    if plan["blockers"]:
+        first = plan["blockers"][0]
+        raise ToolError(first["reason_code"], first["message"])
+    extra = _apptainer_build_flags()
+    run = _Run(recipe, where, project_root)
+    pruned: list[str] = []
+
+    def work():
+        manifest = read_manifest(where, recipe["id"])
+        prev_bindings = list(run.state.get("image_store_bindings") or []) + list(
+            ((manifest.get("artifacts") or {}).get("image_store_bindings") or [])
+        )
+        run.log("update: stage -> smoke -> swap -> prune")
+        run.save(status="building", reason_code=None, message=None, smoke=None,
+                 published=[], started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        staging = where["container_dir"] / ".tools-build" / f"{recipe['id']}-update-{os.getpid()}"
+        staging.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        env.setdefault("APPTAINER_TMPDIR", str(staging))
+        smoke: list[dict] = []
+        published: list[str] = []
+        try:
+            for image in recipe["images"]:
+                step = f"update:{image['filename']}"
+                for base in image.get("needs", []):
+                    if not (where["container_dir"] / base).exists():
+                        raise ToolError("base_image_missing",
+                                        f"{image['filename']} is built on top of {base}, which is not in "
+                                        f"{where['container_dir']}. Build the tool that provides {base} first.")
+                if image["kind"] == "script":
+                    spec = image["script"]
+                    update_argv = list(spec.get("update_argv") or (list(spec["argv"]) + ["--replace"]))
+                    run.command(update_argv, step=step, reason_code="image_build_failed",
+                                env=env, cwd=project_root)
+                    smoke.extend(_smoke(run, image, None))
+                    published.append(image["filename"])
+                    _record_script_ownership(run, image)
+                    run.save(published=list(published))
+                    continue
+                if image["kind"] == "docker" and not image["sif"]:
+                    docker, spec, tag = _docker(), image["docker"], _docker_tag(image)
+                    old_id = _docker_image_id(docker, tag)
+                    stage_tag = _staging_docker_tag(tag)
+                    try:
+                        run.command([docker, "build", "--file", project_root / spec["file"], "--tag", stage_tag,
+                                     project_root / spec.get("context", ".")],
+                                    step=step, reason_code="image_build_failed", cwd=project_root)
+                        smoke.extend(_smoke(run, image, None, docker_ref=stage_tag))
+                        run.command([docker, "tag", stage_tag, tag], step=f"swap:{image['filename']}",
+                                    reason_code="image_swap_failed")
+                    finally:
+                        subprocess.run([docker, "image", "rm", stage_tag],
+                                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                    new_id = _docker_image_id(docker, tag) or ""
+                    if old_id and new_id and old_id != new_id:
+                        rm_done = subprocess.run([docker, "image", "rm", old_id],
+                                                 capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                        if rm_done.returncode == 0:
+                            pruned.append(f"docker:{old_id}")
+                    owned = dict(run.state.get("owned") or {})
+                    owned[image["filename"]] = {"kind": "docker", "tag": tag, "image_id": new_id}
+                    published.append(image["filename"])
+                    run.save(image_ids={**run.state.get("image_ids", {}), tag: new_id},
+                             owned=owned,
+                             installed=sorted(set(run.state.get("installed", [])) | {image["filename"]}),
+                             published=list(published))
+                    continue
+                target = where["container_dir"] / image["filename"]
+                candidate = staging / image["filename"]
+                argv = [_apptainer(), "build", "--force", *extra]
+                if image["kind"] == "docker":
+                    docker, spec, tag = _docker(), image["docker"], _docker_tag(image)
+                    stage_tag = _staging_docker_tag(tag)
+                    archive = staging / (image["filename"] + ".docker.tar")
+                    try:
+                        run.command([docker, "build", "--file", project_root / spec["file"], "--tag", stage_tag,
+                                     project_root / spec.get("context", ".")],
+                                    step=step, reason_code="image_build_failed", cwd=project_root)
+                        run.command([docker, "save", "--output", archive, stage_tag], step=step,
+                                    reason_code="image_build_failed")
+                        run.command(argv + [candidate, f"docker-archive://{archive}"], step=step,
+                                    reason_code="image_build_failed", env=env, cwd=project_root)
+                    finally:
+                        archive.unlink(missing_ok=True)
+                        subprocess.run([docker, "image", "rm", stage_tag],
+                                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                elif image["kind"] == "pull" and image["pull"]["uri"].startswith("https://"):
+                    _download(run, image["pull"]["uri"], candidate, image["pull"].get("sha256"), what="image")
+                elif image["kind"] == "pull":
+                    run.command(argv + [candidate, image["pull"]["uri"]], step=step,
+                                reason_code="image_build_failed", env=env, cwd=project_root)
+                else:
+                    for key, value in sorted((image.get("build_args") or {}).items()):
+                        value = str(value).replace("{container_dir}", str(where["container_dir"]))
+                        argv += ["--build-arg", f"{key}={value}"]
+                    run.command(argv + [candidate, project_root / image["def"]], step=step,
+                                reason_code="image_build_failed", env=env,
+                                cwd=project_root / image.get("build_dir", "."))
+                smoke.extend(_smoke(run, image, candidate))
+                os.replace(candidate, target)
+                activated = _activate_managed_image(run, image, target)
+                selector = _STORE_SELECTORS.get(image["filename"])
+                if activated is not None and selector:
+                    pruned.extend(_prune_superseded_store_objects(run, selector, activated.parent.name, prev_bindings))
+                owned = dict(run.state.get("owned") or {})
+                identity = _file_identity(target)
+                if identity is not None:
+                    owned[image["filename"]] = identity
+                linked = sorted(set(run.state.get("linked", [])) - {image["filename"]})
+                published.append(image["filename"])
+                run.save(owned=owned, linked=linked,
+                         installed=sorted(set(run.state.get("installed", [])) | {image["filename"]}),
+                         published=list(published))
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        if not skip_weights:
+            _fetch_weights(run, set(weights) if weights else None, set(accepted_licenses))
+        missing = [w["id"] for w in recipe.get("weights", [])
+                   if w.get("required") and not _weight_present(w, where["weights_root"])]
+        if missing:
+            run.save(status="incomplete", step=None, reason_code="weights_missing",
+                     message=f"Images updated, but required weights are not present: {', '.join(missing)}",
+                     origin="built", smoke=smoke,
+                     recipe_digest=_recipe_digest(run.recipe, run.project_root),
+                     verified_images=_record_verified_images(run),
+                     verified_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            _sync_manifest(run)
+            return
+        _finish_ready(run, smoke, "built")
+
+    status = _guard(run, work)
+    return {**status, "updated": status.get("status") in ("ready", "incomplete"), "pruned": pruned}
+
+
+def remove_tool(
+    recipe,
+    where,
+    project_root=PROJECT_ROOT,
+    *,
+    purge_weights: bool = False,
+    purge_cache: bool = False,
+) -> dict:
+    """Remove only what this installer put in place, including .image-store bindings and script payloads."""
+    _check_remove_guard(recipe)
     run = _Run(recipe, where, project_root)
     try:
         removed, kept, errors = [], [], []
+        removed_weights, weights_kept = [], []
+        manifest = read_manifest(where, recipe["id"])
+        manifest_artifacts = manifest.get("artifacts") if isinstance(manifest.get("artifacts"), dict) else {}
+        manifest_scripts = manifest_artifacts.get("scripts") if isinstance(manifest_artifacts.get("scripts"), dict) else {}
+        recorded_bindings = []
+        for b in list(run.state.get("image_store_bindings") or []) + list(manifest_artifacts.get("image_store_bindings") or []):
+            if isinstance(b, dict) and b not in recorded_bindings:
+                recorded_bindings.append(b)
         owned = dict(run.state.get("owned") or {})
         installed = set(run.state.get("installed", []))
         linked = set(run.state.get("linked", []))
         image_ids = dict(run.state.get("image_ids") or {})
+        owned_weights = set(run.state.get("owned_weights") or [])
         has_owned_map = bool(owned)
         for image in recipe["images"]:
             filename = image["filename"]
             rec = owned.get(filename)
             if not image["sif"]:
+                if image["kind"] == "script":
+                    is_owned_script = (
+                        (isinstance(rec, dict) and rec.get("kind") == "script")
+                        or (filename in installed)
+                        or (filename in manifest_scripts)
+                    )
+                    if is_owned_script:
+                        spec = image["script"]
+                        uninstall_argv = list(spec.get("uninstall_argv") or (rec or {}).get("uninstall_argv") or [])
+                        if uninstall_argv:
+                            if purge_cache and "--purge-cache" not in uninstall_argv and any("provision_" in str(a) for a in uninstall_argv):
+                                uninstall_argv.append("--purge-cache")
+                            done = subprocess.run(uninstall_argv, capture_output=True, text=True,
+                                                  stdin=subprocess.DEVNULL, cwd=str(project_root))
+                            if done.returncode == 0:
+                                removed.append(f"script:{filename}")
+                            else:
+                                detail = (done.stderr or done.stdout or f"exit {done.returncode}").strip()
+                                errors.append(f"Failed to uninstall {filename}: {detail}")
+                                continue
+                        for rel in list(spec.get("owned_dirs") or (rec or {}).get("owned_dirs") or []):
+                            target_dir = _safe_owned_dir(rel, where)
+                            if target_dir is not None and target_dir.exists():
+                                try:
+                                    shutil.rmtree(target_dir)
+                                    removed.append(str(target_dir))
+                                except OSError as exc:
+                                    errors.append(f"Failed to remove {target_dir}: {exc}")
+                        owned.pop(filename, None)
+                        installed.discard(filename)
+                    elif _image_present(image, where, project_root):
+                        kept.append(_image_where(image, where, project_root))
+                    continue
                 is_owned_docker = image["kind"] == "docker" and (
                     (isinstance(rec, dict) and rec.get("kind") == "docker")
                     or (not has_owned_map and filename in installed)
@@ -1119,6 +1834,10 @@ def remove_tool(recipe, where, project_root=PROJECT_ROOT) -> dict:
                     if not runtime:
                         errors.append(f"Cannot remove Docker image {target_tag}: Docker/Podman is not available.")
                         continue
+                    compose_file = image["docker"].get("compose_file")
+                    if compose_file and (project_root / compose_file).is_file():
+                        subprocess.run([runtime, "compose", "-f", str(project_root / compose_file), "down"],
+                                       capture_output=True, text=True, stdin=subprocess.DEVNULL, cwd=str(project_root))
                     current_id = _docker_image_id(runtime, target_tag)
                     if current_id is None:
                         owned.pop(filename, None)
@@ -1152,8 +1871,12 @@ def remove_tool(recipe, where, project_root=PROJECT_ROOT) -> dict:
                     kept.append(_image_where(image, where, project_root))
                 continue
             path = where["container_dir"] / filename
+            raw_link_target = os.readlink(path) if path.is_symlink() else None
             is_owned_link = (isinstance(rec, dict) and rec.get("kind") == "symlink") or (not has_owned_map and filename in linked)
             is_owned_file = (isinstance(rec, dict) and rec.get("kind") == "file") or (not has_owned_map and filename in installed)
+            selector = _STORE_SELECTORS.get(filename)
+            has_store_binding = bool(selector and any(b.get("selector") == selector for b in recorded_bindings))
+            owned_by_tools = bool(is_owned_link or is_owned_file or has_store_binding)
             if is_owned_link:
                 if path.is_symlink():
                     if not isinstance(rec, dict):
@@ -1209,32 +1932,166 @@ def remove_tool(recipe, where, project_root=PROJECT_ROOT) -> dict:
                     installed.discard(filename)
             elif path.exists() or path.is_symlink():
                 kept.append(str(path))
+            store_removed, store_errors = _unbind_and_gc_managed_image(
+                run, image, recorded_bindings=recorded_bindings, owned_by_tools=owned_by_tools,
+            )
+            removed.extend(store_removed)
+            errors.extend(store_errors)
+            if path.is_symlink() and raw_link_target and (
+                raw_link_target in store_removed or (not path.exists() and ".image-store/objects/sha256/" in raw_link_target)
+            ):
+                try:
+                    path.unlink()
+                    removed.append(str(path))
+                    if str(path) in kept:
+                        kept.remove(str(path))
+                except OSError as exc:
+                    errors.append(f"Failed to remove dangling compatibility symlink {path}: {exc}")
+        # Weights accounting and optional --purge-weights
+        weights_root = where["weights_root"]
+        weights_root_abs = os.path.abspath(str(weights_root))
+        shared_rels = _shared_weight_rels(where, recipe["id"])
+        weights_reclaimable_bytes = 0
+        for weight in recipe.get("weights", []):
+            if not _weight_present(weight, weights_root):
+                continue
+            rels = list(weight.get("present_if") or [])
+            shared = any(r in shared_rels for r in rels)
+            if purge_weights and not shared:
+                purged_any = False
+                for rel in rels:
+                    target = Path(os.path.abspath(str(weights_root / rel)))
+                    if not str(target).startswith(weights_root_abs + os.sep):
+                        continue
+                    if target.is_symlink() or target.is_file():
+                        try:
+                            target.unlink()
+                            removed.append(str(target))
+                            _prune_empty_parents(target, weights_root)
+                            purged_any = True
+                        except OSError as exc:
+                            errors.append(f"Failed to purge weight {target}: {exc}")
+                    elif target.is_dir():
+                        try:
+                            shutil.rmtree(target)
+                            removed.append(str(target))
+                            _prune_empty_parents(target, weights_root)
+                            purged_any = True
+                        except OSError as exc:
+                            errors.append(f"Failed to purge weight directory {target}: {exc}")
+                if purged_any:
+                    removed_weights.append(weight["id"])
+                    owned_weights.discard(weight["id"])
+            else:
+                weights_kept.append(weight["id"])
+                for rel in rels:
+                    target = weights_root / rel
+                    if target.exists():
+                        weights_reclaimable_bytes += _path_size_bytes(target)
         if errors:
             message = "; ".join(errors)
             run.log(f"FAILED [remove_failed] {message}")
             run.save(status="failed", reason_code="remove_failed", message=message,
-                     owned=owned, installed=sorted(installed), linked=sorted(linked), image_ids=image_ids)
+                     owned=owned, installed=sorted(installed), linked=sorted(linked),
+                     image_ids=image_ids, owned_weights=sorted(owned_weights))
+            _sync_manifest(run)
         else:
             _write_json(run.dir / "state.json", {})
+            mpath = manifest_path(where, recipe["id"])
+            mpath.unlink(missing_ok=True)
+            try:
+                mpath.parent.rmdir()
+            except OSError:
+                pass
     finally:
         run.close()
     status = tool_status(recipe, where, project_root)
-    return {**status, "removed": removed, "kept_not_installed_by_tools": kept}
+    return {
+        **status,
+        "removed": removed,
+        "kept_not_installed_by_tools": kept,
+        "removed_weights": removed_weights,
+        "weights_kept": weights_kept,
+        "weights_reclaimable_bytes": weights_reclaimable_bytes,
+    }
 
 
 # -------------------------------------------------------------- modules
+
+_MODULE_ALIASES = {
+    "sequencing": "ont",
+    "bms-sequencing": "ont",
+    "bms_sequencing": "ont",
+    "ngs_ont": "ont",
+    "ngs-ont": "ont",
+}
+
+
+def _canonical_module_name(name: str) -> str:
+    key = str(name).strip().lower().replace("-", "_")
+    return _MODULE_ALIASES.get(key, _MODULE_ALIASES.get(str(name).strip().lower(), str(name).strip()))
+
 
 def _selection_path(where: dict[str, Path]) -> Path:
     return where["state_dir"] / "selection.json"
 
 
+def _selection_v2_path(where: dict[str, Path]) -> Path:
+    return where["state_dir"].parent / "tools-v2" / "selection.json"
+
+
+def _read_raw_selection(where: dict[str, Path]) -> tuple[list[str] | None, Path | None]:
+    for path in (_selection_v2_path(where), _selection_path(where)):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        chosen = data.get("modules") if isinstance(data, dict) else None
+        if isinstance(chosen, list):
+            normalized = []
+            for raw in chosen:
+                if isinstance(raw, str):
+                    canon = _canonical_module_name(raw)
+                    if canon in MODULES and canon not in normalized:
+                        normalized.append(canon)
+            return normalized, path
+    return None, None
+
+
 def selected_modules(where: dict[str, Path]) -> list[str] | None:
-    """The modules this install chose, or None when nothing was chosen yet."""
+    """The modules this install chose, unified with install_profile/BMS_FEATURE_NGS_ONT."""
+    chosen, sel_path = _read_raw_selection(where)
     try:
-        chosen = json.loads(_selection_path(where).read_text(encoding="utf-8")).get("modules")
-    except (OSError, ValueError):
+        import biomodstack_runtime_profile as profiles
+        env_ont = profiles.explicit_feature_env("ngs_ont")
+        profile_ont = profiles.explicit_profile_feature("ngs_ont")
+        profile_path = profiles.get_install_profile_path()
+    except Exception:
+        env_ont = None
+        profile_ont = None
+        profile_path = None
+
+    if chosen is None:
+        if env_ont is not None:
+            return ["ont"] if env_ont else []
+        if profile_ont is not None:
+            return ["ont"] if profile_ont else []
         return None
-    return [m for m in chosen if m in MODULES] if isinstance(chosen, list) else None
+
+    result = list(chosen)
+    # Explicit env override always wins for the canonical sequencing toggle.
+    effective_ont = env_ont
+    if effective_ont is None and profile_ont is not None and profile_path is not None and sel_path is not None:
+        try:
+            if profile_path.exists() and profile_path.stat().st_mtime_ns >= sel_path.stat().st_mtime_ns:
+                effective_ont = profile_ont
+        except OSError:
+            pass
+    if effective_ont is True and "ont" not in result:
+        result.append("ont")
+    elif effective_ont is False:
+        result = [m for m in result if m != "ont"]
+    return sorted(set(result))
 
 
 def modules_overview(where: dict[str, Path], project_root: Path = PROJECT_ROOT) -> dict:
@@ -1260,14 +2117,23 @@ def modules_overview(where: dict[str, Path], project_root: Path = PROJECT_ROOT) 
 
 
 def select_modules(where: dict[str, Path], names: list[str]) -> None:
-    unknown = [n for n in names if n not in MODULES]
+    normalized = [_canonical_module_name(n) for n in names]
+    unknown = [raw for raw, canon in zip(names, normalized) if canon not in MODULES]
     if unknown:
         raise ToolError("unknown_module", f"Unknown module: {', '.join(unknown)}. Known: {', '.join(MODULES)}")
+    selected = sorted(set(normalized))
     where["state_dir"].mkdir(parents=True, exist_ok=True)
     with open(where["state_dir"] / "selection.lock", "a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            _write_json(_selection_path(where), {"schema": SCHEMA, "modules": sorted(set(names))})
+            payload = {"schema": SCHEMA, "modules": selected, "features": {"ngs_ont": "ont" in selected}}
+            _write_json(_selection_path(where), payload)
+            _write_json(_selection_v2_path(where), payload)
+            try:
+                import biomodstack_runtime_profile as profiles
+                profiles.sync_module_feature_toggle("ngs_ont", "ont" in selected)
+            except Exception:
+                pass
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
@@ -1344,15 +2210,23 @@ def main(argv=None, project_root: Path = PROJECT_ROOT) -> int:
     build.add_argument("--weights", action="append", default=[], help="weights id to fetch; repeatable")
     build.add_argument("--skip-weights", action="store_true")
     build.add_argument("--accept-license", action="append", default=[], help="license id you have read and accept")
+    update = add("update", "atomically rebuild, smoke-test, swap and prune a tool")
+    update.add_argument("--weights", action="append", default=[], help="weights id to fetch; repeatable")
+    update.add_argument("--skip-weights", action="store_true")
+    update.add_argument("--accept-license", action="append", default=[], help="license id you have read and accept")
     adopt = add("adopt", "use an image you already built yourself")
     adopt.add_argument("path", type=Path)
     adopt.add_argument("--image", help="which image file this is, for tools with several")
     adopt.add_argument("--copy", action="store_true", help="copy instead of linking")
-    add("verify", "run the smoke checks on what is installed")
+    verify = add("verify", "run the smoke checks on what is installed")
+    verify.add_argument("--adopt-local", action="store_true", help="adopt verified local artifacts into the tools-v2 manifest")
     add("status", "state, failure reason and log path for one tool")
+    add("manifest", "show the tools-v2 ownership manifest for one tool")
     log = add("log", "print the build log")
     log.add_argument("--tail", type=int, default=0)
-    add("remove", "remove what this installer put in place")
+    remove = add("remove", "remove what this installer put in place")
+    remove.add_argument("--purge-weights", action="store_true", help="also delete downloaded model weights owned by this tool")
+    remove.add_argument("--purge-cache", action="store_true", help="also prune unused shared container cache entries when supported")
     args = parser.parse_args(argv)
 
     def emit(document, text, ok=True):
@@ -1389,14 +2263,23 @@ def main(argv=None, project_root: Path = PROJECT_ROOT) -> int:
         if args.command == "status":
             status = tool_status(recipe, where, project_root)
             ok = status["status"] != "failed"
+        elif args.command == "manifest":
+            manifest = read_manifest(where, recipe["id"])
+            return emit({"schema": SCHEMA, "tool": recipe["id"], "manifest": manifest},
+                        json.dumps(manifest, indent=2, sort_keys=True))
         elif args.command == "verify":
-            status = verify_tool(recipe, where, project_root)
+            status = verify_tool(recipe, where, project_root, adopt_local=args.adopt_local)
             ok = status["status"] == "ready"
         elif args.command == "adopt":
             status = adopt_tool(recipe, where, args.path, project_root, image_name=args.image, copy=args.copy)
             ok = status["status"] != "failed"
+        elif args.command == "update":
+            status = update_tool(recipe, where, project_root, weights=args.weights,
+                                 accepted_licenses=args.accept_license, skip_weights=args.skip_weights)
+            ok = status["status"] == "ready" or (args.skip_weights and status["status"] == "incomplete")
         elif args.command == "remove":
-            status = remove_tool(recipe, where, project_root)
+            status = remove_tool(recipe, where, project_root,
+                                 purge_weights=args.purge_weights, purge_cache=args.purge_cache)
             ok = status["status"] != "failed"
         elif args.detach:
             plan = tool_plan(recipe, where, project_root, replace=args.replace)

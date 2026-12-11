@@ -1,5 +1,5 @@
 import type { OntProtocolOption } from '../../lib/api';
-import type { TriStateMode } from './ontRunSetupHelpers';
+import { ONT_SETUP_BOUNDS } from './ontRunSetupHelpers';
 
 type BasecallingChoice = NonNullable<OntProtocolOption['basecalling_choices']>[number];
 
@@ -24,14 +24,10 @@ interface OntRunSetupBasecallingSectionProps {
     minDuplexQscoreError: string;
     basecallMinReadLength: string;
     onChangeMinReadLength: (value: string) => void;
-    readSplittingMode: TriStateMode;
-    onChangeReadSplittingMode: (mode: TriStateMode) => void;
     basecallMinBases: string;
     onChangeMinBases: (value: string) => void;
     basecallMaxBases: string;
     onChangeMaxBases: (value: string) => void;
-    readSplittingMinScore: string;
-    onChangeReadSplittingMinScore: (value: string) => void;
     estimatePolyA: boolean;
     onChangeEstimatePolyA: (checked: boolean) => void;
 }
@@ -57,14 +53,10 @@ export default function OntRunSetupBasecallingSection({
     minDuplexQscoreError,
     basecallMinReadLength,
     onChangeMinReadLength,
-    readSplittingMode,
-    onChangeReadSplittingMode,
     basecallMinBases,
     onChangeMinBases,
     basecallMaxBases,
     onChangeMaxBases,
-    readSplittingMinScore,
-    onChangeReadSplittingMinScore,
     estimatePolyA,
     onChangeEstimatePolyA,
 }: OntRunSetupBasecallingSectionProps) {
@@ -161,8 +153,8 @@ export default function OntRunSetupBasecallingSection({
                         <input
                             aria-label="Minimum read Q-score"
                             type="number"
-                            min={0}
-                            max={30}
+                            min={ONT_SETUP_BOUNDS.minQscoreMin}
+                            max={ONT_SETUP_BOUNDS.minQscoreMax}
                             step={1}
                             value={basecallMinQscore}
                             placeholder={activeBasecalling.default_min_qscore == null ? '' : `${activeBasecalling.default_min_qscore} (MinKNOW default)`}
@@ -182,11 +174,11 @@ export default function OntRunSetupBasecallingSection({
                         </summary>
                         <div className="mt-2 grid grid-cols-2 gap-2 text-[11px]">
                             {basecallDuplex ? (
-                                <label className="col-span-2 block">Min duplex Q-score (0–30)
+                                <label className="col-span-2 block">Min duplex Q-score ({ONT_SETUP_BOUNDS.minDuplexQscoreMin}–{ONT_SETUP_BOUNDS.minDuplexQscoreMax})
                                     <input
                                         type="number"
-                                        min={0}
-                                        max={30}
+                                        min={ONT_SETUP_BOUNDS.minDuplexQscoreMin}
+                                        max={ONT_SETUP_BOUNDS.minDuplexQscoreMax}
                                         step={1}
                                         value={basecallMinDuplexQscore}
                                         onChange={(e) => onChangeMinDuplexQscore(e.target.value)}
@@ -207,17 +199,6 @@ export default function OntRunSetupBasecallingSection({
                                     <option value="1000">1000 bp</option>
                                 </select>
                             </label>
-                            <label className="block">Read splitting
-                                <select
-                                    value={readSplittingMode}
-                                    onChange={(e) => onChangeReadSplittingMode(e.target.value as TriStateMode)}
-                                    className="mt-0.5 w-full rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-2 py-1 text-xs text-[var(--text-primary)]"
-                                >
-                                    <option value="default">Default</option>
-                                    <option value="on">Enabled</option>
-                                    <option value="off">Disabled</option>
-                                </select>
-                            </label>
                             <label className="block">Min bases
                                 <input
                                     type="number"
@@ -233,17 +214,6 @@ export default function OntRunSetupBasecallingSection({
                                     min={0}
                                     value={basecallMaxBases}
                                     onChange={(e) => onChangeMaxBases(e.target.value)}
-                                    className="mt-0.5 w-full rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-2 py-1 text-xs text-[var(--text-primary)]"
-                                />
-                            </label>
-                            <label className="col-span-2 block">Read splitting min score (0–20)
-                                <input
-                                    type="number"
-                                    min={0}
-                                    max={20}
-                                    step={0.5}
-                                    value={readSplittingMinScore}
-                                    onChange={(e) => onChangeReadSplittingMinScore(e.target.value)}
                                     className="mt-0.5 w-full rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-2 py-1 text-xs text-[var(--text-primary)]"
                                 />
                             </label>

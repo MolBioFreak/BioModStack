@@ -28,6 +28,8 @@ const NGS_MODEL_IDS = new Set([
     'wf_somatic_variation',
 ]);
 
+export const NGS_MODEL_IDS_LIST: readonly string[] = Array.from(NGS_MODEL_IDS);
+
 const NGS_WORKFLOW_IDS = new Set([
     'ont_basecall_dna',
     'ont_basecall_rna',
@@ -116,7 +118,15 @@ export function ngsToolkitViewFromSearch(search: string): NgsToolkitView {
     if ((params.get('view') || '').trim().toLowerCase() === 'workbench') return 'runs';
     if (section === 'instrument') return 'instrument';
     if (section === 'raw-signal') return 'raw-signal';
-    if ((params.get('job_id') || '').trim()) return 'runs';
+    if (
+        (params.get('job_id') || '').trim()
+        || (params.get('source_job_id') || '').trim()
+        || (params.get('reference_set_id') || '').trim()
+        || (params.get('assignment_id') || '').trim()
+    ) {
+        return 'runs';
+    }
+    if ((params.get('run_id') || '').trim()) return 'instrument';
     return 'launch';
 }
 
@@ -139,4 +149,148 @@ export function ngsJobShouldPoll(status: string | null | undefined): boolean {
     return ['pending', 'queued', 'running', 'starting', 'cancelling', 'canceling'].includes(
         (status || '').trim().toLowerCase(),
     );
+}
+
+export const ALIGNMENTS_PREFILL_STORAGE_KEY = 'bms.alignments.prefill.v1';
+export const MOLBIO_ALIGNMENT_PREFILL_STORAGE_KEY = 'bms.molbio.alignment.prefill.v1';
+
+export interface AlignmentsFastaHandoff {
+    fasta: string;
+    molecule: 'dna' | 'rna';
+    sourceLabel?: string;
+    jobId?: string;
+    plasmidPreset?: boolean;
+}
+
+export interface MolBioAlignmentHandoff {
+    queryName: string;
+    querySequence: string;
+    sourceJobId?: string;
+    sourceLabel?: string;
+}
+
+export interface SaveNgsConsensusResponse {
+    schema: 'bms.molbio.ngs-consensus-save.v1';
+    sequence_id: string;
+    revision_id: string;
+    name: string;
+    length: number;
+    is_circular: boolean;
+    topology: 'circular' | 'linear';
+    gc_content: number;
+    feature_count: number;
+    features_source: string;
+    consensus_source: string;
+    source_job_id: string;
+    project_id: string | null;
+    project_linked: boolean;
+    project_link_mode: string | null;
+    designer_href: string;
+}
+
+export function formatFastaRecord(name: string, sequence: string, lineWidth = 80): string {
+    const cleanHeader = (name || 'consensus').replace(/[\r\n]+/g, ' ').trim() || 'consensus';
+    const cleanSeq = (sequence || '').replace(/\s+/g, '').toUpperCase();
+    const lines: string[] = [`>${cleanHeader}`];
+    for (let i = 0; i < cleanSeq.length; i += lineWidth) {
+        lines.push(cleanSeq.slice(i, i + lineWidth));
+    }
+    return `${lines.join('\n')}\n`;
+}
+
+export function buildAlignmentsHandoffHref(options: {
+    molecule?: 'dna' | 'rna';
+    projectId?: string | null;
+}): string {
+    const params = new URLSearchParams({
+        model: 'family_msa_nucleic',
+        molecule: options.molecule ?? 'dna',
+        prefill: 'ngs',
+    });
+    if (options.projectId) params.set('project_id', options.projectId);
+    return `/alignments?${params.toString()}`;
+}
+
+export function stageAlignmentsFastaHandoff(handoff: AlignmentsFastaHandoff & { projectId?: string | null }): string {
+    try {
+        window.sessionStorage.setItem(ALIGNMENTS_PREFILL_STORAGE_KEY, JSON.stringify({
+            fasta: handoff.fasta,
+            molecule: handoff.molecule,
+            sourceLabel: handoff.sourceLabel,
+            jobId: handoff.jobId,
+            plasmidPreset: Boolean(handoff.plasmidPreset),
+        }));
+    } catch {
+        // Ignore storage quota / private mode failures.
+    }
+    return buildAlignmentsHandoffHref({ molecule: handoff.molecule, projectId: handoff.projectId });
+}
+
+export function consumeAlignmentsFastaHandoff(): AlignmentsFastaHandoff | null {
+    try {
+        const raw = window.sessionStorage.getItem(ALIGNMENTS_PREFILL_STORAGE_KEY);
+        if (!raw) return null;
+        window.sessionStorage.removeItem(ALIGNMENTS_PREFILL_STORAGE_KEY);
+        const parsed = JSON.parse(raw) as Partial<AlignmentsFastaHandoff>;
+        if (typeof parsed.fasta !== 'string' || !parsed.fasta.trim()) return null;
+        return {
+            fasta: parsed.fasta,
+            molecule: parsed.molecule === 'rna' ? 'rna' : 'dna',
+            sourceLabel: typeof parsed.sourceLabel === 'string' ? parsed.sourceLabel : undefined,
+            jobId: typeof parsed.jobId === 'string' ? parsed.jobId : undefined,
+            plasmidPreset: Boolean(parsed.plasmidPreset),
+        };
+    } catch {
+        return null;
+    }
+}
+
+export function buildMolBioAlignmentHandoffHref(options?: {
+    projectId?: string | null;
+    referenceSequenceId?: string | null;
+    referenceRevisionId?: string | null;
+}): string {
+    const params = new URLSearchParams({ panel: 'alignment' });
+    if (options?.projectId) params.set('project_id', options.projectId);
+    if (options?.referenceSequenceId) params.set('molbio_sequence_id', options.referenceSequenceId);
+    if (options?.referenceRevisionId) params.set('molbio_revision_id', options.referenceRevisionId);
+    return `/designer?${params.toString()}`;
+}
+
+export function stageMolBioAlignmentHandoff(
+    handoff: MolBioAlignmentHandoff & {
+        projectId?: string | null;
+        referenceSequenceId?: string | null;
+        referenceRevisionId?: string | null;
+    },
+): string {
+    try {
+        window.sessionStorage.setItem(MOLBIO_ALIGNMENT_PREFILL_STORAGE_KEY, JSON.stringify({
+            queryName: handoff.queryName,
+            querySequence: handoff.querySequence,
+            sourceJobId: handoff.sourceJobId,
+            sourceLabel: handoff.sourceLabel,
+        }));
+    } catch {
+        // Ignore storage errors.
+    }
+    return buildMolBioAlignmentHandoffHref(handoff);
+}
+
+export function consumeMolBioAlignmentHandoff(): MolBioAlignmentHandoff | null {
+    try {
+        const raw = window.sessionStorage.getItem(MOLBIO_ALIGNMENT_PREFILL_STORAGE_KEY);
+        if (!raw) return null;
+        window.sessionStorage.removeItem(MOLBIO_ALIGNMENT_PREFILL_STORAGE_KEY);
+        const parsed = JSON.parse(raw) as Partial<MolBioAlignmentHandoff>;
+        if (typeof parsed.querySequence !== 'string' || !parsed.querySequence.trim()) return null;
+        return {
+            queryName: typeof parsed.queryName === 'string' ? parsed.queryName : 'NGS consensus',
+            querySequence: parsed.querySequence,
+            sourceJobId: typeof parsed.sourceJobId === 'string' ? parsed.sourceJobId : undefined,
+            sourceLabel: typeof parsed.sourceLabel === 'string' ? parsed.sourceLabel : undefined,
+        };
+    } catch {
+        return null;
+    }
 }

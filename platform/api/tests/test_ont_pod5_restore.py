@@ -146,3 +146,64 @@ async def test_two_requests_while_one_restore_runs_start_one_conversion(configur
     status = await _finish(representation.id)
     assert status["state"] == "ready"
     assert len([command for command in configured[1:] if "s2p" in command]) == 1
+
+
+@pytest.mark.asyncio
+async def test_restore_sets_workdir_tmpfs_and_named_container(configured, tmp_path: Path) -> None:
+    representation = _representation(tmp_path)
+    await restore.request_restore(representation)
+    status = await _finish(representation.id)
+    assert status["state"] == "ready"
+    convert = next(command for command in configured[1:] if "s2p" in command)
+    assert "--workdir" in convert and convert[convert.index("--workdir") + 1] == "/out"
+    assert "--tmpfs" in convert and convert[convert.index("--tmpfs") + 1] == "/tmp:rw,size=256m"
+    assert "--name" in convert and convert[convert.index("--name") + 1].startswith("bms-pod5-restore-")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_serialize_under_per_representation_lock(configured, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import time
+    representation = _representation(tmp_path)
+    real_image = restore._image
+
+    def slow_image():
+        time.sleep(0.05)
+        return real_image()
+
+    monkeypatch.setattr(restore, "_image", slow_image)
+    first, second = await asyncio.gather(
+        restore.request_restore(representation),
+        restore.request_restore(representation),
+    )
+    assert first["state"] == second["state"] == "running"
+    status = await _finish(representation.id)
+    assert status["state"] == "ready"
+    assert len([command for command in configured[1:] if "s2p" in command]) == 1
+
+
+@pytest.mark.asyncio
+async def test_shutdown_removes_active_containers_and_cancels_tasks(configured, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    removed: list[tuple[str, str]] = []
+    monkeypatch.setattr(restore, "_remove_container", lambda runtime, name: removed.append((runtime, name)))
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    gate = asyncio.Event()
+
+    def blocking_run(command: list[str]) -> subprocess.CompletedProcess[str]:
+        loop.call_soon_threadsafe(started.set)
+        import time
+        for _ in range(100):
+            if gate.is_set():
+                break
+            time.sleep(0.02)
+        return subprocess.CompletedProcess(command, 0, stdout="12", stderr="")
+
+    monkeypatch.setattr(restore, "_run", blocking_run)
+    representation = _representation(tmp_path)
+    await restore.request_restore(representation)
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    assert representation.id in restore._ACTIVE_CONTAINERS
+    gate.set()
+    await restore.shutdown()
+    assert removed and removed[0][0] == "podman" and removed[0][1].startswith("bms-pod5-restore-")
+    assert not restore._TASKS and not restore._ACTIVE_CONTAINERS

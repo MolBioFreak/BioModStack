@@ -1,5 +1,6 @@
 import {
     MAX_PLOT_POINTS_PER_CODE,
+    MODIFICATION_CODE_LABELS,
     REFERENCE_SEQUENCE_LINE_WIDTH,
     type HighlightedSequenceSegment,
     type MethylationPoint,
@@ -30,12 +31,17 @@ export function normalizeModCode(raw: string): string {
     if (firstToken === '6ma' || firstToken === 'm6a') return 'a';
     if (firstToken === '5mc' || firstToken === 'm5c') return 'm';
     if (firstToken === '5hmc') return 'h';
+    if (firstToken === '4mc') return '21839';
     return firstToken;
+}
+
+export function modificationCodeLabel(code: string): string {
+    const normalized = normalizeModCode(code);
+    return MODIFICATION_CODE_LABELS[normalized] || `Mod ${code || 'unknown'}`;
 }
 
 export function parseModkitBedRecords(text: string): ParsedBedRecord[] {
     const rows: ParsedBedRecord[] = [];
-    const percentScale = inferPercentScaleFromBedText(text);
     const lines = text.split(/\r?\n/);
     for (const rawLine of lines) {
         const line = rawLine.trim();
@@ -48,11 +54,7 @@ export function parseModkitBedRecords(text: string): ParsedBedRecord[] {
 
         const coverageValue = Number.parseFloat(cols[9] ?? '');
         const coverage = Number.isFinite(coverageValue) ? coverageValue : null;
-
-        let percentValue = Number.parseFloat(cols[10] ?? '');
-        if (Number.isFinite(percentValue)) {
-            percentValue *= percentScale;
-        }
+        const percentValue = Number.parseFloat(cols[10] ?? '');
         const percentModified = Number.isFinite(percentValue) ? percentValue : null;
 
         rows.push({
@@ -68,10 +70,7 @@ export function parseModkitBedRecords(text: string): ParsedBedRecord[] {
     return rows;
 }
 
-export function inferPercentScaleFromBedText(text: string): number {
-    void text;
-    // modkit pileup bedMethyl uses column 11 as percent modified (0..100).
-    // Keep scale fixed at 1 to avoid 100x inflation when controls have only sub-1% calls.
+export function inferPercentScaleFromBedText(_text: string): number {
     return 1;
 }
 
@@ -80,21 +79,17 @@ export function aggregateMethylationSeries(records: ParsedBedRecord[]): Methylat
 
     for (const record of records) {
         const code = record.code || 'unknown';
-        if (!byCode.has(code)) {
-            byCode.set(code, new Map());
+        let codeMap = byCode.get(code);
+        if (!codeMap) {
+            codeMap = new Map();
+            byCode.set(code, codeMap);
         }
-        const codeMap = byCode.get(code)!;
         const key = `${record.chrom}:${record.position}`;
-        if (!codeMap.has(key)) {
-            codeMap.set(key, {
-                chrom: record.chrom,
-                position: record.position,
-                weighted: 0,
-                weight: 0,
-                coverage: 0,
-            });
+        let acc = codeMap.get(key);
+        if (!acc) {
+            acc = { chrom: record.chrom, position: record.position, weighted: 0, weight: 0, coverage: 0 };
+            codeMap.set(key, acc);
         }
-        const acc = codeMap.get(key)!;
         const weight = record.coverage && record.coverage > 0 ? record.coverage : 1;
         if (record.percentModified != null) {
             acc.weighted += record.percentModified * weight;
@@ -105,17 +100,9 @@ export function aggregateMethylationSeries(records: ParsedBedRecord[]): Methylat
         }
     }
 
-    const labelByCode: Record<string, string> = {
-        m: '5mC',
-        h: '5hmC',
-        a: '6mA',
-        '6ma': '6mA',
-        '5mc': '5mC',
-    };
-
     const allSeries: MethylationSeries[] = [];
     for (const [code, pointsMap] of byCode.entries()) {
-        const points: MethylationPoint[] = Array.from(pointsMap.values())
+        let points: MethylationPoint[] = Array.from(pointsMap.values())
             .map((v) => ({
                 chrom: v.chrom,
                 position: v.position,
@@ -127,18 +114,12 @@ export function aggregateMethylationSeries(records: ParsedBedRecord[]): Methylat
 
         if (points.length > MAX_PLOT_POINTS_PER_CODE) {
             const stride = Math.ceil(points.length / MAX_PLOT_POINTS_PER_CODE);
-            const downsampled = points.filter((_, idx) => idx % stride === 0);
-            allSeries.push({
-                code,
-                label: labelByCode[code] || `Code ${code}`,
-                points: downsampled,
-            });
-            continue;
+            points = points.filter((_, idx) => idx % stride === 0);
         }
 
         allSeries.push({
             code,
-            label: labelByCode[code] || `Code ${code}`,
+            label: modificationCodeLabel(code),
             points,
         });
     }
@@ -172,17 +153,30 @@ export function parseFastaRecords(text: string): FastaRecord[] {
     return records;
 }
 
-export function findMotifStarts(sequence: string, motifRegex: RegExp): Array<{ start: number; context: string }> {
-    const hits: Array<{ start: number; context: string }> = [];
+export function findMotifStarts(
+    sequence: string,
+    motifRegex: RegExp,
+    topology: 'circular' | 'linear' = 'linear',
+): Array<{ start: number; context: string; originSpanning: boolean }> {
+    const seqLen = sequence.length;
+    if (seqLen === 0) return [];
+    const scanSeq = topology === 'circular' && seqLen >= 4 ? sequence + sequence.slice(0, 4) : sequence;
+    const hits: Array<{ start: number; context: string; originSpanning: boolean }> = [];
     const regex = new RegExp(motifRegex.source, motifRegex.flags.includes('g') ? motifRegex.flags : `${motifRegex.flags}g`);
     let match: RegExpExecArray | null;
-    while ((match = regex.exec(sequence)) !== null) {
+    while ((match = regex.exec(scanSeq)) !== null) {
         const captured = match[1] || match[0];
         if (!captured) {
             regex.lastIndex += 1;
             continue;
         }
-        hits.push({ start: match.index, context: captured });
+        if (match.index < seqLen) {
+            hits.push({
+                start: match.index,
+                context: captured,
+                originSpanning: match.index + captured.length > seqLen,
+            });
+        }
         if (match.index === regex.lastIndex) {
             regex.lastIndex += 1;
         }
@@ -190,14 +184,22 @@ export function findMotifStarts(sequence: string, motifRegex: RegExp): Array<{ s
     return hits;
 }
 
-export function buildPositionCodeLookup(records: ParsedBedRecord[]): Map<string, { weighted: number; weight: number; coverage: number }> {
+/**
+ * Strand-aware lookup keyed by chrom:position:code:strand (W4-B2).
+ * Keeps '+' and '-' calls distinct instead of merging opposing strands.
+ */
+export function buildPositionCodeLookup(
+    records: ParsedBedRecord[],
+): Map<string, { weighted: number; weight: number; coverage: number }> {
     const lookup = new Map<string, { weighted: number; weight: number; coverage: number }>();
     for (const record of records) {
-        const key = `${record.chrom}:${record.position}:${record.code}`;
-        if (!lookup.has(key)) {
-            lookup.set(key, { weighted: 0, weight: 0, coverage: 0 });
+        const strand = record.strand === '+' || record.strand === '-' ? record.strand : '.';
+        const key = `${record.chrom}:${record.position}:${record.code}:${strand}`;
+        let entry = lookup.get(key);
+        if (!entry) {
+            entry = { weighted: 0, weight: 0, coverage: 0 };
+            lookup.set(key, entry);
         }
-        const entry = lookup.get(key)!;
         const weight = record.coverage && record.coverage > 0 ? record.coverage : 1;
         if (record.percentModified != null) {
             entry.weighted += record.percentModified * weight;
@@ -214,19 +216,26 @@ export function lookupCodePercent(
     lookup: Map<string, { weighted: number; weight: number; coverage: number }>,
     chrom: string,
     position: number,
-    code: string
+    code: string,
+    strand?: '+' | '-',
 ): { percent: number | null; coverage: number | null } {
-    const key = `${chrom}:${position}:${code}`;
-    const entry = lookup.get(key);
+    const primaryKey = strand ? `${chrom}:${position}:${code}:${strand}` : `${chrom}:${position}:${code}:.`;
+    const entry = lookup.get(primaryKey) ?? lookup.get(`${chrom}:${position}:${code}:.`);
     if (!entry) return { percent: null, coverage: null };
     const percent = entry.weight > 0 ? entry.weighted / entry.weight : null;
     const coverage = entry.coverage > 0 ? entry.coverage : null;
     return { percent, coverage };
 }
 
+function wrap1Based(pos1Based: number, seqLen: number): number {
+    if (seqLen <= 0) return pos1Based;
+    return ((pos1Based - 1) % seqLen) + 1;
+}
+
 export function buildDamDcmCalls(
     records: ParsedBedRecord[],
-    fastaText: string
+    fastaText: string,
+    topology: 'circular' | 'linear' = 'circular',
 ): {
     damSites: MotifSiteCall[];
     dcmSites: MotifSiteCall[];
@@ -246,19 +255,20 @@ export function buildDamDcmCalls(
     const mostFrequentChrom = Array.from(chromCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
     const selectedRef = fastaRecords.find((rec) => rec.id === mostFrequentChrom) || fastaRecords[0];
     const chrom = selectedRef.id;
+    const seqLen = selectedRef.sequence.length;
     const lookup = buildPositionCodeLookup(records);
 
-    const damStarts = findMotifStarts(selectedRef.sequence, /(?=(GATC))/gi);
-    const dcmStarts = findMotifStarts(selectedRef.sequence, /(?=(CC[AT]GG))/gi);
+    const damStarts = findMotifStarts(selectedRef.sequence, /(?=(GATC))/gi, topology);
+    const dcmStarts = findMotifStarts(selectedRef.sequence, /(?=(CC[AT]GG))/gi, topology);
 
     const damSites: MotifSiteCall[] = [];
     for (const hit of damStarts) {
-        // GATC plus-strand adenine at start+2 (1-based), opposite-strand adenine maps to start+3.
-        const plusPos = hit.start + 2;
-        const minusPos = hit.start + 3;
+        // GATC plus-strand adenine at start+2 (1-based), opposite-strand adenine at start+3 (wrapped if circular).
+        const plusPos = wrap1Based(hit.start + 2, seqLen);
+        const minusPos = wrap1Based(hit.start + 3, seqLen);
         const pairKey = `${chrom}:Dam:${hit.start + 1}`;
-        const plus = lookupCodePercent(lookup, chrom, plusPos, 'a');
-        const minus = lookupCodePercent(lookup, chrom, minusPos, 'a');
+        const plus = lookupCodePercent(lookup, chrom, plusPos, 'a', '+');
+        const minus = lookupCodePercent(lookup, chrom, minusPos, 'a', '-');
         damSites.push({
             chrom,
             motif: 'Dam',
@@ -283,15 +293,13 @@ export function buildDamDcmCalls(
 
     const dcmSites: MotifSiteCall[] = [];
     for (const hit of dcmStarts) {
-        // CCWGG second cytosine at start+2 (1-based), opposite-strand second cytosine maps to start+4.
-        const plusPos = hit.start + 2;
-        const minusPos = hit.start + 4;
+        // CCWGG second cytosine at start+2 (1-based), opposite-strand second cytosine at start+4 (wrapped if circular).
+        const plusPos = wrap1Based(hit.start + 2, seqLen);
+        const minusPos = wrap1Based(hit.start + 4, seqLen);
         const pairKey = `${chrom}:Dcm:${hit.start + 1}`;
-
         // Dcm writes 5mC. 5hmC is a different modification and is never folded into the Dcm figure.
-        const plus = lookupCodePercent(lookup, chrom, plusPos, 'm');
-        const minus = lookupCodePercent(lookup, chrom, minusPos, 'm');
-
+        const plus = lookupCodePercent(lookup, chrom, plusPos, 'm', '+');
+        const minus = lookupCodePercent(lookup, chrom, minusPos, 'm', '-');
         dcmSites.push({
             chrom,
             motif: 'Dcm',
@@ -318,7 +326,7 @@ export function buildDamDcmCalls(
         damSites,
         dcmSites,
         referenceName: selectedRef.id,
-        referenceLength: selectedRef.sequence.length,
+        referenceLength: seqLen,
         referenceSequence: selectedRef.sequence,
     };
 }
@@ -330,11 +338,7 @@ export function formatSequenceContext(sequence: string, position: number, flank 
     const prefix = sequence.slice(start - 1, clampedPos - 1);
     const base = sequence.charAt(clampedPos - 1) || 'N';
     const suffix = sequence.slice(clampedPos, end);
-    return {
-        text: `${prefix}[${base}]${suffix}`,
-        start,
-        end,
-    };
+    return { text: `${prefix}[${base}]${suffix}`, start, end };
 }
 
 export function buildSequenceRows(sequence: string, lineWidth = REFERENCE_SEQUENCE_LINE_WIDTH): SequenceRow[] {
@@ -342,11 +346,7 @@ export function buildSequenceRows(sequence: string, lineWidth = REFERENCE_SEQUEN
     const rows: SequenceRow[] = [];
     for (let start = 1; start <= sequence.length; start += lineWidth) {
         const end = Math.min(sequence.length, start + lineWidth - 1);
-        rows.push({
-            start,
-            end,
-            bases: sequence.slice(start - 1, end),
-        });
+        rows.push({ start, end, bases: sequence.slice(start - 1, end) });
     }
     return rows;
 }
@@ -382,7 +382,7 @@ export function percentToHighlightAlpha(percentModified: number): number {
 export function buildHighlightedSequenceSegments(
     row: SequenceRow,
     highlightsByPosition: Map<number, SequenceBaseHighlight>,
-    selectedPosition: number | null
+    selectedPosition: number | null,
 ): HighlightedSequenceSegment[] {
     const segments: HighlightedSequenceSegment[] = [];
     let plainBuffer = '';
@@ -390,12 +390,7 @@ export function buildHighlightedSequenceSegments(
 
     const flushPlain = () => {
         if (!plainBuffer) return;
-        segments.push({
-            text: plainBuffer,
-            position: plainStartPos,
-            highlight: null,
-            isSelected: false,
-        });
+        segments.push({ text: plainBuffer, position: plainStartPos, highlight: null, isSelected: false });
         plainBuffer = '';
     };
 
@@ -404,25 +399,15 @@ export function buildHighlightedSequenceSegments(
         const base = row.bases.charAt(offset);
         const highlight = highlightsByPosition.get(position) || null;
         const isSelected = selectedPosition != null && selectedPosition === position;
-
         if (!highlight && !isSelected) {
-            if (plainBuffer.length === 0) {
-                plainStartPos = position;
-            }
+            if (plainBuffer.length === 0) plainStartPos = position;
             plainBuffer += base;
             continue;
         }
-
         flushPlain();
-        segments.push({
-            text: base,
-            position,
-            highlight,
-            isSelected,
-        });
+        segments.push({ text: base, position, highlight, isSelected });
     }
 
     flushPlain();
     return segments;
 }
-

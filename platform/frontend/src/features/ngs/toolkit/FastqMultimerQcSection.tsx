@@ -9,8 +9,8 @@ interface FastqMultimerQcSectionProps {
 
 export function FastqMultimerQcSection({ multimer, multimerArtifacts }: FastqMultimerQcSectionProps) {
     const {
-        multimerLoading, multimerError, multimerReport,
-        expectedPlasmidSize, multimerClassCounts, totalClassifiedReads, alignedReadCount,
+        multimerLoading, multimerError, multimerReport, authSummary,
+        expectedPlasmidSize, multimerClassCounts, totalClassifiedReads, dimerSplitFraction, alignedReadCount,
         consensusStatus, consensusPreview, topMultimerCandidates, hasFastqQcDetails,
         multimerClassLegendItems, multimerHistogramPlotData, multimerHistogramLayout, multimerPlotConfig,
         multimerSummaryDownloadHref, multimerLengthsDownloadHref, multimerCandidatesDownloadHref,
@@ -18,8 +18,15 @@ export function FastqMultimerQcSection({ multimer, multimerArtifacts }: FastqMul
     } = multimer;
 
     return (
-        <div className="space-y-2">
-            <h4 className="text-xs uppercase tracking-wide text-[var(--text-secondary)]">FASTQ QC</h4>
+        <div className="space-y-2" data-testid="fastq-multimer-qc-section">
+            <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs uppercase tracking-wide text-[var(--text-secondary)]">Read Length &amp; Multimer QC</h4>
+                {authSummary && authSummary.source_mode !== 'unavailable' && (
+                    <span className="text-[10px] px-2 py-0.5 rounded bg-[var(--bg-tertiary)] border border-[var(--border-primary)] text-[var(--text-secondary)]">
+                        Backend summary ({authSummary.source_mode})
+                    </span>
+                )}
+            </div>
             {multimerLoading ? (
                 <p className="text-sm text-[var(--text-secondary)]">Loading FASTQ QC outputs...</p>
             ) : multimerReport === null ? (
@@ -68,23 +75,23 @@ export function FastqMultimerQcSection({ multimer, multimerArtifacts }: FastqMul
                         <>
                             <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
                                 <div className="bg-[var(--bg-tertiary)] rounded border border-[var(--border-primary)] p-3">
-                                    <div className="text-xs text-[var(--text-secondary)]">Monomer-like</div>
+                                    <div className="text-xs text-[var(--text-secondary)]">Sub-monomer / fragment</div>
+                                    <div className="text-[var(--text-primary)] font-mono">{multimerClassCounts.subMonomer}</div>
+                                </div>
+                                <div className="bg-[var(--bg-tertiary)] rounded border border-[var(--border-primary)] p-3">
+                                    <div className="text-xs text-[var(--text-secondary)]">Monomer band</div>
                                     <div className="text-[var(--text-primary)] font-mono">{multimerClassCounts.monomer}</div>
                                 </div>
                                 <div className="bg-[var(--bg-tertiary)] rounded border border-[var(--border-primary)] p-3">
-                                    <div className="text-xs text-[var(--text-secondary)]">Dimer candidates</div>
+                                    <div className="text-xs text-[var(--text-secondary)]">Dimer band</div>
                                     <div className="text-[var(--text-primary)] font-mono">{multimerClassCounts.dimer}</div>
                                 </div>
                                 <div className="bg-[var(--bg-tertiary)] rounded border border-[var(--border-primary)] p-3">
-                                    <div className="text-xs text-[var(--text-secondary)]">Trimer candidates</div>
-                                    <div className="text-[var(--text-primary)] font-mono">{multimerClassCounts.trimer}</div>
+                                    <div className="text-xs text-[var(--text-secondary)]">Multimer / higher-order</div>
+                                    <div className="text-[var(--text-primary)] font-mono">{multimerClassCounts.trimer + multimerClassCounts.highOrder}</div>
                                 </div>
                                 <div className="bg-[var(--bg-tertiary)] rounded border border-[var(--border-primary)] p-3">
-                                    <div className="text-xs text-[var(--text-secondary)]">Higher-order</div>
-                                    <div className="text-[var(--text-primary)] font-mono">{multimerClassCounts.highOrder}</div>
-                                </div>
-                                <div className="bg-[var(--bg-tertiary)] rounded border border-[var(--border-primary)] p-3">
-                                    <div className="text-xs text-[var(--text-secondary)]">Classified total</div>
+                                    <div className="text-xs text-[var(--text-secondary)]">Total reads</div>
                                     <div className="text-[var(--text-primary)] font-mono">{totalClassifiedReads}</div>
                                 </div>
                             </div>
@@ -95,11 +102,13 @@ export function FastqMultimerQcSection({ multimer, multimerArtifacts }: FastqMul
                                     <div className="text-[var(--text-primary)] font-mono">{alignedReadCount ?? '—'}</div>
                                 </div>
                                 <div className="bg-[var(--bg-tertiary)] rounded border border-[var(--border-primary)] p-3">
-                                    <div className="text-xs text-[var(--text-secondary)]">Read lengths rows</div>
-                                    <div className="text-[var(--text-primary)] font-mono">{multimerReport.readLengths.length}</div>
+                                    <div className="text-xs text-[var(--text-secondary)]">Dimer split fraction</div>
+                                    <div className="text-[var(--text-primary)] font-mono">
+                                        {dimerSplitFraction != null ? `${(dimerSplitFraction * 100).toFixed(1)}%` : '—'}
+                                    </div>
                                 </div>
                                 <div className="bg-[var(--bg-tertiary)] rounded border border-[var(--border-primary)] p-3">
-                                    <div className="text-xs text-[var(--text-secondary)]">Expected plasmid size</div>
+                                    <div className="text-xs text-[var(--text-secondary)]">Reference / expected size</div>
                                     <div className="text-[var(--text-primary)] font-mono">{Number.isFinite(expectedPlasmidSize) ? `${Math.round(expectedPlasmidSize)} bp` : '—'}</div>
                                 </div>
                                 <div className="bg-[var(--bg-tertiary)] rounded border border-[var(--border-primary)] p-3">

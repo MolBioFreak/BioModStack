@@ -1,5 +1,5 @@
 {
-  "schema": "bms.tool-recipe.v1",
+  "schema": "bms.tool-recipe.v2",
   "id": "epi2me-aav-qc",
   "name": "EPI2ME AAV QC runtime (wf-aav-qc v1.3.2)",
   "label": "starting-point",
@@ -30,6 +30,23 @@
           "--lock",
           "config/ngs/epi2me/wf_aav_qc.lock.json",
           "--check-installed"
+        ],
+        "update_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_aav_qc.lock.json",
+          "--replace"
+        ],
+        "uninstall_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_aav_qc.lock.json",
+          "--uninstall"
+        ],
+        "owned_dirs": [
+          "ngs/epi2me/wf-aav-qc/v1.3.2"
         ]
       },
       "sources": [
@@ -38,6 +55,18 @@
         "docker://ontresearch/medaka:shacf8338462607b17b1d68dbce212cb93daea50bad",
         "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
         "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"
+      ],
+      "smoke": [
+        {
+          "name": "epi2me-aav-qc-runtime-smoke",
+          "argv": [
+            "python3",
+            "scripts/provision_epi2me_runtime.py",
+            "--lock",
+            "config/ngs/epi2me/wf_aav_qc.lock.json",
+            "--smoke"
+          ]
+        }
       ]
     }
   ]

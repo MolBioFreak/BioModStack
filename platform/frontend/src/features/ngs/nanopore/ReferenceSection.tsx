@@ -24,6 +24,13 @@ interface ReferenceSectionProps {
     exactDomainExperimentId: string | null;
     molbioSequences: NucleotideSequenceListItem[];
     molbioSequencesLoading: boolean;
+    molbioSequenceSearch: string;
+    onMolbioSequenceSearchChange: (value: string) => void;
+    molbioSequencesHasMore: boolean;
+    molbioSequencesFetchingMore: boolean;
+    onLoadMoreMolbioSequences: () => void;
+    includeAllLibrarySequences: boolean;
+    onIncludeAllLibrarySequencesChange: (include: boolean) => void;
     exactStateRevisionLoading: boolean;
     selectedMolbioSequenceId: string;
     onSelectMolbioSequenceId: (sequenceId: string) => void;
@@ -56,6 +63,13 @@ export function ReferenceSection({
     exactDomainExperimentId,
     molbioSequences,
     molbioSequencesLoading,
+    molbioSequenceSearch,
+    onMolbioSequenceSearchChange,
+    molbioSequencesHasMore,
+    molbioSequencesFetchingMore,
+    onLoadMoreMolbioSequences,
+    includeAllLibrarySequences,
+    onIncludeAllLibrarySequencesChange,
     exactStateRevisionLoading,
     selectedMolbioSequenceId,
     onSelectMolbioSequenceId,
@@ -121,15 +135,47 @@ export function ReferenceSection({
                             <p role="alert" className="mt-2 rounded border border-[color-mix(in_srgb,var(--warning)_40%,transparent)] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] p-2 text-xs text-[var(--warning)]">This Project has no reference sequences yet. Add one or several below.</p>
                         )}
                     </div>
+                    <div className="mb-2 flex flex-wrap items-center gap-2">
+                        <input
+                            type="search"
+                            aria-label="Search saved sequences"
+                            placeholder="Search MolBio sequences by name…"
+                            value={molbioSequenceSearch}
+                            onChange={(event) => onMolbioSequenceSearchChange(event.target.value)}
+                            className="min-w-[14rem] flex-1 rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                            data-testid="molbio-sequence-search"
+                        />
+                        {exactDomainExperimentId && (
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+                                <input
+                                    type="checkbox"
+                                    checked={includeAllLibrarySequences}
+                                    onChange={(event) => onIncludeAllLibrarySequencesChange(event.target.checked)}
+                                    className="h-3.5 w-3.5 rounded border-[var(--border-primary)]"
+                                />
+                                Include full MolBio library
+                            </label>
+                        )}
+                        {molbioSequencesHasMore && (
+                            <button
+                                type="button"
+                                disabled={molbioSequencesFetchingMore}
+                                onClick={onLoadMoreMolbioSequences}
+                                className="rounded border border-[var(--border-primary)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-50"
+                            >
+                                {molbioSequencesFetchingMore ? 'Loading more…' : 'Load more sequences'}
+                            </button>
+                        )}
+                    </div>
                     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                        <label className="text-xs text-[var(--text-secondary)]">{exactDomainExperimentId ? 'Project sequence' : 'Saved sequence'}
+                        <label className="text-xs text-[var(--text-secondary)]">{exactDomainExperimentId && !includeAllLibrarySequences && !molbioSequenceSearch.trim() ? 'Project sequence' : 'Saved sequence'}
                             <select
                                 value={selectedMolbioSequenceId}
                                 onChange={(event) => onSelectMolbioSequenceId(event.target.value)}
                                 className="mt-1 w-full rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-2 py-2 text-sm text-[var(--text-primary)]"
                                 data-testid="molbio-sequence-selector"
                             >
-                                <option value="">{exactDomainExperimentId ? 'Select a Project sequence…' : 'Select a saved sequence…'}</option>
+                                <option value="">{exactDomainExperimentId && !includeAllLibrarySequences && !molbioSequenceSearch.trim() ? 'Select a Project sequence…' : 'Select a saved sequence…'}</option>
                                 {molbioSequences.map((sequence) => <option key={sequence.id} value={sequence.id}>{sequence.name}</option>)}
                             </select>
                         </label>

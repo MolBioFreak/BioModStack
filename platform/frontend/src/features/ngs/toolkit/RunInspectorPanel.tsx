@@ -35,7 +35,7 @@ export function RunInspectorPanel({
     runInspectorRef,
 }: RunInspectorPanelProps) {
     const {
-        contextHref, domainExperimentId, stateRevisionId,
+        workspaceId, contextHref, domainExperimentId, stateRevisionId,
         selectedJobId, selectedJobSummary, fullJobQuery, selectedJob,
         stagesLoading, stagePayload, stageOutputs,
         alignmentAccessDenied, alignmentAccessRecoveryPending, alignmentAccessRecoveryError, restoreAlignmentAccess,
@@ -43,7 +43,7 @@ export function RunInspectorPanel({
         isCanonicalFastqQcRun, barcodeSignalJobId,
         sequenceQcManifestState, ontFastqQcResultState,
         shouldShowMethylationInspector, shouldShowMultimerInspector,
-        packageArtifacts, showOntReadReport, multimerArtifacts, methylationArtifacts,
+        showOntReadReport, multimerArtifacts, methylationArtifacts,
     } = jobs;
     const {
         barcodeSignal, setBarcodeSignal, barcodeSignalRef, openBarcodeSignal,
@@ -58,10 +58,13 @@ export function RunInspectorPanel({
             tabIndex={-1}
             className="bg-[var(--bg-secondary)] rounded-lg border border-[var(--border-primary)] p-4 space-y-4 focus:outline-none focus:ring-2 focus:ring-[var(--accent-secondary)]"
         >
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-[var(--text-primary)]">Run Inspector</h3>
                 {selectedJobId && (
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                        {selectedJob && selectedJob.status === 'completed' && (
+                            <NativeResultProjectAttach jobId={selectedJob.id} label={selectedJob.name || selectedJob.id} />
+                        )}
                         {selectedJob ? (
                             <a
                                 href={contextHref('/ngs', { section: 'evidence', job_id: selectedJob.id })}
@@ -116,6 +119,7 @@ export function RunInspectorPanel({
                                 result={ontFastqQcResultState.result}
                                 loading={ontFastqQcResultState.loading}
                                 error={ontFastqQcResultState.error}
+                                projectId={workspaceId}
                                 onOpenViewer={(locus) => {
                                     if (locus) navigateToLocalIgvRange(locus, 'verification evidence');
                                     else void openIgvModal();
@@ -128,6 +132,7 @@ export function RunInspectorPanel({
                     {!isCanonicalFastqQcRun && selectedJob.status === 'completed' && (
                         <PlasmidSummaryPanel
                             jobId={selectedJob.id}
+                            projectId={workspaceId}
                             onOpenIgv={igvMissingReason ? undefined : () => void openIgvModal()}
                             onOpenSignal={barcodeSignalJobId ? () => openBarcodeSignal() : signalDatasetId && rawSignalRunId && rawSignalObservedGeneration ? () => openSignalWorkbench() : undefined}
                         />
@@ -152,11 +157,11 @@ export function RunInspectorPanel({
                         </div>
                     )}
 
-                    <details open={!isCanonicalFastqQcRun} className="rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)]/30 p-3">
+                    <details className="rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)]/30 p-3" data-testid="ngs-technical-details">
                         <summary className="cursor-pointer text-xs font-medium uppercase tracking-wide text-[var(--text-secondary)]">
-                            {isCanonicalFastqQcRun ? 'Technical job details' : 'Job details'}
+                            Technical details (parameters &amp; IGV diagnostics)
                         </summary>
-                        <div className="mt-3 space-y-3">
+                        <div className="mt-3 space-y-4">
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
                                 <div className="bg-[var(--bg-tertiary)] rounded border border-[var(--border-primary)] p-3">
                                     <div className="text-xs text-[var(--text-secondary)] mb-1">Job</div>
@@ -219,6 +224,59 @@ export function RunInspectorPanel({
                                     </div>
                                 ))}
                             </div>
+                            <div className="space-y-2">
+                                <h4 className="text-xs uppercase tracking-wide text-[var(--text-secondary)]">IGV Readiness</h4>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                    {igvReadinessChecks.map((check) => (
+                                        <div key={check.label} className="bg-[var(--bg-tertiary)] border border-[var(--border-primary)] rounded px-3 py-2">
+                                            <div className="flex items-center justify-between gap-2">
+                                                <div className="text-sm text-[var(--text-primary)]">{check.label}</div>
+                                                <div className={`text-xs px-2 py-0.5 rounded ${check.ok ? 'bg-[color-mix(in_srgb,var(--success)_20%,transparent)] text-[var(--success)]' : 'bg-[color-mix(in_srgb,var(--error)_20%,transparent)] text-[var(--error)]'}`}>
+                                                    {check.ok ? 'ready' : 'missing'}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                                <div className="pt-1">
+                                    <div className="text-[11px] text-[var(--text-secondary)] mb-1">Optional analysis tracks</div>
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                        {igvAuxReadinessChecks.map((check) => (
+                                            <div key={check.label} className="bg-[var(--bg-tertiary)] border border-[var(--border-primary)] rounded px-3 py-2">
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <div className="text-xs text-[var(--text-primary)]">{check.label}</div>
+                                                    <div className={`text-[10px] px-2 py-0.5 rounded ${check.ok ? 'bg-[color-mix(in_srgb,var(--success)_20%,transparent)] text-[var(--success)]' : 'bg-[var(--bg-tertiary)] text-[var(--text-secondary)]'}`}>
+                                                        {check.ok ? 'found' : 'missing'}
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                                {!igvReady && (
+                                    <div className="space-y-2">
+                                        <p className="text-xs text-[var(--text-secondary)]">IGV unavailable: {igvMissingReason}</p>
+                                        {alignmentAccessDenied && (
+                                            <button
+                                                type="button"
+                                                onClick={() => void restoreAlignmentAccess()}
+                                                disabled={alignmentAccessRecoveryPending}
+                                                className="px-2.5 py-1 text-xs rounded border border-[var(--border-primary)] text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-50"
+                                            >
+                                                {alignmentAccessRecoveryPending ? 'Restoring access…' : 'Restore this browser’s access'}
+                                            </button>
+                                        )}
+                                        {alignmentAccessRecoveryError && <p role="alert" className="text-xs text-[var(--error)]">{alignmentAccessRecoveryError}</p>}
+                                    </div>
+                                )}
+                                {igvTrackConfigDownloadHref && (
+                                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                                        <a href={igvTrackConfigDownloadHref} className="px-2 py-1 text-xs rounded border border-[var(--border-primary)] text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors">
+                                            Download track config
+                                        </a>
+                                    </div>
+                                )}
+                            </div>
                         </div>
                     </details>
 
@@ -248,61 +306,7 @@ export function RunInspectorPanel({
                         enabled={selectedJob.status === 'completed' && selectedJob.model_id === 'nanopore' && selectedJob.mode === 'basecall_dna' && Boolean(selectedJob.params?.barcode_kit)}
                     />
 
-                    <div className="space-y-2">
-                        <h4 className="text-xs uppercase tracking-wide text-[var(--text-secondary)]">IGV Readiness</h4>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                            {igvReadinessChecks.map((check) => (
-                                <div key={check.label} className="bg-[var(--bg-tertiary)] border border-[var(--border-primary)] rounded px-3 py-2">
-                                    <div className="flex items-center justify-between gap-2">
-                                        <div className="text-sm text-[var(--text-primary)]">{check.label}</div>
-                                        <div className={`text-xs px-2 py-0.5 rounded ${check.ok ? 'bg-[color-mix(in_srgb,var(--success)_20%,transparent)] text-[var(--success)]' : 'bg-[color-mix(in_srgb,var(--error)_20%,transparent)] text-[var(--error)]'}`}>
-                                            {check.ok ? 'ready' : 'missing'}
-                                        </div>
-                                    </div>
-                                </div>
-                            ))}
-                        </div>
-                        <div className="pt-1">
-                            <div className="text-[11px] text-[var(--text-secondary)] mb-1">Optional analysis tracks</div>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                                {igvAuxReadinessChecks.map((check) => (
-                                    <div key={check.label} className="bg-[var(--bg-tertiary)] border border-[var(--border-primary)] rounded px-3 py-2">
-                                        <div className="flex items-center justify-between gap-2">
-                                            <div className="text-xs text-[var(--text-primary)]">{check.label}</div>
-                                            <div className={`text-[10px] px-2 py-0.5 rounded ${check.ok ? 'bg-[color-mix(in_srgb,var(--success)_20%,transparent)] text-[var(--success)]' : 'bg-[var(--bg-tertiary)] text-[var(--text-secondary)]'}`}>
-                                                {check.ok ? 'found' : 'missing'}
-                                            </div>
-                                        </div>
-                                    </div>
-                                ))}
-                            </div>
-                        </div>
-                        {!igvReady && (
-                            <div className="space-y-2">
-                                <p className="text-xs text-[var(--text-secondary)]">IGV unavailable: {igvMissingReason}</p>
-                                {alignmentAccessDenied && (
-                                    <button
-                                        type="button"
-                                        onClick={() => void restoreAlignmentAccess()}
-                                        disabled={alignmentAccessRecoveryPending}
-                                        className="px-2.5 py-1 text-xs rounded border border-[var(--border-primary)] text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-50"
-                                    >
-                                        {alignmentAccessRecoveryPending ? 'Restoring access…' : 'Restore this browser’s access'}
-                                    </button>
-                                )}
-                                {alignmentAccessRecoveryError && <p role="alert" className="text-xs text-[var(--error)]">{alignmentAccessRecoveryError}</p>}
-                            </div>
-                        )}
-                        {igvTrackConfigDownloadHref && (
-                            <div className="flex flex-wrap items-center gap-2 pt-1">
-                                <a href={igvTrackConfigDownloadHref} className="px-2 py-1 text-xs rounded border border-[var(--border-primary)] text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors">
-                                    Download track config
-                                </a>
-                            </div>
-                        )}
-                    </div>
-
-                    {shouldShowMultimerInspector && !isCanonicalFastqQcRun && (
+                    {shouldShowMultimerInspector && (!isCanonicalFastqQcRun || Boolean(ontFastqQcResultState.result?.multimer_summary && ontFastqQcResultState.result.multimer_summary.source_mode !== 'unavailable')) && (
                         <FastqMultimerQcSection multimer={multimer} multimerArtifacts={multimerArtifacts} />
                     )}
                     {shouldShowMethylationInspector && (
@@ -324,10 +328,6 @@ export function RunInspectorPanel({
                         <div className="space-y-2">
                             <h4 className="text-xs uppercase tracking-wide text-[var(--text-secondary)]">Stage Artifacts</h4>
                             {selectedJob.status === 'completed' && <NgsArtifactDownloads jobId={selectedJob.id} />}
-                            {selectedJob.status === 'completed' && sequenceQcManifestState.status !== 'available' && sequenceQcManifestState.status !== 'loading'
-                                && packageArtifacts?.some((artifact) => artifact.state === 'present') && (
-                                <NativeResultProjectAttach jobId={selectedJob.id} label={selectedJob.name || selectedJob.id} />
-                            )}
                             {Object.keys(stageOutputs).length === 0 ? (
                                 <p className="text-sm text-[var(--text-secondary)]">No stage outputs recorded yet.</p>
                             ) : (

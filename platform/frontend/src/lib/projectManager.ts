@@ -82,6 +82,7 @@ export interface ProjectHubCapabilities {
 
 export interface ProjectHubDetachTarget {
     method: string;
+    kind?: string | null;
     target_id: string;
     domain_experiment_id: string;
     expected_state_revision_id: string;
@@ -872,6 +873,27 @@ export async function listDomainDatasets(projectId: string, globalExperimentId: 
 
 export async function listDomainDatasetRevisions(projectId: string, globalExperimentId: string, domainExperimentId: string, datasetId: string, signal?: AbortSignal, cursor?: string | null): Promise<{ schema: string; items: DomainDatasetRevisionSummary[]; next_cursor: string | null; has_more: boolean }> {
     return (await api.get<{ schema: string; items: DomainDatasetRevisionSummary[]; next_cursor: string | null; has_more: boolean }>(`${domainOperatorPath(projectId, globalExperimentId, domainExperimentId)}/datasets/${segment(datasetId)}/revisions`, { params: { limit: 100, cursor: cursor ?? undefined }, signal })).data;
+}
+
+export interface ProjectDetachRequest {
+    target_id: string;
+    kind?: string | null;
+    receipt_id?: string | null;
+    domain_experiment_id?: string | null;
+    experiment_id?: string | null;
+}
+
+export interface ProjectDetachResponse {
+    schema: 'bms.project.detach-result.v1';
+    detached: boolean;
+    project_id: string;
+    target_id: string;
+    kind: string | null;
+    removed: Record<string, number>;
+}
+
+export async function detachProjectItem(projectId: string, request: ProjectDetachRequest): Promise<ProjectDetachResponse> {
+    return (await api.post<ProjectDetachResponse>(`/api/projects/${segment(projectId)}/detach`, request)).data;
 }
 
 export async function launchDomainRunGroup(projectId: string, globalExperimentId: string, domainExperimentId: string, preparationLaunches: PreparationLaunchRequest[]): Promise<DomainRunGroup> {

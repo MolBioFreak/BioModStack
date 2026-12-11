@@ -7,6 +7,8 @@ from typing import Literal
 
 from Bio import Align
 
+from services.molbio_ops import reverse_complement as _canonical_reverse_complement
+
 
 VALID_ALIGNMENT_BASES = frozenset("ATUCGNRYMKSWHBVD")
 
@@ -17,30 +19,6 @@ class SequenceAlignmentError(ValueError):
 
 AlignmentMode = Literal["global", "local", "placement", "fragment"]
 AlignmentStrand = Literal["auto", "forward", "reverse"]
-
-_DNA_COMPLEMENTS = {
-    "A": "T",
-    "T": "A",
-    "U": "A",
-    "C": "G",
-    "G": "C",
-    "R": "Y",
-    "Y": "R",
-    "M": "K",
-    "K": "M",
-    "S": "S",
-    "W": "W",
-    "H": "D",
-    "D": "H",
-    "B": "V",
-    "V": "B",
-    "N": "N",
-}
-
-_RNA_COMPLEMENTS = {
-    **_DNA_COMPLEMENTS,
-    "A": "U",
-}
 
 
 @dataclass(slots=True)
@@ -121,13 +99,41 @@ def _is_rna(sequence: str) -> bool:
     return "U" in sequence and "T" not in sequence
 
 
+def parse_fasta_records(text: str) -> list[tuple[str, str]]:
+    """Parse FASTA records via shared bms_alignment.formats with a stdlib fallback."""
+    if not text or not text.strip():
+        return []
+    try:
+        from bms_alignment.formats import parse as parse_alignment_format
+
+        parsed = parse_alignment_format(text, "fasta", "dna")
+        return [(row.header.strip(), row.sequence) for row in parsed.rows]
+    except Exception:
+        records: list[tuple[str, str]] = []
+        header: str | None = None
+        chunks: list[str] = []
+        for raw_line in text.removeprefix("\ufeff").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if header is not None:
+                    records.append((header, "".join(chunks)))
+                header = line[1:].strip()
+                chunks = []
+            else:
+                chunks.append("".join(line.split()))
+        if header is not None:
+            records.append((header, "".join(chunks)))
+        return records
+
+
 def _reverse_complement(sequence: str, *, reference_sequence: str = "") -> str:
     # A query containing no U may still be RNA (for example AAAA against UUUU).
-    # Use evidence from both inputs. Mixed T/U is not inferred to be RNA and
-    # retains DNA complementation; scoring still compares the original symbols
-    # literally, with no T/U substitution in either submitted sequence.
-    complements = _RNA_COMPLEMENTS if _is_rna(sequence + reference_sequence) else _DNA_COMPLEMENTS
-    return "".join(complements.get(base, base) for base in reversed(sequence))
+    # Use evidence from both inputs and delegate to canonical molbio_ops.reverse_complement.
+    # Mixed T/U is not inferred to be RNA and retains DNA complementation.
+    seq_type = "rna" if _is_rna(sequence + reference_sequence) else "dna"
+    return _canonical_reverse_complement(sequence, sequence_type=seq_type)
 
 
 def _build_aligner(settings: AlignmentSettings) -> Align.PairwiseAligner:
@@ -145,10 +151,16 @@ def _build_aligner(settings: AlignmentSettings) -> Align.PairwiseAligner:
         if mode == "placement":
             # Overlap-style alignment: let the fragment float inside the reference
             # without turning unclipped flanks into terminal deletion events.
-            aligner.target_end_open_gap_score = 0.0
-            aligner.target_end_extend_gap_score = 0.0
-            aligner.query_end_open_gap_score = 0.0
-            aligner.query_end_extend_gap_score = 0.0
+            if hasattr(aligner, "open_end_insertion_score"):
+                aligner.open_end_insertion_score = 0.0
+                aligner.extend_end_insertion_score = 0.0
+                aligner.open_end_deletion_score = 0.0
+                aligner.extend_end_deletion_score = 0.0
+            else:
+                aligner.target_end_open_gap_score = 0.0
+                aligner.target_end_extend_gap_score = 0.0
+                aligner.query_end_open_gap_score = 0.0
+                aligner.query_end_extend_gap_score = 0.0
 
     return aligner
 

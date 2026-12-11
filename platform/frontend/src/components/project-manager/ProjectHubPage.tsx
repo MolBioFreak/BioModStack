@@ -2,6 +2,7 @@ import { useMemo, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+    detachProjectItem,
     getProject,
     getProjectHub,
     projectManagerErrorMessage,
@@ -218,13 +219,23 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
             setDetachError(null);
             setDetachingId(item.id);
             const experimentId = item.detach.experiment_id ?? item.experiment_id ?? hubQuery.data?.project.experiments[0]?.id ?? '';
-            await removeMolecularProjectMember(
-                projectId,
-                experimentId,
-                item.detach.domain_experiment_id,
-                item.detach.sequence_id ?? item.detach.target_id,
-                item.detach.expected_state_revision_id,
-            );
+            if (item.detach.method === 'remove_molecular_member') {
+                await removeMolecularProjectMember(
+                    projectId,
+                    experimentId,
+                    item.detach.domain_experiment_id,
+                    item.detach.sequence_id ?? item.detach.target_id,
+                    item.detach.expected_state_revision_id,
+                );
+                return;
+            }
+            await detachProjectItem(projectId, {
+                target_id: item.detach.target_id,
+                kind: item.detach.kind ?? item.kind,
+                receipt_id: item.detach.receipt_id ?? null,
+                domain_experiment_id: item.detach.domain_experiment_id || null,
+                experiment_id: experimentId || null,
+            });
         },
         onSuccess: async () => {
             await Promise.all([
@@ -651,19 +662,35 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                             open={Boolean(openSections['ngs_align'])}
                             onToggle={() => toggleSection('ngs_align')}
                             action={(
-                                <Link
-                                    to={`/alignments?project_id=${encodeURIComponent(projectId)}`}
-                                    className="rounded-lg border border-slate-600 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800"
-                                >
-                                    Alignment library
-                                </Link>
+                                <div className="flex flex-wrap items-center gap-2">
+                                    {capabilities.has_ngs_ont && (
+                                        <Link
+                                            to={`/ngs?project_id=${encodeURIComponent(projectId)}`}
+                                            data-testid="project-hub-launch-ngs"
+                                            className="rounded-lg border border-cyan-500/60 bg-cyan-950/60 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-900/70"
+                                        >
+                                            Launch Sequencing
+                                        </Link>
+                                    )}
+                                    <Link
+                                        to={`/alignments?project_id=${encodeURIComponent(projectId)}`}
+                                        className="rounded-lg border border-slate-600 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+                                    >
+                                        Alignment library
+                                    </Link>
+                                </div>
                             )}
                         >
                             {filteredNgsAlign.length === 0 ? (
                                 <p className="px-4 py-4 text-sm text-slate-300">No NGS/ONT or alignment items in this project.</p>
                             ) : (
                                 filteredNgsAlign.map((item) => (
-                                    <HubItemRow key={item.id} item={item} detachingId={detachingId} />
+                                    <HubItemRow
+                                        key={`${item.kind}:${item.id}`}
+                                        item={item}
+                                        detachingId={detachingId}
+                                        onDetach={item.detach ? (target) => detachMutation.mutate(target) : undefined}
+                                    />
                                 ))
                             )}
                         </CollapsibleSection>

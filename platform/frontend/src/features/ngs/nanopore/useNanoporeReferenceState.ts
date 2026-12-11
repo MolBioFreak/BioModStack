@@ -13,6 +13,8 @@ import {
 import { type WorkflowKey } from '../../../components/ngs/NanoporeWorkflowChooser';
 import { type ApprovedComparisonPanel, type InputSource } from './types';
 
+const MOLBIO_SEQUENCE_PAGE_SIZE = 100;
+
 interface UseNanoporeReferenceStateParams {
     initialValues?: Record<string, unknown>;
     exactDomainExperimentId: string | null;
@@ -45,6 +47,8 @@ export function useNanoporeReferenceState({
     });
     const [selectedMolbioSequenceId, setSelectedMolbioSequenceId] = useState(molbioSequenceId);
     const [selectedMolbioRevisionId, setSelectedMolbioRevisionId] = useState(molbioRevisionId);
+    const [molbioSequenceSearch, setMolbioSequenceSearch] = useState('');
+    const [includeAllLibrarySequences, setIncludeAllLibrarySequences] = useState(false);
     const [showOptionalReference, setShowOptionalReference] = useState(false);
     // Assembly report without an expected sequence: assemble and annotate only.
     const [noExpectedReference, setNoExpectedReference] = useState(initialValues?.assembleWithoutReference === true);
@@ -75,16 +79,38 @@ export function useNanoporeReferenceState({
     const requiresReference = (workflowRequiresReference && !assembleOnly)
         || (selectedWorkflow === 'dna' && (inputSource === 'fastq' || runModkit || runFastqQc));
 
-    const molbioSequencesQuery = useQuery<NucleotideSequenceListItem[]>({
-        queryKey: ['molbio-ngs-sequences'],
-        queryFn: async () => (await fetchNucleotideSequences({
-            limit: 100,
+    const trimmedSearch = molbioSequenceSearch.trim();
+    // W4-G5: paginated + searchable MolBio sequence listing past the 100-sequence ceiling.
+    const molbioSequencesQuery = useInfiniteQuery<NucleotideSequenceListItem[]>({
+        queryKey: ['molbio-ngs-sequences', trimmedSearch],
+        initialPageParam: 0,
+        queryFn: async ({ pageParam }) => (await fetchNucleotideSequences({
+            limit: MOLBIO_SEQUENCE_PAGE_SIZE,
+            offset: typeof pageParam === 'number' ? pageParam : 0,
+            ...(trimmedSearch ? { search: trimmedSearch } : {}),
             sort_by: 'name',
             sort_desc: false,
         })).data,
+        getNextPageParam: (lastPage, allPages) => (
+            lastPage.length >= MOLBIO_SEQUENCE_PAGE_SIZE
+                ? allPages.reduce((sum, page) => sum + page.length, 0)
+                : undefined
+        ),
         staleTime: 30_000,
         retry: false,
     });
+    const pagedMolbioSequences = useMemo(() => {
+        const seen = new Set<string>();
+        const merged: NucleotideSequenceListItem[] = [];
+        for (const page of molbioSequencesQuery.data?.pages ?? []) {
+            for (const seq of page) {
+                if (seen.has(seq.id)) continue;
+                seen.add(seq.id);
+                merged.push(seq);
+            }
+        }
+        return merged;
+    }, [molbioSequencesQuery.data]);
     const molbioRevisionsQuery = useQuery<MolBioSequenceRevision[]>({
         queryKey: ['molbio-ngs-revisions', selectedMolbioSequenceId],
         queryFn: async () => (await fetchMolBioSequenceRevisions(selectedMolbioSequenceId)).data,
@@ -201,7 +227,7 @@ export function useNanoporeReferenceState({
             .filter((value): value is string => Boolean(value)),
     ), [exactStateRevisionQuery.data?.members]);
     const missingSequenceIds = [...new Set([...exactStateMolecularRevisionKeys].map((key) => key.split(':')[0]))]
-        .filter((id) => !(molbioSequencesQuery.data ?? []).some((sequence) => sequence.id === id)).sort();
+        .filter((id) => !pagedMolbioSequences.some((sequence) => sequence.id === id)).sort();
     const projectSequenceSummaries = useQuery({
         queryKey: ['molbio-ngs-sequences', 'exact-project-members', exactDomainExperimentId, exactStateRevisionId, missingSequenceIds.join(',')],
         queryFn: async () => {
@@ -214,35 +240,57 @@ export function useNanoporeReferenceState({
         enabled: Boolean(exactDomainExperimentId && missingSequenceIds.length),
         retry: false,
     });
-    const allMolbioSequences = [...(molbioSequencesQuery.data ?? []), ...(projectSequenceSummaries.data ?? [])];
+    const allMolbioSequences = useMemo(() => {
+        const seen = new Set<string>();
+        const combined: NucleotideSequenceListItem[] = [];
+        for (const seq of [...pagedMolbioSequences, ...(projectSequenceSummaries.data ?? [])]) {
+            if (seen.has(seq.id)) continue;
+            seen.add(seq.id);
+            combined.push(seq);
+        }
+        return combined;
+    }, [pagedMolbioSequences, projectSequenceSummaries.data]);
     const allMolbioRevisions = molbioRevisionsQuery.data || [];
-    const molbioSequences = exactDomainExperimentId
+    const restrictToExactState = Boolean(exactDomainExperimentId && !includeAllLibrarySequences && !trimmedSearch);
+    const molbioSequences = restrictToExactState
         ? allMolbioSequences.filter((sequence) => [...exactStateMolecularRevisionKeys].some((key) => key.startsWith(`${sequence.id}:`)))
         : allMolbioSequences;
-    const molbioRevisions = exactDomainExperimentId
+    const molbioRevisions = restrictToExactState
         ? allMolbioRevisions.filter((revision) => exactStateMolecularRevisionKeys.has(`${selectedMolbioSequenceId}:${revision.id}`))
         : allMolbioRevisions;
-    const selectedMolbioSequence = molbioSequences.find((sequence) => sequence.id === selectedMolbioSequenceId) || null;
-    const selectedMolbioRevision = molbioRevisions.find((revision) => revision.id === selectedMolbioRevisionId) || null;
+    const selectedMolbioSequence = molbioSequences.find((sequence) => sequence.id === selectedMolbioSequenceId)
+        || allMolbioSequences.find((sequence) => sequence.id === selectedMolbioSequenceId)
+        || null;
+    const selectedMolbioRevision = molbioRevisions.find((revision) => revision.id === selectedMolbioRevisionId)
+        || allMolbioRevisions.find((revision) => revision.id === selectedMolbioRevisionId)
+        || null;
     const expectedReferenceLength = usesMolBioReceiptLane
         ? selectedMolbioRevision?.content_length
         : selectedReferenceDetailQuery.data?.payload.contigs?.[0]?.length;
     const managedReferenceBlocker = useMemo(() => {
+        // W4-G2: reference-free workflows (basecalling, assemble-only wf_clone_validation) must NEVER
+        // be blocked by Project state-revision or mutation checks when no reference is selected.
+        if (!requiresReference && !selectedMolbioSequenceId && !selectedManagedReferenceRevisionId) {
+            return null;
+        }
         if (!exactDomainExperimentId) {
             if (molbioRevisionPairError) return molbioRevisionPairError;
             if (usesMolBioReceiptLane) return selectedMolbioSequence && selectedMolbioRevision ? null : 'Select a version of the saved sequence.';
             return requiresReference ? 'Choose a reference sequence: paste or upload one below, pick a saved one, or open a Project.' : null;
         }
-        if (!exactStateRevisionId) return 'Select an exact local state revision.';
-        if (!canMutateDomain) return availabilityReason;
-        if (!requiresReference && !selectedMolbioSequenceId && !selectedManagedReferenceRevisionId) return null;
-        if (selectedReferenceDetailQuery.isError) return 'The selected immutable reference revision could not be loaded.';
-        if (exactStateRevisionQuery.isError) return 'The exact local state revision could not be loaded.';
         if (usesMolBioReceiptLane) {
             if (molbioRevisionPairError) return molbioRevisionPairError;
-            if (!selectedMolbioSequence || !selectedMolbioRevision) return 'Select a molecular sequence revision belonging to the exact selected local state revision.';
+            if (!selectedMolbioSequence || !selectedMolbioRevision) {
+                return restrictToExactState
+                    ? 'Select a molecular sequence revision belonging to the exact selected local state revision.'
+                    : 'Select a version of the saved sequence.';
+            }
             return null;
         }
+        if (!exactStateRevisionId) return 'Select an exact local state revision.';
+        if (!canMutateDomain) return availabilityReason;
+        if (selectedReferenceDetailQuery.isError) return 'The selected immutable reference revision could not be loaded.';
+        if (exactStateRevisionQuery.isError) return 'The exact local state revision could not be loaded.';
         if (managedReferencesQuery.isError) return 'Managed references could not be loaded.';
         if (!selectedManagedReference) return 'Select an immutable managed reference revision.';
         if (!selectedReferenceIsExactStateMember) return 'The selected reference revision is not a member of the exact selected local state revision.';
@@ -251,13 +299,15 @@ export function useNanoporeReferenceState({
         requiresReference, selectedMolbioSequenceId, selectedManagedReferenceRevisionId,
         canMutateDomain, availabilityReason, exactDomainExperimentId, exactStateRevisionId,
         exactStateRevisionQuery.isError, managedReferencesQuery.isError, selectedReferenceDetailQuery.isError,
-        molbioRevisionPairError, selectedManagedReference, selectedMolbioSequence, selectedMolbioRevision,
+        molbioRevisionPairError, restrictToExactState, selectedManagedReference, selectedMolbioSequence, selectedMolbioRevision,
         selectedReferenceIsExactStateMember, usesMolBioReceiptLane,
     ]);
 
     return {
         selectedMolbioSequenceId, setSelectedMolbioSequenceId,
         selectedMolbioRevisionId, setSelectedMolbioRevisionId,
+        molbioSequenceSearch, setMolbioSequenceSearch,
+        includeAllLibrarySequences, setIncludeAllLibrarySequences,
         showOptionalReference, setShowOptionalReference,
         noExpectedReference, setNoExpectedReference,
         molbioRevisionPairError,

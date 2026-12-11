@@ -168,7 +168,7 @@ class CalibrationCreate(ClosedModel):
 class RenderParams(ClosedModel):
     strand: Literal["forward", "reverse"] = "forward"
     signal_units: Literal["pA", "raw_adc"] = "pA"
-    scale: Literal["none", "medmad", "znorm", "scaledpA"] = "none"
+    scale: Literal["none", "medmad", "znorm"] = "none"
     base_shift_source: Literal["profile", "explicit"] = "profile"
     base_shift_value: int = Field(ge=-64, le=64, default=0)
     fixed_width: StrictBool = False
@@ -473,6 +473,17 @@ class ComparisonRuntimeIdentities(ClosedModel):
     squigualiser_comparison_renderer: ComparisonRuntimeIdentityResponse | None = None
 
 
+class ComparisonMetricsResponse(ClosedModel):
+    aligned_events: int
+    pearson_r: float | None = None
+    spearman_r: float | None = None
+    rmse_pa: float | None = None
+    mad_pa: float | None = None
+    mean_offset_pa: float | None = None
+    scale_mode: str = "none"
+    strand: Literal["+", "-"] = "+"
+
+
 class ComparisonOutputManifest(ClosedModel):
     schema_id: Literal["bms.ont-signal-comparison-manifest.v1"] | None = Field(default=None, alias="schema")
     parents: ComparisonParentIdentities | None = None
@@ -481,6 +492,7 @@ class ComparisonOutputManifest(ClosedModel):
     artifacts: list[ComparisonManifestArtifact] | None = None
     producer: ComparisonReceiptAuthority | None = None
     renderer: ComparisonReceiptAuthority | None = None
+    comparison_metrics: ComparisonMetricsResponse | None = None
 
 
 class ComparisonViewerSettings(ClosedModel):
@@ -557,6 +569,7 @@ class ComparisonJobResponse(ClosedModel):
     resource_snapshot: ComparisonResourceSnapshot
     stage_receipts: ComparisonStageReceipts
     output_manifest: ComparisonOutputManifest
+    comparison_metrics: ComparisonMetricsResponse | None = None
     failure_code: str | None
     failure_message: str | None
     artifacts: list[ComparisonArtifactResponse]
@@ -1259,7 +1272,7 @@ async def get_view_artifact(view_job_id: str, artifact_id: str, session: AsyncSe
         artifact_bytes, metadata = await service.resolve_view_artifact(session, view_job_id, artifact_id)
         media = str(metadata["media_type"])
         headers = {
-            "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; font-src data:; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts",
+            "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; font-src data:; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts",
             "Cross-Origin-Resource-Policy": "same-origin",
             "Referrer-Policy": "no-referrer",
             "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
@@ -1353,7 +1366,7 @@ async def get_comparison_artifact(comparison_job_id: str, artifact_id: str, _act
     try:
         body, metadata = await service.resolve_signal_comparison_artifact(session, comparison_job_id, artifact_id)
         return Response(body, media_type=str(metadata["media_type"]), headers={
-            "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts",
+            "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; font-src data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts",
             "Cross-Origin-Resource-Policy": "same-origin", "Referrer-Policy": "no-referrer",
             "Cache-Control": "private, no-store", "Content-Disposition": "inline", "X-Content-Type-Options": "nosniff",
         })

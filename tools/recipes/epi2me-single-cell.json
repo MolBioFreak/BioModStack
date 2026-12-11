@@ -1,5 +1,5 @@
 {
-  "schema": "bms.tool-recipe.v1",
+  "schema": "bms.tool-recipe.v2",
   "id": "epi2me-single-cell",
   "name": "EPI2ME Single Cell runtime (wf-single-cell v3.3.4)",
   "label": "starting-point",
@@ -30,6 +30,23 @@
           "--lock",
           "config/ngs/epi2me/wf_single_cell.lock.json",
           "--check-installed"
+        ],
+        "update_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_single_cell.lock.json",
+          "--replace"
+        ],
+        "uninstall_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_single_cell.lock.json",
+          "--uninstall"
+        ],
+        "owned_dirs": [
+          "ngs/epi2me/wf-single-cell/v3.3.4"
         ]
       },
       "sources": [
@@ -38,6 +55,18 @@
         "docker://trinityctat/ctat_lr_fusion:1.1.0",
         "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
         "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"
+      ],
+      "smoke": [
+        {
+          "name": "epi2me-single-cell-runtime-smoke",
+          "argv": [
+            "python3",
+            "scripts/provision_epi2me_runtime.py",
+            "--lock",
+            "config/ngs/epi2me/wf_single_cell.lock.json",
+            "--smoke"
+          ]
+        }
       ]
     }
   ]

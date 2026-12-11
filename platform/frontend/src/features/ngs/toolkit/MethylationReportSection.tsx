@@ -22,16 +22,17 @@ export function MethylationReportSection({
 }: MethylationReportSectionProps) {
     const themeColors = useThemeColors();
     const {
-        methylationLoading, methylationError, methylationReport,
+        methylationLoading, methylationError, methylationReport, modificationCodes,
         showRawTopLoci, setShowRawTopLoci, selectedMotifPoint,
         strandFilter, setStrandFilter, motifMinCoverage, setMotifMinCoverage,
         requireStrandConcordance, setRequireStrandConcordance,
         filteredDamSites, filteredDamAllSites, filteredDcmSites, filteredDcmAllSites,
-        methylationPlotData, methylationPlotLayout, methylationPlotConfig,
+        methylationPlotData, allCodesPlotData, methylationPlotLayout, methylationPlotConfig,
         filteredMotifAllSites, filteredMotifCalledSites, filteredMotifHighSites,
         referenceSequenceRows, referenceSiteHighlightsByPosition, selectedSequencePosition,
         handleMethylationPointClick, methylationSummaryDownloadHref, methylationBedDownloadHref,
     } = methylation;
+    const authoritativeSummary = methylationReport?.authoritativeSummary ?? null;
 
     return (
         <div className="space-y-2">
@@ -57,6 +58,61 @@ export function MethylationReportSection({
                         )}
                     </div>
                     {methylationError && <p className="text-xs text-[var(--warning)]">{methylationError}</p>}
+
+                    {modificationCodes.length > 0 && (
+                        <div className="bg-[var(--bg-tertiary)] border border-[var(--border-primary)] rounded p-3 space-y-2" data-testid="methylation-codes-summary">
+                            <div className="flex items-center justify-between gap-2">
+                                <div className="text-xs font-medium text-[var(--text-primary)]">Detected Base Modification Codes</div>
+                                {authoritativeSummary && (
+                                    <span className="text-[10px] px-2 py-0.5 rounded bg-[var(--bg-secondary)] border border-[var(--border-primary)] text-[var(--text-secondary)]">
+                                        Backend summary ({authoritativeSummary.source_mode} · {authoritativeSummary.reference_topology})
+                                    </span>
+                                )}
+                            </div>
+                            <div className="overflow-x-auto">
+                                <table className="w-full text-xs">
+                                    <thead>
+                                        <tr className="border-b border-[var(--border-primary)]">
+                                            <th className="text-left font-medium text-[var(--text-secondary)] px-2 py-1">Modification</th>
+                                            <th className="text-left font-medium text-[var(--text-secondary)] px-2 py-1">Code</th>
+                                            <th className="text-left font-medium text-[var(--text-secondary)] px-2 py-1">Base</th>
+                                            <th className="text-left font-medium text-[var(--text-secondary)] px-2 py-1">Mean % Mod</th>
+                                            <th className="text-left font-medium text-[var(--text-secondary)] px-2 py-1">Modified / Valid</th>
+                                            <th className="text-left font-medium text-[var(--text-secondary)] px-2 py-1">Strands (+ / -)</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {modificationCodes.map((entry) => (
+                                            <tr key={`mod-code-${entry.code}`} className="border-b border-[var(--border-primary)]/40">
+                                                <td className="px-2 py-1 text-[var(--text-primary)] font-medium">{entry.label}</td>
+                                                <td className="px-2 py-1 text-[var(--text-primary)] font-mono">{entry.code}</td>
+                                                <td className="px-2 py-1 text-[var(--text-primary)] font-mono">{entry.canonical_base}</td>
+                                                <td className="px-2 py-1 text-[var(--text-primary)] font-mono">{entry.mean_percent_modified.toFixed(2)}%</td>
+                                                <td className="px-2 py-1 text-[var(--text-primary)] font-mono">{entry.modified_calls.toLocaleString()} / {entry.total_valid_cov.toLocaleString()}</td>
+                                                <td className="px-2 py-1 text-[var(--text-secondary)] font-mono">
+                                                    {entry.strands.plus != null ? `+:${entry.strands.plus}` : '+:—'} / {entry.strands.minus != null ? `-:${entry.strands.minus}` : '-:—'}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    )}
+
+                    {authoritativeSummary && authoritativeSummary.motifs.length > 0 && (
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 text-xs" data-testid="methylation-authoritative-motifs">
+                            {authoritativeSummary.motifs.map((motif) => (
+                                <div key={`auth-motif-${motif.name}-${motif.motif}-${motif.code}`} className="bg-[var(--bg-tertiary)] border border-[var(--border-primary)] rounded px-3 py-2">
+                                    <div className="font-medium text-[var(--text-primary)]">{motif.name} (<span className="font-mono">{motif.motif}</span> · {motif.code})</div>
+                                    <div className="text-[var(--text-secondary)] mt-0.5">
+                                        {motif.covered_sites}/{motif.site_count} sites covered · mean {motif.mean_percent_modified.toFixed(2)}%
+                                        {motif.origin_spanning_sites > 0 ? ` · ${motif.origin_spanning_sites} origin-spanning` : ''}
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    )}
 
                     <div className="text-xs text-[var(--text-secondary)]">
                         modkit pileup, per reference position and strand. Percent modified is modified calls over valid calls (modified, other modification and canonical) at that position.
@@ -240,6 +296,18 @@ export function MethylationReportSection({
                                     </p>
                                 )}
                             </div>
+                        </div>
+                    ) : allCodesPlotData.length > 0 ? (
+                        <div className="bg-[var(--bg-tertiary)] border border-[var(--border-primary)] rounded p-3">
+                            <div className="text-xs text-[var(--text-secondary)] mb-2">Modification profile across reference (all Dorado modification codes)</div>
+                            <InspectablePlot
+                                figureLabel="Modification profile across reference"
+                                data={allCodesPlotData}
+                                layout={methylationPlotLayout}
+                                config={methylationPlotConfig}
+                                style={{ width: '100%', height: '320px' }}
+                                useResizeHandler
+                            />
                         </div>
                     ) : (
                         <p className="text-xs text-[var(--text-secondary)]">No per-site methylation points.</p>

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import uuid
 from datetime import datetime
@@ -55,6 +57,8 @@ IDENTITY_RE = re.compile(r"^[^\s\x00-\x1f\x7f]{1,128}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 OCCURRENCE_RE = re.compile(r"^occurrence_([1-9][0-9]*)$")
 DNA_ALPHABET = frozenset("ACGTN")
+FASTQ_QUALITY_MIN = 33
+FASTQ_QUALITY_MAX = 126
 MAX_ALIGNMENT_SCORE_MARGIN = 1_000_000
 
 
@@ -963,32 +967,55 @@ def _require_count(value: Any, label: str) -> int:
     return value
 
 
-def _source_fastq_occurrences(path: Path) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
+def _stat_fingerprint(path: Path) -> tuple[int, int, int, int, int, int, int]:
     try:
-        with path.open("r", encoding="ascii", newline="") as handle:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise PooledAssignmentError(f"required file disappeared during release: {path.name}", status_code=409) from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise PooledAssignmentError(f"required file is no longer a regular file: {path.name}", status_code=409)
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _strip_fastq_eol(value: str) -> str:
+    return value[:-2] if value.endswith("\r\n") else value.rstrip("\r\n")
+
+
+def _source_fastq_rejection_reason(lines: Sequence[str]) -> str | None:
+    if len(lines) != 4 or any(line == "" for line in lines[1:]):
+        return "truncated_record"
+    header, sequence, plus, quality = (_strip_fastq_eol(line) for line in lines)
+    if not header.startswith("@") or len(header) == 1 or not header[1:].split():
+        return "invalid_header"
+    if not plus.startswith("+"):
+        return "invalid_plus_line"
+    if not sequence or any(character not in DNA_ALPHABET for character in sequence.upper()):
+        return "invalid_sequence"
+    if len(sequence) != len(quality):
+        return "sequence_quality_length_mismatch"
+    if any(not FASTQ_QUALITY_MIN <= ord(character) <= FASTQ_QUALITY_MAX for character in quality):
+        return "invalid_quality"
+    return None
+
+
+def _source_fastq_preflight_occurrences(path: Path) -> tuple[list[dict[str, Any]], int]:
+    """Mirror pooled_ont_reference_assignment.strict_fastq_preflight over plain or .gz FASTQ."""
+    records: list[dict[str, Any]] = []
+    rejected = 0
+    opener = gzip.open if path.name.lower().endswith(".gz") else open
+    try:
+        with opener(path, "rt", encoding="ascii", newline="") as handle:
             ordinal = 0
             while True:
-                header = handle.readline()
-                if header == "":
+                first = handle.readline()
+                if first == "":
                     break
                 ordinal += 1
-                sequence = handle.readline().rstrip("\r\n")
-                plus = handle.readline().rstrip("\r\n")
-                quality = handle.readline().rstrip("\r\n")
-                header = header.rstrip("\r\n")
-                if (
-                    not header.startswith("@")
-                    or len(header) == 1
-                    or not sequence
-                    or not plus.startswith("+")
-                    or len(sequence) != len(quality)
-                ):
-                    raise PooledAssignmentError(
-                        "assignment source FASTQ no longer satisfies strict input policy",
-                        status_code=409,
-                    )
-                source_header = header[1:]
+                lines = [first, handle.readline(), handle.readline(), handle.readline()]
+                if _source_fastq_rejection_reason(lines) is not None:
+                    rejected += 1
+                    continue
+                source_header = _strip_fastq_eol(lines[0])[1:]
                 source_read_id = source_header.split()[0]
                 records.append(
                     {
@@ -1002,6 +1029,11 @@ def _source_fastq_occurrences(path: Path) -> list[dict[str, Any]]:
         raise
     except (OSError, UnicodeError) as exc:
         raise PooledAssignmentError("assignment source FASTQ is unreadable", status_code=409) from exc
+    return records, rejected
+
+
+def _source_fastq_occurrences(path: Path) -> list[dict[str, Any]]:
+    records, _rejected = _source_fastq_preflight_occurrences(path)
     return records
 
 
@@ -1009,12 +1041,17 @@ def _validate_occurrence_map(
     root: Path,
     summary: Mapping[str, Any],
     assignment_job: Job,
+    *,
+    expected_rejected: int | None = None,
+    fingerprints: dict[Path, tuple[int, int, int, int, int, int, int]] | None = None,
 ) -> list[dict[str, Any]]:
     path_value = summary.get("occurrence_map_path")
     relative = _safe_relative_path(path_value, "occurrence-map path")
     if relative.as_posix() != "occurrence_map.json":
         raise PooledAssignmentError("occurrence-map path is not exact", status_code=409)
     path = _confined_file(root.joinpath(*relative.parts), root, "occurrence map", nonempty=True)
+    if fingerprints is not None:
+        fingerprints[path] = _stat_fingerprint(path)
     observed = _sha256_file(path)
     if observed != summary.get("occurrence_map_sha256"):
         raise PooledAssignmentError("occurrence-map digest mismatch", status_code=409)
@@ -1026,11 +1063,14 @@ def _validate_occurrence_map(
     )
     params = dict(assignment_job.params or {})
     source_fastq = _authorized_fastq(params.get("fastq_path"), "assignment source FASTQ")
+    if fingerprints is not None:
+        fingerprints[source_fastq] = _stat_fingerprint(source_fastq)
+    source_sha256 = _sha256_file(source_fastq)
     if (
         payload.get("schema") != OCCURRENCE_MAP_SCHEMA
         or payload.get("input_fastq_filename") != source_fastq.name
         or payload.get("input_fastq_sha256") != params.get("fastq_sha256")
-        or _sha256_file(source_fastq) != params.get("fastq_sha256")
+        or source_sha256 != params.get("fastq_sha256")
     ):
         raise PooledAssignmentError("occurrence map source FASTQ binding is invalid", status_code=409)
     count = _require_count(payload.get("count"), "occurrence map count")
@@ -1071,7 +1111,8 @@ def _validate_occurrence_map(
         seen_ordinals.add(ordinal)
         previous = ordinal
         result.append(row)
-    if result != _source_fastq_occurrences(source_fastq):
+    source_valid, source_rejected = _source_fastq_preflight_occurrences(source_fastq)
+    if result != source_valid or (expected_rejected is not None and source_rejected != expected_rejected):
         raise PooledAssignmentError(
             "occurrence map does not close exactly to the assignment source FASTQ",
             status_code=409,
@@ -1195,12 +1236,20 @@ async def _load_release_context(
     evidence_root = _confined_directory(
         output_root / "pooled_reference_assignment", output_root, "pooled assignment evidence"
     )
+    file_fingerprints: dict[Path, tuple[int, int, int, int, int, int, int]] = {}
+    manifest_file = Path(str(manifest_row.manifest_path))
+    file_fingerprints[manifest_file] = _stat_fingerprint(manifest_file)
+    for db_target in target_rows:
+        fasta_file = (manifest_file.parent / str(db_target.fasta_path))
+        if fasta_file.exists() and not fasta_file.is_symlink():
+            file_fingerprints[fasta_file] = _stat_fingerprint(fasta_file)
     summary_path = _confined_file(
         evidence_root / "assignment_summary.json",
         evidence_root,
         "assignment_summary.json",
         nonempty=True,
     )
+    file_fingerprints[summary_path] = _stat_fingerprint(summary_path)
     summary, raw = _load_json(summary_path, "assignment_summary.json")
     _require_exact_keys(
         summary,
@@ -1297,7 +1346,13 @@ async def _load_release_context(
     if accounting.get("occurrence_map_matches_valid_fastq_reads") is not True or accounting.get("closure") is not True:
         raise PooledAssignmentError("assignment accounting closure is not true", status_code=409)
 
-    occurrence_rows = _validate_occurrence_map(evidence_root, summary, job)
+    occurrence_rows = _validate_occurrence_map(
+        evidence_root,
+        summary,
+        job,
+        expected_rejected=parsed_counts["rejected_by_input_policy"],
+        fingerprints=file_fingerprints,
+    )
     valid = parsed_counts["valid_fastq_reads"]
     assigned = parsed_counts["target_assigned_reads"]
     ambiguous = parsed_counts["ambiguous_reads"]
@@ -1390,6 +1445,7 @@ async def _load_release_context(
     if counted_dispositions != parsed_dispositions:
         raise PooledAssignmentError("per-read dispositions disagree with disposition_counts", status_code=409)
     _validate_per_read_tsv(evidence_root, assignments)
+    file_fingerprints[evidence_root / "per_read_assignment.tsv"] = _stat_fingerprint(evidence_root / "per_read_assignment.tsv")
 
     raw_targets = summary.get("targets")
     if type(raw_targets) is not list or len(raw_targets) != len(target_rows):
@@ -1432,6 +1488,8 @@ async def _load_release_context(
             raise PooledAssignmentError("assignment target artifact path is not exact", status_code=409)
         fastq_path = _confined_file(evidence_root / expected_fastq, evidence_root, "assigned target FASTQ")
         ids_path = _confined_file(evidence_root / expected_ids, evidence_root, "assigned target read IDs")
+        file_fingerprints[fastq_path] = _stat_fingerprint(fastq_path)
+        file_fingerprints[ids_path] = _stat_fingerprint(ids_path)
         fastq_ids = _fastq_occurrence_ids(fastq_path)
         try:
             id_rows = [value for value in ids_path.read_text(encoding="utf-8").splitlines() if value]
@@ -1491,13 +1549,58 @@ async def _load_release_context(
     return {
         "job": job,
         "manifest_row": manifest_row,
+        "manifest_id": str(manifest_row.id),
+        "manifest_sha256": str(manifest_row.manifest_sha256),
+        "manifest_path": str(manifest_row.manifest_path),
         "manifest": manifest,
         "target_rows": target_rows,
         "summary": summary,
         "summary_path": summary_path,
         "summary_sha256": _sha256_bytes(raw),
         "target_evidence": target_evidence,
+        "file_fingerprints": file_fingerprints,
     }
+
+
+async def _reverify_release_context_in_tx(
+    session: AsyncSession,
+    assignment_job_id: str,
+    context: dict[str, Any],
+) -> None:
+    """Fast O(files) stat-tuple + DB recheck inside SQLite BEGIN IMMEDIATE without re-hashing GBs of files."""
+    job = await session.get(Job, assignment_job_id)
+    if job is None:
+        raise PooledAssignmentError("pooled assignment job not found", status_code=404)
+    if job.model_id != "nanopore" or job.mode != ASSIGNMENT_MODE:
+        raise PooledAssignmentError("job is not a pooled ONT assignment", status_code=422)
+    if job.status != JobStatus.COMPLETED.value:
+        raise PooledAssignmentError("pooled assignment job is not completed", status_code=409)
+    manifest_row = await _manifest_row_for_job(session, assignment_job_id)
+    if (
+        str(manifest_row.id) != context["manifest_id"]
+        or str(manifest_row.manifest_sha256) != context["manifest_sha256"]
+        or str(manifest_row.manifest_path) != context["manifest_path"]
+    ):
+        raise PooledAssignmentError("assignment summary changed during release", status_code=409)
+    refreshed_targets = (
+        await session.execute(
+            select(NgsPooledReferenceTarget)
+            .where(NgsPooledReferenceTarget.reference_set_id == manifest_row.id)
+            .order_by(NgsPooledReferenceTarget.target_id)
+        )
+    ).scalars().all()
+    refreshed_by_id = {str(t.target_id): t for t in refreshed_targets}
+    for target_id, ev in context["target_evidence"].items():
+        refreshed = refreshed_by_id.get(target_id)
+        if refreshed is None:
+            raise PooledAssignmentError("assignment summary changed during release", status_code=409)
+        ev["target"] = refreshed
+    context["job"] = job
+    context["manifest_row"] = manifest_row
+    context["target_rows"] = list(refreshed_targets)
+    for path, expected_stat in context.get("file_fingerprints", {}).items():
+        if _stat_fingerprint(path) != expected_stat:
+            raise PooledAssignmentError("assignment summary changed during release", status_code=409)
 
 
 def _release_result(
@@ -1769,9 +1872,7 @@ async def release_pooled_assignment(
     transaction_job_dirs: list[str] = []
     try:
         await _begin_immediate(session)
-        context = await _load_release_context(session, assignment_job_id)
-        if context["summary_sha256"] != summary_sha256:
-            raise PooledAssignmentError("assignment summary changed during release", status_code=409)
+        await _reverify_release_context_in_tx(session, assignment_job_id, context)
         existing = await _find_release_replay(session, request.idempotency_key, fingerprint)
         if existing is not None:
             await session.rollback()

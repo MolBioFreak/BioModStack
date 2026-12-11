@@ -1,5 +1,6 @@
 import { lazy, Suspense, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { useResolvedBmsFeatures } from '../../../runtime/installFeatures';
 import { ProjectAttachmentDialog } from '../../project-manager/ProjectAttachmentDialog';
 import { useMapSettings } from '../mapSettings';
 import { RnaStructureViewer } from '../RnaStructureViewer';
@@ -34,11 +35,13 @@ export function MolBioToolkitV2() {
         molecularOpenRequestApproved: query.molecularOpenRequestApproved,
         setMolecularQueryForWorkspace: query.setMolecularQueryForWorkspace,
     });
+    const { features: bmsFeatures, resolved: bmsFeaturesResolved, known: bmsFeaturesKnown } = useResolvedBmsFeatures();
+    const sequencingEnabled = !(bmsFeaturesResolved && bmsFeaturesKnown && !bmsFeatures.ngs_ont);
     const shelf = useSequenceShelfAndPersistence(query, tabs);
     const layout = useWorkspaceLayoutAndWorkups({
         activeWorkspaceId: tabs.activeWorkspaceId,
         activePanel: tabs.activePanel,
-        selectedSequenceId: tabs.selectedSequenceId,
+        selectedSequenceId: sequencingEnabled ? tabs.selectedSequenceId : null,
         sequenceData: tabs.sequenceData,
         setWorkspaceRestoreNotice: tabs.setWorkspaceRestoreNotice,
     });
@@ -62,7 +65,7 @@ export function MolBioToolkitV2() {
         primerTmSettings: layout.primerTmSettings,
     });
 
-    const ngsWorkupContinuation = (
+    const ngsWorkupContinuation = sequencingEnabled ? (
         <NgsWorkupContinuation
             workupCount={layout.ngsWorkups.length}
             hasNextPage={Boolean(layout.ngsWorkupQuery.hasNextPage)}
@@ -71,7 +74,7 @@ export function MolBioToolkitV2() {
             onFetchNextPage={() => { void layout.ngsWorkupQuery.fetchNextPage(); }}
             onRefetch={() => { void layout.ngsWorkupQuery.refetch(); }}
         />
-    );
+    ) : null;
 
     if (layout.isMobileMolBio) {
         return (
@@ -266,7 +269,7 @@ export function MolBioToolkitV2() {
                         />
                     )}
 
-                    {!layout.isViewerFullscreen && tabs.selectedSequenceId && (
+                    {sequencingEnabled && !layout.isViewerFullscreen && tabs.selectedSequenceId && (
                         <SequencingResultsBanner
                             selectedSequenceId={tabs.selectedSequenceId}
                             selectedExactMolecularRevision={tabs.selectedExactMolecularRevision}

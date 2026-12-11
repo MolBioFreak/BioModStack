@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { BULK_CONTENT_OPTIONS } from './ontRunSetupHelpers';
 
 interface OntRunSetupOutputSectionProps {
@@ -87,6 +88,11 @@ export default function OntRunSetupOutputSection({
     onChangeOutputSubdirectory,
     subdirError,
 }: OntRunSetupOutputSectionProps) {
+    const [batchModes, setBatchModes] = useState<Record<'POD5' | 'FASTQ' | 'BAM', 'reads' | 'bases'>>({
+        POD5: pod5BasesPerBatch && !pod5ReadsPerFile ? 'bases' : 'reads',
+        FASTQ: fastqBasesPerBatch && !fastqReadsPerFile ? 'bases' : 'reads',
+        BAM: bamBasesPerBatch && !bamReadsPerFile ? 'bases' : 'reads',
+    });
     return (
         <details className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-3 text-xs text-[var(--text-secondary)]">
             <summary className="cursor-pointer font-semibold text-[var(--text-primary)]">
@@ -132,36 +138,69 @@ export default function OntRunSetupOutputSection({
                 </div>
 
                 <div className="space-y-1.5 rounded border border-[var(--border-primary)] bg-[var(--bg-primary)] p-2">
-                    <div className="font-semibold text-[var(--text-primary)]">Per-format batching (optional)</div>
+                    <div className="font-semibold text-[var(--text-primary)]">Per-format batching (optional — reads/file OR bases/batch)</div>
                     <div className="grid grid-cols-4 items-center gap-1.5 text-[10px]">
                         <span />
-                        <span>Reads/file</span>
-                        <span>Bases/batch</span>
+                        <span>Size mode</span>
+                        <span>Target</span>
                         <span>Duration (s)</span>
 
-                        <span className="font-semibold text-[var(--text-primary)]">POD5</span>
-                        <input type="number" min={0} value={pod5ReadsPerFile} onChange={(e) => onChangePod5ReadsPerFile(e.target.value)}
-                            className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-1.5 py-0.5 text-[var(--text-primary)]" />
-                        <input type="number" min={0} value={pod5BasesPerBatch} onChange={(e) => onChangePod5BasesPerBatch(e.target.value)}
-                            className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-1.5 py-0.5 text-[var(--text-primary)]" />
-                        <input type="number" min={0} value={pod5BatchDuration} onChange={(e) => onChangePod5BatchDuration(e.target.value)}
-                            className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-1.5 py-0.5 text-[var(--text-primary)]" />
-
-                        <span className="font-semibold text-[var(--text-primary)]">FASTQ</span>
-                        <input type="number" min={0} value={fastqReadsPerFile} onChange={(e) => onChangeFastqReadsPerFile(e.target.value)}
-                            className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-1.5 py-0.5 text-[var(--text-primary)]" />
-                        <input type="number" min={0} value={fastqBasesPerBatch} onChange={(e) => onChangeFastqBasesPerBatch(e.target.value)}
-                            className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-1.5 py-0.5 text-[var(--text-primary)]" />
-                        <input type="number" min={0} value={fastqBatchDuration} onChange={(e) => onChangeFastqBatchDuration(e.target.value)}
-                            className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-1.5 py-0.5 text-[var(--text-primary)]" />
-
-                        <span className="font-semibold text-[var(--text-primary)]">BAM</span>
-                        <input type="number" min={0} value={bamReadsPerFile} onChange={(e) => onChangeBamReadsPerFile(e.target.value)}
-                            className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-1.5 py-0.5 text-[var(--text-primary)]" />
-                        <input type="number" min={0} value={bamBasesPerBatch} onChange={(e) => onChangeBamBasesPerBatch(e.target.value)}
-                            className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-1.5 py-0.5 text-[var(--text-primary)]" />
-                        <input type="number" min={0} value={bamBatchDuration} onChange={(e) => onChangeBamBatchDuration(e.target.value)}
-                            className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-1.5 py-0.5 text-[var(--text-primary)]" />
+                        {([
+                            ['POD5', pod5ReadsPerFile, onChangePod5ReadsPerFile, pod5BasesPerBatch, onChangePod5BasesPerBatch, pod5BatchDuration, onChangePod5BatchDuration],
+                            ['FASTQ', fastqReadsPerFile, onChangeFastqReadsPerFile, fastqBasesPerBatch, onChangeFastqBasesPerBatch, fastqBatchDuration, onChangeFastqBatchDuration],
+                            ['BAM', bamReadsPerFile, onChangeBamReadsPerFile, bamBasesPerBatch, onChangeBamBasesPerBatch, bamBatchDuration, onChangeBamBatchDuration],
+                        ] as const).map(([label, readsVal, setReads, basesVal, setBases, durVal, setDur]) => {
+                            const mode = batchModes[label];
+                            const targetVal = mode === 'bases' ? basesVal : readsVal;
+                            return (
+                                <div key={label} className="contents">
+                                    <span className="font-semibold text-[var(--text-primary)]">{label}</span>
+                                    <select
+                                        aria-label={`${label} batch size mode`}
+                                        value={mode}
+                                        onChange={(e) => {
+                                            const next = e.target.value as 'reads' | 'bases';
+                                            setBatchModes((prev) => ({ ...prev, [label]: next }));
+                                            if (next === 'bases') {
+                                                setBases(readsVal || basesVal || '');
+                                                setReads('');
+                                            } else {
+                                                setReads(basesVal || readsVal || '');
+                                                setBases('');
+                                            }
+                                        }}
+                                        className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-1 py-0.5 text-[var(--text-primary)]"
+                                    >
+                                        <option value="reads">Reads/file</option>
+                                        <option value="bases">Bases/batch</option>
+                                    </select>
+                                    <input
+                                        aria-label={`${label} ${mode === 'bases' ? 'bases per batch' : 'reads per file'}`}
+                                        type="number"
+                                        min={0}
+                                        value={targetVal}
+                                        onChange={(e) => {
+                                            if (mode === 'bases') {
+                                                setBases(e.target.value);
+                                                if (readsVal) setReads('');
+                                            } else {
+                                                setReads(e.target.value);
+                                                if (basesVal) setBases('');
+                                            }
+                                        }}
+                                        className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-1.5 py-0.5 text-[var(--text-primary)]"
+                                    />
+                                    <input
+                                        aria-label={`${label} batch duration (s)`}
+                                        type="number"
+                                        min={0}
+                                        value={durVal}
+                                        onChange={(e) => setDur(e.target.value)}
+                                        className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-1.5 py-0.5 text-[var(--text-primary)]"
+                                    />
+                                </div>
+                            );
+                        })}
                     </div>
                 </div>
 

@@ -11,15 +11,34 @@ import subprocess
 import tempfile
 
 
-def render_native_helper(source: Path, user: str) -> dict[str, tuple[str, int]]:
+def render_native_helper(
+    source: Path,
+    user: str,
+    *,
+    minknow_service: str = 'minknow.service',
+    host_agent_service: str = 'bms-minknow-host-agent.service',
+    host_agent_scope: str = 'system',
+    host_agent_url: str = 'http://127.0.0.1:18798',
+) -> dict[str, tuple[str, int]]:
     if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', user):
         raise ValueError('Invalid native API user')
+    if not re.fullmatch(r'[A-Za-z0-9_.@-]+\.service', minknow_service):
+        raise ValueError('Invalid MinKNOW systemd service name')
+    if not re.fullmatch(r'[A-Za-z0-9_.@-]+\.service', host_agent_service):
+        raise ValueError('Invalid host-agent systemd service name')
+    if host_agent_scope not in {'system', 'user'}:
+        raise ValueError('host_agent_scope must be system or user')
+    if not re.fullmatch(r'http://(127\.0\.0\.1|localhost):[0-9]{2,5}', host_agent_url):
+        raise ValueError('host_agent_url must be a loopback http://127.0.0.1:<port> URL')
     account = pwd.getpwnam(user)
     if account.pw_uid == 0:
         raise ValueError('Native API user must be non-root')
     group = grp.getgrgid(account.pw_gid).gr_name
     replacements = {
-        '__MINKNOW_SYSTEMD_SERVICE__': 'minknow.service',
+        '__MINKNOW_SYSTEMD_SERVICE__': minknow_service,
+        '__BMS_HOST_AGENT_SERVICE__': host_agent_service,
+        '__BMS_HOST_AGENT_SCOPE__': host_agent_scope,
+        '__BMS_HOST_AGENT_URL__': host_agent_url,
         '__BMS_NATIVE_API_USER__': user,
         '__BMS_NATIVE_API_UID__': str(account.pw_uid),
         '__BMS_NATIVE_API_GID__': str(account.pw_gid),
@@ -61,11 +80,22 @@ def atomic_root_write(path: Path, text: str, mode: int) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--api-user', required=True)
+    parser.add_argument('--minknow-service', default='minknow.service')
+    parser.add_argument('--host-agent-service', default='bms-minknow-host-agent.service')
+    parser.add_argument('--host-agent-scope', choices=('system', 'user'), default='system')
+    parser.add_argument('--host-agent-url', default='http://127.0.0.1:18798')
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error('Run this reviewed installer as root')
     source = Path(__file__).resolve().parent
-    files = render_native_helper(source, args.api_user)
+    files = render_native_helper(
+        source,
+        args.api_user,
+        minknow_service=args.minknow_service,
+        host_agent_service=args.host_agent_service,
+        host_agent_scope=args.host_agent_scope,
+        host_agent_url=args.host_agent_url,
+    )
     for name, (text, mode) in files.items():
         atomic_root_write(Path(name), text, mode)
     for cmd in (

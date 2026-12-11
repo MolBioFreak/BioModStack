@@ -138,7 +138,7 @@ def test_bam_prepare_and_reference_alignment_consume_authenticated_task_local_sn
     assert align.count("sha256sum reference.snapshot.fasta") == 1
     assert 'ngs_snapshot_sha256_after reference.snapshot.fasta "\\${reference_version_before}" "\\${reference_raw_sha256_before}"' in align
     assert "task-local reference snapshot changed during alignment" in align
-    assert align.count("            reference.snapshot.fasta ") == 2
+    assert align.count("            reference.align.fasta ") == 2 and "reference.snapshot.fasta" in align
     assert "reference_sequence_sha256 must be exactly 64 hexadecimal characters" in align
     assert "task-local reference snapshot does not match authorized reference_sequence_sha256" in align
     assert 'cp "${reference}" reference.fasta' not in align

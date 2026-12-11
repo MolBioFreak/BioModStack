@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from contextlib import contextmanager
 from dataclasses import dataclass
 import gzip
 import hashlib
@@ -51,6 +52,7 @@ OCCURRENCE_ID_RE = re.compile(r"^occurrence_[1-9][0-9]*$")
 DNA_ALPHABET = frozenset("ACGTN")
 FASTQ_QUALITY_MIN = 33
 FASTQ_QUALITY_MAX = 126
+_CIGAR_OP = re.compile(r"(\d+)([MIDNSHP=X])")
 
 
 class PooledAssignmentError(ValueError):
@@ -570,16 +572,95 @@ def run_preflight(manifest_path: Path, snapshot_root: Path, source_fastq: Path, 
     )
 
 
-def _samtools_view(samtools_command: Sequence[str], bam_path: Path) -> list[str]:
+def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _interval_overlap_bp(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> int:
+    i = j = overlap = 0
+    while i < len(a) and j < len(b):
+        lo = max(a[i][0], b[j][0])
+        hi = min(a[i][1], b[j][1])
+        if hi > lo:
+            overlap += hi - lo
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return overlap
+
+
+def _cigar_query_span_interval(cigar: str, reverse: bool) -> tuple[int, int] | None:
+    """Forward-read aligned query interval [start, end) from SAM CIGAR."""
+    ops = [(int(length), op) for length, op in _CIGAR_OP.findall(cigar)]
+    if not ops:
+        return None
+    query_len = sum(length for length, op in ops if op in "MIS=XH")
+    if query_len <= 0:
+        return None
+    lead = 0
+    idx = 0
+    while idx < len(ops) and ops[idx][1] in {"S", "H"}:
+        lead += ops[idx][0]
+        idx += 1
+    trail = 0
+    ridx = len(ops) - 1
+    while ridx >= idx and ops[ridx][1] in {"S", "H"}:
+        trail += ops[ridx][0]
+        ridx -= 1
+    q_start = lead
+    q_end = query_len - trail
+    if q_end <= q_start:
+        return None
+    if reverse:
+        q_start, q_end = query_len - q_end, query_len - q_start
+    return (q_start, q_end)
+
+
+@contextmanager
+def _iter_samtools_view(samtools_command: Sequence[str], bam_path: Path) -> Iterator[Iterator[str]]:
     command = [*samtools_command, "view", "-h", str(bam_path)]
     try:
-        completed = subprocess.run(command, check=False, capture_output=True, text=True)
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
     except OSError as exc:
         raise PooledAssignmentError("samtools is required to inspect the pooled assignment BAM") from exc
-    if completed.returncode != 0:
-        detail = completed.stderr.strip().splitlines()[-1] if completed.stderr.strip() else "no stderr"
-        raise PooledAssignmentError(f"samtools view failed for pooled assignment BAM: {detail}")
-    return completed.stdout.splitlines()
+    assert proc.stdout is not None and proc.stderr is not None
+    try:
+        yield (line.rstrip("\r\n") for line in proc.stdout)
+        stderr_text = proc.stderr.read()
+        returncode = proc.wait()
+        if returncode != 0:
+            detail = stderr_text.strip().splitlines()[-1] if stderr_text.strip() else "no stderr"
+            raise PooledAssignmentError(f"samtools view failed for pooled assignment BAM: {detail}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+
+
+def _samtools_view(samtools_command: Sequence[str], bam_path: Path) -> list[str]:
+    with _iter_samtools_view(samtools_command, bam_path) as lines:
+        return list(lines)
 
 
 def parse_sam_evidence(
@@ -587,10 +668,13 @@ def parse_sam_evidence(
     reference_set: ReferenceSet,
     occurrence_ids: frozenset[str],
 ) -> dict[str, list[AlignmentEvidence]]:
-    """Parse minimap2 SAM evidence while retaining primary and secondary hits."""
+    """Parse minimap2 SAM evidence while retaining primary/secondary hits and chaining disjoint same-target circular splits."""
     expected_lengths = {entry.target_id: len(entry.normalized_sequence) for entry in reference_set.entries}
     observed_contigs: dict[str, int] = {}
     evidence: dict[str, list[AlignmentEvidence]] = {}
+    # Track primary alignments and same-target supplementary pieces for circular origin-wrap chaining.
+    primaries_by_key: dict[tuple[str, str, bool], list[tuple[int, list[tuple[int, int]]]]] = {}
+    supps_by_key: dict[tuple[str, str, bool], list[tuple[tuple[int, int], int]]] = {}
     for line_number, line in enumerate(sam_lines, start=1):
         if not line:
             continue
@@ -644,15 +728,56 @@ def parse_sam_evidence(
             alignment_score = int(tags["AS"][2:])
         except ValueError as exc:
             raise PooledAssignmentError(f"SAM AS tag is invalid at line {line_number}") from exc
-        if not flag & 0x800:  # supplementary segments are not independent competitors
-            evidence.setdefault(occurrence_id, []).append(
-                AlignmentEvidence(
-                    occurrence_id=occurrence_id,
-                    target_id=reference_name,
-                    mapq=mapq,
-                    alignment_score=alignment_score,
-                    secondary=bool(flag & 0x100),
-                )
+        reverse = bool(flag & 0x10)
+        q_interval = _cigar_query_span_interval(cigar, reverse)
+        if flag & 0x800:
+            # Supplementary segments are never standalone competitors, but disjoint same-target
+            # same-strand segments (e.g. circular origin-wrapping halves) chain onto the primary.
+            if q_interval is not None and alignment_score > 0:
+                supps_by_key.setdefault((occurrence_id, reference_name, reverse), []).append((q_interval, alignment_score))
+            continue
+        is_secondary = bool(flag & 0x100)
+        occ_list = evidence.setdefault(occurrence_id, [])
+        ev_index = len(occ_list)
+        occ_list.append(
+            AlignmentEvidence(
+                occurrence_id=occurrence_id,
+                target_id=reference_name,
+                mapq=mapq,
+                alignment_score=alignment_score,
+                secondary=is_secondary,
+            )
+        )
+        if not is_secondary and q_interval is not None:
+            primaries_by_key.setdefault((occurrence_id, reference_name, reverse), []).append((ev_index, [q_interval]))
+
+    # Chain disjoint same-target same-strand supplementary segments onto their primary alignment.
+    for key, supp_list in supps_by_key.items():
+        primaries = primaries_by_key.get(key)
+        if not primaries:
+            continue
+        occurrence_id = key[0]
+        occ_list = evidence[occurrence_id]
+        # Attach to the highest-scoring primary on this (occurrence_id, target, strand).
+        best_ev_idx, claimed = max(primaries, key=lambda item: occ_list[item[0]].alignment_score)
+        claimed = _merge_intervals(list(claimed))
+        added_score = 0
+        for s_interval, s_score in sorted(supp_list, key=lambda item: item[1], reverse=True):
+            s_len = s_interval[1] - s_interval[0]
+            if s_len <= 0:
+                continue
+            overlap = _interval_overlap_bp(claimed, [s_interval])
+            if overlap <= int(0.10 * s_len):
+                added_score += s_score
+                claimed = _merge_intervals(claimed + [s_interval])
+        if added_score > 0:
+            orig = occ_list[best_ev_idx]
+            occ_list[best_ev_idx] = AlignmentEvidence(
+                occurrence_id=orig.occurrence_id,
+                target_id=orig.target_id,
+                mapq=orig.mapq,
+                alignment_score=orig.alignment_score + added_score,
+                secondary=orig.secondary,
             )
 
     expected_contigs = set(expected_lengths)
@@ -738,6 +863,63 @@ def classify_assignments(
     return tuple(assignments)
 
 
+def _parse_valid_fastq_metadata(path: Path, occurrence_map: Sequence[FastqRecord]) -> tuple[FastqRecord, ...]:
+    """Validate workflow-produced valid FASTQ in streaming mode without storing sequences/qualities in RAM."""
+    records: list[FastqRecord] = []
+    expected_by_occurrence = {record.occurrence_id: record for record in occurrence_map}
+    seen_occurrences: set[str] = set()
+    try:
+        with _open_fastq(path) as handle:
+            while True:
+                first = handle.readline()
+                if first == "":
+                    break
+                lines = [first, handle.readline(), handle.readline(), handle.readline()]
+                reason = _fastq_rejection_reason(lines)
+                if reason is not None:
+                    raise PooledAssignmentError(
+                        "the workflow-produced valid FASTQ contains a policy-rejected record: "
+                        f"{reason}"
+                    )
+                header = _strip_line(lines[0])[1:]
+                occurrence_id = header.split()[0]
+                if header != occurrence_id:
+                    raise PooledAssignmentError(
+                        "the workflow-produced valid FASTQ must contain only synthetic occurrence QNAMEs"
+                    )
+                source_record = expected_by_occurrence.get(occurrence_id)
+                if source_record is None:
+                    raise PooledAssignmentError(
+                        f"the workflow-produced valid FASTQ contains an unknown occurrence_id: {occurrence_id}"
+                    )
+                if occurrence_id in seen_occurrences:
+                    raise PooledAssignmentError(
+                        f"the workflow-produced valid FASTQ contains a duplicate occurrence_id: {occurrence_id}"
+                    )
+                seen_occurrences.add(occurrence_id)
+                records.append(
+                    FastqRecord(
+                        ordinal=source_record.ordinal,
+                        occurrence_id=occurrence_id,
+                        source_read_id=source_record.source_read_id,
+                        source_header=source_record.source_header,
+                        sequence="",
+                        quality="",
+                    )
+                )
+    except PooledAssignmentError:
+        raise
+    except (OSError, UnicodeError) as exc:
+        raise PooledAssignmentError(f"cannot read workflow-produced valid FASTQ: {path}") from exc
+    if tuple(record.occurrence_id for record in records) != tuple(
+        record.occurrence_id for record in occurrence_map
+    ):
+        raise PooledAssignmentError(
+            "workflow-produced valid FASTQ occurrence order does not match the occurrence map"
+        )
+    return tuple(records)
+
+
 def _parse_valid_fastq(path: Path, occurrence_map: Sequence[FastqRecord]) -> tuple[FastqRecord, ...]:
     records: list[FastqRecord] = []
     expected_by_occurrence = {record.occurrence_id: record for record in occurrence_map}
@@ -803,6 +985,8 @@ def _load_occurrence_map(
     path: Path,
     source_fastq: Path,
     expected_sha256: str,
+    *,
+    source_fastq_sha256: str | None = None,
 ) -> tuple[FastqRecord, ...]:
     _ensure_regular_nonempty(path, "FASTQ occurrence map")
     observed_sha256 = sha256_file(path)
@@ -826,7 +1010,8 @@ def _load_occurrence_map(
         raise PooledAssignmentError("FASTQ occurrence map schema is invalid")
     if payload.get("input_fastq_filename") != source_fastq.name:
         raise PooledAssignmentError("FASTQ occurrence map is bound to a different input filename")
-    if payload.get("input_fastq_sha256") != sha256_file(source_fastq):
+    expected_source_sha = source_fastq_sha256 if source_fastq_sha256 is not None else sha256_file(source_fastq)
+    if payload.get("input_fastq_sha256") != expected_source_sha:
         raise PooledAssignmentError("FASTQ occurrence map is bound to a changed source FASTQ")
     count = payload.get("count")
     if isinstance(count, bool) or not isinstance(count, int) or count < 0:
@@ -982,6 +1167,65 @@ def _count_dispositions(assignments: Sequence[ReadAssignment]) -> dict[str, int]
     return dict(sorted(counts.items()))
 
 
+def _stream_bucket_files(
+    valid_fastq: Path,
+    out_dir: Path,
+    reference_set: ReferenceSet,
+    assignments: Sequence[ReadAssignment],
+) -> list[dict[str, Any]]:
+    """Stream valid_reads.fastq directly into per-target, ambiguous, and unclassified buckets without holding sequences in RAM."""
+    from contextlib import ExitStack
+
+    bucket_by_occ: dict[str, str] = {}
+    bucket_counts: dict[str, int] = {entry.target_id: 0 for entry in reference_set.entries}
+    bucket_counts["ambiguous"] = 0
+    bucket_counts["unclassified"] = 0
+    for assignment in assignments:
+        bucket = assignment.target_id if assignment.target_id is not None else assignment.disposition
+        if bucket not in bucket_counts:
+            bucket = assignment.disposition
+        bucket_by_occ[assignment.record.occurrence_id] = bucket
+        bucket_counts[bucket] += 1
+
+    with ExitStack() as stack:
+        id_handles: dict[str, TextIO] = {}
+        fq_handles: dict[str, TextIO] = {}
+        for entry in reference_set.entries:
+            tid = entry.target_id
+            id_handles[tid] = stack.enter_context((out_dir / f"target_{tid}.read_ids.txt").open("w", encoding="utf-8", newline="\n"))
+            fq_handles[tid] = stack.enter_context((out_dir / f"target_{tid}.fastq").open("w", encoding="ascii", newline="\n"))
+        for special in ("ambiguous", "unclassified"):
+            id_handles[special] = stack.enter_context((out_dir / f"{special}.read_ids.txt").open("w", encoding="utf-8", newline="\n"))
+            fq_handles[special] = stack.enter_context((out_dir / f"{special}.fastq").open("w", encoding="ascii", newline="\n"))
+        with _open_fastq(valid_fastq) as src:
+            while True:
+                first = src.readline()
+                if first == "":
+                    break
+                seq = _strip_line(src.readline()).upper()
+                src.readline()
+                qual = _strip_line(src.readline())
+                occ_id = _strip_line(first)[1:].split()[0]
+                bucket = bucket_by_occ[occ_id]
+                id_handles[bucket].write(f"{occ_id}\n")
+                fq_handles[bucket].write(f"@{occ_id}\n{seq}\n+\n{qual}\n")
+
+    return [
+        {
+            "target_id": entry.target_id,
+            "label": entry.label,
+            "molbio_sequence_id": entry.molbio_sequence_id,
+            "molbio_revision_id": entry.molbio_revision_id,
+            "revision_sha256": entry.revision_sha256,
+            "indistinguishable_group": entry.indistinguishable_group,
+            "read_count": bucket_counts[entry.target_id],
+            "read_ids_path": f"target_{entry.target_id}.read_ids.txt",
+            "fastq_path": f"target_{entry.target_id}.fastq",
+        }
+        for entry in reference_set.entries
+    ]
+
+
 def _write_igv_session(
     out_dir: Path,
     reference_set: ReferenceSet,
@@ -990,6 +1234,8 @@ def _write_igv_session(
     occurrence_map_count: int,
     generated_paths: Sequence[tuple[str, str]],
     combined_reference_sha256: str,
+    *,
+    source_fastq_sha256: str | None = None,
 ) -> None:
     artifacts = [
         {
@@ -1001,7 +1247,7 @@ def _write_igv_session(
         {
             "kind": "input_fastq",
             "path": source_fastq.name,
-            "sha256": sha256_file(source_fastq),
+            "sha256": source_fastq_sha256 if source_fastq_sha256 is not None else sha256_file(source_fastq),
         },
     ]
     for kind, name in generated_paths:
@@ -1074,7 +1320,8 @@ def run_classify(
         raise PooledAssignmentError("FASTQ preflight manifest schema is invalid")
     if preflight.get("reference_set_manifest_id") != reference_set.manifest_id or preflight.get("reference_set_manifest_sha256") != reference_set.manifest_sha256:
         raise PooledAssignmentError("FASTQ preflight manifest is bound to a different reference set")
-    if preflight.get("input_fastq_sha256") != sha256_file(source_fastq):
+    source_fastq_sha256 = sha256_file(source_fastq)
+    if preflight.get("input_fastq_sha256") != source_fastq_sha256:
         raise PooledAssignmentError("source FASTQ changed after strict preflight")
     if preflight.get("occurrence_map_path") != OCCURRENCE_MAP_FILENAME:
         raise PooledAssignmentError("FASTQ preflight occurrence-map path is invalid")
@@ -1082,7 +1329,12 @@ def run_classify(
     occurrence_map_sha256 = preflight.get("occurrence_map_sha256")
     if type(occurrence_map_sha256) is not str or SHA256_RE.fullmatch(occurrence_map_sha256) is None:
         raise PooledAssignmentError("FASTQ preflight occurrence-map digest is invalid")
-    occurrence_map = _load_occurrence_map(occurrence_map_path, source_fastq, occurrence_map_sha256)
+    occurrence_map = _load_occurrence_map(
+        occurrence_map_path,
+        source_fastq,
+        occurrence_map_sha256,
+        source_fastq_sha256=source_fastq_sha256,
+    )
     occurrence_map_count = len(occurrence_map)
     declared_occurrence_map_count = preflight.get("occurrence_map_count")
     if (
@@ -1091,18 +1343,18 @@ def run_classify(
         or declared_occurrence_map_count != occurrence_map_count
     ):
         raise PooledAssignmentError("FASTQ preflight occurrence-map count disagrees with the occurrence map")
-    records = _parse_valid_fastq(valid_fastq, occurrence_map)
+    records = _parse_valid_fastq_metadata(valid_fastq, occurrence_map)
     if len(records) != preflight.get("valid_fastq_reads"):
         raise PooledAssignmentError("valid FASTQ count disagrees with strict preflight evidence")
     if len(records) != occurrence_map_count:
         raise PooledAssignmentError("valid FASTQ count disagrees with the occurrence map")
 
-    sam_lines = _samtools_view(samtools_command, bam_path)
-    evidence = parse_sam_evidence(
-        sam_lines,
-        reference_set,
-        frozenset(record.occurrence_id for record in records),
-    )
+    with _iter_samtools_view(samtools_command, bam_path) as sam_stream:
+        evidence = parse_sam_evidence(
+            sam_stream,
+            reference_set,
+            frozenset(record.occurrence_id for record in records),
+        )
     assignments = classify_assignments(
         records,
         evidence,
@@ -1118,7 +1370,7 @@ def run_classify(
     out_dir.mkdir(parents=True, exist_ok=True)
     per_read_path = out_dir / "per_read_assignment.tsv"
     _write_per_read_tsv(per_read_path, assignments)
-    target_summaries = _write_bucket_files(out_dir, reference_set, assignments)
+    target_summaries = _stream_bucket_files(valid_fastq, out_dir, reference_set, assignments)
     disposition_counts = _count_dispositions(assignments)
     valid_count = len(records)
     assigned_count = sum(value for key, value in disposition_counts.items() if key.startswith("target:"))
@@ -1240,6 +1492,7 @@ def run_classify(
         occurrence_map_count,
         generated_paths,
         _sha256_bytes(expected_combined),
+        source_fastq_sha256=source_fastq_sha256,
     )
 
 

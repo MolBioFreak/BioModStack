@@ -51,7 +51,7 @@ export function Layout({ children }: LayoutProps) {
         : import.meta.env.MODE === 'development';
     const showDevFeatures = resolveShowDevFeaturesDefault(developmentDefault, showDevFeaturesPreference);
     const showBioXpDevFeature = isBmsFeatureVisible(bmsFeatureState, 'bioxp', showDevFeatures, bmsFeatureState.known);
-    const showSystemMenus = location.pathname !== '/ngs';
+    const showSystemMenus = !(location.pathname === '/ngs' && bmsFeatureState.features.ngs_ont);
 
     useEffect(() => {
         const activeTab = document.querySelector<HTMLElement>('[data-bms-primary-nav-active="true"]');

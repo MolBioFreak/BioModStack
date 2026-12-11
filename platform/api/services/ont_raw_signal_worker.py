@@ -1,12 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import array
 import hashlib
 import logging
-import os
-import socket
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -18,10 +14,6 @@ from services.ont_raw_signal import (
     EXTERNAL_BLOW5_VALIDATION_PROFILE_ID,
     SLOW5_TO_BLOW5_PROFILE_ID,
     apply_source_retention,
-    finalize_slow5_conversion,
-    slow5_canonical_roundtrip,
-    slow5_output_validation_command,
-    stage_slow5_source,
     claim_next_derivation,
     claim_next_waveform_lookup,
     close_source_identity,
@@ -29,48 +21,27 @@ from services.ont_raw_signal import (
     conversion_partition_groups,
     conversion_semantic_command,
     conversion_unit_commands,
-    defer_derivation,
     derivation_cancellation_requested,
     derivation_spawn_admission_lost,
     fail_waveform_lookup,
+    finalize_slow5_conversion,
     finish_waveform_lookup,
-    pin_conversion_source_descriptors,
-    pin_external_blow5_descriptors,
     publish_derivation,
-    recover_expired_derivations,
     raw_signal_runtime_identity,
+    recover_expired_derivations,
     renew_derivation_lease,
     renew_waveform_lookup_lease,
-    waveform_spawn_admission_lost,
-    source_lease_break_requested,
-    SourceLeaseUnavailable,
+    slow5_canonical_roundtrip,
+    slow5_output_validation_command,
+    stage_slow5_source,
     transition_derivation,
-    _assert_publication_directory_identity,
-    _prepare_confined_directory,
-    _open_absolute_directory_nofollow,
+    waveform_spawn_admission_lost,
 )
-
-# Linux sun_path holds 108 bytes including the terminating NUL.
-_UNIX_SOCKET_PATH_MAX = 107
-
-
-def _bind_unix_socket(server: socket.socket, socket_path: Path) -> None:
-    """Bind ``socket_path`` even when its absolute path exceeds sun_path.
-
-    The socket file must stay in the stage directory because the container
-    reaches it through that bind mount. Bind through a confined parent
-    directory handle for short and long roots alike, without following
-    symlinks or changing the process-wide working directory.
-    """
-    directory_fd = _open_absolute_directory_nofollow(socket_path.parent)
-    try:
-        short_path = f"/proc/self/fd/{directory_fd}/{socket_path.name}"
-        if len(os.fsencode(short_path)) > _UNIX_SOCKET_PATH_MAX:
-            raise OSError(f"AF_UNIX socket name is too long: {socket_path.name}")
-        server.bind(short_path)
-    finally:
-        os.close(directory_fd)
-
+from services.ont_signal_container import (
+    force_remove_container,
+    inject_container_name,
+    terminate_subprocess_group,
+)
 
 logger = logging.getLogger(__name__)
 RAW_SIGNAL_WAVEFORM_RUNTIME_TIMEOUT_SECONDS = 120.0
@@ -78,7 +49,7 @@ RAW_SIGNAL_CHILD_TERMINATE_GRACE_SECONDS = 5.0
 
 
 class OntRawSignalWorker:
-    """Single-owner leased conversion, validation, and publication worker."""
+    """Single-owner leased conversion, validation, and publication worker using named read-only containers."""
 
     def __init__(self, session_factory: Any, *, poll_interval: float = 5.0):
         self._session_factory = session_factory
@@ -87,22 +58,15 @@ class OntRawSignalWorker:
         self._monitor_task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
         self._child: asyncio.subprocess.Process | None = None
+        self._active_container: tuple[str, str] | None = None
 
     async def _terminate_child(self) -> None:
         child = self._child
-        if child is None or child.returncode is not None:
-            return
-        child.terminate()
-        try:
-            await asyncio.wait_for(
-                child.wait(), timeout=RAW_SIGNAL_CHILD_TERMINATE_GRACE_SECONDS
-            )
-        except asyncio.TimeoutError:
-            if child.returncode is None:
-                child.kill()
-            await asyncio.wait_for(
-                child.wait(), timeout=RAW_SIGNAL_CHILD_TERMINATE_GRACE_SECONDS
-            )
+        active = self._active_container
+        self._active_container = None
+        if active is not None:
+            await force_remove_container(active[0], active[1])
+        await terminate_subprocess_group(child, grace_seconds=RAW_SIGNAL_CHILD_TERMINATE_GRACE_SECONDS)
 
     async def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -190,7 +154,7 @@ class OntRawSignalWorker:
             raise RuntimeError("waveform command must disable image pulls")
         if [arg for arg in command if arg.startswith("--network=")] != ["--network=none"]:
             raise RuntimeError("waveform command must disable network access")
-        value_options = {"--mount", "--user", "--cpus", "--memory", "--pids-limit", "--ulimit"}
+        value_options = {"--mount", "--user", "--cpus", "--memory", "--pids-limit", "--ulimit", "--name", "--workdir", "--tmpfs"}
         index = 2
         while index < len(command):
             argument = command[index]
@@ -208,50 +172,12 @@ class OntRawSignalWorker:
         claim_token: str,
         *,
         waveform: bool = False,
-        source_fds: list[int] | None = None,
-        fd_socket: str | None = None,
     ) -> dict[str, Any]:
         if waveform:
-            self._assert_waveform_command_policy(command)
-        if source_fds and source_lease_break_requested():
-            raise RuntimeError("raw-signal source write lease break was requested")
-        descriptor_server: socket.socket | None = None
-        descriptor_thread: threading.Thread | None = None
-        descriptor_errors: list[BaseException] = []
-        if source_fds:
-            if not fd_socket:
-                raise RuntimeError("source descriptor socket is missing")
-            socket_path = Path(fd_socket)
-            socket_path.unlink(missing_ok=True)
-            descriptor_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                _bind_unix_socket(descriptor_server, socket_path)
-                descriptor_server.listen(1)
-                descriptor_server.settimeout(0.5)
-            except BaseException:
-                descriptor_server.close()
-                raise
-
-            def send_descriptors() -> None:
-                try:
-                    assert descriptor_server is not None
-                    while True:
-                        try:
-                            connection, _ = descriptor_server.accept()
-                            break
-                        except socket.timeout:
-                            continue
-                    with connection:
-                        payload = array.array("i", source_fds)
-                        connection.sendmsg(
-                            [b"F"],
-                            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, payload)],
-                        )
-                except BaseException as exc:
-                    descriptor_errors.append(exc)
-
-            descriptor_thread = threading.Thread(target=send_descriptors, daemon=True)
-            descriptor_thread.start()
+            await asyncio.to_thread(self._assert_waveform_command_policy, command)
+        named_command, runtime, container_name = inject_container_name(
+            command, "bms-raw-wave" if waveform else "bms-raw-sig", job_id
+        )
         session_context = self._session_factory() if self._session_factory is not None else None
         if session_context is not None:
             async with session_context as session:
@@ -262,13 +188,15 @@ class OntRawSignalWorker:
         communication: asyncio.Task[tuple[bytes, bytes]] | None = None
         try:
             self._child = await asyncio.create_subprocess_exec(
-                *command,
+                *named_command,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=container_cli_environment(),
                 start_new_session=True,
             )
+            if runtime and container_name:
+                self._active_container = (runtime, container_name)
             admission_lost = False
             session_context = self._session_factory() if self._session_factory is not None else None
             if session_context is not None:
@@ -295,13 +223,9 @@ class OntRawSignalWorker:
                 try:
                     await asyncio.wait_for(
                         asyncio.shield(communication),
-                        timeout=0.25 if source_fds or waveform else 60.0,
+                        timeout=0.25 if waveform else 60.0,
                     )
                 except asyncio.TimeoutError:
-                    if source_fds and source_lease_break_requested():
-                        await self._terminate_child()
-                        communication.cancel()
-                        raise RuntimeError("raw-signal source write lease break was requested")
                     now = loop.time()
                     if waveform and now - started_at >= RAW_SIGNAL_WAVEFORM_RUNTIME_TIMEOUT_SECONDS:
                         await self._terminate_child()
@@ -315,11 +239,12 @@ class OntRawSignalWorker:
                     if now - last_renewal < 60.0:
                         continue
                     try:
-                        async with self._session_factory() as session:
-                            if waveform:
-                                await renew_waveform_lookup_lease(session, job_id, claim_token)
-                            else:
-                                await renew_derivation_lease(session, job_id, claim_token)
+                        if self._session_factory is not None:
+                            async with self._session_factory() as session:
+                                if waveform:
+                                    await renew_waveform_lookup_lease(session, job_id, claim_token)
+                                else:
+                                    await renew_derivation_lease(session, job_id, claim_token)
                         last_renewal = now
                     except Exception:
                         await self._terminate_child()
@@ -338,16 +263,11 @@ class OntRawSignalWorker:
             self._child = None
             raise
         finally:
-            if descriptor_server is not None:
-                descriptor_server.close()
-            if descriptor_thread is not None:
-                descriptor_thread.join(timeout=5.0)
-            if fd_socket:
-                Path(fd_socket).unlink(missing_ok=True)
-        if descriptor_errors:
-            self._child = None
-            raise RuntimeError("source descriptor transfer failed") from descriptor_errors[0]
-        receipt = self._command_receipt(command, int(self._child.returncode or 0), stdout, stderr)
+            active = self._active_container
+            self._active_container = None
+            if active is not None and (self._child is None or self._child.returncode is None):
+                await force_remove_container(active[0], active[1])
+        receipt = self._command_receipt(named_command, int(self._child.returncode or 0), stdout, stderr)
         self._child = None
         if receipt["returncode"] != 0:
             raise RuntimeError(f"raw-signal stage command failed with exit {receipt['returncode']}")
@@ -372,18 +292,10 @@ class OntRawSignalWorker:
             await recover_expired_derivations(session)
             waveform = await claim_next_waveform_lookup(session)
         if waveform is not None:
-            lookup, command, output, source = waveform
+            lookup, command, output, _source = waveform
             claim_token = str(lookup.claim_token)
-            source_fds = list(source["source_fds"])
             try:
-                receipt = await self._execute(
-                    command,
-                    lookup.id,
-                    claim_token,
-                    waveform=True,
-                    source_fds=source_fds,
-                    fd_socket=str(source["fd_socket"]),
-                )
+                receipt = await self._execute(command, lookup.id, claim_token, waveform=True)
                 async with self._session_factory() as session:
                     await finish_waveform_lookup(session, lookup.id, claim_token, output, receipt)
             except asyncio.CancelledError:
@@ -391,9 +303,6 @@ class OntRawSignalWorker:
             except Exception as exc:
                 async with self._session_factory() as session:
                     await fail_waveform_lookup(session, lookup.id, claim_token, f"waveform_{type(exc).__name__}")
-            finally:
-                for descriptor in source_fds:
-                    os.close(descriptor)
             return 1
         async with self._session_factory() as session:
             claimed = await claim_next_derivation(session)
@@ -402,45 +311,37 @@ class OntRawSignalWorker:
         job, source, commands = claimed
         claim_token = str(job.claim_token)
         stage = Path(commands["stage"])
-        stage_fd = -1
-        pinned_source_fds: list[int] = []
-        external_source_fds: list[int] = []
         try:
-            stage_fd = _prepare_confined_directory(
-                stage.parents[1], (stage.parent.name, stage.name)
-            )
-
-            async def execute_stage(command: list[str], item_id: str, token: str, **kwargs: Any) -> dict[str, Any]:
-                _assert_publication_directory_identity(
-                    stage, stage_fd, authority="derivation staging directory"
-                )
-                return await self._execute(command, item_id, token, **kwargs)
+            stage.mkdir(parents=True, exist_ok=True)
 
             if job.profile_id == SLOW5_TO_BLOW5_PROFILE_ID:
                 for directory_name in ("source", "outputs", "check"):
-                    os.close(_prepare_confined_directory(stage, (directory_name,)))
+                    (stage / directory_name).mkdir(parents=True, exist_ok=True)
                 async with self._session_factory() as session:
                     await transition_derivation(session, job.id, claim_token, "converting", "converting_started", {})
-                source_identity = stage_slow5_source(commands)
-                convert_receipt = await execute_stage(commands["convert"], job.id, claim_token)
+                source_identity = await asyncio.to_thread(stage_slow5_source, commands)
+                convert_receipt = await self._execute(commands["convert"], job.id, claim_token)
                 async with self._session_factory() as session:
-                    await transition_derivation(session, job.id, claim_token, "converting", "conversion_processes_complete", {"source": source_identity, "convert": convert_receipt})
+                    await transition_derivation(
+                        session, job.id, claim_token, "converting", "conversion_processes_complete",
+                        {"source": source_identity, "convert": convert_receipt},
+                    )
                 for state, reason, command_name in (
                     ("structural_check", "slow5tools_quickcheck_passed", "quickcheck"),
                     ("indexing", "adjacent_indexes_created", "index_create"),
                 ):
                     async with self._session_factory() as session:
                         await transition_derivation(session, job.id, claim_token, state, f"{state}_started", {})
-                    stage_receipt = await execute_stage(commands[command_name], job.id, claim_token)
+                    stage_receipt = await self._execute(commands[command_name], job.id, claim_token)
                     async with self._session_factory() as session:
                         await transition_derivation(session, job.id, claim_token, state, reason, stage_receipt)
                 async with self._session_factory() as session:
                     await transition_derivation(session, job.id, claim_token, "index_validation", "index_validation_started", {})
-                await execute_stage(commands["canonical_source"], job.id, claim_token)
-                await execute_stage(commands["canonical_output"], job.id, claim_token)
-                roundtrip = slow5_canonical_roundtrip(commands)
-                validation_receipt = await execute_stage(slow5_output_validation_command(commands), job.id, claim_token)
-                semantic = finalize_slow5_conversion(commands, roundtrip)
+                await self._execute(commands["canonical_source"], job.id, claim_token)
+                await self._execute(commands["canonical_output"], job.id, claim_token)
+                roundtrip = await asyncio.to_thread(slow5_canonical_roundtrip, commands)
+                validation_receipt = await self._execute(slow5_output_validation_command(commands), job.id, claim_token)
+                semantic = await asyncio.to_thread(finalize_slow5_conversion, commands, roundtrip)
                 async with self._session_factory() as session:
                     await transition_derivation(session, job.id, claim_token, "index_validation", "index_open_lookup_validation_passed", validation_receipt)
                     await transition_derivation(session, job.id, claim_token, "semantic_validation", "lossless_slow5_roundtrip_passed", {"roundtrip": roundtrip, "read_count": semantic["read_count"]})
@@ -452,23 +353,14 @@ class OntRawSignalWorker:
                     representation = await publish_derivation(session, live_job, live_source, commands)
                     await transition_derivation(session, job.id, claim_token, "ready", "indexed_blow5_ready", {"representation_id": representation.id})
                 return 1
-            if job.profile_id == EXTERNAL_BLOW5_VALIDATION_PROFILE_ID:
-                external_source_fds = pin_external_blow5_descriptors(commands)
-            else:
-                pinned_source_fds = pin_conversion_source_descriptors(commands)
+
             if job.profile_id == EXTERNAL_BLOW5_VALIDATION_PROFILE_ID:
                 async with self._session_factory() as session:
                     await transition_derivation(session, job.id, claim_token, "structural_check", "external_quickcheck_started", {})
-                quickcheck_receipt = await execute_stage(
-                    commands["quickcheck"], job.id, claim_token,
-                    source_fds=external_source_fds, fd_socket=commands["fd_socket"],
-                )
+                quickcheck_receipt = await self._execute(commands["quickcheck"], job.id, claim_token)
                 async with self._session_factory() as session:
                     await transition_derivation(session, job.id, claim_token, "index_validation", "external_index_validation_started", quickcheck_receipt)
-                validation_receipt = await execute_stage(
-                    commands["semantic_validate"], job.id, claim_token,
-                    source_fds=external_source_fds, fd_socket=commands["fd_socket"],
-                )
+                validation_receipt = await self._execute(commands["semantic_validate"], job.id, claim_token)
                 async with self._session_factory() as session:
                     live_job = await session.get(type(job), job.id)
                     live_source = await session.get(type(source), source.id)
@@ -477,10 +369,8 @@ class OntRawSignalWorker:
                     representation = await complete_external_blow5_validation(session, live_job, live_source, commands)
                     await transition_derivation(session, job.id, claim_token, "ready", "external_indexed_blow5_validated", {"representation_id": representation.id, "validation": validation_receipt})
                 return 1
-            source_receipt = await execute_stage(
-                commands["source_preflight"], job.id, claim_token,
-                source_fds=pinned_source_fds, fd_socket=commands["fd_socket"],
-            )
+
+            source_receipt = await self._execute(commands["source_preflight"], job.id, claim_token)
             async with self._session_factory() as session:
                 source = await close_source_identity(
                     session, source.id, job.id, claim_token, commands["source_receipt"]
@@ -490,52 +380,33 @@ class OntRawSignalWorker:
                 )
             groups = conversion_partition_groups(commands)
             for directory_name in ("partitions", "outputs"):
-                directory_fd = _prepare_confined_directory(stage, (directory_name,))
-                os.close(directory_fd)
-            partition_receipt = await execute_stage(
-                commands["partition"], job.id, claim_token,
-                source_fds=pinned_source_fds, fd_socket=commands["fd_socket"],
-            )
+                (stage / directory_name).mkdir(parents=True, exist_ok=True)
+            partition_receipt = await self._execute(commands["partition"], job.id, claim_token)
             async with self._session_factory() as session:
                 await transition_derivation(
-                    session,
-                    job.id,
-                    claim_token,
-                    "partitioning",
+                    session, job.id, claim_token, "partitioning",
                     "complete_run_info_partitioning_passed",
                     {"partition_count": len(groups), "command": partition_receipt},
                 )
             unit_commands = {group: conversion_unit_commands(commands, group) for group in groups}
-            stages = (
+            for state, reason, command_name in (
                 ("converting", "conversion_processes_complete", "convert"),
                 ("structural_check", "slow5tools_quickcheck_passed", "quickcheck"),
                 ("indexing", "adjacent_indexes_created", "index_create"),
-            )
-            for state, reason, command_name in stages:
+            ):
                 async with self._session_factory() as session:
                     await transition_derivation(session, job.id, claim_token, state, f"{state}_started", {})
                 unit_receipts: dict[str, Any] = {}
                 for group in groups:
-                    unit_receipts[group] = await execute_stage(
-                        unit_commands[group][command_name], job.id, claim_token
-                    )
+                    unit_receipts[group] = await self._execute(unit_commands[group][command_name], job.id, claim_token)
                 async with self._session_factory() as session:
                     await transition_derivation(
-                        session,
-                        job.id,
-                        claim_token,
-                        state,
-                        reason,
+                        session, job.id, claim_token, state, reason,
                         {"partition_count": len(groups), "units": unit_receipts},
                     )
             async with self._session_factory() as session:
                 await transition_derivation(session, job.id, claim_token, "index_validation", "index_validation_started", {})
-            validation_receipt = await execute_stage(
-                conversion_semantic_command(commands, groups), job.id, claim_token,
-                source_fds=pinned_source_fds, fd_socket=commands["fd_socket"],
-            )
-            if source_lease_break_requested():
-                raise RuntimeError("raw-signal source write lease break was requested")
+            validation_receipt = await self._execute(conversion_semantic_command(commands, groups), job.id, claim_token)
             async with self._session_factory() as session:
                 await transition_derivation(session, job.id, claim_token, "index_validation", "index_open_lookup_validation_passed", validation_receipt)
                 await transition_derivation(session, job.id, claim_token, "semantic_validation", "exhaustive_semantic_validation_passed", validation_receipt)
@@ -550,24 +421,6 @@ class OntRawSignalWorker:
             return 1
         except asyncio.CancelledError:
             raise
-        except SourceLeaseUnavailable as exc:
-            logger.info("ONT raw-signal source lease is temporarily unavailable: %s", job.id)
-            async with self._session_factory() as session:
-                try:
-                    cancelled = await derivation_cancellation_requested(session, job.id, claim_token)
-                    if cancelled:
-                        await transition_derivation(
-                            session, job.id, claim_token, "cancelled",
-                            "cancelled_child_terminated", {"error_type": type(exc).__name__},
-                        )
-                    else:
-                        await defer_derivation(
-                            session, job.id, claim_token, "source_lease_unavailable_retry",
-                            {"error_type": type(exc).__name__},
-                        )
-                except Exception:
-                    logger.exception("Could not persist ONT raw-signal retry receipt: %s", job.id)
-            return 1
         except Exception as exc:
             logger.exception("ONT raw-signal derivation failed: %s", job.id)
             async with self._session_factory() as session:
@@ -584,11 +437,6 @@ class OntRawSignalWorker:
                 except Exception:
                     logger.exception("Could not persist ONT raw-signal failure receipt: %s", job.id)
             return 1
-        finally:
-            for fd in (*pinned_source_fds, *external_source_fds):
-                os.close(fd)
-            if stage_fd >= 0:
-                os.close(stage_fd)
 
     async def _run(self) -> None:
         while not self._stop.is_set():

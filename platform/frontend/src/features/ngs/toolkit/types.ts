@@ -1,5 +1,6 @@
 import type { PendingSessionNavigation } from '../../../lib/ngsAlignmentViewer';
 import type { NgsToolkitView } from '../../../lib/ngsResultRouting';
+import type { OntMethylationSummary, OntMultimerSummary } from '../../../lib/ontFastqQcResult';
 
 export type ToolkitView = NgsToolkitView;
 export type LogTab = 'parsed' | 'command' | 'stderr' | 'nextflow';
@@ -106,61 +107,14 @@ export interface MultimerArtifacts {
     candidatesUrl: string | null;
     logPath: string | null;
     logUrl: string | null;
-    dimerFastqPath: string | null;
-    dimerFastqUrl: string | null;
-    dimerFastaPath: string | null;
-    dimerFastaUrl: string | null;
-    dimerLengthsPath: string | null;
-    dimerLengthsUrl: string | null;
     dimerSummaryPath: string | null;
     dimerSummaryUrl: string | null;
     dimerConsensusPath: string | null;
     dimerConsensusUrl: string | null;
     dominantDimerConsensusPath: string | null;
     dominantDimerConsensusUrl: string | null;
-    dominantDimerConsensusMetadataPath: string | null;
-    dominantDimerConsensusMetadataUrl: string | null;
-    dimerJunctionPath: string | null;
-    dimerJunctionUrl: string | null;
-    dimerJunctionEventsPath: string | null;
-    dimerJunctionEventsUrl: string | null;
-    dimerJunctionClustersPath: string | null;
-    dimerJunctionClustersUrl: string | null;
-    dimerJunctionHotspotsPath: string | null;
-    dimerJunctionHotspotsUrl: string | null;
-    dimerJunctionRotatedPath: string | null;
-    dimerJunctionRotatedUrl: string | null;
-    dimerJunctionRotationSummaryPath: string | null;
-    dimerJunctionRotationSummaryUrl: string | null;
-    dimerBreakpointScreenPath: string | null;
-    dimerBreakpointScreenUrl: string | null;
-    dimerBreakpointSequencesPath: string | null;
-    dimerBreakpointSequencesUrl: string | null;
-    dimerSecondaryAnomaliesPath: string | null;
-    dimerSecondaryAnomaliesUrl: string | null;
-    dimerSecondarySummaryPath: string | null;
-    dimerSecondarySummaryUrl: string | null;
-    dimerReadsPath: string | null;
-    dimerReadsUrl: string | null;
-    dimerReadLedgerPath: string | null;
-    dimerReadLedgerUrl: string | null;
-    dimerBreakpointReadsPath: string | null;
-    dimerBreakpointReadsUrl: string | null;
-    dimerRotatedRemapSummaryPath: string | null;
-    dimerRotatedRemapSummaryUrl: string | null;
-    dimerRotatedRemapBreakpointsPath: string | null;
-    dimerRotatedRemapBreakpointsUrl: string | null;
-    dimerBamPath: string | null;
-    dimerBamUrl: string | null;
-    dimerBaiPath: string | null;
-    dimerBaiUrl: string | null;
-    dimerReferencePath: string | null;
-    dimerReferenceUrl: string | null;
-    dimerReferenceIndexPath: string | null;
-    dimerReferenceIndexUrl: string | null;
     missingReason: string | null;
 }
-
 
 export interface SummaryTable {
     header: string[];
@@ -173,70 +127,15 @@ export interface MultimerCandidateRow {
     classification: string;
 }
 
-export interface DimerJunctionProfileRow {
-    positionModRef: number;
-    readCount: number;
-    spanningReads: number;
-}
-
-export interface DimerReadJunctionRow {
-    readId: string;
-    start: number | null;
-    end: number | null;
-    positionModRef: number | null;
-    crossesJunction: boolean | null;
-    method: string | null;
-    orientation: string | null;
-    missingLeftBp: number | null;
-    missingRightBp: number | null;
-    source: 'legacy' | 'events';
-}
-
-export interface DimerJunctionClusterRow {
-    clusterId: string | null;
-    positionModRef: number;
-    supportReads: number;
-    crossingReads: number;
-    supportPercent: number | null;
-    method: string | null;
-    orientation: string | null;
-    eventCount: number | null;
-    inBoundaryWindow: boolean | null;
-    source: 'clusters' | 'hotspots' | 'events' | 'profile';
-}
-
-export interface DimerBreakpointScreenRow {
-    positionModRef: number;
-    totalSupportReads: number;
-    seamSupportReads: number;
-    splitSupportReads: number;
-    supportPctAll: number | null;
-    splitPctOfPosition: number | null;
-    splitPctOfAllSplit: number | null;
-    inBoundaryWindow: boolean | null;
-    boundaryStartReads: number | null;
-    boundaryStartFraction: number | null;
-    seamFraction: number | null;
-    splitToSeamRatio: number | null;
-    artifactFlag: boolean | null;
-    confidence: string | null;
-    junctionWindowLabel: string | null;
-    junctionWindowSeq: string | null;
-}
-
 export interface MultimerReportData {
+    authoritativeSummary?: OntMultimerSummary | null;
     summary: SummaryTable | null;
     metrics: Record<string, number>;
     readLengths: number[];
     candidates: MultimerCandidateRow[];
     dimerSummary: SummaryTable | null;
-    dimerJunctionRows: DimerJunctionProfileRow[];
-    dimerJunctionClusters: DimerJunctionClusterRow[];
-    dimerBreakpointScreenRows: DimerBreakpointScreenRow[];
-    dimerReadJunctions: DimerReadJunctionRow[];
     dimerConsensusPreview: string | null;
     dominantDimerConsensusPreview: string | null;
-    dominantDimerConsensusMetadata: SummaryTable | null;
     referenceName: string | null;
     referenceLength: number | null;
     referenceSequence: string | null;
@@ -278,6 +177,7 @@ export interface MotifSiteCall {
 }
 
 export interface MethylationReportData {
+    authoritativeSummary?: OntMethylationSummary | null;
     summary: SummaryTable | null;
     topLoci: MethylationLocus[];
     series: MethylationSeries[];
@@ -365,6 +265,25 @@ export const STAGE_LABELS: Record<string, string> = {
     wf_somatic_variation: 'EPI2ME Somatic Variation',
 };
 
+/** Complete Dorado / SAM MM modification code labels (never restricted to {a, m}). */
+export const MODIFICATION_CODE_LABELS: Record<string, string> = {
+    a: '6mA',
+    m: '5mC',
+    h: '5hmC',
+    f: '5fC',
+    c: '5caC',
+    g: '5hmU',
+    e: '5fU',
+    b: '5caU',
+    '21839': '4mC',
+    '17596': 'Inosine (I)',
+    '17802': 'Pseudouridine (Ψ)',
+    '19227': '2′-O-Me U (Um)',
+    '19228': '2′-O-Me C (Cm)',
+    '19229': '2′-O-Me G (Gm)',
+    '69426': '2′-O-Me A (Am)',
+};
+
 export const STATUS_OPTIONS = ['all', 'queued', 'running', 'completed', 'failed', 'cancelled'];
 export const ALLOWED_ROOT_PREFIXES = ['bms_results/', 'inputs/', 'benchmarkdata/', 'lib/', 'rcsb/', 'downloads/', 'data/'];
 export const IGV_REQUIRED_VERSION = '3.7.3';
@@ -394,7 +313,6 @@ export const MULTIMER_STAGE_ALIASES = ['fastq_qc', 'fastqqc', 'fastqplasmidqc', 
 export const DIMER_STAGE_ALIASES = ['dimer_analysis', 'dimeranalysis', 'fastqdimeranalysis'];
 export const METHYLATION_STRAND_FILTERS = ['both', '+', '-'] as const;
 export const MOTIF_CONCORDANCE_DELTA_PERCENT = 5;
-export const RELEVANT_METHYLATION_CODES = new Set(['a', 'm']);
 export const IGV_ALIGNMENT_DISPLAY_OPTIONS = [
     { value: 'EXPANDED', label: 'Expanded' },
     { value: 'SQUISHED', label: 'Squished' },

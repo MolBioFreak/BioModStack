@@ -67,7 +67,7 @@ export function isRenderParams(value: unknown): value is OntSignalRenderParams {
     const candidate = value as Partial<OntSignalRenderParams>;
     return (candidate.strand === 'forward' || candidate.strand === 'reverse')
         && (candidate.signal_units === 'pA' || candidate.signal_units === 'raw_adc')
-        && ['none', 'medmad', 'znorm', 'scaledpA'].includes(String(candidate.scale));
+        && ['none', 'medmad', 'znorm'].includes(String(candidate.scale));
 }
 
 // Native Bokeh CustomJS compiles callbacks on the first pan/zoom. Evaluation is

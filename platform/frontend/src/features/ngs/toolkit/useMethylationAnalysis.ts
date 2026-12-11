@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { Data, Layout, PlotMouseEvent } from 'plotly.js';
 
 import type { Job } from '../../../lib/api';
+import type { OntMethylationCodeSummary, OntMethylationSummary } from '../../../lib/ontFastqQcResult';
 import { useThemeColors, useThemePlotlyLayout } from '../../../components/useThemeColors';
 import {
     aggregateMethylationSeries,
@@ -9,6 +10,8 @@ import {
     buildSequenceRows,
     clampNumber,
     formatSequenceContext,
+    modificationCodeLabel,
+    normalizeModCode,
     parseModkitBedRecords,
     type ParsedBedRecord,
 } from './methylationParser';
@@ -37,6 +40,42 @@ interface UseMethylationAnalysisParams {
     methylationArtifacts: MethylationArtifacts;
     activeIgvFastaUrl: string | null;
     toDownloadHref: (path: string, jobId?: string) => string | null;
+    authoritativeSummary?: OntMethylationSummary | null;
+}
+
+function summarizeCodesFromRecords(records: ParsedBedRecord[]): OntMethylationCodeSummary[] {
+    const byCode = new Map<string, { cov: number; modCalls: number; pctWeighted: number; pctWeight: number; plus: number; minus: number }>();
+    for (const rec of records) {
+        const code = rec.code || 'unknown';
+        let acc = byCode.get(code);
+        if (!acc) {
+            acc = { cov: 0, modCalls: 0, pctWeighted: 0, pctWeight: 0, plus: 0, minus: 0 };
+            byCode.set(code, acc);
+        }
+        const cov = rec.coverage && rec.coverage > 0 ? rec.coverage : 0;
+        acc.cov += cov;
+        if (rec.percentModified != null) {
+            const weight = cov > 0 ? cov : 1;
+            acc.pctWeighted += rec.percentModified * weight;
+            acc.pctWeight += weight;
+            acc.modCalls += Math.round((rec.percentModified / 100) * cov);
+        }
+        if (rec.strand === '+') acc.plus += 1;
+        if (rec.strand === '-') acc.minus += 1;
+    }
+    const baseMap: Record<string, string> = { a: 'A', m: 'C', h: 'C', f: 'C', c: 'C', '21839': 'C', '17596': 'A', '17802': 'U', '19227': 'U', '19228': 'C', '19229': 'G', '69426': 'A' };
+    return Array.from(byCode.entries()).map(([code, acc]) => ({
+        code,
+        label: modificationCodeLabel(code),
+        canonical_base: baseMap[code] || '?',
+        total_valid_cov: Math.round(acc.cov),
+        modified_calls: acc.modCalls,
+        mean_percent_modified: acc.pctWeight > 0 ? acc.pctWeighted / acc.pctWeight : 0,
+        strands: {
+            ...(acc.plus > 0 ? { plus: acc.plus } : {}),
+            ...(acc.minus > 0 ? { minus: acc.minus } : {}),
+        },
+    })).sort((a, b) => a.label.localeCompare(b.label));
 }
 
 export function useMethylationAnalysis({
@@ -45,12 +84,14 @@ export function useMethylationAnalysis({
     methylationArtifacts,
     activeIgvFastaUrl,
     toDownloadHref,
+    authoritativeSummary,
 }: UseMethylationAnalysisParams) {
     const themeColors = useThemeColors();
     const basePlotlyLayout = useThemePlotlyLayout();
     const [methylationLoading, setMethylationLoading] = useState(false);
     const [methylationError, setMethylationError] = useState<string | null>(null);
     const [methylationReport, setMethylationReport] = useState<MethylationReportData | null>(null);
+    const [fallbackCodeSummaries, setFallbackCodeSummaries] = useState<OntMethylationCodeSummary[]>([]);
     const [showRawTopLoci, setShowRawTopLoci] = useState(false);
     const [selectedMotifPoint, setSelectedMotifPoint] = useState<SelectedMotifPoint | null>(null);
     const [strandFilter, setStrandFilter] = useState<(typeof METHYLATION_STRAND_FILTERS)[number]>('both');
@@ -71,6 +112,14 @@ export function useMethylationAnalysis({
     const methylationBedDownloadHref = methylationArtifacts.bedPath
         ? toDownloadHref(methylationArtifacts.bedPath, selectedJob?.id || undefined)
         : null;
+
+    const modificationCodes = useMemo<OntMethylationCodeSummary[]>(() => {
+        const auth = methylationReport?.authoritativeSummary;
+        if (auth && auth.source_mode !== 'unavailable' && auth.codes.length > 0) {
+            return auth.codes;
+        }
+        return fallbackCodeSummaries;
+    }, [fallbackCodeSummaries, methylationReport?.authoritativeSummary]);
 
     const motifAllSites = useMemo(() => {
         const all = [
@@ -218,6 +267,21 @@ export function useMethylationAnalysis({
         themeColors.textPrimary,
     ]);
 
+    const allCodesPlotData = useMemo<Data[]>(() => {
+        const series = methylationReport?.series || [];
+        if (series.length === 0) return [];
+        const palette = [themeColors.accentPrimary, themeColors.success, themeColors.warning, themeColors.link, themeColors.error];
+        return series.map((entry, idx) => ({
+            type: 'scatter' as const,
+            mode: 'markers' as const,
+            name: `${entry.label} (${entry.code})`,
+            x: entry.points.map((pt) => pt.position),
+            y: entry.points.map((pt) => pt.percentModified ?? 0),
+            marker: { color: palette[idx % palette.length], size: 6 },
+            hovertemplate: `<b>${entry.label} (${entry.code})</b><br>Position: %{x}<br>Modified: %{y:.2f}%<extra></extra>`,
+        }));
+    }, [methylationReport?.series, themeColors.accentPrimary, themeColors.error, themeColors.link, themeColors.success, themeColors.warning]);
+
     const methylationPlotLayout = useMemo<Partial<Layout>>(() => ({
         ...basePlotlyLayout,
         margin: { l: 44, r: 16, t: 26, b: 48 },
@@ -332,18 +396,22 @@ export function useMethylationAnalysis({
                 setMethylationLoading(false);
                 setMethylationError('Select a run to inspect methylation outputs.');
                 setMethylationReport(null);
+                setFallbackCodeSummaries([]);
                 return;
             }
-            if (!shouldShowMethylationInspector) {
+            const hasAuthoritative = Boolean(authoritativeSummary && authoritativeSummary.source_mode !== 'unavailable');
+            if (!shouldShowMethylationInspector && !hasAuthoritative) {
                 setMethylationLoading(false);
                 setMethylationError('Methylation report is not applicable for FASTQ-only multimer QC runs.');
                 setMethylationReport(null);
+                setFallbackCodeSummaries([]);
                 return;
             }
-            if (!methylationArtifacts.summaryUrl && !methylationArtifacts.bedUrl) {
+            if (!hasAuthoritative && !methylationArtifacts.summaryUrl && !methylationArtifacts.bedUrl) {
                 setMethylationLoading(false);
                 setMethylationError(methylationArtifacts.missingReason);
                 setMethylationReport(null);
+                setFallbackCodeSummaries([]);
                 return;
             }
             setMethylationLoading(true);
@@ -359,43 +427,84 @@ export function useMethylationAnalysis({
                 let referenceSequence: string | null = null;
                 const warnings: string[] = [];
                 let bedRecords: ParsedBedRecord[] = [];
-                if (methylationArtifacts.summaryUrl) {
-                    try {
-                        const summaryText = await fetchTextRange(methylationArtifacts.summaryUrl, METHYLATION_SUMMARY_MAX_BYTES);
-                        summary = parseSummaryTable(summaryText);
-                    } catch (err) {
-                        warnings.push(`Summary unavailable (${err instanceof Error ? err.message : String(err)})`);
-                    }
-                }
-                if (methylationArtifacts.bedUrl) {
-                    try {
-                        const bedText = await fetchTextRange(methylationArtifacts.bedUrl, METHYLATION_BED_MAX_BYTES);
-                        topLoci = parseBedTopLoci(bedText, 12);
-                        bedRecords = parseModkitBedRecords(bedText);
-                        series = aggregateMethylationSeries(bedRecords);
-                    } catch (err) {
-                        warnings.push(`BED preview unavailable (${err instanceof Error ? err.message : String(err)})`);
-                    }
-                }
-                if (bedRecords.length > 0) {
-                    if (activeIgvFastaUrl) {
+                const inferredTopology: 'circular' | 'linear' = hasAuthoritative
+                    ? (authoritativeSummary!.reference_topology === 'linear' ? 'linear' : 'circular')
+                    : ((selectedJob.params as Record<string, unknown> | undefined)?.reference_topology === 'linear' ? 'linear' : 'circular');
+
+                if (hasAuthoritative && authoritativeSummary) {
+                    // Contract A authoritative backend summary: no 8MB client-side BED re-parsing required.
+                    bedRecords = authoritativeSummary.positions.map((pos) => ({
+                        chrom: pos.contig,
+                        position: pos.pos_1based,
+                        code: normalizeModCode(pos.code),
+                        strand: pos.strand,
+                        percentModified: pos.percent_modified,
+                        coverage: pos.valid_cov,
+                        context: pos.code,
+                    }));
+                    series = aggregateMethylationSeries(bedRecords);
+                    topLoci = [...bedRecords]
+                        .sort((a, b) => (b.percentModified ?? -1) - (a.percentModified ?? -1))
+                        .slice(0, 24)
+                        .map((rec) => ({
+                            chrom: rec.chrom,
+                            start: rec.position,
+                            end: rec.position,
+                            code: rec.code,
+                            strand: rec.strand,
+                            percentModified: rec.percentModified,
+                            coverage: rec.coverage,
+                        }));
+                } else {
+                    if (methylationArtifacts.summaryUrl) {
                         try {
-                            const fastaText = await fetchTextRange(activeIgvFastaUrl, REFERENCE_FASTA_MAX_BYTES);
-                            const motifCalls = buildDamDcmCalls(bedRecords, fastaText);
-                            damSites = motifCalls.damSites;
-                            dcmSites = motifCalls.dcmSites;
-                            referenceName = motifCalls.referenceName;
-                            referenceLength = motifCalls.referenceLength;
-                            referenceSequence = motifCalls.referenceSequence;
+                            const summaryText = await fetchTextRange(methylationArtifacts.summaryUrl, METHYLATION_SUMMARY_MAX_BYTES);
+                            summary = parseSummaryTable(summaryText);
                         } catch (err) {
-                            warnings.push(`Dam/Dcm detection skipped (${err instanceof Error ? err.message : String(err)})`);
+                            warnings.push(`Summary unavailable (${err instanceof Error ? err.message : String(err)})`);
                         }
-                    } else {
-                        warnings.push('Dam/Dcm detection skipped (reference FASTA unavailable).');
+                    }
+                    if (methylationArtifacts.bedUrl) {
+                        try {
+                            const bedText = await fetchTextRange(methylationArtifacts.bedUrl, METHYLATION_BED_MAX_BYTES);
+                            topLoci = parseBedTopLoci(bedText, 24);
+                            bedRecords = parseModkitBedRecords(bedText);
+                            series = aggregateMethylationSeries(bedRecords);
+                        } catch (err) {
+                            warnings.push(`BED preview unavailable (${err instanceof Error ? err.message : String(err)})`);
+                        }
                     }
                 }
+
+                if (bedRecords.length > 0 && activeIgvFastaUrl) {
+                    try {
+                        const fastaText = await fetchTextRange(activeIgvFastaUrl, REFERENCE_FASTA_MAX_BYTES);
+                        const motifCalls = buildDamDcmCalls(bedRecords, fastaText, inferredTopology);
+                        damSites = motifCalls.damSites;
+                        dcmSites = motifCalls.dcmSites;
+                        referenceName = motifCalls.referenceName;
+                        referenceLength = motifCalls.referenceLength;
+                        referenceSequence = motifCalls.referenceSequence;
+                    } catch (err) {
+                        warnings.push(`Dam/Dcm detection skipped (${err instanceof Error ? err.message : String(err)})`);
+                    }
+                } else if (bedRecords.length > 0 && !hasAuthoritative) {
+                    warnings.push('Dam/Dcm detection skipped (reference FASTA unavailable).');
+                }
+
                 if (cancelled) return;
-                setMethylationReport({ summary, topLoci, series, damSites, dcmSites, referenceName, referenceLength, referenceSequence });
+                setFallbackCodeSummaries(hasAuthoritative ? [] : summarizeCodesFromRecords(bedRecords));
+                setMethylationReport({
+                    authoritativeSummary: hasAuthoritative ? authoritativeSummary : null,
+                    summary,
+                    topLoci,
+                    series,
+                    damSites,
+                    dcmSites,
+                    referenceName,
+                    referenceLength,
+                    referenceSequence,
+                });
                 setSelectedMotifPoint(null);
                 setMethylationError(warnings.length > 0 ? warnings.join(' • ') : null);
             } finally {
@@ -404,15 +513,24 @@ export function useMethylationAnalysis({
         };
         void loadMethylationReport();
         return () => { cancelled = true; };
-    }, [selectedJob?.id, shouldShowMethylationInspector, methylationArtifacts.summaryUrl, methylationArtifacts.bedUrl, methylationArtifacts.missingReason, activeIgvFastaUrl, selectedJob]);
+    }, [
+        selectedJob?.id,
+        shouldShowMethylationInspector,
+        authoritativeSummary,
+        methylationArtifacts.summaryUrl,
+        methylationArtifacts.bedUrl,
+        methylationArtifacts.missingReason,
+        activeIgvFastaUrl,
+        selectedJob,
+    ]);
 
     return {
-        methylationLoading, methylationError, methylationReport,
+        methylationLoading, methylationError, methylationReport, modificationCodes,
         showRawTopLoci, setShowRawTopLoci, selectedMotifPoint,
         strandFilter, setStrandFilter, motifMinCoverage, setMotifMinCoverage,
         requireStrandConcordance, setRequireStrandConcordance,
         filteredDamSites, filteredDamAllSites, filteredDcmSites, filteredDcmAllSites,
-        methylationPlotData, methylationPlotLayout, methylationPlotConfig,
+        methylationPlotData, allCodesPlotData, methylationPlotLayout, methylationPlotConfig,
         filteredMotifAllSites, filteredMotifCalledSites, filteredMotifHighSites,
         referenceSequenceRows, referenceSiteHighlightsByPosition, selectedSequencePosition,
         handleMethylationPointClick, methylationSummaryDownloadHref, methylationBedDownloadHref,

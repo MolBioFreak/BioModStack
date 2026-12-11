@@ -27,13 +27,9 @@ def _pod5(tmp_path: Path, name: str = "reads.pod5") -> tuple[SimpleNamespace, Pa
     folder.mkdir(exist_ok=True)
     path = folder / name
     path.write_bytes(b"pod5-signal")
-    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        artifact = ont_raw_signal._file_artifact(
-            path, "a1", kind="pod5", governed_root_path=folder, governed_root_fd=fd, governed_relative_path=name,
-        )
-    finally:
-        os.close(fd)
+    artifact = ont_raw_signal._file_artifact(
+        path, "a1", kind="pod5", governed_root_path=folder, governed_relative_path=name,
+    )
     source = SimpleNamespace(
         id="src", format="pod5", artifact_manifest={"artifacts": [artifact]},
         validation_receipts={}, reason_code="registered",

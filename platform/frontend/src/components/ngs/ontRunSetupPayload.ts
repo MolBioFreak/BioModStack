@@ -8,6 +8,7 @@ import {
 import {
     buildCriteriaFromForm,
     type AdaptiveMode,
+    type MolbioRefSelection,
     type OntSampleOption,
     type RunUntilFormDraft,
     type TriStateMode,
@@ -41,12 +42,11 @@ export interface OntRunIntentBuilderInput {
     basecallMinReadLength: string;
     basecallMinBases: string;
     basecallMaxBases: string;
-    readSplittingMode: TriStateMode;
-    readSplittingMinScore: string;
     estimatePolyA: boolean;
     activeAdaptiveMode: AdaptiveMode;
     adaptiveNeedsReference: boolean;
     adaptiveReference: File | null;
+    adaptiveMolbioRef?: MolbioRefSelection | null;
     adaptiveBed: File | null;
     adaptiveUploaded: UploadedRefBundle | null;
     adaptiveError: string;
@@ -57,6 +57,7 @@ export interface OntRunIntentBuilderInput {
     balanceAfterSeconds: string;
     balanceMinPercent: string;
     alignReference: File | null;
+    alignMolbioRef?: MolbioRefSelection | null;
     alignBed: File | null;
     alignUploaded: UploadedRefBundle | null;
     filterUnaligned: boolean;
@@ -90,6 +91,8 @@ export interface OntRunIntentBuilderInput {
     bulkFileContent: string[];
     outputSubdirectory: string;
     subdirError: string;
+    autoHandoffEnabled?: boolean;
+    autoHandoffMode?: 'plasmid_qc' | 'barcode_basecall';
 }
 
 export async function buildOntRunIntentPayload(input: OntRunIntentBuilderInput): Promise<OntRunIntentPayload> {
@@ -108,18 +111,29 @@ export async function buildOntRunIntentPayload(input: OntRunIntentBuilderInput):
     let adaptiveSampling: OntRunIntentPayload['adaptive_sampling'];
     if (input.activeAdaptiveMode) {
         adaptiveSampling = { mode: input.activeAdaptiveMode };
-        if (input.adaptiveNeedsReference && input.adaptiveReference) {
-            if (
-                input.adaptiveUploaded
-                && input.adaptiveUploaded.refFile === input.adaptiveReference
-                && input.adaptiveUploaded.bedFile === input.adaptiveBed
-            ) {
-                adaptiveSampling.reference_path = input.adaptiveUploaded.refPath;
-                if (input.adaptiveUploaded.bedPath) adaptiveSampling.bed_path = input.adaptiveUploaded.bedPath;
-            } else {
-                const directory = `inputs/ont-adaptive-sampling/${crypto.randomUUID()}`;
-                adaptiveSampling.reference_path = (await uploadFile(directory, input.adaptiveReference)).data.path;
-                if (input.adaptiveBed) adaptiveSampling.bed_path = (await uploadFile(directory, input.adaptiveBed)).data.path;
+        if (input.adaptiveNeedsReference) {
+            if (input.adaptiveMolbioRef) {
+                adaptiveSampling.reference_molbio_sequence_id = input.adaptiveMolbioRef.id;
+                if (input.adaptiveMolbioRef.revision_id) {
+                    adaptiveSampling.reference_molbio_revision_id = input.adaptiveMolbioRef.revision_id;
+                }
+                if (input.adaptiveBed) {
+                    const directory = `inputs/ont-adaptive-sampling/${crypto.randomUUID()}`;
+                    adaptiveSampling.bed_path = (await uploadFile(directory, input.adaptiveBed)).data.path;
+                }
+            } else if (input.adaptiveReference) {
+                if (
+                    input.adaptiveUploaded
+                    && input.adaptiveUploaded.refFile === input.adaptiveReference
+                    && input.adaptiveUploaded.bedFile === input.adaptiveBed
+                ) {
+                    adaptiveSampling.reference_path = input.adaptiveUploaded.refPath;
+                    if (input.adaptiveUploaded.bedPath) adaptiveSampling.bed_path = input.adaptiveUploaded.bedPath;
+                } else {
+                    const directory = `inputs/ont-adaptive-sampling/${crypto.randomUUID()}`;
+                    adaptiveSampling.reference_path = (await uploadFile(directory, input.adaptiveReference)).data.path;
+                    if (input.adaptiveBed) adaptiveSampling.bed_path = (await uploadFile(directory, input.adaptiveBed)).data.path;
+                }
             }
         }
         if (input.adaptiveFirstChannel.trim() !== '') adaptiveSampling.first_channel = Number(input.adaptiveFirstChannel);
@@ -134,22 +148,36 @@ export async function buildOntRunIntentPayload(input: OntRunIntentBuilderInput):
     }
 
     let alignment: OntRunIntentPayload['alignment'];
-    if (input.basecallingEnabled && input.alignReference) {
-        let refPath: string;
-        let bedPath: string | undefined;
-        if (input.alignUploaded && input.alignUploaded.refFile === input.alignReference && input.alignUploaded.bedFile === input.alignBed) {
-            refPath = input.alignUploaded.refPath;
-            bedPath = input.alignUploaded.bedPath;
-        } else {
-            const directory = `inputs/ont-alignment/${crypto.randomUUID()}`;
-            refPath = (await uploadFile(directory, input.alignReference)).data.path;
-            if (input.alignBed) bedPath = (await uploadFile(directory, input.alignBed)).data.path;
+    if (input.basecallingEnabled && (input.alignReference || input.alignMolbioRef)) {
+        if (input.alignMolbioRef) {
+            let bedPath: string | undefined;
+            if (input.alignBed) {
+                const directory = `inputs/ont-alignment/${crypto.randomUUID()}`;
+                bedPath = (await uploadFile(directory, input.alignBed)).data.path;
+            }
+            alignment = {
+                reference_molbio_sequence_id: input.alignMolbioRef.id,
+                ...(input.alignMolbioRef.revision_id ? { reference_molbio_revision_id: input.alignMolbioRef.revision_id } : {}),
+                ...(bedPath ? { bed_path: bedPath } : {}),
+                ...(input.filterUnaligned ? { filter_unaligned: true } : {}),
+            };
+        } else if (input.alignReference) {
+            let refPath: string;
+            let bedPath: string | undefined;
+            if (input.alignUploaded && input.alignUploaded.refFile === input.alignReference && input.alignUploaded.bedFile === input.alignBed) {
+                refPath = input.alignUploaded.refPath;
+                bedPath = input.alignUploaded.bedPath;
+            } else {
+                const directory = `inputs/ont-alignment/${crypto.randomUUID()}`;
+                refPath = (await uploadFile(directory, input.alignReference)).data.path;
+                if (input.alignBed) bedPath = (await uploadFile(directory, input.alignBed)).data.path;
+            }
+            alignment = {
+                reference_path: refPath,
+                ...(bedPath ? { bed_path: bedPath } : {}),
+                ...(input.filterUnaligned ? { filter_unaligned: true } : {}),
+            };
         }
-        alignment = {
-            reference_path: refPath,
-            ...(bedPath ? { bed_path: bedPath } : {}),
-            ...(input.filterUnaligned ? { filter_unaligned: true } : {}),
-        };
     }
 
     let basecalling: OntRunIntentPayload['basecalling'];
@@ -166,8 +194,6 @@ export async function buildOntRunIntentPayload(input: OntRunIntentBuilderInput):
             ...(input.basecallMinReadLength ? { min_read_length: Number(input.basecallMinReadLength) } : {}),
             ...(input.basecallMinBases.trim() !== '' ? { min_bases: Math.round(Number(input.basecallMinBases)) } : {}),
             ...(input.basecallMaxBases.trim() !== '' ? { max_bases: Math.round(Number(input.basecallMaxBases)) } : {}),
-            ...(input.readSplittingMode !== 'default' ? { enable_read_splitting: input.readSplittingMode === 'on' } : {}),
-            ...(input.readSplittingMinScore.trim() !== '' ? { min_score_read_splitting: Number(input.readSplittingMinScore) } : {}),
             ...(input.estimatePolyA ? { estimate_poly_a: true } : {}),
         };
     }
@@ -215,13 +241,22 @@ export async function buildOntRunIntentPayload(input: OntRunIntentBuilderInput):
     let output: OntRunIntentPayload['output'];
     if (input.outputOverrideCount > 0) {
         const posInt = (s: string) => (s.trim() !== '' && Number(s) > 0 ? Math.round(Number(s)) : undefined);
+        if (posInt(input.pod5ReadsPerFile) && posInt(input.pod5BasesPerBatch)) {
+            throw new Error('POD5 reads/file and bases/batch are mutually exclusive in MinKNOW.');
+        }
+        if (posInt(input.fastqReadsPerFile) && posInt(input.fastqBasesPerBatch)) {
+            throw new Error('FASTQ reads/file and bases/batch are mutually exclusive in MinKNOW.');
+        }
+        if (posInt(input.bamReadsPerFile) && posInt(input.bamBasesPerBatch)) {
+            throw new Error('BAM reads/file and bases/batch are mutually exclusive in MinKNOW.');
+        }
         output = {
             ...(!input.outputPod5 ? { pod5: false } : {}),
             ...(!input.outputFastq ? { fastq: false } : {}),
             ...(input.outputFastq && !input.outputFastqCompress ? { fastq_compress: false } : {}),
             ...(input.outputBam ? { bam: true } : {}),
             ...(input.outputBam && input.outputBamPrimaryOnly ? { bam_only_primary_alignment: true } : {}),
-            ...(input.splitFilesByBarcode ? { split_files_by_barcode: true } : {}),
+            ...(!input.splitFilesByBarcode ? { split_files_by_barcode: false } : {}),
             ...(input.splitPod5ByBarcode ? { split_pod5_files_by_barcode: true } : {}),
             ...(posInt(input.pod5ReadsPerFile) ? { pod5_reads_per_file: posInt(input.pod5ReadsPerFile) } : {}),
             ...(posInt(input.pod5BasesPerBatch) ? { pod5_bases_per_batch: posInt(input.pod5BasesPerBatch) } : {}),
@@ -254,5 +289,14 @@ export async function buildOntRunIntentPayload(input: OntRunIntentBuilderInput):
         ...(sequencing ? { sequencing } : {}),
         ...(runUntil ? { run_until: runUntil } : {}),
         ...(output ? { output } : {}),
+        ...(input.autoHandoffEnabled ? {
+            auto_handoff: {
+                enabled: true,
+                mode: input.autoHandoffMode ?? 'plasmid_qc',
+                ...(input.autoHandoffMode !== 'barcode_basecall' && (input.alignMolbioRef ?? input.adaptiveMolbioRef) ? {
+                    reference_molbio_sequence_id: (input.alignMolbioRef ?? input.adaptiveMolbioRef)!.id,
+                } : {}),
+            },
+        } : {}),
     };
 }

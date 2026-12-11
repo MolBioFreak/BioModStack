@@ -195,7 +195,7 @@ export interface OntSignalViewJob {
 export interface OntSignalRenderParams {
     strand: 'forward' | 'reverse';
     signal_units: 'pA' | 'raw_adc';
-    scale: 'none' | 'medmad' | 'znorm' | 'scaledpA';
+    scale: 'none' | 'medmad' | 'znorm';
     base_shift_source: 'profile' | 'explicit';
     base_shift_value: number;
     fixed_width: boolean;

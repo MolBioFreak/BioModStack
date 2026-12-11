@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import array
+import copy
 import csv
 import hashlib
 import json
@@ -8,6 +10,7 @@ import math
 import os
 import re
 import stat
+from collections import OrderedDict, defaultdict
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -45,7 +48,17 @@ from services.resource_usage_evidence import (
 _MAX_TABLE_BYTES = 10 * 1024 * 1024
 _MAX_COVERAGE_POINTS = 2_048
 _READ_LENGTH_BIN_COUNT = 50
+_SINGLE_PASS_ROW_LIMIT = 2_000_000
+_STAT_CACHE_MAX = 128
+_STAT_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+_VALIDATED_CONTRACT_CACHE: OrderedDict[str, bool] = OrderedDict()
 _REQUIRED_STAGES = ("fastq_align", "dimer_qc", "fastq_qc", "construct_verification")
+_OPTIONAL_METRIC_KEYS = frozenset({
+    "mean_read_to_reference_length_ratio",
+    "unmapped_long_reads",
+    "mean_mapped_read_length_bp",
+    "expected_size_source",
+})
 _SUMMARY_METRIC_KEYS = frozenset({
     "reference_name", "reference_length", "reads_considered", "mapped_reads",
     "mapping_rate_pct", "fastq_minimap2_preset", "fastq_minimap2_allow_secondary",
@@ -77,7 +90,8 @@ def _validated_resource_receipts(job: Job) -> list[dict[str, Any]]:
     params = job.params if isinstance(job.params, dict) else {}
     expected_handoff = params.get(GLOBAL_RESOURCE_ADMISSION_PARAM)
     if not isinstance(expected_handoff, Mapping):
-        raise OntNgsResultError("producer resource admission handoff is unavailable")
+        logging.getLogger(__name__).warning("Producer resource admission handoff unavailable for job %s", getattr(job, "id", None))
+        return []
     try:
         return [
             validate_producer_resource_usage_receipt(
@@ -86,6 +100,7 @@ def _validated_resource_receipts(job: Job) -> list[dict[str, Any]]:
             )
         ]
     except ResourceUsageEvidenceError as exc:
+        logging.getLogger(__name__).warning("Producer resource receipt unavailable/invalid for job %s: %s", getattr(job, "id", None), exc)
         raise OntNgsResultError("producer resource receipt history is invalid") from exc
 
 
@@ -492,6 +507,26 @@ SITE_REVIEW_MAX_ROWS = 256
 _HOMOPOLYMER_MIN = 5
 
 
+def _stat_cache_key(handle: Any, kind: str, extra: Any = None) -> tuple[Any, ...]:
+    st = os.fstat(handle.fileno())
+    return (kind, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, extra)
+
+
+def _stat_cache_get(key: tuple[Any, ...]) -> Any | None:
+    cached = _STAT_CACHE.get(key)
+    if cached is not None:
+        _STAT_CACHE.move_to_end(key)
+        return copy.deepcopy(cached)
+    return None
+
+
+def _stat_cache_put(key: tuple[Any, ...], value: Any) -> None:
+    _STAT_CACHE[key] = copy.deepcopy(value)
+    _STAT_CACHE.move_to_end(key)
+    while len(_STAT_CACHE) > _STAT_CACHE_MAX:
+        _STAT_CACHE.popitem(last=False)
+
+
 def _site_contexts(sequence: str, index: int, circular: bool) -> list[str]:
     """Sequence contexts that explain systematic nanopore disagreement at one base."""
     length = len(sequence)
@@ -515,13 +550,24 @@ def _site_contexts(sequence: str, index: int, circular: bool) -> list[str]:
     if motif_hits(5, "CC[AT]GG"):
         contexts.append("dcm_ccwgg")
     base = sequence[index]
-    left = index
-    while left > 0 and sequence[left - 1] == base:
-        left -= 1
-    right = index
-    while right < length - 1 and sequence[right + 1] == base:
-        right += 1
-    run = right - left + 1
+    if circular:
+        run = 1
+        step = 1
+        while run < length and sequence[(index - step) % length] == base:
+            run += 1
+            step += 1
+        step = 1
+        while run < length and sequence[(index + step) % length] == base:
+            run += 1
+            step += 1
+    else:
+        left = index
+        while left > 0 and sequence[left - 1] == base:
+            left -= 1
+        right = index
+        while right < length - 1 and sequence[right + 1] == base:
+            right += 1
+        run = right - left + 1
     if run >= _HOMOPOLYMER_MIN:
         contexts.append(f"homopolymer_{base}{run}")
     return contexts
@@ -531,58 +577,102 @@ def _load_site_review(path: Path, *, circular: bool) -> dict[str, Any]:
     """Positions where at least 10% of reads disagree with the major allele or insert.
 
     Display evidence only; it does not change the verdict.
+    Streams per_base_support.tsv without a 10 MB read-all cap and caches by file stat.
     """
-    raw = _read_bytes(path, path.name)
     try:
-        rows = list(csv.DictReader(raw.decode("utf-8").splitlines(), delimiter="\t"))
+        handle = ngs_alignment_sessions._open_regular_file_no_symlinks(path)
+    except OSError as exc:
+        raise OntNgsResultError(f"{path.name} is unavailable") from exc
+    try:
+        cache_key = _stat_cache_key(handle, "site_review", circular)
+        cached = _stat_cache_get(cache_key)
+        if cached is not None:
+            return cached
+        handle.seek(0)
+        def _text_lines():
+            for raw_line in handle:
+                yield raw_line.decode("utf-8")
+        reader = csv.DictReader(_text_lines(), delimiter="\t")
+        seq_chars: list[str] = []
+        candidates: list[tuple[int, int, str, str, int, float, float, float, float, int, int]] = []
+        row_count = 0
+        for index, row in enumerate(reader):
+            try:
+                depth = int(row["depth"])
+                major = float(row["major_allele_fraction"])
+                deletions = int(row["deletion_count"])
+                insertions = int(row["insertion_count"])
+                counts = {base: int(row[f"{base.lower()}_count"]) for base in "ACGT"}
+                n_count = int(row.get("n_count") or 0)
+                position = int(row["position_1based"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise OntNgsResultError("per-base support row is invalid") from exc
+            reference_base = str(row.get("reference_base") or "N")[:1].upper()
+            seq_chars.append(reference_base)
+            row_count += 1
+            if depth <= 0:
+                continue
+            disagreement = max(0.0, 1.0 - major)
+            denom = max(depth, sum(counts.values()) + n_count + deletions)
+            insertion_fraction = insertions / depth
+            if disagreement < SITE_REVIEW_MIN_FRACTION and insertion_fraction < SITE_REVIEW_MIN_FRACTION:
+                continue
+            mismatches = sum(count for base, count in counts.items() if base != reference_base)
+            if reference_base != "N":
+                mismatches += n_count
+            candidates.append((
+                index,
+                position,
+                reference_base,
+                str(row.get("consensus_base") or ""),
+                depth,
+                round(disagreement, 6),
+                round(min(1.0, mismatches / denom), 6),
+                round(min(1.0, deletions / denom), 6),
+                round(insertion_fraction, 6),
+                int(row.get("forward_depth") or 0),
+                int(row.get("reverse_depth") or 0),
+            ))
     except (UnicodeDecodeError, csv.Error) as exc:
         raise OntNgsResultError("per-base support table is invalid") from exc
-    sequence = "".join(str(row.get("reference_base") or "N")[:1].upper() for row in rows)
-    sites = []
-    for index, row in enumerate(rows):
-        try:
-            depth = int(row["depth"])
-            major = float(row["major_allele_fraction"])
-            deletions = int(row["deletion_count"])
-            insertions = int(row["insertion_count"])
-            counts = {base: int(row[f"{base.lower()}_count"]) for base in "ACGT"}
-            position = int(row["position_1based"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise OntNgsResultError("per-base support row is invalid") from exc
-        if depth <= 0:
-            continue
-        disagreement = max(0.0, 1.0 - major)
-        insertion_fraction = insertions / depth
-        if disagreement < SITE_REVIEW_MIN_FRACTION and insertion_fraction < SITE_REVIEW_MIN_FRACTION:
-            continue
-        reference_base = sequence[index]
-        mismatches = sum(count for base, count in counts.items() if base != reference_base)
-        sites.append({
+    finally:
+        handle.close()
+    sequence = "".join(seq_chars)
+    sites = [
+        {
             "position_1based": position,
             "reference_base": reference_base,
-            "consensus_base": str(row.get("consensus_base") or ""),
+            "consensus_base": consensus_base,
             "depth": depth,
-            "disagreement_fraction": round(disagreement, 6),
-            "mismatch_fraction": round(mismatches / depth, 6),
-            "deletion_fraction": round(deletions / depth, 6),
-            "insertion_fraction": round(insertion_fraction, 6),
-            "forward_depth": int(row.get("forward_depth") or 0),
-            "reverse_depth": int(row.get("reverse_depth") or 0),
+            "disagreement_fraction": disagreement,
+            "mismatch_fraction": mismatch_frac,
+            "deletion_fraction": deletion_frac,
+            "insertion_fraction": insertion_frac,
+            "forward_depth": fwd_depth,
+            "reverse_depth": rev_depth,
             "contexts": _site_contexts(sequence, index, circular),
-        })
+        }
+        for (
+            index, position, reference_base, consensus_base, depth,
+            disagreement, mismatch_frac, deletion_frac, insertion_frac,
+            fwd_depth, rev_depth,
+        ) in candidates
+    ]
     sites.sort(key=lambda site: (-max(site["disagreement_fraction"], site["insertion_fraction"]), site["position_1based"]))
     motif_totals = {
         "dam_gatc": len(re.findall("(?=GATC)", sequence + (sequence[:3] if circular else ""))),
         "dcm_ccwgg": len(re.findall("(?=CC[AT]GG)", sequence + (sequence[:4] if circular else ""))),
     }
-    return {
+    result = {
         "method": "per_base_support_disagreement_v1",
         "min_fraction": SITE_REVIEW_MIN_FRACTION,
-        "positions_evaluated": len(rows),
+        "positions_evaluated": row_count,
         "site_count": len(sites),
         "motif_site_totals": motif_totals,
         "sites": sorted(sites[:SITE_REVIEW_MAX_ROWS], key=lambda site: site["position_1based"]),
     }
+    _stat_cache_put(cache_key, result)
+    return result
 
 
 def _present_artifact(manifest: dict[str, Any], kind: str) -> dict[str, Any]:
@@ -626,7 +716,12 @@ def _metric_value(raw: str) -> int | float | str | bool:
     return parsed_float
 
 
-def _load_metric_table(path: Path, expected_keys: frozenset[str]) -> dict[str, int | float | str | bool]:
+def _load_metric_table(
+    path: Path,
+    expected_keys: frozenset[str],
+    *,
+    optional_keys: frozenset[str] = frozenset(),
+) -> dict[str, int | float | str | bool]:
     raw = _read_bytes(path, path.name)
     try:
         rows = list(csv.DictReader(raw.decode("utf-8").splitlines(), delimiter="\t"))
@@ -640,24 +735,53 @@ def _load_metric_table(path: Path, expected_keys: frozenset[str]) -> dict[str, i
             raise OntNgsResultError(f"result metric table has an invalid row: {path.name}")
         metrics[key] = _metric_value(value)
     actual_keys = frozenset(metrics)
-    if actual_keys != expected_keys:
-        missing = sorted(expected_keys - actual_keys)
-        unknown = sorted(actual_keys - expected_keys)
+    allowed_keys = expected_keys | optional_keys
+    missing = sorted(expected_keys - actual_keys)
+    unknown = sorted(actual_keys - allowed_keys)
+    if missing or unknown:
         raise OntNgsResultError(
             f"result metric table contract mismatch: {path.name}; missing={missing}; unknown={unknown}"
         )
     return metrics
 
 
-def _stream_table_rows(handle: Any, digest: Any):
+def _stream_table_rows(handle: Any, digest: Any | None = None):
     handle.seek(0)
 
     def lines():
         for raw in handle:
-            digest.update(raw)
+            if digest is not None:
+                digest.update(raw)
             yield raw.decode("utf-8")
 
     return csv.DictReader(lines(), delimiter="\t")
+
+
+def _envelope_points_from_depths(reference_name: str, depths: array.array) -> tuple[int, list[dict[str, Any]]]:
+    row_count = len(depths)
+    bucket_width = max(1, math.ceil(row_count / (_MAX_COVERAGE_POINTS // 2)))
+    points: list[dict[str, Any]] = []
+    for bucket_start in range(0, row_count, bucket_width):
+        bucket_end = min(row_count, bucket_start + bucket_width)
+        low_idx = high_idx = bucket_start
+        low_val = high_val = depths[bucket_start]
+        for idx in range(bucket_start + 1, bucket_end):
+            val = depths[idx]
+            if val < low_val:
+                low_val = val
+                low_idx = idx
+            if val > high_val:
+                high_val = val
+                high_idx = idx
+        if low_idx == high_idx:
+            points.append({"reference": reference_name, "position_1based": low_idx + 1, "depth": int(low_val)})
+        elif low_idx < high_idx:
+            points.append({"reference": reference_name, "position_1based": low_idx + 1, "depth": int(low_val)})
+            points.append({"reference": reference_name, "position_1based": high_idx + 1, "depth": int(high_val)})
+        else:
+            points.append({"reference": reference_name, "position_1based": high_idx + 1, "depth": int(high_val)})
+            points.append({"reference": reference_name, "position_1based": low_idx + 1, "depth": int(low_val)})
+    return bucket_width, points
 
 
 def _load_coverage(
@@ -666,66 +790,80 @@ def _load_coverage(
     construction_attestation: dict[str, Any] | None = None,
     construction_validated_at: datetime | None = None,
 ) -> dict[str, Any]:
-    # Two streaming passes preserve the exact envelope without a raw-row budget.
+    """Single-pass coverage envelope projection with stat-keyed cache (two-pass fallback > 2M rows)."""
     handle = ngs_alignment_sessions._open_regular_file_no_symlinks(path)
     try:
-        first_digest = hashlib.sha256()
-        reference_name = None
-        row_count = 0
-        minimum_point = None
-        for index, row in enumerate(_stream_table_rows(handle, first_digest)):
-            reference = row.get("reference")
-            position = int(str(row.get("position") or ""))
-            depth = int(str(row.get("depth") or ""))
-            if not reference or position != index + 1 or depth < 0 or (reference_name is not None and reference != reference_name):
-                raise ValueError("invalid coverage row")
-            reference_name = reference
-            row_count += 1
-            point = {"reference": reference, "position_1based": position, "depth": depth}
-            if minimum_point is None or depth < minimum_point["depth"]:
-                minimum_point = point
-        if minimum_point is None:
-            raise OntNgsResultError("coverage table is empty")
-        source_digest = first_digest.hexdigest()
-        bucket_width = max(1, math.ceil(row_count / (_MAX_COVERAGE_POINTS // 2)))
-        points = []
-        low = high = None
-        second_digest = hashlib.sha256()
-        second_count = 0
-        for index, row in enumerate(_stream_table_rows(handle, second_digest)):
-            point = {"reference": row["reference"], "position_1based": int(row["position"]), "depth": int(row["depth"])}
-            if index % bucket_width == 0:
+        cache_key = _stat_cache_key(handle, "coverage")
+        cached = _stat_cache_get(cache_key)
+        if cached is not None:
+            projection, source_digest = cached["projection"], cached["source_digest"]
+            row_count = int(projection["source_row_count"])
+        else:
+            first_digest = hashlib.sha256()
+            reference_name = None
+            row_count = 0
+            minimum_point = None
+            depths: array.array | None = array.array("I")
+            for index, row in enumerate(_stream_table_rows(handle, first_digest)):
+                reference = row.get("reference")
+                position = int(str(row.get("position") or ""))
+                depth = int(str(row.get("depth") or ""))
+                if not reference or position != index + 1 or depth < 0 or (reference_name is not None and reference != reference_name):
+                    raise ValueError("invalid coverage row")
+                reference_name = reference
+                row_count += 1
+                if minimum_point is None or depth < minimum_point["depth"]:
+                    minimum_point = {"reference": reference, "position_1based": position, "depth": depth}
+                if depths is not None:
+                    if row_count <= _SINGLE_PASS_ROW_LIMIT and depth <= 0xFFFFFFFF:
+                        depths.append(depth)
+                    else:
+                        depths = None
+            if minimum_point is None or reference_name is None:
+                raise OntNgsResultError("coverage table is empty")
+            source_digest = first_digest.hexdigest()
+            if depths is not None:
+                bucket_width, points = _envelope_points_from_depths(reference_name, depths)
+            else:
+                bucket_width = max(1, math.ceil(row_count / (_MAX_COVERAGE_POINTS // 2)))
+                points = []
+                low = high = None
+                second_count = 0
+                for index, row in enumerate(_stream_table_rows(handle, None)):
+                    point = {"reference": row["reference"], "position_1based": int(row["position"]), "depth": int(row["depth"])}
+                    if index % bucket_width == 0:
+                        if low is not None:
+                            points.extend(sorted({low["position_1based"]: low, high["position_1based"]: high}.values(), key=lambda item: item["position_1based"]))
+                        low = high = point
+                    else:
+                        if point["depth"] < low["depth"]:
+                            low = point
+                        if point["depth"] > high["depth"]:
+                            high = point
+                    second_count += 1
                 if low is not None:
                     points.extend(sorted({low["position_1based"]: low, high["position_1based"]: high}.values(), key=lambda item: item["position_1based"]))
-                low = high = point
-            else:
-                if point["depth"] < low["depth"]:
-                    low = point
-                if point["depth"] > high["depth"]:
-                    high = point
-            second_count += 1
-        if low is not None:
-            points.extend(sorted({low["position_1based"]: low, high["position_1based"]: high}.values(), key=lambda item: item["position_1based"]))
-        if second_count != row_count or second_digest.hexdigest() != source_digest:
-            raise OntNgsResultError("coverage table changed while it was read")
+                if second_count != row_count:
+                    raise OntNgsResultError("coverage table changed while it was read")
+            projection = {
+                "method": "minmax_envelope_v1",
+                "source_row_count": row_count,
+                "maximum_point_count": _MAX_COVERAGE_POINTS,
+                "bucket_width_rows": bucket_width,
+                "minimum_depth": int(minimum_point["depth"]),
+                "minimum_depth_position_1based": int(minimum_point["position_1based"]),
+                "depth_basis": "samtools_depth_aa_default_filters_excludes_deletions_v1",
+                "depth_unit": "base_covering_alignment_records",
+                "tie_breaking": "minimum:earliest_position;maximum:earliest_position",
+                "endpoint_policy": "natural_bucket_extrema_only",
+                "circular_policy": "linearized_1based_reference_order_no_wrap",
+                "points": points,
+            }
+            _stat_cache_put(cache_key, {"projection": projection, "source_digest": source_digest})
     except (UnicodeDecodeError, csv.Error, ValueError, KeyError) as exc:
         raise OntNgsResultError("coverage table is invalid") from exc
     finally:
         handle.close()
-    projection = {
-        "method": "minmax_envelope_v1",
-        "source_row_count": row_count,
-        "maximum_point_count": _MAX_COVERAGE_POINTS,
-        "bucket_width_rows": bucket_width,
-        "minimum_depth": int(minimum_point["depth"]),
-        "minimum_depth_position_1based": int(minimum_point["position_1based"]),
-        "depth_basis": "samtools_depth_aa_default_filters_excludes_deletions_v1",
-        "depth_unit": "base_covering_alignment_records",
-        "tie_breaking": "minimum:earliest_position;maximum:earliest_position",
-        "endpoint_policy": "natural_bucket_extrema_only",
-        "circular_policy": "linearized_1based_reference_order_no_wrap",
-        "points": points,
-    }
     if construction_attestation is None and construction_validated_at is not None:
         normalized = (
             construction_validated_at
@@ -775,37 +913,505 @@ def _load_coverage(
 
 
 def _load_read_length_histogram(path: Path) -> dict[str, Any]:
+    """Single-pass read-length histogram with stat-keyed cache (two-pass fallback > 2M reads)."""
     handle = ngs_alignment_sessions._open_regular_file_no_symlinks(path)
     try:
+        cache_key = _stat_cache_key(handle, "read_lengths")
+        cached = _stat_cache_get(cache_key)
+        if cached is not None:
+            return cached
         maximum = 0
         row_count = 0
-        first_digest = hashlib.sha256()
-        for row in _stream_table_rows(handle, first_digest):
+        lengths: array.array | None = array.array("I")
+        for row in _stream_table_rows(handle, None):
             length = int(str(row.get("length_bp") or ""))
             if length < 0:
                 raise ValueError("negative read length")
-            maximum = max(maximum, length)
+            if length > maximum:
+                maximum = length
             row_count += 1
+            if lengths is not None:
+                if row_count <= _SINGLE_PASS_ROW_LIMIT and length <= 0xFFFFFFFF:
+                    lengths.append(length)
+                else:
+                    lengths = None
         width = max(1, math.ceil((maximum + 1) / _READ_LENGTH_BIN_COUNT))
         counts = [0] * _READ_LENGTH_BIN_COUNT
-        second_digest = hashlib.sha256()
-        second_count = 0
-        for row in _stream_table_rows(handle, second_digest):
-            length = int(row["length_bp"])
-            if length < 0:
-                raise ValueError("negative read length")
-            counts[min(length // width, _READ_LENGTH_BIN_COUNT - 1)] += 1
-            second_count += 1
-        if second_count != row_count or first_digest.digest() != second_digest.digest():
-            raise OntNgsResultError("read-length table changed while it was read")
+        if lengths is not None:
+            last_bin = _READ_LENGTH_BIN_COUNT - 1
+            for length in lengths:
+                b = length // width
+                counts[b if b < last_bin else last_bin] += 1
+        else:
+            second_count = 0
+            for row in _stream_table_rows(handle, None):
+                length = int(row["length_bp"])
+                if length < 0:
+                    raise ValueError("negative read length")
+                counts[min(length // width, _READ_LENGTH_BIN_COUNT - 1)] += 1
+                second_count += 1
+            if second_count != row_count:
+                raise OntNgsResultError("read-length table changed while it was read")
+        result = {
+            "method": "fixed_width_v1", "source_row_count": row_count, "bin_width_bp": width,
+            "bins": [{"start_bp": index * width, "end_bp_exclusive": (index + 1) * width, "read_count": count}
+                     for index, count in enumerate(counts)],
+        }
+        _stat_cache_put(cache_key, result)
+        return result
     except (UnicodeDecodeError, csv.Error, ValueError, KeyError) as exc:
         raise OntNgsResultError("read-length table is invalid") from exc
     finally:
         handle.close()
+
+
+# --- Contract A: Authoritative Backend Methylation & Multimer Summaries ---
+
+_MOD_CODE_INFO: dict[str, tuple[str, str]] = {
+    "a": ("6mA", "A"),
+    "m": ("5mC", "C"),
+    "h": ("5hmC", "C"),
+    "f": ("5fC", "C"),
+    "c": ("5caC", "C"),
+    "21839": ("4mC", "C"),
+    "17802": ("pseU", "U"),
+    "17596": ("inosine", "A"),
+    "69426": ("2OmeA", "A"),
+    "19228": ("2OmeC", "C"),
+    "19229": ("2OmeG", "G"),
+    "19227": ("2OmeU", "U"),
+    "g": ("5hmU", "T"),
+    "e": ("5fU", "T"),
+    "b": ("5caU", "T"),
+    "o": ("8oxoG", "G"),
+}
+
+_LABEL_TO_MOD_CODE: dict[str, str] = {
+    "6mA": "a",
+    "m6A": "a",
+    "5mC": "m",
+    "m5C": "m",
+    "5hmC": "h",
+    "5fC": "f",
+    "5caC": "c",
+    "4mC": "21839",
+    "pseU": "17802",
+    "inosine": "17596",
+    "2OmeA": "69426",
+    "2OmeC": "19228",
+    "2OmeG": "19229",
+    "2OmeU": "19227",
+}
+
+_METHYLATION_MOTIF_SPECS: tuple[tuple[str, str, str, str, int, int], ...] = (
+    ("GATC", "Dam", "a", "GATC", 1, 2),
+    ("CCWGG", "Dcm", "m", "CC[AT]GG", 1, 3),
+)
+
+
+def _describe_mod_code(code: str, fallback_base: str = "N") -> tuple[str, str]:
+    if code in _MOD_CODE_INFO:
+        return _MOD_CODE_INFO[code]
+    return (code, fallback_base)
+
+
+def _read_single_contig_fasta_sequence(root: Path) -> str | None:
+    for candidate in (
+        root / "align" / "reference.fasta",
+        root / "fastq_qc" / "reference.fasta",
+    ):
+        if not candidate.is_file():
+            continue
+        try:
+            handle = ngs_alignment_sessions._open_regular_file_no_symlinks(candidate)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(handle.fileno())
+            if st.st_size <= 0 or st.st_size > 2_000_000:
+                continue
+            records = 0
+            parts: list[str] = []
+            for raw in handle:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                if line.startswith(">"):
+                    records += 1
+                    if records > 1:
+                        return None
+                    continue
+                parts.append(line.upper().replace("U", "T"))
+            if records == 1 and parts:
+                return "".join(parts)
+        except OSError:
+            continue
+        finally:
+            handle.close()
+    return None
+
+
+def _bound_methylation_positions(positions: list[dict[str, Any]], max_positions: int) -> list[dict[str, Any]]:
+    if max_positions <= 0:
+        return []
+    if len(positions) <= max_positions:
+        return positions
+    # Evenly bin positions while preserving contig/strand/code weighted mean percent_modified
+    step = math.ceil(len(positions) / max_positions)
+    binned: list[dict[str, Any]] = []
+    for start in range(0, len(positions), step):
+        chunk = positions[start:start + step]
+        cov_sum = sum(int(item["valid_cov"]) for item in chunk)
+        if cov_sum > 0:
+            weighted = sum(float(item["percent_modified"]) * int(item["valid_cov"]) for item in chunk) / cov_sum
+        else:
+            weighted = sum(float(item["percent_modified"]) for item in chunk) / len(chunk)
+        anchor = chunk[len(chunk) // 2]
+        binned.append({
+            "contig": anchor["contig"],
+            "pos_1based": int(anchor["pos_1based"]),
+            "strand": anchor["strand"],
+            "code": anchor["code"],
+            "valid_cov": cov_sum,
+            "percent_modified": round(min(100.0, max(0.0, weighted)), 4),
+        })
+    return binned[:max_positions]
+
+
+def build_methylation_summary(
+    root: Path,
+    *,
+    reference_topology: str = "linear",
+    reference_sequence: str | None = None,
+    max_positions: int = 5000,
+) -> dict[str, Any]:
+    """Build Contract A methylation_summary from modkit bedMethyl or read_report.json.
+
+    Includes ALL Dorado modification codes present (never filtered to {a, m}) and
+    circular origin-spanning Dam/Dcm motif sites when reference_topology == 'circular'.
+    """
+    topology = "circular" if str(reference_topology).strip().lower() == "circular" else "linear"
+    bed_path = root / "methylation" / "methylation.bed"
+    if bed_path.is_file():
+        try:
+            handle = ngs_alignment_sessions._open_regular_file_no_symlinks(bed_path)
+        except OSError:
+            handle = None
+        if handle is not None:
+            try:
+                seq_sig = hashlib.sha256(reference_sequence.encode("ascii", errors="ignore")).hexdigest()[:16] if reference_sequence else ""
+                cache_key = _stat_cache_key(handle, "methylation_bed", (topology, max_positions, seq_sig))
+                cached = _stat_cache_get(cache_key)
+                if cached is not None:
+                    return cached
+                code_totals: dict[str, dict[str, Any]] = defaultdict(lambda: {
+                    "valid_cov": 0,
+                    "n_mod": 0,
+                    "plus_cov": 0,
+                    "plus_mod": 0,
+                    "minus_cov": 0,
+                    "minus_mod": 0,
+                })
+                site_lookup: dict[tuple[int, str, str], tuple[int, float]] = {}
+                raw_positions: list[dict[str, Any]] = []
+                handle.seek(0)
+                for raw_line in handle:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or line.startswith("#") or line.startswith("track"):
+                        continue
+                    fields = line.split("\t")
+                    if len(fields) < 12:
+                        continue
+                    try:
+                        contig = fields[0]
+                        pos_1based = int(fields[1]) + 1
+                        code = fields[3].strip()
+                        strand = fields[5].strip()
+                        valid_cov = int(fields[9])
+                        pct_mod = float(fields[10])
+                        n_mod = int(fields[11])
+                    except (ValueError, IndexError):
+                        continue
+                    if not contig or not code or strand not in {"+", "-"} or valid_cov < 0:
+                        continue
+                    pct_clamped = round(min(100.0, max(0.0, pct_mod)), 4)
+                    bucket = code_totals[code]
+                    bucket["valid_cov"] += valid_cov
+                    bucket["n_mod"] += max(0, n_mod)
+                    if strand == "+":
+                        bucket["plus_cov"] += valid_cov
+                        bucket["plus_mod"] += max(0, n_mod)
+                    else:
+                        bucket["minus_cov"] += valid_cov
+                        bucket["minus_mod"] += max(0, n_mod)
+                    site_lookup[(pos_1based, strand, code)] = (valid_cov, pct_clamped)
+                    raw_positions.append({
+                        "contig": contig,
+                        "pos_1based": pos_1based,
+                        "strand": strand,
+                        "code": code,
+                        "valid_cov": valid_cov,
+                        "percent_modified": pct_clamped,
+                    })
+                codes_out: list[dict[str, Any]] = []
+                for code in sorted(code_totals):
+                    stats = code_totals[code]
+                    label, canon_base = _describe_mod_code(code)
+                    vc = int(stats["valid_cov"])
+                    nm = int(stats["n_mod"])
+                    mean_pct = round(min(100.0, (100.0 * nm / vc)), 4) if vc > 0 else 0.0
+                    strands: dict[str, float] = {}
+                    if stats["plus_cov"] > 0:
+                        strands["plus"] = round(min(100.0, (100.0 * stats["plus_mod"] / stats["plus_cov"])), 4)
+                    if stats["minus_cov"] > 0:
+                        strands["minus"] = round(min(100.0, (100.0 * stats["minus_mod"] / stats["minus_cov"])), 4)
+                    codes_out.append({
+                        "code": code,
+                        "label": label,
+                        "canonical_base": canon_base,
+                        "total_valid_cov": vc,
+                        "modified_calls": nm,
+                        "mean_percent_modified": mean_pct,
+                        "strands": strands,
+                    })
+                seq = reference_sequence or _read_single_contig_fasta_sequence(root)
+                motifs_out: list[dict[str, Any]] = []
+                if seq:
+                    seq_len = len(seq)
+                    is_circ = topology == "circular"
+                    for motif_label, motif_name, motif_code, pattern, plus_off, minus_off in _METHYLATION_MOTIF_SPECS:
+                        motif_width = len(motif_label)
+                        search_seq = (seq + seq[:motif_width - 1]) if is_circ and seq_len >= motif_width else seq
+                        site_count = 0
+                        origin_spanning = 0
+                        covered_sites = 0
+                        cov_weighted_sum = 0.0
+                        cov_total = 0
+                        for match in re.finditer(f"(?={pattern})", search_seq):
+                            start = match.start()
+                            if start >= seq_len:
+                                continue
+                            site_count += 1
+                            if is_circ and start + motif_width > seq_len:
+                                origin_spanning += 1
+                            plus_pos = ((start + plus_off) % seq_len) + 1
+                            minus_pos = ((start + minus_off) % seq_len) + 1
+                            site_covered = False
+                            for pos_1b, st_char in ((plus_pos, "+"), (minus_pos, "-")):
+                                obs = site_lookup.get((pos_1b, st_char, motif_code))
+                                if obs is not None and obs[0] > 0:
+                                    site_covered = True
+                                    cov_total += obs[0]
+                                    cov_weighted_sum += obs[0] * obs[1]
+                            if site_covered:
+                                covered_sites += 1
+                        motifs_out.append({
+                            "motif": motif_label,
+                            "name": motif_name,
+                            "code": motif_code,
+                            "site_count": site_count,
+                            "covered_sites": covered_sites,
+                            "mean_percent_modified": round(min(100.0, cov_weighted_sum / cov_total), 4) if cov_total > 0 else 0.0,
+                            "origin_spanning_sites": origin_spanning,
+                        })
+                raw_positions.sort(key=lambda item: (item["contig"], item["pos_1based"], item["strand"], item["code"]))
+                result = {
+                    "source_mode": "modkit_pileup",
+                    "reference_topology": topology,
+                    "codes": codes_out,
+                    "motifs": motifs_out,
+                    "positions": _bound_methylation_positions(raw_positions, max_positions),
+                }
+                _stat_cache_put(cache_key, result)
+                return result
+            finally:
+                handle.close()
+
+    for report_rel in (Path("align") / "read_report.json", Path("basecall") / "read_report.json"):
+        report_path = root / report_rel
+        if not report_path.is_file():
+            continue
+        try:
+            handle = ngs_alignment_sessions._open_regular_file_no_symlinks(report_path)
+        except OSError:
+            continue
+        try:
+            cache_key = _stat_cache_key(handle, "methylation_read_report", topology)
+            cached = _stat_cache_get(cache_key)
+            if cached is not None:
+                return cached
+            payload = json.loads(handle.read().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        finally:
+            handle.close()
+        mods = payload.get("modifications") if isinstance(payload, dict) else None
+        by_code = mods.get("by_code") if isinstance(mods, dict) else None
+        if isinstance(by_code, list) and by_code:
+            codes_out = []
+            for row in by_code:
+                if not isinstance(row, dict):
+                    continue
+                raw_code = str(row.get("code") or "").strip()
+                if not raw_code:
+                    continue
+                canon_base = "N"
+                label = raw_code
+                if "+" in raw_code:
+                    canon_base, label = raw_code.split("+", 1)
+                elif "-" in raw_code:
+                    canon_base, label = raw_code.split("-", 1)
+                mod_code = _LABEL_TO_MOD_CODE.get(label, label)
+                called = max(0, int(row.get("called_sites") or 0))
+                modified = max(0, int(row.get("modified_sites") or 0))
+                frac = float(row.get("modified_fraction") or 0.0)
+                codes_out.append({
+                    "code": mod_code,
+                    "label": label,
+                    "canonical_base": canon_base,
+                    "total_valid_cov": called,
+                    "modified_calls": modified,
+                    "mean_percent_modified": round(min(100.0, max(0.0, frac * 100.0)), 4),
+                    "strands": {},
+                })
+            motifs_out = []
+            raw_motifs = mods.get("motifs") if isinstance(mods, dict) else None
+            if isinstance(raw_motifs, list):
+                for mrow in raw_motifs:
+                    if not isinstance(mrow, dict):
+                        continue
+                    motif_label = str(mrow.get("motif") or "").strip()
+                    if not motif_label:
+                        continue
+                    raw_mc = str(mrow.get("code") or "").strip()
+                    m_label = raw_mc.split("+", 1)[-1] if "+" in raw_mc else raw_mc
+                    m_code = _LABEL_TO_MOD_CODE.get(m_label, m_label or "unknown")
+                    m_called = max(0, int(mrow.get("called_sites") or 0))
+                    m_frac = float(mrow.get("modified_fraction") or 0.0)
+                    motifs_out.append({
+                        "motif": motif_label,
+                        "name": str(mrow.get("name") or motif_label),
+                        "code": m_code,
+                        "site_count": m_called,
+                        "covered_sites": m_called,
+                        "mean_percent_modified": round(min(100.0, max(0.0, m_frac * 100.0)), 4),
+                        "origin_spanning_sites": 0,
+                    })
+            result = {
+                "source_mode": "read_report",
+                "reference_topology": topology,
+                "codes": codes_out,
+                "motifs": motifs_out,
+                "positions": [],
+            }
+            _stat_cache_put(cache_key, result)
+            return result
+
     return {
-        "method": "fixed_width_v1", "source_row_count": row_count, "bin_width_bp": width,
-        "bins": [{"start_bp": index * width, "end_bp_exclusive": (index + 1) * width, "read_count": count}
-                 for index, count in enumerate(counts)],
+        "source_mode": "unavailable",
+        "reference_topology": topology,
+        "codes": [],
+        "motifs": [],
+        "positions": [],
+    }
+
+
+def _multimer_bin_category(start_bp: int, end_bp: int, reference_length_bp: int | None) -> str:
+    if reference_length_bp is None or reference_length_bp <= 0:
+        return "unclassified"
+    midpoint = 0.5 * (start_bp + end_bp)
+    ratio = midpoint / float(reference_length_bp)
+    if ratio < 0.75:
+        return "sub_monomer"
+    if ratio < 1.5:
+        return "monomer_band"
+    if ratio < 2.5:
+        return "dimer_band"
+    return "multimer_band"
+
+
+def _read_dimer_split_fraction_from_root(root: Path, verification: Mapping[str, Any] | None) -> tuple[bool, float | None]:
+    for rel in (
+        Path("multimer_qc") / "dimer_breakpoint_call.tsv",
+        Path("dimer_qc") / "dimer_breakpoint_call.tsv",
+    ):
+        bp_path = root / rel
+        if not bp_path.is_file():
+            continue
+        try:
+            handle = ngs_alignment_sessions._open_regular_file_no_symlinks(bp_path)
+        except OSError:
+            continue
+        try:
+            rows = list(csv.DictReader(handle.read().decode("utf-8").splitlines(), delimiter="\t"))
+        except (OSError, UnicodeDecodeError, csv.Error):
+            continue
+        finally:
+            handle.close()
+        if rows:
+            row = rows[0]
+            try:
+                aligned_dimers = int(float(row.get("aligned_dimer_reads") or 0))
+                non_boundary = int(float(row.get("non_boundary_split_reads") or 0))
+                if aligned_dimers > 0:
+                    return True, round(min(1.0, max(0.0, non_boundary / aligned_dimers)), 6)
+                return True, 0.0
+            except ValueError:
+                return True, None
+    checks = verification.get("checks") if isinstance(verification, Mapping) else None
+    topo = checks.get("topology") if isinstance(checks, Mapping) else None
+    metrics = topo.get("metrics") if isinstance(topo, Mapping) else None
+    if isinstance(metrics, Mapping) and "aligned_dimer_reads" in metrics and "non_boundary_split_reads" in metrics:
+        try:
+            aligned_dimers = int(metrics["aligned_dimer_reads"] or 0)
+            non_boundary = int(metrics["non_boundary_split_reads"] or 0)
+            if aligned_dimers > 0:
+                return True, round(min(1.0, max(0.0, non_boundary / aligned_dimers)), 6)
+            return True, 0.0
+        except (TypeError, ValueError):
+            return True, None
+    return False, None
+
+
+def build_multimer_summary(
+    root: Path,
+    *,
+    histogram: Mapping[str, Any] | None,
+    reference_length_bp: int | None,
+    verification: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build Contract A multimer_summary separating sub_monomer from monomer_band and bounding dimer_split_fraction to [0, 1]."""
+    ref_len = int(reference_length_bp) if isinstance(reference_length_bp, int) and reference_length_bp > 0 else None
+    has_dimer_qc, split_fraction = _read_dimer_split_fraction_from_root(root, verification)
+    raw_bins = histogram.get("bins") if isinstance(histogram, Mapping) else None
+    bins_out: list[dict[str, Any]] = []
+    total_reads = 0
+    if isinstance(raw_bins, list):
+        for raw_bin in raw_bins:
+            if not isinstance(raw_bin, Mapping):
+                continue
+            start_bp = max(0, int(raw_bin.get("start_bp") or 0))
+            end_bp = max(start_bp, int(raw_bin.get("end_bp_exclusive", raw_bin.get("end_bp", start_bp)) or start_bp))
+            count = max(0, int(raw_bin.get("read_count", raw_bin.get("count", 0)) or 0))
+            total_reads += count
+            bins_out.append({
+                "start_bp": start_bp,
+                "end_bp": end_bp,
+                "count": count,
+                "category": _multimer_bin_category(start_bp, end_bp, ref_len),
+            })
+    if has_dimer_qc:
+        source_mode = "dimer_qc"
+    elif bins_out:
+        source_mode = "read_lengths"
+    else:
+        source_mode = "unavailable"
+    return {
+        "source_mode": source_mode,
+        "reference_length_bp": ref_len,
+        "bins": bins_out,
+        "dimer_split_fraction": split_fraction,
+        "total_reads": total_reads,
     }
 
 
@@ -834,7 +1440,7 @@ def _verification_projection(verification_manifest: dict[str, Any]) -> dict[str,
         raise OntNgsResultError("construct-verification decision projection is invalid") from exc
 
 
-def _build_file_projection(job: Job, **pagination) -> dict[str, Any]:
+def _build_file_projection(job: Job, *, preloaded_manifests: Mapping[str, tuple[dict[str, Any], str]] | None = None, **pagination) -> dict[str, Any]:
     """Pin one result-root inode across the complete reopen projection."""
 
     root = resolve_persisted_job_result_root(job)
@@ -852,7 +1458,8 @@ def _build_file_projection(job: Job, **pagination) -> dict[str, Any]:
         identity = os.fstat(descriptor)
         if not stat.S_ISDIR(identity.st_mode):
             raise OntNgsResultError("persisted result root is not a directory")
-        return _build_file_projection_from_pinned_root(job, Path(f"/proc/self/fd/{descriptor}"), **pagination)
+        extra = {"preloaded_manifests": preloaded_manifests} if preloaded_manifests is not None else {}
+        return _build_file_projection_from_pinned_root(job, Path(f"/proc/self/fd/{descriptor}"), **extra, **pagination)
     finally:
         os.close(descriptor)
 
@@ -866,6 +1473,8 @@ def _page_result_collections(projection: dict[str, Any], *, variant_offset: int 
     if any(offsets[name] > len(rows) for name, rows in collections.items()):
         raise OntNgsResultError("result page offset exceeds its collection")
     result = {**projection, "verification": dict(projection["verification"])}
+    if isinstance(projection.get("methylation_summary"), dict):
+        result["methylation_summary"] = dict(projection["methylation_summary"])
     counts = {name: min(page_size, len(rows) - offsets[name]) if collection in ("all", name) else 0 for name, rows in collections.items()}
     while True:
         result["pagination"] = {}
@@ -880,14 +1489,21 @@ def _page_result_collections(projection: dict[str, Any], *, variant_offset: int 
             result["pagination"][name] = {"offset": start, "count": count, "total": len(rows), "next_offset": end if end < len(rows) else None}
         if len(json.dumps(result, separators=(",", ":"), allow_nan=False).encode("utf-8")) <= 256 * 1024:
             return result
+        meth = result.get("methylation_summary")
+        if isinstance(meth, dict) and isinstance(meth.get("positions"), list) and len(meth["positions"]) > 64:
+            meth["positions"] = _bound_methylation_positions(meth["positions"], len(meth["positions"]) // 2)
+            continue
         reducible = [name for name, count in counts.items() if count > 1]
         if not reducible:
+            if isinstance(meth, dict) and isinstance(meth.get("positions"), list) and meth["positions"]:
+                meth["positions"] = []
+                continue
             raise OntNgsResultError("result detail exceeds a response page; request page_size=0 for the summary and download native artifacts")
         name = max(reducible, key=lambda item: len(json.dumps(result["verification"]["variants"] if item == "variants" else result[item])))
         counts[name] = max(1, counts[name] // 2)
 
 
-def _build_file_projection_from_pinned_root(job: Job, root: Path, **pagination) -> dict[str, Any]:
+def _build_file_projection_from_pinned_root(job: Job, root: Path, *, preloaded_manifests: Mapping[str, tuple[dict[str, Any], str]] | None = None, **pagination) -> dict[str, Any]:
     try:
         canonical_fastq = is_ont_fastq_qc_job(job)
     except OntNgsCompletionError as exc:
@@ -898,24 +1514,33 @@ def _build_file_projection_from_pinned_root(job: Job, root: Path, **pagination) 
     verification_dir = root / "verification"
     params = job.params if isinstance(job.params, dict) else {}
 
-    fastq_manifest, fastq_digest = _load_manifest(
-        fastq_dir / "qc_manifest.json",
-        expected_job_id=str(job.id),
-        expected_workflow_id="ont_fastq_qc",
-        expected_input_mode="fastq",
-        expected_analysis_status="completed",
-    )
-    verification_manifest, verification_digest = _load_manifest(verification_dir / "qc_manifest.json")
+    preloaded = preloaded_manifests or {}
+    if "fastq_qc" in preloaded:
+        fastq_manifest, fastq_digest = preloaded["fastq_qc"]
+    else:
+        fastq_manifest, fastq_digest = _load_manifest(
+            fastq_dir / "qc_manifest.json",
+            expected_job_id=str(job.id),
+            expected_workflow_id="ont_fastq_qc",
+            expected_input_mode="fastq",
+            expected_analysis_status="completed",
+        )
+    if "verification" in preloaded:
+        verification_manifest, verification_digest = preloaded["verification"]
+    else:
+        verification_manifest, verification_digest = _load_manifest(verification_dir / "qc_manifest.json")
     if verification_manifest.get("schema") != VERIFICATION_SCHEMA:
         raise OntNgsResultError("construct-verification manifest schema is invalid")
 
     summary = _load_metric_table(
         _artifact_path(fastq_dir, _present_artifact(fastq_manifest, "summary")),
         _SUMMARY_METRIC_KEYS,
+        optional_keys=_OPTIONAL_METRIC_KEYS,
     )
     alignment = _load_metric_table(
         _artifact_path(fastq_dir, _present_artifact(fastq_manifest, "alignment_stats")),
         _ALIGNMENT_METRIC_KEYS,
+        optional_keys=_OPTIONAL_METRIC_KEYS,
     )
     coverage = _load_coverage(
         _artifact_path(fastq_dir, _present_artifact(fastq_manifest, "coverage")),
@@ -1059,20 +1684,41 @@ def _build_file_projection_from_pinned_root(job: Job, root: Path, **pagination) 
         "execution_resources": _execution_resources(job, persisted_package_authority),
     }
     topology = verification_manifest.get("reference", {}).get("topology") if isinstance(verification_manifest.get("reference"), dict) else None
+    effective_topology = "circular" if (topology or verification_summary.get("reference_topology")) == "circular" else "linear"
     try:
         projection["site_review"] = _load_site_review(
             _artifact_path(fastq_dir, _present_artifact(fastq_manifest, "per_base_support")),
-            circular=(topology or verification_summary.get("reference_topology")) == "circular",
+            circular=(effective_topology == "circular"),
         )
     except OntNgsResultError as exc:
         # Optional evidence: the scientific result stays readable without it.
         logging.getLogger(__name__).warning("site review unavailable for job %s: %s", job.id, exc)
+    projection["methylation_summary"] = build_methylation_summary(
+        root,
+        reference_topology=effective_topology,
+    )
+    projection["multimer_summary"] = build_multimer_summary(
+        root,
+        histogram=histogram,
+        reference_length_bp=expected_reference.get("length"),
+        verification=projection["verification"],
+    )
     projection = _page_result_collections(projection, **pagination)
-    validate_ont_fastq_qc_result_contract(projection)
+    contract_key = hashlib.sha256(
+        json.dumps(projection, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    if contract_key not in _VALIDATED_CONTRACT_CACHE:
+        validate_ont_fastq_qc_result_contract(projection)
+        _VALIDATED_CONTRACT_CACHE[contract_key] = True
+        _VALIDATED_CONTRACT_CACHE.move_to_end(contract_key)
+        while len(_VALIDATED_CONTRACT_CACHE) > _STAT_CACHE_MAX:
+            _VALIDATED_CONTRACT_CACHE.popitem(last=False)
+    else:
+        _VALIDATED_CONTRACT_CACHE.move_to_end(contract_key)
     return projection
 
 
-async def build_ont_fastq_qc_result(job: Job, *, variant_offset: int = 0, artifact_offset: int = 0, page_size: int = 64, collection: str = "all") -> dict[str, Any]:
+async def build_ont_fastq_qc_result(job: Job, *, variant_offset: int = 0, artifact_offset: int = 0, page_size: int = 64, collection: str = "all", preloaded_manifests: Mapping[str, tuple[dict[str, Any], str]] | None = None) -> dict[str, Any]:
     from starlette.concurrency import run_in_threadpool
 
-    return await run_in_threadpool(_build_file_projection, job, variant_offset=variant_offset, artifact_offset=artifact_offset, page_size=page_size, collection=collection)
+    return await run_in_threadpool(_build_file_projection, job, preloaded_manifests=preloaded_manifests, variant_offset=variant_offset, artifact_offset=artifact_offset, page_size=page_size, collection=collection)

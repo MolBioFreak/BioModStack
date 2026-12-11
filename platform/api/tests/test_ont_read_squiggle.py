@@ -204,3 +204,64 @@ def test_barcode_membership_scopes_source_calls_before_sort_and_trace(tmp_path: 
     assert read_squiggle(source, pod5_dir, READ_ID, membership_bam=member) == read_squiggle(source, pod5_dir, READ_ID)
     with pytest.raises(OntReadReportError, match="not in this barcode"):
         read_squiggle(source, pod5_dir, other_id, membership_bam=member)
+
+
+def _write_reverse_aligned_bam(path: Path, forward_sequence: str, moves: list[int], trimmed: int, *,
+                               ns: int | None = None, model: str | None = None) -> None:
+    """Write a reverse-strand aligned BAM record where SEQ is revcomp(forward_sequence) and mv stays in read order."""
+    revcomp = forward_sequence.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+    header: dict = {"HD": {"VN": "1.6"}, "SQ": [{"SN": "ref1", "LN": 1000}]}
+    if model:
+        header["RG"] = [{"ID": "rg", "DS": f"runid=r basecall_model={model}"}]
+    with pysam.AlignmentFile(str(path), "wb", header=header) as handle:
+        read = pysam.AlignedSegment(handle.header)
+        read.query_name = READ_ID
+        read.flag = 16  # mapped on reverse strand
+        read.reference_id = 0
+        read.reference_start = 100
+        read.mapping_quality = 60
+        read.cigar = [(0, len(revcomp))]
+        read.query_sequence = revcomp
+        read.query_qualities = pysam.qualitystring_to_array("5" * len(revcomp))
+        read.set_tag("qs", 20.0)
+        read.set_tag("ts", trimmed)
+        if ns is not None:
+            read.set_tag("ns", ns)
+        read.set_tag("mv", array("b", [6, *moves]))
+        # Forward sequence is non-palindromic ACGTT -> second base (index 1 = C) is 5mC in forward read order
+        # In SAM MM/ML spec, reverse-mapped C+m? counts C on the reverse complement (G in SEQ) from 3'->5'.
+        read.set_tag("MM", "C+m?,0;")
+        read.set_tag("ML", [230])
+        handle.write(read)
+
+
+def test_reverse_aligned_non_palindromic_dna_and_rna_use_forward_sequence(tmp_path: Path) -> None:
+    # Non-palindromic sequence ACGTT (revcomp is AACGT, completely distinct bases at every index)
+    forward_seq = "ACGTT"
+    moves = [1, 0, 1, 1, 0, 0, 1, 1]  # base blocks: 0..12, 12..18, 18..36, 36..42, 42..48
+    trimmed = 12
+    pod5_dir = tmp_path / "pod5"
+    pod5_dir.mkdir()
+    _write_pod5(pod5_dir / "reads.pod5", samples=trimmed + len(moves) * 6 + 30)
+
+    dna_bam = tmp_path / "dna_rev.bam"
+    _write_reverse_aligned_bam(dna_bam, forward_seq, moves, trimmed, model="dna_r10.4.1_e8.2_400bps_sup@v5.0.0")
+    dna_view = read_squiggle(dna_bam, pod5_dir, READ_ID, start_base=0, bases=10)
+    assert dna_view["signal_order"] == "5_prime_first"
+    assert [(b["index"], b["base"], b["sample_start"], b["sample_end"]) for b in dna_view["bases"]] == [
+        (0, "A", 0, 12), (1, "C", 12, 18), (2, "G", 18, 36), (3, "T", 36, 42), (4, "T", 42, 48),
+    ]
+    # Modification at forward-read index 1 (C) must land on base C, not complement G or wrong end
+    assert dna_view["bases"][1]["modifications"] == {"C+5mC": round(230.5 / 256, 4)}
+    assert all(dna_view["bases"][i]["modifications"] == {} for i in (0, 2, 3, 4))
+
+    rna_bam = tmp_path / "rna_rev.bam"
+    _write_reverse_aligned_bam(rna_bam, forward_seq, moves, trimmed, ns=64, model="rna004_130bps_sup@v5.0.0")
+    rna_view = read_squiggle(rna_bam, pod5_dir, READ_ID, start_base=0, bases=10)
+    assert rna_view["signal_order"] == "3_prime_first"
+    # 3'->5' signal order over forward ACGTT: index 4 (T), 3 (T), 2 (G), 1 (C), 0 (A)
+    assert [(b["index"], b["base"], b["sample_start"], b["sample_end"]) for b in rna_view["bases"]] == [
+        (4, "T", 0, 12), (3, "T", 12, 18), (2, "G", 18, 36), (1, "C", 36, 42), (0, "A", 42, 52),
+    ]
+    assert rna_view["bases"][3]["base"] == "C"
+    assert rna_view["bases"][3]["modifications"] == {f"C+{RNA_MOD_CODE_NAMES.get('m', 'm')}": round(230.5 / 256, 4)}

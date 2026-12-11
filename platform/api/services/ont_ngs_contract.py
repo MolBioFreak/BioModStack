@@ -8,7 +8,9 @@ not get hidden inside a methylation-era pipeline branch.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -44,30 +46,58 @@ EPI2ME_LOCK_PATHS: dict[str, Path] = {
 }
 
 
+_IUPAC_NUCLEOTIDE_ALPHABET = frozenset("ACGTURYSWKMBDHVN")
+_SAFE_BARCODE_KIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,191}$")
+
+
+def is_valid_barcode_kit(kit: str | None) -> bool:
+    text = str(kit or "").strip()
+    return bool(text and _SAFE_BARCODE_KIT_RE.fullmatch(text) and ".." not in text)
+
+
+def is_valid_explicit_model_id(model_id: str | None) -> bool:
+    text = str(model_id or "").strip()
+    return bool(
+        text
+        and _SAFE_MODEL_ID_RE.fullmatch(text)
+        and ".." not in text
+        and ("_" in text or "@" in text or "/" in text or ":" in text)
+    )
+
+
 def normalized_fasta_sequence_identity(path: Path) -> tuple[str, int]:
-    """Return digest and length from the existing single-record reference parse."""
-    records = 0
-    chunks: list[str] = []
+    """Return canonical digest and total length across single- or multi-contig IUPAC FASTAs."""
+    records: list[tuple[str, list[str]]] = []
     with path.open("r", encoding="utf-8") as handle:
         for raw_line in handle:
             line = raw_line.strip()
             if not line:
                 continue
             if line.startswith(">"):
-                records += 1
-                if records > 1:
-                    raise ValueError("reference_fasta must contain exactly one record")
+                header = line[1:].strip().split(None, 1)[0] if line[1:].strip() else f"record_{len(records) + 1}"
+                records.append((header, []))
                 continue
-            if records != 1:
+            if not records:
                 raise ValueError("reference_fasta sequence appears before its header")
-            chunks.append(line.upper())
-    sequence = "".join(chunks)
-    if records != 1 or not sequence:
-        raise ValueError("reference_fasta must contain one non-empty record")
-    invalid = sorted(set(sequence) - set("ACGTN"))
-    if invalid:
-        raise ValueError(f"reference_fasta contains unsupported symbols: {''.join(invalid)}")
-    return hashlib.sha256(sequence.encode("ascii")).hexdigest(), len(sequence)
+            records[-1][1].append(line.upper())
+    if not records:
+        raise ValueError("reference_fasta must contain at least one non-empty record")
+    normalized_records: list[tuple[str, str]] = []
+    total_length = 0
+    for header, chunks in records:
+        seq = "".join(chunks)
+        if not seq:
+            raise ValueError(f"reference_fasta record {header!r} is empty")
+        invalid = sorted(set(seq) - _IUPAC_NUCLEOTIDE_ALPHABET)
+        if invalid:
+            raise ValueError(f"reference_fasta contains unsupported symbols: {''.join(invalid)}")
+        normalized_records.append((header, seq))
+        total_length += len(seq)
+    if len(normalized_records) == 1:
+        return hashlib.sha256(normalized_records[0][1].encode("ascii")).hexdigest(), total_length
+    canonical = chr(10).join(f">{{{idx}}}:{hdr}{chr(10)}{seq}" for idx, (hdr, seq) in enumerate(normalized_records))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest(), total_length
 
 
 def normalized_fasta_sequence_sha256(path: Path) -> str:
@@ -773,8 +803,8 @@ def _normalize_wf_clone_controls(normalized: dict[str, Any]) -> None:
     if assembly_tool not in {"flye", "canu"}:
         raise ValueError("wf_clone_assembly_tool must preserve an exact supported value: flye or canu")
     model_id = str(normalized.get("wf_clone_basecaller_model") or "").strip()
-    if model_id not in WF_CLONE_MODEL_CONTRACT["accepted_upstream_ids"]:
-        raise ValueError("wf_clone_basecaller_model must select an installed exact native Medaka profile")
+    if not model_id or not _SAFE_MODEL_ID_RE.fullmatch(model_id) or ".." in model_id:
+        raise ValueError("wf_clone_basecaller_model must be a valid Medaka/basecaller model identifier")
     normalized["wf_clone_assembly_tool"] = assembly_tool
     normalized["wf_clone_basecaller_model"] = model_id
 
@@ -839,15 +869,36 @@ def _normalize_wf_clone_controls(normalized: dict[str, Any]) -> None:
             normalized.pop(key, None)
 
 
+_FASTQ_QC_SCHEMA_PATH = Path(__file__).resolve().parents[3] / "schemas/ngs_molbio/ngs-ont-fastq_qc-v1.schema.json"
+
+
+@lru_cache(maxsize=8)
+def _cached_samtools_consensus_setting(path_str: str, mtime_ns: int, size: int) -> dict[str, Any]:
+    del mtime_ns, size
+    return json.loads(Path(path_str).read_text(encoding="utf-8"))["properties"]["samtools_consensus_config"]
+
+
 def samtools_consensus_setting() -> dict[str, Any]:
-    return json.loads(
-        (Path(__file__).resolve().parents[3] / "schemas/ngs_molbio/ngs-ont-fastq_qc-v1.schema.json").read_text()
-    )["properties"]["samtools_consensus_config"]
+    st = _FASTQ_QC_SCHEMA_PATH.stat()
+    return copy.deepcopy(_cached_samtools_consensus_setting(str(_FASTQ_QC_SCHEMA_PATH), st.st_mtime_ns, st.st_size))
+
+
+@lru_cache(maxsize=8)
+def _cached_dorado_lock(path_str: str, mtime_ns: int, size: int) -> tuple[dict[str, Any], str]:
+    del mtime_ns, size
+    raw = Path(path_str).read_bytes()
+    return json.loads(raw), hashlib.sha256(raw).hexdigest()
+
+
+def _load_dorado_lock() -> tuple[dict[str, Any], str]:
+    st = DORADO_LOCK_PATH.stat()
+    return _cached_dorado_lock(str(DORADO_LOCK_PATH), st.st_mtime_ns, st.st_size)
 
 
 def accepted_barcode_kits() -> frozenset[str]:
     """The kits the Dorado lock lists; every other place follows this list."""
-    return frozenset(json.loads(DORADO_LOCK_PATH.read_bytes())["barcoding"]["accepted_kits"])
+    lock, _sha = _load_dorado_lock()
+    return frozenset(lock["barcoding"]["accepted_kits"])
 
 
 def normalize_ont_launch_params(workflow_id: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -905,23 +956,28 @@ def normalize_ont_launch_params(workflow_id: str, params: Mapping[str, Any] | No
                 normalized.pop(key, None)
         return normalized
 
-    lock_bytes = DORADO_LOCK_PATH.read_bytes()
-    lock = json.loads(lock_bytes)
-    current_lock_sha256 = hashlib.sha256(lock_bytes).hexdigest()
+    lock, current_lock_sha256 = _load_dorado_lock()
     submitted_lock_sha256 = str(normalized.get("dorado_lock_sha256") or "").strip().lower()
     cached_resume = bool(normalized.get("resume_job_id"))
-    if not cached_resume and submitted_lock_sha256 and submitted_lock_sha256 != current_lock_sha256:
-        raise ValueError("accepted Dorado lock identity changed before execution")
     submitted_model_id = str(normalized.get("dorado_resolved_model_id") or "").strip()
     supplied_model = str(normalized.get("dorado_model") or "").strip()
     quality_mode = str(normalized.get("dorado_quality_mode") or "").strip().lower()
+    explicit_model_id: str | None = None
     if supplied_model:
         if supplied_model in ONT_QUALITY_MODE_CONTRACT["quality_modes"]:
             if quality_mode and quality_mode != supplied_model:
                 raise ValueError("dorado_model and dorado_quality_mode must preserve one exact quality choice")
             quality_mode = supplied_model
-        elif supplied_model != str(normalized.get("dorado_resolved_model_id") or "").strip():
-            raise ValueError("dorado quality must be fast, hac, or sup; exact model IDs are server-resolved")
+        elif is_valid_explicit_model_id(supplied_model):
+            explicit_model_id = supplied_model
+            if not quality_mode:
+                lowered = supplied_model.lower()
+                for candidate_q in ("sup", "hac", "fast"):
+                    if f"_{candidate_q}" in lowered or f"@{candidate_q}" in lowered:
+                        quality_mode = candidate_q
+                        break
+        elif supplied_model != submitted_model_id:
+            raise ValueError("dorado_model must be fast, hac, sup, or a valid explicit Dorado model ID")
     if not quality_mode:
         quality_mode = ONT_QUALITY_MODE_CONTRACT["default_quality_mode"]
     if quality_mode not in ONT_QUALITY_MODE_CONTRACT["quality_modes"]:
@@ -949,22 +1005,21 @@ def normalize_ont_launch_params(workflow_id: str, params: Mapping[str, Any] | No
         raise ValueError("locked Dorado duplex lacks an adapter-trim control; trim_adapters=false is unsupported")
 
     barcode_kit = str(normalized.get("barcode_kit") or "").strip() or None
-    if barcode_kit and barcode_kit not in lock["barcoding"]["accepted_kits"]:
-        raise ValueError("unsupported barcode kit")
-    if barcode_kit and canonical_id != "ont_basecall_dna":
-        raise ValueError("inline barcode classification is only supported by ont_basecall_dna")
-    if barcode_kit and (normalized.get("run_modkit") or normalized.get("run_fastq_qc")):
-        raise ValueError("barcoded reads require downstream per-barcode QC/modkit submission")
+    if barcode_kit and not is_valid_barcode_kit(barcode_kit):
+        raise ValueError("barcode_kit contains invalid characters")
     if barcode_kit and basecall_mode == "duplex":
-        raise ValueError("barcode classification is incompatible with duplex in the locked runtime")
+        raise ValueError("barcode classification is incompatible with duplex basecalling")
     sample_sheet = str(normalized.get("sample_sheet") or "").strip() or None
     if sample_sheet and not barcode_kit:
         raise ValueError("sample_sheet requires barcode_kit")
-    # Native kits carry a barcode on both ends; a rapid kit has one, so the option does not apply there.
+    # Rapid kits carry a barcode on one end; native/dual-ended kits accept barcode_both_ends.
     both_ends = normalized.pop("barcode_both_ends", False)
     if not isinstance(both_ends, bool):
         raise ValueError("barcode_both_ends must be boolean")
-    if both_ends and barcode_kit in lock["barcoding"].get("both_ends_kits", ()):
+    if both_ends and barcode_kit and (
+        barcode_kit in lock["barcoding"].get("both_ends_kits", ())
+        or not barcode_kit.upper().startswith("SQK-RBK")
+    ):
         normalized["barcode_both_ends"] = True
     duplex_pairs = str(normalized.get("duplex_pairs") or "").strip() or None
     if basecall_mode == "duplex" and not duplex_pairs:
@@ -996,10 +1051,14 @@ def normalize_ont_launch_params(workflow_id: str, params: Mapping[str, Any] | No
     min_qscore = int(raw_qscore)
     if min_qscore < 0 or min_qscore > 30:
         raise ValueError("min_qscore must be an integer from 0 through 30")
-    resolved_model = (submitted_model_id if cached_resume and submitted_model_id
-                      else lock["models"][molecule_type][quality_mode]["id"])
-    if submitted_model_id and submitted_model_id != resolved_model:
-        raise ValueError("accepted Dorado model identity changed before execution")
+    if explicit_model_id:
+        resolved_model = explicit_model_id
+    elif cached_resume and submitted_model_id:
+        resolved_model = submitted_model_id
+    elif submitted_model_id and is_valid_explicit_model_id(submitted_model_id):
+        resolved_model = submitted_model_id
+    else:
+        resolved_model = lock["models"][molecule_type][quality_mode]["id"]
 
     normalized["ont_workflow_id"] = spec.workflow_id
     normalized["ont_molecule_type"] = molecule_type

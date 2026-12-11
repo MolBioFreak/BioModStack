@@ -59,6 +59,12 @@ from lib.ont_minknow_host import send_position_log_note as send_ont_position_log
 from lib.ont_minknow_host import set_position_analysis_state as set_ont_position_analysis_state
 from lib.ont_minknow_host import set_position_bias_voltage as set_ont_position_bias_voltage
 from lib.ont_minknow_host import set_position_reads_directory as set_ont_position_reads_directory
+from lib.ont_minknow_host import browse_active_run_output_files as browse_ont_active_run_output_files
+from lib.ont_minknow_host import browse_run_output_files as browse_ont_run_output_files
+from lib.ont_minknow_host import get_position_calibration as get_ont_position_calibration
+from lib.ont_minknow_host import inspect_analysis_workflows as inspect_ont_analysis_workflows
+from lib.ont_minknow_host import inspect_basecaller_runtime as inspect_ont_basecaller_runtime
+from lib.ont_minknow_host import manage_simulated_flow_cell as manage_ont_simulated_flow_cell
 from lib.ont_minknow_host import set_position_sample_rate as set_ont_position_sample_rate
 from lib.ont_minknow_host import validate_reference as validate_ont_reference
 from lib.ont_start_receipts import read_start_receipt
@@ -222,7 +228,7 @@ def _public_last_hardware_check(raw: Any) -> dict[str, Any] | None:
 def _public_host_info(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
-    return {
+    out: dict[str, Any] = {
         "minknow_version": _safe_str(raw.get("minknow_version"), max_len=64),
         "bream_version": _safe_str(raw.get("bream_version"), max_len=64),
         "basecaller_version": _safe_str(raw.get("basecaller_version"), max_len=64),
@@ -230,6 +236,18 @@ def _public_host_info(raw: Any) -> dict[str, Any] | None:
         "live_basecalling_supported": raw.get("live_basecalling_supported") is True,
         "adaptive_sampling_supported": raw.get("adaptive_sampling_supported") is True,
     }
+    for opt_key in ("host_device", "can_basecall", "can_connect_to_usb_device"):
+        val = _safe_str(raw.get(opt_key), max_len=64)
+        if val is not None:
+            out[opt_key] = val
+    hw = raw.get("basecalling_hardware")
+    if isinstance(hw, dict):
+        gpus = [_safe_str(g, max_len=128) for g in (hw.get("gpus") or []) if _safe_str(g, max_len=128)]
+        out["basecalling_hardware"] = {"is_gpu": hw.get("is_gpu") is True, "gpus": gpus[:16]}
+    api_port = _safe_int(raw.get("basecaller_api_port"))
+    if api_port is not None and api_port > 0:
+        out["basecaller_api_port"] = api_port
+    return out
 
 
 def _public_disk_space(raw: Any) -> dict[str, Any] | None:
@@ -323,6 +341,12 @@ def ont_get_route_response(path: str) -> tuple[int, dict[str, Any]] | None:
     route_path = parsed.path.rstrip("/") or "/"
     query = parse_qs(parsed.query)
 
+    # Runtime introspection (basecaller & analysis workflows)
+    if route_path == "/ont/basecaller":
+        return inspect_ont_basecaller_runtime()
+    if route_path == "/ont/analysis-workflows":
+        return inspect_ont_analysis_workflows()
+
     # Notifications
     if route_path == "/ont/notifications":
         return 200, list_ont_notifications()
@@ -343,6 +367,15 @@ def ont_get_route_response(path: str) -> tuple[int, dict[str, Any]] | None:
             if _query_bool(query, "include_channels", False):
                 return 200, ont_run_live_stats(run_id, include_channels=True)
             return 200, ont_run_live_stats(run_id)
+        if rest.endswith("/output-files"):
+            run_id = unquote(rest.removesuffix("/output-files")).strip().rstrip("/")
+            subpath = (query.get("subpath") or [None])[0]
+            limit_raw = (query.get("limit") or [None])[0]
+            try:
+                limit_val = int(limit_raw) if limit_raw is not None else 200
+            except ValueError:
+                return 400, {"detail": "limit must be an integer", "fake_or_demo_devices": False}
+            return browse_ont_run_output_files(run_id, subpath=subpath, limit=limit_val)
         if rest.endswith("/run-until"):
             run_id = unquote(rest.removesuffix("/run-until")).strip().rstrip("/")
             return get_ont_run_until(run_id)
@@ -375,6 +408,15 @@ def ont_get_route_response(path: str) -> tuple[int, dict[str, Any]] | None:
             position = unquote(rest.removesuffix("/active-run/live")).strip().rstrip("/")
             inc = _query_bool(query, "include_channels", False)
             return 200, ont_active_run_live_stats(position, include_channels=inc)
+        if rest.endswith("/active-run/output-files"):
+            position = unquote(rest.removesuffix("/active-run/output-files")).strip().rstrip("/")
+            subpath = (query.get("subpath") or [None])[0]
+            limit_raw = (query.get("limit") or [None])[0]
+            try:
+                limit_val = int(limit_raw) if limit_raw is not None else 200
+            except ValueError:
+                return 400, {"detail": "limit must be an integer", "fake_or_demo_devices": False}
+            return browse_ont_active_run_output_files(position, subpath=subpath, limit=limit_val)
         if rest.endswith("/active-run/run-until"):
             position = unquote(rest.removesuffix("/active-run/run-until")).strip().rstrip("/")
             return get_ont_active_run_until(position)
@@ -384,6 +426,9 @@ def ont_get_route_response(path: str) -> tuple[int, dict[str, Any]] | None:
         if rest.endswith("/analysis-state"):
             position = unquote(rest.removesuffix("/analysis-state")).strip().rstrip("/")
             return get_ont_position_analysis_state(position)
+        if rest.endswith("/calibration"):
+            position = unquote(rest.removesuffix("/calibration")).strip().rstrip("/")
+            return get_ont_position_calibration(position)
 
     if route_path not in {"/ont/status", "/ont/positions"} and not route_path.startswith("/ont/positions/"):
         return None
@@ -537,6 +582,9 @@ def ont_post_route_payload(path: str, payload: dict[str, Any]) -> tuple[int, dic
         if rest.endswith("/analysis-state"):
             position = unquote(rest.removesuffix("/analysis-state")).strip().rstrip("/")
             return set_ont_position_analysis_state(position, payload)
+        if rest.endswith("/simulated-flow-cell"):
+            position = unquote(rest.removesuffix("/simulated-flow-cell")).strip().rstrip("/")
+            return manage_ont_simulated_flow_cell(position, payload)
 
     # Run-scoped actions
     if route_path.startswith("/ont/runs/"):

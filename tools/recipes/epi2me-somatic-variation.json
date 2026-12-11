@@ -1,5 +1,5 @@
 {
-  "schema": "bms.tool-recipe.v1",
+  "schema": "bms.tool-recipe.v2",
   "id": "epi2me-somatic-variation",
   "name": "EPI2ME Somatic Variation runtime (wf-somatic-variation v1.5.1)",
   "label": "starting-point",
@@ -30,6 +30,23 @@
           "--lock",
           "config/ngs/epi2me/wf_somatic_variation.lock.json",
           "--check-installed"
+        ],
+        "update_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_somatic_variation.lock.json",
+          "--replace"
+        ],
+        "uninstall_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_somatic_variation.lock.json",
+          "--uninstall"
+        ],
+        "owned_dirs": [
+          "ngs/epi2me/wf-somatic-variation/v1.5.1"
         ]
       },
       "sources": [
@@ -42,6 +59,18 @@
         "docker://ontresearch/dss:sha927196d7e068cc49d5a41bcc3db91b9bdf723e7a",
         "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
         "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"
+      ],
+      "smoke": [
+        {
+          "name": "epi2me-somatic-variation-runtime-smoke",
+          "argv": [
+            "python3",
+            "scripts/provision_epi2me_runtime.py",
+            "--lock",
+            "config/ngs/epi2me/wf_somatic_variation.lock.json",
+            "--smoke"
+          ]
+        }
       ]
     }
   ]

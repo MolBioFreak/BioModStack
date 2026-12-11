@@ -4,7 +4,9 @@ import type {
     OntSignalViewerAlignmentDisplayMode,
     OntSignalViewerAlignmentGroupBy,
 } from '../../../lib/api';
-import { alignmentReadIgvLocus, type AlignmentSession } from '../../../lib/ngsAlignmentSession';
+import { useState } from 'react';
+import { alignmentReadIgvLocus, fetchAlignmentRead, type AlignmentSession } from '../../../lib/ngsAlignmentSession';
+import { formatFastaRecord, stageAlignmentsFastaHandoff, stageMolBioAlignmentHandoff } from '../../../lib/ngsResultRouting';
 import type { useNgsArtifacts } from '../../../lib/ngsArtifacts';
 import type { useGlobalExperimentContext } from '../../../components/experiments/GlobalExperimentContext';
 import { AlignmentPresentationStatus } from '../../../components/ngs/AlignmentPresentationStatus';
@@ -63,6 +65,47 @@ export function IgvViewerModal({
         closeIgvModal, toggleIgvFullscreen, acceptSignalViewerSession, openSignalWorkbench, openSignalWorkbenchForRead,
         navigateFromSignalWorkbench, navigateToLocalIgvRange, focusReadableIgvRange, missingIgvAuxTracks,
     } = igv;
+    const [readHandoffBusy, setReadHandoffBusy] = useState<'msa' | 'molbio' | null>(null);
+    const [readHandoffError, setReadHandoffError] = useState<string | null>(null);
+
+    const handleClickedReadHandoff = async (target: 'msa' | 'molbio') => {
+        if (!selectedJob || !selectedAlignmentSession?.ready || !clickedBarcodeRead) return;
+        setReadHandoffBusy(target);
+        setReadHandoffError(null);
+        try {
+            const read = await fetchAlignmentRead(
+                selectedJob.id,
+                selectedAlignmentSession.session_id,
+                clickedBarcodeRead,
+            );
+            const seq = (read.sequence || '').trim();
+            if (!seq || seq === '*') {
+                setReadHandoffError('Selected alignment record does not carry base sequence.');
+                return;
+            }
+            if (target === 'msa') {
+                const href = stageAlignmentsFastaHandoff({
+                    fasta: formatFastaRecord(read.read_id, seq),
+                    molecule: 'dna',
+                    sourceLabel: `IGV read ${read.read_id}`,
+                    jobId: selectedJob.id,
+                });
+                window.location.assign(href);
+                return;
+            }
+            const href = stageMolBioAlignmentHandoff({
+                queryName: read.read_id,
+                querySequence: seq,
+                sourceJobId: selectedJob.id,
+                sourceLabel: `IGV read ${read.read_id}`,
+            });
+            window.location.assign(href);
+        } catch (err) {
+            setReadHandoffError(err instanceof Error ? err.message : 'Could not load read sequence for handoff.');
+        } finally {
+            setReadHandoffBusy(null);
+        }
+    };
 
     return (
         <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm ${igvIsFullscreen ? 'p-0' : 'p-4'}`}>
@@ -173,9 +216,9 @@ export function IgvViewerModal({
                                 >
                                     {igvReadsTrackLoading ? 'Loading tracks...' : igvReadsTrackLoaded ? 'Reload tracks' : 'Load tracks'}
                                 </button>
-                                {selectedAlignmentSession?.artifacts.alignment && (
+                                {(selectedAlignmentSession?.artifacts.alignment?.url || browserAlignmentTrack?.fullSourceDownload.url) && (
                                     <a
-                                        href={selectedAlignmentSession.artifacts.alignment.url}
+                                        href={selectedAlignmentSession?.artifacts.alignment?.url || browserAlignmentTrack?.fullSourceDownload.url}
                                         download
                                         className="px-2 py-0.5 text-[11px] rounded border border-[var(--border-primary)] text-[var(--text-primary)]"
                                     >
@@ -249,6 +292,51 @@ export function IgvViewerModal({
                 {igvRangeError && (
                     <div role="alert" className="border-b border-[color-mix(in_srgb,var(--warning)_30%,transparent)] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] px-3 py-1 text-[11px] text-[var(--warning)]">
                         {igvRangeError}
+                    </div>
+                )}
+                {nativeIgv && !igvAlignmentLoadDisposition.autoLoad && !igvReadsTrackLoaded && (
+                    <div role="status" className="flex items-center justify-between gap-2 border-b border-[color-mix(in_srgb,var(--warning)_30%,transparent)] bg-[color-mix(in_srgb,var(--warning)_10%,transparent)] px-3 py-1 text-[11px] text-[var(--warning)]">
+                        <span>{igvAlignmentLoadDisposition.reason}</span>
+                        {browserAlignmentTrack && (
+                            <button
+                                type="button"
+                                onClick={() => void onLoadReadsTrack()}
+                                disabled={igvLoading || igvReadsTrackLoading}
+                                className="rounded border border-[var(--warning)]/50 px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--bg-tertiary)] disabled:opacity-50"
+                            >
+                                {igvReadsTrackLoading ? 'Loading BAM...' : 'Load full BAM anyway'}
+                            </button>
+                        )}
+                    </div>
+                )}
+                {clickedBarcodeRead && (
+                    <div role="status" className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-primary)] bg-[var(--bg-primary)] px-3 py-1 text-[11px] text-[var(--text-secondary)]">
+                        <span>Selected read: <span className="font-mono text-[var(--text-primary)]">{clickedBarcodeRead}</span></span>
+                        {selectedAlignmentSession?.ready && selectedJob && (
+                            <span className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                    type="button"
+                                    disabled={readHandoffBusy !== null}
+                                    onClick={() => void handleClickedReadHandoff('msa')}
+                                    className="rounded border border-[var(--border-primary)] px-2 py-0.5 text-[10px] text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-50"
+                                >
+                                    {readHandoffBusy === 'msa' ? 'Sending…' : 'Send read to Alignments'}
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={readHandoffBusy !== null}
+                                    onClick={() => void handleClickedReadHandoff('molbio')}
+                                    className="rounded border border-[var(--border-primary)] px-2 py-0.5 text-[10px] text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-50"
+                                >
+                                    {readHandoffBusy === 'molbio' ? 'Opening…' : 'Compare read in MolBio'}
+                                </button>
+                            </span>
+                        )}
+                    </div>
+                )}
+                {readHandoffError && (
+                    <div role="alert" className="border-b border-[var(--error)]/40 bg-[var(--bg-primary)] px-3 py-1 text-[11px] text-[var(--error)]">
+                        {readHandoffError}
                     </div>
                 )}
 
