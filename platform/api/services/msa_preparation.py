@@ -83,7 +83,8 @@ def prepare_remote_protenix_inputs(params: dict, destination: Path) -> dict:
         system_keys = {'msa_cache_dir', 'msa_local_db', 'protenix_container_path',
                        'protenix_model_dir', 'protenix_download_cache_dir',
                        'protenix_gpu_count', 'boltz_gpu_count', 'esmfold2_gpu_count',
-                       'colabfold_cuda_container_path', 'colabfold_cuda_weights'}
+                       'colabfold_cuda_container_path', 'colabfold_cuda_weights',
+                       'msa_prefetch_first'}
         settings = {key: value for key, value in params.items()
                     if key.startswith(('msa_', 'protenix_', 'colabfold_'))
                     and not key.startswith('colabfold_cuda_')
@@ -302,16 +303,27 @@ def _coordinate_active_provider_operation(*, provider: str, own_digests: set[str
 
 def prepare_model_msa(*, sequences: list[str], params: dict) -> dict:
     """All model adapters share the same provider client and persistent cache."""
-    from biomodstack_msa_api import MSACacheMiss, PendingMSA, ReconciliationRequired, prepare_msa
+    from biomodstack_msa_api import (
+        MSACacheMiss, PendingMSA, ReconciliationRequired,
+        is_public_colabfold_endpoint, prepare_msa,
+    )
     from services.msa_provider_setup import (
-        cache_root, credential_file, provider_settings, selected_provider,
+        cache_root, credential_file, provider_settings,
+        resolve_colabfold_endpoint, selected_provider,
     )
     from services.msa_provider_setup import controller_config_path
     from biomodstack_msa_controller import prepare
     provider = selected_provider(params)
+    custom_endpoint = None
+    if provider == 'colabfold_api':
+        resolved_ep = resolve_colabfold_endpoint(params=params)
+        if not is_public_colabfold_endpoint(resolved_ep):
+            custom_endpoint = resolved_ep
     arguments = dict(sequences=sequences, provider=provider,
                      settings=provider_settings(params), cache_root=cache_root(),
                      credential_file=None)
+    if custom_endpoint is not None:
+        arguments['endpoint'] = custom_endpoint
     # Replay is always first: neither keys nor egress qualification authorize
     # already verified input bytes. Only the explicit cache-miss error proceeds.
     try:
@@ -321,6 +333,8 @@ def prepare_model_msa(*, sequences: list[str], params: dict) -> dict:
             raise
     own_digests = _own_msa_request_digests(sequences, provider, arguments['settings'])
     if provider == 'colabfold_api':
+        if custom_endpoint is not None:
+            return prepare_msa(**arguments)
         request = {**arguments, 'cache_root': str(arguments['cache_root'])}
         return prepare(controller_config_path(), request,
                        lambda: prepare_msa(**arguments), resume_same_request=True)
@@ -352,6 +366,199 @@ def prepare_model_msa(*, sequences: list[str], params: dict) -> dict:
         raise
     _clear_provider_poll_inflight(provider, own_digests)
     return result
+
+
+_DEFAULT_PREPARE_MODEL_MSA = prepare_model_msa
+
+
+def prepare_model_msa_batch(
+    *,
+    sequences: list[str],
+    params: dict,
+    endpoint: str | None = None,
+    batch_size: int | None = None,
+    on_progress=None,
+    cancel_event=None,
+) -> dict:
+    """Controller-side batched MSA pre-warming with public controller gating when required."""
+    from biomodstack_msa_api import (
+        MSACacheMiss, MSAPreparationInterrupted,
+        is_public_colabfold_endpoint, prepare_msa, prepare_msa_batch,
+    )
+    from biomodstack_msa_controller import prepare as controller_prepare
+    from services.msa_provider_setup import (
+        cache_root, controller_config_path, credential_file, provider_settings,
+        resolve_colabfold_batch_size_option, resolve_colabfold_endpoint, selected_provider,
+    )
+
+    provider = selected_provider(params)
+    scientific = provider_settings(params)
+    root = cache_root()
+
+    if provider == 'neurosnap_api':
+        return prepare_msa_batch(
+            sequences=sequences,
+            provider=provider,
+            settings=scientific,
+            cache_root=root,
+            credential_file=credential_file(),
+            batch_size=1,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+
+    resolved_endpoint = resolve_colabfold_endpoint(endpoint=endpoint, params=params)
+    eff_batch_size, _, _ = resolve_colabfold_batch_size_option(
+        params, endpoint=resolved_endpoint, batch_size=batch_size,
+    )
+
+    if not is_public_colabfold_endpoint(resolved_endpoint):
+        return prepare_msa_batch(
+            sequences=sequences,
+            provider=provider,
+            settings=scientific,
+            cache_root=root,
+            credential_file=None,
+            endpoint=resolved_endpoint,
+            batch_size=eff_batch_size,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+
+    # Public api.colabfold.com: check cache first without touching controller lock,
+    # then run each missing chunk inside the resumable single-egress controller gate.
+    unique_sequences = list(dict.fromkeys(sequences))
+    results: dict[str, dict] = {}
+    errors: dict[str, str] = {}
+    missing: list[str] = []
+    for seq in unique_sequences:
+        try:
+            results[seq] = prepare_msa(
+                sequences=[seq],
+                provider=provider,
+                settings=scientific,
+                cache_root=root,
+                credential_file=None,
+                cache_only=True,
+            )
+        except MSACacheMiss:
+            missing.append(seq)
+
+    cached_initial = len(results)
+    total_unique = len(unique_sequences)
+
+    def emit(*, completed_count: int, failed_count: int, in_flight: int,
+             current_batch: int, total_batches: int, halted_reason: str | None = None):
+        if on_progress is not None:
+            on_progress({
+                'provider': provider,
+                'endpoint': resolved_endpoint,
+                'batch_size': eff_batch_size,
+                'total_unique': total_unique,
+                'cached_initial': cached_initial,
+                'completed': completed_count,
+                'failed': failed_count,
+                'in_flight': in_flight,
+                'current_batch': current_batch,
+                'total_batches': total_batches,
+                'halted_reason': halted_reason,
+            })
+
+    if not missing:
+        emit(completed_count=0, failed_count=0, in_flight=0, current_batch=0, total_batches=0)
+        return {
+            'provider': provider,
+            'endpoint': resolved_endpoint,
+            'batch_size': eff_batch_size,
+            'total_unique': total_unique,
+            'cached_initial': cached_initial,
+            'completed': 0,
+            'failed': 0,
+            'cancelled': False,
+            'halted_reason': None,
+            'results': results,
+            'errors': errors,
+        }
+
+    chunks = [missing[i:i + eff_batch_size] for i in range(0, len(missing), eff_batch_size)]
+    total_batches = len(chunks)
+    completed_count = 0
+    cancelled = False
+    halted_reason: str | None = None
+    emit(completed_count=0, failed_count=0, in_flight=0, current_batch=0, total_batches=total_batches)
+
+    for idx, chunk in enumerate(chunks):
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
+        emit(completed_count=completed_count, failed_count=len(errors),
+             in_flight=len(chunk), current_batch=idx + 1, total_batches=total_batches)
+        chunk_request = {
+            'kind': 'colabfold_batch_v1',
+            'provider': provider,
+            'sequences': chunk,
+            'settings': scientific,
+            'cache_root': str(root),
+        }
+        try:
+            chunk_res = controller_prepare(
+                controller_config_path(),
+                chunk_request,
+                lambda _chunk=chunk: prepare_msa_batch(
+                    sequences=_chunk,
+                    provider=provider,
+                    settings=scientific,
+                    cache_root=root,
+                    credential_file=None,
+                    endpoint=resolved_endpoint,
+                    batch_size=len(_chunk),
+                    cancel_event=cancel_event,
+                ),
+                resume_same_request=True,
+            )
+        except MSAPreparationInterrupted:
+            cancelled = True
+            break
+        except Exception as exc:
+            msg = str(exc) or type(exc).__name__
+            for seq in chunk:
+                errors[seq] = msg
+            halted_reason = msg
+            emit(completed_count=completed_count, failed_count=len(errors),
+                 in_flight=0, current_batch=idx + 1, total_batches=total_batches,
+                 halted_reason=halted_reason)
+            break
+
+        results.update(chunk_res.get('results') or {})
+        completed_count += int(chunk_res.get('completed') or 0)
+        if chunk_res.get('errors'):
+            errors.update(chunk_res['errors'])
+            halted_reason = chunk_res.get('halted_reason') or next(iter(chunk_res['errors'].values()))
+            emit(completed_count=completed_count, failed_count=len(errors),
+                 in_flight=0, current_batch=idx + 1, total_batches=total_batches,
+                 halted_reason=halted_reason)
+            break
+        if chunk_res.get('cancelled'):
+            cancelled = True
+            emit(completed_count=completed_count, failed_count=len(errors),
+                 in_flight=0, current_batch=idx + 1, total_batches=total_batches)
+            break
+        emit(completed_count=completed_count, failed_count=len(errors),
+             in_flight=0, current_batch=idx + 1, total_batches=total_batches)
+
+    return {
+        'provider': provider,
+        'endpoint': resolved_endpoint,
+        'batch_size': eff_batch_size,
+        'total_unique': total_unique,
+        'cached_initial': cached_initial,
+        'completed': completed_count,
+        'failed': len(errors),
+        'cancelled': cancelled,
+        'halted_reason': halted_reason,
+        'results': results,
+        'errors': errors,
+    }
 
 def replay_model_msa(*, sequences: list[str], params: dict) -> dict:
     """Use the native provider cache without credentials or submission."""
@@ -388,7 +595,14 @@ def prepare_protenix_inputs(config_path: Path | None, input_json: Path, destinat
     deployment-owned via the shared setup boundary.
     """
     from prepare_protenix_msa import load_json, all_protein_chains_have_msa, iter_protein_chains
-    effective = apply_msa_policy(policy_model, settings)
+    raw_settings = dict(settings or {})
+    requested_batch_size = None
+    for batch_key in ('colabfold_batch_size', 'colabfold_api_batch_size', 'msa_batch_size'):
+        raw_val = raw_settings.pop(batch_key, None)
+        if requested_batch_size is None and raw_val not in (None, ''):
+            requested_batch_size = raw_val
+    raw_settings.pop('msa_prefetch_first', None)
+    effective = apply_msa_policy(policy_model, raw_settings)
     payload = load_json(input_json)
     if all_protein_chains_have_msa(payload):
         return export_protenix_inputs(payload, destination, effective, {'backend': 'supplied'})
@@ -396,7 +610,7 @@ def prepare_protenix_inputs(config_path: Path | None, input_json: Path, destinat
         raise ValueError('Preparation cannot search for no-MSA requests')
     if effective.get('protenix_msa_backend') in {'none', 'esm'}:
         raise ValueError('Non-search Protenix backend must use its model compiler')
-    from biomodstack_msa_api import validate_settings
+    from biomodstack_msa_api import MSAAPIError, validate_settings
     from services.msa_provider_setup import selected_provider, provider_settings
     from biomodstack_boltz_msa import a3m_rows
     from biomodstack_msa_handoff import verified_provider_a3m
@@ -409,6 +623,38 @@ def prepare_protenix_inputs(config_path: Path | None, input_json: Path, destinat
         raise ValueError('MSA preparation requires protein chains')
     scientific = validate_settings(provider, provider_settings(effective))
     destination.parent.mkdir(parents=True, exist_ok=True)
+    # Multi-task ColabFold unpaired jobs: pre-warm all unique missing protein
+    # sequences across all tasks in batched tickets so the per-task loop hits
+    # 100% local cache instead of submitting N sequential tickets.
+    prewarm_cache_hits: dict[str, bool] = {}
+    if (len(tasks) > 1
+            and provider == 'colabfold_api'
+            and scientific['pairing_mode'] == 'unpaired'
+            and effective.get('msa_cache_only') not in (True, 'true', '1', 1)
+            and prepare_model_msa is _DEFAULT_PREPARE_MODEL_MSA):
+        unique_missing: list[str] = []
+        seen_missing: set[str] = set()
+        for task, roster in tasks.items():
+            if all_protein_chains_have_msa([payload[task]]):
+                continue
+            for _, chain in roster:
+                if (chain.get('pairedMsaPath') or chain.get('unpairedMsaPath')
+                        or any(chain.get(k) is not None for k in ('pairedMsa', 'unpairedMsa'))):
+                    continue
+                seq = chain['sequence']
+                if seq not in seen_missing:
+                    seen_missing.add(seq)
+                    unique_missing.append(seq)
+        if unique_missing:
+            batch_params = {**effective}
+            if requested_batch_size is not None:
+                batch_params['colabfold_batch_size'] = requested_batch_size
+            batch_result = prepare_model_msa_batch(sequences=unique_missing, params=batch_params)
+            if batch_result.get('errors'):
+                detail = batch_result.get('halted_reason') or next(iter(batch_result['errors'].values()))
+                raise MSAAPIError(detail)
+            for seq, seq_res in (batch_result.get('results') or {}).items():
+                prewarm_cache_hits[seq] = bool(seq_res.get('cache_hit', True))
     receipts = []
     with tempfile.TemporaryDirectory(prefix='.native-pairing-', dir=destination.parent) as scratch:
         for task, roster in tasks.items():
@@ -490,9 +736,14 @@ def prepare_protenix_inputs(config_path: Path | None, input_json: Path, destinat
                 paired_receipt = {**paired['provenance'], 'backend': paired['provider'],
                                   'request_digest': paired['request_digest'], 'cache_hit': paired['cache_hit'],
                                   'paired_conversion': 'protenix-bd54a05-native-row-group-headers-v1'}
+            task_cache_hit = bool(result['cache_hit'])
+            if prewarm_cache_hits:
+                task_cache_hit = task_cache_hit and all(
+                    prewarm_cache_hits.get(chain['sequence'], True) for chain in missing
+                )
             receipts.append({**result['provenance'], 'backend': result['provider'],
                              'task_index': task, 'task_name': payload[task].get('name'),
-                             'request_digest': result['request_digest'], 'cache_hit': result['cache_hit'],
+                             'request_digest': result['request_digest'], 'cache_hit': task_cache_hit,
                              'paired_conversion': 'protenix-bd54a05-native-row-group-headers-v1'
                                  if paired_depths and result['provider'] == 'colabfold_api' else None,
                              'pairing_note': pairing_note, 'paired_provider_receipt': paired_receipt})
