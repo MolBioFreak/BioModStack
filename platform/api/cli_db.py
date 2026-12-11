@@ -41,8 +41,15 @@ from db_dialect import (  # noqa: E402
     sqlite_path_from_url,
 )
 from paths import get_data_root, get_db_path, get_experiment_db_path  # noqa: E402
+from services.storage_blobs import (  # noqa: E402
+    CORE_DB_BLOB_SCAN_COLUMNS,
+    EXPERIMENTS_DB_BLOB_SCAN_COLUMNS,
+    collect_sqlite_referenced_blob_digests,
+    expand_transitive_blob_references,
+)
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_STORAGE_BLOB_FILENAME_RE = re.compile(r"^([0-9a-fA-F]{64})\.([a-z0-9][a-z0-9._-]{0,31})\.gz$")
 _HOST_PATH_PREFIX_RE = re.compile(
     r"^(?:/home/[^/]+|/Users/[^/]+|/root(?:/|$)|/mnt/[^/]+|/Volumes/[^/]+)"
 )
@@ -72,6 +79,14 @@ _PATH_AUDIT_COLUMNS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _env_data_dir() -> Path | None:
+    for key in ("BMS_DATA_DIR", "BMS_DATA_ROOT", "BMS_DATA"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return Path(val).expanduser().resolve()
+    return None
+
+
 def _resolve_target_url(
     *,
     db_url: str | None = None,
@@ -79,11 +94,37 @@ def _resolve_target_url(
     data_dir: str | Path | None = None,
     async_driver: bool = True,
 ) -> str:
+    """Resolve target database URL with strict precedence:
+
+    Explicit CLI/caller args (--db-url > --db-path > --data-dir) ALWAYS win
+    over environment variables (BMS_DATABASE_URL/DATABASE_URL > BMS_DB_PATH >
+    BMS_DATA_DIR/BMS_DATA_ROOT/BMS_DATA), which in turn ALWAYS win over
+    install_profile.json and default paths.
+    """
+    scheme = "sqlite+aiosqlite" if async_driver else "sqlite"
+    if db_url is not None and str(db_url).strip():
+        return resolve_database_url(str(db_url).strip(), async_driver=async_driver)
     if db_path is not None:
         resolved = Path(db_path).expanduser().resolve()
-        scheme = "sqlite+aiosqlite" if async_driver else "sqlite"
         return f"{scheme}:///{resolved}"
-    return resolve_database_url(db_url, async_driver=async_driver, data_dir=data_dir)
+    if data_dir is not None:
+        resolved = Path(data_dir).expanduser().resolve() / "biomodstack.db"
+        return f"{scheme}:///{resolved}"
+
+    env_db_url = (
+        os.environ.get("BMS_DATABASE_URL", "").strip()
+        or os.environ.get("DATABASE_URL", "").strip()
+    )
+    if env_db_url:
+        return resolve_database_url(env_db_url, async_driver=async_driver)
+    env_db_path = os.environ.get("BMS_DB_PATH", "").strip()
+    if env_db_path:
+        resolved = Path(env_db_path).expanduser().resolve()
+        return f"{scheme}:///{resolved}"
+    env_data = _env_data_dir()
+    if env_data is not None:
+        return f"{scheme}:///{env_data / 'biomodstack.db'}"
+    return resolve_database_url(None, async_driver=async_driver)
 
 
 def _resolve_effective_data_root(
@@ -94,8 +135,32 @@ def _resolve_effective_data_root(
     if data_dir is not None:
         return Path(data_dir).expanduser().resolve()
     if db_path is not None:
-        return db_path.parent.resolve()
+        return Path(db_path).expanduser().resolve().parent
+    env_data = _env_data_dir()
+    if env_data is not None:
+        return env_data
     return get_data_root().resolve()
+
+
+def _resolve_experiment_db_path(
+    *,
+    db_path: Path | None = None,
+    data_dir: str | Path | None = None,
+    explicit_db_override: bool = False,
+) -> Path:
+    if data_dir is not None:
+        return Path(data_dir).expanduser().resolve() / "experiments.db"
+    if explicit_db_override and db_path is not None:
+        return Path(db_path).expanduser().resolve().parent / "experiments.db"
+    configured = os.environ.get("BMS_EXPERIMENT_DB_PATH", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    if db_path is not None:
+        return Path(db_path).expanduser().resolve().parent / "experiments.db"
+    env_data = _env_data_dir()
+    if env_data is not None:
+        return env_data / "experiments.db"
+    return get_experiment_db_path().expanduser().resolve()
 
 
 def _alembic_status() -> dict[str, Any]:
@@ -188,10 +253,10 @@ def init_database(
         if include_experiments:
             try:
                 from experiment_migrations import run_all as run_experiment_migrations
-                exp_path = (
-                    Path(data_dir).expanduser().resolve() / "experiments.db"
-                    if data_dir is not None
-                    else (resolved_path.parent / "experiments.db" if db_path is not None else get_experiment_db_path())
+                exp_path = _resolve_experiment_db_path(
+                    db_path=resolved_path,
+                    data_dir=data_dir,
+                    explicit_db_override=bool(db_path is not None or db_url is not None),
                 )
                 run_experiment_migrations(exp_path, verify_data=False)
                 experiments_initialized = True
@@ -450,7 +515,11 @@ def doctor_database(
                         f"(max={t_bloat['max_row_bytes']}B)"
                     )
 
-        exp_db = resolved.parent / "experiments.db"
+        exp_db = _resolve_experiment_db_path(
+            db_path=resolved,
+            data_dir=data_dir,
+            explicit_db_override=bool(db_path is not None or db_url is not None),
+        )
         if "audit_events" not in bloat_tables and exp_db.is_file():
             try:
                 exp_conn = sqlite3.connect(str(exp_db), timeout=10)
@@ -742,55 +811,42 @@ def backup_database(
 
 
 def _collect_core_referenced_blobs(conn: sqlite3.Connection) -> tuple[set[str], set[str]]:
-    digests: set[str] = set()
+    combined_catalog: dict[str, tuple[str, ...]] = dict(CORE_DB_BLOB_SCAN_COLUMNS)
+    for tbl, cols in EXPERIMENTS_DB_BLOB_SCAN_COLUMNS.items():
+        if tbl in combined_catalog:
+            combined_catalog[tbl] = tuple(dict.fromkeys((*combined_catalog[tbl], *cols)))
+        else:
+            combined_catalog[tbl] = cols
+    digests = collect_sqlite_referenced_blob_digests(
+        conn,
+        combined_catalog,
+        include_dynamic_fallback=True,
+    )
     sci_relpaths: set[str] = set()
     tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-    q = chr(34)
-
-    scan_specs = (
-        ("jobs", ("params", "provenance")),
-        ("execution_targets", ("provider_metadata", "capabilities")),
-        ("job_artifacts", ("sha256", "provenance")),
-    )
-    for table, cols in scan_specs:
-        if table not in tables:
-            continue
-        existing = {str(r[1]) for r in conn.execute(f"PRAGMA table_info('{table}')").fetchall()}
-        active_cols = [c for c in cols if c in existing]
-        if not active_cols:
-            continue
-        select_sql = ", ".join(f"{q}{c}{q}" for c in active_cols)
-        for row in conn.execute(f"SELECT {select_sql} FROM {q}{table}{q}"):
-            for val in row:
-                if val is None:
-                    continue
-                digests.update(_SHA256_RE.findall(str(val)))
-
     if "scientific_artifact_receipts" in tables:
         for (rel,) in conn.execute("SELECT relative_path FROM scientific_artifact_receipts WHERE relative_path IS NOT NULL"):
             sci_relpaths.add(str(rel).lstrip("/"))
-
     return digests, sci_relpaths
 
 
 def _collect_experiment_referenced_blobs(exp_db: Path) -> set[str]:
-    digests: set[str] = set()
+    if exp_db.is_symlink() and not exp_db.exists():
+        raise FileNotFoundError(f"Broken experiments database symlink: {exp_db}")
+    if not exp_db.exists():
+        return set()
     if not exp_db.is_file():
-        return digests
+        raise OSError(f"Experiments database path is not a regular file: {exp_db}")
     conn = sqlite3.connect(str(exp_db), timeout=30)
     try:
-        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        if "artifacts" in tables:
-            for (sha,) in conn.execute("SELECT blob_sha256 FROM artifacts WHERE blob_sha256 IS NOT NULL"):
-                digests.add(str(sha))
-        if "validations" in tables:
-            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info('validations')").fetchall()}
-            if "artifact_blob_sha256" in cols:
-                for (sha,) in conn.execute("SELECT artifact_blob_sha256 FROM validations WHERE artifact_blob_sha256 IS NOT NULL"):
-                    digests.add(str(sha))
+        conn.execute("PRAGMA busy_timeout=30000")
+        return collect_sqlite_referenced_blob_digests(
+            conn,
+            EXPERIMENTS_DB_BLOB_SCAN_COLUMNS,
+            include_dynamic_fallback=True,
+        )
     finally:
         conn.close()
-    return digests
 
 
 def gc_blobs(
@@ -812,10 +868,37 @@ def gc_blobs(
     data_root = _resolve_effective_data_root(db_path=resolved, data_dir=data_dir)
     conn = sqlite3.connect(str(resolved), timeout=30)
     try:
+        conn.execute("PRAGMA busy_timeout=30000")
         core_digests, sci_relpaths = _collect_core_referenced_blobs(conn)
     finally:
         conn.close()
-    exp_digests = _collect_experiment_referenced_blobs(data_root / "experiments.db")
+    exp_db = _resolve_experiment_db_path(
+        db_path=resolved,
+        data_dir=data_dir,
+        explicit_db_override=bool(db_path is not None or db_url is not None),
+    )
+    exp_digests = _collect_experiment_referenced_blobs(exp_db) if exp_db != resolved else set()
+    aux_digests: set[str] = set()
+    for aux_name in ("molbio.db", "molbio_ngs.db"):
+        aux_db = data_root / aux_name
+        if aux_db != resolved and aux_db != exp_db and aux_db.exists():
+            aux_conn = sqlite3.connect(str(aux_db), timeout=30)
+            try:
+                aux_conn.execute("PRAGMA busy_timeout=30000")
+                aux_digests.update(
+                    collect_sqlite_referenced_blob_digests(
+                        aux_conn,
+                        {},
+                        include_dynamic_fallback=True,
+                    )
+                )
+            finally:
+                aux_conn.close()
+
+    all_digests = expand_transitive_blob_references(
+        core_digests | exp_digests | aux_digests,
+        data_dir=data_root,
+    )
 
     now_epoch = time.time()
     grace = max(0, int(min_age_seconds))
@@ -875,25 +958,42 @@ def gc_blobs(
                 except OSError:
                     pass
 
+    # Tier-2 unified content-addressed gzipped blob store ($BMS_DATA_DIR/blobs/sha256/)
+    storage_blobs_root = data_root / "blobs" / "sha256"
+    if storage_blobs_root.is_dir():
+        for shard_dir in sorted(storage_blobs_root.iterdir()):
+            if shard_dir.is_symlink() or not shard_dir.is_dir():
+                continue
+            for candidate in sorted(shard_dir.iterdir()):
+                if candidate.name.startswith(".") or candidate.is_symlink() or not candidate.is_file():
+                    continue
+                match = _STORAGE_BLOB_FILENAME_RE.fullmatch(candidate.name)
+                if match is None:
+                    continue
+                digest = match.group(1).lower()
+                if shard_dir.name.lower() != digest[:2]:
+                    continue
+                _process_candidate("storage_blobs", candidate, digest in all_digests)
+
     for ns in ("manifest-store", "provenance-store", "native-generation-manifests"):
         root = data_root / "remote-execution" / ns / "v1"
         if not root.is_dir():
             continue
         for candidate in sorted(root.rglob("*.json")):
-            digest = candidate.stem
+            digest = candidate.stem.lower()
             if not _SHA256_RE.fullmatch(digest):
                 continue
-            _process_candidate(ns, candidate, digest in core_digests)
+            _process_candidate(ns, candidate, digest in all_digests)
 
     exp_blob_root = data_root / "experiment-artifacts" / "sha256"
     if exp_blob_root.is_dir():
         for candidate in sorted(exp_blob_root.rglob("*")):
             if not candidate.is_file() or candidate.is_symlink():
                 continue
-            digest = candidate.name
+            digest = candidate.name.lower()
             if not _SHA256_RE.fullmatch(digest):
                 continue
-            _process_candidate("experiment-artifacts", candidate, digest in exp_digests)
+            _process_candidate("experiment-artifacts", candidate, digest in all_digests)
 
     sci_root = data_root / "scientific_artifacts"
     if sci_root.is_dir():
@@ -966,15 +1066,54 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+def _apply_cli_env_overrides(args: argparse.Namespace) -> dict[str, str | None]:
+    managed_keys = (
+        "BMS_DATA_DIR",
+        "BMS_DATA_ROOT",
+        "BMS_DATA",
+        "BMS_DB_PATH",
+        "BMS_DATABASE_URL",
+        "DATABASE_URL",
+    )
+    saved = {key: os.environ.get(key) for key in managed_keys}
     if args.data_dir:
-        os.environ["BMS_DATA"] = str(Path(args.data_dir).expanduser().resolve())
+        resolved_dir = str(Path(args.data_dir).expanduser().resolve())
+        os.environ["BMS_DATA_DIR"] = resolved_dir
+        os.environ["BMS_DATA"] = resolved_dir
+        os.environ.pop("BMS_DATA_ROOT", None)
+        if not args.db_path:
+            os.environ.pop("BMS_DB_PATH", None)
+        if not args.db_url:
+            os.environ.pop("BMS_DATABASE_URL", None)
+            os.environ.pop("DATABASE_URL", None)
     if args.db_path:
         os.environ["BMS_DB_PATH"] = str(Path(args.db_path).expanduser().resolve())
+        if not args.db_url:
+            os.environ.pop("BMS_DATABASE_URL", None)
+            os.environ.pop("DATABASE_URL", None)
     if args.db_url:
         os.environ["BMS_DATABASE_URL"] = args.db_url
+    return saved
 
+
+def _restore_cli_env_overrides(saved: dict[str, str | None]) -> None:
+    for key, value in saved.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    saved_env = _apply_cli_env_overrides(args)
+    try:
+        return _dispatch_command(args)
+    finally:
+        _restore_cli_env_overrides(saved_env)
+
+
+def _dispatch_command(args: argparse.Namespace) -> int:
     if args.command == "init":
         if args.json:
             with redirect_stdout(sys.stderr):

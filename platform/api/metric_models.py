@@ -14,6 +14,7 @@ from sqlalchemy import (
     JSON,
     String,
     UniqueConstraint,
+    delete as sa_delete,
     func,
     select,
 )
@@ -551,3 +552,83 @@ async def query_job_metrics_grouped(
             row.value_num if row.value_num is not None else row.value_text
         )
     return grouped
+
+
+def _chunk_ids(ids: Sequence[str], size: int = 400) -> Iterable[Sequence[str]]:
+    for idx in range(0, len(ids), size):
+        yield ids[idx : idx + size]
+
+
+async def delete_design_metrics_for_design_ids(
+    session: AsyncSession,
+    design_ids: Iterable[str],
+    *,
+    tolerate_missing_table: bool = True,
+) -> int:
+    """Explicitly delete design_metrics rows for the given design IDs (works even if FK pragmas are off)."""
+    clean_ids = sorted({str(item).strip() for item in design_ids if item and str(item).strip()})
+    if not clean_ids:
+        return 0
+    total = 0
+    try:
+        for chunk in _chunk_ids(clean_ids):
+            res = await session.execute(
+                sa_delete(DesignMetric).where(DesignMetric.design_id.in_(chunk))
+            )
+            total += int(res.rowcount or 0)
+    except OperationalError as exc:
+        if tolerate_missing_table and _is_missing_metric_table_error(exc):
+            return 0
+        raise
+    return total
+
+
+async def delete_design_metrics_for_job_ids(
+    session: AsyncSession,
+    job_ids: Iterable[str],
+    *,
+    tolerate_missing_table: bool = True,
+) -> int:
+    """Explicitly delete design_metrics rows for all designs belonging to the given job IDs."""
+    from database import Design
+
+    clean_job_ids = sorted({str(item).strip() for item in job_ids if item and str(item).strip()})
+    if not clean_job_ids:
+        return 0
+    total = 0
+    try:
+        for chunk in _chunk_ids(clean_job_ids):
+            design_subq = select(Design.id).where(Design.job_id.in_(chunk))
+            res = await session.execute(
+                sa_delete(DesignMetric).where(DesignMetric.design_id.in_(design_subq))
+            )
+            total += int(res.rowcount or 0)
+    except OperationalError as exc:
+        if tolerate_missing_table and _is_missing_metric_table_error(exc):
+            return 0
+        raise
+    return total
+
+
+async def delete_job_metrics_for_job_ids(
+    session: AsyncSession,
+    job_ids: Iterable[str],
+    *,
+    tolerate_missing_table: bool = True,
+) -> int:
+    """Explicitly delete job_metrics rows for the given job IDs (works even if FK pragmas are off)."""
+    clean_job_ids = sorted({str(item).strip() for item in job_ids if item and str(item).strip()})
+    if not clean_job_ids:
+        return 0
+    total = 0
+    try:
+        for chunk in _chunk_ids(clean_job_ids):
+            res = await session.execute(
+                sa_delete(JobMetric).where(JobMetric.job_id.in_(chunk))
+            )
+            total += int(res.rowcount or 0)
+    except OperationalError as exc:
+        if tolerate_missing_table and _is_missing_metric_table_error(exc):
+            return 0
+        raise
+    return total

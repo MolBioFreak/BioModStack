@@ -19,7 +19,8 @@ for _p in (str(API_ROOT), str(REPO_ROOT)):
         sys.path.insert(0, _p)
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
+from db_dialect import create_bms_async_engine
 from sqlalchemy.orm import sessionmaker
 
 from database import AnalysisRun, Design, Job
@@ -173,7 +174,7 @@ async def run_backfill(
         else:
             resolved_db = Path(db_path).expanduser().resolve() if db_path else get_db_path()
             url = f"sqlite+aiosqlite:///{resolved_db}"
-        owned_engine = create_async_engine(url, echo=False)
+        owned_engine = create_bms_async_engine(url, echo=False)
         if apply:
             await ensure_metric_tables(owned_engine)
         session_factory = sessionmaker(owned_engine, class_=AsyncSession, expire_on_commit=False)

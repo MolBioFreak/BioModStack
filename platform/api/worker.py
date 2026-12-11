@@ -626,17 +626,24 @@ async def run_sqlite_maintenance_once(
     db_engine=None,
     exp_engine=None,
     session_factory=None,
+    exp_session_factory=None,
     last_optimize_mono: float | None = None,
     now_mono: float | None = None,
     optimize_interval_seconds: float = _SQLITE_OPTIMIZE_INTERVAL_SECONDS,
+    prune_idempotency: bool = True,
+    idempotency_ttl_seconds: int | None = None,
+    now_dt: datetime | None = None,
 ) -> tuple[dict[str, object], float]:
-    """Run one non-blocking SQLite maintenance pass (PASSIVE or idle TRUNCATE + daily optimize)."""
+    """Run one non-blocking SQLite maintenance pass (PASSIVE/TRUNCATE + daily optimize + claim prune)."""
     import time
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     now = time.monotonic() if now_mono is None else float(now_mono)
+    interval = max(0.0, float(optimize_interval_seconds))
     should_optimize = (
         last_optimize_mono is None
-        or (now - last_optimize_mono) >= max(0.0, float(optimize_interval_seconds))
+        or (now - last_optimize_mono) >= interval
     )
     try:
         idle = not await _has_active_jobs(session_factory=session_factory)
@@ -647,18 +654,72 @@ async def run_sqlite_maintenance_once(
     target_core = db_engine or core_engine
     target_exp = exp_engine if exp_engine is not None else experiment_engine
     report: dict[str, object] = {"idle": idle, "optimized": should_optimize}
+    core_ok = True
+    exp_ok = True
+    prune_ok = True
     try:
         report["core"] = await run_sqlite_maintenance(target_core, idle=idle, optimize=should_optimize)
     except Exception as exc:
         logger.warning("[WORKER] Core SQLite maintenance failed: %s", exc)
         report["core"] = {"error": str(exc)}
+        core_ok = False
+
+    if should_optimize and prune_idempotency and (exp_session_factory is not None or target_exp is not None):
+        try:
+            from experiment_services import (
+                EXPERIMENT_IDEMPOTENCY_CLAIM_DEFAULT_TTL_SECONDS,
+                prune_expired_idempotency_claims,
+            )
+            if exp_session_factory is not None:
+                target_exp_sf = exp_session_factory
+            elif exp_engine is not None:
+                target_exp_sf = async_sessionmaker(exp_engine, class_=AsyncSession, expire_on_commit=False)
+            else:
+                target_exp_sf = experiment_session_factory
+            ttl = (
+                int(idempotency_ttl_seconds)
+                if idempotency_ttl_seconds is not None
+                else EXPERIMENT_IDEMPOTENCY_CLAIM_DEFAULT_TTL_SECONDS
+            )
+            async with target_exp_sf() as exp_session:
+                pruned = await prune_expired_idempotency_claims(
+                    exp_session,
+                    max_age_seconds=ttl,
+                    now_dt=now_dt,
+                )
+                await exp_session.commit()
+            report["idempotency_claims_pruned"] = int(pruned)
+        except OperationalError as exc:
+            msg = str(exc).lower()
+            if ("no such table" in msg or "does not exist" in msg) and "idempotency_claims" in msg:
+                report["idempotency_claims_pruned"] = 0
+            else:
+                logger.warning("[WORKER] Idempotency claim prune failed: %s", exc)
+                report["idempotency_prune_error"] = str(exc)
+                prune_ok = False
+        except Exception as exc:
+            logger.warning("[WORKER] Idempotency claim prune failed: %s", exc)
+            report["idempotency_prune_error"] = str(exc)
+            prune_ok = False
+
     if target_exp is not None:
         try:
             report["experiments"] = await run_sqlite_maintenance(target_exp, idle=idle, optimize=should_optimize)
         except Exception as exc:
             logger.warning("[WORKER] Experiment SQLite maintenance failed: %s", exc)
             report["experiments"] = {"error": str(exc)}
-    next_optimize_mono = now if should_optimize else last_optimize_mono
+            exp_ok = False
+
+    if should_optimize:
+        if core_ok and exp_ok and prune_ok:
+            next_optimize_mono = now
+        elif last_optimize_mono is not None:
+            next_optimize_mono = last_optimize_mono
+        else:
+            # Preserve eligibility so the very next maintenance tick retries after transient failure.
+            next_optimize_mono = now - interval
+    else:
+        next_optimize_mono = last_optimize_mono
     return report, float(next_optimize_mono if next_optimize_mono is not None else now)
 
 
@@ -668,9 +729,7 @@ async def _run_sqlite_maintenance_loop(
     interval_seconds: float = _SQLITE_MAINTENANCE_INTERVAL_SECONDS,
     optimize_interval_seconds: float = _SQLITE_OPTIMIZE_INTERVAL_SECONDS,
 ) -> None:
-    import time
-
-    last_optimize_mono: float | None = time.monotonic()
+    last_optimize_mono: float | None = None
     wait_seconds = max(1.0, float(interval_seconds))
     while not stop_event.is_set():
         try:

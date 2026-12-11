@@ -1534,6 +1534,52 @@ def _compact_requested_params(
     return store_blob_json(requested, summary=_summarize_requested_params(requested))
 
 
+_STALE_LIFECYCLE_PARAM_KEYS = ("permanent_delete_cleanup", "cancellation_receipt")
+
+
+def _hydrate_params_blob_refs(value: Any) -> Any:
+    """Recursively hydrate Tier-2 __bms_blob_ref__ dicts inside cloned/resumed job params."""
+    from services.storage_blobs import hydrate_if_blob_ref, is_blob_ref
+
+    if is_blob_ref(value):
+        try:
+            return hydrate_if_blob_ref(value)
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            sha = str(value.get("sha256", "unknown"))[:16]
+            raise ValueError(f"Referenced input blob {sha} is missing or unreadable: {exc}") from exc
+    if isinstance(value, dict):
+        return {k: _hydrate_params_blob_refs(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_hydrate_params_blob_refs(item) for item in value]
+    return value
+
+
+def _reconcile_msa_override_conflicts(
+    source_params: dict[str, Any],
+    param_overrides: dict[str, Any],
+) -> dict[str, Any]:
+    """Drop stale inline/path MSA counterpart keys when param_overrides switches representation."""
+    reconciled = dict(source_params)
+    if not isinstance(param_overrides, dict):
+        return reconciled
+    for inline_key, path_key in (("unpairedMsa", "unpairedMsaPath"), ("pairedMsa", "pairedMsaPath")):
+        has_inline_override = (
+            inline_key in param_overrides
+            and isinstance(param_overrides.get(inline_key), str)
+            and bool(param_overrides[inline_key].strip())
+        )
+        has_path_override = (
+            path_key in param_overrides
+            and isinstance(param_overrides.get(path_key), str)
+            and bool(param_overrides[path_key].strip())
+        )
+        if has_inline_override and not has_path_override:
+            reconciled.pop(path_key, None)
+        elif has_path_override and not has_inline_override:
+            reconciled.pop(inline_key, None)
+    return reconciled
+
+
 def _externalize_oversized_rosters(
     params: dict[str, Any],
     *,
@@ -3519,7 +3565,16 @@ async def create_resubmitted_job(
     if original_job.model_id in {'family_msa_protein', 'family_msa_nucleic'}:
         output_dir = str(get_results_dir() / f"{new_name}_{timestamp}_{uuid.uuid4().hex}")
 
-    resubmit_params = deepcopy(original_job.params) if isinstance(original_job.params, dict) else {}
+    try:
+        resubmit_params = (
+            _hydrate_params_blob_refs(deepcopy(original_job.params))
+            if isinstance(original_job.params, dict)
+            else {}
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    for _stale_key in _STALE_LIFECYCLE_PARAM_KEYS:
+        resubmit_params.pop(_stale_key, None)
     from scripts.lib.protein_cad_settings import replay_cad_settings
     resubmit_params = replay_cad_settings(original_job.model_id, original_job.mode,
                                           resubmit_params, resubmit_params)
@@ -3627,7 +3682,7 @@ async def create_resubmitted_job(
             resubmit_provenance['sequence_design_request'] = deepcopy(original_sequence)
         original_request = (original_job.provenance or {}).get('core_protein_requested_params')
         if original_request is not None:
-            resubmit_provenance['core_protein_requested_params'] = _compact_requested_params(original_request)
+            resubmit_provenance['core_protein_requested_params'] = _compact_requested_params(deepcopy(original_request))
         if resubmit_revision is not None:
             from services.fampnn_policy_admission import compile_declaration, overrides_from_declaration
             trusted_declaration = (original_job.provenance or {}).get('fampnn_analysis_declaration')
@@ -3742,10 +3797,21 @@ async def create_resumed_job(
     # reuse cached task hashes that depend on params.out_dir/publishDir paths.
     output_dir = str(get_results_dir() / new_job_id) if fresh_execution else job.output_dir
 
-    source_params = _normalize_structure_geometry_params(job.params or {})
+    try:
+        raw_source_params = (
+            _hydrate_params_blob_refs(deepcopy(job.params))
+            if isinstance(job.params, dict)
+            else {}
+        )
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    for _stale_key in _STALE_LIFECYCLE_PARAM_KEYS:
+        raw_source_params.pop(_stale_key, None)
+    source_params = _normalize_structure_geometry_params(raw_source_params)
     if _should_normalize_antibody_job_params(job.model_id, job.mode, source_params):
         source_params = _normalize_antibody_job_params(source_params)
-    merged_params = {**source_params, **param_overrides}
+    reconciled_source_params = _reconcile_msa_override_conflicts(source_params, param_overrides)
+    merged_params = {**reconciled_source_params, **param_overrides}
     from scripts.lib.protein_cad_settings import replay_cad_settings
     merged_params = replay_cad_settings(job.model_id, job.mode, source_params, merged_params, overrides=param_overrides)
     # Use the existing prospective complex interpretation, as fresh admission does.
@@ -3860,8 +3926,13 @@ async def create_resumed_job(
         from services.storage_paths import resolve_storage_path
         original_request = hydrate_if_blob_ref((job.provenance or {}).get('core_protein_requested_params'))
         if original_request is not None:
+            base_requested = (
+                _reconcile_msa_override_conflicts(deepcopy(original_request), param_overrides)
+                if isinstance(original_request, dict)
+                else {}
+            )
             merged_requested = {
-                **(deepcopy(original_request) if isinstance(original_request, dict) else {}),
+                **base_requested,
                 **deepcopy(param_overrides),
             }
             resume_provenance['core_protein_requested_params'] = _compact_requested_params(merged_requested)

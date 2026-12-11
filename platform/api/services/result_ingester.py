@@ -1874,6 +1874,14 @@ async def ingest_esmfold2_results(
     # The dispatcher delegates review cleanup here so every strict candidate is
     # validated once, before any DELETE, autoflush, or publication mutation.
     if remove_stage_reviews:
+        from metric_models import delete_design_metrics_for_design_ids
+        _review_ids = [
+            str(r) for r in (await session.execute(
+                select(Design.id).where(Design.job_id == job_id, Design.source_stage.is_not(None))
+            )).scalars().all() if r
+        ]
+        if _review_ids:
+            await delete_design_metrics_for_design_ids(session, _review_ids)
         await session.execute(delete(Design).where(Design.job_id == job_id, Design.source_stage.is_not(None)))
 
     job_context = _job_stage_context(current_job)
@@ -3918,6 +3926,17 @@ async def _ingest_job_results(
 
     # Stage-review rows are ephemeral parent-review artifacts. Remove them before
     # real final-stage ingestion so completed jobs don't double-count review rows.
+    from metric_models import delete_design_metrics_for_design_ids
+    _ephemeral_review_ids = [
+        str(r) for r in (await session.execute(
+            select(Design.id).where(
+                Design.job_id == job_id,
+                Design.source_stage.is_not(None),
+            )
+        )).scalars().all() if r
+    ]
+    if _ephemeral_review_ids:
+        await delete_design_metrics_for_design_ids(session, _ephemeral_review_ids)
     await session.execute(
         delete(Design).where(
             Design.job_id == job_id,

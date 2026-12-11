@@ -1805,6 +1805,14 @@ async def compute_cohort_structural_compare(
                 "iptm": _safe_float(design.iptm),
                 "ptm": _safe_float(design.ptm),
                 "conf_score": _safe_float(design.conf_score),
+                "ipsae": _safe_float(getattr(design, "ipsae", None)),
+                "ipsae_min": _safe_float(getattr(design, "ipsae_min", None)),
+                "pdockq": _safe_float(getattr(design, "pdockq", None)),
+                "pdockq2": _safe_float(getattr(design, "pdockq2", None)),
+                "lis": _safe_float(getattr(design, "lis", None)),
+                "ranking_score": _safe_float(getattr(design, "ranking_score", None)),
+                "buried_sasa": _safe_float(getattr(design, "buried_sasa", None)),
+                "interface_ddg": _safe_float(getattr(design, "interface_ddg", None)),
                 "core_rmsd": _safe_float(core_rmsd),
                 "partner_lrmsd": _safe_float(partner_lrmsd),
                 "partner_tilt_deg": _safe_float(partner_tilt_deg),
@@ -2105,7 +2113,16 @@ def render_cohort_tsv(full_result: Mapping[str, Any], *, job_id: str | None = No
         "interface_contact_count",
         "mean_anchor_plddt",
         "mean_interface_plddt",
+        "ipsae",
+        "ipsae_min",
+        "pdockq",
+        "pdockq2",
+        "lis",
+        "ranking_score",
+        "buried_sasa",
+        "interface_ddg",
     )
+    from services.storage_blobs import is_blob_ref
     buf = io.StringIO()
     buf.write("\t".join(columns) + "\n")
     models = full_result.get("models") or []
@@ -2117,7 +2134,7 @@ def render_cohort_tsv(full_result: Mapping[str, Any], *, job_id: str | None = No
         vals: list[str] = []
         for col in columns:
             v = row.get(col)
-            if v is None:
+            if v is None or is_blob_ref(v):
                 vals.append("")
             elif isinstance(v, float):
                 vals.append(f"{v:.6g}")

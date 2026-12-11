@@ -21,6 +21,43 @@ Usage:
 EOF
 }
 
+caller_has_data_dir=0
+caller_has_db_path=0
+caller_has_db_url=0
+caller_data_dir=""
+if [[ -n "${BMS_DATA_DIR:-}" ]]; then
+  caller_has_data_dir=1
+  caller_data_dir="$BMS_DATA_DIR"
+elif [[ -n "${BMS_DATA_ROOT:-}" ]]; then
+  caller_has_data_dir=1
+  caller_data_dir="$BMS_DATA_ROOT"
+elif [[ -n "${BMS_DATA:-}" ]]; then
+  caller_has_data_dir=1
+  caller_data_dir="$BMS_DATA"
+fi
+if [[ -n "${BMS_DB_PATH:-}" ]]; then
+  caller_has_db_path=1
+fi
+if [[ -n "${BMS_DATABASE_URL:-}" || -n "${DATABASE_URL:-}" ]]; then
+  caller_has_db_url=1
+fi
+
+cli_has_db_override=0
+if [[ "${1:-}" == "db" ]]; then
+  for _arg in "$@"; do
+    case "$_arg" in
+      --data-dir|--data-dir=*|--db-path|--db-path=*|--db-url|--db-url=*)
+        cli_has_db_override=1
+        ;;
+    esac
+  done
+fi
+
+suppress_profile_db_keys=0
+if (( caller_has_data_dir || caller_has_db_path || caller_has_db_url || cli_has_db_override )); then
+  suppress_profile_db_keys=1
+fi
+
 load_env_file_overrides() {
   local env_file="$1"
   [[ -f "$env_file" ]] || return 0
@@ -33,6 +70,25 @@ load_env_file_overrides() {
     if [[ -z "$key" || "$key" == "$line" ]]; then
       continue
     fi
+    if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      continue
+    fi
+    # Caller-provided environment variables ALWAYS take precedence over profile defaults.
+    if [[ -n "${!key:-}" ]]; then
+      continue
+    fi
+    # When the caller targets a specific data dir / DB path / DB URL (via env or CLI flags),
+    # never import conflicting path or database defaults from core-runtime.env.
+    if (( suppress_profile_db_keys )); then
+      case "$key" in
+        BMS_DATA|BMS_DATA_DIR|BMS_DATA_ROOT|BMS_DB_PATH|BMS_DATABASE_URL|DATABASE_URL|\
+        BMS_EXPERIMENT_DB_PATH|BMS_EXPERIMENT_DATABASE_URL|\
+        BMS_MOLBIO_DB_PATH|BMS_MOLBIO_NGS_DB_PATH|BMS_MOLBIO_NGS_DATABASE_URL|\
+        BMS_RESULTS_DIR|BMS_RESULTS_ROOT|BMS_WORK|BMS_INPUTS|BMS_ANALYSIS_CACHE_DIR)
+          continue
+          ;;
+      esac
+    fi
     export "$key=$value"
   done < "$env_file"
 }
@@ -44,6 +100,12 @@ if [[ -f "$core_env_file" ]]; then
   load_env_file_overrides "$core_env_file"
 elif [[ -f "$legacy_env_file" ]]; then
   load_env_file_overrides "$legacy_env_file"
+fi
+
+# Mirror caller-selected data directory consistently to both BMS_DATA_DIR and BMS_DATA.
+if (( caller_has_data_dir )); then
+  export BMS_DATA_DIR="$caller_data_dir"
+  export BMS_DATA="$caller_data_dir"
 fi
 
 bms_configuration_read_finish

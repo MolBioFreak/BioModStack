@@ -1166,7 +1166,7 @@ class ViewerSnapshotRecord(Base):
     __tablename__ = "viewer_snapshots"
 
     id = Column(String(36), primary_key=True)
-    job_id = Column(String(36), ForeignKey("jobs.id"), nullable=False, index=True)
+    job_id = Column(String(36), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
     label = Column(String(120), nullable=False)
     created_by = Column(String(128), nullable=False)
     schema_version = Column(Integer, nullable=False, default=2)
@@ -1198,7 +1198,7 @@ class ExternalResultImport(Base):
     run_metadata_sha256 = Column(String(64), nullable=False)
     archive_sha256 = Column(String(64), nullable=True)
     normalized_manifest_path = Column(String(1000), nullable=True)
-    bms_job_id = Column(String(36), ForeignKey("jobs.id"), nullable=True, index=True)
+    bms_job_id = Column(String(36), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True, index=True)
     dataset_name = Column(String(255), nullable=False)
     job_name = Column(String(255), nullable=True)
     failure_code = Column(String(64), nullable=True)
@@ -1267,7 +1267,7 @@ class Design(Base):
     )
     
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    job_id = Column(String(36), ForeignKey("jobs.id"), nullable=False, index=True)
+    job_id = Column(String(36), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(255), nullable=False)
     # Native producer authority, independent of offloaded provenance and workflow stages.
     producer_model_id = Column(String(64), nullable=True)
@@ -1621,7 +1621,7 @@ class ConformationalMappingRequest(Base):
     __tablename__ = "conformational_mapping_requests"
 
     request_id = Column(String(36), primary_key=True)
-    job_id = Column(String(36), ForeignKey("jobs.id"), nullable=False, unique=True, index=True)
+    job_id = Column(String(36), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
     principal_id = Column(String(255), nullable=False, index=True)
     backend = Column(String(64), nullable=False, index=True)
     status = Column(String(32), nullable=False, default="prepared", index=True)
@@ -1667,7 +1667,7 @@ class ConformationalMappingRecord(Base):
     id = Column(String(36), primary_key=True)
     request_id = Column(
         String(36),
-        ForeignKey("conformational_mapping_requests.request_id"),
+        ForeignKey("conformational_mapping_requests.request_id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -1689,7 +1689,7 @@ class ConformationalMappingArtifact(Base):
     artifact_id = Column(String(96), primary_key=True)
     request_id = Column(
         String(36),
-        ForeignKey("conformational_mapping_requests.request_id"),
+        ForeignKey("conformational_mapping_requests.request_id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -1719,7 +1719,7 @@ class ConformationalMappingLandscapeRow(Base):
     id = Column(String(36), primary_key=True)
     request_id = Column(
         String(36),
-        ForeignKey("conformational_mapping_requests.request_id"),
+        ForeignKey("conformational_mapping_requests.request_id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -1746,7 +1746,7 @@ class ConformationalMappingStateLandscapeAnalysisHeader(Base):
 
     request_id = Column(
         String(36),
-        ForeignKey("conformational_mapping_requests.request_id"),
+        ForeignKey("conformational_mapping_requests.request_id", ondelete="CASCADE"),
         primary_key=True,
     )
     analysis_id = Column(String(80), primary_key=True)
@@ -1784,6 +1784,7 @@ class ConformationalMappingStateLandscapeAnalysisPair(Base):
                 "conformational_mapping_state_landscape_analysis_headers.request_id",
                 "conformational_mapping_state_landscape_analysis_headers.analysis_id",
             ),
+            ondelete="CASCADE",
         ),
     )
 
@@ -1815,6 +1816,7 @@ class ConformationalMappingStateLandscapeAnalysisRow(Base):
                 "conformational_mapping_state_landscape_analysis_headers.request_id",
                 "conformational_mapping_state_landscape_analysis_headers.analysis_id",
             ),
+            ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
             ("request_id", "analysis_id", "pair_id"),
@@ -1823,6 +1825,7 @@ class ConformationalMappingStateLandscapeAnalysisRow(Base):
                 "conformational_mapping_state_landscape_analysis_pairs.analysis_id",
                 "conformational_mapping_state_landscape_analysis_pairs.pair_id",
             ),
+            ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
             ("request_id", "analysis_id", "pair_id", "candidate_a_id", "candidate_b_id"),
@@ -1833,6 +1836,7 @@ class ConformationalMappingStateLandscapeAnalysisRow(Base):
                 "conformational_mapping_state_landscape_analysis_pairs.candidate_a_id",
                 "conformational_mapping_state_landscape_analysis_pairs.candidate_b_id",
             ),
+            ondelete="CASCADE",
         ),
     )
 

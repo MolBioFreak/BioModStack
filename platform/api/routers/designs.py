@@ -578,6 +578,13 @@ ANALYTICS_LOAD_ONLY_COLUMNS = (
     Design.ipsae_target_to_binder,
     Design.ipsae_d0chn,
     Design.ipsae_d0dom,
+    Design.ipsae_min,
+    Design.pdockq,
+    Design.pdockq2,
+    Design.lis,
+    Design.ranking_score,
+    Design.buried_sasa,
+    Design.interface_ddg,
     Design.disorder,
     Design.num_recycles,
     Design.affinity_score,
@@ -888,10 +895,17 @@ def _review_metric_allowed(design: Design, key: str) -> bool:
         return True
     if normalized in {
         "ipsae",
+        "ipsae_min",
         "ipsae_binder_to_target",
         "ipsae_target_to_binder",
         "ipsae_d0chn",
         "ipsae_d0dom",
+        "pdockq",
+        "pdockq2",
+        "lis",
+        "ranking_score",
+        "buried_sasa",
+        "interface_ddg",
     }:
         return True
     capabilities = resolve_result_contract(
@@ -939,6 +953,13 @@ def _build_plotly_metrics(design: Design, *, job: Job | None = None) -> Dict[str
         "ipsae_target_to_binder": design.ipsae_target_to_binder,
         "ipsae_d0chn": design.ipsae_d0chn,
         "ipsae_d0dom": design.ipsae_d0dom,
+        "ipsae_min": design.ipsae_min,
+        "pdockq": design.pdockq,
+        "pdockq2": design.pdockq2,
+        "lis": design.lis,
+        "ranking_score": design.ranking_score,
+        "buried_sasa": design.buried_sasa,
+        "interface_ddg": design.interface_ddg,
         "disorder": design.disorder,
         "num_recycles": design.num_recycles,
         "affinity_score": design.affinity_score,
@@ -1270,6 +1291,14 @@ _BASE_PLOTLY_METADATA: Dict[str, Dict[str, Any]] = {
     "conf_score": {"label": "Confidence score", "description": "Model-native confidence score when available.", "higher_is_better": True},
     "rmsd_overall": {"label": "RMSD", "description": "Overall root-mean-square deviation.", "unit": "Å", "higher_is_better": False},
     "rog": {"label": "Radius of gyration", "description": "Structure radius of gyration.", "unit": "Å"},
+    "ipsae": {"label": "ipSAE", "description": "Interface predicted aligned error score.", "higher_is_better": True},
+    "ipsae_min": {"label": "ipSAE (min)", "description": "Minimum directional interface predicted aligned error score.", "higher_is_better": True},
+    "pdockq": {"label": "pDockQ", "description": "Predicted DockQ interface quality score.", "higher_is_better": True},
+    "pdockq2": {"label": "pDockQ2", "description": "PAE-calibrated predicted DockQ v2 interface quality score.", "higher_is_better": True},
+    "lis": {"label": "LIS", "description": "Local Interaction Score across predicted interface contacts.", "higher_is_better": True},
+    "ranking_score": {"label": "Ranking score", "description": "Model-native composite ranking score.", "higher_is_better": True},
+    "buried_sasa": {"label": "Buried SASA", "description": "Interface buried solvent-accessible surface area.", "unit": "Å²", "higher_is_better": True},
+    "interface_ddg": {"label": "Interface ΔΔG", "description": "Predicted interface binding free-energy change.", "unit": "REU", "higher_is_better": False},
 }
 
 
@@ -2077,9 +2106,38 @@ def _design_to_response(
                     break
     else:
         data["normalized_metrics"] = None
+    from services.storage_blobs import is_blob_ref
+
+    def _strip_blob_refs(value: Any) -> Any:
+        if is_blob_ref(value):
+            return None
+        if isinstance(value, dict):
+            return {k: _strip_blob_refs(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_strip_blob_refs(item) for item in value]
+        return value
+
     if isinstance(data.get("residue_plddt"), dict):
         # Externalized Tier-2 blob ref is served lazily via /{design_id}/residue-metrics
         data["residue_plddt"] = None
+    for _json_field in (
+        "confidence_metrics",
+        "provenance",
+        "review_artifact_manifest",
+        "review_role_map",
+        "chain_metrics",
+        "stability_data",
+        "pae_matrix",
+        "metric_provenance",
+        "metric_completeness",
+        "developability_flags",
+        "frustration_residues",
+        "rfa_loop_metrics",
+        "rfa_hotspot_metrics",
+        "ppiflow_loop_metrics",
+    ):
+        if data.get(_json_field) is not None:
+            data[_json_field] = _strip_blob_refs(data[_json_field])
     return DesignResponse.model_validate(data)
 
 

@@ -122,6 +122,15 @@ def extract_metrics(designs: List[Design]) -> Dict[str, List[float]]:
         "mpnn_score": [],
         "conf_score": [],
         "ptm": [],
+        "iptm": [],
+        "ipsae": [],
+        "ipsae_min": [],
+        "pdockq": [],
+        "pdockq2": [],
+        "lis": [],
+        "ranking_score": [],
+        "buried_sasa": [],
+        "interface_ddg": [],
         "rog": [],
         "ligand_iptm": [],
         "affinity_score": [],
@@ -157,6 +166,15 @@ def extract_metrics(designs: List[Design]) -> Dict[str, List[float]]:
         if has_sequence and d.mpnn_score is not None: metrics["mpnn_score"].append(d.mpnn_score)
         if d.conf_score is not None: metrics["conf_score"].append(d.conf_score)
         if d.ptm is not None: metrics["ptm"].append(d.ptm)
+        if d.iptm is not None: metrics["iptm"].append(d.iptm)
+        if d.ipsae is not None: metrics["ipsae"].append(d.ipsae)
+        if d.ipsae_min is not None: metrics["ipsae_min"].append(d.ipsae_min)
+        if d.pdockq is not None: metrics["pdockq"].append(d.pdockq)
+        if d.pdockq2 is not None: metrics["pdockq2"].append(d.pdockq2)
+        if d.lis is not None: metrics["lis"].append(d.lis)
+        if d.ranking_score is not None: metrics["ranking_score"].append(d.ranking_score)
+        if d.buried_sasa is not None: metrics["buried_sasa"].append(d.buried_sasa)
+        if d.interface_ddg is not None: metrics["interface_ddg"].append(d.interface_ddg)
         if d.rog is not None: metrics["rog"].append(d.rog)
         if has_interface and d.ligand_iptm is not None: metrics["ligand_iptm"].append(d.ligand_iptm)
         if has_interface and d.affinity_score is not None: metrics["affinity_score"].append(d.affinity_score)
@@ -397,6 +415,15 @@ async def get_job_design_metrics(
                 **({"plddt_overall": d.plddt_overall} if d.plddt_overall is not None else {}),
                 **({"pae_overall": d.pae_overall} if d.pae_overall is not None else {}),
                 **({"ptm": d.ptm} if d.ptm is not None else {}),
+                **({"iptm": d.iptm} if d.iptm is not None else {}),
+                **({"ipsae": d.ipsae} if d.ipsae is not None else {}),
+                **({"ipsae_min": d.ipsae_min} if d.ipsae_min is not None else {}),
+                **({"pdockq": d.pdockq} if d.pdockq is not None else {}),
+                **({"pdockq2": d.pdockq2} if d.pdockq2 is not None else {}),
+                **({"lis": d.lis} if d.lis is not None else {}),
+                **({"ranking_score": d.ranking_score} if d.ranking_score is not None else {}),
+                **({"buried_sasa": d.buried_sasa} if d.buried_sasa is not None else {}),
+                **({"interface_ddg": d.interface_ddg} if d.interface_ddg is not None else {}),
                 **(
                     {
                         **({"rmsd_binder": d.rmsd_binder} if d.rmsd_binder is not None else {}),

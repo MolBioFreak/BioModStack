@@ -901,6 +901,9 @@ async def delete_failed_md_launch(job_id: str, command: FailedLaunchDeleteComman
             await session.rollback()
             raise HTTPException(status_code=409, detail={"code": "MD_OUTPUT_ROOT_CHANGED", "message": "The failed launch result root changed during deletion."})
     try:
+        from metric_models import delete_design_metrics_for_job_ids, delete_job_metrics_for_job_ids
+        await delete_design_metrics_for_job_ids(session, [job_id])
+        await delete_job_metrics_for_job_ids(session, [job_id])
         await session.delete(job)
         await session.commit()
     except Exception:

@@ -995,9 +995,12 @@ async def reingest_job_results(
     from services.result_ingester import ingest_job_results
     
     async def delete_for_reingest(job_id_to_delete: str) -> int:
+        from metric_models import delete_design_metrics_for_job_ids
+
         existing_count = (await session.execute(
             select(func.count(Design.id)).where(Design.job_id == job_id_to_delete)
         )).scalar()
+        await delete_design_metrics_for_job_ids(session, [job_id_to_delete])
         await session.execute(delete(Design).where(Design.job_id == job_id_to_delete))
         return existing_count or 0
 

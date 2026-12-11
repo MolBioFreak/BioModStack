@@ -1855,14 +1855,39 @@ async def delete_job_permanently(
     job_name = job.name
     output_dir = job.output_dir
     
-    # Delete designs associated with this job
-    from database import Design
-    await session.execute(
-        Design.__table__.delete().where(Design.job_id == job_id)
+    # Collect lineage jobs and retain any active stop/claim cleanup owners.
+    from sqlalchemy import delete as sa_delete, update as sa_update
+    from sqlalchemy.exc import OperationalError
+    from database import (
+        ConformationalMappingArtifact,
+        ConformationalMappingLandscapeRow,
+        ConformationalMappingRecord,
+        ConformationalMappingRequest,
+        ConformationalMappingStateLandscapeAnalysisHeader,
+        ConformationalMappingStateLandscapeAnalysisPair,
+        ConformationalMappingStateLandscapeAnalysisRow,
+        Design,
+        ExternalResultImport,
+        JobArtifact,
+        ProjectJobCard,
+        ViewerSnapshotRecord,
     )
-    
-    # Delete child jobs first
+    from metric_models import (
+        delete_design_metrics_for_job_ids,
+        delete_job_metrics_for_job_ids,
+    )
+
+    async def _exec_optional_table(stmt, table_name: str) -> None:
+        try:
+            await session.execute(stmt)
+        except OperationalError as exc:
+            msg = str(exc).lower()
+            if ("no such table" in msg or "does not exist" in msg) and table_name in msg:
+                return
+            raise
+
     child_jobs = [member for member in deletion_lineage if member.id != job_id]
+    lineage_job_ids = [job.id, *(str(child.id) for child in child_jobs)]
     from services.job_control import retain_permanent_delete_cleanup
     retained_ids = set()
     for member in deletion_lineage:
@@ -1891,11 +1916,70 @@ async def delete_job_permanently(
             ) or "unknown jobs",
         )
 
-    for child in child_jobs:
-        # Delete child's designs
-        await session.execute(
-            Design.__table__.delete().where(Design.job_id == child.id)
+    # Explicitly purge design_metrics before deleting Design rows so zero orphans
+    # remain regardless of whether SQLite PRAGMA foreign_keys is enabled.
+    await delete_design_metrics_for_job_ids(session, lineage_job_ids)
+    await session.execute(
+        Design.__table__.delete().where(Design.job_id.in_(lineage_job_ids))
+    )
+
+    if delete_job_ids:
+        del_id_list = sorted(delete_job_ids)
+        await delete_job_metrics_for_job_ids(session, del_id_list)
+        await _exec_optional_table(
+            sa_delete(ViewerSnapshotRecord).where(ViewerSnapshotRecord.job_id.in_(del_id_list)),
+            "viewer_snapshots",
         )
+        await _exec_optional_table(
+            sa_update(ExternalResultImport)
+            .where(ExternalResultImport.bms_job_id.in_(del_id_list))
+            .values(bms_job_id=None),
+            "external_result_imports",
+        )
+        await _exec_optional_table(
+            sa_delete(JobArtifact).where(JobArtifact.owner_job_id.in_(del_id_list)),
+            "job_artifacts",
+        )
+        await _exec_optional_table(
+            sa_update(ProjectJobCard)
+            .where(ProjectJobCard.active_job_id.in_(del_id_list))
+            .values(active_job_id=None),
+            "project_job_cards",
+        )
+        await _exec_optional_table(
+            sa_update(ProjectJobCard)
+            .where(ProjectJobCard.source_job_id.in_(del_id_list))
+            .values(source_job_id=None),
+            "project_job_cards",
+        )
+        cm_request_ids: list[str] = []
+        try:
+            cm_res = await session.execute(
+                select(ConformationalMappingRequest.request_id).where(
+                    ConformationalMappingRequest.job_id.in_(del_id_list)
+                )
+            )
+            cm_request_ids = [str(r) for r in cm_res.scalars().all() if r]
+        except OperationalError as exc:
+            msg = str(exc).lower()
+            if not (("no such table" in msg or "does not exist" in msg) and "conformational_mapping_requests" in msg):
+                raise
+        if cm_request_ids:
+            for model_cls, tbl_name in (
+                (ConformationalMappingStateLandscapeAnalysisRow, "conformational_mapping_state_landscape_analysis_rows"),
+                (ConformationalMappingStateLandscapeAnalysisPair, "conformational_mapping_state_landscape_analysis_pairs"),
+                (ConformationalMappingStateLandscapeAnalysisHeader, "conformational_mapping_state_landscape_analysis_headers"),
+                (ConformationalMappingLandscapeRow, "conformational_mapping_landscape_rows"),
+                (ConformationalMappingArtifact, "conformational_mapping_artifacts"),
+                (ConformationalMappingRecord, "conformational_mapping_records"),
+                (ConformationalMappingRequest, "conformational_mapping_requests"),
+            ):
+                await _exec_optional_table(
+                    sa_delete(model_cls).where(model_cls.request_id.in_(cm_request_ids)),
+                    tbl_name,
+                )
+
+    for child in child_jobs:
         if child.id not in retained_ids:
             await session.delete(child)
 
