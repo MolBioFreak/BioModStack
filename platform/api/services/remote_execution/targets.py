@@ -84,6 +84,8 @@ _GCP_NON_SECRET_KEYS = (
     "disk_size_gb",
     "gcp_instance_id",
     "worker_role",
+    "msa_server_profile",
+    "msa_use_env",
     "intended_packs",
     "local_ssd_count",
 )
@@ -731,7 +733,7 @@ STATUS_CAPABILITY_KEYS = (
     "accelerator", "machine_shape", "notebook_url",
     "zone", "machine_type", "provisioning_model", "gcp_status",
     "preempted", "rate_source", "disk_size_gb", "gcp_instance_id",
-    "worker_role", "intended_packs", "local_ssd_count",
+    "worker_role", "msa_server_profile", "msa_use_env", "intended_packs", "local_ssd_count",
 )
 STATUS_READINESS_KEYS = (
     "architecture", "free_bytes", "gpus", "cuda_container_verified", "container_qualification",
@@ -2190,6 +2192,8 @@ async def _upsert_gcp_target(
                     "$.nextflow_launcher_sha256",
                     "$.container_backend",
                     "$.worker_role",
+                    "$.msa_server_profile",
+                    "$.msa_use_env",
                     "$.intended_packs",
                     "$.local_ssd_count",
                 ),

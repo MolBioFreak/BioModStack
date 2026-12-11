@@ -1980,7 +1980,71 @@ async def test_c7_msa_server_role_and_local_ssd_payload_validation(tmp_path: Pat
         ssh_public_key=TEST_PUBKEY,
         image_uri=gcp.DEFAULT_IMAGE_URI,
     )
-    assert msa_body["labels"] == {"bms-worker": "true", "bms-role": "msa-server"}
+    assert msa_body["labels"] == {
+        "bms-worker": "true",
+        "bms-role": "msa-server",
+        "bms-msa-profile": "full",
+    }
+    msa_meta = {item["key"]: item["value"] for item in msa_body["metadata"]["items"]}
+    assert msa_meta["bms-msa-profile"] == "full"
+    assert msa_meta["bms-msa-use-env"] == "true"
+    assert msa_meta["hf-bucket"] == "Professionalcatlover/colabfold-gpu-dbs"
+
+    # 2b. role="msa_server" + msa_server_profile="fast" (half-card g4-standard-24, no EnvDB)
+    fast_msa_req = GcpCreateInstanceRequest(
+        machine_type="g4-standard-24",
+        provisioning_model="SPOT",
+        termination_action="DELETE",
+        zone="us-central1-b",
+        role="msa_server",
+        msa_server_profile="fast",
+        local_ssd_count=2,
+        confirm=True,
+    )
+    fast_body = gcp.build_insert_payload(
+        fast_msa_req,
+        zone="us-central1-b",
+        instance_name="bms-msa-fast",
+        ssh_user="bmsworker",
+        ssh_public_key=TEST_PUBKEY,
+        image_uri=gcp.DEFAULT_IMAGE_URI,
+    )
+    assert fast_body["labels"] == {
+        "bms-worker": "true",
+        "bms-role": "msa-server",
+        "bms-msa-profile": "fast",
+    }
+    fast_meta = {item["key"]: item["value"] for item in fast_body["metadata"]["items"]}
+    assert fast_meta["bms-msa-profile"] == "fast"
+    assert fast_meta["bms-msa-use-env"] == "false"
+
+    # 2c. Rejects msa_server_profile when role="compute_worker"
+    with pytest.raises(ValueError, match="msa_server_profile"):
+        GcpCreateInstanceRequest(
+            machine_type="g4-standard-48",
+            role="compute_worker",
+            msa_server_profile="fast",
+            confirm=True,
+        )
+
+    # 2d. Normalizing an MSA server instance extracts msa_server_profile & msa_use_env
+    norm_fast = gcp._normalize_instance(
+        {
+            "id": "99001122",
+            "name": "bms-msa-fast",
+            "zone": "projects/p/zones/us-central1-b",
+            "machineType": "projects/p/zones/us-central1-b/machineTypes/g4-standard-24",
+            "status": "RUNNING",
+            "labels": {"bms-worker": "true", "bms-role": "msa-server", "bms-msa-profile": "fast"},
+            "scheduling": {"provisioningModel": "SPOT"},
+            "networkInterfaces": [{"accessConfigs": [{"natIP": "34.1.2.3"}]}],
+            "disks": [{"boot": True, "diskSizeGb": "200"}, {"type": "SCRATCH"}, {"type": "SCRATCH"}],
+        },
+        ssh_user="bmsworker",
+    )
+    assert norm_fast.worker_role == "msa_server"
+    assert norm_fast.msa_server_profile == "fast"
+    assert norm_fast.msa_use_env is False
     assert len(msa_body["disks"]) == 5
     assert msa_body["disks"][0]["type"] == "PERSISTENT" and msa_body["disks"][0]["boot"] is True
     expected_ssd = {

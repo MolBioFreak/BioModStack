@@ -31,6 +31,7 @@ from .contracts import (
     GcpMachinePreset,
     GcpProviderConfigStatus,
     GcpQuotaSummary,
+    GcpMsaServerProfile,
     GcpWorkerRole,
     SSHEndpoint,
 )
@@ -2012,6 +2013,21 @@ def build_insert_payload(
         )
 
     role_label = "msa-server" if request.role == "msa_server" else "compute-worker"
+    labels: dict[str, str] = {
+        clean_label_key: "true",
+        "bms-role": role_label,
+    }
+    if request.role == "msa_server":
+        msa_profile: GcpMsaServerProfile = request.msa_server_profile or "full"
+        msa_use_env = msa_profile == "full"
+        labels["bms-msa-profile"] = msa_profile
+        metadata_items.extend(
+            [
+                {"key": "bms-msa-profile", "value": msa_profile},
+                {"key": "bms-msa-use-env", "value": "true" if msa_use_env else "false"},
+                {"key": "hf-bucket", "value": "Professionalcatlover/colabfold-gpu-dbs"},
+            ]
+        )
 
     payload: dict[str, Any] = {
         "name": clean_name,
@@ -2040,10 +2056,7 @@ def build_insert_payload(
         "metadata": {
             "items": metadata_items,
         },
-        "labels": {
-            clean_label_key: "true",
-            "bms-role": role_label,
-        },
+        "labels": labels,
     }
 
     if request.provisioning_model == "FLEX_START":
@@ -2204,6 +2217,25 @@ def _extract_worker_role(item: Mapping[str, Any]) -> GcpWorkerRole | None:
     return None
 
 
+def _extract_msa_server_profile(item: Mapping[str, Any]) -> GcpMsaServerProfile | None:
+    labels = item.get("labels")
+    if isinstance(labels, dict):
+        raw_profile = str(labels.get("bms-msa-profile") or "").strip().lower()
+        if raw_profile in ("full", "fast"):
+            return raw_profile  # type: ignore[return-value]
+    metadata = item.get("metadata")
+    if isinstance(metadata, dict):
+        items = metadata.get("items")
+        if isinstance(items, list):
+            for entry in items:
+                if not isinstance(entry, dict) or entry.get("key") != "bms-msa-profile":
+                    continue
+                raw_meta = str(entry.get("value") or "").strip().lower()
+                if raw_meta in ("full", "fast"):
+                    return raw_meta  # type: ignore[return-value]
+    return None
+
+
 def _extract_intended_packs(item: Mapping[str, Any]) -> list[str] | None:
     metadata = item.get("metadata")
     if not isinstance(metadata, dict):
@@ -2321,6 +2353,8 @@ def _normalize_instance(
         disk_size_gb=_extract_boot_disk_size_gb(item),
         gcp_instance_id=gcp_instance_id,
         worker_role=_extract_worker_role(item),
+        msa_server_profile=(msa_profile := _extract_msa_server_profile(item)),
+        msa_use_env=(msa_profile == "full") if msa_profile is not None else None,
         intended_packs=_extract_intended_packs(item),
         local_ssd_count=_extract_local_ssd_count(item),
         raw={},

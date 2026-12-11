@@ -1,5 +1,5 @@
 import { api } from './http';
-import type { ArtifactPage, CachedArtifactReceipt, CatalogProvisionSelection, ColabAccountUsage, ColabCreateRuntimeRequest, ColabStopRuntimeRequest, ColabStopRuntimeResponse, CriticalRuntimeSelection, DiscoveredExecutionTarget, ExecutionTarget, ExecutionTargetInventoryResponse, GcpCreateInstanceRequest, GcpInstanceActionRequest, GcpInstanceActionResponse, GcpMachinePreset, GcpProviderConfigStatus, GcpProvisioningModel, GcpQuotaSummary, GcpWorkerRole, GcpWorkflowPackId, HuggingFaceAssetLinkStatus, ManagedRuntimeArtifactPage, ManagedRuntimeInventory, ManagedRuntimeInventorySummary, ObservedArtifactInventoryDetails, PreloadArtifactReceipt, ProviderName, ProvisionPreview, ProvisionRequest, ProvisionSelection, RemoteGpuTelemetry, TargetPartitionPolicy, WorkflowPackCatalogEntry, WorkflowRuntimeSelection } from './typesRemoteTargets';
+import type { ArtifactPage, CachedArtifactReceipt, CatalogProvisionSelection, ColabAccountUsage, ColabCreateRuntimeRequest, ColabStopRuntimeRequest, ColabStopRuntimeResponse, CriticalRuntimeSelection, DiscoveredExecutionTarget, ExecutionTarget, ExecutionTargetInventoryResponse, GcpCreateInstanceRequest, GcpInstanceActionRequest, GcpInstanceActionResponse, GcpMachinePreset, GcpProviderConfigStatus, GcpProvisioningModel, GcpQuotaSummary, GcpMsaServerProfile, GcpWorkerRole, GcpWorkflowPackId, HuggingFaceAssetLinkStatus, ManagedRuntimeArtifactPage, ManagedRuntimeInventory, ManagedRuntimeInventorySummary, ObservedArtifactInventoryDetails, PreloadArtifactReceipt, ProviderName, ProvisionPreview, ProvisionRequest, ProvisionSelection, RemoteGpuTelemetry, TargetPartitionPolicy, WorkflowPackCatalogEntry, WorkflowRuntimeSelection } from './typesRemoteTargets';
 
 export const provisionSelectionLabel = (selection: ProvisionSelection | CriticalRuntimeSelection | WorkflowRuntimeSelection): string =>
     'workflow_request' in selection
@@ -245,6 +245,7 @@ export function validateGcpCreateInput(input: {
     name: string;
     regions?: string[];
     role?: GcpWorkerRole;
+    msaServerProfile?: GcpMsaServerProfile;
     workflowPacks?: GcpWorkflowPackId[];
     localSsdCount?: number;
     maxLocalSsds?: number;
@@ -257,6 +258,9 @@ export function validateGcpCreateInput(input: {
     }
     if (input.role != null && input.role !== 'compute_worker' && input.role !== 'msa_server') {
         return { ok: false, error: 'Worker role must be compute_worker or msa_server.' };
+    }
+    if (input.msaServerProfile != null && input.msaServerProfile !== 'full' && input.msaServerProfile !== 'fast') {
+        return { ok: false, error: 'MSA server profile must be full or fast.' };
     }
     const maxLocalSsds = typeof input.maxLocalSsds === 'number' && Number.isInteger(input.maxLocalSsds) && input.maxLocalSsds >= 0
         ? input.maxLocalSsds
@@ -315,6 +319,7 @@ export function validateGcpCreateInput(input: {
             name: trimmedName || null,
             confirm: true,
             ...(input.role ? { role: input.role } : {}),
+            ...(input.role === 'msa_server' ? { msa_server_profile: input.msaServerProfile ?? 'full' } : {}),
             ...(cleanedRegions.length > 0 ? { regions: cleanedRegions } : {}),
             ...(cleanedPacks.length > 0 ? { workflow_packs: cleanedPacks } : {}),
             ...(localSsdCount > 0 ? { local_ssd_count: localSsdCount } : {}),
@@ -352,6 +357,9 @@ export function readGcpTargetSummary(target: ExecutionTarget) {
     const gcpStatus = cleanStr(caps.gcp_status)?.toUpperCase() ?? null;
     const rawRole = cleanStr(caps.worker_role);
     const workerRole: GcpWorkerRole | null = rawRole === 'compute_worker' || rawRole === 'msa_server' ? rawRole : null;
+    const rawMsaProfile = cleanStr(caps.msa_server_profile)?.toLowerCase() ?? null;
+    const msaServerProfile: GcpMsaServerProfile | null = rawMsaProfile === 'full' || rawMsaProfile === 'fast' ? rawMsaProfile : null;
+    const msaUseEnv: boolean | null = typeof caps.msa_use_env === 'boolean' ? caps.msa_use_env : (msaServerProfile ? msaServerProfile === 'full' : null);
     const intendedPacks = Array.isArray(caps.intended_packs)
         ? caps.intended_packs.filter((p): p is string => typeof p === 'string' && Boolean(p.trim())).map((p) => p.trim())
         : [];
@@ -373,6 +381,8 @@ export function readGcpTargetSummary(target: ExecutionTarget) {
         diskSizeGb: cleanNum(caps.disk_size_gb),
         containerBackend: cleanStr(caps.container_backend),
         workerRole,
+        msaServerProfile,
+        msaUseEnv,
         intendedPacks,
         localSsdCount,
     };

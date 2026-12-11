@@ -64,6 +64,7 @@ GCP_ZONE_PATTERN = r"^[a-z]+-[a-z]+[0-9]-[a-z]$"
 GCP_INSTANCE_NAME_PATTERN = r"^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$"
 GCP_MACHINE_TYPE_PATTERN = r"^[a-z][a-z0-9-]{2,62}$"
 GcpWorkerRole = Literal["compute_worker", "msa_server"]
+GcpMsaServerProfile = Literal["full", "fast"]
 GcpWorkflowPackId = Literal[
     "structure_prediction",
     "antibody_denovo",
@@ -146,6 +147,8 @@ class DiscoveredExecutionTarget(StrictModel):
     disk_size_gb: int | None = Field(default=None, ge=0)
     gcp_instance_id: str | None = Field(default=None, max_length=64)
     worker_role: GcpWorkerRole | None = None
+    msa_server_profile: GcpMsaServerProfile | None = None
+    msa_use_env: bool | None = None
     intended_packs: list[str] | None = None
     local_ssd_count: int | None = Field(default=None, ge=0, le=32)
     raw: dict[str, Any] = Field(default_factory=dict)
@@ -570,6 +573,7 @@ class GcpCreateInstanceRequest(StrictModel):
     zone: str = Field(default="auto", min_length=1, max_length=64)
     regions: list[str] = Field(default_factory=list, max_length=16)
     role: GcpWorkerRole = "compute_worker"
+    msa_server_profile: GcpMsaServerProfile | None = None
     workflow_packs: list[GcpWorkflowPackId] = Field(default_factory=list, max_length=6)
     local_ssd_count: int = Field(default=0, ge=0, le=8)
     boot_disk_gb: int = Field(default=200, ge=50, le=450)
@@ -613,6 +617,11 @@ class GcpCreateInstanceRequest(StrictModel):
                 raise ValueError(
                     f"zone '{self.zone}' (region '{zone_region}') is not in requested regions"
                 )
+        if self.role == "msa_server":
+            if self.msa_server_profile is None:
+                self.msa_server_profile = "full"
+        elif self.msa_server_profile is not None:
+            raise ValueError("msa_server_profile is only valid when role is 'msa_server'")
         return self
 
     @field_validator("request_valid_for_seconds")

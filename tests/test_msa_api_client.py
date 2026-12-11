@@ -1106,3 +1106,65 @@ def test_neurosnap_http_400_max_active_jobs_rolls_back_and_raises_pending_msa(tm
         client(tmp_path, other_400).prepare_msa(**other_setup)
     _, digest2 = c._identity(other_setup["sequences"], other_setup["provider"], other_setup["settings"])
     assert (setup["cache_root"] / "neurosnap_api" / digest2 / "state.json").exists()
+
+
+def test_import_local_paired_a3m_entries_roundtrip_and_tamper_detection(tmp_path: Path):
+    seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEHHHHHH"
+    seq_b = "MSVGELYSQCTRVWIPDPDEVWRSAELTKDYKEGDKSLQLRLEDETILEYPIDVQRNQLPFLRNPDILVGENDLTALSYLHEPAVLHNLKVR"
+    a3m_a = f">101\n{seq_a}\n>UniRef100_A1\n{seq_a}\n"
+    a3m_b = f">102\n{seq_b}\n>UniRef100_B1\n{seq_b}\n"
+
+    res = api.import_local_paired_a3m_entries(
+        entries=[
+            {
+                "sequences": [seq_a, seq_b],
+                "a3m_texts": [a3m_a, a3m_b],
+                "source_name": "test_pair_1",
+            }
+        ],
+        provider="colabfold_api",
+        settings={"use_env": True, "use_filter": True, "use_templates": False, "pairing_mode": "paired", "pairing_strategy": "greedy"},
+        cache_root=tmp_path,
+    )
+    assert res == {"imported": 1, "already_cached": 0, "errors": []}
+
+    # Idempotent re-import hits already_cached
+    res2 = api.import_local_paired_a3m_entries(
+        entries=[{"sequences": [seq_a, seq_b], "a3m_texts": [a3m_a, a3m_b], "source_name": "test_pair_1"}],
+        provider="colabfold_api",
+        settings={"use_env": True, "use_filter": True, "use_templates": False, "pairing_mode": "paired", "pairing_strategy": "greedy"},
+        cache_root=tmp_path,
+    )
+    assert res2 == {"imported": 0, "already_cached": 1, "errors": []}
+
+    # Canonical prepare_msa(..., cache_only=True) returns cache hit!
+    hit = api.prepare_msa(
+        sequences=[seq_a, seq_b],
+        provider="colabfold_api",
+        settings={"use_env": True, "use_filter": True, "use_templates": False, "pairing_mode": "paired", "pairing_strategy": "greedy"},
+        cache_root=tmp_path,
+        cache_only=True,
+    )
+    assert hit["cache_hit"] is True
+    assert len(hit["artifacts"]) == 2
+    assert [a["role"] for a in hit["artifacts"]] == ["paired", "paired"]
+
+    # Row-count mismatch is rejected
+    bad = api.import_local_paired_a3m_entries(
+        entries=[{"sequences": [seq_a, seq_b], "a3m_texts": [a3m_a, f">102\n{seq_b}\n"], "source_name": "mismatch"}],
+        provider="colabfold_api",
+        cache_root=tmp_path,
+    )
+    assert bad["imported"] == 0 and len(bad["errors"]) == 1 and "row count mismatch" in bad["errors"][0]
+
+    # Tampered chain-1-paired.a3m fails replay
+    entry_dir = Path(hit["artifacts"][1]["path"]).parent
+    (entry_dir / "chain-1-paired.a3m").write_text(f">102\n{seq_b}\n>UniRef100_TAMPER\n{seq_b}\n")
+    with pytest.raises(api.MSAAPIError, match="hash mismatch"):
+        api.prepare_msa(
+            sequences=[seq_a, seq_b],
+            provider="colabfold_api",
+            settings={"use_env": True, "use_filter": True, "use_templates": False, "pairing_mode": "paired", "pairing_strategy": "greedy"},
+            cache_root=tmp_path,
+            cache_only=True,
+        )

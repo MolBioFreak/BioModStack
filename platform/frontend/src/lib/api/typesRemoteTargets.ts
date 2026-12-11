@@ -127,6 +127,7 @@ export type ProviderName = 'vast' | 'colab' | 'gcp';
 export type GcpProvisioningModel = 'SPOT' | 'FLEX_START' | 'STANDARD';
 export type GcpTerminationAction = 'DELETE' | 'STOP';
 export type GcpWorkerRole = 'compute_worker' | 'msa_server';
+export type GcpMsaServerProfile = 'full' | 'fast';
 export type GcpWorkflowPackId =
     | 'structure_prediction'
     | 'antibody_denovo'
@@ -189,6 +190,7 @@ export interface GcpCreateInstanceRequest {
     zone?: string;
     regions?: string[];
     role?: GcpWorkerRole;
+    msa_server_profile?: GcpMsaServerProfile;
     workflow_packs?: GcpWorkflowPackId[];
     local_ssd_count?: number;
     boot_disk_gb?: number;

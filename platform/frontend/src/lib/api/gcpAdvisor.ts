@@ -3,6 +3,7 @@ import type {
     GcpProviderConfigStatus,
     GcpProvisioningModel,
     GcpQuotaSummary,
+    GcpMsaServerProfile,
     GcpWorkerRole,
     GcpWorkflowPackId,
 } from './typesRemoteTargets';
@@ -80,6 +81,49 @@ export const GCP_WORKLOAD_RECOMMENDATIONS: ReadonlyArray<GcpWorkloadRecommendati
         why: 'Lowest hourly cost on 24 GB NVIDIA L4 with both Spot and Standard quota available and zero fractional vGPU caveats.',
     },
 ];
+
+export interface GcpMsaServerProfileSpec {
+    id: GcpMsaServerProfile;
+    label: string;
+    shortLabel: string;
+    summary: string;
+    machineType: string;
+    localSsdCount: number;
+    useEnv: boolean;
+    minVramMb: number;
+    minLocalSsds: number;
+}
+
+export const GCP_MSA_SERVER_PROFILES: Record<GcpMsaServerProfile, GcpMsaServerProfileSpec> = {
+    full: {
+        id: 'full',
+        label: 'Full MSA (default)',
+        shortLabel: 'Full MSA (+EnvDB)',
+        summary: 'Full card g4-standard-48 (96 GB VRAM), 4 × 375 GiB NVMe, UniRef30 + ColabFold EnvDB (~44.2 GB VRAM)',
+        machineType: 'g4-standard-48',
+        localSsdCount: 4,
+        useEnv: true,
+        minVramMb: 65536,
+        minLocalSsds: 2,
+    },
+    fast: {
+        id: 'fast',
+        label: 'Fast MSA (no EnvDB)',
+        shortLabel: 'Fast MSA (no EnvDB)',
+        summary: 'Half card g4-standard-24 (48 GB VRAM), 2 × 375 GiB NVMe, UniRef30 only, no EnvDB (~8.2 GB VRAM)',
+        machineType: 'g4-standard-24',
+        localSsdCount: 2,
+        useEnv: false,
+        minVramMb: 16384,
+        minLocalSsds: 1,
+    },
+};
+
+export function formatGcpMsaProfileLabel(profile: GcpMsaServerProfile | null | undefined): string | null {
+    if (profile === 'full') return GCP_MSA_SERVER_PROFILES.full.shortLabel;
+    if (profile === 'fast') return GCP_MSA_SERVER_PROFILES.fast.shortLabel;
+    return null;
+}
 
 export const GCP_PRIMARY_US_REGIONS: ReadonlyArray<string> = ['us-central1', 'us-south1', 'us-east5'];
 export const LOCAL_SSD_GIB_PER_DISK = 375;
@@ -427,6 +471,7 @@ export function summarizeGcpQuotaTiles(quotas: GcpQuotaSummary | null): GcpQuota
 
 export function formatGcpCreateConfirmSummary(input: {
     role: GcpWorkerRole;
+    msaServerProfile?: GcpMsaServerProfile;
     machineType: string;
     model: GcpProvisioningModel;
     modelLabel: string;
@@ -445,7 +490,11 @@ export function formatGcpCreateConfirmSummary(input: {
     const placement = input.zone !== 'auto'
         ? `zone ${input.zone}`
         : input.regions.length > 0 ? `regions ${input.regions.join(', ')} (auto zone)` : 'zone auto (all verified US)';
+    const msaProfileLabel = input.role === 'msa_server'
+        ? formatGcpMsaProfileLabel(input.msaServerProfile ?? 'full')
+        : null;
     const parts = [
+        msaProfileLabel,
         `${input.modelLabel}${input.estRate != null ? `, est. $${input.estRate.toFixed(3)}/hr` : ''}`,
         input.termination,
         placement,

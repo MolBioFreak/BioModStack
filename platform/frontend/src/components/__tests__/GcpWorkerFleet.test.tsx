@@ -983,7 +983,7 @@ describe('GcpWorkerFleet', () => {
             expect(msaDialog.querySelector<HTMLSelectElement>('select[aria-label="GCP machine type"]')!.value).toBe('g4-standard-48');
             expect(msaDialog.querySelector<HTMLSelectElement>('select[aria-label="GCP provisioning model"]')!.value).toBe('FLEX_START');
             expect(msaDialog.querySelector<HTMLInputElement>('input[aria-label="Flex-start max run duration (seconds)"]')!.value).toBe('28800');
-            expect(msaDialog.querySelector<HTMLSelectElement>('select[aria-label="GCP Local NVMe SSDs"]')!.value).toBe('2');
+            expect(msaDialog.querySelector<HTMLSelectElement>('select[aria-label="GCP Local NVMe SSDs"]')!.value).toBe('4');
             expect(msaDialog.querySelector<HTMLInputElement>('input[aria-label="GCP boot disk size (GB)"]')!.value).toBe('200');
             expect(msaDialog.textContent).toContain('Neurosnap remains the active BMS MSA provider');
 
@@ -991,16 +991,28 @@ describe('GcpWorkerFleet', () => {
             await act(async () => {
                 setSelectValue(msaDialog.querySelector<HTMLSelectElement>('select[aria-label="GCP machine type"]')!, 'g2-standard-8');
             });
-            expect(msaDialog.querySelector('[aria-label="MSA Server guidance"]')?.textContent).toContain('24 GB VRAM; mmseqs gpuserver requires ~44 GB VRAM');
+            expect(msaDialog.querySelector('[aria-label="MSA Server guidance"]')?.textContent).toContain('24 GB VRAM; Full MSA (UniRef30 + EnvDB) uses ~44.2 GB VRAM');
             expect(msaDialog.querySelector('[aria-label="MSA Server guidance"]')?.textContent).toContain('< 750 GiB');
             expect(container.querySelector('[role="alert"]')).toBeNull();
 
-            // Re-click MSA Server to restore recommended g4-standard-48 + 2 NVMe SSDs and submit.
+            // Toggle Fast MSA (half-card g4-standard-24, 2 NVMe, no EnvDB) then back to Full MSA (default g4-standard-48, 4 NVMe, +EnvDB).
+            const fastMsaBtn = [...msaDialog.querySelectorAll('button')].find((b) => b.textContent?.includes('Fast MSA (no EnvDB)'))!;
+            const fullMsaBtn = [...msaDialog.querySelectorAll('button')].find((b) => b.textContent?.includes('Full MSA (default)'))!;
+            expect(fastMsaBtn).toBeTruthy();
+            expect(fullMsaBtn).toBeTruthy();
+            await act(async () => { fastMsaBtn.click(); });
+            expect(fastMsaBtn.getAttribute('aria-pressed')).toBe('true');
+            expect(msaDialog.querySelector<HTMLSelectElement>('select[aria-label="GCP machine type"]')?.value).toBe('g4-standard-24');
+            expect(msaDialog.querySelector<HTMLSelectElement>('select[aria-label="GCP Local NVMe SSDs"]')!.value).toBe('2');
+
+            // Re-click MSA Server / Full MSA to restore default g4-standard-48 + 4 NVMe SSDs and submit.
             await act(async () => { msaBtn.click(); });
+            expect(fullMsaBtn.getAttribute('aria-pressed')).toBe('true');
             await act(async () => {
                 [...msaDialog.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Review & create VM')!.click();
             });
-            expect(msaDialog.querySelector('[aria-label="Confirm GCP VM creation"]')?.textContent).toContain('2 × 375 GiB NVMe');
+            expect(msaDialog.querySelector('[aria-label="Confirm GCP VM creation"]')?.textContent).toContain('Full MSA (+EnvDB)');
+            expect(msaDialog.querySelector('[aria-label="Confirm GCP VM creation"]')?.textContent).toContain('4 × 375 GiB NVMe');
             await act(async () => {
                 [...msaDialog.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Confirm create')!.click();
                 await flush(40);
@@ -1011,7 +1023,8 @@ describe('GcpWorkerFleet', () => {
                 termination_action: 'DELETE',
                 zone: 'auto',
                 role: 'msa_server',
-                local_ssd_count: 2,
+                msa_server_profile: 'full',
+                local_ssd_count: 4,
                 boot_disk_gb: 200,
                 max_run_duration_seconds: 28800,
                 request_valid_for_seconds: 0,
@@ -1157,6 +1170,8 @@ describe('GcpWorkerFleet', () => {
                     ...gcpTarget().capabilities,
                     zone: 'us-south1-a',
                     worker_role: 'msa_server',
+                    msa_server_profile: 'fast',
+                    msa_use_env: false,
                     local_ssd_count: 4,
                 },
             }),

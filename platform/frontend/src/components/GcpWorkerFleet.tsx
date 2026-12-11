@@ -7,7 +7,7 @@ import {
     inferExecutionTargetProvider, isValidGcpMachinePreset, isValidGcpProviderConfig, readGcpTargetSummary,
     refreshGcpExecutionTargets, startGcpInstance, stopGcpInstance, type GcpCreateInstanceRequest, type GcpWorkerRole,
 } from '../lib/api';
-import { formatGcpWorkflowPackLabel, LOCAL_SSD_GIB_PER_DISK, summarizeGcpQuotaTiles } from '../lib/api/gcpAdvisor';
+import { formatGcpMsaProfileLabel, formatGcpWorkflowPackLabel, LOCAL_SSD_GIB_PER_DISK, summarizeGcpQuotaTiles } from '../lib/api/gcpAdvisor';
 import { ExecutionTargetPartitionEditor, formatPartitionSummary, readPartitionPolicy } from './ExecutionTargetPartitionEditor';
 import { GcpCreateVmModal } from './GcpCreateVmModal';
 import { GcpQuotaTiles } from './GcpQuotaTiles';
@@ -307,6 +307,11 @@ export function GcpWorkerFleet({ executionTargetsQuery, compact = false }: { exe
                                                     <span className={`rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${isMsaServer ? 'border-violet-500/40 bg-violet-500/15 text-violet-200' : 'border-sky-500/35 bg-sky-500/10 text-sky-200'}`}>
                                                         {isMsaServer ? 'MSA Server' : 'Compute Worker'}
                                                     </span>
+                                                    {isMsaServer && meta.msaServerProfile && (
+                                                        <span className="rounded-full border border-fuchsia-500/40 bg-fuchsia-500/15 px-1.5 py-0.5 text-[10px] font-medium text-fuchsia-200">
+                                                            {formatGcpMsaProfileLabel(meta.msaServerProfile)}
+                                                        </span>
+                                                    )}
                                                     {meta.gcpStatus && <span className={`rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${gceBadgeCls(meta.gcpStatus)}`}>{meta.gcpStatus}</span>}
                                                     {meta.modelLabel && <span className="rounded-full border border-[var(--border-primary)] bg-[var(--bg-primary)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">{meta.modelLabel}</span>}
                                                     {meta.localSsdCount != null && meta.localSsdCount > 0 && (

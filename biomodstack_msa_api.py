@@ -1223,12 +1223,28 @@ class MSAClient:
                         or item.get("query_id") != meta.get("query_id")):
                     raise MSAAPIError("native cache artifact hash mismatch")
             elif kind == "local_import_v1":
-                ticket = state.get("tickets", {}).get("unpaired")
-                if (role != "unpaired" or len(sequences) != 1
-                        or item.get("role") != "unpaired" or item.get("name") != "chain-0-unpaired.a3m"
-                        or item.get("sha256") != artifact_sha_map.get((0, "unpaired"))
-                        or not isinstance(ticket, dict)
-                        or ticket.get("source_kind") != "local_import_v1"):
+                ticket = state.get("tickets", {}).get(role)
+                if (role == "unpaired" and len(sequences) == 1
+                        and item.get("role") == "unpaired" and item.get("name") == "chain-0-unpaired.a3m"
+                        and item.get("sha256") == artifact_sha_map.get((0, "unpaired"))
+                        and isinstance(ticket, dict)
+                        and ticket.get("source_kind") == "local_import_v1"):
+                    pass
+                elif (role == "paired" and len(sequences) >= 2
+                        and item.get("role") == "paired"
+                        and isinstance(item.get("chains"), list)
+                        and len(item["chains"]) == len(sequences)
+                        and all(
+                            isinstance(ch, dict)
+                            and ch.get("chain_index") == idx
+                            and ch.get("name") == f"chain-{idx}-paired.a3m"
+                            and ch.get("sha256") == artifact_sha_map.get((idx, "paired"))
+                            for idx, ch in enumerate(item["chains"])
+                        )
+                        and isinstance(ticket, dict)
+                        and ticket.get("source_kind") == "local_import_v1"):
+                    pass
+                else:
                     raise MSAAPIError("native cache artifact hash mismatch")
             else:
                 raise MSAAPIError("native cache artifact hash mismatch")
@@ -2233,6 +2249,125 @@ def import_local_a3m_entries(
             }
             _immutable_nosync(entry_dir / "manifest.json", _json(manifest))
             client._replay(entry_dir, identity, digest)
+            imported += 1
+        except MSAAPIError as exc:
+            errors.append(f"{source_name}: {exc}")
+
+    return {"imported": imported, "already_cached": already_cached, "errors": errors}
+
+
+def import_local_paired_a3m_entries(
+    *,
+    entries: list[dict],
+    provider: str = "colabfold_api",
+    settings: dict | None = None,
+    cache_root: Path,
+    endpoint: str | None = None,
+) -> dict:
+    """Validate and import local paired multi-chain A3M outputs into canonical cache."""
+    if provider != "colabfold_api":
+        raise MSAAPIError("paired local A3M import is only supported for colabfold_api")
+    if not isinstance(entries, list):
+        raise MSAAPIError("entries must be a list")
+    settings_dict = dict(settings or {})
+    settings_dict["pairing_mode"] = "paired"
+    validate_settings(provider, settings_dict)
+    service_url = resolve_service_url(provider, endpoint)
+    root = _directory(cache_root, create=True)
+    client = MSAClient()
+
+    imported = 0
+    already_cached = 0
+    errors: list[str] = []
+
+    for index, raw_entry in enumerate(entries):
+        if not isinstance(raw_entry, dict):
+            errors.append(f"entry[{index}]: must be an object")
+            continue
+        raw_source = raw_entry.get("source_name")
+        source_name = (
+            re.sub(r"[^A-Za-z0-9._:/-]", "_", str(raw_source).strip())[:128]
+            if isinstance(raw_source, str) and raw_source.strip()
+            else f"paired-entry-{index}"
+        )
+        try:
+            raw_a3ms = raw_entry.get("a3m_texts")
+            if not isinstance(raw_a3ms, list) or len(raw_a3ms) < 2:
+                raise MSAAPIError("a3m_texts must be a list of >= 2 chain A3M strings")
+            cleaned_a3ms: list[bytes] = []
+            for raw_a3m in raw_a3ms:
+                a3m_bytes = _clean_local_a3m_text(raw_a3m)
+                if len(a3m_bytes) > MAX_BYTES:
+                    raise MSAAPIError("paired chain A3M exceeds size limit")
+                cleaned_a3ms.append(a3m_bytes)
+            raw_seqs = raw_entry.get("sequences")
+            if isinstance(raw_seqs, list) and len(raw_seqs) == len(cleaned_a3ms):
+                sequences = ["".join(str(s).split()).upper() for s in raw_seqs]
+            else:
+                sequences = [_extract_first_a3m_sequence(b) for b in cleaned_a3ms]
+            if len(set(sequences)) < 2:
+                raise MSAAPIError("paired MSA import requires >= 2 distinct chain sequences")
+            eff_settings = effective_settings(provider, settings_dict, sequences)
+            if eff_settings.get("pairing_mode") != "paired":
+                raise MSAAPIError("effective pairing_mode must be paired")
+            row_counts = [validate_a3m(b, s) for b, s in zip(cleaned_a3ms, sequences)]
+            if len(set(row_counts)) != 1:
+                raise MSAAPIError(f"paired chain row count mismatch: {row_counts}")
+            identity, digest = client._identity(sequences, provider, eff_settings, endpoint=service_url)
+            entry_dir = _directory(root / provider / digest, create=True)
+            if (entry_dir / "manifest.json").exists():
+                client._replay(entry_dir, identity, digest)
+                already_cached += 1
+                continue
+            now = _now()
+            artifacts = []
+            chain_records = []
+            for ci, a3m_bytes in enumerate(cleaned_a3ms):
+                fname = f"chain-{ci}-paired.a3m"
+                _immutable_nosync(entry_dir / fname, a3m_bytes)
+                h = _hash(a3m_bytes)
+                artifacts.append({"chain_index": ci, "role": "paired", "name": fname, "sha256": h})
+                chain_records.append({"chain_index": ci, "name": fname, "sha256": h})
+            remote_id = f"local-import-paired-{digest[:16]}"
+            state = {
+                "identity": identity,
+                "request_digest": digest,
+                "tickets": {
+                    "paired": {
+                        "phase": "complete",
+                        "remote_id": remote_id,
+                        "imported_at": now,
+                        "source_kind": "local_import_v1",
+                        "source_name": source_name,
+                    }
+                },
+            }
+            _atomic_nosync(entry_dir / "state.json", _json(state))
+            native_record = {
+                "kind": "local_import_v1",
+                "role": "paired",
+                "chains": chain_records,
+                "source_name": source_name,
+            }
+            provenance = {
+                "adapter_revision": REVISION,
+                "service": service_url,
+                "provider": provider,
+                "effective_settings": eff_settings,
+                "settings_digest": _hash(_json(eff_settings)),
+                "query_digest": _hash(_json(sequences)),
+                "database_version": None,
+                "tickets": state["tickets"],
+                "retrieved_at": now,
+                "native_artifacts": [native_record],
+            }
+            manifest = {
+                "identity": identity,
+                "request_digest": digest,
+                "artifacts": artifacts,
+                "provenance": provenance,
+            }
+            _atomic_nosync(entry_dir / "manifest.json", _json(manifest))
             imported += 1
         except MSAAPIError as exc:
             errors.append(f"{source_name}: {exc}")

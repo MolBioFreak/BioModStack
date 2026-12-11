@@ -2,11 +2,11 @@ import { useEffect, useState } from 'react';
 import {
     formatGcpProvisioningModelLabel, isGcpModelAvailableForFamily, validateGcpCreateInput,
     type GcpCreateInstanceRequest, type GcpMachinePreset, type GcpProviderConfigStatus, type GcpProvisioningModel,
-    type GcpTerminationAction, type GcpWorkerRole, type GcpWorkflowPackId,
+    type GcpMsaServerProfile, type GcpTerminationAction, type GcpWorkerRole, type GcpWorkflowPackId,
 } from '../lib/api';
 import {
     estimateGcpDiskCost, estimateLocalSsdHourlyUsd, formatGcpCreateConfirmSummary, formatGcpRegionOptionLabel,
-    formatProvisioningTradeoff, GCP_WORKFLOW_PACK_OPTIONS, GCP_WORKLOAD_RECOMMENDATIONS, groupGcpZonesByRegion,
+    formatProvisioningTradeoff, GCP_MSA_SERVER_PROFILES, GCP_WORKFLOW_PACK_OPTIONS, GCP_WORKLOAD_RECOMMENDATIONS, groupGcpZonesByRegion,
     LOCAL_SSD_GIB_PER_DISK, maxLocalSsdsForMachine, readGcpRegionQuota, recommendBootDiskGb, resolveCandidateZones,
     resolveRecommendedModel, resolveRegionScopeSelection, sortAndFilterGcpPresets, zoneToGcpRegion,
     type GcpRegionScope, type GcpWorkloadRecommendation,
@@ -14,14 +14,14 @@ import {
 import { GcpQuotaTiles } from './GcpQuotaTiles';
 
 type CreateFormState = {
-    role: GcpWorkerRole; workflowPacks: GcpWorkflowPackId[]; localSsdCount: number;
+    role: GcpWorkerRole; msaServerProfile: GcpMsaServerProfile; workflowPacks: GcpWorkflowPackId[]; localSsdCount: number;
     machineOption: string; customMachine: string; model: GcpProvisioningModel; termination: GcpTerminationAction;
     regionScope: GcpRegionScope; singleRegion: string; multiRegions: string[]; zone: string;
     diskGb: string; maxRun: string; reqValid: string; name: string; error: string | null; confirmOpen: boolean;
 };
 
 const INITIAL_FORM: CreateFormState = {
-    role: 'compute_worker', workflowPacks: [], localSsdCount: 0,
+    role: 'compute_worker', msaServerProfile: 'full', workflowPacks: [], localSsdCount: 0,
     machineOption: 'g4-standard-48', customMachine: '', model: 'SPOT', termination: 'DELETE',
     regionScope: 'all_us', singleRegion: '', multiRegions: [], zone: 'auto',
     diskGb: '200', maxRun: '14400', reqValid: '0', name: '', error: null, confirmOpen: false,
@@ -39,13 +39,15 @@ const inferFamily = (mt: string, preset?: GcpMachinePreset) => preset?.family ||
 
 function buildInitialForm(initialRole: GcpWorkerRole, quotas: GcpProviderConfigStatus['quotas'] | null): CreateFormState {
     if (initialRole === 'msa_server') {
+        const spec = GCP_MSA_SERVER_PROFILES.full;
         return {
             ...INITIAL_FORM,
             role: 'msa_server',
-            machineOption: 'g4-standard-48',
+            msaServerProfile: 'full',
+            machineOption: spec.machineType,
             model: resolveRecommendedModel(quotas, 'g4', 'FLEX_START'),
             maxRun: '28800',
-            localSsdCount: 2,
+            localSsdCount: spec.localSsdCount,
             diskGb: String(recommendBootDiskGb('msa_server', [])),
         };
     }
@@ -101,24 +103,32 @@ export function GcpCreateVmModal({ open, initialRole = 'compute_worker', config,
     const regionQuota = readGcpRegionQuota(quotas, selectedFamily, form.model, inspectRegion);
     const diskOverQuota = selectedDiskType === 'hyperdisk-balanced' && regionQuota.hyperdiskGb != null && Number.isFinite(parsedDiskGb) && parsedDiskGb > regionQuota.hyperdiskGb;
     const ssdOverQuota = effectiveLocalSsdCount > 0 && regionQuota.localSsdGb != null && regionQuota.localSsdGb !== -1 && localSsdGib > regionQuota.localSsdGb;
-    const msaLowVram = form.role === 'msa_server' && selectedPreset != null && selectedPreset.gpu_vram_mb < 49152;
-    const msaLowSsd = form.role === 'msa_server' && effectiveLocalSsdCount < 2;
+    const activeMsaSpec = GCP_MSA_SERVER_PROFILES[form.msaServerProfile];
+    const msaLowVram = form.role === 'msa_server' && selectedPreset != null && selectedPreset.gpu_vram_mb < activeMsaSpec.minVramMb;
+    const msaLowSsd = form.role === 'msa_server' && effectiveLocalSsdCount < activeMsaSpec.minLocalSsds;
     const trimmedName = form.name.trim();
     const displayedPresets = sortAndFilterGcpPresets(presets, quotas, familyFilter, sortBy, form.model);
     const activeWorkload = GCP_WORKLOAD_RECOMMENDATIONS.find((w) => w.id === activeWorkloadId) ?? null;
 
+    const applyMsaProfile = (nextProfile: GcpMsaServerProfile) => {
+        const spec = GCP_MSA_SERVER_PROFILES[nextProfile];
+        const preset = presets.find((p) => p.machine_type === spec.machineType);
+        patchForm({
+            role: 'msa_server',
+            msaServerProfile: nextProfile,
+            workflowPacks: [],
+            machineOption: preset ? preset.machine_type : (presets.length === 0 ? spec.machineType : CUSTOM_MACHINE),
+            customMachine: preset || presets.length === 0 ? '' : spec.machineType,
+            model: resolveRecommendedModel(quotas, 'g4', form.role === 'msa_server' ? form.model : 'FLEX_START'),
+            maxRun: '28800',
+            localSsdCount: Math.min(spec.localSsdCount, maxLocalSsdsForMachine(spec.machineType, preset)),
+            diskGb: String(recommendBootDiskGb('msa_server', [])),
+        });
+    };
     const switchRole = (nextRole: GcpWorkerRole) => {
         setActiveWorkloadId(null);
         if (nextRole === 'msa_server') {
-            const g4Preset = presets.find((p) => p.machine_type === 'g4-standard-48');
-            patchForm({
-                role: 'msa_server', workflowPacks: [],
-                machineOption: g4Preset ? g4Preset.machine_type : (presets.length === 0 ? 'g4-standard-48' : CUSTOM_MACHINE),
-                customMachine: g4Preset || presets.length === 0 ? '' : 'g4-standard-48',
-                model: resolveRecommendedModel(quotas, 'g4', 'FLEX_START'),
-                maxRun: '28800', localSsdCount: Math.min(2, maxLocalSsdsForMachine('g4-standard-48', g4Preset)),
-                diskGb: String(recommendBootDiskGb('msa_server', [])),
-            });
+            applyMsaProfile('full');
             return;
         }
         patchForm({ role: 'compute_worker', localSsdCount: 0, diskGb: String(recommendBootDiskGb('compute_worker', form.workflowPacks)) });
@@ -168,6 +178,7 @@ export function GcpCreateVmModal({ open, initialRole = 'compute_worker', config,
         return validateGcpCreateInput({
             machineType: effectiveMachineType, family: selectedFamily, model: form.model, modelAvail: selectedModelAvail,
             termination: form.termination, zone: effectiveZone, regions: payloadRegions, role: form.role,
+            msaServerProfile: form.role === 'msa_server' ? form.msaServerProfile : undefined,
             workflowPacks: form.role === 'compute_worker' ? form.workflowPacks : [],
             localSsdCount: effectiveLocalSsdCount, maxLocalSsds,
             diskGb: form.diskGb, maxRun: form.maxRun, reqValid: form.reqValid, name: form.name,
@@ -175,7 +186,8 @@ export function GcpCreateVmModal({ open, initialRole = 'compute_worker', config,
     };
     const handleClose = () => { if (!isPending) { setForm(INITIAL_FORM); setActiveWorkloadId(null); onClose(); } };
     const confirmSummary = formatGcpCreateConfirmSummary({
-        role: form.role, machineType: effectiveMachineType, model: form.model,
+        role: form.role, msaServerProfile: form.role === 'msa_server' ? form.msaServerProfile : undefined,
+        machineType: effectiveMachineType, model: form.model,
         modelLabel: formatGcpProvisioningModelLabel(form.model) ?? form.model,
         estRate: selectedEstRate, termination: form.termination, zone: effectiveZone, regions: payloadRegions,
         diskGb: form.diskGb, diskType: selectedDiskType, localSsdCount: effectiveLocalSsdCount,
@@ -251,10 +263,41 @@ export function GcpCreateVmModal({ open, initialRole = 'compute_worker', config,
                                 </div>
                             </div>
                         ) : (
-                            <div aria-label="MSA Server guidance" className="space-y-1 border-t border-[var(--border-primary)]/70 pt-2 text-[11px] text-[var(--text-secondary)]">
-                                <p>Configured for <span className="font-mono text-[var(--text-primary)]">mmseqs gpuserver</span>: <span className="font-semibold">g4-standard-48</span> (96 GB VRAM), Flex-start (8h window), 200 GB boot disk, and 2–4 × 375 GiB NVMe Local SSDs (750–1,500 GiB scratch for &gt;500 GB unpacked GPU DBs without exceeding the 500 GB regional Hyperdisk quota).</p>
-                                {msaLowVram && <p className="text-amber-200">Warning: Selected GPU has {Math.round((selectedPreset?.gpu_vram_mb ?? 0) / 1024)} GB VRAM; mmseqs gpuserver requires ~44 GB VRAM (48 GB+ GPU required).</p>}
-                                {msaLowSsd && <p className="text-amber-200">Warning: {localSsdGib} GiB Local NVMe scratch selected (&lt; 750 GiB); unpacked MMseqs2 GPU databases exceed 500 GB — select 2–4 × 375 GiB Local SSDs.</p>}
+                            <div aria-label="MSA Server guidance" className="space-y-2 border-t border-[var(--border-primary)]/70 pt-2 text-[11px] text-[var(--text-secondary)]">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="font-medium text-[var(--text-primary)]">MSA search profile</span>
+                                    <div role="group" aria-label="MSA server search profile" className="flex flex-wrap gap-1.5">
+                                        {(['full', 'fast'] as const).map((profileId) => {
+                                            const spec = GCP_MSA_SERVER_PROFILES[profileId];
+                                            const active = form.msaServerProfile === profileId;
+                                            return (
+                                                <button
+                                                    key={profileId}
+                                                    type="button"
+                                                    disabled={isPending}
+                                                    aria-pressed={active}
+                                                    onClick={() => applyMsaProfile(profileId)}
+                                                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${active ? 'border-violet-500/50 bg-violet-500/15 text-violet-200' : PILL_OFF}`}
+                                                >
+                                                    {spec.label} <span className="font-normal opacity-80">· {profileId === 'full' ? '96 GB + EnvDB' : '48 GB half-card, no EnvDB'}</span>
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                                <p>
+                                    Configured for <span className="font-mono text-[var(--text-primary)]">mmseqs gpuserver</span> ({activeMsaSpec.shortLabel}): {activeMsaSpec.summary}.
+                                </p>
+                                {msaLowVram && (
+                                    <p className="text-amber-200">
+                                        Warning: Selected GPU has {Math.round((selectedPreset?.gpu_vram_mb ?? 0) / 1024)} GB VRAM; {form.msaServerProfile === 'full' ? 'Full MSA (UniRef30 + EnvDB) uses ~44.2 GB VRAM and needs g4-standard-48 (96 GB) for safe workspace headroom.' : 'Fast MSA (UniRef30 only) needs at least 16 GB+ VRAM (g4-standard-24 recommended).'}
+                                    </p>
+                                )}
+                                {msaLowSsd && (
+                                    <p className="text-amber-200">
+                                        Warning: {localSsdGib} GiB Local NVMe scratch selected ({form.msaServerProfile === 'full' ? '< 750 GiB; Full MSA unpacked DBs exceed 500 GB — select 2–4 × 375 GiB Local SSDs.' : '< 375 GiB; Fast MSA unpacked UniRef30 needs at least 1–2 × 375 GiB Local SSDs.'})
+                                    </p>
+                                )}
                                 <p className="text-[var(--text-muted)]">Note: Neurosnap remains the active BMS MSA provider until you register this self-hosted MSA server endpoint.</p>
                             </div>
                         )}
