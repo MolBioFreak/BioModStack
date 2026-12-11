@@ -723,6 +723,18 @@ def run_cf_bioemu2_conformational_mapping(
             prop_x0_count = len(list((propagation_cfg or {}).get("x0_sources") or []))
             total_cf_runs = prop_x0_count * len(ordered_seeds)
         effective_use_serve = total_cf_runs > 1
+        if not effective_use_serve and total_cf_runs >= 1:
+            try:
+                from cf_serve_batch import has_compatible_resident_server
+
+                effective_use_serve = has_compatible_resident_server(
+                    family="bioemu2",
+                    weights_bundle_id=weights_model_dir.name,
+                    no_fp8=False,
+                    gpu_count=1,
+                )
+            except ImportError:
+                pass
     else:
         effective_use_serve = bool(use_serve)
 
@@ -947,6 +959,9 @@ def run_cf_bioemu2_conformational_mapping(
                     prefetch=serve_prefetch,
                     fail_fast=True,
                     gpus=1,
+                    resident_family="bioemu2",
+                    resident_bundle_id=weights_model_dir.name,
+                    resident_no_fp8=False,
                 )
             else:
                 for target in ordered_targets:
@@ -1289,6 +1304,9 @@ def run_cf_bioemu2_conformational_mapping(
                     prefetch=serve_prefetch,
                     fail_fast=True,
                     gpus=1,
+                    resident_family="bioemu2",
+                    resident_bundle_id=weights_model_dir.name,
+                    resident_no_fp8=False,
                 )
             else:
                 for x0 in x0_sources:

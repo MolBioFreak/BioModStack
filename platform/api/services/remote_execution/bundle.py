@@ -20,7 +20,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Literal
+from typing import Any, Iterable, Literal, Mapping
 from component_runtime import NativeInvocation, SelectedExecutionPlan, SourceIdentity
 
 from paths import get_code_root, get_container_dir, get_data_root, get_weights_root, get_inputs_dir, get_results_dir
@@ -2470,6 +2470,28 @@ def _adapt_remote_target_resources(
     return resources, plan_dict, translated_command
 
 
+def _augment_resident_serve_resource_config(config_text: str) -> str:
+    extra_vars = (
+        "BMS_RESIDENT_SERVE_ENABLED,"
+        "BMS_RESIDENT_SERVE_DIR,"
+        "BMS_RESIDENT_SERVE_CONTAINER_DIR,"
+        "BMS_RESIDENT_SERVE_FAMILY,"
+        "BMS_RESIDENT_SERVE_BUNDLE,"
+        "BMS_RESIDENT_SERVE_NO_FP8,"
+        "BMS_RESIDENT_SERVE_POOL_KEY"
+    )
+    marker = "apptainer.envWhitelist = '"
+    idx = config_text.find(marker)
+    if idx != -1:
+        end = config_text.find("'", idx + len(marker))
+        if end != -1:
+            current = config_text[idx + len(marker):end]
+            if "BMS_RESIDENT_SERVE_DIR" not in current:
+                updated = f"{current},{extra_vars}" if current else extra_vars
+                return config_text[: idx + len(marker)] + updated + config_text[end:]
+    return config_text
+
+
 def prepare_remote_bundle(
     *,
     job: Any,
@@ -2479,6 +2501,7 @@ def prepare_remote_bundle(
     environment: dict[str, str] | None = None,
     attempt_id: str | None = None,
     cached_work_attempt_id: str | None = None,
+    resident_serve_info: Mapping[str, Any] | None = None,
 ) -> PreparedRemoteBundle:
     if not isinstance(native_invocation, NativeInvocation):
         raise RemoteBundleError("Remote bundling requires a NativeInvocation")
@@ -2953,13 +2976,56 @@ def prepare_remote_bundle(
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
     from scripts.lib.component_adapter import native_resource_config
+
+    resolved_resident_info: dict[str, Any] | None = None
+    if isinstance(resident_serve_info, Mapping) and len(assigned_gpu_indices) == 1:
+        cf_alias = f"{remote_runtime}/containers/colabfold_cuda.sif"
+        cf_image = next((img for img in images.values() if cf_alias in img.aliases), None)
+        explicit_digest = str(resident_serve_info.get("container_digest") or "").strip()
+        cf_digest = explicit_digest or (cf_image.sha256 if cf_image is not None else "")
+        if cf_digest:
+            from scripts.lib.cf_resident_pool import ResidentServerSpec
+            try:
+                res_spec = ResidentServerSpec(
+                    family=str(resident_serve_info["family"]),
+                    weights_bundle_id=str(resident_serve_info["weights_bundle_id"]),
+                    container_digest=cf_digest,
+                    gpu_id=str(resident_serve_info.get("gpu_id", assigned_gpu_indices[0])),
+                    slot_index=int(resident_serve_info.get("slot_index", 0)),
+                    no_fp8=bool(resident_serve_info.get("no_fp8", False)),
+                )
+                pool_root_str = str(resident_serve_info.get("pool_root") or f"{remote_root}/resident-serve").rstrip("/")
+                res_key = str(resident_serve_info.get("pool_key") or res_spec.pool_key())
+                spool_dir_str = str(resident_serve_info.get("spool_dir") or f"{pool_root_str}/{res_key}/spool")
+                container_spool_str = str(resident_serve_info.get("container_spool_dir") or spool_dir_str)
+                resolved_resident_info = {
+                    "pool_root": pool_root_str,
+                    "pool_key": res_key,
+                    "spool_dir": spool_dir_str,
+                    "container_spool_dir": container_spool_str,
+                    "spec": res_spec.to_dict(),
+                    "container_digest": cf_digest,
+                }
+            except (KeyError, ValueError):
+                resolved_resident_info = None
+
     resource_file = staging_root / 'component-resources.config'
     resource_destination = f'{remote_attempt}/bundle/inputs/{resource_file.name}'
     resource_lock = f'{remote_attempt}/compute.lock'
-    resource_file.write_text(native_resource_config(plan_dict,
-        resources, resource_lock, repo_root, container_runtime={
+    resource_config_text = native_resource_config(
+        plan_dict,
+        resources,
+        resource_lock,
+        repo_root,
+        container_runtime={
             'backend': (binding or {}).get('environment', {}).get('BMS_CONTAINER_BACKEND', 'apptainer'),
-            'executable': (binding or {}).get('environment', {}).get('BMS_CONTAINER_EXECUTABLE', 'apptainer')}))
+            'executable': (binding or {}).get('environment', {}).get('BMS_CONTAINER_EXECUTABLE', 'apptainer'),
+        },
+        bind_paths=((resolved_resident_info["pool_root"],) if resolved_resident_info is not None else ()),
+    )
+    if resolved_resident_info is not None:
+        resource_config_text = _augment_resident_serve_resource_config(resource_config_text)
+    resource_file.write_text(resource_config_text)
     input_records.append(_record_file(resource_file, f'inputs/{resource_file.name}', 'input'))
     input_transfers.append(TransferPlan(resource_file, resource_destination))
     if is_nextflow_command:
@@ -3011,6 +3077,23 @@ def prepare_remote_bundle(
         **({"BMS_OPENDDE_GPU_IDS": opendde_gpu_csv} if opendde_gpu_csv else {}),
         **({"NCCL_ASYNC_ERROR_HANDLING": "1", "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1"} if len(assigned_gpu_indices) > 1 else {}),
     }
+
+    if resolved_resident_info is not None:
+        res_spec_dict = resolved_resident_info["spec"]
+        resident_env = {
+            "BMS_RESIDENT_SERVE_ENABLED": "1",
+            "BMS_RESIDENT_SERVE_DIR": resolved_resident_info["spool_dir"],
+            "BMS_RESIDENT_SERVE_CONTAINER_DIR": resolved_resident_info["container_spool_dir"],
+            "BMS_RESIDENT_SERVE_POOL_ROOT": resolved_resident_info["pool_root"],
+            "BMS_RESIDENT_SERVE_FAMILY": str(res_spec_dict["family"]),
+            "BMS_RESIDENT_SERVE_BUNDLE": str(res_spec_dict["weights_bundle_id"]),
+            "BMS_RESIDENT_SERVE_NO_FP8": "1" if res_spec_dict.get("no_fp8") else "0",
+            "BMS_RESIDENT_SERVE_POOL_KEY": resolved_resident_info["pool_key"],
+        }
+        for rk, rv in resident_env.items():
+            effective_environment[rk] = rv
+            effective_environment[f"APPTAINERENV_{rk}"] = rv
+            effective_environment[f"SINGULARITYENV_{rk}"] = rv
 
     if binding:
         effective_environment.update(binding["environment"])

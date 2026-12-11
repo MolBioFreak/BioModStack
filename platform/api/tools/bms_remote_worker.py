@@ -1027,8 +1027,27 @@ def _supervise_owned(attempt_dir: Path) -> int:
             "BMS_REMOTE_OUTPUT_ROOT": str(publication_envelope["output_directory"]),
         })
         trusted_environment = envelope.get("environment") or {}
-        for key in ("BMS_COMPONENT_CONTEXT", "APPTAINERENV_BMS_COMPONENT_CONTEXT",
-                    "BMS_PORTABLE_INPUT_BINDINGS", "APPTAINERENV_BMS_PORTABLE_INPUT_BINDINGS"):
+        resident_env_keys = (
+            "BMS_RESIDENT_SERVE_ENABLED",
+            "BMS_RESIDENT_SERVE_DIR",
+            "BMS_RESIDENT_SERVE_CONTAINER_DIR",
+            "BMS_RESIDENT_SERVE_POOL_ROOT",
+            "BMS_RESIDENT_SERVE_FAMILY",
+            "BMS_RESIDENT_SERVE_BUNDLE",
+            "BMS_RESIDENT_SERVE_NO_FP8",
+            "BMS_RESIDENT_SERVE_POOL_KEY",
+            "BMS_RESIDENT_SERVE_IDLE_TTL_SECONDS",
+        )
+        forwarded_keys = (
+            "BMS_COMPONENT_CONTEXT",
+            "APPTAINERENV_BMS_COMPONENT_CONTEXT",
+            "BMS_PORTABLE_INPUT_BINDINGS",
+            "APPTAINERENV_BMS_PORTABLE_INPUT_BINDINGS",
+            *resident_env_keys,
+            *(f"APPTAINERENV_{k}" for k in resident_env_keys),
+            *(f"SINGULARITYENV_{k}" for k in resident_env_keys),
+        )
+        for key in forwarded_keys:
             if key in trusted_environment:
                 environment[key] = trusted_environment[key]
             else:
@@ -1769,6 +1788,307 @@ def prune_attempt(
             }
 
 
+def _resolve_resident_pool_root(pool_root: str | Path | None, remote_root: str | Path | None = None) -> Path:
+    if pool_root:
+        return Path(pool_root).expanduser().resolve()
+    base = remote_root or os.environ.get("BMS_REMOTE_ROOT")
+    if base:
+        return (Path(base).expanduser().resolve() / "resident-serve").resolve()
+    raise RuntimeError("Either --pool-root or --remote-root is required for resident-serve commands")
+
+
+def _load_resident_pool_module(source_root: str | Path | None = None):
+    import importlib.util
+
+    candidates: list[Path] = []
+    if source_root:
+        candidates.append(Path(source_root).expanduser().resolve() / "scripts" / "lib" / "cf_resident_pool.py")
+    env_home = os.environ.get("BMS_HOME")
+    if env_home:
+        candidates.append(Path(env_home).expanduser().resolve() / "scripts" / "lib" / "cf_resident_pool.py")
+    here = Path(__file__).resolve()
+    # Repo checkout: platform/api/tools/bms_remote_worker.py -> parents[3]
+    if len(here.parents) >= 4:
+        candidates.append(here.parents[3] / "scripts" / "lib" / "cf_resident_pool.py")
+    # Critical runtime layout: <release>/runner/bms_remote_worker.py -> <release>/lib/scripts/lib
+    if len(here.parents) >= 2:
+        candidates.append(here.parent.parent / "lib" / "scripts" / "lib" / "cf_resident_pool.py")
+
+    for cand in candidates:
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("_bms_cf_resident_pool", str(cand))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    return None
+
+
+def _fallback_list_resident_servers(pool_root: Path) -> list[dict[str, Any]]:
+    if not pool_root.is_dir():
+        return []
+    now = time.time()
+    rows: list[dict[str, Any]] = []
+    for child in sorted(pool_root.iterdir()):
+        if not child.is_dir():
+            continue
+        sp = child / "state.json"
+        if not sp.is_file():
+            continue
+        try:
+            state = load_json(sp)
+        except Exception:
+            continue
+        pid = state.get("pid")
+        ticks = state.get("start_ticks")
+        spool_dir = Path(str(state.get("spool_dir") or (child / "spool")))
+        alive = (
+            state.get("status") == "ready"
+            and spool_dir.is_dir()
+            and not (spool_dir / ".evicting").exists()
+            and process_matches(pid, ticks)
+        )
+        last_act = float(state.get("last_activity_epoch") or 0.0)
+        lease_exp = float(state.get("lease_expires_at") or 0.0)
+        idle_ttl = float(state.get("idle_ttl_seconds") or 45.0)
+        eff_exp = max(lease_exp, last_act + idle_ttl) if last_act > 0 else lease_exp
+        rec = dict(state)
+        rec["alive"] = alive
+        rec["idle_seconds"] = max(0.0, now - last_act) if last_act > 0 else 0.0
+        rec["lease_remaining_seconds"] = max(0.0, eff_exp - now)
+        rows.append(rec)
+    return rows
+
+
+def _fallback_evict_one_server(
+    pool_root: Path,
+    pool_key: str,
+    *,
+    timeout_seconds: float = 10.0,
+    reason: str = "evicted",
+) -> dict[str, Any]:
+    server_dir = pool_root / pool_key
+    if not server_dir.is_dir():
+        return {"evicted": False, "pool_key": pool_key, "was_alive": False, "graceful": True, "reason": "not_found"}
+    with (server_dir / "server.lock").open("a+b") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        sp = server_dir / "state.json"
+        state = load_json(sp) if sp.is_file() else {}
+        spool_dir = Path(str(state.get("spool_dir") or (server_dir / "spool")))
+        pid = state.get("pid")
+        pgid = state.get("pgid") or pid
+        ticks = state.get("start_ticks")
+        was_alive = process_matches(pid, ticks)
+        graceful = True
+        if spool_dir.is_dir():
+            with suppress(OSError):
+                _write_atomic_bytes(spool_dir / ".evicting", f"{reason}\n".encode("utf-8"))
+        if was_alive:
+            with suppress(OSError):
+                _write_atomic_bytes(spool_dir / "quit.job", b"quit\n")
+            deadline = time.monotonic() + min(max(0.25, float(timeout_seconds)), 5.0)
+            while time.monotonic() < deadline and process_matches(pid, ticks):
+                time.sleep(0.02)
+            if process_matches(pid, ticks):
+                graceful = False
+                for sig, wait_s in ((signal.SIGTERM, max(0.5, float(timeout_seconds) / 2.0)), (signal.SIGKILL, 2.0)):
+                    if isinstance(pgid, int) and pgid > 0:
+                        with suppress(OSError):
+                            os.killpg(pgid, sig)
+                    sig_deadline = time.monotonic() + wait_s
+                    while time.monotonic() < sig_deadline and process_matches(pid, ticks):
+                        time.sleep(0.02)
+                    if not process_matches(pid, ticks):
+                        break
+        wd_pid = state.get("watchdog_pid")
+        wd_ticks = state.get("watchdog_start_ticks")
+        if isinstance(wd_pid, int) and wd_pid > 0 and process_matches(wd_pid, wd_ticks):
+            with suppress(OSError):
+                os.kill(wd_pid, signal.SIGTERM)
+        for name in ("quit.tmp", "quit.job", "quit.done", "quit.log", ".evicting", ".last_activity"):
+            with suppress(OSError):
+                (spool_dir / name).unlink(missing_ok=True)
+        shutil.rmtree(spool_dir / "jobs", ignore_errors=True)
+        with suppress(OSError):
+            sp.unlink(missing_ok=True)
+        return {
+            "evicted": True,
+            "pool_key": pool_key,
+            "pid": pid,
+            "was_alive": was_alive,
+            "graceful": graceful,
+            "reason": reason,
+        }
+
+
+def resident_serve_status(
+    pool_root: Path,
+    *,
+    source_root: str | Path | None = None,
+    prune_dead: bool = False,
+) -> dict[str, Any]:
+    root = pool_root.expanduser().resolve()
+    mod = _load_resident_pool_module(source_root)
+    if mod is not None:
+        servers = mod.list_servers(root, prune_dead=prune_dead)
+    else:
+        servers = _fallback_list_resident_servers(root)
+        if prune_dead:
+            for row in list(servers):
+                if not row.get("alive"):
+                    _fallback_evict_one_server(root, str(row.get("pool_key") or ""), timeout_seconds=2.0, reason="prune_dead")
+            servers = _fallback_list_resident_servers(root)
+    return {"pool_root": str(root), "servers": servers}
+
+
+def resident_serve_ensure(
+    pool_root: Path,
+    *,
+    family: str,
+    weights_bundle_id: str,
+    container_digest: str,
+    gpu_id: str,
+    slot_index: int = 0,
+    no_fp8: bool = False,
+    container_image: str | None = None,
+    weights_root: str | None = None,
+    protenix_weights_root: str | None = None,
+    jit_cache_root: str | None = None,
+    container_backend: str | None = None,
+    container_executable: str | None = None,
+    runtime_image_store: str | None = None,
+    container_work_root: str | None = None,
+    udocker_bin: str | None = None,
+    idle_ttl_seconds: float = 45.0,
+    startup_timeout: float = 180.0,
+    source_root: str | Path | None = None,
+    server_cmd: list[str] | None = None,
+    start_watchdog: bool = True,
+) -> dict[str, Any]:
+    root = pool_root.expanduser().resolve()
+    mod = _load_resident_pool_module(source_root)
+    if mod is None:
+        raise RuntimeError("cf_resident_pool module unavailable on worker; pass --source-root")
+    spec = mod.ResidentServerSpec(
+        family=family,
+        weights_bundle_id=weights_bundle_id,
+        container_digest=container_digest,
+        gpu_id=gpu_id,
+        slot_index=slot_index,
+        no_fp8=no_fp8,
+    )
+    proc_env = os.environ.copy()
+    if runtime_image_store:
+        proc_env["BMS_RUNTIME_IMAGE_STORE"] = str(runtime_image_store)
+    if container_work_root:
+        proc_env["BMS_CONTAINER_WORK_ROOT"] = str(container_work_root)
+    if udocker_bin:
+        proc_env["BMS_UDOCKER"] = str(udocker_bin)
+    if weights_root:
+        proc_env.setdefault("BMS_SHARED_WEIGHTS_ROOT", str(Path(weights_root).parent))
+
+    if server_cmd is not None:
+        cmd_arg: Any = list(server_cmd)
+    else:
+        if not container_image or not weights_root:
+            raise RuntimeError("resident-serve-ensure requires --container-image and --weights-root (or --server-cmd-json)")
+        exe = container_executable
+        if not exe:
+            backend = (container_backend or os.environ.get("BMS_CONTAINER_BACKEND") or "").strip().lower()
+            if backend == "udocker":
+                here_bin = Path(__file__).resolve().parent.parent / "bin" / "bms-container"
+                exe = str(here_bin) if here_bin.is_file() else (shutil.which("bms-container") or "bms-container")
+            else:
+                exe = shutil.which("apptainer") or shutil.which("singularity") or "apptainer"
+
+        def _make_cmd(serve_dir: str) -> list[str]:
+            return mod.build_container_resident_server_cmd(
+                container_executable=str(exe),
+                container_image=container_image,
+                family=spec.family,
+                weights_bundle_id=spec.weights_bundle_id,
+                weights_root=weights_root,
+                pool_root=root,
+                serve_dir=serve_dir,
+                gpu_id=spec.gpu_id,
+                no_fp8=spec.no_fp8,
+                jit_cache_root=jit_cache_root,
+                protenix_weights_root=protenix_weights_root,
+            )
+
+        cmd_arg = _make_cmd
+
+    return mod.ensure_resident_server(
+        root,
+        spec,
+        cmd_arg,
+        env=proc_env,
+        startup_timeout=float(startup_timeout),
+        idle_ttl_seconds=float(idle_ttl_seconds),
+        evict_incompatible_on_gpu=True,
+        start_watchdog=bool(start_watchdog),
+    )
+
+
+def resident_serve_evict(
+    pool_root: Path,
+    *,
+    pool_key: str | None = None,
+    gpu_id: str | None = None,
+    keep_pool_key: str | None = None,
+    idle_only: bool = False,
+    idle_seconds: float | None = None,
+    evict_all_flag: bool = False,
+    reason: str = "evicted",
+    timeout_seconds: float = 10.0,
+    source_root: str | Path | None = None,
+) -> dict[str, Any]:
+    root = pool_root.expanduser().resolve()
+    mod = _load_resident_pool_module(source_root)
+    evicted: list[dict[str, Any]]
+    if mod is not None:
+        if pool_key:
+            evicted = [mod.evict_server(root, pool_key, timeout_seconds=timeout_seconds, reason=reason)]
+        elif idle_only:
+            evicted = mod.evict_idle(root, idle_seconds=idle_seconds, timeout_seconds=timeout_seconds, reason=reason)
+        elif keep_pool_key is not None:
+            evicted = mod.evict_incompatible(
+                root,
+                keep_pool_key,
+                gpu_id=gpu_id,
+                timeout_seconds=timeout_seconds,
+                reason=reason,
+            )
+        elif evict_all_flag or gpu_id is not None:
+            evicted = mod.evict_all(root, gpu_id=gpu_id, timeout_seconds=timeout_seconds, reason=reason)
+        else:
+            evicted = mod.evict_idle(root, idle_seconds=idle_seconds, timeout_seconds=timeout_seconds, reason=reason)
+    else:
+        evicted = []
+        if pool_key:
+            evicted.append(_fallback_evict_one_server(root, pool_key, timeout_seconds=timeout_seconds, reason=reason))
+        else:
+            for row in _fallback_list_resident_servers(root):
+                key = str(row.get("pool_key") or "")
+                row_gpu = str((row.get("spec") or {}).get("gpu_id") or "")
+                if gpu_id is not None and row_gpu != str(gpu_id):
+                    continue
+                if keep_pool_key is not None and key == keep_pool_key:
+                    continue
+                if idle_only:
+                    if row.get("alive"):
+                        expired = (
+                            float(row.get("idle_seconds") or 0.0) >= float(idle_seconds)
+                            if idle_seconds is not None
+                            else float(row.get("lease_remaining_seconds") or 0.0) <= 0.0
+                        )
+                        if not expired:
+                            continue
+                evicted.append(_fallback_evict_one_server(root, key, timeout_seconds=timeout_seconds, reason=reason))
+    return {"pool_root": str(root), "evicted": evicted}
+
+
 def parser() -> argparse.ArgumentParser:
     value = argparse.ArgumentParser()
     sub = value.add_subparsers(dest="command", required=True)
@@ -1813,6 +2133,49 @@ def parser() -> argparse.ArgumentParser:
     prune_command.add_argument("--attempt-dir", required=True)
     prune_command.add_argument("--attempt-id", required=True)
     prune_command.add_argument("--expected-manifest-sha256", required=True)
+
+    rs_status = sub.add_parser("resident-serve-status")
+    rs_status.add_argument("--pool-root")
+    rs_status.add_argument("--remote-root")
+    rs_status.add_argument("--source-root")
+    rs_status.add_argument("--prune-dead", action="store_true", default=False)
+
+    rs_ensure = sub.add_parser("resident-serve-ensure")
+    rs_ensure.add_argument("--pool-root")
+    rs_ensure.add_argument("--remote-root")
+    rs_ensure.add_argument("--source-root")
+    rs_ensure.add_argument("--family", required=True)
+    rs_ensure.add_argument("--weights-bundle-id", required=True)
+    rs_ensure.add_argument("--container-digest", required=True)
+    rs_ensure.add_argument("--gpu-id", required=True)
+    rs_ensure.add_argument("--slot-index", type=int, default=0)
+    rs_ensure.add_argument("--no-fp8", action="store_true", default=False)
+    rs_ensure.add_argument("--container-image")
+    rs_ensure.add_argument("--weights-root")
+    rs_ensure.add_argument("--protenix-weights-root")
+    rs_ensure.add_argument("--jit-cache-root")
+    rs_ensure.add_argument("--container-backend")
+    rs_ensure.add_argument("--container-executable")
+    rs_ensure.add_argument("--runtime-image-store")
+    rs_ensure.add_argument("--container-work-root")
+    rs_ensure.add_argument("--udocker-bin")
+    rs_ensure.add_argument("--idle-ttl-seconds", type=float, default=45.0)
+    rs_ensure.add_argument("--startup-timeout", type=float, default=180.0)
+    rs_ensure.add_argument("--server-cmd-json")
+    rs_ensure.add_argument("--no-watchdog", action="store_true", default=False)
+
+    rs_evict = sub.add_parser("resident-serve-evict")
+    rs_evict.add_argument("--pool-root")
+    rs_evict.add_argument("--remote-root")
+    rs_evict.add_argument("--source-root")
+    rs_evict.add_argument("--pool-key")
+    rs_evict.add_argument("--gpu-id")
+    rs_evict.add_argument("--keep-pool-key")
+    rs_evict.add_argument("--idle-only", action="store_true", default=False)
+    rs_evict.add_argument("--idle-seconds", type=float, default=None)
+    rs_evict.add_argument("--all", dest="evict_all", action="store_true", default=False)
+    rs_evict.add_argument("--reason", default="evicted")
+    rs_evict.add_argument("--timeout-seconds", type=float, default=10.0)
     return value
 
 
@@ -1823,6 +2186,55 @@ def main() -> int:
             Path(args.attempt_dir),
             attempt_id=args.attempt_id,
             expected_manifest_sha256=args.expected_manifest_sha256,
+        )
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        return 0
+    if args.command == "resident-serve-status":
+        root = _resolve_resident_pool_root(args.pool_root, args.remote_root)
+        result = resident_serve_status(root, source_root=args.source_root, prune_dead=bool(args.prune_dead))
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        return 0
+    if args.command == "resident-serve-ensure":
+        root = _resolve_resident_pool_root(args.pool_root, args.remote_root)
+        server_cmd = json.loads(args.server_cmd_json) if args.server_cmd_json else None
+        result = resident_serve_ensure(
+            root,
+            family=args.family,
+            weights_bundle_id=args.weights_bundle_id,
+            container_digest=args.container_digest,
+            gpu_id=args.gpu_id,
+            slot_index=int(args.slot_index),
+            no_fp8=bool(args.no_fp8),
+            container_image=args.container_image,
+            weights_root=args.weights_root,
+            protenix_weights_root=args.protenix_weights_root,
+            jit_cache_root=args.jit_cache_root,
+            container_backend=args.container_backend,
+            container_executable=args.container_executable,
+            runtime_image_store=args.runtime_image_store,
+            container_work_root=args.container_work_root,
+            udocker_bin=args.udocker_bin,
+            idle_ttl_seconds=float(args.idle_ttl_seconds),
+            startup_timeout=float(args.startup_timeout),
+            source_root=args.source_root,
+            server_cmd=server_cmd,
+            start_watchdog=not bool(args.no_watchdog),
+        )
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        return 0
+    if args.command == "resident-serve-evict":
+        root = _resolve_resident_pool_root(args.pool_root, args.remote_root)
+        result = resident_serve_evict(
+            root,
+            pool_key=args.pool_key,
+            gpu_id=args.gpu_id,
+            keep_pool_key=args.keep_pool_key,
+            idle_only=bool(args.idle_only),
+            idle_seconds=args.idle_seconds,
+            evict_all_flag=bool(args.evict_all),
+            reason=str(args.reason),
+            timeout_seconds=float(args.timeout_seconds),
+            source_root=args.source_root,
         )
         print(json.dumps(result, sort_keys=True, separators=(",", ":")))
         return 0

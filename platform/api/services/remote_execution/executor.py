@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import shutil
 import time
@@ -60,6 +61,469 @@ MAX_RESULT_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_RESULT_ARTIFACTS = 100_000
 DEFAULT_MAX_RESULT_BYTES = 1024 * 1024 * 1024 * 1024
 RESULT_DISK_RESERVE_BYTES = 10 * 1024 * 1024 * 1024
+
+_logger = logging.getLogger(__name__)
+# Controller-side registry of live remote resident `cf-* --serve` daemons keyed by
+# `(str(target_id), str(gpu_id))`. Keeps idle/unrelated targets at zero SSH overhead
+# while worker-side detached watchdogs guarantee self-eviction even across restarts.
+_ACTIVE_REMOTE_RESIDENT_POOLS: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def get_tracked_remote_resident_pools() -> dict[tuple[str, str], dict[str, Any]]:
+    return {k: dict(v) for k, v in _ACTIVE_REMOTE_RESIDENT_POOLS.items()}
+
+
+def clear_tracked_remote_resident_pools() -> None:
+    _ACTIVE_REMOTE_RESIDENT_POOLS.clear()
+
+
+def _resident_worker_argv(
+    connection: RemoteConnection,
+    command: str,
+    *extra: str,
+) -> list[str]:
+    return [
+        connection.runtime_binding["paths"]["python"] if connection.runtime_binding else "python3",
+        "-B",
+        _worker_path(connection),
+        command,
+        *extra,
+    ]
+
+
+def _parse_json_last_line(stdout: str) -> dict[str, Any]:
+    lines = [ln for ln in (stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return {}
+    parsed = json.loads(lines[-1])
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _import_cf_resident_pool():
+    import sys
+    from paths import get_code_root
+    lib_dir = str((get_code_root() / "scripts" / "lib").resolve())
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import cf_resident_pool  # type: ignore[import-not-found]
+    return cf_resident_pool
+
+
+async def query_remote_resident_servers(
+    connection: RemoteConnection,
+    target: Any,
+    *,
+    source_root: str | None = None,
+    prune_dead: bool = False,
+) -> list[dict[str, Any]]:
+    args = ["--remote-root", connection.remote_root]
+    if source_root:
+        args.extend(["--source-root", source_root])
+    if prune_dead:
+        args.append("--prune-dead")
+    try:
+        response = await run_remote(
+            connection,
+            _resident_worker_argv(connection, "resident-serve-status", *args),
+            timeout=30,
+        )
+        payload = _parse_json_last_line(response.stdout)
+        servers = payload.get("servers")
+        return list(servers) if isinstance(servers, list) else []
+    except Exception as exc:
+        _logger.debug("[RESIDENT-SERVE] Status probe failed on %s: %s", getattr(target, "id", "?"), exc)
+        return []
+
+
+async def ensure_remote_resident_server(
+    connection: RemoteConnection,
+    target: Any,
+    *,
+    spec_dict: dict[str, Any],
+    container_image: str,
+    weights_root: str,
+    jit_cache_root: str | None = None,
+    protenix_weights_root: str | None = None,
+    source_root: str | None = None,
+    idle_ttl_seconds: float | None = None,
+    startup_timeout: float = 180.0,
+) -> dict[str, Any] | None:
+    """Best-effort ensure a resident `cf-* --serve` daemon on `target`; returns None on failure."""
+    pool_mod = _import_cf_resident_pool()
+    if not pool_mod.is_resident_serve_enabled():
+        return None
+    eff_ttl = pool_mod.default_idle_ttl_seconds() if idle_ttl_seconds is None else float(idle_ttl_seconds)
+    gpu_id = str(spec_dict["gpu_id"])
+    binding_env = (connection.runtime_binding or {}).get("environment") or {}
+    binding_paths = (connection.runtime_binding or {}).get("paths") or {}
+
+    args = [
+        "--remote-root", connection.remote_root,
+        "--family", str(spec_dict["family"]),
+        "--weights-bundle-id", str(spec_dict["weights_bundle_id"]),
+        "--container-digest", str(spec_dict["container_digest"]),
+        "--gpu-id", gpu_id,
+        "--slot-index", str(int(spec_dict.get("slot_index", 0))),
+        "--container-image", str(container_image),
+        "--weights-root", str(weights_root),
+        "--idle-ttl-seconds", f"{eff_ttl:.1f}",
+        "--startup-timeout", f"{float(startup_timeout):.1f}",
+    ]
+    if spec_dict.get("no_fp8"):
+        args.append("--no-fp8")
+    if jit_cache_root:
+        args.extend(["--jit-cache-root", str(jit_cache_root)])
+    if protenix_weights_root:
+        args.extend(["--protenix-weights-root", str(protenix_weights_root)])
+    if source_root:
+        args.extend(["--source-root", str(source_root)])
+    backend = str(binding_env.get("BMS_CONTAINER_BACKEND") or "").strip()
+    if backend:
+        args.extend(["--container-backend", backend])
+    container_exe = str(binding_env.get("BMS_CONTAINER_EXECUTABLE") or binding_paths.get("container") or "").strip()
+    if container_exe:
+        args.extend(["--container-executable", container_exe])
+    if backend == "udocker":
+        args.extend(["--runtime-image-store", f"{connection.remote_root}/cache/runtime-images"])
+        args.extend(["--container-work-root", f"{connection.remote_root}/resident-serve/container-work"])
+        udocker_bin = str(binding_env.get("BMS_UDOCKER") or "").strip()
+        if udocker_bin:
+            args.extend(["--udocker-bin", udocker_bin])
+
+    try:
+        response = await run_remote(
+            connection,
+            _resident_worker_argv(connection, "resident-serve-ensure", *args),
+            timeout=max(60, int(startup_timeout) + 30),
+        )
+        state = _parse_json_last_line(response.stdout)
+        if not state or not state.get("pool_key"):
+            return None
+        tid = str(getattr(target, "id", ""))
+        _ACTIVE_REMOTE_RESIDENT_POOLS[(tid, gpu_id)] = {
+            "target_id": tid,
+            "gpu_id": gpu_id,
+            "pool_key": str(state["pool_key"]),
+            "spec": dict(state.get("spec") or spec_dict),
+            "family": str(spec_dict["family"]),
+            "weights_bundle_id": str(spec_dict["weights_bundle_id"]),
+            "no_fp8": bool(spec_dict.get("no_fp8", False)),
+            "container_digest": str(spec_dict["container_digest"]),
+            "spool_dir": str(state.get("spool_dir") or ""),
+            "pool_root": str(state.get("pool_root") or f"{connection.remote_root}/resident-serve"),
+            "last_activity_epoch": float(state.get("last_activity_epoch") or time.time()),
+            "lease_expires_at": float(state.get("lease_expires_at") or (time.time() + eff_ttl)),
+            "idle_ttl_seconds": eff_ttl,
+            "alive": True,
+        }
+        return state
+    except Exception as exc:
+        _logger.warning(
+            "[RESIDENT-SERVE] Failed to ensure resident %s on target %s GPU %s (falling back cleanly): %s",
+            spec_dict.get("family"),
+            getattr(target, "id", "?"),
+            gpu_id,
+            exc,
+        )
+        return None
+
+
+async def evict_remote_resident_servers(
+    connection: RemoteConnection,
+    target: Any,
+    *,
+    gpu_id: str | None = None,
+    pool_key: str | None = None,
+    keep_pool_key: str | None = None,
+    idle_only: bool = False,
+    idle_seconds: float | None = None,
+    evict_all: bool = False,
+    reason: str = "evicted",
+    source_root: str | None = None,
+) -> list[dict[str, Any]]:
+    """Best-effort evict resident `cf-* --serve` server(s) on a remote target."""
+    args = ["--remote-root", connection.remote_root, "--reason", str(reason)]
+    if pool_key:
+        args.extend(["--pool-key", str(pool_key)])
+    if gpu_id is not None:
+        args.extend(["--gpu-id", str(gpu_id)])
+    if keep_pool_key is not None:
+        args.extend(["--keep-pool-key", str(keep_pool_key)])
+    if idle_only:
+        args.append("--idle-only")
+        if idle_seconds is not None:
+            args.extend(["--idle-seconds", f"{float(idle_seconds):.1f}"])
+    if evict_all:
+        args.append("--all")
+    if source_root:
+        args.extend(["--source-root", str(source_root)])
+
+    evicted: list[dict[str, Any]] = []
+    try:
+        response = await run_remote(
+            connection,
+            _resident_worker_argv(connection, "resident-serve-evict", *args),
+            timeout=45,
+        )
+        payload = _parse_json_last_line(response.stdout)
+        raw = payload.get("evicted")
+        if isinstance(raw, list):
+            evicted = list(raw)
+    except Exception as exc:
+        _logger.warning(
+            "[RESIDENT-SERVE] Eviction warning on target %s (%s): %s",
+            getattr(target, "id", "?"),
+            reason,
+            exc,
+        )
+
+    tid = str(getattr(target, "id", ""))
+    evicted_keys = {str(item.get("pool_key") or "") for item in evicted if item.get("evicted")}
+    for k, rec in list(_ACTIVE_REMOTE_RESIDENT_POOLS.items()):
+        rec_tid, rec_gpu = k
+        if rec_tid != tid:
+            continue
+        if pool_key and rec.get("pool_key") == pool_key:
+            _ACTIVE_REMOTE_RESIDENT_POOLS.pop(k, None)
+        elif rec.get("pool_key") in evicted_keys:
+            _ACTIVE_REMOTE_RESIDENT_POOLS.pop(k, None)
+        elif evict_all and (gpu_id is None or rec_gpu == str(gpu_id)):
+            _ACTIVE_REMOTE_RESIDENT_POOLS.pop(k, None)
+        elif gpu_id is not None and rec_gpu == str(gpu_id) and not idle_only:
+            if keep_pool_key is None or rec.get("pool_key") != keep_pool_key:
+                _ACTIVE_REMOTE_RESIDENT_POOLS.pop(k, None)
+    return evicted
+
+
+async def evict_target_resident_servers(
+    target: Any,
+    *,
+    gpu_id: str | None = None,
+    reason: str = "target_deactivated",
+) -> list[dict[str, Any]]:
+    """Evict resident servers on a remote target (e.g. target deactivation or shutdown)."""
+    try:
+        connection = RemoteConnection.from_target(target)
+    except Exception:
+        tid = str(getattr(target, "id", ""))
+        for k in list(_ACTIVE_REMOTE_RESIDENT_POOLS):
+            if k[0] == tid and (gpu_id is None or k[1] == str(gpu_id)):
+                _ACTIVE_REMOTE_RESIDENT_POOLS.pop(k, None)
+        return []
+    return await evict_remote_resident_servers(
+        connection,
+        target,
+        gpu_id=gpu_id,
+        evict_all=(gpu_id is None),
+        reason=reason,
+    )
+
+
+async def sweep_remote_resident_pools(
+    session: AsyncSession,
+    *,
+    queued_jobs: list[Any] | None = None,
+    now_epoch: float | None = None,
+) -> int:
+    """Queue-aware periodic sweep of tracked remote resident pools (zero SSH when none tracked)."""
+    if not _ACTIVE_REMOTE_RESIDENT_POOLS:
+        return 0
+    pool_mod = _import_cf_resident_pool()
+    now = time.time() if now_epoch is None else float(now_epoch)
+
+    if queued_jobs is None:
+        queued_jobs = [
+            dict(r)
+            for r in (
+                await session.execute(
+                    select(
+                        Job.id,
+                        Job.model_id,
+                        Job.mode,
+                        Job.params,
+                        Job.execution_target_id,
+                        Job.queue_status,
+                        Job.status,
+                        Job.paused,
+                        Job.assigned_gpu,
+                        Job.assigned_gpus,
+                    ).where(Job.queue_status == "queued", Job.paused.is_(False))
+                )
+            ).mappings().all()
+        ]
+
+    evicted_count = 0
+    tracked_snapshot = list(_ACTIVE_REMOTE_RESIDENT_POOLS.items())
+    target_ids = sorted({tid for (tid, _gpu), _rec in tracked_snapshot})
+    targets_by_id: dict[str, Any] = {}
+    for tid in target_ids:
+        row = await session.get(ExecutionTarget, tid)
+        if row is not None:
+            targets_by_id[tid] = row
+
+    active_rows = (
+        await session.execute(
+            select(
+                Job.id,
+                Job.execution_target_id,
+                Job.assigned_gpu,
+                Job.assigned_gpus,
+            ).where(
+                Job.execution_target_id.in_(target_ids),
+                Job.queue_status.in_(("running", "preparing", "cancelling", "canceling")),
+            )
+        )
+    ).mappings().all()
+    active_by_target_gpu: dict[tuple[str, str], list[Any]] = {}
+    for rj in active_rows:
+        rtid = str(rj["execution_target_id"] or "")
+        rgpus = list(rj["assigned_gpus"]) if isinstance(rj["assigned_gpus"], (list, tuple)) and rj["assigned_gpus"] else (
+            [rj["assigned_gpu"]] if rj["assigned_gpu"] is not None else []
+        )
+        for g in rgpus:
+            active_by_target_gpu.setdefault((rtid, str(g)), []).append(dict(rj))
+
+    # Close any open read transaction before SSH eviction work.
+    await session.commit()
+
+    for (tid, gpu_id), rec in tracked_snapshot:
+        target_obj = targets_by_id.get(tid)
+        if target_obj is None:
+            _ACTIVE_REMOTE_RESIDENT_POOLS.pop((tid, gpu_id), None)
+            continue
+        if not bool(getattr(target_obj, "active", False)) or str(getattr(target_obj, "state", "")) != "ready":
+            res = await evict_target_resident_servers(target_obj, gpu_id=gpu_id, reason="target_deactivated")
+            evicted_count += sum(1 for r in res if r.get("evicted"))
+            _ACTIVE_REMOTE_RESIDENT_POOLS.pop((tid, gpu_id), None)
+            continue
+
+        plan = pool_mod.plan_resident_pool_action(
+            target_id=tid,
+            gpu_id=gpu_id,
+            incoming_job=None,
+            queued_jobs=queued_jobs,
+            active_servers=[rec],
+            active_jobs_on_gpu=active_by_target_gpu.get((tid, gpu_id), ()),
+            idle_ttl_seconds=float(rec.get("idle_ttl_seconds") or pool_mod.default_idle_ttl_seconds()),
+            now_epoch=now,
+        )
+        if plan["action"] == "evict" and plan["evict_pool_keys"]:
+            try:
+                conn = RemoteConnection.from_target(target_obj)
+            except Exception:
+                _ACTIVE_REMOTE_RESIDENT_POOLS.pop((tid, gpu_id), None)
+                continue
+            for key in plan["evict_pool_keys"]:
+                res = await evict_remote_resident_servers(
+                    conn,
+                    target_obj,
+                    pool_key=key,
+                    gpu_id=gpu_id,
+                    reason=str(plan.get("evict_reason") or "idle_expired"),
+                )
+                evicted_count += sum(1 for r in res if r.get("evicted"))
+    return evicted_count
+
+
+async def _plan_remote_job_resident_request(
+    session: AsyncSession,
+    job: Job,
+    target: ExecutionTarget,
+    connection: RemoteConnection,
+) -> dict[str, Any] | None:
+    """Evict incompatible tracked servers on assigned GPUs and decide resident-serve request."""
+    pool_mod = _import_cf_resident_pool()
+    tid = str(target.id)
+    raw_gpus = getattr(job, "assigned_gpus", None)
+    if isinstance(raw_gpus, (list, tuple)) and raw_gpus:
+        assigned_gpu_ids = [str(g) for g in raw_gpus]
+    elif getattr(job, "assigned_gpu", None) is not None:
+        assigned_gpu_ids = [str(job.assigned_gpu)]
+    else:
+        assigned_gpu_ids = []
+
+    job_spec = (
+        pool_mod.extract_job_resident_model_spec(job, gpu_id=assigned_gpu_ids[0])
+        if len(assigned_gpu_ids) == 1
+        else None
+    )
+
+    # 1. Immediately evict any tracked incompatible resident server on this job's GPU(s)
+    # BEFORE resource admission or launch so 100% of VRAM is free for the incoming model.
+    for gid in assigned_gpu_ids:
+        tracked = _ACTIVE_REMOTE_RESIDENT_POOLS.get((tid, gid))
+        if tracked is None:
+            continue
+        compatible = (
+            job_spec is not None
+            and pool_mod.is_resident_serve_enabled()
+            and tracked.get("family") == job_spec.family
+            and tracked.get("weights_bundle_id") == job_spec.weights_bundle_id
+            and bool(tracked.get("no_fp8", False)) == bool(job_spec.no_fp8)
+        )
+        if not compatible:
+            await session.commit()
+            await evict_remote_resident_servers(
+                connection,
+                target,
+                gpu_id=gid,
+                reason="different_model_needs_gpu" if job_spec is None else "model_switch",
+            )
+
+    if not pool_mod.is_resident_serve_enabled() or job_spec is None or len(assigned_gpu_ids) != 1:
+        return None
+
+    gid = assigned_gpu_ids[0]
+    tracked = _ACTIVE_REMOTE_RESIDENT_POOLS.get((tid, gid))
+    if (
+        tracked is not None
+        and tracked.get("family") == job_spec.family
+        and tracked.get("weights_bundle_id") == job_spec.weights_bundle_id
+        and bool(tracked.get("no_fp8", False)) == bool(job_spec.no_fp8)
+    ):
+        return {
+            "pool_root": f"{connection.remote_root}/resident-serve",
+            "family": job_spec.family,
+            "weights_bundle_id": job_spec.weights_bundle_id,
+            "no_fp8": job_spec.no_fp8,
+            "gpu_id": gid,
+            "slot_index": 0,
+        }
+
+    queued_jobs = [
+        dict(r)
+        for r in (
+            await session.execute(
+                select(
+                    Job.id,
+                    Job.model_id,
+                    Job.mode,
+                    Job.params,
+                    Job.execution_target_id,
+                    Job.queue_status,
+                    Job.status,
+                    Job.paused,
+                    Job.assigned_gpu,
+                    Job.assigned_gpus,
+                ).where(Job.queue_status == "queued", Job.paused.is_(False))
+            )
+        ).mappings().all()
+    ]
+    if pool_mod.should_retain_resident_model(
+        tid,
+        job_spec,
+        queued_jobs,
+        exclude_job_id=str(job.id),
+    ):
+        return {
+            "pool_root": f"{connection.remote_root}/resident-serve",
+            "family": job_spec.family,
+            "weights_bundle_id": job_spec.weights_bundle_id,
+            "no_fp8": job_spec.no_fp8,
+            "gpu_id": gid,
+            "slot_index": 0,
+        }
+    return None
 
 
 class RemoteExecutionError(RuntimeError):
@@ -245,6 +709,10 @@ async def _stage_bundle(
         jit_cache_dir,
         f"{jit_cache_dir}/nv_compute_cache",
     ]
+    envelope_obj = getattr(bundle, "envelope", None)
+    resident_pool_root = (getattr(envelope_obj, "environment", None) or {}).get("BMS_RESIDENT_SERVE_POOL_ROOT")
+    if resident_pool_root:
+        mkdir_dirs.append(str(resident_pool_root))
     seen_dirs = set(mkdir_dirs)
     for transfer in bundle.input_transfers:
         destination = PurePosixPath(transfer.remote_destination)
@@ -729,14 +1197,23 @@ async def _launch_remote_job_owned(
 
         await _verify_launch_runner(session, job, connection, target)
         cached_work_attempt_id = await _cached_ont_work_attempt(session, job)
+        resident_serve_request = await _plan_remote_job_resident_request(session, job, target, connection)
 
         async def _prepare_bundle_shielded(attempt_id: str) -> PreparedRemoteBundle:
             nonlocal bundle
+            prep_kwargs: dict[str, Any] = {
+                "job": job,
+                "target": target,
+                "command": command,
+                "native_invocation": native_invocation,
+                "environment": environment,
+                "attempt_id": attempt_id,
+                "cached_work_attempt_id": cached_work_attempt_id,
+            }
+            if resident_serve_request is not None:
+                prep_kwargs["resident_serve_info"] = resident_serve_request
             preparation = asyncio.create_task(asyncio.to_thread(
-                prepare_remote_bundle, job=job, target=target, command=command,
-                native_invocation=native_invocation,
-                environment=environment, attempt_id=attempt_id,
-                cached_work_attempt_id=cached_work_attempt_id,
+                prepare_remote_bundle, **prep_kwargs,
             ))
             try:
                 return await asyncio.shield(preparation)
@@ -957,6 +1434,50 @@ async def _launch_remote_job_owned(
                 raise RemoteExecutionError("Remote start claim was superseded")
             await session.commit()
         start_requested = True
+        # Best-effort ensure/sync the target-level resident `--serve` daemon right
+        # after staging (SIF & weights guaranteed materialized) and before `run`.
+        bundle_env = bundle.envelope.environment or {}
+        res_pool_key = bundle_env.get("BMS_RESIDENT_SERVE_POOL_KEY")
+        if res_pool_key:
+            cf_img_path = bundle_env.get("BMS_SELECTED_IMAGE_COLABFOLD_CUDA_SIF")
+            cf_weights_path = bundle_env.get("BMS_COLABFOLD_CUDA_WEIGHTS_DIR")
+            cf_digest = next(
+                (img.sha256 for img in bundle.runtime_images if img.remote_destination == cf_img_path),
+                None,
+            )
+            if cf_img_path and cf_weights_path and cf_digest:
+                res_gpu = (
+                    str(resources["gpu_ids"][0])
+                    if isinstance(resources.get("gpu_ids"), list) and resources["gpu_ids"]
+                    else str(job.assigned_gpu if job.assigned_gpu is not None else "0")
+                )
+                await ensure_remote_resident_server(
+                    connection,
+                    target,
+                    spec_dict={
+                        "family": bundle_env.get("BMS_RESIDENT_SERVE_FAMILY", "protenix2"),
+                        "weights_bundle_id": bundle_env.get("BMS_RESIDENT_SERVE_BUNDLE", ""),
+                        "container_digest": cf_digest,
+                        "gpu_id": res_gpu,
+                        "slot_index": 0,
+                        "no_fp8": bundle_env.get("BMS_RESIDENT_SERVE_NO_FP8") == "1",
+                    },
+                    container_image=cf_img_path,
+                    weights_root=cf_weights_path,
+                    jit_cache_root=bundle_env.get("BMS_JIT_CACHE_ROOT"),
+                    source_root=bundle.remote_source_dir,
+                )
+        else:
+            # If a prestaged or non-resident bundle is about to run on a GPU that still
+            # holds a tracked resident server, evict it first so VRAM is 100% free.
+            for gid_val in (resources.get("gpu_ids") or []):
+                if (str(target.id), str(gid_val)) in _ACTIVE_REMOTE_RESIDENT_POOLS:
+                    await evict_remote_resident_servers(
+                        connection,
+                        target,
+                        gpu_id=str(gid_val),
+                        reason="non_resident_bundle_launch",
+                    )
         try:
             response = await run_remote(connection, _worker_argv(connection, "run", bundle.remote_attempt_dir), timeout=60)
             status = _parse_status(response.stdout)

@@ -1682,13 +1682,26 @@ def run_ef2_single_item(
         subprocess.run(feat_cmd, check=True)
 
         effective_no_serve = bool(no_serve) or _env_truthy("BMS_CF_ESMFOLD2_NO_SERVE")
-        use_resident_serve = (
-            (not effective_no_serve)
-            and int(gpu_count) == 1
-            and len(prep["sample_specs"]) > 1
-        )
+        ef2_bundle_id = f"{fold_bundle.name}+{esmc_bundle.name}"
+        use_resident_serve = False
+        if not effective_no_serve and int(gpu_count) == 1 and len(prep["sample_specs"]) >= 1:
+            from lib.cf_serve_batch import (
+                PreparedServeJob,
+                ServeSubJob,
+                has_compatible_resident_server,
+                run_pipelined_batch,
+            )
+
+            use_resident_serve = len(prep["sample_specs"]) > 1 or has_compatible_resident_server(
+                family="ef2",
+                weights_bundle_id=ef2_bundle_id,
+                no_fp8=use_no_fp8,
+                gpu_count=1,
+            )
+
+        ran_via_serve = False
         if use_resident_serve:
-            from lib.cf_serve_batch import PreparedServeJob, ServeSubJob, run_pipelined_batch
+            from lib.cf_resident_pool import ResidentServerUnavailableError
 
             serve_dir = tmp_dir_path / "serve_single"
             serve_dir.mkdir(parents=True, exist_ok=True)
@@ -1719,19 +1732,32 @@ def run_ef2_single_item(
                         f"cf-ef2 --serve failed (exit {exit_code}) for {args.sequence_name}: {log_text[-1000:]}"
                     )
 
-            run_pipelined_batch(
-                server_cmd,
-                [prep],
-                _single_prep,
-                _single_fin,
-                serve_dir=serve_dir,
-                startup_timeout=180.0,
-                job_timeout=3600.0,
-                prefetch=0,
-                fail_fast=True,
-                gpus=1,
-            )
-        else:
+            try:
+                run_pipelined_batch(
+                    server_cmd,
+                    [prep],
+                    _single_prep,
+                    _single_fin,
+                    serve_dir=serve_dir,
+                    startup_timeout=180.0,
+                    job_timeout=3600.0,
+                    prefetch=0,
+                    fail_fast=True,
+                    gpus=1,
+                    resident_family="ef2",
+                    resident_bundle_id=ef2_bundle_id,
+                    resident_no_fp8=use_no_fp8,
+                    fallback_to_local_server=len(subjobs) > 1,
+                )
+                ran_via_serve = True
+            except ResidentServerUnavailableError as exc:
+                print(
+                    f"[cf-ef2] Resident --serve unavailable ({exc}); falling back cleanly to direct execution",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        if not ran_via_serve:
             # Stage 2: cf-ef2 across num_diffusion_samples with deterministic seed + k
             for spec in prep["sample_specs"]:
                 index = spec["index"]
@@ -1814,12 +1840,27 @@ def main(argv: list[str] | None = None) -> int:
         ccd = resolve_ccd_path(getattr(args, "ccd", "") or None)
 
         use_serve = False
-        if not no_serve and gpu_count == 1 and total_sample_runs > 1:
+        if not no_serve and gpu_count == 1 and total_sample_runs >= 1:
             from lib.cf_serve_batch import SCHEMA_MANIFEST, can_use_serve_batch, run_batch_manifest
 
-            use_serve = can_use_serve_batch(gpu_count=gpu_count, item_count=total_sample_runs, eligible=True)
+            first_req_args, _ = parse_and_validate_ef2_invocation(requests[0]["argv"], receipt_path=requests[0].get("receipt"))
+            f_fold, f_esmc, _ = resolve_ef2_bundles(
+                weights_dir,
+                model_variant=first_req_args.model_variant,
+                model_id_or_path=first_req_args.model_id_or_path,
+            )
+            use_serve = can_use_serve_batch(
+                gpu_count=gpu_count,
+                item_count=total_sample_runs,
+                eligible=True,
+                family="ef2",
+                weights_bundle_id=f"{f_fold.name}+{f_esmc.name}",
+                no_fp8=no_fp8 if no_fp8 else None,
+            )
 
         if use_serve:
+            from lib.cf_resident_pool import ResidentServerUnavailableError
+
             serve_manifest: dict[str, Any] = {
                 "schema_name": SCHEMA_MANIFEST,
                 "schema_version": 1,
@@ -1833,23 +1874,31 @@ def main(argv: list[str] | None = None) -> int:
                 "output_format": output_format,
                 "no_fp8": no_fp8,
                 "work_dir": str(work_dir.expanduser().resolve()) if work_dir is not None else None,
+                "fallback_to_local_server": total_sample_runs > 1,
             }
-            receipt = run_batch_manifest(serve_manifest)
-            print(
-                json.dumps(
-                    {
-                        "workflow": "esmfold2",
-                        "dialect": COLABFOLD_CUDA_EF2_DIALECT,
-                        "serve_mode": True,
-                        "entry_count": receipt["item_count"],
-                        "succeeded_count": receipt["succeeded_count"],
-                        "output_dir": str(args.output_dir) if args.output_dir else "",
-                    },
-                    sort_keys=True,
-                ),
-                flush=True,
-            )
-            return 0
+            try:
+                receipt = run_batch_manifest(serve_manifest)
+                print(
+                    json.dumps(
+                        {
+                            "workflow": "esmfold2",
+                            "dialect": COLABFOLD_CUDA_EF2_DIALECT,
+                            "serve_mode": True,
+                            "entry_count": receipt["item_count"],
+                            "succeeded_count": receipt["succeeded_count"],
+                            "output_dir": str(args.output_dir) if args.output_dir else "",
+                        },
+                        sort_keys=True,
+                    ),
+                    flush=True,
+                )
+                return 0
+            except ResidentServerUnavailableError as exc:
+                print(
+                    f"[cf-ef2] Resident --serve unavailable ({exc}); falling back cleanly to direct execution",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         item_summaries: list[dict[str, Any]] = []
         for idx, req in enumerate(requests):

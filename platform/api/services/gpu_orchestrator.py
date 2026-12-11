@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Dict, Tuple, Optional, Any
+from typing import List, Dict, Tuple, Optional, Any, Sequence
 from dataclasses import dataclass, replace
 
 # Will be imported when integrated with FastAPI
@@ -4718,6 +4718,174 @@ def build_queue_scheduler_diagnostics(
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# TARGET-LEVEL RESIDENT `cf-* --serve` POOL HOOKS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _load_cf_resident_pool():
+    import sys as _sys
+    from paths import get_code_root
+    lib_dir = str((get_code_root() / "scripts" / "lib").resolve())
+    if lib_dir not in _sys.path:
+        _sys.path.insert(0, lib_dir)
+    import cf_resident_pool  # type: ignore[import-not-found]
+    return cf_resident_pool
+
+
+def should_retain_resident_model(
+    target_id: Optional[str],
+    model_spec: Any,
+    queued_jobs: Sequence[Any],
+    *,
+    exclude_job_id: Optional[str] = None,
+) -> bool:
+    """Queue-aware retention predicate: True iff >=1 other queued job requests the same model."""
+    return _load_cf_resident_pool().should_retain_resident_model(
+        target_id,
+        model_spec,
+        queued_jobs,
+        exclude_job_id=exclude_job_id,
+    )
+
+
+def local_resident_pool_root() -> Tuple[Path, str]:
+    """Return `(host_pool_root, container_pool_root)` matching nextflow.config `/cache/jit` bind."""
+    explicit = str(os.environ.get("BMS_RESIDENT_SERVE_POOL_ROOT") or "").strip()
+    if explicit:
+        resolved = Path(explicit).expanduser().resolve()
+        return resolved, str(resolved)
+    jit_raw = str(os.environ.get("BMS_JIT_CACHE_ROOT") or "").strip()
+    if not jit_raw:
+        xdg = str(os.environ.get("XDG_CACHE_HOME") or "").strip()
+        bms_data = str(os.environ.get("BMS_DATA") or "").strip()
+        cache_root = xdg or (f"{bms_data}/cache" if bms_data else str(Path.home() / ".cache"))
+        jit_raw = f"{cache_root}/jit"
+    host_root = Path(jit_raw).expanduser().resolve() / "resident-serve"
+    return host_root, "/cache/jit/resident-serve"
+
+
+def _local_resident_autospawn_allowed() -> bool:
+    pool_mod = _load_cf_resident_pool()
+    if not pool_mod.is_resident_serve_enabled():
+        return False
+    # Never spawn real host containers during unrelated pytest unit tests unless
+    # the test explicitly opted in by configuring BMS_RESIDENT_SERVE_POOL_ROOT.
+    if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("BMS_RESIDENT_SERVE_POOL_ROOT"):
+        return False
+    return True
+
+
+def _local_cf_container_digest(sif_path: Path) -> str:
+    try:
+        st = sif_path.stat()
+        return f"local:{sif_path.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return f"local:{sif_path}"
+
+
+def _ensure_local_resident_server_sync(
+    job: Any,
+    gpu_id: int,
+    queued_jobs: Sequence[Any],
+    *,
+    pool_root: Optional[Path] = None,
+    container_pool_root: Optional[str] = None,
+    server_cmd_factory: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Best-effort local resident pool planner/launcher (never fails jobs)."""
+    pool_mod = _load_cf_resident_pool()
+    host_root, guest_root = (
+        (Path(pool_root).expanduser().resolve(), str(container_pool_root or Path(pool_root).expanduser().resolve()))
+        if pool_root is not None
+        else local_resident_pool_root()
+    )
+    active = pool_mod.list_servers(host_root, prune_dead=True) if host_root.is_dir() else []
+
+    container_digest = "colabfold_cuda"
+    sif_path: Optional[Path] = None
+    cf_weights_dir: Optional[Path] = None
+    protenix_weights_dir: Optional[Path] = None
+    if server_cmd_factory is None:
+        try:
+            from paths import get_container_dir, get_weights_root
+            from services.colabfold_cuda_policy import resolve_colabfold_cuda_container
+            sif_path = resolve_colabfold_cuda_container(get_container_dir())
+            weights_root = get_weights_root()
+            cf_weights_dir = weights_root / "colabfold_cuda"
+            protenix_weights_dir = weights_root / "protenix"
+            if sif_path is not None:
+                container_digest = _local_cf_container_digest(sif_path)
+        except Exception:
+            sif_path = None
+
+    plan = pool_mod.plan_resident_pool_action(
+        target_id="local",
+        gpu_id=gpu_id,
+        incoming_job=job,
+        queued_jobs=queued_jobs,
+        active_servers=active,
+        container_digest=container_digest,
+    )
+    for evict_key in plan.get("evict_pool_keys") or ():
+        try:
+            pool_mod.evict_server(host_root, evict_key, reason=str(plan.get("evict_reason") or "model_switch"))
+        except Exception as exc:
+            logger.warning("[RESIDENT-SERVE] Local eviction warning for %s: %s", evict_key, exc)
+
+    if not plan.get("use_resident") or plan.get("desired_spec") is None:
+        return None
+    if not _local_resident_autospawn_allowed() and server_cmd_factory is None:
+        return None
+
+    spec = plan["desired_spec"]
+    if server_cmd_factory is not None:
+        cmd_arg = server_cmd_factory
+        guest_spool = str(Path(guest_root) / spec.pool_key() / "spool")
+    else:
+        if sif_path is None or cf_weights_dir is None or not cf_weights_dir.is_dir():
+            return None
+        exe = shutil.which("apptainer") or shutil.which("singularity")
+        if not exe:
+            return None
+        guest_spool = f"{guest_root.rstrip('/')}/{spec.pool_key()}/spool"
+        jit_host = host_root.parent if guest_root.startswith("/cache/jit") else None
+
+        def _make_local_cmd(serve_dir: str) -> List[str]:
+            return pool_mod.build_container_resident_server_cmd(
+                container_executable=str(exe),
+                container_image=sif_path,
+                family=spec.family,
+                weights_bundle_id=spec.weights_bundle_id,
+                weights_root=cf_weights_dir,
+                pool_root=host_root,
+                container_pool_root=guest_root,
+                serve_dir=serve_dir,
+                gpu_id=spec.gpu_id,
+                no_fp8=spec.no_fp8,
+                jit_cache_root=jit_host,
+                protenix_weights_root=protenix_weights_dir,
+            )
+
+        cmd_arg = _make_local_cmd
+
+    try:
+        return pool_mod.ensure_resident_server(
+            host_root,
+            spec,
+            cmd_arg,
+            container_spool_dir=guest_spool,
+            evict_incompatible_on_gpu=True,
+        )
+    except Exception as exc:
+        logger.warning(
+            "[RESIDENT-SERVE] Local ensure skipped for %s on GPU %s (falling back cleanly): %s",
+            spec.family,
+            gpu_id,
+            exc,
+        )
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # MAIN ORCHESTRATOR LOOP
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -4776,6 +4944,7 @@ class GPUOrchestrator:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._remote_reconciliation_tasks.clear()
+        await self._evict_all_resident_pools(reason="orchestrator_shutdown")
         logger.info("[ORCHESTRATOR] Stopped")
     
     async def _run_loop(self):
@@ -4787,10 +4956,174 @@ class GPUOrchestrator:
                 await self.update_running_job_progress()
                 # Check for completed/failed jobs and update their status
                 await self.check_job_completions()
+                # Sweep idle or target-deactivated resident `cf-* --serve` daemons (R16)
+                await self._sweep_idle_resident_pools()
             except Exception as e:
                 logger.error(f"[ORCHESTRATOR] Error in cycle: {e}", exc_info=True)
             
             await asyncio.sleep(self.poll_interval)
+
+    async def _evict_blocking_local_resident_servers(self, session, pending_jobs: List[Any]) -> int:
+        """Before GPU packing, evict idle local resident servers that conflict with queued models."""
+        host_root, _guest_root = local_resident_pool_root()
+        if not host_root.is_dir():
+            return 0
+        pool_mod = _load_cf_resident_pool()
+        servers = await asyncio.to_thread(pool_mod.list_servers, host_root, prune_dead=True)
+        if not servers:
+            return 0
+        from sqlalchemy import select
+        from database import Job
+        running_rows = (
+            await session.execute(
+                select(Job.id, Job.assigned_gpu, Job.assigned_gpus).where(
+                    Job.execution_target_id.is_(None),
+                    Job.queue_status.in_(("running", "cancelling", "canceling")),
+                )
+            )
+        ).mappings().all()
+        running_by_gpu: Dict[str, List[Any]] = {}
+        for row in running_rows:
+            gids = list(row["assigned_gpus"]) if isinstance(row["assigned_gpus"], (list, tuple)) and row["assigned_gpus"] else (
+                [row["assigned_gpu"]] if row["assigned_gpu"] is not None else []
+            )
+            for g in gids:
+                running_by_gpu.setdefault(str(g), []).append(dict(row))
+        evicted = 0
+        for srv in servers:
+            if not srv.get("alive"):
+                continue
+            gid = str((srv.get("spec") or {}).get("gpu_id") or "")
+            plan = pool_mod.plan_resident_pool_action(
+                target_id="local",
+                gpu_id=gid,
+                incoming_job=None,
+                queued_jobs=pending_jobs,
+                active_servers=[srv],
+                active_jobs_on_gpu=running_by_gpu.get(gid, ()),
+            )
+            if plan["action"] == "evict":
+                for key in plan["evict_pool_keys"]:
+                    res = await asyncio.to_thread(
+                        pool_mod.evict_server,
+                        host_root,
+                        key,
+                        reason=str(plan.get("evict_reason") or "different_model_queued"),
+                    )
+                    if res.get("evicted"):
+                        evicted += 1
+        return evicted
+
+    async def _prepare_local_resident_for_launch(
+        self,
+        job: Any,
+        assigned_gpu_ids: List[int],
+        remaining_queued_jobs: List[Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Ensure or evict local resident `cf-* --serve` server for a freshly claimed local GPU job."""
+        host_root, guest_root = local_resident_pool_root()
+        pool_mod = _load_cf_resident_pool()
+        if len(assigned_gpu_ids) != 1:
+            if host_root.is_dir():
+                for gid in assigned_gpu_ids:
+                    await asyncio.to_thread(
+                        pool_mod.evict_all,
+                        host_root,
+                        gpu_id=str(gid),
+                        reason="multigpu_needs_gpu",
+                    )
+            return None
+        gpu_id = int(assigned_gpu_ids[0])
+        if not _local_resident_autospawn_allowed():
+            if host_root.is_dir():
+                spec = pool_mod.extract_job_resident_model_spec(job, gpu_id=gpu_id)
+                if spec is None:
+                    await asyncio.to_thread(
+                        pool_mod.evict_all,
+                        host_root,
+                        gpu_id=str(gpu_id),
+                        reason="different_model_needs_gpu",
+                    )
+            return None
+        return await asyncio.to_thread(
+            _ensure_local_resident_server_sync,
+            job,
+            gpu_id,
+            remaining_queued_jobs,
+            pool_root=host_root,
+            container_pool_root=guest_root,
+        )
+
+    async def _sweep_idle_resident_pools(self) -> None:
+        """Periodic queue-aware sweep for local and tracked remote resident servers."""
+        try:
+            host_root, _ = local_resident_pool_root()
+            has_local = host_root.is_dir()
+            from services.remote_execution.executor import (
+                get_tracked_remote_resident_pools,
+                sweep_remote_resident_pools,
+            )
+            has_remote = bool(get_tracked_remote_resident_pools())
+            if not has_local and not has_remote:
+                return
+            async with self.db_session_factory() as session:
+                from sqlalchemy import select
+                from database import Job
+                queued_rows = [
+                    dict(r)
+                    for r in (
+                        await session.execute(
+                            select(
+                                Job.id,
+                                Job.model_id,
+                                Job.mode,
+                                Job.params,
+                                Job.execution_target_id,
+                                Job.queue_status,
+                                Job.status,
+                                Job.paused,
+                                Job.assigned_gpu,
+                                Job.assigned_gpus,
+                            ).where(Job.queue_status == "queued", Job.paused.is_(False))
+                        )
+                    ).mappings().all()
+                ]
+                if has_local:
+                    await self._evict_blocking_local_resident_servers(session, queued_rows)
+                    pool_mod = _load_cf_resident_pool()
+                    await asyncio.to_thread(pool_mod.evict_idle, host_root)
+                if has_remote:
+                    await sweep_remote_resident_pools(session, queued_jobs=queued_rows)
+        except Exception as exc:
+            logger.debug("[RESIDENT-SERVE] Periodic sweep skipped: %s", exc)
+
+    async def _evict_all_resident_pools(self, *, reason: str = "orchestrator_shutdown") -> None:
+        """Cleanly evict all local and tracked remote resident servers (R16 shutdown guarantee)."""
+        try:
+            host_root, _ = local_resident_pool_root()
+            if host_root.is_dir():
+                pool_mod = _load_cf_resident_pool()
+                await asyncio.to_thread(pool_mod.evict_all, host_root, reason=reason)
+        except Exception as exc:
+            logger.debug("[RESIDENT-SERVE] Local shutdown eviction warning: %s", exc)
+        try:
+            from services.remote_execution.executor import (
+                clear_tracked_remote_resident_pools,
+                evict_target_resident_servers,
+                get_tracked_remote_resident_pools,
+            )
+            tracked = get_tracked_remote_resident_pools()
+            if tracked:
+                from database import ExecutionTarget
+                target_ids = sorted({tid for tid, _gpu in tracked})
+                async with self.db_session_factory() as session:
+                    targets = [await session.get(ExecutionTarget, tid) for tid in target_ids]
+                for target_obj in targets:
+                    if target_obj is not None:
+                        await evict_target_resident_servers(target_obj, reason=reason)
+                clear_tracked_remote_resident_pools()
+        except Exception as exc:
+            logger.debug("[RESIDENT-SERVE] Remote shutdown eviction warning: %s", exc)
     
     async def _process_cycle(self):
         """Single orchestrator cycle: check queue, pack jobs, launch."""
@@ -5575,6 +5908,7 @@ class GPUOrchestrator:
             candidates = {j.id: j for j in pending_jobs}
             launch_limit = config.get("global", {}).get("max_launches_per_cycle", 3)
             launched = 0
+            await self._evict_blocking_local_resident_servers(session, pending_jobs)
             await session.commit()
             while job_infos and launched < launch_limit:
                 # The writer lock covers the reservation read, placement and Job CAS,
@@ -5582,6 +5916,13 @@ class GPUOrchestrator:
                 await session.execute(text("BEGIN IMMEDIATE"))
                 assignments = await self._pack_local_gpu_jobs(session, job_infos, config, target_fill)
                 if not assignments:
+                    await session.commit()
+                    # If VRAM headroom blocked packing while an idle resident server holds
+                    # an otherwise empty GPU, evict idle servers so VRAM is freed immediately.
+                    host_root, _ = local_resident_pool_root()
+                    if host_root.is_dir():
+                        pool_mod = _load_cf_resident_pool()
+                        await asyncio.to_thread(pool_mod.evict_idle, host_root, idle_seconds=0.0, reason="vram_headroom_reclaim")
                     break
                 job_info, assigned_gpu_or_ids = assignments[0]
                 assigned_gpu_ids = [int(g) for g in assigned_gpu_or_ids] if isinstance(assigned_gpu_or_ids, (list, tuple)) else [int(assigned_gpu_or_ids)]
@@ -5610,6 +5951,11 @@ class GPUOrchestrator:
                 launched += 1
                 claim_started_at = job.started_at
                 try:
+                    await self._prepare_local_resident_for_launch(
+                        job,
+                        assigned_gpu_ids,
+                        [candidates[info.id] for info in job_infos if info.id in candidates],
+                    )
                     await self.launch_nextflow_job(
                         job_id=job.id,
                         model_id=job.model_id,

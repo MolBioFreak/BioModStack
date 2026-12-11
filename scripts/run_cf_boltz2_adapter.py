@@ -966,12 +966,22 @@ def main(argv: list[str] | None = None) -> int:
             work_root = Path(work_ctx.name)
         try:
             use_serve = False
-            if not args.no_serve and args.gpu_count <= 1 and len(yamls) > 1:
+            if not args.no_serve and args.gpu_count <= 1 and len(yamls) >= 1:
                 from lib.cf_serve_batch import SCHEMA_MANIFEST, can_use_serve_batch, run_batch_manifest
 
-                use_serve = can_use_serve_batch(gpu_count=args.gpu_count, item_count=len(yamls), eligible=True)
+                use_serve = can_use_serve_batch(
+                    gpu_count=args.gpu_count,
+                    item_count=len(yamls),
+                    eligible=True,
+                    family="boltz2",
+                    weights_bundle_id=bundle.name,
+                    no_fp8=bool(args.no_fp8),
+                )
 
+            ran_via_serve = False
             if use_serve:
+                from lib.cf_resident_pool import ResidentServerUnavailableError
+
                 serve_manifest: dict[str, Any] = {
                     "schema_name": SCHEMA_MANIFEST,
                     "schema_version": 1,
@@ -996,9 +1006,19 @@ def main(argv: list[str] | None = None) -> int:
                     "af3_featurise_bin": args.af3_featurise_bin,
                     "cf_af3_bin": args.cf_af3_bin,
                     "work_dir": str(work_root.expanduser().resolve()),
+                    "fallback_to_local_server": len(yamls) > 1,
                 }
-                run_batch_manifest(serve_manifest)
-            else:
+                try:
+                    run_batch_manifest(serve_manifest)
+                    ran_via_serve = True
+                except ResidentServerUnavailableError as exc:
+                    print(
+                        f"[cf-boltz2] Resident --serve unavailable ({exc}); falling back cleanly to direct execution",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            if not ran_via_serve:
                 all_rows: list[dict[str, Any]] = []
                 for yaml_path in yamls:
                     rows = run_single_yaml(

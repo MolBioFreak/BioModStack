@@ -144,12 +144,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     started_at = datetime.now(timezone.utc).isoformat()
     use_serve = False
-    if not args.dry_run and not args.no_serve and gpus <= 1 and len(tasks) > 1:
+    if not args.dry_run and not args.no_serve and gpus <= 1 and len(tasks) >= 1:
         from cf_serve_batch import SCHEMA_MANIFEST, can_use_serve_batch, run_batch_manifest
 
-        use_serve = can_use_serve_batch(gpu_count=gpus, item_count=len(tasks), eligible=True)
+        use_serve = can_use_serve_batch(
+            gpu_count=gpus,
+            item_count=len(tasks),
+            eligible=True,
+            family="protenix2",
+            weights_bundle_id=bundle_dir.name,
+            no_fp8=bool(args.no_fp8),
+        )
 
     if use_serve:
+        from cf_resident_pool import ResidentServerUnavailableError
+
         batch_manifest: dict[str, Any] = {
             "schema_name": SCHEMA_MANIFEST,
             "schema_version": 1,
@@ -172,12 +181,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             "af3_featurise_bin": args.af3_featurise_bin,
             "cf_af3_bin": args.cf_af3_bin,
             "manifest_out": str(args.manifest_out) if args.manifest_out is not None else None,
+            "fallback_to_local_server": len(tasks) > 1,
         }
-        run_batch_manifest(
-            batch_manifest,
-            job_timeout=float(args.timeout_seconds) if args.timeout_seconds is not None else None,
-        )
-        return 0
+        try:
+            run_batch_manifest(
+                batch_manifest,
+                job_timeout=float(args.timeout_seconds) if args.timeout_seconds is not None else None,
+            )
+            return 0
+        except ResidentServerUnavailableError as exc:
+            print(
+                f"[cf-protenix] Resident --serve unavailable ({exc}); falling back cleanly to direct execution",
+                file=sys.stderr,
+                flush=True,
+            )
 
     task_results: list[dict[str, Any]] = []
     for task in tasks:

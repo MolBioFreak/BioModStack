@@ -175,11 +175,92 @@ def validate_single_gpu_serve_args(cmd: Sequence[str], *, gpus: int = 1) -> None
                 )
 
 
-def can_use_serve_batch(*, gpu_count: int = 1, item_count: int = 0, eligible: bool = True) -> bool:
-    """Return True iff a batch is eligible for single-container `--serve` execution."""
+def _import_resident_pool():
+    lib_dir = str(Path(__file__).resolve().parent)
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    try:
+        import cf_resident_pool  # type: ignore[import-not-found]
+        return cf_resident_pool
+    except ImportError:
+        return None
+
+
+def resolve_resident_serve_client(
+    *,
+    family: str | None = None,
+    weights_bundle_id: str | Path | None = None,
+    no_fp8: bool | None = None,
+    container_digest: str | None = None,
+    gpu_count: int = 1,
+    poll_interval: float = 0.02,
+    env: Mapping[str, str] | None = None,
+):
+    """Return a live compatible `ResidentServeClient` if available, else `None`."""
+    pool_mod = _import_resident_pool()
+    if pool_mod is None:
+        return None
+    return pool_mod.resolve_resident_serve_client(
+        family=family,
+        weights_bundle_id=weights_bundle_id,
+        no_fp8=no_fp8,
+        container_digest=container_digest,
+        gpu_count=gpu_count,
+        poll_interval=poll_interval,
+        env=env,
+    )
+
+
+def has_compatible_resident_server(
+    *,
+    family: str | None = None,
+    weights_bundle_id: str | Path | None = None,
+    no_fp8: bool | None = None,
+    container_digest: str | None = None,
+    gpu_count: int = 1,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True iff a live resident `--serve` daemon matches the requested model."""
+    return (
+        resolve_resident_serve_client(
+            family=family,
+            weights_bundle_id=weights_bundle_id,
+            no_fp8=no_fp8,
+            container_digest=container_digest,
+            gpu_count=gpu_count,
+            env=env,
+        )
+        is not None
+    )
+
+
+def can_use_serve_batch(
+    *,
+    gpu_count: int = 1,
+    item_count: int = 0,
+    eligible: bool = True,
+    family: str | None = None,
+    weights_bundle_id: str | Path | None = None,
+    no_fp8: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True iff a batch is eligible for `--serve` execution (per-job or resident pool)."""
     if isinstance(gpu_count, bool):
         return False
-    return bool(eligible) and int(gpu_count) == 1 and int(item_count) >= 2
+    if not bool(eligible) or int(gpu_count) != 1:
+        return False
+    count = int(item_count)
+    if count >= 2:
+        return True
+    if count == 1:
+        return has_compatible_resident_server(
+            family=family,
+            weights_bundle_id=weights_bundle_id,
+            no_fp8=no_fp8,
+            gpu_count=1,
+            env=env,
+        )
+    return False
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -625,6 +706,115 @@ def _cleanup_prepared_dirs(prepared: PreparedServeJob, *, cleanup_featurised: bo
             pass
 
 
+def _run_pipelined_loop(
+    server: Any,
+    item_list: list[Any],
+    featurise_fn: Callable[[Any], Any],
+    finalize_fn: Callable[[Any, PreparedServeJob, int, str], Any],
+    *,
+    prefetch_depth: int,
+    job_timeout: float,
+    fail_fast: bool,
+    cleanup_featurised: bool,
+    results: list[Any],
+    start_index: int = 0,
+    seq_counter: int = 0,
+) -> int:
+    slice_items = item_list[start_index:]
+    if not slice_items:
+        return seq_counter
+
+    if prefetch_depth == 0:
+        for offset, item in enumerate(slice_items):
+            idx = start_index + offset
+            try:
+                prepared = _coerce_prepared_job(featurise_fn(item))
+            except Exception as exc:
+                if fail_fast:
+                    raise
+                results.append({
+                    "status": "error",
+                    "stage": "featurise",
+                    "index": idx,
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+                continue
+            try:
+                seq_counter, item_result = _execute_prepared_on_server(
+                    server=server,
+                    item=item,
+                    prepared=prepared,
+                    finalize_fn=finalize_fn,
+                    seq_counter=seq_counter,
+                    job_timeout=job_timeout,
+                    fail_fast=fail_fast,
+                )
+                results.append(item_result)
+            finally:
+                _cleanup_prepared_dirs(prepared, cleanup_featurised=cleanup_featurised)
+        return seq_counter
+
+    pending: dict[int, Future[Any]] = {}
+    next_to_submit = 0
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cf-featurise") as executor:
+        try:
+            pending[0] = executor.submit(featurise_fn, slice_items[0])
+            next_to_submit = 1
+
+            for offset, item in enumerate(slice_items):
+                idx = start_index + offset
+                fut = pending.pop(offset)
+                try:
+                    raw_prepared = fut.result()
+                    prepared = _coerce_prepared_job(raw_prepared)
+                except Exception as exc:
+                    if fail_fast:
+                        raise
+                    results.append({
+                        "status": "error",
+                        "stage": "featurise",
+                        "index": idx,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
+                    while next_to_submit < len(slice_items) and len(pending) < prefetch_depth:
+                        pending[next_to_submit] = executor.submit(featurise_fn, slice_items[next_to_submit])
+                        next_to_submit += 1
+                    if (offset + 1) < len(slice_items) and (offset + 1) not in pending:
+                        pending[offset + 1] = executor.submit(featurise_fn, slice_items[offset + 1])
+                        next_to_submit = max(next_to_submit, offset + 2)
+                    continue
+
+                while next_to_submit < len(slice_items) and len(pending) < prefetch_depth:
+                    pending[next_to_submit] = executor.submit(featurise_fn, slice_items[next_to_submit])
+                    next_to_submit += 1
+
+                try:
+                    seq_counter, item_result = _execute_prepared_on_server(
+                        server=server,
+                        item=item,
+                        prepared=prepared,
+                        finalize_fn=finalize_fn,
+                        seq_counter=seq_counter,
+                        job_timeout=job_timeout,
+                        fail_fast=fail_fast,
+                    )
+                    results.append(item_result)
+                finally:
+                    _cleanup_prepared_dirs(prepared, cleanup_featurised=cleanup_featurised)
+        finally:
+            for leftover in list(pending.values()):
+                if not leftover.cancel():
+                    try:
+                        raw_leftover = leftover.result()
+                        _cleanup_prepared_dirs(
+                            _coerce_prepared_job(raw_leftover),
+                            cleanup_featurised=cleanup_featurised,
+                        )
+                    except Exception:
+                        pass
+    return seq_counter
+
+
 def run_pipelined_batch(
     server_cmd: Sequence[str],
     items: Sequence[Any],
@@ -641,11 +831,21 @@ def run_pipelined_batch(
     env: Mapping[str, str] | None = None,
     cleanup_featurised: bool = True,
     gpus: int = 1,
+    resident_family: str | None = None,
+    resident_bundle_id: str | Path | None = None,
+    resident_no_fp8: bool | None = None,
+    allow_resident: bool = True,
+    fallback_to_local_server: bool = True,
+    resident_used_out: dict[str, Any] | None = None,
 ) -> list[Any]:
     """Run a deterministic pipelined batch against one resident `cf-* --serve` server.
 
-    Uses a single background worker thread (`ThreadPoolExecutor(max_workers=1)`) to
-    featurise item `i+1` on CPU while the resident GPU server folds item `i`.
+    When a compatible target-level resident `--serve` server is available via
+    `BMS_RESIDENT_SERVE_DIR` (or pool discovery) and `gpus == 1`, attaches to it
+    directly without spawning or quitting the server. If the resident server is
+    unavailable or dies mid-batch, falls back cleanly to a local `ServeBatchServer`
+    (or raises `ResidentServerUnavailableError` if `fallback_to_local_server=False`
+    and zero items have completed yet so single-item callers can take their direct path).
     """
     validate_single_gpu_serve_args(server_cmd, gpus=gpus)
     item_list = list(items)
@@ -656,6 +856,62 @@ def run_pipelined_batch(
     results: list[Any] = []
     seq_counter = 0
 
+    if allow_resident and int(gpus) == 1:
+        pool_mod = _import_resident_pool()
+        resident_client = (
+            pool_mod.resolve_resident_serve_client(
+                family=resident_family,
+                weights_bundle_id=resident_bundle_id,
+                no_fp8=resident_no_fp8,
+                gpu_count=gpus,
+                poll_interval=poll_interval,
+                env=env,
+            )
+            if pool_mod is not None
+            else None
+        )
+        if resident_client is not None:
+            unavail_cls = pool_mod.ResidentServerUnavailableError
+            try:
+                with resident_client as client:
+                    seq_counter = _run_pipelined_loop(
+                        client,
+                        item_list,
+                        featurise_fn,
+                        finalize_fn,
+                        prefetch_depth=prefetch_depth,
+                        job_timeout=job_timeout,
+                        fail_fast=fail_fast,
+                        cleanup_featurised=cleanup_featurised,
+                        results=results,
+                        start_index=0,
+                        seq_counter=seq_counter,
+                    )
+                if resident_used_out is not None:
+                    resident_used_out["used"] = True
+                    resident_used_out["pool_key"] = resident_client.pool_key
+                    resident_used_out["fallback"] = False
+                return results
+            except unavail_cls as exc:
+                completed = len(results)
+                if not fallback_to_local_server and completed == 0:
+                    raise
+                print(
+                    f"[cf-serve-batch] Resident server {resident_client.pool_key} unavailable "
+                    f"({exc}); falling back to local per-job --serve for {len(item_list) - completed} remaining item(s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if resident_used_out is not None:
+                    resident_used_out["used"] = completed > 0
+                    resident_used_out["pool_key"] = resident_client.pool_key
+                    resident_used_out["fallback"] = True
+
+    if resident_used_out is not None and "used" not in resident_used_out:
+        resident_used_out["used"] = False
+        resident_used_out["pool_key"] = None
+        resident_used_out["fallback"] = False
+
     with ServeBatchServer(
         server_cmd,
         serve_dir=serve_dir,
@@ -665,103 +921,44 @@ def run_pipelined_batch(
         env=env,
         gpus=gpus,
     ) as server:
-        if prefetch_depth == 0:
-            for idx, item in enumerate(item_list):
-                try:
-                    prepared = _coerce_prepared_job(featurise_fn(item))
-                except Exception as exc:
-                    if fail_fast:
-                        raise
-                    results.append({
-                        "status": "error",
-                        "stage": "featurise",
-                        "index": idx,
-                        "error": f"{type(exc).__name__}: {exc}",
-                    })
-                    continue
-                try:
-                    seq_counter, item_result = _execute_prepared_on_server(
-                        server=server,
-                        item=item,
-                        prepared=prepared,
-                        finalize_fn=finalize_fn,
-                        seq_counter=seq_counter,
-                        job_timeout=job_timeout,
-                        fail_fast=fail_fast,
-                    )
-                    results.append(item_result)
-                finally:
-                    _cleanup_prepared_dirs(prepared, cleanup_featurised=cleanup_featurised)
-            return results
-
-        pending: dict[int, Future[Any]] = {}
-        next_to_submit = 0
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cf-featurise") as executor:
-            try:
-                pending[0] = executor.submit(featurise_fn, item_list[0])
-                next_to_submit = 1
-
-                for idx, item in enumerate(item_list):
-                    fut = pending.pop(idx)
-                    try:
-                        raw_prepared = fut.result()
-                        prepared = _coerce_prepared_job(raw_prepared)
-                    except Exception as exc:
-                        if fail_fast:
-                            raise
-                        results.append({
-                            "status": "error",
-                            "stage": "featurise",
-                            "index": idx,
-                            "error": f"{type(exc).__name__}: {exc}",
-                        })
-                        # Keep pipeline moving for subsequent items.
-                        while next_to_submit < len(item_list) and len(pending) < prefetch_depth:
-                            pending[next_to_submit] = executor.submit(featurise_fn, item_list[next_to_submit])
-                            next_to_submit += 1
-                        if (idx + 1) < len(item_list) and (idx + 1) not in pending:
-                            pending[idx + 1] = executor.submit(featurise_fn, item_list[idx + 1])
-                            next_to_submit = max(next_to_submit, idx + 2)
-                        continue
-
-                    # Schedule CPU featurisation of item i+1 BEFORE starting GPU fold of item i
-                    # so CPU featurisation overlaps directly with GPU inference.
-                    while next_to_submit < len(item_list) and len(pending) < prefetch_depth:
-                        pending[next_to_submit] = executor.submit(featurise_fn, item_list[next_to_submit])
-                        next_to_submit += 1
-
-                    try:
-                        seq_counter, item_result = _execute_prepared_on_server(
-                            server=server,
-                            item=item,
-                            prepared=prepared,
-                            finalize_fn=finalize_fn,
-                            seq_counter=seq_counter,
-                            job_timeout=job_timeout,
-                            fail_fast=fail_fast,
-                        )
-                        results.append(item_result)
-                    finally:
-                        _cleanup_prepared_dirs(prepared, cleanup_featurised=cleanup_featurised)
-            finally:
-                # Cancel queued futures and clean up any already-finished prefetched temp dirs.
-                for leftover in list(pending.values()):
-                    if not leftover.cancel():
-                        try:
-                            raw_leftover = leftover.result()
-                            _cleanup_prepared_dirs(
-                                _coerce_prepared_job(raw_leftover),
-                                cleanup_featurised=cleanup_featurised,
-                            )
-                        except Exception:
-                            pass
+        _run_pipelined_loop(
+            server,
+            item_list,
+            featurise_fn,
+            finalize_fn,
+            prefetch_depth=prefetch_depth,
+            job_timeout=job_timeout,
+            fail_fast=fail_fast,
+            cleanup_featurised=cleanup_featurised,
+            results=results,
+            start_index=len(results),
+            seq_counter=seq_counter,
+        )
 
     return results
 
 
+def _submit_with_timeout_wrap(
+    server: Any,
+    job_id: str,
+    featurised_dir: Path,
+    flags: Sequence[str],
+    *,
+    timeout: float,
+) -> tuple[int, str]:
+    try:
+        return server.submit(job_id, featurised_dir, flags, timeout=timeout)
+    except TimeoutError as exc:
+        raise ServeJobTimeoutError(
+            str(exc),
+            job_id=job_id,
+            timeout=float(timeout),
+        ) from exc
+
+
 def _execute_prepared_on_server(
     *,
-    server: ServeBatchServer,
+    server: Any,
     item: Any,
     prepared: PreparedServeJob,
     finalize_fn: Callable[[Any, PreparedServeJob, int, str], Any],
@@ -776,7 +973,8 @@ def _execute_prepared_on_server(
         for subjob in prepared.subjobs:
             seq_counter += 1
             job_id = f"{seq_counter:06d}"
-            rc, log_text = server.submit(
+            rc, log_text = _submit_with_timeout_wrap(
+                server,
                 job_id,
                 prepared.featurised_dir,
                 subjob.flags,
@@ -801,7 +999,8 @@ def _execute_prepared_on_server(
 
     seq_counter += 1
     job_id = f"{seq_counter:06d}"
-    rc, log_text = server.submit(
+    rc, log_text = _submit_with_timeout_wrap(
+        server,
         job_id,
         prepared.featurised_dir,
         prepared.flags,
@@ -970,6 +1169,8 @@ def _run_af3_family_manifest(
         plan["staged_files"] = [str(p) for p in staged_files]
         return plan
 
+    resident_info: dict[str, Any] = {}
+    fallback_local = bool(manifest.get("fallback_to_local_server", True))
     try:
         item_results = run_pipelined_batch(
             server_cmd,
@@ -983,6 +1184,11 @@ def _run_af3_family_manifest(
             fail_fast=fail_fast,
             env=env,
             gpus=1,
+            resident_family=family,
+            resident_bundle_id=bundle_dir.name,
+            resident_no_fp8=no_fp8,
+            fallback_to_local_server=fallback_local,
+            resident_used_out=resident_info,
         )
     finally:
         if temp_ctx is not None:
@@ -1037,6 +1243,8 @@ def _run_af3_family_manifest(
     return {
         "family": family,
         "server_cmd": server_cmd,
+        "resident_serve_used": bool(resident_info.get("used", False)),
+        "resident_pool_key": resident_info.get("pool_key"),
         "item_count": len(tasks),
         "succeeded_count": len(succeeded),
         "failed_count": len(failed),
@@ -1163,6 +1371,8 @@ def _run_boltz2_manifest(
             "samples": rows,
         }
 
+    resident_info: dict[str, Any] = {}
+    fallback_local = bool(manifest.get("fallback_to_local_server", True))
     try:
         item_results = run_pipelined_batch(
             server_cmd,
@@ -1175,6 +1385,11 @@ def _run_boltz2_manifest(
             prefetch=prefetch,
             fail_fast=fail_fast,
             gpus=1,
+            resident_family="boltz2",
+            resident_bundle_id=bundle.name,
+            resident_no_fp8=no_fp8,
+            fallback_to_local_server=fallback_local,
+            resident_used_out=resident_info,
         )
     finally:
         if temp_ctx is not None:
@@ -1200,6 +1415,8 @@ def _run_boltz2_manifest(
     return {
         "family": "boltz2",
         "server_cmd": server_cmd,
+        "resident_serve_used": bool(resident_info.get("used", False)),
+        "resident_pool_key": resident_info.get("pool_key"),
         "item_count": len(yamls),
         "succeeded_count": len(succeeded),
         "failed_count": len(failed),
@@ -1370,6 +1587,10 @@ def _run_ef2_manifest(
         }
 
     item_results: list[dict[str, Any]] = []
+    ef2_bundle_id = f"{fold_bundle.name}+{esmc_bundle.name}"
+    ef2_resident_used = False
+    ef2_resident_key: str | None = None
+    fallback_local = bool(manifest.get("fallback_to_local_server", True))
     try:
         for grp_idx, (grp_no_fp8, grp_entries) in enumerate(groups):
             serve_dir = work_root / ("serve" if len(groups) == 1 else f"serve_{'nofp8' if grp_no_fp8 else 'fp8'}_{grp_idx}")
@@ -1382,6 +1603,7 @@ def _run_ef2_manifest(
                 no_fp8=grp_no_fp8,
             )
             server_cmd = grp_server_cmd
+            grp_res_info: dict[str, Any] = {}
             grp_results = run_pipelined_batch(
                 grp_server_cmd,
                 grp_entries,
@@ -1393,7 +1615,15 @@ def _run_ef2_manifest(
                 prefetch=prefetch,
                 fail_fast=fail_fast,
                 gpus=1,
+                resident_family="ef2",
+                resident_bundle_id=ef2_bundle_id,
+                resident_no_fp8=grp_no_fp8,
+                fallback_to_local_server=fallback_local,
+                resident_used_out=grp_res_info,
             )
+            if grp_res_info.get("used"):
+                ef2_resident_used = True
+                ef2_resident_key = grp_res_info.get("pool_key")
             item_results.extend(grp_results)
         item_results.sort(key=lambda r: int(r.get("index", 0)))
     finally:
@@ -1413,6 +1643,8 @@ def _run_ef2_manifest(
     return {
         "family": "ef2",
         "server_cmd": server_cmd,
+        "resident_serve_used": ef2_resident_used,
+        "resident_pool_key": ef2_resident_key,
         "item_count": len(indexed_items),
         "succeeded_count": len(succeeded),
         "failed_count": len(failed),
@@ -1588,6 +1820,8 @@ def _run_bioemu2_manifest(
         }
 
     indexed_items = list(enumerate(raw_items))
+    resident_info: dict[str, Any] = {}
+    fallback_local = bool(manifest.get("fallback_to_local_server", True))
     try:
         item_results = run_pipelined_batch(
             server_cmd,
@@ -1600,6 +1834,11 @@ def _run_bioemu2_manifest(
             prefetch=prefetch,
             fail_fast=fail_fast,
             gpus=1,
+            resident_family="bioemu2",
+            resident_bundle_id=weights_dir.name,
+            resident_no_fp8=False,
+            fallback_to_local_server=fallback_local,
+            resident_used_out=resident_info,
         )
     finally:
         if temp_ctx is not None:
@@ -1612,6 +1851,8 @@ def _run_bioemu2_manifest(
         "family": "bioemu2",
         "mode": "direct",
         "server_cmd": server_cmd,
+        "resident_serve_used": bool(resident_info.get("used", False)),
+        "resident_pool_key": resident_info.get("pool_key"),
         "item_count": len(indexed_items),
         "succeeded_count": len(succeeded),
         "failed_count": len(failed),
