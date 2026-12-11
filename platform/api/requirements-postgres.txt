@@ -1,0 +1,7 @@
+# Optional PostgreSQL driver & Alembic schema migration dependencies.
+# Install when running BMS against PostgreSQL (BMS_DATABASE_URL=postgresql+asyncpg://...)
+# or running Alembic CLI migrations directly:
+#   uv pip install -r platform/api/requirements-postgres.txt
+alembic>=1.14.0
+asyncpg>=0.30.0
+psycopg[binary]>=3.2.0

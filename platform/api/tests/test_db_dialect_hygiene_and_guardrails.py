@@ -692,13 +692,12 @@ def test_alembic_foundation_files_and_pyproject_dependencies():
     spec.loader.exec_module(mod)
     assert mod.target_metadata is db.Base.metadata
 
-    with pyproject_path.open("rb") as fh:
-        pyproject = tomllib.load(fh)
-    assert "alembic>=1.14.0" in pyproject["project"]["dependencies"]
-    assert pyproject["project"]["optional-dependencies"]["postgres"] == [
-        "asyncpg>=0.30.0",
-        "psycopg[binary]>=3.2.0",
-    ]
+    req_pg = API_ROOT / "requirements-postgres.txt"
+    assert req_pg.is_file(), f"Missing optional PostgreSQL/Alembic requirements: {req_pg}"
+    req_lines = [l.strip() for l in req_pg.read_text(encoding="utf-8").splitlines() if l.strip() and not l.strip().startswith("#")]
+    assert "alembic>=1.14.0" in req_lines
+    assert "asyncpg>=0.30.0" in req_lines
+    assert "psycopg[binary]>=3.2.0" in req_lines
 
 
 # ---------------------------------------------------------------------------

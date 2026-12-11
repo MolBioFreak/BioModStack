@@ -9,7 +9,6 @@ dependencies = [
     "uvicorn[standard]>=0.27.0",
     "sqlalchemy>=2.0.0",
     "aiosqlite>=0.19.0",
-    "alembic>=1.14.0",
     "pydantic>=2.0.0",
     "bms-alignment-core",
 
@@ -43,12 +42,6 @@ dependencies = [
     "trimesh>=4.12,<5",
     "rtree>=1.4,<2",
     "google-auth[cryptography]>=2.38.0",
-]
-
-[project.optional-dependencies]
-postgres = [
-    "asyncpg>=0.30.0",
-    "psycopg[binary]>=3.2.0",
 ]
 
 [tool.uv.sources]
