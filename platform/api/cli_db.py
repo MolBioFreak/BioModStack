@@ -53,6 +53,29 @@ _STORAGE_BLOB_FILENAME_RE = re.compile(r"^([0-9a-fA-F]{64})\.([a-z0-9][a-z0-9._-
 _HOST_PATH_PREFIX_RE = re.compile(
     r"^(?:/home/[^/]+|/Users/[^/]+|/root(?:/|$)|/mnt/[^/]+|/Volumes/[^/]+)"
 )
+_SCI_PARQUET_PATH_RE = re.compile(
+    r"(?:scientific_artifacts/|(?<![A-Za-z0-9_.-])(?=(?:by-id/)))([A-Za-z0-9_./-]+[.][p]arquet)",
+)
+_ANALYSIS_RUN_SCI_PREFIXES: dict[str, str] = {
+    "cohort_structural_compare_v1": "by-id/cohort-",
+    "structural_surface_v1": "by-id/surface-",
+    "structural_cross_analysis_v1": "by-id/cross-",
+}
+_MAX_ANALYSIS_CACHE_JSON_BYTES = 32 * 1024 * 1024
+
+
+def _extract_sci_artifact_relpaths(text: Any) -> set[str]:
+    if not text:
+        return set()
+    normalized = str(text).replace(chr(92), "/")
+    found: set[str] = set()
+    for match in _SCI_PARQUET_PATH_RE.findall(normalized):
+        rel = match.lstrip("/")
+        if rel.startswith("scientific_artifacts/"):
+            rel = rel[len("scientific_artifacts/"):]
+        if rel:
+            found.add(rel)
+    return found
 
 _REQUIRED_DESIGN_INDEXES = (
     "ix_designs_job_id_ipsae",
@@ -810,7 +833,7 @@ def backup_database(
     }
 
 
-def _collect_core_referenced_blobs(conn: sqlite3.Connection) -> tuple[set[str], set[str]]:
+def _collect_core_referenced_blobs(conn: sqlite3.Connection) -> tuple[set[str], set[str], set[str]]:
     combined_catalog: dict[str, tuple[str, ...]] = dict(CORE_DB_BLOB_SCAN_COLUMNS)
     for tbl, cols in EXPERIMENTS_DB_BLOB_SCAN_COLUMNS.items():
         if tbl in combined_catalog:
@@ -823,11 +846,38 @@ def _collect_core_referenced_blobs(conn: sqlite3.Connection) -> tuple[set[str], 
         include_dynamic_fallback=True,
     )
     sci_relpaths: set[str] = set()
+    sci_dir_prefixes: set[str] = set()
     tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     if "scientific_artifact_receipts" in tables:
         for (rel,) in conn.execute("SELECT relative_path FROM scientific_artifact_receipts WHERE relative_path IS NOT NULL"):
-            sci_relpaths.add(str(rel).lstrip("/"))
-    return digests, sci_relpaths
+            sci_relpaths.add(str(rel).replace(chr(92), "/").lstrip("/"))
+    extra_sci_scans = (
+        ("analysis_runs", ("summary_json", "result_inline_json", "artifact_manifest")),
+        ("jobs", ("provenance",)),
+        ("job_artifacts", ("storage_path",)),
+    )
+    for tbl, cols in extra_sci_scans:
+        if tbl not in tables:
+            continue
+        existing = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+        for col in cols:
+            if col not in existing:
+                continue
+            sql = f"SELECT {col} FROM {tbl} WHERE {col} IS NOT NULL AND ({col} LIKE ? OR {col} LIKE ?)"
+            for (val,) in conn.execute(sql, ("%scientific_artifacts%", "%by-id/%")):
+                sci_relpaths.update(_extract_sci_artifact_relpaths(val))
+    if "analysis_runs" in tables:
+        ar_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(analysis_runs)").fetchall()}
+        if {"analysis_type", "cache_key"}.issubset(ar_cols):
+            placeholders = ", ".join("?" for _ in _ANALYSIS_RUN_SCI_PREFIXES)
+            for atype, ck in conn.execute(
+                f"SELECT analysis_type, cache_key FROM analysis_runs WHERE analysis_type IN ({placeholders}) AND cache_key IS NOT NULL",
+                tuple(_ANALYSIS_RUN_SCI_PREFIXES.keys()),
+            ):
+                pref = _ANALYSIS_RUN_SCI_PREFIXES.get(str(atype))
+                if pref and str(ck).strip():
+                    sci_dir_prefixes.add(f"{pref}{str(ck).strip()}/")
+    return digests, sci_relpaths, sci_dir_prefixes
 
 
 def _collect_experiment_referenced_blobs(exp_db: Path) -> set[str]:
@@ -869,7 +919,7 @@ def gc_blobs(
     conn = sqlite3.connect(str(resolved), timeout=30)
     try:
         conn.execute("PRAGMA busy_timeout=30000")
-        core_digests, sci_relpaths = _collect_core_referenced_blobs(conn)
+        core_digests, sci_relpaths, sci_dir_prefixes = _collect_core_referenced_blobs(conn)
     finally:
         conn.close()
     exp_db = _resolve_experiment_db_path(
@@ -995,11 +1045,26 @@ def gc_blobs(
                 continue
             _process_candidate("experiment-artifacts", candidate, digest in all_digests)
 
+    analysis_cache_root = data_root / "analysis_cache"
+    if analysis_cache_root.is_dir():
+        for cache_json in sorted(analysis_cache_root.rglob("*.json")):
+            if cache_json.is_symlink() or not cache_json.is_file():
+                continue
+            try:
+                if cache_json.stat().st_size > _MAX_ANALYSIS_CACHE_JSON_BYTES:
+                    continue
+                cache_text = cache_json.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "scientific_artifacts" in cache_text or "by-id/" in cache_text:
+                sci_relpaths.update(_extract_sci_artifact_relpaths(cache_text))
+
     sci_root = data_root / "scientific_artifacts"
     if sci_root.is_dir():
         for candidate in sorted(sci_root.rglob("*.parquet")):
             rel = str(candidate.relative_to(sci_root)).replace(bs, "/")
-            _process_candidate("scientific_artifacts", candidate, rel in sci_relpaths)
+            is_sci_ref = rel in sci_relpaths or any(rel.startswith(p) for p in sci_dir_prefixes)
+            _process_candidate("scientific_artifacts", candidate, is_sci_ref)
 
     return {
         "ok": True,

@@ -791,3 +791,54 @@ async def test_worker_sqlite_maintenance_prunes_claims_and_recovers_from_errors(
     finally:
         await core_eng.dispose()
         await exp_eng.dispose()
+
+
+def test_blob_gc_protects_analysis_runs_and_analysis_cache_scientific_parquets(tmp_path: Path) -> None:
+    """gc_blobs must preserve cohort/surface/cross parquet tables referenced by analysis_runs or analysis_cache."""
+    data_root = tmp_path / "bms-data"
+    data_root.mkdir(parents=True, exist_ok=True)
+    db_path = data_root / "biomodstack.db"
+    old_mtime = time.time() - 7200
+
+    cohort_pq = data_root / "scientific_artifacts/by-id/cohort-aaa111/contacts.parquet"
+    surface_pq = data_root / "scientific_artifacts/by-id/surface-bbb222/residue_surface.parquet"
+    cross_pq = data_root / "scientific_artifacts/by-id/cross-ccc333/rmsf.parquet"
+    cached_pq = data_root / "scientific_artifacts/by-id/cohort-ddd444/models.parquet"
+    orphan_pq = data_root / "scientific_artifacts/by-id/sci_orphan_999.parquet"
+    for p in (cohort_pq, surface_pq, cross_pq, cached_pq, orphan_pq):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"PAR1dummy")
+        os.utime(p, (old_mtime, old_mtime))
+
+    cache_file = data_root / "analysis_cache/selection/x/cohort_structural_compare_v1/ddd444/result.json"
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_text(json.dumps({"parquet": str(cached_pq)}), encoding="utf-8")
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE scientific_artifact_receipts (artifact_id TEXT PRIMARY KEY, relative_path TEXT)")
+        conn.execute("CREATE TABLE analysis_runs (id TEXT PRIMARY KEY, analysis_type TEXT, cache_key TEXT, summary_json TEXT, result_inline_json TEXT, artifact_manifest TEXT)")
+        conn.execute(
+            "INSERT INTO analysis_runs VALUES (?, ?, ?, ?, ?, ?)",
+            ("r1", "cohort_structural_compare_v1", "aaa111", json.dumps({"p": str(cohort_pq)}), None, None),
+        )
+        conn.execute(
+            "INSERT INTO analysis_runs VALUES (?, ?, ?, ?, ?, ?)",
+            ("r2", "structural_surface_v1", "bbb222", json.dumps({"p": "by-id/surface-bbb222/residue_surface.parquet"}), None, None),
+        )
+        conn.execute(
+            "INSERT INTO analysis_runs VALUES (?, ?, ?, ?, ?, ?)",
+            ("r3", "structural_cross_analysis_v1", "ccc333", None, None, None),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    res = cli_db.gc_blobs(db_path=db_path, data_dir=data_root, apply=True, min_age_seconds=3600)
+    assert res["ok"] is True
+    assert res["deleted_count"] == 1
+    assert cohort_pq.exists()
+    assert surface_pq.exists()
+    assert cross_pq.exists()
+    assert cached_pq.exists()
+    assert not orphan_pq.exists()
