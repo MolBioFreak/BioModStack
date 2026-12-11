@@ -23,6 +23,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from validate_epi2me_runtime import (  # noqa: E402
+    _submodules_initialized,
+    resolve_java17_env,
     resolve_lock_path,
     resolve_nextflow_home,
     selected_images,
@@ -44,9 +46,16 @@ def run(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None) 
     merged_env = os.environ.copy()
     if env:
         merged_env.update(env)
-    return subprocess.run(
-        args, cwd=cwd, env=merged_env, text=True, capture_output=True, check=True
-    ).stdout.strip()
+    res = subprocess.run(
+        args, cwd=cwd, env=merged_env, text=True, capture_output=True, check=False
+    )
+    if res.returncode != 0:
+        if res.stdout:
+            sys.stderr.write(res.stdout[-4000:])
+        if res.stderr:
+            sys.stderr.write(res.stderr[-4000:])
+        raise subprocess.CalledProcessError(res.returncode, args, output=res.stdout, stderr=res.stderr)
+    return res.stdout.strip()
 
 
 def resolve_shared_cache_dir(lock_path: Path) -> Path:
@@ -116,6 +125,7 @@ def source_is_exact(source: Path, expected_commit: str) -> bool:
         return (
             run("git", "-C", str(source), "rev-parse", "HEAD") == expected_commit
             and run("git", "-C", str(source), "status", "--porcelain", "--untracked-files=all") == ""
+            and _submodules_initialized(source)
         )
     except (OSError, subprocess.SubprocessError):
         return False
@@ -129,6 +139,14 @@ def provision_source(lock_path: Path, lock: dict[str, Any], *, replace: bool = F
     if destination.exists():
         if not replace and source_is_exact(destination, expected_commit):
             return
+        if not replace and (destination / '.gitmodules').is_file():
+            try:
+                if run("git", "-C", str(destination), "rev-parse", "HEAD") == expected_commit and run("git", "-C", str(destination), "status", "--porcelain", "--untracked-files=all") == "":
+                    run("git", "-C", str(destination), "submodule", "update", "--init", "--recursive", "--depth", "1")
+                    if source_is_exact(destination, expected_commit):
+                        return
+            except (OSError, subprocess.SubprocessError):
+                pass
         if not replace:
             raise RuntimeError(f"refusing to mutate existing mismatched source: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -136,6 +154,8 @@ def provision_source(lock_path: Path, lock: dict[str, Any], *, replace: bool = F
     try:
         run("git", "clone", "--no-checkout", upstream["repository"], str(temporary))
         run("git", "-C", str(temporary), "switch", "--detach", expected_commit)
+        if (temporary / ".gitmodules").is_file():
+            run("git", "-C", str(temporary), "submodule", "update", "--init", "--recursive", "--depth", "1")
         if not source_is_exact(temporary, expected_commit):
             raise RuntimeError("materialized EPI2ME source failed commit/cleanliness check")
         if replace and destination.exists():
@@ -378,7 +398,7 @@ def main() -> int:
         cmd.append("--include-optional")
     for lbl in args.optional_label:
         cmd.extend(["--optional-label", lbl])
-    run(*cmd)
+    run(*cmd, env=resolve_java17_env())
     print(f"{lock['slug']} ({lock['upstream']['tag']}) runtime is provisioned and matches the lock")
     return 0
 

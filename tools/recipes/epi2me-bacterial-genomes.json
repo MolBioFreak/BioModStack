@@ -12,7 +12,7 @@
       "https://github.com/nanoporetech/medaka"
     ]
   },
-  "notes": "Provisions pinned EPI2ME wf-bacterial-genomes v2.0.2 source, required containers (wf-common, wf-bacterial-genomes, medaka), and Nextflow 25.10.0 offline runtime via scripts/provision_epi2me_runtime.py. Pass --include-optional to also pull bakta, mob-suite, resfinder, mlst, seqsero, and sourmash.",
+  "notes": "Provisions pinned EPI2ME wf-bacterial-genomes v2.0.2 source, required containers (wf-common, wf-bacterial-genomes, medaka), and Nextflow 25.10.0 offline runtime via scripts/provision_epi2me_runtime.py. Pass --include-optional to also pull bakta, mob-suite, resfinder, mlst, seqsero2, and sourmash.",
   "images": [
     {
       "filename": "epi2me-bacterial-genomes-v2.0.2",
@@ -57,7 +57,7 @@
         "docker://ontresearch/mob-suite:sha58c5d9a5c325a9592e45bed117cd3492fe32a160",
         "docker://ontresearch/resfinder:sha1f3a3b4134bcff53aa406b2236a325dab01b8b20",
         "docker://ontresearch/mlst:sha8f8f258761d66116deb5b58b4204e5b7783a0c90",
-        "docker://ontresearch/seqsero:sha96053b39b281e404cf1cf9c4684fa7dbc4e2761d",
+        "docker://ontresearch/seqsero2:sha96053b39b281e404cf1cf9c4684fa7dbc4e2761d",
         "docker://ontresearch/sourmash:shaa24757f555a797fb8bc6664f541357dd6f3b2854",
         "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
         "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"

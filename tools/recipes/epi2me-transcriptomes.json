@@ -12,7 +12,7 @@
       "https://github.com/nanoporetech/modkit"
     ]
   },
-  "notes": "Provisions pinned EPI2ME wf-transcriptomes v2.0.3 source, required containers (wf-common, wf-transcriptomes-core), and Nextflow 25.10.0 offline runtime via scripts/provision_epi2me_runtime.py. Pass --include-optional to also pull modkit and wf-transcriptomes-sqanti. Reference genomes and GTF/GFF annotations are NOT bundled; supply reference_fasta and epi2me_ref_annotation at launch.",
+  "notes": "Provisions pinned EPI2ME wf-transcriptomes v2.0.3 source, required containers (wf-common, wf-transcriptomes-core, modkit, wf-transcriptomes-sqanti), and Nextflow 25.10.0 offline runtime via scripts/provision_epi2me_runtime.py. Reference genomes and GTF/GFF annotations are NOT bundled; supply reference_fasta and epi2me_ref_annotation at launch.",
   "images": [
     {
       "filename": "epi2me-transcriptomes-v2.0.3",

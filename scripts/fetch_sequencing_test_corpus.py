@@ -505,6 +505,8 @@ def subset_epi2me_tree(root: Path, max_reads: int, max_aux_file_bytes: int = 75 
         if not path.is_file() or path.is_symlink():
             continue
         size = path.stat().st_size
+        if path.name.lower().endswith((".fa", ".fna", ".fasta", ".gtf", ".gff", ".gff3")):
+            continue
         if size > max_aux_file_bytes:
             rel = path.relative_to(root).as_posix()
             pruned_large_aux.append({"relpath": rel, "original_bytes": size})

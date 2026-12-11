@@ -14,6 +14,96 @@ from pathlib import Path
 from typing import Any, Iterable, NoReturn
 
 
+import shutil
+
+_UPSTREAM_NEXTFLOW_LABEL_ALIASES: dict[str, tuple[str, ...]] = {
+    "wf_16s": ("wfmetagenomics",),
+    "wf_metagenomics": ("wfmetagenomics",),
+    "abricate": ("amr",),
+    "wf_aav_qc": ("wf_aav",),
+    "wf_amplicon": ("wfamplicon",),
+    "wf_bacterial_genomes": ("wfbacterialgenomes",),
+    "mob_suite": ("mobsuite",),
+    "resfinder": ("amr",),
+    "seqsero": ("seqsero2",),
+    "wf_single_cell": ("singlecell",),
+    "wf_transcriptomes_core": ("wf_transcriptomes",),
+    "sqanti": ("wf_transcriptomes_sqanti",),
+    "wf_somatic_mod": ("wf_somatic_methyl",),
+    "clairs_to": ("wf_somatic_snv_to",),
+}
+
+
+def _java_major_version(java_bin: str) -> int | None:
+    try:
+        res = subprocess.run([java_bin, "-version"], text=True, capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = (res.stdout or "") + " " + (res.stderr or "")
+    m = re.search(r"version \"([0-9]+)", text)
+    if not m:
+        return None
+    try:
+        major = int(m.group(1))
+        return major
+    except ValueError:
+        return None
+
+
+def resolve_java17_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Ensure JAVA_HOME/JAVA_CMD points to Java 17-25 for Nextflow 25.10.0 on hosts whose default java is older."""
+    env = dict(os.environ if base_env is None else base_env)
+    cur_home = env.get("JAVA_HOME", "").strip()
+    cur_bin = str(Path(cur_home) / "bin" / "java") if cur_home else (env.get("JAVA_CMD", "").strip() or shutil.which("java") or "")
+    cur_ver = _java_major_version(cur_bin) if cur_bin else None
+    if cur_ver is not None and 17 <= cur_ver <= 25:
+        return env
+    candidates: list[Path] = []
+    for root in (Path("/usr/lib/jvm"), Path.home() / ".local/share/biomodstack/runtime"):
+        if not root.is_dir():
+            continue
+        for ver in (25, 24, 23, 22, 21, 17):
+            for pat in (f"java-{ver}*", f"jdk-{ver}*", f"temurin-{ver}*", f"openjdk-{ver}*"):
+                for item in sorted(root.glob(pat)):
+                    if (item / "bin" / "java").is_file():
+                        candidates.append(item)
+    for cand in candidates:
+        jbin = str(cand / "bin" / "java")
+        ver = _java_major_version(jbin)
+        if ver is not None and 17 <= ver <= 25:
+            env["JAVA_HOME"] = str(cand)
+            env["JAVA_CMD"] = jbin
+            return env
+    return env
+
+
+def _submodules_initialized(source_dir: Path) -> bool:
+    if not (source_dir / ".gitmodules").is_file():
+        return True
+    try:
+        res = subprocess.run(["git", "-C", str(source_dir), "submodule", "status"], text=True, capture_output=True, check=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    for line in res.stdout.splitlines():
+        if line.startswith("-"):
+            return False
+    for entry in source_dir.iterdir():
+        if entry.is_symlink() and not entry.exists():
+            return False
+    return True
+
+
+def _default_host_memory_limit() -> str | None:
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        total_gb = (pages * page_size) / (1024 ** 3)
+        usable_gb = max(4, int(total_gb * 0.80))
+        return f"{usable_gb}.GB"
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 LOCK_SCHEMA = "biomodstack.epi2me_workflow_lock.v1"
 PROVENANCE_SCHEMA = "biomodstack.epi2me_workflow_runtime_provenance.v1"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -244,6 +334,8 @@ def validate_runtime(
     dirty = git(source_dir, "status", "--porcelain", "--untracked-files=all")
     if dirty:
         fail("SOURCE_DIRTY", "EPI2ME source repository has tracked or untracked changes")
+    if not _submodules_initialized(source_dir):
+        fail("SOURCE_SUBMODULE_MISSING", f"EPI2ME source submodules are not initialized: {source_dir}")
 
     runtime = lock["nextflow"]
     executable = resolve_lock_path(
@@ -255,6 +347,7 @@ def validate_runtime(
     try:
         version_result = subprocess.run(
             [str(executable), "-version"],
+            env=resolve_java17_env(),
             text=True,
             capture_output=True,
             check=True,
@@ -331,7 +424,7 @@ def check_installed(lock_path: Path, *, include_optional: bool = False) -> bool:
     except ValidationFailure:
         return False
     source_dir = resolve_lock_path(lock_path, lock["source"]["path"])
-    if not source_dir.is_dir():
+    if not source_dir.is_dir() or not _submodules_initialized(source_dir):
         return False
     cache_dir = resolve_lock_path(lock_path, lock["containers"]["cache_dir"])
     for image in selected_images(lock, include_optional=include_optional):
@@ -372,15 +465,25 @@ def build_container_config(
     limits: list[str] = []
     if max_cpus is not None and int(max_cpus) > 0:
         limits.append(f"cpus: {int(max_cpus)}")
-    if max_memory is not None and str(max_memory).strip():
-        limits.append(f"memory: {groovy(str(max_memory).strip())}")
+    effective_memory = str(max_memory).strip() if (max_memory is not None and str(max_memory).strip()) else _default_host_memory_limit()
+    if effective_memory:
+        limits.append(f"memory: {groovy(effective_memory)}")
     if limits:
         lines.append(f"    resourceLimits = [ {', '.join(limits)} ]")
-    for image in selected_images(lock, include_optional=include_optional, optional_labels=optional_labels):
+    selected_set = {img["label"] for img in selected_images(lock, include_optional=include_optional, optional_labels=optional_labels)}
+    emitted_labels: set[str] = set()
+    for image in lock["containers"]["images"]:
         img_path = cache_dir / image["cache_file"]
-        lines.append(
-            f"    withLabel: {groovy(image['label'])} {{ container = {groovy(img_path)} }}"
-        )
+        if image["label"] not in selected_set and not (img_path.is_file() and not img_path.is_symlink()):
+            continue
+        labels_to_emit = [image["label"], *_UPSTREAM_NEXTFLOW_LABEL_ALIASES.get(image["label"], ())]
+        for lbl in labels_to_emit:
+            if lbl in emitted_labels:
+                continue
+            emitted_labels.add(lbl)
+            lines.append(
+                f"    withLabel: {groovy(lbl)} {{ container = {groovy(img_path)} }}"
+            )
     lines.append("}")
     lines.append("")
     return "\n".join(lines)

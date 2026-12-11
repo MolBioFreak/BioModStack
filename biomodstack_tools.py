@@ -384,6 +384,28 @@ def _env_or_selector(name: str, selectors: dict[str, str] | None = None) -> str:
     return str(loaded.get(name, "")).strip()
 
 
+def _safe_apptainer_tmpdir(staging: Path) -> Path:
+    """Use staging if its device has a parent mount in /proc/self/mountinfo; otherwise fall back to /var/tmp."""
+    try:
+        st = staging.stat()
+        dev_id = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+        mountinfo = Path("/proc/self/mountinfo")
+        if mountinfo.is_file():
+            mounted_devs = set()
+            for line in mountinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) >= 3:
+                    mounted_devs.add(parts[2])
+            if dev_id not in mounted_devs:
+                fallback = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir())
+                target = fallback / f"bms-apptainer-tmp-{os.getuid()}"
+                target.mkdir(parents=True, exist_ok=True)
+                return target
+    except OSError:
+        pass
+    return staging
+
+
 def _apptainer_build_flags() -> list[str]:
     raw = os.environ.get("BMS_TOOLS_APPTAINER_BUILD_FLAGS", "")
     try:
@@ -1215,7 +1237,7 @@ def build_tool(recipe, where, project_root=PROJECT_ROOT, *, replace=False, weigh
         staging = where["container_dir"] / ".tools-build" / recipe["id"]
         staging.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
-        env.setdefault("APPTAINER_TMPDIR", str(staging))
+        env.setdefault("APPTAINER_TMPDIR", str(_safe_apptainer_tmpdir(staging)))
         smoke = []
         published: list[str] = []
         for image in recipe["images"]:
@@ -1643,7 +1665,7 @@ def update_tool(
         staging = where["container_dir"] / ".tools-build" / f"{recipe['id']}-update-{os.getpid()}"
         staging.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
-        env.setdefault("APPTAINER_TMPDIR", str(staging))
+        env.setdefault("APPTAINER_TMPDIR", str(_safe_apptainer_tmpdir(staging)))
         smoke: list[dict] = []
         published: list[str] = []
         try:

@@ -12,6 +12,65 @@ include { RunEpi2meWorkflow; Epi2meWorkflowAdapter } from '../../modules/ngs/epi
 include { ModkitAnalysis } from '../../modules/ngs/modkit_analysis.nf'
 include { reportStage } from '../../modules/ngs/stage_reporting.nf'
 
+params.epi2me_workflow_id = null
+params.epi2me_runtime_lock = null
+params.epi2me_nxf_home = null
+params.epi2me_sample = null
+params.epi2me_sample_sheet = null
+params.epi2me_include_optional_containers = false
+params.epi2me_convert_bam_to_fastq = false
+params.epi2me_isolate = true
+params.epi2me_run_prokka = false
+params.epi2me_run_bakta = false
+params.epi2me_run_amr = false
+params.epi2me_run_mlst = false
+params.epi2me_flye_genome_size = null
+params.epi2me_min_len = null
+params.epi2me_max_len = null
+params.epi2me_min_qscore = null
+params.epi2me_min_read_length = null
+params.epi2me_max_read_length = null
+params.epi2me_min_read_qual = null
+params.epi2me_variant_calling = true
+params.epi2me_medaka_model = null
+params.epi2me_override_basecaller_cfg = null
+params.epi2me_ref_host = null
+params.epi2me_ref_helper = null
+params.epi2me_ref_rep_cap = null
+params.epi2me_transgene_bed = null
+params.epi2me_itr1_start = null
+params.epi2me_itr1_end = null
+params.epi2me_itr2_start = null
+params.epi2me_itr2_end = null
+params.epi2me_classifier = null
+params.epi2me_database_set = null
+params.epi2me_database_dir = null
+params.epi2me_ref2taxid = null
+params.epi2me_taxonomy = null
+params.epi2me_minimap2_by_reference = false
+params.epi2me_ref_annotation = null
+params.epi2me_direct_rna = false
+params.epi2me_de_analysis = false
+params.epi2me_kit = null
+params.epi2me_kit_name = null
+params.epi2me_kit_version = null
+params.epi2me_expected_cells = null
+params.epi2me_genes_of_interest = null
+params.epi2me_bed = null
+params.epi2me_snp = false
+params.epi2me_snv = false
+params.epi2me_sv = false
+params.epi2me_cnv = false
+params.epi2me_str = false
+params.epi2me_mod = false
+params.epi2me_phased = false
+params.epi2me_bam_normal = null
+params.epi2me_tumor_only = false
+params.epi2me_normal_min_coverage = null
+params.epi2me_tumor_min_coverage = null
+params.blow5_path = null
+params.slow5_path = null
+
 workflow EPI2ME_WORKFLOW {
     main:
     def wfId = (params.epi2me_workflow_id ?: params.ont_workflow_id ?: params.workflow_id ?: '').toString().trim()
@@ -96,43 +155,56 @@ workflow EPI2ME_WORKFLOW {
         if (!bam_input.exists()) {
             error("BAM file not found: ${params.bam_path}")
         }
-        def bamNeedsAlign = has_reference && (forceBamRealign || isUnalignedBam(bam_input))
-        def prepared_bam = null
-        if (bamNeedsAlign) {
-            DoradoAlign(Channel.of(bam_input), Channel.of(reference_file))
-            DoradoAlign.out.aligned.subscribe { bam, bai ->
-                reportStage(params, "dorado_align", [
-                    "${params.out_dir}/align/aligned.bam",
-                    "${params.out_dir}/align/aligned.bam.bai",
-                    "${params.out_dir}/align/reference.fasta",
-                    "${params.out_dir}/align/reference.fasta.fai",
-                    "${params.out_dir}/align/align.log",
-                ])
-            }
-            prepared_bam = DoradoAlign.out.aligned
-        } else {
-            PrepareBamForAnalysis(Channel.of(bam_input))
-            PrepareBamForAnalysis.out.aligned.subscribe { bam, bai ->
-                reportStage(params, "bam_prepare", [
-                    "${params.out_dir}/align/aligned.bam",
-                    "${params.out_dir}/align/aligned.bam.bai",
-                    "${params.out_dir}/align/bam_prepare.log",
-                ])
-            }
-            prepared_bam = PrepareBamForAnalysis.out.aligned
-        }
-        if (params.epi2me_convert_bam_to_fastq == true && !requiresAlignedBam) {
-            BamToFastqForQC(prepared_bam)
-            epi2me_reads = BamToFastqForQC.out.fastq
-            epi2me_format = 'fastq'
-        } else {
-            epi2me_reads = prepared_bam.map { bam, bai -> bam }
+        if (bam_input.isDirectory()) {
+            epi2me_reads = Channel.of(bam_input)
             epi2me_format = 'bam'
-        }
-        source_bam_str = "${params.out_dir}/align/aligned.bam"
-        source_bai_str = "${params.out_dir}/align/aligned.bam.bai"
-        if (params.run_modkit == true && has_reference) {
-            modkit_bam = prepared_bam
+            source_bam_str = params.bam_path.toString()
+        } else {
+            def existing_bai = file(params.bam_path.toString() + '.bai')
+            def bamNeedsAlign = has_reference && (forceBamRealign || isUnalignedBam(bam_input))
+            def prepared_bam = null
+            if (bamNeedsAlign) {
+                DoradoAlign(Channel.of(bam_input), Channel.of(reference_file))
+                DoradoAlign.out.aligned.subscribe { bam, bai ->
+                    reportStage(params, "dorado_align", [
+                        "${params.out_dir}/align/aligned.bam",
+                        "${params.out_dir}/align/aligned.bam.bai",
+                        "${params.out_dir}/align/reference.fasta",
+                        "${params.out_dir}/align/reference.fasta.fai",
+                        "${params.out_dir}/align/align.log",
+                    ])
+                }
+                prepared_bam = DoradoAlign.out.aligned
+                source_bam_str = "${params.out_dir}/align/aligned.bam"
+                source_bai_str = "${params.out_dir}/align/aligned.bam.bai"
+            } else if (existing_bai.exists() && params.epi2me_convert_bam_to_fastq != true) {
+                prepared_bam = Channel.of([bam_input, existing_bai])
+                source_bam_str = params.bam_path.toString()
+                source_bai_str = existing_bai.toString()
+            } else {
+                PrepareBamForAnalysis(Channel.of(bam_input))
+                PrepareBamForAnalysis.out.aligned.subscribe { bam, bai ->
+                    reportStage(params, "bam_prepare", [
+                        "${params.out_dir}/align/aligned.bam",
+                        "${params.out_dir}/align/aligned.bam.bai",
+                        "${params.out_dir}/align/bam_prepare.log",
+                    ])
+                }
+                prepared_bam = PrepareBamForAnalysis.out.aligned
+                source_bam_str = "${params.out_dir}/align/aligned.bam"
+                source_bai_str = "${params.out_dir}/align/aligned.bam.bai"
+            }
+            if (params.epi2me_convert_bam_to_fastq == true && !requiresAlignedBam) {
+                BamToFastqForQC(prepared_bam)
+                epi2me_reads = BamToFastqForQC.out.fastq
+                epi2me_format = 'fastq'
+            } else {
+                epi2me_reads = prepared_bam.map { bam, bai -> [bam, bai] }
+                epi2me_format = 'bam'
+            }
+            if (params.run_modkit == true && has_reference && !requiresAlignedBam) {
+                modkit_bam = prepared_bam
+            }
         }
     } else {
         def fastq_input = file(params.fastq_path)

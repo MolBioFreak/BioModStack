@@ -77,8 +77,8 @@
       },
       {
         "label": "seqsero",
-        "uri": "docker://ontresearch/seqsero:sha96053b39b281e404cf1cf9c4684fa7dbc4e2761d",
-        "cache_file": "ontresearch-seqsero-sha96053b39b281e404cf1cf9c4684fa7dbc4e2761d.img",
+        "uri": "docker://ontresearch/seqsero2:sha96053b39b281e404cf1cf9c4684fa7dbc4e2761d",
+        "cache_file": "ontresearch-seqsero2-sha96053b39b281e404cf1cf9c4684fa7dbc4e2761d.img",
         "optional": true
       },
       {

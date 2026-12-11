@@ -35,38 +35,51 @@ process RunEpi2meWorkflow {
     def lock = shellQuote(lockPath)
     def nxfHome = (params.epi2me_nxf_home ?: params.wf_clone_nxf_home ?: System.getenv("NXF_HOME") ?: "${System.getenv('HOME')}/.nextflow").toString()
     def nestedMemory = task.memory ? "-executor.memory ${shellQuote(task.memory.toString())}" : ''
-    def sampleName = (params.epi2me_sample ?: params.name ?: (params.job_id ? "nanopore_${params.job_id}" : "nanopore"))
+    def explicitSample = (params.epi2me_sample ?: "").toString().trim()
+    def sampleName = (explicitSample ?: params.name ?: (params.job_id ? "nanopore_${params.job_id}" : "nanopore"))
         .toString()
         .replaceAll(/[^A-Za-z0-9._-]/, "_")
+    def sampleExplicitFlag = explicitSample ? "1" : "0"
+    def usesSampleNameFlag = (wfId in ['wf_human_variation', 'wf_somatic_variation']) ? "1" : "0"
+    def hasSampleSheet = (params.epi2me_sample_sheet && params.epi2me_sample_sheet.toString().trim()) ? "1" : "0"
     def includeOptFlag = params.epi2me_include_optional_containers == true ? '--include-optional' : ''
     def fmt = input_format.toString().trim().toLowerCase()
     if (wfId == 'wf_somatic_variation' && fmt != 'bam') {
         throw new IllegalArgumentException('wf_somatic_variation requires aligned BAM input (--bam_tumor); FASTQ is not supported')
     }
-    def readsFlag = (wfId == 'wf_somatic_variation') ? "--bam_tumor ${shellQuote(reads_input.toString())}" : (fmt == 'bam' ? "--bam ${shellQuote(reads_input.toString())}" : "--fastq ${shellQuote(reads_input.toString())}")
+    def primaryRead = (reads_input instanceof List) ? (reads_input.find { !it.name.endsWith('.bai') && !it.name.endsWith('.csi') } ?: reads_input[0]) : reads_input
+    def readsPathStr = primaryRead.toString()
+    def readsFlag = (wfId == 'wf_somatic_variation') ? "--bam_tumor ${shellQuote(readsPathStr)}" : (fmt == 'bam' ? "--bam ${shellQuote(readsPathStr)}" : "--fastq ${shellQuote(readsPathStr)}")
     def refPath = reference_fasta ? reference_fasta.toString().trim() : ''
+    def supportsThreads = !(wfId in ['wf_somatic_variation', 'wf_transcriptomes'])
+    def threadsArg = supportsThreads ? "--threads ${task.cpus}" : ''
 
     def wfArgs = []
+    if (hasSampleSheet == "1" && !(wfId in ['wf_human_variation', 'wf_somatic_variation'])) {
+        wfArgs << "--sample_sheet ${shellQuote(params.epi2me_sample_sheet.toString().trim())}"
+    }
     if (wfId == 'wf_bacterial_genomes') {
-        if (params.epi2me_isolate != false) { wfArgs << '--isolate' }
-        if (params.epi2me_run_prokka == true) { wfArgs << '--run_prokka' }
+        if (params.epi2me_isolate != false) { wfArgs << '--isolates' }
         if (params.epi2me_run_bakta == true) { wfArgs << '--run_bakta' }
-        if (params.epi2me_run_amr == true) { wfArgs << '--amr' }
-        if (params.epi2me_run_mlst == true) { wfArgs << '--mlst' }
         if (params.epi2me_flye_genome_size) { wfArgs << "--flye_genome_size ${shellQuote(params.epi2me_flye_genome_size)}" }
+        if (params.epi2me_override_basecaller_cfg) { wfArgs << "--override_basecaller_cfg ${shellQuote(params.epi2me_override_basecaller_cfg)}" }
         if (refPath) { wfArgs << "--reference ${shellQuote(refPath)}" }
     } else if (wfId == 'wf_amplicon') {
-        if (params.epi2me_min_len != null) { wfArgs << "--min_len ${params.epi2me_min_len}" }
-        if (params.epi2me_max_len != null) { wfArgs << "--max_len ${params.epi2me_max_len}" }
-        if (params.epi2me_min_qscore != null) { wfArgs << "--min_qscore ${params.epi2me_min_qscore}" }
-        if (params.epi2me_variant_calling == false) { wfArgs << '--variant_calling false' }
-        if (params.epi2me_medaka_model) { wfArgs << "--medaka_model ${shellQuote(params.epi2me_medaka_model)}" }
+        def ampMinLen = params.epi2me_min_read_length != null ? params.epi2me_min_read_length : params.epi2me_min_len
+        def ampMaxLen = params.epi2me_max_read_length != null ? params.epi2me_max_read_length : params.epi2me_max_len
+        def ampMinQual = params.epi2me_min_read_qual != null ? params.epi2me_min_read_qual : params.epi2me_min_qscore
+        def ampBasecaller = params.epi2me_override_basecaller_cfg ?: params.epi2me_medaka_model
+        if (ampMinLen != null) { wfArgs << "--min_read_length ${ampMinLen}" }
+        if (ampMaxLen != null) { wfArgs << "--max_read_length ${ampMaxLen}" }
+        if (ampMinQual != null) { wfArgs << "--min_read_qual ${ampMinQual}" }
+        if (ampBasecaller) { wfArgs << "--override_basecaller_cfg ${shellQuote(ampBasecaller)}" }
         if (refPath) { wfArgs << "--reference ${shellQuote(refPath)}" }
     } else if (wfId == 'wf_aav_qc') {
         if (refPath) { wfArgs << "--ref_transgene_plasmid ${shellQuote(refPath)}" }
         if (params.epi2me_ref_host) { wfArgs << "--ref_host ${shellQuote(params.epi2me_ref_host)}" }
         if (params.epi2me_ref_helper) { wfArgs << "--ref_helper ${shellQuote(params.epi2me_ref_helper)}" }
         if (params.epi2me_ref_rep_cap) { wfArgs << "--ref_rep_cap ${shellQuote(params.epi2me_ref_rep_cap)}" }
+        if (params.epi2me_transgene_bed) { wfArgs << "--transgene_bed ${shellQuote(params.epi2me_transgene_bed)}" }
         if (params.epi2me_itr1_start != null) { wfArgs << "--itr1_start ${params.epi2me_itr1_start}" }
         if (params.epi2me_itr1_end != null) { wfArgs << "--itr1_end ${params.epi2me_itr1_end}" }
         if (params.epi2me_itr2_start != null) { wfArgs << "--itr2_start ${params.epi2me_itr2_start}" }
@@ -75,17 +88,24 @@ process RunEpi2meWorkflow {
         if (params.epi2me_classifier) { wfArgs << "--classifier ${shellQuote(params.epi2me_classifier)}" }
         if (params.epi2me_database_set) { wfArgs << "--database_set ${shellQuote(params.epi2me_database_set)}" }
         if (params.epi2me_database_dir) { wfArgs << "--database ${shellQuote(params.epi2me_database_dir)}" }
+        if (params.epi2me_ref2taxid) { wfArgs << "--ref2taxid ${shellQuote(params.epi2me_ref2taxid)}" }
+        if (params.epi2me_taxonomy) { wfArgs << "--taxonomy ${shellQuote(params.epi2me_taxonomy)}" }
+        if (params.epi2me_minimap2_by_reference == true) { wfArgs << '--minimap2_by_reference' }
         if (params.epi2me_run_amr == true) { wfArgs << '--amr' }
         if (refPath) { wfArgs << "--reference ${shellQuote(refPath)}" }
     } else if (wfId == 'wf_16s') {
         if (params.epi2me_classifier) { wfArgs << "--classifier ${shellQuote(params.epi2me_classifier)}" }
         if (params.epi2me_database_set) { wfArgs << "--database_set ${shellQuote(params.epi2me_database_set)}" }
         if (params.epi2me_database_dir) { wfArgs << "--database ${shellQuote(params.epi2me_database_dir)}" }
+        if (params.epi2me_ref2taxid) { wfArgs << "--ref2taxid ${shellQuote(params.epi2me_ref2taxid)}" }
+        if (params.epi2me_taxonomy) { wfArgs << "--taxonomy ${shellQuote(params.epi2me_taxonomy)}" }
+        if (params.epi2me_minimap2_by_reference == true) { wfArgs << '--minimap2_by_reference' }
         if (refPath) { wfArgs << "--reference ${shellQuote(refPath)}" }
     } else if (wfId == 'wf_transcriptomes') {
         if (refPath) { wfArgs << "--ref_genome ${shellQuote(refPath)}" }
         if (params.epi2me_ref_annotation) { wfArgs << "--ref_annotation ${shellQuote(params.epi2me_ref_annotation)}" }
         if (params.epi2me_direct_rna == true) { wfArgs << '--direct_rna' }
+        if (params.epi2me_de_analysis == true) { wfArgs << '--de_analysis' }
     } else if (wfId == 'wf_single_cell') {
         if (params.epi2me_database_dir) {
             wfArgs << "--ref_genome_dir ${shellQuote(params.epi2me_database_dir)}"
@@ -95,23 +115,30 @@ process RunEpi2meWorkflow {
             }
             wfArgs << "--ref_genome_dir ${shellQuote(refPath)}"
         }
-        if (params.epi2me_ref_annotation) { wfArgs << "--ref_annotation ${shellQuote(params.epi2me_ref_annotation)}" }
-        if (params.epi2me_kit_name) { wfArgs << "--kit_name ${shellQuote(params.epi2me_kit_name)}" }
-        if (params.epi2me_kit_version) { wfArgs << "--kit_version ${shellQuote(params.epi2me_kit_version)}" }
+        def kitCombined = params.epi2me_kit ?: ((params.epi2me_kit_name && params.epi2me_kit_version) ? "${params.epi2me_kit_name}:${params.epi2me_kit_version}" : params.epi2me_kit_name)
+        if (kitCombined) { wfArgs << "--kit ${shellQuote(kitCombined)}" }
         if (params.epi2me_expected_cells != null) { wfArgs << "--expected_cells ${params.epi2me_expected_cells}" }
+        if (params.epi2me_genes_of_interest) { wfArgs << "--genes_of_interest ${shellQuote(params.epi2me_genes_of_interest)}" }
     } else if (wfId == 'wf_human_variation') {
         if (refPath) { wfArgs << "--ref ${shellQuote(refPath)}" }
+        if (params.epi2me_bed) { wfArgs << "--bed ${shellQuote(params.epi2me_bed)}" }
+        if (params.epi2me_override_basecaller_cfg) { wfArgs << "--override_basecaller_cfg ${shellQuote(params.epi2me_override_basecaller_cfg)}" }
         if (params.epi2me_snp == true) { wfArgs << '--snp' }
         if (params.epi2me_sv == true) { wfArgs << '--sv' }
         if (params.epi2me_cnv == true) { wfArgs << '--cnv' }
         if (params.epi2me_str == true) { wfArgs << '--str' }
         if (params.epi2me_mod == true) { wfArgs << '--mod' }
+        if (params.epi2me_phased == true) { wfArgs << '--phased' }
     } else if (wfId == 'wf_somatic_variation') {
         if (refPath) { wfArgs << "--ref ${shellQuote(refPath)}" }
+        if (params.epi2me_bed) { wfArgs << "--bed ${shellQuote(params.epi2me_bed)}" }
         if (params.epi2me_bam_normal) { wfArgs << "--bam_normal ${shellQuote(params.epi2me_bam_normal)}" }
-        if (params.epi2me_tumor_only == true) { wfArgs << '--tumor_only' }
+        if (params.epi2me_override_basecaller_cfg) { wfArgs << "--override_basecaller_cfg ${shellQuote(params.epi2me_override_basecaller_cfg)}" }
+        if (params.epi2me_snv == true || params.epi2me_snp == true) { wfArgs << '--snv' }
         if (params.epi2me_sv == true) { wfArgs << '--sv' }
         if (params.epi2me_mod == true) { wfArgs << '--mod' }
+        if (params.epi2me_normal_min_coverage != null) { wfArgs << "--normal_min_coverage ${params.epi2me_normal_min_coverage}" }
+        if (params.epi2me_tumor_min_coverage != null) { wfArgs << "--tumor_min_coverage ${params.epi2me_tumor_min_coverage}" }
     }
     def extraWfArgs = wfArgs.join(' ')
     def maxMemArg = task.memory ? "--max-memory ${shellQuote(task.memory.toString())}" : ''
@@ -129,6 +156,23 @@ process RunEpi2meWorkflow {
     export NXF_DIST="\${NXF_HOME}/framework"
     mkdir -p "\${NXF_HOME}" epi2me_out
 
+    # Auto-select Java 17-25 for Nextflow 25.10.0 on hosts whose default java is older.
+    _bms_java_ok() {
+        local jbin="\$1"
+        [[ -x "\${jbin}" ]] || return 1
+        local ver="\$("\${jbin}" -version 2>&1 | grep -oE 'version "[0-9]+' | grep -oE '[0-9]+' | head -n 1)"
+        [[ -n "\${ver}" && "\${ver}" -ge 17 && "\${ver}" -le 25 ]]
+    }
+    if ! _bms_java_ok "\${JAVA_HOME:+${JAVA_HOME}/bin/java}" && ! _bms_java_ok "\$(command -v java || true)"; then
+        for _jdir in /usr/lib/jvm/java-25* /usr/lib/jvm/java-24* /usr/lib/jvm/java-23* /usr/lib/jvm/java-22* /usr/lib/jvm/java-21* /usr/lib/jvm/java-17* /usr/lib/jvm/jdk-21* /usr/lib/jvm/jdk-17* "\${HOME}/.local/share/biomodstack/runtime"/jdk*; do
+            if _bms_java_ok "\${_jdir}/bin/java"; then
+                export JAVA_HOME="\${_jdir}"
+                export JAVA_CMD="\${_jdir}/bin/java"
+                break
+            fi
+        done
+    fi
+
     # Single validator invocation: validates lock, writes provenance + container config in one pass.
     ${apiPython} ${validator} \
         --lock ${lock} \
@@ -142,6 +186,18 @@ process RunEpi2meWorkflow {
     resolved_nextflow="\$(jq -r '.nextflow.executable' runtime_provenance.json)"
     resolved_source="\$(jq -r '.source.path' runtime_provenance.json)"
 
+    sample_args=()
+    if [[ "${usesSampleNameFlag}" == "1" ]]; then
+        sample_args=(--sample_name ${shellQuote(sampleName)})
+    elif [[ "${hasSampleSheet}" == "0" ]]; then
+        reads_target=${shellQuote(readsPathStr)}
+        if [[ "${sampleExplicitFlag}" == "1" ]]; then
+            sample_args=(--sample ${shellQuote(sampleName)})
+        elif [[ ! -d "\${reads_target}" ]] || ! find -L "\${reads_target}" -mindepth 1 -maxdepth 1 -type d -print -quit | grep -q .; then
+            sample_args=(--sample ${shellQuote(sampleName)})
+        fi
+    fi
+
     set +e
     "\${BMS_NEXTFLOW_EXECUTABLE:-\${resolved_nextflow}}" -log epi2me.log run "\${resolved_source}" \
         -offline \
@@ -150,8 +206,8 @@ process RunEpi2meWorkflow {
         -c "\$PWD/epi2me-container.config" \
         -w epi2me_work \
         --disable_ping \
-        --threads ${task.cpus} \
-        --sample ${shellQuote(sampleName)} \
+        ${threadsArg} \
+        "\${sample_args[@]}" \
         --out_dir epi2me_out \
         ${readsFlag} \
         ${extraWfArgs}
@@ -162,7 +218,7 @@ process RunEpi2meWorkflow {
             echo "=== epi2me.log (last 80 lines) ===" >&2
             tail -n 80 epi2me.log >&2 || true
         fi
-        printf 'EPI2ME workflow %s failed (exit=%s)\n' "${wfId}" "\${epi2me_rc}" >&2
+        printf 'EPI2ME workflow %s failed (exit=%s)\\n' "${wfId}" "\${epi2me_rc}" >&2
         exit "\${epi2me_rc}"
     fi
     """

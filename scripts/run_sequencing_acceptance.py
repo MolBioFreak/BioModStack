@@ -744,56 +744,226 @@ def _check_tier_a_minknow_sim(py_bin: str) -> tuple[str, dict[str, Any], str]:
 # ---------------------------------------------------------------------------
 # Tier B checks (EPI2ME real execution or honest skipped_unprovisioned)
 # ---------------------------------------------------------------------------
-def _run_tier_b(corpus: Path, work: Path, hints: dict[str, str], apptainer: str | None) -> list[CheckResult]:
+def _tier_b_e2e_args(wf_id: str, corpus: Path) -> tuple[list[str], list[Path]]:
+    epi = corpus / 'epi2me'
+    if wf_id == 'wf_amplicon':
+        fq = epi / 'wf-amplicon/wf-amplicon-demo/fastq'
+        ref = epi / 'wf-amplicon/wf-amplicon-demo/reference.fa'
+        return ['--fastq_path', str(fq), '--reference_fasta', str(ref)], [fq, ref]
+    if wf_id == 'wf_aav_qc':
+        base = epi / 'wf-aav-qc/wf-aav-qc-demo'
+        fq = base / 'fastq'
+        tr = base / 'transgene.fasta'
+        host = base / 'cell_line.fasta.gz'
+        hlp = base / 'helper.fasta'
+        rc = base / 'repcap.fasta'
+        return [
+            '--fastq_path', str(fq), '--reference_fasta', str(tr),
+            '--epi2me_ref_host', str(host), '--epi2me_ref_helper', str(hlp),
+            '--epi2me_ref_rep_cap', str(rc),
+            '--epi2me_itr1_start', '11', '--epi2me_itr1_end', '156',
+            '--epi2me_itr2_start', '2156', '--epi2me_itr2_end', '2286',
+        ], [fq, tr, host, hlp, rc]
+    if wf_id == 'wf_16s':
+        fq = epi / 'wf-16s/wf-16s-demo/test_data'
+        db = epi / 'ncbi_16s_18s'
+        ref = db / 'ncbi_targeted_loci_16s_18s.fna'
+        r2t = db / 'ref2taxid.targloci.tsv'
+        tax = db / 'new_taxdump_2025-01-01.zip'
+        return [
+            '--fastq_path', str(fq), '--epi2me_classifier', 'minimap2',
+            '--reference_fasta', str(ref), '--epi2me_ref2taxid', str(r2t),
+            '--epi2me_taxonomy', str(tax), '--epi2me_minimap2_by_reference', 'true',
+        ], [fq, ref, r2t, tax]
+    if wf_id == 'wf_metagenomics':
+        base = epi / 'wf-metagenomics/wf-metagenomics-demo'
+        fq = base / 'test_data'
+        ref = base / 'reference/genomes.fna.gz'
+        r2t = base / 'reference/ref2taxid.tsv'
+        tax = epi / 'ncbi_16s_18s/new_taxdump_2025-01-01.zip'
+        return [
+            '--fastq_path', str(fq), '--epi2me_classifier', 'minimap2',
+            '--reference_fasta', str(ref), '--epi2me_ref2taxid', str(r2t),
+            '--epi2me_taxonomy', str(tax),
+        ], [fq, ref, r2t, tax]
+    if wf_id == 'wf_bacterial_genomes':
+        fq = epi / 'wf-bacterial-genomes/wf-bacterial-genomes-demo/isolates_fastq/barcode01'
+        return ['--fastq_path', str(fq), '--epi2me_sample', 'barcode01', '--epi2me_isolate', 'true'], [fq]
+    if wf_id == 'wf_transcriptomes':
+        base = epi / 'wf-transcriptomes/wf-transcriptomes-demo'
+        bam_dir = base / 'samples/barcode01'
+        ref = base / 'hg38_chr20.fa'
+        gtf = base / 'gencode.v22.annotation.chr20.gtf'
+        return [
+            '--bam_path', str(bam_dir), '--epi2me_sample', 'barcode01',
+            '--reference_fasta', str(ref), '--epi2me_ref_annotation', str(gtf),
+            '--epi2me_direct_rna', 'true',
+        ], [bam_dir, ref, gtf]
+    if wf_id == 'wf_single_cell':
+        base = epi / 'wf-single-cell/wf-single-cell-demo'
+        fq = base / 'chr17.fq.gz'
+        ref = base / 'fasta/genome.fa'
+        gtf = base / 'genes/genes.gtf'
+        goi = base / 'umap_plot_genes.csv'
+        return [
+            '--fastq_path', str(fq), '--epi2me_database_dir', str(base),
+            '--epi2me_kit_name', '3prime', '--epi2me_kit_version', 'v3',
+            '--epi2me_expected_cells', '100', '--epi2me_genes_of_interest', str(goi),
+            '--epi2me_sample', 'demo',
+        ], [fq, ref, gtf, goi]
+    if wf_id == 'wf_human_variation':
+        base = epi / 'wf-human-variation/wf-human-variation-demo'
+        bam = base / 'demo.bam'
+        ref = base / 'demo.fasta'
+        bed = base / 'demo.bed'
+        return [
+            '--bam_path', str(bam), '--reference_fasta', str(ref),
+            '--epi2me_bed', str(bed), '--epi2me_sample', 'DEMO',
+            '--epi2me_snp', 'true', '--epi2me_sv', 'true', '--epi2me_mod', 'true',
+        ], [bam, ref, bed]
+    if wf_id == 'wf_somatic_variation':
+        base = epi / 'wf-somatic-variation/wf-somatic-variation-demo'
+        tbam = base / 'demo_tumor.bam'
+        nbam = base / 'demo_normal.bam'
+        ref = base / 'GCA_000001405.15_GRCh38_no_alt_analysis_set_chr20.fna'
+        bed = base / 'demo.bed'
+        return [
+            '--bam_path', str(tbam), '--epi2me_bam_normal', str(nbam),
+            '--reference_fasta', str(ref), '--epi2me_bed', str(bed),
+            '--epi2me_override_basecaller_cfg', 'dna_r10.4.1_e8.2_400bps_sup@v3.5.2',
+            '--epi2me_sample', 'MYSAMPLE', '--epi2me_snv', 'true', '--epi2me_sv', 'true',
+            '--epi2me_mod', 'true', '--epi2me_normal_min_coverage', '0',
+            '--epi2me_tumor_min_coverage', '0',
+        ], [tbam, nbam, ref, bed]
+    return [], []
+
+
+def _run_tier_b(
+    corpus: Path,
+    work: Path,
+    hints: dict[str, str],
+    apptainer: str | None,
+    py_bin: str,
+    mode: str = 'e2e',
+    selected_workflows: set[str] | None = None,
+) -> list[CheckResult]:
+    if str(SCRIPTS_ROOT) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_ROOT))
+    import validate_epi2me_runtime as ver
+
     results: list[CheckResult] = []
-    locks_dir = REPO_ROOT / "config" / "ngs" / "epi2me"
-    container_dir = Path(_env_or_hint("BMS_CONTAINER_DIR", hints) or _env_or_hint("BMS_APPTAINER_DIR", hints) or (Path.home() / ".biomodstack" / "apptainer"))
-    runtime_home = Path(_env_or_hint("BMS_RUNTIME_HOME", hints) or (Path.home() / ".local" / "lib"))
+    locks_dir = REPO_ROOT / 'config' / 'ngs' / 'epi2me'
+    base_env = dict(os.environ)
+    for k in ('BMS_DATA', 'BMS_CONTAINER_DIR', 'BMS_APPTAINER_DIR', 'BMS_RUNTIME_HOME'):
+        v = _env_or_hint(k, hints)
+        if v and not base_env.get(k):
+            base_env[k] = v
+    base_env = ver.resolve_java17_env(base_env)
+    base_env['BMS_API_PYTHON'] = py_bin
+    prev_env = {k: os.environ.get(k) for k in ('BMS_DATA', 'BMS_CONTAINER_DIR', 'BMS_APPTAINER_DIR', 'BMS_RUNTIME_HOME')}
+    for k in prev_env:
+        if base_env.get(k):
+            os.environ[k] = base_env[k]
 
-    def _expand(tpl: str) -> Path:
-        return Path(tpl.replace("${BMS_CONTAINER_DIR}", str(container_dir)).replace("${BMS_RUNTIME_HOME}", str(runtime_home)))
+    try:
+        for lock_file in sorted(locks_dir.glob('*.lock.json')):
+            lock_preview = json.loads(lock_file.read_text(encoding='utf-8'))
+            if selected_workflows and lock_preview.get('workflow_id') not in selected_workflows:
+                continue
 
-    for lock_file in sorted(locks_dir.glob("*.lock.json")):
-        def _one(lf: Path = lock_file) -> tuple[str, dict[str, Any], str]:
-            lock = json.loads(lf.read_text(encoding="utf-8"))
-            wf_id = lock["workflow_id"]
-            slug = lock["slug"]
-            src_path = _expand(lock["source"]["path"])
-            cache_dir = _expand(lock["containers"]["cache_dir"])
-            shared_cache = container_dir / "singularity_cache"
-            missing: list[str] = []
-            if not apptainer:
-                missing.append("apptainer/singularity binary")
-            if not (src_path / "main.nf").is_file():
-                missing.append(f"workflow source {src_path.name}")
-            for img in lock["containers"]["images"]:
-                if img.get("optional"):
-                    continue
-                fname = img["cache_file"]
-                if not ((cache_dir / fname).is_file() or (shared_cache / fname).is_file()):
-                    missing.append(f"image {fname}")
-            nxf_bin = _expand(lock["nextflow"]["executable"])
-            if not nxf_bin.is_file():
-                found_nxf = shutil.which("nextflow")
-                if found_nxf:
-                    nxf_bin = Path(found_nxf)
-                else:
-                    missing.append("nextflow executable")
-            demo_dir = corpus / "epi2me" / slug
-            if not demo_dir.is_dir():
-                missing.append(f"corpus demo dir epi2me/{slug}")
-            if missing:
-                return "skipped_unprovisioned", {"workflow_id": wf_id, "missing_assets": missing}, f"Unprovisioned EPI2ME assets: {', '.join(missing)}"
-            # If fully provisioned, run offline Nextflow -preview validation against real demo dir
-            wf_work = work / "tier_b" / wf_id
-            wf_work.mkdir(parents=True, exist_ok=True)
-            env = dict(os.environ, NXF_OFFLINE="true", NXF_DISABLE_CHECK_LATEST="true", NXF_HOME=str(wf_work / "nxf_home"))
-            res = _run([str(nxf_bin), "run", str(src_path / "main.nf"), "-profile", "singularity", "-offline", "-preview", "-w", str(wf_work / "work")], cwd=wf_work, env=env, timeout=180)
-            if res.returncode != 0:
-                raise RuntimeError(f"EPI2ME {wf_id} failed: {res.stderr[-800:]}")
-            return "passed", {"workflow_id": wf_id, "source": str(src_path)}, f"EPI2ME {wf_id} offline container preview passed"
+            def _one(lf: Path = lock_file) -> tuple[str, dict[str, Any], str]:
+                lock = json.loads(lf.read_text(encoding='utf-8'))
+                wf_id = lock['workflow_id']
+                slug = lock['slug']
+                missing: list[str] = []
+                if not apptainer:
+                    missing.append('apptainer/singularity binary')
+                src_path = ver.resolve_lock_path(lf, lock['source']['path'])
+                cache_dir = ver.resolve_lock_path(lf, lock['containers']['cache_dir'])
+                shared_cache = ver.resolve_lock_path(lf, '${BMS_CONTAINER_DIR}/ngs/shared_cache')
+                if not (src_path / 'main.nf').is_file():
+                    missing.append(f'workflow source {src_path.name}')
+                elif not ver._submodules_initialized(src_path):
+                    missing.append(f'git submodules in {src_path.name}')
+                for img in lock['containers']['images']:
+                    if img.get('optional'):
+                        continue
+                    fname = img['cache_file']
+                    if not ((cache_dir / fname).is_file() or (shared_cache / fname).is_file()):
+                        missing.append(f'image {fname}')
+                nxf_bin = ver.resolve_lock_path(lf, lock['nextflow']['executable'])
+                nxf_home = ver.resolve_nextflow_home()
+                if not nxf_bin.is_file():
+                    missing.append('pinned nextflow executable')
+                demo_dir = corpus / 'epi2me' / slug
+                if not demo_dir.is_dir():
+                    missing.append(f'corpus demo dir epi2me/{slug}')
+                extra_args, req_paths = _tier_b_e2e_args(wf_id, corpus)
+                if mode == 'e2e':
+                    for rp in req_paths:
+                        if not rp.exists():
+                            missing.append(f'demo input {rp.name}')
+                if missing:
+                    return 'skipped_unprovisioned', {'workflow_id': wf_id, 'missing_assets': missing}, f'Unprovisioned EPI2ME assets: {chr(44).join(missing)}'
 
-        results.append(_run_check(f"tier_b_{lock_file.stem.replace('.lock', '')}", "B", _one))
+                wf_work = work / 'tier_b' / wf_id
+                wf_work.mkdir(parents=True, exist_ok=True)
+                env = dict(base_env)
+                env['NXF_HOME'] = str(nxf_home)
+                env['NXF_OFFLINE'] = 'true'
+                env['NXF_DISABLE_CHECK_LATEST'] = 'true'
+
+                if mode == 'preview':
+                    prov = ver.validate_runtime(lf, include_optional=False)
+                    cfg_path = wf_work / 'singularity.config'
+                    cfg_path.write_text(ver.build_container_config(lf, include_optional=False, max_cpus=2), encoding='utf-8')
+                    res = _run(
+                        [str(nxf_bin), 'run', str(src_path / 'main.nf'), '-c', str(cfg_path), '-offline', '--help', '-w', str(wf_work / 'work')],
+                        cwd=wf_work, env=env, timeout=180,
+                    )
+                    if res.returncode != 0:
+                        raise RuntimeError(f'EPI2ME {wf_id} preview failed: {(res.stderr or res.stdout)[-800:]}')
+                    return 'passed', {'workflow_id': wf_id, 'mode': 'preview', 'source': str(src_path), 'validation_status': prov.get('validation_status')}, f'EPI2ME {wf_id} offline runtime provenance & CLI preview passed'
+
+                out_dir = wf_work / 'out'
+                out_dir.mkdir(parents=True, exist_ok=True)
+                cmd = [
+                    str(nxf_bin), 'run', str(REPO_ROOT / 'workflows/ngs/epi2me_workflow.nf'),
+                    '-c', str(REPO_ROOT / 'nextflow.config'),
+                    '-offline', '-w', str(wf_work / 'work'),
+                    '--code_root', str(REPO_ROOT),
+                    '--out_dir', str(out_dir),
+                    '--epi2me_workflow_id', wf_id,
+                    '--epi2me_nxf_home', str(nxf_home),
+                    *extra_args,
+                ]
+                res = _run(cmd, cwd=wf_work, env=env, timeout=480)
+                if res.returncode != 0:
+                    raise RuntimeError(f'EPI2ME {wf_id} e2e failed (rc={res.returncode}): {(res.stderr or res.stdout)[-900:]}')
+                adapter_path = out_dir / 'epi2me/adapter/epi2me_adapter_summary.json'
+                qc_path = out_dir / 'epi2me/adapter/sequence_qc_manifest.json'
+                epi_dir = out_dir / 'epi2me/epi2me_out'
+                htmls = sorted(str(p.relative_to(epi_dir)) for p in epi_dir.rglob('*.html') if p.is_file() and 'execution' not in p.relative_to(epi_dir).parts) if epi_dir.is_dir() else []
+                if not (adapter_path.is_file() and qc_path.is_file() and htmls):
+                    raise RuntimeError(f'EPI2ME {wf_id} missing adapter/HTML outputs: adapter={adapter_path.is_file()} qc={qc_path.is_file()} htmls={htmls}')
+                summary = json.loads(adapter_path.read_text(encoding='utf-8'))
+                return 'passed', {
+                    'workflow_id': wf_id,
+                    'mode': 'e2e',
+                    'html_reports': htmls,
+                    'alignments': len(summary.get('alignments') or []),
+                    'assemblies': len(summary.get('assemblies') or []),
+                    'variants': len(summary.get('variants') or []),
+                    'reports': len(summary.get('reports') or []),
+                }, f'EPI2ME {wf_id} live E2E passed ({len(htmls)} HTML report(s))'
+
+            results.append(_run_check(f'tier_b_{lock_file.stem.replace(chr(46)+chr(108)+chr(111)+chr(99)+chr(107), chr(0)[:0])}', 'B', _one))
+    finally:
+        for k, prev in prev_env.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
     return results
 
 
@@ -871,6 +1041,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--container-runtime", type=str, default=None)
     parser.add_argument("--python", type=str, default=None)
     parser.add_argument("--skip-minknow", action="store_true")
+    parser.add_argument("--tier-b-mode", choices=["e2e", "preview"], default="e2e")
+    parser.add_argument("--tier-b-workflow", action="append", default=[])
     args = parser.parse_args(argv)
 
     work_dir = args.work_dir.resolve() if args.work_dir else Path(tempfile.mkdtemp(prefix="bms-seq-accept-"))
@@ -902,7 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
             results.append(_run_check("tier_a_real_minknow_sim_probe", "A", lambda: _check_tier_a_minknow_sim(py_bin)))
 
     if "B" in tiers:
-        results.extend(_run_tier_b(corpus_dir, work_dir, hints, apptainer))
+        results.extend(_run_tier_b(corpus_dir, work_dir, hints, apptainer, py_bin, mode=args.tier_b_mode, selected_workflows=set(args.tier_b_workflow) or None))
 
     if "C" in tiers:
         results.extend(_run_tier_c(work_dir))
