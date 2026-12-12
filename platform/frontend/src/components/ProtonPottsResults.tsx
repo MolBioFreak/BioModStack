@@ -63,7 +63,7 @@ export default function ProtonPottsResultsView({ job, launchContextId, onOpenJob
     const adapter = useMemo<NativeWorkbenchAdapter | undefined>(() => {
         const data = query.data;
         if (!data) return undefined;
-        const records: NativeGenerationRecord[] = data.designs.map(row => ({ candidate_key: row.design_id, candidate_ref: row.candidate_ref, native_record: row, native: row.native, metrics: { ...row.native, criteria_index: row.criteria_index }, structures: [] }));
+        const records: NativeGenerationRecord[] = data.designs.map(row => ({ candidate_key: row.design_id, candidate_ref: row.candidate_ref, native_record: row, native: row.native, ...(typeof row.native?.canonical_sequence === 'string' && row.native?.canonical_sequence.trim() ? { sequence: row.native?.canonical_sequence.trim() } : {}), metrics: { ...row.native, criteria_index: row.criteria_index }, structures: [] }));
         return { key: 'protonpottsmpnn', title: 'ProtonPottsMPNN native redesign results', recordLabel: 'native designs', label: row => String(row.candidate_key),
             preferredColumns: ['canonical_sequence', 'extended_tokens', 'center_res_ids', 'center_protonation_types', 'final_potts_energy', 'selective_energy', 'global_protonation_dH', 'criteria_index'],
             initialMetrics: () => ({ x: 'final_potts_energy', y: 'selective_energy', distribution: 'global_protonation_dH' }),
@@ -84,7 +84,7 @@ export default function ProtonPottsResultsView({ job, launchContextId, onOpenJob
         </div>
         {query.isPending && <p role="status" className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-secondary)]/50 px-3 py-2 text-sm text-[var(--text-secondary)]">Loading native redesign results…</p>}
         {query.isError && <p role="alert" className="rounded-lg border border-red-500/40 bg-red-950/30 px-3 py-2 text-sm text-red-200">{String(query.error)} <button type="button" className="ml-2 underline" onClick={() => void query.refetch()}>Retry native redesign results</button></p>}
-        {adapter && <NativeBinderGenerationResults jobId={job.id} status={job.status} adapter={adapter} selectedRecordIds={selected} onSelectedRecordIdsChange={setSelected} />}
+        {adapter && (() => { const selectionParams = new URLSearchParams(window.location.search); return <NativeBinderGenerationResults jobId={job.id} status={job.status} launchContextId={launchContextId} artifactId={selectionParams.get('artifact_id')} targetState={selectionParams.get('target_state')} adapter={adapter} selectedRecordIds={selected} onSelectedRecordIdsChange={setSelected} />; })()}
         <details className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)]/70 px-3 py-2.5"><summary className="cursor-pointer text-sm font-medium">Saved ProtonPottsMPNN scientific request</summary><div className="mt-2"><BindCraft2SettingsReadback value={job.params ?? query.data?.request} /></div></details>
         <details className="rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)]/70 px-3 py-2.5"><summary className="cursor-pointer text-sm font-medium">Predict selected redesigned sequences</summary>
             <div className="mt-3 space-y-3 text-sm">

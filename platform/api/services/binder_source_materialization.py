@@ -754,6 +754,15 @@ async def resolve_structure_source(request: StructureSourceRequest, session):
         path, identity = await resolve_native_source(session, request.job_id, request.document.artifact_id)
         if request.document.target_state is not None and request.document.target_state != identity.get("target_state"):
             raise ValueError("Requested state does not match the selected native document")
+        producer_doc = identity.get("producer_document") or {}
+        fixed_model = producer_doc.get("model") if isinstance(producer_doc.get("model"), int) and not isinstance(producer_doc.get("model"), bool) else (
+            producer_doc.get("model_number") if isinstance(producer_doc.get("model_number"), int) and not isinstance(producer_doc.get("model_number"), bool) else None
+        )
+        if request.model_number is not None and fixed_model is not None and request.model_number != fixed_model:
+            raise ValueError("Requested model does not match the selected native document")
+        declared_models = producer_doc.get("model_numbers")
+        if request.model_number is not None and isinstance(declared_models, list) and declared_models and request.model_number not in declared_models:
+            raise ValueError("Requested model is not present in this exact document")
     elif request.path and not request.document and not request.job_id:
         path = resolve_allowed_path(request.path)
     else:
@@ -763,6 +772,66 @@ async def resolve_structure_source(request: StructureSourceRequest, session):
         # the historical output tree. Consumed derivatives remain model inputs.
         path = resolve_allowed_path(request.path)
     return path, identity
+
+
+
+async def resolve_non_structure_candidate_source(request: StructureSourceRequest, session: AsyncSession) -> dict:
+    """Validate a discriminated non-structure CandidateRef (e.g. native_sequence) without fabricating coordinates."""
+    ref = request.candidate
+    if ref is None or ref.kind not in {'native_sequence', 'native_observation'}:
+        raise ValueError('Expected a discriminated native sequence or observation candidate reference')
+    if request.path is not None or request.model_number is not None:
+        raise ValueError('Sequence-only candidate references must not declare coordinate paths or model numbers')
+    owner = await session.get(Job, ref.job_id)
+    if owner is None:
+        raise ValueError('Source job not found')
+    from services.binder_diagnostic_selection import root_id
+    from services.rfd4_proteina_results import has_native_publication, read_publication_record
+    lineage_root = root_id(owner)
+    ref_dict = ref.model_dump(exclude_none=True)
+    verified_record = None
+    if has_native_publication(owner):
+        verified_record, _ = await read_publication_record(owner, session, ref_dict)
+    else:
+        from database import JobArtifact
+        artifact = await session.get(JobArtifact, ref.publication_ref)
+        if artifact is None or artifact.owner_job_id != owner.id or artifact.attempt != (owner.retry_count or 0):
+            raise ValueError('Native sequence publication is not registered for this source job')
+        if owner.model_id in {'proteinmpnn', 'fampnn'}:
+            from services.binder_native_selection import read_native_sequence_candidates
+            seq_artifact, sequences = await read_native_sequence_candidates(session, owner)
+            if seq_artifact.id != ref.publication_ref:
+                raise ValueError('Native sequence publication differs from registered publication')
+            if not any(row.get('native_output_id') == ref.native_output_id or row.get('candidate_key') == ref.native_output_id for row in sequences if isinstance(row, dict)):
+                raise ValueError('Requested native sequence record was not found in registered publication')
+        elif owner.model_id == 'ligandmpnn':
+            from services.binder_selected_round import native_operation_records
+            _, op_records = await native_operation_records(session, owner)
+            if not any(rec_ref == ref_dict for rec_ref, _ in op_records):
+                raise ValueError('Requested native sequence record was not found in registered publication')
+        elif owner.model_id == 'protonpottsmpnn':
+            from services.binder_selected_round import native_sequences
+            pp_artifact, designs = await native_sequences(session, owner)
+            if pp_artifact.id != ref.publication_ref:
+                raise ValueError('Native sequence publication differs from registered publication')
+            if not any(d.get('design_id') == ref.native_output_id or d.get('native_design_id') == ref.native_output_id for d in designs if isinstance(d, dict)):
+                raise ValueError('Requested native sequence record was not found in registered publication')
+    identity = {
+        'kind': ref.kind,
+        'owner_job_id': owner.id,
+        'lineage_root_job_id': lineage_root,
+        'source_parent_job_id': owner.parent_job_id,
+        'producer_model_id': owner.model_id,
+        'publication_ref': ref.publication_ref,
+        'candidate_ref': ref_dict,
+    }
+    if ref.native_output_id is not None:
+        identity['native_output_id'] = ref.native_output_id
+    if ref.native_record_id is not None:
+        identity['native_record_id'] = ref.native_record_id
+    if isinstance(verified_record, dict) and isinstance(verified_record.get('identity_context'), dict):
+        identity['identity_context'] = verified_record['identity_context']
+    return identity
 
 
 def _cif_selection_pdb(source: Path, destination: Path) -> Path:

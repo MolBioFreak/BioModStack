@@ -3,7 +3,8 @@ import { Rfd4SequenceEntry, type Rfd4SequenceDraft } from './Rfd4SequenceEntry';
 import { Fragment, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
-import { api, fetchNativeGenerationSettings, submitJob, completeCurrentLaunchContext, EXECUTION_TARGET_STORAGE_KEY, type Job, type NativeGenerationSourceBindings, type StructureMaterialization } from '../lib/api';
+import { api, fetchNativeGenerationSettings, submitJob, completeCurrentLaunchContext, EXECUTION_TARGET_STORAGE_KEY, type Job, type NativeGenerationSourceBindings, type StructureMaterialization, type StructureSourceSelection } from '../lib/api';
+import { sourceResultReturn } from '../lib/sourceResultReturn';
 import { BioXpSchemaInput, BioXpSchemaControlContext } from './BioXpSchemaInput';
 import { DeNovoNativeSources, NativeSourceInput } from './DeNovoNativeSources';
 import { DeNovoNativePreview } from './DeNovoNativePreview';
@@ -63,6 +64,50 @@ export function LegacyNativeGenerationControls({ model, task, value, onChange }:
     </NativeSettingsDisclosure>;
 }
 
+const isStructureSourceBinding = (value: unknown): value is StructureSourceSelection =>
+    Boolean(value && typeof value === 'object' && !Array.isArray(value) && (value as Record<string, unknown>).kind !== 'file');
+
+/** Derive top-level source_structure strictly from the currently active consumed structure slot. */
+export function deriveActiveSourceStructure(
+    model: 'rfd4_proteina' | 'complexa',
+    request: Record<string, any>,
+    sources: NativeGenerationSourceBindings | undefined,
+    initialValues: Record<string, unknown>,
+): StructureSourceSelection | undefined {
+    if (model === 'rfd4_proteina' && request?.input?.kind === 'unconditional') {
+        return undefined;
+    }
+    if (sources !== undefined) {
+        const activeSlots: string[] = [];
+        if (model === 'rfd4_proteina') {
+            const input = request?.input;
+            if (input?.kind === 'annotated' && Array.isArray(input.slots)) {
+                for (const slot of input.slots) if (typeof slot === 'string' && slot) activeSlots.push(slot);
+            } else if (input?.kind === 'condition_spec' && Array.isArray(input.examples)) {
+                for (const ex of input.examples) {
+                    if (Array.isArray(ex?.sources)) {
+                        for (const src of ex.sources) if (typeof src?.slot === 'string' && src.slot) activeSlots.push(src.slot);
+                    }
+                }
+            }
+            for (const slot of activeSlots) {
+                const binding = sources[slot];
+                if (isStructureSourceBinding(binding)) return binding;
+            }
+            if (input?.kind === 'annotated' || input?.kind === 'condition_spec') {
+                return undefined;
+            }
+        }
+        if (isStructureSourceBinding(sources.selected)) return sources.selected;
+        const first = Object.values(sources).find(isStructureSourceBinding);
+        return first;
+    }
+    if (Object.hasOwn(initialValues, 'native_sources')) {
+        return undefined;
+    }
+    return isStructureSourceBinding(initialValues.source_structure) ? initialValues.source_structure : undefined;
+}
+
 /** Presentation of the native owner's schema, never a second scientific compiler. */
 export function DeNovoNativeGenerationSettings({ model, mode = 'generate', initialValues, onDraftChange, runDetails, suiteView, onSuiteViewChange, entryWorkspace = true, entryVisit = 0, constructionTools }: {
     model: 'rfd4_proteina' | 'complexa'; mode?: string; initialValues: Record<string, unknown>;
@@ -76,11 +121,24 @@ export function DeNovoNativeGenerationSettings({ model, mode = 'generate', initi
     const field = model === 'rfd4_proteina' ? 'rfd4_request' : 'complexa_request';
     const [nativeDraft, setNativeDraft] = useState(() => {
         const saved = record(initialValues[field]);
+        const hasSavedSources = Object.hasOwn(initialValues, 'native_sources');
+        const legacyRedesignSource = model === 'rfd4_proteina' && mode === 'generate'
+            && !hasSavedSources && !Object.keys(saved).length && isStructureSourceBinding(initialValues.source_structure)
+            ? initialValues.source_structure : undefined;
         // Complexa's mode is selected by its native operation; this is routing,
         // not a sampling default. Never overwrite an explicit saved operation.
-        const request = model === 'complexa' && mode === 'evaluate' && !Object.hasOwn(saved, 'operation') ? { ...saved, operation: 'evaluate' } : saved;
+        const request = model === 'complexa' && mode === 'evaluate' && !Object.hasOwn(saved, 'operation')
+            ? { ...saved, operation: 'evaluate' }
+            : legacyRedesignSource
+                ? { input: { kind: 'condition_spec', examples: [{ name: 'redesign', sources: [{ slot: 'selected' }] }] } }
+                : saved;
+        const sources = hasSavedSources
+            ? record(initialValues.native_sources) as NativeGenerationSourceBindings
+            : legacyRedesignSource
+                ? { selected: legacyRedesignSource } as NativeGenerationSourceBindings
+                : undefined;
         return { request, inactive: record(initialValues.native_task_drafts) as NativeTaskDrafts,
-            sources: Object.hasOwn(initialValues, 'native_sources') ? record(initialValues.native_sources) as NativeGenerationSourceBindings : undefined,
+            sources,
             inactiveSources: record(initialValues.native_source_drafts) as Record<string, NativeGenerationSourceBindings | null> };
     });
     const request = nativeDraft.request;
@@ -115,19 +173,20 @@ export function DeNovoNativeGenerationSettings({ model, mode = 'generate', initi
     const schema = inventory.data?.parameter_schema ?? inventory.data?.schema;
     const contract = inventory.data?.contract ?? (typeof schema?.$id === 'string' ? schema.$id : schema?.properties?.schema_version?.const !== undefined ? `${model}:${schema.properties.schema_version.const}` : typeof initialValues.native_contract === 'string' ? initialValues.native_contract : `${model}:unversioned`);
     const activeControlKey = nativeTaskKey(model, mode, contract, request, recipe);
+    const activeSourceStructure = deriveActiveSourceStructure(model, request, nativeDraft.sources, initialValues);
     const payload = { ...(sequenceOmitted ? {} : generalSequenceRequest(sequence)), name, model_id: model, mode: activeMode,
         ...(!sequence.invocation_draft && !sequence.sequence_design.enabled && explicitSequenceNull ? { sequence_design: null } : {}),
         ...(Object.hasOwn(initialValues, 'pinned_gpu') ? { pinned_gpu: initialValues.pinned_gpu } : {}),
-        ...(Object.hasOwn(initialValues, 'source_structure') ? { source_structure: initialValues.source_structure } : {}),
+        ...(activeSourceStructure !== undefined ? { source_structure: activeSourceStructure } : {}),
         params: { [field]: request, ...(nativeDraft.sources !== undefined ? { native_sources: nativeDraft.sources } : {}) } };
-    const clearableEditorKeys = new Set(['native_recipe', 'native_sources', 'native_job_request', 'sequence_design_null', 'sequence_design_omitted', 'de_novo_drafts']);
+    const clearableEditorKeys = new Set(['native_recipe', 'native_sources', 'native_job_request', 'sequence_design_null', 'sequence_design_omitted', 'de_novo_drafts', 'source_structure']);
     const retainedExtras = Object.fromEntries(Object.entries(initialValues).filter(([key]) => !clearableEditorKeys.has(key)));
     const draft = JSON.stringify({ ...retainedExtras, ...(sequenceEntry ? { rfd4_sequence_entry: sequenceEntry } : {}), ...sequence, job_name: name, [field]: request, native_mode: activeMode, ...(recipe ? { native_recipe: recipe } : {}),
         ...(explicitSequenceNull ? { sequence_design_null: true } : {}),
         ...(sequenceOmitted ? { sequence_design_omitted: true } : {}),
         ...(Object.hasOwn(initialValues, 'pinned_gpu') ? { pinned_gpu: initialValues.pinned_gpu } : {}),
         ...(nativeDraft.sources !== undefined ? { native_sources: nativeDraft.sources } : {}),
-        ...(Object.hasOwn(initialValues, 'source_structure') ? { source_structure: initialValues.source_structure } : {}),
+        ...(activeSourceStructure !== undefined ? { source_structure: activeSourceStructure } : {}),
         native_contract: contract, native_task_drafts: nativeDraft.inactive, native_source_drafts: nativeDraft.inactiveSources, native_control_drafts: controlDrafts,
         ...(Object.hasOwn(initialValues, 'molecular_documents') || Object.keys(molecularDocuments).length ? { molecular_documents: molecularDocuments } : {}),
         native_job_request: payload });
@@ -145,9 +204,18 @@ export function DeNovoNativeGenerationSettings({ model, mode = 'generate', initi
             const documents = { ...record(exact.molecular_documents), ...captured };
             exact.native_sources = sources;
             exact.molecular_documents = documents;
-            exact.native_job_request = { ...exact.native_job_request, params: {
-                ...exact.native_job_request.params, native_sources: sources,
-            } };
+            const capturedSource = deriveActiveSourceStructure(model, record(exact[field]), sources as NativeGenerationSourceBindings, {});
+            if (capturedSource !== undefined) exact.source_structure = capturedSource;
+            else delete exact.source_structure;
+            const nextReq: Record<string, unknown> = {
+                ...exact.native_job_request,
+                params: {
+                    ...exact.native_job_request.params, native_sources: sources,
+                },
+            };
+            if (capturedSource !== undefined) nextReq.source_structure = capturedSource;
+            else delete nextReq.source_structure;
+            exact.native_job_request = nextReq;
             setNativeDraft(previous => ({ ...previous, sources }));
             setMolecularDocuments(documents);
         }
@@ -169,12 +237,23 @@ export function DeNovoNativeGenerationSettings({ model, mode = 'generate', initi
         if (typeof launched?.id === 'string' && launched.id) return launched.id;
         return null;
     };
-    const submit = useMutation({ mutationFn: async () => submitJob({ ...await prepareCurrent.current(),
-        execution_target_id: sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) || null } as Partial<Job>),
+    const submit = useMutation({ mutationFn: async () => {
+        const preparedReq = await prepareCurrent.current();
+        const continuationReturnTo = sourceResultReturn(new URLSearchParams(window.location.search).get('return_to'));
+        const paramsWithReturn = continuationReturnTo
+            ? { ...(preparedReq.params as Record<string, unknown> | undefined), _return_to: continuationReturnTo }
+            : preparedReq.params;
+        return submitJob({ ...preparedReq, params: paramsWithReturn,
+            execution_target_id: sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) || null } as Partial<Job>);
+    },
         onSuccess: async response => {
             client.invalidateQueries({ queryKey: ['jobs'] });
             const jobId = extractJobId(response?.data);
-            navigate(await completeCurrentLaunchContext(response?.data) ?? (jobId ? `/designs/${encodeURIComponent(jobId)}` : '/'));
+            const continuationReturnTo = sourceResultReturn(new URLSearchParams(window.location.search).get('return_to'));
+            const fallbackRoute = jobId
+                ? (continuationReturnTo ? `/designs/${encodeURIComponent(jobId)}?return_to=${encodeURIComponent(continuationReturnTo)}` : `/designs/${encodeURIComponent(jobId)}`)
+                : '/';
+            navigate(await completeCurrentLaunchContext(response?.data) ?? fallbackRoute);
         } });
     const submittedJobId = extractJobId(submit.data?.data);
     const patch = (key: string, value: unknown) => setNativeDraft(previous => {

@@ -11,7 +11,7 @@ import {
 import { binderAuthoringKey, readBinderAuthoringSession } from '../../lib/binderAuthoringSession';
 import { loadPredictionOperationDetour } from '../../lib/binderSelectedRound';
 import { deNovoAuthoringEnvelope } from '../../lib/deNovoAuthoring';
-import { isDeNovoDestination, prepareDeNovoContinuation, type DeNovoDestination } from '../../lib/deNovoContinuation';
+import { isSubmitContinuationDestination, prepareDeNovoContinuation, type SequenceContinuationSource, type SubmitContinuationDestination } from '../../lib/deNovoContinuation';
 import type { DeNovoDraftPreparation } from '../../lib/deNovoDocumentCapture';
 import { getLaunchContext } from '../../lib/projectManager';
 import {
@@ -132,23 +132,88 @@ export function useJobSubmissionLaunchEffects() {
             : normalizedUrlTemplate;
 
     const continuationSource = searchParams.get('source_structure');
+    const continuationSequence = searchParams.get('source_sequence');
     const continuationDestination = searchParams.get('continuation');
     const continuationState = searchParams.get('rfd4_state');
-    const continuationKey = `${continuationDestination}:${continuationSource}:${continuationState}`;
+    const continuationKey = `${continuationDestination}:${continuationSource}:${continuationState}:${continuationSequence}`;
     const appliedContinuation = useRef<string | null>(null);
+
+    const parsedContinuation = useMemo(() => {
+        let source: StructureSourceSelection | null = null;
+        let state: { path: string; artifact_id?: string; source_job_id?: string; sha256?: string; seed?: number } | undefined;
+        let sequence: SequenceContinuationSource | null = null;
+        let error: string | null = null;
+
+        if (continuationSource) {
+            if (!isSubmitContinuationDestination(continuationDestination)) {
+                error = continuationDestination === 'conformational_mapping'
+                    ? 'Conformational Mapping continuations open /conformational-mapping directly.'
+                    : `Unsupported continuation destination: ${continuationDestination ?? '(missing)'}.`;
+            } else {
+                try {
+                    const parsed = JSON.parse(continuationSource);
+                    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                        error = 'Invalid source_structure continuation payload.';
+                    } else {
+                        source = parsed as StructureSourceSelection;
+                    }
+                } catch {
+                    error = 'Malformed source_structure JSON in continuation link.';
+                }
+                if (!error && continuationState) {
+                    try {
+                        const parsedState = JSON.parse(continuationState);
+                        if (!parsedState || typeof parsedState !== 'object' || Array.isArray(parsedState) || typeof parsedState.path !== 'string' || !parsedState.path) {
+                            error = 'Malformed rfd4_state continuation payload.';
+                        } else {
+                            const inferredJobId = parsedState.source_job_id
+                                ?? (source?.candidate && 'job_id' in source.candidate ? source.candidate.job_id : undefined)
+                                ?? source?.job_id;
+                            state = {
+                                ...parsedState,
+                                ...(inferredJobId ? { source_job_id: inferredJobId } : {}),
+                            };
+                        }
+                    } catch {
+                        error = 'Malformed rfd4_state JSON in continuation link.';
+                    }
+                }
+            }
+        } else if (continuationSequence) {
+            if (continuationDestination !== 'prediction') {
+                error = `Unsupported sequence-only continuation destination: ${continuationDestination ?? '(missing)'}.`;
+            } else {
+                try {
+                    const parsed = JSON.parse(continuationSequence);
+                    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.sequence !== 'string' || !parsed.sequence.trim() || !parsed.candidate || parsed.candidate.kind !== 'native_sequence') {
+                        error = 'Invalid source_sequence continuation payload.';
+                    } else {
+                        sequence = parsed as SequenceContinuationSource;
+                    }
+                } catch {
+                    error = 'Malformed source_sequence JSON in continuation link.';
+                }
+            }
+        }
+        return { source, state, sequence, error };
+    }, [continuationSource, continuationSequence, continuationDestination, continuationState]);
+
+    const hasValidStructureContinuation = Boolean(parsedContinuation.source && isSubmitContinuationDestination(continuationDestination) && !parsedContinuation.error);
+    const hasValidSequenceContinuation = Boolean(parsedContinuation.sequence && continuationDestination === 'prediction' && !parsedContinuation.error);
+    const continuationRouteError = parsedContinuation.error;
+
     const continuationQuery = useQuery({
         queryKey: ['de-novo-continuation', continuationKey],
         enabled: Boolean(
-            continuationSource
-            && isDeNovoDestination(continuationDestination)
-            && (!projectSetup.active || (projectSetup.setup && !projectSetup.settings.sequence_continuation)),
+            hasValidStructureContinuation
+            && (!projectSetup.active || Boolean(projectSetup.setup)),
         ),
         staleTime: Infinity,
         retry: false,
         queryFn: () => prepareDeNovoContinuation(
-            JSON.parse(continuationSource!) as StructureSourceSelection,
-            continuationDestination as DeNovoDestination,
-            continuationState ? JSON.parse(continuationState) : undefined,
+            parsedContinuation.source!,
+            continuationDestination as SubmitContinuationDestination,
+            parsedContinuation.state,
         ),
     });
 
@@ -235,6 +300,11 @@ export function useJobSubmissionLaunchEffects() {
         legacyMutagenesisRoute,
         routeTemplateId,
         continuationSource,
+        continuationSequence,
+        parsedContinuationSequence: parsedContinuation.sequence,
+        hasValidStructureContinuation,
+        hasValidSequenceContinuation,
+        continuationRouteError,
         continuationDestination,
         continuationKey,
         appliedContinuation,

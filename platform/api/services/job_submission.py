@@ -979,16 +979,170 @@ def _require_prepared_remote_review(request: JobCreate, response_context: dict[s
             job_request=request, response_context=response_context).model_dump(mode='json'))
 
 
+_SEQUENCE_ONLY_CONTINUATION_MODELS = frozenset({'boltz2', 'protenix', 'esmfold2', 'boltz_cp_experimental'})
+_SAFE_RETURN_RE = re.compile(r'^/(?:designs|projects)/[^\s?#\\]+(?:[?#][^\r\n\\]*)?$')
+
+
+def _sanitize_continuation_return_to(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate or len(candidate) > 2048 or candidate.startswith('//') or '\\' in candidate:
+        return None
+    # Strip an optional single-segment mounted base prefix (e.g. /bms/designs/... -> /designs/...)
+    if not candidate.startswith(('/designs/', '/projects/')):
+        mounted = re.match(r'^/[^/\s?#]+(/(?:designs|projects)/.*)$', candidate)
+        if mounted:
+            candidate = mounted.group(1)
+    return candidate if _SAFE_RETURN_RE.match(candidate) else None
+
+
+def _pop_continuation_return_to(params: dict | None) -> str | None:
+    if not isinstance(params, dict):
+        return None
+    raw = params.pop('_return_to', None)
+    return _sanitize_continuation_return_to(raw)
+
+
+def _synthesize_parent_return_metadata(
+    job_data: JobCreate,
+    selected_structure_identity: dict | None,
+    explicit_return_to: str | None = None,
+) -> dict | None:
+    source = job_data.source_structure
+    identity = selected_structure_identity if isinstance(selected_structure_identity, dict) else {}
+    native_sources = (job_data.params or {}).get('native_sources') if isinstance(job_data.params, dict) else None
+    resume_binding = native_sources.get('resume') if isinstance(native_sources, dict) and isinstance(native_sources.get('resume'), dict) else None
+    resume_artifact_id = resume_binding.get('artifact_id') if isinstance(resume_binding, dict) and isinstance(resume_binding.get('artifact_id'), str) else None
+
+    parent_job_id = (
+        identity.get('owner_job_id')
+        or (source.candidate.job_id if source and source.candidate else None)
+        or (source.job_id if source else None)
+        or (resume_binding.get('source_job_id') if isinstance(resume_binding, dict) else None)
+    )
+    if not parent_job_id and not explicit_return_to and not resume_artifact_id:
+        return None
+
+    candidate_ref = identity.get('candidate_ref')
+    if candidate_ref is None and source is not None and source.candidate is not None:
+        candidate_ref = source.candidate.model_dump(exclude_none=True)
+    design_id = (
+        identity.get('design_id')
+        or (source.candidate.design_id if source and source.candidate and source.candidate.kind == 'design' else None)
+        or (source.design_id if source else None)
+    )
+    artifact_id = (
+        identity.get('artifact_id')
+        or (source.candidate.artifact_id if source and source.candidate and source.candidate.kind == 'native_document' else None)
+        or (source.candidate.document.artifact_id if source and source.candidate and source.candidate.kind == 'design' and source.candidate.document else None)
+        or (source.document.artifact_id if source and source.document else None)
+    )
+    target_state = (
+        identity.get('target_state')
+        or (source.candidate.target_state if source and source.candidate and source.candidate.kind == 'native_document' else None)
+        or (source.candidate.document.target_state if source and source.candidate and source.candidate.kind == 'design' and source.candidate.document else None)
+        or (source.document.target_state if source and source.document else None)
+    )
+    model_number = (
+        identity.get('model')
+        if identity.get('model') is not None
+        else (source.model_number if source else None)
+    )
+    if candidate_ref is None and parent_job_id:
+        if design_id:
+            doc_ref = {}
+            if artifact_id:
+                doc_ref['artifact_id'] = artifact_id
+            if target_state is not None:
+                doc_ref['target_state'] = target_state
+            if model_number is not None:
+                doc_ref['model'] = model_number
+            candidate_ref = {'kind': 'design', 'job_id': parent_job_id, 'design_id': design_id, **({'document': doc_ref} if doc_ref else {})}
+        elif artifact_id:
+            candidate_ref = {
+                'kind': 'native_document',
+                'job_id': parent_job_id,
+                'artifact_id': artifact_id,
+                **({'target_state': target_state} if target_state is not None else {}),
+                **({'model': model_number} if model_number is not None else {}),
+            }
+
+    return_to = explicit_return_to
+    if return_to is None and parent_job_id:
+        from urllib.parse import quote, urlencode
+        query_items = []
+        if design_id:
+            query_items.append(('design_id', str(design_id)))
+        if artifact_id:
+            query_items.append(('artifact_id', str(artifact_id)))
+        if target_state is not None:
+            query_items.append(('target_state', str(target_state)))
+        if model_number is not None:
+            query_items.append(('model_number', str(model_number)))
+        if candidate_ref and candidate_ref.get('kind') in {'native_sequence', 'native_observation'}:
+            nat_key = candidate_ref.get('native_output_id') or candidate_ref.get('native_record_id')
+            if nat_key:
+                query_items.append(('native_candidate', str(nat_key)))
+        qs = urlencode(query_items)
+        return_to = f'/designs/{quote(str(parent_job_id), safe="")}' + (f'?{qs}' if qs else '')
+
+    meta = {}
+    if parent_job_id:
+        meta['job_id'] = parent_job_id
+    if identity.get('lineage_root_job_id'):
+        meta['lineage_root_job_id'] = identity['lineage_root_job_id']
+    if candidate_ref is not None:
+        meta['candidate_ref'] = candidate_ref
+    if design_id:
+        meta['design_id'] = design_id
+    if artifact_id:
+        meta['artifact_id'] = artifact_id
+    if target_state is not None:
+        meta['target_state'] = target_state
+    if model_number is not None:
+        meta['model_number'] = model_number
+    if resume_artifact_id:
+        meta['resume_artifact_id'] = resume_artifact_id
+    if return_to:
+        meta['return_to'] = return_to
+    return meta or None
+
+
 async def _prepare_selected_structure(job_data: JobCreate, session):
     """Retain source bytes independently of placement and scientific settings."""
     from services.native_generation_sources import prepare_native_sources
     await prepare_native_sources(job_data, session)
-    if job_data.source_structure is None:
-        return None
-    from services.binder_source_materialization import resolve_structure_source
-    from services.binder_source_materialization import (materialize_structure_source, governed_ngs_result_roots,
-        _under_persisted_ngs_root, _reject_governed_ngs_artifact, _sha256_regular_file_nofollow)
     source = job_data.source_structure
+    if source is None:
+        # Fall back to native_sources.selected only for read-only parent identity if no top-level source_structure was stamped.
+        native_sources = (job_data.params or {}).get('native_sources') if isinstance(job_data.params, dict) else None
+        selected_binding = native_sources.get('selected') if isinstance(native_sources, dict) and isinstance(native_sources.get('selected'), dict) else None
+        if selected_binding and selected_binding.get('kind') != 'file' and any(selected_binding.get(k) for k in ('candidate', 'design_id', 'job_id', 'document')):
+            from services.binder_source_materialization import StructureSourceRequest, resolve_structure_source
+            try:
+                derived_source = StructureSourceRequest.model_validate(selected_binding)
+                _, derived_identity = await resolve_structure_source(derived_source, session)
+                if derived_identity:
+                    return derived_identity
+            except (ValueError, OSError):
+                pass
+        return None
+    from services.binder_source_materialization import (
+        resolve_structure_source, resolve_non_structure_candidate_source,
+        materialize_structure_source, governed_ngs_result_roots,
+        _under_persisted_ngs_root, _reject_governed_ngs_artifact, _sha256_regular_file_nofollow,
+    )
+    if source.candidate is not None and source.candidate.kind == 'native_sequence' and source.path is None:
+        allows_sequence_parent = (
+            job_data.model_id in _SEQUENCE_ONLY_CONTINUATION_MODELS
+            or (job_data.model_id == 'opendde' and job_data.mode != 'design_backbone')
+        )
+        if allows_sequence_parent:
+            try:
+                return await resolve_non_structure_candidate_source(source, session)
+            except (ValueError, OSError) as exc:
+                raise HTTPException(422, str(exc)) from exc
     try:
         path, identity = await resolve_structure_source(source, session)
         governed_roots = await governed_ngs_result_roots(session)
@@ -1759,6 +1913,7 @@ async def _create_job(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     from copy import deepcopy
+    continuation_return_to = _pop_continuation_return_to(job_data.params)
     selected_structure_identity = await _prepare_selected_structure(job_data, session)
     approval_request = job_data.model_copy(deep=True)
     execution_preview = None
@@ -2444,7 +2599,9 @@ async def _create_job(
             provenance_lineage_root = selected_structure_identity.get('lineage_root_job_id') or provenance_lineage_root
             provenance_selection_source_job_id = selected_structure_identity.get('owner_job_id')
             provenance_source_stage_job_id = provenance_selection_source_job_id
-            provenance_selection_source_type = 'structure'
+            provenance_selection_source_type = (
+                'native_sequence' if selected_structure_identity.get('kind') == 'native_sequence' else 'structure'
+            )
             provenance_source_selection_count = 1
         provenance_payload = {
             "job_id": job_id,
@@ -2530,6 +2687,13 @@ async def _create_job(
         if job_data.source_structure is not None:
             provenance_payload['source_structure'] = job_data.source_structure.model_dump(mode='json', exclude_none=True)
             provenance_payload['source_structure_identity'] = selected_structure_identity
+        parent_return_meta = _synthesize_parent_return_metadata(
+            job_data, selected_structure_identity, continuation_return_to
+        )
+        if parent_return_meta is not None:
+            provenance_payload['parent_return'] = parent_return_meta
+            if parent_return_meta.get('return_to'):
+                provenance_payload['return_to'] = parent_return_meta['return_to']
         if job_data.binder_round is not None:
             provenance_payload['binder_round_request'] = job_data.binder_round.model_dump(mode='json')
         if job_data.sequence_design is not None:
@@ -3410,6 +3574,7 @@ async def preview_submission(job_data: JobCreate, session: AsyncSession, experim
     require_protein_compute_feature(job_data.model_id)
     _managed_resume_output_dir(job_data.params.get("resume_source_dir"))
     job_data = job_data.model_copy(deep=True)
+    _pop_continuation_return_to(job_data.params)
     await _prepare_selected_structure(job_data, session)
     if job_data.launch_context_id:
         if current_launch_context_id.get() != job_data.launch_context_id:

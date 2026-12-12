@@ -340,8 +340,17 @@ export function useJobSubmissionState() {
         onSuccess: (response) => {
             queryClient.invalidateQueries({ queryKey: ['jobs'] });
             const returnUri = response.data?.return_uri;
-            if (typeof returnUri === 'string' && returnUri.startsWith('/projects/') && !returnUri.startsWith('//')) navigate(returnUri);
-            else navigate('/');
+            if (typeof returnUri === 'string' && returnUri.startsWith('/projects/') && !returnUri.startsWith('//')) {
+                navigate(returnUri);
+                return;
+            }
+            const back = sourceResultReturn(searchParams.get('return_to'));
+            const jobId = typeof response.data?.id === 'string' && response.data.id ? response.data.id : null;
+            if (back && jobId) {
+                navigate(`/designs/${encodeURIComponent(jobId)}?return_to=${encodeURIComponent(back)}`);
+            } else {
+                navigate('/');
+            }
         },
         onError: (error: UntypedApiValue) => {
             console.error('Job submission failed:', error);

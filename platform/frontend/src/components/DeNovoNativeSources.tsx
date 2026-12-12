@@ -77,11 +77,26 @@ function NativePositionControls({ slot, receipt, onSelection }: { slot: string; 
 }
 
 const fileBinding = (value: NativeGenerationSourceBinding): value is { kind: 'file'; path: string } => 'kind' in value && value.kind === 'file';
-function withModel(source: StructureSourceSelection, model: number | undefined): StructureSourceSelection {
-    const next = { ...source, model_number: model };
-    if (next.document) next.document = { ...next.document, model };
-    if (next.candidate?.kind === 'native_document') next.candidate = { ...next.candidate, model };
-    else if (next.candidate?.kind === 'design' && next.candidate.document) next.candidate = { ...next.candidate, document: { ...next.candidate.document, model } };
+export function withModel(source: StructureSourceSelection, model: number | undefined): StructureSourceSelection {
+    const next: StructureSourceSelection = { ...source };
+    if (model === undefined) delete next.model_number;
+    else next.model_number = model;
+    if (next.document) {
+        // CandidateDocument forbids extra keys including model; model lives on model_number / CandidateRef.
+        const { model: _droppedModel, ...restDoc } = next.document;
+        next.document = restDoc;
+    }
+    if (next.candidate?.kind === 'native_document') {
+        const nextCand = { ...next.candidate };
+        if (model === undefined) delete nextCand.model;
+        else nextCand.model = model;
+        next.candidate = nextCand;
+    } else if (next.candidate?.kind === 'design' && next.candidate.document) {
+        const nextDoc = { ...next.candidate.document };
+        if (model === undefined) delete nextDoc.model;
+        else nextDoc.model = model;
+        next.candidate = { ...next.candidate, document: nextDoc };
+    }
     return next;
 }
 

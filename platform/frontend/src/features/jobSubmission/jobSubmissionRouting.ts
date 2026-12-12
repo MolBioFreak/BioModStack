@@ -138,19 +138,23 @@ export const applyClonedJobDataAction = (
         setSelectedTemplateId('structure_prediction');
         setClonedValues({
             ...data.params,
+            ...(Object.hasOwn(data, 'source_structure') && data.source_structure !== undefined ? { source_structure: data.source_structure } : {}),
             name: data.name,
             pred_method: 'fold_cp',
             execution_target_id: data.execution_target_id ?? null,
         });
+        setDedicatedTemplateVersion((version) => version + 1);
     } else if (data.model_id === 'esmfold2') {
         // 4. ESMFold2 compatibility IDs reopen the parent Structure Prediction workflow.
         setWizardMode('templates');
         setSelectedTemplateId('structure_prediction');
         setClonedValues({
             ...data.params,
+            ...(Object.hasOwn(data, 'source_structure') && data.source_structure !== undefined ? { source_structure: data.source_structure } : {}),
             name: data.name,
             pred_method: 'esmfold2',
         });
+        setDedicatedTemplateVersion((version) => version + 1);
     } else if (data.model_id === 'molecular_dynamics') {
         setWizardMode('templates');
         setSelectedTemplateId('molecular_dynamics');
@@ -212,28 +216,38 @@ export const applyClonedJobDataAction = (
         setDedicatedTemplateVersion((version) => version + 1);
         navigateDeNovo(deNovoNavigation(draft), true);
     } else if (data.model_id === 'opendde' && data.mode === 'design_backbone') {
+        const cloned = {
+            ...(data.params ?? {}),
+            ...(Object.hasOwn(data, 'source_structure') && data.source_structure !== undefined ? { source_structure: data.source_structure } : {}),
+        };
         setWizardMode('manual');
         setSelectedTemplateId(null);
         setSelectedModelId('opendde');
         setSelectedModeId('design_backbone');
-        setClonedValues(data.params);
-        setParams(data.params);
+        setClonedValues(cloned);
+        setParams(cloned);
     } else if (['boltz2', 'protenix', 'opendde'].includes(data.model_id) && (data.source_structure || ['predict', 'complex'].includes(data.mode))) {
         setWizardMode('templates');
         setSelectedTemplateId('structure_prediction');
         setClonedValues({
             ...data.params,
+            ...(Object.hasOwn(data, 'source_structure') && data.source_structure !== undefined ? { source_structure: data.source_structure } : {}),
             name: data.name,
             pred_method: data.params.pred_method ?? (data.model_id === 'boltz2' ? 'boltz' : data.model_id === 'opendde' ? 'opendde' : 'protenix'),
         });
+        setDedicatedTemplateVersion((version) => version + 1);
     } else {
         // 7. Manual Mode
+        const cloned = {
+            ...(data.params ?? {}),
+            ...(Object.hasOwn(data, 'source_structure') && data.source_structure !== undefined ? { source_structure: data.source_structure } : {}),
+        };
         setWizardMode('manual');
         setSelectedTemplateId(null);
         setSelectedModelId(data.model_id);
         setSelectedModeId(data.mode);
-        setClonedValues(data.params);
-        setParams(data.params);
+        setClonedValues(cloned);
+        setParams(cloned);
     }
 };
 
