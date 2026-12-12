@@ -1345,6 +1345,11 @@ async def run_cohort_group_compare(
                 reason="Need >= 4 complete points for both X and Y metrics.",
             )
 
+    # Secondary tests can fail without setting a metric-level reason.
+    report = current.get()
+    if report and report.errors and not partial_errors:
+        partial_errors.append("Failed Toolkit operations: " + ", ".join(dict.fromkeys(report.errors)))
+
     st_status: Literal["ready", "partial", "unavailable"] = (
         "unavailable"
         if toolkit_unavailable

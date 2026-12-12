@@ -452,3 +452,69 @@ async def test_cohort_group_compare_paired_biophysical_multigroup_and_target_gra
                 assert d4["group_counts"]["Bb"] == 2
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cohort_retry_only_rejected_child() -> None:
+    from services.stats_toolkit_client import StatsToolkitValidationError
+
+    class Toolkit(_FakeStatsClient):
+        def __init__(self):
+            super().__init__()
+            self.outputs = {}
+            self.rejected = None
+
+        def run_tool(self, workspace_id, tool_id, inputs):
+            if tool_id == "inference.welch_t" and self.rejected is None:
+                self.rejected = (tool_id, inputs)
+                self.calls.append(self.rejected)
+                raise StatsToolkitValidationError("Rejected Welch test", status_code=422)
+            ref, result = super().run_tool(workspace_id, tool_id, inputs)
+            self.outputs[ref["run_id"]] = result
+            return ref, result
+
+        def read_run_outputs(self, run_id):
+            return self.outputs[run_id]
+
+    client = Toolkit()
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        ids = ["control1", "control2", "treated1", "treated2"]
+        req = CohortGroupCompareRequest(
+            job_ids=ids, metrics=["iptm"], run_pca=False,
+            group_rules=[CohortGroupRule(name=g, pattern=g) for g in ("control", "treated")],
+        )
+        async with sessions() as session:
+            for i, jid in enumerate(ids):
+                session.add(Job(id=jid, name=jid, model_id="protenix", mode="analyze", status="completed", params={}))
+                session.add(Design(id=f"d-{jid}", job_id=jid, name=jid, pdb_path="unused.cif", iptm=0.5 + i / 10))
+            await session.commit()
+            first = await run_cohort_group_compare(session, req, client=client)
+            assert first.analysis_run_id and client.rejected
+            assert first.metric_summaries[0].stats_run
+            client.calls.clear()
+
+        async with sessions() as session:
+            saved = await session.get(AnalysisRun, first.analysis_run_id)
+            assert saved.summary_json["failed_children"] == ["inference.welch_t"]
+            assert saved.result_inline_json["stats_toolkit_status"] == "partial"
+            retry = await run_cohort_group_compare(session, req, client=client)
+            assert client.calls == [client.rejected]
+            assert retry.stats_toolkit_status == "ready"
+            assert retry.metric_summaries[0].stats_run == first.metric_summaries[0].stats_run
+            assert retry.metric_summaries[0].secondary_stats_run
+            revision = await session.get(AnalysisRun, retry.analysis_run_id)
+            assert revision.supersedes_run_id == saved.id
+            assert not revision.summary_json["failed_children"]
+            for key, ref in saved.summary_json["toolkit_children"].items():
+                assert revision.summary_json["toolkit_children"][key] == ref
+
+        async with sessions() as session:
+            reopened = await run_cohort_group_compare(session, req, client=client)
+            assert reopened.cache_hit and reopened.analysis_run_id == retry.analysis_run_id
+            assert client.calls == [client.rejected]
+    finally:
+        await engine.dispose()
