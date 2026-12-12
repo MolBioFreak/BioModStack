@@ -1,9 +1,10 @@
-import type { ReactNode } from 'react';
+import { lazy, Suspense, type ReactNode } from 'react';
+import { BMS_PANEL_SURFACE } from '../../../components/ui/bmsStyle';
 import { RemoteResultsPrompt } from '../../../components/RemoteResultsPrompt';
 import { RemoteDiagnosticsPrompt } from '../../../components/RemoteDiagnosticsPrompt';
 import { BinderPredictionEvidence } from '../../../components/BinderPredictionEvidence';
 import { CandidateRoundProgress } from '../../../components/CandidateRoundProgress';
-import { ProteinDesignPanel } from '../../../components/ProteinDesignWorkflow';
+import { ProteinDesignPanel, themedInsetStyle } from '../../../components/ProteinDesignWorkflow';
 import NativeSequenceResults, { nativeSequenceResultKind } from '../../../components/NativeSequenceResults';
 import { isNativeBinderGeneration, nativeCandidateRoute } from '../../../lib/nativeBinderResults';
 import { BinderResultFamily } from '../../../components/BinderResultFamily';
@@ -23,6 +24,10 @@ import { CdrIndelModal } from './CdrIndelModal';
 import { ManualMutagenesisModal } from './ManualMutagenesisModal';
 import { ResultsTabContent } from './ResultsTabContent';
 
+const PopulationsWorkbench = lazy(() =>
+    import('../../populations').then((module) => ({ default: module.PopulationsWorkbench })),
+);
+
 interface ResultsActiveJobBodyProps {
     showDataHubLanding: boolean;
     showResultFamily: boolean;
@@ -38,6 +43,13 @@ export function ResultsActiveJobBody({ showDataHubLanding, showResultFamily, sel
         selectedJobId,
         activeTab,
         setActiveTab,
+        returnParams,
+        safeReturnTo,
+        isPopulationsView,
+        populationRunId,
+        openPopulationsView,
+        closePopulationsView,
+        setPopulationRunId,
         requestedDesignId,
         destinationLaunchContextId,
         exactArtifactId,
@@ -77,6 +89,35 @@ export function ResultsActiveJobBody({ showDataHubLanding, showResultFamily, sel
         refetchRoutedJob,
         predictionModelId,
     } = useResultsView();
+    if (isPopulationsView) {
+        return (
+            <Suspense
+                fallback={(
+                    <div role="status" className={`p-6 text-sm text-[var(--text-secondary)] ${BMS_PANEL_SURFACE}`}>
+                        Loading Populations workbench…
+                    </div>
+                )}
+            >
+                <PopulationsWorkbench
+                    key={`populations:${selectedJobId || 'hub'}`}
+                    jobId={selectedJobId || null}
+                    activeJob={activeJob ?? null}
+                    selectedDesign={selectedDesign ?? null}
+                    selectedDesignIds={selectedDesignIds}
+                    selectedNativeSources={selectedNativeSources}
+                    selectedCandidateDocuments={selectedCandidateDocuments}
+                    populationRunId={populationRunId || null}
+                    onSelectRunId={setPopulationRunId}
+                    onExitPopulations={closePopulationsView}
+                    returnTo={safeReturnTo}
+                    launchContextId={destinationLaunchContextId}
+                    projectId={returnParams.get('project_id')}
+                    setupContextId={returnParams.get('setup_context_id')}
+                />
+            </Suspense>
+        );
+    }
+
     return (
         <>
             {activeJob && (
@@ -239,6 +280,15 @@ export function ResultsActiveJobBody({ showDataHubLanding, showResultFamily, sel
                                 {tab.label}
                             </button>
                         ))}
+                        <button
+                            type="button"
+                            data-testid="results-tab-populations"
+                            onClick={() => openPopulationsView(populationRunId || undefined)}
+                            className="ml-auto rounded-t-lg border px-4 py-2 text-sm font-medium transition-colors"
+                            style={themedInsetStyle}
+                        >
+                            Populations
+                        </button>
                     </div>
                         <ResultsPaginationBar />
                         <ReviewWorkingSetPanel />
