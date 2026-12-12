@@ -611,30 +611,16 @@ def _sequence_identity(seq_a: str, seq_b: str) -> float:
 def kabsch_superpose(moving: np.ndarray, fixed: np.ndarray) -> tuple[np.ndarray, np.ndarray, list[float]]:
     """Kabsch SVD superposition returning (R, t, row_major_4x4) with column-vector convention p' = R @ p + t.
 
+    Delegates to ``services.populations.geometry.kabsch_superpose_proper`` so proper SO(3)
+    rotation enforcement (det(R) == +1, rejecting reflections) is shared across BMS.
+
     Matches MolstarDirectAdapter.ts Mat4.ofRows layout:
       [R00, R01, R02, tx, R10, R11, R12, ty, R20, R21, R22, tz, 0, 0, 0, 1]
     """
-    p = np.asarray(moving, dtype=np.float64)
-    q = np.asarray(fixed, dtype=np.float64)
-    if p.ndim != 2 or q.ndim != 2 or p.shape != q.shape or p.shape[1] != 3 or p.shape[0] < 3:
-        raise ValueError("Kabsch superposition requires matched (N>=3, 3) coordinate arrays")
-    n = float(p.shape[0])
-    p_centroid = np.sum(p, axis=0) / n
-    q_centroid = np.sum(q, axis=0) / n
-    pc = p - p_centroid
-    qc = q - q_centroid
-    if min(int(np.linalg.matrix_rank(pc)), int(np.linalg.matrix_rank(qc))) < 2:
-        raise ValueError("Degenerate collinear coordinates for Kabsch superposition")
-    cov = pc.T @ qc
-    u, _s, vt = np.linalg.svd(cov)
-    det = float(np.linalg.det(vt.T @ u.T))
-    d = np.diag([1.0, 1.0, 1.0 if det >= 0.0 else -1.0])
-    rotation = vt.T @ d @ u.T
-    translation = q_centroid - (rotation @ p_centroid)
-    mat4 = np.eye(4, dtype=np.float64)
-    mat4[:3, :3] = rotation
-    mat4[:3, 3] = translation
-    return rotation, translation, [float(v) for v in mat4.reshape(16)]
+    from services.populations.geometry import kabsch_superpose_proper
+
+    rotation, translation, mat4, _det_r = kabsch_superpose_proper(moving, fixed)
+    return rotation, translation, mat4
 
 
 def _geometric_rmsd(coords_a: np.ndarray, coords_b: np.ndarray) -> float:
@@ -2219,3 +2205,53 @@ def render_aligned_mmcif(
             loop.add_row(row_vals)
 
     return block.as_string()
+
+
+def build_cohort_population_sources(
+    job_ids: Sequence[str],
+    *,
+    groups_by_job_id: Mapping[str, str] | None = None,
+    conditions_by_job_id: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build uncapped unified population source specs for a cohort of Jobs (R2.05).
+
+    Never applies representative caps (e.g. max_models_per_job) to population membership.
+    """
+    ordered = _normalize_str_list(job_ids)
+    sources: list[dict[str, Any]] = []
+    for jid in ordered:
+        entry: dict[str, Any] = {
+            "source_kind": "structure_prediction",
+            "job_id": jid,
+            "source_id": jid,
+            "group": str(groups_by_job_id[jid]) if (groups_by_job_id and jid in groups_by_job_id) else jid,
+        }
+        if conditions_by_job_id and jid in conditions_by_job_id:
+            entry["condition"] = str(conditions_by_job_id[jid])
+        sources.append(entry)
+    return sources
+
+
+async def project_cohort_population(
+    session: AsyncSession,
+    *,
+    job_ids: Sequence[str],
+    definition: Mapping[str, Any],
+    groups_by_job_id: Mapping[str, str] | None = None,
+    conditions_by_job_id: Mapping[str, str] | None = None,
+    current_user: Any = None,
+):
+    """Project the full uncapped cohort into the unified PopulationProjectionResult (R2.05/R2.06/R2.22)."""
+    from services.populations import project_population_observations
+
+    sources = build_cohort_population_sources(
+        job_ids,
+        groups_by_job_id=groups_by_job_id,
+        conditions_by_job_id=conditions_by_job_id,
+    )
+    return await project_population_observations(
+        session,
+        sources=sources,
+        definition=definition,
+        current_user=current_user,
+    )

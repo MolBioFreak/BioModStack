@@ -904,3 +904,97 @@ def refresh_cm_analysis_on_controller(
     )
     support, missingness = derive_cm_support_and_missingness(request_id, refreshed)
     return refreshed, support, missingness
+
+
+def build_cm_population_source_payload(
+    ensemble: Mapping[str, Any],
+    *,
+    request_id: str | None = None,
+    group: str | None = None,
+    mds: Mapping[str, Any] | None = None,
+    result_root: str | None = None,
+    condition: str | None = None,
+) -> dict[str, Any]:
+    """Adapt a validated CM ensemble manifest into an uncapped population source payload (R2.05/R2.22)."""
+    from pathlib import Path
+
+    req_id = str(request_id or ensemble.get("request_id") or "cm_ensemble")
+    sampling_kind = str(ensemble.get("sampling_kind") or "equilibrium")
+    prop = ensemble.get("propagation") if isinstance(ensemble.get("propagation"), Mapping) else {}
+    prop_mode = str(prop.get("propagation_mode") or "") if sampling_kind == "propagation" else ""
+    is_rollout = sampling_kind == "propagation" and prop_mode == "rollout"
+
+    cluster_by_cid: dict[str, int] = {}
+    if isinstance(mds, Mapping):
+        cids_m = mds.get("candidate_ids") or []
+        clabels = mds.get("cluster_labels") or []
+        if len(cids_m) == len(clabels):
+            for c, lbl in zip(cids_m, clabels):
+                cluster_by_cid[str(c)] = int(lbl)
+        for pt in mds.get("coordinates") or []:
+            if isinstance(pt, Mapping) and pt.get("candidate_id") and pt.get("cluster_id") is not None:
+                cluster_by_cid[str(pt["candidate_id"])] = int(pt["cluster_id"])
+
+    root_path = Path(result_root) if result_root else None
+    observations: list[dict[str, Any]] = []
+    for idx, cand in enumerate(ensemble.get("candidates") or ()):
+        if not isinstance(cand, Mapping):
+            continue
+        cid = str(cand.get("candidate_id") or f"cand_{idx}")
+        coords = cand.get("backend_coordinates") if isinstance(cand.get("backend_coordinates"), Mapping) else {}
+        phys = cand.get("physicality") if isinstance(cand.get("physicality"), Mapping) else {}
+        rel_struct = cand.get("authoritative_structure_path")
+        struct_path = str(root_path / rel_struct) if (root_path is not None and isinstance(rel_struct, str) and rel_struct) else rel_struct
+        replica_id = None
+        segment_id = None
+        time_val = None
+        time_unit = None
+        pair_id = None
+        unit_id = f"cm:{req_id}:{cid}"
+        if is_rollout:
+            replica_id = f"x0_{coords.get('x0_index', 0)}:seed_{coords.get('ordered_seed', 0)}:s{coords.get('sample_index', 0)}"
+            segment_id = "rollout_0"
+            time_val = coords.get("time_ns")
+            time_unit = "ns"
+            unit_id = f"cm:{req_id}:{replica_id}"
+        elif sampling_kind == "propagation" and prop_mode == "endpoints":
+            pair_id = str(coords.get("x0_candidate_id") or f"x0_{coords.get('x0_index', 0)}")
+            time_val = coords.get("time_ns")
+            time_unit = "ns"
+        observations.append({
+            "observation_id": f"cm:{req_id}:{cid}",
+            "group": group or req_id,
+            "unit_id": unit_id,
+            "pair_id": pair_id,
+            "replica_id": replica_id,
+            "segment_id": segment_id,
+            "time": time_val,
+            "time_unit": time_unit,
+            "frame_index": coords.get("step_index", idx) if is_rollout else idx,
+            "structure_path": struct_path,
+            "candidate_ref": {
+                "kind": "native_observation",
+                "job_id": req_id,
+                "publication_ref": f"cm:{req_id}",
+                "native_record_id": cid,
+            },
+            "fields": {
+                "candidate_id": cid,
+                "backend": ensemble.get("backend"),
+                "sampling_kind": sampling_kind,
+                "propagation_mode": prop_mode or None,
+                "physicality_status": phys.get("status"),
+                "cluster_id": cluster_by_cid.get(cid),
+                **dict(coords),
+            },
+            "additional_flags": ["physicality_rejected"] if phys.get("status") == "rejected" else [],
+            "condition": condition,
+        })
+    return {
+        "source_kind": "inline_observations",
+        "source_id": req_id,
+        "group": group or req_id,
+        "condition": condition,
+        "requested_count": ensemble.get("expected_cardinality"),
+        "observations": observations,
+    }

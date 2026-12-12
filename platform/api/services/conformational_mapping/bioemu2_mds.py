@@ -631,3 +631,56 @@ async def ingest_bioemu2_mds_for_job(
             record_key=BIOEMU2_MDS_RECORD_KEY,
         )
     return mds_payload
+
+
+def bioemu2_cluster_fit_id(
+    mds_payload: Mapping[str, Any],
+    *,
+    request_id: str | None = None,
+) -> str:
+    """Deterministic fit-local identifier proving separate cluster fits are distinct state spaces (R2.23)."""
+    rmsd_sha = str(mds_payload.get("source_pairwise_rmsd_sha256") or "unknown_rmsd")[:16]
+    stats_run = mds_payload.get("stats_run") if isinstance(mds_payload.get("stats_run"), Mapping) else {}
+    run_id = str(stats_run.get("run_id") or mds_payload.get("analysis_run_id") or "unpersisted")
+    scope = str(request_id or "bioemu2_mds")
+    return f"bioemu2_mds:{scope}:{rmsd_sha}:{run_id}"
+
+
+def extract_bioemu2_cluster_population_source(
+    mds_payload: Mapping[str, Any],
+    *,
+    request_id: str | None = None,
+    group: str | None = None,
+    condition: str | None = None,
+) -> dict[str, Any]:
+    """Expose BioEmu2 MDS cluster assignments as a population source with explicit fit-local cluster_fit_id."""
+    fit_id = bioemu2_cluster_fit_id(mds_payload, request_id=request_id)
+    cids = [str(c) for c in (mds_payload.get("candidate_ids") or ())]
+    labels = mds_payload.get("cluster_labels")
+    coord_clusters: dict[str, int] = {}
+    for pt in mds_payload.get("coordinates") or ():
+        if isinstance(pt, Mapping) and pt.get("candidate_id") is not None and pt.get("cluster_id") is not None:
+            coord_clusters[str(pt["candidate_id"])] = int(pt["cluster_id"])
+    observations: list[dict[str, Any]] = []
+    for idx, cid in enumerate(cids):
+        cluster_val = int(labels[idx]) if isinstance(labels, list) and idx < len(labels) else coord_clusters.get(cid)
+        observations.append({
+            "observation_id": f"cm:{request_id or fit_id}:{cid}",
+            "group": group or (request_id or fit_id),
+            "unit_id": f"cm:{request_id or fit_id}:{cid}",
+            "fields": {
+                "candidate_id": cid,
+                "cluster_id": cluster_val,
+                "cluster_fit_id": fit_id,
+                "cluster_identity_scope": "fit_local",
+            },
+            "condition": condition,
+        })
+    return {
+        "source_kind": "inline_observations",
+        "source_id": fit_id,
+        "group": group or (request_id or fit_id),
+        "condition": condition,
+        "cluster_fit_id": fit_id,
+        "observations": observations,
+    }
