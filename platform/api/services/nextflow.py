@@ -3333,17 +3333,26 @@ async def launch_nextflow_job(
 
         try:
             from paths import get_container_dir, get_weights_root
-            from services.colabfold_cuda_policy import resolve_workflow_colabfold_cuda_flags
+            from services.colabfold_cuda_policy import (
+                compute_policy_input_fingerprint,
+                resolve_workflow_colabfold_cuda_flags,
+                scoped_workflow_policy_decision,
+            )
+            _cf_target_id = str(getattr(job, 'execution_target_id', None) or '').strip() or None
+            _cf_target_kind = 'remote' if _cf_target_id else 'local'
             _cf_res = resolve_workflow_colabfold_cuda_flags(
                 model_id,
                 launch_params,
                 mode=mode,
-                container_root=get_container_dir(),
-                weights_root=get_weights_root(),
-                require_installed=True,
+                container_root=None if _cf_target_id else get_container_dir(),
+                weights_root=None if _cf_target_id else get_weights_root(),
+                require_installed=not bool(_cf_target_id),
+                target_kind=_cf_target_kind,
+                target_id=_cf_target_id,
             )
             if _cf_res['params_updates']:
                 launch_params = {**launch_params, **_cf_res['params_updates']}
+            _cf_cache_key = f"{getattr(job, 'id', '')}:{compute_policy_input_fingerprint(model_id, launch_params, mode=mode, target_kind=_cf_target_kind, target_id=_cf_target_id)}"
             if _cf_res['active_models']:
                 logger.info(
                     '[COLABFOLD-CUDA] Job %s (%s) routed models [%s] to untouched colabfold_cuda.sif fast path',
@@ -3375,7 +3384,8 @@ async def launch_nextflow_job(
                 gpu_id = _resolve_launch_gpu_id(job, launch_params, model_id)
                 if gpu_id is not None:
                     launch_params['gpu_id'] = gpu_id
-                prepared_invocation = compile_job_nextflow_invocation(job, launch_params, output_dir)
+                with scoped_workflow_policy_decision(_cf_cache_key, _cf_res):
+                    prepared_invocation = compile_job_nextflow_invocation(job, launch_params, output_dir)
                 prepared_invocation.materialize_inputs(Path(output_dir))
                 msa_params = {**launch_params, **prepared_invocation.native_parameters}
             # Provider work is controller-owned; transfer is independent of
@@ -4291,15 +4301,27 @@ def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: b
     requested_json = canonical_bytes(dict(job.params or {}) if requested is None else requested)
     prepared = workflow_params(job, params)
     from paths import get_container_dir, get_weights_root
-    from services.colabfold_cuda_policy import resolve_workflow_colabfold_cuda_flags
-    _cf_res = resolve_workflow_colabfold_cuda_flags(
-        job.model_id,
-        prepared,
-        mode=job.mode,
-        container_root=get_container_dir(),
-        weights_root=get_weights_root(),
-        require_installed=True,
+    from services.colabfold_cuda_policy import (
+        compute_policy_input_fingerprint,
+        get_scoped_workflow_policy_decision,
+        resolve_workflow_colabfold_cuda_flags,
+        scoped_stage_decisions,
     )
+    _cf_target_id = str(getattr(job, 'execution_target_id', None) or '').strip() or None
+    _cf_target_kind = 'remote' if _cf_target_id else ('preview' if _preview_only else 'local')
+    _cf_cache_key = f"{getattr(job, 'id', '')}:{compute_policy_input_fingerprint(job.model_id, prepared, mode=job.mode, target_kind=_cf_target_kind, target_id=_cf_target_id)}"
+    _cf_res = get_scoped_workflow_policy_decision(_cf_cache_key)
+    if _cf_res is None:
+        _cf_res = resolve_workflow_colabfold_cuda_flags(
+            job.model_id,
+            prepared,
+            mode=job.mode,
+            container_root=get_container_dir() if _cf_target_kind == 'local' else None,
+            weights_root=get_weights_root() if _cf_target_kind == 'local' else None,
+            require_installed=(_cf_target_kind == 'local'),
+            target_kind=_cf_target_kind,
+            target_id=_cf_target_id,
+        )
     if _cf_res['params_updates']:
         prepared = {**prepared, **_cf_res['params_updates']}
     if job.model_id == 'nanopore':
@@ -4310,11 +4332,12 @@ def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: b
         prepared['esmf_msa_preparation_json'] = json.dumps(msa_authority, allow_nan=False, sort_keys=True)
     fields: dict[str, Any] = dict(job_id=job.id, requested_params=requested,
                                  source_identity=source, requested_identity_json=requested_json)
-    if _preview_only:
-        invocation = compile_nextflow_invocation(job.model_id, job.mode, prepared,
-            output_dir, _preview_only=True, **fields)
-    else:
-        invocation = compile_nextflow_invocation(job.model_id, job.mode, prepared, output_dir, **fields)
+    with scoped_stage_decisions(_cf_res.get('stage_decisions')):
+        if _preview_only:
+            invocation = compile_nextflow_invocation(job.model_id, job.mode, prepared,
+                output_dir, _preview_only=True, **fields)
+        else:
+            invocation = compile_nextflow_invocation(job.model_id, job.mode, prepared, output_dir, **fields)
     if SourceIdentity.from_checkout(get_code_root()) != source:
         raise ValueError('Source identity changed during native compilation')
     invocation = replace(invocation, source_identity=source, requested_json=requested_json)

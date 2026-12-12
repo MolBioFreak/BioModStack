@@ -560,100 +560,31 @@ def native_checkpoint_dependencies(process: str, params: dict):
             compatibility_authority='model_acquisition_plan; scripts/lib/pinned_weight_layout.py'))
         blockers.append(UnresolvedField(key, 'dependency_closure', authority, reason))
 
-    from services.colabfold_cuda_policy import is_colabfold_cuda_enabled_for
+    from services.colabfold_cuda_policy import (
+        WEIGHT_BUNDLE_RELPATHS,
+        resolve_stage_colabfold_cuda_decision,
+    )
     _cf_owner = 'services.colabfold_cuda_policy:native_checkpoint_dependencies'
-
-    if (
-        process in {'ProtenixPredict', 'ProtenixFromComplex', 'BatchProtenixValidation',
-                    'CanonicalProtenixEnsemble', 'PrepareProtenixExecution'}
-        and is_colabfold_cuda_enabled_for('protenix', params)
-    ):
-        dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-protenix2', 'weights',
-            'colabfold_cuda/af3am-protenix2', _cf_owner, selector='colabfold_cuda_weights',
-            selector_subpath='af3am-protenix2'))
-        dependencies.append(SelectedDependency('weights:protenix:common/components.cif', 'weights',
-            'protenix/common/components.cif', _cf_owner, selector='protenix_weights',
-            selector_subpath='common/components.cif'))
+    _base_process = str(process).split(':', 1)[0]
+    _cf_stage = resolve_stage_colabfold_cuda_decision(process, params, base_process=_base_process)
+    if _cf_stage is not None and _cf_stage.get('backend') == 'colabfold_cuda':
+        if _base_process == 'RunRFD4Proteina':
+            dependencies.append(SelectedDependency('image:colabfold_cuda.sif', 'image',
+                'colabfold_cuda.sif', _cf_owner, selector='colabfold_cuda_container_path'))
+        for _wk in _cf_stage.get('weight_keys') or ():
+            _rel = WEIGHT_BUNDLE_RELPATHS.get(_wk)
+            if not _rel:
+                continue
+            _sub = _rel.split('/', 1)[1] if '/' in _rel else _rel
+            dependencies.append(SelectedDependency(f'weights:colabfold_cuda:{_sub}', 'weights',
+                _rel, _cf_owner, selector='colabfold_cuda_weights', selector_subpath=_sub))
+        for _common_rel in _cf_stage.get('common_asset_roles') or ():
+            _root_name, _, _subpath = _common_rel.partition('/')
+            _common_sel = f'{_root_name}_weights' if _root_name in {'protenix', 'opendde'} else None
+            dependencies.append(SelectedDependency(f'weights:{_root_name}:{_subpath}', 'weights',
+                _common_rel, _cf_owner, selector=_common_sel, selector_subpath=_subpath or None))
         return tuple(dependencies), tuple(blockers)
-
-    if (
-        process in {'OpenDDEPredict', 'OpenDDEFromComplex', 'BatchOpenDDEValidation',
-                    'CanonicalOpenDDEEnsemble', 'PrepareOpenDDEExecution'}
-        and is_colabfold_cuda_enabled_for('opendde', params)
-    ):
-        _opendde_cp = int(params.get('opendde_cp_size') or 1)
-        if _opendde_cp <= 1 and isinstance(params.get('cm_request'), dict):
-            _cm_od = params['cm_request'].get('opendde')
-            if isinstance(_cm_od, dict) and _cm_od.get('cp_size') is not None:
-                try:
-                    _opendde_cp = max(_opendde_cp, int(_cm_od['cp_size']))
-                except (TypeError, ValueError):
-                    pass
-        if _opendde_cp <= 1:
-            dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-opendde_v2', 'weights',
-                'colabfold_cuda/af3am-opendde_v2', _cf_owner, selector='colabfold_cuda_weights',
-                selector_subpath='af3am-opendde_v2'))
-            dependencies.append(SelectedDependency('weights:opendde:common/components.cif', 'weights',
-                'opendde/common/components.cif', _cf_owner, selector='opendde_weights',
-                selector_subpath='common/components.cif'))
-            return tuple(dependencies), tuple(blockers)
-
-    if (
-        process in {'RunBoltz', 'BoltzFromSequenceTask', 'BoltzFromSequenceWithMSATask',
-                    'BoltzFromComplex', 'BatchBoltzValidation', 'PredictTargetComplex'}
-        and is_colabfold_cuda_enabled_for('boltz2', params)
-    ):
-        dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-boltz2', 'weights',
-            'colabfold_cuda/af3am-boltz2', _cf_owner, selector='colabfold_cuda_weights',
-            selector_subpath='af3am-boltz2'))
-        dependencies.append(SelectedDependency('weights:protenix:common/components.cif', 'weights',
-            'protenix/common/components.cif', _cf_owner, selector='protenix_weights',
-            selector_subpath='common/components.cif'))
-        return tuple(dependencies), tuple(blockers)
-
-    if (
-        process in {'ESMFold2Predict', 'ESMFold2MSAPredict', 'BatchESMFold2Validation',
-                    'ESMFold2FromPdb', 'BinderBlindPoseESMFold2'}
-        and is_colabfold_cuda_enabled_for('esmfold2', params)
-    ):
-        _ef2_variant = str(
-            params.get('esmfold2_validation_variant')
-            or params.get('esmf_model_variant')
-            or params.get('model_variant')
-            or 'fast'
-        ).strip().lower()
-        _ef2_bundle = (
-            'af3am-esmfold2_1'
-            if _ef2_variant in {'full', 'ef2.1', 'biohub/esmfold2.1'}
-            else 'af3am-esmfold2_1_fast'
-        )
-        dependencies.append(SelectedDependency(f'weights:colabfold_cuda:{_ef2_bundle}', 'weights',
-            f'colabfold_cuda/{_ef2_bundle}', _cf_owner, selector='colabfold_cuda_weights',
-            selector_subpath=_ef2_bundle))
-        dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-esmc', 'weights',
-            'colabfold_cuda/af3am-esmc', _cf_owner, selector='colabfold_cuda_weights',
-            selector_subpath='af3am-esmc'))
-        dependencies.append(SelectedDependency('weights:protenix:common/components.cif', 'weights',
-            'protenix/common/components.cif', _cf_owner, selector='protenix_weights',
-            selector_subpath='common/components.cif'))
-        return tuple(dependencies), tuple(blockers)
-
-    if (
-        process in {'CanonicalBioEmu2Ensemble', 'PrepareBioEmu2Execution'}
-        and is_colabfold_cuda_enabled_for('bioemu2', params)
-    ):
-        dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-bioemu2', 'weights',
-            'colabfold_cuda/af3am-bioemu2', _cf_owner, selector='colabfold_cuda_weights',
-            selector_subpath='af3am-bioemu2'))
-        return tuple(dependencies), tuple(blockers)
-
-    if process == 'RunRFD4Proteina' and is_colabfold_cuda_enabled_for('rfd4_proteina', params):
-        dependencies.append(SelectedDependency('image:colabfold_cuda.sif', 'image',
-            'colabfold_cuda.sif', _cf_owner, selector='colabfold_cuda_container_path'))
-        dependencies.append(SelectedDependency('weights:colabfold_cuda:model-rfd4p-int8', 'weights',
-            'colabfold_cuda/model-rfd4p-int8', _cf_owner, selector='colabfold_cuda_weights',
-            selector_subpath='model-rfd4p-int8'))
-        return tuple(dependencies), tuple(blockers)
+    process = _base_process
 
     if process == 'RunRFD4Proteina':
         dependencies.append(SelectedDependency('weights:rfd4-proteina', 'weights', 'rfd4-proteina',
@@ -1558,7 +1489,7 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             resources_json=resource_policy(label), lifecycle_authority=source + '; nextflow.config:process',
             condition=condition))
 
-    def managed(selected_model):
+    def managed(selected_model, *, stage_id=None):
         try:
             refs = model_runtime_dependencies(selected_model, internal=True)
         except ValueError:
@@ -1568,15 +1499,13 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             return ()
         definition = registry.get_internal_model_definition(selected_model)
         assert definition is not None  # Managed resolution checked this definition.
-        from services.colabfold_cuda_policy import is_colabfold_cuda_enabled_for
-        _cf_model_active = (
-            (selected_model in {'protenix', 'boltz2', 'esmfold2'} and is_colabfold_cuda_enabled_for(selected_model, p))
-            or (
-                selected_model == 'opendde'
-                and is_colabfold_cuda_enabled_for('opendde', p)
-                and int(p.get('opendde_cp_size') or 1) <= 1
-            )
+        from services.colabfold_cuda_policy import resolve_stage_colabfold_cuda_decision
+        _cf_stage = (
+            resolve_stage_colabfold_cuda_decision(stage_id, p, mode=mode)
+            if stage_id
+            else None
         )
+        _cf_model_active = bool(_cf_stage is not None and _cf_stage.get('backend') == 'colabfold_cuda')
         ids = []
         for ref in refs:
             if selected_model in {'protenix', 'opendde'} and ref.kind == 'weights':
@@ -1673,29 +1602,31 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             process = ('ESMFold2MSAPredict' if 'core_protein_scientific_contract' in p
                        or p.get('sequence_batch_json_path') else 'ESMFold2Predict')
 
-        deps = managed(predictor)
+        deps = managed(predictor, stage_id=process)
         selected_weights, weight_blockers = native_checkpoint_dependencies(process, p)
         dependencies.update((item.logical_id, item) for item in selected_weights)
         deps += tuple(item.logical_id for item in selected_weights)
         blockers.extend(weight_blockers)
         input_role, output_role = predictor + ':input', predictor + ':canonical_structures'
         source = module + ':' + process
-        from services.colabfold_cuda_policy import is_colabfold_cuda_enabled_for
+        from services.colabfold_cuda_policy import resolve_stage_colabfold_cuda_decision
+        _stage_dec = resolve_stage_colabfold_cuda_decision(process, p, mode=mode)
+        _stage_cf_active = bool(_stage_dec is not None and _stage_dec.get('backend') == 'colabfold_cuda')
         helpers = []
         if predictor == 'protenix':
             helpers.extend(('run_protenix_inference.py', 'prepare_protenix_msa.py', 'protenix_chemistry.py'))
-            if is_colabfold_cuda_enabled_for('protenix', p):
+            if _stage_cf_active:
                 helpers.extend(('run_cf_protenix_adapter.py', 'lib/cf_af3_common.py'))
             if complex_input:
                 helpers.extend(('prepare_protenix_constraints.py', 'protenix_constraint_utils.py', 'write_structure_producer_manifest.py',
                     'extract_target_templates.py', 'prepare_protenix_exact_templates.py', 'finalize_target_geometry.py'))
         elif predictor == 'opendde':
             helpers.extend(('run_opendde_inference.py', 'prepare_opendde_msa.py', 'opendde_chemistry.py', 'write_structure_producer_manifest.py'))
-            if is_colabfold_cuda_enabled_for('opendde', p) and int(p.get('opendde_cp_size') or 1) <= 1:
+            if _stage_cf_active:
                 helpers.extend(('run_cf_opendde_adapter.py', 'lib/cf_af3_common.py'))
         elif predictor == 'boltz2':
             helpers.extend(('run_boltz_wrapper.py', 'lib/boltz_fidelity.py'))
-            if is_colabfold_cuda_enabled_for('boltz2', p):
+            if _stage_cf_active:
                 helpers.extend(('run_cf_boltz2_adapter.py', 'lib/cf_af3_common.py'))
             helpers.append('write_structure_producer_manifest.py' if complex_input else
                            'write_sequence_producer_manifest.py')
@@ -1703,7 +1634,7 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
                 helpers.extend(('extract_target_templates.py', 'finalize_target_geometry.py', 'run_local_msa.py'))
         else:
             helpers.extend(('run_esmfold2_inference.py', 'bms_gpu_run_telemetry.py'))
-            if is_colabfold_cuda_enabled_for('esmfold2', p):
+            if _stage_cf_active:
                 helpers.extend(('run_cf_esmfold2_adapter.py', 'lib/cf_af3_common.py'))
         for helper in helpers:
             key = 'source:scripts/' + helper

@@ -98,6 +98,10 @@ request = json.loads((req_root / "cm_request_v1.json").read_text(encoding="utf-8
 snapshots = json.loads((req_root / "cm_complex_snapshots_v1.json").read_text(encoding="utf-8"))
 registry_path = req_root / "cm_runtime_registry_v1.json"
 registry = json.loads(registry_path.read_text(encoding="utf-8")) if registry_path.is_file() else {}
+if registry and str(registry.get("runtime_backend") or "pytorch").strip().lower() != "colabfold_cuda":
+    raise SystemExit(
+        f"refusing colabfold_cuda BioEmu2 execution against non-colabfold_cuda registry ({registry.get('runtime_backend')!r})"
+    )
 bio_settings = normalize_cm_bioemu2_settings(request.get("bioemu2"))
 
 out_dir.mkdir(parents=True, exist_ok=True)

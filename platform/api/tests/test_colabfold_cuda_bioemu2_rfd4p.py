@@ -877,3 +877,540 @@ def test_pinned_bms_patch_set_provenance_accepted_and_tampered_rejected():
     ]:
         with pytest.raises(err, match="upstream_modified=False"):
             fn(bad_patched)
+
+# =====================================================================
+# 5. R1.07 BioEmu2 contract/policy/adapter regressions
+# =====================================================================
+
+
+def test_r107_bioemu2_mode_does_not_mask_sampling_kind_and_defaults_are_not_opt_out() -> None:
+    from services.colabfold_cuda_policy import colabfold_cuda_fallback_reasons
+
+    # 1. Both mode='equilibrium' and sampling_kind='propagation' present with steered sampler:
+    #    mode MUST NOT mask sampling_kind.
+    steered_prop_params = {
+        'cm_request': {
+            'backend': BIOEMU2_BACKEND,
+            'bioemu2': {
+                'mode': 'equilibrium',
+                'sampling_kind': 'propagation',
+                'sampler_preset': 'physicality',
+                'physicality_filter_mode': 'no_filter',
+                'propagation': {
+                    'propagation_mode': 'endpoints',
+                    'lag_time_ns': 1.0,
+                    'rollout_steps': 1,
+                },
+            },
+        }
+    }
+    reasons = colabfold_cuda_fallback_reasons('conformational_mapping', steered_prop_params)
+    assert any('steered_propagation' in r for r in reasons), f'expected steered propagation fallback, got {reasons}'
+
+    # 2. Sparse/default BioEmu2 request (omitted physicality_filter_mode) normalizes to 'high_quality'
+    #    and MUST NOT look like an explicit 'no_filter' opt-out.
+    sparse_default = {'cm_request': {'backend': BIOEMU2_BACKEND, 'bioemu2': {'mode': 'equilibrium'}}}
+    sparse_reasons = colabfold_cuda_fallback_reasons('conformational_mapping', sparse_default)
+    assert any('physicality_filter' in r and 'high_quality' in r for r in sparse_reasons), sparse_reasons
+
+    omitted_bio = {'cm_request': {'backend': BIOEMU2_BACKEND}}
+    omitted_reasons = colabfold_cuda_fallback_reasons('conformational_mapping', omitted_bio)
+    assert any('physicality_filter' in r and 'high_quality' in r for r in omitted_reasons), omitted_reasons
+
+    # 3. Steering in equilibrium mode remains distinct from final physicality inspection.
+    steered_eq_unchecked = {
+        'cm_request': {
+            'backend': BIOEMU2_BACKEND,
+            'bioemu2': {
+                'mode': 'equilibrium',
+                'sampler_preset': 'physicality',
+                'physicality_filter_mode': 'no_filter',
+            },
+        }
+    }
+    assert colabfold_cuda_fallback_reasons('conformational_mapping', steered_eq_unchecked) == []
+
+    # 4. Single-step denoising (num_steps=1) is valid in contract but unsupported by cf-bioemu2 -> PyTorch.
+    one_step_params = {
+        'cm_request': {
+            'backend': BIOEMU2_BACKEND,
+            'bioemu2': {
+                'mode': 'equilibrium',
+                'num_steps': 1,
+                'physicality_filter_mode': 'no_filter',
+            },
+        }
+    }
+    one_step_reasons = colabfold_cuda_fallback_reasons('conformational_mapping', one_step_params)
+    assert any('num_steps' in r for r in one_step_reasons), one_step_reasons
+
+
+def test_r107_bioemu2_adapter_never_coerces_one_step_to_two(tmp_path: Path) -> None:
+    adapter = _load_script('run_cf_bioemu2_adapter.py')
+    weights_root, _blob, blob_sha = _stage_cf_weights(tmp_path, 'bioemu2', 'af3am-bioemu2', 'bioemu2.int8.bin.zst')
+    cf_weights_dir = weights_root / 'colabfold_cuda'
+    prov_path = tmp_path / 'BUILD_PROVENANCE.json'
+    prov_path.write_text(json.dumps(_valid_cf_provenance()), encoding='utf-8')
+
+    preflight = tmp_path / 'preflight'
+    req_dir = preflight / 'request'
+    req_dir.mkdir(parents=True)
+    snapshot = _sample_snapshot()
+    request = {
+        'schema_name': 'cm_request',
+        'schema_version': 1,
+        'request_id': str(uuid.uuid4()),
+        'request_sha256': 'c' * 64,
+        'backend': BIOEMU2_BACKEND,
+        'targets': [{'target_id': 'target_pep', 'target_order': 0}],
+        'ordered_seeds': [42],
+        'samples_per_seed': 1,
+        'feature_policy': {'mode': 'features_disabled_control_v1', 'protein_msa_enabled': False, 'templates_enabled': False, 'rna_msa_enabled': False},
+        'bioemu2': {
+            'mode': 'equilibrium',
+            'sampler_preset': 'default',
+            'num_steps': 1,
+            'batch_size': 1,
+            'precision': 'bf16-mixed',
+            'matmul_precision': 'high',
+            'physicality_filter_mode': 'no_filter',
+            'contacts': [],
+            'compute_pairwise_rmsd': False,
+        },
+    }
+    (req_dir / 'cm_request_v1.json').write_text(json.dumps(request), encoding='utf-8')
+    (req_dir / 'cm_complex_snapshots_v1.json').write_text(json.dumps([snapshot]), encoding='utf-8')
+    cm_bioemu2.prepare_bioemu2_execution_snapshot(
+        weights_root=cf_weights_dir,
+        runner_script=SCRIPTS_DIR / 'run_cf_bioemu2_adapter.py',
+        runtime_root=preflight / 'execution-snapshot',
+        receipt_path=preflight / 'cm_bioemu2_execution_snapshot_v1.json',
+        expected_checkpoint_sha256=blob_sha,
+        runtime_backend='colabfold_cuda',
+    )
+    feat_bin, cf_bin = _make_fake_bioemu2_bins(tmp_path / 'fake_bin')
+    with pytest.raises(adapter.BioEmu2MappingError, match='num_steps'):
+        adapter.run_cf_bioemu2_conformational_mapping(
+            preflight_dir=preflight,
+            cf_weights_root=cf_weights_dir,
+            out_dir=tmp_path / 'native_out',
+            provenance_path=prov_path,
+            featurise_bin=str(feat_bin),
+            cf_bioemu2_bin=str(cf_bin),
+        )
+
+def test_r107_replay_both_entry_points_default_unchecked_steered_onestep_batch_resumed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C1.07: Replay default, explicit unchecked, steered, one-step, chunked batch, and resumed
+    BioEmu2 cases through BOTH cm_submission.runtime_registry and nextflow compilation.
+    """
+    from types import SimpleNamespace
+    from services import nextflow as nf_service
+    from services.colabfold_cuda_policy import resolve_workflow_colabfold_cuda_flags
+    from services.conformational_mapping import submission as cm_submission
+
+    containers = tmp_path / "containers"
+    containers.mkdir()
+    (containers / "colabfold_cuda.sif").write_bytes(b"FAKE-CF-SIF")
+    weights_root, _blob, _blob_sha = _stage_cf_weights(tmp_path, "bioemu2", "af3am-bioemu2", "bioemu2.int8.bin.zst")
+    # Also install fake PyTorch BioEmu2 container & checkpoint so PyTorch fallback produces a valid registry
+    pt_sif = containers / "bioemu2.sif"
+    pt_sif.write_bytes(b"FAKE-BIOEMU2-PYTORCH-SIF")
+    from services.conformational_mapping.bioemu2_contract import BIOEMU2_MODEL_ID
+    pt_w = weights_root / "bioemu2" / BIOEMU2_MODEL_ID
+    pt_w.mkdir(parents=True, exist_ok=True)
+    (pt_w / "checkpoint.ckpt").write_bytes(b"FAKE-BIOEMU2-PT-CKPT")
+    (pt_w / "config.yaml").write_text("model: bioemu2\n", encoding="utf-8")
+
+    monkeypatch.setattr("paths.get_container_dir", lambda: containers)
+    monkeypatch.setattr("paths.get_weights_root", lambda: weights_root)
+    monkeypatch.setattr("paths.get_results_dir", lambda: tmp_path)
+    monkeypatch.setattr(cm_submission, "get_container_dir", lambda: containers)
+    monkeypatch.setattr(cm_submission, "get_weights_root", lambda: weights_root)
+    monkeypatch.setenv("BMS_COLABFOLD_CUDA_CONTAINER_PATH", str(containers / "colabfold_cuda.sif"))
+    monkeypatch.setenv("BMS_BIOEMU2_CONTAINER_PATH", str(pt_sif))
+    monkeypatch.setenv("BMS_BIOEMU2_WEIGHTS", str(weights_root / "bioemu2"))
+    monkeypatch.setattr(cm_submission, "_registered_image_digest", lambda _sel: "a" * 64)
+
+    feat_pol = {
+        "mode": "features_disabled_control_v1",
+        "protein_msa_enabled": False,
+        "templates_enabled": False,
+        "rna_msa_enabled": False,
+    }
+    cases = [
+        (
+            "default_high_quality",
+            {"backend": BIOEMU2_BACKEND, "samples_per_seed": 2, "bioemu2": {}},
+            "pytorch",
+            "bioemu2_physicality_filter_requires_pytorch",
+        ),
+        (
+            "explicit_unchecked",
+            {
+                "backend": BIOEMU2_BACKEND,
+                "samples_per_seed": 2,
+                "bioemu2": {"physicality_filter_mode": "no_filter", "batch_size": 4},
+            },
+            "colabfold_cuda",
+            None,
+        ),
+        (
+            "steered_equilibrium_unchecked",
+            {
+                "backend": BIOEMU2_BACKEND,
+                "samples_per_seed": 2,
+                "bioemu2": {
+                    "mode": "equilibrium",
+                    "sampling_kind": "equilibrium",
+                    "sampler_preset": "physicality",
+                    "physicality_filter_mode": "no_filter",
+                    "batch_size": 4,
+                },
+            },
+            "colabfold_cuda",
+            None,
+        ),
+        (
+            "steered_propagation_mode_not_alias",
+            {
+                "backend": BIOEMU2_BACKEND,
+                "samples_per_seed": 2,
+                "bioemu2": {
+                    "mode": "equilibrium",
+                    "sampling_kind": "propagation",
+                    "sampler_preset": "physicality",
+                    "physicality_filter_mode": "no_filter",
+                    "batch_size": 4,
+                    "propagation": {"propagation_mode": "endpoints", "lag_time_ns": 1.0, "rollout_steps": 1},
+                },
+            },
+            "pytorch",
+            "bioemu2_steered_propagation_requires_pytorch",
+        ),
+        (
+            "one_step",
+            {
+                "backend": BIOEMU2_BACKEND,
+                "samples_per_seed": 2,
+                "bioemu2": {"physicality_filter_mode": "no_filter", "num_steps": 1, "batch_size": 4},
+            },
+            "pytorch",
+            "bioemu2_num_steps_requires_pytorch:1",
+        ),
+        (
+            "chunked_batch_size",
+            {
+                "backend": BIOEMU2_BACKEND,
+                "samples_per_seed": 4,
+                "bioemu2": {"physicality_filter_mode": "no_filter", "batch_size": 2},
+            },
+            "pytorch",
+            "bioemu2_batch_size_chunking_requires_pytorch:2<4",
+        ),
+        (
+            "resumed_run",
+            {
+                "backend": BIOEMU2_BACKEND,
+                "samples_per_seed": 2,
+                "resume_work_dir": str(Path(nf_service.get_work_dir()).resolve()),
+                "bioemu2": {"physicality_filter_mode": "no_filter", "batch_size": 4},
+            },
+            "pytorch",
+            "bioemu2_partial_rng_resume_requires_pytorch",
+        ),
+    ]
+
+    for name, req_payload, expected_backend, expected_reason in cases:
+        # Entry point 1: submission runtime_registry
+        reg = cm_submission.runtime_registry(
+            BIOEMU2_BACKEND, run_frustratometer=False, request_payload=req_payload
+        )
+        reg_backend = str(reg.get("runtime_backend") or "pytorch")
+        assert reg_backend == expected_backend, (name, reg)
+
+        # Entry point 2: Nextflow compile_job_nextflow_invocation
+        out_dir = tmp_path / f"nf_{name}"
+        out_dir.mkdir()
+        req_path = out_dir / "cm_request_v1.json"
+        full_req = {**req_payload, "feature_policy": feat_pol, "sequence": "MKTAYIAKQRQISFVK", "sequence_name": name}
+        req_path.write_text(json.dumps(full_req), encoding="utf-8")
+        job_params = {"cm_request_path": str(req_path), "gpu_id": 0}
+        if "resume_work_dir" in req_payload:
+            job_params["resume_work_dir"] = req_payload["resume_work_dir"]
+        job = SimpleNamespace(
+            id=f"job-{name}",
+            model_id="conformational_mapping",
+            mode="map",
+            execution_target_id=None,
+            params=dict(job_params),
+            provenance={},
+        )
+        inv = nf_service.compile_job_nextflow_invocation(job, dict(job_params), str(out_dir))
+        want_cf = expected_backend == "colabfold_cuda"
+        assert inv.native_parameters.get("use_colabfold_cuda_bioemu2") is want_cf, (name, inv.native_parameters)
+        dep_paths = {
+            d.relative_path
+            for d in inv.execution_plan.metadata.dependencies
+        }
+        if want_cf:
+            assert "colabfold_cuda.sif" in dep_paths, (name, dep_paths)
+            assert "colabfold_cuda/af3am-bioemu2" in dep_paths, (name, dep_paths)
+        else:
+            assert "bioemu2.sif" in dep_paths, (name, dep_paths)
+            assert "colabfold_cuda/af3am-bioemu2" not in dep_paths, (name, dep_paths)
+
+        # Direct policy stage_decision agrees and reports exact reason
+        pol = resolve_workflow_colabfold_cuda_flags(
+            "conformational_mapping",
+            job_params,
+            mode="map",
+            container_root=containers,
+            weights_root=weights_root,
+            require_installed=True,
+        )
+        stage_dec = pol["stage_decisions"]["CanonicalBioEmu2Ensemble"]
+        assert stage_dec["backend"] == expected_backend, (name, stage_dec)
+        if expected_reason:
+            assert any(expected_reason in r for r in stage_dec["reason"]), (name, stage_dec["reason"])
+
+
+def test_r107_bioemu2_adapter_precision_matmul_batch_checkpoint_and_partial_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify cf-bioemu2 adapter honors precision/matmul (--exact / --no-fp8 + allow_resident=False),
+    rejects chunked batch_size, validates registry checkpoint/backend, rejects PyTorch partial_dir
+    artifacts, and resumes native partial_dir per-seed with strict fingerprint validation.
+    """
+    import subprocess
+    adapter = _load_script("run_cf_bioemu2_adapter.py")
+
+    # 1. Server cmd builder honors --exact and --no-fp8
+    wdir = tmp_path / "w"
+    sdir = tmp_path / "s"
+    assert "--exact" in adapter.build_cf_bioemu2_serve_server_cmd(
+        cf_bioemu2_bin="cf-bioemu2", weights_model_dir=wdir, serve_dir=sdir, exact=True
+    )
+    assert "--no-fp8" in adapter.build_cf_bioemu2_serve_server_cmd(
+        cf_bioemu2_bin="cf-bioemu2", weights_model_dir=wdir, serve_dir=sdir, no_fp8=True
+    )
+    exact_wins = adapter.build_cf_bioemu2_serve_server_cmd(
+        cf_bioemu2_bin="cf-bioemu2", weights_model_dir=wdir, serve_dir=sdir, exact=True, no_fp8=True
+    )
+    assert "--exact" in exact_wins and "--no-fp8" not in exact_wins
+
+    prov_path = tmp_path / "BUILD_PROVENANCE.json"
+    prov_path.write_text(json.dumps(_valid_cf_provenance()), encoding="utf-8")
+
+    def _setup_run(
+        name: str,
+        *,
+        precision: str = "bf16-mixed",
+        matmul_precision: str = "high",
+        batch_size: int = 4,
+        samples_per_seed: int = 2,
+        num_steps: int = 10,
+        ordered_seeds: list[int] | None = None,
+        sampler_preset: str = "default",
+        registry_override: dict | None = None,
+    ) -> tuple[Path, Path, Path, list[list[str]]]:
+        run_root = tmp_path / name
+        run_root.mkdir(parents=True, exist_ok=True)
+        weights_root, _blob, blob_sha = _stage_cf_weights(
+            run_root, "bioemu2", "af3am-bioemu2", "bioemu2.int8.bin.zst"
+        )
+        cf_weights_dir = weights_root / "colabfold_cuda"
+        preflight = run_root / "preflight"
+        req_dir = preflight / "request"
+        req_dir.mkdir(parents=True)
+        snapshot = _sample_snapshot()
+        request = {
+            "schema_name": "cm_request",
+            "schema_version": 1,
+            "request_id": str(uuid.uuid4()),
+            "request_sha256": "e" * 64,
+            "backend": BIOEMU2_BACKEND,
+            "targets": [{"target_id": "target_pep", "target_order": 0}],
+            "ordered_seeds": list(ordered_seeds or [0]),
+            "samples_per_seed": samples_per_seed,
+            "feature_policy": {
+                "mode": "features_disabled_control_v1",
+                "protein_msa_enabled": False,
+                "templates_enabled": False,
+                "rna_msa_enabled": False,
+            },
+            "bioemu2": {
+                "mode": "equilibrium",
+                "sampler_preset": sampler_preset,
+                "num_steps": num_steps,
+                "batch_size": batch_size,
+                "precision": precision,
+                "matmul_precision": matmul_precision,
+                "physicality_filter_mode": "no_filter",
+                "contacts": [],
+                "compute_pairwise_rmsd": False,
+            },
+        }
+        (req_dir / "cm_request_v1.json").write_text(json.dumps(request), encoding="utf-8")
+        (req_dir / "cm_complex_snapshots_v1.json").write_text(json.dumps([snapshot]), encoding="utf-8")
+        if registry_override is not None:
+            (req_dir / "cm_runtime_registry_v1.json").write_text(
+                json.dumps(registry_override), encoding="utf-8"
+            )
+        cm_bioemu2.prepare_bioemu2_execution_snapshot(
+            weights_root=cf_weights_dir,
+            runner_script=SCRIPTS_DIR / "run_cf_bioemu2_adapter.py",
+            runtime_root=preflight / "execution-snapshot",
+            receipt_path=preflight / "cm_bioemu2_execution_snapshot_v1.json",
+            expected_checkpoint_sha256=blob_sha,
+            runtime_backend="colabfold_cuda",
+        )
+        captured_cmds: list[list[str]] = []
+
+        def fake_subprocess_run(cmd, **_kwargs):
+            captured_cmds.append(list(cmd))
+            exe = Path(cmd[0]).name
+            if exe == "bioemu2-featurise":
+                work_dir = Path(cmd[1])
+                work_dir.mkdir(parents=True, exist_ok=True)
+                (work_dir / "features.bin").write_bytes(b"FEAT")
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+            if exe == "cf-bioemu2":
+                out_flag = next(a for a in cmd if a.startswith("--out="))
+                samples_flag = next(a for a in cmd if a.startswith("--samples="))
+                seed_flag = next(a for a in cmd if a.startswith("--seed="))
+                out_pdb = Path(out_flag.split("=", 1)[1])
+                n_samples = int(samples_flag.split("=", 1)[1])
+                seed_val = int(seed_flag.split("=", 1)[1])
+                for s_idx in range(n_samples):
+                    sample_path = adapter._sample_pdb_path(out_pdb, s_idx)
+                    sample_path.parent.mkdir(parents=True, exist_ok=True)
+                    sample_path.write_text(_sample_pdb_text(offset_x=0.25 * (seed_val + s_idx + 1)), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+            raise AssertionError(f"unexpected command {cmd}")
+
+        monkeypatch.setattr(adapter.subprocess, "run", fake_subprocess_run)
+        out_dir = run_root / "out"
+        return preflight, cf_weights_dir, out_dir, captured_cmds
+
+    # 2. precision=32-true passes --exact directly
+    pf_ex, w_ex, out_ex, cmds_ex = _setup_run("exact_run", precision="32-true", matmul_precision="high")
+    adapter.run_cf_bioemu2_conformational_mapping(
+        preflight_dir=pf_ex, cf_weights_root=w_ex, out_dir=out_ex, provenance_path=prov_path,
+        featurise_bin="bioemu2-featurise", cf_bioemu2_bin="cf-bioemu2", use_serve=False,
+    )
+    cf_cmds_ex = [c for c in cmds_ex if Path(c[0]).name == "cf-bioemu2"]
+    assert len(cf_cmds_ex) == 1 and "--exact" in cf_cmds_ex[0] and "--no-fp8" not in cf_cmds_ex[0]
+
+    # 3. precision=bf16-mixed + matmul_precision=highest passes --no-fp8
+    pf_fp8, w_fp8, out_fp8, cmds_fp8 = _setup_run("nofp8_run", precision="bf16-mixed", matmul_precision="highest")
+    adapter.run_cf_bioemu2_conformational_mapping(
+        preflight_dir=pf_fp8, cf_weights_root=w_fp8, out_dir=out_fp8, provenance_path=prov_path,
+        featurise_bin="bioemu2-featurise", cf_bioemu2_bin="cf-bioemu2", use_serve=False,
+    )
+    cf_cmds_fp8 = [c for c in cmds_fp8 if Path(c[0]).name == "cf-bioemu2"]
+    assert len(cf_cmds_fp8) == 1 and "--no-fp8" in cf_cmds_fp8[0] and "--exact" not in cf_cmds_fp8[0]
+
+    # 4. Chunked batch_size < samples_per_seed fails closed
+    pf_bs, w_bs, out_bs, _ = _setup_run("chunked_bs", batch_size=1, samples_per_seed=3)
+    with pytest.raises(adapter.BioEmu2MappingError, match="chunked batch_size"):
+        adapter.run_cf_bioemu2_conformational_mapping(
+            preflight_dir=pf_bs, cf_weights_root=w_bs, out_dir=out_bs, provenance_path=prov_path,
+            featurise_bin="bioemu2-featurise", cf_bioemu2_bin="cf-bioemu2", use_serve=False,
+        )
+
+    # 5. Mismatched registry checkpoint SHA or non-CF registry backend fails closed
+    pf_badsha, w_badsha, out_badsha, _ = _setup_run(
+        "bad_reg_sha",
+        registry_override={
+            "runtime_backend": "colabfold_cuda",
+            "expected_checkpoint_sha256": "0" * 64,
+            "checkpoint_relative_path": "af3am-bioemu2/bioemu2.int8.bin.zst",
+        },
+    )
+    with pytest.raises(adapter.BioEmu2MappingError, match="registry checkpoint SHA256 mismatch"):
+        adapter.run_cf_bioemu2_conformational_mapping(
+            preflight_dir=pf_badsha, cf_weights_root=w_badsha, out_dir=out_badsha, provenance_path=prov_path,
+            featurise_bin="bioemu2-featurise", cf_bioemu2_bin="cf-bioemu2", use_serve=False,
+        )
+
+    pf_ptreg, w_ptreg, out_ptreg, _ = _setup_run(
+        "pt_reg",
+        registry_override={"backend_version": "v0.1.0", "checkpoint_relative_path": "bioemu2-p-1.2b/checkpoint.ckpt"},
+    )
+    with pytest.raises(adapter.BioEmu2MappingError, match="non-colabfold_cuda registry"):
+        adapter.run_cf_bioemu2_conformational_mapping(
+            preflight_dir=pf_ptreg, cf_weights_root=w_ptreg, out_dir=out_ptreg, provenance_path=prov_path,
+            featurise_bin="bioemu2-featurise", cf_bioemu2_bin="cf-bioemu2", use_serve=False,
+        )
+
+    # 6. partial_dir containing PyTorch .rng.pt artifact fails closed
+    pf_ptr, w_ptr, out_ptr, _ = _setup_run("pt_partial")
+    bad_partial = tmp_path / "bad_partial_dir"
+    bad_partial.mkdir()
+    (bad_partial / "seed_0.rng.pt").write_bytes(b"TORCH-RNG")
+    with pytest.raises(adapter.BioEmu2MappingError, match="PyTorch partial/RNG resume artifact"):
+        adapter.run_cf_bioemu2_conformational_mapping(
+            preflight_dir=pf_ptr, cf_weights_root=w_ptr, out_dir=out_ptr, provenance_path=prov_path,
+            partial_dir=bad_partial,
+            featurise_bin="bioemu2-featurise", cf_bioemu2_bin="cf-bioemu2", use_serve=False,
+        )
+
+    # 7. Native partial_dir caches seed outputs, resumes without re-running cf-bioemu2,
+    #    preserves identical published candidate frame identities, and rejects fingerprint drift!
+    pf_res, w_res, out_res1, cmds_res1 = _setup_run("native_partial", ordered_seeds=[0, 1], samples_per_seed=2)
+    partial_cache = tmp_path / "native_partial_cache"
+    att1 = adapter.run_cf_bioemu2_conformational_mapping(
+        preflight_dir=pf_res, cf_weights_root=w_res, out_dir=out_res1, provenance_path=prov_path,
+        partial_dir=partial_cache,
+        featurise_bin="bioemu2-featurise", cf_bioemu2_bin="cf-bioemu2", use_serve=False,
+    )
+    assert len([c for c in cmds_res1 if Path(c[0]).name == "cf-bioemu2"]) == 2
+    cmds_res1.clear()
+
+    out_res2 = tmp_path / "native_partial" / "out2"
+    att2 = adapter.run_cf_bioemu2_conformational_mapping(
+        preflight_dir=pf_res, cf_weights_root=w_res, out_dir=out_res2, provenance_path=prov_path,
+        partial_dir=partial_cache,
+        featurise_bin="bioemu2-featurise", cf_bioemu2_bin="cf-bioemu2", use_serve=False,
+    )
+    assert len([c for c in cmds_res1 if Path(c[0]).name == "cf-bioemu2"]) == 0
+    req_obj = json.loads((pf_res / "request" / "cm_request_v1.json").read_text(encoding="utf-8"))
+    snaps_obj = json.loads((pf_res / "request" / "cm_complex_snapshots_v1.json").read_text(encoding="utf-8"))
+    _, ens1 = cm_bioemu2.finalize_bioemu2_ensemble(req_obj, snaps_obj, out_res1, tmp_path / "canon1", att1)
+    _, ens2 = cm_bioemu2.finalize_bioemu2_ensemble(req_obj, snaps_obj, out_res2, tmp_path / "canon2", att2)
+    assert len(ens1["candidates"]) == 4
+    assert ens1["candidates"] == ens2["candidates"]
+
+    req_res = pf_res / "request" / "cm_request_v1.json"
+    rd = json.loads(req_res.read_text(encoding="utf-8"))
+    rd["bioemu2"]["matmul_precision"] = "highest"
+    req_res.write_text(json.dumps(rd), encoding="utf-8")
+    with pytest.raises(adapter.BioEmu2MappingError, match="fingerprint mismatch"):
+        adapter.run_cf_bioemu2_conformational_mapping(
+            preflight_dir=pf_res, cf_weights_root=w_res, out_dir=tmp_path / "native_partial" / "out3",
+            provenance_path=prov_path, partial_dir=partial_cache,
+            featurise_bin="bioemu2-featurise", cf_bioemu2_bin="cf-bioemu2", use_serve=False,
+        )
+
+    # 8. CLI main() forwards --partial-dir to run_cf_bioemu2_conformational_mapping
+    captured_partial: list[Path | None] = []
+
+    def fake_run_cf(**kwargs):
+        captured_partial.append(kwargs.get("partial_dir"))
+        return {"ok": True}
+
+    monkeypatch.setattr(adapter, "run_cf_bioemu2_conformational_mapping", fake_run_cf)
+    rc = adapter.main([
+        "--preflight", str(pf_res),
+        "--cf-weights-root", str(w_res),
+        "--out", str(out_res1),
+        "--partial-dir", str(partial_cache),
+    ])
+    assert rc == 0
+    assert captured_partial == [partial_cache]
+
+    # 9. Nextflow module keeps explicit fail-closed registry guard
+    nf_src = (REPO_ROOT / "modules" / "conformational_mapping_bioemu2.nf").read_text(encoding="utf-8")
+    assert "refusing colabfold_cuda BioEmu2 execution against non-colabfold_cuda registry" in nf_src

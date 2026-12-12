@@ -525,29 +525,13 @@ class _NativeAnnotations:
                 elif label in {'MolecularDynamicsGromacs', 'MolecularDynamicsCpu'} and isinstance(self.p.get('md_config'), dict):
                     image = _md_engine_image_name(self.p['md_config'])
                 elif label in {'Protenix', 'Boltz', 'ESMFold2', 'BioEmu2', 'OpenDDE', 'RFD4Proteina'}:
-                    from services.colabfold_cuda_policy import is_colabfold_cuda_enabled_for
-                    _cf_label_model = {
-                        'Protenix': 'protenix',
-                        'Boltz': 'boltz2',
-                        'ESMFold2': 'esmfold2',
-                        'BioEmu2': 'bioemu2',
-                        'OpenDDE': 'opendde',
-                        'RFD4Proteina': 'rfd4_proteina',
-                    }[label]
-                    if is_colabfold_cuda_enabled_for(_cf_label_model, self.p) and native_name != 'OpenDDEDesignBackbone':
-                        _opendde_cp = int(self.p.get('opendde_cp_size') or 1) if label == 'OpenDDE' else 1
-                        if label == 'OpenDDE' and _opendde_cp <= 1 and isinstance(self.p.get('cm_request'), dict):
-                            _cm_od = self.p['cm_request'].get('opendde')
-                            if isinstance(_cm_od, dict) and _cm_od.get('cp_size') is not None:
-                                try:
-                                    _opendde_cp = max(_opendde_cp, int(_cm_od['cp_size']))
-                                except (TypeError, ValueError):
-                                    pass
-                        if label != 'OpenDDE' or _opendde_cp <= 1:
-                            cf_label_active = True
-                            image = 'colabfold_cuda.sif'
-                            selector = 'colabfold_cuda_container_path'
-                            weights, weight_selector = None, None
+                    from services.colabfold_cuda_policy import resolve_stage_colabfold_cuda_decision
+                    _cf_stage = resolve_stage_colabfold_cuda_decision(name, self.p, base_process=native_name)
+                    if _cf_stage is not None and _cf_stage.get('backend') == 'colabfold_cuda':
+                        cf_label_active = True
+                        image = str(_cf_stage.get('image_role') or 'colabfold_cuda.sif')
+                        selector = 'colabfold_cuda_container_path'
+                        weights, weight_selector = None, None
                 deps.append(self.asset('image', image, 'nextflow.config:process.withLabel.' + label, selector))
                 if weights and native_name not in {'RunProteinPartialFlow', 'RunPPIFlowGeneration', 'RunBoltz', 'DoradoBasecall', 'PrepCanonicalConforNetsRequest', 'RunCanonicalConforNets'}:
                     deps.append(self.asset('weights', weights, authority, weight_selector))
@@ -562,7 +546,7 @@ class _NativeAnnotations:
             if native_name == owner and (path is not None or self.p.get(selector)):
                 deps.append(self.asset('weights', path, authority, selector))
         from model_registry import native_checkpoint_dependencies
-        selected_weights, weight_blockers = native_checkpoint_dependencies(native_name, self.p)
+        selected_weights, weight_blockers = native_checkpoint_dependencies(name, self.p)
         for dependency in selected_weights:
             if cf_label_active and dependency.kind == 'image' and dependency.relative_path == 'colabfold_cuda.sif':
                 continue

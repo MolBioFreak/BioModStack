@@ -88,9 +88,11 @@ from services.conformational_mapping.bioemu2 import (  # noqa: E402
 )
 from services.conformational_mapping.bioemu2_contract import (  # noqa: E402
     BIOEMU2_BACKEND,
+    BIOEMU2_CF_MIN_NUM_STEPS,
     BIOEMU2_MODEL_ID,
     BIOEMU2_PAIRWISE_RMSD_FILENAME,
     BIOEMU2_ROLLOUT_RMSD_FILENAME,
+    BIOEMU2_UNCHECKED_PHYSICALITY_MODE,
     BIOEMU2_UPSTREAM_TAG,
     bioemu2_protein_msa_enabled,
     bioemu2_target_storage_slug,
@@ -601,14 +603,100 @@ def build_cf_bioemu2_serve_server_cmd(
     cf_bioemu2_bin: str,
     weights_model_dir: Path,
     serve_dir: Path,
+    exact: bool = False,
+    no_fp8: bool = False,
 ) -> list[str]:
     """Build single-GPU resident `cf-bioemu2 --serve=<dir>` command on :ro weights."""
-    return [
+    cmd = [
         cf_bioemu2_bin,
         "-",
         f"--weights={weights_model_dir}",
-        f"--serve={serve_dir}",
     ]
+    if exact:
+        cmd.append("--exact")
+    elif no_fp8:
+        cmd.append("--no-fp8")
+    cmd.append(f"--serve={serve_dir}")
+    return cmd
+
+
+def _assert_no_pytorch_partial_resume_artifacts(partial_root: Path) -> None:
+    """Refuse to silently discard or overwrite PyTorch partial/RNG resume artifacts."""
+    if not partial_root.exists():
+        return
+    for pattern in ("*.rng.pt", "*.npy", "*.done"):
+        found = next(partial_root.rglob(pattern), None)
+        if found is not None:
+            raise BioEmu2MappingError(
+                f"partial_dir contains PyTorch partial/RNG resume artifact ({found.name}); "
+                "route resumed BioEmu2 runs to PyTorch instead of colabfold_cuda"
+            )
+
+
+def _verify_or_write_cf_partial_fingerprint(run_partial_dir: Path, fingerprint: Mapping[str, Any]) -> None:
+    run_partial_dir.mkdir(parents=True, exist_ok=True)
+    fp_path = run_partial_dir / "run_fingerprint.json"
+    expected_bytes = canonical_json_bytes(dict(fingerprint))
+    if fp_path.is_file():
+        existing_bytes = fp_path.read_bytes()
+        if existing_bytes != expected_bytes:
+            raise BioEmu2MappingError(
+                f"partial_dir checkpoint fingerprint mismatch in {run_partial_dir}; refusing mixed resume"
+            )
+        return
+    tmp = run_partial_dir / "run_fingerprint.json.tmp"
+    tmp.write_bytes(expected_bytes)
+    os.replace(tmp, fp_path)
+
+
+def _try_restore_cf_partial_seed(
+    run_partial_dir: Path,
+    out_pdb: Path,
+    expected_count: int,
+    fingerprint: Mapping[str, Any],
+) -> bool:
+    _verify_or_write_cf_partial_fingerprint(run_partial_dir, fingerprint)
+    done_path = run_partial_dir / "cf_seed_done.json"
+    if not done_path.is_file():
+        return False
+    doc = json.loads(done_path.read_text(encoding="utf-8"))
+    files = doc.get("files")
+    if not isinstance(files, list) or len(files) != expected_count:
+        raise BioEmu2MappingError(f"corrupt partial_dir resume marker in {run_partial_dir}")
+    restored: list[tuple[Path, Path]] = []
+    for idx, entry in enumerate(files):
+        cached = run_partial_dir / str(entry["name"])
+        if not cached.is_file():
+            raise BioEmu2MappingError(f"missing cached partial frame {cached} in {run_partial_dir}")
+        obs_sha, _, _ = measure_pinned_file(cached)
+        if obs_sha != entry["sha256"]:
+            raise BioEmu2MappingError(f"partial_dir frame digest mismatch for {cached}")
+        restored.append((cached, _sample_pdb_path(out_pdb, idx)))
+    for src, dst in restored:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+    return True
+
+
+def _save_cf_partial_seed(
+    run_partial_dir: Path,
+    out_pdb: Path,
+    expected_count: int,
+    fingerprint: Mapping[str, Any],
+) -> None:
+    _verify_or_write_cf_partial_fingerprint(run_partial_dir, fingerprint)
+    entries: list[dict[str, Any]] = []
+    for idx in range(expected_count):
+        src = _sample_pdb_path(out_pdb, idx)
+        if not src.is_file():
+            return
+        dst = run_partial_dir / src.name
+        tmp = run_partial_dir / f"{src.name}.tmp"
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+        sha, nbytes, _ = measure_pinned_file(dst)
+        entries.append({"name": dst.name, "sha256": sha, "bytes": nbytes})
+    _atomic_json(run_partial_dir / "cf_seed_done.json", {"schema_version": 1, "files": entries})
 
 
 def run_cf_bioemu2_conformational_mapping(
@@ -616,6 +704,7 @@ def run_cf_bioemu2_conformational_mapping(
     preflight_dir: Path,
     cf_weights_root: Path,
     out_dir: Path,
+    partial_dir: Path | None = None,
     ccd_path: Path | None = None,
     image_receipt_path: Path | None = None,
     runtime_image_path: Path | None = None,
@@ -652,9 +741,9 @@ def run_cf_bioemu2_conformational_mapping(
 
     bioemu2_settings = normalize_cm_bioemu2_settings(request.get("bioemu2"))
     phys_mode_norm = str(bioemu2_settings.get("physicality_filter_mode") or "").strip().lower()
-    if phys_mode_norm not in {"no_filter", "none", "off", "disabled", ""}:
+    if phys_mode_norm != BIOEMU2_UNCHECKED_PHYSICALITY_MODE:
         raise BioEmu2MappingError(
-            f"cf-bioemu2 fast path requires physicality_filter_mode='no_filter'/'none', got {phys_mode_norm!r}"
+            f"cf-bioemu2 fast path requires physicality_filter_mode='no_filter', got {phys_mode_norm!r}"
         )
     is_propagation = is_bioemu2_propagation_settings(bioemu2_settings)
     propagation_cfg = bioemu2_settings["propagation"] if is_propagation else None
@@ -667,12 +756,38 @@ def run_cf_bioemu2_conformational_mapping(
             f"unsupported cf-bioemu2 sampler_preset {sampler_preset!r}; expected one of {sorted(_SAMPLER_PRESET_MAP)}"
         )
     cf_sampler = _SAMPLER_PRESET_MAP[sampler_preset]
-    num_steps = max(2, int(bioemu2_settings.get("num_steps", 200)))
+    num_steps = int(bioemu2_settings["num_steps"])
+    if num_steps < BIOEMU2_CF_MIN_NUM_STEPS:
+        raise BioEmu2MappingError(
+            f"cf-bioemu2 requires num_steps >= {BIOEMU2_CF_MIN_NUM_STEPS}, got {num_steps}; "
+            "route single-step requests to PyTorch rather than coercing steps"
+        )
+    batch_size = int(bioemu2_settings.get("batch_size", 4))
+    samples_per_seed_req = int(request["samples_per_seed"])
+    if batch_size < samples_per_seed_req:
+        raise BioEmu2MappingError(
+            f"cf-bioemu2 cannot honor chunked batch_size={batch_size} < samples_per_seed={samples_per_seed_req}; "
+            "route to PyTorch"
+        )
+    precision = str(bioemu2_settings.get("precision") or "bf16-mixed").strip().lower()
+    matmul_precision = str(bioemu2_settings.get("matmul_precision") or "high").strip().lower()
+    cf_exact = precision == "32-true"
+    cf_no_fp8 = (not cf_exact) and matmul_precision == "highest"
+    cf_precision_flags: list[str] = []
+    if cf_exact:
+        cf_precision_flags.append("--exact")
+    elif cf_no_fp8:
+        cf_precision_flags.append("--no-fp8")
+    allow_resident_server = (not cf_exact) and (not cf_no_fp8)
     sampling_mode = str(bioemu2_settings.get("mode") or "equilibrium").strip().lower()
     if sampling_mode not in ("equilibrium", "structure"):
         sampling_mode = "equilibrium"
 
-    # Verify read-only weights logically (ZERO copy)
+    resolved_partial_dir: Path | None = partial_dir.resolve() if partial_dir is not None else None
+    if resolved_partial_dir is not None:
+        _assert_no_pytorch_partial_resume_artifacts(resolved_partial_dir)
+
+    # Verify read-only weights logically (ZERO copy) against both execution receipt and runtime registry
     weights_base = cf_weights_root.resolve(strict=True)
     blob_rel = str(
         exec_receipt.get("checkpoint", {}).get("snapshot_path") or COLABFOLD_CUDA_BIOEMU2_BLOB_RELPATH
@@ -687,6 +802,24 @@ def run_cf_bioemu2_conformational_mapping(
         raise BioEmu2MappingError(
             f"colabfold_cuda BioEmu2 blob SHA256 mismatch: expected {expected_ckpt_sha}, observed {ckpt_sha}"
         )
+    reg_file = preflight / "request" / "cm_runtime_registry_v1.json"
+    if reg_file.is_file():
+        reg_doc = json.loads(reg_file.read_text(encoding="utf-8"))
+        reg_backend = str(reg_doc.get("runtime_backend") or "pytorch").strip().lower()
+        if reg_backend != "colabfold_cuda":
+            raise BioEmu2MappingError(
+                f"refusing colabfold_cuda BioEmu2 execution against non-colabfold_cuda registry ({reg_backend!r})"
+            )
+        reg_sha = reg_doc.get("expected_checkpoint_sha256") or reg_doc.get("checkpoint_sha256")
+        if reg_sha and ckpt_sha != reg_sha:
+            raise BioEmu2MappingError(
+                f"colabfold_cuda BioEmu2 registry checkpoint SHA256 mismatch: expected {reg_sha}, observed {ckpt_sha}"
+            )
+        reg_rel = str(reg_doc.get("checkpoint_relative_path") or "").strip()
+        if reg_rel and reg_rel != blob_rel:
+            raise BioEmu2MappingError(
+                f"colabfold_cuda BioEmu2 registry checkpoint path mismatch: expected {reg_rel}, observed {blob_rel}"
+            )
     weights_model_dir = blob_path.parent
 
     out_root = out_dir.resolve()
@@ -723,14 +856,14 @@ def run_cf_bioemu2_conformational_mapping(
             prop_x0_count = len(list((propagation_cfg or {}).get("x0_sources") or []))
             total_cf_runs = prop_x0_count * len(ordered_seeds)
         effective_use_serve = total_cf_runs > 1
-        if not effective_use_serve and total_cf_runs >= 1:
+        if not effective_use_serve and total_cf_runs >= 1 and allow_resident_server:
             try:
                 from cf_serve_batch import has_compatible_resident_server
 
                 effective_use_serve = has_compatible_resident_server(
                     family="bioemu2",
                     weights_bundle_id=weights_model_dir.name,
-                    no_fp8=False,
+                    no_fp8=cf_no_fp8,
                     gpu_count=1,
                 )
             except ImportError:
@@ -908,6 +1041,25 @@ def run_cf_bioemu2_conformational_mapping(
                 pairwise_cas.append(ca_arr)
 
     try:
+        def _eq_partial_fp(target_id: str, seed: int) -> dict[str, Any]:
+            return {
+                "fingerprint_version": 1,
+                "runtime_backend": "colabfold_cuda",
+                "target_id": target_id,
+                "seed": int(seed),
+                "checkpoint_sha256": ckpt_sha,
+                "mode": sampling_mode,
+                "sampling_kind": "equilibrium",
+                "sampler_preset": sampler_preset,
+                "num_steps": num_steps,
+                "batch_size": batch_size,
+                "precision": precision,
+                "matmul_precision": matmul_precision,
+                "samples_per_seed": samples_per_seed,
+                "contacts": list(bioemu2_settings.get("contacts") or []),
+                "msa_plan_sha256": canonical_sha256({"mode": msa_plan.get("mode"), "target": msa_targets.get(target_id)}),
+            }
+
         if not is_propagation:
             if effective_use_serve:
                 from cf_serve_batch import PreparedServeJob, ServeSubJob, run_pipelined_batch
@@ -918,17 +1070,25 @@ def run_cf_bioemu2_conformational_mapping(
                     cf_bioemu2_bin=cf_bioemu2_bin,
                     weights_model_dir=weights_model_dir,
                     serve_dir=serve_dir,
+                    exact=cf_exact,
+                    no_fp8=cf_no_fp8,
                 )
 
                 def _eq_feat(target: Mapping[str, Any]) -> PreparedServeJob:
                     prep = _featurise_eq_target(target)
-                    subjobs = [
-                        ServeSubJob(flags=flags, meta=(seed, run_dir, out_pdb))
-                        for seed, run_dir, out_pdb, flags in prep["seed_runs"]
-                    ]
+                    pending_subjobs: list[ServeSubJob] = []
+                    restored_seeds: list[tuple[int, Path, Path]] = []
+                    for seed, run_dir, out_pdb, flags in prep["seed_runs"]:
+                        if resolved_partial_dir is not None:
+                            sp_dir = resolved_partial_dir / prep["slug"] / f"seed_{seed}"
+                            if _try_restore_cf_partial_seed(sp_dir, out_pdb, samples_per_seed, _eq_partial_fp(prep["target_id"], seed)):
+                                restored_seeds.append((seed, run_dir, out_pdb))
+                                continue
+                        pending_subjobs.append(ServeSubJob(flags=flags, meta=(seed, run_dir, out_pdb)))
+                    prep["restored_seeds"] = restored_seeds
                     return PreparedServeJob(
                         featurised_dir=prep["work_dir"],
-                        subjobs=subjobs,
+                        subjobs=pending_subjobs,
                         cleanup_dirs=[prep["work_dir"]],
                         context=prep,
                     )
@@ -944,8 +1104,14 @@ def run_cf_bioemu2_conformational_mapping(
                         raise BioEmu2MappingError(
                             f"cf-bioemu2 --serve failed (exit {exit_code}) for {prep['target_id']}: {log_text[-1000:]}"
                         )
+                    ran_by_seed: dict[int, tuple[Path, Path]] = {}
                     for subjob, _rc, _log in prepared.subjob_results:
                         seed, run_dir, out_pdb = subjob.meta
+                        ran_by_seed[seed] = (run_dir, out_pdb)
+                        if resolved_partial_dir is not None:
+                            sp_dir = resolved_partial_dir / prep["slug"] / f"seed_{seed}"
+                            _save_cf_partial_seed(sp_dir, out_pdb, samples_per_seed, _eq_partial_fp(prep["target_id"], seed))
+                    for seed, run_dir, out_pdb, _flags in prep["seed_runs"]:
                         _record_eq_seed_outputs(prep["target_id"], seed, run_dir, out_pdb)
 
                 run_pipelined_batch(
@@ -959,18 +1125,25 @@ def run_cf_bioemu2_conformational_mapping(
                     prefetch=serve_prefetch,
                     fail_fast=True,
                     gpus=1,
-                    resident_family="bioemu2",
+                    resident_family="bioemu2" if allow_resident_server else None,
                     resident_bundle_id=weights_model_dir.name,
-                    resident_no_fp8=False,
+                    resident_no_fp8=cf_no_fp8,
+                    allow_resident=allow_resident_server,
                 )
             else:
                 for target in ordered_targets:
                     prep = _featurise_eq_target(target)
                     for seed, run_dir, out_pdb, flags in prep["seed_runs"]:
+                        sp_dir = (resolved_partial_dir / prep["slug"] / f"seed_{seed}") if resolved_partial_dir is not None else None
+                        fp = _eq_partial_fp(prep["target_id"], seed) if sp_dir is not None else None
+                        if sp_dir is not None and fp is not None and _try_restore_cf_partial_seed(sp_dir, out_pdb, samples_per_seed, fp):
+                            _record_eq_seed_outputs(prep["target_id"], seed, run_dir, out_pdb)
+                            continue
                         run_cmd = [
                             cf_bioemu2_bin,
                             str(prep["work_dir"]),
                             f"--weights={weights_model_dir}",
+                            *cf_precision_flags,
                             *flags,
                         ]
                         run_proc = subprocess.run(run_cmd, check=False, capture_output=True, text=True)
@@ -978,6 +1151,8 @@ def run_cf_bioemu2_conformational_mapping(
                             raise BioEmu2MappingError(
                                 f"cf-bioemu2 failed (exit {run_proc.returncode}) for {prep['target_id']} seed {seed}: {run_proc.stderr[-1000:]}"
                             )
+                        if sp_dir is not None and fp is not None:
+                            _save_cf_partial_seed(sp_dir, out_pdb, samples_per_seed, fp)
                         _record_eq_seed_outputs(prep["target_id"], seed, run_dir, out_pdb)
         else:
             assert propagation_cfg is not None
@@ -1254,6 +1429,32 @@ def run_cf_bioemu2_conformational_mapping(
                                 }
                             )
 
+            prop_frame_count = samples_per_seed * rollout_steps
+
+            def _prop_partial_fp(x0_ctx: Mapping[str, Any], seed: int) -> dict[str, Any]:
+                return {
+                    "fingerprint_version": 1,
+                    "runtime_backend": "colabfold_cuda",
+                    "target_id": target_id,
+                    "x0_index": int(x0_ctx["x0_index"]),
+                    "x0_sha": str(x0_ctx["x0_sha"]),
+                    "seed": int(seed),
+                    "checkpoint_sha256": ckpt_sha,
+                    "mode": sampling_mode,
+                    "sampling_kind": "propagation",
+                    "propagation_mode": propagation_mode,
+                    "lag_time_ns": lag_time_ns,
+                    "rollout_steps": rollout_steps,
+                    "sampler_preset": sampler_preset,
+                    "num_steps": num_steps,
+                    "batch_size": batch_size,
+                    "precision": precision,
+                    "matmul_precision": matmul_precision,
+                    "samples_per_seed": samples_per_seed,
+                    "contacts": list(bioemu2_settings.get("contacts") or []),
+                    "msa_plan_sha256": canonical_sha256({"mode": msa_plan.get("mode"), "target": msa_targets.get(target_id)}),
+                }
+
             if effective_use_serve:
                 from cf_serve_batch import PreparedServeJob, ServeSubJob, run_pipelined_batch
 
@@ -1263,17 +1464,22 @@ def run_cf_bioemu2_conformational_mapping(
                     cf_bioemu2_bin=cf_bioemu2_bin,
                     weights_model_dir=weights_model_dir,
                     serve_dir=serve_dir,
+                    exact=cf_exact,
+                    no_fp8=cf_no_fp8,
                 )
 
                 def _prop_feat(x0: Mapping[str, Any]) -> PreparedServeJob:
                     x0_ctx = _featurise_prop_x0(x0)
-                    subjobs = [
-                        ServeSubJob(flags=flags, meta=(seed, run_dir, out_pdb))
-                        for seed, run_dir, out_pdb, flags in x0_ctx["seed_runs"]
-                    ]
+                    pending_subjobs: list[ServeSubJob] = []
+                    for seed, run_dir, out_pdb, flags in x0_ctx["seed_runs"]:
+                        if resolved_partial_dir is not None:
+                            sp_dir = resolved_partial_dir / slug / f"x0_{x0_ctx['x0_index']}" / f"seed_{seed}"
+                            if _try_restore_cf_partial_seed(sp_dir, out_pdb, prop_frame_count, _prop_partial_fp(x0_ctx, seed)):
+                                continue
+                        pending_subjobs.append(ServeSubJob(flags=flags, meta=(seed, run_dir, out_pdb)))
                     return PreparedServeJob(
                         featurised_dir=x0_ctx["work_dir"],
-                        subjobs=subjobs,
+                        subjobs=pending_subjobs,
                         cleanup_dirs=[x0_ctx["work_dir"]],
                         context=x0_ctx,
                     )
@@ -1291,6 +1497,10 @@ def run_cf_bioemu2_conformational_mapping(
                         )
                     for subjob, _rc, _log in prepared.subjob_results:
                         seed, run_dir, out_pdb = subjob.meta
+                        if resolved_partial_dir is not None:
+                            sp_dir = resolved_partial_dir / slug / f"x0_{x0_ctx['x0_index']}" / f"seed_{seed}"
+                            _save_cf_partial_seed(sp_dir, out_pdb, prop_frame_count, _prop_partial_fp(x0_ctx, seed))
+                    for seed, run_dir, out_pdb, _flags in x0_ctx["seed_runs"]:
                         _record_prop_seed_outputs(x0_ctx, seed, run_dir, out_pdb)
 
                 run_pipelined_batch(
@@ -1304,18 +1514,25 @@ def run_cf_bioemu2_conformational_mapping(
                     prefetch=serve_prefetch,
                     fail_fast=True,
                     gpus=1,
-                    resident_family="bioemu2",
+                    resident_family="bioemu2" if allow_resident_server else None,
                     resident_bundle_id=weights_model_dir.name,
-                    resident_no_fp8=False,
+                    resident_no_fp8=cf_no_fp8,
+                    allow_resident=allow_resident_server,
                 )
             else:
                 for x0 in x0_sources:
                     x0_ctx = _featurise_prop_x0(x0)
                     for seed, run_dir, out_pdb, flags in x0_ctx["seed_runs"]:
+                        sp_dir = (resolved_partial_dir / slug / f"x0_{x0_ctx['x0_index']}" / f"seed_{seed}") if resolved_partial_dir is not None else None
+                        fp = _prop_partial_fp(x0_ctx, seed) if sp_dir is not None else None
+                        if sp_dir is not None and fp is not None and _try_restore_cf_partial_seed(sp_dir, out_pdb, prop_frame_count, fp):
+                            _record_prop_seed_outputs(x0_ctx, seed, run_dir, out_pdb)
+                            continue
                         run_cmd = [
                             cf_bioemu2_bin,
                             str(x0_ctx["work_dir"]),
                             f"--weights={weights_model_dir}",
+                            *cf_precision_flags,
                             *flags,
                         ]
                         run_proc = subprocess.run(run_cmd, check=False, capture_output=True, text=True)
@@ -1323,6 +1540,8 @@ def run_cf_bioemu2_conformational_mapping(
                             raise BioEmu2MappingError(
                                 f"cf-bioemu2 propagation failed (exit {run_proc.returncode}) for x0_{x0_ctx['x0_index']} seed {seed}: {run_proc.stderr[-1000:]}"
                             )
+                        if sp_dir is not None and fp is not None:
+                            _save_cf_partial_seed(sp_dir, out_pdb, prop_frame_count, fp)
                         _record_prop_seed_outputs(x0_ctx, seed, run_dir, out_pdb)
     finally:
         shutil.rmtree(scratch_root, ignore_errors=True)
@@ -1513,6 +1732,7 @@ def main(argv: list[str] | None = None) -> int:
             preflight_dir=args.preflight,
             cf_weights_root=args.cf_weights_root,
             out_dir=args.out,
+            partial_dir=args.partial_dir,
             ccd_path=args.ccd,
             image_receipt_path=args.image_receipt,
             runtime_image_path=args.runtime_image,
