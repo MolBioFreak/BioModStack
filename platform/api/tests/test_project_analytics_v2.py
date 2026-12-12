@@ -78,6 +78,31 @@ async def test_structural_batch_survives_disconnect_and_reopens_by_project():
     await engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_graceful_stop_requeues_interrupted_structural_work_only():
+    import io
+    import subprocess
+    import sys
+    from services.analysis_worker import AnalysisWorker, _RunningProcess
+    engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+    worker = AnalysisWorker(sf)
+    worker._stop_event.set()
+    async with sf() as s:
+        for rid, state in [('active','running'),('done','completed'),('cancel','cancelled')]:
+            s.add(AnalysisRun(id=rid, analysis_type=STRUCTURAL_SURFACE_V1, status=state,
+                subject_kind='selection',subject_id=rid,params_hash=rid,input_signature=rid,code_version='1',cache_key=rid))
+            child = subprocess.Popen([sys.executable,'-c','import time;time.sleep(10)'])
+            worker._running[rid] = _RunningProcess(child,io.BytesIO(),io.BytesIO(),'cpu_heavy')
+        await s.commit()
+    await worker._terminate_running_processes()
+    async with sf() as s:
+        assert [(await s.get(AnalysisRun,rid)).status for rid in ('active','done','cancel')] == ['queued','completed','cancelled']
+    await engine.dispose()
+
+
 class _FakeStatsClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []

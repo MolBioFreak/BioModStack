@@ -6,11 +6,12 @@ from dataclasses import dataclass
 from datetime import datetime
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 from typing import Dict, Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from database import AnalysisRun
 from services.analysis_runs import build_artifact_manifest_for_run
@@ -261,7 +262,8 @@ class AnalysisWorker:
             await session.commit()
 
     async def _terminate_running_processes(self) -> None:
-        for run_id, entry in list(self._running.items()):
+        entries = list(self._running.items())
+        for run_id, entry in entries:
             try:
                 entry.process.terminate()
             except Exception:
@@ -275,3 +277,29 @@ class AnalysisWorker:
             except Exception:
                 pass
             self._running.pop(run_id, None)
+
+        if not entries or not self._stop_event.is_set():
+            return
+        # Only restart our own interrupted structural computations. Never infer
+        # termination from an absent handle or change a concurrent terminal state.
+        async def stopped(process):
+            if not hasattr(process, 'wait'):
+                return False
+            try:
+                return await asyncio.to_thread(process.wait, timeout=3) == -signal.SIGTERM
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+
+        ended = await asyncio.gather(*(stopped(e.process) for _, e in entries))
+        interrupted = [rid for (rid, _), ok in zip(entries, ended) if ok]
+        if interrupted:
+            from services.analysis_registry import (
+                STRUCTURAL_SURFACE_V1, STRUCTURAL_CROSS_ANALYSIS_V1, COHORT_STRUCTURAL_COMPARE_ANALYSIS,
+            )
+            async with self._db_session_factory() as session:
+                await session.execute(update(AnalysisRun).where(
+                    AnalysisRun.id.in_(interrupted), AnalysisRun.status == 'running',
+                    AnalysisRun.analysis_type.in_([STRUCTURAL_SURFACE_V1, STRUCTURAL_CROSS_ANALYSIS_V1,
+                                                   COHORT_STRUCTURAL_COMPARE_ANALYSIS]),
+                ).values(status='queued', started_at=None))
+                await session.commit()
