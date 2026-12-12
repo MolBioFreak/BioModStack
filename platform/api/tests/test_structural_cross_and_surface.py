@@ -800,6 +800,18 @@ async def test_c8_surface_sasa_esp_reversal_dipole_salt_bridges_and_parquet(
             assert await worker._async_main(run_id) == 0
 
             data = (await client.get(f"/api/analytics/structural-surface/{run_id}")).json()
+            explicit = await client.post('/api/analytics/structural-surface',json={
+                'job_ids':['surf-wt'], 'design_by_job':{'surf-wt':'wt-d-medoid'}})
+            assert explicit.status_code==202
+            exact_run=explicit.json()['run_id']
+            assert await worker._async_main(exact_run)==0
+            readback=(await client.get(f'/api/analytics/structural-surface/{exact_run}')).json()
+            assert [(row['design_id'],row['design_selection_source']) for row in readback['jobs']]==[
+                ('wt-d-medoid','explicit_design')]
+            from database import StructureParticipant
+            async with factory() as verify:
+                assert await verify.get(StructureParticipant,(exact_run,'wt-d-medoid','measured','A'))
+                assert not await verify.get(StructureParticipant,(exact_run,'wt-d-high','measured','A'))
 
         assert data["status"] == "completed"
         assert data["stats_toolkit_status"] == "ready"

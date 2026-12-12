@@ -75,7 +75,7 @@ export function PoseContactsMsaTab({
     const [persistToStatsToolkit, setPersistToStatsToolkit] = useState(false);
 
     const msaListQuery = useQuery({
-        queryKey: ['project-linkable-msas', projectId],
+        queryKey: ['project-linkable-msas', projectId], enabled: Boolean(projectId),
         queryFn: ({ signal }) => listLinkableProjectMsas(projectId, signal),
     });
 
@@ -102,7 +102,7 @@ export function PoseContactsMsaTab({
         },
         refetchInterval: (q) => {
             const st = q.state.data?.status;
-            return st && ['completed', 'failed'].includes(st) ? false : 2000;
+            return st && ['completed', 'failed', 'cancelled'].includes(st) ? false : 2000;
         },
     });
 

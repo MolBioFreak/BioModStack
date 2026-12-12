@@ -24,6 +24,7 @@ export type MolColorMode = 'uniform' | 'esp' | 'shift' | 'rmsf' | 'conservation'
 
 interface StructuralSurfaceTabProps {
     jobs: readonly Job[];
+    focusDesignId?: string;
     config: ProjectAnalyticsConfig;
     cohortRunId: string | null;
     initialCrossRunId?: string | null;
@@ -90,6 +91,7 @@ function isMonomerComplementarity(item: InterfaceComplementaritySummary): boolea
 
 export function StructuralSurfaceTab({
     jobs,
+    focusDesignId,
     config,
     cohortRunId,
     initialCrossRunId = null,
@@ -252,7 +254,10 @@ export function StructuralSurfaceTab({
     const pairComparisons = useMemo(() => crossData?.pairwise_comparisons ?? [], [crossData]);
     const pocketWidths = useMemo(() => crossData?.pocket_widths ?? [], [crossData]);
     const paralogDiff = crossData?.paralog_diff ?? null;
-    const surfaceJobs = useMemo(() => surfaceData?.jobs ?? [], [surfaceData]);
+    const surfaceJobs = useMemo(() => {
+        const rows=surfaceData?.jobs ?? [];
+        return focusDesignId ? [...rows].sort((a,b)=>Number(b.design_id===focusDesignId)-Number(a.design_id===focusDesignId)) : rows;
+    }, [surfaceData,focusDesignId]);
     const chargeDiffs = useMemo(() => surfaceData?.pairwise_charge_diffs ?? [], [surfaceData]);
     const interfaceComplementarity = useMemo(() => surfaceData?.interface_complementarity ?? [], [surfaceData]);
 
@@ -415,14 +420,14 @@ export function StructuralSurfaceTab({
                     </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                    <label className="text-xs">Reference <select className="max-w-72 bg-surface-secondary" value={jobIds.includes(reference)?reference:jobIds[0]??''} onChange={e=>setReference(e.target.value)}>{jobs.map(j=><option key={j.id} value={j.id}>{j.name}</option>)}</select></label>
+                    {jobIds.length>0 && <><label className="text-xs">Reference <select className="max-w-72 bg-surface-secondary" value={jobIds.includes(reference)?reference:jobIds[0]??''} onChange={e=>setReference(e.target.value)}>{jobs.map(j=><option key={j.id} value={j.id}>{j.name}</option>)}</select></label>
                     <span className="text-xs">{jobIds.length>24?'Reference versus each':'All pairs'}</span>
                     <Button size="sm" disabled={crossStart.isPending || surfaceStart.isPending || !jobIds.length || (hasValidParalogPair && jobIds.length > MAX_CROSS_ANALYSIS_JOBS)} onClick={() => crossStart.mutate()}>
                         <Play className="h-3.5 w-3.5" /> Run Medoids, RMSF &amp; Hinge ({jobIds.length})
                     </Button>
                     <Button size="sm" variant="secondary" disabled={surfaceStart.isPending || crossStart.isPending || !jobIds.length} onClick={() => surfaceStart.mutate()}>
                         <Layers className="h-3.5 w-3.5" /> Run Surface SASA &amp; ESP ({jobIds.length})
-                    </Button>
+                    </Button></>}
                     {crossData && ensembles.length > 0 && (
                         <Button
                             size="sm"
@@ -452,9 +457,10 @@ export function StructuralSurfaceTab({
                             onClick={() => {
                                 downloadTsv(
                                     `structural_surface_${surfaceRunId?.slice(0, 8) ?? 'run'}.tsv`,
-                                    ['job_id', 'job_name', 'exposed_net_charge', 'total_net_charge', 'mean_esp_kTe', 'sasa_A2', 'dipole_D', 'salt_bridges'],
+                                    ['job_id', 'design_id', 'job_name', 'exposed_net_charge', 'total_net_charge', 'mean_esp_kTe', 'sasa_A2', 'dipole_D', 'salt_bridges'],
                                     surfaceJobs.map((s) => [
                                         s.job_id,
+                                        s.design_id,
                                         s.job_name,
                                         s.whole_domain?.exposed_net_charge ?? '',
                                         s.whole_domain?.total_net_charge ?? '',
@@ -865,8 +871,12 @@ export function StructuralSurfaceTab({
                                             {surfaceJobs.map((st) => {
                                                 const netQ = st.whole_domain.exposed_net_charge;
                                                 return (
-                                                    <tr key={st.job_id}>
-                                                        <td className="py-1.5 font-semibold text-content-primary">{st.job_name || st.job_id}</td>
+                                                    <tr key={st.design_id} data-model={st.design_id} className={st.design_id===focusDesignId?'bg-accent/10':''}>
+                                                        <td className="py-1.5 font-semibold text-content-primary">
+                                                            <a className="text-accent" href={`/subjects/${encodeURIComponent('structure:'+st.design_id)}`} title={st.design_name}>
+                                                                {st.design_id===focusDesignId?'Selected · ':''}{st.job_name || st.job_id}
+                                                            </a>
+                                                        </td>
                                                         <td className="py-1.5 text-right font-mono text-content-primary">{st.whole_domain.sasa.toFixed(0)}</td>
                                                         <td className={`py-1.5 text-right font-mono font-bold ${netQ >= 0 ? 'text-success' : 'text-error'}`}>
                                                             {netQ >= 0 ? `+${netQ.toFixed(1)}` : netQ.toFixed(1)}

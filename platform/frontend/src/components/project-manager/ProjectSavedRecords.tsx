@@ -34,7 +34,7 @@ export function ProjectSavedRecords({ project }: { project: ProjectHubResponse['
         queryKey: ['project-records', project.id],
         enabled: open,
         initialPageParam: undefined as string | undefined,
-        queryFn: ({ pageParam, signal }) => listProjectResearchRecords(project.id, pageParam, signal),
+        queryFn: ({ pageParam, signal }) => listProjectResearchRecords(project.id, pageParam, signal, {excludeSchemas: ['bms.subject-membership.v1']}),
         getNextPageParam: (page) => page.next_cursor ?? undefined,
     });
     return <div className="space-y-3">

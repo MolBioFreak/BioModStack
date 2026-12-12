@@ -27,6 +27,7 @@ from dev_issue_screenshot_upload_limit import DevIssueScreenshotUploadLimitMiddl
 from routers import atomworks_studio, molecular_construction, molecular_geometry
 from routers import binder_blind_pose, binder_continuation
 from routers import ligandmpnn_interface_context, sequence_native, protonpottsmpnn, protonpottsmpnn_prediction
+from routers import subjects
 from routers import analyses, analytics, boltz_api_jobs, protein_stats, boltzgen, conformational_mapping, designs, dev_issues, execution_targets, external_imports, files, frameworks, frustratometer, gpu, inputs, jobs, md_results, mobile_apk_updates, mobile_ui_updates, models, molecular_dynamics, molbio_end_operations, molbio_ops, molbio_restriction, msa, nucleotide_sequences, opendde, plr_results, project_job_cards, projects, queue, rcsb, ribocentre, rna_structure, smiles_converter, system, telemetry, templates, user_sequences, user_templates, viewer_resources
 from runtime_policy import (
     WorkflowAdmissionBlocked,
@@ -383,6 +384,7 @@ app.include_router(molecular_construction.router)
 app.include_router(molecular_geometry.router)
 app.include_router(analytics.router, prefix="/api/analytics", tags=["analytics"])
 app.include_router(protein_stats.router)
+app.include_router(subjects.router, prefix="/api")
 app.include_router(user_sequences.router, prefix="/api/user-sequences", tags=["user-sequences"])
 app.include_router(user_templates.router, prefix="/api/user-templates", tags=["user-templates"])
 app.include_router(projects.router)

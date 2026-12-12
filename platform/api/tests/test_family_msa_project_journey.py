@@ -115,7 +115,10 @@ async def test_continuous_project_native_retention(setup_store, native_core_stor
             captured.append(kwargs)
             return {'accepted':True, 'run_id':'scratch-unit'}
         monkeypatch.setattr(nextflow, 'launch_via_workflow_adapter', dispatch)
-        scheduler = gpu_orchestrator.GPUOrchestrator(native_core_store, lambda: [], nextflow.launch_nextflow_job)
+        # Match worker._orchestrator_launch_job: the scheduler has already claimed this job.
+        from functools import partial
+        scheduler = gpu_orchestrator.GPUOrchestrator(native_core_store, lambda: [],
+            partial(nextflow.launch_nextflow_job,allow_running_job=True))
         await scheduler._process_cycle()
         assert len(captured) == 1
         monkeypatch.setattr(nextflow, 'transient_workflow_runner_mode', lambda: True)

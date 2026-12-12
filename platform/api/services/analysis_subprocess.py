@@ -1427,6 +1427,10 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
             completed_at=completed_at,
             commit=True,
         )
+        # Publication is already durable. A rebuildable index must never change Job status.
+        if run.analysis_type in {STRUCTURAL_SURFACE_V1, STRUCTURAL_CROSS_ANALYSIS_V1, COHORT_STRUCTURAL_COMPARE_ANALYSIS}:
+            from services.subjects import index_published
+            await index_published(session,run,result_payload)
     return 0
 
 

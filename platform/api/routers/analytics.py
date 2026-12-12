@@ -1322,6 +1322,7 @@ async def get_structural_cross_analysis_aligned_cif(
 
 
 class StructuralSurfaceRequest(BaseModel):
+    design_by_job: Optional[Dict[str,str]] = None
     job_ids: List[str] = Field(..., min_length=1, max_length=500)
     anchor_chain: str = "A"
     cross_analysis_run_id: Optional[str] = None
@@ -1367,6 +1368,35 @@ class StructuralBatch(BaseModel):
     settings: dict[str, Any]
 
 
+async def _exact_surface_parts(session, settings, ids, ref, limit):
+    """Freeze exact membership. One native row per job per part, never substitute a sibling."""
+    from collections import defaultdict
+    raw=settings['exact_design_ids']
+    if not isinstance(raw,list) or not raw or not all(isinstance(d,str) and d for d in raw):
+        raise HTTPException(422,'Select exact models')
+    ordered=list(dict.fromkeys(raw))
+    owners={}
+    for i in range(0,len(ordered),500):
+        owners.update((await session.execute(select(Design.id, Design.job_id).where(Design.id.in_(ordered[i:i+500])))).all())
+    if len(owners)!=len(ordered) or set(owners.values())!=set(ids):
+        raise HTTPException(422,'Models do not match the selected source jobs')
+    groups=defaultdict(list)
+    for did in ordered:
+        groups[owners[did]].append(did)
+    pages=[]
+    for level in range(max(map(len,groups.values()))):
+        # A second model belonging to the reference job is a different reference.
+        # Keep it separate rather than attributing pairs to the first reference.
+        wave={j:ds[level] for j,ds in groups.items() if len(ds)>level and j!=ref}
+        ref_model=groups[ref][level] if level<len(groups[ref]) else groups[ref][0]
+        targets=list(wave)
+        for start in range(0,max(1,len(targets)),limit-1):
+            mapping={ref:ref_model,**{j:wave[j] for j in targets[start:start+limit-1]}}
+            pages.append(StructuralSurfaceRequest.model_validate({**settings,'job_ids':list(mapping),
+                'design_by_job':mapping,'reference_job_id':ref}))
+    return pages
+
+
 @router.post("/structural-batch", status_code=202)
 async def submit_structural_batch(request: StructuralBatch, session: AsyncSession = Depends(get_session)):
     """Commit every reference-anchored part together before acknowledging submission."""
@@ -1390,8 +1420,13 @@ async def submit_structural_batch(request: StructuralBatch, session: AsyncSessio
         raise HTTPException(422, "Choose a single part for a paralog comparison")
     width = limit - 1
     try:
-        pages = [model.model_validate({**request.settings, "reference_job_id": ref,
-                 "job_ids": [ref, *ids[i:i+width]]}) for i in range(0, max(1, len(ids)), width)]
+        if 'exact_design_ids' in request.settings:
+            if request.kind!='surface' or 'design_by_job' in request.settings:
+                raise HTTPException(422,'Use exact_design_ids for surface batches only')
+            pages=await _exact_surface_parts(session,request.settings,[ref,*ids],ref,limit)
+        else:
+            pages = [model.model_validate({**request.settings, "reference_job_id": ref,
+                     "job_ids": [ref, *ids[i:i+width]]}) for i in range(0, max(1, len(ids)), width)]
     except ValidationError as exc:
         raise HTTPException(422, str(exc)) from exc
     batch_id = uuid4().hex
@@ -1400,7 +1435,10 @@ async def submit_structural_batch(request: StructuralBatch, session: AsyncSessio
         for index, page in enumerate(pages, 1):
             actor = f"ui:{batch_id}:{index}/{len(pages)}" if len(pages) > 1 else "ui"
             run, hit, _, _ = await queue(page, session, commit=False, actor=actor)
-            parts.append({"run_id": run.id, "status": run.status, "cache_hit": hit, "job_ids": page.job_ids})
+            part = {"run_id": run.id, "status": run.status, "cache_hit": hit, "job_ids": page.job_ids}
+            if 'exact_design_ids' in request.settings:
+                part['reference_design_id'] = page.design_by_job[ref]
+            parts.append(part)
         await session.commit()
     except Exception:
         await session.rollback()
@@ -1473,8 +1511,8 @@ async def _queue_surface(request: StructuralSurfaceRequest, session: AsyncSessio
         if linked_cohort.status != "completed":
             raise HTTPException(status_code=409, detail=f"Linked cohort_run_id status is {linked_cohort.status}")
 
-    selection_signature = await compute_structural_surface_selection_signature(session, normalized)
     try:
+        selection_signature = await compute_structural_surface_selection_signature(session, normalized)
         run, cache_hit = await request_selection_analysis(
             session,
             selection_signature,

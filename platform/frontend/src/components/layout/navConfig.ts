@@ -20,6 +20,7 @@ export interface PrimaryNavItem {
 
 export const PRIMARY_NAV_ITEMS: readonly PrimaryNavItem[] = [
     { id: 'dashboard', label: 'Dashboard', path: '/', accentVar: 'var(--accent-primary)' },
+    { id: 'subjects', label: 'Proteins', path: '/subjects', accentVar: 'var(--accent-primary)', matchPrefix: true },
     { id: 'projects', label: 'Project Manager', path: '/projects', accentVar: 'var(--accent-primary)', matchPrefix: true },
     { id: 'submit', label: 'Job Launcher', path: '/submit', accentVar: 'var(--accent-primary)' },
     { id: 'designs', label: 'Data Viewer', path: '/designs', accentVar: 'var(--accent-primary)' },

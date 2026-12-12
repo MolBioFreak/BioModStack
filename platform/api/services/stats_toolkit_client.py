@@ -854,6 +854,16 @@ class StatsToolkitClient:
     def list_capabilities(self) -> dict[str, Any]:
         return self._request("GET", "/api/v1/capabilities", timeout=DEFAULT_STATS_TOOLKIT_READ_TIMEOUT_SECONDS)
 
+    def supports_condition_labels(self, tool_id: str) -> bool:
+        if tool_id not in {'inference.paired_t','inference.wilcoxon_signed_rank'}:
+            return False
+        try:
+            contract = self._request('GET', '/api/v1/tools/'+tool_id, timeout=DEFAULT_STATS_TOOLKIT_READ_TIMEOUT_SECONDS)
+        except StatsToolkitError:
+            return False
+        schema = contract.get('request_schema') or {}
+        return {'before_label','after_label'}.issubset(schema.get('properties') or {})
+
     def list_tools(self) -> dict[str, Any]:
         return self._request("GET", "/api/v1/tools", timeout=DEFAULT_STATS_TOOLKIT_READ_TIMEOUT_SECONDS)
 

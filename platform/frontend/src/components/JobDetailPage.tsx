@@ -139,6 +139,7 @@ export function JobDetailPage() {
             <div className="bg-slate-800/50 backdrop-blur-sm border border-slate-700/50 rounded-2xl p-6 mb-6">
                 <div className="flex items-center justify-between mb-4">
                     <h1 className="text-2xl font-bold text-white">{job.name}</h1>
+                    <Link className="text-sm text-accent" to={`/subjects/${encodeURIComponent('job:' + job.id)}`}>Linked proteins and structures</Link>
                     <div className="flex items-center gap-3">
                         <StatusBadge status={job.status} />
                         {!isInternalChildJob(job) && (

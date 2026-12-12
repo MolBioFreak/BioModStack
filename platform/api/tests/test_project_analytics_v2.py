@@ -108,6 +108,9 @@ class _FakeStatsClient:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._counter = 0
 
+    def supports_condition_labels(self, tool_id: str) -> bool:
+        return tool_id in {'inference.paired_t','inference.wilcoxon_signed_rank'}
+
     def resolve_workspace_id(self) -> str:
         return "ws_test_v2"
 
@@ -211,6 +214,9 @@ async def test_paired_compare_caches_to_analysis_run_and_hydrates() -> None:
             assert r1.cache_hit is False
             calls_after_first = len(client.calls)
             assert calls_after_first >= 2
+            paired = [inputs for method, inputs in client.calls if method in ('inference.paired_t','inference.wilcoxon_signed_rank')]
+            assert len(paired)==2
+            assert all((inputs['before_label'],inputs['after_label'])==('Ba','Bb') for inputs in paired)
 
             # Second identical call hits cache with zero extra Stats Toolkit calls
             r2 = await run_paired_compare(session, req, client=client)

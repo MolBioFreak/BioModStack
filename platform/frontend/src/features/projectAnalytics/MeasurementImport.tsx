@@ -15,7 +15,7 @@ export function MeasurementImport({ids,submit,busy}:{ids:readonly string[];submi
     const groups=[...new Set(rows.map(r=>r.group))].sort();
     return <details className="rounded-lg border border-border-primary p-3 text-xs">
         <summary className="cursor-pointer font-semibold">Analyze a measurement table (TSV)</summary>
-        <p className="my-2">One row per observation. Include job_id. Only selected jobs are included. Imported measurements are user supplied, not recalculated from structures.</p>
+        <p className="my-2">One row per observation. Include job_id and, when available, design_id for exact model links. Only selected jobs are included. Imported measurements are user supplied, not recalculated from structures.</p>
         <input aria-label="Measurement TSV" type="file" accept=".tsv,.txt" onChange={async e=>setText(await e.target.files?.[0]?.text()??'')}/>
         {text && <div className="my-2 grid gap-3 sm:grid-cols-2">
             {([['label','Observation label'],['group','Condition'],['pair','Pair key (optional)'],['block','Random intercept (optional)']] as const).map(([key,title])=><label key={key}>{title}

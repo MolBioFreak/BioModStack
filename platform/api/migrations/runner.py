@@ -10,6 +10,7 @@ import sqlite3
 
 from paths import get_db_path
 
+from migrations.add_named_subjects import migrate as migrate_named_subjects
 from migrations.add_orchestrator_fields import run_migration as migrate_orchestrator_fields
 from migrations.add_antibody_fields import run_migration as migrate_antibody_fields
 from migrations.add_antibody_artifact_contract import migrate as migrate_antibody_artifact_contract
@@ -201,6 +202,7 @@ MIGRATIONS: List[Migration] = [
     Migration(55, "add_jobs_assigned_gpus", migrate_add_jobs_assigned_gpus),
     Migration(56, "add_design_universal_metrics", migrate_add_design_universal_metrics),
     Migration(57, "drop_legacy_sqlite_triggers", migrate_drop_legacy_sqlite_triggers),
+    Migration(58, "add_named_subjects", migrate_named_subjects),
 ]
 
 

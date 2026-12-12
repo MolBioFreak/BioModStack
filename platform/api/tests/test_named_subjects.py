@@ -1,0 +1,262 @@
+"""Named records have identity outside a Project or prediction Job."""
+import httpx
+import pytest
+import pytest_asyncio
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+
+from database import Base, get_session
+
+
+@pytest_asyncio.fixture
+async def client(tmp_path):
+    from routers.subjects import router
+    engine = create_async_engine('sqlite+aiosqlite:///' + str(tmp_path / 'store.db'))
+    async with engine.begin() as conn:
+        await conn.run_sync(lambda sync: Base.metadata.create_all(sync, tables=[
+            Base.metadata.tables[k] for k in ('jobs', 'designs', 'analysis_runs', 'subject_revisions',
+                'subject_links', 'structure_participants', 'user_sequences','subject_sequence_snapshots')]))
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    app = FastAPI()
+    app.include_router(router, prefix='/api')
+    from experiment_database import get_experiment_session
+    from experiment_models import ExperimentBase
+    async with engine.begin() as conn:
+        await conn.run_sync(ExperimentBase.metadata.create_all)
+
+    @app.middleware('http')
+    async def auth(request, call_next):
+        request.state.authenticated_principal = {'id': request.headers.get('actor', 'alice'), 'roles': ['operator']}
+        return await call_next(request)
+
+    async def db():
+        async with sessions() as s:
+            yield s
+
+    app.dependency_overrides[get_session] = db
+    app.dependency_overrides[get_experiment_session] = db
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test/api/') as c:
+        yield c, sessions
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_name_only_replay_and_rename(client):
+    c, _ = client
+    create = {'name': 'Ba', 'kind': 'protein'}
+    first = (await c.post('subjects', json=create, headers={'Idempotency-Key': 'first'})).json()
+    again = await c.post('subjects', json=create, headers={'Idempotency-Key': 'first'})
+    assert first['id'] == again.json()['id']
+    other = (await c.post('subjects', json=create, headers={'Idempotency-Key': 'other'})).json()
+    assert first['id'] != other['id']
+    url = 'subjects/' + first['id']
+    edit = {'expected_revision': 1, 'name': 'Myo5Ba'}
+    assert (await c.post(url + '/revisions', json=edit)).json()['revision'] == 2
+    assert (await c.post(url + '/revisions', json=edit)).status_code == 409
+    assert (await c.get(url, headers={'actor': 'bob'})).status_code == 404
+    assert (await c.get(url+'?revision=1')).json()['name'] == 'Ba'
+    assert (await c.get('subjects?q=Ba')).json()['total'] == 2
+    assert (await c.get(url)).json()['aliases'] == ['Ba']
+
+
+@pytest.mark.asyncio
+async def test_exact_structure_frustration_round_trip(client):
+    from database import Job, Design, AnalysisRun
+    c, sessions = client
+    async with sessions() as s:
+        s.add(Job(id='j', name='test', model_id='protenix', mode='complex', status='completed', params={}))
+        for d in ['one', 'two']:
+            s.add(Design(id=d, name='same', job_id='j', pdb_path=d+'.cif'))
+        for jid, source in [('fr','j'), ('wrong','other')]:
+            s.add(Job(id=jid, name='stats', model_id='pytorch_frustratometer', mode='analyze',
+                      status='completed', params={'source_job_id':source,'source_design_id':'two'}))
+        s.add(AnalysisRun(id='summary', subject_kind='job', subject_id='fr', analysis_type='frustratometer_summary',
+                          status='completed', params_hash='p', input_signature='i', code_version='v', cache_key='k'))
+        await s.commit()
+    resp = await c.get('subjects/structure:two/evidence')
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data['source']['href'] == '/designs/j?design_id=two&include_children=false'
+    assert [(a['job_id'],a['summary_ids']) for a in data['frustration']] == [('fr',['summary'])]
+    assert not (await c.get('subjects/structure:one/evidence')).json()['frustration']
+    assert (await c.get('subjects/structure:none/evidence')).status_code == 404
+    assert (await c.post('subjects/resolve', json={'job_ids':['fr']})).json()['items'][0]['id'] == 'structure:two'
+    assert not (await c.post('subjects/resolve', json={'job_ids':[]})).json()['items']
+    bulk = await c.post('subjects/resolve',json={'design_ids':['two','one','missing']})
+    assert bulk.status_code==200
+    assert bulk.json()['unresolved']==['missing']
+    assert [x['frustration_job_ids'] for x in bulk.json()['items']]==[['fr'],[]]
+    # A producer lists exact outputs, not the models of its children. An analysis
+    # consumes its source without claiming it as another output.
+    producer = (await c.get('subjects/job:j/evidence')).json()['source']
+    assert producer['output_count'] == 2
+    consumer = (await c.get('subjects/job:fr/evidence')).json()['source']
+    assert consumer['output_count'] == 0
+    assert consumer['input_model']['design_id'] == 'two'
+    assert not (await c.get('subjects/job:wrong/evidence')).json()['source']['input_model']
+    assert (await c.get('subjects/sources?kind=job&q=stats')).json()['total'] == 2
+    named = (await c.post('subjects', json={'name':'Target','kind':'protein'},
+                         headers={'Idempotency-Key':'target'})).json()['id']
+    for did in ['one','two']:
+        await c.post('subjects/'+named+'/links', json={'ref':'structure:'+did, 'role':'model'})
+    related = (await c.get('subjects/'+named+'/evidence')).json()
+    assert related['frustration'] == []  # no protein-wide summary
+    assert {r['other_id']:r['model_coverage']['frustration'] for r in related['links']} == {
+        'structure:one':0, 'structure:two':1}
+    filtered = await c.get('subjects/models', params={'subject_id':named, 'coverage':'frustration'})
+    assert [r['design_id'] for r in filtered.json()['items']] == ['two']
+    assert (await c.get('subjects/models', params={'subject_id':named},headers={'actor':'bob'})).status_code == 404
+    assert (await c.get('subjects/models', params={'subject_id':''})).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_exact_links_replay_and_withdrawal(client):
+    from database import Job, Design
+    c, sessions = client
+    async with sessions() as s:
+        s.add(Job(id='j', name='test', model_id='protenix', mode='complex', status='completed', params={}))
+        s.add(Design(id='one', name='sample 1', job_id='j', pdb_path='one.cif'))
+        await s.commit()
+    obj = (await c.post('subjects', json={'name':'Ba','kind':'protein'}, headers={'Idempotency-Key':'k'})).json()
+    base = 'subjects/' + obj['id']
+    for chain in ['B', 'C', 'B']:
+        pin = {'ref':'structure:one','role':'component','scope':chain}
+        result = await c.post(base + '/links', json=pin)
+        assert result.status_code == 200
+    assert len((await c.get(base+'/evidence')).json()['links']) == 2
+    assert len((await c.get(base+'/evidence?limit=1')).json()['links'])==1
+    assert (await c.get(base+'/evidence?limit=1&offset=1')).json()['links'][0]['scope']=='C'
+    assert (await c.get('subjects/models?coverage=unlinked')).json()['total']==0
+    assert (await c.get('subjects/models?coverage=unlinked',headers={'actor':'bob'})).json()['total']==1
+    reverse = 'subjects/structure:one/evidence'
+    assert len((await c.get(reverse)).json()['links']) == 2
+    await c.post(base + '/links', json={**pin,'withdraw':True})
+    assert [x['scope'] for x in (await c.get(reverse)).json()['links']] == ['C']
+    assert not (await c.get(reverse,headers={'actor':'bob'})).json()['links']
+    assert (await c.get('subjects/models?q=sample')).json()['total'] == 1
+
+
+@pytest.mark.asyncio
+async def test_projection_keeps_partner_scope(client):
+    from database import Job, Design, AnalysisRun
+    from services.subjects import project_participants
+    c, sessions = client
+    async with sessions() as s:
+        s.add(Job(id='j', name='stats', model_id='protenix', mode='complex', status='completed', params={}))
+        for d in ['one','two']:
+            s.add(Design(id=d,name=d,job_id='j',pdb_path=d+'.cif'))
+        for chain in ['B','C']:
+            run = AnalysisRun(id=chain, subject_kind='selection', subject_id='sel', analysis_type='cohort_structural_compare_v1',
+                params_json={'partner_chain':chain},status='completed', params_hash='p', input_signature='i', code_version='v', cache_key='k')
+            s.add(run)
+            await s.flush()
+            for _ in range(2):
+                await project_participants(s,run,{'models':[{'job_id':'j','design_id':'two'},{'job_id':'wrong','design_id':'one'}]})
+        await s.commit()
+    rows = (await c.get('subjects/structure:two/evidence')).json()['analyses']
+    assert sorted((r['run_id'], r['scope']) for r in rows)==[('B','B'),('C','C')]
+    reverse = await c.get('subjects/participants/B?limit=1')
+    assert reverse.status_code==200
+    assert reverse.json()['items'][0]['design_id']=='two'
+    assert reverse.json()['items'][0]['scope']=='B'
+    assert (await c.get('subjects/participants/B?offset=1')).json()['items']==[]
+    assert not (await c.get('subjects/structure:one/evidence')).json()['analyses']
+
+
+@pytest.mark.asyncio
+async def test_project_membership_independent(client):
+    from experiment_models import ExperimentResource, ExperimentAuditEvent
+    c, sessions = client
+    async with sessions() as s:
+        for p in ['first','second']:
+            s.add(ExperimentResource(id=p,kind='workspace'))
+            s.add(ExperimentAuditEvent(id=p,workspace_id=p,resource_id=p,generation=1,
+                event_type='workspace_owner_bound',payload_json='{"principal_id":"alice"}'))
+        await s.commit()
+    res = await c.post('subjects', json={'name':'GTD','kind':'construct'}, headers={'Idempotency-Key':'n'})
+    rid = res.json()['id']
+    url = f'subjects/{rid}/membership'
+    for p in ['first', 'second']:
+        r = await c.post(url,json={'project_id':p, 'include':True})
+        assert r.status_code == 200, r.text
+    assert (await c.get('subjects?project_id=first',headers={'actor':'bob'})).status_code==404
+    assert (await c.get('subjects?project_id=first')).json()['total']==1
+    assert (await c.post(url,json={'project_id':'first','include':False})).status_code==200
+    assert (await c.get('subjects?project_id=first')).json()['total']==0
+    assert (await c.get('subjects?project_id=second')).json()['total']==1
+    assert (await c.get(f'subjects/{rid}/memberships')).json()['project_ids']==['second']
+    assert (await c.get(f'subjects/{rid}/memberships',headers={'actor':'bob'})).status_code==404
+    assert (await c.get('subjects')).json()['total']==1
+
+
+@pytest.mark.asyncio
+async def test_sequence_snapshot_is_not_retargeted(client):
+    from database import UserSequence
+    c, sessions = client
+    async with sessions() as s:
+        s.add(UserSequence(id='a', name='original', length=3, sequence='MNN'))
+        await s.commit()
+    r = await c.post('subjects',json={'kind':'protein','name':'reference'},headers={'Idempotency-Key':'t'})
+    rid = 'subjects/'+r.json()['id']
+    pick = await c.get('subjects/sources?kind=protein_sequence&q=orig')
+    assert pick.status_code==200
+    key = pick.json()['items'][0]['id']
+    res = await c.post(rid+'/links',json={'ref':key,'role':'sequence'})
+    assert res.status_code==200,res.text
+    async with sessions() as s:
+        (await s.get(UserSequence,'a')).sequence='MAA'
+        await s.commit()
+    original = await c.get('subjects/'+key+'/evidence')
+    assert original.json()['source']['sequence']=='MNN'
+    assert original.json()['links'][0]['other_id']==r.json()['id']
+    assert (await c.get('subjects/'+key+'/evidence',headers={'actor':'bob'})).status_code==404
+    assert (await c.get('subjects?q=MNN')).json()['total']==1
+    assert (await c.get('subjects?q=MAA')).json()['total']==0
+
+
+@pytest.mark.asyncio
+async def test_table_participants_not_imputed_to_siblings(client):
+    from database import Job,Design
+    from services.project_cohort_stats import TableObservation,persist_protein_stats_run, PROTEIN_COHORT_GROUP_COMPARE_V1
+    c, sessions = client
+    source = dict(design_id='two',job_id='j',row=2,metrics=['m'])
+    obs = TableObservation(label='group',group='A',metrics={'m':2},source_job_ids=['j'],source_rows=[2],source_models=[source])
+    assert obs.model_dump()['source_models']==[source]
+    async with sessions() as s:
+        s.add(Job(id='j', name='stats', model_id='protenix', mode='complex', status='completed', params={}))
+        for d in ['one','two']:
+            s.add(Design(id=d,name=d,job_id='j',pdb_path=d+'.cif'))
+        await s.commit()
+        rid=await persist_protein_stats_run(s,analysis_type=PROTEIN_COHORT_GROUP_COMPARE_V1,
+            request_payload={'observations':[obs.model_dump()]},job_ids=['j'],selection_sig='selection',
+            params_hash='p',input_sig='i',response_dict={'units':[obs.model_dump()]})
+    assert (await c.get('subjects/structure:two/evidence')).json()['analyses'][0]['run_id']==rid
+    assert not (await c.get('subjects/structure:one/evidence')).json()['analyses']
+
+
+@pytest.mark.asyncio
+async def test_explicit_surface_keeps_siblings_separate(client):
+    from database import Job, Design, AnalysisRun
+    from routers.analytics import StructuralBatch, submit_structural_batch
+    from services.structural_surface_analytics import normalize_structural_surface_params
+    from fastapi import HTTPException
+    c,sessions=client
+    async with sessions() as db:
+        db.add(Job(id='j', name='siblings', model_id='protenix', mode='complex', status='completed', params={}))
+        for name in ['a','b']:
+            db.add(Design(id=name, name=name, job_id='j',pdb_path=name+'.cif'))
+        await db.commit()
+        req=StructuralBatch(kind='surface', settings={'job_ids':['j'], 'exact_design_ids':['a','b']})
+        parts=(await submit_structural_batch(req, db))['parts']
+        assert len(parts)==2
+        assert len({p['run_id'] for p in parts})==2
+        for p,name in zip(parts,['a','b']):
+            assert p['reference_design_id'] == name
+            run=await db.get(AnalysisRun,p['run_id'])
+            assert normalize_structural_surface_params(run.params_json)['design_by_job']=={'j':name}
+        for invalid in [[],['b','missing']]:
+            with pytest.raises(HTTPException):
+                await submit_structural_batch(StructuralBatch(kind='surface',settings={'job_ids':['j'],'exact_design_ids':invalid}),db)
+    for name in ['a','b']:
+        a=(await c.get('subjects/structure:'+name+'/evidence')).json()['analyses']
+        assert len(a)==1 and a[0]['role']=='selected' and a[0]['status']=='queued'

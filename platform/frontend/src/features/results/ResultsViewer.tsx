@@ -1,3 +1,4 @@
+import { FrustrationSource } from '../subjects/StructureEvidence';
 import { Suspense } from 'react';
 import { CheckpointReview } from '../../components/CheckpointReview';
 import { nativeSequenceResultKind } from '../../components/NativeSequenceResults';
@@ -110,6 +111,7 @@ function ResultsViewerContent() {
     if (activeJob && frustratometerSurfaceAvailable && resultSurface === 'pytorch_frustratometer' && !isPopulationsView) {
         return <div className="min-h-screen bg-[var(--bg-primary)] text-[var(--text-primary)]">
             <div className="mx-auto max-w-[1800px] px-6 pt-4">{resultModelSelector}</div>
+            <div className="px-6"><FrustrationSource jobId={activeJob.id}/></div>
             <Suspense fallback={<div className="p-8 text-sm text-[var(--text-secondary)]">Loading Frustration Results...</div>}>
                 <FrustratometerResultsViewer
                     key={activeJob.id}

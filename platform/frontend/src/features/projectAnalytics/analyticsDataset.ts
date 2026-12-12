@@ -2,6 +2,7 @@ export type TableMapping = {label:string; group:string; pair:string; block:strin
 export interface Observation {
     label:string; group:string; pair_key:string|null; block:string|null;
     metrics: Record<string,number>; source_job_ids:string[]; source_rows:number[];
+    source_models?: {design_id:string;job_id:string;row:number;metrics:string[]}[];
 }
 export function prepareTable(text:string, map:TableMapping, selected:readonly string[]) {
     const [head,...lines]=text.replace(/^\uFEFF/,'').trimEnd().split(/\r?\n/);
@@ -31,7 +32,8 @@ export function prepareTable(text:string, map:TableMapping, selected:readonly st
         }
         const key=map.collapse?JSON.stringify([group,pair_key]):String(i);
         const bucket=buckets.get(key)??[];
-        bucket.push({label:field(map.label)||job,group,pair_key,block,metrics,source_job_ids:[job],source_rows:[i+2]});
+        bucket.push({label:field(map.label)||job,group,pair_key,block,metrics,source_job_ids:[job],source_rows:[i+2],
+            ...(field('design_id') ? {source_models:[{design_id:field('design_id'),job_id:job,row:i+2,metrics:Object.keys(metrics)}]} : {})});
         buckets.set(key,bucket);
     });
     const rows=Array.from(buckets.values(),bucket=>{
@@ -43,7 +45,8 @@ export function prepareTable(text:string, map:TableMapping, selected:readonly st
             const values=bucket.map(r=>r.metrics[key]).filter(Number.isFinite);
             if(values.length) metrics[key]=values.reduce((a,b)=>a+b,0)/values.length;
         }
-        return {...first,label:first.pair_key!,metrics,source_job_ids:[...new Set(bucket.flatMap(r=>r.source_job_ids))],source_rows:bucket.flatMap(r=>r.source_rows)};
+        return {...first,label:first.pair_key!,metrics,source_job_ids:[...new Set(bucket.flatMap(r=>r.source_job_ids))],source_rows:bucket.flatMap(r=>r.source_rows),
+            ...(bucket.some(r=>r.source_models) ? {source_models:bucket.flatMap(r=>r.source_models??[])} : {})};
     });
     return {rows,excluded};
 }

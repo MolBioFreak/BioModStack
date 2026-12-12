@@ -1,0 +1,45 @@
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { expect, it, vi } from 'vitest';
+import Library from '../../src/features/subjects/SubjectLibrary';
+import { api } from '../../src/lib/api/http';
+
+it('opens the exact structure and offers its prior Frustration result without submitting', async () => {
+    const get = vi.spyOn(api, 'get').mockResolvedValue({ data: {
+        source: {id:'structure:did',kind:'structure',name:'Sample 2',job_id:'parent',design_id:'did',href:'/designs/parent?design_id=did&include_children=false'},
+        frustration:[{job_id:'fr',name:'Existing analysis',status:'completed',summary_ids:['r'],href:'/designs/fr'}],
+        links:[],analyses:[{run_id:'stored',role:'participant',kind:'cohort_structural_compare_v1',status:'completed',scope:'A:B'}],
+    }});
+    const post = vi.spyOn(api, 'post');
+    const rootNode = document.createElement('div');
+    const root = createRoot(rootNode);
+    const cache = new QueryClient();
+    try {
+        await act(async()=>root.render(<QueryClientProvider client={cache}><MemoryRouter initialEntries={['/subjects/structure:did']}>
+            <Routes><Route path="/subjects/:id" element={<Library/>}/></Routes></MemoryRouter></QueryClientProvider>));
+        await vi.waitFor(()=>expect(rootNode.textContent).toContain('Sample 2'));
+        expect(rootNode.querySelector('a[href="/designs/fr"]')?.textContent).toContain('Existing analysis');
+        expect(rootNode.querySelector('a[href*="design_id=did"]')).toBeTruthy();
+        expect(rootNode.querySelector('a[href*="job%3Aparent"]')?.textContent).toContain('Job records');
+        expect(post).not.toHaveBeenCalled();
+        expect(rootNode.querySelector('a[href*="/analysis/stored"]')).toBeTruthy();
+        expect(rootNode.textContent).toContain('Analyze this exact model');
+        expect(rootNode.textContent).toContain('Used in analyses');
+        const choose=Array.from(rootNode.querySelectorAll('button')).find(b=>b.textContent==='Link a record or model');
+        await act(async()=>choose?.click());
+        expect(rootNode.textContent).toContain('Protein sequences');
+        expect(rootNode.textContent).toContain('Molecular revisions');
+        expect(rootNode.textContent).toContain('Sequencing evidence');
+    } finally { await act(async()=>root.unmount()); get.mockRestore(); post.mockRestore(); cache.clear(); }
+});
+
+import {prepareTable} from '../../src/features/projectAnalytics/analyticsDataset';
+
+it('retains exact model provenance and nonmissing metric keys when averaging',()=>{
+    const tab='job_id\tdesign_id\tgroup\tmatch\tm1\tm2\nj1\td1\tA\tx\t4\tNA\nj1\td2\tA\tx\t6\t5';
+    const {rows}=prepareTable(tab,{label:'',group:'group',pair:'match',block:'',metrics:['m1','m2'],collapse:true},['j1']);
+    expect(rows[0].metrics).toEqual({m1:5,m2:5});
+    expect(rows[0]).toMatchObject({source_models:[{design_id:'d1',job_id:'j1',row:2,metrics:['m1']},{design_id:'d2',job_id:'j1',row:3,metrics:['m1','m2']}]});
+});

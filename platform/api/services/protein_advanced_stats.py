@@ -1629,6 +1629,7 @@ async def _compute_paired_compare(
         # A. Wilcoxon signed-rank test (inference.wilcoxon_signed_rank)
         try:
             wilcox_payload: dict[str, Any] = {
+                "before_label": req.label_a, "after_label": req.label_b,
                 "before": values_a,
                 "after": values_b,
                 "alternative": "two_sided",
@@ -1657,6 +1658,7 @@ async def _compute_paired_compare(
         # B. Paired t-test (inference.paired_t)
         try:
             pt_payload = {
+                "before_label": req.label_a, "after_label": req.label_b,
                 "before": values_a,
                 "after": values_b,
                 "alpha": float(req.alpha),

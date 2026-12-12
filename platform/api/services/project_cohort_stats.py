@@ -223,6 +223,9 @@ async def persist_protein_stats_run(
         )
         session.add(run)
         await session.commit()
+        if analysis_type == PROTEIN_COHORT_GROUP_COMPARE_V1 and clean_params.get('observations'):
+            from services.subjects import index_published
+            await index_published(session, run, stored_payload)
         return run_id
     except Exception:
         try:
@@ -243,7 +246,15 @@ class CohortGroupRule(BaseModel):
     is_regex: bool = False
 
 
+class SourceModel(BaseModel):
+    design_id: str
+    job_id: str
+    row: int
+    metrics: list[str]
+
+
 class TableObservation(BaseModel):
+    source_models: list[SourceModel] = Field(default_factory=list)
     label: str
     group: str = Field(min_length=1)
     block: str | None = None
@@ -678,6 +689,9 @@ async def run_cohort_group_compare(
     cross_ids = list(dict.fromkeys(filter(None,[req.cross_run_id,*req.cross_run_ids])))
     extra_run_ids = surface_ids + cross_ids
     req_dump = req.model_dump(mode="json")
+    for observation in req_dump.get('observations', []):
+        if not observation['source_models']:
+            observation.pop('source_models')  # Preserve signatures of existing tables.
     cached_id, cached_dict, sel_sig, params_hash, input_sig = await lookup_cached_protein_stats_run(
         session,
         analysis_type=PROTEIN_COHORT_GROUP_COMPARE_V1,
@@ -1003,11 +1017,14 @@ async def run_cohort_group_compare(
                 )
                 summary_item.frac_b_gt_a = round(sum(1 for d in deltas if d > 0) / float(len(deltas)), 4)
 
+                conditions = {'before_label':g_a,'after_label':g_b}
+                keys = [str(pr['pair_key']) for pr in paired_rows if mk in pr['metrics']]
+                labels = {'pair_labels':keys} if all(k.strip() and len(k)<=200 for k in keys) else {}
                 w_ref, w_res, w_err = await _run_toolkit_safe(
                     active_client,
                     workspace_id,
                     "inference.wilcoxon_signed_rank",
-                    {"before": p_a, "after": p_b, "alternative": "two_sided", "zero_method": "wilcox", "method": "auto", "alpha": req.alpha},
+                    {**conditions, **labels, "before": p_a, "after": p_b, "alternative": "two_sided", "zero_method": "wilcox", "method": "auto", "alpha": req.alpha},
                     tools_invoked,
                 )
                 if w_res is not None:
@@ -1022,7 +1039,7 @@ async def run_cohort_group_compare(
                     active_client,
                     workspace_id,
                     "inference.paired_t",
-                    {"before": p_a, "after": p_b, "alpha": req.alpha},
+                    {**conditions, "before": p_a, "after": p_b, "alpha": req.alpha},
                     tools_invoked,
                 )
                 if pt_res is not None:

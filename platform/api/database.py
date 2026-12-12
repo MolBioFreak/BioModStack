@@ -1868,6 +1868,61 @@ class InputFile(Base):
     uploaded_at = Column(DateTime, default=datetime.utcnow)
 
 
+class StructureParticipant(Base):
+    """Disposable reverse index. Source AnalysisRun and its artifacts stay authoritative."""
+    __tablename__ = 'structure_participants'
+    run_id = Column(String(36), ForeignKey('analysis_runs.id', ondelete='CASCADE'), primary_key=True)
+    design_id = Column(String(36), ForeignKey('designs.id', ondelete='CASCADE'), primary_key=True, index=True)
+    role = Column(String(32), primary_key=True)
+    scope = Column(String(255), primary_key=True)
+
+
+class SubjectSequenceSnapshot(Base):
+    """Versioned capture of a mutable UserSequence at the time of pinning."""
+    __tablename__ = 'subject_sequence_snapshots'
+    owner = Column(String(255), primary_key=True)
+    ref = Column(String(255), primary_key=True)
+    name = Column(String(255), nullable=False)
+    sequence = Column(Text, nullable=False)
+
+
+class SubjectLink(Base):
+    """Curated assertion history, including reversals. Never the source's lifecycle."""
+    __tablename__ = 'subject_links'
+    __table_args__ = (
+        Index('ix_subject_links_out', 'owner', 'subject_id', 'latest'),
+        Index('ix_subject_links_in', 'owner', 'ref', 'latest'),
+    )
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    owner = Column(String(255), nullable=False)
+    subject_id = Column(String(128), nullable=False)
+    ref = Column(String(255), nullable=False)
+    role = Column(String(64), nullable=False)
+    scope = Column(String(255), nullable=False)
+    latest = Column(String(64), unique=True)
+    withdrawn = Column(Boolean, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class SubjectRevision(Base):
+    """Append-only, operator-owned scientific names. Native owners retain the data."""
+    __tablename__ = 'subject_revisions'
+    __table_args__ = (
+        UniqueConstraint('owner', 'creation_key'),
+        Index('ix_subject_owner', 'owner', 'id', 'revision'),
+    )
+    id = Column(String(36), primary_key=True)
+    revision = Column(Integer, primary_key=True)
+    owner = Column(String(255), nullable=False)
+    creation_key = Column(String(255))
+    kind = Column(String(24), nullable=False)
+    name = Column(String(255), nullable=False)
+    details = Column(JSON, nullable=False)
+    search_key = Column(Text, nullable=False)
+    archived = Column(Boolean, nullable=False)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
 class UserSequence(Base):
     """User-defined amino acid sequence."""
     __tablename__ = "user_sequences"

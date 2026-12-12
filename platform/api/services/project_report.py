@@ -16,6 +16,7 @@ from services.stats_toolkit_client import StatsToolkitNotFoundError
 class ReportContext:
     children: dict = field(default_factory=dict)
     reusable: dict = field(default_factory=dict)
+    label_support: dict[str, bool] = field(default_factory=dict)
     errors: list = field(default_factory=list)
 
 
@@ -39,6 +40,14 @@ def report_scope(fn):
 
 async def invoke_child(client, workspace, tool, inputs):
     context = current.get()
+    if tool in {'inference.paired_t','inference.wilcoxon_signed_rank'} and 'before_label' in inputs:
+        # Older Toolkits reject unknown input fields. Resolve once per report, never resubmit.
+        support = context.label_support if context else {}
+        probe = getattr(client,'supports_condition_labels',None)
+        if tool not in support:
+            support[tool] = bool(probe and await asyncio.to_thread(probe,tool))
+        if not support[tool] or not all(0<len(inputs.get(k,'').strip())<=255 for k in ('before_label','after_label')):
+            inputs = {k:v for k,v in inputs.items() if k not in ('before_label','after_label')}
     runner = getattr(client, "run_tool_with_parquet_overflow", None) or client.run_tool
     if context is None:
         return await asyncio.to_thread(runner, workspace, tool, inputs)

@@ -55,6 +55,36 @@ const EMPTY_CONFIG: ProjectAnalyticsConfig = {
     saved_cohorts: [],
 };
 
+// Reuse the original result tabs without fetching a project or selecting its jobs.
+export function SubjectAnalysis() {
+    const {id='',runId=''}=useParams();
+    const [params]=useSearchParams();
+    const stored=useQuery({queryKey:['subject-analysis',runId],retry:false,
+        queryFn:({signal})=>getAnalysisRunEnvelope(runId,signal),
+        refetchInterval:q=>['queued','running'].includes(q.state.data?.status??'')?3000:false});
+    const env=stored.data;
+    const back=<Link className="text-accent" to={`/subjects/${encodeURIComponent(id)}?${params}`}>Return to structure</Link>;
+    if(!env || env.run_id!==runId)return <main className="p-4">{back}<p>{stored.isPending?'Loading…':'Saved analysis unavailable.'}</p></main>;
+    const cfg={...EMPTY_CONFIG,reference_offset:Number(env.params.reference_numbering_offset??1),
+        reference_label:typeof env.params.reference_label==='string'?env.params.reference_label:null,
+        subdomains:Array.isArray(env.params.subdomains)?env.params.subdomains:[]};
+    return <main className="space-y-3 p-4">
+        {back}<h1 className="text-lg font-semibold">{env.analysis_type.replaceAll('_',' ')} · {env.status}</h1>
+        {env.error_message && <p role="alert">{env.error_message}</p>}
+        {env.status==='completed' && (env.analysis_type==='cohort_structural_compare_v1'?
+            <PoseContactsMsaTab key={runId} projectId="" jobs={[]} config={cfg} cohortRunId={runId}
+                onCohortRunIdChange={()=>{}} msaProjection={null} onMsaProjectionChange={()=>{}} onFocusResidueInMolstar={()=>{}}/>:
+            env.analysis_type==='protein_cohort_group_compare_v1'?
+            <CohortGroupStatsTab key={runId} projectId="" hubItems={[]} selectedJobIds={[]} savedAnalyticsRuns={[]}
+                hydratedResult={env.result as unknown as CohortGroupCompareResponse}/>:
+            ['structural_surface_v1','structural_cross_analysis_v1'].includes(env.analysis_type)?
+            <StructuralSurfaceTab key={runId} focusDesignId={id.startsWith('structure:')?id.slice(10):undefined} jobs={[]} config={cfg} cohortRunId={null}
+                initialCrossRunId={env.analysis_type==='structural_cross_analysis_v1'?runId:null}
+                initialSurfaceRunId={env.analysis_type==='structural_surface_v1'?runId:null}
+                msaProjection={null} focusedResidueRange={null} onFocusResidueRange={()=>{}}/>:null)}
+    </main>;
+}
+
 export default function ProjectAnalyticsPage() {
     const { projectId = '' } = useParams<{ projectId: string }>();
     return <AnalyticsWorkspace key={projectId} projectId={projectId}/>;
@@ -301,7 +331,7 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
         const surface=items[0].tool_id==='structural_surface_v1';
         const rows=await combinedStructuralRows(items.map(r=>r.id),surface,items.flatMap(r=>r.source_job_ids??[]));
         downloadTsv(`structural_${items[0].batch_id}.tsv`,surface?
-            ['job_id','job_name','exposed_net_charge','total_net_charge','mean_esp_kTe','sasa_A2','dipole_D','salt_bridges']:
+            ['job_id','design_id','job_name','exposed_net_charge','total_net_charge','mean_esp_kTe','sasa_A2','dipole_D','salt_bridges']:
             ['job_id','job_name','n_models','within_rmsd_median_A','mean_rmsf_A','peak_rmsf_A'],rows);
     },onError:error=>setHandoffNotice(String(error))});
     const completedJobs = jobs.filter(j=>j.status==='completed');

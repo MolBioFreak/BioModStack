@@ -284,7 +284,12 @@ def normalize_structural_surface_params(raw: dict[str, Any] | None) -> dict[str,
     if not math.isfinite(interface_cutoff) or interface_cutoff <= 0.0 or interface_cutoff > 20.0:
         raise ValueError("interface_distance_cutoff_angstrom must be in (0, 20]")
 
+    chosen = params.get('design_by_job')
+    if chosen is not None and (not isinstance(chosen,dict) or set(chosen) != set(ordered_job_ids)
+            or not all(isinstance(d,str) and d.strip() for d in chosen.values())):
+        raise ValueError('Exact surface selection must identify one model per source job')
     return {
+        **({'design_by_job':chosen} if chosen is not None else {}),
         "job_ids": sorted(ordered_job_ids),
         "anchor_chain": anchor_chain,
         "cross_analysis_run_id": cross_run_id,
@@ -1054,6 +1059,8 @@ async def compute_structural_surface_selection_signature(
 
     design_fps: list[dict[str, Any]] = []
     for row in design_rows:
+        if normalized_params.get('design_by_job') and normalized_params['design_by_job'][row.job_id]!=row.id:
+            continue
         pdb_path = _resolve_structure_path(row.pdb_path)
         if pdb_path.exists():
             st = pdb_path.stat()
@@ -1070,6 +1077,8 @@ async def compute_structural_surface_selection_signature(
             "conf_score": _safe_float(row.conf_score),
         })
 
+    if normalized_params.get('design_by_job') and len(design_fps)!=len(job_ids):
+        raise ValueError('An exact surface model is missing or belongs to another job')
     linked_sigs: dict[str, str | None] = {}
     for key in ("cross_analysis_run_id", "cohort_run_id"):
         rid = normalized_params.get(key)
@@ -1362,7 +1371,13 @@ async def compute_structural_surface(
         chosen: Design | None = None
         source_lbl = "top_plddt"
         med_did = medoids_from_cross.get(jid)
-        if med_did:
+        if cfg.get('design_by_job'):
+            exact = cfg['design_by_job'][jid]
+            chosen = next((d for d in job_designs if d.id==exact),None)
+            if chosen is None:
+                raise ValueError('Requested surface model is unavailable')
+            source_lbl = 'explicit_design'
+        elif med_did:
             chosen = next((d for d in job_designs if str(d.id) == med_did), None)
             if chosen is not None:
                 source_lbl = "cross_analysis_medoid"
