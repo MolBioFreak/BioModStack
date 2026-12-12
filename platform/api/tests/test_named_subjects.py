@@ -15,10 +15,12 @@ async def client(tmp_path):
     async with engine.begin() as conn:
         await conn.run_sync(lambda sync: Base.metadata.create_all(sync, tables=[
             Base.metadata.tables[k] for k in ('jobs', 'designs', 'analysis_runs', 'subject_revisions',
-                'subject_links', 'structure_participants', 'user_sequences','subject_sequence_snapshots')]))
+                'subject_links', 'structure_participants', 'structural_parts', 'user_sequences','subject_sequence_snapshots')]))
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     app = FastAPI()
     app.include_router(router, prefix='/api')
+    from routers.analytics import router as analytics
+    app.include_router(analytics, prefix='/api/analytics')
     from experiment_database import get_experiment_session
     from experiment_models import ExperimentBase
     async with engine.begin() as conn:
@@ -355,7 +357,8 @@ async def test_batch_model_ownership_never_broadens_to_all_targets(client):
     assert len(targets)==2
     for row in targets:
         assert row['output_count']==1
-        key=row['id'];idx=row['batch_index']-1
+        key=row['id']
+        idx=row['batch_index']-1
         assert (await c.get('subjects/'+key)).json()['sequence']==payload['sequence_batch_entries'][idx]['sequence']
         saved=(await c.post('subjects/adopt',json={'inputs':[key]})).json()['items'][0]['id']
         for ref in (key,saved):
@@ -366,3 +369,46 @@ async def test_batch_model_ownership_never_broadens_to_all_targets(client):
     unknown=(await c.get('subjects/structure:unknown/evidence')).json()
     assert [r['component'] for r in unknown['inputs']]==['B']
     assert (await c.get('subjects/models?coverage=unlinked')).json()['total']==1
+
+@pytest.mark.asyncio
+async def test_recover_structural_parts_from_reused_child(client, monkeypatch):
+    from database import AnalysisRun, Job, Design
+    from services import structural_cross_analysis as cross
+    monkeypatch.setattr(cross, 'MAX_JOBS_PER_SURFACE_ANALYSIS', 2)
+    c, sessions = client
+    async with sessions() as db:
+        for j in ['r','a','b']:
+            db.add(Job(id=j, name=j, model_id='protenix', mode='complex', status='completed', params={}))
+            db.add(Design(id='m'+j, job_id=j, name=j, pdb_path=j+'.cif'))
+        await db.commit()
+    payload={'kind':'surface','settings':{'job_ids':['r','a','b'],'exact_design_ids':['mr','ma','mb']}}
+    result=(await c.post('analytics/structural-batch',json=payload)).json()
+    ids=[part['run_id'] for part in result['parts']]
+    assert len(ids)==2
+    url='analytics/structural-batch/by-run/'+ids[-1]
+    restored=await c.get(url)
+    assert restored.status_code==200
+    assert [p['run_id'] for p in restored.json()['batches'][0]['parts']]==ids
+    async with sessions() as db:
+        for k,j in zip(ids,['a','b']):
+            run=await db.get(AnalysisRun,k)
+            run.status='completed'
+            run.result_inline_json={'jobs':[{'job_id':v,'design_id':'m'+v,'whole_domain':{'sasa':44}} for v in ['r',j]],
+                                    'pairwise_charge_diffs':[{'job_a_id':'r','job_b_id':j}]}
+        await db.commit()
+    again=(await c.post('analytics/structural-batch',json=payload)).json()
+    assert [p['run_id'] for p in again['parts']]==ids
+    assert again['batch_id']!=result['batch_id']
+    assert len((await c.get(url)).json()['batches'])==2
+    merged=(await c.get('analytics/structural-batch/'+result['batch_id'])).json()
+    assert merged['models']==3 and merged['pairs']==2 and merged['missing_pairs']==1
+    assert merged['missing_examples']==[['ma','mb']]
+    assert len(merged['rows'])==4 and [r['reference'] for r in merged['rows']].count(True)==2
+    assert merged['rows'][0]['data']['whole_domain']['sasa']==44
+    assert len(merged['comparisons'])==2
+    async with sessions() as db:
+        second=await db.get(AnalysisRun,ids[-1])
+        second.result_inline_json=None
+        await db.commit()
+    partial=(await c.get('analytics/structural-batch/'+result['batch_id'])).json()
+    assert partial['models']==2 and partial['missing_pairs']==2 and partial['unavailable']==[ids[-1]]

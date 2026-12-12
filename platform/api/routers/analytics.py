@@ -1439,11 +1439,29 @@ async def submit_structural_batch(request: StructuralBatch, session: AsyncSessio
             if 'exact_design_ids' in request.settings:
                 part['reference_design_id'] = page.design_by_job[ref]
             parts.append(part)
+            if len(pages) > 1:
+                from database import StructuralPart
+                selection = dict(kind=request.kind, job_ids=page.job_ids, reference_job_id=ref,
+                                 design_by_job=getattr(page, 'design_by_job', None) or {},
+                                 reference_design_id=part.get('reference_design_id'))
+                session.add(StructuralPart(batch_id=batch_id, ordinal=index, run_id=run.id, selection=selection))
         await session.commit()
     except Exception:
         await session.rollback()
         raise
-    return {"parts": parts}
+    return {"parts": parts, "batch_id": batch_id if len(parts) > 1 else None}
+
+
+@router.get('/structural-batch/by-run/{run_id}')
+async def batches_for_run(run_id: str, session: AsyncSession = Depends(get_session)):
+    from services.structural_parts import from_child
+    return await from_child(session, run_id)
+
+
+@router.get('/structural-batch/{batch_id}')
+async def combined_batch(batch_id: str, session: AsyncSession = Depends(get_session)):
+    from services.structural_parts import combined
+    return await combined(session, batch_id)
 
 
 @router.post("/structural-surface", response_model=StructuralSurfaceResponse)

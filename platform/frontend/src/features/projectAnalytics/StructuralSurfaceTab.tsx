@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
+import StructuralParts from './StructuralParts';
 import { Play, Layers, ChevronDown, ChevronRight, Download } from 'lucide-react';
 import type { Job } from '../../lib/api';
 import { Button } from '../../components/ui/Button';
@@ -419,6 +420,8 @@ export function StructuralSurfaceTab({
                         Surface ESP: {surfaceQuery.data?.status ?? (surfaceRunId?'loading':'none selected')}
                     </span>
                 </div>
+                {crossRunId && <StructuralParts runId={crossRunId} open={setCrossRunId}/>}
+                {surfaceRunId && <StructuralParts runId={surfaceRunId} open={setSurfaceRunId}/>}
                 <div className="flex flex-wrap items-center gap-2">
                     {jobIds.length>0 && <><label className="text-xs">Reference <select className="max-w-72 bg-surface-secondary" value={jobIds.includes(reference)?reference:jobIds[0]??''} onChange={e=>setReference(e.target.value)}>{jobs.map(j=><option key={j.id} value={j.id}>{j.name}</option>)}</select></label>
                     <span className="text-xs">{jobIds.length>24?'Reference versus each':'All pairs'}</span>

@@ -76,3 +76,21 @@ it('counts biological units separately from complete numeric pairs, keeping dupl
     const [header,...rows]=tab.split('\n');
     expect(prepareTable([header,...rows.reverse()].join('\n'),settings,['ja','jb'])).toMatchObject({metricPairs:{metric:1}});
 });
+
+it('recovers sibling parts and discloses missing comparisons from saved data', async()=>{
+    const {default:Parts}=await import('../../src/features/projectAnalytics/StructuralParts');
+    const get=vi.spyOn(api,'get').mockImplementation(async url=>({data:String(url).includes('/by-run/')?
+        {batches:[{batch_id:'x',parts:[{run_id:'first',status:'completed'},{run_id:'second',status:'completed'}]}]}:
+        {models:3,selected:3,pairs:2,missing_pairs:1,unavailable:[],missing_examples:[['ma','mb']],rows:[
+            {reference:true,design_id:'mr',data:{job_name:'Shared reference',whole_domain:{sasa:44}}}]}}));
+    const node=document.createElement('div');const root=createRoot(node);const cache=new QueryClient();const open=vi.fn();
+    try {
+        await act(async()=>root.render(<QueryClientProvider client={cache}><Parts runId="second" open={open}/></QueryClientProvider>));
+        await vi.waitFor(()=>expect(node.textContent).toContain('Part 1'));
+        const click=async(label:string)=>act(async()=>Array.from(node.querySelectorAll('button')).find(b=>b.textContent?.includes(label))!.click());
+        await click('Combined rows');
+        await vi.waitFor(()=>expect(node.textContent).toContain('1 missing'));
+        expect(node.textContent).toContain('ma / mb');expect(node.textContent).toContain('Shared reference');
+        await click('Part 1');expect(open).toHaveBeenCalledWith('first');
+    }finally{await act(async()=>root.unmount());cache.clear();get.mockRestore();}
+});

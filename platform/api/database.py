@@ -1877,6 +1877,15 @@ class StructureParticipant(Base):
     scope = Column(String(255), primary_key=True)
 
 
+class StructuralPart(Base):
+    """Frozen selection; a lost child must not silently reduce coverage."""
+    __tablename__ = 'structural_parts'
+    batch_id = Column(String(36), primary_key=True)
+    ordinal = Column(Integer, primary_key=True)
+    run_id = Column(String(36), nullable=False, index=True)
+    selection = Column(JSON, nullable=False)
+
+
 class SubjectSequenceSnapshot(Base):
     """Versioned capture of a mutable UserSequence at the time of pinning."""
     __tablename__ = 'subject_sequence_snapshots'
