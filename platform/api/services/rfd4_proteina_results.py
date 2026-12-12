@@ -901,6 +901,278 @@ def _project_record(job, index_id, position, raw, owned, downloads, *, copy_raw,
     return row
 
 
+def _normalize_rfd4_backend_token(value):
+    if not isinstance(value, str):
+        return None
+    low = value.strip().lower()
+    if low in {'colabfold_cuda', 'colabfold-cuda', 'cf_cuda', 'cf-cuda'}:
+        return 'colabfold_cuda'
+    if low in {'pytorch', 'reference', 'rfd4_proteina.sif'}:
+        return 'pytorch'
+    return low or None
+
+
+def _find_stage_terminal_entry(terminals, role_tokens):
+    if not isinstance(terminals, dict):
+        return None, None
+    for name, entry in terminals.items():
+        low = str(name or '').strip().lower()
+        if any(tok in low for tok in role_tokens):
+            return str(name), entry if isinstance(entry, dict) else {'status': str(entry)}
+    return None, None
+
+
+def build_rfd4_stage_role_evidence(
+    job,
+    *,
+    receipt=None,
+    native_request=None,
+    records=None,
+    observation_errors=None,
+    native_execution_status=None,
+    record_counts=None,
+):
+    """Keep generator, evaluation, and refold stage roles independent on reopen (R1.10).
+
+    Invariants:
+    - A native validator (e.g. colabfold_cuda Protenix V2 refold oracle) NEVER
+      implies native colabfold_cuda generation.
+    - An optional failed evaluation or refold stage NEVER erases the primary record.
+    """
+    params = job.params if isinstance(getattr(job, 'params', None), dict) else {}
+    provenance = job.provenance if isinstance(getattr(job, 'provenance', None), dict) else {}
+    receipt_doc = receipt if isinstance(receipt, dict) else {}
+    req_doc = native_request if isinstance(native_request, dict) else (
+        params.get('rfd4_request') if isinstance(params.get('rfd4_request'), dict) else {}
+    )
+    rec_list = list(records or ())
+    obs_errors = [str(e) for e in (observation_errors or ()) if e is not None]
+    terminals = provenance.get('stage_terminal_states') if isinstance(provenance.get('stage_terminal_states'), dict) else {}
+    stage_decisions = (
+        provenance.get('colabfold_cuda_stage_decisions')
+        if isinstance(provenance.get('colabfold_cuda_stage_decisions'), dict)
+        else params.get('colabfold_cuda_stage_decisions')
+        if isinstance(params.get('colabfold_cuda_stage_decisions'), dict)
+        else {}
+    )
+
+    raw_mode = str(req_doc.get('mode') or '').strip().lower()
+    if not raw_mode:
+        job_mode = str(getattr(job, 'mode', '') or '').strip().lower()
+        raw_mode = 'evaluate' if job_mode == 'evaluate' else 'generate'
+    primary_role = 'evaluation' if raw_mode == 'evaluate' else 'generator'
+
+    # Determine actual primary backend strictly from producer receipt (or primary stage decision
+    # when receipt was intentionally omitted on a narrow continuation page), NEVER from refold.
+    primary_backend = None
+    if receipt_doc:
+        explicit_rt = _normalize_rfd4_backend_token(receipt_doc.get('runtime_backend'))
+        primary_backend = explicit_rt or 'pytorch'
+    else:
+        gen_dec = stage_decisions.get('RunRFD4Proteina')
+        if isinstance(gen_dec, dict):
+            primary_backend = _normalize_rfd4_backend_token(gen_dec.get('backend'))
+
+    primary_record_count = int(
+        (record_counts or {}).get('total')
+        if isinstance(record_counts, dict) and (record_counts or {}).get('total') is not None
+        else len(rec_list)
+    )
+    primary_records_preserved = primary_record_count > 0
+
+    primary_status = str(
+        native_execution_status
+        or receipt_doc.get('execution_status')
+        or getattr(job, 'status', '')
+        or 'unknown'
+    ).strip().lower()
+
+    # --- Refold stage role (independent of generator & evaluation) ---
+    oracle_runtime = (
+        receipt_doc.get('oracle_runtime') if isinstance(receipt_doc.get('oracle_runtime'), dict)
+        else params.get('oracle_runtime') if isinstance(params.get('oracle_runtime'), dict)
+        else {}
+    )
+    refold_dec = stage_decisions.get('RunRFD4ProteinaRefold') if isinstance(stage_decisions.get('RunRFD4ProteinaRefold'), dict) else None
+    refold_term_name, refold_term = _find_stage_terminal_entry(terminals, ('refold', 'oracle'))
+
+    refold_families = set()
+    for fam in ('protenix', 'af3', 'af2'):
+        if isinstance(oracle_runtime.get(fam), dict) and oracle_runtime.get(fam):
+            refold_families.add(fam)
+    req_oracle_fam = str(req_doc.get('oracle_parameter_family') or params.get('oracle_parameter_family') or '').strip().lower()
+    if req_oracle_fam in {'protenix', 'af3', 'af2'}:
+        refold_families.add(req_oracle_fam)
+    if refold_dec is not None and refold_dec.get('model_key') == 'protenix':
+        refold_families.add('protenix')
+
+    refold_stored = 0
+    refold_missing = 0
+    refold_metric_hits = 0
+    for row in rec_list:
+        if not isinstance(row, dict):
+            continue
+        for rel in row.get('relations') or ():
+            if isinstance(rel, dict) and rel.get('role') in {'refold', 'refold_confidence'}:
+                if rel.get('availability') == 'stored' or rel.get('artifact_id'):
+                    refold_stored += 1
+                else:
+                    refold_missing += 1
+        metrics_map = row.get('metrics')
+        if isinstance(metrics_map, dict) and any(
+            str(k).startswith(('oracle.', 'oracle_ppi.', 'oracle_dna.', 'oracle_apo.', 'refolded_'))
+            for k in metrics_map
+        ):
+            refold_metric_hits += 1
+
+    refold_errors = [
+        err for err in obs_errors
+        if any(tok in err.lower() for tok in ('refold', 'oracle', 'protenix', 'af2', 'af3'))
+    ]
+    refold_requested = bool(
+        refold_families or refold_dec is not None or refold_term is not None
+        or refold_stored or refold_missing or refold_metric_hits or refold_errors
+    )
+    refold_backend = None
+    if refold_requested:
+        if refold_dec is not None and _normalize_rfd4_backend_token(refold_dec.get('backend')):
+            refold_backend = _normalize_rfd4_backend_token(refold_dec.get('backend'))
+        elif 'protenix' in refold_families:
+            px_img = str((oracle_runtime.get('protenix') or {}).get('PROTENIX_IMAGE') or '').lower()
+            refold_backend = 'pytorch' if ('protenix.sif' in px_img and 'colabfold_cuda' not in px_img) else 'colabfold_cuda'
+        elif refold_families:
+            refold_backend = 'pytorch'
+        else:
+            refold_backend = 'unknown'
+
+    if not refold_requested:
+        refold_status = 'not_requested'
+    elif refold_term is not None and str(refold_term.get('status') or '').strip().lower() in {'failed', 'cancelled', 'skipped', 'completed'}:
+        refold_status = str(refold_term.get('status')).strip().lower()
+    elif refold_errors and refold_stored == 0 and refold_metric_hits == 0:
+        refold_status = 'failed'
+    elif (refold_errors or refold_missing > 0) and (refold_stored > 0 or refold_metric_hits > 0):
+        refold_status = 'partial'
+    elif refold_stored > 0 or refold_metric_hits > 0:
+        refold_status = 'completed'
+    elif refold_missing > 0:
+        refold_status = 'failed'
+    else:
+        refold_status = 'not_observed'
+
+    # --- Evaluation stage role (primary when mode=='evaluate', optional otherwise) ---
+    eval_term_name, eval_term = _find_stage_terminal_entry(
+        terminals, ('evaluate', 'evaluation', 'developability', 'foldseek', 'cath', 'rosetta')
+    )
+    eval_errors = [
+        err for err in obs_errors
+        if any(tok in err.lower() for tok in ('evaluate', 'evaluation', 'developability', 'foldseek', 'cath', 'rosetta'))
+    ]
+    if primary_role == 'evaluation':
+        generator_role = {
+            'role': 'generator',
+            'optional': True,
+            'requested': False,
+            'status': 'not_requested',
+            'backend': None,
+            'errors': [],
+        }
+        evaluation_role = {
+            'role': 'evaluation',
+            'optional': False,
+            'requested': True,
+            'status': primary_status,
+            'backend': primary_backend,
+            'record_count': primary_record_count,
+            'errors': eval_errors,
+        }
+    else:
+        # Primary role is generator; optional post/inline evaluation stays isolated.
+        gen_errors = [
+            err for err in obs_errors
+            if err not in refold_errors and err not in eval_errors
+        ]
+        generator_role = {
+            'role': 'generator',
+            'optional': False,
+            'requested': True,
+            'status': primary_status,
+            'backend': primary_backend,
+            'record_count': primary_record_count,
+            'errors': gen_errors,
+        }
+        providers = req_doc.get('providers') if isinstance(req_doc.get('providers'), dict) else {}
+        inline_prof = str(((providers.get('inline_metrics') or {}).get('profile') if isinstance(providers.get('inline_metrics'), dict) else '') or '').strip().lower()
+        tags = [str(t).lower() for t in ((req_doc.get('settings') or {}).get('metrics_tags') or ()) if isinstance(req_doc.get('settings'), dict)]
+        eval_requested = bool(
+            eval_term is not None
+            or eval_errors
+            or inline_prof == 'developability_metrics'
+            or any(any(tok in t for tok in ('rosetta', 'foldseek', 'cath', 'developability')) for t in tags)
+            or bool(oracle_runtime.get('foldseek'))
+        )
+        if not eval_requested:
+            eval_status = 'not_requested'
+            eval_backend = None
+        else:
+            eval_backend = 'pytorch'
+            if eval_term is not None and str(eval_term.get('status') or '').strip().lower() in {'failed', 'cancelled', 'skipped', 'completed'}:
+                eval_status = str(eval_term.get('status')).strip().lower()
+            elif eval_errors:
+                eval_status = 'failed'
+            elif primary_records_preserved:
+                eval_status = 'completed'
+            else:
+                eval_status = 'not_observed'
+        evaluation_role = {
+            'role': 'evaluation',
+            'optional': True,
+            'requested': eval_requested,
+            'status': eval_status,
+            'backend': eval_backend,
+            'stage_id': eval_term_name,
+            'errors': eval_errors,
+        }
+
+    refold_role = {
+        'role': 'refold',
+        'optional': True,
+        'requested': refold_requested,
+        'status': refold_status,
+        'backend': refold_backend,
+        'families': sorted(refold_families),
+        'stored_observations': refold_stored,
+        'missing_observations': refold_missing,
+        'stage_id': refold_term_name or ('RunRFD4ProteinaRefold' if refold_dec is not None else None),
+        'errors': refold_errors,
+    }
+
+    optional_stage_failures = [
+        r['role']
+        for r in (evaluation_role, refold_role)
+        if r['optional'] and r['status'] == 'failed'
+    ]
+    active_backends = {
+        r['backend']
+        for r in (generator_role, evaluation_role, refold_role)
+        if r.get('requested') and r.get('backend') not in {None, 'unknown'}
+    }
+    return {
+        'schema': 'bms.rfd4_stage_roles.v1',
+        'primary_role': primary_role,
+        'primary_records_preserved': primary_records_preserved,
+        'primary_record_count': primary_record_count,
+        'native_generation_verified': (
+            primary_role == 'generator' and generator_role['backend'] == 'colabfold_cuda'
+        ),
+        'mixed_backend': len(active_backends) > 1,
+        'optional_stage_failures': optional_stage_failures,
+        'generator': generator_role,
+        'evaluation': evaluation_role,
+        'refold': refold_role,
+    }
+
+
 async def read_published_generation_page(
     job,
     session,
@@ -956,24 +1228,38 @@ async def read_published_generation_page(
         if want_receipt
         else _narrow_publication(receipt, [name, *sorted(needed)])
     )
-    return {
-        'receipt': source.receipt() if want_receipt else {},
+    receipt_doc = source.receipt() if want_receipt else {}
+    native_req = source.native_request() if want_receipt else None
+    obs_errors = source.observation_errors()
+    payload = {
+        'receipt': receipt_doc,
         'publication': publication_out,
         'model_id': model,
         'owner_model_id': job.model_id,
         'execution_status': job.status,
         'native_execution_status': source.execution_status,
         'population_completeness': source.population_completeness,
-        'observation_errors': source.observation_errors(),
+        'observation_errors': obs_errors,
         'missingness': source.missingness(),
         'records': result,
         'offset': offset,
         'limit': limit,
         'total': record_counts['total'],
         'record_counts': record_counts,
-        'native_request': source.native_request() if want_receipt else None,
+        'native_request': native_req,
         'artifacts': artifacts if want_artifacts else [],
     }
+    if model == 'rfd4_proteina':
+        payload['stage_roles'] = build_rfd4_stage_role_evidence(
+            job,
+            receipt=receipt_doc if want_receipt else None,
+            native_request=native_req,
+            records=result,
+            observation_errors=obs_errors,
+            native_execution_status=source.execution_status,
+            record_counts=record_counts,
+        )
+    return payload
 
 
 async def read_published_generation_inventory(job, session):
@@ -1010,24 +1296,38 @@ async def read_published_generation_inventory(job, session):
         for position, raw in records
     ]
     total = record_counts['total']
-    return {
-        'receipt': source.receipt(),
+    receipt_doc = source.receipt()
+    native_req = source.native_request()
+    obs_errors = source.observation_errors()
+    payload = {
+        'receipt': receipt_doc,
         'publication': _copy_publication(receipt),
         'model_id': model,
         'owner_model_id': job.model_id,
         'execution_status': job.status,
         'native_execution_status': source.execution_status,
         'population_completeness': source.population_completeness,
-        'observation_errors': source.observation_errors(),
+        'observation_errors': obs_errors,
         'missingness': source.missingness(),
         'records': result,
         'offset': 0,
         'limit': total,
         'total': total,
         'record_counts': record_counts,
-        'native_request': source.native_request(),
+        'native_request': native_req,
         'artifacts': artifacts,
     }
+    if model == 'rfd4_proteina':
+        payload['stage_roles'] = build_rfd4_stage_role_evidence(
+            job,
+            receipt=receipt_doc,
+            native_request=native_req,
+            records=result,
+            observation_errors=obs_errors,
+            native_execution_status=source.execution_status,
+            record_counts=record_counts,
+        )
+    return payload
 
 
 read_published_generation_results = read_published_generation_inventory

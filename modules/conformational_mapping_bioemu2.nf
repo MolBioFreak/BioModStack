@@ -59,7 +59,7 @@ process PrepareBioEmu2Execution {
     test -f "\$SNAPSHOTS"
 
     ${params.api_python} - "\$REQUEST_ROOT" "${cf_weights}" "${params.code_root}" "${params.msa_cache_dir ?: ''}" bioemu2_preflight <<'PY'
-import json, shutil, sys, types
+import json, shutil, sys, types, yaml
 from pathlib import Path
 
 req_root = Path(sys.argv[1]).resolve()
@@ -108,6 +108,14 @@ out_dir.mkdir(parents=True, exist_ok=True)
 shutil.copytree(req_root, out_dir / "request")
 
 bundle = build_bioemu2_runtime_bundle(request, snapshots)
+for target_entry in bundle.get("targets", []):
+    t_slug = str(target_entry.get("target_storage_slug") or target_entry.get("target_slug") or "target")
+    t_dir = out_dir / "targets" / t_slug
+    t_dir.mkdir(parents=True, exist_ok=True)
+    (t_dir / "system.yaml").write_text(
+        yaml.safe_dump(target_entry["system"], sort_keys=False),
+        encoding="utf-8",
+    )
 msa_map = None
 if bioemu2_protein_msa_enabled(request.get("feature_policy") or {}):
     payload, target_chains = prep_mod.build_bioemu2_generated_msa_payload(bundle)

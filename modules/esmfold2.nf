@@ -11,15 +11,71 @@ def boolString(value) {
     return value?.toString()?.toLowerCase() in ['true', '1', 'yes', 'y', 'on'] ? 'true' : 'false'
 }
 
+def resolveEsmfold2ModelSelection(config) {
+    def cleanStr = { v -> v == null ? '' : v.toString().trim() }
+    def resettable = [
+        'biohub/esmfold2-fast', 'biohub/esmfold2',
+        'biohub/esmfold2.1-fast', 'biohub/esmfold2.1',
+        'ef2.1-fast', 'ef2.1',
+    ] as Set
+    def valId = cleanStr(config.get('esmfold2_validation_model_id_or_path'))
+    def uiId = cleanStr(config.get('model_id_or_path'))
+    def esmfId = cleanStr(config.get('esmf_model_id_or_path'))
+    def valVar = cleanStr(config.get('esmfold2_validation_variant'))
+    def uiVar = cleanStr(config.get('model_variant'))
+    def esmfVar = cleanStr(config.get('esmf_model_variant'))
+    def uiVarPresent = config.containsKey('model_variant') && !uiVar.isEmpty()
+    def uiIdPresent = config.containsKey('model_id_or_path') && !uiId.isEmpty()
+
+    String explicitId = ''
+    if (!valId.isEmpty()) {
+        explicitId = valId
+    } else if (uiIdPresent) {
+        explicitId = uiId
+    } else if (!esmfId.isEmpty()) {
+        if (uiVarPresent && !uiIdPresent && resettable.contains(esmfId.toLowerCase())) {
+            explicitId = ''
+        } else {
+            explicitId = esmfId
+        }
+    }
+
+    if (!explicitId.isEmpty()) {
+        def lowId = explicitId.toLowerCase()
+        if (lowId in ['biohub/esmfold2.1', 'ef2.1']) {
+            return [variant: 'full', model_id: 'biohub/ESMFold2.1', is_custom: false]
+        }
+        if (lowId in ['biohub/esmfold2.1-fast', 'ef2.1-fast']) {
+            return [variant: 'fast', model_id: 'biohub/ESMFold2.1-Fast', is_custom: false]
+        }
+        return [variant: (valVar ?: uiVar ?: esmfVar ?: 'fast'), model_id: explicitId, is_custom: true]
+    }
+
+    def rawVar = (valVar ?: uiVar ?: esmfVar ?: 'fast').toLowerCase()
+    if (rawVar in ['full', 'ef2.1', 'biohub/esmfold2.1']) {
+        return [variant: 'full', model_id: 'biohub/ESMFold2.1', is_custom: false]
+    }
+    if (rawVar in ['fast', 'ef2.1-fast', 'biohub/esmfold2.1-fast']) {
+        return [variant: 'fast', model_id: 'biohub/ESMFold2.1-Fast', is_custom: false]
+    }
+    return [variant: rawVar, model_id: rawVar, is_custom: true]
+}
+
 def useColabfoldCudaForESMFold2(config) {
     def raw = config.containsKey('use_colabfold_cuda_esmfold2') && config.get('use_colabfold_cuda_esmfold2') != null
         ? config.get('use_colabfold_cuda_esmfold2')
         : config.get('use_colabfold_cuda')
     if (boolString(raw) != 'true') return false
-    def device = (config.get('esmf_device') ?: config.get('device') ?: 'cuda').toString().trim().toLowerCase()
+    def device = (config.get('device') ?: config.get('esmf_device') ?: 'cuda').toString().trim().toLowerCase()
     if (device == 'cpu') return false
-    def msaFmt = (config.get('esmf_msa_format') ?: config.get('msa_format') ?: 'auto').toString().trim().toLowerCase()
+    def msaFmt = (config.get('msa_format') ?: config.get('esmf_msa_format') ?: 'auto').toString().trim().toLowerCase()
     if (msaFmt == 'stockholm') return false
+    def remIns = config.containsKey('msa_remove_insertions') && config.get('msa_remove_insertions') != null
+        ? config.get('msa_remove_insertions')
+        : config.get('esmf_msa_remove_insertions')
+    if (remIns != null && boolString(remIns) == 'false') return false
+    def sel = resolveEsmfold2ModelSelection(config)
+    if (sel.is_custom) return false
     return true
 }
 
@@ -169,8 +225,9 @@ process ESMFold2Predict {
     def shellQuote = { value ->
         return "'" + (value == null ? '' : value.toString()).replace("'", "'\"'\"'") + "'"
     }
-    def modelVariant = params.get('esmf_model_variant') ?: params.get('model_variant') ?: 'fast'
-    def modelIdOrPath = params.get('esmf_model_id_or_path') ?: params.get('model_id_or_path') ?: ''
+    def ef2Sel = resolveEsmfold2ModelSelection(params)
+    def modelVariant = ef2Sel.variant
+    def modelIdOrPath = ef2Sel.model_id
     def localFilesOnly = boolString(params.get('esmf_local_files_only') != null ? params.get('esmf_local_files_only') : params.get('local_files_only'), true)
     def numLoops = params.get('esmf_num_loops') ?: params.get('num_loops') ?: 1
     def numSamplingSteps = params.get('esmf_num_sampling_steps') ?: params.get('sampling_steps') ?: 5
@@ -230,8 +287,9 @@ process ESMFold2FromPdb {
     tuple val(producer_meta), val('esmfold2'), path('esmfold2_results/*.{cif,pdb}'), path('esmfold2_results/*.metrics.json'), emit: typed_results
 
     script:
-    def modelVariant = params.get('esmf_model_variant') ?: params.get('model_variant') ?: 'fast'
-    def modelIdOrPath = params.get('esmf_model_id_or_path') ?: params.get('model_id_or_path') ?: ''
+    def ef2Sel = resolveEsmfold2ModelSelection(params)
+    def modelVariant = ef2Sel.variant
+    def modelIdOrPath = ef2Sel.model_id
     def localFilesOnly = boolString(params.get('esmf_local_files_only') == null ? true : params.get('esmf_local_files_only'))
     def numLoops = params.get('esmf_num_loops') ?: params.get('num_loops') ?: 1
     def numSamplingSteps = params.get('esmf_num_sampling_steps') ?: params.get('sampling_steps') ?: 5
@@ -366,8 +424,9 @@ process ESMFold2PredictBatch {
     path 'batch_results/*/esmfold2_results/summary.tsv', emit: summary
 
     script:
-    def modelVariant = params.get('esmf_model_variant') ?: params.get('model_variant') ?: 'fast'
-    def modelIdOrPath = params.get('esmf_model_id_or_path') ?: params.get('model_id_or_path') ?: ''
+    def ef2Sel = resolveEsmfold2ModelSelection(params)
+    def modelVariant = ef2Sel.variant
+    def modelIdOrPath = ef2Sel.model_id
     def localFilesOnly = boolString(params.get('esmf_local_files_only') != null ? params.get('esmf_local_files_only') : (params.get('local_files_only') != null ? params.get('local_files_only') : true))
     def numLoops = params.get('esmf_num_loops') ?: params.get('num_loops') ?: 1
     def numSamplingSteps = params.get('esmf_num_sampling_steps') ?: params.get('sampling_steps') ?: 5

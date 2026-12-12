@@ -15,9 +15,10 @@ ledger, optional pairwise/rollout CA-RMSD payloads, and colabfold_cuda runtime a
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -25,6 +26,7 @@ from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import sys
+import time
 import types
 from typing import Any
 
@@ -90,12 +92,16 @@ from services.conformational_mapping.bioemu2_contract import (  # noqa: E402
     BIOEMU2_BACKEND,
     BIOEMU2_CF_MIN_NUM_STEPS,
     BIOEMU2_MODEL_ID,
+    BIOEMU2_NONFINITE_REASON,
     BIOEMU2_PAIRWISE_RMSD_FILENAME,
+    BIOEMU2_PHYSICALITY_CHECKER_REQUIRED_PACKAGES,
     BIOEMU2_ROLLOUT_RMSD_FILENAME,
     BIOEMU2_UNCHECKED_PHYSICALITY_MODE,
     BIOEMU2_UPSTREAM_TAG,
+    BioEmu2ContractError,
     bioemu2_protein_msa_enabled,
     bioemu2_target_storage_slug,
+    build_bioemu2_trajectory_frame_boundary,
     is_bioemu2_propagation_settings,
     normalize_cm_bioemu2_settings,
 )
@@ -598,6 +604,284 @@ def _sample_pdb_path(out_pdb: Path, flat_idx: int) -> Path:
     return out_pdb.with_name(f"{out_pdb.stem}_sample-{flat_idx}{out_pdb.suffix}")
 
 
+def probe_bioemu2_physicality_checker() -> tuple[bool, list[str]]:
+    """Check whether upstream BioEmu2 physicality checker dependencies are packaged here."""
+    missing: list[str] = []
+    for pkg in BIOEMU2_PHYSICALITY_CHECKER_REQUIRED_PACKAGES:
+        try:
+            spec = importlib.util.find_spec(pkg)
+        except (ImportError, ValueError):
+            spec = None
+        if spec is None:
+            missing.append(pkg)
+    return (len(missing) == 0), missing
+
+
+def _parse_pdb_all_atom_coords(pdb_path: Path) -> tuple[bool, np.ndarray | None, np.ndarray | None]:
+    """Parse all-atom coordinates (N, 3) in Angstrom plus finite flag and CA coordinates (M, 3)."""
+    all_coords: list[list[float]] = []
+    ca_coords: list[list[float]] = []
+    any_atom = False
+    is_finite = True
+    for line in pdb_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        rec = line[:6].strip()
+        if rec not in ("ATOM", "HETATM"):
+            continue
+        any_atom = True
+        try:
+            x = float(line[30:38])
+            y = float(line[38:46])
+            z = float(line[46:54])
+        except ValueError:
+            is_finite = False
+            all_coords.append([float("nan"), float("nan"), float("nan")])
+            continue
+        all_coords.append([x, y, z])
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            is_finite = False
+        elif rec == "ATOM" and line[12:16].strip() == "CA":
+            ca_coords.append([x, y, z])
+    if not any_atom:
+        return False, None, None
+    all_arr = np.asarray(all_coords, dtype=np.float32)
+    ca_arr = (np.asarray(ca_coords, dtype=np.float64) if (is_finite and ca_coords) else None)
+    return is_finite, all_arr, ca_arr
+
+
+def _parse_cif_all_atom_coords(cif_path: Path) -> tuple[bool, np.ndarray | None, np.ndarray | None]:
+    """Parse finite mask, all-atom coords (Angstrom), and CA coords for an mmCIF frame (first model)."""
+    lines = cif_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    idx = 0
+    n = len(lines)
+    while idx < n:
+        if lines[idx].strip() == "loop_":
+            idx += 1
+            cols: list[str] = []
+            while idx < n and lines[idx].strip().startswith("_"):
+                cols.append(lines[idx].strip())
+                idx += 1
+            if any(c.startswith("_atom_site.") for c in cols):
+                col_map = {c: pos for pos, c in enumerate(cols)}
+                group_i = col_map.get("_atom_site.group_PDB")
+                atom_i = col_map.get("_atom_site.label_atom_id", col_map.get("_atom_site.auth_atom_id"))
+                x_i = col_map.get("_atom_site.Cartn_x")
+                y_i = col_map.get("_atom_site.Cartn_y")
+                z_i = col_map.get("_atom_site.Cartn_z")
+                model_i = col_map.get("_atom_site.pdbx_PDB_model_num")
+                if x_i is None or y_i is None or z_i is None:
+                    return False, None, None
+                first_model: str | None = None
+                all_coords: list[list[float]] = []
+                ca_coords: list[list[float]] = []
+                is_finite = True
+                while idx < n:
+                    s = lines[idx].strip()
+                    if not s or s.startswith("#") or s.startswith("_") or s == "loop_" or s.startswith("data_"):
+                        break
+                    row = _tokenize_cif_row(s)
+                    if len(row) >= len(cols):
+                        if model_i is not None:
+                            if first_model is None:
+                                first_model = row[model_i]
+                            elif row[model_i] != first_model:
+                                idx += 1
+                                continue
+                        try:
+                            x, y, z = float(row[x_i]), float(row[y_i]), float(row[z_i])
+                        except ValueError:
+                            is_finite = False
+                            all_coords.append([float("nan"), float("nan"), float("nan")])
+                            idx += 1
+                            continue
+                        all_coords.append([x, y, z])
+                        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                            is_finite = False
+                        elif atom_i is not None and (group_i is None or row[group_i] == "ATOM") and row[atom_i] == "CA":
+                            ca_coords.append([x, y, z])
+                    idx += 1
+                if not all_coords:
+                    return False, None, None
+                all_arr = np.asarray(all_coords, dtype=np.float32)
+                ca_arr = (np.asarray(ca_coords, dtype=np.float64) if (is_finite and ca_coords) else None)
+                return is_finite, all_arr, ca_arr
+        idx += 1
+    return False, None, None
+
+
+def _parse_frame_coords(frame_path: Path) -> tuple[bool, np.ndarray | None, np.ndarray | None]:
+    """Parse finite mask, all-atom coords (Angstrom), and CA coords for a PDB or mmCIF frame."""
+    if frame_path.suffix.lower() in {".cif", ".mmcif"}:
+        return _parse_cif_all_atom_coords(frame_path)
+    return _parse_pdb_all_atom_coords(frame_path)
+
+
+def _extract_cf_physicality_records(phys_report: Any, expected_frames: int) -> list[dict[str, Any]]:
+    if isinstance(phys_report, list):
+        records = list(phys_report)
+    else:
+        passed_seq = list(phys_report.passed)
+        reasons_seq = list(phys_report.reasons)
+        checked_flag = bool(getattr(phys_report, "checked", True))
+        mode_val = str(getattr(phys_report, "mode", ""))
+        if len(passed_seq) != len(reasons_seq):
+            raise BioEmu2MappingError("physicality report passed/reasons length mismatch")
+        records = []
+        for frame_idx, (passed, reason) in enumerate(zip(passed_seq, reasons_seq)):
+            if not checked_flag or mode_val == BIOEMU2_UNCHECKED_PHYSICALITY_MODE:
+                status = "not_checked"
+            else:
+                status = "passed" if bool(passed) else "rejected"
+            records.append({"frame": frame_idx, "status": status, "reason": reason})
+    if len(records) != expected_frames:
+        raise BioEmu2MappingError(
+            f"physicality checker returned {len(records)} records != expected {expected_frames}"
+        )
+    return records
+
+
+def _build_mdtraj_for_physicality(
+    frame_paths: Sequence[Path],
+    finite_mask: Sequence[bool],
+    all_coords_list: Sequence[np.ndarray | None],
+    system_yaml_path: Path | None,
+) -> tuple[Any, Any | None]:
+    """Construct an exact logical mdtraj.Trajectory (nm) + optional BioEmu2 system for check_physicality."""
+    import mdtraj
+
+    first_finite_idx = next((i for i, ok in enumerate(finite_mask) if ok), None)
+    system = None
+    if system_yaml_path is not None and system_yaml_path.is_file():
+        from bioemu2 import load_system_and_contacts
+
+        system, _contacts = load_system_and_contacts(system_yaml_path)
+
+    if first_finite_idx is not None:
+        ref_frame = mdtraj.load(str(frame_paths[first_finite_idx]))
+        topology = system.topology if (system is not None and getattr(system, "topology", None) is not None and system.topology.n_atoms == ref_frame.n_atoms) else ref_frame.topology
+        n_atoms = topology.n_atoms
+    elif system is not None and getattr(system, "topology", None) is not None:
+        topology = system.topology
+        n_atoms = topology.n_atoms
+    else:
+        ref_frame = mdtraj.load(str(frame_paths[0]))
+        topology = ref_frame.topology
+        n_atoms = topology.n_atoms
+
+    xyz_nm = np.full((len(frame_paths), n_atoms, 3), np.nan, dtype=np.float32)
+    for idx, fpath in enumerate(frame_paths):
+        if finite_mask[idx]:
+            loaded = mdtraj.load(str(fpath))
+            if loaded.n_atoms != n_atoms:
+                raise BioEmu2MappingError(
+                    f"frame {idx} atom count {loaded.n_atoms} != topology atom count {n_atoms}"
+                )
+            xyz_nm[idx] = np.asarray(loaded.xyz[0], dtype=np.float32)
+        else:
+            raw_ang = all_coords_list[idx]
+            if raw_ang is not None and raw_ang.shape == (n_atoms, 3):
+                xyz_nm[idx] = raw_ang / np.float32(10.0)
+    return mdtraj.Trajectory(xyz=xyz_nm, topology=topology), system
+
+
+def evaluate_cf_bioemu2_trajectory_physicality(
+    *,
+    frame_paths: Sequence[Path],
+    expected_frames: int,
+    phys_mode: str,
+    run_dir: Path,
+    system_yaml_path: Path | None = None,
+    check_physicality_fn: Any | None = None,
+) -> tuple[dict[str, Any], list[np.ndarray | None], float]:
+    """Separate BioEmu2 native sampling from trajectory-boundary physicality checking.
+
+    Validates every expected logical frame index 0..expected_frames-1 before any finite-only
+    conversion, runs check_physicality(traj, phys_mode, system=system) when phys_mode != 'no_filter',
+    preserves original -> finite storage -> retained row index mapping, and fails closed on missing
+    frames, missing checker packages, or checker exceptions.
+    """
+    if len(frame_paths) != expected_frames:
+        raise BioEmu2MappingError(
+            f"cf-bioemu2 logical frame path count {len(frame_paths)} != expected {expected_frames}"
+        )
+    finite_mask: list[bool] = []
+    all_coords_list: list[np.ndarray | None] = []
+    ca_list: list[np.ndarray | None] = []
+    for idx, fpath in enumerate(frame_paths):
+        if not fpath.is_file():
+            raise BioEmu2MappingError(f"cf-bioemu2 did not write expected frame {idx}: {fpath}")
+        is_fin, all_arr, ca_arr = _parse_frame_coords(fpath)
+        finite_mask.append(is_fin)
+        all_coords_list.append(all_arr)
+        ca_list.append(ca_arr)
+
+    mode_norm = str(phys_mode or "").strip().lower()
+    check_elapsed_s = 0.0
+    if mode_norm == BIOEMU2_UNCHECKED_PHYSICALITY_MODE:
+        raw_records = [{"frame": i, "status": "not_checked", "reason": None} for i in range(expected_frames)]
+    else:
+        if check_physicality_fn is None:
+            checker_ok, missing_pkgs = probe_bioemu2_physicality_checker()
+            if not checker_ok:
+                raise BioEmu2MappingError(
+                    f"cf-bioemu2 physicality_filter_mode={mode_norm!r} requires upstream checker packages "
+                    f"missing from this image: {', '.join(missing_pkgs)}"
+                )
+            from bioemu2 import check_physicality as _upstream_check_physicality
+            from bioemu2.physicality import PhysicalityFilterMode
+
+            traj, system = _build_mdtraj_for_physicality(
+                frame_paths, finite_mask, all_coords_list, system_yaml_path
+            )
+            t0 = time.perf_counter()
+            try:
+                phys_report = _upstream_check_physicality(traj, PhysicalityFilterMode(mode_norm), system=system)
+            except BioEmu2MappingError:
+                raise
+            except Exception as exc:
+                raise BioEmu2MappingError(f"BioEmu2 physicality checker failed: {exc}") from exc
+            check_elapsed_s = time.perf_counter() - t0
+        else:
+            # Provide logical frame trajectory payload in exact original frame order + nm coords
+            logical_xyz_nm = [
+                (arr / np.float32(10.0) if arr is not None else None) for arr in all_coords_list
+            ]
+            logical_traj = types.SimpleNamespace(
+                n_frames=expected_frames,
+                frame_paths=list(frame_paths),
+                finite_mask=list(finite_mask),
+                xyz_nm=logical_xyz_nm,
+                units="nm",
+                system_yaml_path=system_yaml_path,
+            )
+            t0 = time.perf_counter()
+            try:
+                phys_report = check_physicality_fn(logical_traj, mode_norm, system=system_yaml_path)
+            except BioEmu2MappingError:
+                raise
+            except Exception as exc:
+                raise BioEmu2MappingError(f"BioEmu2 physicality checker failed: {exc}") from exc
+            check_elapsed_s = time.perf_counter() - t0
+        raw_records = _extract_cf_physicality_records(phys_report, expected_frames)
+
+    try:
+        boundary = build_bioemu2_trajectory_frame_boundary(
+            expected_frames=expected_frames,
+            finite_mask=finite_mask,
+            raw_physicality_records=raw_records,
+            physicality_filter_mode=mode_norm,
+        )
+    except BioEmu2ContractError as exc:
+        raise BioEmu2MappingError(str(exc)) from exc
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    # Persist physicality.json whenever checked OR whenever a nonfinite frame requires explicit rejection record.
+    if mode_norm != BIOEMU2_UNCHECKED_PHYSICALITY_MODE or boundary["nonfinite_frame_indices"]:
+        _atomic_json(run_dir / "physicality.json", boundary["physicality_records"])
+    if boundary["nonfinite_frame_indices"]:
+        _atomic_json(run_dir / "xtc_frame_map.json", boundary["xtc_frame_map"])
+    return boundary, ca_list, check_elapsed_s
+
+
 def build_cf_bioemu2_serve_server_cmd(
     *,
     cf_bioemu2_bin: str,
@@ -717,6 +1001,7 @@ def run_cf_bioemu2_conformational_mapping(
     serve_job_timeout: float = 3600.0,
     serve_prefetch: int = 1,
     steering_table_path: Path | None = None,
+    check_physicality_fn: Any | None = None,
 ) -> dict[str, Any]:
     """Execute direct two-stage bioemu2-featurise + cf-bioemu2 on :ro weights and emit CM artifacts."""
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -741,10 +1026,13 @@ def run_cf_bioemu2_conformational_mapping(
 
     bioemu2_settings = normalize_cm_bioemu2_settings(request.get("bioemu2"))
     phys_mode_norm = str(bioemu2_settings.get("physicality_filter_mode") or "").strip().lower()
-    if phys_mode_norm != BIOEMU2_UNCHECKED_PHYSICALITY_MODE:
-        raise BioEmu2MappingError(
-            f"cf-bioemu2 fast path requires physicality_filter_mode='no_filter', got {phys_mode_norm!r}"
-        )
+    if phys_mode_norm != BIOEMU2_UNCHECKED_PHYSICALITY_MODE and check_physicality_fn is None:
+        checker_ok, missing_pkgs = probe_bioemu2_physicality_checker()
+        if not checker_ok:
+            raise BioEmu2MappingError(
+                f"cf-bioemu2 physicality_filter_mode={phys_mode_norm!r} requires upstream checker packages "
+                f"missing from this image: {', '.join(missing_pkgs)}"
+            )
     is_propagation = is_bioemu2_propagation_settings(bioemu2_settings)
     propagation_cfg = bioemu2_settings["propagation"] if is_propagation else None
     propagation_mode = str(propagation_cfg["propagation_mode"]) if propagation_cfg is not None else None
@@ -904,6 +1192,8 @@ def run_cf_bioemu2_conformational_mapping(
     pairwise_cas: list[np.ndarray] = []
     rollout_entries: list[dict[str, Any]] = []
     executed_commands: list[str] = list(command_argv or [Path(__file__).name])
+    sampling_seconds = 0.0
+    physicality_check_seconds = 0.0
 
     def _featurise_eq_target(target: Mapping[str, Any]) -> dict[str, Any]:
         target_id = str(target["target_id"])
@@ -969,15 +1259,25 @@ def run_cf_bioemu2_conformational_mapping(
         }
 
     def _record_eq_seed_outputs(target_id: str, seed: int, run_dir: Path, out_pdb: Path) -> None:
+        nonlocal physicality_check_seconds
         run_dir_rel = run_dir.relative_to(out_root).as_posix()
         chain_output_map, entity_type_by_asym = _build_snapshot_output_context(
             snap_by_target[target_id], bioemu2_settings=bioemu2_settings
         )
         block_slug = bioemu2_target_storage_slug(target_id)
+        frame_paths = [_sample_pdb_path(out_pdb, i) for i in range(samples_per_seed)]
+        sys_yaml = preflight / "targets" / block_slug / "system.yaml"
+        boundary, ca_list, check_elapsed = evaluate_cf_bioemu2_trajectory_physicality(
+            frame_paths=frame_paths,
+            expected_frames=samples_per_seed,
+            phys_mode=phys_mode_norm,
+            run_dir=run_dir,
+            system_yaml_path=sys_yaml if sys_yaml.is_file() else None,
+            check_physicality_fn=check_physicality_fn,
+        )
+        physicality_check_seconds += check_elapsed
         for sample_idx in range(samples_per_seed):
-            sample_path = _sample_pdb_path(out_pdb, sample_idx)
-            if not sample_path.is_file():
-                raise BioEmu2MappingError(f"cf-bioemu2 did not write expected frame {sample_path}")
+            sample_path = frame_paths[sample_idx]
             coords = {
                 "backend": BIOEMU2_BACKEND,
                 "target_id": target_id,
@@ -985,7 +1285,9 @@ def run_cf_bioemu2_conformational_mapping(
                 "sample_index": sample_idx,
             }
             cid = bioemu2_candidate_id(coords)
-            is_finite, ca_arr = _parse_pdb_coords_and_ca(sample_path)
+            phys_meta = boundary["candidate_physicality_by_frame"][sample_idx]
+            is_finite = boundary["finite_mask"][sample_idx]
+            ca_arr = ca_list[sample_idx]
             if not is_finite:
                 ledger_rows.append(
                     {
@@ -993,12 +1295,7 @@ def run_cf_bioemu2_conformational_mapping(
                         "coordinates": coords,
                         "run_dir": run_dir_rel,
                         "frame_index": sample_idx,
-                        "physicality": {
-                            "status": "rejected",
-                            "reason": "nonfinite_coordinates",
-                            "mode": "no_filter",
-                            "checked": True,
-                        },
+                        "physicality": phys_meta,
                         "nonfinite_omitted": True,
                         "artifacts": [],
                     }
@@ -1019,12 +1316,7 @@ def run_cf_bioemu2_conformational_mapping(
                     "coordinates": coords,
                     "run_dir": run_dir_rel,
                     "frame_index": sample_idx,
-                    "physicality": {
-                        "status": "not_checked",
-                        "reason": None,
-                        "mode": "no_filter",
-                        "checked": False,
-                    },
+                    "physicality": phys_meta,
                     "nonfinite_omitted": False,
                     "artifacts": [
                         {
@@ -1114,6 +1406,7 @@ def run_cf_bioemu2_conformational_mapping(
                     for seed, run_dir, out_pdb, _flags in prep["seed_runs"]:
                         _record_eq_seed_outputs(prep["target_id"], seed, run_dir, out_pdb)
 
+                t_samp0 = time.perf_counter()
                 run_pipelined_batch(
                     server_cmd,
                     ordered_targets,
@@ -1130,6 +1423,7 @@ def run_cf_bioemu2_conformational_mapping(
                     resident_no_fp8=cf_no_fp8,
                     allow_resident=allow_resident_server,
                 )
+                sampling_seconds += max(0.0, (time.perf_counter() - t_samp0) - physicality_check_seconds)
             else:
                 for target in ordered_targets:
                     prep = _featurise_eq_target(target)
@@ -1146,7 +1440,9 @@ def run_cf_bioemu2_conformational_mapping(
                             *cf_precision_flags,
                             *flags,
                         ]
+                        t_samp0 = time.perf_counter()
                         run_proc = subprocess.run(run_cmd, check=False, capture_output=True, text=True)
+                        sampling_seconds += time.perf_counter() - t_samp0
                         if run_proc.returncode != 0:
                             raise BioEmu2MappingError(
                                 f"cf-bioemu2 failed (exit {run_proc.returncode}) for {prep['target_id']} seed {seed}: {run_proc.stderr[-1000:]}"
@@ -1245,18 +1541,29 @@ def run_cf_bioemu2_conformational_mapping(
             )
 
             def _record_prop_seed_outputs(x0_ctx: dict[str, Any], seed: int, run_dir: Path, out_pdb: Path) -> None:
+                nonlocal physicality_check_seconds
                 x0_index = x0_ctx["x0_index"]
                 x0_sha = x0_ctx["x0_sha"]
                 x0_cid = x0_ctx["x0_cid"]
                 x0_path = x0_ctx["x0_path"]
                 x0_ca = x0_ctx["x0_ca"]
-                run_dir_rel = run_dir.relative_to(out_root).as_posix()
+                sys_yaml = preflight / "targets" / slug / "system.yaml"
+                sys_yaml_arg = sys_yaml if sys_yaml.is_file() else None
 
-                for sample_idx in range(samples_per_seed):
-                    if propagation_mode == "endpoints":
-                        sample_path = _sample_pdb_path(out_pdb, sample_idx)
-                        if not sample_path.is_file():
-                            raise BioEmu2MappingError(f"cf-bioemu2 propagation missing {sample_path}")
+                if propagation_mode == "endpoints":
+                    run_dir_rel = run_dir.relative_to(out_root).as_posix()
+                    frame_paths = [_sample_pdb_path(out_pdb, i) for i in range(samples_per_seed)]
+                    boundary, ca_list, check_elapsed = evaluate_cf_bioemu2_trajectory_physicality(
+                        frame_paths=frame_paths,
+                        expected_frames=samples_per_seed,
+                        phys_mode=phys_mode_norm,
+                        run_dir=run_dir,
+                        system_yaml_path=sys_yaml_arg,
+                        check_physicality_fn=check_physicality_fn,
+                    )
+                    physicality_check_seconds += check_elapsed
+                    for sample_idx in range(samples_per_seed):
+                        sample_path = frame_paths[sample_idx]
                         coords = {
                             "backend": BIOEMU2_BACKEND,
                             "target_id": target_id,
@@ -1272,7 +1579,9 @@ def run_cf_bioemu2_conformational_mapping(
                             "time_ns": lag_time_ns,
                         }
                         cid = bioemu2_candidate_id(coords)
-                        is_finite, ca_arr = _parse_pdb_coords_and_ca(sample_path)
+                        phys_meta = boundary["candidate_physicality_by_frame"][sample_idx]
+                        is_finite = boundary["finite_mask"][sample_idx]
+                        ca_arr = ca_list[sample_idx]
                         if not is_finite:
                             ledger_rows.append(
                                 {
@@ -1280,7 +1589,7 @@ def run_cf_bioemu2_conformational_mapping(
                                     "coordinates": coords,
                                     "run_dir": run_dir_rel,
                                     "frame_index": sample_idx,
-                                    "physicality": {"status": "rejected", "reason": "nonfinite_coordinates", "mode": "no_filter", "checked": True},
+                                    "physicality": phys_meta,
                                     "nonfinite_omitted": True,
                                     "artifacts": [],
                                 }
@@ -1300,7 +1609,7 @@ def run_cf_bioemu2_conformational_mapping(
                                 "coordinates": coords,
                                 "run_dir": run_dir_rel,
                                 "frame_index": sample_idx,
-                                "physicality": {"status": "not_checked", "reason": None, "mode": "no_filter", "checked": False},
+                                "physicality": phys_meta,
                                 "nonfinite_omitted": False,
                                 "artifacts": [
                                     {
@@ -1315,119 +1624,136 @@ def run_cf_bioemu2_conformational_mapping(
                         if ca_arr is not None:
                             pairwise_ids.append(cid)
                             pairwise_cas.append(ca_arr)
-                    else:
-                        traj_cids: list[str] = []
-                        traj_steps: list[int] = []
-                        traj_times: list[float] = []
-                        traj_rmsds: list[float] = []
-                        traj_complete = True
-                        for step_idx in range(rollout_steps + 1):
-                            time_ns = round(float(step_idx) * lag_time_ns, 6)
-                            coords = {
-                                "backend": BIOEMU2_BACKEND,
-                                "target_id": target_id,
-                                "ordered_seed": seed,
-                                "sample_index": sample_idx,
-                                "sampling_kind": "propagation",
-                                "propagation_mode": "rollout",
-                                "x0_index": x0_index,
-                                "x0_source_sha256": x0_sha,
-                                "x0_candidate_id": x0_cid,
-                                "lag_time_ns": lag_time_ns,
-                                "step_index": step_idx,
-                                "time_ns": time_ns,
-                            }
-                            cid = bioemu2_candidate_id(coords)
-                            if step_idx == 0:
-                                if x0_path.suffix.lower() in {".cif", ".mmcif"}:
-                                    step_path = run_dir / f"sample_{sample_idx:04d}_step_0000.cif"
-                                    shutil.copyfile(x0_path, step_path)
-                                else:
-                                    step_path = _write_canonical_mmcif_from_cf_pdb(
-                                        x0_path,
-                                        run_dir / f"sample_{sample_idx:04d}_step_0000.cif",
-                                        chain_output_map=prop_chain_output_map,
-                                        entity_type_by_asym=prop_entity_type_by_asym,
-                                        block_name=f"{slug}_x{x0_index}_s{seed}_i{sample_idx}_t0",
-                                    )
-                                is_finite = True
-                                ca_arr = x0_ca
-                                sha, nbytes, _ = measure_pinned_file(step_path)
-                            else:
-                                flat_idx = sample_idx * rollout_steps + (step_idx - 1)
-                                raw_step_path = _sample_pdb_path(out_pdb, flat_idx)
-                                if not raw_step_path.is_file():
-                                    raise BioEmu2MappingError(f"cf-bioemu2 rollout missing {raw_step_path}")
-                                is_finite, ca_arr = _parse_pdb_coords_and_ca(raw_step_path)
-                                if is_finite:
-                                    step_path = _write_canonical_mmcif_from_cf_pdb(
-                                        raw_step_path,
-                                        raw_step_path.with_suffix(".cif"),
-                                        chain_output_map=prop_chain_output_map,
-                                        entity_type_by_asym=prop_entity_type_by_asym,
-                                        block_name=f"{slug}_x{x0_index}_s{seed}_i{sample_idx}_t{step_idx}",
-                                    )
-                                    sha, nbytes, _ = measure_pinned_file(step_path)
-                            if not is_finite:
-                                traj_complete = False
-                                ledger_rows.append(
-                                    {
-                                        "candidate_id": cid,
-                                        "coordinates": coords,
-                                        "run_dir": run_dir_rel,
-                                        "frame_index": step_idx,
-                                        "physicality": {"status": "rejected", "reason": "nonfinite_coordinates", "mode": "no_filter", "checked": True},
-                                        "nonfinite_omitted": True,
-                                        "artifacts": [],
-                                    }
-                                )
-                                continue
+                    return
+
+                for sample_idx in range(samples_per_seed):
+                    sample_run_dir = run_dir / f"rollout_{sample_idx}"
+                    sample_run_dir.mkdir(parents=True, exist_ok=True)
+                    sample_run_dir_rel = sample_run_dir.relative_to(out_root).as_posix()
+                    rollout_frame_paths = [
+                        x0_path,
+                        *[
+                            _sample_pdb_path(out_pdb, sample_idx * rollout_steps + (step_idx - 1))
+                            for step_idx in range(1, rollout_steps + 1)
+                        ],
+                    ]
+                    boundary, ca_list, check_elapsed = evaluate_cf_bioemu2_trajectory_physicality(
+                        frame_paths=rollout_frame_paths,
+                        expected_frames=rollout_steps + 1,
+                        phys_mode=phys_mode_norm,
+                        run_dir=sample_run_dir,
+                        system_yaml_path=sys_yaml_arg,
+                        check_physicality_fn=check_physicality_fn,
+                    )
+                    physicality_check_seconds += check_elapsed
+
+                    traj_cids: list[str] = []
+                    traj_steps: list[int] = []
+                    traj_times: list[float] = []
+                    traj_rmsds: list[float] = []
+                    traj_complete = True
+                    for step_idx in range(rollout_steps + 1):
+                        time_ns = round(float(step_idx) * lag_time_ns, 6)
+                        coords = {
+                            "backend": BIOEMU2_BACKEND,
+                            "target_id": target_id,
+                            "ordered_seed": seed,
+                            "sample_index": sample_idx,
+                            "sampling_kind": "propagation",
+                            "propagation_mode": "rollout",
+                            "x0_index": x0_index,
+                            "x0_source_sha256": x0_sha,
+                            "x0_candidate_id": x0_cid,
+                            "lag_time_ns": lag_time_ns,
+                            "step_index": step_idx,
+                            "time_ns": time_ns,
+                        }
+                        cid = bioemu2_candidate_id(coords)
+                        phys_meta = boundary["candidate_physicality_by_frame"][step_idx]
+                        is_finite = boundary["finite_mask"][step_idx]
+                        ca_arr = x0_ca if step_idx == 0 else ca_list[step_idx]
+                        if not is_finite:
+                            traj_complete = False
                             ledger_rows.append(
                                 {
                                     "candidate_id": cid,
                                     "coordinates": coords,
-                                    "run_dir": run_dir_rel,
+                                    "run_dir": sample_run_dir_rel,
                                     "frame_index": step_idx,
-                                    "physicality": {"status": "not_checked", "reason": None, "mode": "no_filter", "checked": False},
-                                    "nonfinite_omitted": False,
-                                    "artifacts": [
-                                        {
-                                            "semantic_role": "authoritative_cif",
-                                            "relative_path": step_path.relative_to(out_root).as_posix(),
-                                            "sha256": sha,
-                                            "bytes": nbytes,
-                                        }
-                                    ],
+                                    "physicality": phys_meta,
+                                    "nonfinite_omitted": True,
+                                    "artifacts": [],
                                 }
                             )
-                            traj_cids.append(cid)
-                            traj_steps.append(step_idx)
-                            traj_times.append(time_ns)
-                            if step_idx == 0:
-                                traj_rmsds.append(0.0)
-                            elif x0_ca is not None and ca_arr is not None and x0_ca.shape == ca_arr.shape:
-                                traj_rmsds.append(round(float(kabsch_rmsd_angstrom(x0_ca, ca_arr)), 6))
+                            continue
+                        if step_idx == 0:
+                            if x0_path.suffix.lower() in {".cif", ".mmcif"}:
+                                step_path = sample_run_dir / f"sample_{sample_idx:04d}_step_0000.cif"
+                                shutil.copyfile(x0_path, step_path)
                             else:
-                                traj_complete = False
-                            if ca_arr is not None:
-                                pairwise_ids.append(cid)
-                                pairwise_cas.append(ca_arr)
-                        if traj_complete and len(traj_cids) == rollout_steps + 1 and x0_ca is not None:
-                            rollout_entries.append(
-                                {
-                                    "rollout_id": f"{slug}:x0={x0_index}:seed={seed}:sample={sample_idx}",
-                                    "target_id": target_id,
-                                    "x0_index": x0_index,
-                                    "x0_source_sha256": x0_sha,
-                                    "x0_candidate_id": x0_cid,
-                                    "ordered_seed": seed,
-                                    "sample_index": sample_idx,
-                                    "candidate_ids": traj_cids,
-                                    "step_indices": traj_steps,
-                                    "time_ns": traj_times,
-                                    "rmsd_to_x0_angstrom": traj_rmsds,
-                                }
+                                step_path = _write_canonical_mmcif_from_cf_pdb(
+                                    x0_path,
+                                    sample_run_dir / f"sample_{sample_idx:04d}_step_0000.cif",
+                                    chain_output_map=prop_chain_output_map,
+                                    entity_type_by_asym=prop_entity_type_by_asym,
+                                    block_name=f"{slug}_x{x0_index}_s{seed}_i{sample_idx}_t0",
+                                )
+                        else:
+                            raw_step_path = rollout_frame_paths[step_idx]
+                            step_path = _write_canonical_mmcif_from_cf_pdb(
+                                raw_step_path,
+                                sample_run_dir / f"sample_{sample_idx:04d}_step_{step_idx:04d}.cif",
+                                chain_output_map=prop_chain_output_map,
+                                entity_type_by_asym=prop_entity_type_by_asym,
+                                block_name=f"{slug}_x{x0_index}_s{seed}_i{sample_idx}_t{step_idx}",
                             )
+                        sha, nbytes, _ = measure_pinned_file(step_path)
+                        ledger_rows.append(
+                            {
+                                "candidate_id": cid,
+                                "coordinates": coords,
+                                "run_dir": sample_run_dir_rel,
+                                "frame_index": step_idx,
+                                "physicality": phys_meta,
+                                "nonfinite_omitted": False,
+                                "artifacts": [
+                                    {
+                                        "semantic_role": "authoritative_cif",
+                                        "relative_path": step_path.relative_to(out_root).as_posix(),
+                                        "sha256": sha,
+                                        "bytes": nbytes,
+                                    }
+                                ],
+                            }
+                        )
+                        traj_cids.append(cid)
+                        traj_steps.append(step_idx)
+                        traj_times.append(time_ns)
+                        if step_idx == 0:
+                            traj_rmsds.append(0.0)
+                        elif x0_ca is not None and ca_arr is not None and x0_ca.shape == ca_arr.shape:
+                            traj_rmsds.append(round(float(kabsch_rmsd_angstrom(x0_ca, ca_arr)), 6))
+                        else:
+                            traj_complete = False
+                        if ca_arr is not None:
+                            pairwise_ids.append(cid)
+                            pairwise_cas.append(ca_arr)
+                    if traj_complete and len(traj_cids) == rollout_steps + 1 and x0_ca is not None:
+                        rollout_entries.append(
+                            {
+                                "rollout_id": f"{slug}:x0={x0_index}:seed={seed}:sample={sample_idx}",
+                                "target_id": target_id,
+                                "x0_index": x0_index,
+                                "x0_source_sha256": x0_sha,
+                                "x0_candidate_id": x0_cid,
+                                "ordered_seed": seed,
+                                "sample_index": sample_idx,
+                                "candidate_ids": traj_cids,
+                                "step_indices": traj_steps,
+                                "time_ns": traj_times,
+                                "rmsd_to_x0_angstrom": traj_rmsds,
+                            }
+                        )
 
             prop_frame_count = samples_per_seed * rollout_steps
 
@@ -1503,6 +1829,7 @@ def run_cf_bioemu2_conformational_mapping(
                     for seed, run_dir, out_pdb, _flags in x0_ctx["seed_runs"]:
                         _record_prop_seed_outputs(x0_ctx, seed, run_dir, out_pdb)
 
+                t_samp0 = time.perf_counter()
                 run_pipelined_batch(
                     server_cmd,
                     x0_sources,
@@ -1519,6 +1846,7 @@ def run_cf_bioemu2_conformational_mapping(
                     resident_no_fp8=cf_no_fp8,
                     allow_resident=allow_resident_server,
                 )
+                sampling_seconds += max(0.0, (time.perf_counter() - t_samp0) - physicality_check_seconds)
             else:
                 for x0 in x0_sources:
                     x0_ctx = _featurise_prop_x0(x0)
@@ -1535,7 +1863,9 @@ def run_cf_bioemu2_conformational_mapping(
                             *cf_precision_flags,
                             *flags,
                         ]
+                        t_samp0 = time.perf_counter()
                         run_proc = subprocess.run(run_cmd, check=False, capture_output=True, text=True)
+                        sampling_seconds += time.perf_counter() - t_samp0
                         if run_proc.returncode != 0:
                             raise BioEmu2MappingError(
                                 f"cf-bioemu2 propagation failed (exit {run_proc.returncode}) for x0_{x0_ctx['x0_index']} seed {seed}: {run_proc.stderr[-1000:]}"
@@ -1691,6 +2021,10 @@ def run_cf_bioemu2_conformational_mapping(
         "build_provenance": build_provenance,
         "started_at": started_at,
         "completed_at": completed_at,
+        "timings": {
+            "sampling_seconds": round(float(sampling_seconds), 6),
+            "physicality_check_seconds": round(float(physicality_check_seconds), 6),
+        },
         "command": executed_commands,
         "global_artifacts": global_artifacts,
     }

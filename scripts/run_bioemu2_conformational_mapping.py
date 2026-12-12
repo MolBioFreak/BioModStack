@@ -72,10 +72,12 @@ from services.conformational_mapping.bioemu2_contract import (  # noqa: E402
     BIOEMU2_MODEL_ID,
     BIOEMU2_PAIRWISE_RMSD_FILENAME,
     BIOEMU2_ROLLOUT_RMSD_FILENAME,
+    BIOEMU2_UNCHECKED_PHYSICALITY_MODE,
     BIOEMU2_UPSTREAM_COMMIT,
     BIOEMU2_UPSTREAM_REPO,
     BIOEMU2_UPSTREAM_TAG,
     bioemu2_target_storage_slug,
+    build_bioemu2_trajectory_frame_boundary,
     is_bioemu2_propagation_settings,
     normalize_cm_bioemu2_settings,
 )
@@ -897,6 +899,77 @@ def _ca_correspondence_signature(
     return ca_indices, tuple(sig)
 
 
+def _extract_physicality_report_records(phys_report: Any, expected_frames: int) -> list[dict[str, Any]]:
+    """Convert an upstream PhysicalityReport (or saved list) into exact frame-indexed records."""
+    if isinstance(phys_report, list):
+        records = list(phys_report)
+    else:
+        passed_seq = list(phys_report.passed)
+        reasons_seq = list(phys_report.reasons)
+        checked_flag = bool(getattr(phys_report, "checked", True))
+        mode_val = str(getattr(phys_report, "mode", ""))
+        if len(passed_seq) != len(reasons_seq):
+            raise BioEmu2MappingError("physicality report passed/reasons length mismatch")
+        records = []
+        for frame_idx, (passed, reason) in enumerate(zip(passed_seq, reasons_seq)):
+            if not checked_flag or mode_val == BIOEMU2_UNCHECKED_PHYSICALITY_MODE:
+                status = "not_checked"
+            else:
+                status = "passed" if bool(passed) else "rejected"
+            records.append({"frame": frame_idx, "status": status, "reason": reason})
+    if len(records) != expected_frames:
+        raise BioEmu2MappingError(
+            f"physicality checker returned {len(records)} records != expected {expected_frames}"
+        )
+    return records
+
+
+def check_trajectory_physicality_boundary(
+    *,
+    traj: Any,
+    expected_frames: int,
+    system: Any,
+    phys_mode: Any,
+    check_physicality_fn: Any | None = None,
+) -> tuple[dict[str, Any], float]:
+    """Evaluate physicality at the trajectory boundary before finite-only slicing/publication.
+
+    Applies upstream check_physicality(traj, phys_mode, system=system) on the full logical
+    trajectory (exact frames, topology, system, and nm units), never swallows checker errors,
+    and preserves original frame index -> finite storage -> retained row mapping.
+    """
+    import time
+    import numpy as np
+
+    if traj.n_frames != expected_frames:
+        raise BioEmu2MappingError(f"sampled frame count {traj.n_frames} != expected {expected_frames}")
+    finite_mask = [bool(np.isfinite(traj.xyz[i]).all()) for i in range(expected_frames)]
+    mode_str = str(getattr(phys_mode, "value", phys_mode))
+
+    checker = check_physicality_fn
+    if checker is None:
+        from bioemu2 import check_physicality as _upstream_check_physicality
+        checker = _upstream_check_physicality
+
+    t0 = time.perf_counter()
+    try:
+        phys_report = checker(traj, phys_mode, system=system)
+    except BioEmu2MappingError:
+        raise
+    except Exception as exc:
+        raise BioEmu2MappingError(f"BioEmu2 physicality checker failed: {exc}") from exc
+    elapsed_s = time.perf_counter() - t0
+
+    raw_records = _extract_physicality_report_records(phys_report, expected_frames)
+    boundary = build_bioemu2_trajectory_frame_boundary(
+        expected_frames=expected_frames,
+        finite_mask=finite_mask,
+        raw_physicality_records=raw_records,
+        physicality_filter_mode=mode_str,
+    )
+    return boundary, elapsed_s
+
+
 def _save_and_reload_run_trajectory(
     *,
     traj: Any,
@@ -908,45 +981,30 @@ def _save_and_reload_run_trajectory(
     phys_mode: Any,
     run_dir: Path,
     xtc_filename: str,
+    check_physicality_fn: Any | None = None,
 ) -> tuple[list[dict[str, Any]], list[bool], Any | None, dict[int, int]]:
     """Persist raw physicality/topology/finite-only XTC so one NaN frame never breaks unaffected frames."""
     import mdtraj
-    import numpy as np
-    from bioemu2 import check_physicality
     from bioemu2.sampling import save_topology_cif, write_sampling_system
 
-    if traj.n_frames != expected_frames:
-        raise BioEmu2MappingError(f"sampled frame count {traj.n_frames} != expected {expected_frames}")
-    finite_mask = [bool(np.isfinite(traj.xyz[i]).all()) for i in range(expected_frames)]
-    finite_indices = [i for i, ok in enumerate(finite_mask) if ok]
-    nonfinite_indices = [i for i, ok in enumerate(finite_mask) if not ok]
+    boundary, _check_elapsed_s = check_trajectory_physicality_boundary(
+        traj=traj,
+        expected_frames=expected_frames,
+        system=system,
+        phys_mode=phys_mode,
+        check_physicality_fn=check_physicality_fn,
+    )
+    finite_mask = boundary["finite_mask"]
+    finite_indices = boundary["finite_frame_indices"]
+    nonfinite_indices = boundary["nonfinite_frame_indices"]
+    phys_records = boundary["physicality_records"]
 
-    phys_report = check_physicality(traj, phys_mode, system=system)
     write_sampling_system(system, mode=mode, contacts=contacts, out=run_dir)
     phys_path = run_dir / "physicality.json"
-    phys_report.save(phys_path)
-    phys_records = json.loads(phys_path.read_text(encoding="utf-8"))
-    phys_updated = False
-    for idx in nonfinite_indices:
-        rec = phys_records[idx]
-        if rec.get("status") != "rejected" or not rec.get("reason"):
-            rec["status"] = "rejected"
-            rec["reason"] = rec.get("reason") or "non_finite_atoms"
-            phys_updated = True
-    if phys_updated:
-        _atomic_json(phys_path, phys_records)
+    _atomic_json(phys_path, phys_records)
 
     if nonfinite_indices:
-        _atomic_json(
-            run_dir / "xtc_frame_map.json",
-            {
-                "schema_name": "bioemu2_xtc_frame_map",
-                "schema_version": 1,
-                "total_frames": expected_frames,
-                "finite_frame_indices": finite_indices,
-                "nonfinite_frame_indices": nonfinite_indices,
-            },
-        )
+        _atomic_json(run_dir / "xtc_frame_map.json", boundary["xtc_frame_map"])
 
     if not finite_indices:
         return phys_records, finite_mask, None, {}
@@ -966,7 +1024,7 @@ def _save_and_reload_run_trajectory(
         raise BioEmu2MappingError(
             f"reloaded {xtc_filename} frame count {reloaded.n_frames} != expected finite count {len(finite_indices)}"
         )
-    finite_xtc_pos = {orig_idx: pos for pos, orig_idx in enumerate(finite_indices)}
+    finite_xtc_pos = dict(boundary["original_to_finite_storage"])
     return phys_records, finite_mask, reloaded, finite_xtc_pos
 
 

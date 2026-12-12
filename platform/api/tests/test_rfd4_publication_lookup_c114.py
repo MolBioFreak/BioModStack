@@ -860,3 +860,179 @@ async def test_c114_non_rfd4_producers_exact_page_and_inventory_parity(tmp_path,
 async def _run_full(job, session):
     res = await rfd4.read_published_generation_inventory(job, session)
     return len(res['records']), len(res['artifacts']), res['receipt'], res['publication']
+
+
+@pytest.mark.asyncio
+async def test_c110_rfd4_reopen_stage_role_evidence_mixed_backend_and_optional_stage_failure(tmp_path, monkeypatch):
+    """C1.10: On reopen, verify independent generator, evaluation, and refold stage roles;
+    prove a native refold validator never implies native generation; and prove an optional
+    failed evaluation/refold stage never erases the primary published records.
+    """
+    monkeypatch.setenv('BMS_DATA', str(tmp_path))
+    monkeypatch.setenv('BMS_DATA_DIR', str(tmp_path))
+    monkeypatch.setenv('BMS_RESULTS_DIR', str(tmp_path))
+    engine, factory, _ = await _make_db(tmp_path, 'c110_stage_roles.db')
+    try:
+        # 1. Mixed backend job: PyTorch generator + native colabfold_cuda Protenix refold validator
+        mixed_dir = tmp_path / 'results' / 'job-mixed'
+        native_mixed, manifest_mixed = _write_rfd4_fixture(mixed_dir, n_docs=2, n_seqs=0, n_obs=0, large_receipt=False)
+        manifest_mixed['receipt']['oracle_runtime'] = {
+            'protenix': {'PROTENIX_IMAGE': '/containers/colabfold_cuda.sif', 'PROTENIX_MODEL_DIR': '/weights/colabfold_cuda/af3am-protenix2'},
+        }
+        manifest_mixed['request']['oracle_parameter_family'] = 'protenix'
+        manifest_mixed['request']['settings']['metrics_tags'] = ['unconditional_refolding']
+        (native_mixed / 'manifest.json').write_text(json.dumps(manifest_mixed), encoding='utf-8')
+
+        async with factory() as session:
+            j_mixed = Job(
+                id='job-mixed', name='mixed', model_id='rfd4_proteina', mode='generate',
+                params={'rfd4_request': manifest_mixed['request']},
+                status='completed', queue_status='completed', retry_count=0,
+                remote_attempt_id='attempt-1', output_dir=str(mixed_dir),
+                provenance={
+                    'colabfold_cuda_stage_decisions': {
+                        'RunRFD4Proteina': {'backend': 'pytorch', 'model_key': 'rfd4_proteina'},
+                        'RunRFD4ProteinaRefold': {'backend': 'colabfold_cuda', 'model_key': 'protenix'},
+                    }
+                },
+            )
+            session.add(j_mixed)
+            await session.flush()
+            await rfd4.publish_native_generation(session, j_mixed, mixed_dir)
+            await session.commit()
+
+        async with factory() as fresh:
+            j = await fresh.get(Job, 'job-mixed')
+            page = await rfd4.read_published_generation_page(j, fresh, offset=0, limit=10)
+            inv = await rfd4.read_published_generation_inventory(j, fresh)
+            for view in (page, inv):
+                sr = view['stage_roles']
+                assert sr['primary_role'] == 'generator'
+                assert sr['generator']['backend'] == 'pytorch'
+                assert sr['refold']['backend'] == 'colabfold_cuda'
+                assert sr['refold']['status'] == 'completed'
+                assert sr['native_generation_verified'] is False
+                assert sr['mixed_backend'] is True
+                assert sr['primary_records_preserved'] is True
+                assert sr['optional_stage_failures'] == []
+
+        # 2. Pure native colabfold_cuda generation (no refold oracle)
+        cf_dir = tmp_path / 'results' / 'job-native-gen'
+        native_cf, manifest_cf = _write_rfd4_fixture(cf_dir, n_docs=2, n_seqs=0, n_obs=0, large_receipt=False)
+        manifest_cf['receipt']['runtime_backend'] = 'colabfold_cuda'
+        manifest_cf['artifacts'] = [a for a in manifest_cf['artifacts'] if a.get('role') not in {'refold', 'refold_confidence'}]
+        for rec in manifest_cf['records']:
+            rec['relations'] = [rel for rel in rec.get('relations', []) if rel['role'] == 'input']
+            rec['metrics'] = {k: v for k, v in (rec.get('metrics') or {}).items() if not str(k).startswith('oracle.')}
+        (native_cf / 'manifest.json').write_text(json.dumps(manifest_cf), encoding='utf-8')
+
+        async with factory() as session:
+            j_cf = Job(
+                id='job-native-gen', name='native-gen', model_id='rfd4_proteina', mode='generate',
+                params={'rfd4_request': manifest_cf['request']},
+                status='completed', queue_status='completed', retry_count=0,
+                remote_attempt_id='attempt-1', output_dir=str(cf_dir), provenance={},
+            )
+            session.add(j_cf)
+            await session.flush()
+            await rfd4.publish_native_generation(session, j_cf, cf_dir)
+            await session.commit()
+
+        async with factory() as fresh:
+            j = await fresh.get(Job, 'job-native-gen')
+            inv_cf = await rfd4.read_published_generation_inventory(j, fresh)
+            sr_cf = inv_cf['stage_roles']
+            assert sr_cf['generator']['backend'] == 'colabfold_cuda'
+            assert sr_cf['native_generation_verified'] is True
+            assert sr_cf['refold']['status'] == 'not_requested'
+            assert sr_cf['mixed_backend'] is False
+
+        # 3. Optional failed stages (refold + evaluation) NEVER erase the primary generated record
+        opt_fail_dir = tmp_path / 'results' / 'job-opt-fail'
+        native_opt, manifest_opt = _write_rfd4_fixture(opt_fail_dir, n_docs=2, n_seqs=0, n_obs=0, large_receipt=False)
+        manifest_opt['observation_errors'] = [
+            'protenix refold oracle failed for ex_0000',
+            'foldseek developability evaluation failed',
+        ]
+        manifest_opt['receipt']['oracle_runtime'] = {
+            'protenix': {'PROTENIX_IMAGE': '/containers/colabfold_cuda.sif'},
+            'foldseek': {'FOLDSEEK_EXEC': '/data/foldseek'},
+        }
+        for rec in manifest_opt['records']:
+            rec['relations'] = [
+                {'role': 'input', 'document': 'inputs/target.cif', 'availability': 'stored', 'producer_field': 'input_cif_path'},
+                {'role': 'refold', 'document': None, 'availability': 'not_retained', 'producer_field': 'oracle.refolded_structure_path'},
+            ]
+            rec['metrics'] = {k: v for k, v in (rec.get('metrics') or {}).items() if not str(k).startswith('oracle.')}
+        (native_opt / 'manifest.json').write_text(json.dumps(manifest_opt), encoding='utf-8')
+
+        async with factory() as session:
+            j_opt = Job(
+                id='job-opt-fail', name='opt-fail', model_id='rfd4_proteina', mode='generate',
+                params={'rfd4_request': manifest_opt['request']},
+                status='completed', queue_status='completed', retry_count=0,
+                remote_attempt_id='attempt-1', output_dir=str(opt_fail_dir),
+                provenance={
+                    'stage_terminal_states': {
+                        'RunRFD4ProteinaRefold': {'status': 'failed'},
+                        'RunRFD4ProteinaEvaluate': {'status': 'failed'},
+                    }
+                },
+            )
+            session.add(j_opt)
+            await session.flush()
+            await rfd4.publish_native_generation(session, j_opt, opt_fail_dir)
+            await session.commit()
+
+        async with factory() as fresh:
+            j = await fresh.get(Job, 'job-opt-fail')
+            page_opt = await rfd4.read_published_generation_page(j, fresh, offset=0, limit=10)
+            inv_opt = await rfd4.read_published_generation_inventory(j, fresh)
+            for view in (page_opt, inv_opt):
+                # Primary records and primary structures remain 100% preserved!
+                assert view['total'] == 2
+                assert len(view['records']) == 2
+                assert all(any(s['primary'] for s in r['structures']) for r in view['records'])
+                sr = view['stage_roles']
+                assert sr['primary_records_preserved'] is True
+                assert sr['primary_record_count'] == 2
+                assert sr['generator']['status'] == 'completed'
+                assert sr['generator']['backend'] == 'pytorch'
+                assert sr['refold']['status'] == 'failed' and sr['refold']['optional'] is True
+                assert sr['evaluation']['status'] == 'failed' and sr['evaluation']['optional'] is True
+                assert set(sr['optional_stage_failures']) == {'refold', 'evaluation'}
+                assert sr['native_generation_verified'] is False
+
+        # 4. Evaluate-mode job keeps evaluation primary and generator not_requested
+        eval_dir = tmp_path / 'results' / 'job-eval-mode'
+        native_ev, manifest_ev = _write_rfd4_fixture(eval_dir, n_docs=1, n_seqs=0, n_obs=0, large_receipt=False)
+        manifest_ev['request']['mode'] = 'evaluate'
+        manifest_ev['receipt']['oracle_runtime'] = {
+            'protenix': {'PROTENIX_IMAGE': '/containers/colabfold_cuda.sif'},
+        }
+        (native_ev / 'manifest.json').write_text(json.dumps(manifest_ev), encoding='utf-8')
+
+        async with factory() as session:
+            j_ev = Job(
+                id='job-eval-mode', name='eval-mode', model_id='rfd4_proteina', mode='evaluate',
+                params={'rfd4_request': manifest_ev['request']},
+                status='completed', queue_status='completed', retry_count=0,
+                remote_attempt_id='attempt-1', output_dir=str(eval_dir), provenance={},
+            )
+            session.add(j_ev)
+            await session.flush()
+            await rfd4.publish_native_generation(session, j_ev, eval_dir)
+            await session.commit()
+
+        async with factory() as fresh:
+            j = await fresh.get(Job, 'job-eval-mode')
+            inv_ev = await rfd4.read_published_generation_inventory(j, fresh)
+            sr_ev = inv_ev['stage_roles']
+            assert sr_ev['primary_role'] == 'evaluation'
+            assert sr_ev['evaluation']['optional'] is False and sr_ev['evaluation']['backend'] == 'pytorch'
+            assert sr_ev['generator']['status'] == 'not_requested'
+            assert sr_ev['refold']['backend'] == 'colabfold_cuda'
+            assert sr_ev['native_generation_verified'] is False
+            assert sr_ev['mixed_backend'] is True
+    finally:
+        await engine.dispose()

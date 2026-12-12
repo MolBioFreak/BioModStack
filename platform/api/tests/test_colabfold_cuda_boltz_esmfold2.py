@@ -1607,3 +1607,214 @@ async def test_r1_12_result_ingester_boltz2_accounting_marked_and_loose_preserve
             assert "cand1_model_1" in acc_rep["missing_expected"]
     finally:
         await eng2.dispose()
+
+
+# ---------------------------------------------------------------------------
+# R1.09 / C1.09: Unified ESMFold2 Full vs Fast resolution across policy & adapter
+# ---------------------------------------------------------------------------
+
+
+def test_c109_esmfold2_full_fast_unification_opened_weights_conflicts_legacy_and_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C1.09: Full ID only, Fast ID only, variant only, conflicting explicit settings,
+    legacy cloned drafts, custom/CPU/prefixed-MSA semantics, and independent opt-out.
+    For each supported case, remove the OTHER variant's weights and prove the exact
+    bundle opened, actual model, and emitted output identity match policy 1:1.
+    """
+    from services.colabfold_cuda_policy import (
+        COLABFOLD_CUDA_SIF_NAME,
+        WEIGHT_MARKERS,
+        colabfold_cuda_fallback_reasons,
+        colabfold_cuda_required_weight_keys,
+        resolve_esmfold2_model_selection,
+        resolve_workflow_colabfold_cuda_flags,
+    )
+    from services.nextflow import build_nextflow_command
+
+    def _install_only_variant_weights(root: Path, variant_key: str) -> tuple[Path, Path]:
+        c_dir = root / "containers"
+        c_dir.mkdir(parents=True, exist_ok=True)
+        (c_dir / COLABFOLD_CUDA_SIF_NAME).write_bytes(b"fake-sif")
+        w_root = root / "weights"
+        cf_dir = w_root / "colabfold_cuda"
+        for wk in ("esmc", variant_key):
+            for rel in WEIGHT_MARKERS[wk]:
+                m = cf_dir / rel
+                m.parent.mkdir(parents=True, exist_ok=True)
+                m.write_bytes(b"ok")
+        # Explicitly confirm the OTHER variant bundle directory does NOT exist!
+        other_sub = "af3am-esmfold2_1_fast" if variant_key == "esmfold2_1" else "af3am-esmfold2_1"
+        assert not (cf_dir / other_sub).exists()
+        return c_dir, w_root
+
+    chains = [("A", [("ALA", 88.0), ("GLY", 86.0), ("VAL", 84.0)])]
+    pdb_text = _sample_pdb(chains)
+    ef2_conf = {
+        "pae": [[0.2, 1.0, 1.8], [1.0, 0.2, 1.1], [1.8, 1.1, 0.2]],
+        "contact_probs": [[0.9, 0.4, 0.1], [0.4, 0.9, 0.4], [0.1, 0.4, 0.9]],
+        "token_plddts": [88.0, 86.0, 84.0],
+        "token_chain_ids": ["A", "A", "A"],
+        "token_res_ids": [1, 2, 3],
+    }
+    ef2_summ = {"ptm": 0.75, "iptm": None, "mean_plddt": 86.0}
+
+    cases = [
+        # 1. Full ID only (no variant) -> MUST NOT inherit default Fast weights!
+        ("full_id_only_ui", {"model_id_or_path": "biohub/ESMFold2.1"}, "esmfold2_1", "ef2.1", "full", "biohub/ESMFold2.1", "af3am-esmfold2_1"),
+        ("full_id_only_esmf", {"esmf_model_id_or_path": "biohub/ESMFold2.1"}, "esmfold2_1", "ef2.1", "full", "biohub/ESMFold2.1", "af3am-esmfold2_1"),
+        ("full_alias_only", {"model_id_or_path": "ef2.1"}, "esmfold2_1", "ef2.1", "full", "biohub/ESMFold2.1", "af3am-esmfold2_1"),
+        # 2. Fast ID only (no variant)
+        ("fast_id_only_ui", {"model_id_or_path": "biohub/ESMFold2.1-Fast"}, "esmfold2_1_fast", "ef2.1-fast", "fast", "biohub/ESMFold2.1-Fast", "af3am-esmfold2_1_fast"),
+        ("fast_alias_only", {"esmf_model_id_or_path": "ef2.1-fast"}, "esmfold2_1_fast", "ef2.1-fast", "fast", "biohub/ESMFold2.1-Fast", "af3am-esmfold2_1_fast"),
+        # 3. Variant only
+        ("variant_full_only", {"model_variant": "full"}, "esmfold2_1", "ef2.1", "full", "biohub/ESMFold2.1", "af3am-esmfold2_1"),
+        ("variant_fast_only", {"model_variant": "fast"}, "esmfold2_1_fast", "ef2.1-fast", "fast", "biohub/ESMFold2.1-Fast", "af3am-esmfold2_1_fast"),
+        ("validation_variant_full", {"esmfold2_validation_variant": "full"}, "esmfold2_1", "ef2.1", "full", "biohub/ESMFold2.1", "af3am-esmfold2_1"),
+        # 4. Conflicting explicit settings: explicit model_id_or_path takes precedence over model_variant
+        ("conflict_fast_var_full_id", {"model_variant": "fast", "model_id_or_path": "biohub/ESMFold2.1"}, "esmfold2_1", "ef2.1", "full", "biohub/ESMFold2.1", "af3am-esmfold2_1"),
+        ("conflict_full_var_fast_id", {"model_variant": "full", "model_id_or_path": "biohub/ESMFold2.1-Fast"}, "esmfold2_1_fast", "ef2.1-fast", "fast", "biohub/ESMFold2.1-Fast", "af3am-esmfold2_1_fast"),
+        ("conflict_esmf_full_var_fast_id", {"esmf_model_variant": "full", "esmf_model_id_or_path": "biohub/ESMFold2.1-Fast"}, "esmfold2_1_fast", "ef2.1-fast", "fast", "biohub/ESMFold2.1-Fast", "af3am-esmfold2_1_fast"),
+        # 5. Legacy cloned/template drafts: visible UI model_variant overrides stale prefixed default ID
+        ("legacy_cloned_ui_full_over_esmf_fast", {"model_variant": "full", "esmf_model_variant": "fast", "esmf_model_id_or_path": "biohub/ESMFold2-Fast"}, "esmfold2_1", "ef2.1", "full", "biohub/ESMFold2.1", "af3am-esmfold2_1"),
+        ("legacy_cloned_ui_full_blank_id", {"model_variant": "full", "model_id_or_path": "", "esmf_model_id_or_path": "biohub/ESMFold2.1-Fast"}, "esmfold2_1", "ef2.1", "full", "biohub/ESMFold2.1", "af3am-esmfold2_1"),
+        ("legacy_cloned_ui_fast_upgrades_20", {"model_variant": "fast", "esmf_model_id_or_path": "biohub/ESMFold2-Fast"}, "esmfold2_1_fast", "ef2.1-fast", "fast", "biohub/ESMFold2.1-Fast", "af3am-esmfold2_1_fast"),
+    ]
+
+    ccd = tmp_path / "components.cif"
+    ccd.write_text("data_ccd\n", encoding="utf-8")
+
+    for name, params, wk, exp_eff_var, exp_var_name, exp_model_id, exp_bundle in cases:
+        case_root = tmp_path / name
+        c_dir, w_root = _install_only_variant_weights(case_root, wk)
+        cf_w_dir = w_root / "colabfold_cuda"
+
+        # Policy check with ONLY the expected variant's weights present on disk
+        pol_sel = resolve_esmfold2_model_selection(params)
+        assert pol_sel["effective_variant"] == exp_eff_var, name
+        assert pol_sel["variant_name"] == exp_var_name, name
+        assert pol_sel["model_id_or_path"] == exp_model_id, name
+        assert pol_sel["weight_keys"] == ["esmc", wk], name
+        assert pol_sel["common_asset_roles"] == ["protenix/common/components.cif"], name
+        assert colabfold_cuda_required_weight_keys("esmfold2", params) == ["esmc", wk], name
+
+        pol = resolve_workflow_colabfold_cuda_flags(
+            "esmfold2", params, container_root=c_dir, weights_root=w_root, require_installed=True, target_kind="local"
+        )
+        dec = pol["stage_decisions"]["ESMFold2Predict"]
+        assert dec["backend"] == "colabfold_cuda", (name, dec)
+        assert dec["eligibility_status"] == "supported", (name, dec)
+        assert dec["effective_variant"] == exp_eff_var, name
+        assert dec["effective_options"]["model_id_or_path"] == exp_model_id, name
+        assert dec["weight_keys"] == ["esmc", wk], name
+        assert dec["common_asset_roles"] == ["protenix/common/components.cif"], name
+
+        # Adapter bundle selection & end-to-end execution with ONLY the expected bundle on disk
+        adapter_sel = ef2_adapter.resolve_ef2_model_selection(settings=params)
+        assert adapter_sel["variant_name"] == exp_var_name, name
+        assert adapter_sel["model_id_or_path"] == exp_model_id, name
+        assert adapter_sel["bundle_name"] == exp_bundle, name
+
+        # Exercise actual CLI argv path (note: when only model_id_or_path is passed, CLI --model-variant defaults to 'fast')
+        out_dir = case_root / "out"
+        cli_argv = [
+            "--sequence", "AGV",
+            "--sequence-name", f"pep_{name}",
+            "--num-loops", "1",
+            "--num-sampling-steps", "5",
+            "--num-diffusion-samples", "1",
+            "--seed", "7",
+            "--output-dir", str(out_dir),
+        ]
+        if "esmfold2_validation_variant" in params or "esmf_model_id_or_path" in params and "model_variant" in params:
+            # Legacy draft / validation variant resolved via unified settings
+            cli_argv.extend(["--model-variant", adapter_sel["variant_name"], "--model-id-or-path", adapter_sel["model_id_or_path"]])
+        else:
+            if params.get("model_variant") or params.get("esmf_model_variant"):
+                cli_argv.extend(["--model-variant", str(params.get("model_variant") or params.get("esmf_model_variant"))])
+            if params.get("model_id_or_path") or params.get("esmf_model_id_or_path"):
+                cli_argv.extend(["--model-id-or-path", str(params.get("model_id_or_path") or params.get("esmf_model_id_or_path"))])
+
+        opened_bundles: list[tuple[str, str]] = []
+
+        def _fake_ef2_run(cmd, check=True, **kwargs):
+            if cmd[0] == "ef2-featurise":
+                fb = next(a.split("=", 1)[1] for a in cmd if a.startswith("--fold-bundle="))
+                opened_bundles.append(("featurise", Path(fb).name))
+                assert Path(fb).is_dir()
+            elif cmd[0] == "cf-ef2":
+                fb = next(a.split("=", 1)[1] for a in cmd if a.startswith("--fold-bundle="))
+                eb = next(a.split("=", 1)[1] for a in cmd if a.startswith("--esmc-bundle="))
+                opened_bundles.append(("cf-ef2", f"{Path(fb).name}+{Path(eb).name}"))
+                assert Path(fb).is_dir() and Path(eb).is_dir()
+                out_arg = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("--out=")))
+                out_arg.write_text(pdb_text, encoding="utf-8")
+                (out_arg.parent / f"{out_arg.stem}_confidences.json").write_text(json.dumps(ef2_conf), encoding="utf-8")
+                (out_arg.parent / f"{out_arg.stem}_summary_confidences.json").write_text(json.dumps(ef2_summ), encoding="utf-8")
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.delenv("BMS_ESMFOLD2_EFFECTIVE_SETTINGS", raising=False)
+        monkeypatch.setenv("BMS_CF_ESMFOLD2_GPU_COUNT", "1")
+        monkeypatch.setenv("BMS_CF_WEIGHTS_DIR", str(cf_w_dir))
+        monkeypatch.setenv("BMS_CF_CCD_PATH", str(ccd))
+        with patch.object(ef2_adapter.subprocess, "run", side_effect=_fake_ef2_run):
+            rc = ef2_adapter.main(cli_argv)
+        assert rc == 0, name
+        assert opened_bundles == [("featurise", exp_bundle), ("cf-ef2", f"{exp_bundle}+af3am-esmc")], name
+        manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["model_variant"] == exp_var_name, name
+        assert manifest["model_id_or_path"] == exp_model_id, name
+        m0 = json.loads((out_dir / f"pep_{name}_000.metrics.json").read_text(encoding="utf-8"))
+        assert m0["model_variant"] == exp_var_name, name
+        assert m0["model_id_or_path"] == exp_model_id, name
+
+    # 6. Parity with nextflow.py legacy cloned draft resolution
+    legacy_cmd = build_nextflow_command(
+        "esmfold2",
+        "predict",
+        {"sequence": "AGV", "model_variant": "full", "esmf_model_id_or_path": "biohub/ESMFold2-Fast"},
+        str(tmp_path / "nf_legacy"),
+        job_id="job-c109-legacy",
+    )
+    assert legacy_cmd[legacy_cmd.index("--esmf_model_id_or_path") + 1] == "biohub/ESMFold2.1"
+
+    # 7. Custom model IDs, bare legacy 2.0 IDs, CPU, and prefixed esmf_* MSA constraints -> PyTorch; adapter refuses custom
+    for custom_params, custom_id in [
+        ({"model_variant": "fast", "model_id_or_path": "org/custom-esmfold2"}, "org/custom-esmfold2"),
+        ({"esmf_model_id_or_path": "biohub/ESMFold2-Fast"}, "biohub/ESMFold2-Fast"),
+        ({"model_id_or_path": "/local/custom/weights"}, "/local/custom/weights"),
+    ]:
+        reasons = colabfold_cuda_fallback_reasons("esmfold2", custom_params)
+        assert f"esmfold2_custom_model_id_requires_pytorch:{custom_id}" in reasons
+        with pytest.raises(ef2_adapter.ESMFold2InputError, match="Unsupported colabfold-cuda ESMFold2"):
+            ef2_adapter.resolve_ef2_model_selection(settings=custom_params)
+
+    assert "esmfold2_cpu_device_requires_pytorch" in colabfold_cuda_fallback_reasons(
+        "esmfold2", {"esmf_device": "cpu", "esmf_model_id_or_path": "biohub/ESMFold2.1"}
+    )
+    assert "esmfold2_stockholm_msa_requires_pytorch" in colabfold_cuda_fallback_reasons(
+        "esmfold2", {"esmf_msa_format": "stockholm"}
+    )
+    assert "esmfold2_keep_insertions_requires_pytorch" in colabfold_cuda_fallback_reasons(
+        "esmfold2", {"esmf_msa_remove_insertions": False}
+    )
+
+    # 8. Opt-out tested independently (preserves resolved effective_variant while routing to PyTorch)
+    c_full, w_full = _install_only_variant_weights(tmp_path / "opt_out_test", "esmfold2_1")
+    for opt_out_params in [
+        {"model_id_or_path": "biohub/ESMFold2.1", "runtime_backend": "pytorch"},
+        {"model_id_or_path": "biohub/ESMFold2.1", "use_colabfold_cuda": False},
+        {"model_id_or_path": "biohub/ESMFold2.1", "use_colabfold_cuda_esmfold2": False},
+    ]:
+        res_opt = resolve_workflow_colabfold_cuda_flags(
+            "esmfold2", opt_out_params, container_root=c_full, weights_root=w_full, require_installed=True, target_kind="local"
+        )
+        dec_opt = res_opt["stage_decisions"]["ESMFold2Predict"]
+        assert dec_opt["backend"] == "pytorch"
+        assert dec_opt["eligibility_status"] == "disabled"
+        assert dec_opt["effective_variant"] == "ef2.1"
+        assert dec_opt["weight_keys"] == []
+
+    # 9. Nextflow module shares unified Full/Fast helper
+    ef2_nf = (ROOT / "modules" / "esmfold2.nf").read_text(encoding="utf-8")
+    assert "resolveEsmfold2ModelSelection" in ef2_nf

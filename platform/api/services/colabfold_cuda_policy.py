@@ -21,12 +21,32 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
+import types
 from typing import Any, Iterator
+
+if __name__ == "__main__":
+    _api_root = Path(__file__).resolve().parents[1]
+    _repo_root = _api_root.parents[1]
+    for _p in (str(_api_root), str(_repo_root)):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+    if "services" not in sys.modules:
+        _pkg = types.ModuleType("services")
+        _pkg.__path__ = [str(_api_root / "services")]
+        sys.modules["services"] = _pkg
+    if "services.conformational_mapping" not in sys.modules:
+        _cm_pkg = types.ModuleType("services.conformational_mapping")
+        _cm_pkg.__path__ = [str(_api_root / "services" / "conformational_mapping")]
+        sys.modules["services.conformational_mapping"] = _cm_pkg
 
 from services.conformational_mapping.bioemu2_contract import (
     BIOEMU2_CF_MIN_NUM_STEPS,
     BIOEMU2_CHECKPOINT_RELPATH,
     BIOEMU2_MODEL_ID,
+    BIOEMU2_PHYSICALITY_CHECKER_MISSING_ROLE,
+    BIOEMU2_PHYSICALITY_CHECKER_PACKAGED_ROLE,
+    BIOEMU2_PHYSICALITY_CHECKER_REQUIRED_PACKAGES,
     BIOEMU2_UNCHECKED_PHYSICALITY_MODE,
     BioEmu2ContractError,
     default_cm_bioemu2_settings,
@@ -41,6 +61,19 @@ COLABFOLD_CUDA_CPP_COMMIT = "f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23"
 COLABFOLD_CUDA_PATCH_SET_SHA256 = "b0beef8af34d9975c4a3e6e8da8036f9febaaedebb7a7103df5ded7f21fbb150"
 COLABFOLD_CUDA_SIF_NAME = "colabfold_cuda.sif"
 STAGE_DECISIONS_SCHEMA_VERSION = 1
+# Compact colabfold_cuda.sif (apptainer/colabfold_cuda.def) ships python3/numpy/yaml only;
+# upstream bioemu2.check_physicality additionally requires bioemu2, mdtraj, and scipy.
+BIOEMU2_PHYSICALITY_CHECKER_PACKAGED_IN_CF_SIF = False
+ESMFOLD2_DEFAULT_FAST_MODEL_ID = "biohub/ESMFold2.1-Fast"
+ESMFOLD2_DEFAULT_FULL_MODEL_ID = "biohub/ESMFold2.1"
+_ESMFOLD2_BUILTIN_RESETTABLE_IDS = frozenset({
+    "biohub/esmfold2-fast",
+    "biohub/esmfold2",
+    "biohub/esmfold2.1-fast",
+    "biohub/esmfold2.1",
+    "ef2.1-fast",
+    "ef2.1",
+})
 
 # Dialect identifiers for strict scientific output consumers
 DIALECT_AF3 = "colabfold_cuda_af3_v1"
@@ -156,6 +189,7 @@ PROCESS_TO_CF_MODEL: dict[str, str] = {
     "CanonicalBioEmu2Ensemble": "bioemu2",
     "PrepareBioEmu2Execution": "bioemu2",
     "RunRFD4Proteina": "rfd4_proteina",
+    "RunRFD4ProteinaRefold": "protenix",
 }
 
 # Companion preparation processes that share their execution stage's policy decision
@@ -574,6 +608,35 @@ def _region_redesign_stage_id(model_key: str) -> str:
     }[model_key]
 
 
+def _append_rfd4_stages(
+    raw_entries: list[tuple[str, str, Mapping[str, Any] | None]],
+    p: Mapping[str, Any],
+    *,
+    mode: str | None = None,
+) -> None:
+    """Append primary RFD4 stage and, when active, an independent Protenix refold stage (R1.10)."""
+    raw_entries.append(("RunRFD4Proteina", "rfd4_proteina", None))
+    rfd4_ctx = _resolve_rfd4_policy_context(p, mode=mode)
+    if "protenix" in rfd4_ctx["active_oracle_families"]:
+        refold_override: dict[str, Any] = {"_rfd4_stage_role": "refold"}
+        for k in (
+            "runtime_backend",
+            "use_colabfold_cuda",
+            "use_colabfold_cuda_protenix",
+            "protenix_model_name",
+            "protenix_model_weights",
+            "protenix_use_template",
+            "protenix_anchor_target",
+            "protenix_msa_backend",
+            "protenix_constraints",
+            "protenix_gpu_count",
+            "gpu_count",
+        ):
+            if k in p:
+                refold_override[k] = p[k]
+        raw_entries.append(("RunRFD4ProteinaRefold", "protenix", refold_override))
+
+
 def resolve_workflow_cf_stages(
     model_id: str | None,
     params: Mapping[str, Any] | None = None,
@@ -617,8 +680,11 @@ def resolve_workflow_cf_stages(
             raw_entries.append((sid, mk, sp))
     elif mid in SCOPED_MODELS:
         mk = "boltz2" if mid == "boltz" else mid
-        complex_in = _is_complex_prediction_input(mid, mode_norm, p)
-        raw_entries.append((_structure_stage_id(mk, complex_input=complex_in, mode_norm=mode_norm, p=p), mk, None))
+        if mk == "rfd4_proteina":
+            _append_rfd4_stages(raw_entries, p, mode=mode)
+        else:
+            complex_in = _is_complex_prediction_input(mid, mode_norm, p)
+            raw_entries.append((_structure_stage_id(mk, complex_input=complex_in, mode_norm=mode_norm, p=p), mk, None))
     elif mid == "binder_blind_pose":
         raw_entries.append(("BinderBlindPoseESMFold2", "esmfold2", None))
     elif mid in ("structure_prediction", "complex_prediction"):
@@ -672,7 +738,7 @@ def resolve_workflow_cf_stages(
         elif mode_norm == "de_novo_design":
             gen = str(p.get("generator") or p.get("pcad_backend") or "rfd4_proteina").strip().lower()
             if gen == "rfd4_proteina":
-                raw_entries.append(("RunRFD4Proteina", "rfd4_proteina", None))
+                _append_rfd4_stages(raw_entries, p, mode=None)
         elif any(
             _is_nonempty(p.get(k))
             for k in (
@@ -691,7 +757,7 @@ def resolve_workflow_cf_stages(
         elif _is_nonempty(p.get("generator")) or _is_nonempty(p.get("pcad_backend")):
             gen = str(p.get("generator") or p.get("pcad_backend") or "").strip().lower()
             if gen == "rfd4_proteina":
-                raw_entries.append(("RunRFD4Proteina", "rfd4_proteina", None))
+                _append_rfd4_stages(raw_entries, p, mode=None)
 
     # Disambiguate repeated stage_id occurrences deterministically (stage, stage:2, ...)
     seen_counts: dict[str, int] = {}
@@ -700,9 +766,12 @@ def resolve_workflow_cf_stages(
         count = seen_counts.get(base_sid, 0) + 1
         seen_counts[base_sid] = count
         sid = base_sid if count == 1 else f"{base_sid}:{count}"
-        merged_stage_params: dict[str, Any] = dict(p)
-        if inline_override:
-            merged_stage_params.update(inline_override)
+        if base_sid == "RunRFD4ProteinaRefold":
+            merged_stage_params = dict(inline_override or {})
+        else:
+            merged_stage_params = dict(p)
+            if inline_override:
+                merged_stage_params.update(inline_override)
         if sid in overrides:
             merged_stage_params.update(overrides[sid])
         elif base_sid in overrides and count == 1:
@@ -754,7 +823,18 @@ def resolve_effective_cf_model(model_id: str | None, params: Mapping[str, Any] |
     return None
 
 
-def _resolve_bioemu2_policy_context(params: Mapping[str, Any]) -> tuple[dict[str, Any] | None, list[str], dict[str, Any]]:
+def _target_has_bioemu2_physicality_checker(target_availability: Any) -> bool:
+    """Return whether the target colabfold_cuda image packages bioemu2 physicality checker deps."""
+    if isinstance(target_availability, Mapping) and "bioemu2_physicality_checker_available" in target_availability:
+        return bool(target_availability["bioemu2_physicality_checker_available"])
+    return BIOEMU2_PHYSICALITY_CHECKER_PACKAGED_IN_CF_SIF
+
+
+def _resolve_bioemu2_policy_context(
+    params: Mapping[str, Any],
+    *,
+    physicality_checker_available: bool = False,
+) -> tuple[dict[str, Any] | None, list[str], dict[str, Any]]:
     """Normalize BioEmu2 settings via bioemu2_contract and compute fallback reasons + effective options.
 
     Guarantees:
@@ -871,7 +951,7 @@ def _resolve_bioemu2_policy_context(params: Mapping[str, Any]) -> tuple[dict[str
         reasons.append(f"bioemu2_steered_propagation_requires_pytorch:{sampler_preset}")
 
     phys = str(normalized["physicality_filter_mode"])
-    if phys != BIOEMU2_UNCHECKED_PHYSICALITY_MODE:
+    if phys != BIOEMU2_UNCHECKED_PHYSICALITY_MODE and not physicality_checker_available:
         reasons.append(f"bioemu2_physicality_filter_requires_pytorch:{phys}")
 
     num_steps = int(normalized["num_steps"])
@@ -906,6 +986,11 @@ def _resolve_bioemu2_policy_context(params: Mapping[str, Any]) -> tuple[dict[str
         "precision": precision,
         "matmul_precision": matmul_precision,
         "physicality_filter_mode": phys,
+        "physicality_checker_packaged": bool(physicality_checker_available),
+        "physicality_checker_missing_packages": (
+            [] if (phys == BIOEMU2_UNCHECKED_PHYSICALITY_MODE or physicality_checker_available)
+            else list(BIOEMU2_PHYSICALITY_CHECKER_REQUIRED_PACKAGES)
+        ),
         "compute_pairwise_rmsd": bool(normalized["compute_pairwise_rmsd"]),
         "contacts_count": len(normalized.get("contacts") or ()),
         "checkpoint": explicit_ckpt or BIOEMU2_MODEL_ID,
@@ -920,6 +1005,430 @@ def _resolve_bioemu2_policy_context(params: Mapping[str, Any]) -> tuple[dict[str
         effective_options["lag_time_ns"] = prop.get("lag_time_ns")
         effective_options["rollout_steps"] = prop.get("rollout_steps")
     return normalized, reasons, effective_options
+
+
+def _clean_str(val: Any) -> str:
+    return val.strip() if isinstance(val, str) else ""
+
+
+def resolve_esmfold2_model_selection(params: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Single authoritative ESMFold2 Full vs Fast selection (R1.09).
+
+    Precedence (unified across policy, Nextflow compilation, and adapter):
+    1. Explicit ``esmfold2_validation_model_id_or_path`` or visible UI ``model_id_or_path``.
+    2. Explicit ``esmf_model_id_or_path``, EXCEPT legacy cloned/template drafts where
+       visible UI ``model_variant`` is explicitly set, ``model_id_or_path`` is omitted/blank,
+       and ``esmf_model_id_or_path`` holds a stale built-in default ID (in which case UI
+       ``model_variant`` overrides the stale default).
+    3. Variant fallback: ``esmfold2_validation_variant`` > UI ``model_variant`` >
+       ``esmf_model_variant`` > default ``'fast'``.
+
+    An explicit supported Full ID (``biohub/ESMFold2.1`` or ``ef2.1``) with no variant
+    NEVER inherits default Fast weights. Custom or legacy 2.0 IDs mark
+    ``is_custom_model=True`` so policy routes them to PyTorch cleanly.
+    """
+    p = params if isinstance(params, Mapping) else {}
+    val_id = _clean_str(p.get("esmfold2_validation_model_id_or_path"))
+    ui_id = _clean_str(p.get("model_id_or_path"))
+    esmf_id = _clean_str(p.get("esmf_model_id_or_path"))
+    val_var = _clean_str(p.get("esmfold2_validation_variant"))
+    ui_var = _clean_str(p.get("model_variant"))
+    esmf_var = _clean_str(p.get("esmf_model_variant"))
+    ui_var_present = "model_variant" in p and bool(ui_var)
+    ui_id_present = "model_id_or_path" in p and bool(ui_id)
+
+    explicit_id = ""
+    selection_source = "default"
+    if val_id:
+        explicit_id = val_id
+        selection_source = "explicit_validation_model_id"
+    elif ui_id_present:
+        explicit_id = ui_id
+        selection_source = "explicit_model_id"
+    elif esmf_id:
+        if ui_var_present and not ui_id_present and esmf_id.lower() in _ESMFOLD2_BUILTIN_RESETTABLE_IDS:
+            explicit_id = ""
+            selection_source = "ui_variant_overrode_legacy_default"
+        else:
+            explicit_id = esmf_id
+            selection_source = "explicit_esmf_model_id"
+
+    common_assets = list(MODEL_COMMON_ASSETS["esmfold2"])
+    if explicit_id:
+        low_id = explicit_id.lower()
+        if low_id in ("biohub/esmfold2.1", "ef2.1"):
+            return {
+                "effective_variant": "ef2.1",
+                "variant_name": "full",
+                "model_id_or_path": ESMFOLD2_DEFAULT_FULL_MODEL_ID,
+                "weight_keys": ["esmc", "esmfold2_1"],
+                "fold_bundle": "af3am-esmfold2_1",
+                "esmc_bundle": "af3am-esmc",
+                "common_asset_roles": common_assets,
+                "is_custom_model": False,
+                "selection_source": selection_source,
+            }
+        if low_id in ("biohub/esmfold2.1-fast", "ef2.1-fast"):
+            return {
+                "effective_variant": "ef2.1-fast",
+                "variant_name": "fast",
+                "model_id_or_path": ESMFOLD2_DEFAULT_FAST_MODEL_ID,
+                "weight_keys": ["esmc", "esmfold2_1_fast"],
+                "fold_bundle": "af3am-esmfold2_1_fast",
+                "esmc_bundle": "af3am-esmc",
+                "common_asset_roles": common_assets,
+                "is_custom_model": False,
+                "selection_source": selection_source,
+            }
+        return {
+            "effective_variant": explicit_id,
+            "variant_name": "custom",
+            "model_id_or_path": explicit_id,
+            "weight_keys": [],
+            "fold_bundle": None,
+            "esmc_bundle": "af3am-esmc",
+            "common_asset_roles": common_assets,
+            "is_custom_model": True,
+            "selection_source": selection_source,
+        }
+
+    if val_var:
+        raw_var = val_var
+        if selection_source == "default":
+            selection_source = "validation_variant"
+    elif ui_var:
+        raw_var = ui_var
+        if selection_source == "default":
+            selection_source = "model_variant"
+    elif esmf_var:
+        raw_var = esmf_var
+        if selection_source == "default":
+            selection_source = "esmf_model_variant"
+    else:
+        raw_var = "fast"
+
+    low_var = raw_var.lower()
+    if low_var in ("full", "ef2.1", "biohub/esmfold2.1"):
+        return {
+            "effective_variant": "ef2.1",
+            "variant_name": "full",
+            "model_id_or_path": ESMFOLD2_DEFAULT_FULL_MODEL_ID,
+            "weight_keys": ["esmc", "esmfold2_1"],
+            "fold_bundle": "af3am-esmfold2_1",
+            "esmc_bundle": "af3am-esmc",
+            "common_asset_roles": common_assets,
+            "is_custom_model": False,
+            "selection_source": selection_source,
+        }
+    if low_var in ("fast", "ef2.1-fast", "biohub/esmfold2.1-fast"):
+        return {
+            "effective_variant": "ef2.1-fast",
+            "variant_name": "fast",
+            "model_id_or_path": ESMFOLD2_DEFAULT_FAST_MODEL_ID,
+            "weight_keys": ["esmc", "esmfold2_1_fast"],
+            "fold_bundle": "af3am-esmfold2_1_fast",
+            "esmc_bundle": "af3am-esmc",
+            "common_asset_roles": common_assets,
+            "is_custom_model": False,
+            "selection_source": selection_source,
+        }
+    return {
+        "effective_variant": raw_var,
+        "variant_name": "custom",
+        "model_id_or_path": raw_var,
+        "weight_keys": [],
+        "fold_bundle": None,
+        "esmc_bundle": "af3am-esmc",
+        "common_asset_roles": common_assets,
+        "is_custom_model": True,
+        "selection_source": selection_source,
+    }
+
+
+def _load_rfd4_request(params: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Load RFD4 request and optional oracle_runtime from inline params, prepared JSON, or closure dir."""
+    p = params if isinstance(params, Mapping) else {}
+    req_obj: dict[str, Any] = {}
+    oracle_rt: dict[str, Any] = {}
+    source = "top_level_only"
+
+    inline = p.get("rfd4_request")
+    if isinstance(inline, Mapping):
+        req_obj = dict(inline)
+        source = "inline"
+    else:
+        cand_paths: list[tuple[Path, str]] = []
+        prep_raw = p.get("rfd4_prepared_request")
+        if isinstance(prep_raw, (str, Path)) and str(prep_raw).strip():
+            cand_paths.append((Path(str(prep_raw)), "prepared_file"))
+        closure_raw = p.get("rfd4_input_closure")
+        if isinstance(closure_raw, (str, Path)) and str(closure_raw).strip():
+            cand_paths.append((Path(str(closure_raw)) / "request.json", "closure_dir"))
+        for cand, src_label in cand_paths:
+            try:
+                if cand.is_file():
+                    loaded = json.loads(cand.read_text(encoding="utf-8"))
+                    if isinstance(loaded, Mapping):
+                        if isinstance(loaded.get("request"), Mapping):
+                            req_obj = dict(loaded["request"])
+                        else:
+                            req_obj = dict(loaded)
+                        if isinstance(loaded.get("oracle_runtime"), Mapping):
+                            oracle_rt.update({str(k): v for k, v in loaded["oracle_runtime"].items()})
+                        source = src_label
+                        break
+            except Exception:
+                pass
+
+    param_oracle = p.get("oracle_runtime")
+    if isinstance(param_oracle, Mapping):
+        oracle_rt.update({str(k): v for k, v in param_oracle.items()})
+    return req_obj, oracle_rt, source
+
+
+def _resolve_rfd4_policy_context(
+    params: Mapping[str, Any],
+    *,
+    mode: str | None = None,
+) -> dict[str, Any]:
+    """Authoritative RFD4 stage-level option interpretation across fresh, saved, and resumed requests (R1.10)."""
+    p = params if isinstance(params, Mapping) else {}
+    rfd4_req, oracle_rt, request_source = _load_rfd4_request(p)
+    mode_norm = str(mode or p.get("mode") or "").strip().lower()
+    req_mode = str(rfd4_req.get("mode") or "").strip().lower()
+    if req_mode:
+        eff_mode = req_mode
+    elif mode_norm in ("generate", "evaluate", "preview_settings"):
+        eff_mode = mode_norm
+    else:
+        eff_mode = "generate"
+    primary_stage_role = (
+        "evaluation" if eff_mode == "evaluate"
+        else "preview" if eff_mode == "preview_settings"
+        else "generator"
+    )
+
+    reasons: list[str] = []
+
+    def _add_reason(r: str) -> None:
+        if r not in reasons:
+            reasons.append(r)
+
+    if eff_mode != "generate":
+        _add_reason(f"rfd4p_mode_requires_pytorch:{eff_mode}")
+
+    settings = rfd4_req.get("settings") if isinstance(rfd4_req.get("settings"), Mapping) else {}
+    gen = settings.get("generation") if isinstance(settings.get("generation"), Mapping) else {}
+    gen_args = gen.get("args") if isinstance(gen.get("args"), Mapping) else {}
+    search = settings.get("search") if isinstance(settings.get("search"), Mapping) else {}
+    groups = rfd4_req.get("groups") if isinstance(rfd4_req.get("groups"), Mapping) else {}
+    providers = rfd4_req.get("providers") if isinstance(rfd4_req.get("providers"), Mapping) else {}
+    inp = rfd4_req.get("input") if isinstance(rfd4_req.get("input"), Mapping) else {}
+
+    # 1. Guidance (nested & top-level; zero guidance_w != 1.0 is NEVER treated as omitted!)
+    if _is_nonempty(rfd4_req.get("guidance")):
+        _add_reason("rfd4p_guidance_model_requires_pytorch")
+    if _is_nonempty(groups.get("guidance")):
+        _add_reason(f"rfd4p_guidance_group_requires_pytorch:{groups['guidance']}")
+
+    effective_guidance_w: Any = None
+    if "guidance_w" in gen_args and gen_args.get("guidance_w") is not None and not isinstance(gen_args.get("guidance_w"), bool):
+        effective_guidance_w = gen_args.get("guidance_w")
+    elif "guidance_w" in p and p.get("guidance_w") is not None and not isinstance(p.get("guidance_w"), bool):
+        effective_guidance_w = p.get("guidance_w")
+    if effective_guidance_w is not None:
+        try:
+            if abs(float(effective_guidance_w) - 1.0) > 1e-6:
+                _add_reason("rfd4p_cfg_guidance_requires_pytorch")
+        except (TypeError, ValueError):
+            _add_reason("rfd4p_cfg_guidance_requires_pytorch")
+
+    # 2. Resume, saved state, adapter, trajectory saving (omitted/null/false vs explicit zero!)
+    has_saved_state_or_resume = False
+    resume_slot = rfd4_req.get("resume_slot")
+    if resume_slot is not None and not (isinstance(resume_slot, str) and not resume_slot.strip()):
+        has_saved_state_or_resume = True
+        _add_reason("rfd4p_search_resume_requires_pytorch")
+    adapter_slot = rfd4_req.get("adapter_slot")
+    if adapter_slot is not None and not (isinstance(adapter_slot, str) and not adapter_slot.strip()):
+        _add_reason("rfd4p_adapter_requires_pytorch")
+    if _is_nonempty(rfd4_req.get("metric_extensions")):
+        _add_reason("rfd4p_metric_extensions_require_pytorch")
+
+    if _is_nonempty(search.get("checkpoints")) or _is_nonempty(search.get("save_criteria")):
+        has_saved_state_or_resume = True
+        _add_reason("rfd4p_beam_search_requires_pytorch")
+    if _truthy(search.get("save_states")):
+        has_saved_state_or_resume = True
+        _add_reason("rfd4p_saved_states_require_pytorch")
+    if _truthy(search.get("save_rollouts")):
+        has_saved_state_or_resume = True
+        _add_reason("rfd4p_saved_rollouts_require_pytorch")
+    raw_resume_seed = search.get("resume_seed")
+    if raw_resume_seed is not None and not isinstance(raw_resume_seed, bool):
+        if not (isinstance(raw_resume_seed, str) and not raw_resume_seed.strip()):
+            has_saved_state_or_resume = True
+            _add_reason("rfd4p_search_resume_seed_requires_pytorch")
+
+    raw_save_traj = gen_args.get("save_trajectory_every") if "save_trajectory_every" in gen_args else p.get("save_trajectory_every")
+    effective_save_traj: int | None = None
+    if raw_save_traj is not None and not isinstance(raw_save_traj, bool):
+        if not (isinstance(raw_save_traj, str) and not raw_save_traj.strip()):
+            try:
+                effective_save_traj = int(raw_save_traj)
+                if effective_save_traj > 0:
+                    has_saved_state_or_resume = True
+                    _add_reason("rfd4p_trajectory_saving_requires_pytorch")
+            except (TypeError, ValueError):
+                has_saved_state_or_resume = True
+                _add_reason("rfd4p_trajectory_saving_requires_pytorch")
+
+    # Canonical & legacy seed resolution (zero is an explicit seed, NEVER treated as omitted!)
+    effective_seed: int | None = None
+    seed_source = "omitted"
+    for cand_val, cand_src in (
+        (settings.get("seed") if "seed" in settings else None, "settings.seed"),
+        (p.get("seed") if "seed" in p else None, "legacy_seed"),
+        (p.get("rfd4_seed") if "rfd4_seed" in p else None, "legacy_rfd4_seed"),
+    ):
+        if cand_val is not None and not isinstance(cand_val, bool):
+            if not (isinstance(cand_val, str) and not cand_val.strip()):
+                try:
+                    effective_seed = int(cand_val)
+                    seed_source = cand_src
+                    break
+                except (TypeError, ValueError):
+                    pass
+
+    # 3. Top-level legacy flags
+    for key in ("guidance_model", "contract_ca", "adapter_path", "search_resume_from", "hydra_overrides"):
+        if _is_nonempty(p.get(key)):
+            if key == "search_resume_from":
+                has_saved_state_or_resume = True
+            _add_reason(f"rfd4p_{key}_requires_pytorch")
+    if _truthy(p.get("use_rosetta_developability")) or _truthy(p.get("use_foldseek")) or _truthy(p.get("use_cath")):
+        _add_reason("rfd4p_external_evaluators_require_pytorch")
+
+    # 4. Pair conditions & non-unit assembly (nested & top-level)
+    has_pair_conditions = False
+    if inp.get("kind") == "condition_spec":
+        for ex in inp.get("examples") or ():
+            if isinstance(ex, Mapping) and _is_nonempty(ex.get("pair_conditions")):
+                has_pair_conditions = True
+                _add_reason("rfd4p_pair_conditions_require_pytorch")
+                break
+        ga = inp.get("global_args") if isinstance(inp.get("global_args"), Mapping) else {}
+        nested_asm = str(ga.get("assembly_id") or ga.get("input_assembly") or "1").strip()
+        if nested_asm and nested_asm != "1":
+            _add_reason(f"rfd4p_non_unit_assembly_requires_pytorch:{nested_asm}")
+    top_asm = str(p.get("input_assembly") or "1").strip()
+    if top_asm and top_asm != "1":
+        _add_reason(f"rfd4p_non_unit_assembly_requires_pytorch:{top_asm}")
+
+    # 5. Inline evaluators, metrics_tags, and independent refolding oracles
+    inline_metrics = providers.get("inline_metrics") if isinstance(providers.get("inline_metrics"), Mapping) else {}
+    inline_profile = str(inline_metrics.get("profile") or "").strip().lower()
+    if inline_profile == "developability_metrics":
+        _add_reason(f"rfd4p_external_evaluator_profile_requires_pytorch:{inline_profile}")
+
+    refold_provider = providers.get("refolding_oracles") if isinstance(providers.get("refolding_oracles"), Mapping) else {}
+    refold_profile = str(refold_provider.get("profile") or "").strip().lower()
+
+    raw_tags = settings.get("metrics_tags")
+    metrics_tags = [str(t) for t in raw_tags] if isinstance(raw_tags, (list, tuple, set)) else []
+    for tag in sorted(set(metrics_tags)):
+        t_low = tag.lower()
+        if any(tok in t_low for tok in ("rosetta", "foldseek", "cath", "developability")):
+            _add_reason(f"rfd4p_external_evaluator_tag_requires_pytorch:{tag}")
+
+    top_oracle_fam = str(p.get("oracle_parameter_family") or "").strip().lower()
+    req_oracle_fam = str(rfd4_req.get("oracle_parameter_family") or "").strip().lower()
+    eff_oracle_fam = req_oracle_fam or top_oracle_fam or None
+    if top_oracle_fam in ("protenix", "af3"):
+        _add_reason(f"rfd4p_{top_oracle_fam}_oracle_requires_pytorch")
+    if req_oracle_fam in ("protenix", "af3"):
+        _add_reason(f"rfd4p_{req_oracle_fam}_oracle_requires_pytorch")
+
+    active_oracle_profiles: list[str] = []
+    active_oracle_families: set[str] = set()
+    if rfd4_req:
+        try:
+            try:
+                from scripts.lib.rfd4_proteina_contract import selected_dependencies as _rfd4_selected_deps
+            except ModuleNotFoundError:
+                _repo_str = str(Path(__file__).resolve().parents[3])
+                if _repo_str not in sys.path:
+                    sys.path.insert(0, _repo_str)
+                from scripts.lib.rfd4_proteina_contract import selected_dependencies as _rfd4_selected_deps
+            req_deps = _rfd4_selected_deps(rfd4_req)
+            active_oracle_profiles = [str(x) for x in (req_deps.get("active_oracle_profiles") or [])]
+            dep_fam = str(req_deps.get("oracle_parameter_family") or "").strip().lower()
+            for prof in active_oracle_profiles:
+                fam = "af2" if prof == "af2" else (dep_fam or prof)
+                active_oracle_families.add(fam)
+        except Exception:
+            pass
+    if active_oracle_profiles:
+        _add_reason(f"rfd4p_external_refold_oracle_requires_pytorch:{','.join(active_oracle_profiles)}")
+
+    if refold_profile in ("protenix", "af3", "af2") and metrics_tags:
+        if not active_oracle_profiles:
+            _add_reason(f"rfd4p_{refold_profile}_oracle_requires_pytorch")
+            fam = "af2" if refold_profile == "af2" else (eff_oracle_fam or refold_profile)
+            active_oracle_families.add(fam)
+
+    for tag in sorted(set(metrics_tags)):
+        t_low = tag.lower()
+        if ("refold" in t_low or "oracle" in t_low or t_low == "antibody") and not active_oracle_profiles:
+            _add_reason(f"rfd4p_external_refold_oracle_tag_requires_pytorch:{tag}")
+            active_oracle_families.add(eff_oracle_fam or refold_profile or "protenix")
+
+    for fam in ("protenix", "af3", "af2", "foldseek"):
+        if _is_nonempty(oracle_rt.get(fam)):
+            _add_reason("rfd4p_external_oracle_runtime_requires_pytorch")
+            if fam in ("protenix", "af3", "af2"):
+                active_oracle_families.add(fam)
+
+    sorted_oracle_families = sorted(active_oracle_families)
+    refold_stage_backend = (
+        "colabfold_cuda" if "protenix" in active_oracle_families
+        else "pytorch" if sorted_oracle_families
+        else None
+    )
+
+    effective_options: dict[str, Any] = {
+        "mode": eff_mode,
+        "stage_role": primary_stage_role,
+        "request_source": request_source,
+        "seed": effective_seed,
+        "seed_source": seed_source,
+        "guidance_w": effective_guidance_w,
+        "save_trajectory_every": effective_save_traj,
+        "has_saved_state_or_resume": has_saved_state_or_resume,
+        "has_pair_conditions": has_pair_conditions,
+        "oracle_parameter_family": eff_oracle_fam,
+        "active_oracle_profiles": active_oracle_profiles,
+        "active_oracle_families": sorted_oracle_families,
+        "refold_stage_backend": refold_stage_backend,
+    }
+    return {
+        "mode": eff_mode,
+        "stage_role": primary_stage_role,
+        "reasons": reasons,
+        "effective_options": effective_options,
+        "active_oracle_families": sorted_oracle_families,
+        "active_oracle_profiles": active_oracle_profiles,
+        "oracle_runtime": oracle_rt,
+    }
+
+
+def resolve_rfd4_stage_policy(
+    params: Mapping[str, Any] | None,
+    *,
+    mode: str | None = None,
+) -> dict[str, Any]:
+    """Public helper exposing RFD4 stage-level option interpretation and oracle role separation."""
+    return _resolve_rfd4_policy_context(params if isinstance(params, Mapping) else {}, mode=mode)
 
 
 def _explicit_opt_out_reasons(eff: str, p: Mapping[str, Any]) -> list[str]:
@@ -939,6 +1448,7 @@ def colabfold_cuda_fallback_reasons(
     params: Mapping[str, Any] | None = None,
     *,
     mode: str | None = None,
+    bioemu2_physicality_checker_available: bool = False,
 ) -> list[str]:
     """Return non-empty list of reasons if this job must route to its PyTorch SIF instead of colabfold-cuda."""
     p = params if isinstance(params, Mapping) else {}
@@ -1017,86 +1527,47 @@ def colabfold_cuda_fallback_reasons(
         return reasons
 
     if eff == "bioemu2":
-        _norm, bio_reasons, _eff_opts = _resolve_bioemu2_policy_context(p)
+        _norm, bio_reasons, _eff_opts = _resolve_bioemu2_policy_context(
+            p, physicality_checker_available=bioemu2_physicality_checker_available
+        )
         return bio_reasons
 
     if eff == "esmfold2":
-        if _is_nonempty(p.get("distogram_conditioning")):
+        if _is_nonempty(p.get("distogram_conditioning")) or _is_nonempty(p.get("esmf_distogram_conditioning")):
             reasons.append("esmfold2_distogram_conditioning_requires_pytorch")
-        custom_id = str(p.get("model_id_or_path") or p.get("esmf_model_id_or_path") or "").strip()
-        if custom_id and custom_id not in ("biohub/ESMFold2.1", "biohub/ESMFold2.1-Fast", "ef2.1", "ef2.1-fast"):
-            reasons.append(f"esmfold2_custom_model_id_requires_pytorch:{custom_id}")
-        if str(p.get("device") or "").strip().lower() == "cpu":
+        sel = resolve_esmfold2_model_selection(p)
+        if sel["is_custom_model"]:
+            reasons.append(f"esmfold2_custom_model_id_requires_pytorch:{sel['model_id_or_path']}")
+        device_val = (_clean_str(p.get("device")) or _clean_str(p.get("esmf_device"))).lower()
+        if device_val == "cpu":
             reasons.append("esmfold2_cpu_device_requires_pytorch")
-        if str(p.get("msa_format") or "").strip().lower() == "stockholm":
+        msa_fmt = (_clean_str(p.get("msa_format")) or _clean_str(p.get("esmf_msa_format"))).lower()
+        if msa_fmt == "stockholm":
             reasons.append("esmfold2_stockholm_msa_requires_pytorch")
-        if p.get("msa_remove_insertions") is False:
+        rem_ins = (
+            p.get("msa_remove_insertions")
+            if ("msa_remove_insertions" in p and p.get("msa_remove_insertions") is not None)
+            else p.get("esmf_msa_remove_insertions")
+        )
+        if rem_ins is False or _parse_optional_bool(rem_ins) is False:
             reasons.append("esmfold2_keep_insertions_requires_pytorch")
-        if _is_nonempty(p.get("covalent_bonds")) or _is_nonempty(p.get("native_covalent_bonds")):
+        if (
+            _is_nonempty(p.get("covalent_bonds"))
+            or _is_nonempty(p.get("esmf_covalent_bonds"))
+            or _is_nonempty(p.get("native_covalent_bonds"))
+        ):
             reasons.append("esmfold2_covalent_bonds_require_pytorch")
         return reasons
 
     if eff == "rfd4_proteina":
-        rfd4_req = p.get("rfd4_request")
-        rfd4_req_mode = (
-            str(rfd4_req.get("mode") or "").strip().lower()
-            if isinstance(rfd4_req, Mapping)
-            else ""
-        )
-        if mode_norm in ("evaluate", "preview_settings"):
-            reasons.append(f"rfd4p_mode_requires_pytorch:{mode_norm}")
-        elif rfd4_req_mode in ("evaluate", "preview_settings"):
-            reasons.append(f"rfd4p_mode_requires_pytorch:{rfd4_req_mode}")
-        guidance_w = p.get("guidance_w")
-        if guidance_w is not None and not isinstance(guidance_w, bool):
-            try:
-                if abs(float(guidance_w) - 1.0) > 1e-6:
-                    reasons.append("rfd4p_cfg_guidance_requires_pytorch")
-            except (TypeError, ValueError):
-                reasons.append("rfd4p_cfg_guidance_requires_pytorch")
-        for key in ("guidance_model", "contract_ca", "adapter_path", "search_resume_from", "hydra_overrides"):
-            if _is_nonempty(p.get(key)):
-                reasons.append(f"rfd4p_{key}_requires_pytorch")
-        if _truthy(p.get("use_rosetta_developability")) or _truthy(p.get("use_foldseek")) or _truthy(p.get("use_cath")):
-            reasons.append("rfd4p_external_evaluators_require_pytorch")
-        oracle_family = str(p.get("oracle_parameter_family") or "").strip().lower()
-        if oracle_family in ("protenix", "af3"):
-            reasons.append(f"rfd4p_{oracle_family}_oracle_requires_pytorch")
-        if isinstance(rfd4_req, Mapping):
-            req_oracle_family = str(rfd4_req.get("oracle_parameter_family") or "").strip().lower()
-            if req_oracle_family in ("protenix", "af3"):
-                reasons.append(f"rfd4p_{req_oracle_family}_oracle_requires_pytorch")
-            try:
-                from scripts.lib.rfd4_proteina_contract import selected_dependencies as _rfd4_selected_deps
-                req_deps = _rfd4_selected_deps(rfd4_req)
-                active_oracles = list(req_deps.get("active_oracle_profiles") or [])
-                if active_oracles:
-                    reasons.append(f"rfd4p_external_refold_oracle_requires_pytorch:{','.join(active_oracles)}")
-            except Exception:
-                pass
-        assembly = str(p.get("input_assembly") or "1").strip()
-        if assembly and assembly != "1":
-            reasons.append(f"rfd4p_non_unit_assembly_requires_pytorch:{assembly}")
-        return reasons
+        return list(_resolve_rfd4_policy_context(p, mode=mode)["reasons"])
 
     return [f"unhandled_model:{eff}"]
 
 
 def _resolve_esmfold2_variant(p: Mapping[str, Any]) -> tuple[str, list[str]]:
-    raw = str(
-        p.get("esmfold2_validation_variant")
-        or p.get("esmf_model_variant")
-        or p.get("model_variant")
-        or p.get("esmf_model_id_or_path")
-        or p.get("model_id_or_path")
-        or "fast"
-    ).strip()
-    low = raw.lower()
-    if low in ("full", "ef2.1", "biohub/esmfold2.1"):
-        return "ef2.1", ["esmc", "esmfold2_1"]
-    if low in ("fast", "ef2.1-fast", "biohub/esmfold2.1-fast"):
-        return "ef2.1-fast", ["esmc", "esmfold2_1_fast"]
-    return raw, ["esmc", "esmfold2_1_fast"]
+    sel = resolve_esmfold2_model_selection(p)
+    return sel["effective_variant"], list(sel["weight_keys"])
 
 
 def colabfold_cuda_required_weight_keys(
@@ -1127,25 +1598,34 @@ def _resolve_stage_variant_and_options(
     p: Mapping[str, Any],
     *,
     mode: str | None = None,
+    bioemu2_physicality_checker_available: bool = False,
 ) -> tuple[str | None, dict[str, Any]]:
     mode_norm = str(mode or p.get("mode") or "").strip().lower()
     if eff == "bioemu2":
-        _norm, _reasons, eff_opts = _resolve_bioemu2_policy_context(p)
+        _norm, _reasons, eff_opts = _resolve_bioemu2_policy_context(
+            p, physicality_checker_available=bioemu2_physicality_checker_available
+        )
         return str(eff_opts.get("checkpoint") or BIOEMU2_MODEL_ID), eff_opts
     if eff == "esmfold2":
-        variant, _keys = _resolve_esmfold2_variant(p)
-        return variant, {
-            "model_variant": variant,
-            "model_id_or_path": str(p.get("esmf_model_id_or_path") or p.get("model_id_or_path") or "").strip() or None,
+        sel = resolve_esmfold2_model_selection(p)
+        return sel["effective_variant"], {
+            "model_variant": sel["effective_variant"],
+            "variant_name": sel["variant_name"],
+            "model_id_or_path": sel["model_id_or_path"],
+            "selection_source": sel["selection_source"],
             "gpu_count": resolve_requested_gpu_count("esmfold2", p),
         }
     if eff == "protenix":
         wname = str(p.get("protenix_model_name") or p.get("protenix_model_weights") or "protenix-v2").strip()
-        return (wname or "protenix-v2"), {
+        opts: dict[str, Any] = {
             "model_weights": wname or "protenix-v2",
             "gpu_count": resolve_requested_gpu_count("protenix", p),
             "use_template": _truthy(p.get("protenix_use_template")),
         }
+        if p.get("_rfd4_stage_role") == "refold":
+            opts["stage_role"] = "refold"
+            opts["optional"] = True
+        return (wname or "protenix-v2"), opts
     if eff == "boltz2":
         is_fold_cp = _truthy(p.get("boltz_cp_experimental")) or str(p.get("pred_method") or "").strip().lower() == "fold_cp"
         return ("fold_cp" if is_fold_cp else "boltz2"), {
@@ -1169,23 +1649,19 @@ def _resolve_stage_variant_and_options(
             "mode": mode_norm or "predict",
         }
     if eff == "rfd4_proteina":
-        rfd4_req = p.get("rfd4_request")
-        eff_mode = (
-            str(rfd4_req.get("mode") or mode_norm or "generate").strip().lower()
-            if isinstance(rfd4_req, Mapping)
-            else (mode_norm or "generate")
-        )
-        return eff_mode, {
-            "mode": eff_mode,
-            "guidance_w": p.get("guidance_w"),
-            "oracle_parameter_family": (
-                str(p.get("oracle_parameter_family") or (rfd4_req.get("oracle_parameter_family") if isinstance(rfd4_req, Mapping) else "") or "").strip().lower() or None
-            ),
-        }
+        rfd4_ctx = _resolve_rfd4_policy_context(p, mode=mode)
+        return rfd4_ctx["mode"], rfd4_ctx["effective_options"]
     return None, {}
 
 
-def _resolve_postprocessor_roles(workflow_model_id: str | None, p: Mapping[str, Any]) -> list[str]:
+def _resolve_postprocessor_roles(
+    workflow_model_id: str | None,
+    p: Mapping[str, Any],
+    *,
+    model_key: str | None = None,
+    bioemu2_physicality_checker_available: bool = False,
+    effective_options: Mapping[str, Any] | None = None,
+) -> list[str]:
     roles: list[str] = []
     mid = str(workflow_model_id or "").strip().lower()
     if mid == "conformational_mapping" or isinstance(p.get("cm_request"), Mapping) or _is_nonempty(p.get("cm_request_path")):
@@ -1196,6 +1672,23 @@ def _resolve_postprocessor_roles(workflow_model_id: str | None, p: Mapping[str, 
             roles.append("pytorch_frustratometer.sif")
     elif _parse_optional_bool(p.get("run_frustratometer")) is True:
         roles.append("pytorch_frustratometer.sif")
+    if model_key == "bioemu2":
+        phys_mode = (
+            str(effective_options.get("physicality_filter_mode") or "").strip().lower()
+            if isinstance(effective_options, Mapping)
+            else ""
+        )
+        if not phys_mode:
+            _norm, _reasons, bio_opts = _resolve_bioemu2_policy_context(
+                p, physicality_checker_available=bioemu2_physicality_checker_available
+            )
+            phys_mode = str(bio_opts.get("physicality_filter_mode") or "").strip().lower()
+        if phys_mode and phys_mode != BIOEMU2_UNCHECKED_PHYSICALITY_MODE:
+            roles.append(
+                BIOEMU2_PHYSICALITY_CHECKER_PACKAGED_ROLE
+                if bioemu2_physicality_checker_available
+                else BIOEMU2_PHYSICALITY_CHECKER_MISSING_ROLE
+            )
     return roles
 
 
@@ -1286,7 +1779,10 @@ def should_use_colabfold_cuda(
     target_availability: Callable[[str, list[str]], tuple[bool, list[str]]] | Mapping[str, Any] | None = None,
 ) -> tuple[bool, list[str]]:
     """Return (use_cf_cuda, reasons). If False, reasons lists every fallback/missing-asset cause."""
-    reasons = colabfold_cuda_fallback_reasons(model_id, params, mode=mode)
+    bio_checker_avail = _target_has_bioemu2_physicality_checker(target_availability)
+    reasons = colabfold_cuda_fallback_reasons(
+        model_id, params, mode=mode, bioemu2_physicality_checker_available=bio_checker_avail
+    )
     if reasons:
         return False, reasons
     eff_target_kind = _resolve_target_kind(
@@ -1343,10 +1839,20 @@ def _build_stage_decision(
     weights_root: Path | str | None,
     target_availability: Callable[[str, list[str]], tuple[bool, list[str]]] | Mapping[str, Any] | None,
 ) -> dict[str, Any]:
+    bio_checker_avail = _target_has_bioemu2_physicality_checker(target_availability)
     effective_variant, effective_options = _resolve_stage_variant_and_options(
-        model_key, stage_params, mode=mode
+        model_key,
+        stage_params,
+        mode=mode,
+        bioemu2_physicality_checker_available=bio_checker_avail,
     )
-    postprocessor_roles = _resolve_postprocessor_roles(workflow_model_id, stage_params)
+    postprocessor_roles = _resolve_postprocessor_roles(
+        workflow_model_id,
+        stage_params,
+        model_key=model_key,
+        bioemu2_physicality_checker_available=bio_checker_avail,
+        effective_options=effective_options,
+    )
     ref_image = (
         "fold-cp.sif"
         if (model_key == "boltz2" and effective_variant == "fold_cp")
@@ -1375,7 +1881,12 @@ def _build_stage_decision(
     if base_process == "OpenDDEDesignBackbone":
         sci_reasons.append("opendde_backbone_design_requires_opendde_sif")
     else:
-        sci_reasons = colabfold_cuda_fallback_reasons(model_key, stage_params, mode=mode)
+        sci_reasons = colabfold_cuda_fallback_reasons(
+            model_key,
+            stage_params,
+            mode=mode,
+            bioemu2_physicality_checker_available=bio_checker_avail,
+        )
     if sci_reasons:
         return {
             "stage_id": stage_id,
@@ -1683,7 +2194,9 @@ def resolve_stage_colabfold_cuda_decision(
             "weight_keys": [],
             "common_asset_roles": [],
             "image_role": ref_img,
-            "postprocessor_roles": _resolve_postprocessor_roles(None, p),
+            "postprocessor_roles": _resolve_postprocessor_roles(
+                None, p, model_key=model_key, effective_options=eff_opts
+            ),
             "reason": [f"colabfold_cuda_not_enabled:{model_key}"],
         }
 
@@ -1729,3 +2242,30 @@ def estimate_mg_shm_bytes(sequence_length: int, n_samples: int = 5, gpu_count: i
     n = max(1, int(sequence_length or 0))
     s = max(1, int(n_samples or 1))
     return int(3 * n * n * 4 * s)
+
+
+def _cli_check_rfd4_request(request_json_path: str) -> dict[str, Any]:
+    params: dict[str, Any] = {"rfd4_prepared_request": request_json_path}
+    rt_env = os.environ.get("BMS_RFD4_ORACLE_RUNTIME", "").strip()
+    if rt_env:
+        try:
+            parsed_rt = json.loads(rt_env)
+            if isinstance(parsed_rt, Mapping):
+                params["oracle_runtime"] = dict(parsed_rt)
+        except Exception:
+            pass
+    ctx = _resolve_rfd4_policy_context(params)
+    return {
+        "use_colabfold_cuda": len(ctx["reasons"]) == 0,
+        "mode": ctx["mode"],
+        "stage_role": ctx["stage_role"],
+        "reasons": ctx["reasons"],
+        "active_oracle_families": ctx["active_oracle_families"],
+    }
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--check-rfd4-request":
+        print(json.dumps(_cli_check_rfd4_request(sys.argv[2]), sort_keys=True))
+        raise SystemExit(0)
+    raise SystemExit("usage: colabfold_cuda_policy.py --check-rfd4-request <request.json>")
