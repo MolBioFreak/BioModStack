@@ -1157,3 +1157,453 @@ def test_esmfold2_non_cf_pdb_rejected_for_bfactor_reading():
     }
     with pytest.raises(ValueError, match="unverified_esmfold2_pdb_confidence_dialect"):
         _cif_residue_confidence(selected)
+
+# ---------------------------------------------------------------------------
+# R1.12 / C1.12: Boltz2 pre-ranking sample accounting & partial-return tests
+# ---------------------------------------------------------------------------
+
+
+def _write_cf_boltz2_sample(
+    directory: Path,
+    stem: str,
+    *,
+    plddt: float,
+    ranking_score: float,
+    ext: str = "pdb",
+    include_conf: bool = True,
+    include_summary: bool = True,
+    include_coords: bool = True,
+) -> tuple[str, dict, dict]:
+    directory.mkdir(parents=True, exist_ok=True)
+    chains = [("A", [("ALA", plddt), ("GLY", plddt), ("VAL", plddt)])]
+    pdb_text = _sample_pdb(chains)
+    conf, summ = _cf_boltz2_confidences(chains)
+    summ["ranking_score"] = ranking_score
+    if include_coords:
+        (directory / f"{stem}.{ext}").write_text(pdb_text, encoding="utf-8")
+    if include_conf:
+        (directory / f"{stem}_confidences.json").write_text(json.dumps(conf), encoding="utf-8")
+    if include_summary:
+        (directory / f"{stem}_summary_confidences.json").write_text(json.dumps(summ), encoding="utf-8")
+    return pdb_text, conf, summ
+
+
+def test_r1_12_missing_middle_member_preserves_valid_partial_and_original_ids(tmp_path):
+    raw_out = tmp_path / "work" / "cand1" / "raw_out"
+    pdb0, _, _ = _write_cf_boltz2_sample(raw_out, "cand1_sample0", plddt=72.0, ranking_score=0.61)
+    # Intentionally remove middle member cand1_sample1!
+    pdb2, _, _ = _write_cf_boltz2_sample(raw_out, "cand1_sample2", plddt=93.0, ranking_score=0.94)
+    (raw_out / "cand1_ranking_scores.csv").write_text(
+        "seed,sample,ranking_score\n9,0,0.61\n9,2,0.94\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "native_out"
+    flat_dir = tmp_path / "flat_out"
+    rows = b2_adapter.stage_boltz2_yaml_outputs(
+        raw_out=raw_out,
+        source="cand1",
+        ext="pdb",
+        diffusion_samples=3,
+        seed=9,
+        output_dir=out_dir,
+        flat_output_dir=flat_dir,
+    )
+    # Valid partial evidence preserved and sorted best-first with original IDs retained
+    assert len(rows) == 2
+    assert rows[0]["native_model_index"] == 0
+    assert rows[0]["original_sample_id"] == "cand1_seed9_sample2"
+    assert rows[0]["original_sample_index"] == 2
+    assert rows[0]["original_seed"] == 9
+    assert rows[1]["native_model_index"] == 1
+    assert rows[1]["original_sample_id"] == "cand1_seed9_sample0"
+    assert rows[1]["original_sample_index"] == 0
+    assert (flat_dir / "cand1_model_0.pdb").read_text(encoding="utf-8") == pdb2
+    assert (flat_dir / "cand1_model_1.pdb").read_text(encoding="utf-8") == pdb0
+
+    acc = json.loads((flat_dir / "cand1_sample_accounting.json").read_text(encoding="utf-8"))
+    assert acc["schema_name"] == "boltz2_sample_accounting"
+    assert acc["expectation_known"] is True
+    assert acc["expected_count"] == 3
+    assert acc["expected_identities"] == ["cand1_seed9_sample0", "cand1_seed9_sample1", "cand1_seed9_sample2"]
+    assert acc["missing_expected"] == ["cand1_seed9_sample1"]
+    assert acc["accounting_status"] == "partial"
+    assert acc["anomalies_detected"] is True
+    assert acc["set_matches_expected"] is False
+    assert acc["totals_match_expected"] is False
+    assert [r["original_sample_id"] for r in acc["ranked_samples"]] == ["cand1_seed9_sample2", "cand1_seed9_sample0"]
+
+
+def test_r1_12_duplicate_sample_and_extra_detected_even_with_equal_totals(tmp_path):
+    # A) Missing middle sample1 + conflicting duplicate CSV rows for sample0 -> total=3 == expected=3
+    raw_a = tmp_path / "dup_csv" / "raw_out"
+    _write_cf_boltz2_sample(raw_a, "cand1_sample0", plddt=72.0, ranking_score=0.61)
+    pdb2, _, _ = _write_cf_boltz2_sample(raw_a, "cand1_sample2", plddt=94.0, ranking_score=0.95)
+    (raw_a / "cand1_ranking_scores.csv").write_text(
+        "seed,sample,ranking_score\n9,0,0.61\n9,0,0.89\n9,2,0.95\n",
+        encoding="utf-8",
+    )
+    acc_a = b2_adapter.account_cf_af3_samples(raw_a, "cand1", "pdb", expected_samples=3, expected_seeds=[9])
+    assert acc_a["observed_occurrence_count"] == 3 == acc_a["expected_count"]
+    assert acc_a["totals_match_expected"] is True
+    assert acc_a["set_matches_expected"] is False
+    assert acc_a["anomalies_detected"] is True
+    assert acc_a["missing_expected"] == ["cand1_seed9_sample1"]
+    assert len(acc_a["duplicate_occurrences"]) == 1
+    assert acc_a["duplicate_occurrences"][0]["sample_id"] == "cand1_seed9_sample0"
+    assert acc_a["duplicate_occurrences"][0]["csv_row_count"] == 2
+    assert acc_a["duplicate_occurrences"][0]["conflicting_csv_scores"] is True
+    # Ambiguous duplicate sample0 excluded from ranking, while valid sample2 is preserved
+    assert acc_a["rank_eligible_ids"] == ["cand1_seed9_sample2"]
+    assert any(r["sample_id"] == "cand1_seed9_sample0" for r in acc_a["rank_ineligible"])
+    rows_a = b2_adapter.stage_boltz2_yaml_outputs(
+        raw_out=raw_a, source="cand1", ext="pdb", diffusion_samples=3, seed=9,
+        output_dir=tmp_path / "out_a", flat_output_dir=tmp_path / "flat_a",
+    )
+    assert len(rows_a) == 1 and rows_a[0]["original_sample_id"] == "cand1_seed9_sample2"
+    assert (tmp_path / "flat_a" / "cand1_model_0.pdb").read_text(encoding="utf-8") == pdb2
+
+    # B) Missing middle sample1 + identical duplicate physical file copy in subdir -> total=3 == expected=3
+    raw_b = tmp_path / "dup_file" / "raw_out"
+    _write_cf_boltz2_sample(raw_b, "cand1_sample0", plddt=72.0, ranking_score=0.61)
+    _write_cf_boltz2_sample(raw_b / "dup", "cand1_sample0", plddt=72.0, ranking_score=0.61)
+    _write_cf_boltz2_sample(raw_b, "cand1_sample2", plddt=94.0, ranking_score=0.95)
+    acc_b = b2_adapter.account_cf_af3_samples(raw_b, "cand1", "pdb", expected_samples=3, expected_seeds=[9])
+    assert acc_b["observed_occurrence_count"] == 3 == acc_b["expected_count"]
+    assert acc_b["totals_match_expected"] is True
+    assert acc_b["set_matches_expected"] is False
+    assert acc_b["missing_expected"] == ["cand1_seed9_sample1"]
+    assert acc_b["duplicate_occurrences"][0]["file_occurrence_count"] == 2
+    # Identical duplicate is NOT staged twice
+    assert acc_b["rank_eligible_ids"] == ["cand1_seed9_sample2", "cand1_seed9_sample0"]
+
+    # C) Missing middle sample1 + unexpected extra sample3 -> total=3 == expected=3
+    raw_c = tmp_path / "extra_sample" / "raw_out"
+    _write_cf_boltz2_sample(raw_c, "cand1_sample0", plddt=72.0, ranking_score=0.61)
+    _write_cf_boltz2_sample(raw_c, "cand1_sample2", plddt=88.0, ranking_score=0.88)
+    _write_cf_boltz2_sample(raw_c, "cand1_sample3", plddt=99.0, ranking_score=0.99)
+    acc_c = b2_adapter.account_cf_af3_samples(raw_c, "cand1", "pdb", expected_samples=3, expected_seeds=[9])
+    assert acc_c["totals_match_expected"] is True
+    assert acc_c["set_matches_expected"] is False
+    assert acc_c["missing_expected"] == ["cand1_seed9_sample1"]
+    assert acc_c["extras"] == ["cand1_seed9_sample3"]
+    # Extra is NOT promoted into ranked outputs even though its score is highest
+    assert acc_c["rank_eligible_ids"] == ["cand1_seed9_sample2", "cand1_seed9_sample0"]
+    assert any("unexpected_extra" in r["reasons"] for r in acc_c["rank_ineligible"])
+
+
+def test_r1_12_repeated_seed_label_detected_even_with_equal_totals(tmp_path):
+    # A) Requested seeds [9, 10] (1 sample each, total=2); observed seed9_sample0 + seed9_sample1 (total=2!)
+    raw_a = tmp_path / "rep_seed_obs" / "raw_out"
+    _write_cf_boltz2_sample(raw_a, "cand1_seed9_sample0", plddt=82.0, ranking_score=0.80)
+    _write_cf_boltz2_sample(raw_a, "cand1_seed9_sample1", plddt=95.0, ranking_score=0.95)
+    acc_a = b2_adapter.account_cf_af3_samples(raw_a, "cand1", "pdb", expected_samples=1, expected_seeds=[9, 10])
+    assert acc_a["observed_occurrence_count"] == 2 == acc_a["expected_count"]
+    assert acc_a["totals_match_expected"] is True
+    assert acc_a["set_matches_expected"] is False
+    assert acc_a["missing_expected"] == ["cand1_seed10_sample0"]
+    assert acc_a["extras"] == ["cand1_seed9_sample1"]
+    assert any(r["seed"] == 9 and r["reason"] == "exceeds_expected_samples_per_seed" for r in acc_a["repeated_seed_labels"])
+    assert acc_a["rank_eligible_ids"] == ["cand1_seed9_sample0"]
+
+    # B) Repeated seed label in the request itself ([9, 9])
+    raw_b = tmp_path / "rep_seed_req" / "raw_out"
+    _write_cf_boltz2_sample(raw_b, "cand1_seed9_sample0", plddt=82.0, ranking_score=0.80)
+    acc_b = b2_adapter.account_cf_af3_samples(raw_b, "cand1", "pdb", expected_samples=1, expected_seeds=[9, 9])
+    assert any(r["seed"] == 9 and r["reason"] == "repeated_in_request" for r in acc_b["repeated_seed_labels"])
+    assert acc_b["anomalies_detected"] is True
+    assert acc_b["set_matches_expected"] is False
+
+    # C) Control: normal single-seed multi-sample must NOT trigger repeated_seed_labels
+    raw_c = tmp_path / "normal_single_seed" / "raw_out"
+    _write_cf_boltz2_sample(raw_c, "cand1_sample0", plddt=75.0, ranking_score=0.70)
+    _write_cf_boltz2_sample(raw_c, "cand1_sample1", plddt=90.0, ranking_score=0.92)
+    (raw_c / "cand1_ranking_scores.csv").write_text("seed,sample,ranking_score\n9,0,0.70\n9,1,0.92\n", encoding="utf-8")
+    acc_c = b2_adapter.account_cf_af3_samples(raw_c, "cand1", "pdb", expected_samples=2, expected_seeds=[9])
+    assert acc_c["repeated_seed_labels"] == []
+    assert acc_c["duplicate_occurrences"] == []
+    assert acc_c["anomalies_detected"] is False
+    assert acc_c["accounting_status"] == "complete"
+
+
+def test_r1_12_incomplete_roles_and_unknown_expectation(tmp_path):
+    # A) Incomplete roles: sample1 has coordinates + summary ONLY (no full_detail _confidences.json)
+    raw_inc = tmp_path / "incomplete_roles" / "raw_out"
+    _write_cf_boltz2_sample(raw_inc, "cand1_sample0", plddt=75.0, ranking_score=0.70)
+    _write_cf_boltz2_sample(raw_inc, "cand1_sample1", plddt=95.0, ranking_score=0.95, include_conf=False)
+    _write_cf_boltz2_sample(raw_inc, "cand1_sample2", plddt=88.0, ranking_score=0.88)
+    acc_inc = b2_adapter.account_cf_af3_samples(raw_inc, "cand1", "pdb", expected_samples=3, expected_seeds=[9])
+    assert len(acc_inc["incomplete_roles"]) == 1
+    assert acc_inc["incomplete_roles"][0]["sample_id"] == "cand1_seed9_sample1"
+    assert acc_inc["incomplete_roles"][0]["missing_roles"] == ["full_detail"]
+    assert acc_inc["rank_eligible_ids"] == ["cand1_seed9_sample2", "cand1_seed9_sample0"]
+    assert acc_inc["accounting_status"] == "partial"
+
+    # B) Unknown expectation: leave expectation unknown, NEVER reconstruct from survivors
+    raw_unk = tmp_path / "unknown_exp" / "raw_out"
+    _write_cf_boltz2_sample(raw_unk, "cand1_sample0", plddt=75.0, ranking_score=0.70)
+    _write_cf_boltz2_sample(raw_unk, "cand1_sample2", plddt=90.0, ranking_score=0.91)
+    acc_unk = b2_adapter.account_cf_af3_samples(raw_unk, "cand1", "pdb", expected_samples=None)
+    assert acc_unk["expectation_known"] is False
+    assert acc_unk["expected_count"] is None
+    assert acc_unk["expected_identities"] is None
+    assert acc_unk["missing_expected"] == []
+    assert acc_unk["extras"] == []
+    assert acc_unk["accounting_status"] == "unknown_expectation"
+    assert [r["original_sample_id"] for r in acc_unk["ranked_samples"]] == ["cand1_sample2", "cand1_sample0"]
+
+    # Unknown expectation STILL detects duplicate CSV occurrences
+    (raw_unk / "cand1_ranking_scores.csv").write_text(
+        "seed,sample,ranking_score\n42,0,0.70\n42,0,0.85\n42,2,0.91\n",
+        encoding="utf-8",
+    )
+    acc_unk_dup = b2_adapter.account_cf_af3_samples(raw_unk, "cand1", "pdb", expected_samples=None)
+    assert acc_unk_dup["expectation_known"] is False
+    assert acc_unk_dup["accounting_status"] == "unknown_expectation_with_anomalies"
+    assert len(acc_unk_dup["duplicate_occurrences"]) == 1
+
+
+def test_r1_12_single_vs_batch_dry_run_vs_actual_and_direct_vs_resident_readback(tmp_path, capsys, monkeypatch):
+    from lib import cf_serve_batch
+
+    bundle = tmp_path / "af3am-boltz2"
+    bundle.mkdir()
+    ccd = tmp_path / "components.cif"
+    ccd.write_text("data_ccd\n", encoding="utf-8")
+    yamls_dir = tmp_path / "yamls"
+    yamls_dir.mkdir()
+    for name in ("candA", "candB"):
+        (yamls_dir / f"{name}.yaml").write_text(
+            yaml.safe_dump({"version": 1, "sequences": [{"protein": {"id": ["A"], "sequence": "AGV", "msa": "empty"}}]}),
+            encoding="utf-8",
+        )
+
+    # 1. Single vs batch dry-run matches actual invocation serve-routing & expected accounting
+    monkeypatch.setenv("BMS_CF_SERVE", "1")
+    monkeypatch.setattr(cf_serve_batch, "can_use_serve_batch", lambda **kw: kw["gpu_count"] <= 1 and kw["item_count"] >= 1)
+    for mode, src_args, want_count, want_batch in [
+        ("single", ["--yaml", str(yamls_dir / "candA.yaml")], 1, False),
+        ("batch", ["--input-dir", str(yamls_dir)], 2, True),
+    ]:
+        rc = b2_adapter.main([
+            *src_args,
+            "--output-dir", str(tmp_path / f"dry_{mode}"),
+            "--diffusion-samples", "3",
+            "--seed", "9",
+            "--bundle", str(bundle),
+            "--ccd", str(ccd),
+            "--dry-run",
+        ])
+        assert rc == 0
+        plan = json.loads(capsys.readouterr().out)
+        assert plan["item_count"] == want_count
+        assert plan["batch_mode"] is want_batch
+        assert plan["use_serve"] is True  # matches actual invocation even for single YAML!
+        assert plan["fallback_to_local_server"] is want_batch
+        assert plan["expected_accounting"]["candA"]["expected_identities"] == [
+            "candA_seed9_sample0", "candA_seed9_sample1", "candA_seed9_sample2"
+        ]
+        # Verify actual invocation dispatches via serve_manifest with matching fields
+        captured_manifest: list[dict] = []
+        with patch.object(cf_serve_batch, "run_batch_manifest", side_effect=lambda m: captured_manifest.append(m)):
+            rc_act = b2_adapter.main([
+                *src_args,
+                "--output-dir", str(tmp_path / f"act_{mode}"),
+                "--diffusion-samples", "3",
+                "--seed", "9",
+                "--bundle", str(bundle),
+                "--ccd", str(ccd),
+                "--work-dir", str(tmp_path / f"work_{mode}"),
+            ])
+        assert rc_act == 0
+        assert len(captured_manifest) == 1
+        assert captured_manifest[0]["diffusion_samples"] == plan["diffusion_samples"]
+        assert captured_manifest[0]["seed"] == plan["seed"]
+        assert captured_manifest[0]["fallback_to_local_server"] == plan["fallback_to_local_server"]
+        assert len(captured_manifest[0]["yamls"]) == plan["item_count"]
+
+    # 2. Direct vs resident --serve readback parity on identical partial return (missing middle sample1)
+    def _emit_partial_raw(raw_out: Path, source: str):
+        _write_cf_boltz2_sample(raw_out, f"{source}_sample0", plddt=74.0, ranking_score=0.62)
+        _write_cf_boltz2_sample(raw_out, f"{source}_sample2", plddt=92.0, ranking_score=0.93)
+        (raw_out / f"{source}_ranking_scores.csv").write_text(
+            "seed,sample,ranking_score\n9,0,0.62\n9,2,0.93\n",
+            encoding="utf-8",
+        )
+
+    # Direct execution path
+    def fake_direct_run(cmd, check=True, **kwargs):
+        if cmd[0] == "cf-af3":
+            out_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("--out="))
+            out_p = Path(out_arg)
+            _emit_partial_raw(out_p.parent, out_p.stem)
+        return SimpleNamespace(returncode=0)
+
+    direct_out = tmp_path / "direct_out"
+    direct_flat = tmp_path / "direct_flat"
+    with patch.object(b2_adapter.subprocess, "run", side_effect=fake_direct_run):
+        direct_rows = b2_adapter.run_single_yaml(
+            yamls_dir / "candA.yaml",
+            output_dir=direct_out,
+            flat_output_dir=direct_flat,
+            output_format="pdb",
+            recycling_steps=3,
+            sampling_steps=25,
+            diffusion_samples=3,
+            seed=9,
+            step_scale=None,
+            gpu_count=1,
+            bundle=bundle,
+            ccd=ccd,
+            af3_featurise_bin="af3-featurise",
+            cf_af3_bin="cf-af3",
+            work_root=tmp_path / "direct_work",
+        )
+
+    # Resident --serve execution path through unmodified cf_serve_batch._run_boltz2_manifest
+    resident_out = tmp_path / "resident_out"
+    resident_flat = tmp_path / "resident_flat"
+
+    def fake_pipelined(server_cmd, items, featurise_fn, finalize_fn, **kwargs):
+        results = []
+        for item in items:
+            prep = featurise_fn(item)
+            ctx = prep.context
+            _emit_partial_raw(ctx["raw_out"], ctx["source"])
+            results.append(finalize_fn(item, prep, 0, "ok"))
+        return results
+
+    with patch.object(cf_serve_batch.subprocess, "run", return_value=SimpleNamespace(returncode=0)), \
+         patch.object(cf_serve_batch, "run_pipelined_batch", side_effect=fake_pipelined):
+        serve_summary = cf_serve_batch.run_batch_manifest({
+            "schema_name": cf_serve_batch.SCHEMA_MANIFEST,
+            "schema_version": 1,
+            "family": "boltz2",
+            "yamls": [str(yamls_dir / "candA.yaml")],
+            "output_dir": str(resident_out),
+            "flat_output_dir": str(resident_flat),
+            "output_format": "pdb",
+            "recycling_steps": 3,
+            "sampling_steps": 25,
+            "diffusion_samples": 3,
+            "seed": 9,
+            "bundle": str(bundle),
+            "ccd": str(ccd),
+            "work_dir": str(tmp_path / "resident_work"),
+        })
+    assert serve_summary["succeeded_count"] == 1 and serve_summary["failed_count"] == 0
+    direct_acc = json.loads((direct_flat / "candA_sample_accounting.json").read_text(encoding="utf-8"))
+    resident_acc = json.loads((resident_flat / "candA_sample_accounting.json").read_text(encoding="utf-8"))
+    assert direct_acc == resident_acc
+    assert direct_rows == serve_summary["items"][0]["samples"]
+    assert direct_acc["missing_expected"] == ["candA_seed9_sample1"]
+    assert (direct_flat / "candA_model_0.pdb").read_bytes() == (resident_flat / "candA_model_0.pdb").read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_r1_12_result_ingester_boltz2_accounting_marked_and_loose_preserves_partial(tmp_path):
+    from services.result_ingester import ingest_job_results, ingest_loose_files, BOLTZ2_SAMPLE_ACCOUNTING_KEY
+
+    # 1. Marked Boltz2 job with partial return (missing middle sample1 of 3) via ingest_job_results
+    marked_root = tmp_path / "marked"
+    raw_out = tmp_path / "marked_raw"
+    _write_cf_boltz2_sample(raw_out, "dimer_sample0", plddt=76.0, ranking_score=0.65)
+    _write_cf_boltz2_sample(raw_out, "dimer_sample2", plddt=92.0, ranking_score=0.94)
+    (raw_out / "dimer_ranking_scores.csv").write_text("seed,sample,ranking_score\n9,0,0.65\n9,2,0.94\n", encoding="utf-8")
+
+    task_dir = marked_root / "scientific" / "boltz" / "dimer"
+    pred_dir = task_dir / "predictions"
+    b2_adapter.stage_boltz2_yaml_outputs(
+        raw_out=raw_out, source="dimer", ext="pdb", diffusion_samples=3, seed=9,
+        output_dir=tmp_path / "marked_native", flat_output_dir=pred_dir,
+    )
+    manifest = b2_adapter.build_cf_boltz2_producer_manifest(
+        predictions_dir=pred_dir, manifest_mode="complex", producer_sample="dimer",
+        protein_science_contract_revision=1,
+    )
+    (task_dir / "producer_candidates.json").write_text(json.dumps(manifest), encoding="utf-8")
+    params = {"complex_name": "dimer", "use_colabfold_cuda": True, "diffusion_samples": 3, "seed": 9}
+    task_entry = {
+        "namespace": "dimer", "owner": "BoltzFromComplex",
+        "metadata": None, "input_sha256": hashlib.sha256(b"dimer").hexdigest(),
+    }
+    authority = {
+        "schema_name": LAUNCH_AUTHORITY_KEY, "schema_version": 1,
+        "job_id": "job-r12-marked", "attempt": 0, "result_root": str(marked_root),
+        "request_sha256": request_digest(params), "tasks": [task_entry],
+        "input_files": {}, "model_id": "boltz2", "mode": "complex",
+    }
+    launch_sha = auth_digest(canonical_json_bytes(authority))
+    (marked_root / "scientific" / "boltz_workflow_inventory.json").write_bytes(canonical_json_bytes({
+        "schema_name": "boltz_workflow_inventory", "schema_version": 1,
+        "job_id": "job-r12-marked", "attempt": 0, "result_root": str(marked_root),
+        "launch_sha256": launch_sha, "tasks": [task_entry],
+    }))
+    (task_dir / "boltz_task_binding.json").write_bytes(canonical_json_bytes({
+        "schema_name": "boltz_task_binding", "schema_version": 1,
+        "job_id": "job-r12-marked", "attempt": 0, "result_root": str(marked_root),
+        "launch_sha256": launch_sha, "task": task_entry,
+    }))
+
+    (tmp_path / "db_marked").mkdir(parents=True, exist_ok=True); factory, engine = await setup_db(tmp_path / "db_marked")
+    try:
+        async with factory() as session:
+            job = Job(
+                id="job-r12-marked", name="r12-marked", model_id="boltz2", mode="complex",
+                status="completed", params=params, output_dir=str(marked_root), retry_count=0,
+                provenance={"core_protein_scientific_contract": 1, LAUNCH_AUTHORITY_KEY: authority},
+            )
+            session.add(job)
+            await session.commit()
+
+            assert await ingest_job_results("job-r12-marked", str(marked_root), session, commit=True) == 2
+            # Replay stays idempotent (core_protein_candidate_publication untouched!)
+            assert await ingest_job_results("job-r12-marked", str(marked_root), session, commit=True) == 0
+
+            refreshed = await session.get(Job, "job-r12-marked")
+            acc = refreshed.provenance[BOLTZ2_SAMPLE_ACCOUNTING_KEY]
+            assert acc["accounting_status"] == "partial"
+            assert acc["missing_expected"] == ["dimer_seed9_sample1"]
+            assert acc["persisted_design_count"] == 2
+            assert [r["original_sample_id"] for r in acc["ranked_samples"]] == ["dimer_seed9_sample2", "dimer_seed9_sample0"]
+    finally:
+        await engine.dispose()
+
+    # 2. Loose Boltz2 ingestion: unknown expectation never reconstructed; job.params mismatch + repeated seeds caught
+    loose_unk_root = tmp_path / "loose_unk"
+    loose_preds = loose_unk_root / "pdb_files" / "predictions"
+    _write_cf_boltz2_sample(loose_preds, "cand1_model_0", plddt=88.0, ranking_score=0.90)
+    _write_cf_boltz2_sample(loose_preds, "cand1_model_2", plddt=80.0, ranking_score=0.75)
+
+    (tmp_path / "db_loose").mkdir(parents=True, exist_ok=True); fac2, eng2 = await setup_db(tmp_path / "db_loose")
+    try:
+        async with fac2() as session:
+            j_unk = Job(
+                id="job-r12-unk", name="r12-unk", model_id="boltz2", mode="predict",
+                status="completed", params={}, output_dir=str(loose_unk_root),
+            )
+            session.add(j_unk)
+            await session.commit()
+            created = await ingest_loose_files("job-r12-unk", loose_unk_root, session, commit=True)
+            assert created == 2
+            acc_unk = (await session.get(Job, "job-r12-unk")).provenance[BOLTZ2_SAMPLE_ACCOUNTING_KEY]
+            assert acc_unk["expectation_known"] is False
+            assert acc_unk["expected_count"] is None
+            assert acc_unk["persisted_design_count"] == 2
+
+            # Job params declares diffusion_samples=3 and repeated seeds [9, 9] -> catches mismatch & repeated seed
+            j_rep = Job(
+                id="job-r12-rep", name="r12-rep", model_id="boltz2", mode="predict",
+                status="completed", params={"diffusion_samples": 3, "seeds": [9, 9]},
+                output_dir=str(loose_unk_root),
+            )
+            session.add(j_rep)
+            await session.commit()
+            assert await ingest_loose_files("job-r12-rep", loose_unk_root, session, commit=True) == 2
+            acc_rep = (await session.get(Job, "job-r12-rep")).provenance[BOLTZ2_SAMPLE_ACCOUNTING_KEY]
+            assert acc_rep["expectation_known"] is True
+            assert acc_rep["accounting_status"] == "partial"
+            assert any(r["seed"] == 9 and r["reason"] == "repeated_in_request" for r in acc_rep["repeated_seed_labels"])
+            assert "cand1_model_1" in acc_rep["missing_expected"]
+    finally:
+        await eng2.dispose()

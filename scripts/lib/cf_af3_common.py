@@ -46,9 +46,334 @@ FAMILY_BUNDLES: dict[str, tuple[str, str]] = {
     "opendde_v2": ("af3am-opendde_v2", "opendde_v2.int8.bin.zst"),
 }
 
+DIALECT_PYTORCH_AF3 = "pytorch_af3"
+AF3_ROLE_COORDINATES = "coordinates"
+AF3_ROLE_SUMMARY = "summary"
+AF3_ROLE_FULL_DETAIL = "full_detail"
+AF3_ROLES = (AF3_ROLE_COORDINATES, AF3_ROLE_SUMMARY, AF3_ROLE_FULL_DETAIL)
+
 _MAX_SEED = 2**32 - 1
-_SEED_SAMPLE_RE = re.compile(r"^(.+)_seed(\d+)_sample(\d+)(?:_(summary_confidences|confidences)\.json|\.cif)\Z")
-_SAMPLE_RE = re.compile(r"^(.+)_sample(\d+)(?:_(summary_confidences|confidences)\.json|\.cif)\Z")
+_SEED_DIR_RE = re.compile(r"^seed_(\d+)\Z")
+_CF_SEED_SAMPLE_STEM_RE = re.compile(r"^(.+)_seed(\d+)_sample(\d+)\Z")
+_CF_SAMPLE_STEM_RE = re.compile(r"^(.+)_sample(\d+)\Z")
+_PT_CIF_RE = re.compile(r"^([^/\\]+)_sample_(\d+)\.cif\Z")
+_PT_SUMMARY_RE = re.compile(r"^([^/\\]+)_summary_confidence_sample_(\d+)\.json\Z")
+_PT_FULL_RE = re.compile(r"^([^/\\]+)_full_data_sample_(\d+)\.json\Z")
+_SEED_SAMPLE_RE = re.compile(r"^([^/\\]+)_seed(\d+)_sample(\d+)(?:_(summary_confidences|confidences)\.json|\.cif)\Z")
+_SAMPLE_RE = re.compile(r"^([^/\\]+)_sample(\d+)(?:_(summary_confidences|confidences)\.json|\.cif)\Z")
+
+
+def is_cf_af3_summary_filename(name: str) -> bool:
+    """Return True iff basename is an exact cf-af3 summary JSON (*_summary_confidences.json)."""
+    if not isinstance(name, str) or "/" in name or "\\" in name:
+        return False
+    suffix = "_summary_confidences.json"
+    return name.endswith(suffix) and len(name) > len(suffix)
+
+
+def is_cf_af3_full_detail_filename(name: str) -> bool:
+    """Return True iff basename is an exact cf-af3 full-detail JSON (*_confidences.json, NEVER *_summary_confidences.json)."""
+    if not isinstance(name, str) or "/" in name or "\\" in name:
+        return False
+    if name.endswith("_summary_confidences.json"):
+        return False
+    suffix = "_confidences.json"
+    return name.endswith(suffix) and len(name) > len(suffix)
+
+
+def resolve_exact_af3_role_names(structure_name: str, *, dialect: str | None = None) -> dict[str, str]:
+    """Resolve exact sibling filenames for coordinates, summary, and full_detail from a CIF basename."""
+    if not isinstance(structure_name, str) or not structure_name or "/" in structure_name or "\\" in structure_name:
+        raise ValueError(f"not a plain AF3 structure filename: {structure_name!r}")
+    if not structure_name.endswith(".cif") or len(structure_name) <= 4:
+        raise ValueError(f"not a native AF3 mmCIF structure name: {structure_name!r}")
+
+    if dialect == DIALECT_AF3:
+        stem = structure_name[:-4]
+        summary = f"{stem}_summary_confidences.json"
+        full_detail = f"{stem}_confidences.json"
+    elif dialect == DIALECT_PYTORCH_AF3:
+        match = _PT_CIF_RE.fullmatch(structure_name)
+        if match is None:
+            raise ValueError(f"not a native PyTorch AF3 structure name: {structure_name!r}")
+        sample_base, rank = match.groups()
+        summary = f"{sample_base}_summary_confidence_sample_{rank}.json"
+        full_detail = f"{sample_base}_full_data_sample_{rank}.json"
+    elif dialect is None:
+        pt_match = _PT_CIF_RE.fullmatch(structure_name)
+        if pt_match is not None:
+            sample_base, rank = pt_match.groups()
+            summary = f"{sample_base}_summary_confidence_sample_{rank}.json"
+            full_detail = f"{sample_base}_full_data_sample_{rank}.json"
+        else:
+            stem = structure_name[:-4]
+            summary = f"{stem}_summary_confidences.json"
+            full_detail = f"{stem}_confidences.json"
+    else:
+        raise ValueError(f"unsupported AF3 producer dialect: {dialect!r}")
+
+    if summary == full_detail:
+        raise ValueError(f"ambiguous AF3 role filenames for {structure_name!r}")
+    return {
+        AF3_ROLE_COORDINATES: structure_name,
+        AF3_ROLE_SUMMARY: summary,
+        AF3_ROLE_FULL_DETAIL: full_detail,
+    }
+
+
+def parse_af3_role_filename(
+    name: str,
+    *,
+    dialect: str | None = None,
+    parent_seed: int | None = None,
+) -> dict[str, Any] | None:
+    """Classify one AF3 output basename into exact role, sample stem, seed, and sample index."""
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name:
+        return None
+
+    if dialect != DIALECT_AF3:
+        for regex, role in (
+            (_PT_CIF_RE, AF3_ROLE_COORDINATES),
+            (_PT_SUMMARY_RE, AF3_ROLE_SUMMARY),
+            (_PT_FULL_RE, AF3_ROLE_FULL_DETAIL),
+        ):
+            m = regex.fullmatch(name)
+            if m is not None:
+                base, sample_s = m.groups()
+                sample_idx = int(sample_s)
+                return {
+                    "role": role,
+                    "stem": f"{base}_sample_{sample_idx}",
+                    "task_stem": base,
+                    "seed": parent_seed,
+                    "sample": sample_idx,
+                    "dialect": DIALECT_PYTORCH_AF3,
+                    "filename": name,
+                }
+        if dialect == DIALECT_PYTORCH_AF3:
+            return None
+
+    # Check _summary_confidences.json strictly BEFORE _confidences.json.
+    role: str | None = None
+    stem = ""
+    if is_cf_af3_summary_filename(name):
+        role = AF3_ROLE_SUMMARY
+        stem = name[: -len("_summary_confidences.json")]
+    elif is_cf_af3_full_detail_filename(name):
+        role = AF3_ROLE_FULL_DETAIL
+        stem = name[: -len("_confidences.json")]
+    elif name.endswith(".cif") and len(name) > 4:
+        role = AF3_ROLE_COORDINATES
+        stem = name[:-4]
+    else:
+        return None
+
+    if not stem:
+        return None
+    m_seed_sample = _CF_SEED_SAMPLE_STEM_RE.fullmatch(stem)
+    if m_seed_sample is not None:
+        task_stem = m_seed_sample.group(1)
+        file_seed = int(m_seed_sample.group(2))
+        if parent_seed is not None and parent_seed != file_seed:
+            raise ValueError(
+                f"conflicting seed identity for {name!r}: directory seed_{parent_seed} vs filename seed{file_seed}"
+            )
+        return {
+            "role": role,
+            "stem": stem,
+            "task_stem": task_stem,
+            "seed": file_seed,
+            "sample": int(m_seed_sample.group(3)),
+            "dialect": DIALECT_AF3,
+            "filename": name,
+        }
+    m_sample = _CF_SAMPLE_STEM_RE.fullmatch(stem)
+    if m_sample is not None:
+        return {
+            "role": role,
+            "stem": stem,
+            "task_stem": m_sample.group(1),
+            "seed": parent_seed,
+            "sample": int(m_sample.group(2)),
+            "dialect": DIALECT_AF3,
+            "filename": name,
+        }
+    return {
+        "role": role,
+        "stem": stem,
+        "task_stem": stem,
+        "seed": parent_seed,
+        "sample": 0,
+        "dialect": DIALECT_AF3,
+        "filename": name,
+    }
+
+
+def extract_seed_and_sample(
+    relative_path: str | Path,
+    *,
+    dialect: str | None = None,
+) -> dict[str, Any]:
+    """Extract and cross-check directory seed_<S> against filename seed/sample/role."""
+    p = Path(relative_path)
+    dir_seeds: list[int] = []
+    for part in p.parts[:-1]:
+        m = _SEED_DIR_RE.fullmatch(part)
+        if m is not None:
+            dir_seeds.append(int(m.group(1)))
+    if len(set(dir_seeds)) > 1:
+        raise ValueError(f"conflicting seed directories in path: {p.as_posix()!r}")
+    dir_seed = dir_seeds[0] if dir_seeds else None
+    parsed = parse_af3_role_filename(p.name, dialect=dialect, parent_seed=dir_seed)
+    if parsed is None:
+        raise ValueError(f"unrecognized AF3 output filename: {p.as_posix()!r}")
+    return parsed
+
+
+def inspect_af3_predictions_roles(
+    root: Path | str,
+    *,
+    dialect: str | None = None,
+) -> dict[str, Any]:
+    """Inspect an AF3 predictions tree and resolve exact per-sample roles independently.
+
+    Guarantees *_summary_confidences.json is NEVER classified as full_detail
+    (*_confidences.json), skips symlinks, and reports missing optional roles
+    without conflating them with a failed prediction.
+    """
+    root_path = Path(root).resolve(strict=True)
+    if not root_path.is_dir():
+        raise ValueError(f"AF3 predictions root is not a directory: {root_path}")
+
+    all_files = sorted(
+        (
+            p
+            for p in root_path.rglob("*")
+            if p.is_file() and not p.is_symlink() and p.resolve(strict=True).is_relative_to(root_path)
+        ),
+        key=lambda item: item.relative_to(root_path).as_posix(),
+    )
+    by_rel: dict[str, Path] = {p.relative_to(root_path).as_posix(): p for p in all_files}
+
+    samples: list[dict[str, Any]] = []
+    coordinate_paths: list[str] = []
+    summary_paths: list[str] = []
+    full_detail_paths: list[str] = []
+    bound_paths: set[str] = set()
+
+    for rel_posix, path in by_rel.items():
+        if path.suffix.lower() != ".cif":
+            continue
+        parsed = extract_seed_and_sample(rel_posix, dialect=dialect)
+        role_names = resolve_exact_af3_role_names(path.name, dialect=dialect)
+        parent_rel = Path(rel_posix).parent
+
+        def _rel_sibling(fname: str) -> str:
+            return fname if parent_rel == Path(".") else (parent_rel / fname).as_posix()
+
+        summary_rel = _rel_sibling(role_names[AF3_ROLE_SUMMARY])
+        full_rel = _rel_sibling(role_names[AF3_ROLE_FULL_DETAIL])
+
+        summary_file = by_rel.get(summary_rel)
+        full_file = by_rel.get(full_rel)
+
+        coordinate_paths.append(rel_posix)
+        bound_paths.add(rel_posix)
+        coord_size = path.stat().st_size
+        roles_map: dict[str, dict[str, Any]] = {
+            AF3_ROLE_COORDINATES: {
+                "state": "present" if coord_size > 0 else "empty",
+                "relative_path": rel_posix,
+                "size_bytes": coord_size,
+            },
+        }
+        available_roles = [AF3_ROLE_COORDINATES]
+        missing_roles: list[str] = []
+
+        if summary_file is not None:
+            summary_paths.append(summary_rel)
+            bound_paths.add(summary_rel)
+            sz = summary_file.stat().st_size
+            roles_map[AF3_ROLE_SUMMARY] = {
+                "state": "present" if sz > 0 else "empty",
+                "relative_path": summary_rel,
+                "size_bytes": sz,
+            }
+            available_roles.append(AF3_ROLE_SUMMARY)
+        else:
+            roles_map[AF3_ROLE_SUMMARY] = {
+                "state": "absent",
+                "relative_path": None,
+                "expected_relative_path": summary_rel,
+                "size_bytes": None,
+            }
+            missing_roles.append(AF3_ROLE_SUMMARY)
+
+        if full_file is not None:
+            full_detail_paths.append(full_rel)
+            bound_paths.add(full_rel)
+            sz = full_file.stat().st_size
+            roles_map[AF3_ROLE_FULL_DETAIL] = {
+                "state": "present" if sz > 0 else "empty",
+                "relative_path": full_rel,
+                "size_bytes": sz,
+            }
+            available_roles.append(AF3_ROLE_FULL_DETAIL)
+        else:
+            roles_map[AF3_ROLE_FULL_DETAIL] = {
+                "state": "absent",
+                "relative_path": None,
+                "expected_relative_path": full_rel,
+                "size_bytes": None,
+            }
+            missing_roles.append(AF3_ROLE_FULL_DETAIL)
+
+        samples.append({
+            "relative_dir": "" if parent_rel == Path(".") else parent_rel.as_posix(),
+            "stem": parsed["stem"],
+            "task_stem": parsed["task_stem"],
+            "seed": parsed["seed"],
+            "sample": parsed["sample"],
+            "dialect": parsed["dialect"],
+            "coordinates": rel_posix,
+            "summary": summary_rel if summary_file is not None else None,
+            "full_detail": full_rel if full_file is not None else None,
+            "available_roles": available_roles,
+            "missing_roles": missing_roles,
+            "roles": roles_map,
+        })
+
+    orphan_summary_paths: list[str] = []
+    orphan_full_detail_paths: list[str] = []
+    for rel_posix in by_rel:
+        if rel_posix in bound_paths:
+            continue
+        try:
+            parsed = extract_seed_and_sample(rel_posix, dialect=dialect)
+        except ValueError:
+            continue
+        if parsed["role"] == AF3_ROLE_SUMMARY:
+            orphan_summary_paths.append(rel_posix)
+        elif parsed["role"] == AF3_ROLE_FULL_DETAIL:
+            orphan_full_detail_paths.append(rel_posix)
+
+    return {
+        "root": str(root_path),
+        "dialect": dialect,
+        "samples": samples,
+        "coordinate_paths": coordinate_paths,
+        "summary_paths": summary_paths,
+        "full_detail_paths": full_detail_paths,
+        "orphan_summary_paths": orphan_summary_paths,
+        "orphan_full_detail_paths": orphan_full_detail_paths,
+        "counts": {
+            "coordinates": len(coordinate_paths),
+            "summary": len(summary_paths),
+            "full_detail": len(full_detail_paths),
+            "orphan_summary": len(orphan_summary_paths),
+            "orphan_full_detail": len(orphan_full_detail_paths),
+        },
+    }
 
 
 def parse_bool(value: Any, *, default: bool = False) -> bool:
@@ -736,6 +1061,24 @@ def _copy_untouched(src: Path, dst: Path) -> None:
     shutil.copy2(src, dst)
 
 
+def _stage_exact_role_files_for_stem(
+    *,
+    stage_dir: Path,
+    stem: str,
+    pred_dir: Path,
+) -> list[Path]:
+    """Copy coordinates, summary, and full_detail independently by exact stem+suffix."""
+    role_names = resolve_exact_af3_role_names(f"{stem}.cif", dialect=DIALECT_AF3)
+    copied: list[Path] = []
+    for role in AF3_ROLES:
+        src = stage_dir / role_names[role]
+        if src.is_file() and not src.is_symlink():
+            dst = pred_dir / src.name
+            _copy_untouched(src, dst)
+            copied.append(dst)
+    return copied
+
+
 def _stage_single_seed_outputs(
     *,
     stage_dir: Path,
@@ -748,31 +1091,33 @@ def _stage_single_seed_outputs(
     pred_dir.mkdir(parents=True, exist_ok=True)
     staged: list[Path] = []
 
-    sample_re = re.compile(
-        rf"^{re.escape(task_name)}_sample(\d+)(?:_(summary_confidences|confidences)\.json|\.cif)\Z"
-    )
-    sample_files = sorted(
-        p for p in stage_dir.iterdir()
-        if p.is_file() and sample_re.match(p.name)
-    )
-    if sample_files:
-        # Multi-sample output: copy every per-sample CIF & JSON verbatim;
+    per_sample_stems: list[str] = []
+    seen_stems: set[str] = set()
+    for entry in sorted(stage_dir.iterdir(), key=lambda item: item.name):
+        if not entry.is_file() or entry.is_symlink():
+            continue
+        parsed = parse_af3_role_filename(entry.name, dialect=DIALECT_AF3)
+        if parsed is None or parsed["task_stem"] != task_name:
+            continue
+        if parsed["seed"] is not None and parsed["seed"] != int(seed):
+            continue
+        if parsed["stem"] == task_name:
+            continue
+        if parsed["stem"] not in seen_stems:
+            seen_stems.add(parsed["stem"])
+            per_sample_stems.append(parsed["stem"])
+
+    if per_sample_stems:
+        # Multi-sample output: copy every per-sample role verbatim by exact stem+suffix;
         # omit the duplicate top-level best-sample copy so sample count is exact.
-        for src in sample_files:
-            dst = pred_dir / src.name
-            _copy_untouched(src, dst)
-            staged.append(dst)
+        for stem in per_sample_stems:
+            staged.extend(_stage_exact_role_files_for_stem(stage_dir=stage_dir, stem=stem, pred_dir=pred_dir))
     else:
         # Single-sample output: `<task>.cif`, `<task>_summary_confidences.json`, `<task>_confidences.json`.
-        for suffix in (".cif", "_summary_confidences.json", "_confidences.json"):
-            src = stage_dir / f"{task_name}{suffix}"
-            if src.is_file():
-                dst = pred_dir / src.name
-                _copy_untouched(src, dst)
-                staged.append(dst)
+        staged.extend(_stage_exact_role_files_for_stem(stage_dir=stage_dir, stem=task_name, pred_dir=pred_dir))
 
     ranking_csv = stage_dir / f"{task_name}_ranking_scores.csv"
-    if ranking_csv.is_file():
+    if ranking_csv.is_file() and not ranking_csv.is_symlink():
         dst = pred_dir / ranking_csv.name
         _copy_untouched(ranking_csv, dst)
         staged.append(dst)
@@ -791,26 +1136,30 @@ def _stage_multiseed_outputs(
     staged: list[Path] = []
     seed_set = {int(s) for s in seeds}
 
-    seed_sample_re = re.compile(
-        rf"^{re.escape(task_name)}_seed(\d+)_sample(\d+)(?:_(summary_confidences|confidences)\.json|\.cif)\Z"
-    )
-    for src in sorted(stage_dir.iterdir()):
-        if not src.is_file():
+    stems_by_seed: dict[int, list[str]] = {}
+    seen_by_seed: dict[int, set[str]] = {}
+    for entry in sorted(stage_dir.iterdir(), key=lambda item: item.name):
+        if not entry.is_file() or entry.is_symlink():
             continue
-        match = seed_sample_re.match(src.name)
-        if match is None:
+        parsed = parse_af3_role_filename(entry.name, dialect=DIALECT_AF3)
+        if parsed is None or parsed["task_stem"] != task_name:
             continue
-        seed_val = int(match.group(1))
-        if seed_val not in seed_set:
+        seed_val = parsed["seed"]
+        if seed_val is None or seed_val not in seed_set:
             continue
+        bucket = seen_by_seed.setdefault(seed_val, set())
+        if parsed["stem"] not in bucket:
+            bucket.add(parsed["stem"])
+            stems_by_seed.setdefault(seed_val, []).append(parsed["stem"])
+
+    for seed_val in sorted(stems_by_seed):
         pred_dir = out_task_dir / f"seed_{seed_val}" / "predictions"
         pred_dir.mkdir(parents=True, exist_ok=True)
-        dst = pred_dir / src.name
-        _copy_untouched(src, dst)
-        staged.append(dst)
+        for stem in stems_by_seed[seed_val]:
+            staged.extend(_stage_exact_role_files_for_stem(stage_dir=stage_dir, stem=stem, pred_dir=pred_dir))
 
     ranking_csv = stage_dir / f"{task_name}_ranking_scores.csv"
-    if ranking_csv.is_file():
+    if ranking_csv.is_file() and not ranking_csv.is_symlink():
         task_csv = out_task_dir / ranking_csv.name
         _copy_untouched(ranking_csv, task_csv)
         staged.append(task_csv)
@@ -1150,6 +1499,7 @@ def run_cf_af3_task(
         raise RuntimeError(f"cf-af3 ({family}) produced no CIF files for task {task_name!r}")
 
     plan["staged_files"] = [str(p) for p in staged_files]
+    plan["role_inventory"] = inspect_af3_predictions_roles(out_task_dir, dialect=DIALECT_AF3)
     return plan
 
 
@@ -1160,3 +1510,43 @@ def load_bms_task_list(input_path: Path) -> list[dict[str, Any]]:
     if isinstance(raw, list) and raw and all(isinstance(x, dict) for x in raw):
         return raw
     raise ValueError(f"Expected non-empty JSON task list or object in {input_path}")
+
+
+def _cli_main(argv: Sequence[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Inspect exact AF3 output file roles.")
+    parser.add_argument("--inspect-roles", required=True, type=Path, help="Predictions directory to inspect")
+    parser.add_argument("--dialect", default=None, help="Optional dialect: colabfold_cuda_af3_v1 or pytorch_af3")
+    parser.add_argument("--label", default="AF3", help="Log prefix label")
+    parser.add_argument("--require-coordinates", action="store_true", default=False)
+    parser.add_argument("--json", dest="emit_json", action="store_true", default=False)
+    args = parser.parse_args(argv)
+
+    dialect = args.dialect.strip() if isinstance(args.dialect, str) and args.dialect.strip() else None
+    inv = inspect_af3_predictions_roles(args.inspect_roles, dialect=dialect)
+    counts = inv["counts"]
+    if args.require_coordinates and counts["coordinates"] == 0:
+        print(f"[{args.label}] ERROR: No CIF coordinate outputs found under {args.inspect_roles}", flush=True)
+        return 86
+    if counts["full_detail"] == 0:
+        print(
+            f"[{args.label}] WARNING: No full-detail confidence JSON produced "
+            f"(coordinates={counts['coordinates']}, summary={counts['summary']}, full_detail=0); "
+            "continuing with available roles",
+            flush=True,
+        )
+    if counts["summary"] == 0:
+        print(
+            f"[{args.label}] WARNING: No summary confidence JSON produced "
+            f"(coordinates={counts['coordinates']}, summary=0, full_detail={counts['full_detail']}); "
+            "continuing with available roles",
+            flush=True,
+        )
+    if args.emit_json:
+        print(json.dumps(inv, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

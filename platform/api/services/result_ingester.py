@@ -3508,6 +3508,579 @@ async def _finalize_ingested_designs(
         await sync_job_metrics_to_db(session, job, designs=designs, commit=False)
 
 
+
+BOLTZ2_SAMPLE_ACCOUNTING_KEY = "boltz2_sample_accounting"
+_BOLTZ2_MODEL_STEM_RE = re.compile(r"^(.+)_model_(\d+)\Z")
+
+
+def _is_boltz2_accounting_job(job: Optional[Job]) -> bool:
+    if job is None:
+        return False
+    model_id = str(getattr(job, "model_id", "") or "").strip().lower()
+    if model_id in {"boltz2", "boltz"}:
+        return True
+    params = job.params if isinstance(getattr(job, "params", None), dict) else {}
+    pred_method = str(params.get("pred_method") or "").strip().lower()
+    return pred_method in {"boltz2", "boltz"}
+
+
+def _extract_boltz2_request_expectation(job: Optional[Job]) -> dict[str, Any]:
+    """Extract explicit Boltz2 sample count and seeds from Job params/authority.
+
+    Never infers expectations from surviving files or persisted Design rows.
+    """
+    params = job.params if (job is not None and isinstance(getattr(job, "params", None), dict)) else {}
+    prov = job.provenance if (job is not None and isinstance(getattr(job, "provenance", None), dict)) else {}
+
+    expected_samples: Optional[int] = None
+    for key in (
+        "diffusion_samples",
+        "boltz_diffusion_samples",
+        "num_diffusion_samples",
+        "boltz_num_samples",
+        "num_samples",
+    ):
+        raw = params.get(key)
+        if raw is not None and not isinstance(raw, bool):
+            try:
+                val = int(raw)
+                if val >= 1:
+                    expected_samples = val
+                    break
+            except (TypeError, ValueError):
+                continue
+
+    expected_seeds: Optional[list[int]] = None
+    for key in ("boltz_seeds", "seeds", "model_seeds"):
+        raw = params.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = [int(tok.strip()) for tok in raw.split(",") if tok.strip()]
+                if parsed and all(s >= 0 for s in parsed):
+                    expected_seeds = parsed
+                    break
+            except ValueError:
+                continue
+        elif isinstance(raw, (list, tuple)) and raw:
+            try:
+                if all(not isinstance(x, bool) and int(x) >= 0 for x in raw):
+                    expected_seeds = [int(x) for x in raw]
+                    break
+            except (TypeError, ValueError):
+                continue
+    if expected_seeds is None:
+        for key in ("boltz_seed", "seed"):
+            raw = params.get(key)
+            if raw is not None and not isinstance(raw, bool):
+                try:
+                    val = int(raw)
+                    if val >= 0:
+                        expected_seeds = [val]
+                        break
+                except (TypeError, ValueError):
+                    continue
+
+    expected_sources: list[str] = []
+    authority = prov.get("boltz_launch_authority")
+    if isinstance(authority, dict):
+        for task in authority.get("tasks") or []:
+            raw_tname = task.get("namespace") if isinstance(task, dict) else None
+            if not isinstance(raw_tname, str) or not raw_tname.strip():
+                raw_tname = task.get("task_name") if isinstance(task, dict) else None
+            if isinstance(raw_tname, str) and raw_tname.strip():
+                tname = raw_tname.strip()
+                if tname not in expected_sources:
+                    expected_sources.append(tname)
+    return {
+        "expected_samples_per_seed": expected_samples,
+        "expected_seeds": expected_seeds,
+        "expected_sources": expected_sources or None,
+    }
+
+
+def _read_contained_json_dict(path: Path, root: Path) -> Optional[dict[str, Any]]:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        resolved_root = root.resolve(strict=True)
+        if not path.resolve(strict=True).is_relative_to(resolved_root):
+            return None
+        raw = path.read_bytes()
+        if not raw:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _reconcile_staged_boltz2_source(
+    source: str,
+    entries: list[dict[str, Any]],
+    *,
+    expected_samples: Optional[int],
+    expected_seeds: Optional[list[int]],
+) -> dict[str, Any]:
+    """Build pre-ranking sample accounting from staged Boltz2 files when no adapter sidecar exists."""
+    from collections import Counter
+
+    req_repeated_seeds: list[dict[str, Any]] = []
+    if expected_seeds:
+        sc = Counter(expected_seeds)
+        for s in dict.fromkeys(expected_seeds):
+            if sc[s] > 1:
+                req_repeated_seeds.append({
+                    "seed": s,
+                    "reason": "repeated_in_request",
+                    "requested_count": sc[s],
+                    "observed_count": None,
+                    "expected_count": None,
+                })
+
+    expectation_known = expected_samples is not None
+    expected_count: Optional[int] = None
+    expected_identities: Optional[list[str]] = None
+    if expectation_known and expected_samples is not None:
+        n_slots = (len(expected_seeds) if expected_seeds else 1) * expected_samples
+        expected_count = n_slots
+        expected_identities = [f"{source}_model_{k}" for k in range(expected_count)]
+
+    by_id: dict[str, list[dict[str, Any]]] = {}
+    for ent in entries:
+        by_id.setdefault(ent["sample_id"], []).append(ent)
+
+    incomplete_roles: list[dict[str, Any]] = []
+    duplicate_occurrences: list[dict[str, Any]] = []
+    rank_eligible_ids: list[str] = []
+    rank_ineligible: list[dict[str, Any]] = []
+    ranked_samples: list[dict[str, Any]] = []
+
+    expected_set = set(expected_identities) if expected_identities is not None else set()
+    missing_expected = (
+        [eid for eid in expected_identities if eid not in by_id]
+        if (expectation_known and expected_identities is not None)
+        else []
+    )
+    extras = (
+        sorted(sid for sid in by_id if sid not in expected_set)
+        if expectation_known
+        else []
+    )
+
+    for sid in sorted(by_id):
+        occs = by_id[sid]
+        if len(occs) > 1:
+            duplicate_occurrences.append({
+                "sample_id": sid,
+                "file_occurrence_count": len(occs),
+                "locations": [o["rel_dir"] for o in occs],
+            })
+        valid_occ = None
+        for o in occs:
+            if o["missing_roles"]:
+                incomplete_roles.append({
+                    "sample_id": sid,
+                    "rel_dir": o["rel_dir"],
+                    "present_roles": o["present_roles"],
+                    "missing_roles": o["missing_roles"],
+                })
+            elif valid_occ is None:
+                valid_occ = o
+        reasons: list[str] = []
+        if expectation_known and sid not in expected_set:
+            reasons.append("unexpected_extra")
+        if valid_occ is None:
+            reasons.append("incomplete_roles")
+        if len(occs) > 1 and len({o["coord_sha"] for o in occs if o.get("coord_sha")}) > 1:
+            reasons.append("conflicting_duplicate_occurrence")
+        if reasons:
+            rank_ineligible.append({"sample_id": sid, "reasons": reasons})
+        else:
+            assert valid_occ is not None
+            rank_eligible_ids.append(sid)
+            ranked_samples.append({
+                "rank": valid_occ["model_index"],
+                "staged_model_name": sid,
+                "original_sample_id": sid,
+                "original_stem": sid,
+                "original_seed": expected_seeds[0] if (expected_seeds and len(set(expected_seeds)) == 1) else None,
+                "original_sample_index": valid_occ["model_index"],
+            })
+
+    observed_occurrence_count = len(entries)
+    unique_observed_count = len(by_id)
+    anomalies_detected = bool(
+        missing_expected
+        or incomplete_roles
+        or extras
+        or duplicate_occurrences
+        or req_repeated_seeds
+        or rank_ineligible
+    )
+    if not expectation_known:
+        status = "unknown_expectation_with_anomalies" if anomalies_detected else "unknown_expectation"
+        totals_match = None
+        set_matches = None
+    else:
+        totals_match = observed_occurrence_count == expected_count
+        set_matches = (
+            not anomalies_detected
+            and len(rank_eligible_ids) == expected_count
+            and set(rank_eligible_ids) == expected_set
+        )
+        if set_matches:
+            status = "complete"
+        elif rank_eligible_ids:
+            status = "partial"
+        else:
+            status = "incomplete"
+
+    return {
+        "schema_name": "boltz2_sample_accounting",
+        "schema_version": 1,
+        "source": source,
+        "expectation_known": expectation_known,
+        "expected_count": expected_count,
+        "expected_samples_per_seed": expected_samples,
+        "expected_seeds": expected_seeds,
+        "expected_identities": expected_identities,
+        "observed_identities": sorted(by_id),
+        "observed_occurrence_count": observed_occurrence_count,
+        "unique_observed_count": unique_observed_count,
+        "totals_match_expected": totals_match,
+        "set_matches_expected": set_matches,
+        "anomalies_detected": anomalies_detected,
+        "accounting_status": status,
+        "missing_expected": missing_expected,
+        "incomplete_roles": incomplete_roles,
+        "extras": extras,
+        "duplicate_occurrences": duplicate_occurrences,
+        "repeated_seed_labels": req_repeated_seeds,
+        "rank_eligible_ids": rank_eligible_ids,
+        "rank_ineligible": rank_ineligible,
+        "ranked_samples": ranked_samples,
+    }
+
+
+def reconcile_boltz2_sample_accounting(
+    job: Optional[Job],
+    output_root: Path,
+    designs: List[Design] | tuple[Design, ...] = (),
+) -> Optional[dict[str, Any]]:
+    """Reconcile Boltz2 sample accounting from adapter sidecars, raw/staged files, and Job params.
+
+    Preserves valid partial Design rows and original sample identities without ever
+    reconstructing request expectations from surviving outputs.
+    """
+    if not _is_boltz2_accounting_job(job) or not output_root.exists():
+        return None
+    req = _extract_boltz2_request_expectation(job)
+    req_samples: Optional[int] = req["expected_samples_per_seed"]
+    req_seeds: Optional[list[int]] = req["expected_seeds"]
+    req_sources: Optional[list[str]] = req["expected_sources"]
+
+    # 1. Discover adapter-written *_sample_accounting.json sidecars (regular, contained files).
+    sidecars_by_source: dict[str, list[dict[str, Any]]] = {}
+    for sidecar_path in sorted(output_root.rglob("*_sample_accounting.json")):
+        payload = _read_contained_json_dict(sidecar_path, output_root)
+        if payload is None or payload.get("schema_name") != "boltz2_sample_accounting":
+            continue
+        src = str(payload.get("source") or "").strip()
+        if not src:
+            continue
+        sidecars_by_source.setdefault(src, []).append(payload)
+
+    sources_map: dict[str, dict[str, Any]] = {}
+    conflicting_sidecars: list[str] = []
+    if sidecars_by_source:
+        from scripts.run_cf_boltz2_adapter import build_expected_boltz2_identities
+        for src, payloads in sorted(sidecars_by_source.items()):
+            canonical_first = json.dumps(payloads[0], sort_keys=True, separators=(",", ":"))
+            if any(json.dumps(p, sort_keys=True, separators=(",", ":")) != canonical_first for p in payloads[1:]):
+                conflicting_sidecars.append(src)
+            entry = dict(payloads[0])
+            # Cross-check against authoritative job.params when explicitly set.
+            param_mismatch = (
+                (req_samples is not None and entry.get("expected_samples_per_seed") != req_samples)
+                or (req_seeds is not None and entry.get("expected_seeds") != req_seeds)
+            )
+            if param_mismatch:
+                eff_samples = req_samples if req_samples is not None else entry.get("expected_samples_per_seed")
+                eff_seeds = req_seeds if req_seeds is not None else entry.get("expected_seeds")
+                exp_rebuilt = build_expected_boltz2_identities(
+                    source=src,
+                    diffusion_samples=eff_samples,
+                    seeds=eff_seeds,
+                )
+                entry["request_expectation_mismatch"] = {
+                    "adapter_expected_samples": entry.get("expected_samples_per_seed"),
+                    "adapter_expected_seeds": entry.get("expected_seeds"),
+                    "job_expected_samples": req_samples,
+                    "job_expected_seeds": req_seeds,
+                }
+                if exp_rebuilt["expectation_known"]:
+                    exp_ids = exp_rebuilt["expected_identities"] or []
+                    exp_set = set(exp_ids)
+                    obs_set = set(entry.get("observed_identities") or [])
+                    entry["expectation_known"] = True
+                    entry["expected_count"] = exp_rebuilt["expected_count"]
+                    entry["expected_samples_per_seed"] = exp_rebuilt["expected_samples_per_seed"]
+                    entry["expected_seeds"] = exp_rebuilt["expected_seeds"]
+                    entry["expected_identities"] = exp_ids
+                    entry["missing_expected"] = [eid for eid in exp_ids if eid not in obs_set]
+                    entry["extras"] = sorted(sid for sid in obs_set if sid not in exp_set)
+                    for rep in exp_rebuilt["request_repeated_seeds"]:
+                        if rep not in entry.setdefault("repeated_seed_labels", []):
+                            entry["repeated_seed_labels"].append(rep)
+                    entry["anomalies_detected"] = True
+                    entry["set_matches_expected"] = False
+                    entry["totals_match_expected"] = (
+                        entry.get("observed_occurrence_count") == entry["expected_count"]
+                    )
+                    entry["accounting_status"] = (
+                        "partial" if entry.get("rank_eligible_ids") else "incomplete"
+                    )
+            sources_map[src] = entry
+    else:
+        # 2. Fallback: scan staged Boltz2 outputs (confidence_<src>_model_<k>.json or
+        # <src>_model_<k>_summary_confidences.json + <src>_model_<k>.pdb/.cif).
+        staged_groups: dict[tuple[str, str], dict[str, Any]] = {}
+        for cand in sorted(output_root.rglob("*")):
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            rel = cand.relative_to(output_root)
+            rel_dir = rel.parent.as_posix()
+            name = cand.name
+            role: Optional[str] = None
+            stem: Optional[str] = None
+            if name.endswith("_summary_confidences.json"):
+                role = "summary"
+                stem = name[: -len("_summary_confidences.json")]
+            elif name.endswith("_confidences.json"):
+                role = "full_detail"
+                stem = name[: -len("_confidences.json")]
+            elif name.startswith("confidence_") and name.endswith(".json"):
+                role = "summary"
+                stem = name[len("confidence_") : -len(".json")]
+            elif cand.suffix.lower() in {".pdb", ".cif", ".mmcif"}:
+                role = "coordinates"
+                stem = cand.stem
+            else:
+                continue
+            m = _BOLTZ2_MODEL_STEM_RE.fullmatch(stem)
+            if m is None:
+                continue
+            src, idx_str = m.group(1), m.group(2)
+            key = (rel_dir, stem)
+            grp = staged_groups.setdefault(key, {
+                "source": src,
+                "sample_id": stem,
+                "model_index": int(idx_str),
+                "rel_dir": rel_dir,
+                "roles": {},
+            })
+            grp["roles"][role] = cand
+        by_source_entries: dict[str, list[dict[str, Any]]] = {}
+        for grp in staged_groups.values():
+            roles = grp["roles"]
+            is_cf = "full_detail" in roles or any(
+                p.name.endswith("_summary_confidences.json") for p in roles.values()
+            )
+            req_roles = ("coordinates", "full_detail", "summary") if is_cf else ("coordinates", "summary")
+            present = [r for r in req_roles if r in roles]
+            missing = [r for r in req_roles if r not in roles]
+            coord_sha = None
+            if "coordinates" in roles:
+                try:
+                    coord_sha = hashlib.sha256(roles["coordinates"].read_bytes()).hexdigest()
+                except OSError:
+                    coord_sha = None
+            by_source_entries.setdefault(grp["source"], []).append({
+                "sample_id": grp["sample_id"],
+                "model_index": grp["model_index"],
+                "rel_dir": grp["rel_dir"],
+                "present_roles": present,
+                "missing_roles": missing,
+                "coord_sha": coord_sha,
+            })
+        for src, ents in sorted(by_source_entries.items()):
+            sources_map[src] = _reconcile_staged_boltz2_source(
+                src,
+                ents,
+                expected_samples=req_samples,
+                expected_seeds=req_seeds,
+            )
+        if not sources_map:
+            # Raw cf-af3 Boltz2 fallback (e.g. *_sample<K>.pdb/.cif without adapter sidecar).
+            from scripts.run_cf_boltz2_adapter import account_cf_af3_samples
+            raw_sources: dict[str, tuple[Path, str]] = {}
+            raw_re = re.compile(r"^(.+?)(?:_seed\d+)?_sample\d+(?:_(?:summary_confidences|confidences)\.json|\.(pdb|cif))\Z")
+            for cand in sorted(output_root.rglob("*")):
+                if cand.is_symlink() or not cand.is_file():
+                    continue
+                rm = raw_re.fullmatch(cand.name)
+                if rm is None:
+                    continue
+                src_name = rm.group(1)
+                ext_found = rm.group(2) or "pdb"
+                raw_dir = cand.parent.parent if re.fullmatch(r"seed_\d+", cand.parent.name) else cand.parent
+                prev = raw_sources.get(src_name)
+                if prev is None or (prev[1] == "pdb" and rm.group(2) is not None):
+                    raw_sources[src_name] = (raw_dir, ext_found)
+            for src_name, (raw_dir, ext_found) in sorted(raw_sources.items()):
+                acc = account_cf_af3_samples(
+                    raw_dir,
+                    src_name,
+                    ext_found,
+                    expected_samples=req_samples,
+                    expected_seeds=req_seeds,
+                )
+                sources_map[src_name] = {k: v for k, v in acc.items() if k != "rank_eligible"}
+
+    # Include any expected sources declared by boltz_launch_authority that emitted zero files.
+    if req_sources:
+        from scripts.run_cf_boltz2_adapter import build_expected_boltz2_identities
+        for src in req_sources:
+            if src not in sources_map:
+                exp_info = build_expected_boltz2_identities(
+                    source=src,
+                    diffusion_samples=req_samples,
+                    seeds=req_seeds,
+                )
+                exp_known = bool(exp_info["expectation_known"])
+                exp_ids = exp_info["expected_identities"]
+                sources_map[src] = {
+                    "schema_name": "boltz2_sample_accounting",
+                    "schema_version": 1,
+                    "source": src,
+                    "expectation_known": exp_known,
+                    "expected_count": exp_info["expected_count"],
+                    "expected_samples_per_seed": exp_info["expected_samples_per_seed"],
+                    "expected_seeds": exp_info["expected_seeds"],
+                    "expected_identities": exp_ids,
+                    "observed_identities": [],
+                    "observed_occurrence_count": 0,
+                    "unique_observed_count": 0,
+                    "totals_match_expected": (0 == exp_info["expected_count"]) if exp_known else None,
+                    "set_matches_expected": False if exp_known else None,
+                    "anomalies_detected": True,
+                    "accounting_status": "incomplete" if exp_known else "unknown_expectation_with_anomalies",
+                    "missing_expected": list(exp_ids or []),
+                    "incomplete_roles": [],
+                    "extras": [],
+                    "duplicate_occurrences": [],
+                    "repeated_seed_labels": list(exp_info["request_repeated_seeds"]),
+                    "rank_eligible_ids": [],
+                    "rank_ineligible": [],
+                    "ranked_samples": [],
+                }
+
+    if not sources_map:
+        return None
+
+    all_known = all(bool(v.get("expectation_known")) for v in sources_map.values())
+    total_expected = (
+        sum(int(v["expected_count"]) for v in sources_map.values())
+        if all_known
+        else None
+    )
+    total_observed_occ = sum(int(v.get("observed_occurrence_count", 0)) for v in sources_map.values())
+    total_unique_obs = sum(int(v.get("unique_observed_count", 0)) for v in sources_map.values())
+    missing_expected: list[str] = []
+    incomplete_roles: list[dict[str, Any]] = []
+    extras: list[str] = []
+    duplicate_occurrences: list[dict[str, Any]] = []
+    repeated_seed_labels: list[dict[str, Any]] = []
+    rank_eligible_ids: list[str] = []
+    rank_ineligible: list[dict[str, Any]] = []
+    ranked_samples: list[dict[str, Any]] = []
+    for src, rec in sorted(sources_map.items()):
+        missing_expected.extend(rec.get("missing_expected") or [])
+        incomplete_roles.extend(rec.get("incomplete_roles") or [])
+        extras.extend(rec.get("extras") or [])
+        duplicate_occurrences.extend(rec.get("duplicate_occurrences") or [])
+        repeated_seed_labels.extend(rec.get("repeated_seed_labels") or [])
+        rank_eligible_ids.extend(rec.get("rank_eligible_ids") or [])
+        rank_ineligible.extend(rec.get("rank_ineligible") or [])
+        for r in rec.get("ranked_samples") or []:
+            ranked_samples.append({"source": src, **r})
+
+    anomalies_detected = bool(
+        conflicting_sidecars
+        or any(bool(v.get("anomalies_detected")) for v in sources_map.values())
+    )
+    if not all_known:
+        agg_status = "unknown_expectation_with_anomalies" if anomalies_detected else "unknown_expectation"
+        totals_match = None
+        set_matches = None
+    else:
+        totals_match = total_observed_occ == total_expected
+        set_matches = (
+            not anomalies_detected
+            and all(bool(v.get("set_matches_expected")) for v in sources_map.values())
+        )
+        if set_matches:
+            agg_status = "complete"
+        elif rank_eligible_ids:
+            agg_status = "partial"
+        else:
+            agg_status = "incomplete"
+
+    return {
+        "schema_name": "boltz2_sample_accounting",
+        "schema_version": 1,
+        "job_id": str(job.id) if job is not None else None,
+        "expectation_known": all_known,
+        "expected_samples_per_seed": req_samples,
+        "expected_seeds": req_seeds,
+        "expected_count": total_expected,
+        "observed_occurrence_count": total_observed_occ,
+        "unique_observed_count": total_unique_obs,
+        "rank_eligible_count": len(rank_eligible_ids),
+        "persisted_design_count": len(designs),
+        "persisted_design_names": sorted(str(d.name) for d in designs),
+        "totals_match_expected": totals_match,
+        "set_matches_expected": set_matches,
+        "anomalies_detected": anomalies_detected,
+        "accounting_status": agg_status,
+        "conflicting_sidecars": conflicting_sidecars,
+        "missing_expected": missing_expected,
+        "incomplete_roles": incomplete_roles,
+        "extras": extras,
+        "duplicate_occurrences": duplicate_occurrences,
+        "repeated_seed_labels": repeated_seed_labels,
+        "rank_eligible_ids": rank_eligible_ids,
+        "rank_ineligible": rank_ineligible,
+        "ranked_samples": ranked_samples,
+        "sources": sources_map,
+    }
+
+
+async def _attach_boltz2_sample_accounting(
+    job: Optional[Job],
+    output_root: Path,
+    session: AsyncSession,
+    *,
+    job_id: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    if job is None and job_id:
+        job = await session.get(Job, job_id)
+    if not _is_boltz2_accounting_job(job) or job is None:
+        return None
+    await session.flush()
+    designs = list((await session.execute(
+        select(Design).where(Design.job_id == str(job.id), Design.source_stage.is_(None))
+    )).scalars())
+    accounting = reconcile_boltz2_sample_accounting(job, output_root, designs=designs)
+    if accounting is None:
+        return None
+    job.provenance = {**(job.provenance or {}), BOLTZ2_SAMPLE_ACCOUNTING_KEY: accounting}
+    flag_modified(job, "provenance")
+    return accounting
+
+
 async def _publish_primary_results(
     job_id: str,
     job: Optional[Job],
@@ -3544,6 +4117,7 @@ async def _publish_primary_results(
         job=job,
         output_path=resolved_output_path,
     )
+    await _attach_boltz2_sample_accounting(job, resolved_output_path, session)
     await session.flush()
     if closeout is not None and job is not None:
         job.provenance = {**(job.provenance or {}),
@@ -6375,9 +6949,11 @@ async def ingest_loose_files(
                     fold_cp_by_name[design_name] = design
                 existing_documents.add(str(structure_path.resolve()))
 
-    if (designs_created > 0 or designs_enriched > 0) and commit:
+    boltz2_accounting = await _attach_boltz2_sample_accounting(current_job, output_path, session, job_id=job_id)
+    if (designs_created > 0 or designs_enriched > 0 or boltz2_accounting is not None) and commit:
         try:
-            await _finalize_ingested_designs(session, job_id, job=current_job, output_path=output_path)
+            if designs_created > 0 or designs_enriched > 0:
+                await _finalize_ingested_designs(session, job_id, job=current_job, output_path=output_path)
             await session.commit()
             print(f"[Ingester] Ingested {designs_created} designs from loose files for job {job_id}")
         except Exception as e:

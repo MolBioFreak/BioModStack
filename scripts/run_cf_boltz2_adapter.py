@@ -15,14 +15,16 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Sequence
 
 import yaml
 
@@ -47,6 +49,12 @@ _DEFAULT_BUNDLE_CANDIDATES = (
     "/weights/colabfold_cuda/af3am-boltz2",
 )
 _MODEL_RANK_RE = re.compile(r"(?:^|_)model_?(\d+)(?:\.[^.]+)?\Z", re.IGNORECASE)
+_SEED_DIR_RE = re.compile(r"^seed_(\d+)\Z")
+
+BOLTZ2_SAMPLE_ACCOUNTING_SCHEMA = "boltz2_sample_accounting"
+BOLTZ2_SAMPLE_ACCOUNTING_VERSION = 1
+BOLTZ2_SAMPLE_ROLES = ("coordinates", "full_detail", "summary")
+_REQUEST_META_SCHEMA = "boltz2_request_meta"
 
 
 def sanitize_a3m_text(raw: str) -> str:
@@ -450,56 +458,772 @@ def resolve_bundle_path(explicit: str | None) -> Path:
     )
 
 
-def _rank_cf_af3_samples(raw_out: Path, source: str, ext: str, expected_samples: int) -> list[tuple[Path, Path, Path]]:
-    """Return ordered [(structure, confidences_json, summary_json), ...] ranked best-first."""
-    if expected_samples <= 1:
-        struct = raw_out / f"{source}.{ext}"
-        conf = raw_out / f"{source}_confidences.json"
-        summ = raw_out / f"{source}_summary_confidences.json"
-        if not (struct.is_file() and conf.is_file() and summ.is_file()):
-            raise FileNotFoundError(f"cf-af3 missing expected outputs in {raw_out} for {source}")
-        return [(struct, conf, summ)]
+def _strict_load_json_dict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Load a strict JSON object (rejecting empty files, duplicate keys, NaN/Inf)."""
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return None, f"unreadable:{exc}"
+    if not raw:
+        return None, "empty_file"
 
-    # Multi-sample: read ranking_scores.csv when present, fallback to summary ranking_score
-    score_by_sample: dict[int, float] = {}
-    ranking_csv = raw_out / f"{source}_ranking_scores.csv"
-    if ranking_csv.is_file():
-        with ranking_csv.open("r", encoding="utf-8") as handle:
-            for row in csv.DictReader(handle):
-                try:
-                    sample_idx = int(row["sample"])
-                    score_by_sample[sample_idx] = float(row["ranking_score"])
-                except (KeyError, TypeError, ValueError):
-                    continue
+    def _no_dup(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k}")
+            out[k] = v
+        return out
 
-    found: list[tuple[float, int, Path, Path, Path]] = []
-    for k in range(expected_samples):
-        struct = raw_out / f"{source}_sample{k}.{ext}"
-        conf = raw_out / f"{source}_sample{k}_confidences.json"
-        summ = raw_out / f"{source}_sample{k}_summary_confidences.json"
-        if not (struct.is_file() and conf.is_file() and summ.is_file()):
-            continue
-        score = score_by_sample.get(k)
-        if score is None:
+    def _no_const(val: str) -> Any:
+        raise ValueError(f"non-finite JSON constant: {val}")
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup, parse_constant=_no_const)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        return None, f"malformed_json:{exc}"
+    if not isinstance(parsed, dict):
+        return None, "non_object_json"
+    return parsed, None
+
+
+def parse_seed_list(
+    *,
+    seed: int | None = None,
+    seeds: Sequence[int] | str | None = None,
+) -> list[int] | None:
+    """Parse explicit request seed(s) preserving order and any intentional duplicates.
+
+    Returns None when no explicit seed was requested (never fabricates seed 42).
+    """
+    if seeds is not None:
+        if isinstance(seeds, str):
+            tokens = [tok.strip() for tok in seeds.split(",") if tok.strip()]
+            if not tokens:
+                return None
+            parsed: list[int] = []
+            for tok in tokens:
+                val = int(tok)
+                if val < 0:
+                    raise ValueError(f"seed must be non-negative: {tok!r}")
+                parsed.append(val)
+            return parsed
+        parsed = []
+        for item in seeds:
+            if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+                raise ValueError(f"invalid seed value: {item!r}")
+            parsed.append(int(item))
+        return parsed if parsed else None
+    if seed is not None:
+        if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+            raise ValueError(f"invalid seed value: {seed!r}")
+        return [int(seed)]
+    return None
+
+
+def _find_repeated_request_seeds(seeds: Sequence[int] | None) -> list[dict[str, Any]]:
+    if not seeds:
+        return []
+    counts = Counter(int(s) for s in seeds)
+    return [
+        {
+            "seed": s,
+            "reason": "repeated_in_request",
+            "requested_count": counts[s],
+            "observed_count": None,
+            "expected_count": None,
+        }
+        for s in dict.fromkeys(int(x) for x in seeds)
+        if counts[s] > 1
+    ]
+
+
+def build_expected_boltz2_identities(
+    *,
+    source: str,
+    diffusion_samples: int | None,
+    seeds: Sequence[int] | None = None,
+) -> dict[str, Any]:
+    """Build expected sample identities strictly from request parameters.
+
+    Leaves expectation explicitly unknown when diffusion_samples is None;
+    never reconstructs expectations from surviving outputs.
+    """
+    norm_seeds = parse_seed_list(seeds=seeds) if seeds is not None else None
+    req_repeated = _find_repeated_request_seeds(norm_seeds)
+    if diffusion_samples is None:
+        return {
+            "expectation_known": False,
+            "source": source,
+            "expected_count": None,
+            "expected_unique_count": None,
+            "expected_samples_per_seed": None,
+            "expected_seeds": norm_seeds,
+            "expected_identities": None,
+            "expected_identity_records": None,
+            "request_repeated_seeds": req_repeated,
+        }
+    if isinstance(diffusion_samples, bool) or int(diffusion_samples) < 1:
+        raise ValueError(f"diffusion_samples must be >= 1, got {diffusion_samples!r}")
+    n_samples = int(diffusion_samples)
+    records: list[dict[str, Any]] = []
+    if norm_seeds:
+        unique_seeds = list(dict.fromkeys(norm_seeds))
+        for s in unique_seeds:
+            for k in range(n_samples):
+                records.append({
+                    "sample_id": f"{source}_seed{s}_sample{k}",
+                    "source": source,
+                    "seed": s,
+                    "sample_index": k,
+                })
+        expected_count = len(norm_seeds) * n_samples
+    else:
+        for k in range(n_samples):
+            records.append({
+                "sample_id": f"{source}_sample{k}",
+                "source": source,
+                "seed": None,
+                "sample_index": k,
+            })
+        expected_count = n_samples
+    return {
+        "expectation_known": True,
+        "source": source,
+        "expected_count": expected_count,
+        "expected_unique_count": len(records),
+        "expected_samples_per_seed": n_samples,
+        "expected_seeds": norm_seeds,
+        "expected_identities": [r["sample_id"] for r in records],
+        "expected_identity_records": records,
+        "request_repeated_seeds": req_repeated,
+    }
+
+
+def _parse_cf_boltz2_role_file(
+    name: str,
+    *,
+    source: str,
+    ext: str,
+) -> tuple[str, str, int | None, int, bool] | None:
+    """Parse exact role and sample coordinates for a raw cf-af3 Boltz-2 filename.
+
+    Returns (role, original_stem, file_seed, sample_index, is_unsuffixed) or None.
+    Strictly separates *_summary_confidences.json from *_confidences.json.
+    """
+    if "/" in name or "\\" in name:
+        return None
+    if name.endswith("_summary_confidences.json"):
+        role = "summary"
+        stem = name[: -len("_summary_confidences.json")]
+    elif name.endswith("_confidences.json"):
+        role = "full_detail"
+        stem = name[: -len("_confidences.json")]
+    elif name.endswith(f".{ext}"):
+        role = "coordinates"
+        stem = name[: -(len(ext) + 1)]
+    else:
+        return None
+
+    esc = re.escape(source)
+    m = re.fullmatch(rf"{esc}_seed(\d+)_sample(\d+)", stem)
+    if m is not None:
+        return role, stem, int(m.group(1)), int(m.group(2)), False
+    m = re.fullmatch(rf"{esc}_seed(\d+)", stem)
+    if m is not None:
+        return role, stem, int(m.group(1)), 0, False
+    m = re.fullmatch(rf"{esc}_sample(\d+)", stem)
+    if m is not None:
+        return role, stem, None, int(m.group(1)), False
+    if stem == source:
+        return role, stem, None, 0, True
+    return None
+
+
+def _parse_expected_identity_label(sample_id: str, *, source: str) -> dict[str, Any]:
+    esc = re.escape(source)
+    m = re.fullmatch(rf"{esc}_seed(\d+)_sample(\d+)", sample_id)
+    if m is not None:
+        return {"sample_id": sample_id, "source": source, "seed": int(m.group(1)), "sample_index": int(m.group(2))}
+    m = re.fullmatch(rf"{esc}_sample(\d+)", sample_id)
+    if m is not None:
+        return {"sample_id": sample_id, "source": source, "seed": None, "sample_index": int(m.group(1))}
+    return {"sample_id": sample_id, "source": source, "seed": None, "sample_index": None}
+
+
+def _parse_ranking_scores_csv(csv_path: Path, *, rel_dir: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    rows: list[dict[str, Any]] = []
+    malformed: list[dict[str, Any]] = []
+    try:
+        raw_text = csv_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        malformed.append({"file": str(csv_path.name), "rel_dir": rel_dir, "row_index": None, "reason": f"unreadable:{exc}"})
+        return rows, malformed
+    reader = csv.DictReader(io.StringIO(raw_text))
+    for idx, row in enumerate(reader):
+        try:
+            raw_sample = row.get("sample")
+            if raw_sample is None or str(raw_sample).strip() == "":
+                raise ValueError("missing sample column")
+            sample_idx = int(str(raw_sample).strip())
+            if sample_idx < 0:
+                raise ValueError("negative sample index")
+            raw_score = row.get("ranking_score")
+            if raw_score is None or str(raw_score).strip() == "":
+                raise ValueError("missing ranking_score")
+            score = float(str(raw_score).strip())
+            if not math.isfinite(score):
+                raise ValueError("non-finite ranking_score")
+            raw_seed = row.get("seed")
+            csv_seed: int | None = None
+            if raw_seed is not None and str(raw_seed).strip() != "":
+                csv_seed = int(str(raw_seed).strip())
+                if csv_seed < 0:
+                    raise ValueError("negative seed")
+            rows.append({
+                "row_index": idx,
+                "rel_dir": rel_dir,
+                "file": csv_path.name,
+                "seed": csv_seed,
+                "sample_index": sample_idx,
+                "ranking_score": score,
+            })
+        except (KeyError, TypeError, ValueError) as exc:
+            malformed.append({
+                "file": csv_path.name,
+                "rel_dir": rel_dir,
+                "row_index": idx,
+                "reason": str(exc),
+                "raw_row": dict(row) if isinstance(row, dict) else None,
+            })
+    return rows, malformed
+
+
+def account_cf_af3_samples(
+    raw_out: Path,
+    source: str,
+    ext: str,
+    *,
+    expected_samples: int | None = None,
+    expected_seeds: Sequence[int] | None = None,
+    expected_identities: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Build pre-ranking Boltz-2 sample accounting from expected and observed identities.
+
+    - Never reconstructs request expectations from surviving files; leaves expectation
+      explicitly unknown when expected_samples and expected_identities are omitted.
+    - Separately reports missing_expected, incomplete_roles, extras, duplicate_occurrences,
+      repeated_seed_labels, rank_eligible, and rank_ineligible BEFORE sorting.
+    - Preserves original sample IDs, stems, seeds, and sample indices through sorting.
+    - Detects missing middle members, duplicates, and repeated seed labels even when
+      observed occurrence totals equal expected totals.
+    """
+    norm_ext = ext.lstrip(".").lower()
+    if expected_identities is not None:
+        exp_list_raw = [str(x) for x in expected_identities]
+        exp_records = [_parse_expected_identity_label(sid, source=source) for sid in dict.fromkeys(exp_list_raw)]
+        parsed_seeds = [r["seed"] for r in exp_records if r["seed"] is not None]
+        norm_expected_seeds = parse_seed_list(seeds=expected_seeds) if expected_seeds is not None else (
+            list(dict.fromkeys(parsed_seeds)) if parsed_seeds else None
+        )
+        exp_info = {
+            "expectation_known": True,
+            "source": source,
+            "expected_count": len(exp_list_raw),
+            "expected_unique_count": len(exp_records),
+            "expected_samples_per_seed": expected_samples,
+            "expected_seeds": norm_expected_seeds,
+            "expected_identities": [r["sample_id"] for r in exp_records],
+            "expected_identity_records": exp_records,
+            "request_repeated_seeds": _find_repeated_request_seeds(norm_expected_seeds),
+        }
+    else:
+        exp_info = build_expected_boltz2_identities(
+            source=source,
+            diffusion_samples=expected_samples,
+            seeds=expected_seeds,
+        )
+
+    expectation_known = bool(exp_info["expectation_known"])
+    expected_count = exp_info["expected_count"]
+    expected_samples_per_seed = exp_info["expected_samples_per_seed"]
+    norm_expected_seeds: list[int] | None = exp_info["expected_seeds"]
+    unique_req_seeds = list(dict.fromkeys(norm_expected_seeds)) if norm_expected_seeds else []
+    expected_id_list: list[str] | None = exp_info["expected_identities"]
+    expected_id_set = set(expected_id_list) if expected_id_list is not None else set()
+
+    # Scan regular non-symlink files in raw_out BEFORE any ranking.
+    physical_map: dict[tuple[str, str], dict[str, Any]] = {}
+    csv_rows: list[dict[str, Any]] = []
+    malformed_ranking_rows: list[dict[str, Any]] = []
+    if raw_out.is_dir():
+        root_resolved = raw_out.resolve()
+        for candidate in sorted(raw_out.rglob("*"), key=lambda p: p.relative_to(raw_out).as_posix()):
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
             try:
-                summary_obj = json.loads(summ.read_text(encoding="utf-8"))
-                score = float(summary_obj.get("ranking_score", summary_obj.get("ptm", 0.0)))
-            except Exception:
-                score = 0.0
-        found.append((score, k, struct, conf, summ))
+                candidate.resolve().relative_to(root_resolved)
+            except ValueError:
+                continue
+            rel_path = candidate.relative_to(raw_out)
+            rel_dir = rel_path.parent.as_posix()
+            fname = candidate.name
+            if fname.endswith(".request_meta.json") or fname.endswith("_sample_accounting.json"):
+                continue
+            if fname == f"{source}_ranking_scores.csv":
+                parsed_rows, bad_rows = _parse_ranking_scores_csv(candidate, rel_dir=rel_dir)
+                csv_rows.extend(parsed_rows)
+                malformed_ranking_rows.extend(bad_rows)
+                continue
+            parsed_file = _parse_cf_boltz2_role_file(fname, source=source, ext=norm_ext)
+            if parsed_file is None:
+                continue
+            role, stem, file_seed, sample_index, is_unsuffixed = parsed_file
+            dir_seeds: list[int] = []
+            for part in rel_path.parts[:-1]:
+                dm = _SEED_DIR_RE.fullmatch(part)
+                if dm is not None:
+                    dir_seeds.append(int(dm.group(1)))
+            dir_seed = dir_seeds[-1] if dir_seeds else None
+            seed_conflict = len(set(dir_seeds)) > 1 or (
+                dir_seed is not None and file_seed is not None and dir_seed != file_seed
+            )
+            obs_seed = file_seed if file_seed is not None else dir_seed
+            occ_key = (rel_dir, stem)
+            occ = physical_map.get(occ_key)
+            if occ is None:
+                occ = {
+                    "rel_dir": rel_dir,
+                    "original_stem": stem,
+                    "obs_seed": obs_seed,
+                    "dir_seed": dir_seed,
+                    "file_seed": file_seed,
+                    "seed_conflict": seed_conflict,
+                    "sample_index": sample_index,
+                    "is_unsuffixed": is_unsuffixed,
+                    "files": {},
+                }
+                physical_map[occ_key] = occ
+            else:
+                occ["seed_conflict"] = bool(occ["seed_conflict"] or seed_conflict)
+            occ["files"][role] = candidate
 
-    if not found:
-        # Fallback if cf-af3 wrote single un-suffixed best output
-        struct = raw_out / f"{source}.{ext}"
-        conf = raw_out / f"{source}_confidences.json"
-        summ = raw_out / f"{source}_summary_confidences.json"
-        if struct.is_file() and conf.is_file() and summ.is_file():
-            return [(struct, conf, summ)]
-        raise FileNotFoundError(f"cf-af3 produced no sample outputs for {source} in {raw_out}")
+    physical_occurrences = list(physical_map.values())
 
-    # Highest ranking_score first (rank 0 = model_0); deterministic tie-break by sample index.
-    found.sort(key=lambda item: (-item[0], item[1]))
-    return [(s, c, m) for _, _, s, c, m in found]
+    # Ignore cf-af3's top-level un-suffixed best-copy alias ONLY when explicit multi-sample
+    # outputs exist, expected_samples != 1, and every present role file is byte-identical
+    # to an explicit sample occurrence.
+    ignored_best_copy_alias = False
+    explicit_occs = [o for o in physical_occurrences if not o["is_unsuffixed"]]
+    if explicit_occs and (expected_samples_per_seed is None or expected_samples_per_seed > 1):
+        filtered_occs: list[dict[str, Any]] = []
+        for occ in physical_occurrences:
+            if occ["rel_dir"] == "." and occ["is_unsuffixed"] and occ["files"]:
+                alias_hashes = {
+                    role: _sha256_bytes(path.read_bytes())
+                    for role, path in occ["files"].items()
+                }
+                matches_explicit = False
+                for other in explicit_occs:
+                    if all(
+                        role in other["files"] and _sha256_bytes(other["files"][role].read_bytes()) == digest
+                        for role, digest in alias_hashes.items()
+                    ):
+                        matches_explicit = True
+                        break
+                if matches_explicit:
+                    ignored_best_copy_alias = True
+                    continue
+            filtered_occs.append(occ)
+        physical_occurrences = filtered_occs
+
+    # Determine distinct explicit file seeds for canonical ID resolution.
+    explicit_file_seeds = {o["obs_seed"] for o in physical_occurrences if o["obs_seed"] is not None}
+    csv_seeds_by_sample: dict[int, list[int]] = {}
+    for row in csv_rows:
+        if row["seed"] is not None:
+            csv_seeds_by_sample.setdefault(row["sample_index"], []).append(row["seed"])
+
+    def _canonical_sample_id(effective_seed: int | None, sample_index: int, explicit_seed: int | None) -> str:
+        if unique_req_seeds:
+            if effective_seed is not None:
+                return f"{source}_seed{effective_seed}_sample{sample_index}"
+            return f"{source}_sample{sample_index}"
+        if explicit_seed is not None and (not expectation_known or len(explicit_file_seeds) > 1):
+            return f"{source}_seed{explicit_seed}_sample{sample_index}"
+        return f"{source}_sample{sample_index}"
+
+    # Annotate physical occurrences with canonical identity and role completeness.
+    incomplete_roles: list[dict[str, Any]] = []
+    occ_by_id: dict[str, list[dict[str, Any]]] = {}
+    for occ in physical_occurrences:
+        sample_index = occ["sample_index"]
+        obs_seed = occ["obs_seed"]
+        distinct_csv_seeds = list(dict.fromkeys(csv_seeds_by_sample.get(sample_index, [])))
+        if obs_seed is not None:
+            effective_seed = obs_seed
+        elif len(distinct_csv_seeds) == 1:
+            effective_seed = distinct_csv_seeds[0]
+        elif len(unique_req_seeds) == 1:
+            effective_seed = unique_req_seeds[0]
+        else:
+            effective_seed = None
+        sample_id = _canonical_sample_id(effective_seed, sample_index, obs_seed)
+        occ["seed"] = effective_seed
+        occ["sample_id"] = sample_id
+
+        present_roles: list[str] = []
+        missing_roles: list[str] = []
+        invalid_roles: dict[str, str] = {}
+        file_hashes: dict[str, str] = {}
+        summary_obj: dict[str, Any] | None = None
+        for role in BOLTZ2_SAMPLE_ROLES:
+            path = occ["files"].get(role)
+            if path is None:
+                missing_roles.append(role)
+                continue
+            present_roles.append(role)
+            raw = path.read_bytes()
+            file_hashes[role] = _sha256_bytes(raw)
+            if not raw:
+                invalid_roles[role] = "empty_file"
+                continue
+            if role in ("full_detail", "summary"):
+                parsed_obj, err = _strict_load_json_dict(path)
+                if err is not None:
+                    invalid_roles[role] = err
+                elif role == "summary":
+                    summary_obj = parsed_obj
+
+        occ["present_roles"] = present_roles
+        occ["missing_roles"] = missing_roles
+        occ["invalid_roles"] = invalid_roles
+        occ["file_hashes"] = file_hashes
+        occ["summary_obj"] = summary_obj
+        if missing_roles or invalid_roles:
+            incomplete_roles.append({
+                "sample_id": sample_id,
+                "original_stem": occ["original_stem"],
+                "rel_dir": occ["rel_dir"],
+                "seed": effective_seed,
+                "sample_index": sample_index,
+                "present_roles": present_roles,
+                "missing_roles": missing_roles,
+                "invalid_roles": invalid_roles,
+            })
+        occ_by_id.setdefault(sample_id, []).append(occ)
+
+    # Annotate CSV rows with canonical identity.
+    csv_by_id: dict[str, list[dict[str, Any]]] = {}
+    for row in csv_rows:
+        r_seed = row["seed"]
+        if r_seed is None and len(unique_req_seeds) == 1:
+            eff_r_seed: int | None = unique_req_seeds[0]
+        else:
+            eff_r_seed = r_seed
+        sid = _canonical_sample_id(eff_r_seed, row["sample_index"], r_seed if r_seed in explicit_file_seeds else None)
+        row["effective_seed"] = eff_r_seed
+        row["sample_id"] = sid
+        csv_by_id.setdefault(sid, []).append(row)
+
+    all_observed_ids = sorted(set(occ_by_id) | set(csv_by_id))
+    csv_only_identities = sorted(sid for sid in csv_by_id if sid not in occ_by_id)
+
+    # Detect duplicate occurrences (physical and/or CSV).
+    duplicate_occurrences: list[dict[str, Any]] = []
+    dup_meta_by_id: dict[str, dict[str, Any]] = {}
+    for sid in all_observed_ids:
+        occs = occ_by_id.get(sid, [])
+        crows = csv_by_id.get(sid, [])
+        if len(occs) > 1 or len(crows) > 1:
+            hash_sigs = {
+                tuple(sorted(o["file_hashes"].items()))
+                for o in occs
+            }
+            conflicting_files = len(occs) > 1 and len(hash_sigs) > 1
+            distinct_scores = {round(r["ranking_score"], 12) for r in crows}
+            conflicting_csv_scores = len(crows) > 1 and len(distinct_scores) > 1
+            sample_seed = occs[0]["seed"] if occs else crows[0]["effective_seed"]
+            sample_idx = occs[0]["sample_index"] if occs else crows[0]["sample_index"]
+            dup_rec = {
+                "sample_id": sid,
+                "seed": sample_seed,
+                "sample_index": sample_idx,
+                "file_occurrence_count": len(occs),
+                "csv_row_count": len(crows),
+                "locations": [
+                    f"{o['rel_dir']}/{o['original_stem']}" if o["rel_dir"] != "." else o["original_stem"]
+                    for o in occs
+                ],
+                "csv_row_indices": [r["row_index"] for r in crows],
+                "conflicting_files": conflicting_files,
+                "conflicting_csv_scores": conflicting_csv_scores,
+            }
+            duplicate_occurrences.append(dup_rec)
+            dup_meta_by_id[sid] = dup_rec
+
+    # Detect repeated seed labels without false-positiving on normal single-seed multi-sample.
+    repeated_seed_labels: list[dict[str, Any]] = list(exp_info["request_repeated_seeds"])
+    seen_repeated_seed_keys: set[tuple[int, str]] = {
+        (int(item["seed"]), str(item["reason"])) for item in repeated_seed_labels
+    }
+
+    def _add_repeated_seed(entry: dict[str, Any]) -> None:
+        key = (int(entry["seed"]), str(entry["reason"]))
+        if key not in seen_repeated_seed_keys:
+            seen_repeated_seed_keys.add(key)
+            repeated_seed_labels.append(entry)
+
+    # 1) Count per-seed occurrences across physical occurrences and CSV rows.
+    seed_phys_samples: dict[int, list[str]] = {}
+    seed_dir_buckets: dict[int, set[str]] = {}
+    seed_sample_slot_counts: Counter[tuple[int, int]] = Counter()
+    for occ in physical_occurrences:
+        if occ["seed"] is not None:
+            s = int(occ["seed"])
+            seed_phys_samples.setdefault(s, []).append(occ["sample_id"])
+            seed_sample_slot_counts[(s, occ["sample_index"])] += 1
+            if occ["obs_seed"] is not None:
+                bucket = f"{occ['rel_dir']}:{'dir' if occ['dir_seed'] is not None else 'file'}"
+                seed_dir_buckets.setdefault(s, set()).add(bucket)
+    seed_csv_counts: Counter[int] = Counter()
+    seed_csv_slot_counts: Counter[tuple[int, int]] = Counter()
+    for row in csv_rows:
+        if row["seed"] is not None:
+            s = int(row["seed"])
+            seed_csv_counts[s] += 1
+            seed_csv_slot_counts[(s, row["sample_index"])] += 1
+
+    all_observed_seeds = sorted(set(seed_phys_samples) | set(seed_csv_counts))
+    for s in all_observed_seeds:
+        phys_list = seed_phys_samples.get(s, [])
+        obs_count = max(len(phys_list), seed_csv_counts.get(s, 0))
+        if expected_samples_per_seed is not None and obs_count > expected_samples_per_seed:
+            _add_repeated_seed({
+                "seed": s,
+                "reason": "exceeds_expected_samples_per_seed",
+                "observed_count": obs_count,
+                "expected_count": expected_samples_per_seed,
+                "sample_ids": sorted(set(phys_list)),
+            })
+        if len(seed_dir_buckets.get(s, set())) > 1:
+            _add_repeated_seed({
+                "seed": s,
+                "reason": "repeated_seed_across_locations",
+                "observed_count": obs_count,
+                "expected_count": expected_samples_per_seed,
+                "locations": sorted(seed_dir_buckets[s]),
+            })
+    for (s, k), cnt in sorted(seed_sample_slot_counts.items()):
+        if cnt > 1:
+            _add_repeated_seed({
+                "seed": s,
+                "reason": "duplicate_seed_sample_slot",
+                "sample_index": k,
+                "observed_count": cnt,
+                "expected_count": 1,
+            })
+    for (s, k), cnt in sorted(seed_csv_slot_counts.items()):
+        if cnt > 1:
+            _add_repeated_seed({
+                "seed": s,
+                "reason": "duplicate_seed_sample_csv_row",
+                "sample_index": k,
+                "observed_count": cnt,
+                "expected_count": 1,
+            })
+
+    # Compute missing_expected and extras strictly when expectation is known.
+    if expectation_known and expected_id_list is not None:
+        missing_expected = [eid for eid in expected_id_list if eid not in occ_by_id]
+        extras = sorted(sid for sid in all_observed_ids if sid not in expected_id_set)
+    else:
+        missing_expected = []
+        extras = []
+
+    # Evaluate rank eligibility separately BEFORE sorting.
+    rank_eligible: list[dict[str, Any]] = []
+    rank_ineligible: list[dict[str, Any]] = []
+    for sid in all_observed_ids:
+        occs = occ_by_id.get(sid, [])
+        crows = csv_by_id.get(sid, [])
+        if not occs:
+            rank_ineligible.append({
+                "sample_id": sid,
+                "reasons": ["csv_only_no_files"],
+            })
+            continue
+        reasons: list[str] = []
+        if expectation_known and sid not in expected_id_set:
+            reasons.append("unexpected_extra")
+        if any(o["seed_conflict"] for o in occs):
+            reasons.append("seed_conflict")
+        dup_meta = dup_meta_by_id.get(sid)
+        if dup_meta is not None:
+            if dup_meta["conflicting_files"]:
+                reasons.append("conflicting_duplicate_occurrence")
+            if dup_meta["conflicting_csv_scores"]:
+                reasons.append("conflicting_duplicate_csv_score")
+        valid_occs = [o for o in occs if not o["missing_roles"] and not o["invalid_roles"]]
+        if not valid_occs:
+            if any(o["missing_roles"] for o in occs):
+                reasons.append("incomplete_roles")
+            if any(o["invalid_roles"] for o in occs):
+                reasons.append("invalid_role_payload")
+        if reasons:
+            rank_ineligible.append({
+                "sample_id": sid,
+                "original_stem": occs[0]["original_stem"],
+                "seed": occs[0]["seed"],
+                "sample_index": occs[0]["sample_index"],
+                "reasons": reasons,
+            })
+            continue
+        # Unambiguous valid occurrence (at most one staged entry even if identically duplicated).
+        chosen = valid_occs[0]
+        score: float | None = None
+        score_source = "default_zero"
+        if crows:
+            score = float(crows[0]["ranking_score"])
+            score_source = "ranking_scores_csv"
+        elif isinstance(chosen["summary_obj"], dict):
+            raw_val = chosen["summary_obj"].get("ranking_score", chosen["summary_obj"].get("ptm"))
+            if type(raw_val) in (int, float) and math.isfinite(float(raw_val)):
+                score = float(raw_val)
+                score_source = "summary_confidences"
+        if score is None:
+            score = 0.0
+        rank_eligible.append({
+            "sample_id": sid,
+            "original_stem": chosen["original_stem"],
+            "rel_dir": chosen["rel_dir"],
+            "seed": chosen["seed"],
+            "sample_index": chosen["sample_index"],
+            "ranking_score": score,
+            "score_source": score_source,
+            "files": {role: str(chosen["files"][role]) for role in BOLTZ2_SAMPLE_ROLES},
+        })
+
+    # Sort eligible samples best-first while preserving original sample identities.
+    rank_eligible.sort(
+        key=lambda item: (
+            -float(item["ranking_score"]),
+            -1 if item["seed"] is None else int(item["seed"]),
+            int(item["sample_index"]),
+            str(item["sample_id"]),
+        )
+    )
+    ranked_samples: list[dict[str, Any]] = []
+    for rank, item in enumerate(rank_eligible):
+        ranked_samples.append({
+            "rank": rank,
+            "staged_model_name": f"{source}_model_{rank}",
+            "original_sample_id": item["sample_id"],
+            "original_stem": item["original_stem"],
+            "original_seed": item["seed"],
+            "original_sample_index": item["sample_index"],
+            "ranking_score": item["ranking_score"],
+            "score_source": item["score_source"],
+            "rel_dir": item["rel_dir"],
+        })
+
+    physical_occurrence_count = len(physical_occurrences)
+    csv_row_count = len(csv_rows)
+    observed_occurrence_count = sum(
+        max(len(occ_by_id.get(sid, [])), len(csv_by_id.get(sid, [])))
+        for sid in all_observed_ids
+    )
+    unique_observed_count = len(occ_by_id)
+    anomalies_detected = bool(
+        missing_expected
+        or incomplete_roles
+        or extras
+        or duplicate_occurrences
+        or repeated_seed_labels
+        or malformed_ranking_rows
+        or csv_only_identities
+        or rank_ineligible
+    )
+    if not expectation_known:
+        accounting_status = "unknown_expectation_with_anomalies" if anomalies_detected else "unknown_expectation"
+        totals_match_expected = None
+        set_matches_expected = None
+    else:
+        totals_match_expected = (observed_occurrence_count == expected_count)
+        set_matches_expected = (
+            not anomalies_detected
+            and len(rank_eligible) == expected_count
+            and {item["sample_id"] for item in rank_eligible} == expected_id_set
+        )
+        if set_matches_expected:
+            accounting_status = "complete"
+        elif rank_eligible:
+            accounting_status = "partial"
+        else:
+            accounting_status = "incomplete"
+
+    return {
+        "schema_name": BOLTZ2_SAMPLE_ACCOUNTING_SCHEMA,
+        "schema_version": BOLTZ2_SAMPLE_ACCOUNTING_VERSION,
+        "source": source,
+        "ext": norm_ext,
+        "expectation_known": expectation_known,
+        "expected_count": expected_count,
+        "expected_unique_count": exp_info["expected_unique_count"],
+        "expected_samples_per_seed": expected_samples_per_seed,
+        "expected_seeds": norm_expected_seeds,
+        "expected_identities": expected_id_list,
+        "observed_identities": sorted(occ_by_id),
+        "observed_occurrence_count": observed_occurrence_count,
+        "physical_occurrence_count": physical_occurrence_count,
+        "csv_row_count": csv_row_count,
+        "unique_observed_count": unique_observed_count,
+        "totals_match_expected": totals_match_expected,
+        "set_matches_expected": set_matches_expected,
+        "anomalies_detected": anomalies_detected,
+        "accounting_status": accounting_status,
+        "ignored_best_copy_alias": ignored_best_copy_alias,
+        "missing_expected": missing_expected,
+        "incomplete_roles": incomplete_roles,
+        "extras": extras,
+        "duplicate_occurrences": duplicate_occurrences,
+        "repeated_seed_labels": repeated_seed_labels,
+        "csv_only_identities": csv_only_identities,
+        "malformed_ranking_rows": malformed_ranking_rows,
+        "rank_eligible_ids": [item["sample_id"] for item in rank_eligible],
+        "rank_eligible": rank_eligible,
+        "rank_ineligible": rank_ineligible,
+        "ranked_samples": ranked_samples,
+    }
+
+
+def _rank_cf_af3_samples(
+    raw_out: Path,
+    source: str,
+    ext: str,
+    expected_samples: int | None,
+    *,
+    expected_seeds: Sequence[int] | None = None,
+) -> list[tuple[Path, Path, Path]]:
+    """Return ordered [(structure, confidences_json, summary_json), ...] ranked best-first."""
+    accounting = account_cf_af3_samples(
+        raw_out,
+        source,
+        ext,
+        expected_samples=expected_samples,
+        expected_seeds=expected_seeds,
+    )
+    ranked = accounting["rank_eligible"]
+    if not ranked:
+        raise FileNotFoundError(f"cf-af3 produced no rank-eligible sample outputs for {source} in {raw_out}")
+    return [
+        (
+            Path(item["files"]["coordinates"]),
+            Path(item["files"]["full_detail"]),
+            Path(item["files"]["summary"]),
+        )
+        for item in ranked
+    ]
 
 
 def _copy_exact(src: Path, dst: Path) -> None:
@@ -687,11 +1411,18 @@ def prepare_boltz2_yaml_work(
     ccd: Path | None,
     af3_featurise_bin: str,
     work_root: Path,
+    seeds: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Translate one Boltz YAML and prepare ephemeral featurise/output paths."""
     source = yaml_path.stem
     ext = "cif" if output_format == "cif" else "pdb"
-    af3_job, template_specs = translate_boltz_yaml_to_af3(yaml_path, seed=seed)
+    req_seeds = parse_seed_list(seed=seed, seeds=seeds)
+    af3_job, template_specs = translate_boltz_yaml_to_af3(
+        yaml_path,
+        seed=(req_seeds[0] if req_seeds else None),
+    )
+    if req_seeds:
+        af3_job["modelSeeds"] = list(req_seeds)
     max_msa = compute_boltz2_max_msa(af3_job)
 
     task_work = (work_root / source).resolve()
@@ -702,6 +1433,24 @@ def prepare_boltz2_yaml_work(
 
     job_json_path = task_work / f"{source}.af3.json"
     job_json_path.write_text(json.dumps(af3_job, indent=2), encoding="utf-8")
+
+    expected_accounting = build_expected_boltz2_identities(
+        source=source,
+        diffusion_samples=int(diffusion_samples),
+        seeds=req_seeds,
+    )
+    request_meta_path = task_work / f"{source}.request_meta.json"
+    _atomic_write_json(request_meta_path, {
+        "schema_name": _REQUEST_META_SCHEMA,
+        "schema_version": 1,
+        "source": source,
+        "ext": ext,
+        "diffusion_samples": int(diffusion_samples),
+        "requested_seeds": req_seeds,
+        "recycling_steps": int(recycling_steps),
+        "sampling_steps": int(sampling_steps),
+        "step_scale": step_scale,
+    })
 
     feat_cmd = [
         af3_featurise_bin,
@@ -724,8 +1473,8 @@ def prepare_boltz2_yaml_work(
         "--msa-draw=pass",
         f"--out={fold_out}",
     ]
-    if seed is not None:
-        serve_flags.append(f"--seeds={int(seed)}")
+    if req_seeds:
+        serve_flags.append(f"--seeds={','.join(str(s) for s in req_seeds)}")
     if step_scale is not None:
         serve_flags.append(f"--step-scale={step_scale}")
 
@@ -737,10 +1486,25 @@ def prepare_boltz2_yaml_work(
         "raw_out": raw_out,
         "fold_out": fold_out,
         "job_json_path": job_json_path,
+        "request_meta_path": request_meta_path,
+        "requested_seeds": req_seeds,
+        "expected_accounting": expected_accounting,
         "max_msa": max_msa,
         "feat_cmd": feat_cmd,
         "serve_flags": serve_flags,
     }
+
+
+def _load_request_meta(raw_out: Path, source: str) -> dict[str, Any] | None:
+    meta_path = raw_out.parent / f"{source}.request_meta.json"
+    if not meta_path.is_file() or meta_path.is_symlink():
+        return None
+    parsed, err = _strict_load_json_dict(meta_path)
+    if err is not None or not isinstance(parsed, dict):
+        return None
+    if parsed.get("schema_name") != _REQUEST_META_SCHEMA or parsed.get("source") != source:
+        return None
+    return parsed
 
 
 def stage_boltz2_yaml_outputs(
@@ -748,16 +1512,45 @@ def stage_boltz2_yaml_outputs(
     raw_out: Path,
     source: str,
     ext: str,
-    diffusion_samples: int,
+    diffusion_samples: int | None,
     output_dir: Path,
     flat_output_dir: Path | None,
+    seed: int | None = None,
+    seeds: Sequence[int] | None = None,
+    accounting_out: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank and stage untouched cf-af3 Boltz-2 outputs for one YAML source."""
-    ranked = _rank_cf_af3_samples(raw_out, source, ext, diffusion_samples)
+    """Account, rank, and stage untouched cf-af3 Boltz-2 outputs for one YAML source.
+
+    Builds pre-ranking sample accounting from expected request identities (recovering
+    requested_seeds from request_meta.json when invoked via resident cf_serve_batch),
+    writes `{source}_sample_accounting.json`, preserves original IDs through sorting,
+    and keeps valid partial evidence.
+    """
+    req_seeds = parse_seed_list(seed=seed, seeds=seeds)
+    eff_samples = diffusion_samples
+    req_meta = _load_request_meta(raw_out, source)
+    if req_meta is not None:
+        if req_seeds is None and req_meta.get("requested_seeds") is not None:
+            req_seeds = parse_seed_list(seeds=req_meta["requested_seeds"])
+        if eff_samples is None and req_meta.get("diffusion_samples") is not None:
+            eff_samples = int(req_meta["diffusion_samples"])
+
+    accounting = account_cf_af3_samples(
+        raw_out,
+        source,
+        ext,
+        expected_samples=eff_samples,
+        expected_seeds=req_seeds,
+    )
     native_dir = output_dir / source
     native_dir.mkdir(parents=True, exist_ok=True)
+    ranked_items = accounting["rank_eligible"]
+
     staged_rows: list[dict[str, Any]] = []
-    for rank, (struct_src, conf_src, summ_src) in enumerate(ranked):
+    for rank, item in enumerate(ranked_items):
+        struct_src = Path(item["files"]["coordinates"])
+        conf_src = Path(item["files"]["full_detail"])
+        summ_src = Path(item["files"]["summary"])
         stem = f"{source}_model_{rank}"
         struct_name = f"{stem}.{ext}"
         conf_name = f"{stem}_confidences.json"
@@ -778,7 +1571,41 @@ def stage_boltz2_yaml_outputs(
             "summary_confidences": summ_name,
             "dialect": COLABFOLD_CUDA_BOLTZ2_DIALECT,
             "provider_revision": COLABFOLD_CUDA_BOLTZ2_REVISION,
+            "original_sample_id": item["sample_id"],
+            "original_stem": item["original_stem"],
+            "original_seed": item["seed"],
+            "original_sample_index": item["sample_index"],
+            "ranking_score": item["ranking_score"],
+            "accounting_status": accounting["accounting_status"],
         })
+
+    # Strip absolute ephemeral work paths before persisting accounting sidecar.
+    persisted_accounting = {
+        k: v for k, v in accounting.items() if k != "rank_eligible"
+    }
+    persisted_accounting["staged_models"] = [
+        {
+            "native_model_index": r["native_model_index"],
+            "structure": r["structure"],
+            "confidences": r["confidences"],
+            "summary_confidences": r["summary_confidences"],
+            "original_sample_id": r["original_sample_id"],
+            "original_stem": r["original_stem"],
+            "original_seed": r["original_seed"],
+            "original_sample_index": r["original_sample_index"],
+            "ranking_score": r["ranking_score"],
+        }
+        for r in staged_rows
+    ]
+    _atomic_write_json(native_dir / f"{source}_sample_accounting.json", persisted_accounting)
+    if flat_output_dir is not None:
+        flat_output_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(flat_output_dir / f"{source}_sample_accounting.json", persisted_accounting)
+    if accounting_out is not None:
+        _atomic_write_json(accounting_out, persisted_accounting)
+
+    if not staged_rows:
+        raise FileNotFoundError(f"cf-af3 produced no rank-eligible sample outputs for {source} in {raw_out}")
     return staged_rows
 
 
@@ -788,6 +1615,32 @@ def discover_boltz_yamls(input_dir: Path) -> list[Path]:
         p for p in input_dir.iterdir()
         if p.is_file() and p.suffix.lower() in {".yaml", ".yml"}
     )
+
+
+def resolve_use_serve_decision(
+    *,
+    no_serve: bool,
+    gpu_count: int,
+    item_count: int,
+    bundle_id: str,
+    no_fp8: bool,
+    seeds: Sequence[int] | None = None,
+) -> bool:
+    """Shared serve-routing decision used identically by --dry-run and actual invocation."""
+    if no_serve or gpu_count > 1 or item_count < 1:
+        return False
+    # cf_serve_batch manifest carries a single integer seed; multi-seed runs execute directly.
+    if seeds is not None and len(seeds) > 1:
+        return False
+    from lib.cf_serve_batch import can_use_serve_batch
+    return bool(can_use_serve_batch(
+        gpu_count=gpu_count,
+        item_count=item_count,
+        eligible=True,
+        family="boltz2",
+        weights_bundle_id=bundle_id,
+        no_fp8=no_fp8,
+    ))
 
 
 def run_single_yaml(
@@ -808,7 +1661,9 @@ def run_single_yaml(
     cf_af3_bin: str,
     work_root: Path,
     no_fp8: bool = False,
+    seeds: Sequence[int] | None = None,
 ) -> list[dict[str, Any]]:
+    req_seeds = parse_seed_list(seed=seed, seeds=seeds)
     prep = prepare_boltz2_yaml_work(
         yaml_path,
         output_format=output_format,
@@ -816,6 +1671,7 @@ def run_single_yaml(
         sampling_steps=sampling_steps,
         diffusion_samples=diffusion_samples,
         seed=seed,
+        seeds=req_seeds,
         step_scale=step_scale,
         ccd=ccd,
         af3_featurise_bin=af3_featurise_bin,
@@ -850,8 +1706,8 @@ def run_single_yaml(
         fold_cmd.append(f"--gpus={int(gpu_count)}")
     if no_fp8:
         fold_cmd.append("--no-fp8")
-    if seed is not None:
-        fold_cmd.append(f"--seeds={int(seed)}")
+    if req_seeds:
+        fold_cmd.append(f"--seeds={','.join(str(s) for s in req_seeds)}")
     if step_scale is not None:
         fold_cmd.append(f"--step-scale={step_scale}")
     print(f"[cf-boltz2] Stage 2 ({source}): {' '.join(fold_cmd)}", flush=True)
@@ -864,6 +1720,7 @@ def run_single_yaml(
         diffusion_samples=diffusion_samples,
         output_dir=output_dir,
         flat_output_dir=flat_output_dir,
+        seeds=req_seeds,
     )
 
 
@@ -881,6 +1738,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sampling-steps", "--sampling_steps", dest="sampling_steps", type=int, default=50)
     parser.add_argument("--diffusion-samples", "--diffusion_samples", dest="diffusion_samples", type=int, default=1)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--seeds", type=str, default=None, help="Comma-separated explicit seed list")
     parser.add_argument("--step-scale", "--step_scale", dest="step_scale", type=float, default=None)
     parser.add_argument("--gpu-count", "--gpu_count", "--gpus", dest="gpu_count", type=int, default=1)
     parser.add_argument("--no-fp8", action="store_true", default=False)
@@ -930,21 +1788,46 @@ def main(argv: list[str] | None = None) -> int:
         if args.gpu_count < 1:
             raise SystemExit("--gpu-count must be >= 1")
 
+        req_seeds = parse_seed_list(seed=args.seed, seeds=args.seeds)
         if args.dry_run:
+            try:
+                bundle_id = resolve_bundle_path(args.bundle).name
+            except FileNotFoundError:
+                bundle_id = Path(args.bundle).name if args.bundle else "af3am-boltz2"
+            dry_use_serve = resolve_use_serve_decision(
+                no_serve=bool(args.no_serve),
+                gpu_count=int(args.gpu_count),
+                item_count=len(yamls),
+                bundle_id=bundle_id,
+                no_fp8=bool(args.no_fp8),
+                seeds=req_seeds,
+            )
             plan = {
                 "family": "boltz2",
                 "yamls": [str(p) for p in yamls],
+                "sources": [p.stem for p in yamls],
                 "item_count": len(yamls),
-                "use_serve": (not args.no_serve and args.gpu_count <= 1 and len(yamls) > 1),
+                "batch_mode": len(yamls) > 1,
+                "use_serve": dry_use_serve,
+                "fallback_to_local_server": len(yamls) > 1,
                 "gpu_count": int(args.gpu_count),
                 "output_dir": str(args.output_dir),
                 "output_format": args.output_format,
                 "recycling_steps": int(args.recycling_steps),
                 "sampling_steps": int(args.sampling_steps),
                 "diffusion_samples": int(args.diffusion_samples),
-                "seed": args.seed,
+                "seed": req_seeds[0] if (req_seeds and len(req_seeds) == 1) else args.seed,
+                "seeds": req_seeds,
                 "step_scale": args.step_scale,
                 "fp8_enabled": not bool(args.no_fp8),
+                "expected_accounting": {
+                    p.stem: build_expected_boltz2_identities(
+                        source=p.stem,
+                        diffusion_samples=int(args.diffusion_samples),
+                        seeds=req_seeds,
+                    )
+                    for p in yamls
+                },
             }
             print(json.dumps(plan, indent=2, sort_keys=True))
             return 0
@@ -965,21 +1848,18 @@ def main(argv: list[str] | None = None) -> int:
             work_ctx = tempfile.TemporaryDirectory(prefix="cf-boltz2-", dir=tmp_base)
             work_root = Path(work_ctx.name)
         try:
-            use_serve = False
-            if not args.no_serve and args.gpu_count <= 1 and len(yamls) >= 1:
-                from lib.cf_serve_batch import SCHEMA_MANIFEST, can_use_serve_batch, run_batch_manifest
-
-                use_serve = can_use_serve_batch(
-                    gpu_count=args.gpu_count,
-                    item_count=len(yamls),
-                    eligible=True,
-                    family="boltz2",
-                    weights_bundle_id=bundle.name,
-                    no_fp8=bool(args.no_fp8),
-                )
+            use_serve = resolve_use_serve_decision(
+                no_serve=bool(args.no_serve),
+                gpu_count=int(args.gpu_count),
+                item_count=len(yamls),
+                bundle_id=bundle.name,
+                no_fp8=bool(args.no_fp8),
+                seeds=req_seeds,
+            )
 
             ran_via_serve = False
             if use_serve:
+                from lib.cf_serve_batch import SCHEMA_MANIFEST, run_batch_manifest
                 from lib.cf_resident_pool import ResidentServerUnavailableError
 
                 serve_manifest: dict[str, Any] = {
@@ -998,7 +1878,7 @@ def main(argv: list[str] | None = None) -> int:
                     "recycling_steps": int(args.recycling_steps),
                     "sampling_steps": int(args.sampling_steps),
                     "diffusion_samples": int(args.diffusion_samples),
-                    "seed": args.seed,
+                    "seed": req_seeds[0] if req_seeds else args.seed,
                     "step_scale": args.step_scale,
                     "no_fp8": bool(args.no_fp8),
                     "bundle": str(bundle),
@@ -1030,6 +1910,7 @@ def main(argv: list[str] | None = None) -> int:
                         sampling_steps=args.sampling_steps,
                         diffusion_samples=args.diffusion_samples,
                         seed=args.seed,
+                        seeds=req_seeds,
                         step_scale=args.step_scale,
                         gpu_count=args.gpu_count,
                         bundle=bundle,
