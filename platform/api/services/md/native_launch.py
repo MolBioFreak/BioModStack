@@ -11,7 +11,7 @@ from services.md.chemistry_catalog import ChemistryCatalogError, ChemistryProfil
 from schemas import JobCreate
 from services.global_experiments.launch_contexts import LaunchContextError
 from services.md.launch_contract import MDLaunchError, SERVER_RESOLVED_CHEMISTRY_FIELDS, native_input_identity, normalize_md_job_spec
-from services.md.starting_structures import MdGuidedNativeInput, MdLaunchIntent, MdLaunchRequest, MdLaunchSourceIdentity, MdNativeLaunchIntent, MdNativeLaunchPreview, StartingStructureError, StartingStructureSourceRef, _structure_summary, compile_native_job_intent, normalize_typed_launch_settings, read_resolved_structure, resolve_source, resolved_runtime_path
+from services.md.starting_structures import MdGuidedNativeInput, MdLaunchIntent, MdLaunchRequest, MdLaunchSourceIdentity, MdNativeLaunchIntent, MdNativeLaunchPreview, StartingStructureError, StartingStructureSourceRef, _structure_summary, compile_native_job_intent, md_lineage_params, normalize_typed_launch_settings, read_resolved_structure, resolve_source, resolved_runtime_path
 from services.workflow_request_types import NativeWorkflowDependencyRequest
 from experiment_database import experiment_session_factory
 from services.md.feature_gate import require_molecular_dynamics_feature
@@ -393,7 +393,7 @@ async def _compile_native_preview(intent: MdNativeLaunchIntent, session: AsyncSe
         raise
 
 
-def _native_md_job_request(request, preview, resolved, *, md_input_resolver=None):
+def _native_md_job_request(request, preview, resolved, *, md_input_resolver=None, producer_job=None):
     """One canonical request builder for standalone and retained round MD."""
     provenance: dict[str, Any] = {}
     if resolved is not None:
@@ -404,13 +404,11 @@ def _native_md_job_request(request, preview, resolved, *, md_input_resolver=None
     provenance["native_input_identity"] = preview.input_identity
     params = {"md_job_spec": preview.effective_request, "md_source_provenance": provenance,
               "intent": request.intent.model_dump(mode="json")}
-    if resolved is not None and resolved.design_id is not None:
-        params.update(
-            source_design_id=resolved.design_id, lineage_root_job_id=provenance.get("lineage_root_job_id"),
-            selection_source_job_id=resolved.producer_job_id, selection_source_type="design",
-            source_stage_job_id=resolved.producer_job_id, source_stage_family=provenance.get("source_stage_family"),
-            source_stage_mode=provenance.get("source_stage_mode"), source_selection_count=1,
-        )
+    lineage = md_lineage_params(resolved, provenance, producer_job=producer_job)
+    if lineage:
+        if lineage.get("lineage_root_job_id") and not provenance.get("lineage_root_job_id"):
+            provenance["lineage_root_job_id"] = lineage["lineage_root_job_id"]
+        params.update(lineage)
     job_data = JobCreate(
         name=request.intent.name, model_id="molecular_dynamics", mode="simulate", parent_job_id=None,
         params=params, launch_context_id=request.intent.launch_context_id,
@@ -436,8 +434,13 @@ async def _launch_native_md_job(request: MdLaunchRequest, session: AsyncSession,
     try:
         if preview.preview_digest != request.preview_digest:
             raise StartingStructureError("MD_LAUNCH_PREVIEW_STALE", "The native launch preview is stale.", status_code=409)
+        producer_job = None
+        if resolved is not None and resolved.producer_job_id and not (resolved.source_provenance or {}).get("lineage_root_job_id"):
+            from database import Job
+            producer_job = await session.get(Job, resolved.producer_job_id)
         job_data = _native_md_job_request(request, preview, resolved,
-            md_input_resolver=resolver if round_step is not None else None)
+            md_input_resolver=resolver if round_step is not None else None,
+            producer_job=producer_job)
         params = job_data.params
         if round_step is not None:
             job_data.binder_round_step = round_step

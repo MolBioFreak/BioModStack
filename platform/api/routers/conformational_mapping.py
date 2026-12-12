@@ -246,6 +246,21 @@ class ResamplingLaunchRequest(BaseModel):
     tool_identity: dict[str, Any]
 
 
+class RegisterStructureSourceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_structure: dict[str, Any] | None = None
+    candidate: dict[str, Any] | None = None
+    job_id: str | None = Field(default=None, min_length=1, max_length=128)
+    design_id: str | None = Field(default=None, min_length=1, max_length=128)
+    artifact_id: str | None = Field(default=None, min_length=1, max_length=256)
+    document: dict[str, Any] | str | None = None
+    target_state: str | None = Field(default=None, max_length=128)
+    model_number: int | None = Field(default=None, ge=1)
+    label: str | None = Field(default=None, max_length=255)
+    project_id: str | None = Field(default=None, max_length=128)
+
+
 _SOURCE_KINDS = frozenset({
     "complex_snapshot", "structure_upload", "structure_artifact", "protein_sequence",
     "confornets_checkpoint", "confornets_config", "confornets_state",
@@ -885,6 +900,569 @@ async def _register_source_impl(
             "sha256": content_sha256, "bytes": size, "metadata": metadata,
             "authority_receipt": authority_receipt,
         }
+    except Exception:
+        try:
+            await session.rollback()
+        finally:
+            if authority_path is not None and (authority_published or authority_path.exists()):
+                authority_path.unlink(missing_ok=True)
+            if destination_dir is not None and destination_dir.exists():
+                _remove_source_publication(destination_dir, destination)
+        raise
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _pdb_bytes_to_canonical_mmcif_bytes(pdb_bytes: bytes, *, entry_id: str = "BMS_SOURCE") -> bytes:
+    """Convert a single-model PDB structure to canonical mmCIF preserving exact atom order and coordinates."""
+    import io
+    from Bio.PDB.PDBParser import PDBParser
+    from services.conformational_mapping.structure_normalizer import THREE_TO_ONE
+
+    text = pdb_bytes.decode("utf-8", errors="strict")
+    structure = PDBParser(QUIET=True).get_structure(entry_id, io.StringIO(text))
+    models = list(structure)
+    if len(models) != 1:
+        raise HTTPException(
+            status_code=422,
+            detail="PDB source must resolve to a single explicit model; pass model_number to select one model",
+        )
+    model = models[0]
+    safe_entry = re.sub(r"[^A-Za-z0-9_]+", "_", entry_id).strip("_") or "BMS_SOURCE"
+
+    entity_rows: list[tuple[str, str]] = []
+    asym_rows: list[tuple[str, str]] = []
+    poly_rows: list[tuple[str, str, str]] = []
+    poly_seq_rows: list[tuple[str, int, str]] = []
+    atom_rows: list[str] = []
+    atom_serial = 0
+    entity_counter = 0
+
+    for chain in model:
+        chain_id = str(chain.id or "A").strip() or "A"
+        protein_residues = []
+        het_residues = []
+        for residue in chain:
+            hetflag = residue.id[0]
+            resname = str(residue.get_resname() or "").strip().upper()
+            if hetflag == " " and resname in THREE_TO_ONE:
+                protein_residues.append(residue)
+            else:
+                het_residues.append(residue)
+        if protein_residues:
+            entity_counter += 1
+            entity_id = str(entity_counter)
+            entity_rows.append((entity_id, "polymer"))
+            asym_rows.append((chain_id, entity_id))
+            seq_letters: list[str] = []
+            for seq_num, residue in enumerate(protein_residues, start=1):
+                resname = str(residue.get_resname()).strip().upper()
+                seq_letters.append(THREE_TO_ONE[resname])
+                poly_seq_rows.append((entity_id, seq_num, resname))
+                auth_seq_id = int(residue.id[1])
+                ins_code = str(residue.id[2] or "").strip() or "?"
+                for atom in residue.get_unpacked_list():
+                    atom_serial += 1
+                    atom_name = str(atom.get_name() or "").strip().upper()
+                    altloc = str(atom.get_altloc() or "").strip() or "."
+                    element = str(getattr(atom, "element", "") or "").strip().upper()
+                    if not element:
+                        element = next((c for c in atom_name if c.isalpha()), "C")
+                    coord = atom.get_coord()
+                    occ = float(atom.get_occupancy() if atom.get_occupancy() is not None else 1.0)
+                    bfac = float(atom.get_bfactor() if atom.get_bfactor() is not None else 0.0)
+                    atom_rows.append(
+                        f"ATOM {atom_serial} {element} {atom_name} {altloc} {resname} {chain_id} {entity_id} {seq_num} {ins_code} "
+                        f"{float(coord[0]):.3f} {float(coord[1]):.3f} {float(coord[2]):.3f} {occ:.2f} {bfac:.2f} "
+                        f"{auth_seq_id} {resname} {chain_id} {atom_name} 1"
+                    )
+            poly_rows.append((entity_id, "polypeptide(L)", "".join(seq_letters)))
+        if het_residues:
+            entity_counter += 1
+            entity_id = str(entity_counter)
+            het_asym = f"{chain_id}_HET" if protein_residues else chain_id
+            entity_rows.append((entity_id, "non-polymer"))
+            asym_rows.append((het_asym, entity_id))
+            for residue in het_residues:
+                resname = str(residue.get_resname() or "UNK").strip().upper()
+                auth_seq_id = int(residue.id[1])
+                ins_code = str(residue.id[2] or "").strip() or "?"
+                for atom in residue.get_unpacked_list():
+                    atom_serial += 1
+                    atom_name = str(atom.get_name() or "").strip().upper()
+                    altloc = str(atom.get_altloc() or "").strip() or "."
+                    element = str(getattr(atom, "element", "") or "").strip().upper()
+                    if not element:
+                        element = next((c for c in atom_name if c.isalpha()), "C")
+                    coord = atom.get_coord()
+                    occ = float(atom.get_occupancy() if atom.get_occupancy() is not None else 1.0)
+                    bfac = float(atom.get_bfactor() if atom.get_bfactor() is not None else 0.0)
+                    atom_rows.append(
+                        f"HETATM {atom_serial} {element} {atom_name} {altloc} {resname} {het_asym} {entity_id} . {ins_code} "
+                        f"{float(coord[0]):.3f} {float(coord[1]):.3f} {float(coord[2]):.3f} {occ:.2f} {bfac:.2f} "
+                        f"{auth_seq_id} {resname} {chain_id} {atom_name} 1"
+                    )
+    if not atom_rows:
+        raise HTTPException(status_code=422, detail="PDB source contains no coordinate records")
+
+    out: list[str] = [
+        f"data_{safe_entry}",
+        "#",
+        f"_entry.id {safe_entry}",
+        "#",
+        "loop_",
+        "_entity.id",
+        "_entity.type",
+        *[f"{eid} {etype}" for eid, etype in entity_rows],
+        "#",
+        "loop_",
+        "_struct_asym.id",
+        "_struct_asym.entity_id",
+        *[f"{aid} {eid}" for aid, eid in asym_rows],
+        "#",
+    ]
+    if poly_rows:
+        out.extend([
+            "loop_",
+            "_entity_poly.entity_id",
+            "_entity_poly.type",
+            "_entity_poly.pdbx_seq_one_letter_code_can",
+            *[f"{eid} '{ptype}' {seq}" for eid, ptype, seq in poly_rows],
+            "#",
+            "loop_",
+            "_entity_poly_seq.entity_id",
+            "_entity_poly_seq.num",
+            "_entity_poly_seq.mon_id",
+            *[f"{eid} {num} {mon}" for eid, num, mon in poly_seq_rows],
+            "#",
+        ])
+    out.extend([
+        "loop_",
+        "_atom_site.group_PDB",
+        "_atom_site.id",
+        "_atom_site.type_symbol",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_alt_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.label_asym_id",
+        "_atom_site.label_entity_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.pdbx_PDB_ins_code",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.occupancy",
+        "_atom_site.B_iso_or_equiv",
+        "_atom_site.auth_seq_id",
+        "_atom_site.auth_comp_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.auth_atom_id",
+        "_atom_site.pdbx_PDB_model_num",
+        *atom_rows,
+        "#",
+    ])
+    return (chr(10).join(out) + chr(10)).encode("utf-8")
+
+
+def _read_bounded_regular_bytes(path: Path, *, max_bytes: int = MAX_IMPORT_MMCIF_BYTES) -> bytes:
+    if path.is_symlink():
+        raise HTTPException(status_code=409, detail="selected BMS structure path is symlinked")
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="selected BMS structure bytes are unavailable") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise HTTPException(status_code=409, detail="selected BMS structure is not a regular file")
+        if info.st_size == 0:
+            raise HTTPException(status_code=422, detail="selected BMS structure file is empty")
+        if info.st_size > max_bytes:
+            raise HTTPException(status_code=413, detail="selected BMS structure exceeds the CM size limit")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise HTTPException(status_code=413, detail="selected BMS structure exceeds the CM size limit")
+        if not raw:
+            raise HTTPException(status_code=422, detail="selected BMS structure file is empty")
+        return raw
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _bms_structure_source_response(
+    source: ConformationalMappingSource,
+    authority_receipt: dict[str, Any] | None,
+) -> dict[str, Any]:
+    metadata = source.metadata_json if isinstance(source.metadata_json, Mapping) else {}
+    payload = authority_receipt.get("payload") if isinstance(authority_receipt, Mapping) else None
+    payload_map = payload if isinstance(payload, Mapping) else {}
+    return {
+        "source_id": source.source_id,
+        "source_kind": source.source_kind,
+        "format": _registered_source_format(source.relative_path),
+        "sha256": source.content_sha256,
+        "bytes": source.size_bytes,
+        "metadata": source.metadata_json,
+        "authority_receipt": authority_receipt,
+        "created_at": source.created_at.isoformat() + "Z",
+        "source_job_id": payload_map.get("source_job_id") or metadata.get("source_job_id"),
+        "lineage_root_job_id": payload_map.get("lineage_root_job_id") or metadata.get("lineage_root_job_id"),
+        "source_artifact_id": payload_map.get("source_artifact_id") or metadata.get("source_artifact_id"),
+        "model_number": payload_map.get("model_number") if "model_number" in payload_map else metadata.get("model_number"),
+        "selection_source_type": "structure",
+    }
+
+
+@router.post("/sources/from-structure", status_code=201)
+async def register_source_from_structure(
+    body: RegisterStructureSourceRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Register a verified BMS structure artifact or candidate without browser re-upload."""
+    from database import Design
+    from paths import resolve_allowed_path
+    from schemas import CandidateRef
+    from services.binder_diagnostic_selection import CandidateDocument
+    from services.binder_source_materialization import (
+        StructureSourceRequest,
+        materialize_source_bytes,
+        resolve_structure_source,
+        structure_suffix,
+    )
+    from services.md.starting_structures import StartingStructureError, select_structure_model
+
+    principal_id = cm_submission._mutation_principal(request)
+    src = dict(body.source_structure) if isinstance(body.source_structure, Mapping) else {}
+    raw_src_kind = src.get("kind")
+    if isinstance(raw_src_kind, str) and raw_src_kind.strip().lower() in {"sequence", "observation"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Conformational Mapping structure registration requires a coordinate-bearing structure (design or native_document), not a sequence or observation.",
+        )
+
+    def _pick_consistent(field: str, top_val: Any, nested_val: Any) -> Any:
+        if top_val is not None and nested_val is not None and top_val != nested_val:
+            raise HTTPException(status_code=422, detail=f"conflicting {field} values in structure registration request")
+        return top_val if top_val is not None else nested_val
+
+    raw_candidate = body.candidate if body.candidate is not None else src.get("candidate")
+    candidate_ref: CandidateRef | None = None
+    if raw_candidate is not None:
+        try:
+            candidate_ref = CandidateRef.model_validate(raw_candidate)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"invalid candidate reference: {exc}") from exc
+        if candidate_ref.kind not in {"design", "native_document"}:
+            raise HTTPException(
+                status_code=422,
+                detail="Conformational Mapping structure registration requires a coordinate-bearing structure (design or native_document), not a sequence or observation.",
+            )
+
+    raw_doc = body.document if body.document is not None else src.get("document")
+    doc_artifact_id: str | None = None
+    doc_target_state: str | None = None
+    doc_model: int | None = None
+    if isinstance(raw_doc, Mapping):
+        raw_doc_aid = raw_doc.get("artifact_id")
+        if isinstance(raw_doc_aid, str) and raw_doc_aid.strip():
+            doc_artifact_id = raw_doc_aid.strip()
+        raw_doc_state = raw_doc.get("target_state")
+        if isinstance(raw_doc_state, str) and raw_doc_state.strip():
+            doc_target_state = raw_doc_state.strip()
+        raw_doc_model = raw_doc.get("model")
+        if raw_doc_model is not None:
+            if isinstance(raw_doc_model, bool) or not isinstance(raw_doc_model, int) or raw_doc_model < 1:
+                raise HTTPException(status_code=422, detail="document.model must be a positive integer")
+            doc_model = raw_doc_model
+    elif isinstance(raw_doc, str) and raw_doc.strip():
+        doc_artifact_id = raw_doc.strip()
+
+    cand_job_id = candidate_ref.job_id if candidate_ref is not None else None
+    cand_design_id = candidate_ref.design_id if candidate_ref is not None else None
+    cand_artifact_id = (
+        candidate_ref.document.artifact_id
+        if candidate_ref is not None and candidate_ref.document is not None
+        else (candidate_ref.artifact_id if candidate_ref is not None else None)
+    )
+    cand_target_state = (
+        candidate_ref.document.target_state
+        if candidate_ref is not None and candidate_ref.document is not None
+        else (candidate_ref.target_state if candidate_ref is not None else None)
+    )
+    cand_model = (
+        candidate_ref.document.model
+        if candidate_ref is not None and candidate_ref.document is not None
+        else (candidate_ref.model if candidate_ref is not None else None)
+    )
+
+    job_id = _pick_consistent("job_id", body.job_id, src.get("job_id"))
+    job_id = _pick_consistent("job_id", job_id, cand_job_id)
+    design_id = _pick_consistent("design_id", body.design_id, src.get("design_id"))
+    design_id = _pick_consistent("design_id", design_id, cand_design_id)
+    artifact_id = _pick_consistent("artifact_id", body.artifact_id, src.get("artifact_id"))
+    artifact_id = _pick_consistent("artifact_id", artifact_id, cand_artifact_id)
+    if artifact_id is None and doc_artifact_id is not None:
+        artifact_id = doc_artifact_id
+    elif artifact_id is not None and doc_artifact_id is not None and artifact_id != doc_artifact_id and isinstance(raw_doc, Mapping):
+        raise HTTPException(status_code=422, detail="conflicting artifact_id values in structure registration request")
+
+    target_state = _pick_consistent("target_state", body.target_state, src.get("target_state"))
+    target_state = _pick_consistent("target_state", target_state, doc_target_state)
+    target_state = _pick_consistent("target_state", target_state, cand_target_state)
+
+    src_model = src.get("model_number")
+    if src_model is not None and (isinstance(src_model, bool) or not isinstance(src_model, int) or src_model < 1):
+        raise HTTPException(status_code=422, detail="source_structure.model_number must be a positive integer")
+    model_number = _pick_consistent("model_number", body.model_number, src_model)
+    model_number = _pick_consistent("model_number", model_number, doc_model)
+    model_number = _pick_consistent("model_number", model_number, cand_model)
+
+    expected_sha256 = src.get("expected_sha256")
+    if expected_sha256 is not None and (not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256)):
+        raise HTTPException(status_code=422, detail="expected_sha256 must be a 64-character lowercase hex digest")
+    retained_path = src.get("path") if isinstance(src.get("path"), str) and src.get("path").strip() else None
+
+    if candidate_ref is None and not job_id and not design_id:
+        raise HTTPException(
+            status_code=422,
+            detail="provide source_structure, candidate, job_id+artifact_id, or design_id",
+        )
+
+    selected_doc = (
+        CandidateDocument(artifact_id=artifact_id, target_state=target_state)
+        if artifact_id or target_state is not None
+        else None
+    )
+    try:
+        materialization_req = StructureSourceRequest(
+            path=retained_path,
+            candidate=candidate_ref,
+            job_id=job_id,
+            design_id=design_id,
+            document=selected_doc,
+            model_number=model_number,
+            expected_sha256=expected_sha256,
+        )
+        resolved_path, identity = await resolve_structure_source(materialization_req, session)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        msg = str(exc)
+        status_code = 404 if "not found" in msg.lower() else 422
+        raise HTTPException(status_code=status_code, detail=msg) from exc
+
+    original_bytes = await asyncio.to_thread(_read_bounded_regular_bytes, resolved_path)
+    original_sha256 = hashlib.sha256(original_bytes).hexdigest()
+    if expected_sha256 is not None and original_sha256 != expected_sha256:
+        raise HTTPException(status_code=409, detail="selected BMS structure bytes changed (expected_sha256 mismatch)")
+
+    suffix = structure_suffix(resolved_path)
+    if suffix not in {".cif", ".mmcif", ".pdb", ".bcif", ".cif.gz", ".mmcif.gz", ".cif.zst", ".mmcif.zst", ".bcif.gz", ".bcif.zst"}:
+        raise HTTPException(status_code=422, detail=f"unsupported BMS structure format: {suffix or resolved_path.suffix}")
+
+    def _prepare_mmcif() -> tuple[bytes, str]:
+        if suffix.endswith((".gz", ".zst", ".bcif")):
+            staging_root = get_data_root() / "conformational_mapping_sources"
+            staging_root.mkdir(mode=0o750, parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".decode-", dir=staging_root) as tmpdir:
+                decoded = materialize_source_bytes(original_bytes, suffix, Path(tmpdir), output_format="native")
+                decoded_bytes = Path(resolve_allowed_path(decoded["decoded_path"])).read_bytes()
+            native_fmt = "pdb" if decoded["native_format"] == "pdb" else "cif"
+        else:
+            decoded_bytes = original_bytes
+            native_fmt = "pdb" if suffix == ".pdb" else "cif"
+        selected_bytes = (
+            select_structure_model(decoded_bytes, native_fmt, model_number)
+            if model_number is not None
+            else decoded_bytes
+        )
+        if native_fmt == "pdb":
+            return _pdb_bytes_to_canonical_mmcif_bytes(selected_bytes, entry_id=resolved_path.stem or "BMS_SOURCE"), "pdb"
+        return selected_bytes, "cif"
+
+    try:
+        mmcif_bytes, source_native_format = await asyncio.to_thread(_prepare_mmcif)
+    except HTTPException:
+        raise
+    except StartingStructureError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if len(mmcif_bytes) > MAX_IMPORT_MMCIF_BYTES:
+        raise HTTPException(status_code=413, detail="materialized mmCIF exceeds the CM size limit")
+    content_sha256 = hashlib.sha256(mmcif_bytes).hexdigest()
+    size_bytes = len(mmcif_bytes)
+
+    source_job_id = str(identity.get("owner_job_id") or job_id or "").strip()
+    producer_job = await session.get(Job, source_job_id) if source_job_id else None
+    design_row = await session.get(Design, design_id) if design_id else None
+    if not source_job_id and design_row is not None:
+        source_job_id = str(design_row.job_id)
+        producer_job = await session.get(Job, source_job_id)
+    if not source_job_id:
+        raise HTTPException(status_code=422, detail="unable to determine owning BMS Job for structure source")
+
+    lineage_root_job_id = str(
+        identity.get("lineage_root_job_id")
+        or getattr(design_row, "lineage_root_job_id", None)
+        or getattr(producer_job, "lineage_root_job_id", None)
+        or (str(producer_job.id) if producer_job is not None else None)
+        or source_job_id
+    )
+    source_artifact_id = identity.get("artifact_id") or artifact_id
+    source_design_id = identity.get("design_id") or design_id
+    source_stage_family = (
+        identity.get("source_stage_family")
+        or getattr(design_row, "stage_family", None)
+        or getattr(producer_job, "stage_family", None)
+    )
+    source_stage_mode = (
+        identity.get("source_stage_mode")
+        or getattr(design_row, "stage_mode", None)
+        or getattr(producer_job, "stage_mode", None)
+        or getattr(producer_job, "mode", None)
+    )
+    label = (
+        (body.label.strip() if isinstance(body.label, str) and body.label.strip() else None)
+        or (str(src.get("label")).strip() if isinstance(src.get("label"), str) and str(src.get("label")).strip() else None)
+        or (str(design_row.name).strip() if design_row is not None and getattr(design_row, "name", None) else None)
+        or (f"{producer_job.name}: {resolved_path.name}" if producer_job is not None and getattr(producer_job, "name", None) else resolved_path.name)
+    )[:255]
+    project_id = body.project_id or (str(src.get("project_id")).strip() if isinstance(src.get("project_id"), str) and str(src.get("project_id")).strip() else None)
+
+    binding = canonical_sha256({
+        "principal_id": principal_id,
+        "authority_kind": "bms_structure_source",
+        "source_job_id": source_job_id,
+        "source_artifact_id": source_artifact_id,
+        "source_design_id": source_design_id,
+        "model_number": model_number,
+        "content_sha256": content_sha256,
+    })
+    source_id = f"cm_src_{binding[:48]}"
+
+    authority_payload: dict[str, Any] = {
+        "source_job_id": source_job_id,
+        "lineage_root_job_id": lineage_root_job_id,
+        "source_artifact_id": source_artifact_id,
+        "source_design_id": source_design_id,
+        "model_number": model_number,
+        "target_state": target_state if target_state is not None else identity.get("target_state"),
+        "original_sha256": original_sha256,
+        "content_sha256": content_sha256,
+        "selection_source_type": "structure",
+        "source_native_format": source_native_format,
+        "source_stage_family": source_stage_family,
+        "source_stage_mode": source_stage_mode,
+        "project_id": project_id,
+    }
+
+    existing = await session.get(ConformationalMappingSource, source_id)
+    if existing is not None:
+        existing_authority = cm_submission._read_source_authority(existing)
+        existing_payload = existing_authority.get("payload") if isinstance(existing_authority, Mapping) else None
+        if (
+            existing.principal_id != principal_id
+            or existing.source_kind != "structure_artifact"
+            or existing.content_sha256 != content_sha256
+            or existing.size_bytes != size_bytes
+            or not existing.immutable
+            or not isinstance(existing_authority, Mapping)
+            or existing_authority.get("authority_kind") != "bms_structure_source"
+            or not isinstance(existing_payload, Mapping)
+            or existing_payload.get("source_job_id") != source_job_id
+            or existing_payload.get("content_sha256") != content_sha256
+        ):
+            raise HTTPException(status_code=409, detail="BMS structure source authority is unavailable")
+        try:
+            verify_registered_artifact(
+                cm_submission._registered(existing),
+                principal_id=principal_id,
+                maximum_bytes=MAX_IMPORT_MMCIF_BYTES,
+            )
+        except ImportStagingError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return _bms_structure_source_response(existing, existing_authority)
+
+    registry = get_data_root() / "conformational_mapping_sources"
+    registry.mkdir(mode=0o750, parents=True, exist_ok=True)
+    temporary = registry / f".bms-struct-{uuid.uuid4()}"
+    destination_dir: Path | None = None
+    destination: Path | None = None
+    authority_path: Path | None = None
+    authority_published = False
+    try:
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o440,
+        )
+        try:
+            _write_all(descriptor, mmcif_bytes)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        destination_dir = registry / source_id
+        try:
+            destination_dir.mkdir(mode=0o750)
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail="registered BMS structure source publication raced") from exc
+        destination = destination_dir / "content.cif"
+        os.link(temporary, destination, follow_symlinks=False)
+        temporary.unlink()
+        directory_fd = os.open(destination_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+        metadata: dict[str, Any] = {
+            "name": label,
+            "label": label,
+            "source_job_id": source_job_id,
+            "lineage_root_job_id": lineage_root_job_id,
+            "source_artifact_id": source_artifact_id,
+            "source_design_id": source_design_id,
+            "model_number": model_number,
+            "target_state": target_state if target_state is not None else identity.get("target_state"),
+            "original_sha256": original_sha256,
+            "selection_source_type": "structure",
+            "source_stage_family": source_stage_family,
+            "source_stage_mode": source_stage_mode,
+            "producer_model_id": identity.get("producer_model_id") or getattr(producer_job, "model_id", None),
+            "source_filename": resolved_path.name,
+            **({"project_id": project_id} if project_id else {}),
+            **({"candidate_ref": candidate_ref.model_dump(mode="json", exclude_none=True)} if candidate_ref is not None else {}),
+        }
+        source_record = ConformationalMappingSource(
+            source_id=source_id,
+            principal_id=principal_id,
+            source_kind="structure_artifact",
+            storage_root=str(registry),
+            relative_path=f"{source_id}/{destination.name}",
+            content_sha256=content_sha256,
+            size_bytes=size_bytes,
+            metadata_json=metadata,
+            immutable=True,
+            created_at=datetime.utcnow(),
+        )
+        session.add(source_record)
+        await session.flush()
+        authority_path = cm_submission._source_authority_path(source_id)
+        authority_receipt = _publish_source_authority(
+            source_record,
+            authority_kind="bms_structure_source",
+            payload=authority_payload,
+        )
+        authority_published = True
+        destination_dir.chmod(0o550)
+        await session.commit()
+        return _bms_structure_source_response(source_record, authority_receipt)
     except Exception:
         try:
             await session.rollback()
@@ -1708,6 +2286,19 @@ async def submit_cm_request_internal(
                 if pinned_gpu < 0 or pinned_gpu >= cm_gpu_count:
                     raise HTTPException(status_code=422, detail=f"pinned_gpu {pinned_gpu} is outside target GPU inventory (gpu_count={cm_gpu_count})")
             extra_job_fields["pinned_gpu"] = pinned_gpu
+        cm_source_lineage = cm_submission.extract_cm_submission_lineage([
+            *import_sources, *x0_sources, snapshot_source, sequence_source, *references,
+        ])
+        lineage_job_fields: dict[str, Any] = {}
+        if cm_source_lineage:
+            lineage_job_fields = {
+                "selection_source_job_id": cm_source_lineage.get("selection_source_job_id"),
+                "source_stage_job_id": cm_source_lineage.get("source_stage_job_id"),
+                "selection_source_type": cm_source_lineage.get("selection_source_type"),
+                "source_stage_family": cm_source_lineage.get("source_stage_family"),
+                "source_stage_mode": cm_source_lineage.get("source_stage_mode"),
+                "source_selection_count": cm_source_lineage.get("source_selection_count"),
+            }
         job = Job(
             id=request_id, name=body.name.strip(), status="queued", model_id="conformational_mapping",
             mode="map", params={**materialized.launch_params, "remote_result_policy": body.execution_policy.remote_result_policy},
@@ -1715,13 +2306,19 @@ async def submit_cm_request_internal(
             **target_fields,
             **admission,
             **extra_job_fields,
-            lineage_root_job_id=request_id, stage_family="conformational_mapping", stage_mode=body.backend,
+            **lineage_job_fields,
+            lineage_root_job_id=cm_source_lineage.get("lineage_root_job_id") or request_id,
+            stage_family="conformational_mapping", stage_mode=body.backend,
             provenance={
                 "cm_request_sha256": request_payload["request_sha256"],
                 "cm_coordinate_plan_sha256": coordinate_plan["coordinate_plan_sha256"],
                 "cm_principal_id": principal_id,
                 "cm_submission_sha256": submission_sha256,
                 "cm_retry_authority_v1": retry_authority,
+                **({
+                    "source_structure": cm_source_lineage["source_structure"],
+                    "source_structure_identity": cm_source_lineage["source_structure_identity"],
+                } if cm_source_lineage else {}),
                 **({
                     "model_version": "opendde_v2",
                     "weights_license": "OpenDDE-v2 Community License",

@@ -3,6 +3,7 @@ import { predictionJobLabel } from '../lib/designFriendlyLabel';
 import { useQuery } from '@tanstack/react-query';
 import { familyReferences, familyRoot, fetchBinderResultFamily, buildProjectCandidateData, fetchBinderCandidateData } from '../lib/binderResultFamily';
 import { object } from '../lib/bindcraft2Results';
+import { mountedApplicationPath, sourceResultReturn } from '../lib/sourceResultReturn';
 import type { NativeGenerationRecord } from '../lib/nativeBinderResults';
 
 export interface BinderResultFamilyProps {
@@ -26,7 +27,7 @@ export function BinderResultFamily({ jobId, launchContextId, onOpenJob, onCompar
     const root = current ? familyRoot(current, jobs) : null;
     const refs = current ? familyReferences(current) : null;
     const compareIds = selected.filter(id => jobs.some(job => job.id === id));
-    const link = (id: string) => <button type="button" className="text-sky-300 underline" onClick={() => onOpenJob ? onOpenJob(id) : window.location.assign(`/designs/${encodeURIComponent(id)}`)}>{jobs.find(job => job.id === id) ? predictionJobLabel(jobs.find(job => job.id === id)!) : 'Related run'}</button>;
+    const link = (id: string) => <button type="button" className="text-sky-300 underline" onClick={() => onOpenJob ? onOpenJob(id) : window.location.assign(mountedApplicationPath(`/designs/${encodeURIComponent(id)}`))}>{jobs.find(job => job.id === id) ? predictionJobLabel(jobs.find(job => job.id === id)!) : 'Related run'}</button>;
     if (backboneId) {
         const sequences = backbone.data?.candidates.filter(c => c.family === backboneId) ?? [];
         return <section aria-label="Backbone sequence and experiment links" className="rounded-lg border border-[var(--border-color)] p-3 text-sm">
@@ -34,7 +35,7 @@ export function BinderResultFamily({ jobId, launchContextId, onOpenJob, onCompar
             {backbone.isPending && <p role="status">Loading sequence links…</p>}
             {backbone.isError && <p role="status">Sequence links could not be loaded. <button className="underline" onClick={() => void backbone.refetch()}>Retry</button></p>}
             <ul>{sequences.map(c => <li key={c.key} className="mt-3 border-t border-[var(--border-color)] pt-3">
-                <a href={c.href} className="text-accent hover:underline">{c.variant}{c.length ? ` · ${c.length} aa` : ''}</a>
+                <a href={mountedApplicationPath(c.href)} className="text-accent hover:underline">{c.variant}{c.length ? ` · ${c.length} aa` : ''}</a>
                 <p className="text-xs text-[var(--text-secondary)]">{c.attempts.length} linked {c.attempts.length === 1 ? 'run' : 'runs'} · open structure and results</p>
             </li>)}</ul>
             {backbone.isSuccess && !sequences.length && <p>No candidate-linked follow-up found for this backbone.</p>}
@@ -48,14 +49,15 @@ export function BinderResultFamily({ jobId, launchContextId, onOpenJob, onCompar
         const attempts = [...(result?.candidates[0]?.attempts ?? [])].sort((a, b) => (a.createdAt ?? '').localeCompare(b.createdAt ?? '') || a.id.localeCompare(b.id));
         const failed = attempts.filter(run => run.status === 'failed' || run.status === 'cancelled');
         const completed = attempts.filter(run => !failed.includes(run));
-        const returnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+        const rawReturnTo = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+        const returnTo = sourceResultReturn(rawReturnTo) ?? rawReturnTo;
         const resultLink = (run: typeof attempts[number], index: number, list: typeof attempts) => {
             const url = new URL(run.href, window.location.origin);
             url.searchParams.set('return_to', returnTo);
             url.searchParams.set('return_label', candidateLabel ?? 'BC2 candidate');
             const repeated = list.filter(item => item.label === run.label && item.model === run.model).length > 1;
             return <li key={run.id} className="border-t border-[var(--border-color)] py-3">
-                <a href={`${url.pathname}${url.search}`} className="text-accent hover:underline" title={jobs.find(job => job.id === run.id)?.name}>
+                <a href={mountedApplicationPath(`${url.pathname}${url.search}`)} className="text-accent hover:underline" title={jobs.find(job => job.id === run.id)?.name}>
                     {run.label ?? 'Follow-up result'}{repeated ? ` · Run ${index + 1}` : ''}
                 </a>
                 <p className="mt-1 text-xs text-[var(--text-secondary)]">{run.model} · {run.status}{run.retryOf ? ' after retry' : ''}</p>

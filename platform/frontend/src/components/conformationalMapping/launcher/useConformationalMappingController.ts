@@ -1,15 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
-import { useNavigate } from 'react-router-dom';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
     cmApiError,
     cmSourceContentUrl,
     inspectCmFrustratometerSource,
     submitCmRequest,
     type CmBackend,
+    type CmSource,
     type CmTask,
 } from '../conformationalMappingApi';
-import { completeCurrentLaunchContext, EXECUTION_TARGET_STORAGE_KEY } from '../../../lib/api';
+import { api, completeCurrentLaunchContext, EXECUTION_TARGET_STORAGE_KEY } from '../../../lib/api';
+import { sourceResultReturn } from '../../../lib/sourceResultReturn';
 import {
     normalizeResultPolicy,
     setDraftExecutionPolicy,
@@ -47,6 +49,16 @@ import { useCmSourceBrowser } from './useCmSourceBrowser';
 interface CmPlacementState {
     execution_target_id: string | null;
     execution_policy: ExecutionPolicy;
+}
+
+export interface CmStructureHandoffState {
+    status: 'idle' | 'loading' | 'ready' | 'error';
+    source: CmSource | null;
+    error: string | null;
+    requestedLabel: string | null;
+    requestedModelNumber: number | null;
+    sourceJobId: string | null;
+    sourceArtifactId: string | null;
 }
 
 const extractInitialCmPlacement = (initialValues?: Record<string, unknown>): {
@@ -91,6 +103,23 @@ export function useConformationalMappingController({
     services,
 }: ConformationalMappingLauncherProps) {
     const navigate = useNavigate();
+    const location = useLocation();
+    const queryClient = useQueryClient();
+    const handoffSearchParams = useMemo(() => new URLSearchParams(location.search), [location.search]);
+    const rawSourceStructureParam = handoffSearchParams.get('source_structure');
+    const rawReturnToParam = handoffSearchParams.get('return_to');
+    const handoffProjectId = handoffSearchParams.get('project_id')?.trim() || undefined;
+    const safeReturnTo = useMemo(() => sourceResultReturn(rawReturnToParam), [rawReturnToParam]);
+    const [structureHandoff, setStructureHandoff] = useState<CmStructureHandoffState>({
+        status: 'idle',
+        source: null,
+        error: null,
+        requestedLabel: null,
+        requestedModelNumber: null,
+        sourceJobId: null,
+        sourceArtifactId: null,
+    });
+    const handoffSeqRef = useRef(0);
     const [form, setForm] = useState<LauncherState>(() => hydrateState(initialValues, initialValuesSource));
     const [initialPlacement] = useState(() => extractInitialCmPlacement(initialValues));
     const [placement, setPlacement] = useState<CmPlacementState>(() => ({
@@ -157,7 +186,147 @@ export function useConformationalMappingController({
     }, []);
 
     const sourceBrowser = useCmSourceBrowser({ form, setForm, update, setError, services });
-    const { exactSources, sourceRegistry, structureSources, localPreviewUrl, setSourceKind } = sourceBrowser;
+    const { localPreviewUrl, setSourceKind } = sourceBrowser;
+
+    useEffect(() => {
+        if (!rawSourceStructureParam || !rawSourceStructureParam.trim()) {
+            handoffSeqRef.current += 1;
+            setStructureHandoff({
+                status: 'idle',
+                source: null,
+                error: null,
+                requestedLabel: null,
+                requestedModelNumber: null,
+                sourceJobId: null,
+                sourceArtifactId: null,
+            });
+            return;
+        }
+        let parsed: Record<string, unknown> | null = null;
+        try {
+            const decoded = JSON.parse(rawSourceStructureParam);
+            if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+                parsed = decoded as Record<string, unknown>;
+            }
+        } catch {
+            parsed = null;
+        }
+        if (!parsed) {
+            setStructureHandoff({
+                status: 'error',
+                source: null,
+                error: 'Invalid source_structure handoff parameter.',
+                requestedLabel: null,
+                requestedModelNumber: null,
+                sourceJobId: null,
+                sourceArtifactId: null,
+            });
+            setError('Invalid source_structure handoff parameter.');
+            return;
+        }
+        const seq = ++handoffSeqRef.current;
+        const abortController = new AbortController();
+        const candidateObj = asObject(parsed.candidate);
+        const documentObj = asObject(parsed.document);
+        const requestedModel = typeof parsed.model_number === 'number'
+            ? parsed.model_number
+            : typeof candidateObj?.model === 'number'
+                ? candidateObj.model
+                : typeof asObject(candidateObj?.document)?.model === 'number'
+                    ? (asObject(candidateObj?.document)?.model as number)
+                    : null;
+        const requestedLabel = typeof parsed.label === 'string' && parsed.label.trim() ? parsed.label.trim() : null;
+        const reqJobId = typeof parsed.job_id === 'string' ? parsed.job_id : (typeof candidateObj?.job_id === 'string' ? candidateObj.job_id : null);
+        const reqArtifactId = typeof parsed.artifact_id === 'string'
+            ? parsed.artifact_id
+            : typeof documentObj?.artifact_id === 'string'
+                ? documentObj.artifact_id
+                : typeof candidateObj?.artifact_id === 'string'
+                    ? candidateObj.artifact_id
+                    : null;
+        setStructureHandoff({
+            status: 'loading',
+            source: null,
+            error: null,
+            requestedLabel,
+            requestedModelNumber: requestedModel,
+            sourceJobId: reqJobId,
+            sourceArtifactId: reqArtifactId,
+        });
+        setError(null);
+        const requestBody: Record<string, unknown> = {
+            source_structure: parsed,
+            ...(handoffProjectId ? { project_id: handoffProjectId } : {}),
+        };
+        void api.post<CmSource>(
+            '/api/conformational-mapping/sources/from-structure',
+            requestBody,
+            { signal: abortController.signal },
+        ).then((response) => {
+            if (abortController.signal.aborted || handoffSeqRef.current !== seq) return;
+            const registered = response.data;
+            queryClient.setQueryData(['cm-source-detail', registered.source_id], registered);
+            void queryClient.invalidateQueries({ queryKey: ['cm-sources'] });
+            const meta = asObject(registered.metadata);
+            setStructureHandoff({
+                status: 'ready',
+                source: registered,
+                error: null,
+                requestedLabel: (typeof meta?.label === 'string' ? meta.label : null) || (typeof meta?.name === 'string' ? meta.name : null) || requestedLabel,
+                requestedModelNumber: typeof meta?.model_number === 'number' ? meta.model_number : requestedModel,
+                sourceJobId: typeof meta?.source_job_id === 'string' ? meta.source_job_id : reqJobId,
+                sourceArtifactId: typeof meta?.source_artifact_id === 'string' ? meta.source_artifact_id : reqArtifactId,
+            });
+            setSourceKind(registered.source_kind);
+            setForm((current) => {
+                // Receive only the intended handed-off item while preserving all other launcher settings.
+                if (current.backend === 'bioemu2_ensemble' && current.bioemu2SamplingKind === 'propagation') {
+                    return { ...current, bioemu2X0Ids: [registered.source_id] };
+                }
+                if (current.backend === 'confornets' && current.task === 'mse') {
+                    return { ...current, referenceIds: [registered.source_id] };
+                }
+                return {
+                    ...current,
+                    backend: 'external_import',
+                    referenceBackend: 'external_import',
+                    importIds: [registered.source_id],
+                };
+            });
+        }).catch((err: unknown) => {
+            if (abortController.signal.aborted || handoffSeqRef.current !== seq) return;
+            const message = cmApiError(err, 'Unable to register the selected BMS structure for Conformational Mapping.');
+            setStructureHandoff({
+                status: 'error',
+                source: null,
+                error: message,
+                requestedLabel,
+                requestedModelNumber: requestedModel,
+                sourceJobId: reqJobId,
+                sourceArtifactId: reqArtifactId,
+            });
+            setError(message);
+        });
+        return () => {
+            abortController.abort();
+        };
+    }, [handoffProjectId, queryClient, rawSourceStructureParam, setSourceKind]);
+
+    const handoffSource = structureHandoff.source;
+    const sourceRegistry = useMemo(() => {
+        if (!handoffSource) return sourceBrowser.sourceRegistry;
+        return Array.from(new Map([...sourceBrowser.sourceRegistry, handoffSource].map((item) => [item.source_id, item])).values());
+    }, [handoffSource, sourceBrowser.sourceRegistry]);
+    const exactSources = useMemo(() => {
+        if (!handoffSource) return sourceBrowser.exactSources;
+        return Array.from(new Map([...sourceBrowser.exactSources, handoffSource].map((item) => [item.source_id, item])).values());
+    }, [handoffSource, sourceBrowser.exactSources]);
+    const structureSources = useMemo(() => {
+        if (!handoffSource || !['structure_upload', 'structure_artifact'].includes(handoffSource.source_kind) || handoffSource.format !== 'mmcif') {
+            return sourceBrowser.structureSources;
+        }
+        return Array.from(new Map([...sourceBrowser.structureSources, handoffSource].map((item) => [item.source_id, item])).values());
+    }, [handoffSource, sourceBrowser.structureSources]);
 
     const selectedSnapshot = exactSources.find((source) => source.source_id === form.snapshotId && source.source_kind === 'complex_snapshot');
     const isComplexSnapshotBackend = form.backend === 'protenix_v2_ensemble' || form.backend === 'opendde_v2_ensemble' || form.backend === 'bioemu2_ensemble';
@@ -297,7 +466,10 @@ export function useConformationalMappingController({
         onSuccess: async (receipt) => {
             setIdempotencyKey(crypto.randomUUID());
             const returnUri = await completeCurrentLaunchContext(receipt);
-            navigate(returnUri ?? `/designs/${receipt.request_id}`, { state: { cmSubmissionReceipt: receipt } });
+            const defaultDest = safeReturnTo
+                ? `/designs/${receipt.request_id}?return_to=${encodeURIComponent(safeReturnTo)}`
+                : `/designs/${receipt.request_id}`;
+            navigate(returnUri ?? defaultDest, { state: { cmSubmissionReceipt: receipt } });
         },
         onError: (value) => setError(cmApiError(value, 'Conformational-mapping submission failed.')),
     });
@@ -352,8 +524,11 @@ export function useConformationalMappingController({
     const selectedInputContext = formatSelectedInputContext(selectedInputIdentity);
     const hasSelectedInputContext = hasSelectedInputContextValue(selectedInputIdentity);
 
+    const returnToSource = safeReturnTo ? () => navigate(safeReturnTo) : null;
     return {
         form, setForm, update, error, setError, ...sourceBrowser,
+        sourceRegistry, exactSources, structureSources,
+        returnTo: safeReturnTo, returnToSource, structureHandoff,
         frustratometerConfigurationReady, frustratometerInspectionSourceId, frustratometerSourceInspection,
         updateFrustratometerSettings, selectedSource, selectedSourceId, availableChainIds, inspectedChains,
         candidatePoolCount, expectedCount, estimatedStorageGiB, validationErrors, effectivePayload,

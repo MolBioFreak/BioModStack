@@ -874,6 +874,9 @@ def _analysis_report(job: MDJobRecord, *, _inventory=None, _digests=None) -> dic
         "ensemble": ensemble,
         "wham": wham,
         "cphmd_titration": cphmd_titration,
+        "preparation_vs_production": build_md_preparation_vs_production(
+            job, root=root, inventory=inventory, reports=reports,
+        ),
         "evidence": {
             "status": "insufficient_evidence",
             "reason": "RMSD/RMSF/Rg traces and replica summaries do not by themselves establish equilibrium or population-level certainty",
@@ -881,6 +884,731 @@ def _analysis_report(job: MDJobRecord, *, _inventory=None, _digests=None) -> dic
         },
     }
     return payload
+
+
+
+_KNOWN_TIME_UNITS = frozenset({"fs", "ps", "ns", "us", "ms", "s"})
+_PREPARATION_STAGE_NAMES = frozenset({"em", "minimize", "minimization", "energy_minimization", "nvt", "npt", "equilibration", "equil", "prep", "preparation", "relax", "relaxation"})
+_MINIMIZATION_INTEGRATORS = frozenset({"steep", "cg", "l-bfgs"})
+_BACKBONE_ATOMS = frozenset({"N", "CA", "C", "O"})
+
+
+def extract_md_reference_and_protocol(
+    job: Any,
+    *,
+    normalized_request: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Separate intended parent reference, consumed starting structure, and prep/prod stages."""
+    params = getattr(job, "params", None)
+    params_map = params if isinstance(params, Mapping) else {}
+    source_prov = params_map.get("md_source_provenance")
+    prov = source_prov if isinstance(source_prov, Mapping) else {}
+    intent = params_map.get("intent")
+    intent_map = intent if isinstance(intent, Mapping) else {}
+    md_spec = normalized_request
+    if md_spec is None:
+        raw_spec = params_map.get("md_job_spec") or params_map.get("md_config")
+        md_spec = raw_spec if isinstance(raw_spec, Mapping) else {}
+    spec_input = md_spec.get("input") if isinstance(md_spec.get("input"), Mapping) else {}
+
+    original_sha = (
+        prov.get("original_sha256")
+        or prov.get("authoritative_structure_sha256")
+        or prov.get("artifact_sha256")
+    )
+    consumed_sha = (
+        prov.get("consumed_sha256")
+        or prov.get("source_sha256")
+        or spec_input.get("structure_sha256")
+    )
+    model_number = prov.get("model_number")
+    if model_number is None and isinstance(prov.get("candidate_ref"), Mapping):
+        cand = prov["candidate_ref"]
+        doc = cand.get("document") if isinstance(cand.get("document"), Mapping) else {}
+        model_number = doc.get("model") if doc.get("model") is not None else cand.get("model")
+    if model_number is None and isinstance(prov.get("source_ref"), Mapping):
+        model_number = prov["source_ref"].get("model_number")
+
+    source_ref = prov.get("source_ref") or intent_map.get("source_ref")
+    source_job_id = (
+        prov.get("source_job_id")
+        or prov.get("owner_job_id")
+        or params_map.get("selection_source_job_id")
+        or getattr(job, "selection_source_job_id", None)
+    )
+    lineage_root = (
+        prov.get("lineage_root_job_id")
+        or params_map.get("lineage_root_job_id")
+        or getattr(job, "lineage_root_job_id", None)
+    )
+    source_design_id = prov.get("source_design_id") or prov.get("design_id") or params_map.get("source_design_id")
+    source_artifact_id = prov.get("source_artifact_id") or prov.get("artifact_id")
+    snapshot_info = prov.get("snapshot") if isinstance(prov.get("snapshot"), Mapping) else {}
+
+    intended_reference = {
+        "role": "intended_parent_reference",
+        "source_ref": deepcopy(source_ref) if isinstance(source_ref, Mapping) else None,
+        "candidate_ref": deepcopy(prov.get("candidate_ref")) if isinstance(prov.get("candidate_ref"), Mapping) else None,
+        "source_job_id": source_job_id,
+        "lineage_root_job_id": lineage_root,
+        "source_design_id": source_design_id,
+        "source_artifact_id": source_artifact_id,
+        "cm_request_id": prov.get("cm_request_id"),
+        "cm_candidate_id": prov.get("cm_candidate_id"),
+        "model_number": model_number,
+        "original_sha256": original_sha,
+        "original_format": prov.get("original_format"),
+        "label": prov.get("label") or (intent_map.get("name") if isinstance(intent_map.get("name"), str) else None),
+    }
+    consumed_starting_structure = {
+        "role": "consumed_starting_structure",
+        "sha256": consumed_sha,
+        "bytes": snapshot_info.get("structure_bytes") or spec_input.get("structure_bytes"),
+        "model_number": model_number,
+        "relative_path": snapshot_info.get("structure") or spec_input.get("structure"),
+        "differs_from_original_document": bool(original_sha and consumed_sha and original_sha != consumed_sha),
+    }
+
+    prep_stages: list[dict[str, Any]] = []
+    prod_stages: list[dict[str, Any]] = []
+    raw_stages = md_spec.get("stages")
+    if isinstance(raw_stages, list):
+        for idx, stage in enumerate(raw_stages):
+            if not isinstance(stage, Mapping):
+                continue
+            name = str(stage.get("name") or f"stage_{idx}")
+            low = name.strip().lower()
+            mdp = stage.get("mdp") if isinstance(stage.get("mdp"), Mapping) else {}
+            integrator = str(mdp.get("integrator", "md")).strip().lower()
+            dur_ps = None
+            if integrator not in _MINIMIZATION_INTEGRATORS:
+                try:
+                    dur_ps = max(0, int(mdp["nsteps"])) * float(mdp["dt"])
+                except (KeyError, TypeError, ValueError):
+                    dur_ps = None
+            is_prep = (
+                integrator in _MINIMIZATION_INTEGRATORS
+                or low in _PREPARATION_STAGE_NAMES
+                or any(tok in low for tok in ("min", "equil", "nvt", "npt", "prep", "relax"))
+            )
+            entry = {
+                "name": name,
+                "phase": "preparation" if is_prep else "production",
+                "integrator": integrator,
+                "duration_ps": dur_ps,
+            }
+            if is_prep:
+                prep_stages.append(entry)
+            else:
+                prod_stages.append(entry)
+    elif isinstance(raw_stages, Mapping):
+        production = raw_stages.get("production") if isinstance(raw_stages.get("production"), Mapping) else {}
+        timestep_fs = _finite_float(production.get("timestep_fs"))
+        for stage_name in ("minimization", "em", "nvt", "npt", "equilibration", "production"):
+            stage_cfg = raw_stages.get(stage_name)
+            if not isinstance(stage_cfg, Mapping) or stage_cfg.get("enabled") is False:
+                continue
+            steps = stage_cfg.get("steps")
+            dur_ps = None
+            if stage_name not in {"minimization", "em"} and timestep_fs is not None and isinstance(steps, int) and not isinstance(steps, bool):
+                dur_ps = float(steps) * timestep_fs / 1000.0
+            entry = {
+                "name": stage_name,
+                "phase": "production" if stage_name == "production" else "preparation",
+                "duration_ps": dur_ps,
+            }
+            if stage_name == "production":
+                prod_stages.append(entry)
+            else:
+                prep_stages.append(entry)
+
+    protocol_stages = {
+        "preparation_stages": prep_stages,
+        "production_stages": prod_stages,
+        "declared_preparation_duration_ps": sum(float(s["duration_ps"]) for s in prep_stages if isinstance(s.get("duration_ps"), (int, float))),
+        "declared_production_duration_ps": sum(float(s["duration_ps"]) for s in prod_stages if isinstance(s.get("duration_ps"), (int, float))),
+        "time_unit": "ps",
+    }
+    return {
+        "intended_reference": intended_reference,
+        "consumed_starting_structure": consumed_starting_structure,
+        "protocol_stages": protocol_stages,
+    }
+
+
+def _extract_backbone_coords_from_file(path: Path) -> list[tuple[tuple[str, int, str, str], tuple[float, float, float]]] | None:
+    """Read ordered backbone/CA coordinates from a bounded regular PDB or mmCIF file."""
+    if not path.is_file() or path.is_symlink():
+        return None
+    suffix = path.suffix.lower()
+    if suffix not in {".pdb", ".cif", ".mmcif"}:
+        return None
+    try:
+        if path.stat().st_size > 16 * 1024 * 1024:
+            return None
+        text = path.read_text(encoding="utf-8", errors="strict")
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        import io
+        if suffix == ".pdb":
+            from Bio.PDB.PDBParser import PDBParser
+            structure = PDBParser(QUIET=True).get_structure("s", io.StringIO(text))
+        else:
+            from Bio.PDB.MMCIFParser import MMCIFParser
+            structure = MMCIFParser(QUIET=True).get_structure("s", io.StringIO(text))
+        models = list(structure)
+        if not models:
+            return None
+        coords: list[tuple[tuple[str, int, str, str], tuple[float, float, float]]] = []
+        for chain in models[0]:
+            cid = str(chain.id or "A").strip()
+            for residue in chain:
+                if residue.id[0] != " ":
+                    continue
+                resid = int(residue.id[1])
+                ins = str(residue.id[2] or "").strip()
+                for atom in residue:
+                    name = str(atom.get_name() or "").strip().upper()
+                    if name in _BACKBONE_ATOMS:
+                        xyz = atom.get_coord()
+                        coords.append(((cid, resid, ins, name), (float(xyz[0]), float(xyz[1]), float(xyz[2]))))
+        return coords or None
+    except Exception:
+        return None
+
+
+def _kabsch_rmsd_angstrom(
+    coords_a: list[tuple[float, float, float]],
+    coords_b: list[tuple[float, float, float]],
+) -> float | None:
+    """Proper-rotation Kabsch RMSD (det(R) == +1, never reflection) in angstroms."""
+    if len(coords_a) != len(coords_b) or len(coords_a) < 3:
+        return None
+    try:
+        import numpy as np
+        p = np.asarray(coords_a, dtype=np.float64)
+        q = np.asarray(coords_b, dtype=np.float64)
+        if not (np.all(np.isfinite(p)) and np.all(np.isfinite(q))):
+            return None
+        p_c = p - p.mean(axis=0)
+        q_c = q - q.mean(axis=0)
+        cov = p_c.T @ q_c
+        u, _s, vt = np.linalg.svd(cov)
+        d = 1.0 if np.linalg.det(vt.T @ u.T) >= 0.0 else -1.0
+        rot = vt.T @ np.diag([1.0, 1.0, d]) @ u.T
+        aligned = p_c @ rot.T
+        diff = aligned - q_c
+        val = float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
+        return val if math.isfinite(val) else None
+    except Exception:
+        return None
+
+
+def _compute_on_disk_preparation_displacement(
+    root: Path,
+    job: MDJobRecord,
+    replica_artifacts: list[ResolvedMDArtifact],
+    *,
+    selection: str | None = None,
+) -> dict[str, Any] | None:
+    """Measure Kabsch RMSD between consumed starting structure and post-preparation frame 0 when both exist."""
+    params = job.params if isinstance(job.params, Mapping) else {}
+    prov = params.get("md_source_provenance") if isinstance(params.get("md_source_provenance"), Mapping) else {}
+    spec = params.get("md_job_spec") if isinstance(params.get("md_job_spec"), Mapping) else {}
+    spec_input = spec.get("input") if isinstance(spec.get("input"), Mapping) else {}
+    snapshot = prov.get("snapshot") if isinstance(prov.get("snapshot"), Mapping) else {}
+    raw_start = snapshot.get("structure") or spec_input.get("structure")
+    start_path: Path | None = None
+    if isinstance(raw_start, str) and raw_start.strip():
+        candidate = Path(raw_start)
+        if not candidate.is_absolute():
+            try:
+                start_path = _contained(root, raw_start)
+            except MDResultError:
+                start_path = None
+        else:
+            try:
+                resolved_candidate = candidate.resolve(strict=True)
+                resolved_candidate.relative_to(root)
+                start_path = resolved_candidate
+            except (OSError, ValueError):
+                start_path = None
+    post_prep = next(
+        (item for item in replica_artifacts if item.semantic_role in {"post_preparation_structure", "equilibrated_structure", "analysis_topology"}),
+        None,
+    )
+    if start_path is None or post_prep is None:
+        return None
+    start_coords = _extract_backbone_coords_from_file(start_path)
+    prep_coords = _extract_backbone_coords_from_file(post_prep.path)
+    if not start_coords or not prep_coords:
+        return None
+    prep_by_key = {key: xyz for key, xyz in prep_coords}
+    matched_a: list[tuple[float, float, float]] = []
+    matched_b: list[tuple[float, float, float]] = []
+    for key, xyz in start_coords:
+        if key in prep_by_key:
+            matched_a.append(xyz)
+            matched_b.append(prep_by_key[key])
+    if len(matched_a) < 3:
+        return None
+    rmsd = _kabsch_rmsd_angstrom(matched_a, matched_b)
+    if rmsd is None:
+        return None
+    sel_label = selection or "protein and backbone"
+    return {
+        "value_angstrom": round(rmsd, 6),
+        "atom_count": len(matched_a),
+        "fit_selection": sel_label,
+        "measure_selection": sel_label,
+        "method": "kabsch_superpose",
+        "unit": "angstrom",
+        "reference_from": "consumed_starting_structure",
+        "reference_to": "post_preparation_frame_0",
+    }
+
+
+def _ols_slope(xs: list[float], ys: list[float]) -> float | None:
+    if len(xs) != len(ys) or len(xs) < 2:
+        return None
+    mean_x = statistics.fmean(xs)
+    mean_y = statistics.fmean(ys)
+    denom = sum((x - mean_x) ** 2 for x in xs)
+    if denom <= 0.0:
+        return 0.0
+    numer = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    slope = numer / denom
+    return float(slope) if math.isfinite(slope) else None
+
+
+def analyze_trajectory_timeline(
+    points: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...],
+    *,
+    time_unit: str | None = "ps",
+    segments: list[Mapping[str, Any]] | None = None,
+    replica: Any = None,
+    condition: Mapping[str, Any] | None = None,
+    reference_mode: str | None = None,
+    fit_selection: str | None = None,
+    measure_selection: str | None = None,
+    intended_reference_displacement_angstrom: float | None = None,
+    diagnostic_omitted_frame_zero: bool = False,
+) -> dict[str, Any]:
+    """Analyze MD production trajectory temporal integrity and prep-vs-production displacement.
+
+    Never derives a timeline from file order and never drops frame 0 from the population denominator.
+    """
+    unit_raw = str(time_unit).strip().lower() if isinstance(time_unit, str) and time_unit.strip() else "unknown"
+    unit_known = unit_raw in _KNOWN_TIME_UNITS
+    effective_unit = unit_raw if unit_known else "unknown"
+    sel_label = fit_selection or measure_selection or "protein and backbone"
+    fit_sel = fit_selection or sel_label
+    meas_sel = measure_selection or sel_label
+
+    omissions: list[dict[str, Any]] = []
+    parsed: list[dict[str, Any]] = []
+    explicit_segments_present = any(
+        isinstance(pt, Mapping) and (pt.get("segment_index") is not None or pt.get("segment_id") is not None)
+        for pt in points
+    )
+    inferred_segment = 0
+    prev_raw_time: float | None = None
+    prev_raw_frame: int | None = None
+    out_of_order_count = 0
+    restart_count = 0
+    seen_segment_order: list[Any] = []
+
+    for raw_idx, pt in enumerate(points):
+        if not isinstance(pt, Mapping):
+            omissions.append({"scope": "observation", "index": raw_idx, "reason": "malformed_record", "population_denominator_changed": False})
+            continue
+        raw_t = pt.get("time_ps") if "time_ps" in pt else pt.get("time")
+        t_val = _finite_float(raw_t)
+        if t_val is None:
+            omissions.append({"scope": "observation", "index": raw_idx, "reason": "missing_timestamp", "population_denominator_changed": False})
+            continue
+        raw_frame = pt.get("source_frame")
+        source_frame = raw_frame if isinstance(raw_frame, int) and not isinstance(raw_frame, bool) else None
+        if explicit_segments_present:
+            seg_key = pt.get("segment_index") if pt.get("segment_index") is not None else pt.get("segment_id")
+            if seg_key not in seen_segment_order:
+                if seen_segment_order:
+                    restart_count += 1
+                seen_segment_order.append(seg_key)
+        else:
+            is_restart = bool(pt.get("restart")) or (
+                prev_raw_time is not None
+                and t_val == 0.0
+                and prev_raw_time > 0.0
+                and (source_frame is None or source_frame == 0 or (prev_raw_frame is not None and source_frame <= prev_raw_frame))
+            )
+            if is_restart:
+                inferred_segment += 1
+                restart_count += 1
+            elif prev_raw_time is not None and t_val < prev_raw_time:
+                out_of_order_count += 1
+            seg_key = inferred_segment
+            if seg_key not in seen_segment_order:
+                seen_segment_order.append(seg_key)
+        prev_raw_time = t_val
+        prev_raw_frame = source_frame
+        parsed.append({
+            "raw_index": raw_idx,
+            "segment": seg_key,
+            "source_frame": source_frame,
+            "time": t_val,
+            "rmsd": _finite_float(pt.get("rmsd_angstrom")),
+            "rmsd_intended": _finite_float(pt.get("rmsd_to_intended_reference_angstrom")),
+            "rmsd_actual": _finite_float(pt.get("rmsd_to_actual_start_angstrom")),
+        })
+
+    # Check intra-segment ordering when explicit segment ids were supplied
+    if explicit_segments_present:
+        last_by_seg: dict[Any, float] = {}
+        for row in parsed:
+            seg = row["segment"]
+            if seg in last_by_seg and row["time"] < last_by_seg[seg]:
+                out_of_order_count += 1
+            last_by_seg[seg] = row["time"]
+
+    # Sort within each declared segment by explicit timestamp (never file order)
+    seg_rank = {seg: idx for idx, seg in enumerate(seen_segment_order)}
+    ordered = sorted(
+        parsed,
+        key=lambda row: (seg_rank.get(row["segment"], 0), row["time"], row["source_frame"] if row["source_frame"] is not None else row["raw_index"]),
+    )
+
+    # Detect duplicates, gaps, and continuous intra-segment duration
+    duplicate_timestamps: list[dict[str, Any]] = []
+    intra_positive_dts: list[tuple[Any, float, float, float]] = []
+    for prev_row, curr_row in zip(ordered, ordered[1:]):
+        if prev_row["segment"] != curr_row["segment"]:
+            continue
+        dt = curr_row["time"] - prev_row["time"]
+        if dt == 0.0:
+            duplicate_timestamps.append({"segment": curr_row["segment"], "time": curr_row["time"]})
+        elif dt > 0.0:
+            intra_positive_dts.append((curr_row["segment"], prev_row["time"], curr_row["time"], dt))
+
+    gaps: list[dict[str, Any]] = []
+    continuous_duration = 0.0
+    if intra_positive_dts:
+        dts = [entry[3] for entry in intra_positive_dts]
+        nominal_dt = statistics.median(dts) if len(dts) >= 2 else dts[0]
+        gap_threshold = nominal_dt * 2.5 if len(dts) >= 2 and nominal_dt > 0.0 else math.inf
+        for seg, t0, t1, dt in intra_positive_dts:
+            if dt > gap_threshold:
+                gaps.append({"segment": seg, "from_time": t0, "to_time": t1, "delta": dt})
+            else:
+                continuous_duration += dt
+
+    if duplicate_timestamps:
+        omissions.append({
+            "scope": "timeline_interval",
+            "reason": "duplicate_timestamp",
+            "omitted_count": len(duplicate_timestamps),
+            "population_denominator_changed": False,
+        })
+    if gaps:
+        omissions.append({
+            "scope": "timeline_interval",
+            "reason": "sampling_gap",
+            "omitted_count": len(gaps),
+            "population_denominator_changed": False,
+        })
+    if not unit_known:
+        omissions.append({
+            "scope": "timeline_unit",
+            "reason": "unknown_time_unit",
+            "omitted_count": 0,
+            "population_denominator_changed": False,
+        })
+    if segments and len(segments) > 1:
+        restart_count = max(restart_count, len(segments) - 1)
+
+    population_frame_count = len(ordered)
+    if diagnostic_omitted_frame_zero and population_frame_count > 0:
+        omissions.append({
+            "scope": "convergence_diagnostic",
+            "reason": "deterministic_self_reference_frame_zero",
+            "omitted_count": 1,
+            "population_denominator_changed": False,
+            "population_frame_count": population_frame_count,
+        })
+    diagnostic_frame_count = max(0, population_frame_count - 1) if diagnostic_omitted_frame_zero else population_frame_count
+
+    first_row = ordered[0] if ordered else None
+    ref_norm = str(reference_mode or "").strip().lower()
+    has_explicit_intended = any(row["rmsd_intended"] is not None for row in ordered)
+    has_explicit_actual = any(row["rmsd_actual"] is not None for row in ordered)
+    first_rmsd = first_row["rmsd"] if first_row is not None else None
+    primary_is_intended = (
+        ref_norm in {"intended_reference", "starting_structure", "consumed_starting_structure"}
+        or (ref_norm != "first_admitted_frame" and first_rmsd is not None and first_rmsd > 0.0)
+    )
+
+    intended_series = [
+        (row["time"], row["rmsd_intended"] if row["rmsd_intended"] is not None else (row["rmsd"] if primary_is_intended else None))
+        for row in ordered
+    ]
+    intended_pairs = [(t, v) for t, v in intended_series if v is not None]
+    actual_series = [
+        (row["time"], row["rmsd_actual"] if row["rmsd_actual"] is not None else (row["rmsd"] if not primary_is_intended else None))
+        for row in ordered
+    ]
+    actual_pairs = [(t, v) for t, v in actual_series if v is not None]
+
+    prep_disp_value = intended_reference_displacement_angstrom
+    if prep_disp_value is None and intended_pairs:
+        prep_disp_value = intended_pairs[0][1]
+
+    # Compute production drift without conflating initial preparation displacement
+    drift_pairs: list[tuple[float, float]] = []
+    drift_basis = "unavailable"
+    if actual_pairs:
+        # When actual_pairs starts at deterministic 0.0 self-reference and has >2 points,
+        # compute production drift over t > t0 while keeping frame 0 in the population.
+        if len(actual_pairs) >= 3 and actual_pairs[0][1] == 0.0:
+            drift_pairs = actual_pairs[1:]
+        else:
+            drift_pairs = actual_pairs
+        drift_basis = "actual_start_post_preparation"
+    elif intended_pairs:
+        drift_pairs = intended_pairs
+        drift_basis = "intended_reference_post_preparation_trace"
+
+    # Deduplicate same-timestamp points only for OLS time-slope calculation (never from population)
+    slope_xs: list[float] = []
+    slope_ys: list[float] = []
+    seen_t: set[float] = set()
+    for t_val, y_val in drift_pairs:
+        if t_val in seen_t:
+            continue
+        seen_t.add(t_val)
+        slope_xs.append(t_val)
+        slope_ys.append(y_val)
+
+    drift_slope = _ols_slope(slope_xs, slope_ys) if len(slope_xs) >= 2 else None
+    drift_net = (drift_pairs[-1][1] - drift_pairs[0][1]) if len(drift_pairs) >= 2 else (0.0 if len(drift_pairs) == 1 else None)
+    drift_max_exc = max(abs(y - drift_pairs[0][1]) for _, y in drift_pairs) if drift_pairs else None
+    drift_std = statistics.stdev([y for _, y in drift_pairs]) if len(drift_pairs) >= 2 else (0.0 if len(drift_pairs) == 1 else None)
+    stationary = None
+    if drift_net is not None and drift_max_exc is not None:
+        stationary = abs(drift_net) <= 0.15 and drift_max_exc <= 0.25 and (drift_slope is None or abs(drift_slope * max(continuous_duration, 1.0)) <= 0.15)
+
+    post_prep_frame = None
+    if first_row is not None:
+        post_prep_frame = {
+            "role": "post_preparation_frame_0",
+            "source_frame": first_row["source_frame"],
+            "time": first_row["time"],
+            "time_ps": first_row["time"] if effective_unit == "ps" else None,
+            "time_unit": effective_unit,
+            "segment": first_row["segment"],
+            "rmsd_to_intended_reference_angstrom": prep_disp_value,
+            "rmsd_to_actual_start_angstrom": actual_pairs[0][1] if actual_pairs else (0.0 if not primary_is_intended else None),
+            "retained_in_population": True,
+        }
+
+    def _displacement_summary(pairs: list[tuple[float, float]], target_ref: str) -> dict[str, Any]:
+        if not pairs:
+            return {
+                "status": "unavailable",
+                "reason": f"{target_ref}_series_unavailable",
+                "reference": target_ref,
+                "fit_selection": fit_sel,
+                "measure_selection": meas_sel,
+                "unit": "angstrom",
+            }
+        vals = [v for _, v in pairs]
+        return {
+            "status": "measured",
+            "reference": target_ref,
+            "fit_selection": fit_sel,
+            "measure_selection": meas_sel,
+            "unit": "angstrom",
+            "frame_count": len(vals),
+            "frame_zero_retained": True,
+            "initial_at_t0_angstrom": vals[0],
+            "mean_angstrom": statistics.fmean(vals),
+            "min_angstrom": min(vals),
+            "max_angstrom": max(vals),
+            "final_angstrom": vals[-1],
+            "net_change_from_t0_angstrom": vals[-1] - vals[0],
+        }
+
+    intended_summary = _displacement_summary(intended_pairs, "intended_parent_reference")
+    if intended_summary["status"] == "unavailable" and prep_disp_value is not None:
+        intended_summary = {
+            "status": "measured_at_t0_only",
+            "reference": "intended_parent_reference",
+            "fit_selection": fit_sel,
+            "measure_selection": meas_sel,
+            "unit": "angstrom",
+            "initial_at_t0_angstrom": prep_disp_value,
+        }
+    actual_summary = _displacement_summary(actual_pairs, "post_preparation_frame_0")
+
+    return {
+        "replica": replica,
+        "condition": dict(condition) if isinstance(condition, Mapping) else None,
+        "fit_selection": fit_sel,
+        "measure_selection": meas_sel,
+        "unit": "angstrom",
+        "post_preparation_frame": post_prep_frame,
+        "preparation_displacement": {
+            "status": "measured" if prep_disp_value is not None else "unavailable",
+            "value_angstrom": prep_disp_value,
+            "reference_from": "intended_parent_reference",
+            "reference_to": "post_preparation_frame_0",
+            "fit_selection": fit_sel,
+            "measure_selection": meas_sel,
+            "unit": "angstrom",
+            **({} if prep_disp_value is not None else {"reason": "intended_reference_coordinates_unavailable"}),
+        },
+        "displacement_to_intended_reference": intended_summary,
+        "displacement_to_actual_start": actual_summary,
+        "production_drift": {
+            "basis": drift_basis,
+            "net_change_angstrom": drift_net,
+            "slope_angstrom_per_time_unit": drift_slope,
+            "max_excursion_from_start_angstrom": drift_max_exc,
+            "std_angstrom": drift_std,
+            "stationary": stationary,
+            "time_unit": effective_unit,
+            "fit_selection": fit_sel,
+            "measure_selection": meas_sel,
+        },
+        "timeline": {
+            "time_unit": effective_unit,
+            "time_unit_known": unit_known,
+            "ordered_by": "declared_timestamp",
+            "timeline_from_file_order": False,
+            "population_frame_count": population_frame_count,
+            "diagnostic_frame_count": diagnostic_frame_count,
+            "frame_zero_retained": bool(population_frame_count > 0),
+            "diagnostic_omitted_frame_zero": bool(diagnostic_omitted_frame_zero and population_frame_count > 0),
+            "segment_count": max(len(seen_segment_order), len(segments) if segments else 0, 1 if ordered else 0),
+            "restart_count": restart_count,
+            "out_of_order_timestamps": out_of_order_count > 0,
+            "out_of_order_count": out_of_order_count,
+            "duplicate_timestamp_count": len(duplicate_timestamps),
+            "duplicate_timestamps": duplicate_timestamps[:32],
+            "gap_count": len(gaps),
+            "gaps": gaps[:32],
+            "reported_duration": continuous_duration if unit_known else None,
+            "reported_duration_ps": continuous_duration if effective_unit == "ps" else None,
+            "first_time": ordered[0]["time"] if ordered else None,
+            "last_time": ordered[-1]["time"] if ordered else None,
+            "omissions": omissions,
+        },
+    }
+
+
+def build_md_preparation_vs_production(
+    job: MDJobRecord,
+    *,
+    root: Path | None = None,
+    inventory: list[ResolvedMDArtifact] | None = None,
+    reports: list[Mapping[str, Any]] | None = None,
+    replicas_meta: list[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Assemble R2.03 preparation-vs-production read model for MD summary and analysis payloads."""
+    base = extract_md_reference_and_protocol(job)
+    replica_rows: list[dict[str, Any]] = []
+    artifacts_by_replica: dict[int, list[ResolvedMDArtifact]] = {}
+    for item in (inventory or []):
+        artifacts_by_replica.setdefault(item.replica_index, []).append(item)
+
+    for report in (reports or []):
+        if not isinstance(report, Mapping):
+            continue
+        rep_idx = report.get("replica")
+        points = report.get("points") if isinstance(report.get("points"), list) else []
+        selection = report.get("selection") if isinstance(report.get("selection"), str) else None
+        ref_mode = report.get("reference") if isinstance(report.get("reference"), str) else None
+        time_unit = report.get("time_unit") if "time_unit" in report else "ps"
+        prep_disp = _finite_float(report.get("preparation_displacement_angstrom"))
+        if prep_disp is None:
+            prep_disp = next(
+                (
+                    _finite_float(pt.get("rmsd_to_intended_reference_angstrom"))
+                    for pt in points
+                    if isinstance(pt, Mapping) and _finite_float(pt.get("rmsd_to_intended_reference_angstrom")) is not None
+                ),
+                None,
+            )
+        if prep_disp is None and root is not None and isinstance(rep_idx, int):
+            measured = _compute_on_disk_preparation_displacement(
+                root, job, artifacts_by_replica.get(rep_idx, []), selection=selection,
+            )
+            if measured is not None:
+                prep_disp = measured["value_angstrom"]
+        condition: dict[str, Any] = {}
+        if report.get("window_id") is not None:
+            condition["window_id"] = report.get("window_id")
+        cph = report.get("constant_ph")
+        if isinstance(cph, Mapping) and cph.get("ph") is not None:
+            condition["ph"] = cph.get("ph")
+        values_only = [_finite_float(pt.get("rmsd_angstrom")) for pt in points if isinstance(pt, Mapping)]
+        diag_omits_f0 = (
+            len(values_only) > MIN_CONVERGENCE_FRAMES
+            and values_only[0] == 0.0
+            and str(ref_mode or "").strip().lower() not in {"intended_reference", "starting_structure", "consumed_starting_structure"}
+        )
+        replica_rows.append(analyze_trajectory_timeline(
+            points,
+            time_unit=time_unit,
+            replica=rep_idx,
+            condition=condition or None,
+            reference_mode=ref_mode,
+            fit_selection=selection,
+            measure_selection=selection,
+            intended_reference_displacement_angstrom=prep_disp,
+            diagnostic_omitted_frame_zero=diag_omits_f0,
+        ))
+    if not replica_rows and replicas_meta:
+        for meta in replicas_meta:
+            rep_idx = meta.get("replica")
+            measured = (
+                _compute_on_disk_preparation_displacement(root, job, artifacts_by_replica.get(rep_idx, []))
+                if root is not None and isinstance(rep_idx, int)
+                else None
+            )
+            replica_rows.append({
+                "replica": rep_idx,
+                "condition": {"window_id": meta["window_id"]} if meta.get("window_id") is not None else None,
+                "post_preparation_frame": None,
+                "preparation_displacement": measured or {
+                    "status": "unavailable",
+                    "value_angstrom": None,
+                    "reference_from": "intended_parent_reference",
+                    "reference_to": "post_preparation_frame_0",
+                    "reason": "analysis_not_yet_available",
+                },
+                "displacement_to_intended_reference": {"status": "unavailable"},
+                "displacement_to_actual_start": {"status": "unavailable"},
+                "production_drift": {"basis": "unavailable", "stationary": None},
+                "timeline": {
+                    "time_unit": "ps",
+                    "time_unit_known": True,
+                    "ordered_by": "declared_timestamp",
+                    "timeline_from_file_order": False,
+                    "frame_zero_retained": True,
+                    "population_frame_count": 0,
+                    "diagnostic_frame_count": 0,
+                    "diagnostic_omitted_frame_zero": False,
+                    "omissions": [],
+                },
+            })
+    return {
+        "schema": "bms.md.preparation-vs-production.v1",
+        "population_denominator_policy": "retain_frame_zero",
+        "frame_zero_retained_in_population": True,
+        **base,
+        "replicas": replica_rows,
+    }
 
 
 def md_convergence_input_signature(completed_reports: list[dict[str, Any]]) -> str:
@@ -963,6 +1691,8 @@ def _format_convergence_replica(
     replica: Any,
     diag: Mapping[str, Any],
     stats_run: dict[str, Any] | None,
+    *,
+    frame_accounting: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     raw_converged = diag.get("converged")
     std_val = diag.get("std")
@@ -1007,6 +1737,13 @@ def _format_convergence_replica(
     acf_lags = _sanitize_convergence_acf_lags(diag.get("acf_lags"))
     if acf_lags is not None:
         payload["acf_lags"] = acf_lags
+    if isinstance(frame_accounting, Mapping):
+        payload["population_frame_count"] = frame_accounting.get("population_frame_count")
+        payload["diagnostic_frame_count"] = frame_accounting.get("diagnostic_frame_count")
+        payload["diagnostic_omitted_frame_zero"] = bool(frame_accounting.get("diagnostic_omitted_frame_zero"))
+        payload["frame_zero_retained_in_population"] = True
+        if frame_accounting.get("omission_reason"):
+            payload["diagnostic_omission_reason"] = frame_accounting["omission_reason"]
     return payload
 
 
@@ -1052,10 +1789,10 @@ def _resolve_replica_timeseries_parquet(
     return resolved, expected_sha
 
 
-def _extract_eligible_md_convergence_entries(
+def _extract_md_convergence_entries_with_accounting(
     completed_reports: list[dict[str, Any]],
-) -> list[tuple[Mapping[str, Any], Any, list[float], list[float]]]:
-    eligible: list[tuple[Mapping[str, Any], Any, list[float], list[float]]] = []
+) -> list[tuple[Mapping[str, Any], Any, list[float], list[float], dict[str, Any]]]:
+    eligible: list[tuple[Mapping[str, Any], Any, list[float], list[float], dict[str, Any]]] = []
     for report in completed_reports:
         points = report.get("points")
         if not isinstance(points, list) or len(points) < MIN_CONVERGENCE_FRAMES:
@@ -1075,13 +1812,37 @@ def _extract_eligible_md_convergence_entries(
             times.append(float(t_val))
             values.append(float(r_val))
         if valid:
-            # Drop the deterministic frame-0 reference transient (RMSD == 0.0) when enough
-            # subsequent frames remain so it does not skew Geweke/drift/ACF estimates.
-            if len(values) > MIN_CONVERGENCE_FRAMES and values[0] == 0.0:
+            raw_count = len(values)
+            ref_mode = str(report.get("reference") or "").strip().lower()
+            # Only omit a deterministic self-reference frame-0 zero for autocorrelation/drift
+            # diagnostics; NEVER drop frame 0 when measured against an intended reference or
+            # alter the population denominator (recorded explicitly in frame_accounting).
+            omitted_frame_zero = (
+                len(values) > MIN_CONVERGENCE_FRAMES
+                and values[0] == 0.0
+                and ref_mode not in {"intended_reference", "starting_structure", "consumed_starting_structure"}
+            )
+            if omitted_frame_zero:
                 values = values[1:]
                 times = times[1:]
-            eligible.append((report, report.get("replica"), values, times))
+            accounting = {
+                "population_frame_count": raw_count,
+                "diagnostic_frame_count": len(values),
+                "diagnostic_omitted_frame_zero": omitted_frame_zero,
+                "frame_zero_retained_in_population": True,
+                "omission_reason": "deterministic_self_reference_frame_zero" if omitted_frame_zero else None,
+            }
+            eligible.append((report, report.get("replica"), values, times, accounting))
     return eligible
+
+
+def _extract_eligible_md_convergence_entries(
+    completed_reports: list[dict[str, Any]],
+) -> list[tuple[Mapping[str, Any], Any, list[float], list[float]]]:
+    return [
+        (report, replica, values, times)
+        for report, replica, values, times, _acct in _extract_md_convergence_entries_with_accounting(completed_reports)
+    ]
 
 
 def _extract_eligible_md_convergence_series(
@@ -1106,7 +1867,7 @@ def _compute_replica_convergence_diagnostics(
 
     if not install_feature_enabled("stats"):
         return None
-    eligible = _extract_eligible_md_convergence_entries(completed_reports)
+    eligible = _extract_md_convergence_entries_with_accounting(completed_reports)
     if not eligible:
         return None
     from services.stats_toolkit_client import (
@@ -1121,7 +1882,7 @@ def _compute_replica_convergence_diagnostics(
     stats_runs: list[dict[str, Any]] = []
     replica_errors: list[dict[str, Any]] = []
     tool_version: str | None = None
-    for report, replica, values, times in eligible:
+    for report, replica, values, times, frame_accounting in eligible:
         idem = f"{idempotency_prefix}:r{replica}" if idempotency_prefix else None
         inline_payload = {"values": values, "times": times}
         parquet_info = _resolve_replica_timeseries_parquet(report, resolved_analysis_dir)
@@ -1161,7 +1922,7 @@ def _compute_replica_convergence_diagnostics(
             continue
         tool_version = tool_version or run_ref.get("method_version") or diag.get("method_version")
         stats_runs.append(run_ref)
-        per_replica.append(_format_convergence_replica(replica, diag, run_ref))
+        per_replica.append(_format_convergence_replica(replica, diag, run_ref, frame_accounting=frame_accounting))
     if not per_replica:
         return {
             "status": "failed",
@@ -1588,4 +2349,7 @@ def summary(job: MDJobRecord) -> dict[str, Any]:
         "replica_count": len(aggregate["replicas"]), "artifact_count": len(inventory),
         "replicas": replica_summaries,
         "trajectory_playback": playback,
+        "preparation_vs_production": build_md_preparation_vs_production(
+            job, root=root, inventory=inventory, replicas_meta=replica_summaries,
+        ),
     }

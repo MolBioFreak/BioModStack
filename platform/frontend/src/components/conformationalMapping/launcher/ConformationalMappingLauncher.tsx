@@ -1,4 +1,5 @@
 import { ExecutionTargetPicker } from '../../ExecutionTargetPicker';
+import { BMS_CONTROL, BMS_PANEL_SURFACE_SOFT } from '../../ui/bmsStyle';
 import { ModelDocumentationLinks } from '../../ModelDocumentationLinks';
 import { InputPreviewSection, PreSubmitSummarySection } from './InputPreviewAndSummarySections';
 import { RunRecordSection } from './RunRecordSection';
@@ -31,7 +32,19 @@ export function ConformationalMappingLauncher({
                             Create structural hypotheses from immutable inputs. Review source identity, scientific settings, and expected output before admission.
                         </p>
                     </div>
-                    {onBack && <button type="button" onClick={onBack} className="rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-300">Back</button>}
+                    <div className="flex flex-wrap items-center gap-2">
+                        {controller.returnToSource && (
+                            <button
+                                type="button"
+                                data-testid="cm-launcher-return-to-source"
+                                onClick={controller.returnToSource}
+                                className={`${BMS_CONTROL} px-3 py-2 text-sm text-content hover:border-border-primary`}
+                            >
+                                Return to source result
+                            </button>
+                        )}
+                        {onBack && <button type="button" onClick={onBack} className={`${BMS_CONTROL} px-3 py-2 text-sm text-content-secondary hover:border-border-primary`}>Back</button>}
+                    </div>
                 </div>
                 <div className="mt-4 grid gap-2 sm:grid-cols-2 xl:grid-cols-4" aria-label="Conformational Mapping workflow stages">
                     {[
@@ -52,6 +65,44 @@ export function ConformationalMappingLauncher({
                     className="mt-4"
                 />
             </header>
+
+            {controller.structureHandoff.status !== 'idle' && (
+                <section
+                    aria-label="Handed-off BMS structure source"
+                    data-bms-cm-source-handoff={controller.structureHandoff.status}
+                    className={`${BMS_PANEL_SURFACE_SOFT} p-4 text-sm text-content`}
+                >
+                    {controller.structureHandoff.status === 'loading' && (
+                        <p role="status" className="text-content-secondary">
+                            Registering selected BMS structure without re-upload…
+                        </p>
+                    )}
+                    {controller.structureHandoff.status === 'error' && (
+                        <div role="alert" className="text-rose-300">
+                            {controller.structureHandoff.error}
+                        </div>
+                    )}
+                    {controller.structureHandoff.status === 'ready' && controller.structureHandoff.source && (
+                        <div className="space-y-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-semibold text-content">
+                                    Selected BMS source: {controller.structureHandoff.requestedLabel || controller.structureHandoff.source.source_id}
+                                </span>
+                                <span className="rounded border border-border-secondary px-2 py-0.5 text-xs text-content-secondary">
+                                    {controller.structureHandoff.source.source_kind} · {controller.structureHandoff.source.format}
+                                </span>
+                            </div>
+                            <p className="text-xs text-content-secondary">
+                                Registered handle <span className="font-mono">{controller.structureHandoff.source.source_id}</span>
+                                {controller.structureHandoff.sourceJobId ? ` · Source job ${controller.structureHandoff.sourceJobId}` : ''}
+                                {controller.structureHandoff.sourceArtifactId ? ` · Artifact ${controller.structureHandoff.sourceArtifactId}` : ''}
+                                {controller.structureHandoff.requestedModelNumber != null ? ` · Model ${controller.structureHandoff.requestedModelNumber}` : ''}
+                                {` · SHA-256 ${controller.structureHandoff.source.sha256.slice(0, 12)}`}
+                            </p>
+                        </div>
+                    )}
+                </section>
+            )}
 
             <div className="grid items-start gap-5 xl:grid-cols-2" data-cm-launcher-columns>
                 <div className="min-w-0 space-y-5 self-start" data-cm-launcher-column="record-source">
