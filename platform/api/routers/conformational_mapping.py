@@ -1238,15 +1238,22 @@ async def register_source_from_structure(
         else None
     )
     try:
-        materialization_req = StructureSourceRequest(
-            path=retained_path,
-            candidate=candidate_ref,
-            job_id=job_id,
-            design_id=design_id,
-            document=selected_doc,
-            model_number=model_number,
-            expected_sha256=expected_sha256,
-        )
+        if candidate_ref is not None:
+            materialization_req = StructureSourceRequest(
+                path=retained_path,
+                candidate=candidate_ref,
+                model_number=model_number,
+                expected_sha256=expected_sha256,
+            )
+        else:
+            materialization_req = StructureSourceRequest(
+                path=retained_path,
+                job_id=job_id,
+                design_id=design_id,
+                document=selected_doc,
+                model_number=model_number,
+                expected_sha256=expected_sha256,
+            )
         resolved_path, identity = await resolve_structure_source(materialization_req, session)
     except HTTPException:
         raise

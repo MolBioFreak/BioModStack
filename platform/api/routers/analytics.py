@@ -2,7 +2,7 @@
 Analytics API router - Aggregated metrics and batch comparisons.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.params import Param
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, desc
@@ -1586,9 +1586,25 @@ async def preview_population_geometry_endpoint(
     return measurement.to_dict()
 
 
+def _extract_populations_principal(http_request: Request | None) -> Any:
+    if http_request is None:
+        return None
+    state_user = getattr(http_request.state, "current_user", None)
+    if state_user is not None:
+        return state_user
+    state_principal = getattr(http_request.state, "authenticated_principal", None)
+    if state_principal is not None:
+        return state_principal
+    hdr = http_request.headers.get("X-BMS-Principal") or http_request.headers.get("X-BMS-User")
+    if hdr and hdr.strip():
+        return {"id": hdr.strip(), "roles": []}
+    return None
+
+
 @router.post("/populations/definitions/preview")
 async def preview_population_definition_endpoint(
     request: PopulationDefinitionPreviewRequest,
+    http_request: Request,
     session: AsyncSession = Depends(get_session),
 ):
     """Read-only rule coverage & sensitivity preview over unified sources (R2.05/R2.06/R2.23).
@@ -1603,12 +1619,13 @@ async def preview_population_definition_endpoint(
         validate_population_definition,
     )
 
+    current_user = _extract_populations_principal(http_request)
     try:
         base_proj = await project_population_observations(
             session,
             sources=request.sources,
             definition=request.definition,
-            current_user=None,
+            current_user=current_user,
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -1627,7 +1644,7 @@ async def preview_population_definition_endpoint(
                     session,
                     sources=request.sources,
                     definition=norm_alt,
-                    current_user=None,
+                    current_user=current_user,
                 )
             sensitivity = compare_population_sensitivity(base_proj, alt_proj)
             alt_summary = {

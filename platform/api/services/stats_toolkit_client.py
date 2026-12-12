@@ -650,6 +650,7 @@ def _serialize_state_occupancy_table_to_parquet(
     table: Any,
     *,
     event_indicator_columns: list[str] | None = None,
+    event_mode: str | None = None,
 ) -> tuple[bytes, dict[str, list[str]]]:
     """Serialize a projected PyArrow Table into Parquet bytes + variable bindings for descriptive.state_occupancy."""
     import pyarrow as pa
@@ -663,42 +664,62 @@ def _serialize_state_occupancy_table_to_parquet(
     selected_cols: dict[str, Any] = {}
     column_bindings: dict[str, list[str]] = {}
 
+    eff_mode = str(event_mode or "").strip().lower()
     explicit_indicators = list(event_indicator_columns or [])
     prefixed_indicators = [
         name for name in table.column_names if name.startswith("event_indicators.")
     ]
+    has_nonnull_states = (
+        "states" in table.column_names
+        and not pa.types.is_null(table["states"].type)
+        and int(table["states"].null_count) < table.num_rows
+    )
+    if eff_mode == "overlapping":
+        include_indicators = True
+        include_states = False
+    elif eff_mode in {"exclusive", "binary"}:
+        include_states = has_nonnull_states
+        include_indicators = not has_nonnull_states
+    else:
+        include_indicators = bool(explicit_indicators or prefixed_indicators)
+        include_states = True
     ind_col_names: list[str] = []
-    for src_name in explicit_indicators:
-        if src_name not in table.column_names:
-            raise StatsToolkitValidationError(
-                f"Event indicator column '{src_name}' missing from Arrow table"
-            )
-        col = table[src_name]
-        if pa.types.is_null(col.type):
-            col = pa.nulls(table.num_rows, type=pa.int64())
-        elif pa.types.is_boolean(col.type):
-            col = col.cast(pa.int8())
-        selected_cols[src_name] = col
-        ind_col_names.append(src_name)
-    for src_name in prefixed_indicators:
-        state_key = src_name[len("event_indicators."):]
-        if not state_key or state_key in selected_cols:
-            continue
-        col = table[src_name]
-        if pa.types.is_null(col.type):
-            col = pa.nulls(table.num_rows, type=pa.int64())
-        elif pa.types.is_boolean(col.type):
-            col = col.cast(pa.int8())
-        selected_cols[state_key] = col
-        ind_col_names.append(state_key)
-    if ind_col_names:
-        column_bindings["event_indicators"] = ind_col_names
+    if include_indicators:
+        for src_name in explicit_indicators:
+            if src_name not in table.column_names:
+                raise StatsToolkitValidationError(
+                    f"Event indicator column '{src_name}' missing from Arrow table"
+                )
+            col = table[src_name]
+            if pa.types.is_null(col.type):
+                col = pa.nulls(table.num_rows, type=pa.int64())
+            elif pa.types.is_boolean(col.type):
+                col = col.cast(pa.int8())
+            selected_cols[src_name] = col
+            ind_col_names.append(src_name)
+        for src_name in prefixed_indicators:
+            state_key = src_name[len("event_indicators."):]
+            if not state_key or state_key in selected_cols:
+                continue
+            col = table[src_name]
+            if pa.types.is_null(col.type):
+                col = pa.nulls(table.num_rows, type=pa.int64())
+            elif pa.types.is_boolean(col.type):
+                col = col.cast(pa.int8())
+            selected_cols[state_key] = col
+            ind_col_names.append(state_key)
+        if ind_col_names:
+            column_bindings["event_indicators"] = ind_col_names
 
     for role in sorted(_STATE_OCCUPANCY_SINGLE_ROLES):
+        if role == "states" and not include_states:
+            continue
         if role not in table.column_names:
             continue
         col = table[role]
         if pa.types.is_null(col.type):
+            continue
+        if role not in {"states", "groups"} and int(col.null_count) >= table.num_rows:
             continue
         target_name = role
         if target_name in selected_cols:
@@ -1409,9 +1430,15 @@ class StatsToolkitClient:
             use_parquet = bool(force_parquet) or row_count > row_cap
             if not use_parquet:
                 inline_dict: dict[str, Any] = dict(clean_params)
+                eff_mode = str(clean_params.get("event_mode") or "exclusive").strip().lower()
                 ind_cols = list(event_indicator_columns or [])
                 prefixed = [n for n in arrow_table.column_names if n.startswith("event_indicators.")]
-                if ind_cols or prefixed:
+                has_nonnull_states = (
+                    "states" in arrow_table.column_names
+                    and any(v is not None for v in arrow_table["states"].to_pylist())
+                )
+                use_ind = (eff_mode == "overlapping") or (not has_nonnull_states and bool(ind_cols or prefixed))
+                if use_ind and (ind_cols or prefixed):
                     ev_map: dict[str, list[Any]] = {}
                     for col_name in ind_cols:
                         ev_map[col_name] = [None if v is None else int(v) for v in arrow_table[col_name].to_pylist()]
@@ -1422,6 +1449,8 @@ class StatsToolkitClient:
                     if ev_map:
                         inline_dict["event_indicators"] = ev_map
                 for role in sorted(_STATE_OCCUPANCY_SINGLE_ROLES):
+                    if role == "states" and use_ind:
+                        continue
                     if role in arrow_table.column_names:
                         vals = arrow_table[role].to_pylist()
                         if any(v is not None for v in vals):
@@ -1462,6 +1491,7 @@ class StatsToolkitClient:
             parquet_bytes, column_bindings = _serialize_state_occupancy_table_to_parquet(
                 arrow_table,
                 event_indicator_columns=event_indicator_columns,
+                event_mode=clean_params.get("event_mode"),
             )
             ds_name = (dataset_name or "bms_state_occupancy").strip()
             dataset = self.import_parquet_bytes(

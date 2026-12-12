@@ -356,11 +356,14 @@ def _normalize_source_entry(raw: Any) -> dict[str, Any]:
     source_kind = str(raw.get("source_kind") or raw.get("kind") or "").strip().lower()
     job_id = str(raw.get("job_id") or "").strip() or None
     design_id = str(raw.get("design_id") or "").strip() or None
+    request_id = str(raw.get("request_id") or "").strip() or None
     published_ref = raw.get("published_ref")
     source_id = str(raw.get("source_id") or "").strip() or None
 
     if not source_kind:
-        if design_id and not job_id:
+        if request_id and not job_id and not design_id:
+            source_kind = "cm_ensemble"
+        elif design_id and not job_id:
             source_kind = "design"
         elif job_id:
             source_kind = "job"
@@ -371,6 +374,8 @@ def _normalize_source_entry(raw: Any) -> dict[str, Any]:
     if not source_id:
         if design_id:
             source_id = design_id
+        elif request_id:
+            source_id = request_id
         elif job_id:
             source_id = job_id
         elif isinstance(published_ref, str) and published_ref.strip():
@@ -383,7 +388,7 @@ def _normalize_source_entry(raw: Any) -> dict[str, Any]:
                 or _stable_hash(dict(published_ref))[:16]
             )
     if not source_id:
-        raise ValueError("Population source missing source_id/job_id/design_id/published_ref")
+        raise ValueError("Population source missing source_id/job_id/design_id/request_id/published_ref")
 
     entry["source_kind"] = source_kind
     entry["source_id"] = source_id
@@ -391,6 +396,8 @@ def _normalize_source_entry(raw: Any) -> dict[str, Any]:
         entry["job_id"] = job_id
     if design_id:
         entry["design_id"] = design_id
+    if request_id:
+        entry["request_id"] = request_id
     if published_ref is not None:
         entry["published_ref"] = published_ref
     for str_key in (
@@ -1856,11 +1863,20 @@ async def compute_conformational_population(
     else:
         cols = getattr(projection, "columns", None) or {}
         tk_inputs: dict[str, Any] = dict(tk_params)
-        if isinstance(cols.get("event_indicators"), Mapping) and cols["event_indicators"]:
+        eff_event_mode = str(tk_params.get("event_mode") or getattr(projection, "event_mode", None) or "exclusive").strip().lower()
+        has_states = isinstance(cols.get("states"), Sequence) and not isinstance(cols.get("states"), (str, bytes)) and any(v is not None for v in cols["states"])
+        has_indicators = isinstance(cols.get("event_indicators"), Mapping) and bool(cols["event_indicators"])
+        use_indicators = (eff_event_mode == "overlapping") or (has_indicators and not has_states)
+        if use_indicators and has_indicators:
             tk_inputs["event_indicators"] = dict(cols["event_indicators"])
         for role in sorted(_TOOLKIT_SINGLE_COLUMN_ROLES):
-            if cols.get(role) is not None:
-                tk_inputs[role] = cols[role]
+            if role == "states" and use_indicators:
+                continue
+            vals = cols.get(role)
+            if vals is not None:
+                if role not in {"states", "groups"} and isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)) and not any(v is not None for v in vals):
+                    continue
+                tk_inputs[role] = vals
         stats_run, toolkit_outputs, exec_meta = await run_in_threadpool(
             lambda: client.run_state_occupancy(
                 tk_inputs,
