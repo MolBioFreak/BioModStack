@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+from typing import NamedTuple
 
 # One registration/readback seam; native leaves keep their distinct schemas.
 PUBLICATIONS = {
@@ -13,9 +14,31 @@ PUBLICATIONS = {
     'opendde_co': ('collected/protein_cad_native', 'design_manifest.json', 'opendde_co_native_v1'),
 }
 _CAD_NATIVE_MODELS = frozenset({'laproteina', 'disco', 'opendde_co'})
+_RELATION_STRUCTURE_ROLES = frozenset({'input', 'refold', 'trajectory'})
+_COMPRESSED_STRUCTURE_SUFFIXES = ('.cif.gz', '.mmcif.gz', '.cif.zst', '.mmcif.zst', '.bcif.gz', '.bcif.zst')
+_STRUCTURE_SUFFIXES = frozenset({
+    '.pdb', '.cif', '.mmcif', '.bcif',
+    '.cif.gz', '.mmcif.gz', '.cif.zst', '.mmcif.zst',
+})
+
+
+def _structure_suffix(path: Path) -> str:
+    name = path.name.lower()
+    for suffix in _COMPRESSED_STRUCTURE_SUFFIXES:
+        if name.endswith(suffix):
+            return suffix
+    return path.suffix.lower()
 PUBLICATION_KEY = 'native_generation_publication'
 RESULT_CONTRACT='rfd4_proteina_v1'
 MANIFEST_RELATIVE_PATH='collected/rfd4_proteina/manifest.json'
+
+
+class _ArtifactHandle(NamedTuple):
+    id: str
+    logical_path: str
+    storage_path: str
+    sha256: str
+    bytes: int
 
 
 def read_manifest(path):
@@ -169,6 +192,245 @@ def _records(manifest, model):
             yield dict(row, population='observation', metrics=row['values'])
 
 
+def _record_at_from_manifest(manifest, model, ordinal):
+    """Direct O(1)/bounded lookup from a full legacy/inline manifest without sibling dict copies."""
+    if ordinal < 0:
+        return None
+    if model in _CAD_NATIVE_MODELS:
+        rows = manifest['records']
+        return rows[ordinal] if ordinal < len(rows) else None
+    if model == 'rfd4_proteina':
+        rows = manifest['records']
+        if ordinal < len(rows):
+            return rows[ordinal]
+        pos = len(rows)
+        for event in manifest.get('events', []):
+            if event.get('event') == 'native_writer':
+                continue
+            if pos == ordinal:
+                return {**event, 'population': event.get('population', 'event')}
+            pos += 1
+        return None
+    docs = manifest['documents']
+    if ordinal < len(docs):
+        row = docs[ordinal]
+        return dict(row, document=row['path'], population=row['role'])
+    obs_idx = ordinal - len(docs)
+    observations = manifest['observations']
+    if obs_idx < len(observations):
+        row = observations[obs_idx]
+        return dict(row, population='observation', metrics=row['values'])
+    return None
+
+
+def _document_ordinals_from_manifest(manifest, model, relative_document):
+    """Scan a full legacy/inline manifest for document ordinals without copying sibling rows."""
+    ordinals = []
+    if model in _CAD_NATIVE_MODELS:
+        for pos, row in enumerate(manifest['records']):
+            if row.get('document') == relative_document:
+                ordinals.append(pos)
+        return ordinals
+    if model == 'rfd4_proteina':
+        rows = manifest['records']
+        for pos, row in enumerate(rows):
+            if row.get('document') == relative_document:
+                ordinals.append(pos)
+        pos = len(rows)
+        for event in manifest.get('events', []):
+            if event.get('event') == 'native_writer':
+                continue
+            if event.get('document') == relative_document:
+                ordinals.append(pos)
+            pos += 1
+        return ordinals
+    for pos, row in enumerate(manifest['documents']):
+        if row.get('path') == relative_document:
+            ordinals.append(pos)
+    offset = len(manifest['documents'])
+    for idx, row in enumerate(manifest['observations']):
+        if row.get('document') == relative_document:
+            ordinals.append(offset + idx)
+    return ordinals
+
+
+def _slice_and_count_from_manifest(manifest, model, offset, limit):
+    """Count populations and slice [offset:offset+limit) from a legacy manifest without copying off-page rows."""
+    end = offset + limit if limit is not None else None
+    selected = []
+    total = 0
+    observations = 0
+    populations = {}
+
+    def _record_meta(population, has_molecular):
+        nonlocal total, observations
+        total += 1
+        populations[population] = populations.get(population, 0) + 1
+        if not has_molecular:
+            observations += 1
+
+    if model in _CAD_NATIVE_MODELS:
+        for pos, row in enumerate(manifest['records']):
+            _record_meta(row.get('population', 'unreported'),
+                         bool(row.get('document') or row.get('sequence') or row.get('sequences')))
+            if pos >= offset and (end is None or pos < end):
+                selected.append((pos, row))
+    elif model == 'rfd4_proteina':
+        rows = manifest['records']
+        for pos, row in enumerate(rows):
+            _record_meta(row.get('population', 'unreported'),
+                         bool(row.get('document') or row.get('sequence') or row.get('sequences')))
+            if pos >= offset and (end is None or pos < end):
+                selected.append((pos, row))
+        pos = len(rows)
+        for event in manifest.get('events', []):
+            if event.get('event') == 'native_writer':
+                continue
+            pop = event.get('population', 'event')
+            _record_meta(pop, bool(event.get('document') or event.get('sequence') or event.get('sequences')))
+            if pos >= offset and (end is None or pos < end):
+                selected.append((pos, {**event, 'population': pop}))
+            pos += 1
+    else:
+        docs = manifest['documents']
+        for pos, row in enumerate(docs):
+            pop = row['role']
+            _record_meta(pop, bool(row.get('path') or row.get('sequence') or row.get('sequences')))
+            if pos >= offset and (end is None or pos < end):
+                selected.append((pos, dict(row, document=row['path'], population=pop)))
+        pos = len(docs)
+        for row in manifest['observations']:
+            _record_meta('observation', bool(row.get('document') or row.get('sequence') or row.get('sequences')))
+            if pos >= offset and (end is None or pos < end):
+                selected.append((pos, dict(row, population='observation', metrics=row['values'])))
+            pos += 1
+
+    counts = {
+        'total': total,
+        'observations': observations,
+        'molecular_records': total - observations,
+        'populations': populations,
+    }
+    return selected, counts
+
+
+def _extract_member_metadata(manifest):
+    result = {}
+    for member in manifest.get('artifacts', []):
+        if not isinstance(member, dict):
+            continue
+        member_path = member.get('path')
+        if not isinstance(member_path, str) or not member_path:
+            continue
+        role = member.get('role')
+        relations = member.get('relations')
+        if role is not None or relations:
+            entry = {}
+            if role is not None:
+                entry['role'] = role
+            if relations:
+                entry['relations'] = relations
+            result[member_path] = entry
+    return result
+
+
+class _ManifestSource:
+    """Unified reader over indexed blob, pre-1C blob, inline, and verified legacy file manifests."""
+
+    def __init__(self, *, mode, model, contract, shared_inline, index_doc=None, manifest=None, blob_sha=None):
+        self.mode = mode
+        self.model = model
+        self.contract = contract
+        self.shared_inline = shared_inline
+        self.index_doc = index_doc
+        self.manifest = manifest
+        self.blob_sha = blob_sha
+        self._ambiguous_docs = frozenset(index_doc.get('ambiguous_documents', ())) if index_doc is not None else None
+
+    @property
+    def execution_status(self):
+        if self.index_doc is not None:
+            return self.index_doc.get('execution_status')
+        return self.manifest.get('execution_status')
+
+    @property
+    def population_completeness(self):
+        if self.index_doc is not None:
+            return self.index_doc.get('population_completeness')
+        return self.manifest.get('population_completeness')
+
+    def observation_errors(self):
+        if self.index_doc is not None:
+            return list(self.index_doc.get('observation_errors', []))
+        errors = self.manifest.get('observation_errors', [])
+        return copy.deepcopy(errors) if self.shared_inline else errors
+
+    def missingness(self):
+        if self.index_doc is not None:
+            return self.index_doc.get('missingness')
+        val = self.manifest.get('missingness')
+        return copy.deepcopy(val) if self.shared_inline else val
+
+    def receipt(self):
+        if self.index_doc is not None:
+            from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, read_indexed_section
+            return read_indexed_section(
+                self.index_doc, 'receipt_blob_sha256', default={}, namespace=NATIVE_GENERATION_NAMESPACE
+            )
+        raw = self.manifest.get('receipt', {})
+        return copy.deepcopy(raw) if self.shared_inline else raw
+
+    def native_request(self):
+        if self.index_doc is not None:
+            from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, read_indexed_section
+            return read_indexed_section(
+                self.index_doc, 'request_blob_sha256', default=None, namespace=NATIVE_GENERATION_NAMESPACE
+            )
+        raw = self.manifest.get('request')
+        return copy.deepcopy(raw) if self.shared_inline else raw
+
+    def member_metadata(self):
+        if self.index_doc is not None:
+            from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, read_indexed_section
+            return read_indexed_section(
+                self.index_doc, 'artifacts_blob_sha256', default={}, namespace=NATIVE_GENERATION_NAMESPACE
+            )
+        return _extract_member_metadata(self.manifest)
+
+    def record_at(self, ordinal):
+        if self.index_doc is not None:
+            from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, read_indexed_record
+            return read_indexed_record(self.index_doc, ordinal, namespace=NATIVE_GENERATION_NAMESPACE)
+        return _record_at_from_manifest(self.manifest, self.model, ordinal)
+
+    def record_slice_with_counts(self, offset, limit):
+        if self.index_doc is not None:
+            from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, read_indexed_record_slice
+            rows = read_indexed_record_slice(self.index_doc, offset, limit, namespace=NATIVE_GENERATION_NAMESPACE)
+            counts = self.index_doc['record_counts']
+            return rows, {
+                'total': int(counts['total']),
+                'observations': int(counts['observations']),
+                'molecular_records': int(counts['molecular_records']),
+                'populations': dict(counts['populations']),
+            }
+        return _slice_and_count_from_manifest(self.manifest, self.model, offset, limit)
+
+    def is_known_ambiguous_document(self, relative_document):
+        return self._ambiguous_docs is not None and relative_document in self._ambiguous_docs
+
+    def document_ordinals(self, relative_document):
+        if self.index_doc is not None:
+            from services.remote_execution.manifest_store import (
+                NATIVE_GENERATION_NAMESPACE,
+                lookup_indexed_document_ordinals,
+            )
+            return lookup_indexed_document_ordinals(
+                self.index_doc, relative_document, namespace=NATIVE_GENERATION_NAMESPACE
+            )
+        return _document_ordinals_from_manifest(self.manifest, self.model, relative_document)
+
+
 async def publish_native_generation(session, job, output_path):
     """Register sealed native inventory once, without Design creation or writers.
 
@@ -216,22 +478,42 @@ async def publish_native_generation(session, job, output_path):
     if previous is not None and set(owned) != set(inventory):
         raise ValueError('Native publication artifact inventory changed')
     artifacts = {}
+    all_records = list(_records(manifest, model))
     records_by_document = {}
-    for row in _records(manifest, model):
-        records_by_document.setdefault(row.get('document'), []).append(row)
+    for position, row in enumerate(all_records):
+        records_by_document.setdefault(row.get('document'), []).append((position, row))
+    from services.storage_paths import to_relative_storage_path
     for relative, info in inventory.items():
         identity = str(uuid.uuid5(uuid.NAMESPACE_URL, f'bms:native:{job.id}:{attempt}:{prefix}/{relative}'))
         matching_records = records_by_document.get(relative, [])
-        declared_roles = {key: matching_records[0][key] for key in ('binder_chains', 'target_chains', 'target_state', 'fixed_positions', 'designable_positions')
-                          if len(matching_records) == 1 and key in matching_records[0]}
-        provenance = {'model_id': job.model_id, 'native_document': {
-            **declared_roles, 'path': relative, 'sha256': info['sha256'], 'producer_model_id': model}}
-        legacy_provenance = None
+        declared_roles = {key: matching_records[0][1][key] for key in ('binder_chains', 'target_chains', 'target_state', 'fixed_positions', 'designable_positions')
+                          if len(matching_records) == 1 and key in matching_records[0][1]}
+        base_native_doc = {**declared_roles, 'path': relative, 'sha256': info['sha256'], 'producer_model_id': model}
+        legacy_doc_provenance = {'model_id': job.model_id, 'native_document': base_native_doc}
+        if len(matching_records) == 1:
+            provenance = {'model_id': job.model_id, 'native_document': {
+                **base_native_doc, 'record_ordinal': matching_records[0][0]}}
+        else:
+            provenance = {'model_id': job.model_id, 'native_document': dict(base_native_doc)}
+        accepted_provenances = [provenance]
+        if len(matching_records) == 1:
+            accepted_provenances.append(legacy_doc_provenance)
         if relative == name:
-            from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, put_json
+            from services.remote_execution.manifest_store import (
+                NATIVE_GENERATION_NAMESPACE,
+                put_indexed_native_manifest,
+                put_json,
+            )
             manifest_blob_sha, _ = put_json(manifest, namespace=NATIVE_GENERATION_NAMESPACE)
-            legacy_provenance = {**provenance, 'native_generation_manifest': manifest, 'publication': receipt}
-            provenance['native_generation_manifest_summary'] = {
+            manifest_index_sha, index_doc = put_indexed_native_manifest(
+                manifest,
+                all_records,
+                contract=contract,
+                model_id=model,
+                manifest_blob_sha256=manifest_blob_sha,
+                namespace=NATIVE_GENERATION_NAMESPACE,
+            )
+            summary_v1 = {
                 'schema': 'bms.native-generation-manifest-summary.v1',
                 'contract': contract,
                 'model_id': model,
@@ -242,8 +524,19 @@ async def publish_native_generation(session, job, output_path):
                 'execution_status': manifest.get('execution_status'),
                 'population_completeness': manifest.get('population_completeness'),
             }
+            legacy_provenance = {**legacy_doc_provenance, 'native_generation_manifest': manifest, 'publication': receipt}
+            legacy_summary_provenance = {
+                **legacy_doc_provenance,
+                'native_generation_manifest_summary': summary_v1,
+                'publication': receipt,
+            }
+            provenance['native_generation_manifest_summary'] = {
+                **summary_v1,
+                'manifest_index_blob_sha256': manifest_index_sha,
+                'total_records': index_doc['record_counts']['total'],
+            }
             provenance['publication'] = receipt
-        from services.storage_paths import to_relative_storage_path
+            accepted_provenances = [provenance, legacy_summary_provenance, legacy_provenance]
         suffix = structure_suffix(Path(relative))
         media_type = 'chemical/x-pdb' if suffix == '.pdb' else 'chemical/x-mmcif' if '.cif' in suffix or '.mmcif' in suffix else 'application/octet-stream'
         abs_storage = str(native / relative)
@@ -253,9 +546,7 @@ async def publish_native_generation(session, job, output_path):
         if artifact is not None:
             same_path = artifact.storage_path in {rel_storage, abs_storage}
             same_meta = same_path and (artifact.sha256, artifact.bytes) == expected[1:3]
-            same_prov = artifact.provenance == provenance or (
-                legacy_provenance is not None and artifact.provenance == legacy_provenance
-            )
+            same_prov = any(artifact.provenance == candidate for candidate in accepted_provenances)
             if not (same_meta and same_prov):
                 raise ValueError('Registered native artifact changed')
         else:
@@ -269,161 +560,590 @@ async def publish_native_generation(session, job, output_path):
     return receipt
 
 
-async def read_published_generation_page(job, session, *, offset=0, limit=100):
-    """Read registered scalar snapshots; missing publication is not zero yield."""
-    from sqlalchemy import select
+async def _load_verified_publication_header(job, session, *, extra_artifact_id=None):
+    """Load and validate the sealed publication index (and optional target artifact) in 1 SQL query."""
+    from sqlalchemy import or_, select
     from database import JobArtifact
-    if offset < 0 or not 1 <= limit <= 1000:
-        raise ValueError('Invalid native page')
+
     model = publication_model(job)
     prefix, name, contract = publication_spec(job)
+    attempt = job.retry_count or 0
     owner = (
-        JobArtifact.owner_job_id == job.id, JobArtifact.attempt == (job.retry_count or 0),
-        JobArtifact.logical_path.startswith(prefix + '/'))
-    index = await session.scalar(select(JobArtifact).where(*owner, JobArtifact.logical_path == prefix + '/' + name))
+        JobArtifact.owner_job_id == job.id,
+        JobArtifact.attempt == attempt,
+        JobArtifact.logical_path.startswith(prefix + '/'),
+    )
+    index_logical_path = prefix + '/' + name
+    target_artifact = None
+    if extra_artifact_id is None:
+        index = await session.scalar(select(JobArtifact).where(*owner, JobArtifact.logical_path == index_logical_path))
+    else:
+        rows = list((await session.scalars(
+            select(JobArtifact).where(
+                *owner,
+                or_(JobArtifact.logical_path == index_logical_path, JobArtifact.id == extra_artifact_id),
+            )
+        )).all())
+        index = None
+        for row in rows:
+            if row.logical_path == index_logical_path:
+                index = row
+            if row.id == extra_artifact_id:
+                target_artifact = row
     receipt = (job.provenance or {}).get(PUBLICATION_KEY)
     if index is None or receipt is None:
         raise ValueError('Native publication is not registered')
     if (receipt != (index.provenance or {}).get('publication')
             or receipt['remote_attempt_id'] != job.remote_attempt_id
-            or receipt['attempt'] != (job.retry_count or 0)
+            or receipt['attempt'] != attempt
             or receipt['manifest_sha256'] != index.sha256):
         raise ValueError('Native publication identity changed')
-    from services.storage_blobs import hydrate_if_blob_ref
+    return model, prefix, name, contract, owner, index, receipt, target_artifact
+
+
+def _open_manifest_source(index, model, contract, *, prefer_full=False):
+    """Resolve inline, indexed blob, pre-1C full blob, or verified legacy file manifest."""
+    from services.storage_blobs import hydrate_if_blob_ref, is_blob_ref
     from services.storage_paths import resolve_storage_path
+
     index_prov = index.provenance or {}
     if 'native_generation_manifest' in index_prov:
-        manifest = hydrate_if_blob_ref(index_prov['native_generation_manifest'])
-    else:
-        manifest = None
-        summary = index_prov.get('native_generation_manifest_summary')
-        blob_sha = summary.get('manifest_blob_sha256') if isinstance(summary, dict) else None
-        if isinstance(blob_sha, str) and blob_sha:
-            from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, get_json
-            manifest = get_json(blob_sha, namespace=NATIVE_GENERATION_NAMESPACE)
-        if manifest is None:
-            storage_file = resolve_storage_path(index.storage_path)
-            if storage_file.is_file():
-                import hashlib
-                from services.bindcraft2_publication import _regular
-                _, raw = _regular(storage_file.parent, storage_file.name)
-                if hashlib.sha256(raw).hexdigest() != index.sha256:
-                    raise ValueError('Native publication manifest bytes changed')
-                manifest = (_cad_manifest(storage_file.parent, raw, model)
-                            if model in _CAD_NATIVE_MODELS and contract != 'laproteina_evaluation_v1'
-                            else json.loads(raw))
+        raw_val = index_prov['native_generation_manifest']
+        is_blob = is_blob_ref(raw_val)
+        manifest = hydrate_if_blob_ref(raw_val)
         if not isinstance(manifest, dict) or manifest.get('contract') != contract or manifest.get('model_id') != model:
             raise ValueError('Native publication manifest is invalid')
-    records = []
-    total = 0
-    populations = {}
-    observations = 0
-    for position, raw in enumerate(_records(manifest, model)):
-        total += 1
-        population = raw.get('population', 'unreported')
-        populations[population] = populations.get(population, 0) + 1
-        if not raw.get('document') and not raw.get('sequence') and not raw.get('sequences'):
-            observations += 1
-        if offset <= position < offset + limit:
-            records.append((position, raw))
-    needed = {row.get('document') for _, row in records}
-    needed.update(relation.get('document') for _, row in records
-                  for relation in row.get('relations', []))
-    from urllib.parse import quote
-    from paths import to_allowed_relative
-    downloads = {}
-    owned = {}
-    artifacts = []
-    member_metadata = {member['path']: member for member in manifest.get('artifacts', [])}
-    seen = set()
-    # Verify the full custody inventory, but do not instantiate/copy every
-    # JobArtifact (each index can contain large model-owned metadata). Stream
-    # scalar columns in bounded DB batches; retain objects only for this page.
-    inventory = await session.stream(select(JobArtifact.id, JobArtifact.logical_path,
-        JobArtifact.storage_path, JobArtifact.sha256, JobArtifact.bytes).where(*owner).execution_options(yield_per=500))
-    async for artifact in inventory:
-        relative = artifact.logical_path.removeprefix(prefix + '/')
-        info = receipt['files'].get(relative)
-        if relative in seen or info is None or (artifact.sha256, artifact.bytes) != (info['sha256'], info['bytes']):
-            raise ValueError('Native artifact identity changed')
-        seen.add(relative)
-        resolved_art = resolve_storage_path(artifact.storage_path)
-        try:
-            rel_allowed = to_allowed_relative(resolved_art)
-            download = '/api/files/download/' + quote(rel_allowed, safe='/')
-        except ValueError:
-            rel_allowed = None
-            download = None
-        artifacts.append({'path': artifact.logical_path, 'bytes': artifact.bytes, 'download_url': download,
-                          'artifact_id': artifact.id, 'sha256': artifact.sha256,
-                          'source_path': rel_allowed,
-                          'role': member_metadata.get(relative, {}).get('role'),
-                          'relations': copy.deepcopy(member_metadata.get(relative, {}).get('relations', []))})
-        if relative in needed:
-            owned[relative] = artifact
-            downloads[artifact.id] = download
-    if seen != set(receipt['files']):
-        raise ValueError('Native publication identity changed')
-    result = []
-    for position, raw in records:
-        row = copy.deepcopy(raw)
-        # The event ordinal is scoped to the immutable publication, never used
-        # to pair a metric with a neighboring document or candidate.
-        key = f'{index.id}:{position}'
-        document = owned.get(row.get('document'))
-        structures = []
-        if document is not None:
-            structures = [{'artifact_id': document.id, 'logical_path': document.logical_path,
-                'sha256': document.sha256, 'primary': True,
-                'download_url': downloads[document.id]}]
-            ref = {'kind': 'native_document', 'job_id': job.id, 'artifact_id': document.id}
-        elif isinstance(row.get('sequence'), str) and row['sequence']:
-            ref = {'kind': 'native_sequence', 'job_id': job.id,
-                   'publication_ref': index.id, 'native_output_id': key}
-        else:
-            ref = {'kind': 'native_observation', 'job_id': job.id,
-                   'publication_ref': index.id, 'native_record_id': key}
+        return _ManifestSource(
+            mode='blob_ref_legacy' if is_blob else 'inline_legacy',
+            model=model,
+            contract=contract,
+            shared_inline=not is_blob,
+            manifest=manifest,
+        )
+
+    summary = index_prov.get('native_generation_manifest_summary')
+    blob_sha = summary.get('manifest_blob_sha256') if isinstance(summary, dict) else None
+    index_sha = summary.get('manifest_index_blob_sha256') if isinstance(summary, dict) else None
+
+    if not prefer_full and isinstance(index_sha, str) and index_sha:
+        from services.remote_execution.manifest_store import (
+            NATIVE_GENERATION_NAMESPACE,
+            get_indexed_native_manifest,
+        )
+        index_doc = get_indexed_native_manifest(
+            index_sha,
+            expected_manifest_blob_sha256=blob_sha if isinstance(blob_sha, str) and blob_sha else None,
+            expected_contract=contract,
+            expected_model_id=model,
+            namespace=NATIVE_GENERATION_NAMESPACE,
+        )
+        if index_doc is not None:
+            return _ManifestSource(
+                mode='indexed_blob',
+                model=model,
+                contract=contract,
+                shared_inline=False,
+                index_doc=index_doc,
+                blob_sha=blob_sha if isinstance(blob_sha, str) else None,
+            )
+
+    manifest = None
+    mode = None
+    if isinstance(blob_sha, str) and blob_sha:
+        from services.remote_execution.manifest_store import NATIVE_GENERATION_NAMESPACE, get_json
+        manifest = get_json(blob_sha, namespace=NATIVE_GENERATION_NAMESPACE)
+        if manifest is not None:
+            mode = 'full_blob_legacy'
+    if manifest is None and prefer_full and isinstance(index_sha, str) and index_sha:
+        from services.remote_execution.manifest_store import (
+            NATIVE_GENERATION_NAMESPACE,
+            get_indexed_native_manifest,
+        )
+        index_doc = get_indexed_native_manifest(
+            index_sha,
+            expected_manifest_blob_sha256=blob_sha if isinstance(blob_sha, str) and blob_sha else None,
+            expected_contract=contract,
+            expected_model_id=model,
+            namespace=NATIVE_GENERATION_NAMESPACE,
+        )
+        if index_doc is not None:
+            return _ManifestSource(
+                mode='indexed_blob',
+                model=model,
+                contract=contract,
+                shared_inline=False,
+                index_doc=index_doc,
+                blob_sha=blob_sha if isinstance(blob_sha, str) else None,
+            )
+    if manifest is None:
+        storage_file = resolve_storage_path(index.storage_path)
+        if storage_file.is_file():
+            import hashlib
+            from services.bindcraft2_publication import _regular
+            _, raw = _regular(storage_file.parent, storage_file.name)
+            if hashlib.sha256(raw).hexdigest() != index.sha256:
+                raise ValueError('Native publication manifest bytes changed')
+            manifest = (_cad_manifest(storage_file.parent, raw, model)
+                        if model in _CAD_NATIVE_MODELS and contract != 'laproteina_evaluation_v1'
+                        else json.loads(raw))
+            mode = 'verified_file_legacy'
+    if not isinstance(manifest, dict) or manifest.get('contract') != contract or manifest.get('model_id') != model:
+        raise ValueError('Native publication manifest is invalid')
+    return _ManifestSource(
+        mode=mode or 'full_blob_legacy',
+        model=model,
+        contract=contract,
+        shared_inline=False,
+        manifest=manifest,
+        blob_sha=blob_sha if isinstance(blob_sha, str) else None,
+    )
+
+
+def _needed_relatives(records):
+    needed = set()
+    for _, row in records:
+        doc = row.get('document')
+        if isinstance(doc, str) and doc:
+            needed.add(doc)
         for relation in row.get('relations', []):
-            related = owned.get(relation.get('document'))
-            if related is not None:
-                relation.update(artifact_id=related.id, sha256=related.sha256,
-                                download_url=downloads[related.id])
-                from services.binder_source_materialization import structure_suffix
-                if related.id not in {item['artifact_id'] for item in structures} and relation['role'] in {'input', 'refold', 'trajectory'} and structure_suffix(Path(related.logical_path)) in {'.pdb', '.cif', '.mmcif', '.bcif', '.cif.gz', '.mmcif.gz', '.cif.zst', '.mmcif.zst'}:
-                    structures.append({'artifact_id': related.id, 'logical_path': related.logical_path,
-                        'sha256': related.sha256, 'download_url': downloads[related.id],
-                        'primary': False, 'relation_role': relation['role'],
-                        'producer_field': relation['producer_field']})
-        row.update(candidate_key=key, candidate_ref=ref, structures=structures)
-        row['record_kind'] = 'document' if row.get('document') else 'sequence' if row.get('sequence') or row.get('sequences') else 'observation'
-        result.append(row)
-    return {'receipt': copy.deepcopy(manifest.get('receipt', {})), 'publication': copy.deepcopy(receipt),
-            'model_id': model, 'owner_model_id': job.model_id, 'execution_status': job.status,
-            'native_execution_status': manifest.get('execution_status'),
-            'population_completeness': manifest.get('population_completeness'),
-            'observation_errors': manifest.get('observation_errors', []),
-            'missingness': manifest.get('missingness'), 'records': result,
-            'offset': offset, 'limit': limit, 'total': total,
-            'record_counts': {'total': total, 'observations': observations,
-                              'molecular_records': total - observations, 'populations': populations},
-            'native_request': copy.deepcopy(manifest.get('request')),
-            'artifacts': artifacts}
+            rel_doc = relation.get('document')
+            if isinstance(rel_doc, str) and rel_doc:
+                needed.add(rel_doc)
+    return needed
 
 
-async def read_publication_record(job, session, ref):
-    """Exact body-less native selection for existing continuation receivers."""
+def _copy_publication(receipt):
+    return {**receipt, 'files': {rel: dict(info) for rel, info in receipt['files'].items()}}
+
+
+def _narrow_publication(receipt, relevant_files):
+    files = receipt['files']
+    return {
+        **receipt,
+        'files': {rel: dict(files[rel]) for rel in relevant_files if rel in files},
+    }
+
+
+def _resolve_download_url(storage_path, data_dir, allowed_roots, resolve_storage_path_fn, to_allowed_relative_fn, quote_fn):
+    try:
+        resolved_art = resolve_storage_path_fn(storage_path, data_dir=data_dir)
+    except TypeError:
+        resolved_art = resolve_storage_path_fn(storage_path)
+    try:
+        rel_allowed = (
+            to_allowed_relative_fn(resolved_art, allowed_roots=allowed_roots)
+            if allowed_roots is not None
+            else to_allowed_relative_fn(resolved_art)
+        )
+    except TypeError:
+        try:
+            rel_allowed = to_allowed_relative_fn(resolved_art)
+        except ValueError:
+            return None, None
+    except ValueError:
+        return None, None
+    return rel_allowed, '/api/files/download/' + quote_fn(rel_allowed, safe='/')
+
+
+async def _verify_inventory_and_collect(
+    session,
+    owner,
+    prefix,
+    receipt_files,
+    *,
+    needed_relatives=None,
+    collect_all_artifacts=False,
+    member_metadata=None,
+    copy_member_relations=False,
+):
+    """Verify full custody inventory (Decision D1 conservative) over narrow scalar rows.
+
+    Retains off-page sibling mutation detection while avoiding sibling dict
+    allocations, relation deep-copies, and path/root resolutions when not
+    materializing full artifact inventory.
+    """
+    from sqlalchemy import select
+    from database import JobArtifact
+
+    prefix_slash = prefix + '/'
+    prefix_len = len(prefix_slash)
+    needed = needed_relatives if needed_relatives else ()
+    need_urls = bool(collect_all_artifacts or needed)
+    data_dir = None
+    allowed_roots = None
+    resolve_storage_path_fn = None
+    to_allowed_relative_fn = None
+    quote_fn = None
+    if need_urls:
+        from urllib.parse import quote
+        from paths import get_allowed_roots, to_allowed_relative
+        from services.storage_paths import get_data_dir, resolve_storage_path
+        data_dir = get_data_dir()
+        allowed_roots = {k: Path(v).resolve() for k, v in get_allowed_roots().items()}
+        resolve_storage_path_fn = resolve_storage_path
+        to_allowed_relative_fn = to_allowed_relative
+        quote_fn = quote
+
+    owned = {}
+    downloads = {}
+    artifacts = [] if collect_all_artifacts else None
+    seen = set()
+    inventory = await session.stream(
+        select(
+            JobArtifact.id,
+            JobArtifact.logical_path,
+            JobArtifact.storage_path,
+            JobArtifact.sha256,
+            JobArtifact.bytes,
+        )
+        .where(*owner)
+        .execution_options(yield_per=500)
+    )
+    async for batch in inventory.partitions(500):
+        for art_id, logical_path, storage_path, art_sha, art_bytes in batch:
+            relative = logical_path[prefix_len:] if logical_path.startswith(prefix_slash) else logical_path
+            info = receipt_files.get(relative)
+            if relative in seen or info is None or art_sha != info['sha256'] or art_bytes != info['bytes']:
+                raise ValueError('Native artifact identity changed')
+            seen.add(relative)
+            is_needed = bool(needed and relative in needed)
+            if collect_all_artifacts or is_needed:
+                rel_allowed, download = _resolve_download_url(
+                    storage_path,
+                    data_dir,
+                    allowed_roots,
+                    resolve_storage_path_fn,
+                    to_allowed_relative_fn,
+                    quote_fn,
+                )
+                if collect_all_artifacts:
+                    meta = member_metadata.get(relative) if member_metadata else None
+                    rels = meta.get('relations', []) if meta else []
+                    artifacts.append({
+                        'path': logical_path,
+                        'bytes': art_bytes,
+                        'download_url': download,
+                        'artifact_id': art_id,
+                        'sha256': art_sha,
+                        'source_path': rel_allowed,
+                        'role': meta.get('role') if meta else None,
+                        'relations': copy.deepcopy(rels) if (copy_member_relations and rels) else list(rels),
+                    })
+                if is_needed:
+                    owned[relative] = _ArtifactHandle(art_id, logical_path, storage_path, art_sha, art_bytes)
+                    downloads[art_id] = download
+    if len(seen) != len(receipt_files):
+        raise ValueError('Native publication identity changed')
+    return owned, downloads, artifacts
+
+
+def _project_record(job, index_id, position, raw, owned, downloads, *, copy_raw, structure_suffix_fn=None):
+    row = copy.deepcopy(raw) if copy_raw else raw
+    # The event ordinal is scoped to the immutable publication, never used
+    # to pair a metric with a neighboring document or candidate.
+    key = f'{index_id}:{position}'
+    document = owned.get(row.get('document'))
+    structures = []
+    seen_structure_ids = set()
+    if document is not None:
+        structures.append({
+            'artifact_id': document.id,
+            'logical_path': document.logical_path,
+            'sha256': document.sha256,
+            'primary': True,
+            'download_url': downloads[document.id],
+        })
+        seen_structure_ids.add(document.id)
+        ref = {'kind': 'native_document', 'job_id': job.id, 'artifact_id': document.id}
+    elif isinstance(row.get('sequence'), str) and row['sequence']:
+        ref = {
+            'kind': 'native_sequence',
+            'job_id': job.id,
+            'publication_ref': index_id,
+            'native_output_id': key,
+        }
+    else:
+        ref = {
+            'kind': 'native_observation',
+            'job_id': job.id,
+            'publication_ref': index_id,
+            'native_record_id': key,
+        }
+    for relation in row.get('relations', []):
+        related = owned.get(relation.get('document'))
+        if related is not None:
+            relation.update(
+                artifact_id=related.id,
+                sha256=related.sha256,
+                download_url=downloads[related.id],
+            )
+            if (
+                related.id not in seen_structure_ids
+                and relation['role'] in _RELATION_STRUCTURE_ROLES
+                and (structure_suffix_fn or _structure_suffix)(Path(related.logical_path)) in _STRUCTURE_SUFFIXES
+            ):
+                seen_structure_ids.add(related.id)
+                structures.append({
+                    'artifact_id': related.id,
+                    'logical_path': related.logical_path,
+                    'sha256': related.sha256,
+                    'download_url': downloads[related.id],
+                    'primary': False,
+                    'relation_role': relation['role'],
+                    'producer_field': relation['producer_field'],
+                })
+    row.update(candidate_key=key, candidate_ref=ref, structures=structures)
+    row['record_kind'] = (
+        'document' if row.get('document')
+        else 'sequence' if row.get('sequence') or row.get('sequences')
+        else 'observation'
+    )
+    return row
+
+
+async def read_published_generation_page(
+    job,
+    session,
+    *,
+    offset=0,
+    limit=100,
+    include_artifacts=None,
+    include_receipt=None,
+):
+    """Read registered scalar page; missing publication is not zero yield.
+
+    Hydrates only the requested [offset, offset + limit) record slice when an
+    indexed manifest is present. Defaults include full artifacts/receipt on
+    offset == 0 (for initial workbench/observer/adapter callers) and keep
+    continuation pages (offset > 0) page-scoped unless explicitly requested.
+    """
+    if (
+        isinstance(offset, bool) or not isinstance(offset, int) or offset < 0
+        or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000
+    ):
+        raise ValueError('Invalid native page')
+    model, prefix, name, contract, owner, index, receipt, _ = await _load_verified_publication_header(job, session)
+    source = _open_manifest_source(index, model, contract, prefer_full=False)
+    records, record_counts = source.record_slice_with_counts(offset, limit)
+    needed = _needed_relatives(records)
+    want_artifacts = (offset == 0) if include_artifacts is None else bool(include_artifacts)
+    want_receipt = (offset == 0) if include_receipt is None else bool(include_receipt)
+    member_metadata = source.member_metadata() if want_artifacts else None
+    owned, downloads, artifacts = await _verify_inventory_and_collect(
+        session,
+        owner,
+        prefix,
+        receipt['files'],
+        needed_relatives=needed,
+        collect_all_artifacts=want_artifacts,
+        member_metadata=member_metadata,
+        copy_member_relations=source.shared_inline,
+    )
+    result = [
+        _project_record(
+            job,
+            index.id,
+            position,
+            raw,
+            owned,
+            downloads,
+            copy_raw=source.shared_inline,
+        )
+        for position, raw in records
+    ]
+    publication_out = (
+        _copy_publication(receipt)
+        if want_receipt
+        else _narrow_publication(receipt, [name, *sorted(needed)])
+    )
+    return {
+        'receipt': source.receipt() if want_receipt else {},
+        'publication': publication_out,
+        'model_id': model,
+        'owner_model_id': job.model_id,
+        'execution_status': job.status,
+        'native_execution_status': source.execution_status,
+        'population_completeness': source.population_completeness,
+        'observation_errors': source.observation_errors(),
+        'missingness': source.missingness(),
+        'records': result,
+        'offset': offset,
+        'limit': limit,
+        'total': record_counts['total'],
+        'record_counts': record_counts,
+        'native_request': source.native_request() if want_receipt else None,
+        'artifacts': artifacts if want_artifacts else [],
+    }
+
+
+async def read_published_generation_inventory(job, session):
+    """Deliberate full inventory/export read: all records, full receipt, full artifact custody."""
+    model, prefix, name, contract, owner, index, receipt, _ = await _load_verified_publication_header(job, session)
+    source = _open_manifest_source(index, model, contract, prefer_full=True)
+    if source.index_doc is not None:
+        total_expected = int(source.index_doc['record_counts']['total'])
+        records, record_counts = source.record_slice_with_counts(0, total_expected)
+    else:
+        records, record_counts = source.record_slice_with_counts(0, None)
+    needed = _needed_relatives(records)
+    member_metadata = source.member_metadata()
+    owned, downloads, artifacts = await _verify_inventory_and_collect(
+        session,
+        owner,
+        prefix,
+        receipt['files'],
+        needed_relatives=needed,
+        collect_all_artifacts=True,
+        member_metadata=member_metadata,
+        copy_member_relations=source.shared_inline,
+    )
+    result = [
+        _project_record(
+            job,
+            index.id,
+            position,
+            raw,
+            owned,
+            downloads,
+            copy_raw=source.shared_inline,
+        )
+        for position, raw in records
+    ]
+    total = record_counts['total']
+    return {
+        'receipt': source.receipt(),
+        'publication': _copy_publication(receipt),
+        'model_id': model,
+        'owner_model_id': job.model_id,
+        'execution_status': job.status,
+        'native_execution_status': source.execution_status,
+        'population_completeness': source.population_completeness,
+        'observation_errors': source.observation_errors(),
+        'missingness': source.missingness(),
+        'records': result,
+        'offset': 0,
+        'limit': total,
+        'total': total,
+        'record_counts': record_counts,
+        'native_request': source.native_request(),
+        'artifacts': artifacts,
+    }
+
+
+read_published_generation_results = read_published_generation_inventory
+
+
+async def read_publication_document_record(job, session, ref):
+    """Exact native_document lookup projecting only the requested document record and its relations."""
+    if not isinstance(ref, dict) or ref.get('kind') != 'native_document':
+        raise ValueError('Invalid native record identity')
+    if ref.get('job_id') != job.id:
+        raise ValueError('Native record publication owner differs')
+    artifact_id = ref.get('artifact_id')
+    if not isinstance(artifact_id, str) or not artifact_id:
+        raise ValueError('Invalid native record identity')
+    model, prefix, name, contract, owner, index, receipt, target = await _load_verified_publication_header(
+        job, session, extra_artifact_id=artifact_id
+    )
+    if target is None:
+        raise ValueError('Native record identity differs from registered publication')
+    target_relative = target.logical_path.removeprefix(prefix + '/')
+    target_info = receipt['files'].get(target_relative)
+    if target_info is None or target.sha256 != target_info['sha256'] or target.bytes != target_info['bytes']:
+        raise ValueError('Native artifact identity changed')
+    source = _open_manifest_source(index, model, contract, prefer_full=False)
+    if source.is_known_ambiguous_document(target_relative):
+        raise ValueError('Native record identity differs from registered publication')
+    native_doc_prov = (target.provenance or {}).get('native_document') or {}
+    hinted_ordinal = native_doc_prov.get('record_ordinal')
+    raw = None
+    offset = None
+    if source.index_doc is not None and not isinstance(hinted_ordinal, bool) and isinstance(hinted_ordinal, int) and hinted_ordinal >= 0:
+        candidate = source.record_at(hinted_ordinal)
+        if candidate is not None and candidate.get('document') == target_relative:
+            raw = candidate
+            offset = hinted_ordinal
+    if raw is None:
+        ordinals = source.document_ordinals(target_relative)
+        if len(ordinals) != 1:
+            raise ValueError('Native record identity differs from registered publication')
+        offset = ordinals[0]
+        raw = source.record_at(offset)
+        if raw is None or raw.get('document') != target_relative:
+            raise ValueError('Native record identity differs from registered publication')
+    needed = _needed_relatives([(offset, raw)])
+    needed.add(target_relative)
+    owned, downloads, _ = await _verify_inventory_and_collect(
+        session,
+        owner,
+        prefix,
+        receipt['files'],
+        needed_relatives=needed,
+        collect_all_artifacts=False,
+    )
+    record = _project_record(
+        job,
+        index.id,
+        offset,
+        raw,
+        owned,
+        downloads,
+        copy_raw=source.shared_inline,
+    )
+    if record['candidate_ref'] != ref:
+        raise ValueError('Native record identity differs from registered publication')
+    return record, _narrow_publication(receipt, [name, *sorted(needed)])
+
+
+async def _read_bodyless_publication_record(job, session, ref):
+    """Exact body-less native_sequence / native_observation lookup without page/sibling materialization."""
     key = ref.get('native_output_id') or ref.get('native_record_id')
     try:
         publication, ordinal = key.rsplit(':', 1)
         offset = int(ordinal)
     except (AttributeError, ValueError) as exc:
         raise ValueError('Invalid native record identity') from exc
+    if offset < 0 or str(offset) != ordinal:
+        raise ValueError('Invalid native record identity')
     if publication != ref.get('publication_ref') or ref.get('job_id') != job.id:
         raise ValueError('Native record publication owner differs')
-    page = await read_published_generation_page(job, session, offset=offset, limit=1)
-    if not page['records'] or page['records'][0]['candidate_ref'] != ref:
+    model, prefix, name, contract, owner, index, receipt, _ = await _load_verified_publication_header(job, session)
+    if index.id != publication:
         raise ValueError('Native record identity differs from registered publication')
-    return page['records'][0], page['publication']
+    source = _open_manifest_source(index, model, contract, prefer_full=False)
+    raw = source.record_at(offset)
+    if raw is None:
+        raise ValueError('Native record identity differs from registered publication')
+    needed = _needed_relatives([(offset, raw)])
+    owned, downloads, _ = await _verify_inventory_and_collect(
+        session,
+        owner,
+        prefix,
+        receipt['files'],
+        needed_relatives=needed,
+        collect_all_artifacts=False,
+    )
+    record = _project_record(
+        job,
+        index.id,
+        offset,
+        raw,
+        owned,
+        downloads,
+        copy_raw=source.shared_inline,
+    )
+    if record['candidate_ref'] != ref:
+        raise ValueError('Native record identity differs from registered publication')
+    return record, _narrow_publication(receipt, [name, *sorted(needed)])
+
+
+async def read_publication_record(job, session, ref):
+    """Exact single-record native lookup (body-less sequence/observation or document)."""
+    if not isinstance(ref, dict):
+        raise ValueError('Invalid native record identity')
+    if ref.get('kind') == 'native_document':
+        return await read_publication_document_record(job, session, ref)
+    return await _read_bodyless_publication_record(job, session, ref)
 
 
 async def native_result_counts(session, job_ids):
