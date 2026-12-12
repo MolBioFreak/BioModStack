@@ -346,11 +346,16 @@ async def run_workflow_job(job_id: str, lane: str) -> int:
             monitor.start()
         authoritative_model_id = str(job.model_id)
         authoritative_mode = str(job.mode)
-        authoritative_output_dir = str(getattr(job, "output_dir", "") or "")
-        if not authoritative_output_dir:
+        raw_output_dir = str(getattr(job, "output_dir", "") or "").strip()
+        if not raw_output_dir:
             raise ExecutionOwnershipError(
                 f"Authoritative Job.output_dir is required for workflow {job_id}"
             )
+        from services.storage_paths import resolve_storage_path
+
+        authoritative_output_dir = str(
+            resolve_storage_path(raw_output_dir, data_dir=identity.state_dir)
+        )
         execution_params = strip_resource_execution_metadata(strip_execution_metadata(params))
         if authoritative_model_id == "nanopore":
             ngs_runtime_sif = str(os.getenv("BMS_NGS_RUNTIME_SIF") or "").strip()

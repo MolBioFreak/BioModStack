@@ -752,3 +752,134 @@ async def test_multiple_distinct_verified_revisions_report_mixed_and_zero_path_e
     assert rb["build_receipt"]["status"] == "verified"
     assert rb["build_receipt"]["revisions"] == [rev_1, rev_2]
     assert rb["build_receipt"]["label"] == f"{rev_1} / {rev_2}"
+
+
+@pytest.mark.asyncio
+async def test_pointer_only_primary_publication_still_queries_design_native_producer_receipt(
+    db_env,
+) -> None:
+    """Real ingested Protenix/OpenDDE jobs store pointer-only primary publication lists on Job.provenance
+    while storing the actual colabfold_cuda build receipt on Design.provenance[native_producer]."""
+    session_factory, client, _ = db_env
+    upstream = "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
+    cpp = "f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23"
+    patch_sha = "b0beef8af34d9975c4a3e6e8da8036f9febaaedebb7a7103df5ded7f21fbb150"
+    expected_rev = f"cf-{upstream[:8]}+cpp-{cpp[:8]}+patch-{patch_sha[:12]}"
+
+    async with session_factory() as session:
+        session.add(
+            Job(
+                id="protenix-pointer-pub-job",
+                name="R113 Live Pointer Pub",
+                model_id="protenix",
+                mode="predict",
+                status="completed",
+                queue_status="completed",
+                params={"sequence": "MQIFVKTLTG"},
+                provenance={
+                    "protenix_primary_publication": [
+                        {
+                            "producer_manifest": {"path": "/tmp/producer_candidates.json", "sha256": "a" * 64},
+                            "publication": {"path": "/tmp/publication.json", "sha256": "b" * 64},
+                        }
+                    ],
+                },
+                created_at=datetime(2026, 12, 12, 7, 26, 51),
+            )
+        )
+        session.add(
+            Design(
+                id="protenix-pointer-pub-design-1",
+                job_id="protenix-pointer-pub-job",
+                name="ubq_sample_0",
+                pdb_path="bms_results/ubq_sample_0.cif",
+                producer_model_id="protenix",
+                provenance={
+                    "native_producer": {
+                        "runtime_backend": "colabfold_cuda",
+                        "producer_dialect": "colabfold_cuda_af3_v1",
+                        "producer_method": "protenix",
+                        "implementation_revision": expected_rev,
+                        "producer_runtime_commit": upstream,
+                        "producer_cpp_commit": cpp,
+                        "producer_patch_set_sha256": patch_sha,
+                        "build_provenance_sha256": "87b2fc1f50691f57d64235b7e8930a8ecb6df54e3d5dada316c42912e9b9acb1",
+                    }
+                },
+            )
+        )
+        await session.commit()
+
+    resp = await client.get("/api/jobs/protenix-pointer-pub-job")
+    assert resp.status_code == 200
+    rb = resp.json()["provenance"]["execution_readback"] 
+    assert rb["evidence_kind"] == "execution_observation"
+    assert rb["label_basis"] == "worker_receipt"
+    assert rb["backends"] == ["colabfold_cuda"] 
+    assert rb["implementation_revision"] == expected_rev
+    assert rb["build_receipt"]["status"] == "verified"
+
+
+@pytest.mark.asyncio
+async def test_multistage_complex_readback_matches_known_inference_stage_from_design_provenance(
+    db_env,
+) -> None:
+    """Multi-stage complex jobs (e.g. PrepProtenixComplex + ProtenixFromComplex) without persisted
+    stage_decisions must still map ProtenixFromComplex to model_key=protenix so Design.provenance matches."""
+    session_factory, client, _ = db_env
+    async with session_factory() as session:
+        session.add(
+            Job(
+                id="protenix-complex-legacy-job",
+                name="Complex Legacy CF",
+                model_id="protenix",
+                mode="complex",
+                status="completed",
+                queue_status="completed",
+                params={"complex_components": []},
+                provenance={
+                    "execution_plan_approval": {
+                        "plan": {
+                            "metadata": {
+                                "static_components": [
+                                    {"component_key": "PrepProtenixComplex"},
+                                    {"component_key": "ProtenixFromComplex"},
+                                ]
+                            }
+                        }
+                    },
+                    "protenix_primary_publication": [
+                        {
+                            "producer_manifest": {"path": "/tmp/c.json", "sha256": "c" * 64},
+                            "publication": {"path": "/tmp/p.json", "sha256": "d" * 64},
+                        }
+                    ],
+                },
+                created_at=datetime(2026, 12, 11, 8, 16, 26),
+            )
+        )
+        session.add(
+            Design(
+                id="protenix-complex-legacy-design-1",
+                job_id="protenix-complex-legacy-job",
+                name="complex_sample_0",
+                pdb_path="bms_results/complex_sample_0.cif",
+                producer_model_id="protenix",
+                provenance={
+                    "native_producer": {
+                        "producer_dialect": "colabfold_cuda_af3_v1",
+                        "producer_method": "protenix",
+                    }
+                },
+            )
+        )
+        await session.commit()
+
+    resp = await client.get("/api/jobs/protenix-complex-legacy-job")
+    assert resp.status_code == 200
+    rb = resp.json()["provenance"]["execution_readback"]
+    by_stage = {s["stage_id"]: s for s in rb["stages"]}
+    assert by_stage["ProtenixFromComplex"]["model_key"] == "protenix"
+    assert by_stage["ProtenixFromComplex"]["backend"] == "colabfold_cuda"
+    assert by_stage["ProtenixFromComplex"]["build_receipt_status"] == "unknown"
+    assert "colabfold_cuda" in rb["backends"]

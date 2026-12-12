@@ -412,6 +412,12 @@ def _run_container_api_web_action(action_name: str) -> dict[str, object]:
     }
 
 
+def _canonical_lane_output_dir(raw_output_dir: str, identity: AdapterIdentity) -> Path:
+    from services.storage_paths import resolve_storage_path
+
+    return resolve_storage_path(raw_output_dir, data_dir=identity.state_dir).resolve()
+
+
 def _launch_request_fingerprint(payload: WorkflowAdapterLaunchRequest, lane: str) -> str:
     return request_fingerprint(
         {
@@ -992,11 +998,20 @@ async def workflow_adapter_launch(
                     detail=f"Launch mode {payload.mode!r} does not match authoritative job mode {job_mode!r}",
                 )
             authoritative_output = getattr(job, "output_dir", None)
-            if authoritative_output and str(authoritative_output) != str(payload.output_dir):
-                raise HTTPException(
-                    status_code=409,
-                    detail="Launch output_dir does not match the authoritative lane-local Job.output_dir",
-                )
+            if authoritative_output:
+                try:
+                    expected_output = _canonical_lane_output_dir(str(authoritative_output), identity)
+                    requested_output = _canonical_lane_output_dir(str(payload.output_dir), identity)
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Launch output_dir does not match the authoritative lane-local Job.output_dir",
+                    ) from exc
+                if expected_output != requested_output:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Launch output_dir does not match the authoritative lane-local Job.output_dir",
+                    )
 
             status = str(getattr(job, "status", "queued") or "queued").lower()
             if status in TERMINAL_JOB_STATUSES:

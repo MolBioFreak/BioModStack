@@ -1537,3 +1537,98 @@ def test_workflow_adapter_running_jobs_endpoint_reports_nextflow_registry(
 
     assert response.status_code == 200
     assert response.json() == {"running_jobs": {"job-1": 111, "job-2": 0}}
+
+
+def test_workflow_adapter_accepts_resolved_output_dir_matching_portable_job_output_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    production_adapter_identity: None,
+) -> None:
+    import workflow_adapter_app
+    from routers import workflow_adapter as workflow_adapter_router
+
+    state_dir = tmp_path / "production"
+    resolved_output = state_dir / "bms_results" / "job-portable-123"
+    unit = execution_ownership.deterministic_unit_name("production", "job-portable-123", 1)
+    job = SimpleNamespace(
+        id="job-portable-123",
+        model_id="esmfold2",
+        mode="predict",
+        params={},
+        pinned_gpu=0,
+        assigned_gpu=None,
+        output_dir="bms_results/job-portable-123",
+        status="queued",
+        queue_status="queued",
+        started_at=None,
+        nextflow_run_id=None,
+        completed_at=None,
+        error_message=None,
+    )
+    session = _FakeAsyncSession(job)
+    monkeypatch.setattr(database, "async_session", lambda: session)
+    monkeypatch.setattr(workflow_adapter_router, "create_systemd_workflow_unit", lambda _cmd: unit)
+    monkeypatch.setattr(
+        workflow_adapter_router,
+        "wait_for_unit_invocation",
+        lambda *_args: execution_ownership.UnitProperties(
+            "active", "running", "", "42", "0", "success",
+            execution_ownership.workflow_slice_for_lane("production"),
+            "invocation-portable-1",
+        ),
+    )
+
+    client = TestClient(workflow_adapter_app.app)
+    response = client.post(
+        "/api/workflow-adapter/launch",
+        json={
+            "job_id": "job-portable-123",
+            "model_id": "esmfold2",
+            "mode": "predict",
+            "params": {"gpu_id": 0},
+            "output_dir": str(resolved_output),
+        },
+    )
+    assert response.status_code == 202, response.text
+
+
+def test_workflow_adapter_rejects_mismatched_or_escaping_output_dir_with_409(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    production_adapter_identity: None,
+) -> None:
+    import workflow_adapter_app
+
+    state_dir = tmp_path / "production"
+    job = SimpleNamespace(
+        id="job-portable-409",
+        model_id="esmfold2",
+        mode="predict",
+        params={},
+        pinned_gpu=0,
+        assigned_gpu=None,
+        output_dir="bms_results/job-portable-409",
+        status="queued",
+        queue_status="queued",
+        started_at=None,
+        nextflow_run_id=None,
+        completed_at=None,
+        error_message=None,
+    )
+    session = _FakeAsyncSession(job)
+    monkeypatch.setattr(database, "async_session", lambda: session)
+
+    client = TestClient(workflow_adapter_app.app)
+    for bad_dir in (str(state_dir / "bms_results" / "other-job"), "../escape"):
+        resp = client.post(
+            "/api/workflow-adapter/launch",
+            json={
+                "job_id": "job-portable-409",
+                "model_id": "esmfold2",
+                "mode": "predict",
+                "params": {"gpu_id": 0},
+                "output_dir": bad_dir,
+            },
+        )
+        assert resp.status_code == 409, (bad_dir, resp.text)
+        assert "authoritative lane-local Job.output_dir" in resp.text

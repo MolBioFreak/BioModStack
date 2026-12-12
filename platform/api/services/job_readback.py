@@ -1010,34 +1010,97 @@ def _boltz2_accounting_deviations(accounting: Mapping[str, Any]) -> tuple[List[D
     return deviations, summary, is_incomplete
 
 
+_KNOWN_STAGE_MODEL_KEYS: Dict[str, str] = {
+    "protenixpredict": "protenix",
+    "protenixfromcomplex": "protenix",
+    "batchprotenixvalidation": "protenix",
+    "openddepredict": "opendde",
+    "openddefromcomplex": "opendde",
+    "openddedesignbackbone": "opendde",
+    "batchopenddevalidation": "opendde",
+    "boltzfromcomplex": "boltz2",
+    "boltzfromsequencetask": "boltz2",
+    "boltzfromsequencewithmsatask": "boltz2",
+    "runboltz": "boltz2",
+    "batchboltzvalidation": "boltz2",
+    "esmfold2predict": "esmfold2",
+    "esmfold2msapredict": "esmfold2",
+    "esmfold2frompdb": "esmfold2",
+    "binderblindposeesmfold2": "esmfold2",
+    "batchesmfold2validation": "esmfold2",
+    "canonicalbioemu2ensemble": "bioemu2",
+    "runrfd4proteina": "rfd4_proteina",
+}
+
+
+def _infer_known_stage_model_key(stage_id: str) -> Optional[str]:
+    raw = _clean_str(stage_id)
+    if not raw:
+        return None
+    base = raw.split(":", 1)[0].strip().lower()
+    return _KNOWN_STAGE_MODEL_KEYS.get(base)
+
+
+def _mapping_has_build_receipt(entry: Any) -> bool:
+    if not isinstance(entry, Mapping):
+        return False
+    if isinstance(entry.get("build_provenance"), Mapping):
+        return True
+    if _clean_str(entry.get("implementation_revision")) is not None:
+        return True
+    if (
+        _clean_str(entry.get("producer_runtime_commit") or entry.get("upstream_commit")) is not None
+        and _clean_str(entry.get("producer_cpp_commit") or entry.get("cpp_submodule_commit")) is not None
+        and _clean_str(entry.get("producer_patch_set_sha256") or entry.get("bms_patch_set_sha256")) is not None
+    ):
+        return True
+    return False
+
+
 def _provenance_has_build_receipt(provenance: Any) -> bool:
     if not isinstance(provenance, Mapping):
         return False
-    if any(
-        k in provenance
-        for k in (
-            "build_provenance",
-            "implementation_revision",
-            "stage_execution_receipts",
-            "stage_receipts",
-            "execution_receipt",
-            "runtime_attestation",
-            "protenix_primary_publication",
-            "opendde_primary_publication",
-            "opendde_v2_provenance",
-            "rfd4_stage_roles",
-        )
-    ):
+    if _mapping_has_build_receipt(provenance):
         return True
+    for key in (
+        "execution_receipt",
+        "runtime_attestation",
+        "cm_runtime",
+        "bioemu2_runtime",
+        "native_producer",
+        "opendde_v2_provenance",
+    ):
+        if _mapping_has_build_receipt(provenance.get(key)):
+            return True
+    for key in ("stage_execution_receipts", "execution_receipts", "stage_receipts"):
+        raw = provenance.get(key)
+        if isinstance(raw, Mapping) and any(_mapping_has_build_receipt(v) for v in raw.values()):
+            return True
+        if isinstance(raw, list) and any(_mapping_has_build_receipt(v) for v in raw):
+            return True
+    for key in ("protenix_primary_publication", "opendde_primary_publication"):
+        inv = provenance.get(key)
+        if isinstance(inv, list):
+            for entry in inv:
+                if isinstance(entry, Mapping) and (
+                    _mapping_has_build_receipt(entry)
+                    or _mapping_has_build_receipt(entry.get("publication"))
+                ):
+                    return True
     pub = provenance.get("core_protein_candidate_publication")
     if isinstance(pub, Mapping):
-        if any(k in pub for k in ("implementation_revision", "build_provenance", "runtime_backend")):
-            return True
-        manifest = pub.get("manifest")
-        if isinstance(manifest, Mapping) and any(
-            k in manifest for k in ("implementation_revision", "build_provenance", "runtime_backend")
+        if (
+            _mapping_has_build_receipt(pub)
+            or _mapping_has_build_receipt(pub.get("manifest"))
+            or _mapping_has_build_receipt(pub.get("producer_publication"))
         ):
             return True
+    rfd4_roles = provenance.get("rfd4_stage_roles")
+    if isinstance(rfd4_roles, Mapping):
+        for role_key in ("generator", "evaluation", "refold"):
+            role_entry = rfd4_roles.get(role_key)
+            if isinstance(role_entry, Mapping) and role_entry.get("requested") and _mapping_has_build_receipt(role_entry):
+                return True
     return False
 
 
@@ -1144,8 +1207,10 @@ def build_execution_readback(
         dec = planned_decisions.get(sid) or {}
         prog = progress_by_id.get(sid) or {}
         term = _as_mapping(terminals.get(sid))
-        stage_model_key = _clean_str(dec.get("model_key")) or (
-            model_id if sid == model_id or len(ordered_stage_ids) == 1 else None
+        stage_model_key = (
+            _clean_str(dec.get("model_key"))
+            or _infer_known_stage_model_key(sid)
+            or (model_id if sid == model_id or len(ordered_stage_ids) == 1 else None)
         )
         planned_backend = _normalize_backend_token(dec.get("backend"))
         matching_records = [

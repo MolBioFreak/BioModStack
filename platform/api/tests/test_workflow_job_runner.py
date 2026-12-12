@@ -977,3 +977,29 @@ def test_runner_skips_viewer_minimum_autorun_on_failed_job(
 
     assert asyncio.run(runner.run_workflow_job('job-1', 'development')) == 1
     assert calls == []
+
+
+def test_runner_resolves_portable_relative_job_output_dir_against_lane_state_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    transient_identity,
+    tmp_path: Path,
+) -> None:
+    job = _job()
+    job.output_dir = "bms_results/job-1"
+    monkeypatch.setattr(database, "async_session", lambda: _Session(job))
+    properties = ownership.UnitProperties(
+        "active", "running", "", "42", "0", "success",
+        ownership.workflow_slice_for_lane("development"),
+        "invocation-1",
+    )
+    monkeypatch.setattr(runner, "show_unit_properties", lambda *_args: properties)
+    launch_calls = []
+
+    async def fake_launch(**kwargs):
+        launch_calls.append(kwargs)
+        job.status = "completed"
+        job.queue_status = "completed"
+
+    monkeypatch.setattr(nextflow, "launch_nextflow_job", fake_launch)
+    assert asyncio.run(runner.run_workflow_job("job-1", "development")) == 0
+    assert launch_calls[0]["output_dir"] == str((tmp_path / "state" / "bms_results" / "job-1").resolve())
