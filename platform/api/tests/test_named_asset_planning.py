@@ -265,3 +265,97 @@ def test_independent_adoption_preserves_physical_membership_and_named_scopes(
         else:
             assert selected is None
         assert cache.independent_plan(ProvisionSelection.model_validate(selection))[0].sha256 == scientific_row['sha256']
+
+def test_c105_named_index_drives_generic_warming_and_stage_decisions_without_rglob_or_body_hashing(
+    tmp_path, monkeypatch
+):
+    """C1.05: Controller-minimal host resolves compact CF assets purely via NAMED_INDEX_SCHEMA (no rglob, no body hash)."""
+    from model_registry import RuntimeDependencyRef
+
+    containers, weights = tmp_path / 'containers', tmp_path / 'weights'
+    containers.mkdir()
+    weights.mkdir()
+    # Inert container leaf only (no weight files exist anywhere on controller disk!)
+    cf_sif = containers / 'colabfold_cuda.sif'
+    cf_sif.write_bytes(b'inert-cf-sif')
+    cf_sif.chmod(0o555)
+    for owner in (paths, bundle):
+        monkeypatch.setattr(owner, 'get_container_dir', lambda: containers)
+        monkeypatch.setattr(owner, 'get_weights_root', lambda: weights)
+    monkeypatch.setattr(paths, 'get_data_root', lambda: tmp_path)
+    monkeypatch.delenv('BMS_COLABFOLD_CUDA_DISABLE', raising=False)
+    monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(tmp_path / 'images'))
+    monkeypatch.setenv('BMS_HF_WEIGHT_ARCHIVE', 'a' * 64 + ':9999')
+
+    index = dict(
+        schema=hf_assets.NAMED_INDEX_SCHEMA,
+        archive=dict(sha256='a' * 64, size_bytes=9999),
+        digest_sizes={},
+        dependencies=[
+            'containers/colabfold_cuda.sif',
+            'weights/colabfold_cuda/af3am-esmc',
+            'weights/colabfold_cuda/af3am-esmfold2_1_fast',
+            'weights/colabfold_cuda/af3am-esmfold2_1',
+            'weights/protenix/common/components.cif',
+        ],
+        artifacts=[
+            dict(name='containers/colabfold_cuda.sif', sha256='1' * 64, size_bytes=500, mode=0o555, source=str(cf_sif)),
+            dict(name='weights/colabfold_cuda/af3am-esmc/esmc.bin.zst', sha256='2' * 64, size_bytes=600, mode=0o444),
+            dict(name='weights/colabfold_cuda/af3am-esmfold2_1_fast/esmfold2_1_fast.int8.bin.zst', sha256='3' * 64, size_bytes=700, mode=0o444),
+            dict(name='weights/colabfold_cuda/af3am-esmfold2_1/esmfold2_1.int8.bin.zst', sha256='4' * 64, size_bytes=800, mode=0o444),
+            dict(name='weights/protenix/common/components.cif', sha256='5' * 64, size_bytes=100, mode=0o444),
+        ],
+    )
+    idx_path = hf_assets.publication_index_path()
+    idx_path.parent.mkdir(parents=True, mode=0o700)
+    idx_path.write_text(json.dumps(index))
+    idx_path.chmod(0o444)
+
+    # Strictly forbid body hashing, disk inventory, and recursive rglob
+    monkeypatch.setattr(bundle, '_sha256_file', fail)
+    monkeypatch.setattr(bundle, '_records_for_source', fail)
+    monkeypatch.setattr(cache, '_records_for_source', fail)
+    monkeypatch.setattr(images, 'verify_image', fail)
+    monkeypatch.setattr(Path, 'rglob', fail)
+
+    # 1. Generic warming on controller-minimal host resolves via NAMED_INDEX_SCHEMA with zero local weights
+    warm_entries = cache.independent_plan(ProvisionSelection(kind='model', model_id='esmfold2'))
+    warm_dests = {e.remote_destination for e in warm_entries}
+    assert warm_dests == {
+        'containers/colabfold_cuda.sif',
+        'weights/colabfold_cuda/af3am-esmc/esmc.bin.zst',
+        'weights/colabfold_cuda/af3am-esmfold2_1_fast/esmfold2_1_fast.int8.bin.zst',
+        'weights/colabfold_cuda/af3am-esmfold2_1/esmfold2_1.int8.bin.zst',
+        'weights/protenix/common/components.cif',
+    }
+
+    # 2. Finalized R1.04 Fast stage decision plans ONLY Fast + ESMC + common components (excludes Full!)
+    fast_refs = cache.resolve_stage_decision_asset_refs(
+        {
+            'esmfold2': {
+                'stage_id': 'esmfold2',
+                'model_key': 'esmfold2',
+                'backend': 'colabfold_cuda',
+                'image_role': 'colabfold_cuda.sif',
+                'weight_keys': ('esmc', 'esmfold2_1_fast'),
+                'common_asset_roles': ('protenix/common/components.cif',),
+                'postprocessor_roles': (),
+            }
+        },
+        base_refs=(
+            RuntimeDependencyRef(kind='image', relative_path='esmfold2.sif'),
+            RuntimeDependencyRef(kind='weights', relative_path='esmfold2'),
+        ),
+    )
+    fast_entries = cache.independent_plan(
+        ProvisionSelection(kind='model', model_id='esmfold2'),
+        dependencies=fast_refs,
+    )
+    fast_dests = {e.remote_destination for e in fast_entries}
+    assert fast_dests == {
+        'containers/colabfold_cuda.sif',
+        'weights/colabfold_cuda/af3am-esmc/esmc.bin.zst',
+        'weights/colabfold_cuda/af3am-esmfold2_1_fast/esmfold2_1_fast.int8.bin.zst',
+        'weights/protenix/common/components.cif',
+    }
+    assert 'weights/colabfold_cuda/af3am-esmfold2_1/esmfold2_1.int8.bin.zst' not in fast_dests

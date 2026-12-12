@@ -764,48 +764,224 @@ _CF_CUDA_LAYOUT_GROUPS: dict[str, tuple[str, ...]] = {
     'rfd4_proteina_cf_cuda': ('colabfold_cuda/model-rfd4p-int8',),
     'bioemu2_cf_cuda': ('colabfold_cuda/af3am-bioemu2',),
 }
+# Reference legacy weight drop rules + default reference weight roots per scoped model key:
+# (legacy_image, exact_drop, prefix_drop_with_keeps, default_reference_weights)
+_SCOPED_REFERENCE_WEIGHT_RULES: dict[
+    str, tuple[str, tuple[str, ...], tuple[tuple[str, frozenset[str]], ...], tuple[str, ...]]
+] = {
+    'protenix': ('protenix.sif', ('protenix',), (('protenix/', frozenset({'protenix/common/components.cif'})),), ('protenix',)),
+    'opendde': ('opendde.sif', ('opendde',), (('opendde/', frozenset({'opendde/common/components.cif'})),), ('opendde',)),
+    'boltz2': ('boltz2.sif', ('boltz',), (('boltz/', frozenset()),), ('boltz',)),
+    'esmfold2': ('esmfold2.sif', ('esmfold2',), (('esmfold2/', frozenset()),), ('esmfold2',)),
+    'rfd4_proteina': ('rfd4_proteina.sif', ('rfd4-proteina',), (('rfd4-proteina/', frozenset()),), ('rfd4-proteina',)),
+    'bioemu2': ('bioemu2.sif', ('bioemu2',), (('bioemu2/', frozenset()),), ('bioemu2',)),
+}
 
 
-def _cf_cuda_preload_roots():
+def _ref_matches_model_reference_weights(rel_path: str, model_key: str) -> bool:
+    rule = _SCOPED_REFERENCE_WEIGHT_RULES.get(model_key)
+    if rule is None:
+        return False
+    _, exact_drop, prefix_drop, _ = rule
+    if rel_path in exact_drop:
+        return True
+    for prefix, keep_set in prefix_drop:
+        if rel_path.startswith(prefix) and rel_path not in keep_set:
+            return True
+    return False
+
+
+def resolve_stage_decision_asset_refs(stage_decisions, *, base_refs=()):
+    """Derive exact compact/reference RuntimeDependencyRefs from finalized R1.04 stage_decisions.
+
+    Pure metadata projection (R1.05): never inspects controller filesystem markers or
+    recursively walks asset bodies. Resolves every stage independently (including common
+    assets and independently required postprocessors), preserves mixed native/reference
+    stages and non-scoped base_refs, and deduplicates by asset identity (kind, relative_path)
+    only after per-stage resolution.
+    """
+    from collections.abc import Mapping
+    from model_registry import RuntimeDependencyRef
+    from services.colabfold_cuda_policy import (
+        COLABFOLD_CUDA_SIF_NAME,
+        MODEL_REFERENCE_IMAGES,
+        WEIGHT_BUNDLE_RELPATHS,
+    )
+
+    base_list = list(base_refs or ())
+    if not isinstance(stage_decisions, Mapping) or not stage_decisions:
+        return tuple({(r.kind, r.relative_path): r for r in base_list}.values())
+
+    per_stage_refs: list[RuntimeDependencyRef] = []
+    models_with_cf: set[str] = set()
+    models_with_pytorch: set[str] = set()
+    has_fold_cp = any(r.kind == 'image' and r.relative_path == 'fold-cp.sif' for r in base_list)
+
+    for stage_id, dec in stage_decisions.items():
+        if not isinstance(dec, Mapping):
+            continue
+        model_key = str(dec.get('model_key') or '').strip().lower()
+        backend = str(dec.get('backend') or 'pytorch').strip().lower()
+        image_role = str(dec.get('image_role') or '').strip()
+        if image_role == 'fold-cp.sif':
+            has_fold_cp = True
+
+        stage_resolved: list[RuntimeDependencyRef] = []
+        if backend == 'colabfold_cuda':
+            if model_key:
+                models_with_cf.add(model_key)
+            stage_resolved.append(
+                RuntimeDependencyRef(kind='image', relative_path=image_role or COLABFOLD_CUDA_SIF_NAME)
+            )
+            for wk in dec.get('weight_keys') or ():
+                rel = WEIGHT_BUNDLE_RELPATHS.get(str(wk))
+                if not rel:
+                    raise ValueError(f'Unknown colabfold_cuda weight key in stage {stage_id}: {wk!r}')
+                stage_resolved.append(RuntimeDependencyRef(kind='weights', relative_path=rel))
+            for common_rel in dec.get('common_asset_roles') or ():
+                c_rel = str(common_rel).strip()
+                if c_rel:
+                    stage_resolved.append(RuntimeDependencyRef(kind='weights', relative_path=c_rel))
+        else:
+            if model_key:
+                models_with_pytorch.add(model_key)
+            ref_img = image_role or MODEL_REFERENCE_IMAGES.get(model_key, '')
+            if ref_img:
+                stage_resolved.append(RuntimeDependencyRef(kind='image', relative_path=ref_img))
+            # Preserve any base reference weights for this model; if caller supplied no base_refs
+            # covering this model, emit its canonical reference weight root.
+            base_model_weights = [
+                r for r in base_list
+                if r.kind == 'weights' and _ref_matches_model_reference_weights(r.relative_path, model_key)
+            ]
+            if base_model_weights:
+                stage_resolved.extend(base_model_weights)
+            else:
+                rule = _SCOPED_REFERENCE_WEIGHT_RULES.get(model_key)
+                if rule is not None:
+                    for w_rel in rule[3]:
+                        stage_resolved.append(RuntimeDependencyRef(kind='weights', relative_path=w_rel))
+
+        for pp in dec.get('postprocessor_roles') or ():
+            pp_rel = str(pp).strip()
+            if pp_rel:
+                stage_resolved.append(RuntimeDependencyRef(kind='image', relative_path=pp_rel))
+
+        per_stage_refs.extend(stage_resolved)
+
+    # Only drop legacy reference image/weights from base_refs when EVERY stage for that model
+    # selected colabfold_cuda (preserving mixed native/reference stages and fold-cp.sif weights).
+    models_all_cf = models_with_cf - models_with_pytorch
+    drop_images = {
+        _SCOPED_REFERENCE_WEIGHT_RULES[m][0]
+        for m in models_all_cf
+        if m in _SCOPED_REFERENCE_WEIGHT_RULES
+    }
+
+    def _keep_base(ref) -> bool:
+        if ref.kind == 'image' and ref.relative_path in drop_images:
+            return False
+        if ref.kind == 'weights':
+            for m in models_all_cf:
+                if m == 'boltz2' and has_fold_cp:
+                    continue
+                if _ref_matches_model_reference_weights(ref.relative_path, m):
+                    return False
+        return True
+
+    combined = [r for r in base_list if _keep_base(r)] + per_stage_refs
+    # Deduplicate by existing asset identity ONLY after all stages have been resolved.
+    return tuple({(r.kind, r.relative_path): r for r in combined}.values())
+
+
+def _cf_generic_asset_available(
+    kind: str,
+    relative_path: str,
+    *,
+    publication,
+    container_root: Path | None,
+    weights_root: Path | None,
+) -> bool:
+    """Check generic-warming asset availability without recursive disk walks (no rglob).
+
+    Prefers NAMED_INDEX_SCHEMA publication metadata (zero local disk I/O), falling back
+    only to shallow O(1) presence checks on managed local roots.
+    """
+    prefix = ('containers/' if kind == 'image' else 'weights/') + relative_path
+    if publication:
+        if hf_assets.published_asset_rows(prefix, index=publication) is not None:
+            return True
+    if kind == 'image':
+        if container_root is None:
+            return False
+        try:
+            sif_path, _ = image_reference(relative_path, container_root)
+        except Exception:
+            return False
+        return sif_path.is_file()
+    if weights_root is None:
+        return False
+    target = weights_root / relative_path
+    if target.is_file():
+        return True
+    if not target.is_dir():
+        return False
+    from services.colabfold_cuda_policy import WEIGHT_BUNDLE_RELPATHS, WEIGHT_MARKERS
+    cf_root = weights_root / 'colabfold_cuda'
+    for wk, rel in WEIGHT_BUNDLE_RELPATHS.items():
+        if rel == relative_path:
+            markers = WEIGHT_MARKERS.get(wk, ())
+            if any((cf_root / m).is_file() for m in markers):
+                return True
+            break
+    # Shallow non-recursive entry check (never rglob('*')).
+    try:
+        with os.scandir(target) as it:
+            return any(True for _ in it)
+    except OSError:
+        return False
+
+
+def _apply_generic_warming_colabfold_cuda_refs(selection, refs, *, publication=None):
+    """Generic target warming (model/image/workflow_pack only; separate from job decisions).
+
+    Uses NAMED_INDEX_SCHEMA publication metadata first (supporting controller-minimal
+    hosts) and shallow non-recursive local checks otherwise; never touches job decisions.
+    """
     if os.environ.get('BMS_COLABFOLD_CUDA_DISABLE', '').strip().lower() in {'1', 'true', 'yes', 'on'}:
-        return None
+        return tuple(refs)
+    from model_registry import RuntimeDependencyRef
     from paths import get_container_dir, get_weights_root
+
+    pub = hf_assets.publication_index() or {} if publication is None else publication
     try:
         container_root = get_container_dir().resolve()
-        weights_root = get_weights_root().resolve()
-        sif_path, _ = image_reference(_CF_CUDA_PRELOAD_IMAGE, container_root)
     except Exception:
-        return None
-    if not sif_path.is_file():
-        return None
-    return container_root, weights_root
+        container_root = None
+    try:
+        weights_root = get_weights_root().resolve()
+    except Exception:
+        weights_root = None
 
-
-def _cf_paths_ready(weights_root: Path, rel_paths) -> bool:
-    for rel in rel_paths:
-        target = weights_root / rel
-        if not target.exists():
-            return False
-        if target.is_dir():
-            # Require at least one real weight file under the bundle directory.
-            if not any(child.is_file() for child in target.rglob('*')):
-                return False
-    return True
-
-
-def _apply_colabfold_cuda_preload_overrides(selection, refs):
-    """Route remote preload/HF preparation to colabfold_cuda.sif + compact bundles when installed."""
-    roots = _cf_cuda_preload_roots()
-    if roots is None:
-        return refs
-    _, weights_root = roots
-    from model_registry import RuntimeDependencyRef
+    if not _cf_generic_asset_available(
+        'image', _CF_CUDA_PRELOAD_IMAGE,
+        publication=pub, container_root=container_root, weights_root=weights_root,
+    ):
+        return tuple(refs)
 
     ref_list = list(refs)
     if selection.kind == 'image':
         if getattr(selection, 'model_id', None) in _CF_CUDA_IMAGE_MODELS:
             return (RuntimeDependencyRef(kind='image', relative_path=_CF_CUDA_PRELOAD_IMAGE),)
         return tuple(ref_list)
+
+    def _weights_available(rel_paths) -> bool:
+        return all(
+            _cf_generic_asset_available(
+                'weights', rel, publication=pub, container_root=container_root, weights_root=weights_root,
+            )
+            for rel in rel_paths
+        )
 
     present_images = {r.relative_path for r in ref_list if r.kind == 'image'}
     has_fold_cp = 'fold-cp.sif' in present_images
@@ -823,8 +999,8 @@ def _apply_colabfold_cuda_preload_overrides(selection, refs):
         for w in cf_weights:
             add_refs.append(RuntimeDependencyRef(kind='weights', relative_path=w))
 
-    if 'protenix.sif' in present_images and _cf_paths_ready(
-        weights_root, ('colabfold_cuda/af3am-protenix2', 'protenix/common/components.cif')
+    if 'protenix.sif' in present_images and _weights_available(
+        ('colabfold_cuda/af3am-protenix2', 'protenix/common/components.cif')
     ):
         _enable(
             'protenix.sif',
@@ -833,8 +1009,8 @@ def _apply_colabfold_cuda_preload_overrides(selection, refs):
             prefix_drop=(('protenix/', {'protenix/common/components.cif'}),),
         )
 
-    if 'opendde.sif' in present_images and _cf_paths_ready(
-        weights_root, ('colabfold_cuda/af3am-opendde_v2', 'opendde/common/components.cif')
+    if 'opendde.sif' in present_images and _weights_available(
+        ('colabfold_cuda/af3am-opendde_v2', 'opendde/common/components.cif')
     ):
         _enable(
             'opendde.sif',
@@ -843,8 +1019,8 @@ def _apply_colabfold_cuda_preload_overrides(selection, refs):
             prefix_drop=(('opendde/', {'opendde/common/components.cif'}),),
         )
 
-    if 'boltz2.sif' in present_images and _cf_paths_ready(
-        weights_root, ('colabfold_cuda/af3am-boltz2', 'protenix/common/components.cif')
+    if 'boltz2.sif' in present_images and _weights_available(
+        ('colabfold_cuda/af3am-boltz2', 'protenix/common/components.cif')
     ):
         _enable(
             'boltz2.sif',
@@ -853,12 +1029,12 @@ def _apply_colabfold_cuda_preload_overrides(selection, refs):
             prefix_drop=() if has_fold_cp else (('boltz/', set()),),
         )
 
-    if 'esmfold2.sif' in present_images and _cf_paths_ready(
-        weights_root, ('colabfold_cuda/af3am-esmc', 'protenix/common/components.cif')
+    if 'esmfold2.sif' in present_images and _weights_available(
+        ('colabfold_cuda/af3am-esmc', 'protenix/common/components.cif')
     ):
         ef2_bundles = [
             rel for rel in ('colabfold_cuda/af3am-esmfold2_1_fast', 'colabfold_cuda/af3am-esmfold2_1')
-            if _cf_paths_ready(weights_root, (rel,))
+            if _weights_available((rel,))
         ]
         if ef2_bundles:
             _enable(
@@ -868,8 +1044,8 @@ def _apply_colabfold_cuda_preload_overrides(selection, refs):
                 prefix_drop=(('esmfold2/', set()),),
             )
 
-    if 'rfd4_proteina.sif' in present_images and _cf_paths_ready(
-        weights_root, ('colabfold_cuda/model-rfd4p-int8',)
+    if 'rfd4_proteina.sif' in present_images and _weights_available(
+        ('colabfold_cuda/model-rfd4p-int8',)
     ):
         _enable(
             'rfd4_proteina.sif',
@@ -878,8 +1054,8 @@ def _apply_colabfold_cuda_preload_overrides(selection, refs):
             prefix_drop=(('rfd4-proteina/', set()),),
         )
 
-    if 'bioemu2.sif' in present_images and _cf_paths_ready(
-        weights_root, ('colabfold_cuda/af3am-bioemu2',)
+    if 'bioemu2.sif' in present_images and _weights_available(
+        ('colabfold_cuda/af3am-bioemu2',)
     ):
         _enable(
             'bioemu2.sif',
@@ -906,6 +1082,22 @@ def _apply_colabfold_cuda_preload_overrides(selection, refs):
     return tuple({(r.kind, r.relative_path): r for r in merged}.values())
 
 
+def _apply_colabfold_cuda_preload_overrides(selection, refs, *, stage_decisions=None, publication=None):
+    """Resolve compact colabfold_cuda asset refs without job-specific controller-marker overrides.
+
+    - Finalized R1.04 stage_decisions: resolves per-stage compact/reference refs directly
+      (zero controller filesystem inspection; controller caches supply bytes only).
+    - Workflow/job selections without stage_decisions: returns refs untouched (never lets
+      controller markers substitute a job's backend).
+    - Generic warming (model/image/workflow_pack): delegated to its separate warming path.
+    """
+    if stage_decisions is not None:
+        return resolve_stage_decision_asset_refs(stage_decisions, base_refs=refs)
+    if getattr(selection, 'kind', None) == 'workflow':
+        return tuple(refs)
+    return _apply_generic_warming_colabfold_cuda_refs(selection, refs, publication=publication)
+
+
 def _independent_dependencies(selection):
     from model_registry import (model_runtime_dependencies, model_image_dependencies,
                                 workflow_pack_dependencies)
@@ -914,7 +1106,8 @@ def _independent_dependencies(selection):
     else:
         refs = (model_image_dependencies(selection.model_id) if selection.kind == 'image'
                 else model_runtime_dependencies(selection.model_id))
-    return _apply_colabfold_cuda_preload_overrides(selection, refs)
+    publication = hf_assets.publication_index() or {}
+    return _apply_colabfold_cuda_preload_overrides(selection, refs, publication=publication)
 
 
 def workflow_pack_weight_layouts(selection, entries):

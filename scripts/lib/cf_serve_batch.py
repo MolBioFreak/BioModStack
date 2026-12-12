@@ -96,11 +96,21 @@ class ServeJobTimeoutError(ServeBatchError):
         job_id: str,
         timeout: float,
         server_output: str = "",
+        request_id: str | None = None,
+        attempt_id: str | None = None,
+        job_token: str | None = None,
+        pool_key: str | None = None,
+        reconcilable: bool = False,
     ) -> None:
         super().__init__(message)
         self.job_id = job_id
         self.timeout = timeout
         self.server_output = server_output
+        self.request_id = request_id
+        self.attempt_id = attempt_id
+        self.job_token = job_token
+        self.pool_key = pool_key
+        self.reconcilable = bool(reconcilable)
 
 
 class ServeJobFailedError(ServeBatchError):
@@ -184,6 +194,15 @@ def _import_resident_pool():
         return cf_resident_pool
     except ImportError:
         return None
+
+
+_POOL_MOD = _import_resident_pool()
+CfNativeInvocation = getattr(_POOL_MOD, "CfNativeInvocation", None)
+build_cf_native_invocation = getattr(_POOL_MOD, "build_cf_native_invocation", None)
+STAGE_TIMINGS_SCHEMA = getattr(_POOL_MOD, "STAGE_TIMINGS_SCHEMA", "bms.cf_stage_timings.v1")
+build_stage_timings = getattr(_POOL_MOD, "build_stage_timings", None)
+ResidentAckLostError = getattr(_POOL_MOD, "ResidentAckLostError", None)
+reconcile_resident_attempt = getattr(_POOL_MOD, "reconcile_resident_attempt", None)
 
 
 def resolve_resident_serve_client(
@@ -356,6 +375,11 @@ class ServeBatchServer:
         self._output_lock = threading.Lock()
         self._output_lines: deque[str] = deque(maxlen=_MAX_CAPTURED_LINES)
         self._closed = False
+        self.start_ticks: int | None = None
+        self.startup_ms: float = 0.0
+        self.load_ms: float = 0.0
+        self.dropped_stale_replies: list[dict[str, Any]] = []
+        self.last_submit_timings: dict[str, float] = {}
 
     @property
     def pid(self) -> int | None:
@@ -402,6 +426,7 @@ class ServeBatchServer:
             proc_env.update(self.env)
         proc_env.setdefault("PYTHONNOUSERSITE", "1")
 
+        t_spawn0 = time.monotonic()
         try:
             proc = subprocess.Popen(
                 self.server_cmd,
@@ -422,6 +447,10 @@ class ServeBatchServer:
                 server_output="",
             ) from exc
 
+        t_spawned = time.monotonic()
+        self.startup_ms = round(max(0.0, (t_spawned - t_spawn0) * 1000.0), 3)
+        pool_mod = _import_resident_pool()
+        self.start_ticks = pool_mod.process_start_ticks(proc.pid) if pool_mod is not None else None
         self._proc = proc
         self._reader_thread = threading.Thread(
             target=self._drain_stdout,
@@ -434,6 +463,7 @@ class ServeBatchServer:
         deadline = time.monotonic() + self.startup_timeout
         while True:
             if self._ready_event.is_set():
+                self.load_ms = round(max(0.0, (time.monotonic() - t_spawned) * 1000.0), 3)
                 return self
             rc = proc.poll()
             if rc is not None:
@@ -468,8 +498,10 @@ class ServeBatchServer:
         flags: Sequence[str],
         *,
         timeout: float | None = 3600.0,
+        request_id: str | None = None,
+        attempt_id: str | None = None,
     ) -> tuple[int, str]:
-        """Atomically enqueue one featurised job and wait for `<job_id>.done`."""
+        """Atomically enqueue one featurised job bound to `(request_id, attempt_id)` and wait for `.done`."""
         if not job_id or not _SAFE_JOB_ID_RE.fullmatch(job_id) or job_id in {".", ".."}:
             raise ValueError(f"Unsafe or empty serve job_id: {job_id!r}")
         if self._proc is None:
@@ -487,6 +519,15 @@ class ServeBatchServer:
                 server_output=output,
             )
 
+        eff_req = str(request_id).strip() if request_id is not None and str(request_id).strip() else None
+        eff_att = str(attempt_id).strip() if attempt_id is not None and str(attempt_id).strip() else None
+        if eff_req is not None or eff_att is not None:
+            import hashlib
+            bind_digest = hashlib.sha256(f"{eff_req or ''}\0{eff_att or ''}".encode("utf-8")).hexdigest()[:12]
+            wire_id = f"{job_id}__{bind_digest}"
+        else:
+            wire_id = job_id
+
         feat_str = str(Path(featurised_dir).expanduser().resolve())
         if "\n" in feat_str or "\r" in feat_str:
             raise ValueError(f"featurised_dir path must not contain newlines: {feat_str!r}")
@@ -500,25 +541,80 @@ class ServeBatchServer:
             lines.append(flag_str)
         payload = "\n".join(lines) + "\n"
 
-        job_path = self.serve_dir / f"{job_id}.job"
-        done_path = self.serve_dir / f"{job_id}.done"
-        log_path = self.serve_dir / f"{job_id}.log"
+        job_path = self.serve_dir / f"{wire_id}.job"
+        done_path = self.serve_dir / f"{wire_id}.done"
+        log_path = self.serve_dir / f"{wire_id}.log"
 
-        # Clear any stale artifacts for this ID before atomic drop.
-        done_path.unlink(missing_ok=True)
+        # Drop stale pre-existing reply control files without touching any completed science outputs.
+        if done_path.is_file():
+            self.dropped_stale_replies.append({
+                "reason": "preexisting_done_before_submit",
+                "job_id": job_id,
+                "wire_id": wire_id,
+                "request_id": eff_req,
+                "attempt_id": eff_att,
+            })
+            done_path.unlink(missing_ok=True)
         log_path.unlink(missing_ok=True)
-        _atomic_write_text(job_path, payload)
 
+        t_q0 = time.monotonic()
+        _atomic_write_text(job_path, payload)
+        t_q1 = time.monotonic()
+        try:
+            job_mtime_ns = job_path.stat().st_mtime_ns
+        except OSError:
+            job_mtime_ns = None
+
+        pool_mod = _import_resident_pool()
         start_ts = time.monotonic()
+        exit_code: int | None = None
         while True:
             if done_path.is_file():
-                break
+                if pool_mod is not None:
+                    ok, parsed_rc, stale_reason, _meta = pool_mod.parse_bound_done_reply(
+                        done_path,
+                        expected_request_id=eff_req,
+                        expected_attempt_id=eff_att,
+                        expected_job_token=wire_id,
+                        expected_server_pid=self.pid,
+                        expected_server_start_ticks=self.start_ticks,
+                        min_mtime_ns=job_mtime_ns,
+                        job_path=job_path,
+                    )
+                    if ok and parsed_rc is not None:
+                        exit_code = parsed_rc
+                        break
+                    self.dropped_stale_replies.append({
+                        "reason": stale_reason or "stale_reply",
+                        "job_id": job_id,
+                        "wire_id": wire_id,
+                        "request_id": eff_req,
+                        "attempt_id": eff_att,
+                    })
+                    done_path.unlink(missing_ok=True)
+                else:
+                    exit_code = _parse_done_exit_code(done_path)
+                    break
             rc = self._proc.poll()
             if rc is not None:
                 # Brief grace in case the server wrote .done immediately before exiting.
                 time.sleep(0.05)
                 if done_path.is_file():
-                    break
+                    if pool_mod is not None:
+                        ok, parsed_rc, _stale_reason, _meta = pool_mod.parse_bound_done_reply(
+                            done_path,
+                            expected_request_id=eff_req,
+                            expected_attempt_id=eff_att,
+                            expected_job_token=wire_id,
+                            expected_server_pid=self.pid,
+                            expected_server_start_ticks=self.start_ticks,
+                        )
+                        if ok and parsed_rc is not None:
+                            exit_code = parsed_rc
+                            break
+                    else:
+                        exit_code = _parse_done_exit_code(done_path)
+                        break
                 self._join_reader(timeout=1.0)
                 output = self.captured_output
                 log_tail = ""
@@ -539,14 +635,23 @@ class ServeBatchServer:
                     job_id=job_id,
                     timeout=float(timeout),
                     server_output=output,
+                    request_id=eff_req,
+                    attempt_id=eff_att,
+                    job_token=wire_id,
                 )
             time.sleep(self.poll_interval)
 
-        exit_code = _parse_done_exit_code(done_path)
+        t_done = time.monotonic()
+        assert exit_code is not None
         log_text = ""
         if log_path.is_file():
             log_text = log_path.read_text(encoding="utf-8", errors="replace")
 
+        self.last_submit_timings = {
+            "queue_ms": round(max(0.0, (t_q1 - t_q0) * 1000.0), 3),
+            "transfer_ms": 0.0,
+            "compute_ms": round(max(0.0, (t_done - start_ts) * 1000.0), 3),
+        }
         done_path.unlink(missing_ok=True)
         log_path.unlink(missing_ok=True)
         job_path.unlink(missing_ok=True)
@@ -706,6 +811,15 @@ def _cleanup_prepared_dirs(prepared: PreparedServeJob, *, cleanup_featurised: bo
             pass
 
 
+def _accumulate_submit_timings(server: Any, timing_acc: dict[str, float] | None) -> None:
+    if timing_acc is None:
+        return
+    sub = getattr(server, "last_submit_timings", None)
+    if isinstance(sub, Mapping):
+        for key in ("queue_ms", "transfer_ms", "compute_ms"):
+            timing_acc[key] = timing_acc.get(key, 0.0) + float(sub.get(key) or 0.0)
+
+
 def _run_pipelined_loop(
     server: Any,
     item_list: list[Any],
@@ -719,16 +833,27 @@ def _run_pipelined_loop(
     results: list[Any],
     start_index: int = 0,
     seq_counter: int = 0,
+    request_id: str | None = None,
+    attempt_id: str | None = None,
+    timing_acc: dict[str, float] | None = None,
 ) -> int:
     slice_items = item_list[start_index:]
     if not slice_items:
         return seq_counter
 
+    def _timed_featurise(item: Any) -> tuple[Any, float]:
+        t0 = time.monotonic()
+        out = featurise_fn(item)
+        return out, max(0.0, (time.monotonic() - t0) * 1000.0)
+
     if prefetch_depth == 0:
         for offset, item in enumerate(slice_items):
             idx = start_index + offset
             try:
-                prepared = _coerce_prepared_job(featurise_fn(item))
+                raw_prepared, feat_ms = _timed_featurise(item)
+                if timing_acc is not None:
+                    timing_acc["featurise_ms"] = timing_acc.get("featurise_ms", 0.0) + feat_ms
+                prepared = _coerce_prepared_job(raw_prepared)
             except Exception as exc:
                 if fail_fast:
                     raise
@@ -748,24 +873,30 @@ def _run_pipelined_loop(
                     seq_counter=seq_counter,
                     job_timeout=job_timeout,
                     fail_fast=fail_fast,
+                    item_index=idx,
+                    request_id=request_id,
+                    attempt_id=attempt_id,
+                    timing_acc=timing_acc,
                 )
                 results.append(item_result)
             finally:
                 _cleanup_prepared_dirs(prepared, cleanup_featurised=cleanup_featurised)
         return seq_counter
 
-    pending: dict[int, Future[Any]] = {}
+    pending: dict[int, Future[tuple[Any, float]]] = {}
     next_to_submit = 0
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cf-featurise") as executor:
         try:
-            pending[0] = executor.submit(featurise_fn, slice_items[0])
+            pending[0] = executor.submit(_timed_featurise, slice_items[0])
             next_to_submit = 1
 
             for offset, item in enumerate(slice_items):
                 idx = start_index + offset
                 fut = pending.pop(offset)
                 try:
-                    raw_prepared = fut.result()
+                    raw_prepared, feat_ms = fut.result()
+                    if timing_acc is not None:
+                        timing_acc["featurise_ms"] = timing_acc.get("featurise_ms", 0.0) + feat_ms
                     prepared = _coerce_prepared_job(raw_prepared)
                 except Exception as exc:
                     if fail_fast:
@@ -777,15 +908,15 @@ def _run_pipelined_loop(
                         "error": f"{type(exc).__name__}: {exc}",
                     })
                     while next_to_submit < len(slice_items) and len(pending) < prefetch_depth:
-                        pending[next_to_submit] = executor.submit(featurise_fn, slice_items[next_to_submit])
+                        pending[next_to_submit] = executor.submit(_timed_featurise, slice_items[next_to_submit])
                         next_to_submit += 1
                     if (offset + 1) < len(slice_items) and (offset + 1) not in pending:
-                        pending[offset + 1] = executor.submit(featurise_fn, slice_items[offset + 1])
+                        pending[offset + 1] = executor.submit(_timed_featurise, slice_items[offset + 1])
                         next_to_submit = max(next_to_submit, offset + 2)
                     continue
 
                 while next_to_submit < len(slice_items) and len(pending) < prefetch_depth:
-                    pending[next_to_submit] = executor.submit(featurise_fn, slice_items[next_to_submit])
+                    pending[next_to_submit] = executor.submit(_timed_featurise, slice_items[next_to_submit])
                     next_to_submit += 1
 
                 try:
@@ -797,6 +928,10 @@ def _run_pipelined_loop(
                         seq_counter=seq_counter,
                         job_timeout=job_timeout,
                         fail_fast=fail_fast,
+                        item_index=idx,
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        timing_acc=timing_acc,
                     )
                     results.append(item_result)
                 finally:
@@ -805,7 +940,7 @@ def _run_pipelined_loop(
             for leftover in list(pending.values()):
                 if not leftover.cancel():
                     try:
-                        raw_leftover = leftover.result()
+                        raw_leftover, _feat_ms = leftover.result()
                         _cleanup_prepared_dirs(
                             _coerce_prepared_job(raw_leftover),
                             cleanup_featurised=cleanup_featurised,
@@ -837,15 +972,18 @@ def run_pipelined_batch(
     allow_resident: bool = True,
     fallback_to_local_server: bool = True,
     resident_used_out: dict[str, Any] | None = None,
+    request_id: str | None = None,
+    attempt_id: str | None = None,
 ) -> list[Any]:
-    """Run a deterministic pipelined batch against one resident `cf-* --serve` server.
+    """Run a deterministic pipelined batch against cross-job resident or batch-local `--serve`.
 
-    When a compatible target-level resident `--serve` server is available via
-    `BMS_RESIDENT_SERVE_DIR` (or pool discovery) and `gpus == 1`, attaches to it
-    directly without spawning or quitting the server. If the resident server is
-    unavailable or dies mid-batch, falls back cleanly to a local `ServeBatchServer`
-    (or raises `ResidentServerUnavailableError` if `fallback_to_local_server=False`
-    and zero items have completed yet so single-item callers can take their direct path).
+    Distinguishes cross-job resident reuse (`execution_mode='cross_job_resident'`)
+    from one batch-local `--serve` process (`execution_mode='batch_local_serve'`).
+    When `fallback_to_local_server=False` and no compatible resident server is
+    available (or it dies before completing any item), raises
+    `ResidentServerUnavailableError` so single-item callers take direct native execution.
+    A lost acknowledgment (`ResidentAckLostError` / `ServeJobTimeoutError`) never
+    triggers a blind fallback rerun.
     """
     validate_single_gpu_serve_args(server_cmd, gpus=gpus)
     item_list = list(items)
@@ -855,6 +993,43 @@ def run_pipelined_batch(
     prefetch_depth = max(0, int(prefetch))
     results: list[Any] = []
     seq_counter = 0
+    t_batch0 = time.monotonic()
+    timing_acc: dict[str, float] = {
+        "startup_ms": 0.0,
+        "load_ms": 0.0,
+        "queue_ms": 0.0,
+        "transfer_ms": 0.0,
+        "compute_ms": 0.0,
+        "ingestion_ms": 0.0,
+        "featurise_ms": 0.0,
+    }
+    process_identities: list[dict[str, Any]] = []
+    dropped_stale: list[dict[str, Any]] = []
+    resident_completed = 0
+    resident_pool_key: str | None = None
+    resident_fell_back = False
+
+    def _publish_meta(exec_mode: str, reuse_scope: str, *, used: bool, resident_miss: bool = False) -> None:
+        if resident_used_out is None:
+            return
+        pool_mod = _import_resident_pool()
+        total_ms = round(max(0.0, (time.monotonic() - t_batch0) * 1000.0), 3)
+        stage_timings = (
+            pool_mod.build_stage_timings(**timing_acc, total_ms=total_ms)
+            if pool_mod is not None
+            else {"schema_name": STAGE_TIMINGS_SCHEMA, "schema_version": 1, "storage": "file_receipt_only", **timing_acc, "total_ms": total_ms}
+        )
+        resident_used_out.update({
+            "used": used,
+            "pool_key": resident_pool_key,
+            "fallback": resident_fell_back,
+            "resident_miss": resident_miss,
+            "execution_mode": exec_mode,
+            "reuse_scope": reuse_scope,
+            "process_identities": list(process_identities),
+            "dropped_stale_replies": list(dropped_stale),
+            "stage_timings": stage_timings,
+        })
 
     if allow_resident and int(gpus) == 1:
         pool_mod = _import_resident_pool()
@@ -870,10 +1045,25 @@ def run_pipelined_batch(
             if pool_mod is not None
             else None
         )
+        if resident_client is None and not fallback_to_local_server:
+            _publish_meta("resident_miss", "none", used=False, resident_miss=True)
+            if pool_mod is not None:
+                raise pool_mod.ResidentServerUnavailableError(
+                    f"No compatible resident --serve server available for family={resident_family!r}, "
+                    f"bundle={resident_bundle_id!r}"
+                )
+            raise ServeBatchError("Resident --serve pool unavailable and local serve fallback disabled")
         if resident_client is not None:
+            resident_pool_key = resident_client.pool_key
             unavail_cls = pool_mod.ResidentServerUnavailableError
             try:
                 with resident_client as client:
+                    process_identities.append({
+                        "mode": "cross_job_resident",
+                        "pid": client.pid,
+                        "start_ticks": client.start_ticks,
+                        "pool_key": client.pool_key,
+                    })
                     seq_counter = _run_pipelined_loop(
                         client,
                         item_list,
@@ -886,31 +1076,26 @@ def run_pipelined_batch(
                         results=results,
                         start_index=0,
                         seq_counter=seq_counter,
+                        request_id=request_id,
+                        attempt_id=attempt_id,
+                        timing_acc=timing_acc,
                     )
-                if resident_used_out is not None:
-                    resident_used_out["used"] = True
-                    resident_used_out["pool_key"] = resident_client.pool_key
-                    resident_used_out["fallback"] = False
+                    dropped_stale.extend(getattr(client, "dropped_stale_replies", ()))
+                _publish_meta("cross_job_resident", "cross_job_resident", used=True)
                 return results
             except unavail_cls as exc:
-                completed = len(results)
-                if not fallback_to_local_server and completed == 0:
+                dropped_stale.extend(getattr(resident_client, "dropped_stale_replies", ()))
+                resident_completed = len(results)
+                if not fallback_to_local_server and resident_completed == 0:
+                    _publish_meta("resident_miss", "none", used=False, resident_miss=True)
                     raise
+                resident_fell_back = True
                 print(
                     f"[cf-serve-batch] Resident server {resident_client.pool_key} unavailable "
-                    f"({exc}); falling back to local per-job --serve for {len(item_list) - completed} remaining item(s)",
+                    f"({exc}); falling back to batch-local --serve for {len(item_list) - resident_completed} remaining item(s)",
                     file=sys.stderr,
                     flush=True,
                 )
-                if resident_used_out is not None:
-                    resident_used_out["used"] = completed > 0
-                    resident_used_out["pool_key"] = resident_client.pool_key
-                    resident_used_out["fallback"] = True
-
-    if resident_used_out is not None and "used" not in resident_used_out:
-        resident_used_out["used"] = False
-        resident_used_out["pool_key"] = None
-        resident_used_out["fallback"] = False
 
     with ServeBatchServer(
         server_cmd,
@@ -921,6 +1106,14 @@ def run_pipelined_batch(
         env=env,
         gpus=gpus,
     ) as server:
+        timing_acc["startup_ms"] += float(getattr(server, "startup_ms", 0.0) or 0.0)
+        timing_acc["load_ms"] += float(getattr(server, "load_ms", 0.0) or 0.0)
+        process_identities.append({
+            "mode": "batch_local_serve",
+            "pid": server.pid,
+            "start_ticks": server.start_ticks,
+            "pool_key": None,
+        })
         _run_pipelined_loop(
             server,
             item_list,
@@ -933,8 +1126,16 @@ def run_pipelined_batch(
             results=results,
             start_index=len(results),
             seq_counter=seq_counter,
+            request_id=request_id,
+            attempt_id=attempt_id,
+            timing_acc=timing_acc,
         )
+        dropped_stale.extend(getattr(server, "dropped_stale_replies", ()))
 
+    if resident_completed > 0:
+        _publish_meta("cross_job_resident_then_batch_local", "mixed", used=True)
+    else:
+        _publish_meta("batch_local_serve", "batch_local", used=False)
     return results
 
 
@@ -945,14 +1146,34 @@ def _submit_with_timeout_wrap(
     flags: Sequence[str],
     *,
     timeout: float,
+    request_id: str | None = None,
+    attempt_id: str | None = None,
+    timing_acc: dict[str, float] | None = None,
 ) -> tuple[int, str]:
     try:
-        return server.submit(job_id, featurised_dir, flags, timeout=timeout)
+        if request_id is not None or attempt_id is not None:
+            res = server.submit(
+                job_id,
+                featurised_dir,
+                flags,
+                timeout=timeout,
+                request_id=request_id,
+                attempt_id=attempt_id,
+            )
+        else:
+            res = server.submit(job_id, featurised_dir, flags, timeout=timeout)
+        _accumulate_submit_timings(server, timing_acc)
+        return res
     except TimeoutError as exc:
         raise ServeJobTimeoutError(
             str(exc),
             job_id=job_id,
             timeout=float(timeout),
+            request_id=getattr(exc, "request_id", request_id),
+            attempt_id=getattr(exc, "attempt_id", attempt_id),
+            job_token=getattr(exc, "job_token", None),
+            pool_key=getattr(exc, "pool_key", None),
+            reconcilable=bool(getattr(exc, "reconcilable", False)),
         ) from exc
 
 
@@ -965,20 +1186,28 @@ def _execute_prepared_on_server(
     seq_counter: int,
     job_timeout: float,
     fail_fast: bool,
+    item_index: int = 0,
+    request_id: str | None = None,
+    attempt_id: str | None = None,
+    timing_acc: dict[str, float] | None = None,
 ) -> tuple[int, Any]:
     if prepared.subjobs is not None:
         sub_results: list[tuple[ServeSubJob, int, str]] = []
         logs: list[str] = []
         overall_rc = 0
-        for subjob in prepared.subjobs:
+        for sub_idx, subjob in enumerate(prepared.subjobs):
             seq_counter += 1
             job_id = f"{seq_counter:06d}"
+            item_req_id = f"{request_id}:item{item_index}:sub{sub_idx}" if request_id else None
             rc, log_text = _submit_with_timeout_wrap(
                 server,
                 job_id,
                 prepared.featurised_dir,
                 subjob.flags,
                 timeout=job_timeout,
+                request_id=item_req_id,
+                attempt_id=attempt_id,
+                timing_acc=timing_acc,
             )
             sub_results.append((subjob, rc, log_text))
             if log_text:
@@ -995,16 +1224,24 @@ def _execute_prepared_on_server(
                     )
                 break
         prepared.subjob_results = sub_results
-        return seq_counter, finalize_fn(item, prepared, overall_rc, "\n".join(logs))
+        t_ing0 = time.monotonic()
+        fin = finalize_fn(item, prepared, overall_rc, "\n".join(logs))
+        if timing_acc is not None:
+            timing_acc["ingestion_ms"] = timing_acc.get("ingestion_ms", 0.0) + max(0.0, (time.monotonic() - t_ing0) * 1000.0)
+        return seq_counter, fin
 
     seq_counter += 1
     job_id = f"{seq_counter:06d}"
+    item_req_id = f"{request_id}:item{item_index}" if request_id else None
     rc, log_text = _submit_with_timeout_wrap(
         server,
         job_id,
         prepared.featurised_dir,
         prepared.flags,
         timeout=job_timeout,
+        request_id=item_req_id,
+        attempt_id=attempt_id,
+        timing_acc=timing_acc,
     )
     if rc != 0 and fail_fast:
         raise ServeJobFailedError(
@@ -1014,7 +1251,11 @@ def _execute_prepared_on_server(
             log_text=log_text,
             item=item,
         )
-    return seq_counter, finalize_fn(item, prepared, rc, log_text)
+    t_ing0 = time.monotonic()
+    fin = finalize_fn(item, prepared, rc, log_text)
+    if timing_acc is not None:
+        timing_acc["ingestion_ms"] = timing_acc.get("ingestion_ms", 0.0) + max(0.0, (time.monotonic() - t_ing0) * 1000.0)
+    return seq_counter, fin
 
 
 # ---------------------------------------------------------------------------
@@ -1189,6 +1430,8 @@ def _run_af3_family_manifest(
             resident_no_fp8=no_fp8,
             fallback_to_local_server=fallback_local,
             resident_used_out=resident_info,
+            request_id=manifest.get("request_id"),
+            attempt_id=manifest.get("attempt_id"),
         )
     finally:
         if temp_ctx is not None:
@@ -1245,6 +1488,11 @@ def _run_af3_family_manifest(
         "server_cmd": server_cmd,
         "resident_serve_used": bool(resident_info.get("used", False)),
         "resident_pool_key": resident_info.get("pool_key"),
+        "execution_mode": resident_info.get("execution_mode", "batch_local_serve"),
+        "reuse_scope": resident_info.get("reuse_scope", "batch_local"),
+        "process_identities": resident_info.get("process_identities", []),
+        "dropped_stale_replies": resident_info.get("dropped_stale_replies", []),
+        "stage_timings": resident_info.get("stage_timings"),
         "item_count": len(tasks),
         "succeeded_count": len(succeeded),
         "failed_count": len(failed),
@@ -1298,6 +1546,7 @@ def _run_boltz2_manifest(
     sampling_steps = int(manifest.get("sampling_steps", 50))
     diffusion_samples = int(manifest.get("diffusion_samples", 1))
     seed = int(manifest["seed"]) if manifest.get("seed") is not None else None
+    seeds = [int(s) for s in manifest["seeds"]] if manifest.get("seeds") is not None else None
     step_scale = float(manifest["step_scale"]) if manifest.get("step_scale") is not None else None
     no_fp8 = bool(manifest.get("no_fp8", False))
     af3_featurise_bin = str(manifest.get("af3_featurise_bin") or "af3-featurise")
@@ -1333,6 +1582,7 @@ def _run_boltz2_manifest(
             sampling_steps=sampling_steps,
             diffusion_samples=diffusion_samples,
             seed=seed,
+            seeds=seeds,
             step_scale=step_scale,
             ccd=ccd,
             af3_featurise_bin=af3_featurise_bin,
@@ -1363,6 +1613,8 @@ def _run_boltz2_manifest(
             diffusion_samples=diffusion_samples,
             output_dir=output_dir,
             flat_output_dir=flat_output_dir,
+            seed=seed,
+            seeds=seeds,
         )
         shutil.rmtree(prep["raw_out"], ignore_errors=True)
         return {
@@ -1390,6 +1642,8 @@ def _run_boltz2_manifest(
             resident_no_fp8=no_fp8,
             fallback_to_local_server=fallback_local,
             resident_used_out=resident_info,
+            request_id=manifest.get("request_id"),
+            attempt_id=manifest.get("attempt_id"),
         )
     finally:
         if temp_ctx is not None:
@@ -1417,6 +1671,11 @@ def _run_boltz2_manifest(
         "server_cmd": server_cmd,
         "resident_serve_used": bool(resident_info.get("used", False)),
         "resident_pool_key": resident_info.get("pool_key"),
+        "execution_mode": resident_info.get("execution_mode", "batch_local_serve"),
+        "reuse_scope": resident_info.get("reuse_scope", "batch_local"),
+        "process_identities": resident_info.get("process_identities", []),
+        "dropped_stale_replies": resident_info.get("dropped_stale_replies", []),
+        "stage_timings": resident_info.get("stage_timings"),
         "item_count": len(yamls),
         "succeeded_count": len(succeeded),
         "failed_count": len(failed),
@@ -1590,6 +1849,14 @@ def _run_ef2_manifest(
     ef2_bundle_id = f"{fold_bundle.name}+{esmc_bundle.name}"
     ef2_resident_used = False
     ef2_resident_key: str | None = None
+    ef2_exec_modes: list[str] = []
+    ef2_reuse_scopes: list[str] = []
+    ef2_procs: list[dict[str, Any]] = []
+    ef2_stale: list[dict[str, Any]] = []
+    ef2_timing_totals: dict[str, float] = {
+        "startup_ms": 0.0, "load_ms": 0.0, "queue_ms": 0.0,
+        "transfer_ms": 0.0, "compute_ms": 0.0, "ingestion_ms": 0.0, "featurise_ms": 0.0,
+    }
     fallback_local = bool(manifest.get("fallback_to_local_server", True))
     try:
         for grp_idx, (grp_no_fp8, grp_entries) in enumerate(groups):
@@ -1620,10 +1887,21 @@ def _run_ef2_manifest(
                 resident_no_fp8=grp_no_fp8,
                 fallback_to_local_server=fallback_local,
                 resident_used_out=grp_res_info,
+                request_id=(f"{manifest['request_id']}:grp{grp_idx}" if manifest.get("request_id") else None),
+                attempt_id=manifest.get("attempt_id"),
             )
             if grp_res_info.get("used"):
                 ef2_resident_used = True
                 ef2_resident_key = grp_res_info.get("pool_key")
+            if grp_res_info.get("execution_mode"):
+                ef2_exec_modes.append(str(grp_res_info["execution_mode"]))
+            if grp_res_info.get("reuse_scope"):
+                ef2_reuse_scopes.append(str(grp_res_info["reuse_scope"]))
+            ef2_procs.extend(grp_res_info.get("process_identities", ()))
+            ef2_stale.extend(grp_res_info.get("dropped_stale_replies", ()))
+            grp_timings = grp_res_info.get("stage_timings") or {}
+            for k in ef2_timing_totals:
+                ef2_timing_totals[k] += float(grp_timings.get(k) or 0.0)
             item_results.extend(grp_results)
         item_results.sort(key=lambda r: int(r.get("index", 0)))
     finally:
@@ -1640,11 +1918,23 @@ def _run_ef2_manifest(
     completed_at = datetime.now(timezone.utc).isoformat()
     succeeded = [r for r in item_results if r.get("status") == "ok"]
     failed = [r for r in item_results if r.get("status") != "ok"]
+    pool_mod = _import_resident_pool()
+    ef2_mode = (
+        ef2_exec_modes[0] if len(set(ef2_exec_modes)) == 1 else ("mixed" if ef2_exec_modes else "batch_local_serve")
+    )
+    ef2_scope = (
+        ef2_reuse_scopes[0] if len(set(ef2_reuse_scopes)) == 1 else ("mixed" if ef2_reuse_scopes else "batch_local")
+    )
     return {
         "family": "ef2",
         "server_cmd": server_cmd,
         "resident_serve_used": ef2_resident_used,
         "resident_pool_key": ef2_resident_key,
+        "execution_mode": ef2_mode,
+        "reuse_scope": ef2_scope,
+        "process_identities": ef2_procs,
+        "dropped_stale_replies": ef2_stale,
+        "stage_timings": (pool_mod.build_stage_timings(**ef2_timing_totals) if pool_mod is not None else ef2_timing_totals),
         "item_count": len(indexed_items),
         "succeeded_count": len(succeeded),
         "failed_count": len(failed),
@@ -1839,6 +2129,8 @@ def _run_bioemu2_manifest(
             resident_no_fp8=False,
             fallback_to_local_server=fallback_local,
             resident_used_out=resident_info,
+            request_id=manifest.get("request_id"),
+            attempt_id=manifest.get("attempt_id"),
         )
     finally:
         if temp_ctx is not None:
@@ -1853,6 +2145,11 @@ def _run_bioemu2_manifest(
         "server_cmd": server_cmd,
         "resident_serve_used": bool(resident_info.get("used", False)),
         "resident_pool_key": resident_info.get("pool_key"),
+        "execution_mode": resident_info.get("execution_mode", "batch_local_serve"),
+        "reuse_scope": resident_info.get("reuse_scope", "batch_local"),
+        "process_identities": resident_info.get("process_identities", []),
+        "dropped_stale_replies": resident_info.get("dropped_stale_replies", []),
+        "stage_timings": resident_info.get("stage_timings"),
         "item_count": len(indexed_items),
         "succeeded_count": len(succeeded),
         "failed_count": len(failed),
@@ -1924,11 +2221,26 @@ def run_batch_manifest(
         "runtime_backend": "colabfold_cuda",
         "serve_mode": True,
         "gpus": 1,
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
         "manifest_path": str(manifest_path.resolve()) if manifest_path is not None else None,
         **body,
     }
     if receipt_out is not None:
         _atomic_write_json(receipt_out.expanduser().resolve(), receipt)
+    timings_out_raw = manifest.get("timings_out")
+    if timings_out_raw and isinstance(receipt.get("stage_timings"), Mapping):
+        _atomic_write_json(
+            Path(str(timings_out_raw)).expanduser().resolve(),
+            {
+                **dict(receipt["stage_timings"]),
+                "family": receipt.get("family"),
+                "runtime_backend": "colabfold_cuda",
+                "execution_mode": receipt.get("execution_mode"),
+                "reuse_scope": receipt.get("reuse_scope"),
+                "process_identities": receipt.get("process_identities", []),
+                "cuda_visible_devices": receipt.get("cuda_visible_devices"),
+            },
+        )
     return receipt
 
 

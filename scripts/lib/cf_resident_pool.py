@@ -47,6 +47,8 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 import uuid
 
 SCHEMA_STATE = "bms.cf_resident_serve.state.v1"
+SCHEMA_ATTEMPT = "bms.cf_serve_attempt.v1"
+STAGE_TIMINGS_SCHEMA = "bms.cf_stage_timings.v1"
 
 ENV_RESIDENT_ENABLED = "BMS_RESIDENT_SERVE_ENABLED"
 ENV_RESIDENT_DIR = "BMS_RESIDENT_SERVE_DIR"
@@ -103,6 +105,66 @@ class ResidentServerStartupError(ResidentPoolError):
 
 class ResidentServerUnavailableError(ResidentPoolError):
     """Raised when a resident server is dead, evicted, or unreachable."""
+
+
+class ResidentAckLostError(ResidentPoolError, TimeoutError):
+    """Raised when waiting for an ack from a live resident server times out.
+
+    A lost acknowledgment is not permission to blindly rerun; callers must
+    reconcile through the present execution owner.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        request_id: str | None = None,
+        attempt_id: str | None = None,
+        job_token: str | None = None,
+        pool_key: str | None = None,
+        reconcilable: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.request_id = request_id
+        self.attempt_id = attempt_id
+        self.job_token = job_token
+        self.pool_key = pool_key
+        self.reconcilable = bool(reconcilable)
+
+
+def build_stage_timings(
+    *,
+    startup_ms: float = 0.0,
+    load_ms: float = 0.0,
+    queue_ms: float = 0.0,
+    transfer_ms: float = 0.0,
+    compute_ms: float = 0.0,
+    ingestion_ms: float = 0.0,
+    featurise_ms: float = 0.0,
+    total_ms: float | None = None,
+) -> dict[str, Any]:
+    """Build a file-only (non-SQL) stage timing breakdown record (R1.06/C1.06)."""
+    vals = {
+        "startup_ms": round(max(0.0, float(startup_ms)), 3),
+        "load_ms": round(max(0.0, float(load_ms)), 3),
+        "queue_ms": round(max(0.0, float(queue_ms)), 3),
+        "transfer_ms": round(max(0.0, float(transfer_ms)), 3),
+        "compute_ms": round(max(0.0, float(compute_ms)), 3),
+        "ingestion_ms": round(max(0.0, float(ingestion_ms)), 3),
+        "featurise_ms": round(max(0.0, float(featurise_ms)), 3),
+    }
+    eff_total = (
+        round(max(0.0, float(total_ms)), 3)
+        if total_ms is not None
+        else round(sum(vals.values()), 3)
+    )
+    return {
+        "schema_name": STAGE_TIMINGS_SCHEMA,
+        "schema_version": 1,
+        "storage": "file_receipt_only",
+        **vals,
+        "total_ms": eff_total,
+    }
 
 
 def _utc_now_iso() -> str:
@@ -819,6 +881,7 @@ def evict_server(
             except OSError:
                 pass
         shutil.rmtree(spool_dir / "jobs", ignore_errors=True)
+        shutil.rmtree(spool_dir / "attempts", ignore_errors=True)
         try:
             sp.unlink(missing_ok=True)
         except OSError:
@@ -966,6 +1029,8 @@ def ensure_resident_server(
                 _write_activity_marker(spool_dir, now)
                 result = dict(existing)
                 result["reused"] = True
+                result["startup_ms"] = 0.0
+                result["load_ms"] = 0.0
                 return result
 
         # Clean any stale leftovers from a prior dead server.
@@ -997,6 +1062,7 @@ def ensure_resident_server(
 
         # Truncate fresh server.log before launch so readiness scan never sees old lines.
         log_path.write_text("", encoding="utf-8")
+        t_spawn0 = time.monotonic()
         try:
             with log_path.open("ab", buffering=0) as log_sink:
                 proc = subprocess.Popen(
@@ -1013,6 +1079,7 @@ def ensure_resident_server(
                 f"Failed to launch resident --serve server {raw_cmd[0]!r}: {exc}"
             ) from exc
 
+        t_spawned = time.monotonic()
         start_ticks = process_start_ticks(proc.pid)
         deadline = time.monotonic() + float(startup_timeout)
         ready = False
@@ -1045,6 +1112,9 @@ def ensure_resident_server(
             time.sleep(0.02)
 
         assert ready
+        t_ready = time.monotonic()
+        startup_ms = round(max(0.0, (t_spawned - t_spawn0) * 1000.0), 3)
+        load_ms = round(max(0.0, (t_ready - t_spawned) * 1000.0), 3)
         now = time.time()
         state: dict[str, Any] = {
             "schema_name": SCHEMA_STATE,
@@ -1070,6 +1140,8 @@ def ensure_resident_server(
             "jobs_served": 0,
             "watchdog_pid": None,
             "watchdog_start_ticks": None,
+            "startup_ms": startup_ms,
+            "load_ms": load_ms,
         }
         _atomic_write_json(sp, state)
         _write_activity_marker(spool_dir, now)
@@ -1186,25 +1258,91 @@ def _rewrite_out_flags(
     return rewritten, copybacks
 
 
-def _parse_done_exit_code(done_path: Path, *, wait_grace: float = 0.25) -> int:
-    deadline = time.monotonic() + wait_grace
+def parse_bound_done_reply(
+    done_path: Path,
+    *,
+    expected_request_id: str | None = None,
+    expected_attempt_id: str | None = None,
+    expected_job_token: str | None = None,
+    expected_server_pid: int | None = None,
+    expected_server_start_ticks: int | None = None,
+    min_mtime_ns: int | None = None,
+    job_path: Path | None = None,
+    wait_grace: float = 0.25,
+) -> tuple[bool, int | None, str | None, dict[str, str]]:
+    """Parse and validate a `.done` reply against the current request and attempt.
+
+    Compatible with untouched upstream `cf-* --serve` (`0\n` / `1\n`) as well as
+    bound replies carrying `key=value` tokens (`request_id=...`, `attempt_id=...`,
+    `job_token=...`, `server_pid=...`, `server_start_ticks=...`).
+
+    Returns `(is_valid, exit_code, stale_reason, reply_meta)`.
+    """
+    if min_mtime_ns is not None and job_path is not None and job_path.is_file():
+        try:
+            done_st = done_path.stat()
+            if done_st.st_mtime_ns < int(min_mtime_ns):
+                return False, None, "stale_mtime_before_submission", {}
+        except OSError:
+            return False, None, "done_disappeared", {}
+
+    deadline = time.monotonic() + max(0.0, float(wait_grace))
     last_raw = ""
     while True:
         try:
             raw = done_path.read_text(encoding="utf-8", errors="replace").strip()
         except FileNotFoundError:
-            raw = ""
+            return False, None, "done_missing", {}
         last_raw = raw
         if raw:
-            first_token = raw.splitlines()[0].strip().split()[0]
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            first_tokens = lines[0].split()
             try:
-                return int(first_token)
+                exit_code = int(first_tokens[0])
             except ValueError:
-                pass
+                exit_code = None
+            if exit_code is not None:
+                meta: dict[str, str] = {}
+                for tok in first_tokens[1:]:
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        meta[k.strip()] = v.strip()
+                for ln in lines[1:]:
+                    for tok in ln.split():
+                        if "=" in tok:
+                            k, v = tok.split("=", 1)
+                            meta[k.strip()] = v.strip()
+                if expected_request_id and meta.get("request_id") and meta["request_id"] != str(expected_request_id):
+                    return False, None, "request_id_mismatch", meta
+                if expected_attempt_id and meta.get("attempt_id") and meta["attempt_id"] != str(expected_attempt_id):
+                    return False, None, "attempt_id_mismatch", meta
+                if expected_job_token and meta.get("job_token") and meta["job_token"] != str(expected_job_token):
+                    return False, None, "job_token_mismatch", meta
+                if expected_server_pid is not None and meta.get("server_pid") and meta["server_pid"] != str(expected_server_pid):
+                    return False, None, "server_pid_mismatch", meta
+                if (
+                    expected_server_start_ticks is not None
+                    and meta.get("server_start_ticks")
+                    and meta["server_start_ticks"] != str(expected_server_start_ticks)
+                ):
+                    return False, None, "server_start_ticks_mismatch", meta
+                return True, exit_code, None, meta
         if time.monotonic() >= deadline:
             break
         time.sleep(0.01)
     raise ResidentPoolError(f"Unparseable exit code in {done_path}: {last_raw!r}")
+
+
+def _parse_done_exit_code(done_path: Path, *, wait_grace: float = 0.25) -> int:
+    ok, exit_code, reason, _meta = parse_bound_done_reply(done_path, wait_grace=wait_grace)
+    if not ok or exit_code is None:
+        raise ResidentPoolError(f"Invalid or stale done reply in {done_path}: {reason}")
+    return exit_code
+
+
+def _attempt_record_key(request_id: str, attempt_id: str | None) -> str:
+    raw = f"{request_id}\0{attempt_id or ''}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
 
 
 class ResidentServeClient:
@@ -1212,8 +1350,10 @@ class ResidentServeClient:
 
     Duck-type compatible with `ServeBatchServer` (`submit(...)`, context manager)
     except it stages featurised inputs and `--out` outputs inside the shared spool
-    root, copies outputs back verbatim, cleans up per-job spool artifacts, touches
-    the server lease, and NEVER sends `quit` on exit!
+    root, binds every submission to `(request_id, attempt_id)`, drops stale replies
+    without ever deleting completed science, reconciles lost acknowledgments through
+    the present execution owner without blind reruns, touches the server lease, and
+    NEVER sends `quit` on exit!
     """
 
     def __init__(
@@ -1231,12 +1371,22 @@ class ResidentServeClient:
         self.serve_dir = raw_dir
         self.server_dir = self.serve_dir.parent
         self.state_path = self.server_dir / "state.json"
+        self.attempts_dir = self.serve_dir / "attempts"
         loaded_state = dict(state) if state is not None else (_read_json(self.state_path) or {})
         self.state = loaded_state
         server_view = container_spool_dir or loaded_state.get("container_spool_dir") or str(self.serve_dir)
         self.container_spool_dir = Path(str(server_view))
         self.poll_interval = max(0.005, float(poll_interval))
         self.pool_key = str(loaded_state.get("pool_key") or self.server_dir.name)
+        self.server_pid: int | None = (
+            int(loaded_state["pid"]) if isinstance(loaded_state.get("pid"), int) else None
+        )
+        self.server_start_ticks: int | None = (
+            int(loaded_state["start_ticks"]) if isinstance(loaded_state.get("start_ticks"), int) else None
+        )
+        self.dropped_stale_replies: list[dict[str, Any]] = []
+        self.last_submit_timings: dict[str, float] = {}
+        self.last_attempt_record: dict[str, Any] | None = None
         self.spec: ResidentServerSpec | None = None
         if isinstance(loaded_state.get("spec"), Mapping):
             try:
@@ -1245,10 +1395,24 @@ class ResidentServeClient:
                 self.spec = None
 
     @property
+    def pid(self) -> int | None:
+        return self.server_pid
+
+    @property
+    def start_ticks(self) -> int | None:
+        return self.server_start_ticks
+
+    @property
     def is_alive(self) -> bool:
         return self._check_alive()
 
-    def _check_alive(self) -> bool:
+    def _current_server_identity(self) -> tuple[int | None, int | None]:
+        latest = _read_json(self.state_path) or self.state
+        pid = int(latest["pid"]) if isinstance(latest.get("pid"), int) else self.server_pid
+        ticks = int(latest["start_ticks"]) if isinstance(latest.get("start_ticks"), int) else self.server_start_ticks
+        return pid, ticks
+
+    def _check_alive(self, *, expected_pid: int | None = None, expected_ticks: int | None = None) -> bool:
         latest = _read_json(self.state_path)
         if not latest:
             return False
@@ -1258,6 +1422,10 @@ class ResidentServeClient:
             return False
         pid = latest.get("pid")
         ticks = latest.get("start_ticks")
+        if expected_pid is not None and pid != expected_pid:
+            return False
+        if expected_ticks is not None and ticks != expected_ticks:
+            return False
         recorded_ns = latest.get("pid_namespace")
         cur_ns = current_pid_namespace()
         if recorded_ns and cur_ns and recorded_ns != cur_ns:
@@ -1272,6 +1440,247 @@ class ResidentServeClient:
         except OSError:
             pass
 
+    def _attempt_path(self, request_id: str, attempt_id: str | None) -> Path:
+        return self.attempts_dir / f"{_attempt_record_key(request_id, attempt_id)}.json"
+
+    def _find_attempt_record(self, request_id: str, attempt_id: str | None = None) -> tuple[Path | None, dict[str, Any] | None]:
+        if attempt_id is not None:
+            p = self._attempt_path(request_id, attempt_id)
+            rec = _read_json(p)
+            return (p, rec) if rec is not None else (None, None)
+        if not self.attempts_dir.is_dir():
+            return None, None
+        best_path: Path | None = None
+        best_rec: dict[str, Any] | None = None
+        best_ts = -1.0
+        for cand in sorted(self.attempts_dir.glob("*.json")):
+            rec = _read_json(cand)
+            if not rec or rec.get("request_id") != str(request_id):
+                continue
+            ts = float(rec.get("submitted_epoch") or 0.0)
+            if ts >= best_ts:
+                best_ts = ts
+                best_path = cand
+                best_rec = rec
+        return best_path, best_rec
+
+    def _drop_superseded_stale_replies(self, request_id: str, current_attempt_id: str) -> None:
+        """Drop stale `.done`/`.log` replies from superseded attempts; never delete completed science."""
+        if not self.attempts_dir.is_dir():
+            return
+        for cand in sorted(self.attempts_dir.glob("*.json")):
+            rec = _read_json(cand)
+            if not rec or rec.get("request_id") != str(request_id):
+                continue
+            old_attempt = str(rec.get("attempt_id") or "")
+            if old_attempt == str(current_attempt_id):
+                continue
+            old_token = str(rec.get("job_token") or "")
+            if not old_token:
+                continue
+            old_done = self.serve_dir / f"{old_token}.done"
+            old_log = self.serve_dir / f"{old_token}.log"
+            if old_done.is_file():
+                self.dropped_stale_replies.append({
+                    "reason": "superseded_attempt_reply",
+                    "request_id": str(request_id),
+                    "stale_attempt_id": old_attempt,
+                    "current_attempt_id": str(current_attempt_id),
+                    "job_token": old_token,
+                })
+                old_done.unlink(missing_ok=True)
+                old_log.unlink(missing_ok=True)
+                rec["state"] = "superseded"
+                try:
+                    _atomic_write_json(cand, rec)
+                except OSError:
+                    pass
+
+    def reconcile_attempt(
+        self,
+        request_id: str,
+        attempt_id: str | None = None,
+        *,
+        wait_timeout: float = 0.0,
+    ) -> dict[str, Any]:
+        """Reconcile an existing `(request_id, attempt_id)` through the present execution owner.
+
+        Never triggers a blind rerun: recovers late-returning completed science if the
+        bound `.done` reply arrived or arrives within `wait_timeout`, reports `in_flight`
+        while the same live server still owns the execution, and reports `orphaned` only
+        after verifying the owning server incarnation is dead without completing.
+        """
+        att_path, rec = self._find_attempt_record(str(request_id), attempt_id)
+        if att_path is None or rec is None:
+            return {
+                "status": "not_found",
+                "reconciled": False,
+                "rerun_avoided": False,
+                "request_id": str(request_id),
+                "attempt_id": attempt_id,
+                "exit_code": None,
+                "log_text": "",
+                "job_token": None,
+                "server_pid": None,
+                "server_start_ticks": None,
+                "outputs_copied": False,
+            }
+
+        token = str(rec.get("job_token") or "")
+        eff_att = str(rec.get("attempt_id") or "")
+        rec_pid = rec.get("server_pid")
+        rec_ticks = rec.get("server_start_ticks")
+        job_root = self.serve_dir / "jobs" / token
+        job_path = self.serve_dir / f"{token}.job"
+        tmp_path = self.serve_dir / f"{token}.tmp"
+        done_path = self.serve_dir / f"{token}.done"
+        log_path = self.serve_dir / f"{token}.log"
+        copybacks = [(Path(src), Path(dst)) for src, dst in (rec.get("copybacks") or [])]
+
+        if rec.get("state") in {"completed", "failed"} and (
+            rec.get("state") == "failed" or bool(rec.get("outputs_copied"))
+        ):
+            return {
+                "status": str(rec["state"]),
+                "reconciled": True,
+                "rerun_avoided": True,
+                "request_id": str(request_id),
+                "attempt_id": eff_att,
+                "exit_code": rec.get("exit_code"),
+                "log_text": str(rec.get("log_text") or ""),
+                "job_token": token,
+                "server_pid": rec_pid,
+                "server_start_ticks": rec_ticks,
+                "outputs_copied": bool(rec.get("outputs_copied")),
+            }
+
+        deadline = time.monotonic() + max(0.0, float(wait_timeout))
+        t_wait0 = time.monotonic()
+        valid_exit: int | None = None
+        while True:
+            if done_path.is_file():
+                ok, parsed_rc, stale_reason, _meta = parse_bound_done_reply(
+                    done_path,
+                    expected_request_id=str(request_id),
+                    expected_attempt_id=eff_att,
+                    expected_job_token=token,
+                    expected_server_pid=rec_pid if isinstance(rec_pid, int) else None,
+                    expected_server_start_ticks=rec_ticks if isinstance(rec_ticks, int) else None,
+                    min_mtime_ns=rec.get("job_mtime_ns"),
+                    job_path=job_path,
+                )
+                if ok and parsed_rc is not None:
+                    valid_exit = parsed_rc
+                    break
+                self.dropped_stale_replies.append({
+                    "reason": stale_reason or "stale_reply",
+                    "request_id": str(request_id),
+                    "attempt_id": eff_att,
+                    "job_token": token,
+                })
+                done_path.unlink(missing_ok=True)
+            same_alive = self._check_alive(
+                expected_pid=rec_pid if isinstance(rec_pid, int) else None,
+                expected_ticks=rec_ticks if isinstance(rec_ticks, int) else None,
+            )
+            if not same_alive:
+                time.sleep(0.05)
+                if done_path.is_file():
+                    ok, parsed_rc, _stale_reason, _meta = parse_bound_done_reply(
+                        done_path,
+                        expected_request_id=str(request_id),
+                        expected_attempt_id=eff_att,
+                        expected_job_token=token,
+                        expected_server_pid=rec_pid if isinstance(rec_pid, int) else None,
+                        expected_server_start_ticks=rec_ticks if isinstance(rec_ticks, int) else None,
+                    )
+                    if ok and parsed_rc is not None:
+                        valid_exit = parsed_rc
+                        break
+                rec["state"] = "orphaned"
+                rec["updated_at"] = _utc_now_iso()
+                try:
+                    _atomic_write_json(att_path, rec)
+                except OSError:
+                    pass
+                for p in (tmp_path, job_path, done_path, log_path):
+                    p.unlink(missing_ok=True)
+                shutil.rmtree(job_root, ignore_errors=True)
+                return {
+                    "status": "orphaned",
+                    "reconciled": False,
+                    "rerun_avoided": False,
+                    "request_id": str(request_id),
+                    "attempt_id": eff_att,
+                    "exit_code": None,
+                    "log_text": "",
+                    "job_token": token,
+                    "server_pid": rec_pid,
+                    "server_start_ticks": rec_ticks,
+                    "outputs_copied": False,
+                }
+            if time.monotonic() >= deadline:
+                return {
+                    "status": "in_flight",
+                    "reconciled": False,
+                    "rerun_avoided": True,
+                    "request_id": str(request_id),
+                    "attempt_id": eff_att,
+                    "exit_code": None,
+                    "log_text": "",
+                    "job_token": token,
+                    "server_pid": rec_pid,
+                    "server_start_ticks": rec_ticks,
+                    "outputs_copied": False,
+                }
+            time.sleep(self.poll_interval)
+
+        t_compute_done = time.monotonic()
+        log_text = ""
+        if log_path.is_file():
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        t_copy0 = time.monotonic()
+        outputs_copied = False
+        if valid_exit == 0:
+            for spool_out_dir, orig_out_parent in copybacks:
+                _copy_outputs_back(spool_out_dir, orig_out_parent)
+            outputs_copied = True
+        t_copy1 = time.monotonic()
+        rec["state"] = "completed" if valid_exit == 0 else "failed"
+        rec["exit_code"] = int(valid_exit)
+        rec["log_text"] = log_text[-4000:]
+        rec["outputs_copied"] = outputs_copied
+        rec["reconciled_at"] = _utc_now_iso()
+        rec["updated_at"] = rec["reconciled_at"]
+        try:
+            _atomic_write_json(att_path, rec)
+        except OSError:
+            pass
+        for p in (tmp_path, job_path, done_path, log_path):
+            p.unlink(missing_ok=True)
+        shutil.rmtree(job_root, ignore_errors=True)
+        self._touch_activity(increment_jobs=1)
+        self.last_submit_timings = {
+            "queue_ms": 0.0,
+            "transfer_ms": round(max(0.0, (t_copy1 - t_copy0) * 1000.0), 3),
+            "compute_ms": round(max(0.0, (t_compute_done - t_wait0) * 1000.0), 3),
+        }
+        result = {
+            "status": rec["state"],
+            "reconciled": True,
+            "rerun_avoided": True,
+            "request_id": str(request_id),
+            "attempt_id": eff_att,
+            "exit_code": int(valid_exit),
+            "log_text": log_text,
+            "job_token": token,
+            "server_pid": rec_pid,
+            "server_start_ticks": rec_ticks,
+            "outputs_copied": outputs_copied,
+        }
+        self.last_attempt_record = result
+        return result
+
     def submit(
         self,
         job_id: str,
@@ -1279,32 +1688,75 @@ class ResidentServeClient:
         flags: Sequence[str],
         *,
         timeout: float | None = 3600.0,
+        request_id: str | None = None,
+        attempt_id: str | None = None,
     ) -> tuple[int, str]:
-        """Stage inputs, submit an isolated `.job` to the resident spool, and copy outputs back."""
+        """Stage inputs, bind request+attempt, submit `.job`, and reconcile or copy outputs back."""
+        eff_request_id = str(request_id).strip() if request_id is not None and str(request_id).strip() else None
+        eff_attempt_id = str(attempt_id).strip() if attempt_id is not None and str(attempt_id).strip() else None
+
+        # 1. Reconcile an existing bound attempt on this execution owner instead of blindly rerunning.
+        if eff_request_id is not None:
+            existing_path, existing_rec = self._find_attempt_record(eff_request_id, eff_attempt_id)
+            if existing_path is not None and existing_rec is not None:
+                rec = self.reconcile_attempt(
+                    eff_request_id,
+                    str(existing_rec.get("attempt_id") or eff_attempt_id or ""),
+                    wait_timeout=float(timeout) if timeout is not None else 3600.0,
+                )
+                if rec["status"] in {"completed", "failed"}:
+                    return int(rec["exit_code"]), str(rec.get("log_text") or "")
+                if rec["status"] == "in_flight":
+                    raise ResidentAckLostError(
+                        f"Resident --serve job {rec.get('job_token')} still in flight on owner {self.pool_key} "
+                        f"(reconcile rather than rerun)",
+                        request_id=eff_request_id,
+                        attempt_id=rec.get("attempt_id"),
+                        job_token=rec.get("job_token"),
+                        pool_key=self.pool_key,
+                    )
+                # status == 'orphaned': old owner died before completing; continue only if live server exists.
+
         if not self._check_alive():
             raise ResidentServerUnavailableError(
                 f"Resident --serve server {self.pool_key} at {self.serve_dir} is not alive"
             )
 
+        srv_pid, srv_ticks = self._current_server_identity()
+        self.server_pid = srv_pid
+        self.server_start_ticks = srv_ticks
+
+        bound_request_id = eff_request_id or f"job:{job_id}"
+        bound_attempt_id = eff_attempt_id or uuid.uuid4().hex[:12]
+        if eff_request_id is not None:
+            self._drop_superseded_stale_replies(eff_request_id, bound_attempt_id)
+
         safe_hint = _safe_slug(str(job_id or "job"), max_len=24)
-        job_token = f"j_{int(time.time() * 1000)}_{os.getpid()}_{safe_hint}_{uuid.uuid4().hex[:8]}"
+        bind_tag = _attempt_record_key(bound_request_id, bound_attempt_id)[:10]
+        job_token = f"j_{int(time.time() * 1000)}_{os.getpid()}_{safe_hint}_{bind_tag}_{uuid.uuid4().hex[:6]}"
         if not _SAFE_TOKEN_RE.fullmatch(job_token):
-            job_token = f"j_{int(time.time() * 1000)}_{os.getpid()}_{uuid.uuid4().hex[:12]}"
+            job_token = f"j_{int(time.time() * 1000)}_{os.getpid()}_{bind_tag}_{uuid.uuid4().hex[:8]}"
 
         job_root_rel = Path("jobs") / job_token
         job_root = self.serve_dir / job_root_rel
         job_root.mkdir(parents=True, exist_ok=True)
+        self.attempts_dir.mkdir(parents=True, exist_ok=True)
         active_lock_path = job_root / ".active.lock"
+        att_path = self._attempt_path(bound_request_id, bound_attempt_id)
 
         job_path = self.serve_dir / f"{job_token}.job"
         tmp_path = self.serve_dir / f"{job_token}.tmp"
         done_path = self.serve_dir / f"{job_token}.done"
         log_path = self.serve_dir / f"{job_token}.log"
 
+        preserve_for_reconciliation = False
+        t_lock0 = time.monotonic()
         with active_lock_path.open("a+b") as lock_handle:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+            t_lock1 = time.monotonic()
             try:
                 self._touch_activity()
+                t_stage0 = time.monotonic()
                 src_feat = Path(featurised_dir).expanduser().resolve()
                 if _path_is_within(src_feat, self.serve_dir):
                     rel_feat = src_feat.relative_to(self.serve_dir.resolve())
@@ -1320,6 +1772,7 @@ class ResidentServeClient:
                     server_spool_dir=self.container_spool_dir,
                     job_root_rel=job_root_rel,
                 )
+                t_stage1 = time.monotonic()
 
                 feat_str = str(server_feat_path)
                 if "\n" in feat_str or "\r" in feat_str:
@@ -1331,46 +1784,156 @@ class ResidentServeClient:
                     lines.append(flag)
                 payload = "\n".join(lines) + "\n"
 
-                done_path.unlink(missing_ok=True)
+                if done_path.is_file():
+                    self.dropped_stale_replies.append({
+                        "reason": "preexisting_done_before_submit",
+                        "request_id": bound_request_id,
+                        "attempt_id": bound_attempt_id,
+                        "job_token": job_token,
+                    })
+                    done_path.unlink(missing_ok=True)
                 log_path.unlink(missing_ok=True)
+
+                attempt_record: dict[str, Any] = {
+                    "schema_name": SCHEMA_ATTEMPT,
+                    "schema_version": 1,
+                    "request_id": bound_request_id,
+                    "attempt_id": bound_attempt_id,
+                    "job_id": str(job_id),
+                    "job_token": job_token,
+                    "pool_key": self.pool_key,
+                    "server_pid": srv_pid,
+                    "server_start_ticks": srv_ticks,
+                    "submitted_at": _utc_now_iso(),
+                    "submitted_epoch": time.time(),
+                    "copybacks": [[str(s), str(d)] for s, d in copybacks],
+                    "state": "in_flight",
+                    "exit_code": None,
+                    "outputs_copied": False,
+                }
+                _atomic_write_json(att_path, attempt_record)
+
+                t_enqueue0 = time.monotonic()
                 _atomic_write_text(job_path, payload)
+                t_enqueue1 = time.monotonic()
+                try:
+                    job_mtime_ns = job_path.stat().st_mtime_ns
+                except OSError:
+                    job_mtime_ns = None
+                if job_mtime_ns is not None:
+                    attempt_record["job_mtime_ns"] = job_mtime_ns
+                    try:
+                        _atomic_write_json(att_path, attempt_record)
+                    except OSError:
+                        pass
 
                 start_ts = time.monotonic()
+                exit_code: int | None = None
                 while True:
                     if done_path.is_file():
-                        break
-                    if not self._check_alive():
+                        ok, parsed_rc, stale_reason, _meta = parse_bound_done_reply(
+                            done_path,
+                            expected_request_id=bound_request_id,
+                            expected_attempt_id=bound_attempt_id,
+                            expected_job_token=job_token,
+                            expected_server_pid=srv_pid,
+                            expected_server_start_ticks=srv_ticks,
+                            min_mtime_ns=job_mtime_ns,
+                            job_path=job_path,
+                        )
+                        if ok and parsed_rc is not None:
+                            exit_code = parsed_rc
+                            break
+                        self.dropped_stale_replies.append({
+                            "reason": stale_reason or "stale_reply",
+                            "request_id": bound_request_id,
+                            "attempt_id": bound_attempt_id,
+                            "job_token": job_token,
+                        })
+                        done_path.unlink(missing_ok=True)
+                    if not self._check_alive(expected_pid=srv_pid, expected_ticks=srv_ticks):
                         time.sleep(0.05)
                         if done_path.is_file():
-                            break
+                            ok, parsed_rc, _stale_reason, _meta = parse_bound_done_reply(
+                                done_path,
+                                expected_request_id=bound_request_id,
+                                expected_attempt_id=bound_attempt_id,
+                                expected_job_token=job_token,
+                                expected_server_pid=srv_pid,
+                                expected_server_start_ticks=srv_ticks,
+                            )
+                            if ok and parsed_rc is not None:
+                                exit_code = parsed_rc
+                                break
+                        attempt_record["state"] = "orphaned"
+                        attempt_record["updated_at"] = _utc_now_iso()
+                        try:
+                            _atomic_write_json(att_path, attempt_record)
+                        except OSError:
+                            pass
                         raise ResidentServerUnavailableError(
                             f"Resident --serve server {self.pool_key} died or was evicted while running job {job_token}"
                         )
                     if timeout is not None and (time.monotonic() - start_ts) >= float(timeout):
-                        raise TimeoutError(
-                            f"Resident --serve job {job_token} timed out after {float(timeout):.1f}s"
+                        attempt_record["state"] = "ack_lost"
+                        attempt_record["updated_at"] = _utc_now_iso()
+                        try:
+                            _atomic_write_json(att_path, attempt_record)
+                        except OSError:
+                            pass
+                        preserve_for_reconciliation = True
+                        raise ResidentAckLostError(
+                            f"Resident --serve job {job_token} timed out after {float(timeout):.1f}s "
+                            f"(ack lost; reconcile via present owner {self.pool_key})",
+                            request_id=bound_request_id,
+                            attempt_id=bound_attempt_id,
+                            job_token=job_token,
+                            pool_key=self.pool_key,
                         )
                     time.sleep(self.poll_interval)
 
-                exit_code = _parse_done_exit_code(done_path)
+                t_compute_done = time.monotonic()
+                assert exit_code is not None
                 log_text = ""
                 if log_path.is_file():
                     log_text = log_path.read_text(encoding="utf-8", errors="replace")
 
+                t_copy0 = time.monotonic()
+                outputs_copied = False
                 if exit_code == 0:
                     for spool_out_dir, orig_out_parent in copybacks:
                         _copy_outputs_back(spool_out_dir, orig_out_parent)
+                    outputs_copied = True
+                t_copy1 = time.monotonic()
 
+                attempt_record["state"] = "completed" if exit_code == 0 else "failed"
+                attempt_record["exit_code"] = int(exit_code)
+                attempt_record["log_text"] = log_text[-4000:]
+                attempt_record["outputs_copied"] = outputs_copied
+                attempt_record["completed_at"] = _utc_now_iso()
+                attempt_record["updated_at"] = attempt_record["completed_at"]
+                try:
+                    _atomic_write_json(att_path, attempt_record)
+                except OSError:
+                    pass
+
+                self.last_submit_timings = {
+                    "queue_ms": round(max(0.0, ((t_lock1 - t_lock0) + (t_enqueue1 - t_enqueue0)) * 1000.0), 3),
+                    "transfer_ms": round(max(0.0, ((t_stage1 - t_stage0) + (t_copy1 - t_copy0)) * 1000.0), 3),
+                    "compute_ms": round(max(0.0, (t_compute_done - start_ts) * 1000.0), 3),
+                }
+                self.last_attempt_record = dict(attempt_record)
                 self._touch_activity(increment_jobs=1)
                 return exit_code, log_text
             finally:
-                for p in (tmp_path, job_path, done_path, log_path):
-                    try:
-                        p.unlink(missing_ok=True)
-                    except OSError:
-                        pass
                 fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
-                shutil.rmtree(job_root, ignore_errors=True)
+                if not preserve_for_reconciliation:
+                    for p in (tmp_path, job_path, done_path, log_path):
+                        try:
+                            p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    shutil.rmtree(job_root, ignore_errors=True)
 
     def close(self) -> None:
         """Detach cleanly WITHOUT sending `quit` (server remains resident)."""
@@ -1385,6 +1948,19 @@ class ResidentServeClient:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+
+def reconcile_resident_attempt(
+    spool_dir: Path | str,
+    request_id: str,
+    attempt_id: str | None = None,
+    *,
+    wait_timeout: float = 0.0,
+    poll_interval: float = 0.02,
+) -> dict[str, Any]:
+    """Reconcile a resident attempt through the present execution owner without rerunning."""
+    client = ResidentServeClient(spool_dir, poll_interval=poll_interval)
+    return client.reconcile_attempt(request_id, attempt_id, wait_timeout=wait_timeout)
 
 
 def resolve_resident_serve_client(
@@ -1893,6 +2469,178 @@ def plan_resident_pool_action(
 # Server command builder for colabfold-cuda containers (Apptainer & udocker)
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class CfNativeInvocation:
+    """Unified invocation specification shared across direct, batch-local serve, and resident paths (R1.06)."""
+
+    family: str
+    binary: str
+    server_base_args: tuple[str, ...]
+    item_flags: tuple[str, ...] = ()
+    gpu_count: int = 1
+    no_fp8: bool = False
+    weights_bundle_id: str = ""
+    sharding_flags: tuple[str, ...] = ()
+
+    def build_direct_cmd(self, featurised_dir: Path | str) -> list[str]:
+        """Build direct single-process native CLI command (supports 1 GPU or multi-GPU sharding)."""
+        base_set = set(self.server_base_args)
+        dedup_item = [f for f in self.item_flags if f not in base_set]
+        return [self.binary, str(featurised_dir), *self.server_base_args, *self.sharding_flags, *dedup_item]
+
+    def build_serve_server_cmd(self, serve_dir: Path | str) -> list[str]:
+        """Build single-GPU `--serve=<serve_dir>` command shared by batch-local and cross-job resident servers."""
+        if isinstance(self.gpu_count, bool) or int(self.gpu_count) != 1 or self.sharding_flags:
+            raise ValueError(
+                f"colabfold-cuda --serve mode requires single-GPU execution (gpu_count=1); got {self.gpu_count!r}"
+            )
+        return [self.binary, "-", *self.server_base_args, f"--serve={serve_dir}"]
+
+    def build_serve_job_flags(self) -> list[str]:
+        """Build per-item flag lines for a `--serve` `.job` file."""
+        return list(self.item_flags)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "family": self.family,
+            "binary": self.binary,
+            "server_base_args": list(self.server_base_args),
+            "item_flags": list(self.item_flags),
+            "gpu_count": self.gpu_count,
+            "no_fp8": self.no_fp8,
+            "weights_bundle_id": self.weights_bundle_id,
+            "sharding_flags": list(self.sharding_flags),
+        }
+
+
+def build_cf_native_invocation(
+    *,
+    family: str,
+    binary: str | None = None,
+    bundle: Path | str | None = None,
+    fold_bundle: Path | str | None = None,
+    esmc_bundle: Path | str | None = None,
+    weights_dir: Path | str | None = None,
+    weights_mount: str | None = None,
+    weights_bundle_id: str | None = None,
+    no_fp8: bool = False,
+    gpu_count: int = 1,
+    item_flags: Sequence[str] = (),
+    update: str = "ed",
+    schedule: str = "af3",
+) -> CfNativeInvocation:
+    """Single authoritative invocation builder for direct native, batch-local serve, and cross-job resident paths."""
+    norm_fam = normalize_cf_family(family)
+    if isinstance(gpu_count, bool) or int(gpu_count) < 1:
+        raise ValueError(f"gpu_count must be >= 1; got {gpu_count!r}")
+    gpus = int(gpu_count)
+    if norm_fam == "opendde_v2" and gpus > 1:
+        raise ValueError("opendde_v2 on colabfold-cuda is single-GPU only; multi-GPU CP routes to opendde.sif")
+
+    wroot = weights_mount.rstrip("/") if weights_mount else None
+    norm_bundle = normalize_weights_bundle_id(
+        weights_bundle_id if weights_bundle_id is not None else (bundle or fold_bundle or weights_dir),
+        family=norm_fam,
+    )
+    sharding = (f"--gpus={gpus}",) if gpus > 1 else ()
+    clean_item_flags = tuple(str(tok).strip() for tok in item_flags if str(tok).strip())
+
+    if norm_fam in {"protenix2", "opendde_v2"}:
+        eff_bin = str(binary or "cf-af3")
+        bundle_arg = str(bundle) if bundle is not None else f"{wroot or '/cf_weights'}/{norm_bundle}"
+        base_args = [
+            f"--bundle={bundle_arg}",
+            f"--family={norm_fam}",
+            "--fold",
+            "--fast",
+            f"--update={update}",
+            f"--schedule={schedule}",
+        ]
+        if no_fp8:
+            base_args.append("--no-fp8")
+        return CfNativeInvocation(
+            family=norm_fam,
+            binary=eff_bin,
+            server_base_args=tuple(base_args),
+            item_flags=clean_item_flags,
+            gpu_count=gpus,
+            no_fp8=bool(no_fp8),
+            weights_bundle_id=norm_bundle,
+            sharding_flags=sharding,
+        )
+
+    if norm_fam == "boltz2":
+        eff_bin = str(binary or "cf-af3")
+        bundle_arg = str(bundle) if bundle is not None else f"{wroot or '/cf_weights'}/{norm_bundle}"
+        base_args = [
+            f"--bundle={bundle_arg}",
+            "--family=boltz2",
+            "--fold",
+            "--fast",
+            "--msa-draw=pass",
+        ]
+        if no_fp8:
+            base_args.append("--no-fp8")
+        return CfNativeInvocation(
+            family=norm_fam,
+            binary=eff_bin,
+            server_base_args=tuple(base_args),
+            item_flags=clean_item_flags,
+            gpu_count=gpus,
+            no_fp8=bool(no_fp8),
+            weights_bundle_id=norm_bundle,
+            sharding_flags=sharding,
+        )
+
+    if norm_fam == "ef2":
+        eff_bin = str(binary or "cf-ef2")
+        if fold_bundle is not None and esmc_bundle is not None:
+            fold_arg = str(fold_bundle)
+            esmc_arg = str(esmc_bundle)
+            eff_bundle_id = f"{Path(fold_arg).name}+{Path(esmc_arg).name}"
+        else:
+            if "+" in norm_bundle:
+                fold_name, esmc_name = norm_bundle.split("+", 1)
+            else:
+                fold_name, esmc_name = norm_bundle, "af3am-esmc"
+            mount_base = wroot or "/cf_weights"
+            fold_arg = f"{mount_base}/{fold_name}"
+            esmc_arg = f"{mount_base}/{esmc_name}"
+            eff_bundle_id = f"{fold_name}+{esmc_name}"
+        base_args = [
+            f"--fold-bundle={fold_arg}",
+            f"--esmc-bundle={esmc_arg}",
+        ]
+        if no_fp8:
+            base_args.append("--no-fp8")
+        return CfNativeInvocation(
+            family=norm_fam,
+            binary=eff_bin,
+            server_base_args=tuple(base_args),
+            item_flags=clean_item_flags,
+            gpu_count=gpus,
+            no_fp8=bool(no_fp8),
+            weights_bundle_id=eff_bundle_id,
+            sharding_flags=sharding,
+        )
+
+    if norm_fam == "bioemu2":
+        eff_bin = str(binary or "cf-bioemu2")
+        weights_arg = str(weights_dir) if weights_dir is not None else f"{wroot or '/cf_weights'}/{norm_bundle}"
+        return CfNativeInvocation(
+            family=norm_fam,
+            binary=eff_bin,
+            server_base_args=(f"--weights={weights_arg}",),
+            item_flags=clean_item_flags,
+            gpu_count=gpus,
+            no_fp8=False,
+            weights_bundle_id=norm_bundle,
+            sharding_flags=sharding,
+        )
+
+    raise ValueError(f"Unsupported family: {norm_fam!r}")
+
+
 def build_cf_serve_inner_cmd(
     *,
     family: str,
@@ -1901,67 +2649,14 @@ def build_cf_serve_inner_cmd(
     weights_mount: str = "/cf_weights",
     no_fp8: bool = False,
 ) -> list[str]:
-    """Build the untouched in-container `cf-* --serve=<serve_dir>` command."""
-    norm_fam = normalize_cf_family(family)
-    norm_bundle = normalize_weights_bundle_id(weights_bundle_id, family=norm_fam)
-    wroot = weights_mount.rstrip("/")
-
-    if norm_fam in {"protenix2", "opendde_v2"}:
-        cmd = [
-            "cf-af3",
-            "-",
-            f"--bundle={wroot}/{norm_bundle}",
-            f"--family={norm_fam}",
-            "--fold",
-            "--fast",
-            "--update=ed",
-            "--schedule=af3",
-        ]
-        if no_fp8:
-            cmd.append("--no-fp8")
-        cmd.append(f"--serve={serve_dir}")
-        return cmd
-
-    if norm_fam == "boltz2":
-        cmd = [
-            "cf-af3",
-            "-",
-            f"--bundle={wroot}/{norm_bundle}",
-            "--family=boltz2",
-            "--fold",
-            "--fast",
-            "--msa-draw=pass",
-        ]
-        if no_fp8:
-            cmd.append("--no-fp8")
-        cmd.append(f"--serve={serve_dir}")
-        return cmd
-
-    if norm_fam == "ef2":
-        if "+" in norm_bundle:
-            fold_name, esmc_name = norm_bundle.split("+", 1)
-        else:
-            fold_name, esmc_name = norm_bundle, "af3am-esmc"
-        cmd = [
-            "cf-ef2",
-            "-",
-            f"--fold-bundle={wroot}/{fold_name}",
-            f"--esmc-bundle={wroot}/{esmc_name}",
-        ]
-        if no_fp8:
-            cmd.append("--no-fp8")
-        cmd.append(f"--serve={serve_dir}")
-        return cmd
-
-    if norm_fam == "bioemu2":
-        return [
-            "cf-bioemu2",
-            "-",
-            f"--weights={wroot}/{norm_bundle}",
-            f"--serve={serve_dir}",
-        ]
-
-    raise ValueError(f"Unsupported family: {norm_fam!r}")
+    """Build the untouched in-container `cf-* --serve=<serve_dir>` command via the unified builder."""
+    return build_cf_native_invocation(
+        family=family,
+        weights_mount=weights_mount,
+        weights_bundle_id=weights_bundle_id,
+        no_fp8=no_fp8,
+        gpu_count=1,
+    ).build_serve_server_cmd(serve_dir)
 
 
 def build_container_resident_server_cmd(

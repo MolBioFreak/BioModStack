@@ -2160,13 +2160,13 @@ def _local_nextflow_source_root(invocation, params, environment):
     return root
 
 
-async def _compile_launch_nextflow_invocation(session, job, params, output_dir, *, prepared_invocation=None):
+async def _compile_launch_nextflow_invocation(session, job, params, output_dir, *, prepared_invocation=None, cf_policy_decision=None):
     """One execution-owner handoff for local retry and ordinary remote launch."""
     from dataclasses import replace
     from component_runtime import canonical_bytes
 
     if prepared_invocation is None:
-        invocation = compile_job_nextflow_invocation(job, params, output_dir)
+        invocation = compile_job_nextflow_invocation(job, params, output_dir, cf_policy_decision=cf_policy_decision)
         invocation.materialize_inputs(Path(output_dir))
     else:
         # The same compiler-produced input roster was materialized for hosted
@@ -3352,7 +3352,10 @@ async def launch_nextflow_job(
             )
             if _cf_res['params_updates']:
                 launch_params = {**launch_params, **_cf_res['params_updates']}
-            _cf_cache_key = f"{getattr(job, 'id', '')}:{compute_policy_input_fingerprint(model_id, launch_params, mode=mode, target_kind=_cf_target_kind, target_id=_cf_target_id)}"
+            from services.core_protein_scientific_contract import workflow_params as _cf_workflow_params
+            _cf_fp_params = _cf_workflow_params(job, launch_params)
+            _cf_cache_key = f"{getattr(job, 'id', '')}:{compute_policy_input_fingerprint(model_id, _cf_fp_params, mode=mode, target_kind=_cf_target_kind, target_id=_cf_target_id)}"
+            _cf_frozen = {**_cf_res, '_policy_cache_key': _cf_cache_key}
             if _cf_res['active_models']:
                 logger.info(
                     '[COLABFOLD-CUDA] Job %s (%s) routed models [%s] to untouched colabfold_cuda.sif fast path',
@@ -3385,7 +3388,9 @@ async def launch_nextflow_job(
                 if gpu_id is not None:
                     launch_params['gpu_id'] = gpu_id
                 with scoped_workflow_policy_decision(_cf_cache_key, _cf_res):
-                    prepared_invocation = compile_job_nextflow_invocation(job, launch_params, output_dir)
+                    prepared_invocation = compile_job_nextflow_invocation(
+                        job, launch_params, output_dir, cf_policy_decision=_cf_frozen
+                    )
                 prepared_invocation.materialize_inputs(Path(output_dir))
                 msa_params = {**launch_params, **prepared_invocation.native_parameters}
             # Provider work is controller-owned; transfer is independent of
@@ -3423,6 +3428,7 @@ async def launch_nextflow_job(
                     launch_params["gpu_id"] = gpu_id
                 remote_invocation = await _compile_launch_nextflow_invocation(
                     session, job, launch_params, output_dir,
+                    cf_policy_decision=_cf_frozen,
                     **({'prepared_invocation': prepared_invocation} if prepared_invocation is not None else {}))
                 remote_command = list(remote_invocation.command)
                 remote_environment = {"NXF_ANSI_LOG": "false"}
@@ -3673,6 +3679,7 @@ async def launch_nextflow_job(
                 else:
                     invocation = await _compile_launch_nextflow_invocation(
                         session, job, launch_params, output_dir,
+                        cf_policy_decision=(_cf_frozen if attempt == 1 else None),
                         **({'prepared_invocation': prepared_invocation} if prepared_invocation is not None else {}))
                 prepared_invocation = None  # A subsequent authorized retry gets its own native compilation.
                 image_environment = await _pin_local_invocation_images(session, job, invocation)
@@ -4265,14 +4272,14 @@ pickle.dump(invocation, sys.stdout.buffer)
 
 
 @overload
-def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: Literal[True]) -> 'NativeInvocationPreview': ...
+def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: Literal[True], cf_policy_decision: Optional[Dict[str, Any]] = None) -> 'NativeInvocationPreview': ...
 
 
 @overload
-def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: Literal[False] = False) -> 'NativeInvocation': ...
+def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: Literal[False] = False, cf_policy_decision: Optional[Dict[str, Any]] = None) -> 'NativeInvocation': ...
 
 
-def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: bool = False):
+def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: bool = False, cf_policy_decision: Optional[Dict[str, Any]] = None):
     """Bind persisted request origin and trusted MSA transport without writes."""
     from dataclasses import replace
     from component_runtime import SourceIdentity, canonical_bytes
@@ -4310,7 +4317,19 @@ def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: b
     _cf_target_id = str(getattr(job, 'execution_target_id', None) or '').strip() or None
     _cf_target_kind = 'remote' if _cf_target_id else ('preview' if _preview_only else 'local')
     _cf_cache_key = f"{getattr(job, 'id', '')}:{compute_policy_input_fingerprint(job.model_id, prepared, mode=job.mode, target_kind=_cf_target_kind, target_id=_cf_target_id)}"
-    _cf_res = get_scoped_workflow_policy_decision(_cf_cache_key)
+    _cf_res = None
+    if isinstance(cf_policy_decision, dict):
+        _cf_dec_placement = cf_policy_decision.get('placement')
+        _cf_dec_key = cf_policy_decision.get('_policy_cache_key')
+        _cf_placement_ok = (
+            isinstance(_cf_dec_placement, dict)
+            and _cf_dec_placement.get('target_kind') == _cf_target_kind
+            and _cf_dec_placement.get('target_id') == _cf_target_id
+        )
+        if _cf_placement_ok and (_cf_dec_key is None or _cf_dec_key == _cf_cache_key):
+            _cf_res = cf_policy_decision
+    if _cf_res is None:
+        _cf_res = get_scoped_workflow_policy_decision(_cf_cache_key)
     if _cf_res is None:
         _cf_res = resolve_workflow_colabfold_cuda_flags(
             job.model_id,
