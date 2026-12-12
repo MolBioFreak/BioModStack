@@ -374,7 +374,7 @@ export function StructuralSurfaceTab({
         <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-primary bg-surface-secondary p-3 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-bold text-content-primary">Composable Off-HTTP Modules:</span>
+                    <span className="font-bold text-content-primary">Structure settings</span>
                     <label className="flex items-center gap-1">
                         <span className="text-content-muted">Anchor chain</span>
                         <input
@@ -408,10 +408,10 @@ export function StructuralSurfaceTab({
                         </label>
                     )}
                     <span className="rounded-full border border-border-primary bg-surface px-2.5 py-0.5 font-mono text-content-muted">
-                        structural_cross_analysis_v1: {crossQuery.data?.status ?? 'idle'}
+                        3D comparison: {crossQuery.data?.status ?? (crossRunId?'loading':'none selected')}
                     </span>
                     <span className="rounded-full border border-border-primary bg-surface px-2.5 py-0.5 font-mono text-content-muted">
-                        structural_surface_v1: {surfaceQuery.data?.status ?? 'idle'}
+                        Surface ESP: {surfaceQuery.data?.status ?? (surfaceRunId?'loading':'none selected')}
                     </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -496,7 +496,7 @@ export function StructuralSurfaceTab({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="min-w-0">
                             <h2 className="text-sm font-bold text-content-primary">Aligned 3D Medoid Superposition (Mol*)</h2>
-                            <p className="text-xs text-content-muted">O(1) polymer ColorThemeProvider · Instant overlay toggle</p>
+                            <p className="text-xs text-content-muted">Select a structure to inspect its overlay</p>
                         </div>
                         <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-content-primary">
                             <input type="checkbox" checked={showSurface} onChange={(e) => setShowSurface(e.target.checked)} />

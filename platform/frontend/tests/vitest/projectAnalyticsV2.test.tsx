@@ -50,6 +50,14 @@ describe('Project Analytics v2: pagination, saved-run hydration, run selector, a
         httpMock.put.mockReset();
     });
 
+    it('combines all completed structural parts without double-counting the shared reference', async()=>{
+        const {combinedStructuralRows}=await import('../../src/features/projectAnalytics/projectAnalyticsApi');
+        httpMock.get.mockImplementation(async (url:string)=>({data:{status:'completed',jobs:[{job_id:'ref'},{job_id:url.endsWith('/one')?'a':'b'}]}}));
+        const rows=await combinedStructuralRows(['one','two'],false,['ref','a','b']);
+        expect(rows.map(r=>r[0])).toEqual(['ref','a','b']);
+        await expect(combinedStructuralRows(['one'],false,['ref','a','b'])).rejects.toThrow(/incomplete/i);
+    });
+
     it('opens a named saved project result rather than the default workbook', async () => {
         vi.stubGlobal('fetch',vi.fn(async()=>({ok:true,json:async()=>({available:true,entry_url:'http://localhost:18180/stats/'})})));
         httpMock.get.mockImplementation(async(url:string)=>({data:url.includes('/hub')?{
@@ -250,8 +258,8 @@ describe('Project Analytics v2: pagination, saved-run hydration, run selector, a
         // All 4 runs across both paginated hub pages are scoped
         expect(text).toContain('4 project runs scoped');
         // Automatically switched to Tab 3 (Structural) and hydrated BOTH surface and linked cross runs!
-        expect(text).toContain('structural_surface_v1: completed');
-        expect(text).toContain('structural_cross_analysis_v1: completed');
+        expect(text).toContain('Surface ESP: completed');
+        expect(text).toContain('3D comparison: completed');
         expect(text).toContain('Large-cohort mode active');
         expect(text).toContain('Saved Analyses (1)');
         expect(text).toContain('1 running');

@@ -207,6 +207,26 @@ export async function runProjectPairedCompare(
     )).data;
 }
 
+export async function combinedStructuralRows(parts:string[], surface:boolean, expected:string[]) {
+    const rows = new Map<string,(string|number)[]>();
+    for (const id of parts) {
+        if(surface) {
+            const result = await getStructuralSurface(id);
+            if(result.status!=='completed') throw Error('Surface analysis incomplete');
+            for(const s of result.jobs) rows.set(s.job_id,[s.job_id,s.job_name,s.whole_domain?.exposed_net_charge??'',
+                s.whole_domain?.total_net_charge??'',s.whole_domain?.mean_esp_kTe??'',s.whole_domain?.sasa??'',
+                s.dipole_magnitude_debye??'',s.salt_bridge_count??'']);
+        } else {
+            const result = await getStructuralCrossAnalysis(id);
+            if(result.status!=='completed') throw Error('3D analysis incomplete');
+            for(const e of result.jobs) rows.set(e.job_id,[e.job_id,e.job_name,e.n_models,e.within_rmsd_summary?.median??'',
+                e.mean_rmsf_angstrom??'',e.peak_rmsf_angstrom??'']);
+        }
+    }
+    if(rows.size!==new Set(expected).size || expected.some(id=>!rows.has(id))) throw Error('Incomplete structural results');
+    return [...rows.values()];
+}
+
 export async function startStructuralBatch(kind:'cross'|'surface', settings:Record<string,unknown>) {
     return (await api.post<{parts:{run_id:string;job_ids:string[];status:string}[]}>(
         '/api/analytics/structural-batch', {kind,settings}, {timeout:180000},

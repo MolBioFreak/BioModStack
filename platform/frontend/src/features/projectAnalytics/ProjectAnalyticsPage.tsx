@@ -7,6 +7,7 @@ import { Button } from '../../components/ui/Button';
 import { buildStatsToolkitRunUrl, type CalibrationScreeningResponse } from '../analytics/proteinAdvancedStatsApi';
 import {
     PROJECT_ANALYTICS_CONFIG_SCHEMA,
+    combinedStructuralRows, downloadTsv,
     fetchProjectJobsByIds,
     getAllProjectHub,
     getAnalysisRunEnvelope,
@@ -296,6 +297,13 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
 
     const projectName = hubQuery.data?.project.name ?? projectId;
     const jobs = jobsQuery.data ?? [];
+    const exportGroup = useMutation({mutationFn:async (items:ProjectHubItem[])=>{
+        const surface=items[0].tool_id==='structural_surface_v1';
+        const rows=await combinedStructuralRows(items.map(r=>r.id),surface,items.flatMap(r=>r.source_job_ids??[]));
+        downloadTsv(`structural_${items[0].batch_id}.tsv`,surface?
+            ['job_id','job_name','exposed_net_charge','total_net_charge','mean_esp_kTe','sasa_A2','dipole_D','salt_bridges']:
+            ['job_id','job_name','n_models','within_rmsd_median_A','mean_rmsf_A','peak_rmsf_A'],rows);
+    },onError:error=>setHandoffNotice(String(error))});
     const completedJobs = jobs.filter(j=>j.status==='completed');
     const emptyJobs = new Set(allInSilicoItems.filter(j=>j.design_count===0).map(j=>j.id));
     const structuralJobs = completedJobs.filter(j=>!emptyJobs.has(j.id));
@@ -451,12 +459,15 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
             {analysisEnvelopeQuery.isError && <p role="alert">{projectManagerErrorMessage(analysisEnvelopeQuery.error)}</p>}
             <p className="text-xs text-content-muted">{jobs.length} loaded · {jobs.filter(j=>j.status==='completed').length} completed · Factorial and calibration use saved factor rows ({effectiveConfig.factor_rows.length}, {effectiveConfig.factor_rows.filter(r=>selectedJobIds.includes(r.job_id)).length} in scope). Use Auto-Suggest to preview replacement rows.</p>
             <details className="rounded-xl border border-border-primary bg-surface px-4 py-3 text-xs" open={activeCount>0}>
-                <summary className="cursor-pointer font-semibold">Analysis activity · {running} running · {activeCount-running} queued · {activity.filter(r=>r.status==='failed').length} failed</summary>
+                <summary className="cursor-pointer font-semibold">Analysis activity · {running} running · {activeCount-running} queued · {activity.filter(r=>['completed','verified'].includes(r.status)).length} completed · {activity.filter(r=>r.status==='failed').length} failed</summary>
                 <div className="mt-2 max-h-64 overflow-auto">
                     {Array.from(activityGroups, ([id,items])=><div key={id} className="border-t border-border-primary py-2">
-                        {items.length>1 && <div className="mb-1 font-semibold">{new Set(items.flatMap(r=>r.source_job_ids??[])).size} unique runs · {items.filter(r=>['completed','verified'].includes(r.status)).length}/{items.length} parts complete</div>}
+                        {items.length>1 && <div className="mb-1 font-semibold">{new Set(items.flatMap(r=>r.source_job_ids??[])).size} unique runs · {items.filter(r=>['completed','verified'].includes(r.status)).length}/{items.length} parts complete
+                            {items.every(r=>['completed','verified'].includes(r.status)) && <button type="button" disabled={exportGroup.isPending} className="ml-3 text-accent" onClick={()=>exportGroup.mutate(items)}>Combined TSV</button>}
+                        </div>}
                         {items.map(r=><button type="button" key={r.id} onClick={()=>handleLoadSavedAnalysisRun(r)} className="flex w-full items-center gap-3 rounded px-2 py-1 text-left hover:bg-surface-secondary">
-                            <span className="font-semibold">{r.title}</span><span className="flex-1 text-content-muted">{r.subtitle}</span>
+                            <span className={`rounded px-2 py-1 ${r.status==='failed'?'bg-red-500/10 text-red-400':r.status==='running'?'bg-accent/10 text-accent':'bg-surface-secondary'}`}>{r.status==='verified'?'completed':r.status}</span>
+                            <span className="font-semibold">{r.title}</span><span className="flex-1 text-content-muted">{r.subtitle.replace(/^(queued|running|failed|completed|cancelled) · /,'')}</span>
                             <span>{r.updated_at?.slice(0,16).replace('T',' ')}</span><span className="text-accent">Open</span>
                         </button>)}
                     </div>)}
