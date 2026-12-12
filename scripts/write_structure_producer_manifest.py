@@ -6,6 +6,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import re
 import shutil
 from pathlib import Path, PurePosixPath
@@ -19,11 +20,22 @@ _RANK_PATTERNS = {
 }
 COLABFOLD_CUDA_AF3_DIALECT = "colabfold_cuda_af3_v1"
 COLABFOLD_CUDA_COMMIT = "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
+COLABFOLD_CUDA_BUILD_PROVENANCE_SCHEMA = "bms.colabfold_cuda.build_provenance.v1"
+COLABFOLD_CUDA_BUILD_PROVENANCE_DEFAULT_PATH = Path("/opt/colabfold-cuda/BUILD_PROVENANCE.json")
+COLABFOLD_CUDA_BUILD_PROVENANCE_ENV = "BMS_COLABFOLD_CUDA_BUILD_PROVENANCE_PATH"
+IMPLEMENTATION_REVISION_UNKNOWN = "unknown"
+_HEX_40 = re.compile(r"[0-9a-f]{40}\Z")
+_HEX_64 = re.compile(r"[0-9a-f]{64}\Z")
 _OPTIONAL_PRODUCER_META_KEYS = (
     "producer_dialect",
     "producer_runtime_commit",
     "runtime_backend",
     "fp8_enabled",
+    "model_version",
+    "implementation_revision",
+    "producer_cpp_commit",
+    "producer_patch_set_sha256",
+    "build_provenance_sha256",
 )
 
 
@@ -33,6 +45,198 @@ def _sha256(path: Path) -> str:
         while chunk := handle.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def compute_colabfold_cuda_patch_set_sha256(patches: Iterable[dict[str, Any]]) -> str:
+    """Compute the canonical SHA256 digest of a colabfold_cuda patch manifest."""
+    rows: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for item in patches:
+        if not isinstance(item, dict):
+            raise ValueError("patch manifest entry must be a mapping")
+        fname = item.get("file")
+        digest = item.get("sha256")
+        if not isinstance(fname, str) or not fname or fname in seen:
+            raise ValueError("patch manifest entry has invalid or duplicate filename")
+        if not isinstance(digest, str) or not _HEX_64.fullmatch(digest):
+            raise ValueError("patch manifest entry has invalid sha256 digest")
+        seen.add(fname)
+        rows.append((fname, digest))
+    if not rows:
+        raise ValueError("patch manifest must contain at least one patch")
+    rows.sort(key=lambda pair: pair[0])
+    payload = "\n".join(f"{digest}  {fname}" for fname, digest in rows) + "\n"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def derive_colabfold_cuda_implementation_revision(provenance: dict[str, Any] | None) -> str:
+    """Derive an immutable implementation revision solely from a build receipt."""
+    if not isinstance(provenance, dict):
+        return IMPLEMENTATION_REVISION_UNKNOWN
+    if provenance.get("schema") != COLABFOLD_CUDA_BUILD_PROVENANCE_SCHEMA:
+        return IMPLEMENTATION_REVISION_UNKNOWN
+    upstream = provenance.get("upstream_commit")
+    cpp_commit = provenance.get("cpp_submodule_commit")
+    if not isinstance(upstream, str) or not _HEX_40.fullmatch(upstream):
+        return IMPLEMENTATION_REVISION_UNKNOWN
+    if not isinstance(cpp_commit, str) or not _HEX_40.fullmatch(cpp_commit):
+        return IMPLEMENTATION_REVISION_UNKNOWN
+    modified = provenance.get("upstream_modified")
+    if modified is False:
+        if provenance.get("bms_patches"):
+            return IMPLEMENTATION_REVISION_UNKNOWN
+        derived = f"cf-{upstream[:8]}+cpp-{cpp_commit[:8]}+unpatched"
+    elif modified is True:
+        patch_set_sha256 = provenance.get("bms_patch_set_sha256")
+        if not isinstance(patch_set_sha256, str) or not _HEX_64.fullmatch(patch_set_sha256):
+            return IMPLEMENTATION_REVISION_UNKNOWN
+        if "bms_patches" in provenance:
+            patches = provenance.get("bms_patches")
+            if not isinstance(patches, list):
+                return IMPLEMENTATION_REVISION_UNKNOWN
+            try:
+                recomputed = compute_colabfold_cuda_patch_set_sha256(patches)
+            except ValueError:
+                return IMPLEMENTATION_REVISION_UNKNOWN
+            if recomputed != patch_set_sha256:
+                return IMPLEMENTATION_REVISION_UNKNOWN
+        derived = f"cf-{upstream[:8]}+cpp-{cpp_commit[:8]}+patch-{patch_set_sha256[:12]}"
+    else:
+        return IMPLEMENTATION_REVISION_UNKNOWN
+    declared = provenance.get("implementation_revision")
+    if declared is not None and declared != derived:
+        return IMPLEMENTATION_REVISION_UNKNOWN
+    return derived
+
+
+def extract_colabfold_cuda_build_provenance_labels(
+    provenance: dict[str, Any] | Path | str | None,
+) -> dict[str, str]:
+    """Extract immutable implementation labels from a BUILD_PROVENANCE receipt."""
+    if provenance is None:
+        return {"implementation_revision": IMPLEMENTATION_REVISION_UNKNOWN}
+    doc: Any
+    if isinstance(provenance, (Path, str)):
+        receipt_path = Path(provenance)
+        if not receipt_path.is_file():
+            return {"implementation_revision": IMPLEMENTATION_REVISION_UNKNOWN}
+        try:
+            raw_bytes = receipt_path.read_bytes()
+            doc = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return {"implementation_revision": IMPLEMENTATION_REVISION_UNKNOWN}
+        receipt_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    elif isinstance(provenance, dict):
+        doc = provenance
+        canonical = (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        receipt_sha256 = hashlib.sha256(canonical).hexdigest()
+    else:
+        return {"implementation_revision": IMPLEMENTATION_REVISION_UNKNOWN}
+    impl_rev = derive_colabfold_cuda_implementation_revision(doc)
+    if impl_rev == IMPLEMENTATION_REVISION_UNKNOWN:
+        return {"implementation_revision": IMPLEMENTATION_REVISION_UNKNOWN}
+    labels: dict[str, str] = {
+        "implementation_revision": impl_rev,
+        "producer_runtime_commit": doc["upstream_commit"],
+        "producer_cpp_commit": doc["cpp_submodule_commit"],
+        "build_provenance_sha256": receipt_sha256,
+    }
+    if doc.get("upstream_modified") is True:
+        labels["producer_patch_set_sha256"] = doc["bms_patch_set_sha256"]
+    return labels
+
+
+def resolve_implementation_revision_from_record(record: dict[str, Any] | None) -> str:
+    """Resolve implementation_revision from a persisted record without reading host installs."""
+    if not isinstance(record, dict):
+        return IMPLEMENTATION_REVISION_UNKNOWN
+    direct = record.get("implementation_revision")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    embedded = record.get("build_provenance")
+    if isinstance(embedded, dict):
+        derived = derive_colabfold_cuda_implementation_revision(embedded)
+        if derived != IMPLEMENTATION_REVISION_UNKNOWN:
+            return derived
+    nested = record.get("native_producer")
+    if isinstance(nested, dict):
+        nested_rev = resolve_implementation_revision_from_record(nested)
+        if nested_rev != IMPLEMENTATION_REVISION_UNKNOWN:
+            return nested_rev
+    upstream = record.get("producer_runtime_commit")
+    cpp_commit = record.get("producer_cpp_commit")
+    patch_sha = record.get("producer_patch_set_sha256")
+    if (
+        isinstance(upstream, str) and _HEX_40.fullmatch(upstream)
+        and isinstance(cpp_commit, str) and _HEX_40.fullmatch(cpp_commit)
+        and isinstance(patch_sha, str) and _HEX_64.fullmatch(patch_sha)
+    ):
+        return f"cf-{upstream[:8]}+cpp-{cpp_commit[:8]}+patch-{patch_sha[:12]}"
+    return IMPLEMENTATION_REVISION_UNKNOWN
+
+
+def _resolve_build_provenance_meta(
+    *,
+    producer_dialect: str | None,
+    producer_runtime_commit: str | None,
+    runtime_backend: str | None,
+    model_version: str | None,
+    implementation_revision: str | None,
+    build_provenance: dict[str, Any] | Path | str | None,
+    producer_cpp_commit: str | None,
+    producer_patch_set_sha256: str | None,
+    build_provenance_sha256: str | None,
+) -> dict[str, str | None]:
+    norm_model_version: str | None = None
+    if model_version is not None:
+        norm_model_version = str(model_version).strip()
+        if not norm_model_version:
+            raise ValueError("model_version must be a non-empty string or null")
+    is_cf_cuda = runtime_backend == "colabfold_cuda" or producer_dialect == COLABFOLD_CUDA_AF3_DIALECT
+    eff_commit = producer_runtime_commit
+    eff_cpp = producer_cpp_commit
+    eff_patch = producer_patch_set_sha256
+    eff_prov_sha = build_provenance_sha256
+    eff_impl_rev: str | None = None
+    if build_provenance is not None:
+        labels = extract_colabfold_cuda_build_provenance_labels(build_provenance)
+        derived_rev = labels["implementation_revision"]
+        if implementation_revision is not None:
+            explicit_rev = str(implementation_revision).strip()
+            if derived_rev != IMPLEMENTATION_REVISION_UNKNOWN and explicit_rev != derived_rev:
+                raise ValueError("implementation_revision disagrees with build_provenance receipt")
+        if eff_commit is not None and "producer_runtime_commit" in labels and eff_commit != labels["producer_runtime_commit"]:
+            raise ValueError("producer_runtime_commit disagrees with build_provenance receipt")
+        if eff_cpp is not None and "producer_cpp_commit" in labels and eff_cpp != labels["producer_cpp_commit"]:
+            raise ValueError("producer_cpp_commit disagrees with build_provenance receipt")
+        if eff_patch is not None and "producer_patch_set_sha256" in labels and eff_patch != labels["producer_patch_set_sha256"]:
+            raise ValueError("producer_patch_set_sha256 disagrees with build_provenance receipt")
+        eff_impl_rev = derived_rev if derived_rev != IMPLEMENTATION_REVISION_UNKNOWN else (
+            str(implementation_revision).strip() if implementation_revision and str(implementation_revision).strip() else IMPLEMENTATION_REVISION_UNKNOWN
+        )
+        eff_commit = eff_commit or labels.get("producer_runtime_commit")
+        eff_cpp = eff_cpp or labels.get("producer_cpp_commit")
+        eff_patch = eff_patch or labels.get("producer_patch_set_sha256")
+        eff_prov_sha = eff_prov_sha or labels.get("build_provenance_sha256")
+    elif implementation_revision is not None:
+        eff_impl_rev = str(implementation_revision).strip() or IMPLEMENTATION_REVISION_UNKNOWN
+    elif is_cf_cuda:
+        if (
+            isinstance(eff_commit, str) and _HEX_40.fullmatch(eff_commit)
+            and isinstance(eff_cpp, str) and _HEX_40.fullmatch(eff_cpp)
+            and isinstance(eff_patch, str) and _HEX_64.fullmatch(eff_patch)
+        ):
+            eff_impl_rev = f"cf-{eff_commit[:8]}+cpp-{eff_cpp[:8]}+patch-{eff_patch[:12]}"
+        else:
+            eff_impl_rev = IMPLEMENTATION_REVISION_UNKNOWN
+    return {
+        "producer_runtime_commit": eff_commit,
+        "model_version": norm_model_version,
+        "implementation_revision": eff_impl_rev,
+        "producer_cpp_commit": eff_cpp,
+        "producer_patch_set_sha256": eff_patch,
+        "build_provenance_sha256": eff_prov_sha,
+    }
 
 
 def _format_for(path: Path, allowed: tuple[str, ...]) -> str | None:
@@ -155,10 +359,27 @@ def build_manifest(
     producer_runtime_commit: str | None = None,
     runtime_backend: str | None = None,
     fp8_enabled: bool | None = None,
+    model_version: str | None = None,
+    implementation_revision: str | None = None,
+    build_provenance: dict[str, Any] | Path | str | None = None,
+    producer_cpp_commit: str | None = None,
+    producer_patch_set_sha256: str | None = None,
+    build_provenance_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Build the exact candidate inventory owned by one predictor invocation."""
 
     validate_native_options(protein_science_contract_revision, producer_method, boltz_native_root)
+    resolved_meta = _resolve_build_provenance_meta(
+        producer_dialect=producer_dialect,
+        producer_runtime_commit=producer_runtime_commit,
+        runtime_backend=runtime_backend,
+        model_version=model_version,
+        implementation_revision=implementation_revision,
+        build_provenance=build_provenance,
+        producer_cpp_commit=producer_cpp_commit,
+        producer_patch_set_sha256=producer_patch_set_sha256,
+        build_provenance_sha256=build_provenance_sha256,
+    )
     if not _METHOD.fullmatch(producer_method):
         raise ValueError("producer_method is invalid")
     if producer_sample is not None and (not isinstance(producer_sample, str) or not producer_sample):
@@ -194,12 +415,21 @@ def build_manifest(
         }
         if producer_dialect is not None:
             entry["producer_dialect"] = producer_dialect
-        if producer_runtime_commit is not None:
-            entry["producer_runtime_commit"] = producer_runtime_commit
+        if resolved_meta["producer_runtime_commit"] is not None:
+            entry["producer_runtime_commit"] = resolved_meta["producer_runtime_commit"]
         if runtime_backend is not None:
             entry["runtime_backend"] = runtime_backend
         if fp8_enabled is not None:
             entry["fp8_enabled"] = bool(fp8_enabled)
+        for meta_key in (
+            "model_version",
+            "implementation_revision",
+            "producer_cpp_commit",
+            "producer_patch_set_sha256",
+            "build_provenance_sha256",
+        ):
+            if resolved_meta[meta_key] is not None:
+                entry[meta_key] = resolved_meta[meta_key]
         candidates.append(entry)
         if protein_science_contract_revision == 1:
             candidates[-1]["protein_science_contract_revision"] = 1
@@ -298,6 +528,11 @@ def write_publication(*, manifest_bytes: bytes, native_candidates: list[dict[str
                       producer_runtime_commit: str | None = None,
                       runtime_backend: str | None = None,
                       fp8_enabled: bool | None = None,
+                      model_version: str | None = None,
+                      implementation_revision: str | None = None,
+                      producer_cpp_commit: str | None = None,
+                      producer_patch_set_sha256: str | None = None,
+                      build_provenance_sha256: str | None = None,
                       job_id: str | None = None,
                       attempt_id: str | None = None) -> None:
     """Preserve invocation and native seed/sample paths in publication custody.
@@ -346,6 +581,16 @@ def write_publication(*, manifest_bytes: bytes, native_candidates: list[dict[str
             binding_row["runtime_backend"] = cand_backend
         if cand_fp8 is not None:
             binding_row["fp8_enabled"] = bool(cand_fp8)
+        for meta_key, fallback_val in (
+            ("model_version", model_version),
+            ("implementation_revision", implementation_revision),
+            ("producer_cpp_commit", producer_cpp_commit),
+            ("producer_patch_set_sha256", producer_patch_set_sha256),
+            ("build_provenance_sha256", build_provenance_sha256),
+        ):
+            cand_val = candidate.get(meta_key) if meta_key in candidate else fallback_val
+            if cand_val is not None:
+                binding_row[meta_key] = cand_val
         bindings.append(binding_row)
         # Bind optional native confidence while the original predictor task owns
         # the files. Local and remote publishDir retain the same descriptors.
@@ -433,6 +678,17 @@ def write_publication(*, manifest_bytes: bytes, native_candidates: list[dict[str
         descriptor["runtime_backend"] = eff_backend
     if eff_fp8 is not None:
         descriptor["fp8_enabled"] = bool(eff_fp8)
+    first_cand = manifest["candidates"][0] if manifest.get("candidates") else {}
+    for meta_key, fallback_val in (
+        ("model_version", model_version),
+        ("implementation_revision", implementation_revision),
+        ("producer_cpp_commit", producer_cpp_commit),
+        ("producer_patch_set_sha256", producer_patch_set_sha256),
+        ("build_provenance_sha256", build_provenance_sha256),
+    ):
+        eff_val = fallback_val if fallback_val is not None else first_cand.get(meta_key)
+        if eff_val is not None:
+            descriptor[meta_key] = eff_val
     if job_id is not None:
         descriptor["job_id"] = str(job_id)
     if attempt_id is not None:
@@ -462,6 +718,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--producer-runtime-commit", default=None)
     parser.add_argument("--runtime-backend", default=None)
     parser.add_argument("--fp8-enabled", default=None)
+    parser.add_argument("--model-version", default=None)
+    parser.add_argument("--implementation-revision", default=None)
+    parser.add_argument("--build-provenance", type=Path, default=None)
+    parser.add_argument("--producer-cpp-commit", default=None)
+    parser.add_argument("--producer-patch-set-sha256", default=None)
     parser.add_argument("--job-id", default=None)
     parser.add_argument("--attempt-id", default=None)
     args = parser.parse_args(argv)
@@ -483,6 +744,18 @@ def main(argv: list[str] | None = None) -> int:
         producer_sample = base64.b64decode(
             args.producer_sample_base64, validate=True
         ).decode("utf-8")
+    build_provenance = args.build_provenance
+    is_cf_cuda = args.runtime_backend == "colabfold_cuda" or args.producer_dialect == COLABFOLD_CUDA_AF3_DIALECT
+    if is_cf_cuda and build_provenance is None and args.implementation_revision is None:
+        env_prov = os.environ.get(COLABFOLD_CUDA_BUILD_PROVENANCE_ENV)
+        if env_prov is None:
+            candidate_prov = COLABFOLD_CUDA_BUILD_PROVENANCE_DEFAULT_PATH
+        elif env_prov.strip():
+            candidate_prov = Path(env_prov.strip())
+        else:
+            candidate_prov = None
+        if candidate_prov is not None and candidate_prov.is_file():
+            build_provenance = candidate_prov
     manifest = build_manifest(
         predictions_root=args.predictions_root,
         producer_method=args.producer_method,
@@ -494,6 +767,11 @@ def main(argv: list[str] | None = None) -> int:
         producer_runtime_commit=args.producer_runtime_commit,
         runtime_backend=args.runtime_backend,
         fp8_enabled=fp8_enabled,
+        model_version=args.model_version,
+        implementation_revision=args.implementation_revision,
+        build_provenance=build_provenance,
+        producer_cpp_commit=args.producer_cpp_commit,
+        producer_patch_set_sha256=args.producer_patch_set_sha256,
     )
     native_candidates = manifest["candidates"]
     if args.sequence_metadata_base64 is not None:
@@ -501,14 +779,20 @@ def main(argv: list[str] | None = None) -> int:
         manifest = sequence_manifest(manifest, metadata)
     manifest_bytes = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     if args.publication_dir is not None:
+        first_native = native_candidates[0] if native_candidates else {}
         write_publication(manifest_bytes=manifest_bytes, native_candidates=native_candidates,
                           manifest=manifest, predictions_root=args.predictions_root,
                           publication_dir=args.publication_dir,
                           published_structure_root=args.published_structure_root,
                           producer_dialect=args.producer_dialect,
-                          producer_runtime_commit=args.producer_runtime_commit,
+                          producer_runtime_commit=first_native.get("producer_runtime_commit") or args.producer_runtime_commit,
                           runtime_backend=args.runtime_backend,
                           fp8_enabled=fp8_enabled,
+                          model_version=first_native.get("model_version"),
+                          implementation_revision=first_native.get("implementation_revision"),
+                          producer_cpp_commit=first_native.get("producer_cpp_commit"),
+                          producer_patch_set_sha256=first_native.get("producer_patch_set_sha256"),
+                          build_provenance_sha256=first_native.get("build_provenance_sha256"),
                           job_id=args.job_id,
                           attempt_id=args.attempt_id)
     args.output.write_bytes(manifest_bytes)
