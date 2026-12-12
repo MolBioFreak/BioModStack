@@ -1127,10 +1127,24 @@ def _cm_colabfold_cuda_policy_params(
     cm_req: dict[str, Any] = copy.deepcopy(dict(request_payload)) if isinstance(request_payload, Mapping) else {}
     cm_req.setdefault("backend", backend)
     policy_params: dict[str, Any] = {"cm_request": cm_req}
-    if "runtime_backend" in cm_req:
-        policy_params["runtime_backend"] = cm_req["runtime_backend"]
-    if "use_colabfold_cuda" in cm_req:
-        policy_params["use_colabfold_cuda"] = cm_req["use_colabfold_cuda"]
+    for passthrough_key in (
+        "runtime_backend",
+        "use_colabfold_cuda",
+        "use_colabfold_cuda_bioemu2",
+        "use_colabfold_cuda_protenix",
+        "use_colabfold_cuda_opendde",
+        "resume_from_checkpoint",
+        "rng_resume_state",
+        "resume_from_job_id",
+        "resume_job_id",
+        "resume_source_dir",
+        "resume_work_dir",
+        "bioemu2_checkpoint",
+        "bioemu2_checkpoint_path",
+        "registered_checkpoint_id",
+    ):
+        if passthrough_key in cm_req:
+            policy_params[passthrough_key] = cm_req[passthrough_key]
 
     feature_policy = cm_req.get("feature_policy")
     if isinstance(feature_policy, Mapping):
@@ -1146,17 +1160,6 @@ def _cm_colabfold_cuda_policy_params(
             policy_params["opendde_cp_size"] = opendde_cfg["cp_size"]
         if "checkpoint" in opendde_cfg:
             policy_params["opendde_checkpoint"] = opendde_cfg["checkpoint"]
-
-    bio_cfg = cm_req.get("bioemu2")
-    if isinstance(bio_cfg, Mapping):
-        bio_copy = dict(bio_cfg)
-        phys = str(bio_copy.get("physicality_filter_mode") or "").strip().lower()
-        # BioEmu2's CM contract represents disabled physicality filtering as "no_filter".
-        if phys == "no_filter":
-            bio_copy["physicality_filter_mode"] = "none"
-        if is_bioemu2_propagation_settings(bio_copy):
-            bio_copy["sampling_kind"] = "propagation"
-        cm_req["bioemu2"] = bio_copy
 
     return policy_params
 
@@ -1192,20 +1195,24 @@ def _colabfold_cuda_runtime_registry(
         COLABFOLD_CUDA_COMMIT,
         COLABFOLD_CUDA_CPP_COMMIT,
         COLABFOLD_CUDA_UPSTREAM_REPO,
-        should_use_colabfold_cuda,
+        resolve_workflow_colabfold_cuda_flags,
     )
 
     container_root = get_container_dir()
     weights_root = get_weights_root()
     policy_params = _cm_colabfold_cuda_policy_params(backend, request_payload)
-    use_cf, _reasons = should_use_colabfold_cuda(
+    cf_res = resolve_workflow_colabfold_cuda_flags(
         "conformational_mapping",
         policy_params,
+        mode="map",
         container_root=container_root,
         weights_root=weights_root,
         require_installed=True,
     )
-    if not use_cf:
+    stage_decs = cf_res.get("stage_decisions") or {}
+    cf_model = spec["cf_model"]
+    stage_dec = next((d for d in stage_decs.values() if d.get("model_key") == cf_model), None)
+    if not stage_dec or stage_dec.get("backend") != "colabfold_cuda":
         return None
 
     cf_weights_dir = weights_root if weights_root.name == "colabfold_cuda" else (weights_root / "colabfold_cuda")

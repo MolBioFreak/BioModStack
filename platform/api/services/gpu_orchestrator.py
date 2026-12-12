@@ -1767,8 +1767,7 @@ def _resolve_colabfold_cuda_vram_model(
     """
     from services.colabfold_cuda_policy import (
         COLABFOLD_CUDA_MODEL_FLAG_KEYS,
-        colabfold_cuda_fallback_reasons,
-        resolve_workflow_cf_models,
+        _has_bioemu2_scientific_context,
         resolve_workflow_colabfold_cuda_flags,
     )
 
@@ -1808,51 +1807,63 @@ def _resolve_colabfold_cuda_vram_model(
             if explicit_cm:
                 policy_params = {**parsed_params, "cm_backend": explicit_cm}
 
-    eligible_models = resolve_workflow_cf_models(raw_model, policy_params, mode=effective_mode)
-    if not eligible_models or any(m not in COLABFOLD_CUDA_VRAM_PROFILES for m in eligible_models):
-        return None
-
-    for scoped_model in eligible_models:
-        if colabfold_cuda_fallback_reasons(scoped_model, policy_params, mode=effective_mode):
-            return None
-
     cm_req = policy_params.get("cm_request") if isinstance(policy_params.get("cm_request"), dict) else {}
+    target_id = str(policy_params.get("execution_target_id") or "").strip() or None
     explicit_backend = str(
         policy_params.get("runtime_backend") or cm_req.get("runtime_backend") or ""
     ).strip().lower()
-    explicit_per_model_all = all(
-        _coerce_bool(policy_params.get(COLABFOLD_CUDA_MODEL_FLAG_KEYS[m]), default=False)
-        for m in eligible_models
-        if m in COLABFOLD_CUDA_MODEL_FLAG_KEYS
-    )
     explicit_cf = (
         explicit_backend == "colabfold_cuda"
         or _coerce_bool(policy_params.get("use_colabfold_cuda"), default=False)
         or _coerce_bool(policy_params.get("colabfold_cuda_enabled"), default=False)
         or _coerce_bool(cm_req.get("use_colabfold_cuda"), default=False)
-        or explicit_per_model_all
+        or any(
+            _coerce_bool(policy_params.get(flag_key), default=False)
+            for flag_key in COLABFOLD_CUDA_MODEL_FLAG_KEYS.values()
+        )
     )
-
-    if not explicit_cf:
-        try:
+    check_local = (target_id is None) and (not explicit_cf)
+    try:
+        container_root = None
+        weights_root = None
+        if check_local:
             from paths import get_container_dir, get_weights_root
-            flags = resolve_workflow_colabfold_cuda_flags(
-                raw_model,
-                policy_params,
-                mode=effective_mode,
-                container_root=get_container_dir(),
-                weights_root=get_weights_root(),
-                require_installed=True,
-            )
-            active_models = flags.get("active_models") or []
-            if len(active_models) != len(eligible_models):
-                return None
-        except Exception:
-            return None
+            container_root = get_container_dir()
+            weights_root = get_weights_root()
+        flags = resolve_workflow_colabfold_cuda_flags(
+            raw_model,
+            policy_params,
+            mode=effective_mode,
+            container_root=container_root,
+            weights_root=weights_root,
+            require_installed=check_local,
+            target_kind="remote" if target_id else "local",
+            target_id=target_id,
+        )
+    except Exception:
+        return None
 
+    if (
+        raw_model == "bioemu2"
+        and explicit_cf
+        and explicit_backend != "pytorch"
+        and _coerce_bool(policy_params.get("use_colabfold_cuda_bioemu2"), default=True)
+        and not _has_bioemu2_scientific_context(policy_params)
+    ):
+        return "bioemu2"
+
+    stage_decisions = flags.get("stage_decisions") or {}
+    if not stage_decisions:
+        return None
+    if any(
+        dec.get("backend") != "colabfold_cuda" or dec.get("model_key") not in COLABFOLD_CUDA_VRAM_PROFILES
+        for dec in stage_decisions.values()
+    ):
+        return None
+    active_models = list(dict.fromkeys(dec["model_key"] for dec in stage_decisions.values()))
     eff_len = max(1, _coerce_int(sequence_length, 300))
     return max(
-        eligible_models,
+        active_models,
         key=lambda m: sum(
             _colabfold_cuda_vram_components(m, eff_len, policy_params)
         ),

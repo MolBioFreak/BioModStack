@@ -209,11 +209,11 @@ def test_c1_resolve_workflow_colabfold_cuda_flags_all_workflows(tmp_path: Path):
         ("opendde", None, {}, ["opendde"]),
         ("esmfold2", "predict", {}, ["esmfold2"]),
         ("esmfold2", "blind_pose", {"esmfold2_validation_variant": "full"}, ["esmfold2"]),
-        ("bioemu2", None, {"mode": "equilibrium"}, ["bioemu2"]),
+        ("bioemu2", None, {"mode": "equilibrium", "physicality_filter_mode": "no_filter"}, ["bioemu2"]),
         ("rfd4_proteina", "generate", {}, ["rfd4_proteina"]),
         ("structure_prediction", None, {"pred_method": "protenix"}, ["protenix"]),
         ("complex_prediction", None, {"pred_method": "boltz_protenix"}, ["boltz2", "protenix"]),
-        ("conformational_mapping", "map", {"cm_request": {"backend": "bioemu2_ensemble"}}, ["bioemu2"]),
+        ("conformational_mapping", "map", {"cm_request": {"backend": "bioemu2_ensemble", "bioemu2": {"physicality_filter_mode": "no_filter"}}}, ["bioemu2"]),
         ("antibody_child", "validation_batch", {"structure_validator": "opendde_v2"}, ["opendde"]),
         (
             "antibody_denovo",
@@ -665,3 +665,391 @@ def test_r5_spawn_antibody_children_runtime_override_propagation(tmp_path: Path,
     assert p3["runtime_backend"] == "colabfold_cuda"
     assert p3["use_colabfold_cuda"] is True
     assert p3["use_colabfold_cuda_esmfold2"] is True
+
+# ---------------------------------------------------------------------------
+# R1.04 / C1.04 — Authoritative stage-level policy projection & target placement
+# ---------------------------------------------------------------------------
+
+_STAGE_DECISION_REQUIRED_KEYS = {
+    "stage_id",
+    "model_key",
+    "effective_variant",
+    "backend",
+    "eligibility_status",
+    "effective_options",
+    "weight_keys",
+    "common_asset_roles",
+    "image_role",
+    "postprocessor_roles",
+    "reason",
+}
+
+
+def test_r104_stage_decisions_schema_and_eligibility_status_distinctions(tmp_path: Path):
+    containers, weights = _install_fake_cf_assets(tmp_path)
+    empty_containers = tmp_path / "empty_containers"
+    empty_weights = tmp_path / "empty_weights"
+    empty_containers.mkdir()
+    empty_weights.mkdir()
+
+    # 1. Local supported
+    res_ok = resolve_workflow_colabfold_cuda_flags(
+        "protenix",
+        {},
+        container_root=containers,
+        weights_root=weights,
+        require_installed=True,
+        target_kind="local",
+    )
+    assert res_ok["placement"] == {
+        "target_kind": "local",
+        "target_id": None,
+        "provisional": False,
+        "availability_checked": True,
+    }
+    dec_ok = res_ok["stage_decisions"]["ProtenixPredict"]
+    assert set(dec_ok.keys()) == _STAGE_DECISION_REQUIRED_KEYS
+    assert dec_ok["model_key"] == "protenix"
+    assert dec_ok["backend"] == "colabfold_cuda"
+    assert dec_ok["eligibility_status"] == "supported"
+    assert dec_ok["weight_keys"] == ["protenix2"]
+    assert dec_ok["common_asset_roles"] == ["protenix/common/components.cif"]
+    assert dec_ok["image_role"] == "colabfold_cuda.sif"
+    assert dec_ok["reason"] == []
+
+    # 2. Local supported_but_absent (missing assets on local target)
+    res_abs = resolve_workflow_colabfold_cuda_flags(
+        "protenix",
+        {},
+        container_root=empty_containers,
+        weights_root=empty_weights,
+        require_installed=True,
+        target_kind="local",
+    )
+    dec_abs = res_abs["stage_decisions"]["ProtenixPredict"]
+    assert dec_abs["backend"] == "pytorch"
+    assert dec_abs["eligibility_status"] == "supported_but_absent"
+    assert dec_abs["image_role"] == "protenix.sif"
+    assert dec_abs["weight_keys"] == []
+    assert any("colabfold_cuda_sif_not_installed" in r for r in dec_abs["reason"])
+
+    # 3. Preview (not_yet_placed, provisional=True, never consults controller disk)
+    res_prev = resolve_workflow_colabfold_cuda_flags(
+        "protenix",
+        {},
+        container_root=empty_containers,
+        weights_root=empty_weights,
+        require_installed=False,
+        target_kind="preview",
+    )
+    assert res_prev["placement"] == {
+        "target_kind": "preview",
+        "target_id": None,
+        "provisional": True,
+        "availability_checked": False,
+    }
+    dec_prev = res_prev["stage_decisions"]["ProtenixPredict"]
+    assert dec_prev["backend"] == "colabfold_cuda"
+    assert dec_prev["eligibility_status"] == "not_yet_placed"
+    assert "colabfold_cuda_container_path" not in res_prev["params_updates"]
+    assert "colabfold_cuda_weights" not in res_prev["params_updates"]
+
+    # 4. Explicit opt-out (disabled, independent of target inventory)
+    res_dis = resolve_workflow_colabfold_cuda_flags(
+        "protenix",
+        {"runtime_backend": "pytorch"},
+        container_root=containers,
+        weights_root=weights,
+        require_installed=True,
+    )
+    dec_dis = res_dis["stage_decisions"]["ProtenixPredict"]
+    assert dec_dis["backend"] == "pytorch"
+    assert dec_dis["eligibility_status"] == "disabled"
+    assert dec_dis["reason"] == ["explicit_pytorch_backend_requested"]
+
+    # 5. Scientific fallback (not_supported, distinct from disabled & supported_but_absent)
+    res_ns = resolve_workflow_colabfold_cuda_flags(
+        "protenix",
+        {"protenix_use_template": True},
+        container_root=containers,
+        weights_root=weights,
+        require_installed=True,
+    )
+    dec_ns = res_ns["stage_decisions"]["ProtenixPredict"]
+    assert dec_ns["backend"] == "pytorch"
+    assert dec_ns["eligibility_status"] == "not_supported"
+    assert "protenix_templates_or_anchor_require_pytorch" in dec_ns["reason"]
+
+    # 6. Unrelated workflow unchanged (empty stage_decisions and params_updates)
+    for unrelated in ("boltzgen", "bindcraft2", "caliby", "nanopore"):
+        res_u = resolve_workflow_colabfold_cuda_flags(
+            unrelated, {}, container_root=containers, weights_root=weights, require_installed=True
+        )
+        assert res_u["stage_decisions"] == {}
+        assert res_u["eligible_models"] == []
+        assert res_u["params_updates"] == {}
+
+
+def test_r104_null_false_zero_omitted_and_repeated_key_never_unions(tmp_path: Path):
+    from model_registry import native_checkpoint_dependencies
+    from services.colabfold_cuda_policy import resolve_stage_colabfold_cuda_decision, scoped_stage_decisions
+
+    containers, weights = _install_fake_cf_assets(tmp_path)
+
+    # Omitted / null / default (1.0) guidance_w stays colabfold_cuda, while zero (0 / 0.0)
+    # is NEVER silently treated as omitted (CFG guidance != 1.0 routes to PyTorch).
+    for gw_ok in (None, False, 1, 1.0, "1.0"):
+        p = {} if gw_ok is None else {"guidance_w": gw_ok}
+        res = resolve_workflow_colabfold_cuda_flags(
+            "rfd4_proteina",
+            p,
+            mode="generate",
+            container_root=containers,
+            weights_root=weights,
+            require_installed=True,
+        )
+        assert res["stage_decisions"]["RunRFD4Proteina"]["backend"] == "colabfold_cuda", gw_ok
+        assert res["stage_decisions"]["RunRFD4Proteina"]["eligibility_status"] == "supported"
+    for gw_zero in (0, 0.0, "0"):
+        res_z = resolve_workflow_colabfold_cuda_flags(
+            "rfd4_proteina",
+            {"guidance_w": gw_zero},
+            mode="generate",
+            container_root=containers,
+            weights_root=weights,
+            require_installed=True,
+        )
+        assert res_z["stage_decisions"]["RunRFD4Proteina"]["backend"] == "pytorch", gw_zero
+        assert res_z["stage_decisions"]["RunRFD4Proteina"]["eligibility_status"] == "not_supported"
+        assert "rfd4p_cfg_guidance_requires_pytorch" in res_z["stage_decisions"]["RunRFD4Proteina"]["reason"]
+
+    # Repeated model key in one workflow: antibody_denovo has BOTH PredictTargetComplex (boltz2)
+    # and BatchBoltzValidation (boltz2). When PredictTargetComplex requires affinity (PyTorch)
+    # while BatchBoltzValidation stays native CF, policy MUST keep stage_decisions distinct
+    # and NEVER union incompatible choices into use_colabfold_cuda_boltz2=True.
+    res_rep = resolve_workflow_colabfold_cuda_flags(
+        "antibody_denovo",
+        {"target_protein_seq": "MKTLL", "structure_validator": "boltz2"},
+        mode="antibody_denovo_pipeline",
+        container_root=containers,
+        weights_root=weights,
+        require_installed=True,
+        stage_overrides={
+            "PredictTargetComplex": {"boltz_predict_affinity": True},
+        },
+    )
+    decs = res_rep["stage_decisions"]
+    assert "PredictTargetComplex" in decs and "BatchBoltzValidation" in decs
+    assert decs["PredictTargetComplex"]["model_key"] == "boltz2"
+    assert decs["BatchBoltzValidation"]["model_key"] == "boltz2"
+    assert decs["PredictTargetComplex"]["backend"] == "pytorch"
+    assert decs["PredictTargetComplex"]["eligibility_status"] == "not_supported"
+    assert decs["BatchBoltzValidation"]["backend"] == "colabfold_cuda"
+    assert decs["BatchBoltzValidation"]["eligibility_status"] == "supported"
+    # Global per-model flag MUST NOT be True when one occurrence is PyTorch
+    assert res_rep["params_updates"]["use_colabfold_cuda_boltz2"] is False
+    assert "boltz2" not in res_rep["active_models"]
+
+    # Downstream stage consumers read exact per-stage decisions via scoped_stage_decisions
+    with scoped_stage_decisions(decs):
+        assert resolve_stage_colabfold_cuda_decision("PredictTargetComplex", {})["backend"] == "pytorch"
+        assert resolve_stage_colabfold_cuda_decision("BatchBoltzValidation", {})["backend"] == "colabfold_cuda"
+        pt_deps, _ = native_checkpoint_dependencies("PredictTargetComplex", {})
+        cf_deps, _ = native_checkpoint_dependencies("BatchBoltzValidation", {})
+        assert all(not d.relative_path.startswith("colabfold_cuda/") for d in pt_deps)
+        assert "colabfold_cuda/af3am-boltz2" in {d.relative_path for d in cf_deps}
+
+
+def test_r104_non_target_controller_inventory_does_not_change_remote_or_preview_decisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+    from services import nextflow as nf_service
+    from services.gpu_orchestrator import _resolve_colabfold_cuda_vram_model
+
+    populated_c, populated_w = _install_fake_cf_assets(tmp_path / "populated")
+    empty_c = tmp_path / "empty_c"
+    empty_w = tmp_path / "empty_w"
+    empty_c.mkdir()
+    empty_w.mkdir()
+
+    results = []
+    for label, c_dir, w_dir in (("populated", populated_c, populated_w), ("empty", empty_c, empty_w)):
+        monkeypatch.setattr("paths.get_container_dir", lambda c=c_dir: c)
+        monkeypatch.setattr("paths.get_weights_root", lambda w=w_dir: w)
+        monkeypatch.setattr("paths.get_results_dir", lambda: tmp_path)
+
+        out_dir = tmp_path / f"out_{label}"
+        out_dir.mkdir(exist_ok=True)
+        req_file = out_dir / "cm_request_v1.json"
+        req_file.write_text(
+            json.dumps({
+                "backend": "bioemu2_ensemble",
+                "feature_policy": {
+                    "mode": "features_disabled_control_v1",
+                    "protein_msa_enabled": False,
+                    "templates_enabled": False,
+                    "rna_msa_enabled": False,
+                },
+                "bioemu2": {"physicality_filter_mode": "no_filter"},
+                "frustratometer_requiredness": "optional",
+                "sequence": "MKTAYIAKQRQISFVK",
+                "sequence_name": "ubq",
+            }),
+            encoding="utf-8",
+        )
+
+        # 1. Remote target job compilation
+        remote_job = SimpleNamespace(
+            id="job-remote-1",
+            model_id="conformational_mapping",
+            mode="map",
+            execution_target_id="remote-h100",
+            params={"cm_request_path": str(req_file), "gpu_id": 0},
+            provenance={},
+        )
+        remote_inv = nf_service.compile_job_nextflow_invocation(remote_job, dict(remote_job.params), str(out_dir))
+        remote_deps = sorted({
+            (d.kind, d.relative_path)
+            for d in remote_inv.execution_plan.metadata.dependencies
+        })
+
+        # 2. Preview compilation (no execution_target_id, _preview_only=True)
+        preview_job = SimpleNamespace(
+            id="job-preview-1",
+            model_id="conformational_mapping",
+            mode="map",
+            execution_target_id=None,
+            params={"cm_request_path": str(req_file)},
+            provenance={},
+        )
+        preview_inv = nf_service.compile_job_nextflow_invocation(
+            preview_job, dict(preview_job.params), str(out_dir), _preview_only=True
+        )
+        preview_deps = sorted({
+            (d.kind, d.relative_path)
+            for d in preview_inv.execution_plan.metadata.dependencies
+        })
+
+        # 3. GPU orchestrator VRAM model for remote target
+        vram_model = _resolve_colabfold_cuda_vram_model(
+            "conformational_mapping",
+            {"cm_request_path": str(req_file), "execution_target_id": "remote-h100"},
+            mode="map",
+            sequence_length=300,
+        )
+
+        # 4. Direct policy check with remote target
+        pol_remote = resolve_workflow_colabfold_cuda_flags(
+            "conformational_mapping",
+            {"cm_request_path": str(req_file)},
+            mode="map",
+            target_kind="remote",
+            target_id="remote-h100",
+        )
+        results.append({
+            "remote_flag": remote_inv.native_parameters.get("use_colabfold_cuda_bioemu2"),
+            "remote_deps": remote_deps,
+            "remote_has_local_sif": "colabfold_cuda_container_path" in remote_inv.native_parameters,
+            "preview_flag": preview_inv.native_parameters.get("use_colabfold_cuda_bioemu2"),
+            "preview_deps": preview_deps,
+            "vram_model": vram_model,
+            "stage_decisions": pol_remote["stage_decisions"],
+        })
+
+    assert results[0] == results[1]
+    assert results[0]["remote_flag"] is True
+    assert results[0]["preview_flag"] is True
+    assert results[0]["remote_has_local_sif"] is False
+    assert results[0]["vram_model"] == "bioemu2"
+    assert ("image", "colabfold_cuda.sif") in results[0]["remote_deps"]
+    assert ("weights", "colabfold_cuda/af3am-bioemu2") in results[0]["remote_deps"]
+    assert results[0]["stage_decisions"]["CanonicalBioEmu2Ensemble"]["postprocessor_roles"] == [
+        "pytorch_frustratometer.sif"
+    ]
+
+
+def test_r104_scoped_workflow_policy_reuses_and_recomputes_on_input_or_target_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+    from services import colabfold_cuda_policy as cf_pol
+    from services import nextflow as nf_service
+
+    containers, weights = _install_fake_cf_assets(tmp_path)
+    monkeypatch.setattr("paths.get_container_dir", lambda: containers)
+    monkeypatch.setattr("paths.get_weights_root", lambda: weights)
+    monkeypatch.setattr("paths.get_results_dir", lambda: tmp_path)
+
+    out_dir = tmp_path / "reuse_cm"
+    out_dir.mkdir()
+    req_file = out_dir / "cm_request_v1.json"
+    req_file.write_text(
+        json.dumps({
+            "backend": "bioemu2_ensemble",
+            "feature_policy": {
+                "mode": "features_disabled_control_v1",
+                "protein_msa_enabled": False,
+                "templates_enabled": False,
+                "rna_msa_enabled": False,
+            },
+            "bioemu2": {"physicality_filter_mode": "no_filter"},
+            "sequence": "MKTAYIAKQRQISFVK",
+            "sequence_name": "ubq",
+        }),
+        encoding="utf-8",
+    )
+    base_params = {"cm_request_path": str(req_file), "gpu_id": 0}
+    decision = cf_pol.resolve_workflow_colabfold_cuda_flags(
+        "conformational_mapping",
+        base_params,
+        mode="map",
+        container_root=containers,
+        weights_root=weights,
+        require_installed=True,
+        target_kind="local",
+    )
+    merged_params = {**base_params, **decision["params_updates"]}
+    cache_key = f"job-reuse-1:{cf_pol.compute_policy_input_fingerprint('conformational_mapping', merged_params, mode='map', target_kind='local', target_id=None)}"
+
+    calls: list[tuple[str | None, str | None]] = []
+    real_resolve = cf_pol.resolve_workflow_colabfold_cuda_flags
+
+    def _counting_resolve(*args, **kwargs):
+        calls.append((kwargs.get("target_kind"), kwargs.get("target_id")))
+        return real_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(cf_pol, "resolve_workflow_colabfold_cuda_flags", _counting_resolve)
+
+    job_local = SimpleNamespace(
+        id="job-reuse-1",
+        model_id="conformational_mapping",
+        mode="map",
+        execution_target_id=None,
+        params=dict(merged_params),
+        provenance={},
+    )
+    # Same inputs & target -> ZERO recomputation inside compile_job_nextflow_invocation
+    with cf_pol.scoped_workflow_policy_decision(cache_key, decision):
+        inv1 = nf_service.compile_job_nextflow_invocation(job_local, dict(merged_params), str(out_dir))
+        assert inv1.native_parameters.get("use_colabfold_cuda_bioemu2") is True
+        assert len(calls) == 0
+
+        # Deliberate target change -> cache key misses -> recomputes!
+        job_remote = SimpleNamespace(
+            id="job-reuse-1",
+            model_id="conformational_mapping",
+            mode="map",
+            execution_target_id="remote-h100",
+            params=dict(merged_params),
+            provenance={},
+        )
+        inv2 = nf_service.compile_job_nextflow_invocation(job_remote, dict(merged_params), str(out_dir))
+        assert inv2.native_parameters.get("use_colabfold_cuda_bioemu2") is True
+        assert calls == [("remote", "remote-h100")]
+
+        # Deliberate input change (opt-out) -> cache key misses -> recomputes!
+        opt_out_params = {**merged_params, "runtime_backend": "pytorch"}
+        inv3 = nf_service.compile_job_nextflow_invocation(job_local, opt_out_params, str(out_dir))
+        assert inv3.native_parameters.get("use_colabfold_cuda_bioemu2") is False
+        assert len(calls) == 2
