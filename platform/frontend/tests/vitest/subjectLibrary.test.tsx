@@ -63,3 +63,16 @@ it('finds existing models from a name search with no curated records and retains
         expect(rootNode.textContent).toContain('Archived records');
     } finally { await act(async()=>root.unmount()); get.mockRestore(); cache.clear(); }
 });
+
+it('counts biological units separately from complete numeric pairs, keeping duplicate and excluded rows visible',()=>{
+    const tab=['job_id\tdesign_id\tgroup\tpair\tspecies_taxid\tmetric',
+        'ja\tx\tA\tp\t7\t1','jb\ty\tB\tp\t7\t2','ja\tz\tA\tq\t7\t3','jb\tu\tB\tq\t7\tNA',
+        'ja\tv\tA\tp\t7\tNA','other\tw\tA\tr\t1\t10'].join('\n');
+    const settings={label:'',group:'group',pair:'pair',block:'',metrics:['metric'],collapse:true};
+    const result=prepareTable(tab,settings,['ja','jb']);
+    expect(result).toMatchObject({requested:6,excluded:1,species:1,measured:{metric:3},excludedRows:[7],
+        metricPairs:{metric:1},repeated:1});
+    expect(prepareTable(tab,{...settings,collapse:false},['ja','jb'])).toMatchObject({metricPairs:{metric:0}});
+    const [header,...rows]=tab.split('\n');
+    expect(prepareTable([header,...rows.reverse()].join('\n'),settings,['ja','jb'])).toMatchObject({metricPairs:{metric:1}});
+});

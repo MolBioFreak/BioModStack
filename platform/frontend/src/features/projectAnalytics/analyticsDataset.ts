@@ -15,19 +15,26 @@ export function prepareTable(text:string, map:TableMapping, selected:readonly st
     if(map.collapse && !map.pair) throw Error('Choose a key for averaging');
     const scope=new Set(selected);
     const buckets=new Map<string,Observation[]>();
-    let excluded=0;
+    const excludedRows:number[]=[];
+    const taxids=new Set<string>();
+    const measured=Object.fromEntries(map.metrics.map(k=>[k,0]));
+    let requested=0;
     lines.forEach((line,i)=>{
         if(!line.trim()) return;
+        requested++;
         const cells=line.split('\t').map(v=>v.trim());
         if(cells.length>header.length) throw Error(`Extra fields on line ${i+2}`);
         const field=(key:string)=>key ? cells[header.indexOf(key)]??'' : '';
         const job=field('job_id'), group=field(map.group), pair_key=field(map.pair)||null, block=field(map.block)||null;
-        if(!scope.has(job)||!group||(map.collapse&&!pair_key)){excluded++;return;}
+        if(!scope.has(job)||!group||(map.collapse&&!pair_key)){excludedRows.push(i+2);return;}
+        const taxid=field('species_taxid');
+        if(taxid && !/^(na|nan|null|n\/a)$/i.test(taxid))taxids.add(taxid);
         const metrics:Record<string,number>=Object.create(null);
         for(const key of map.metrics){
             const s=field(key);
             if(!s||/^(na|nan|null|n\/a)$/i.test(s)) continue;
             if(!Number.isFinite(Number(s))) throw Error(`Not numeric: ${key}, line ${i+2}`);
+            measured[key]++;
             metrics[key]=Number(s);
         }
         const key=map.collapse?JSON.stringify([group,pair_key]):String(i);
@@ -48,7 +55,17 @@ export function prepareTable(text:string, map:TableMapping, selected:readonly st
         return {...first,label:first.pair_key!,metrics,source_job_ids:[...new Set(bucket.flatMap(r=>r.source_job_ids))],source_rows:bucket.flatMap(r=>r.source_rows),
             ...(bucket.some(r=>r.source_models) ? {source_models:bucket.flatMap(r=>r.source_models??[])} : {})};
     });
-    return {rows,excluded};
+    // Resolve duplicate keys before missing-value filtering. One missing value
+    // must not turn an ambiguous pair into a unique observation.
+    const pairs=new Map<string,Observation[]>();
+    for(const row of rows)if(row.pair_key){
+        const current=pairs.get(row.pair_key)??[];
+        current.push(row);pairs.set(row.pair_key,current);
+    }
+    const complete=[...pairs.values()].filter(side=>side.length===2&&side[0].group!==side[1].group);
+    const metricPairs=Object.fromEntries(map.metrics.map(k=>[k,complete.filter(pair=>pair.every(r=>Number.isFinite(r.metrics[k]))).length]));
+    return {rows,excluded:excludedRows.length,excludedRows,requested,species:taxids.size,measured,metricPairs,
+        repeated:requested-excludedRows.length-rows.length};
 }
 export function pairAudit(rows:readonly Pick<Observation,'pair_key'|'group'>[]){
     const keys=new Map<string,Set<string>>(), duplicates=new Set<string>();
