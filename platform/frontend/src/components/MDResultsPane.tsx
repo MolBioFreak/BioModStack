@@ -28,6 +28,164 @@ import MDNativeAnalysis, { mdLaneLabel } from './MDNativeAnalysis';
 import { CohortPlot } from './CohortAnalytics';
 import { InlineStatsToolkitEmbed } from './InlineStatsToolkitEmbed';
 import type { MDSceneState } from '../structureViewer/contracts/mdTrajectory';
+import { BMS_CONTROL, BMS_PANEL_SURFACE, BMS_PANEL_SURFACE_SOFT } from './ui/bmsStyle';
+
+interface MDReferenceIdentity {
+    role?: string;
+    label?: string | null;
+    source_job_id?: string | null;
+    source_artifact_id?: string | null;
+    source_design_id?: string | null;
+    cm_request_id?: string | null;
+    cm_candidate_id?: string | null;
+    model_number?: number | null;
+    original_sha256?: string | null;
+    original_format?: string | null;
+    lineage_root_job_id?: string | null;
+}
+
+interface MDConsumedStart {
+    role?: string;
+    sha256?: string | null;
+    bytes?: number | null;
+    model_number?: number | null;
+    relative_path?: string | null;
+    differs_from_original_document?: boolean;
+}
+
+interface MDProtocolStageEntry {
+    name: string;
+    phase?: string;
+    integrator?: string;
+    duration_ps?: number | null;
+}
+
+interface MDPreparationDisplacement {
+    status?: string;
+    value_angstrom?: number | null;
+    reference_from?: string | null;
+    reference_to?: string | null;
+    fit_selection?: string | null;
+    measure_selection?: string | null;
+    unit?: string | null;
+    reason?: string | null;
+}
+
+interface MDDisplacementSummary {
+    status?: string;
+    reference?: string | null;
+    fit_selection?: string | null;
+    measure_selection?: string | null;
+    unit?: string | null;
+    frame_count?: number;
+    frame_zero_retained?: boolean;
+    initial_at_t0_angstrom?: number | null;
+    mean_angstrom?: number | null;
+    min_angstrom?: number | null;
+    max_angstrom?: number | null;
+    final_angstrom?: number | null;
+    net_change_from_t0_angstrom?: number | null;
+    reason?: string | null;
+}
+
+interface MDProductionDrift {
+    basis?: string | null;
+    stationary?: boolean | null;
+    slope_angstrom_per_time_unit?: number | null;
+    net_change_angstrom?: number | null;
+    max_excursion_from_start_angstrom?: number | null;
+    std_angstrom?: number | null;
+    time_unit?: string | null;
+    fit_selection?: string | null;
+    measure_selection?: string | null;
+}
+
+interface MDOmissionRecord {
+    scope?: string;
+    reason?: string;
+    index?: number;
+    omitted_count?: number;
+    population_denominator_changed?: boolean;
+}
+
+interface MDTimelineInfo {
+    time_unit: string;
+    time_unit_known: boolean;
+    ordered_by?: string;
+    timeline_from_file_order?: boolean;
+    population_frame_count: number;
+    diagnostic_frame_count?: number;
+    frame_zero_retained: boolean;
+    diagnostic_omitted_frame_zero?: boolean;
+    segment_count?: number;
+    restart_count?: number;
+    out_of_order_timestamps?: boolean;
+    out_of_order_count?: number;
+    duplicate_timestamp_count?: number;
+    gap_count?: number;
+    reported_duration?: number | null;
+    reported_duration_ps?: number | null;
+    first_time?: number | null;
+    last_time?: number | null;
+    omissions?: MDOmissionRecord[];
+}
+
+interface MDReplicaPrepVsProd {
+    replica: number;
+    fit_selection?: string | null;
+    measure_selection?: string | null;
+    post_preparation_frame?: {
+        source_frame?: number | null;
+        time?: number | null;
+        time_unit?: string;
+        segment?: number | string | null;
+        rmsd_to_actual_start_angstrom?: number | null;
+        rmsd_to_intended_reference_angstrom?: number | null;
+        retained_in_population?: boolean;
+    } | null;
+    preparation_displacement?: MDPreparationDisplacement | null;
+    displacement_to_intended_reference?: MDDisplacementSummary | null;
+    displacement_to_actual_start?: MDDisplacementSummary | null;
+    production_drift?: MDProductionDrift | null;
+    timeline?: MDTimelineInfo | null;
+}
+
+interface MDPreparationVsProduction {
+    schema?: string;
+    population_denominator_policy?: string;
+    frame_zero_retained_in_population?: boolean;
+    intended_reference?: MDReferenceIdentity | null;
+    consumed_starting_structure?: MDConsumedStart | null;
+    protocol_stages?: {
+        preparation_stages?: MDProtocolStageEntry[];
+        production_stages?: MDProtocolStageEntry[];
+        declared_preparation_duration_ps?: number | null;
+        declared_production_duration_ps?: number | null;
+        time_unit?: string;
+    } | null;
+    replicas?: MDReplicaPrepVsProd[];
+    replica_segments?: Record<string, {
+        segment_count: number;
+        restart_count: number;
+        reported_duration_ps?: number | null;
+        time_unit?: string;
+    }>;
+}
+
+interface MDConvergenceFrameAccounting {
+    population_frame_count?: number;
+    diagnostic_frame_count?: number;
+    diagnostic_omitted_frame_zero?: boolean;
+    frame_zero_retained_in_population?: boolean;
+}
+
+const formatShortSha = (value: string | null | undefined): string => (
+    value ? value.slice(0, 12) : 'unavailable'
+);
+
+const formatAngstrom = (value: number | null | undefined): string => (
+    typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(3)} Å` : 'n/a'
+);
 
 const formatApiError = (error: unknown, fallback: string): string => {
     if (error && typeof error === 'object') {
@@ -485,6 +643,15 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
     if (preReplicaTerminal) return <section className="space-y-4" data-bms-result-pane="molecular-dynamics">{lifecyclePanel}</section>;
     const summaryData = summary.isError ? undefined : summary.data?.data;
     const analysisData = nativeAnalysis;
+    const prepVsProd: MDPreparationVsProduction | null = (
+        (analysisData as unknown as { preparation_vs_production?: MDPreparationVsProduction } | undefined)?.preparation_vs_production
+        ?? (summaryData as unknown as { preparation_vs_production?: MDPreparationVsProduction } | undefined)?.preparation_vs_production
+        ?? (lifecycle.data?.data as unknown as { preparation_vs_production?: MDPreparationVsProduction } | undefined)?.preparation_vs_production
+        ?? null
+    );
+    const convergenceOmittedFrameZero = convergenceReplicas.some(
+        (row) => Boolean((row as unknown as MDConvergenceFrameAccounting).diagnostic_omitted_frame_zero),
+    );
     const cphmdTitration = analysisData?.cphmd_titration ?? null;
     const cphmdReports = reports.filter((report): report is typeof report & { constant_ph: NonNullable<typeof report.constant_ph> } => report.constant_ph != null);
     const cphmdBackend = cphmdTitration?.backend ?? cphmdReports[0]?.constant_ph.backend ?? null;
@@ -524,6 +691,178 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
                 <div className="mt-1 text-xs text-amber-200/80">{analysisData.evidence.reason} Frames are not treated as independent biological replicates.</div>
                 <div className="mt-2 text-xs text-slate-300">Completed independent replicas: {analysisData.ensemble.completed_replicas} · mean replica RMSD: {analysisData.ensemble.mean_of_replica_mean_rmsd_angstrom?.toFixed(3) ?? 'n/a'} Å · sample SD across replica means: {analysisData.ensemble.sample_stdev_of_replica_mean_rmsd_angstrom?.toFixed(3) ?? 'n/a'} Å</div>
             </div>}
+            {prepVsProd && (() => {
+                const intendedRef = prepVsProd.intended_reference;
+                const consumedStart = prepVsProd.consumed_starting_structure;
+                const prepStageNames = (prepVsProd.protocol_stages?.preparation_stages ?? []).map((stage) => stage.name);
+                const prodStageNames = (prepVsProd.protocol_stages?.production_stages ?? []).map((stage) => stage.name);
+                const replicaRows = prepVsProd.replicas ?? [];
+                const allOmissions = replicaRows.flatMap((rep) => (rep.timeline?.omissions ?? []).map((omission) => ({ replica: rep.replica, omission })));
+                const segmentEntries = Object.entries(prepVsProd.replica_segments ?? {});
+                return (
+                <section
+                    data-bms-md-prep-prod="true"
+                    aria-label="Preparation versus production separation"
+                    className={`${BMS_PANEL_SURFACE} space-y-3 p-4 text-content`}
+                >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                            <h2 className="font-semibold text-content">Preparation vs. production separation</h2>
+                            <p className="mt-0.5 text-xs text-content-secondary">
+                                Intended parent reference, consumed starting structure, post-preparation frame (t = 0), and production drift remain distinct; frame 0 is retained in population denominators.
+                            </p>
+                        </div>
+                        {prepVsProd.protocol_stages && (
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-content-secondary">
+                                <span className={`${BMS_CONTROL} px-2 py-0.5`}>
+                                    Preparation: {prepStageNames.length ? prepStageNames.join(', ') : 'unspecified'}
+                                </span>
+                                <span className={`${BMS_CONTROL} px-2 py-0.5`}>
+                                    Production: {prodStageNames.length ? prodStageNames.join(', ') : 'production'}
+                                </span>
+                            </div>
+                        )}
+                    </div>
+                    <div className="grid gap-3 md:grid-cols-2">
+                        <div className={`${BMS_PANEL_SURFACE_SOFT} p-3 text-xs`} data-bms-md-intended-reference="true">
+                            <div className="font-semibold text-content">Intended parent reference</div>
+                            <div className="mt-1 space-y-0.5 text-content-secondary">
+                                {intendedRef?.label && <div>Label: {intendedRef.label}</div>}
+                                <div>
+                                    Source job: {intendedRef?.source_job_id ?? 'standalone'}
+                                    {intendedRef?.source_artifact_id ? ` · artifact ${intendedRef.source_artifact_id}` : ''}
+                                    {intendedRef?.source_design_id ? ` · design ${intendedRef.source_design_id}` : ''}
+                                    {intendedRef?.cm_candidate_id ? ` · CM candidate ${intendedRef.cm_candidate_id}` : ''}
+                                </div>
+                                <div>
+                                    Model: {intendedRef?.model_number ?? 'primary'} · Original SHA-256: <span className="font-mono">{formatShortSha(intendedRef?.original_sha256)}</span>
+                                </div>
+                            </div>
+                        </div>
+                        <div className={`${BMS_PANEL_SURFACE_SOFT} p-3 text-xs`} data-bms-md-consumed-start="true">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-semibold text-content">Consumed starting structure</span>
+                                {consumedStart?.differs_from_original_document && (
+                                    <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-200">
+                                        Differs from original document
+                                    </span>
+                                )}
+                            </div>
+                            <div className="mt-1 space-y-0.5 text-content-secondary">
+                                <div>
+                                    Model: {consumedStart?.model_number ?? 'primary'}
+                                    {consumedStart?.relative_path ? ` · ${consumedStart.relative_path}` : ''}
+                                </div>
+                                <div>
+                                    Consumed SHA-256: <span className="font-mono">{formatShortSha(consumedStart?.sha256)}</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    {allOmissions.length > 0 && (
+                        <div role="status" data-bms-md-timeline-warnings="true" className="space-y-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                            {allOmissions.map(({ replica, omission }, idx) => (
+                                <div key={`o:${replica}:${idx}`}>
+                                    Replica {replica} · {omission.scope ?? 'timeline'}: {(omission.reason ?? 'omission').replaceAll('_', ' ')} ({omission.population_denominator_changed ? 'denominator changed' : 'population denominator unchanged'})
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                    {replicaRows.length > 0 && (
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-left text-xs text-content">
+                                <thead>
+                                    <tr className="border-b border-border-secondary text-content-secondary">
+                                        <th className="py-1.5 pr-3">Replica</th>
+                                        <th className="py-1.5 pr-3">Post-prep frame (t = 0)</th>
+                                        <th className="py-1.5 pr-3">Preparation displacement</th>
+                                        <th className="py-1.5 pr-3">Production vs. actual start</th>
+                                        <th className="py-1.5 pr-3">Production vs. intended ref</th>
+                                        <th className="py-1.5 pr-3">Production drift</th>
+                                        <th className="py-1.5">Timeline integrity</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {replicaRows.map((rep) => {
+                                        const tl = rep.timeline;
+                                        const drift = rep.production_drift;
+                                        const unitKnown = tl?.time_unit_known ?? true;
+                                        const unitLabel = unitKnown ? (tl?.time_unit ?? 'ps') : 'unknown unit';
+                                        const flags: string[] = [];
+                                        if (!unitKnown) flags.push('unknown time unit');
+                                        if ((tl?.restart_count ?? 0) > 0) flags.push(`${tl?.restart_count} restart(s)`);
+                                        if ((tl?.gap_count ?? 0) > 0) flags.push(`${tl?.gap_count} gap(s)`);
+                                        if ((tl?.duplicate_timestamp_count ?? 0) > 0) flags.push(`${tl?.duplicate_timestamp_count} duplicate timestamp(s)`);
+                                        if (tl?.out_of_order_timestamps) flags.push('out-of-order timestamps');
+                                        return (
+                                            <tr key={rep.replica} data-bms-md-prep-replica={rep.replica} className="border-b border-border-secondary/60 align-top">
+                                                <td className="py-1.5 pr-3 font-medium">{laneLabel(rep.replica)}</td>
+                                                <td className="py-1.5 pr-3">
+                                                    <div>
+                                                        {rep.post_preparation_frame?.time != null ? `t = ${rep.post_preparation_frame.time} ${unitLabel}` : 'unavailable'}
+                                                    </div>
+                                                    <div className="text-content-muted">
+                                                        {tl?.frame_zero_retained ? `t = 0 retained · ${tl.population_frame_count} population frames` : `${tl?.population_frame_count ?? 0} frames`}
+                                                    </div>
+                                                </td>
+                                                <td className="py-1.5 pr-3">
+                                                    <div>{formatAngstrom(rep.preparation_displacement?.value_angstrom)}</div>
+                                                    {rep.preparation_displacement?.fit_selection && (
+                                                        <div className="text-content-muted">fit/measure: {rep.preparation_displacement.fit_selection}</div>
+                                                    )}
+                                                </td>
+                                                <td className="py-1.5 pr-3">
+                                                    <div>mean {formatAngstrom(rep.displacement_to_actual_start?.mean_angstrom)} · final {formatAngstrom(rep.displacement_to_actual_start?.final_angstrom)}</div>
+                                                    {rep.displacement_to_actual_start?.fit_selection && (
+                                                        <div className="text-content-muted">{rep.displacement_to_actual_start.fit_selection}</div>
+                                                    )}
+                                                </td>
+                                                <td className="py-1.5 pr-3">
+                                                    <div>mean {formatAngstrom(rep.displacement_to_intended_reference?.mean_angstrom)} · final {formatAngstrom(rep.displacement_to_intended_reference?.final_angstrom)}</div>
+                                                    {rep.displacement_to_intended_reference?.fit_selection && (
+                                                        <div className="text-content-muted">{rep.displacement_to_intended_reference.fit_selection}</div>
+                                                    )}
+                                                </td>
+                                                <td className="py-1.5 pr-3">
+                                                    <div>
+                                                        {drift?.stationary === true ? 'Stationary' : drift?.stationary === false ? 'Drifting' : 'n/a'}
+                                                        {typeof drift?.slope_angstrom_per_time_unit === 'number' ? ` · slope ${drift.slope_angstrom_per_time_unit.toFixed(4)} Å/${unitLabel}` : ''}
+                                                    </div>
+                                                    {typeof drift?.net_change_angstrom === 'number' && (
+                                                        <div className="text-content-muted">net {drift.net_change_angstrom.toFixed(3)} Å · max excursion {formatAngstrom(drift.max_excursion_from_start_angstrom)}</div>
+                                                    )}
+                                                </td>
+                                                <td className="py-1.5">
+                                                    <div>
+                                                        {tl?.segment_count ?? 1} segment(s)
+                                                        {typeof tl?.reported_duration === 'number' ? ` · continuous ${tl.reported_duration.toFixed(2)} ${unitLabel}` : ''}
+                                                    </div>
+                                                    {flags.length > 0 ? (
+                                                        <div className="mt-0.5 text-amber-200">{flags.join(' · ')}</div>
+                                                    ) : (
+                                                        <div className="mt-0.5 text-content-muted">Ordered by declared timestamps</div>
+                                                    )}
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                    {replicaRows.length === 0 && segmentEntries.length > 0 && (
+                        <div className="flex flex-wrap gap-2 text-xs text-content-secondary">
+                            {segmentEntries.map(([repKey, seg]) => (
+                                <span key={repKey} className={`${BMS_CONTROL} px-2 py-0.5`}>
+                                    Replica {repKey}: {seg.segment_count} segment(s) · {seg.restart_count} restart(s)
+                                    {typeof seg.reported_duration_ps === 'number' ? ` · ${seg.reported_duration_ps.toFixed(2)} ${seg.time_unit ?? 'ps'}` : ''}
+                                </span>
+                            ))}
+                        </div>
+                    )}
+                </section>
+                );
+            })()}
             <div className="grid gap-4 xl:grid-cols-2">
                 <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
                     <div className="mb-3 flex items-center justify-between"><h2 className="font-semibold text-white">{structuralLabel} RMSD</h2><span className="text-xs text-slate-400">Server-produced bounded points</span></div>
@@ -644,6 +983,11 @@ export default function MDResultsPane({ jobId, returnTo }: { jobId: string; retu
                         </div>
                     ) : analysisData.convergence_diagnostics.replicas.length > 0 ? (
                         <>
+                        {convergenceOmittedFrameZero && (
+                            <p data-bms-md-convergence-frame-zero-note="true" className="mb-2 text-xs text-content-secondary">
+                                Convergence diagnostics omitted deterministic self-reference frame 0 from the autocorrelation denominator; frame 0 remains retained in trajectory points, summaries, and population counts.
+                            </p>
+                        )}
                         <div className="overflow-x-auto">
                             <table className="w-full text-left text-xs text-slate-200">
                                 <thead>

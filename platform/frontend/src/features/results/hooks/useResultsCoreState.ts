@@ -15,6 +15,7 @@ import {
     type NativeCandidateSource,
 } from '../../../lib/binderContinuation';
 import { buildResultsViewerMolecularDynamicsRoute } from '../../../components/gen2StartingStructureState.js';
+import { sourceResultReturn } from '../../../lib/sourceResultReturn';
 import type {
     BoltzgenClusterMode,
     FilterDraftState,
@@ -36,7 +37,7 @@ export function useResultsCoreState() {
     const [activeTab, setActiveTab] = useState<TabId>(() => new URLSearchParams(location.search).get('view') === 'structure' ? 'structure' : 'overview');
     const returnParams = useMemo(() => new URLSearchParams(location.search), [location.search]);
     const returnTo = returnParams.get('return_to') ?? '';
-    const safeReturnTo = /^\/designs\/[^\\\s?#]+(?:[?#][^\\\r\n]*)?$/.test(returnTo) ? returnTo : null;
+    const safeReturnTo = sourceResultReturn(returnTo);
     const requestedDesignId = new URLSearchParams(location.search).get('design_id')?.trim() ?? '';
     const exactJobScope = new URLSearchParams(location.search).get('include_children') === 'false';
     const destinationLaunchContextId = new URLSearchParams(location.search).get('launch_context_id');
@@ -50,7 +51,11 @@ export function useResultsCoreState() {
         internalDesignSelection.current = id;
         const params = new URLSearchParams(location.search);
         params.set('design_id', id);
-        params.delete('artifact_id'); params.delete('target_state');
+        params.delete('artifact_id');
+        params.delete('target_state');
+        params.delete('model_number');
+        params.delete('native_candidate');
+        params.delete('native_scope');
         navigate(`${location.pathname}?${params}`, { replace: true });
     }, [location.pathname, location.search, navigate]);
     const [designSelection, setDesignSelection] = useState(() => ({ jobId: selectedJobId, ids: readBinderSelection(selectedJobId), changed: false }));

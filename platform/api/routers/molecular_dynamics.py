@@ -574,17 +574,17 @@ async def launch_typed_md_job(
         }
         params = {"md_job_spec": md_job_spec, "md_source_provenance": source_provenance,
                   "intent": request.intent.model_dump(mode="json")}
-        if resolved.design_id is not None:
-            params.update({
-                "source_design_id": resolved.design_id,
-                "lineage_root_job_id": source_provenance.get("lineage_root_job_id"),
-                "selection_source_job_id": resolved.producer_job_id,
-                "selection_source_type": "design",
-                "source_stage_job_id": resolved.producer_job_id,
-                "source_stage_family": source_provenance.get("source_stage_family"),
-                "source_stage_mode": source_provenance.get("source_stage_mode"),
-                "source_selection_count": 1,
-            })
+        if resolved.producer_job_id:
+            from services.md.starting_structures import md_lineage_params
+            producer_job = (
+                await session.get(Job, resolved.producer_job_id)
+                if not source_provenance.get("lineage_root_job_id")
+                else None
+            )
+            lineage = md_lineage_params(resolved, source_provenance, producer_job=producer_job)
+            if lineage.get("lineage_root_job_id") and not source_provenance.get("lineage_root_job_id"):
+                source_provenance["lineage_root_job_id"] = lineage["lineage_root_job_id"]
+            params.update(lineage)
         job_data = JobCreate(
             name=request.intent.name,
             model_id="molecular_dynamics",

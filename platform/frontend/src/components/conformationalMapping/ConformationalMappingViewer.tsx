@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { mountedApplicationBase } from '../../lib/sourceResultReturn';
+import { mountedApplicationBase, sourceResultReturn } from '../../lib/sourceResultReturn';
+import { BMS_CONTROL, BMS_PANEL_SURFACE_SOFT } from '../ui/bmsStyle';
 import { sanitizeDisplayValue } from '../../lib/blobRefs';
 import { InlineStatsToolkitEmbed } from '../InlineStatsToolkitEmbed';
 import { fetchJobAnalysis, triggerJobAnalysis } from '../../lib/api';
@@ -820,14 +821,146 @@ export function ConformationalMappingViewer({
     const selectedCandidateMdRoute = useMemo(() => {
         if (!selected) return '';
         try {
+            const rawCurrentRoute = `${location.pathname}${location.search}`;
+            const normalizedReturnTo = sourceResultReturn(rawCurrentRoute) ?? rawCurrentRoute;
             return buildMolecularDynamicsCmCandidateRoute(requestId, selected.candidate_id, {
-                returnTo: `${location.pathname}${location.search}`,
+                returnTo: normalizedReturnTo,
                 label: selectedCandidateHumanLabel || candidateLabel(selected),
             });
         } catch {
             return '';
         }
     }, [location.pathname, location.search, requestId, selected, selectedCandidateHumanLabel]);
+
+    const selectedPropagationMeta = useMemo(() => {
+        if (!selected || !isBioEmu2PropagationCoordinate(selected.backend_coordinates)) return null;
+        const coords = selected.backend_coordinates as Record<string, unknown>;
+        const x0Index = typeof coords.x0_index === 'number' ? coords.x0_index : null;
+        const x0List = (parsed.data?.ensemble.propagation as { x0_sources?: Array<Record<string, unknown>> } | undefined)?.x0_sources;
+        const matchedX0 = Array.isArray(x0List)
+            ? (x0List.find((item) => item.x0_index === x0Index) ?? x0List[0] ?? null)
+            : null;
+        return {
+            x0ArtifactId: (
+                (typeof matchedX0?.source_id === 'string' ? matchedX0.source_id : null)
+                ?? (typeof coords.x0_artifact_id === 'string' ? coords.x0_artifact_id : null)
+                ?? (typeof coords.x0_source_sha256 === 'string' ? coords.x0_source_sha256.slice(0, 12) : null)
+            ),
+            x0SourceRequestId: (
+                (typeof matchedX0?.x0_source_request_id === 'string' ? matchedX0.x0_source_request_id : null)
+                ?? (typeof coords.x0_source_request_id === 'string' ? coords.x0_source_request_id : null)
+            ),
+            x0CandidateId: (
+                (typeof matchedX0?.x0_candidate_id === 'string' ? matchedX0.x0_candidate_id : null)
+                ?? (typeof coords.x0_candidate_id === 'string' ? coords.x0_candidate_id : null)
+            ),
+            rolloutStep: (
+                typeof coords.step_index === 'number'
+                    ? coords.step_index
+                    : typeof coords.rollout_step === 'number'
+                        ? coords.rollout_step
+                        : null
+            ),
+        };
+    }, [parsed.data?.ensemble.propagation, selected]);
+
+    const relatedSourceInfo = useMemo(() => {
+        const returnToRaw = new URLSearchParams(location.search).get('return_to');
+        const safeReturn = sourceResultReturn(returnToRaw);
+        const jobRecord = (job ?? null) as unknown as Record<string, unknown> | null;
+        const provenance = jobRecord && typeof jobRecord.provenance === 'object' && jobRecord.provenance !== null
+            ? (jobRecord.provenance as Record<string, unknown>)
+            : null;
+        const sourceStructure = (
+            (provenance && typeof provenance.source_structure === 'object' && provenance.source_structure !== null
+                ? (provenance.source_structure as Record<string, unknown>)
+                : null)
+            ?? (job?.source_structure && typeof job.source_structure === 'object'
+                ? (job.source_structure as unknown as Record<string, unknown>)
+                : null)
+        );
+        const sourceIdentity = provenance && typeof provenance.source_structure_identity === 'object' && provenance.source_structure_identity !== null
+            ? (provenance.source_structure_identity as Record<string, unknown>)
+            : null;
+        const sourceJobId = (
+            (typeof sourceStructure?.job_id === 'string' ? sourceStructure.job_id : null)
+            ?? (typeof sourceIdentity?.source_job_id === 'string' ? sourceIdentity.source_job_id : null)
+            ?? (typeof jobRecord?.selection_source_job_id === 'string' ? jobRecord.selection_source_job_id : null)
+            ?? (typeof job?.source_stage_job_id === 'string' ? job.source_stage_job_id : null)
+        );
+        const sourceDesignId = typeof sourceStructure?.design_id === 'string' ? sourceStructure.design_id : null;
+        const sourceArtifactId = (
+            (typeof sourceStructure?.artifact_id === 'string' ? sourceStructure.artifact_id : null)
+            ?? (typeof sourceIdentity?.source_artifact_id === 'string' ? sourceIdentity.source_artifact_id : null)
+        );
+        const sourceModelNumber = (
+            (typeof sourceStructure?.model_number === 'number' ? sourceStructure.model_number : null)
+            ?? (typeof sourceIdentity?.model_number === 'number' ? sourceIdentity.model_number : null)
+        );
+        const lineageRootJobId = (
+            (typeof job?.lineage_root_job_id === 'string' ? job.lineage_root_job_id : null)
+            ?? (typeof sourceIdentity?.lineage_root_job_id === 'string' ? sourceIdentity.lineage_root_job_id : null)
+        );
+        let route: string | null = null;
+        let label = 'Reopen related source';
+        if (selectedPropagationMeta?.x0SourceRequestId) {
+            const q = new URLSearchParams();
+            if (selectedPropagationMeta.x0CandidateId) q.set('cm_candidate_id', selectedPropagationMeta.x0CandidateId);
+            const suffix = q.toString() ? `?${q.toString()}` : '';
+            route = `/designs/${encodeURIComponent(selectedPropagationMeta.x0SourceRequestId)}${suffix}`;
+            label = 'Reopen x0 source';
+        } else if (safeReturn) {
+            route = safeReturn;
+            label = 'Return to source result';
+        } else if (sourceJobId && sourceJobId !== requestId) {
+            const q = new URLSearchParams();
+            if (sourceDesignId) q.set('design_id', sourceDesignId);
+            if (sourceArtifactId) q.set('artifact_id', sourceArtifactId);
+            if (sourceModelNumber != null) q.set('model_number', String(sourceModelNumber));
+            const suffix = q.toString() ? `?${q.toString()}` : '';
+            route = `/designs/${encodeURIComponent(sourceJobId)}${suffix}`;
+            label = 'Reopen related source';
+        }
+        return {
+            route,
+            label,
+            sourceJobId,
+            sourceDesignId,
+            sourceArtifactId,
+            sourceModelNumber,
+            lineageRootJobId,
+        };
+    }, [job, location.search, requestId, selectedPropagationMeta]);
+
+    const samplingBasis = useMemo(() => {
+        const backend = parsed.data?.ensemble.backend ?? status.data?.backend ?? null;
+        if (isBioEmu2Rollout) {
+            return {
+                kind: 'ordered_rollout_segments',
+                label: 'Ordered rollout segments',
+                description: 'Sequential rollout steps conditioned on verified starting conformation (x0). Starting state (x0 / step 0) and ordered rollout segments remain distinct from independent ensemble draws.',
+            };
+        }
+        if (isBioEmu2Endpoints) {
+            return {
+                kind: 'conditional_endpoints',
+                label: 'Conditional single-lag endpoints',
+                description: 'Independent time-lagged endpoint draws conditioned on verified starting conformation (x0) at fixed Δt. Candidates are not ordered trajectory frames and do not form a continuous timeline.',
+            };
+        }
+        if (backend === 'external_import') {
+            return {
+                kind: 'static_imported_structure',
+                label: 'Static imported structure',
+                description: 'Static reference conformation imported without temporal sampling. Candidate order does not imply elapsed simulation time or kinetic drift.',
+            };
+        }
+        return {
+            kind: 'independent_draws',
+            label: 'Independent ensemble draws',
+            description: 'Independent conformational draws rather than a time-resolved molecular dynamics trajectory. Candidate or file order does not imply a simulation timeline.',
+        };
+    }, [isBioEmu2Endpoints, isBioEmu2Rollout, parsed.data?.ensemble.backend, status.data?.backend]);
 
 
     const lifecycle = useMutation({
@@ -905,6 +1038,47 @@ export function ConformationalMappingViewer({
                     ) : (
                         <p className="mt-4 rounded-lg border border-sky-500/20 bg-sky-500/5 p-3 text-xs leading-5 text-sky-100">{CM_SCIENTIFIC_LIMIT}</p>
                     )}
+                    <section
+                        data-bms-cm-sampling-provenance="true"
+                        data-cm-sampling-basis={samplingBasis.kind}
+                        aria-label="Sampling basis and source provenance"
+                        className={`mt-3 ${BMS_PANEL_SURFACE_SOFT} space-y-1.5 p-3 text-xs text-content`}
+                    >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                                <span className="font-semibold text-content">Sampling basis: {samplingBasis.label}</span>
+                                <span className="ml-2 text-content-secondary">{samplingBasis.description}</span>
+                            </div>
+                            {relatedSourceInfo.route && (
+                                <button
+                                    type="button"
+                                    data-testid="cm-reopen-related-source"
+                                    onClick={() => navigate(relatedSourceInfo.route!)}
+                                    className={`${BMS_CONTROL} px-2.5 py-1 text-xs text-content hover:border-border-primary`}
+                                >
+                                    {relatedSourceInfo.label}
+                                </button>
+                            )}
+                        </div>
+                        {(relatedSourceInfo.sourceJobId || selectedPropagationMeta?.x0ArtifactId) && (
+                            <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-content-secondary">
+                                {relatedSourceInfo.sourceJobId && (
+                                    <span>
+                                        Intended parent source: job <span className="font-mono">{relatedSourceInfo.sourceJobId}</span>
+                                        {relatedSourceInfo.sourceArtifactId ? ` · artifact ${relatedSourceInfo.sourceArtifactId}` : ''}
+                                        {relatedSourceInfo.sourceModelNumber != null ? ` · model ${relatedSourceInfo.sourceModelNumber}` : ''}
+                                        {relatedSourceInfo.lineageRootJobId ? ` · lineage ${relatedSourceInfo.lineageRootJobId}` : ''}
+                                    </span>
+                                )}
+                                {selectedPropagationMeta?.x0ArtifactId && (
+                                    <span>
+                                        Starting conformation (x0 / step 0): <span className="font-mono">{selectedPropagationMeta.x0ArtifactId}</span>
+                                        {selectedPropagationMeta.rolloutStep != null ? ` · rollout step ${selectedPropagationMeta.rolloutStep}` : ''}
+                                    </span>
+                                )}
+                            </div>
+                        )}
+                    </section>
                     {receipt && <div className="mt-3 rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-3"><div className="text-xs font-semibold text-emerald-200">Authenticated submission receipt</div><div className="mt-2 grid gap-2 text-[11px] sm:grid-cols-2 lg:grid-cols-4"><div>Backend: <span className="font-mono text-slate-300">{receipt.backend}</span></div><div>Cardinality: <span className="text-slate-300">{receipt.expected_cardinality}</span></div><div title={receipt.request_sha256}>Request: <span className="font-mono text-slate-300">{shortHash(receipt.request_sha256)}</span></div><div title={receipt.coordinate_plan_sha256}>Coordinate plan: <span className="font-mono text-slate-300">{shortHash(receipt.coordinate_plan_sha256)}</span></div></div></div>}
                     {(status.isError || actionError || statusContractError) && <div role="alert" className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">{actionError || statusContractError || cmApiError(status.error, 'Unable to open this authenticated typed request.')}</div>}
                 </header>

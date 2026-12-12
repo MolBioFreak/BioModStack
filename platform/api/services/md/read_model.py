@@ -363,6 +363,41 @@ async def md_run_snapshot(session: AsyncSession, job_id: str) -> dict | None:
                     }
                 except (KeyError, IndexError, ValueError):
                     lane_metadata[item.replica_index] = {}
+    from services.md.results import extract_md_reference_and_protocol
+    prep_prod_meta = extract_md_reference_and_protocol(job, normalized_request=run.normalized_request)
+    replica_segments_map: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    replica_id_to_index = {item.id: item.replica_index for item in replicas}
+    for seg in segments:
+        r_idx = replica_id_to_index.get(seg.replica_run_id)
+        if r_idx is not None:
+            replica_segments_map[r_idx].append({
+                "segment_index": seg.segment_index,
+                "state": seg.state,
+                "start_time_ps": seg.start_time_ps,
+                "end_time_ps": seg.end_time_ps,
+                "source_segment_id": seg.source_segment_id,
+                "source_checkpoint_id": seg.source_checkpoint_id,
+            })
+    prep_prod_read_model = {
+        "schema": "bms.md.preparation-vs-production.v1",
+        "population_denominator_policy": "retain_frame_zero",
+        "frame_zero_retained_in_population": True,
+        **prep_prod_meta,
+        "replica_segments": {
+            str(r_idx): {
+                "segment_count": len(seg_list),
+                "restart_count": max(0, len(seg_list) - 1),
+                "reported_duration_ps": sum(
+                    max(0.0, float(s["end_time_ps"]) - float(s["start_time_ps"]))
+                    for s in seg_list
+                    if isinstance(s.get("start_time_ps"), (int, float)) and isinstance(s.get("end_time_ps"), (int, float))
+                ),
+                "time_unit": "ps",
+                "segments": seg_list,
+            }
+            for r_idx, seg_list in sorted(replica_segments_map.items())
+        },
+    }
     return {
         "schema": "bms.md.run-detail.v1",
         "job_id": job_id,
@@ -426,6 +461,7 @@ async def md_run_snapshot(session: AsyncSession, job_id: str) -> dict | None:
             "artifact_id": checkpoint_artifact_ids.get(item.id),
         } for item in checkpoints],
         "artifact_provenance": artifact_projection.payload,
+        "preparation_vs_production": prep_prod_read_model,
         "events": [{
             "id": item.id, "event_type": item.event_type,
             "state_version": item.resulting_state_version, "payload": item.payload,

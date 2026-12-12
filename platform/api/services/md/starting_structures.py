@@ -2147,6 +2147,10 @@ async def _resolve_cm_candidate(
         "authoritative_structure_sha256": expected_sha256,
         "backend": backend,
         "source_job_id": str(job.id),
+        "lineage_root_job_id": getattr(job, "lineage_root_job_id", None) or str(job.id),
+        "source_stage_family": getattr(job, "stage_family", None) or "conformational_mapping",
+        "source_stage_mode": getattr(job, "stage_mode", None) or backend or getattr(job, "mode", None),
+        "selection_source_type": "structure",
         "authoritative_structure_path": rel_path,
     }
     if isinstance(candidate.get("backend_coordinates"), Mapping):
@@ -2184,10 +2188,43 @@ async def _resolve_source(
             ), session)
         except ValueError as exc:
             raise _error("MD_STARTING_STRUCTURE_NOT_FOUND", str(exc), 404) from exc
+        producer_job_id = str(identity.get("owner_job_id") or ref.job_id)
+        producer_job = await session.get(Job, producer_job_id) if producer_job_id else None
+        design_row = await session.get(Design, ref.design_id) if ref.design_id else None
+        lineage_root = (
+            identity.get("lineage_root_job_id")
+            or getattr(design_row, "lineage_root_job_id", None)
+            or getattr(producer_job, "lineage_root_job_id", None)
+            or (str(producer_job.id) if producer_job is not None else None)
+            or producer_job_id
+        )
+        stage_family = (
+            identity.get("source_stage_family")
+            or getattr(design_row, "stage_family", None)
+            or getattr(producer_job, "stage_family", None)
+        )
+        stage_mode = (
+            identity.get("source_stage_mode")
+            or getattr(design_row, "stage_mode", None)
+            or getattr(producer_job, "stage_mode", None)
+            or getattr(producer_job, "mode", None)
+        )
+        source_artifact_id = identity.get("artifact_id") or (selected.artifact_id if selected is not None else None)
+        source_provenance = {
+            **identity,
+            "source_job_id": producer_job_id,
+            "lineage_root_job_id": lineage_root,
+            "source_stage_family": stage_family,
+            "source_stage_mode": stage_mode,
+            "source_artifact_id": source_artifact_id,
+            "selection_source_type": "structure",
+            **({"source_design_id": str(ref.design_id)} if ref.design_id else {}),
+            "candidate_ref": ref.model_dump(mode="json", exclude_none=True),
+        }
         return ResolvedStartingStructure(
             source_ref=source_ref, path=_require_allowed_source_path(path), label=path.name,
-            producer_job_id=ref.job_id, design_id=ref.design_id,
-            source_provenance={**identity, "candidate_ref": ref.model_dump(mode="json", exclude_none=True)},
+            producer_job_id=producer_job_id, design_id=ref.design_id,
+            source_provenance=source_provenance,
         )
     if source_ref.kind == "managed_fixture":
         return resolve_product_source(source_ref)
@@ -2286,6 +2323,13 @@ async def _resolve_source(
             path=resolved,
             label=f"Prior MD input {job.name}",
             producer_job_id=str(job.id),
+            source_provenance={
+                "source_job_id": str(job.id),
+                "lineage_root_job_id": getattr(job, "lineage_root_job_id", None) or str(job.id),
+                "source_stage_family": getattr(job, "stage_family", None),
+                "source_stage_mode": getattr(job, "stage_mode", None) or getattr(job, "mode", None),
+                "selection_source_type": "structure",
+            },
         )
     raise _error(
         "MD_STARTING_STRUCTURE_SOURCE_UNSUPPORTED", "The source kind is unsupported.", 404
@@ -2336,8 +2380,9 @@ async def _resolve_retained_source(source_ref: StartingStructureSourceRef, sessi
     if selected_path and original_path and selected_path.samefile(original_path):
         raise _error('MD_STARTING_STRUCTURE_UNSAFE', 'The retained sources are not independent files.', 409)
     result = ResolvedStartingStructure(source_ref=source_ref, path=path, label=path.name,
-                                      source_provenance=provenance, producer_job_id=provenance.get('source_job_id'),
-                                      design_id=provenance.get('design_id'))
+                                      source_provenance=provenance,
+                                      producer_job_id=provenance.get('source_job_id') or provenance.get('owner_job_id'),
+                                      design_id=provenance.get('source_design_id') or provenance.get('design_id'))
     try:
         if original_path:
             # The digest is for the stored bytes, including any compression.
@@ -2381,6 +2426,44 @@ async def _resolve_retained_source(source_ref: StartingStructureSourceRef, sessi
     except Exception:
         result.close()
         raise
+
+
+def md_lineage_params(
+    resolved: ResolvedStartingStructure | None,
+    source_provenance: Mapping[str, Any],
+    *,
+    producer_job: Job | None = None,
+) -> dict[str, Any]:
+    """Populate durable Job lineage columns whenever an MD starting structure has a producer Job."""
+    if resolved is None or not resolved.producer_job_id:
+        return {}
+    lineage_root = (
+        source_provenance.get("lineage_root_job_id")
+        or getattr(producer_job, "lineage_root_job_id", None)
+        or (str(producer_job.id) if producer_job is not None else None)
+        or resolved.producer_job_id
+    )
+    stage_family = (
+        source_provenance.get("source_stage_family")
+        or getattr(producer_job, "stage_family", None)
+    )
+    stage_mode = (
+        source_provenance.get("source_stage_mode")
+        or getattr(producer_job, "stage_mode", None)
+        or getattr(producer_job, "mode", None)
+    )
+    lineage: dict[str, Any] = {
+        "lineage_root_job_id": lineage_root,
+        "selection_source_job_id": resolved.producer_job_id,
+        "selection_source_type": "structure",
+        "source_stage_job_id": resolved.producer_job_id,
+        "source_stage_family": stage_family,
+        "source_stage_mode": stage_mode,
+        "source_selection_count": 1,
+    }
+    if resolved.design_id is not None:
+        lineage["source_design_id"] = resolved.design_id
+    return lineage
 
 
 def _read_encoded_source(resolved: ResolvedStartingStructure) -> bytes:

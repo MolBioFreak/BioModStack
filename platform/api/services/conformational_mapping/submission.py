@@ -187,6 +187,7 @@ def _validate_source_authority_payload(
         "rcsb_download": "structure_upload",
         "complex_snapshot_normalization": "complex_snapshot",
         "completed_run_artifact": "structure_artifact",
+        "bms_structure_source": "structure_artifact",
     }.get(authority_kind)
     if expected_source_kind is None:
         raise ValueError("source authority kind is not governed")
@@ -232,6 +233,20 @@ def _validate_source_authority_payload(
             raise ValueError("completed-run artifact receipt identity is incomplete")
         if payload["content_sha256"] != source.content_sha256:
             raise ValueError("completed-run artifact receipt hash disagrees with source")
+    elif authority_kind == "bms_structure_source":
+        required = {"source_job_id", "lineage_root_job_id", "content_sha256", "selection_source_type"}
+        if required.difference(payload) or any(
+            not isinstance(payload.get(key), str) or not payload[key]
+            for key in required
+        ):
+            raise ValueError("BMS structure source receipt identity is incomplete")
+        if payload["selection_source_type"] != "structure":
+            raise ValueError("BMS structure source receipt selection_source_type must be structure")
+        if payload["content_sha256"] != source.content_sha256:
+            raise ValueError("BMS structure source receipt hash disagrees with source")
+        model_num = payload.get("model_number")
+        if model_num is not None and (isinstance(model_num, bool) or not isinstance(model_num, int) or model_num < 1):
+            raise ValueError("BMS structure source receipt model_number is invalid")
 
 
 def _read_source_authority(source: ConformationalMappingSource) -> dict[str, Any] | None:
@@ -342,6 +357,17 @@ def _run_record_selected_input(
             sample_id = sample_id or selection.sample_id
             chain_ids = chain_ids or list(selection.chain_ids)
             entity_ids = entity_ids or list(selection.entity_ids)
+    if (
+        isinstance(receipt, Mapping)
+        and isinstance(receipt_payload, Mapping)
+        and receipt.get("authority_kind") == "bms_structure_source"
+    ):
+        metadata = source.metadata_json if isinstance(source.metadata_json, Mapping) else {}
+        label = metadata.get("label") or metadata.get("name")
+        if isinstance(label, str) and label.strip():
+            record["source_label"] = label.strip()[:255]
+        if model_id is None and receipt_payload.get("model_number") is not None:
+            model_id = str(receipt_payload["model_number"])
     if model_id:
         record["model_id"] = model_id
     if sample_id:
@@ -351,6 +377,107 @@ def _run_record_selected_input(
     if entity_ids:
         record["entity_ids"] = entity_ids
     return record
+
+
+def extract_cm_submission_lineage(
+    sources: Sequence[ConformationalMappingSource | None],
+) -> dict[str, Any]:
+    """Derive durable Job lineage columns and provenance from BMS-registered CM sources."""
+    seen_source_ids: set[str] = set()
+    resolved_entries: list[dict[str, Any]] = []
+    for source in sources:
+        if source is None or source.source_id in seen_source_ids:
+            continue
+        seen_source_ids.add(source.source_id)
+        receipt = _read_source_authority(source)
+        if not isinstance(receipt, Mapping):
+            continue
+        kind = receipt.get("authority_kind")
+        payload = receipt.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        metadata = source.metadata_json if isinstance(source.metadata_json, Mapping) else {}
+        if kind == "bms_structure_source":
+            source_job_id = str(payload.get("source_job_id") or "").strip()
+            lineage_root = str(payload.get("lineage_root_job_id") or source_job_id).strip()
+            if not source_job_id:
+                continue
+            resolved_entries.append({
+                "source_id": source.source_id,
+                "source_job_id": source_job_id,
+                "lineage_root_job_id": lineage_root or source_job_id,
+                "source_artifact_id": payload.get("source_artifact_id"),
+                "source_design_id": payload.get("source_design_id"),
+                "model_number": payload.get("model_number"),
+                "target_state": payload.get("target_state"),
+                "original_sha256": payload.get("original_sha256"),
+                "content_sha256": source.content_sha256,
+                "selection_source_type": "structure",
+                "source_stage_family": payload.get("source_stage_family") or metadata.get("source_stage_family"),
+                "source_stage_mode": payload.get("source_stage_mode") or metadata.get("source_stage_mode"),
+                "candidate_ref": metadata.get("candidate_ref"),
+                "label": metadata.get("label") or metadata.get("name"),
+            })
+        elif kind == "completed_run_artifact":
+            source_job_id = str(payload.get("job_id") or "").strip()
+            if not source_job_id:
+                continue
+            resolved_entries.append({
+                "source_id": source.source_id,
+                "source_job_id": source_job_id,
+                "lineage_root_job_id": str(metadata.get("lineage_root_job_id") or source_job_id),
+                "source_artifact_id": payload.get("artifact_id"),
+                "source_design_id": None,
+                "model_number": None,
+                "target_state": None,
+                "original_sha256": source.content_sha256,
+                "content_sha256": source.content_sha256,
+                "selection_source_type": "structure",
+                "source_stage_family": "conformational_mapping",
+                "source_stage_mode": metadata.get("producer_backend"),
+                "candidate_ref": None,
+                "label": metadata.get("name"),
+            })
+    if not resolved_entries:
+        return {}
+    primary = resolved_entries[0]
+    source_structure: dict[str, Any] = {
+        "job_id": primary["source_job_id"],
+    }
+    if primary.get("candidate_ref") is not None:
+        source_structure["candidate"] = copy.deepcopy(primary["candidate_ref"])
+    if primary.get("source_design_id"):
+        source_structure["design_id"] = primary["source_design_id"]
+    if primary.get("source_artifact_id"):
+        doc: dict[str, Any] = {"artifact_id": primary["source_artifact_id"]}
+        if primary.get("target_state") is not None:
+            doc["target_state"] = primary["target_state"]
+        source_structure["document"] = doc
+    if primary.get("model_number") is not None:
+        source_structure["model_number"] = primary["model_number"]
+    if primary.get("label"):
+        source_structure["label"] = primary["label"]
+    return {
+        "lineage_root_job_id": primary["lineage_root_job_id"],
+        "selection_source_job_id": primary["source_job_id"],
+        "source_stage_job_id": primary["source_job_id"],
+        "selection_source_type": "structure",
+        "source_stage_family": primary.get("source_stage_family"),
+        "source_stage_mode": primary.get("source_stage_mode"),
+        "source_selection_count": len(resolved_entries),
+        "source_structure": source_structure,
+        "source_structure_identity": {
+            "source_id": primary["source_id"],
+            "owner_job_id": primary["source_job_id"],
+            "lineage_root_job_id": primary["lineage_root_job_id"],
+            "artifact_id": primary.get("source_artifact_id"),
+            "design_id": primary.get("source_design_id"),
+            "model_number": primary.get("model_number"),
+            "original_sha256": primary.get("original_sha256"),
+            "consumed_sha256": primary.get("content_sha256"),
+            "selection_source_type": "structure",
+        },
+    }
 
 
 def _sha256_path(path: Path) -> str:
