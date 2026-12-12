@@ -141,7 +141,9 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False)
     if native['producer_method'] != 'protenix' or native['source_format'] != 'mmcif':
         raise ValueError('foreign native producer')
     artifacts = (design.confidence_metrics or {})['core_protein_candidate_artifacts']
-    published = job.provenance['core_protein_candidate_publication']['candidates'][design.name]
+    from services.storage_blobs import hydrate_if_blob_ref
+    pub = hydrate_if_blob_ref(job.provenance['core_protein_candidate_publication'])
+    published = pub['candidates'][design.name]
     required = ('structure', 'metrics') if confidence else ('structure',)
     if (any(artifacts.get(key) != published.get(key) for key in required)
             or not _same_storage_path(design.pdb_path, artifacts['structure']['path'])
@@ -515,7 +517,8 @@ def scalar_records_from_publication(design, job, read):
         return scalar_records(_json(selected['snapshots']['metrics']),
             dict(selected['block'], artifact_sha256=selected['artifacts']['metrics']['sha256']),
         producer_version=selected.get('producer_version', PINNED_PRODUCER))
-    artifacts = _persisted_candidate_artifacts(job.provenance['core_protein_candidate_publication'], design)
+    from services.storage_blobs import hydrate_if_blob_ref
+    artifacts = _persisted_candidate_artifacts(hydrate_if_blob_ref(job.provenance['core_protein_candidate_publication']), design)
     native = design.provenance['native_producer']
     from paths import get_data_root, resolve_runtime_data_path
     root = resolve_runtime_data_path(job.output_dir)

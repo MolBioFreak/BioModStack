@@ -258,7 +258,7 @@ def prepare_esmfold2_publication(job, root, existing):
                        candidates={i: row['artifacts'] for i, row in prepared.items()})
         if 'execution_settings' in receipts[0]:
             receipt['execution_settings'] = [item for part in receipts for item in part['execution_settings']]
-    prior = (job.provenance or {}).get('core_protein_candidate_publication')
+    prior = _candidate_publication(job)
     if prior is not None and prior != receipt:
         raise CandidateIntegrityError('candidate_replay_changed', 'candidate replay evidence changed')
     if existing or prior is not None:
@@ -273,6 +273,12 @@ def prepare_esmfold2_publication(job, root, existing):
             if canonical_bytes(metrics.get('core_protein_scientific')) != canonical_bytes(prepared[row.name]['block']):
                 raise CandidateIntegrityError('candidate_replay_changed', 'canonical scalar replay changed')
     return prepared, receipt
+
+
+
+def _candidate_publication(job):
+    from services.storage_blobs import hydrate_if_blob_ref
+    return hydrate_if_blob_ref((job.provenance or {}).get('core_protein_candidate_publication'))
 
 
 def _resolved_confidence_metrics(row) -> dict:
@@ -339,7 +345,7 @@ def _persisted_candidate_artifacts(receipt, row):
 def validate_persisted_publication(job, rows, root, *, observations=None):
     """Exact row identity plus required artifact/hash validation; no basename join."""
     from pathlib import Path
-    receipt = (job.provenance or {}).get('core_protein_candidate_publication')
+    receipt = _candidate_publication(job)
     if not isinstance(receipt, dict) or not isinstance(receipt.get('candidates'), dict):
         raise CandidateIntegrityError('missing_candidate_declaration', 'marked generic result lacks candidate publication authority')
     expected = receipt['candidates']
@@ -463,7 +469,7 @@ def verify_addressed_design_artifacts(job, row, root, *, verify_file):
     from pathlib import Path
     import re
 
-    publication = (job.provenance or {}).get('core_protein_candidate_publication')
+    publication = _candidate_publication(job)
     manifest = row.review_artifact_manifest
     if row.review_contract_source not in {'producer', 'review'} and publication is not None and row.source_stage is None:
         native = _persisted_candidate_artifacts(publication, row)
@@ -482,7 +488,6 @@ def verify_addressed_design_artifacts(job, row, root, *, verify_file):
                      and _same_storage_path(item['path'], row.pdb_path)), None)
     if selected is None:
         raise CandidateIntegrityError('missing_candidate_declaration', 'design has no authoritative result digest')
-    publication = (job.provenance or {}).get('core_protein_candidate_publication')
     evidence = [selected]
     if publication is not None and row.source_stage is None:
         if not isinstance(publication, dict) or not isinstance(publication.get('candidates'), dict):

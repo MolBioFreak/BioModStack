@@ -268,3 +268,112 @@ async def test_attach_protein_core_job_respects_has_in_silico_and_persists_recei
             assert blocked.status_code == 404, blocked.text
     finally:
         await core_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_attach_protenix_job_hydrates_tier2_blob_candidate_publication(project_store, tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from database import Base, Design, Job, get_session as get_core_session
+    from services.storage_blobs import store_blob_json
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    _, factory = project_store
+    data_dir = tmp_path / 'data'
+    results_root = data_dir / 'bms_results'
+    job_id = '33333333-4444-5555-6666-777777777777'
+    job_dir = results_root / job_id
+    job_dir.mkdir(parents=True)
+    cif_file = job_dir / 'sample_0.cif'
+    cif_bytes = b'data_blob_test' + bytes([10]) + b'#' + bytes([10])
+    cif_file.write_bytes(cif_bytes)
+    cif_digest = hashlib.sha256(cif_bytes).hexdigest()
+    manifest_file = job_dir / 'manifest.json'
+    manifest_bytes = json.dumps({'ok': True}).encode('utf-8')
+    manifest_file.write_bytes(manifest_bytes)
+    manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
+
+    monkeypatch.setenv('BMS_DATA', str(data_dir))
+    monkeypatch.setenv('BMS_STATE_DIR', str(data_dir))
+    monkeypatch.setenv('BMS_RESULTS_DIR', str(results_root))
+    monkeypatch.setenv('BMS_RESULTS_ROOT', str(results_root))
+
+    rel_cif = f'bms_results/{job_id}/sample_0.cif'
+    rel_manifest = f'bms_results/{job_id}/manifest.json'
+    struct_evidence = {'path': rel_cif, 'sha256': cif_digest, 'bytes': len(cif_bytes)}
+    pub_payload = {
+        'schema': 'bms.core-protein-candidate-publication.v1',
+        'summary': {'stage_id': 'protenix', 'candidate_count': 1},
+        'manifest': {'path': rel_manifest, 'sha256': manifest_digest, 'bytes': len(manifest_bytes)},
+        'candidates': {'sample_0': {'structure': struct_evidence}},
+    }
+    pub_blob_ref = store_blob_json(pub_payload, data_dir=data_dir)
+    assert pub_blob_ref.get('__bms_blob_ref__') is True
+
+    core_engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+    async with core_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    core_factory = async_sessionmaker(core_engine, class_=AsyncSession, expire_on_commit=False)
+    async with core_factory() as core_session:
+        core_session.add(Job(
+            id=job_id,
+            name='Large batch Protenix job',
+            model_id='protenix',
+            mode='structure_prediction',
+            status='completed',
+            params={},
+            output_dir=str(job_dir),
+            provenance={'core_protein_candidate_publication': pub_blob_ref},
+        ))
+        core_session.add(Design(
+            id='44444444-5555-6666-7777-888888888888',
+            job_id=job_id,
+            name='sample_0',
+            producer_model_id='protenix',
+            pdb_path=rel_cif,
+            review_profile_id='structure_prediction_v1',
+            review_contract_version=1,
+            review_contract_source='job_identity',
+            review_artifact_manifest={'schema': 'bms.review-artifacts.v1', 'artifacts': {}},
+            confidence_metrics={'core_protein_candidate_artifacts': {'structure': struct_evidence}},
+        ))
+        await core_session.commit()
+
+    async def override_core():
+        async with core_factory() as session:
+            yield session
+
+    try:
+        full_app = _app(factory)
+        full_app.state.hub_capabilities_override = {'has_in_silico': True}
+        full_app.dependency_overrides[get_core_session] = override_core
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=full_app), base_url='http://test') as client:
+            project = (await client.post('/api/projects', json=_project_payload())).json()
+            setup = (await client.post(
+                f"/api/projects/{project['id']}/workflow-setups",
+                headers={'Idempotency-Key': 'blob-setup-1'},
+                json={
+                    'schema': 'bms.project-workflow-setup.create.v1',
+                    'relationship_kind': 'primary',
+                    'global_experiment_id': None,
+                    'experiment': {'name': 'Blob test', 'objective': 'Verify offloaded publication'},
+                    'domain_kind': 'protein_in_silico',
+                    'capability_id': 'protein.structure_prediction.protenix_v2',
+                },
+            )).json()
+            head_gen = (await client.get(f"/api/projects/{project['id']}")).json()['head_generation']
+            attached = await client.post(
+                f"/api/projects/{project['id']}/experiments/{setup['global_experiment_id']}/domains/{setup['domain_experiment_id']}/attach",
+                json={
+                    'adapter_id': 'bms.core-job.protenix.adapter.v1',
+                    'entity_id': job_id,
+                    'operation': 'attach_reference',
+                    'role': 'references',
+                    'note': 'blob test',
+                    'expected_head_generation': head_gen,
+                },
+            )
+            assert attached.status_code == 201, attached.text
+            assert attached.json()['source_receipt']['entity_id'] == job_id
+    finally:
+        await core_engine.dispose()
