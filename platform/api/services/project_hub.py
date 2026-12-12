@@ -678,7 +678,7 @@ async def get_projects_summary_counts(
     core_rcpt_candidates: list[tuple[str, str, str]] = []
 
     for wid, store_id, entity_kind, entity_id in receipt_rows:
-        if entity_kind in _INTERNAL_BOOKKEEPING_KINDS:
+        if entity_kind in _INTERNAL_BOOKKEEPING_KINDS or entity_kind in _ANALYTICS_ENTITY_KINDS:
             continue
         if entity_kind == "molbio_operation":
             op_ids[wid].add(entity_id)
@@ -791,7 +791,40 @@ async def get_projects_summary_counts(
         except HTTPException as exc:
             if exc.status_code != 503:
                 raise
+    attempt_jobs_by_project: dict[str, set[str]] = defaultdict(set)
+    lc_summary_rows = (
+        await session.execute(
+            select(
+                ExperimentLaunchContext.project_id,
+                ExperimentLaunchContext.canonical_job_id,
+            ).where(
+                ExperimentLaunchContext.project_id.in_(project_ids),
+                ExperimentLaunchContext.canonical_job_id.is_not(None),
+            )
+        )
+    ).all()
+    for pid, jid_raw in lc_summary_rows:
+        jid = str(jid_raw or "").strip()
+        if pid and jid:
+            attempt_jobs_by_project[str(pid)].add(jid)
+    ra_summary_rows = (
+        await session.execute(
+            select(
+                ExperimentRunAttempt.workspace_id,
+                ExperimentRunAttempt.scheduler_job_id,
+            ).where(
+                ExperimentRunAttempt.workspace_id.in_(project_ids),
+                ExperimentRunAttempt.scheduler_job_id.is_not(None),
+            )
+        )
+    ).all()
+    for pid, jid_raw in ra_summary_rows:
+        jid = str(jid_raw or "").strip()
+        if pid and jid:
+            attempt_jobs_by_project[str(pid)].add(jid)
+
     async def _classify_core_summary(active_core: AsyncSession) -> None:
+        seen_by_project: dict[str, set[str]] = defaultdict(set)
         if core_rcpt_candidates:
             candidate_eids = list({eid for _wid, _ek, eid in core_rcpt_candidates})
             jobs_found = (
@@ -803,6 +836,7 @@ async def get_projects_summary_counts(
             ).scalars().all()
             jobs_map = {str(j.id): j for j in jobs_found}
             for wid, ek, eid in core_rcpt_candidates:
+                seen_by_project[wid].add(str(eid))
                 bucket = _classify_core_job(ek, jobs_map.get(str(eid)))
                 if bucket == "alignment":
                     align_ids[wid].add(eid)
@@ -815,6 +849,49 @@ async def get_projects_summary_counts(
         await _index_project_card_jobs_for_counts(
             active_core, project_ids, in_silico_ids, align_ids, ngs_job_ids, job_cards_count
         )
+        pending_attempt_eids = list({
+            jid
+            for pid, jids in attempt_jobs_by_project.items()
+            for jid in jids
+            if jid not in seen_by_project[pid]
+        })
+        if pending_attempt_eids:
+            from services.project_job_cards import _is_internal_child_job
+            att_found = (
+                await active_core.execute(
+                    select(Job)
+                    .options(
+                        load_only(
+                            Job.id,
+                            Job.model_id,
+                            Job.mode,
+                            Job.parent_job_id,
+                            Job.child_stage,
+                            Job.stage_family,
+                            Job.stage_mode,
+                        )
+                    )
+                    .where(Job.id.in_(pending_attempt_eids), visible_job_clause())
+                )
+            ).scalars().all()
+            att_map = {str(j.id): j for j in att_found if not _is_internal_child_job(j)}
+            for pid, jids in attempt_jobs_by_project.items():
+                for jid in jids:
+                    if jid in seen_by_project[pid]:
+                        continue
+                    job = att_map.get(jid)
+                    if job is None:
+                        continue
+                    seen_by_project[pid].add(jid)
+                    bucket = _classify_core_job("job", job)
+                    if bucket == "alignment":
+                        align_ids[pid].add(jid)
+                    elif bucket == "ont_run":
+                        ont_run_ids[pid].add(jid)
+                    elif bucket == "ngs_job":
+                        ngs_job_ids[pid].add(jid)
+                    else:
+                        in_silico_ids[pid].add(jid)
 
     job_cards_count: dict[str, int] = defaultdict(int)
     if core_session is not None:
@@ -1911,6 +1988,7 @@ async def get_project_hub_payload(
     )
 
     exp_name_by_id = {e.aggregate_id: str(e.display_name or e.aggregate_id) for e in experiments}
+    archived_exp_ids = {e.aggregate_id for e in experiments if e.lifecycle_state == "archived"}
     setups = (await session.execute(
         select(
             ExperimentWorkflowSetupContext.setup_context_id,
@@ -1972,6 +2050,8 @@ async def get_project_hub_payload(
         submitted_at,
         wf_display_name,
     ) in setups:
+        if gexp_id and str(gexp_id) in archived_exp_ids:
+            continue
         draft = _safe_json(draft_json)
         native_req = draft.get("native_job_request") if isinstance(draft.get("native_job_request"), Mapping) else {}
         editor_state = draft.get("editor_state") if isinstance(draft.get("editor_state"), Mapping) else {}

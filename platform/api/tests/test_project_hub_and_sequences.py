@@ -441,3 +441,183 @@ def test_project_capabilities_follow_install_switches_even_with_mounted_routes(m
     monkeypatch.setenv("BMS_FEATURE_STATS", "1")
     for request in (None, Request({"type": "http", "app": app})):
         assert resolve_hub_capabilities(request)["has_stats"] is True
+
+
+@pytest.mark.asyncio
+async def test_summary_counts_match_hub_in_silico_and_exclude_analytics_runs(tmp_path):
+    from database import Job
+    from experiment_models import (
+        ExperimentExternalEntityReceipt,
+        ExperimentLaunchContext,
+        ExperimentResource,
+        ExperimentRunAttempt,
+    )
+
+    engines, exp_factory, core_factory, ngs_factory, mol_factory = await _make_sessions(tmp_path)
+    try:
+        pid = "proj-parity"
+        async with exp_factory() as s_exp, core_factory() as s_core:
+            await _seed_aggregate(
+                s_exp,
+                aggregate_id=pid,
+                aggregate_kind="workspace",
+                workspace_id=pid,
+                display_name="Parity Project",
+                payload={"schema": "bms.project.v2", "name": "Parity Project", "project_scope": "global"},
+            )
+            await _seed_aggregate(
+                s_exp,
+                aggregate_id="exp-1",
+                aggregate_kind="experiment",
+                workspace_id=pid,
+                parent_id=pid,
+                display_name="Exp 1",
+                payload={"schema": "bms.global-experiment.v2", "name": "Exp 1"},
+            )
+            await _seed_aggregate(
+                s_exp,
+                aggregate_id="dom-1",
+                aggregate_kind="domain_experiment",
+                workspace_id=pid,
+                parent_id="exp-1",
+                display_name="Dom 1",
+                payload={"schema": "bms.domain-experiment.v1", "domain_kind": "protein_in_silico"},
+            )
+            s_core.add_all([
+                Job(id="job-done", name="Done", status="completed", model_id="protenix", mode="structure_prediction", params={}),
+                Job(id="job-fail", name="Failed", status="failed", model_id="protenix", mode="structure_prediction", params={}),
+                Job(id="job-cancel", name="Cancelled", status="cancelled", model_id="protenix", mode="structure_prediction", params={}),
+            ])
+            await s_core.commit()
+
+            for rid, ek, eid in [
+                ("rcpt-1", "typed_core_job_result", "job-done"),
+                ("rcpt-analytics", "analysis_run", "arun-1"),
+            ]:
+                s_exp.add(ExperimentResource(id=rid, kind="external_entity_receipt", workspace_id=pid))
+                s_exp.add(ExperimentExternalEntityReceipt(
+                    id=rid,
+                    resource_id=rid,
+                    workspace_id=pid,
+                    store_id="core",
+                    entity_kind=ek,
+                    entity_id=eid,
+                    generation_or_revision="v1",
+                    content_digest="a" * 64,
+                    availability="available",
+                    acknowledgement_json="{}",
+                    verification_authority="test",
+                ))
+            s_exp.add(ExperimentLaunchContext(
+                launch_context_id="lc-1",
+                project_id=pid,
+                global_experiment_id="exp-1",
+                domain_experiment_id="dom-1",
+                source_receipt_id="rcpt-1",
+                return_uri="/projects/proj-parity",
+                state="consumed",
+                canonical_job_id="job-fail",
+                expires_at="2099-01-01T00:00:00Z",
+            ))
+            s_exp.add(ExperimentResource(id="ra-1", kind="run_attempt", workspace_id=pid))
+            s_exp.add(ExperimentRunAttempt(
+                resource_id="ra-1",
+                workspace_id=pid,
+                workflow_run_id="wrun-1",
+                preparation_id="prep-1",
+                attempt_number=1,
+                scheduler_job_id="job-cancel",
+                state="cancelled",
+            ))
+            await s_exp.commit()
+
+        async with exp_factory() as s_exp, core_factory() as s_core, ngs_factory() as s_ngs, mol_factory() as s_mol:
+            hub = await get_project_hub_payload(None, s_exp, s_core, s_ngs, s_mol, project_id=pid, limit=1)
+            summary = await get_projects_summary_counts(s_exp, s_ngs, s_mol, [pid], core_session=s_core)
+            assert hub["counts"]["analytics_runs"] == 1
+            assert hub["counts"]["in_silico"] == 3
+            assert len(hub["sections"]["in_silico"]) == 1
+            assert hub["next_cursor"] == "1"
+            assert summary[pid]["in_silico"] == hub["counts"]["in_silico"] == 3
+    finally:
+        for eng in engines:
+            await eng.dispose()
+
+
+@pytest.mark.asyncio
+async def test_archived_experiment_setups_excluded_from_hub_and_job_cards_import(tmp_path):
+    from experiment_models import ExperimentWorkflowSetupContext
+    from services.project_job_cards import _list_unimported_open_setups, import_project_workflow_setups
+
+    engines, exp_factory, core_factory, ngs_factory, mol_factory = await _make_sessions(tmp_path)
+    try:
+        pid = "proj-archived-setups"
+        async with exp_factory() as s_exp:
+            await _seed_aggregate(
+                s_exp,
+                aggregate_id=pid,
+                aggregate_kind="workspace",
+                workspace_id=pid,
+                display_name="Setup Filter Project",
+                payload={"schema": "bms.project.v2", "name": "Setup Filter Project", "project_scope": "global"},
+            )
+            await _seed_aggregate(
+                s_exp,
+                aggregate_id="exp-active",
+                aggregate_kind="experiment",
+                workspace_id=pid,
+                parent_id=pid,
+                display_name="Active Exp",
+                payload={"schema": "bms.global-experiment.v2", "name": "Active Exp"},
+                lifecycle_state="active",
+            )
+            await _seed_aggregate(
+                s_exp,
+                aggregate_id="exp-archived",
+                aggregate_kind="experiment",
+                workspace_id=pid,
+                parent_id=pid,
+                display_name="Archived Exp",
+                payload={"schema": "bms.global-experiment.v2", "name": "Archived Exp"},
+                lifecycle_state="archived",
+            )
+            for sid, gexp, dom, wf in [
+                ("setup-active", "exp-active", "dom-a", "wf-a"),
+                ("setup-archived", "exp-archived", "dom-b", "wf-b"),
+            ]:
+                s_exp.add(ExperimentWorkflowSetupContext(
+                    setup_context_id=sid,
+                    project_id=pid,
+                    global_experiment_id=gexp,
+                    domain_experiment_id=dom,
+                    workflow_id=wf,
+                    relationship_kind="primary",
+                    capability_id="protein.structure_prediction.protenix_v2",
+                    capability_contract_json="{}",
+                    capability_contract_sha256="c" * 64,
+                    setup_destination="/submit",
+                    draft_json=json.dumps({
+                        "editor_state": {"system_name": sid},
+                        "native_job_request": {"model_id": "protenix", "mode": "structure_prediction", "name": sid},
+                    }),
+                    draft_sha256="b" * 64,
+                    generation=1,
+                    validation_state="ready",
+                    lifecycle_state="open",
+                ))
+            await s_exp.commit()
+
+        async with exp_factory() as s_exp, core_factory() as s_core, ngs_factory() as s_ngs, mol_factory() as s_mol:
+            hub = await get_project_hub_payload(None, s_exp, s_core, s_ngs, s_mol, project_id=pid, limit=50)
+            hub_setup_ids = [s["id"] for s in hub["project"]["workflow_setups"]]
+            assert hub_setup_ids == ["setup-active"]
+
+            open_setups = await _list_unimported_open_setups(s_exp, s_core, pid)
+            assert [s["setup_context_id"] for s in open_setups] == ["setup-active"]
+
+            imported = await import_project_workflow_setups(s_core, s_exp, pid, card_state="draft")
+            assert imported["imported_count"] == 1
+            assert [c["source_setup_context_id"] for c in imported["cards"]] == ["setup-active"]
+    finally:
+        for eng in engines:
+            await eng.dispose()

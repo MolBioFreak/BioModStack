@@ -336,6 +336,7 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
             id: exp.id,
             name: exp.name,
             status: exp.status,
+            itemCount: exp.item_count,
             entries: byExp.get(exp.id) ?? [],
         }));
         if (unassigned.length > 0) {
@@ -343,6 +344,7 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                 id: '__unassigned__',
                 name: 'Project-level items',
                 status: '',
+                itemCount: unassigned.length,
                 entries: unassigned,
             });
         }
@@ -492,14 +494,25 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                     searchQuery={trimmedSearch}
                 />
             )}
-            {hubQuery.hasNextPage && <button className="text-cyan-300" disabled={hubQuery.isFetchingNextPage} onClick={() => void hubQuery.fetchNextPage()}>Load more project items</button>}
+            {hubQuery.hasNextPage && (
+                <button
+                    type="button"
+                    className="rounded-lg border border-cyan-500/40 bg-cyan-950/30 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-900/40 disabled:opacity-50"
+                    disabled={hubQuery.isFetchingNextPage}
+                    onClick={() => void hubQuery.fetchNextPage()}
+                >
+                    {hubQuery.isFetchingNextPage
+                        ? 'Loading more project items…'
+                        : `Load more project items (${hub.sections.in_silico.length} of ${hub.counts.in_silico} in silico loaded)`}
+                </button>
+            )}
             {groupBy === 'type' ? (
                 <div className="space-y-3">
                     {(capabilities.has_stats || filteredAnalyticsRuns.length > 0) && (
                         <CollapsibleSection
                             id="section-analytics-runs"
                             title="Saved Analytics & Stats Runs"
-                            count={filteredAnalyticsRuns.length}
+                            count={trimmedSearch ? filteredAnalyticsRuns.length : (hub.counts.analytics_runs ?? filteredAnalyticsRuns.length)}
                             open={Boolean(openSections['analytics_runs'])}
                             onToggle={() => toggleSection('analytics_runs')}
                             action={(
@@ -527,7 +540,7 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                         <CollapsibleSection
                             id="section-in-silico"
                             title="In silico"
-                            count={filteredInSilico.length}
+                            count={trimmedSearch ? filteredInSilico.length : hub.counts.in_silico}
                             open={Boolean(openSections['in_silico'])}
                             onToggle={() => toggleSection('in_silico')}
                             action={filteredInSilico.length >= 2 ? (
@@ -570,15 +583,30 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                                             </button>
                                         )}
                                     </div>
-                                    {selectedJobIds.length >= 2 && (
-                                        <button
-                                            type="button"
-                                            onClick={() => launchProjectAnalytics(selectedJobIds)}
-                                            className="rounded-lg border border-cyan-500/60 bg-cyan-950/60 px-3 py-1 font-semibold text-cyan-200 hover:bg-cyan-900/70"
-                                        >
-                                            Analyze Selected ({selectedJobIds.length}) →
-                                        </button>
-                                    )}
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        {!trimmedSearch && hubQuery.hasNextPage && filteredInSilico.length < hub.counts.in_silico && (
+                                            <span className="text-slate-300">
+                                                Showing {filteredInSilico.length} of {hub.counts.in_silico}{' '}
+                                                <button
+                                                    type="button"
+                                                    disabled={hubQuery.isFetchingNextPage}
+                                                    onClick={() => void hubQuery.fetchNextPage()}
+                                                    className="font-semibold text-cyan-300 underline hover:text-cyan-200 disabled:opacity-50"
+                                                >
+                                                    {hubQuery.isFetchingNextPage ? 'Loading…' : 'Load more'}
+                                                </button>
+                                            </span>
+                                        )}
+                                        {selectedJobIds.length >= 2 && (
+                                            <button
+                                                type="button"
+                                                onClick={() => launchProjectAnalytics(selectedJobIds)}
+                                                className="rounded-lg border border-cyan-500/60 bg-cyan-950/60 px-3 py-1 font-semibold text-cyan-200 hover:bg-cyan-900/70"
+                                            >
+                                                Analyze Selected ({selectedJobIds.length}) →
+                                            </button>
+                                        )}
+                                    </div>
                                 </div>
                             )}
                             {filteredInSilico.length === 0 ? (
@@ -602,7 +630,7 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                         <CollapsibleSection
                             id="section-molbio"
                             title="Molecular sequences & constructs"
-                            count={filteredSequences.length}
+                            count={trimmedSearch ? filteredSequences.length : hub.counts.molecular_sequences}
                             open={Boolean(openSections['molbio'])}
                             onToggle={() => toggleSection('molbio')}
                             action={(
@@ -636,7 +664,7 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                                     <span aria-hidden="true">{openSections['molbio_ops'] ? '▾' : '▸'}</span>
                                     <span>Operations</span>
                                     <span className="rounded-full border border-slate-600 bg-slate-800 px-2 py-0.5 text-xs text-slate-200">
-                                        {filteredOperations.length}
+                                        {trimmedSearch ? filteredOperations.length : hub.counts.molecular_operations}
                                     </span>
                                 </button>
                                 {openSections['molbio_ops'] && (
@@ -658,7 +686,7 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                         <CollapsibleSection
                             id="section-ngs-align"
                             title="NGS / ONT & alignments"
-                            count={filteredNgsAlign.length}
+                            count={trimmedSearch ? filteredNgsAlign.length : (hub.counts.ngs_ont + hub.counts.alignments)}
                             open={Boolean(openSections['ngs_align'])}
                             onToggle={() => toggleSection('ngs_align')}
                             action={(
@@ -742,12 +770,26 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                             key={group.id}
                             id={`section-exp-${group.id}`}
                             title={group.status ? `${group.name} (${group.status})` : group.name}
-                            count={group.entries.length}
+                            count={trimmedSearch ? group.entries.length : (group.itemCount ?? group.entries.length)}
                             open={Boolean(openSections[`exp:${group.id}`])}
                             onToggle={() => toggleSection(`exp:${group.id}`)}
                         >
                             {group.entries.length === 0 ? (
-                                <p className="px-4 py-4 text-sm text-slate-300">No items in this experiment.</p>
+                                !trimmedSearch && (group.itemCount ?? 0) > 0 && hubQuery.hasNextPage ? (
+                                    <p className="px-4 py-4 text-sm text-slate-300">
+                                        {group.itemCount} items in later pages.{' '}
+                                        <button
+                                            type="button"
+                                            disabled={hubQuery.isFetchingNextPage}
+                                            onClick={() => void hubQuery.fetchNextPage()}
+                                            className="font-semibold text-cyan-300 underline hover:text-cyan-200 disabled:opacity-50"
+                                        >
+                                            {hubQuery.isFetchingNextPage ? 'Loading…' : 'Load more project items'}
+                                        </button>
+                                    </p>
+                                ) : (
+                                    <p className="px-4 py-4 text-sm text-slate-300">No items in this experiment.</p>
+                                )
                             ) : (
                                 group.entries.map(({ item, kindLabel }) => (
                                     <HubItemRow
