@@ -65,7 +65,9 @@ DEFAULT_RIGID_CORE_PLDDT_CUTOFF = 80.0
 DEFAULT_SHIFT_PEAK_THRESHOLD_ANGSTROM = 1.5
 DEFAULT_CONTACT_DISTANCE_CUTOFF_ANGSTROM = 4.5
 DEFAULT_SALT_BRIDGE_CUTOFF_ANGSTROM = 4.0
-MAX_JOBS_PER_CROSS_ANALYSIS = 24
+MAX_JOBS_PER_CROSS_ANALYSIS = 250
+MAX_JOBS_PER_SURFACE_ANALYSIS = 500
+FULL_PAIRWISE_MAX_JOBS = 24
 
 _ACIDIC_SALT_BRIDGE_ATOMS: dict[str, frozenset[str]] = {
     "ASP": frozenset({"OD1", "OD2"}),
@@ -1701,8 +1703,11 @@ async def compute_structural_cross_analysis(
                 medoid_transforms[jid] = list(_IDENTITY_4X4)
 
     # Step 4: Medoid-to-medoid pairwise comparisons
+    # Full all-pairs up to FULL_PAIRWISE_MAX_JOBS; O(N) reference-vs-each above that so large cohorts scale cleanly.
+    pairwise_mode = "all_pairs" if len(ordered_job_ids) <= FULL_PAIRWISE_MAX_JOBS else "reference_vs_each"
+    outer_range = range(len(ordered_job_ids)) if pairwise_mode == "all_pairs" else range(1)
     pairwise_comparisons: list[dict[str, Any]] = []
-    for idx_a in range(len(ordered_job_ids)):
+    for idx_a in outer_range:
         for idx_b in range(idx_a + 1, len(ordered_job_ids)):
             jid_a = ordered_job_ids[idx_a]
             jid_b = ordered_job_ids[idx_b]
@@ -2198,13 +2203,14 @@ async def compute_structural_cross_analysis(
             "aligned_cif_url": f"/api/analytics/structural-cross-analysis/{bms_run_id}/aligned-cif?job_id={jid}",
         })
 
-    # Per-canonical-position RMSF track for convenient JSON consumption
-    all_canon_positions = sorted({hp for m in rmsf_by_job_canon.values() for hp in m.keys()})
+    # Per-canonical-position RMSF track (cap inline JSON to 48 jobs; full cohort is in rmsf.parquet)
+    track_job_ids = ordered_job_ids[:48] if len(ordered_job_ids) > 48 else ordered_job_ids
+    all_canon_positions = sorted({hp for jid in track_job_ids for hp in rmsf_by_job_canon[jid].keys()})
     residue_rmsf_track: list[dict[str, Any]] = []
     for hp in all_canon_positions:
         per_job_rmsf: dict[str, float] = {}
         per_job_plddt: dict[str, float] = {}
-        for jid in ordered_job_ids:
+        for jid in track_job_ids:
             if hp in rmsf_by_job_canon[jid]:
                 per_job_rmsf[jid] = round(float(rmsf_by_job_canon[jid][hp]), 4)
             if hp in mean_plddt_by_job_canon[jid]:
@@ -2220,6 +2226,7 @@ async def compute_structural_cross_analysis(
     full_result: dict[str, Any] = {
         "selection_signature": selection_signature,
         "config": cfg,
+        "pairwise_mode": pairwise_mode,
         "jobs": jobs_output,
         "pairwise_comparisons": pairwise_comparisons,
         "pocket_widths": pocket_widths,
@@ -2234,6 +2241,7 @@ async def compute_structural_cross_analysis(
         "selection_signature": selection_signature,
         "job_ids": ordered_job_ids,
         "reference_job_id": reference_job_id,
+        "pairwise_mode": pairwise_mode,
         "n_jobs": len(jobs_output),
         "n_pairs": len(pairwise_comparisons),
         "n_pockets": len(pocket_widths),
@@ -2263,6 +2271,7 @@ def format_structural_cross_analysis_response(
             "selection_signature": selection_signature,
             "error_message": error_message,
             "config": dict(config),
+            "pairwise_mode": "all_pairs",
             "jobs": [],
             "pairwise_comparisons": [],
             "pocket_widths": [],
@@ -2288,6 +2297,7 @@ def format_structural_cross_analysis_response(
         "selection_signature": str(full_result.get("selection_signature") or selection_signature),
         "error_message": error_message,
         "config": dict(full_result.get("config") or config),
+        "pairwise_mode": str(full_result.get("pairwise_mode") or "all_pairs"),
         "jobs": jobs_out,
         "pairwise_comparisons": list(full_result.get("pairwise_comparisons") or []),
         "pocket_widths": list(full_result.get("pocket_widths") or []),

@@ -267,6 +267,8 @@ export interface RobustLinearResult {
 }
 
 export interface CalibrationScreeningResponse {
+    analysis_run_id?: string | null;
+    cache_hit?: boolean;
     stats_toolkit_status: StatsToolkitStatus;
     reason: string | null;
     n_total: number;

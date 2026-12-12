@@ -1108,7 +1108,7 @@ async def get_cohort_structural_compare_aligned_cif(
 
 
 class StructuralCrossAnalysisRequest(BaseModel):
-    job_ids: List[str] = Field(..., min_length=1, max_length=24)
+    job_ids: List[str] = Field(..., min_length=1, max_length=250)
     anchor_chain: str = "A"
     cohort_run_id: Optional[str] = None
     reference_job_id: Optional[str] = None
@@ -1137,6 +1137,7 @@ class StructuralCrossAnalysisResponse(BaseModel):
     selection_signature: str
     error_message: Optional[str] = None
     config: Dict[str, Any] = Field(default_factory=dict)
+    pairwise_mode: str = "all_pairs"
     jobs: List[Dict[str, Any]] = Field(default_factory=list)
     pairwise_comparisons: List[Dict[str, Any]] = Field(default_factory=list)
     pocket_widths: List[Dict[str, Any]] = Field(default_factory=list)
@@ -1312,7 +1313,7 @@ async def get_structural_cross_analysis_aligned_cif(
 
 
 class StructuralSurfaceRequest(BaseModel):
-    job_ids: List[str] = Field(..., min_length=1, max_length=24)
+    job_ids: List[str] = Field(..., min_length=1, max_length=500)
     anchor_chain: str = "A"
     cross_analysis_run_id: Optional[str] = None
     cohort_run_id: Optional[str] = None
@@ -1340,6 +1341,7 @@ class StructuralSurfaceResponse(BaseModel):
     selection_signature: str
     error_message: Optional[str] = None
     config: Dict[str, Any] = Field(default_factory=dict)
+    pairwise_mode: str = "all_pairs"
     physics: Dict[str, Any] = Field(default_factory=dict)
     patch_definitions: Dict[str, Any] = Field(default_factory=dict)
     jobs: List[Dict[str, Any]] = Field(default_factory=list)

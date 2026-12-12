@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { Play, ExternalLink } from 'lucide-react';
 import type { Job } from '../../lib/api';
@@ -21,8 +21,10 @@ import type { CalibratedThresholdSelection } from './ProjectAnalyticsPage';
 interface CalibrationPairedTabProps {
     config: ProjectAnalyticsConfig;
     jobs: readonly Job[];
+    hydratedCalibrationResult?: CalibrationScreeningResponse | null;
+    hydratedPairedResult?: ProjectPairedCompareResponse | null;
     onYoudenThresholdChange?: (selection: CalibratedThresholdSelection | null) => void;
-    onActiveStatsRunChange?: (runRef: { runId: string; toolId: string; title: string } | null) => void;
+    onActiveStatsRunChange?: (runRef: { runId: string; toolId: string; title: string; entityKind?: 'stats_toolkit_run' | 'analysis_run' } | null) => void;
 }
 
 const ROC_COLORS = ['#83a7ff', '#54d8a2', '#b28cff', '#ffb84a', '#ff6b78', '#22d3ee'];
@@ -45,12 +47,14 @@ function polarityBadgeMeta(polarity: OutgroupPolarity | null | undefined): { lab
 export function CalibrationPairedTab({
     config,
     jobs,
+    hydratedCalibrationResult = null,
+    hydratedPairedResult = null,
     onYoudenThresholdChange,
     onActiveStatsRunChange,
 }: CalibrationPairedTabProps) {
     const [excludedSubgroup, setExcludedSubgroup] = useState<string>('');
     const [aggUnit, setAggUnit] = useState<'job_median' | 'seed_mean' | 'design_sample'>('job_median');
-    const [rocResult, setRocResult] = useState<CalibrationScreeningResponse | null>(null);
+    const [rocResult, setRocResult] = useState<CalibrationScreeningResponse | null>(hydratedCalibrationResult);
 
     const [pairedMetric, setPairedMetric] = useState<string>('ipsae');
     const [pairAIds, setPairAIds] = useState<string[]>([]);
@@ -58,7 +62,15 @@ export function CalibrationPairedTab({
     const [outgroupJobId, setOutgroupJobId] = useState<string>('');
     const [outgroupRefValue, setOutgroupRefValue] = useState<string>('');
     const [outgroupTolerance, setOutgroupTolerance] = useState<string>('0.05');
-    const [pairedResult, setPairedResult] = useState<ProjectPairedCompareResponse | null>(null);
+    const [pairedResult, setPairedResult] = useState<ProjectPairedCompareResponse | null>(hydratedPairedResult);
+
+    useEffect(() => {
+        if (hydratedCalibrationResult) setRocResult(hydratedCalibrationResult);
+    }, [hydratedCalibrationResult]);
+
+    useEffect(() => {
+        if (hydratedPairedResult) setPairedResult(hydratedPairedResult);
+    }, [hydratedPairedResult]);
 
     const subgroups = useMemo(() => {
         const set = new Set<string>();
@@ -102,13 +114,25 @@ export function CalibrationPairedTab({
                     youdenJ: bestRow.youden_j ?? null,
                 });
             }
-            const runId = data.roc_overlay_stats_run?.run_id ?? data.classification_leaderboard[0]?.stats_run?.run_id;
-            if (runId && onActiveStatsRunChange) {
-                onActiveStatsRunChange({
-                    runId,
-                    toolId: 'ranking.classification_metrics',
-                    title: `Calibration ROC (${excludedSubgroup ? `Ex-${excludedSubgroup}` : 'All'})`,
-                });
+            if (onActiveStatsRunChange) {
+                if (data.analysis_run_id) {
+                    onActiveStatsRunChange({
+                        runId: data.analysis_run_id,
+                        toolId: 'protein_calibration_screening_v1',
+                        title: `Calibration ROC (${excludedSubgroup ? `Ex-${excludedSubgroup}` : 'All'})`,
+                        entityKind: 'analysis_run',
+                    });
+                } else {
+                    const runId = data.roc_overlay_stats_run?.run_id ?? data.classification_leaderboard[0]?.stats_run?.run_id;
+                    if (runId) {
+                        onActiveStatsRunChange({
+                            runId,
+                            toolId: 'ranking.classification_metrics',
+                            title: `Calibration ROC (${excludedSubgroup ? `Ex-${excludedSubgroup}` : 'All'})`,
+                            entityKind: 'stats_toolkit_run',
+                        });
+                    }
+                }
             }
         },
     });
@@ -149,13 +173,25 @@ export function CalibrationPairedTab({
         },
         onSuccess: (data) => {
             setPairedResult(data);
-            const runId = data.wilcoxon?.stats_run?.run_id;
-            if (runId && onActiveStatsRunChange) {
-                onActiveStatsRunChange({
-                    runId,
-                    toolId: 'inference.wilcoxon_signed_rank',
-                    title: `Paired Condition Δ (${data.metric})`,
-                });
+            if (onActiveStatsRunChange) {
+                if (data.analysis_run_id) {
+                    onActiveStatsRunChange({
+                        runId: data.analysis_run_id,
+                        toolId: 'protein_paired_compare_v1',
+                        title: `Paired Condition Δ (${data.metric})`,
+                        entityKind: 'analysis_run',
+                    });
+                } else {
+                    const runId = data.wilcoxon?.stats_run?.run_id;
+                    if (runId) {
+                        onActiveStatsRunChange({
+                            runId,
+                            toolId: 'inference.wilcoxon_signed_rank',
+                            title: `Paired Condition Δ (${data.metric})`,
+                            entityKind: 'stats_toolkit_run',
+                        });
+                    }
+                }
             }
         },
     });

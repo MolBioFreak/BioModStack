@@ -72,6 +72,10 @@ SELECTION_BATCH_SUMMARY_ANALYSIS = "selection_batch_summary"
 COHORT_STRUCTURAL_COMPARE_ANALYSIS = "cohort_structural_compare_v1"
 STRUCTURAL_CROSS_ANALYSIS_V1 = "structural_cross_analysis_v1"
 STRUCTURAL_SURFACE_V1 = "structural_surface_v1"
+PROTEIN_FACTORIAL_MATRIX_V1 = "protein_factorial_matrix_v1"
+PROTEIN_CALIBRATION_SCREENING_V1 = "protein_calibration_screening_v1"
+PROTEIN_PAIRED_COMPARE_V1 = "protein_paired_compare_v1"
+PROTEIN_COHORT_GROUP_COMPARE_V1 = "protein_cohort_group_compare_v1"
 
 TOOLKIT_BACKED_ANALYSIS_TYPES = frozenset({
     JOB_METRIC_SUMMARY_ANALYSIS,
@@ -565,6 +569,10 @@ def normalize_structural_surface_params(raw: dict[str, Any] | None) -> dict[str,
     return _normalize(raw)
 
 
+def normalize_protein_stats_selection_params(raw: dict[str, Any] | None) -> dict[str, Any]:
+    return dict(raw or {})
+
+
 def build_selection_input_signature(selection: Any, params: dict[str, Any], _session: AsyncSession) -> str:
     if isinstance(selection, dict):
         sig = str(selection.get("selection_signature") or selection.get("signature") or "").strip()
@@ -819,6 +827,46 @@ ANALYSIS_DEFINITIONS: Dict[str, AnalysisDefinition] = {
         version="2026-12-06-v1",
         resource_class="cpu_heavy",
         normalize_params=normalize_structural_surface_params,
+        build_input_signature=build_selection_input_signature,
+        toolkit_backed=True,
+        persists_result_json=True,
+    ),
+    PROTEIN_FACTORIAL_MATRIX_V1: AnalysisDefinition(
+        analysis_type=PROTEIN_FACTORIAL_MATRIX_V1,
+        subject_kind="selection",
+        version="2026-12-12-v1",
+        resource_class="cpu_light",
+        normalize_params=normalize_protein_stats_selection_params,
+        build_input_signature=build_selection_input_signature,
+        toolkit_backed=True,
+        persists_result_json=True,
+    ),
+    PROTEIN_CALIBRATION_SCREENING_V1: AnalysisDefinition(
+        analysis_type=PROTEIN_CALIBRATION_SCREENING_V1,
+        subject_kind="selection",
+        version="2026-12-12-v1",
+        resource_class="cpu_light",
+        normalize_params=normalize_protein_stats_selection_params,
+        build_input_signature=build_selection_input_signature,
+        toolkit_backed=True,
+        persists_result_json=True,
+    ),
+    PROTEIN_PAIRED_COMPARE_V1: AnalysisDefinition(
+        analysis_type=PROTEIN_PAIRED_COMPARE_V1,
+        subject_kind="selection",
+        version="2026-12-12-v1",
+        resource_class="cpu_light",
+        normalize_params=normalize_protein_stats_selection_params,
+        build_input_signature=build_selection_input_signature,
+        toolkit_backed=True,
+        persists_result_json=True,
+    ),
+    PROTEIN_COHORT_GROUP_COMPARE_V1: AnalysisDefinition(
+        analysis_type=PROTEIN_COHORT_GROUP_COMPARE_V1,
+        subject_kind="selection",
+        version="2026-12-12-v1",
+        resource_class="cpu_light",
+        normalize_params=normalize_protein_stats_selection_params,
         build_input_signature=build_selection_input_signature,
         toolkit_backed=True,
         persists_result_json=True,

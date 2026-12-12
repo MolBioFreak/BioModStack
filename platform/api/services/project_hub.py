@@ -80,6 +80,25 @@ _INTERNAL_BOOKKEEPING_KINDS = {
 }
 
 
+_ANALYSIS_TYPE_TO_ANALYTICS_TAB: dict[str, str] = {
+    "structural_cross_analysis_v1": "structural",
+    "structural_surface_v1": "structural",
+    "cohort_structural_compare_v1": "contacts",
+    "protein_factorial_matrix_v1": "factorial",
+    "protein_calibration_screening_v1": "calibration",
+    "protein_paired_compare_v1": "calibration",
+    "protein_cohort_group_compare_v1": "cohort_stats",
+}
+
+
+def analytics_open_href_for_run(project_id: str, run_id: str, analysis_type: str | None = None) -> str:
+    tab = _ANALYSIS_TYPE_TO_ANALYTICS_TAB.get(str(analysis_type or "").strip())
+    base = f"/projects/{quote(project_id, safe='')}/analytics"
+    if tab:
+        return f"{base}?tab={quote(tab, safe='')}&analysis_run_id={quote(str(run_id), safe='')}"
+    return f"{base}?analysis_run_id={quote(str(run_id), safe='')}"
+
+
 def _iso(value: Any) -> str | None:
     if value is None:
         return None
@@ -1165,12 +1184,12 @@ async def get_project_hub_payload(
             )
             source_job_ids = meta.get("source_job_ids") if isinstance(meta.get("source_job_ids"), list) else []
             reopen_uri = ack.get("reopen_uri") if isinstance(ack.get("reopen_uri"), str) else None
-            if not reopen_uri:
-                reopen_uri = (
-                    f"/stats?run_id={quote(str(r.entity_id), safe='')}"
-                    if r.entity_kind == "stats_toolkit_run"
-                    else f"/projects/{quote(project_id, safe='')}/analytics?analysis_run_id={quote(str(r.entity_id), safe='')}"
-                )
+            if r.entity_kind == "stats_toolkit_run":
+                if not reopen_uri:
+                    reopen_uri = f"/stats?run_id={quote(str(r.entity_id), safe='')}"
+            else:
+                analysis_type_hint = str(ack.get("analysis_type") or tool_id or "")
+                reopen_uri = analytics_open_href_for_run(project_id, str(r.entity_id), analysis_type_hint)
             analytics_href = f"/projects/{quote(project_id, safe='')}/analytics"
             if source_job_ids:
                 analytics_href += "?" + urlencode({"jobs": ",".join(str(j) for j in source_job_ids[:100])})

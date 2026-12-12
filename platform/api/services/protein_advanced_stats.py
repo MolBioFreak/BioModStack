@@ -305,6 +305,7 @@ class PairedCompareRequest(BaseModel):
     alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
     outgroup_reference_value: float | None = None
     outgroup_tolerance: float = Field(default=0.05, ge=0.0)
+    force_refresh: bool = False
 
 
 class ResolvedPairPoint(BaseModel):
@@ -348,6 +349,8 @@ class DeltaBootstrapCISummary(BaseModel):
 
 
 class PairedCompareResponse(BaseModel):
+    analysis_run_id: str | None = None
+    cache_hit: bool = False
     stats_toolkit_status: Literal["ready", "partial", "unavailable"]
     reason: str | None = None
     label_a: str
@@ -384,6 +387,7 @@ class CalibrationScreeningRequest(BaseModel):
     top_k_fraction: float = Field(default=0.2, gt=0.0, le=1.0)
     regression_metric: str | None = None
     alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
+    force_refresh: bool = False
 
 
 class ClassificationMetricEntry(BaseModel):
@@ -429,6 +433,8 @@ class RobustLinearSummary(BaseModel):
 
 
 class CalibrationScreeningResponse(BaseModel):
+    analysis_run_id: str | None = None
+    cache_hit: bool = False
     stats_toolkit_status: Literal["ready", "partial", "unavailable"]
     reason: str | None = None
     n_total: int
@@ -467,6 +473,7 @@ class FactorialMatrixRequest(BaseModel):
     alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
     calibration_threshold: float | None = None
     calibration_gray_margin: float | None = Field(default=None, ge=0.0)
+    force_refresh: bool = False
 
 
 class FactorialMatrixCell(BaseModel):
@@ -610,6 +617,8 @@ class FactorialContrastsSummary(BaseModel):
 
 
 class FactorialMatrixResponse(BaseModel):
+    analysis_run_id: str | None = None
+    cache_hit: bool = False
     stats_toolkit_status: Literal["ready", "partial", "unavailable"]
     reason: str | None = None
     project_id: str | None = None
@@ -1434,6 +1443,51 @@ async def run_paired_compare(
     req: PairedCompareRequest,
     client: StatsToolkitClient | None = None,
 ) -> PairedCompareResponse:
+    from services.analysis_registry import PROTEIN_PAIRED_COMPARE_V1
+    from services.project_cohort_stats import lookup_cached_protein_stats_run, persist_protein_stats_run
+
+    job_ids = [
+        jid
+        for p in req.pairs
+        for jid in (p.job_id_a, p.job_id_b, p.outgroup_job_id)
+        if jid
+    ]
+    req_dump = req.model_dump(mode="json")
+    cached_id, cached_dict, sel_sig, params_hash, input_sig = await lookup_cached_protein_stats_run(
+        session,
+        analysis_type=PROTEIN_PAIRED_COMPARE_V1,
+        request_payload=req_dump,
+        job_ids=job_ids,
+        force_refresh=req.force_refresh,
+    )
+    if cached_id and cached_dict:
+        cached_dict["analysis_run_id"] = cached_id
+        cached_dict["cache_hit"] = True
+        return PairedCompareResponse.model_validate(cached_dict)
+
+    resp = await _compute_paired_compare(session, req, client=client)
+    if resp.stats_toolkit_status in {"ready", "partial"}:
+        saved_id = await persist_protein_stats_run(
+            session,
+            analysis_type=PROTEIN_PAIRED_COMPARE_V1,
+            request_payload=req_dump,
+            job_ids=job_ids,
+            selection_sig=sel_sig,
+            params_hash=params_hash,
+            input_sig=input_sig,
+            response_dict=resp.model_dump(mode="json"),
+            summary_extra={"metric": resp.metric, "n_pairs": resp.n_pairs},
+        )
+        if saved_id:
+            resp.analysis_run_id = saved_id
+    return resp
+
+
+async def _compute_paired_compare(
+    session: AsyncSession,
+    req: PairedCompareRequest,
+    client: StatsToolkitClient | None = None,
+) -> PairedCompareResponse:
     """Compare matched pairs (from job medians or explicit numeric vectors) via Stats Toolkit."""
     needed_job_ids: list[str] = []
     for entry in req.pairs:
@@ -1754,6 +1808,48 @@ class _PendingCalibrationUnit:
 
 
 async def run_calibration_screening(
+    session: AsyncSession,
+    req: CalibrationScreeningRequest,
+    client: StatsToolkitClient | None = None,
+) -> CalibrationScreeningResponse:
+    from services.analysis_registry import PROTEIN_CALIBRATION_SCREENING_V1
+    from services.project_cohort_stats import lookup_cached_protein_stats_run, persist_protein_stats_run
+
+    job_ids = list(req.positive_job_ids) + list(req.negative_job_ids) + [
+        r.job_id for r in req.records if r.job_id
+    ]
+    req_dump = req.model_dump(mode="json")
+    cached_id, cached_dict, sel_sig, params_hash, input_sig = await lookup_cached_protein_stats_run(
+        session,
+        analysis_type=PROTEIN_CALIBRATION_SCREENING_V1,
+        request_payload=req_dump,
+        job_ids=job_ids,
+        force_refresh=req.force_refresh,
+    )
+    if cached_id and cached_dict:
+        cached_dict["analysis_run_id"] = cached_id
+        cached_dict["cache_hit"] = True
+        return CalibrationScreeningResponse.model_validate(cached_dict)
+
+    resp = await _compute_calibration_screening(session, req, client=client)
+    if resp.stats_toolkit_status in {"ready", "partial"}:
+        saved_id = await persist_protein_stats_run(
+            session,
+            analysis_type=PROTEIN_CALIBRATION_SCREENING_V1,
+            request_payload=req_dump,
+            job_ids=job_ids,
+            selection_sig=sel_sig,
+            params_hash=params_hash,
+            input_sig=input_sig,
+            response_dict=resp.model_dump(mode="json"),
+            summary_extra={"n_total": resp.n_total, "n_positive": resp.n_positive, "n_negative": resp.n_negative},
+        )
+        if saved_id:
+            resp.analysis_run_id = saved_id
+    return resp
+
+
+async def _compute_calibration_screening(
     session: AsyncSession,
     req: CalibrationScreeningRequest,
     client: StatsToolkitClient | None = None,
@@ -2670,6 +2766,46 @@ def _euclidean_distance_matrix(rows: list[list[float]]) -> list[list[float]]:
 
 
 async def run_factorial_matrix(
+    session: AsyncSession,
+    req: FactorialMatrixRequest,
+    client: StatsToolkitClient | None = None,
+) -> FactorialMatrixResponse:
+    from services.analysis_registry import PROTEIN_FACTORIAL_MATRIX_V1
+    from services.project_cohort_stats import lookup_cached_protein_stats_run, persist_protein_stats_run
+
+    job_ids = [r.job_id for r in req.factor_rows if r.job_id]
+    req_dump = req.model_dump(mode="json")
+    cached_id, cached_dict, sel_sig, params_hash, input_sig = await lookup_cached_protein_stats_run(
+        session,
+        analysis_type=PROTEIN_FACTORIAL_MATRIX_V1,
+        request_payload=req_dump,
+        job_ids=job_ids,
+        force_refresh=req.force_refresh,
+    )
+    if cached_id and cached_dict:
+        cached_dict["analysis_run_id"] = cached_id
+        cached_dict["cache_hit"] = True
+        return FactorialMatrixResponse.model_validate(cached_dict)
+
+    resp = await _compute_factorial_matrix(session, req, client=client)
+    if resp.stats_toolkit_status in {"ready", "partial"}:
+        saved_id = await persist_protein_stats_run(
+            session,
+            analysis_type=PROTEIN_FACTORIAL_MATRIX_V1,
+            request_payload=req_dump,
+            job_ids=job_ids,
+            selection_sig=sel_sig,
+            params_hash=params_hash,
+            input_sig=input_sig,
+            response_dict=resp.model_dump(mode="json"),
+            summary_extra={"metric": resp.metric, "n_cells": len(resp.matrix_cells)},
+        )
+        if saved_id:
+            resp.analysis_run_id = saved_id
+    return resp
+
+
+async def _compute_factorial_matrix(
     session: AsyncSession,
     req: FactorialMatrixRequest,
     client: StatsToolkitClient | None = None,

@@ -80,7 +80,7 @@ export function PoseContactsMsaTab({
 
     const startCohortMutation = useMutation({
         mutationFn: async () => createCohortCompare({
-            job_ids: jobs.map((j) => j.id).slice(0, 24),
+            job_ids: jobs.map((j) => j.id),
             reference_label: config.reference_label,
             reference_numbering_offset: config.reference_offset,
             plddt_threshold: config.rigid_core_plddt_cutoff,

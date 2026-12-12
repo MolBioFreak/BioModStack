@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { Play, Layers, ChevronDown, ChevronRight } from 'lucide-react';
+import { Play, Layers, ChevronDown, ChevronRight, Download } from 'lucide-react';
 import type { Job } from '../../lib/api';
 import { Button } from '../../components/ui/Button';
 import MolstarViewer from '../../components/MolstarViewer';
 import type { StructureResidueColorTrack } from '../../structureViewer/contracts/scenePresentation';
 import {
+    MAX_CROSS_ANALYSIS_JOBS,
+    MAX_SURFACE_ANALYSIS_JOBS,
+    downloadTsv,
     getStructuralCrossAlignedCifUrl,
     getStructuralCrossAnalysis,
     getStructuralSurface,
@@ -22,6 +25,8 @@ interface StructuralSurfaceTabProps {
     jobs: readonly Job[];
     config: ProjectAnalyticsConfig;
     cohortRunId: string | null;
+    initialCrossRunId?: string | null;
+    initialSurfaceRunId?: string | null;
     msaProjection: MsaConservationProjection | null;
     focusedResidueRange: [number, number] | null;
     onFocusResidueRange: (range: [number, number] | null) => void;
@@ -86,6 +91,8 @@ export function StructuralSurfaceTab({
     jobs,
     config,
     cohortRunId,
+    initialCrossRunId = null,
+    initialSurfaceRunId = null,
     msaProjection,
     focusedResidueRange,
     onFocusResidueRange,
@@ -93,8 +100,16 @@ export function StructuralSurfaceTab({
     onRequestedColorModeApplied,
     onAnalysisRunReady,
 }: StructuralSurfaceTabProps) {
-    const [crossRunId, setCrossRunId] = useState<string | null>(null);
-    const [surfaceRunId, setSurfaceRunId] = useState<string | null>(null);
+    const [crossRunId, setCrossRunId] = useState<string | null>(initialCrossRunId);
+    const [surfaceRunId, setSurfaceRunId] = useState<string | null>(initialSurfaceRunId);
+
+    useEffect(() => {
+        if (initialCrossRunId) setCrossRunId(initialCrossRunId);
+    }, [initialCrossRunId]);
+
+    useEffect(() => {
+        if (initialSurfaceRunId) setSurfaceRunId(initialSurfaceRunId);
+    }, [initialSurfaceRunId]);
     const [anchorChain, setAnchorChain] = useState('A');
     const [receptorChain, setReceptorChain] = useState('A');
     const [partnerChain, setPartnerChain] = useState('B');
@@ -132,7 +147,7 @@ export function StructuralSurfaceTab({
             const shouldComputeContacts = computeContactPersistence || hasValidParalogPair;
             const parsedCutoff = Number(contactCutoff);
             const payload: Record<string, unknown> = {
-                job_ids: jobIds.slice(0, 24),
+                job_ids: jobIds.slice(0, MAX_CROSS_ANALYSIS_JOBS),
                 anchor_chain: anchorChain,
                 cohort_run_id: cohortRunId,
                 reference_label: config.reference_label,
@@ -176,7 +191,7 @@ export function StructuralSurfaceTab({
         mutationFn: async () => {
             const parsedIfaceCutoff = Number(interfaceCutoff);
             const payload: Record<string, unknown> = {
-                job_ids: jobIds.slice(0, 24),
+                job_ids: jobIds.slice(0, MAX_SURFACE_ANALYSIS_JOBS),
                 anchor_chain: anchorChain,
                 cross_analysis_run_id: crossRunId,
                 cohort_run_id: cohortRunId,
@@ -396,13 +411,73 @@ export function StructuralSurfaceTab({
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                     <Button size="sm" disabled={crossStart.isPending || jobIds.length === 0} onClick={() => crossStart.mutate()}>
-                        <Play className="h-3.5 w-3.5" /> Run Medoids, RMSF &amp; Hinge
+                        <Play className="h-3.5 w-3.5" /> Run Medoids, RMSF &amp; Hinge ({Math.min(jobIds.length, MAX_CROSS_ANALYSIS_JOBS)})
                     </Button>
                     <Button size="sm" variant="secondary" disabled={surfaceStart.isPending || jobIds.length === 0} onClick={() => surfaceStart.mutate()}>
-                        <Layers className="h-3.5 w-3.5" /> Run Surface SASA &amp; ESP
+                        <Layers className="h-3.5 w-3.5" /> Run Surface SASA &amp; ESP ({Math.min(jobIds.length, MAX_SURFACE_ANALYSIS_JOBS)})
                     </Button>
+                    {crossData && ensembles.length > 0 && (
+                        <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => {
+                                downloadTsv(
+                                    `structural_cross_${crossRunId?.slice(0, 8) ?? 'run'}.tsv`,
+                                    ['job_id', 'job_name', 'n_models', 'within_rmsd_median_A', 'mean_rmsf_A', 'peak_rmsf_A'],
+                                    ensembles.map((e) => [
+                                        e.job_id,
+                                        e.job_name,
+                                        e.n_models,
+                                        e.within_rmsd_summary?.median ?? '',
+                                        e.mean_rmsf_angstrom ?? '',
+                                        e.peak_rmsf_angstrom ?? '',
+                                    ]),
+                                );
+                            }}
+                        >
+                            <Download className="h-3.5 w-3.5" /> Cross TSV
+                        </Button>
+                    )}
+                    {surfaceData && surfaceJobs.length > 0 && (
+                        <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => {
+                                downloadTsv(
+                                    `structural_surface_${surfaceRunId?.slice(0, 8) ?? 'run'}.tsv`,
+                                    ['job_id', 'job_name', 'exposed_net_charge', 'total_net_charge', 'mean_esp_kTe', 'sasa_A2', 'dipole_D', 'salt_bridges'],
+                                    surfaceJobs.map((s) => [
+                                        s.job_id,
+                                        s.job_name,
+                                        s.whole_domain?.exposed_net_charge ?? '',
+                                        s.whole_domain?.total_net_charge ?? '',
+                                        s.whole_domain?.mean_esp_kTe ?? '',
+                                        s.whole_domain?.sasa ?? '',
+                                        s.dipole_magnitude_debye ?? '',
+                                        s.salt_bridge_count ?? '',
+                                    ]),
+                                );
+                            }}
+                        >
+                            <Download className="h-3.5 w-3.5" /> Surface TSV
+                        </Button>
+                    )}
                 </div>
             </div>
+            {(jobIds.length > MAX_CROSS_ANALYSIS_JOBS || crossData?.pairwise_mode === 'reference_vs_each' || surfaceData?.pairwise_mode === 'reference_vs_each') && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                    {jobIds.length > MAX_CROSS_ANALYSIS_JOBS && (
+                        <span>
+                            {jobIds.length} runs are currently scoped. 3D Cross-Analysis processes up to {MAX_CROSS_ANALYSIS_JOBS} runs and Surface ESP up to {MAX_SURFACE_ANALYSIS_JOBS} runs — narrow your selection in “Select Runs &amp; Cohorts” above if you want a specific subset.{' '}
+                        </span>
+                    )}
+                    {(crossData?.pairwise_mode === 'reference_vs_each' || surfaceData?.pairwise_mode === 'reference_vs_each') && (
+                        <span>
+                            Large-cohort mode active (&gt;24 jobs): pairwise comparisons are anchored against the reference structure (O(N)) while all per-job surface/subdomain metrics and Parquet artifacts cover every job.
+                        </span>
+                    )}
+                </div>
+            )}
 
             <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
                 <section className="min-w-0 space-y-3 rounded-xl border border-border-primary bg-surface-secondary p-4 xl:col-span-5">
