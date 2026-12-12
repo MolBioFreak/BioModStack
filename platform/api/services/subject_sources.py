@@ -68,27 +68,112 @@ async def options(kind, project_id, q, offset, limit, projects, molecular):
     return dict(total=total,items=[build(r) for r in (rows if kind=='molecular' else rows.scalars())])
 
 
+_REVISION_FIELDS = {
+    'sample_revision': ('sample_id', 'sample_revision_id'),
+    'ngs_reference_revision': ('reference_id', 'revision_id'),
+}
+_EVENT_REVISIONS = {'ngs_molbio_sample_revision': 'sample_revision',
+                    'ngs_molbio_reference_revision': 'ngs_reference_revision'}
+
+
+def _revision_pins(row, payload, kind):
+    from services.global_experiments.result_surfaces import _reopen_route
+    from urllib.parse import parse_qsl
+
+    meta = payload.get('metadata') or {}
+    domain = meta.get('global_domain_experiment_id')
+    parent, revision = _REVISION_FIELDS[kind]
+    route = _reopen_route(payload)
+    query = route['query']
+    if not isinstance(domain, str) or not domain.strip():
+        return None
+    if row.entity_kind in _EVENT_REVISIONS:
+        # Connector events retain the parent in the verified owner URI only.
+        prefix = (f'/api/molbio-ngs/experiments/{domain}/samples/' if parent == 'sample_id'
+                  else '/api/molbio-ngs/references/')
+        path = route['path']
+        if not isinstance(path, str) or not path.startswith(prefix):
+            return None
+        parts = path[len(prefix):].split('/')
+        if len(parts) != 3 or parts[1:] != ['revisions', row.entity_id]:
+            return None
+        pins = {parent: parts[0], revision: row.entity_id}
+    else:
+        pairs = parse_qsl(row.entity_id, strict_parsing=True, keep_blank_values=True)
+        identity = dict(pairs)
+        if len(pairs) != 3 or set(identity) != {'global_domain_experiment_id', parent, revision}:
+            return None
+        if identity.pop('global_domain_experiment_id') != domain:
+            return None
+        if any(meta.get(k) != v for k, v in identity.items()):
+            return None
+        pins = identity
+    if not all(value.strip() for value in pins.values()):
+        return None
+    expected = {**pins, 'native_entity_id': pins[revision], 'global_domain_experiment_id': domain}
+    if revision == 'revision_id':
+        expected['reference_revision_id'] = pins[revision]
+        pins['reference_revision_id'] = pins.pop(revision)
+    if any(source.get(k, v) != v for k, v in expected.items() for source in (meta, query)):
+        return None
+    if parent == 'sample_id' and 'barcode_id' in meta:
+        barcode = meta['barcode_id']
+        if not isinstance(barcode, str) or not barcode.strip() or query.get('barcode_id', barcode) != barcode:
+            return None
+        pins['barcode_id'] = barcode
+    return pins
+
+
+async def _member_pins(projects, row, meta):
+    """Match a connector member to one distinct retained revision, never the latest sibling."""
+    from services.global_experiments.result_surfaces import _acknowledgement, _validate_persisted_authority
+    kind = meta.get('receipt_kind')
+    native = meta.get('native_entity_id')
+    if kind not in _REVISION_FIELDS or not isinstance(native, str) or not native:
+        return None
+    suffix = '&' + urlencode({_REVISION_FIELDS[kind][1]: native})
+    rows = await projects.scalars(select(Receipt).where(
+        Receipt.workspace_id == row.workspace_id, Receipt.entity_kind == kind,
+        Receipt.entity_id.endswith(suffix, autoescape=True),
+        Receipt.generation_or_revision == str(meta.get('native_generation'))))
+    result = None
+    for candidate in rows:
+        payload = _acknowledgement(candidate)
+        _validate_persisted_authority(candidate, payload)
+        other = payload.get('metadata') or {}
+        if other.get('global_domain_experiment_id') != meta['global_domain_experiment_id']:
+            continue
+        if other.get('native_entity_id') != native:
+            continue
+        pins = _revision_pins(candidate, payload, kind)
+        if not pins or any(meta.get(k, v) != v for k, v in pins.items()):
+            return None
+        if result and result != pins:
+            return None
+        result = pins
+    return result
+
+
 async def revision_destination(row, projects):
-    """The generic comparison surface cannot encode long composite revision IDs."""
     from experiment_models import ExperimentAggregateHead as Head
     from services.global_experiments.result_surfaces import _acknowledgement, _validate_persisted_authority
-    from urllib.parse import parse_qsl
-    payload=_acknowledgement(row)
-    _validate_persisted_authority(row,payload)
-    fields = ('sample_id','sample_revision_id') if row.entity_kind=='sample_revision' else ('reference_id','revision_id')
-    identifiers=parse_qsl(row.entity_id,strict_parsing=True,keep_blank_values=True)
-    identity=dict(identifiers)
-    if len(identifiers)!=3 or set(identity)!={'global_domain_experiment_id',*fields}:
+    payload = _acknowledgement(row)
+    _validate_persisted_authority(row, payload)
+    meta = payload.get('metadata') or {}
+    domain_id = meta.get('global_domain_experiment_id')
+    if not isinstance(domain_id, str) or not domain_id.strip():
         return None
-    meta=payload.get('metadata') or {}
-    if not all(v and meta.get(k)==v for k,v in identifiers):
+    if row.entity_kind == 'ngs_molbio_member_receipt':
+        pins = await _member_pins(projects, row, meta)
+    else:
+        pins = _revision_pins(row, payload, _EVENT_REVISIONS.get(row.entity_kind, row.entity_kind))
+    if not pins:
         return None
-    domain=await projects.get(Head,identity['global_domain_experiment_id'])
+    domain = await projects.get(Head, domain_id)
     if not domain or domain.aggregate_kind!='domain_experiment' or domain.workspace_id!=row.workspace_id or not domain.parent_id:
         return None
     return '/ngs?'+urlencode(dict(section='instrument',workspace_id=row.workspace_id,global_experiment_id=domain.parent_id,
-        domain_experiment_id=domain.aggregate_id,**{fields[0]:identity[fields[0]],
-        ('reference_revision_id' if fields[1]=='revision_id' else fields[1]):identity[fields[1]]}))
+        domain_experiment_id=domain.aggregate_id, **pins))
 
 
 async def external(key, projects, molecular, check_owner):
@@ -109,7 +194,14 @@ async def external(key, projects, molecular, check_owner):
         raise HTTPException(404,'Project evidence unavailable')
     await check_owner(row.workspace_id)
     source=receipt_entry(row)
-    if row.entity_kind in ('sample_revision','ngs_reference_revision'):
+    kind = row.entity_kind
+    if kind == 'ngs_molbio_member_receipt':
+        from services.global_experiments.result_surfaces import _acknowledgement
+        try:
+            kind = (_acknowledgement(row).get('metadata') or {}).get('receipt_kind')
+        except (ExperimentServiceError, ValueError):
+            kind = None
+    if isinstance(kind, str) and (kind in _REVISION_FIELDS or kind in _EVENT_REVISIONS):
         try:
             source['href']=await revision_destination(row,projects)
         except (ExperimentServiceError,ValueError):
