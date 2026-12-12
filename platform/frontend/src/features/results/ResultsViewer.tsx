@@ -1,6 +1,7 @@
 import { Suspense } from 'react';
 import { CheckpointReview } from '../../components/CheckpointReview';
 import { nativeSequenceResultKind } from '../../components/NativeSequenceResults';
+import { themedInsetStyle, themedSelectedStyle } from '../../components/ProteinDesignWorkflow';
 import { isNativeBinderGeneration } from '../../lib/nativeBinderResults';
 import { readBinderCandidateDocuments } from '../../lib/binderContinuation';
 import {
@@ -72,7 +73,8 @@ function ResultsViewerContent() {
                 type="button"
                 aria-pressed={resultSurface === item.modelId}
                 onClick={() => setResultSurface(item.modelId)}
-                className={`rounded-lg border px-3 py-1.5 font-semibold ${resultSurface === item.modelId ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100' : 'border-slate-700 text-slate-300 hover:border-slate-500'}`}
+                className="rounded-lg border px-3 py-1.5 font-semibold transition-colors"
+                style={resultSurface === item.modelId ? themedSelectedStyle('var(--accent-primary)') : themedInsetStyle}
             >{item.label}</button>)}
         </nav>
     ) : null}</>;
@@ -89,16 +91,24 @@ function ResultsViewerContent() {
 
     if (activeJob?.model_id === 'conformational_mapping') {
         if (!activeJob.conformational_mapping_request_id) {
-            return <div role="alert" className="mx-auto mt-12 max-w-3xl rounded-xl border border-red-500/30 bg-red-500/10 p-6 text-red-200">
+            return <div
+                role="alert"
+                className="mx-auto mt-12 max-w-3xl rounded-xl border p-6"
+                style={{
+                    borderColor: 'color-mix(in srgb, var(--error) 45%, var(--border-primary))',
+                    backgroundColor: 'color-mix(in srgb, var(--error) 12%, var(--bg-secondary))',
+                    color: 'var(--error)',
+                }}
+            >
                 Conformational Mapping request identity is unavailable for this job.
             </div>;
         }
         return <ConformationalMappingViewer requestId={activeJob.conformational_mapping_request_id} title={activeJob.name} job={activeJob} />;
     }
     if (activeJob && frustratometerSurfaceAvailable && resultSurface === 'pytorch_frustratometer') {
-        return <div className="min-h-screen bg-slate-950 text-slate-200">
+        return <div className="min-h-screen bg-[var(--bg-primary)] text-[var(--text-primary)]">
             <div className="mx-auto max-w-[1800px] px-6 pt-4">{resultModelSelector}</div>
-            <Suspense fallback={<div className="p-8 text-sm text-slate-400">Loading Frustration Results...</div>}>
+            <Suspense fallback={<div className="p-8 text-sm text-[var(--text-secondary)]">Loading Frustration Results...</div>}>
                 <FrustratometerResultsViewer
                     key={activeJob.id}
                     job={activeJob}
@@ -143,48 +153,62 @@ function ResultsViewerContent() {
         />}
     </>;
 
-    const mdHandoffAvailable = Boolean(activeJob && selectedDesign && activeJob.status === 'completed'                                     && activeJob.model_id !== 'bindcraft2' && !isNativeBinderGeneration(activeJob)                                     && !isAntibodyContext && !hasExplicitBinderTargetRoles(activeJob)                                     && !activeJob.mode.includes('binder') && !activeJob.model_id.includes('binder')                                     && !['blind_pose', 'interface_context'].includes(activeJob.mode)                                     && !activeJob.provenance?.binder_round_request && !activeJob.provenance?.binder_round_step);
+    const mdHandoffAvailable = Boolean(activeJob && selectedDesign && activeJob.status === 'completed'
+        && activeJob.model_id !== 'bindcraft2' && !isNativeBinderGeneration(activeJob)
+        && !isAntibodyContext && !hasExplicitBinderTargetRoles(activeJob)
+        && !activeJob.mode.includes('binder') && !activeJob.model_id.includes('binder')
+        && !['blind_pose', 'interface_context'].includes(activeJob.mode)
+        && !activeJob.provenance?.binder_round_request && !activeJob.provenance?.binder_round_step);
     const mdHandoffButton = (primary = false) => activeJob && selectedDesign ? (
-                                    <button
-                                        type="button"
-                                        onClick={() => {
-                                            if (!selectedDesign || !activeJob) return;
-                                            // The MD wire accepts a document only with an artifact_id; a lone model number rides on the source.
-                                            const selected = selectedCandidateDocuments[selectedDesign.id];
-                                            const model = returnParams.get('model_number') ? Number(returnParams.get('model_number')) : undefined;
-                                            const withDocument = Boolean(selected?.artifact_id);
-                                            navigate(mdRoute({
-                                                kind: 'design', job_id: selectedDesign.job_id ?? activeJob.id, design_id: selectedDesign.id,
-                                                ...(withDocument ? { document: { ...selected, ...(model !== undefined ? { model } : {}) } } : {}),
-                                            }, withDocument ? undefined : model));
-                                        }}
-                                        className={primary ? "spw-button spw-primary" : "rounded-lg border border-cyan-500/50 bg-cyan-500/10 px-2 py-1 font-semibold text-cyan-100 hover:bg-cyan-500/20"}
-                                    >
-                                        Use as MD starting structure
-                                    </button>
+        <button
+            key={`md-handoff-${activeJob.id}:${selectedDesign.id}`}
+            type="button"
+            data-md-design-id={selectedDesign.id}
+            onClick={() => {
+                if (!selectedDesign || !activeJob) return;
+                // The MD wire accepts a document only with an artifact_id; a lone model number rides on the source.
+                const selected = selectedCandidateDocuments[selectedDesign.id];
+                const model = returnParams.get('model_number') ? Number(returnParams.get('model_number')) : undefined;
+                const withDocument = Boolean(selected?.artifact_id);
+                navigate(mdRoute({
+                    kind: 'design', job_id: selectedDesign.job_id ?? activeJob.id, design_id: selectedDesign.id,
+                    ...(withDocument ? { document: { ...selected, ...(model !== undefined ? { model } : {}) } } : {}),
+                }, withDocument ? undefined : model));
+            }}
+            className={primary ? 'spw-button spw-primary' : 'rounded-lg border px-2 py-1 font-semibold transition-colors'}
+            style={primary ? undefined : themedSelectedStyle('var(--accent-primary)')}
+        >
+            Use as MD starting structure
+        </button>
     ) : null;
-
-    // Keep the query/selection owner mounted while a lazy workspace loads.
 
     // Keep the query/selection owner mounted while a lazy workspace loads.
     // Suspending above this owner reconnects its scope-reset effects on reveal.
     return (
         <ResultsViewContext.Provider value={vm}>
         <Suspense fallback={<p role="status">Loading Results workspace…</p>}>
-        <div className={`min-h-screen bg-slate-950 text-slate-200 ${showResultFamily ? 'bms-binder-results' : ''}`}>
-            {/* Background */}
+        <div className={`min-h-screen bg-[var(--bg-primary)] text-[var(--text-primary)] ${showResultFamily ? 'bms-binder-results' : ''}`}>
+            {/* Ambient themed background */}
             <div className="fixed inset-0 pointer-events-none">
-                <div className="absolute top-0 left-0 w-1/2 h-1/2 bg-blue-500/5 rounded-full blur-[150px]" />
-                <div className="absolute bottom-0 right-0 w-1/2 h-1/2 bg-violet-500/5 rounded-full blur-[150px]" />
+                <div
+                    className="absolute top-0 left-0 w-1/2 h-1/2 rounded-full blur-[150px]"
+                    style={{ backgroundColor: 'color-mix(in srgb, var(--accent-primary) 6%, transparent)' }}
+                />
+                <div
+                    className="absolute bottom-0 right-0 w-1/2 h-1/2 rounded-full blur-[150px]"
+                    style={{ backgroundColor: 'color-mix(in srgb, var(--accent-secondary) 6%, transparent)' }}
+                />
             </div>
 
             <div className={`relative z-10 px-3 sm:px-4 lg:px-5 xl:px-6 2xl:px-8 ${viewerShellClassName}`}>
                 <ResultsHeaderBar
+                    key={`header:${activeJob?.id ?? 'no-job'}`}
                     resultModelSelector={resultModelSelector}
                     mdHandoffAvailable={mdHandoffAvailable}
                     mdHandoffButton={mdHandoffButton}
                 />
                 <ResultsActiveJobBody
+                    key={`body:${activeJob?.id ?? 'no-job'}`}
                     showDataHubLanding={showDataHubLanding}
                     showResultFamily={showResultFamily}
                     selectedCandidateDocuments={selectedCandidateDocuments}

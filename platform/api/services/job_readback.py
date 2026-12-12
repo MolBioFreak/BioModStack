@@ -453,6 +453,1022 @@ def _public_job_output_dir(job: Any) -> str | None:
     return job.output_dir
 
 
+
+import hashlib
+import json
+import re
+from collections.abc import Mapping
+from urllib.parse import quote
+
+EXECUTION_READBACK_SCHEMA = "bms.execution_readback.v1"
+COLABFOLD_CUDA_BUILD_PROVENANCE_SCHEMA = "bms.colabfold_cuda.build_provenance.v1"
+IMPLEMENTATION_REVISION_UNKNOWN = "unknown"
+_HEX_40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+_CF_IMPL_REV_RE = re.compile(
+    r"^cf-[0-9a-f]{8}\+cpp-[0-9a-f]{8}\+(?:patch-[0-9a-f]{12}|unpatched)$"
+)
+_PREVIEW_JOB_STATUSES = frozenset({"preview", "draft", "queued", "pending", "preparing", "paused"})
+_TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled", "canceled"})
+_ACTIVE_JOB_STATUSES = frozenset({"running", "awaiting_input"})
+
+
+def _as_mapping(value: Any) -> Dict[str, Any]:
+    return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _hydrate_readonly(value: Any) -> Any:
+    """Hydrate a Tier-2 blob ref read-only without mutating SQL or failing on missing blobs."""
+    if value is None:
+        return None
+    try:
+        from services.storage_blobs import hydrate_if_blob_ref, is_blob_ref
+        if is_blob_ref(value):
+            return hydrate_if_blob_ref(value)
+    except (OSError, ValueError, ImportError):
+        return None
+    return value
+
+
+def _clean_str(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _normalize_backend_token(value: Any) -> Optional[str]:
+    raw = _clean_str(value)
+    if not raw:
+        return None
+    low = raw.lower()
+    if low in {"colabfold_cuda", "colabfold-cuda", "cf_cuda", "cf-cuda"}:
+        return "colabfold_cuda"
+    if low in {"pytorch", "reference", "torch", "native_pytorch", "cpu"}:
+        return "pytorch"
+    if low in {"boltz_api", "boltz-api"}:
+        return "boltz_api"
+    if low == "unknown":
+        return "unknown"
+    return low
+
+
+def _is_stale_implementation_label(label: str) -> bool:
+    low = label.strip().lower()
+    if not low or low == IMPLEMENTATION_REVISION_UNKNOWN:
+        return True
+    if "bms-v2" in low or "bms_v2" in low:
+        return True
+    # Bare git commit hashes without build-receipt components are not immutable build labels.
+    if _HEX_40_RE.fullmatch(low) or re.fullmatch(r"^[0-9a-f]{7,12}$", low):
+        return True
+    return False
+
+
+def _compute_patch_set_sha256(patches: Any) -> Optional[str]:
+    if not isinstance(patches, list) or not patches:
+        return None
+    rows: List[tuple[str, str]] = []
+    seen: set[str] = set()
+    for item in patches:
+        if not isinstance(item, Mapping):
+            return None
+        fname = item.get("file")
+        digest = item.get("sha256")
+        if not isinstance(fname, str) or not fname or fname in seen:
+            return None
+        if not isinstance(digest, str) or not _HEX_64_RE.fullmatch(digest.lower()):
+            return None
+        seen.add(fname)
+        rows.append((fname, digest.lower()))
+    rows.sort(key=lambda pair: pair[0])
+    payload = "\n".join(f"{digest}  {fname}" for fname, digest in rows) + "\n"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def derive_implementation_revision_from_build_provenance(
+    provenance: Any,
+) -> tuple[str, Dict[str, Any]]:
+    """Derive an immutable implementation revision strictly from a persisted build receipt.
+
+    Never reads host containers, environment paths, or live installation files.
+    Rejects stale bms-v2 labels, bare upstream commits, missing cpp/patch fields,
+    and tampered patch manifests.
+    """
+    if not isinstance(provenance, Mapping):
+        return IMPLEMENTATION_REVISION_UNKNOWN, {"status": "unknown", "reason": "missing_build_provenance"}
+    if provenance.get("schema") != COLABFOLD_CUDA_BUILD_PROVENANCE_SCHEMA:
+        return IMPLEMENTATION_REVISION_UNKNOWN, {"status": "unverified", "reason": "unexpected_build_provenance_schema"}
+    upstream = provenance.get("upstream_commit")
+    cpp_commit = provenance.get("cpp_submodule_commit")
+    if not isinstance(upstream, str) or not _HEX_40_RE.fullmatch(upstream.lower()):
+        return IMPLEMENTATION_REVISION_UNKNOWN, {"status": "unverified", "reason": "invalid_upstream_commit"}
+    if not isinstance(cpp_commit, str) or not _HEX_40_RE.fullmatch(cpp_commit.lower()):
+        return IMPLEMENTATION_REVISION_UNKNOWN, {"status": "unverified", "reason": "missing_cpp_submodule_commit"}
+    upstream_l = upstream.lower()
+    cpp_l = cpp_commit.lower()
+    modified = provenance.get("upstream_modified")
+    patch_sha: Optional[str] = None
+    if modified is False:
+        if provenance.get("bms_patches"):
+            return IMPLEMENTATION_REVISION_UNKNOWN, {"status": "unverified", "reason": "unpatched_receipt_has_patches"}
+        derived = f"cf-{upstream_l[:8]}+cpp-{cpp_l[:8]}+unpatched"
+    elif modified is True:
+        raw_patch_sha = provenance.get("bms_patch_set_sha256")
+        if not isinstance(raw_patch_sha, str) or not _HEX_64_RE.fullmatch(raw_patch_sha.lower()):
+            return IMPLEMENTATION_REVISION_UNKNOWN, {"status": "unverified", "reason": "missing_patch_set_sha256"}
+        patch_sha = raw_patch_sha.lower()
+        if "bms_patches" in provenance:
+            recomputed = _compute_patch_set_sha256(provenance.get("bms_patches"))
+            if recomputed != patch_sha:
+                return IMPLEMENTATION_REVISION_UNKNOWN, {"status": "unverified", "reason": "patch_manifest_digest_mismatch"}
+        derived = f"cf-{upstream_l[:8]}+cpp-{cpp_l[:8]}+patch-{patch_sha[:12]}"
+    else:
+        return IMPLEMENTATION_REVISION_UNKNOWN, {"status": "unverified", "reason": "invalid_upstream_modified_flag"}
+    declared = provenance.get("implementation_revision")
+    if declared is not None and str(declared).strip() != derived:
+        return IMPLEMENTATION_REVISION_UNKNOWN, {"status": "unverified", "reason": "implementation_revision_mismatch"}
+    canonical = (json.dumps(dict(provenance), sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    return derived, {
+        "status": "verified",
+        "label": derived,
+        "sha256": hashlib.sha256(canonical).hexdigest(),
+        "upstream_commit": upstream_l,
+        "cpp_submodule_commit": cpp_l,
+        "patch_set_sha256": patch_sha,
+        "reason": None,
+    }
+
+
+def _extract_receipt_identity(record: Mapping[str, Any], *, backend: Optional[str] = None) -> Dict[str, Any]:
+    """Resolve immutable build-receipt fields from one persisted record without consulting live installs."""
+    embedded = record.get("build_provenance")
+    if isinstance(embedded, Mapping):
+        derived, meta = derive_implementation_revision_from_build_provenance(embedded)
+        declared = _clean_str(record.get("implementation_revision"))
+        if declared is not None and derived != IMPLEMENTATION_REVISION_UNKNOWN and declared != derived:
+            return {
+                "implementation_revision": IMPLEMENTATION_REVISION_UNKNOWN,
+                "status": "unverified",
+                "reason": "implementation_revision_disagrees_with_receipt",
+                "sha256": _clean_str(record.get("build_provenance_sha256")) or meta.get("sha256"),
+                "upstream_commit": meta.get("upstream_commit"),
+                "cpp_submodule_commit": meta.get("cpp_submodule_commit"),
+                "patch_set_sha256": meta.get("patch_set_sha256"),
+            }
+        if derived == IMPLEMENTATION_REVISION_UNKNOWN:
+            return {
+                "implementation_revision": IMPLEMENTATION_REVISION_UNKNOWN,
+                "status": "unverified",
+                "reason": meta.get("reason") or "unverified_build_provenance",
+                "sha256": _clean_str(record.get("build_provenance_sha256")),
+                "upstream_commit": None,
+                "cpp_submodule_commit": None,
+                "patch_set_sha256": None,
+            }
+        return {
+            "implementation_revision": derived,
+            "status": "verified",
+            "reason": None,
+            "sha256": _clean_str(record.get("build_provenance_sha256")) or meta.get("sha256"),
+            "upstream_commit": meta.get("upstream_commit"),
+            "cpp_submodule_commit": meta.get("cpp_submodule_commit"),
+            "patch_set_sha256": meta.get("patch_set_sha256"),
+        }
+
+    upstream = _clean_str(record.get("producer_runtime_commit") or record.get("upstream_commit"))
+    cpp_commit = _clean_str(record.get("producer_cpp_commit") or record.get("cpp_submodule_commit"))
+    patch_sha = _clean_str(record.get("producer_patch_set_sha256") or record.get("bms_patch_set_sha256"))
+    prov_sha = _clean_str(record.get("build_provenance_sha256"))
+    declared = _clean_str(record.get("implementation_revision"))
+
+    derived_from_tuple: Optional[str] = None
+    if (
+        upstream and _HEX_40_RE.fullmatch(upstream.lower())
+        and cpp_commit and _HEX_40_RE.fullmatch(cpp_commit.lower())
+        and patch_sha and _HEX_64_RE.fullmatch(patch_sha.lower())
+    ):
+        derived_from_tuple = f"cf-{upstream.lower()[:8]}+cpp-{cpp_commit.lower()[:8]}+patch-{patch_sha.lower()[:12]}"
+
+    if declared is not None:
+        if _is_stale_implementation_label(declared):
+            return {
+                "implementation_revision": IMPLEMENTATION_REVISION_UNKNOWN,
+                "status": "unverified",
+                "reason": "stale_or_incomplete_implementation_revision",
+                "sha256": prov_sha,
+                "upstream_commit": upstream.lower() if upstream and _HEX_40_RE.fullmatch(upstream.lower()) else None,
+                "cpp_submodule_commit": cpp_commit.lower() if cpp_commit and _HEX_40_RE.fullmatch(cpp_commit.lower()) else None,
+                "patch_set_sha256": patch_sha.lower() if patch_sha and _HEX_64_RE.fullmatch(patch_sha.lower()) else None,
+            }
+        if derived_from_tuple is not None and declared != derived_from_tuple:
+            return {
+                "implementation_revision": IMPLEMENTATION_REVISION_UNKNOWN,
+                "status": "unverified",
+                "reason": "implementation_revision_disagrees_with_receipt",
+                "sha256": prov_sha,
+                "upstream_commit": upstream.lower() if upstream else None,
+                "cpp_submodule_commit": cpp_commit.lower() if cpp_commit else None,
+                "patch_set_sha256": patch_sha.lower() if patch_sha else None,
+            }
+        if backend == "colabfold_cuda" and not _CF_IMPL_REV_RE.fullmatch(declared):
+            return {
+                "implementation_revision": IMPLEMENTATION_REVISION_UNKNOWN,
+                "status": "unverified",
+                "reason": "noncanonical_colabfold_cuda_revision",
+                "sha256": prov_sha,
+                "upstream_commit": upstream.lower() if upstream and _HEX_40_RE.fullmatch(upstream.lower()) else None,
+                "cpp_submodule_commit": cpp_commit.lower() if cpp_commit and _HEX_40_RE.fullmatch(cpp_commit.lower()) else None,
+                "patch_set_sha256": patch_sha.lower() if patch_sha and _HEX_64_RE.fullmatch(patch_sha.lower()) else None,
+            }
+        return {
+            "implementation_revision": declared,
+            "status": "verified",
+            "reason": None,
+            "sha256": prov_sha,
+            "upstream_commit": upstream.lower() if upstream and _HEX_40_RE.fullmatch(upstream.lower()) else None,
+            "cpp_submodule_commit": cpp_commit.lower() if cpp_commit and _HEX_40_RE.fullmatch(cpp_commit.lower()) else None,
+            "patch_set_sha256": patch_sha.lower() if patch_sha and _HEX_64_RE.fullmatch(patch_sha.lower()) else None,
+        }
+
+    if derived_from_tuple is not None:
+        return {
+            "implementation_revision": derived_from_tuple,
+            "status": "verified",
+            "reason": None,
+            "sha256": prov_sha,
+            "upstream_commit": upstream.lower() if upstream else None,
+            "cpp_submodule_commit": cpp_commit.lower() if cpp_commit else None,
+            "patch_set_sha256": patch_sha.lower() if patch_sha else None,
+        }
+
+    return {
+        "implementation_revision": IMPLEMENTATION_REVISION_UNKNOWN,
+        "status": "unknown",
+        "reason": "missing_build_receipt",
+        "sha256": prov_sha,
+        "upstream_commit": upstream.lower() if upstream and _HEX_40_RE.fullmatch(upstream.lower()) else None,
+        "cpp_submodule_commit": cpp_commit.lower() if cpp_commit and _HEX_40_RE.fullmatch(cpp_commit.lower()) else None,
+        "patch_set_sha256": patch_sha.lower() if patch_sha and _HEX_64_RE.fullmatch(patch_sha.lower()) else None,
+    }
+
+
+def _extract_model_version(record: Mapping[str, Any]) -> Optional[str]:
+    for key in ("model_version", "checkpoint_name", "backend_version", "producer_version"):
+        val = _clean_str(record.get(key))
+        if val and not _is_stale_implementation_label(val) and not _CF_IMPL_REV_RE.fullmatch(val):
+            return val
+    return None
+
+
+def _extract_variant_from_record(record: Mapping[str, Any]) -> Optional[str]:
+    for key in ("effective_variant", "model_variant", "variant", "esmfold2_variant", "opendde_checkpoint", "checkpoint_name"):
+        val = _clean_str(record.get(key))
+        if val:
+            return val
+    return None
+
+
+def _collect_persisted_stage_decisions(
+    provenance: Dict[str, Any],
+    params: Dict[str, Any],
+    hydrated_approval: Any,
+    explicit: Any = None,
+) -> Dict[str, Dict[str, Any]]:
+    params_approval = _as_mapping(params.get("execution_plan_approval"))
+    prov_approval = _as_mapping(hydrated_approval)
+    plan_map = _as_mapping(prov_approval.get("plan"))
+    for candidate in (
+        explicit,
+        provenance.get("colabfold_cuda_stage_decisions"),
+        provenance.get("stage_decisions"),
+        _as_mapping(provenance.get("colabfold_cuda_policy")).get("stage_decisions"),
+        params.get("colabfold_cuda_stage_decisions"),
+        params_approval.get("colabfold_cuda_stage_decisions"),
+        params_approval.get("stage_decisions"),
+        prov_approval.get("colabfold_cuda_stage_decisions"),
+        prov_approval.get("stage_decisions"),
+        plan_map.get("stage_decisions"),
+        _as_mapping(plan_map.get("metadata")).get("stage_decisions"),
+        _as_mapping(plan_map.get("native_parameters_json")).get("colabfold_cuda_stage_decisions"),
+    ):
+        if isinstance(candidate, Mapping) and candidate:
+            cleaned: Dict[str, Dict[str, Any]] = {}
+            for sid, dec in candidate.items():
+                if isinstance(sid, str) and sid.strip() and isinstance(dec, Mapping):
+                    cleaned[sid.strip()] = dict(dec)
+            if cleaned:
+                return cleaned
+        elif isinstance(candidate, (list, tuple)) and candidate:
+            cleaned = {}
+            for item in candidate:
+                if not isinstance(item, Mapping):
+                    continue
+                sid = _clean_str(item.get("stage_id") or item.get("id") or item.get("model_key"))
+                if sid:
+                    cleaned[sid] = dict(item)
+            if cleaned:
+                return cleaned
+    return {}
+
+
+def _collect_observed_records(
+    provenance: Dict[str, Any],
+    hydrated_pub: Any,
+    design_provenances: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    records: List[Dict[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    def add_record(item: Any, *, source: str, stage_hint: Optional[str] = None) -> None:
+        if not isinstance(item, Mapping):
+            return
+        oid = id(item)
+        if oid in seen_ids:
+            return
+        seen_ids.add(oid)
+        rec = dict(item)
+        rec.setdefault("_source", source)
+        if stage_hint and not rec.get("stage_id"):
+            rec["stage_id"] = stage_hint
+        records.append(rec)
+
+    # Explicit per-stage worker execution receipts
+    for key in ("stage_execution_receipts", "execution_receipts", "stage_receipts"):
+        raw = provenance.get(key)
+        if isinstance(raw, Mapping):
+            for sid, entry in raw.items():
+                add_record(entry, source=key, stage_hint=str(sid))
+        elif isinstance(raw, list):
+            for entry in raw:
+                add_record(entry, source=key)
+
+    # Direct runtime / build provenance receipts (e.g. CM BioEmu2/OpenDDE/Protenix)
+    for key in ("execution_receipt", "runtime_attestation", "cm_runtime", "bioemu2_runtime", "native_producer"):
+        if isinstance(provenance.get(key), Mapping):
+            add_record(provenance.get(key), source=key)
+
+    if isinstance(provenance.get("build_provenance"), Mapping) or provenance.get("implementation_revision") or provenance.get("runtime_backend"):
+        add_record(provenance, source="job_provenance")
+
+    # OpenDDE v2 provenance
+    if isinstance(provenance.get("opendde_v2_provenance"), Mapping):
+        add_record(provenance.get("opendde_v2_provenance"), source="opendde_v2_provenance")
+
+    # Core protein candidate publication manifest
+    if isinstance(hydrated_pub, Mapping):
+        manifest = hydrated_pub.get("manifest")
+        if isinstance(manifest, Mapping):
+            add_record(manifest, source="core_protein_candidate_publication")
+        if isinstance(hydrated_pub.get("producer_publication"), Mapping):
+            add_record(hydrated_pub.get("producer_publication"), source="core_protein_candidate_publication")
+        if any(k in hydrated_pub for k in ("runtime_backend", "producer_dialect", "implementation_revision", "build_provenance")):
+            add_record(hydrated_pub, source="core_protein_candidate_publication")
+
+    # Protenix / OpenDDE primary publication inventories
+    for key in ("protenix_primary_publication", "opendde_primary_publication"):
+        inv = provenance.get(key)
+        if isinstance(inv, list):
+            for entry in inv:
+                if isinstance(entry, Mapping):
+                    pub = entry.get("publication")
+                    if isinstance(pub, Mapping):
+                        add_record(pub, source=key)
+                    elif any(k in entry for k in ("runtime_backend", "producer_dialect", "implementation_revision", "build_provenance")):
+                        add_record(entry, source=key)
+
+    # Execution settings receipts
+    for key in ("core_protein_execution_settings", "execution_settings"):
+        raw = provenance.get(key)
+        if isinstance(raw, Mapping):
+            add_record(raw, source=key)
+        elif isinstance(raw, list):
+            for entry in raw:
+                add_record(entry, source=key)
+
+    # RFD4 stage roles (distinct generator / evaluation / refold observations)
+    rfd4_roles = provenance.get("rfd4_stage_roles")
+    if isinstance(rfd4_roles, Mapping):
+        for role_key in ("generator", "evaluation", "refold"):
+            role_entry = rfd4_roles.get(role_key)
+            if isinstance(role_entry, Mapping) and role_entry.get("requested"):
+                add_record(
+                    {
+                        **role_entry,
+                        "stage_id": role_entry.get("stage_id") or role_key,
+                        "runtime_backend": role_entry.get("backend"),
+                    },
+                    source=f"rfd4_stage_roles.{role_key}",
+                )
+
+    # Candidate Design provenance (native_producer / external_import)
+    for item in design_provenances or ():
+        if not isinstance(item, Mapping):
+            continue
+        d_prov = _as_mapping(item.get("provenance"))
+        stage_hint = _clean_str(item.get("source_stage"))
+        native_prod = d_prov.get("native_producer")
+        if isinstance(native_prod, Mapping):
+            add_record(native_prod, source="design.native_producer", stage_hint=stage_hint)
+        if isinstance(d_prov.get("opendde_v2_provenance"), Mapping):
+            add_record(d_prov.get("opendde_v2_provenance"), source="design.opendde_v2_provenance", stage_hint=stage_hint)
+        ext = d_prov.get("external_import")
+        if isinstance(ext, Mapping) and ext.get("provider"):
+            add_record(
+                {"runtime_backend": str(ext.get("provider")), "model_version": ext.get("model_version")},
+                source="design.external_import",
+                stage_hint=stage_hint,
+            )
+
+    return records
+
+
+def _record_observed_backend(record: Mapping[str, Any]) -> Optional[str]:
+    backend = _normalize_backend_token(record.get("runtime_backend") or record.get("backend"))
+    if backend:
+        return backend
+    dialect = _clean_str(record.get("producer_dialect"))
+    if dialect and "colabfold_cuda" in dialect.lower():
+        return "colabfold_cuda"
+    if isinstance(record.get("build_provenance"), Mapping):
+        if record["build_provenance"].get("schema") == COLABFOLD_CUDA_BUILD_PROVENANCE_SCHEMA:
+            return "colabfold_cuda"
+    return None
+
+
+def _stage_matches_record(
+    stage_id: str,
+    model_key: Optional[str],
+    record: Mapping[str, Any],
+    *,
+    planned_backend: Optional[str] = None,
+    multi_stage: bool = False,
+) -> bool:
+    rec_stage = _clean_str(record.get("stage_id"))
+    if rec_stage:
+        if rec_stage.lower() == stage_id.lower():
+            return True
+        if model_key and rec_stage.lower() == model_key.lower():
+            return True
+        return False
+    rec_model = _clean_str(record.get("model_key") or record.get("producer_method") or record.get("producer_model_id"))
+    if rec_model and model_key:
+        rm = rec_model.lower()
+        mk = model_key.lower()
+        if (
+            rm == mk
+            or (mk == "boltz2" and rm in {"boltz", "boltz2", "boltz_cp_experimental"})
+            or (mk == "esmfold2" and rm in {"esmfold2", "esmfold"})
+            or (mk == "opendde" and rm.startswith("opendde"))
+            or (mk == "rfd4_proteina" and rm in {"rfd4", "rfd4_proteina", "rfd4p"})
+        ):
+            return True
+        return False
+    if rec_model is not None:
+        return False
+    if multi_stage and planned_backend is not None:
+        rec_backend = _record_observed_backend(record)
+        if rec_backend is not None and rec_backend != planned_backend:
+            return False
+    return True
+
+
+def _boltz2_accounting_deviations(accounting: Mapping[str, Any]) -> tuple[List[Dict[str, Any]], Dict[str, Any], bool]:
+    deviations: List[Dict[str, Any]] = []
+    missing = accounting.get("missing_samples") or accounting.get("missing") or []
+    incomplete = accounting.get("incomplete_roles") or accounting.get("incomplete_samples") or []
+    duplicates = (
+        accounting.get("duplicate_occurrences")
+        or accounting.get("duplicate_samples")
+        or accounting.get("duplicates")
+        or []
+    )
+    extras = accounting.get("extra_samples") or accounting.get("extras") or []
+    expected_count = accounting.get("expected_sample_count")
+    if expected_count is None:
+        expected_count = accounting.get("requested_samples")
+    observed_count = accounting.get("observed_sample_count")
+    if observed_count is None:
+        observed_count = accounting.get("ingested_samples")
+    if isinstance(missing, list) and missing:
+        deviations.append({
+            "stage_id": "boltz2",
+            "code": "boltz2_missing_samples",
+            "message": f"{len(missing)} expected Boltz-2 sample(s) missing from returned output.",
+            "severity": "warning",
+        })
+    if isinstance(incomplete, list) and incomplete:
+        deviations.append({
+            "stage_id": "boltz2",
+            "code": "boltz2_incomplete_roles",
+            "message": f"{len(incomplete)} Boltz-2 sample(s) returned with incomplete file roles.",
+            "severity": "warning",
+        })
+    if isinstance(duplicates, list) and duplicates:
+        deviations.append({
+            "stage_id": "boltz2",
+            "code": "boltz2_duplicate_occurrences",
+            "message": f"{len(duplicates)} duplicate Boltz-2 sample occurrence(s) observed.",
+            "severity": "warning",
+        })
+    if isinstance(extras, list) and extras:
+        deviations.append({
+            "stage_id": "boltz2",
+            "code": "boltz2_extra_samples",
+            "message": f"{len(extras)} unexpected extra Boltz-2 sample(s) observed.",
+            "severity": "warning",
+        })
+    if (
+        isinstance(expected_count, int)
+        and isinstance(observed_count, int)
+        and observed_count != expected_count
+        and not deviations
+    ):
+        deviations.append({
+            "stage_id": "boltz2",
+            "code": "boltz2_sample_count_mismatch",
+            "message": f"Observed {observed_count} of {expected_count} expected Boltz-2 samples.",
+            "severity": "warning",
+        })
+    summary = {
+        "expected_sample_count": expected_count,
+        "observed_sample_count": observed_count,
+        "missing_count": len(missing) if isinstance(missing, list) else 0,
+        "incomplete_role_count": len(incomplete) if isinstance(incomplete, list) else 0,
+        "duplicate_count": len(duplicates) if isinstance(duplicates, list) else 0,
+        "extra_count": len(extras) if isinstance(extras, list) else 0,
+        "complete": len(deviations) == 0 and accounting.get("complete") is not False,
+    }
+    is_incomplete = len(deviations) > 0 or accounting.get("complete") is False
+    if is_incomplete and not deviations:
+        deviations.append({
+            "stage_id": "boltz2",
+            "code": "boltz2_incomplete_sample_accounting",
+            "message": "Boltz-2 sample accounting reported incomplete ingestion.",
+            "severity": "warning",
+        })
+    return deviations, summary, is_incomplete
+
+
+def _provenance_has_build_receipt(provenance: Any) -> bool:
+    if not isinstance(provenance, Mapping):
+        return False
+    if any(
+        k in provenance
+        for k in (
+            "build_provenance",
+            "implementation_revision",
+            "stage_execution_receipts",
+            "stage_receipts",
+            "execution_receipt",
+            "runtime_attestation",
+            "protenix_primary_publication",
+            "opendde_primary_publication",
+            "opendde_v2_provenance",
+            "rfd4_stage_roles",
+        )
+    ):
+        return True
+    pub = provenance.get("core_protein_candidate_publication")
+    if isinstance(pub, Mapping):
+        if any(k in pub for k in ("implementation_revision", "build_provenance", "runtime_backend")):
+            return True
+        manifest = pub.get("manifest")
+        if isinstance(manifest, Mapping) and any(
+            k in manifest for k in ("implementation_revision", "build_provenance", "runtime_backend")
+        ):
+            return True
+    return False
+
+
+def build_execution_readback(
+    job: Any,
+    *,
+    execution_stages: Optional[List[Dict[str, Any]]] = None,
+    design_provenances: Optional[List[Dict[str, Any]]] = None,
+    preview: bool = False,
+    stage_decisions: Any = None,
+) -> Dict[str, Any]:
+    """Project R1.13 stage-level backend, variant, deviations and immutable build-receipt readback.
+
+    Distinguishes preview intent from completed execution observation.
+    Never reads today's live installation or synthesizes confidence metrics.
+    """
+    job_id = _clean_str(job.get("id") if isinstance(job, Mapping) else getattr(job, "id", None))
+    model_id = _clean_str(job.get("model_id") if isinstance(job, Mapping) else getattr(job, "model_id", None)) or "unknown"
+    mode = _clean_str(job.get("mode") if isinstance(job, Mapping) else getattr(job, "mode", None))
+    raw_status = job.get("status") if isinstance(job, Mapping) else getattr(job, "status", None)
+    status = str(getattr(raw_status, "value", raw_status) or "unknown").strip().lower()
+    params = _as_mapping(job.get("params") if isinstance(job, Mapping) else getattr(job, "params", None))
+    provenance = _as_mapping(job.get("provenance") if isinstance(job, Mapping) else getattr(job, "provenance", None))
+    target_id = _clean_str(
+        job.get("execution_target_id") if isinstance(job, Mapping) else getattr(job, "execution_target_id", None)
+    )
+
+    hydrated_approval = _hydrate_readonly(provenance.get("execution_plan_approval"))
+    hydrated_pub = _hydrate_readonly(provenance.get("core_protein_candidate_publication"))
+
+    persisted_decisions = _collect_persisted_stage_decisions(
+        provenance, params, hydrated_approval, explicit=stage_decisions
+    )
+    observed_records = _collect_observed_records(provenance, hydrated_pub, design_provenances)
+    has_observed_receipt = any(
+        _record_observed_backend(rec) is not None
+        or rec.get("build_provenance") is not None
+        or rec.get("implementation_revision") is not None
+        for rec in observed_records
+    )
+
+    is_preview = bool(preview) or (status in _PREVIEW_JOB_STATUSES and not has_observed_receipt)
+
+    # In pure preview mode only (never for terminal/legacy records!), resolve science-only preview intent
+    # without inspecting host containers or weights.
+    planned_decisions = dict(persisted_decisions)
+    if is_preview and not planned_decisions:
+        try:
+            from services.colabfold_cuda_policy import resolve_workflow_colabfold_cuda_flags
+            cf_preview = resolve_workflow_colabfold_cuda_flags(
+                model_id,
+                params,
+                mode=mode,
+                container_root=None,
+                weights_root=None,
+                require_installed=False,
+                target_kind="preview",
+                target_id=target_id,
+            )
+            if isinstance(cf_preview.get("stage_decisions"), Mapping):
+                planned_decisions = {
+                    str(k): dict(v)
+                    for k, v in cf_preview["stage_decisions"].items()
+                    if isinstance(v, Mapping)
+                }
+        except Exception:
+            planned_decisions = {}
+
+    stage_progress = execution_stages if execution_stages is not None else project_execution_stages(job)
+    progress_by_id: Dict[str, Dict[str, Any]] = {
+        str(s["id"]): dict(s) for s in stage_progress if isinstance(s, Mapping) and s.get("id")
+    }
+    terminals = _as_mapping(provenance.get("stage_terminal_states"))
+
+    # Assemble ordered stage IDs from persisted decisions, explicit stage receipts, and stage progress.
+    ordered_stage_ids: List[str] = []
+    for sid in planned_decisions:
+        if sid not in ordered_stage_ids:
+            ordered_stage_ids.append(sid)
+    for rec in observed_records:
+        rsid = _clean_str(rec.get("stage_id"))
+        if rsid and rsid not in ordered_stage_ids:
+            ordered_stage_ids.append(rsid)
+    for s in stage_progress:
+        sid = _clean_str(s.get("id")) if isinstance(s, Mapping) else None
+        if sid and sid not in ordered_stage_ids:
+            # Avoid duplicating synthetic model-level fallback if concrete stage decisions already exist.
+            if not (ordered_stage_ids and s.get("source") == "model" and sid == model_id):
+                ordered_stage_ids.append(sid)
+    if not ordered_stage_ids:
+        ordered_stage_ids.append(model_id)
+
+    stage_entries: List[Dict[str, Any]] = []
+    all_deviations: List[Dict[str, Any]] = []
+    verified_revisions: List[str] = []
+    any_unverified_receipt = False
+    any_observed_stage = False
+    any_missing_evidence_stage = False
+    any_partial_stage = False
+    first_receipt_meta: Optional[Dict[str, Any]] = None
+    top_model_versions: List[str] = []
+
+    for sid in ordered_stage_ids:
+        dec = planned_decisions.get(sid) or {}
+        prog = progress_by_id.get(sid) or {}
+        term = _as_mapping(terminals.get(sid))
+        stage_model_key = _clean_str(dec.get("model_key")) or (
+            model_id if sid == model_id or len(ordered_stage_ids) == 1 else None
+        )
+        planned_backend = _normalize_backend_token(dec.get("backend"))
+        matching_records = [
+            rec for rec in observed_records
+            if _stage_matches_record(
+                sid,
+                stage_model_key,
+                rec,
+                planned_backend=planned_backend,
+                multi_stage=len(ordered_stage_ids) > 1,
+            )
+        ]
+        rec_status = next(
+            (_clean_str(rec.get("status")) for rec in matching_records if _clean_str(rec.get("status"))),
+            None,
+        )
+        stage_state = (
+            _clean_str(term.get("status"))
+            or rec_status
+            or _clean_str(prog.get("state"))
+            or ("planned" if is_preview else (status if status in _TERMINAL_JOB_STATUSES else "unknown"))
+        )
+
+        planned_variant = _clean_str(dec.get("effective_variant"))
+        eligibility_status = _clean_str(dec.get("eligibility_status"))
+
+        observed_backend: Optional[str] = None
+        observed_variant: Optional[str] = None
+        stage_model_version: Optional[str] = None
+        receipt_info: Dict[str, Any] = {
+            "implementation_revision": IMPLEMENTATION_REVISION_UNKNOWN,
+            "status": "unknown",
+            "reason": "missing_build_receipt",
+            "sha256": None,
+            "upstream_commit": None,
+            "cpp_submodule_commit": None,
+            "patch_set_sha256": None,
+        }
+        for rec in matching_records:
+            if observed_backend is None:
+                observed_backend = _record_observed_backend(rec)
+            if observed_variant is None:
+                observed_variant = _extract_variant_from_record(rec)
+            if stage_model_version is None:
+                stage_model_version = _extract_model_version(rec)
+            candidate_receipt = _extract_receipt_identity(rec, backend=observed_backend or planned_backend)
+            if candidate_receipt["status"] == "verified" and receipt_info["status"] != "verified":
+                receipt_info = candidate_receipt
+            elif candidate_receipt["status"] == "unverified" and receipt_info["status"] == "unknown":
+                receipt_info = candidate_receipt
+
+        if stage_model_version and stage_model_version not in top_model_versions:
+            top_model_versions.append(stage_model_version)
+
+        stage_deviations: List[Dict[str, Any]] = []
+        raw_reasons = dec.get("reason")
+        reason_list: List[str] = []
+        if isinstance(raw_reasons, list):
+            reason_list.extend(r for r in (_clean_str(item) for item in raw_reasons) if r)
+        elif isinstance(raw_reasons, str) and raw_reasons.strip():
+            reason_list.append(raw_reasons.strip())
+        fallback_reason = _clean_str(dec.get("fallback_reason")) or next(
+            (_clean_str(rec.get("fallback_reason")) for rec in matching_records if _clean_str(rec.get("fallback_reason"))),
+            None,
+        )
+        if fallback_reason and fallback_reason not in reason_list:
+            reason_list.append(fallback_reason)
+        for r_text in reason_list:
+            stage_deviations.append({
+                "stage_id": sid,
+                "code": r_text,
+                "message": f"{sid}: {r_text.replace('_', ' ')}",
+                "severity": "info" if eligibility_status == "disabled" else "warning",
+            })
+
+        if is_preview:
+            obs_kind = "preview_intent"
+            eff_backend = planned_backend or IMPLEMENTATION_REVISION_UNKNOWN
+            eff_variant = planned_variant
+            stage_impl_rev: Optional[str] = None
+            build_receipt_status = "pending"
+        else:
+            stage_has_receipt = observed_backend is not None or receipt_info["status"] in {"verified", "unverified"}
+            if stage_has_receipt:
+                any_observed_stage = True
+                obs_kind = "observed"
+                eff_backend = observed_backend or planned_backend or IMPLEMENTATION_REVISION_UNKNOWN
+                eff_variant = observed_variant or planned_variant
+                stage_impl_rev = receipt_info["implementation_revision"]
+                build_receipt_status = receipt_info["status"]
+                if receipt_info["status"] == "verified":
+                    if stage_impl_rev not in verified_revisions:
+                        verified_revisions.append(stage_impl_rev)
+                    if first_receipt_meta is None:
+                        first_receipt_meta = receipt_info
+                elif receipt_info["status"] == "unverified":
+                    any_unverified_receipt = True
+                    any_partial_stage = True
+                    stage_deviations.append({
+                        "stage_id": sid,
+                        "code": receipt_info.get("reason") or "unverified_build_receipt",
+                        "message": f"{sid}: build receipt unverified ({receipt_info.get('reason') or 'unknown reason'}); implementation revision reported as unknown.",
+                        "severity": "warning",
+                    })
+                elif eff_backend == "colabfold_cuda":
+                    # colabfold_cuda stage without immutable build receipt stays unknown and partial.
+                    any_missing_evidence_stage = True
+            elif planned_backend is not None and status in _ACTIVE_JOB_STATUSES and stage_state in {"planned", "running"}:
+                obs_kind = "preview_intent"
+                eff_backend = planned_backend
+                eff_variant = planned_variant
+                stage_impl_rev = None
+                build_receipt_status = "pending"
+                any_partial_stage = True
+            elif planned_backend is not None and persisted_decisions:
+                any_observed_stage = True
+                any_missing_evidence_stage = True
+                obs_kind = "partial"
+                eff_backend = planned_backend
+                eff_variant = planned_variant
+                stage_impl_rev = IMPLEMENTATION_REVISION_UNKNOWN
+                build_receipt_status = "unknown"
+            else:
+                any_missing_evidence_stage = True
+                obs_kind = "unknown"
+                eff_backend = IMPLEMENTATION_REVISION_UNKNOWN
+                eff_variant = observed_variant or planned_variant
+                stage_impl_rev = IMPLEMENTATION_REVISION_UNKNOWN
+                build_receipt_status = "unknown"
+
+            if planned_backend and observed_backend and planned_backend != observed_backend:
+                any_partial_stage = True
+                stage_deviations.append({
+                    "stage_id": sid,
+                    "code": "backend_deviation",
+                    "message": f"{sid}: planned {planned_backend} but observed {observed_backend}.",
+                    "severity": "warning",
+                })
+            if planned_variant and observed_variant and planned_variant != observed_variant:
+                any_partial_stage = True
+                stage_deviations.append({
+                    "stage_id": sid,
+                    "code": "variant_deviation",
+                    "message": f"{sid}: planned variant {planned_variant} but observed {observed_variant}.",
+                    "severity": "warning",
+                })
+            if stage_state in {"failed", "cancelled", "canceled", "skipped", "partial", "not_observed"}:
+                any_partial_stage = True
+                stage_deviations.append({
+                    "stage_id": sid,
+                    "code": f"stage_{stage_state}",
+                    "message": f"{sid}: stage ended with state {stage_state}.",
+                    "severity": "error" if stage_state == "failed" else "warning",
+                })
+
+        all_deviations.extend(stage_deviations)
+        stage_entries.append({
+            "stage_id": sid,
+            "label": _clean_str(prog.get("label")) or sid,
+            "model_key": stage_model_key,
+            "state": stage_state,
+            "observation_kind": obs_kind,
+            "backend": eff_backend,
+            "planned_backend": planned_backend,
+            "effective_variant": eff_variant,
+            "model_version": stage_model_version,
+            "implementation_revision": stage_impl_rev,
+            "build_receipt_status": build_receipt_status,
+            "build_provenance_sha256": receipt_info.get("sha256") if not is_preview else None,
+            "eligibility_status": eligibility_status,
+            "deviations": stage_deviations,
+        })
+
+    # Boltz-2 pre-ranking sample accounting deviations (R1.12)
+    accounting = provenance.get("boltz2_sample_accounting")
+    accounting_summary: Optional[Dict[str, Any]] = None
+    has_partial_accounting = False
+    if isinstance(accounting, Mapping) and (accounting.get("schema_name") == "boltz2_sample_accounting" or any(k in accounting for k in ("expected_sample_count", "requested_samples", "observed_sample_count", "ingested_samples", "missing_samples", "duplicate_occurrences", "duplicate_samples", "extra_samples", "incomplete_roles", "complete"))):
+        acc_devs, accounting_summary, has_partial_accounting = _boltz2_accounting_deviations(accounting)
+        all_deviations.extend(acc_devs)
+
+    # Result integrity partial state
+    integrity = _as_mapping(provenance.get("result_integrity"))
+    if integrity.get("partial") is True:
+        has_partial_accounting = True
+        all_deviations.append({
+            "stage_id": model_id,
+            "code": "partial_result_integrity",
+            "message": str(integrity.get("error") or "Only partial results were persisted."),
+            "severity": "warning",
+        })
+
+    # Deduplicate deviations while preserving order
+    deduped_deviations: List[Dict[str, Any]] = []
+    seen_dev_keys: set[tuple[str, str]] = set()
+    for dev in all_deviations:
+        dk = (str(dev.get("stage_id") or ""), str(dev.get("code") or ""))
+        if dk not in seen_dev_keys:
+            seen_dev_keys.add(dk)
+            deduped_deviations.append(dev)
+
+    # Top-level classification: preview_intent vs execution_observation vs partial_observation vs legacy_unknown
+    if is_preview:
+        evidence_kind = "preview_intent"
+        label_basis = "planned_intent"
+        top_impl_rev: Optional[str] = None
+        build_receipt: Dict[str, Any] = {
+            "status": "pending",
+            "label": "Pending execution",
+            "sha256": None,
+            "upstream_commit": None,
+            "cpp_submodule_commit": None,
+            "patch_set_sha256": None,
+            "revisions": [],
+        }
+    elif not any_observed_stage and not verified_revisions and not any_unverified_receipt:
+        evidence_kind = "legacy_unknown"
+        label_basis = "legacy_unrecorded"
+        top_impl_rev = IMPLEMENTATION_REVISION_UNKNOWN
+        build_receipt = {
+            "status": "unknown",
+            "label": IMPLEMENTATION_REVISION_UNKNOWN,
+            "sha256": None,
+            "upstream_commit": None,
+            "cpp_submodule_commit": None,
+            "patch_set_sha256": None,
+            "revisions": [],
+        }
+    else:
+        is_partial = (
+            any_partial_stage
+            or has_partial_accounting
+            or any_missing_evidence_stage
+            or status in _ACTIVE_JOB_STATUSES
+        )
+        evidence_kind = "partial_observation" if is_partial else "execution_observation"
+        label_basis = "partial_worker_receipt" if is_partial else "worker_receipt"
+        if len(verified_revisions) == 1 and not any_unverified_receipt:
+            top_impl_rev = verified_revisions[0]
+            receipt_status = "verified"
+        elif len(verified_revisions) > 1 and not any_unverified_receipt:
+            top_impl_rev = "mixed"
+            receipt_status = "verified"
+        elif any_unverified_receipt:
+            top_impl_rev = IMPLEMENTATION_REVISION_UNKNOWN
+            receipt_status = "unverified"
+        else:
+            top_impl_rev = IMPLEMENTATION_REVISION_UNKNOWN
+            receipt_status = "unknown"
+        build_receipt = {
+            "status": receipt_status,
+            "label": " / ".join(verified_revisions) if top_impl_rev == "mixed" else top_impl_rev,
+            "sha256": first_receipt_meta.get("sha256") if first_receipt_meta else None,
+            "upstream_commit": first_receipt_meta.get("upstream_commit") if first_receipt_meta else None,
+            "cpp_submodule_commit": first_receipt_meta.get("cpp_submodule_commit") if first_receipt_meta else None,
+            "patch_set_sha256": first_receipt_meta.get("patch_set_sha256") if first_receipt_meta else None,
+            "revisions": verified_revisions,
+        }
+
+    backends = _dedupe_preserve_order([s["backend"] for s in stage_entries if s.get("backend")])
+    concrete_backends = [b for b in backends if b != IMPLEMENTATION_REVISION_UNKNOWN]
+    has_mixed_backends = len(concrete_backends) > 1
+    variants = _dedupe_preserve_order([s["effective_variant"] for s in stage_entries if s.get("effective_variant")])
+
+    # Reuse links (never duplicate raw manifests, never expose a log viewer here).
+    links: List[Dict[str, str]] = []
+    if job_id:
+        encoded_id = quote(job_id, safe="")
+        links.append({"rel": "job", "label": "Job record", "href": f"/api/jobs/{encoded_id}"})
+        links.append({"rel": "stages", "label": "Stage progress", "href": f"/api/jobs/{encoded_id}/stages"})
+
+    return {
+        "schema": EXECUTION_READBACK_SCHEMA,
+        "evidence_kind": evidence_kind,
+        "is_preview": is_preview,
+        "label_basis": label_basis,
+        "has_mixed_backends": has_mixed_backends,
+        "backends": backends or [IMPLEMENTATION_REVISION_UNKNOWN],
+        "effective_variant": variants[0] if len(variants) == 1 else None,
+        "effective_variants": variants,
+        "model_version": top_model_versions[0] if top_model_versions else None,
+        "implementation_revision": top_impl_rev,
+        "build_receipt": build_receipt,
+        "stages": stage_entries,
+        "deviations": deduped_deviations,
+        "available_evidence": {
+            "has_stage_decisions": bool(planned_decisions),
+            "has_build_receipt": bool(verified_revisions),
+            "has_publication_receipt": isinstance(hydrated_pub, Mapping) and bool(hydrated_pub),
+            "has_sample_accounting": accounting_summary is not None,
+            "sample_accounting_summary": accounting_summary,
+            "links": links,
+        },
+        "live_install_consulted": False,
+    }
+
+
+def build_preview_execution_readback(
+    model_id: str,
+    params: Optional[Mapping[str, Any]] = None,
+    *,
+    mode: Optional[str] = None,
+    target_id: Optional[str] = None,
+    stage_decisions: Any = None,
+) -> Dict[str, Any]:
+    """Build an explicit R1.13 preview-intent readback without writing or consulting live installs."""
+    pseudo_job = {
+        "id": None,
+        "model_id": model_id,
+        "mode": mode,
+        "status": "preview",
+        "params": dict(params or {}),
+        "provenance": {},
+        "execution_target_id": target_id,
+    }
+    return build_execution_readback(
+        pseudo_job,
+        execution_stages=[],
+        preview=True,
+        stage_decisions=stage_decisions,
+    )
+
+
 def _public_job_params(job: Any) -> dict[str, Any]:
     from services.execution_ownership import strip_execution_metadata
     from services.resource_usage_evidence import strip_resource_execution_metadata
@@ -507,6 +1523,37 @@ async def read_job(
             )
         )
 
+    execution_stages = project_execution_stages(job)
+    design_provenances: List[Dict[str, Any]] = []
+    if (
+        (design_count or 0) > 0
+        and str(job.model_id or "").strip().lower() != "nanopore"
+        and not _provenance_has_build_receipt(job.provenance)
+    ):
+        prov_rows = (
+            await session.execute(
+                select(Design.provenance, Design.producer_model_id, Design.source_stage)
+                .where(Design.job_id == job.id)
+                .limit(16)
+            )
+        ).all()
+        design_provenances = [
+            {
+                "provenance": row[0],
+                "producer_model_id": row[1],
+                "source_stage": row[2],
+            }
+            for row in prov_rows
+            if isinstance(row[0], dict)
+        ]
+    execution_readback = build_execution_readback(
+        job,
+        execution_stages=execution_stages,
+        design_provenances=design_provenances,
+    )
+    base_provenance = dict(job.provenance) if isinstance(job.provenance, dict) else {}
+    public_provenance = {**base_provenance, "execution_readback": execution_readback}
+
     return JobResponse(
         id=job.id,
         name=job.name,
@@ -539,7 +1586,7 @@ async def read_job(
         selection_source_job_id=job.selection_source_job_id,
         selection_dataset_name=job.selection_dataset_name,
         selected_loop_scope=job.selected_loop_scope,
-        provenance=job.provenance,
+        provenance=public_provenance,
         saved_selection_sets=_serialized_saved_review_filter_sets(job),
         pinned_gpu=job.pinned_gpu,
         execution_target_id=job.execution_target_id,
@@ -548,7 +1595,7 @@ async def read_job(
         execution_bundle_sha256=job.execution_bundle_sha256,
         remote_attempt_id=job.remote_attempt_id,
         remote_state=job.remote_state,
-        execution_stages=project_execution_stages(job),
+        execution_stages=execution_stages,
         current_stage=job.current_stage,
         completed_stages=completed_stages,
         stage_outputs=stage_outputs,

@@ -432,23 +432,72 @@ export function useStructurePredictionController({
             setContinuationSource(continuationCandidateSource ? { ...continuationCandidateSource, model_number: chain.model_number } : undefined);
         } else setContinuationSource(undefined);
     };
-    const handleAdoptContinuationRecipe = (chosenId: string) => {
-        if (!continuationRecipe) return;
-        const chosen = continuationRecipe.complex_components.find((c) => c.id === chosenId);
-        const entry = continuationRecipe.entries.find((e) => e.id === chosen?.id);
-        if (!chosen || !entry) return;
-        const selectedIds = continuationRecipe.entries.filter((e) => e.model_number === entry.model_number).map((e) => e.id);
+    const handleAdoptContinuationRecipe = (chosenKey: string) => {
+        if (!continuationRecipe || !chosenKey) return;
         const all = continuationRecipe.complex_components;
-        const components = all.flatMap((c, i) => selectedIds.includes(c.id) ? [identifyProtenixComponent(structuredClone(c), `recipe:${i}`)] : []);
-        const selectedBonds = continuationRecipe.covalent_bonds.filter((bond) =>
-            selectedIds.includes(all[(bond.left_entity ?? bond.entity1 ?? 0) - 1]?.id)
-            && selectedIds.includes(all[(bond.right_entity ?? bond.entity2 ?? 0) - 1]?.id),
+        const entries = continuationRecipe.entries;
+        const aligned = entries.length === all.length && entries.every((e, idx) => e.id === all[idx]?.id);
+        const sep = chosenKey.indexOf(':');
+        const parsedModel = sep > 0 ? Number(chosenKey.slice(0, sep)) : NaN;
+        const hasModelPrefix = sep > 0 && Number.isInteger(parsedModel) && Boolean(chosenKey.slice(sep + 1));
+        const requestedId = hasModelPrefix ? chosenKey.slice(sep + 1) : chosenKey;
+
+        const entryIndex = hasModelPrefix
+            ? entries.findIndex((e) => e.model_number === parsedModel && e.id === requestedId)
+            : entries.findIndex((e) => e.id === requestedId);
+        if (entryIndex < 0) return;
+        const entry = entries[entryIndex];
+
+        const chosenIndex = aligned
+            ? entryIndex
+            : all.findIndex((c, idx) => {
+                if (c.id !== entry.id) return false;
+                const matchingChain = continuationChains?.find(
+                    (item) => item.model_number === entry.model_number && item.id === entry.id,
+                );
+                if (matchingChain?.component) {
+                    return c === matchingChain.component || (
+                        c.sequence === matchingChain.component.sequence && c.type === matchingChain.component.type
+                    );
+                }
+                return idx === entryIndex;
+            });
+        const fallbackIndex = chosenIndex >= 0 ? chosenIndex : all.findIndex((c) => c.id === entry.id);
+        if (fallbackIndex < 0) return;
+        const chosen = all[fallbackIndex];
+
+        const selectedIndices = new Set<number>();
+        if (aligned) {
+            entries.forEach((e, idx) => {
+                if (e.model_number === entry.model_number) selectedIndices.add(idx);
+            });
+        } else {
+            const selectedIds = new Set(
+                entries.filter((e) => e.model_number === entry.model_number).map((e) => e.id),
+            );
+            all.forEach((c, idx) => {
+                if (selectedIds.has(c.id)) selectedIndices.add(idx);
+            });
+            selectedIndices.add(fallbackIndex);
+        }
+
+        const components = all.flatMap((c, i) =>
+            selectedIndices.has(i) ? [identifyProtenixComponent(structuredClone(c), `recipe:${i}`)] : [],
         );
-        const bonds = remapProtenixEndpoints(all.map((c) => c.id), components.map((c) => c.id), selectedBonds).bonds;
+        const chosenEntityKey = `recipe:${fallbackIndex}`;
+        const primaryComponent = components.find((c) => protenixEntityKey(c) === chosenEntityKey);
+        if (!primaryComponent) return;
+        const selectedBonds = continuationRecipe.covalent_bonds.filter((bond) => {
+            const leftIdx = (bond.left_entity ?? bond.entity1 ?? 0) - 1;
+            const rightIdx = (bond.right_entity ?? bond.entity2 ?? 0) - 1;
+            return selectedIndices.has(leftIdx) && selectedIndices.has(rightIdx);
+        });
+        const allSlotKeys = all.map((_, i) => `recipe:${i}`);
+        const bonds = remapProtenixEndpoints(allSlotKeys, components.map(protenixEntityKey), selectedBonds).bonds;
         const keys = components.map(protenixEntityKey);
         setOriginalComponentIds(keys); setEndpointRoster(keys);
-        setPrimaryChemistry(components.find((c) => c.id === chosen.id)!);
-        setNativeLigands(components.filter((c) => c.id !== chosen.id).map((c) => ({ ...c, name: c.name ?? '' })));
+        setPrimaryChemistry(primaryComponent);
+        setNativeLigands(components.filter((c) => protenixEntityKey(c) !== chosenEntityKey).map((c) => ({ ...c, name: c.name ?? '' })));
         setSequence(chosen.sequence ?? ''); setPrimaryChainId(chosen.id);
         setProtenixBonds(bonds); setProtenixConstraint(undefined); setOpenddeDistanceConstraint(undefined); setOpenddeTfgConstraint(undefined);
         setSequenceAnnotationOrigins(Object.fromEntries(components.filter((c) => c.sequence).map((c) => [protenixEntityKey(c), c.sequence!])));

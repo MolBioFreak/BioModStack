@@ -9,6 +9,7 @@ import {
     resolveJobChainLabels,
 } from '../lib/api/proteinChainLabels';
 import { extractPredictionSeedSample, predictionDisplayLabel, predictionJobLabel } from '../lib/designFriendlyLabel';
+import { extractExecutionReadback } from '../features/results/components/ResultsHeaderBar';
 import { ResultsViewContext } from '../features/results/resultsViewContext';
 import { parseScientificNativeMetric } from '../lib/scientificViewerIdentity';
 import { resolveApiResourceUrl } from '../runtime/tailnetEnvironment';
@@ -33,11 +34,15 @@ const MODEL_LABELS: Record<string, string> = {
     boltz2: 'Boltz-2',
     boltz_cp_experimental: 'Boltz-2 via Fold-CP',
     esmfold2: 'Biohub ESMFold2',
+    bindcraft2: 'BindCraft2',
+    rfd4_proteina: 'RFD4-Proteina',
 };
 const PLDDT_KEYS = ['complex_plddt', 'plddt', 'plddt_mean', 'plddt_overall'];
 const PDE_KEYS = ['gpde', 'complex_pde'];
 const RANK_KEYS = ['ranking_score', 'pb_ranking_score_vdw_penalized', 'pb_ranking_score', 'confidence_score'];
-const PRIMARY_KEYS = new Set([...PLDDT_KEYS, 'ptm', 'iptm', ...PDE_KEYS, ...RANK_KEYS]);
+const IPSAE_KEYS = ['ipsae', 'ipsae_min', 'ipsae_binder_to_target', 'ipsae_target_to_binder'];
+const IPDAE_KEYS = ['i_pDAE', 'ipdae', 'i_pdae'];
+const PRIMARY_KEYS = new Set([...PLDDT_KEYS, 'ptm', 'iptm', ...PDE_KEYS, ...RANK_KEYS, ...IPSAE_KEYS, ...IPDAE_KEYS]);
 
 const CHAIN_PALETTE = [
     { hex: '#60a5fa', rgb: { r: 96, g: 165, b: 250 } },
@@ -51,8 +56,31 @@ const CHAIN_PALETTE = [
 type ColoringMode = 'plddt' | 'chain' | 'interface';
 type Entry = ScalarEvidence['entries'][number];
 
+export interface InterfaceMetricSummary {
+    key: 'ipsae' | 'ipdae';
+    label: string;
+    value: number;
+    display: string;
+    unit: string;
+    direction: string;
+    producer: string;
+    mapping: string;
+    subtitle: string;
+    title: string;
+}
+
+export interface ObservationMetadata {
+    roleLabel: string | null;
+    parentRef: string | null;
+    linked: boolean;
+}
+
 const asRecord = (value: unknown): Record<string, unknown> | null =>
     value != null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+const finiteNumber = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+const cleanString = (value: unknown): string | undefined =>
+    typeof value === 'string' && value.trim() ? value.trim() : undefined;
 const pick = (evidence: ScalarEvidence, keys: string[]) =>
     keys.map(key => evidence.entries.find(entry => entry.key === key)).find(Boolean);
 /** Numeric value in the displayed scale (pLDDT 0–100); never a fabricated zero. */
@@ -64,6 +92,235 @@ const producerRank = (design: Design) => {
     const rank = design.native_sample?.producer_rank ?? asRecord(design.provenance?.native_producer)?.producer_rank;
     return typeof rank === 'number' && Number.isFinite(rank) ? rank : undefined;
 };
+
+const designModelId = (design: Design | undefined, job: Job): string =>
+    String(
+        design?.provenance?.producer_model_id
+        ?? asRecord(design?.provenance?.native_producer)?.producer_method
+        ?? design?.provenance?.model_id
+        ?? job.model_id,
+    );
+
+const designModelLabel = (design: Design | undefined, job: Job): string => {
+    const external = design ? asRecord(design.provenance?.external_import) : null;
+    if (external?.provider === 'boltz_api') return 'Boltz API';
+    const mid = designModelId(design, job);
+    return MODEL_LABELS[mid] ?? mid ?? 'Structure prediction';
+};
+
+/** Extract ipSAE or ipDAE strictly from persisted alternative metrics; never fabricates zeros. */
+export function resolveInterfaceMetric(
+    design: Design,
+    scalars: ScalarEvidence,
+    kind: 'ipsae' | 'ipdae',
+    producerLabel: string,
+): InterfaceMetricSummary | null {
+    const conf = asRecord(design.confidence_metrics);
+    const sciMetrics = asRecord(asRecord(conf?.core_protein_scientific)?.metrics);
+    const prov = asRecord(design.provenance);
+    const rawDesign = design as unknown as Record<string, unknown>;
+
+    if (kind === 'ipsae') {
+        const entry = pick(scalars, ['ipsae']);
+        const value =
+            shown(entry)
+            ?? finiteNumber(design.ipsae)
+            ?? finiteNumber(conf?.ipsae)
+            ?? finiteNumber(conf?.i_pSAE)
+            ?? finiteNumber(sciMetrics?.ipsae)
+            ?? finiteNumber(prov?.ipsae);
+        if (value === undefined) return null;
+        const minVal = shown(pick(scalars, ['ipsae_min'])) ?? finiteNumber(design.ipsae_min) ?? finiteNumber(conf?.ipsae_min);
+        const b2t = finiteNumber(design.ipsae_binder_to_target) ?? finiteNumber(conf?.ipsae_binder_to_target);
+        const t2b = finiteNumber(design.ipsae_target_to_binder) ?? finiteNumber(conf?.ipsae_target_to_binder);
+        const pair = cleanString(design.ipsae_chain_pair) ?? cleanString(conf?.ipsae_chain_pair);
+        const mapping = pair ? `Chains ${pair}` : 'Inter-chain PAE';
+        const parts: string[] = [];
+        if (pair) parts.push(`pair ${pair}`);
+        if (minVal !== undefined) parts.push(`min ${minVal.toFixed(3)}`);
+        if (b2t !== undefined && t2b !== undefined) parts.push(`${b2t.toFixed(2)} / ${t2b.toFixed(2)}`);
+        const subtitle = parts.length > 0 ? parts.join(' · ') : 'Interface PAE score';
+        return {
+            key: 'ipsae',
+            label: 'ipSAE',
+            value,
+            display: value.toFixed(3),
+            unit: '0–1',
+            direction: 'Higher is better',
+            producer: producerLabel,
+            mapping,
+            subtitle,
+            title: `ipSAE (${producerLabel}; unit 0–1; higher is better; ${mapping}): ${value}`,
+        };
+    }
+
+    const entry = pick(scalars, IPDAE_KEYS);
+    const value =
+        shown(entry)
+        ?? finiteNumber(rawDesign.ipdae)
+        ?? finiteNumber(rawDesign.i_pDAE)
+        ?? finiteNumber(conf?.i_pDAE)
+        ?? finiteNumber(conf?.ipdae)
+        ?? finiteNumber(conf?.i_pdae)
+        ?? finiteNumber(sciMetrics?.i_pDAE)
+        ?? finiteNumber(sciMetrics?.ipdae)
+        ?? finiteNumber(prov?.i_pDAE)
+        ?? finiteNumber(prov?.ipdae);
+    if (value === undefined) return null;
+    const pair = cleanString(conf?.ipdae_chain_pair) ?? cleanString(design.ipsae_chain_pair);
+    const mapping = pair ? `Chains ${pair}` : 'Distance-masked interface TM';
+    return {
+        key: 'ipdae',
+        label: 'ipDAE',
+        value,
+        display: value.toFixed(3),
+        unit: '0–1',
+        direction: 'Higher is better',
+        producer: producerLabel,
+        mapping,
+        subtitle: pair ? `pair ${pair} · contact-masked TM` : 'Distance-masked interface TM',
+        title: `ipDAE (${producerLabel}; unit 0–1; higher is better; ${mapping}): ${value}`,
+    };
+}
+
+function parseChainTokens(raw: unknown): string[] {
+    if (typeof raw === 'string') {
+        return raw.split(',').map((token) => token.trim()).filter(Boolean);
+    }
+    if (Array.isArray(raw)) {
+        return raw.flatMap((item) => (typeof item === 'string' && item.trim() ? [item.trim()] : []));
+    }
+    return [];
+}
+
+function collectRoleMapFromObject(source: Record<string, unknown> | null, into: Record<string, string>, overwrite = false) {
+    if (!source) return;
+    const assign = (cid: string, role: string) => {
+        const cleanCid = cid.trim();
+        const cleanRole = role.trim();
+        if (!cleanCid || !cleanRole) return;
+        if (overwrite || !into[cleanCid]) into[cleanCid] = cleanRole;
+    };
+    const chainRoles = asRecord(source.chain_roles) ?? asRecord(source.role_map);
+    if (chainRoles) {
+        for (const [cid, role] of Object.entries(chainRoles)) {
+            if (typeof role === 'string' && role.trim()) assign(cid, role);
+        }
+    }
+    const roleFields: Array<[string, string]> = [
+        ['binder_chains', 'binder'],
+        ['binder_chain', 'binder'],
+        ['design_chains', 'binder'],
+        ['designed_chains', 'binder'],
+        ['target_chains', 'target'],
+        ['target_chain', 'target'],
+        ['antibody_chains', 'antibody'],
+        ['antigen_chains', 'target'],
+        ['ligand_chains', 'ligand'],
+    ];
+    for (const [field, role] of roleFields) {
+        parseChainTokens(source[field]).forEach((cid) => assign(cid, role));
+    }
+}
+
+/** Resolve explicit persisted chain roles for the active alternative without guessing from scores or filenames. */
+export function resolveDesignChainRoles(
+    design: Design,
+    job: Job,
+    nativeChainRaw?: unknown,
+): { designRoles: Record<string, string>; allRoles: Record<string, string> } {
+    const designRoles: Record<string, string> = {};
+    const rawChainPayload = asRecord(nativeChainRaw);
+    const payloadDesignId = cleanString(rawChainPayload?.design_id);
+    if (rawChainPayload && (!payloadDesignId || payloadDesignId === design.id)) {
+        const roleAssignment = asRecord(rawChainPayload.role_assignment);
+        if (roleAssignment) {
+            for (const [key, val] of Object.entries(roleAssignment)) {
+                if (typeof val === 'string' && val.trim()) {
+                    designRoles[key.trim()] = val.trim();
+                } else {
+                    parseChainTokens(val).forEach((cid) => {
+                        if (!designRoles[cid]) designRoles[cid] = key.trim();
+                    });
+                }
+            }
+        }
+    }
+    collectRoleMapFromObject(asRecord(design.review_role_map), designRoles);
+    collectRoleMapFromObject(asRecord(design.review_artifact_manifest?.roles), designRoles);
+    parseChainTokens(design.detected_antibody_chains).forEach((cid) => {
+        if (!designRoles[cid]) designRoles[cid] = 'antibody';
+    });
+    parseChainTokens(design.detected_target_chain).forEach((cid) => {
+        if (!designRoles[cid]) designRoles[cid] = 'target';
+    });
+    const prov = asRecord(design.provenance);
+    collectRoleMapFromObject(prov, designRoles);
+    collectRoleMapFromObject(asRecord(prov?.native_producer), designRoles);
+
+    const allRoles: Record<string, string> = { ...designRoles };
+    const params = asRecord(job.params);
+    collectRoleMapFromObject(params, allRoles);
+    const components = Array.isArray(params?.complex_components) ? params.complex_components : [];
+    for (const item of components) {
+        const comp = asRecord(item);
+        const role = cleanString(comp?.role);
+        if (!comp || !role) continue;
+        const ids = Array.isArray(comp.copy_ids) && comp.copy_ids.length > 0
+            ? parseChainTokens(comp.copy_ids)
+            : parseChainTokens(comp.id);
+        ids.forEach((cid) => {
+            if (!allRoles[cid]) allRoles[cid] = role;
+        });
+    }
+    return { designRoles, allRoles };
+}
+
+const OBSERVATION_ROLE_LABELS: Record<string, string> = {
+    original: 'Original',
+    generated: 'Original',
+    refold: 'Refold',
+    refolded: 'Refold',
+    validation: 'Validation',
+    validated: 'Validation',
+    sidechain_pack: 'Side-chain model',
+    sidechain: 'Side-chain model',
+    'side-chain': 'Side-chain model',
+    representative: 'Representative',
+};
+
+/** Resolve explicit observation role and persisted parent link; never infers parentage from score, filename, rank or sequence. */
+export function resolveObservationMetadata(design: Design, job: Job): ObservationMetadata {
+    const prov = asRecord(design.provenance);
+    const nativeProducer = asRecord(prov?.native_producer);
+    const rawRole =
+        cleanString(prov?.observation_role)
+        ?? cleanString(prov?.relation_role)
+        ?? cleanString(nativeProducer?.role)
+        ?? cleanString(design.result_set_label)
+        ?? cleanString(design.result_set)
+        ?? cleanString(design.source_stage);
+    const normalizedRole = rawRole ? (OBSERVATION_ROLE_LABELS[rawRole.toLowerCase()] ?? rawRole) : null;
+    const explicitParent =
+        cleanString(design.parent_design_id)
+        ?? cleanString(design.origin_design_id)
+        ?? cleanString(design.origin_job_id)
+        ?? cleanString(design.source_stage_job_id)
+        ?? cleanString(job.selection_source_job_id)
+        ?? cleanString(job.source_stage_job_id);
+    return {
+        roleLabel: normalizedRole,
+        parentRef: explicitParent ?? null,
+        linked: Boolean(explicitParent),
+    };
+}
+
+function formatChainWithRole(chainId: string, chainLabels: Record<string, string>, roles: Record<string, string>): string {
+    const base = formatChainDisplay(chainId, chainLabels);
+    const role = roles[chainId];
+    if (!role || base.toLowerCase().includes(role.toLowerCase())) return base;
+    return `${base} (${role})`;
+}
 
 /** Molecular composition from the saved request; absent components stay unknown. */
 function composition(job: Job) {
@@ -104,14 +361,17 @@ function jobChainIds(job: Job): string[] {
     return ids;
 }
 
-function Tile({ label, entry, value, subtitle, bar, muted = false, wide = false, extra }: {
-    label: string; entry?: Entry; value: string; subtitle?: string;
+function Tile({ label, entry, value, subtitle, meta, bar, muted = false, wide = false, extra, titleOverride, testId }: {
+    label: string; entry?: Entry; value: string; subtitle?: string; meta?: string;
     bar?: { fraction: number; color: string }; muted?: boolean; wide?: boolean; extra?: ReactNode;
+    titleOverride?: string; testId?: string;
 }) {
-    return <div className={`spw-tile${wide ? ' spw-tile-wide' : ''}`} data-muted={muted || undefined}>
-        <div className="spw-tile-label"><span>{label}</span><span className="spw-info" title={entry ? `${entry.label}: ${entry.title}` : 'Not reported by this prediction.'} aria-label={`${label} source`}>ⓘ</span></div>
+    const infoTitle = titleOverride ?? (entry ? `${entry.label}: ${entry.title}` : 'Not reported by this prediction.');
+    return <div className={`spw-tile${wide ? ' spw-tile-wide' : ''}`} data-muted={muted || undefined} data-testid={testId}>
+        <div className="spw-tile-label"><span>{label}</span><span className="spw-info" title={infoTitle} aria-label={`${label} source`}>ⓘ</span></div>
         <div className="spw-tile-value">{value}{extra}</div>
         {subtitle && <div className="spw-tile-sub">{subtitle}</div>}
+        {meta && <div className="spw-tile-meta">{meta}</div>}
         {bar && <div className="spw-bar" aria-hidden><span style={{ width: `${Math.max(0, Math.min(1, bar.fraction)) * 100}%`, background: bar.color }} /></div>}
     </div>;
 }
@@ -136,28 +396,30 @@ export function StructurePredictionWorkspace(props: StructurePredictionWorkspace
     const queryClient = useQueryClient();
     const resultsView = useContext(ResultsViewContext);
     const scalarsFor = usePredictionScalars(designs);
-    const modelId = String(designs[0]?.provenance?.producer_model_id ?? job.model_id);
     const molecule = composition(job);
     const seeds = job.params?.opendde_seeds ?? job.params?.protenix_seeds ?? job.params?.seed ?? job.params?.seeds;
-    const openddeCheckpoint = modelId === 'opendde'
-        ? (String(job.params?.opendde_checkpoint || 'opendde_v2') === 'opendde_v2_co' ? 'opendde_v2_co' : 'opendde_v2')
-        : null;
+    const readback = useMemo(() => extractExecutionReadback(job), [job]);
 
     const initialResolvedLabels = useMemo(() => resolveJobChainLabels(job), [job]);
-    const [chainLabels, setChainLabels] = useState<Record<string, string>>(initialResolvedLabels);
-    const [seedFilter, setSeedFilter] = useState<string>('all');
-
-    useEffect(() => {
-        setChainLabels(initialResolvedLabels);
-    }, [job.id, initialResolvedLabels]);
+    // Scope label overrides and seed filter strictly by job.id so switching parent jobs never leaks a stale frame.
+    const [savedLabelsOverride, setSavedLabelsOverride] = useState<{ jobId: string; labels: Record<string, string> } | null>(null);
+    const [seedFilterState, setSeedFilterState] = useState<{ jobId: string; seed: string }>({ jobId: job.id, seed: 'all' });
+    const chainLabels = savedLabelsOverride?.jobId === job.id ? savedLabelsOverride.labels : initialResolvedLabels;
+    const rawSeedFilter = seedFilterState.jobId === job.id ? seedFilterState.seed : 'all';
 
     const ranked = useMemo(() => {
-        const rows = designs.map((design, index) => ({
-            design,
-            index,
-            scalars: scalarsFor(design),
-            seed: extractPredictionSeedSample(design).seed,
-        }));
+        const rows = designs.map((design, index) => {
+            const scalars = scalarsFor(design);
+            const producer = designModelLabel(design, job);
+            return {
+                design,
+                index,
+                scalars,
+                seed: extractPredictionSeedSample(design).seed,
+                ipsae: resolveInterfaceMetric(design, scalars, 'ipsae', producer),
+                ipdae: resolveInterfaceMetric(design, scalars, 'ipdae', producer),
+            };
+        });
         const score = (row: typeof rows[number]) => shown(pick(row.scalars, RANK_KEYS));
         if (rows.length > 1 && rows.every(row => score(row) !== undefined)) {
             return { by: 'producer score' as const, rows: [...rows].sort((a, b) => score(b)! - score(a)! || a.index - b.index) };
@@ -166,7 +428,7 @@ export function StructurePredictionWorkspace(props: StructurePredictionWorkspace
             return { by: 'producer rank' as const, rows: [...rows].sort((a, b) => producerRank(a.design)! - producerRank(b.design)! || a.index - b.index) };
         }
         return { by: 'saved order' as const, rows };
-    }, [designs, scalarsFor]);
+    }, [designs, job, scalarsFor]);
 
     const distinctSeeds = useMemo(() => {
         const set = new Set<number>();
@@ -176,11 +438,13 @@ export function StructurePredictionWorkspace(props: StructurePredictionWorkspace
         return Array.from(set).sort((a, b) => a - b);
     }, [ranked.rows]);
 
-    useEffect(() => {
-        if (seedFilter !== 'all' && !distinctSeeds.some(s => String(s) === seedFilter)) {
-            setSeedFilter('all');
-        }
-    }, [distinctSeeds, seedFilter]);
+    const seedFilter = rawSeedFilter !== 'all' && !distinctSeeds.some(s => String(s) === rawSeedFilter)
+        ? 'all'
+        : rawSeedFilter;
+
+    const setSeedFilter = useCallback((seed: string) => {
+        setSeedFilterState({ jobId: job.id, seed });
+    }, [job.id]);
 
     const filteredRows = useMemo(() => (
         seedFilter === 'all'
@@ -192,9 +456,16 @@ export function StructurePredictionWorkspace(props: StructurePredictionWorkspace
         ranked.rows.find(row => row.design.id === selectedDesignId)
         ?? filteredRows[0]
         ?? ranked.rows[0];
-    const external = selected ? asRecord(selected.design.provenance?.external_import) : null;
-    const modelLabel = external?.provider === 'boltz_api' ? 'Boltz API' : MODEL_LABELS[modelId] ?? 'Structure prediction';
+    const activeModelId = designModelId(selected?.design, job);
+    const modelLabel = designModelLabel(selected?.design, job);
+    const openddeCheckpoint = activeModelId === 'opendde'
+        ? (String(job.params?.opendde_checkpoint || 'opendde_v2') === 'opendde_v2_co' ? 'opendde_v2_co' : 'opendde_v2')
+        : null;
     const statusClass = job.status === 'completed' ? 'spw-chip-ok' : job.status === 'failed' ? 'spw-chip-bad' : '';
+    const selectionKey = selected
+        ? `${job.id}:${selected.design.id}:${selected.design.scientific_structure_document?.documentId ?? ''}:${selected.design.scientific_structure_document?.contentSha256 ?? ''}:${selected.design.pdb_path ?? ''}`
+        : `${job.id}:empty`;
+    const downloadJobId = selected?.design.job_id || job.id;
 
     const handleCompareCohort = () => {
         if (props.onCompareCohort) {
@@ -211,7 +482,7 @@ export function StructurePredictionWorkspace(props: StructurePredictionWorkspace
     const renameMutation = useMutation({
         mutationFn: async (nextLabels: Record<string, string>) => (await patchJobChainLabels(job.id, nextLabels)).data,
         onSuccess: async (data) => {
-            setChainLabels(data.chain_labels);
+            setSavedLabelsOverride({ jobId: job.id, labels: data.chain_labels });
             await Promise.all([
                 queryClient.invalidateQueries({ queryKey: ['job', job.id] }),
                 queryClient.invalidateQueries({ queryKey: ['jobs'] }),
@@ -219,7 +490,12 @@ export function StructurePredictionWorkspace(props: StructurePredictionWorkspace
         },
     });
 
-    return <section aria-label="Structure prediction workspace" className="spw text-[var(--text-primary)]">
+    return <section
+        aria-label="Structure prediction workspace"
+        className="spw text-[var(--text-primary)]"
+        data-active-job-id={job.id}
+        data-active-design-id={selected?.design.id ?? ''}
+    >
         <header className="spw-header">
             <div className="min-w-0">
                 <h2 className="spw-title" title={job.name}>{predictionJobLabel(job)}</h2>
@@ -230,18 +506,23 @@ export function StructurePredictionWorkspace(props: StructurePredictionWorkspace
                     <span className="spw-chip">{totalDesigns} {totalDesigns === 1 ? 'sample' : 'samples'}</span>
                     {molecule && <span className="spw-chip">{molecule.chains} {molecule.chains === 1 ? 'chain' : 'chains'}{molecule.protein ? ` · ${molecule.residues} aa` : ''}</span>}
                     <span className={`spw-chip ${statusClass}`}>{job.status === 'completed' ? 'Completed' : job.status}</span>
+                    {readback && readback.evidence_kind !== 'legacy_unknown' && (
+                        <span className={`spw-chip ${readback.evidence_kind === 'partial_observation' ? 'spw-chip-warn' : ''}`}>
+                            {readback.is_preview ? 'Intent' : 'Backend'}: {readback.backends.join(' + ')}
+                        </span>
+                    )}
                 </div>
             </div>
             <div className="spw-actions">
-                {selected && <details className="spw-menu"><summary className="spw-button">Download ▾</summary>
+                {selected && <details key={`download-${selectionKey}`} className="spw-menu" data-download-design-id={selected.design.id}><summary className="spw-button">Download ▾</summary>
                     <div className="spw-menu-body">
-                        <a className="underline" href={resolveApiResourceUrl(buildDisplayCifUrl(job.id, selected.design.id))} download>
+                        <a className="underline" href={resolveApiResourceUrl(buildDisplayCifUrl(downloadJobId, selected.design.id))} download>
                             Download Display mmCIF · {predictionDisplayLabel(selected.design, selected.index)}
                         </a>
                         <a className="underline" href={downloadDesignPdb(selected.design.id)}>
                             Selected structure · {predictionDisplayLabel(selected.design, selected.index)}
                         </a>
-                        <NativeArtifactDownloads key={`menu-${selected.design.id}`} design={selected.design} />
+                        <NativeArtifactDownloads key={`menu-${selectionKey}`} design={selected.design} />
                     </div>
                 </details>}
                 <button type="button" data-testid="spw-compare-cohort" className="spw-button spw-primary" onClick={handleCompareCohort}>
@@ -253,8 +534,9 @@ export function StructurePredictionWorkspace(props: StructurePredictionWorkspace
         </header>
         {!selected ? <p role="status">No saved predictions loaded.</p> : (
             <SelectedOverview
-                key={selected.design.id}
+                key={selectionKey}
                 {...props}
+                selectionKey={selectionKey}
                 selected={selected}
                 ranked={ranked}
                 filteredRows={filteredRows}
@@ -262,6 +544,7 @@ export function StructurePredictionWorkspace(props: StructurePredictionWorkspace
                 seedFilter={seedFilter}
                 onSeedFilterChange={setSeedFilter}
                 molecule={molecule}
+                modelLabel={modelLabel}
                 chainLabels={chainLabels}
                 onSaveChainLabels={(draft) => renameMutation.mutateAsync(draft)}
                 savingChainLabels={renameMutation.isPending}
@@ -271,7 +554,14 @@ export function StructurePredictionWorkspace(props: StructurePredictionWorkspace
     </section>;
 }
 
-type RankedRow = { design: Design; index: number; scalars: ScalarEvidence; seed: number | null };
+type RankedRow = {
+    design: Design;
+    index: number;
+    scalars: ScalarEvidence;
+    seed: number | null;
+    ipsae: InterfaceMetricSummary | null;
+    ipdae: InterfaceMetricSummary | null;
+};
 
 interface ChainPairMatrixData {
     chains: Array<{ chainId: string; residues?: readonly AtomRef[] }>;
@@ -279,12 +569,19 @@ interface ChainPairMatrixData {
     topPair: { rowChain: string; colChain: string; value: number } | null;
 }
 
-function buildChainPairMatrix(
+function hasAnyFiniteCell(values: Array<Array<number | null>>): boolean {
+    return values.some((row) => row.some((val) => typeof val === 'number' && Number.isFinite(val)));
+}
+
+export function buildChainPairMatrix(
     design: Design,
     nativeChainRaw: unknown,
     orderedChainIds: string[],
 ): ChainPairMatrixData | null {
-    const parsedNative = parseScientificNativeMetric(nativeChainRaw, design.scientific_structure_document, 'chain_metrics', design.id);
+    const rawNativeRec = asRecord(nativeChainRaw);
+    const rawDesignId = cleanString(rawNativeRec?.design_id);
+    const safeNativeRaw = rawDesignId && rawDesignId !== design.id ? null : nativeChainRaw;
+    const parsedNative = parseScientificNativeMetric(safeNativeRaw, design.scientific_structure_document, 'chain_metrics', design.id);
     if (parsedNative.status === 'ok' && parsedNative.chains.length >= 2) {
         const chains = parsedNative.chains.map(entry => ({ chainId: entry.chainId, residues: entry.residues }));
         const values = parsedNative.chains.map(a =>
@@ -293,6 +590,7 @@ function buildChainPairMatrix(
                 return typeof v === 'number' && Number.isFinite(v) ? v : null;
             }),
         );
+        if (!hasAnyFiniteCell(values)) return null;
         let topPair: ChainPairMatrixData['topPair'] = null;
         for (let r = 0; r < chains.length; r += 1) {
             for (let c = 0; c < chains.length; c += 1) {
@@ -318,6 +616,7 @@ function buildChainPairMatrix(
                 ? row.map(v => (typeof v === 'number' && Number.isFinite(v) ? v : null))
                 : [],
         );
+        if (!hasAnyFiniteCell(values)) return null;
         let topPair: ChainPairMatrixData['topPair'] = null;
         for (let r = 0; r < chains.length; r += 1) {
             for (let c = 0; c < chains.length; c += 1) {
@@ -345,6 +644,7 @@ function buildChainPairMatrix(
                 return typeof v === 'number' && Number.isFinite(v) ? v : null;
             }),
         );
+        if (!hasAnyFiniteCell(values)) return null;
         let topPair: ChainPairMatrixData['topPair'] = null;
         for (let r = 0; r < chains.length; r += 1) {
             for (let c = 0; c < chains.length; c += 1) {
@@ -363,6 +663,7 @@ function buildChainPairMatrix(
 
 function SelectedOverview({
     job,
+    selectionKey,
     selected,
     ranked,
     filteredRows,
@@ -370,6 +671,7 @@ function SelectedOverview({
     seedFilter,
     onSeedFilterChange,
     molecule,
+    modelLabel,
     chainLabels,
     onSaveChainLabels,
     savingChainLabels,
@@ -381,6 +683,7 @@ function SelectedOverview({
     totalDesigns,
     designs,
 }: StructurePredictionWorkspaceProps & {
+    selectionKey: string;
     selected: RankedRow;
     ranked: { by: 'producer score' | 'producer rank' | 'saved order'; rows: RankedRow[] };
     filteredRows: RankedRow[];
@@ -388,6 +691,7 @@ function SelectedOverview({
     seedFilter: string;
     onSeedFilterChange: (seed: string) => void;
     molecule: ReturnType<typeof composition>;
+    modelLabel: string;
     chainLabels: Record<string, string>;
     onSaveChainLabels: (nextLabels: Record<string, string>) => Promise<unknown>;
     savingChainLabels: boolean;
@@ -408,22 +712,49 @@ function SelectedOverview({
 
     const document = design.scientific_structure_document;
     const documentId = document?.documentId ?? 'primary';
-    const native = parseScientificNativeMetric(residue.data, document, 'residue_plddt', design.id);
-    const layers = useMemo(() => nativePlddtLayers(native), [residue.data, design.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    const rawResidueDesignId = cleanString(asRecord(residue.data)?.design_id);
+    const safeResidueData = rawResidueDesignId && rawResidueDesignId !== design.id ? undefined : residue.data;
+    const native = useMemo(
+        () => parseScientificNativeMetric(safeResidueData, document, 'residue_plddt', design.id),
+        [safeResidueData, document, design.id],
+    );
+    const layers = useMemo(() => nativePlddtLayers(native), [native]);
     const bound = Boolean(document || design.core_protein_scientific_contract === 1);
 
+    const { designRoles, allRoles: chainRoles } = useMemo(
+        () => resolveDesignChainRoles(design, job, chain.data),
+        [design, job, chain.data],
+    );
+    const observation = useMemo(() => resolveObservationMetadata(design, job), [design, job]);
+
     const orderedChainIds = useMemo(() => {
-        const ids: string[] = [];
-        const push = (id: string) => {
+        const designOwned: string[] = [];
+        const pushOwned = (id: string) => {
             const clean = id.trim();
-            if (clean && clean !== 'unmapped' && !ids.includes(clean)) ids.push(clean);
+            if (clean && clean !== 'unmapped' && !designOwned.includes(clean)) designOwned.push(clean);
         };
-        Object.keys(chains).sort().forEach(push);
-        jobChainIds(job).forEach(push);
-        Object.keys(chainLabels).sort().forEach(push);
-        if (ids.length === 0 && molecule?.chains === 1) ids.push('A');
-        return ids;
-    }, [chains, job, chainLabels, molecule?.chains]);
+        Object.keys(chains).sort().forEach(pushOwned);
+        const rawPair = design.pair_chains_iptm;
+        if (rawPair && typeof rawPair === 'object' && !Array.isArray(rawPair)) {
+            const rawKeys = Object.keys(rawPair);
+            if (rawKeys.length > 0 && !rawKeys.every((k) => /^\d+$/.test(k))) {
+                rawKeys.forEach(pushOwned);
+            }
+        }
+        Object.keys(designRoles).sort().forEach(pushOwned);
+        if (designOwned.length > 0) {
+            return designOwned;
+        }
+        const fallbackIds: string[] = [];
+        const pushFallback = (id: string) => {
+            const clean = id.trim();
+            if (clean && clean !== 'unmapped' && !fallbackIds.includes(clean)) fallbackIds.push(clean);
+        };
+        jobChainIds(job).forEach(pushFallback);
+        Object.keys(chainLabels).sort().forEach(pushFallback);
+        if (fallbackIds.length === 0 && molecule?.chains === 1) fallbackIds.push('A');
+        return fallbackIds;
+    }, [chains, design.pair_chains_iptm, designRoles, job, chainLabels, molecule?.chains]);
 
     const chainColorMap = useMemo(() => {
         const map = new Map<string, typeof CHAIN_PALETTE[number]>();
@@ -458,7 +789,7 @@ function SelectedOverview({
         const mountEl = canvasContainerRef.current?.querySelector<HTMLElement>('[data-bms-molstar-mount="true"]');
         if (!mountEl) return;
         setInterfaceResidues(getMolstarDirectInterfaceResiduesForElement(mountEl, 4.5));
-    }, [viewerLoadedEpoch, design.id]);
+    }, [viewerLoadedEpoch, selectionKey]);
 
     const byChainLayer = useMemo<MetricLayer | null>(() => {
         const values: Array<{ identity: AtomRef; value: number; displayColor: { r: number; g: number; b: number } }> = [];
@@ -509,7 +840,7 @@ function SelectedOverview({
                 valueRange: [0, 4.5],
                 projectionPolicy: 'direct',
                 normalization: 'none',
-                palette: { colors: ['#f43f5e', '#fb923c'], missingColor: '#475569' },
+                palette: { colors: [colors.error, colors.warning], missingColor: colors.textMuted },
                 provenance: { source: 'Inter-chain heavy-atom contacts (<4.5 Å)' },
             },
             values: interfaceResidues.map((entry) => ({
@@ -525,7 +856,7 @@ function SelectedOverview({
                 displayColor: { r: 244, g: 63, b: 94 },
             })),
         } as MetricLayer;
-    }, [interfaceResidues, documentId]);
+    }, [interfaceResidues, documentId, colors.error, colors.warning, colors.textMuted]);
 
     const metricLayers = useMemo(() => {
         if (colorMode === 'chain') {
@@ -555,14 +886,19 @@ function SelectedOverview({
         Object.fromEntries(
             Object.entries(chains).map(([cid, metric]) => [
                 cid,
-                { ...metric, label: cid === 'unmapped' ? metric.label : formatChainDisplay(cid, chainLabels) },
+                {
+                    ...metric,
+                    label: cid === 'unmapped' ? metric.label : formatChainDisplay(cid, chainLabels),
+                    role: cid === 'unmapped' ? undefined : chainRoles[cid],
+                    color: cid === 'unmapped' ? undefined : chainColorMap.get(cid)?.hex,
+                },
             ]),
         )
-    ), [chains, chainLabels]);
+    ), [chains, chainLabels, chainRoles, chainColorMap]);
 
     const chainRangeSummaries = useMemo(() => (
         Object.entries(labeledChains)
-            .filter(([cid, metric]) => cid !== 'unmapped' && metric.type !== 'ligand')
+            .filter(([cid, metric]) => cid !== 'unmapped' && metric.type !== 'ligand' && metric.plddt.length > 0)
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([cid, metric], idx) => {
                 const nums = metric.residue_numbers ?? [];
@@ -571,6 +907,7 @@ function SelectedOverview({
                 return {
                     chainId: cid,
                     displayLabel: metric.label ?? formatChainDisplay(cid, chainLabels),
+                    role: chainRoles[cid],
                     color: chainColorMap.get(cid)?.hex ?? CHAIN_PALETTE[idx % CHAIN_PALETTE.length].hex,
                     first,
                     last,
@@ -579,7 +916,7 @@ function SelectedOverview({
                     identities: metric.identities,
                 };
             })
-    ), [labeledChains, chainLabels, chainColorMap]);
+    ), [labeledChains, chainLabels, chainRoles, chainColorMap]);
 
     const highlightChain = (cid: string) => {
         if (focusedChainId === cid) {
@@ -630,6 +967,10 @@ function SelectedOverview({
     const iptm = pick(scalars, ['iptm']);
     const pde = pick(scalars, PDE_KEYS);
     const rank = pick(scalars, RANK_KEYS);
+    const ipsae = selected.ipsae;
+    const ipdae = selected.ipdae;
+    const showIpsaeCol = ranked.rows.some((row) => row.ipsae !== null);
+    const showIpdaeCol = ranked.rows.some((row) => row.ipdae !== null);
     const monomer = (molecule?.chains === 1 || orderedChainIds.length === 1) && orderedChainIds.length <= 1;
     const rankPosition = ranked.by === 'producer score' ? ranked.rows.findIndex(row => row.design.id === design.id) + 1 : 0;
     const extras = scalars.entries.filter(entry => !PRIMARY_KEYS.has(entry.key));
@@ -640,11 +981,25 @@ function SelectedOverview({
                 ? [identity as AtomRef]
                 : []));
     const loadedNote = designs.length < totalDesigns ? ` · ${designs.length} of ${totalDesigns} loaded` : '';
+    const parentContextNote = ranked.rows.length > 1 ? ` · 1 parent (${ranked.rows.length} alternatives)` : '';
     const coloringLabel = colorMode === 'chain' ? 'coloured by Chain' : colorMode === 'interface' ? 'Interface <4.5 Å' : 'coloured by pLDDT';
+    const hasAnyScalar = Boolean(plddt || ptm || iptm || pde || rank || ipsae || ipdae || extras.length > 0);
+    const scalarOnlyMode = !pairMatrix && Object.keys(labeledChains).length === 0 && !residue.isPending && !chain.isPending && hasAnyScalar;
 
     return <>
+        {(observation.roleLabel || observation.linked) && (
+            <div className="spw-observation-bar" aria-label="Selected observation provenance" data-observation-design-id={design.id}>
+                <span><strong>{label}</strong></span>
+                {observation.roleLabel && <span className="spw-role-tag">{observation.roleLabel}</span>}
+                <span>Producer: {modelLabel}</span>
+                {observation.linked && observation.parentRef
+                    ? <span>Explicit parent: <code className="font-mono">{observation.parentRef}</code></span>
+                    : <span>Parent link: unlinked</span>}
+            </div>
+        )}
+
         {orderedChainIds.length > 0 && (
-            <div className="spw-chain-bar" aria-label="Chain legend">
+            <div className="spw-chain-bar" aria-label="Chain legend" data-chains-design-id={design.id}>
                 <div className="spw-chain-pills">
                     {orderedChainIds.map((cid, idx) => (
                         <button
@@ -653,7 +1008,7 @@ function SelectedOverview({
                             aria-pressed={focusedChainId === cid}
                             className="spw-chain-pill"
                             onClick={() => highlightChain(cid)}
-                            title={`Highlight ${formatChainDisplay(cid, chainLabels)}`}
+                            title={`Highlight ${formatChainWithRole(cid, chainLabels, chainRoles)}`}
                         >
                             <span
                                 className="spw-chain-swatch"
@@ -661,6 +1016,7 @@ function SelectedOverview({
                                 aria-hidden
                             />
                             <span>{formatChainDisplay(cid, chainLabels)}</span>
+                            {chainRoles[cid] && <span className="spw-role-tag">{chainRoles[cid]}</span>}
                         </button>
                     ))}
                 </div>
@@ -697,7 +1053,7 @@ function SelectedOverview({
                                 </label>
                             ))}
                         </div>
-                        {saveChainLabelsError && <p role="alert" className="spw-caption text-rose-300">{saveChainLabelsError}</p>}
+                        {saveChainLabelsError && <p role="alert" className="spw-caption text-[var(--error)]">{saveChainLabelsError}</p>}
                         <div className="spw-rename-actions">
                             <button type="submit" disabled={savingChainLabels} className="spw-button spw-button-sm spw-primary">
                                 {savingChainLabels ? 'Saving…' : 'Save chain names'}
@@ -715,7 +1071,7 @@ function SelectedOverview({
         <div className="spw-grid">
             <section className="spw-card spw-samples" aria-label="Prediction samples">
                 <div className="spw-card-head">
-                    <h3 className="spw-heading">Samples · {ranked.by === 'saved order' ? 'saved order' : `ranked by ${ranked.by}`}{loadedNote}</h3>
+                    <h3 className="spw-heading">Samples · {ranked.by === 'saved order' ? 'saved order' : `ranked by ${ranked.by}`}{parentContextNote}{loadedNote}</h3>
                 </div>
                 {distinctSeeds.length > 1 && (
                     <div className="spw-seed-bar" role="group" aria-label="Filter by seed">
@@ -741,7 +1097,15 @@ function SelectedOverview({
                     </div>
                 )}
                 <div className="spw-table-wrap"><table className="spw-table">
-                    <thead><tr><th>Sample</th><th>ipTM</th><th>pLDDT</th><th>pTM</th><th>{rank?.key === 'confidence_score' ? 'Conf' : 'Rank'}</th></tr></thead>
+                    <thead><tr>
+                        <th>Sample</th>
+                        <th>ipTM</th>
+                        {showIpsaeCol && <th>ipSAE</th>}
+                        {showIpdaeCol && <th>ipDAE</th>}
+                        <th>pLDDT</th>
+                        <th>pTM</th>
+                        <th>{rank?.key === 'confidence_score' ? 'Conf' : 'Rank'}</th>
+                    </tr></thead>
                     <tbody>{filteredRows.map((row, position) => {
                         const rowPlddt = shown(pick(row.scalars, PLDDT_KEYS));
                         const active = row.design.id === design.id;
@@ -750,19 +1114,23 @@ function SelectedOverview({
                                 <span className="spw-rank">{position + 1}</span>
                                 <span className="spw-dot" style={{ background: band(rowPlddt)?.color ?? 'var(--border-primary)' }} aria-hidden />
                                 <span className="spw-name">{predictionDisplayLabel(row.design, row.index)}</span></button></td>
-                            {[pick(row.scalars, ['iptm']), pick(row.scalars, PLDDT_KEYS), pick(row.scalars, ['ptm']), pick(row.scalars, RANK_KEYS)].map((entry, column) =>
-                                <td key={column} title={entry ? `${entry.label}: ${entry.title}` : row.scalars.reason ?? 'Not reported'}>{fmt(entry, column === 1 ? 1 : column === 3 ? 4 : 3)}</td>)}
+                            <td title={pick(row.scalars, ['iptm']) ? `${pick(row.scalars, ['iptm'])!.label}: ${pick(row.scalars, ['iptm'])!.title}` : row.scalars.reason ?? 'Not reported'}>{fmt(pick(row.scalars, ['iptm']), 3)}</td>
+                            {showIpsaeCol && <td title={row.ipsae?.title ?? 'Not reported'}>{row.ipsae ? row.ipsae.display : '—'}</td>}
+                            {showIpdaeCol && <td title={row.ipdae?.title ?? 'Not reported'}>{row.ipdae ? row.ipdae.display : '—'}</td>}
+                            <td title={pick(row.scalars, PLDDT_KEYS) ? `${pick(row.scalars, PLDDT_KEYS)!.label}: ${pick(row.scalars, PLDDT_KEYS)!.title}` : row.scalars.reason ?? 'Not reported'}>{fmt(pick(row.scalars, PLDDT_KEYS), 1)}</td>
+                            <td title={pick(row.scalars, ['ptm']) ? `${pick(row.scalars, ['ptm'])!.label}: ${pick(row.scalars, ['ptm'])!.title}` : row.scalars.reason ?? 'Not reported'}>{fmt(pick(row.scalars, ['ptm']), 3)}</td>
+                            <td title={pick(row.scalars, RANK_KEYS) ? `${pick(row.scalars, RANK_KEYS)!.label}: ${pick(row.scalars, RANK_KEYS)!.title}` : row.scalars.reason ?? 'Not reported'}>{fmt(pick(row.scalars, RANK_KEYS), 4)}</td>
                         </tr>;
                     })}</tbody>
                 </table></div>
                 {selected.scalars.reason && <p role="status" className="spw-caption">{selected.scalars.reason}</p>}
                 <div className="spw-samples-footer">
                     <label><input type="checkbox" checked={operationIds.includes(design.id)} onChange={event => onOperationToggle(design.id, event.target.checked)} /> Select {label} for operations</label>
-                    <NativeArtifactDownloads key={`footer-${design.id}`} design={design} />
+                    <NativeArtifactDownloads key={`footer-${selectionKey}`} design={design} />
                 </div>
             </section>
 
-            <section className="spw-card spw-viewer" aria-label="Selected prediction structure preview">
+            <section className="spw-card spw-viewer" aria-label="Selected prediction structure preview" data-viewer-design-id={design.id}>
                 <div className="spw-card-head">
                     <h3 className="spw-heading">{label} · {coloringLabel}</h3>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -776,6 +1144,7 @@ function SelectedOverview({
                 </div>
                 <div ref={canvasContainerRef} className="spw-canvas">
                     <StructureWorkbench
+                        key={selectionKey}
                         mode="compact"
                         structureUrl={`/api/designs/${design.id}/pdb`}
                         format={/\.(cif|mmcif)$/i.test(design.pdb_path || '') || document?.sourceKind === 'mmcif' ? 'cif' : 'pdb'}
@@ -810,15 +1179,15 @@ function SelectedOverview({
                         {orderedChainIds.map((cid, idx) => (
                             <span key={cid}>
                                 <i style={{ background: chainColorMap.get(cid)?.hex ?? CHAIN_PALETTE[idx % CHAIN_PALETTE.length].hex }} />
-                                {formatChainDisplay(cid, chainLabels)}
+                                {formatChainWithRole(cid, chainLabels, chainRoles)}
                             </span>
                         ))}
                     </div>
                 )}
                 {colorMode === 'interface' && (
                     <div className="spw-legend" aria-label="Interface contact legend">
-                        <span><i style={{ background: '#f43f5e' }} />Interface &lt;4.5 Å ({interfaceResidues.length} residues)</span>
-                        <span><i style={{ background: '#475569' }} />Non-interface</span>
+                        <span><i style={{ background: 'var(--error)' }} />Interface &lt;4.5 Å ({interfaceResidues.length} residues)</span>
+                        <span><i style={{ background: 'var(--text-muted)' }} />Non-interface</span>
                     </div>
                 )}
                 {colorMode === 'plddt' && bound && native.status !== 'ok' && (
@@ -836,39 +1205,72 @@ function SelectedOverview({
                 )}
             </section>
 
-            <section className="spw-card spw-confidence" aria-label="Selected prediction confidence">
+            <section className="spw-card spw-confidence" aria-label="Selected prediction confidence" data-confidence-design-id={design.id}>
                 <h3 className="spw-heading">{label} confidence</h3>
                 <div className="spw-tiles">
                     <Tile label={plddt?.key === 'complex_plddt' ? 'Complex pLDDT' : 'Mean pLDDT'} entry={plddt} value={fmt(plddt, 1)}
                         subtitle={shown(plddt) === undefined ? 'Not reported' : `${bandText(shown(plddt))} (0–100)`}
+                        meta={plddt ? `${modelLabel} · 0–100 · Higher is better` : undefined}
                         bar={shown(plddt) === undefined ? undefined : { fraction: shown(plddt)! / 100, color: band(shown(plddt))!.color }} />
                     <Tile label="pTM" entry={ptm} value={fmt(ptm, 3)} subtitle={ptm ? 'Global fold' : 'Not reported'}
+                        meta={ptm ? `${modelLabel} · 0–1 · Higher is better` : undefined}
                         bar={shown(ptm) === undefined ? undefined : { fraction: shown(ptm)!, color: 'var(--accent-primary)' }} />
                     <Tile label="ipTM" entry={iptm} value={fmt(iptm, 3)} muted={!iptm || (monomer && shown(iptm) === 0)}
-                        subtitle={!iptm ? 'Not reported' : monomer ? '1 chain, no interface' : 'Interface placement'} />
-                    <Tile label={pde?.key === 'complex_pde' ? 'Complex PDE' : 'gPDE'} entry={pde} value={pde ? `${fmt(pde, 2)} Å` : '—'} subtitle={pde ? 'Lower is better' : 'Not reported'} />
+                        subtitle={!iptm ? 'Not reported' : monomer ? '1 chain, no interface' : 'Interface placement'}
+                        meta={iptm ? `${modelLabel} · 0–1 · Higher is better` : undefined} />
+                    <Tile label={pde?.key === 'complex_pde' ? 'Complex PDE' : 'gPDE'} entry={pde} value={pde ? `${fmt(pde, 2)} Å` : '—'}
+                        subtitle={pde ? 'Lower is better' : 'Not reported'}
+                        meta={pde ? `${modelLabel} · Å · Lower is better` : undefined} />
+                    {ipsae && (
+                        <Tile
+                            testId="spw-tile-ipsae"
+                            label={ipsae.label}
+                            value={ipsae.display}
+                            subtitle={ipsae.subtitle}
+                            meta={`${ipsae.producer} · ${ipsae.unit} · ${ipsae.direction} · ${ipsae.mapping}`}
+                            titleOverride={ipsae.title}
+                            bar={{ fraction: ipsae.value, color: 'var(--accent-secondary)' }}
+                        />
+                    )}
+                    {ipdae && (
+                        <Tile
+                            testId="spw-tile-ipdae"
+                            label={ipdae.label}
+                            value={ipdae.display}
+                            subtitle={ipdae.subtitle}
+                            meta={`${ipdae.producer} · ${ipdae.unit} · ${ipdae.direction} · ${ipdae.mapping}`}
+                            titleOverride={ipdae.title}
+                            bar={{ fraction: ipdae.value, color: 'var(--success)' }}
+                        />
+                    )}
                     {rank && <Tile wide label={rank.key === 'confidence_score' ? 'Producer confidence score' : 'Producer rank score'} entry={rank} value={fmt(rank, 4)}
+                        meta={`${modelLabel} · Higher is better`}
                         extra={<span className="spw-tile-inline">{rankPosition ? `rank ${rankPosition} of ${ranked.rows.length}` : ''}{producerRank(design) !== undefined ? ` · native sample index ${producerRank(design)}` : ''}</span>} />}
                 </div>
                 {extras.length > 0 && (
                     <details className="spw-disclosure">
                         <summary>Additional scores ({extras.length})</summary>
                         <div className="spw-disclosure-body spw-tiles">
-                            {extras.map(entry => <Tile key={entry.key} label={entry.label} entry={entry} value={entry.display} />)}
+                            {extras.map(entry => <Tile key={entry.key} label={entry.label} entry={entry} value={entry.display} meta={entry.unit ? `${modelLabel} · ${entry.unit}` : modelLabel} />)}  
                         </div>
                     </details>
+                )}
+                {scalarOnlyMode && (
+                    <p role="status" data-testid="spw-scalar-only-note" className="spw-caption">
+                        Scalar summary only — no chain-pair matrix or per-residue profile was retained for {label}.
+                    </p>
                 )}
                 <p className="spw-caption">pLDDT is not a probability of correctness; ipTM scores interface placement, not binding.</p>
             </section>
         </div>
 
         {pairMatrix && (
-            <details className="spw-disclosure" aria-label="Chain-pair ipTM matrix">
+            <details key={`matrix-${selectionKey}`} className="spw-disclosure" aria-label="Chain-pair ipTM matrix" data-matrix-design-id={design.id}>
                 <summary>
-                    Chain-pair ipTM matrix
+                    Chain-pair ipTM matrix · {label}
                     {pairMatrix.topPair && (
                         <span>
-                            {' '}· top pair {formatChainDisplay(pairMatrix.topPair.rowChain, chainLabels)} × {formatChainDisplay(pairMatrix.topPair.colChain, chainLabels)}: {pairMatrix.topPair.value.toFixed(3)}
+                            {' '}· top pair {formatChainWithRole(pairMatrix.topPair.rowChain, chainLabels, chainRoles)} × {formatChainWithRole(pairMatrix.topPair.colChain, chainLabels, chainRoles)}: {pairMatrix.topPair.value.toFixed(3)}
                         </span>
                     )}
                 </summary>
@@ -880,14 +1282,14 @@ function SelectedOverview({
                                 <tr>
                                     <th>Row \ Col</th>
                                     {pairMatrix.chains.map(col => (
-                                        <th key={col.chainId}>{formatChainDisplay(col.chainId, chainLabels)}</th>
+                                        <th key={col.chainId}>{formatChainWithRole(col.chainId, chainLabels, chainRoles)}</th>
                                     ))}
                                 </tr>
                             </thead>
                             <tbody>
                                 {pairMatrix.chains.map((row, rowIdx) => (
                                     <tr key={row.chainId}>
-                                        <th>{formatChainDisplay(row.chainId, chainLabels)}</th>
+                                        <th>{formatChainWithRole(row.chainId, chainLabels, chainRoles)}</th>
                                         {pairMatrix.chains.map((col, colIdx) => {
                                             const value = pairMatrix.values[rowIdx]?.[colIdx] ?? null;
                                             const isDiag = rowIdx === colIdx;
@@ -918,7 +1320,7 @@ function SelectedOverview({
             </details>
         )}
 
-        <section className="spw-card" aria-label="Per-residue pLDDT">
+        <section className="spw-card" aria-label="Per-residue pLDDT" data-profile-design-id={design.id}>
             <div className="spw-card-head">
                 <h3 className="spw-heading">Per-residue pLDDT · {label}</h3>
                 {chainRangeSummaries.length > 0 && (
@@ -932,6 +1334,7 @@ function SelectedOverview({
                             >
                                 <span className="spw-chain-swatch" style={{ background: range.color }} aria-hidden />
                                 <span>{range.displayLabel}</span>
+                                {range.role && <span className="spw-role-tag">{range.role}</span>}
                                 <span>({range.first}–{range.last}{range.avgPlddt != null ? ` · ${range.avgPlddt.toFixed(1)}` : ''})</span>
                             </button>
                         ))}
@@ -939,7 +1342,7 @@ function SelectedOverview({
                 )}
             </div>
             {Object.keys(labeledChains).length
-                ? <ConfidenceProfile chainMetrics={labeledChains} height={220} onInspect={ref => setInspection([ref])} />
+                ? <ConfidenceProfile key={selectionKey} selectionKey={selectionKey} chainMetrics={labeledChains} height={220} onInspect={ref => setInspection([ref])} />
                 : <p role="status" className="spw-caption">{residue.isPending || chain.isPending ? 'Loading confidence…' : profile.reason ?? 'Per-residue confidence was not retained.'}</p>}
             {Object.keys(labeledChains).length > 0 && <p className="spw-caption">{profile.description.replace(/\.$/, '')}. Click a residue to highlight it in the viewer; drag to zoom.</p>}
             {inspection.length > 0 && (
