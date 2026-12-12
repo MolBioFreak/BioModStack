@@ -837,3 +837,186 @@ def test_scalar_records_from_publication_for_colabfold_cuda_protenix_and_opendde
         if model == "opendde":
             assert recs["disorder"]["state"] == "ok" and recs["disorder"]["value"] == 0.15
             assert recs["pb_ranking_score"]["state"] == "unavailable" and recs["pb_ranking_score"]["reason_code"] == "not_reported"
+
+# ---------------------------------------------------------------------------
+# R1.11 / C1.11: Exact AF3 file-role matching across Protenix & OpenDDE
+# ---------------------------------------------------------------------------
+
+
+def test_r1_11_summary_never_matches_full_detail_and_exact_role_resolution(tmp_path):
+    assert cf_common.is_cf_af3_summary_filename("pep_sample0_summary_confidences.json") is True
+    assert cf_common.is_cf_af3_full_detail_filename("pep_sample0_summary_confidences.json") is False
+    assert cf_common.is_cf_af3_full_detail_filename("pep_sample0_confidences.json") is True
+    assert cf_common.is_cf_af3_summary_filename("pep_sample0_confidences.json") is False
+    assert cf_common.is_cf_af3_full_detail_filename("pep_summary_confidences.json") is False
+
+    # Exact role names by CIF stem+suffix (including a stem literally ending with _summary)
+    roles_cf = cf_common.resolve_exact_af3_role_names("pep_sample0.cif", dialect=cf_common.DIALECT_AF3)
+    assert roles_cf == {
+        "coordinates": "pep_sample0.cif",
+        "summary": "pep_sample0_summary_confidences.json",
+        "full_detail": "pep_sample0_confidences.json",
+    }
+    roles_sum_stem = cf_common.resolve_exact_af3_role_names("pep_summary.cif", dialect=cf_common.DIALECT_AF3)
+    assert roles_sum_stem == {
+        "coordinates": "pep_summary.cif",
+        "summary": "pep_summary_summary_confidences.json",
+        "full_detail": "pep_summary_confidences.json",
+    }
+    roles_pt = cf_common.resolve_exact_af3_role_names("pep_sample_0.cif", dialect=cf_common.DIALECT_PYTORCH_AF3)
+    assert roles_pt == {
+        "coordinates": "pep_sample_0.cif",
+        "summary": "pep_summary_confidence_sample_0.json",
+        "full_detail": "pep_full_data_sample_0.json",
+    }
+
+    # Inspect predictions across summary_only, full_only, neither, both, and missing_cif
+    cif_bytes = _build_cf_af3_cif(name="pep")
+    full_bytes, summ_bytes = _build_cf_af3_jsons()
+
+    for mode, want_sum, want_full, want_rc in [
+        ("summary_only", 1, 0, 0),
+        ("full_only", 0, 1, 0),
+        ("neither", 0, 0, 0),
+        ("both", 1, 1, 0),
+        ("missing_cif", 0, 0, 86),
+    ]:
+        preds = tmp_path / mode / "pep/seed_42/predictions"
+        preds.mkdir(parents=True)
+        if mode != "missing_cif":
+            (preds / "pep_sample0.cif").write_bytes(cif_bytes)
+        if mode in ("summary_only", "both", "missing_cif"):
+            (preds / "pep_sample0_summary_confidences.json").write_bytes(summ_bytes)
+        if mode in ("full_only", "both"):
+            (preds / "pep_sample0_confidences.json").write_bytes(full_bytes)
+
+        inv = cf_common.inspect_af3_predictions_roles(tmp_path / mode, dialect=cf_common.DIALECT_AF3)
+        assert inv["counts"]["summary"] == want_sum, mode
+        assert inv["counts"]["full_detail"] == want_full, mode
+        assert not any(p.endswith("_summary_confidences.json") for p in inv["full_detail_paths"]), mode
+
+        rc = cf_common._cli_main([
+            "--inspect-roles", str(tmp_path / mode),
+            "--dialect", cf_common.DIALECT_AF3,
+            "--require-coordinates",
+            "--label", "TEST-AF3",
+        ])
+        assert rc == want_rc, f"{mode}: expected exit {want_rc}, got {rc}"
+
+
+def test_r1_11_protenix_and_opendde_single_and_batch_branches_use_exact_roles():
+    for mod_rel in ("modules/protenix.nf", "modules/opendde.nf"):
+        text = (REPO_ROOT / mod_rel).read_text(encoding="utf-8")
+        # Must NEVER treat *_confidences.json glob as full-detail (matches *_summary_confidences.json!)
+        assert "-name '*_confidences.json'" not in text, mod_rel
+        assert "rglob(\"*_confidences.json\")" not in text, mod_rel
+        # Missing optional full-detail matrix must NOT be an exit 85 failed model run
+        assert "exit 85" not in text, mod_rel
+        # Single/complex branches use CLI --inspect-roles; batch branches use inspect_af3_predictions_roles
+        assert text.count("--inspect-roles predictions/") == 2, mod_rel
+        assert text.count("inspect_af3_predictions_roles(") == 2, mod_rel
+
+
+def test_r1_11_repeated_sample_across_seeds_and_seed_conflict_rejection(tmp_path):
+    cif42 = _build_cf_af3_cif(name="pep", b_factor=82.0)
+    cif43 = _build_cf_af3_cif(name="pep", b_factor=91.0)
+    full42, summ42 = _build_cf_af3_jsons(atom_plddt=82.0)
+    full43, summ43 = _build_cf_af3_jsons(atom_plddt=91.0)
+
+    preds = tmp_path / "preds"
+    for seed, cif_b, full_b, summ_b in [(42, cif42, full42, summ42), (43, cif43, full43, summ43)]:
+        pdir = preds / "pep" / f"seed_{seed}" / "predictions"
+        pdir.mkdir(parents=True)
+        (pdir / "pep_sample0.cif").write_bytes(cif_b)
+        (pdir / "pep_sample0_summary_confidences.json").write_bytes(summ_b)
+        if seed == 42:
+            # seed 42 has both roles; seed 43 is summary-only — roles must stay independent per seed!
+            (pdir / "pep_sample0_confidences.json").write_bytes(full_b)
+
+    manifest = manifest_writer.build_manifest(
+        predictions_root=preds,
+        producer_method="protenix",
+        producer_sample="pep",
+        formats=["mmcif"],
+        producer_dialect=cf_common.DIALECT_AF3,
+    )
+    raw = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    pub_dir = tmp_path / "pub"
+    struct_pub = tmp_path / "struct_pub"
+    manifest_writer.write_publication(
+        manifest_bytes=raw,
+        native_candidates=manifest["candidates"],
+        manifest=manifest,
+        predictions_root=preds,
+        publication_dir=pub_dir,
+        published_structure_root="pdb_files/predictions",
+        structure_publication_dir=struct_pub,
+        producer_dialect=cf_common.DIALECT_AF3,
+        job_id="job-multiseed",
+        attempt_id="attempt-1",
+    )
+    pub_doc = json.loads(next(pub_dir.glob("*/publication.json")).read_text(encoding="utf-8"))
+    assert pub_doc["job_id"] == "job-multiseed"
+    assert pub_doc["attempt_id"] == "attempt-1"
+    by_seed = {b["role_identity"]["seed"]: b for b in pub_doc["bindings"]}
+    assert set(by_seed) == {42, 43}
+    assert by_seed[42]["role_identity"]["sample"] == 0
+    assert by_seed[43]["role_identity"]["sample"] == 0
+    assert set(by_seed[42]["confidence"]) == {"metrics", "pae"}
+    assert set(by_seed[43]["confidence"]) == {"metrics"}
+    assert by_seed[43]["role_identity"]["available_roles"] == ["coordinates", "summary"]
+    assert by_seed[43]["role_identity"]["missing_roles"] == ["full_detail"]
+
+    # Contradictory directory seed vs filename seed MUST be rejected fail-closed
+    with pytest.raises(ValueError, match="conflicting seed"):
+        cf_common.extract_seed_and_sample("pep/seed_42/predictions/pep_seed43_sample0.cif", dialect=cf_common.DIALECT_AF3)
+
+
+def test_r1_11_publication_independent_roles_and_zero_byte_companion(tmp_path):
+    cif_bytes = _build_cf_af3_cif(name="pep")
+    full_bytes, summ_bytes = _build_cf_af3_jsons()
+
+    for mode in ("summary_only", "full_only", "neither", "both", "truncated_full"):
+        preds = tmp_path / mode / "preds"
+        pdir = preds / "pep/seed_7/predictions"
+        pdir.mkdir(parents=True)
+        (pdir / "pep_sample0.cif").write_bytes(cif_bytes)
+        if mode in ("summary_only", "both", "truncated_full"):
+            (pdir / "pep_sample0_summary_confidences.json").write_bytes(summ_bytes)
+        if mode in ("full_only", "both"):
+            (pdir / "pep_sample0_confidences.json").write_bytes(full_bytes)
+        if mode == "truncated_full":
+            (pdir / "pep_sample0_confidences.json").write_bytes(b"")
+
+        manifest = manifest_writer.build_manifest(
+            predictions_root=preds,
+            producer_method="protenix",
+            producer_sample="pep",
+            formats=["mmcif"],
+            producer_dialect=cf_common.DIALECT_AF3,
+        )
+        raw = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        pub_dir = tmp_path / mode / "pub"
+        manifest_writer.write_publication(
+            manifest_bytes=raw,
+            native_candidates=manifest["candidates"],
+            manifest=manifest,
+            predictions_root=preds,
+            publication_dir=pub_dir,
+            published_structure_root="pdb_files/predictions",
+            structure_publication_dir=tmp_path / mode / "struct_pub",
+            producer_dialect=cf_common.DIALECT_AF3,
+        )
+        binding = json.loads(next(pub_dir.glob("*/publication.json")).read_text())["bindings"][0]
+        if mode == "summary_only":
+            assert set(binding["confidence"]) == {"metrics"}
+        elif mode == "full_only":
+            assert set(binding["confidence"]) == {"pae"}
+        elif mode == "neither":
+            assert binding["confidence"] == {}
+        elif mode == "both":
+            assert set(binding["confidence"]) == {"metrics", "pae"}
+        elif mode == "truncated_full":
+            assert set(binding["confidence"]) == {"metrics", "pae"}
+            assert binding["confidence"]["pae"]["size_bytes"] == 0
+            assert binding["confidence"]["metrics"]["size_bytes"] == len(summ_bytes)

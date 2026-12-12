@@ -246,44 +246,48 @@ def sequence_manifest(manifest: dict[str, Any], metadata: dict[str, Any]) -> dic
     }
 
 
+def _load_af3_role_helpers():
+    import sys
+    lib_dir = str(Path(__file__).resolve().parent / "lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import cf_af3_common
+    return cf_af3_common
+
+
+def _regular_companion_bytes(path: Path, *, root: Path) -> bytes:
+    """Read an optional confidence companion without following symlinks, preserving 0-byte producer failures."""
+    import os
+    import stat
+    resolved_root = root.resolve(strict=True)
+    rel = path.relative_to(resolved_root)
+    fd = os.open(resolved_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for component in rel.parts[:-1]:
+            next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        file_fd = os.open(rel.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(file_fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("optional confidence companion is not a regular file")
+            return stream.read()
+    finally:
+        os.close(fd)
+
+
 def protenix_confidence_names(structure_name: str, *, dialect: str | None = None) -> dict[str, str]:
     """Map a declared Protenix full CIF filename to its exact companion JSON names.
 
-    Supports both PyTorch DataDumper (`<stem>_sample_<rank>.cif` ->
-    `<stem>_summary_confidence_sample_<rank>.json`, `<stem>_full_data_sample_<rank>.json`)
-    and untouched colabfold-cuda AF3 dialect (`<stem>_sample<k>.cif`,
-    `<stem>_seed<s>_sample<k>.cif`, `<stem>.cif` ->
-    `<stem>_summary_confidences.json`, `<stem>_confidences.json`).
+    Resolves coordinates, summary (metrics), and full_detail (pae) strictly by exact
+    sample stem and suffix so *_summary_confidences.json NEVER matches *_confidences.json.
     """
-    if dialect == COLABFOLD_CUDA_AF3_DIALECT:
-        if not re.fullmatch(r"([^/\\]+)\.cif", structure_name):
-            raise ValueError("not a native colabfold-cuda AF3 full structure name")
-        stem = structure_name[:-4]
-        return {
-            "metrics": f"{stem}_summary_confidences.json",
-            "pae": f"{stem}_confidences.json",
-        }
-    match = re.fullmatch(r"(.+)_sample_(\d+)\.cif", structure_name)
-    if match is not None:
-        sample, rank = match.groups()
-        return {
-            "metrics": f"{sample}_summary_confidence_sample_{rank}.json",
-            "pae": f"{sample}_full_data_sample_{rank}.json",
-        }
-    cf_match = re.fullmatch(r"(.+?)(?:_seed\d+)?_sample(\d+)\.cif", structure_name)
-    if cf_match is not None:
-        stem = structure_name[:-4]
-        return {
-            "metrics": f"{stem}_summary_confidences.json",
-            "pae": f"{stem}_confidences.json",
-        }
-    if dialect is None and re.fullmatch(r"([^/\\]+)\.cif", structure_name):
-        stem = structure_name[:-4]
-        return {
-            "metrics": f"{stem}_summary_confidences.json",
-            "pae": f"{stem}_confidences.json",
-        }
-    raise ValueError("not a native Protenix full structure name")
+    af3 = _load_af3_role_helpers()
+    roles = af3.resolve_exact_af3_role_names(structure_name, dialect=dialect)
+    return {
+        "metrics": roles[af3.AF3_ROLE_SUMMARY],
+        "pae": roles[af3.AF3_ROLE_FULL_DETAIL],
+    }
 
 
 def write_publication(*, manifest_bytes: bytes, native_candidates: list[dict[str, Any]],
@@ -293,7 +297,9 @@ def write_publication(*, manifest_bytes: bytes, native_candidates: list[dict[str
                       producer_dialect: str | None = None,
                       producer_runtime_commit: str | None = None,
                       runtime_backend: str | None = None,
-                      fp8_enabled: bool | None = None) -> None:
+                      fp8_enabled: bool | None = None,
+                      job_id: str | None = None,
+                      attempt_id: str | None = None) -> None:
     """Preserve invocation and native seed/sample paths in publication custody.
 
     The unchanged manifest digest scopes separate predictor tasks; native paths
@@ -353,23 +359,54 @@ def write_publication(*, manifest_bytes: bytes, native_candidates: list[dict[str
             )
         )
         if is_native_protenix_cif:
-            from write_sequence_producer_manifest import _regular_file_bytes
+            af3 = _load_af3_role_helpers()
+            parsed_id = af3.extract_seed_and_sample(relative.as_posix(), dialect=cand_dialect)
+            role_names = protenix_confidence_names(source.name, dialect=cand_dialect)
+            if role_names["metrics"] == role_names["pae"]:
+                raise ValueError("ambiguous native confidence companion roles")
             confidence = {}
-            for kind, name in protenix_confidence_names(source.name, dialect=cand_dialect).items():
+            for kind, name in role_names.items():
                 companion = source.with_name(name)
                 if companion.exists() or companion.is_symlink():
-                    raw = _regular_file_bytes(companion, root=root)
+                    raw = _regular_companion_bytes(companion, root=root)
                     companion_relative = relative.with_name(name)
                     staged_sources[companion_relative] = companion
                     confidence[kind] = dict(published_relative_path=(target_root / companion_relative).as_posix(),
                                             sha256=hashlib.sha256(raw).hexdigest(), size_bytes=len(raw))
             bindings[-1]["confidence"] = confidence
-    # Preserve the same optional confidence inventory in finalized-PDB mode,
-    # where the CIF companions are retained but not native-CIF bindings.
-    for pattern in ("*confidence*.json", "*full_data*.json", "*_ranking_scores.csv"):
-        for companion in root.rglob(pattern):
-            if companion.is_file() and not companion.is_symlink():
-                staged_sources[_relative_path(companion.relative_to(root).as_posix())] = companion
+            bindings[-1]["role_identity"] = {
+                "stem": parsed_id["stem"],
+                "task_stem": parsed_id["task_stem"],
+                "seed": parsed_id["seed"],
+                "sample": parsed_id["sample"],
+                "coordinates": source.name,
+                "summary": role_names["metrics"],
+                "full_detail": role_names["pae"],
+                "available_roles": [
+                    "coordinates",
+                    *(["summary"] if "metrics" in confidence else []),
+                    *(["full_detail"] if "pae" in confidence else []),
+                ],
+                "missing_roles": [
+                    *(["summary"] if "metrics" not in confidence else []),
+                    *(["full_detail"] if "pae" not in confidence else []),
+                ],
+            }
+    # Preserve exact optional companion role files in finalized-PDB mode,
+    # where CIF companions are retained independently without cross-role matching.
+    for companion in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()):
+        if not companion.is_file() or companion.is_symlink():
+            continue
+        cname = companion.name
+        if (
+            cname.endswith("_summary_confidences.json")
+            or cname.endswith("_confidences.json")
+            or "_summary_confidence_sample_" in cname and cname.endswith(".json")
+            or "_full_data_sample_" in cname and cname.endswith(".json")
+            or cname == "confidence.json"
+            or cname.endswith("_ranking_scores.csv")
+        ):
+            staged_sources[_relative_path(companion.relative_to(root).as_posix())] = companion
     for relative, source in staged_sources.items():
         staged = staged_root.joinpath(*relative.parts)
         staged.parent.mkdir(parents=True, exist_ok=True)
@@ -396,6 +433,10 @@ def write_publication(*, manifest_bytes: bytes, native_candidates: list[dict[str
         descriptor["runtime_backend"] = eff_backend
     if eff_fp8 is not None:
         descriptor["fp8_enabled"] = bool(eff_fp8)
+    if job_id is not None:
+        descriptor["job_id"] = str(job_id)
+    if attempt_id is not None:
+        descriptor["attempt_id"] = str(attempt_id)
     destination_dir = publication_dir / manifest_digest
     destination_dir.mkdir(parents=True, exist_ok=True)
     (destination_dir / "producer_candidates.json").write_bytes(manifest_bytes)
@@ -421,6 +462,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--producer-runtime-commit", default=None)
     parser.add_argument("--runtime-backend", default=None)
     parser.add_argument("--fp8-enabled", default=None)
+    parser.add_argument("--job-id", default=None)
+    parser.add_argument("--attempt-id", default=None)
     args = parser.parse_args(argv)
     fp8_enabled: bool | None = None
     if args.fp8_enabled is not None:
@@ -465,7 +508,9 @@ def main(argv: list[str] | None = None) -> int:
                           producer_dialect=args.producer_dialect,
                           producer_runtime_commit=args.producer_runtime_commit,
                           runtime_backend=args.runtime_backend,
-                          fp8_enabled=fp8_enabled)
+                          fp8_enabled=fp8_enabled,
+                          job_id=args.job_id,
+                          attempt_id=args.attempt_id)
     args.output.write_bytes(manifest_bytes)
     return 0
 

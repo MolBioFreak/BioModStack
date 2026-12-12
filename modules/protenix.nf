@@ -211,15 +211,12 @@ PY
         exit 86
     fi
 
-    if [ "${use_cf_cuda}" = "true" ]; then
-        first_full_data="\$(find predictions/ -type f -name '*_confidences.json' | head -n 1 || true)"
-    else
-        first_full_data="\$(find predictions/ -type f -name '*full_data*.json' | head -n 1 || true)"
-    fi
-    if [ -z "\$first_full_data" ]; then
-        echo "[PROTENIX] ERROR: Protenix returned without producing any full-data confidence JSON output" | tee -a protenix_predict.log
-        exit 85
-    fi
+    python3 "${params.code_root}/scripts/lib/cf_af3_common.py" \\
+        --inspect-roles predictions/ \\
+        --dialect "${use_cf_cuda ? 'colabfold_cuda_af3_v1' : 'pytorch_af3'}" \\
+        --require-coordinates \\
+        --label PROTENIX \\
+        2>&1 | tee -a protenix_predict.log
 
     echo "[PROTENIX] Prediction complete. Listing outputs:"
     python3 '${params.code_root}/scripts/write_structure_producer_manifest.py' \\
@@ -552,15 +549,12 @@ process ProtenixFromComplex {
         exit 86
     fi
 
-    if [ "${use_cf_cuda}" = "true" ]; then
-        first_full_data="\$(find predictions/ -type f -name '*_confidences.json' | head -n 1 || true)"
-    else
-        first_full_data="\$(find predictions/ -type f -name '*full_data*.json' | head -n 1 || true)"
-    fi
-    if [ -z "\$first_full_data" ]; then
-        echo "[PROTENIX-COMPLEX] ERROR: Protenix returned without producing any full-data confidence JSON output" | tee -a protenix_complex.log
-        exit 85
-    fi
+    python3 "${params.code_root}/scripts/lib/cf_af3_common.py" \\
+        --inspect-roles predictions/ \\
+        --dialect "${use_cf_cuda ? 'colabfold_cuda_af3_v1' : 'pytorch_af3'}" \\
+        --require-coordinates \\
+        --label PROTENIX-COMPLEX \\
+        2>&1 | tee -a protenix_complex.log
 
     if [ "${use_cf_cuda}" != "true" ] && [ "${protenixComplexFinalizesGeometry(params)}" = "true" ]; then
         python3 ${params.code_root}/scripts/finalize_target_geometry.py \\
@@ -712,6 +706,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, "${params.code_root}/scripts/lib")
+from cf_af3_common import DIALECT_AF3, inspect_af3_predictions_roles
+
 entries = json.loads(Path("batch_entries.json").read_text(encoding="utf-8"))
 predictions_root = Path("predictions")
 pub_flags = shlex.split("${cf_pub_flags}")
@@ -721,12 +718,16 @@ for idx, entry in enumerate(entries):
     src_dir = predictions_root / seq_name
     if not src_dir.is_dir():
         raise SystemExit(f"[PROTENIX-BATCH] Missing predictions directory for entry {seq_name}: {src_dir}")
-    cifs = sorted(src_dir.rglob("*.cif"))
-    confs = sorted(src_dir.rglob("*_confidences.json"))
-    if not cifs:
+    role_inv = inspect_af3_predictions_roles(src_dir, dialect=DIALECT_AF3)
+    if not role_inv["coordinate_paths"]:
         raise SystemExit(f"[PROTENIX-BATCH] Entry {seq_name} produced no CIF output")
-    if not confs:
-        raise SystemExit(f"[PROTENIX-BATCH] Entry {seq_name} produced no full-data confidence JSON output")
+    if not role_inv["full_detail_paths"]:
+        print(
+            f"[PROTENIX-BATCH] WARNING: Entry {seq_name} produced no full-detail confidence JSON "
+            f"(coordinates={role_inv['counts']['coordinates']}, summary={role_inv['counts']['summary']}, full_detail=0); "
+            "continuing with available roles",
+            flush=True,
+        )
 
     entry_dir = Path("entries") / f"entry_{idx}"
     entry_preds = entry_dir / "predictions" / seq_name
@@ -893,6 +894,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, "${params.code_root}/scripts/lib")
+from cf_af3_common import DIALECT_AF3, inspect_af3_predictions_roles
+
 manifest = json.loads(Path("batch_manifest.json").read_text(encoding="utf-8"))
 predictions_root = Path("predictions")
 pub_flags = shlex.split("${cf_pub_flags}")
@@ -908,12 +912,16 @@ for item in manifest:
         if not src_dir.is_dir():
             raise SystemExit(f"[PROTENIX-COMPLEX-BATCH] Missing predictions directory for task {tname}: {src_dir}")
         shutil.copytree(src_dir, entry_preds_root / tname, symlinks=False)
-    cifs = sorted(entry_preds_root.rglob("*.cif"))
-    confs = sorted(entry_preds_root.rglob("*_confidences.json"))
-    if not cifs:
+    role_inv = inspect_af3_predictions_roles(entry_preds_root, dialect=DIALECT_AF3)
+    if not role_inv["coordinate_paths"]:
         raise SystemExit(f"[PROTENIX-COMPLEX-BATCH] Sample {sample} produced no CIF output")
-    if not confs:
-        raise SystemExit(f"[PROTENIX-COMPLEX-BATCH] Sample {sample} produced no full-data confidence JSON output")
+    if not role_inv["full_detail_paths"]:
+        print(
+            f"[PROTENIX-COMPLEX-BATCH] WARNING: Sample {sample} produced no full-detail confidence JSON "
+            f"(coordinates={role_inv['counts']['coordinates']}, summary={role_inv['counts']['summary']}, full_detail=0); "
+            "continuing with available roles",
+            flush=True,
+        )
 
     sample_b64 = base64.b64encode(sample.encode("utf-8")).decode("ascii")
     cmd = [

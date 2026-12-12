@@ -242,17 +242,12 @@ PY
         exit 86
     fi
 
-    if [ "${need_atom_conf}" = "true" ]; then
-        if [ "${use_cf_cuda}" = "true" ]; then
-            first_full_data="\$(find predictions/ -type f -name '*_confidences.json' | head -n 1 || true)"
-        else
-            first_full_data="\$(find predictions/ -type f -name '*full_data*.json' | head -n 1 || true)"
-        fi
-        if [ -z "\$first_full_data" ]; then
-            echo "[OPENDDE] ERROR: OpenDDE v2 returned without producing any full_data confidence JSON output" | tee -a opendde_predict.log
-            exit 85
-        fi
-    fi
+    python3 "${params.code_root}/scripts/lib/cf_af3_common.py" \\
+        --inspect-roles predictions/ \\
+        --dialect "${use_cf_cuda ? 'colabfold_cuda_af3_v1' : 'pytorch_af3'}" \\
+        --require-coordinates \\
+        --label OPENDDE \\
+        2>&1 | tee -a opendde_predict.log
 
     mkdir -p original
     cp -a predictions/. original/
@@ -485,17 +480,12 @@ process OpenDDEFromComplex {
         exit 86
     fi
 
-    if [ "${need_atom_conf}" = "true" ]; then
-        if [ "${use_cf_cuda}" = "true" ]; then
-            first_full_data="\$(find predictions/ -type f -name '*_confidences.json' | head -n 1 || true)"
-        else
-            first_full_data="\$(find predictions/ -type f -name '*full_data*.json' | head -n 1 || true)"
-        fi
-        if [ -z "\$first_full_data" ]; then
-            echo "[OPENDDE-COMPLEX] ERROR: OpenDDE v2 returned without producing any full_data confidence JSON output" | tee -a opendde_complex.log
-            exit 85
-        fi
-    fi
+    python3 "${params.code_root}/scripts/lib/cf_af3_common.py" \\
+        --inspect-roles predictions/ \\
+        --dialect "${use_cf_cuda ? 'colabfold_cuda_af3_v1' : 'pytorch_af3'}" \\
+        --require-coordinates \\
+        --label OPENDDE-COMPLEX \\
+        2>&1 | tee -a opendde_complex.log
 
     mkdir -p original
     cp -a predictions/. original/
@@ -655,6 +645,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, "${params.code_root}/scripts/lib")
+from cf_af3_common import DIALECT_AF3, inspect_af3_predictions_roles
+
 entries = json.loads(Path("batch_entries.json").read_text(encoding="utf-8"))
 predictions_root = Path("predictions")
 pub_flags = shlex.split("${cf_pub_flags}")
@@ -667,11 +660,16 @@ for idx, entry in enumerate(entries):
     src_dir = predictions_root / seq_name
     if not src_dir.is_dir():
         raise SystemExit(f"[OPENDDE-BATCH] Missing predictions directory for entry {seq_name}: {src_dir}")
-    cifs = sorted(src_dir.rglob("*.cif"))
-    if not cifs:
+    role_inv = inspect_af3_predictions_roles(src_dir, dialect=DIALECT_AF3)
+    if not role_inv["coordinate_paths"]:
         raise SystemExit(f"[OPENDDE-BATCH] Entry {seq_name} produced no CIF output")
-    if need_atom_conf and not list(src_dir.rglob("*_confidences.json")):
-        raise SystemExit(f"[OPENDDE-BATCH] Entry {seq_name} produced no full_data confidence JSON output")
+    if need_atom_conf and not role_inv["full_detail_paths"]:
+        print(
+            f"[OPENDDE-BATCH] WARNING: Entry {seq_name} produced no full-detail confidence JSON "
+            f"(coordinates={role_inv['counts']['coordinates']}, summary={role_inv['counts']['summary']}, full_detail=0); "
+            "continuing with available roles",
+            flush=True,
+        )
 
     task_manifest_dir = Path("task_manifests") / safe_name
     task_manifest_dir.mkdir(parents=True, exist_ok=True)
@@ -856,6 +854,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, "${params.code_root}/scripts/lib")
+from cf_af3_common import DIALECT_AF3, inspect_af3_predictions_roles
+
 manifest = json.loads(Path("batch_manifest.json").read_text(encoding="utf-8"))
 predictions_root = Path("predictions")
 pub_flags = shlex.split("${cf_pub_flags}")
@@ -874,11 +875,16 @@ for item in manifest:
         if not src_dir.is_dir():
             raise SystemExit(f"[OPENDDE-COMPLEX-BATCH] Missing predictions directory for task {tname}: {src_dir}")
         shutil.copytree(src_dir, entry_preds_root / tname, symlinks=False)
-    cifs = sorted(entry_preds_root.rglob("*.cif"))
-    if not cifs:
+    role_inv = inspect_af3_predictions_roles(entry_preds_root, dialect=DIALECT_AF3)
+    if not role_inv["coordinate_paths"]:
         raise SystemExit(f"[OPENDDE-COMPLEX-BATCH] Sample {sample} produced no CIF output")
-    if need_atom_conf and not list(entry_preds_root.rglob("*_confidences.json")):
-        raise SystemExit(f"[OPENDDE-COMPLEX-BATCH] Sample {sample} produced no full_data confidence JSON output")
+    if need_atom_conf and not role_inv["full_detail_paths"]:
+        print(
+            f"[OPENDDE-COMPLEX-BATCH] WARNING: Sample {sample} produced no full-detail confidence JSON "
+            f"(coordinates={role_inv['counts']['coordinates']}, summary={role_inv['counts']['summary']}, full_detail=0); "
+            "continuing with available roles",
+            flush=True,
+        )
 
     task_manifest_dir = Path("task_manifests") / safe_sample
     task_manifest_dir.mkdir(parents=True, exist_ok=True)
