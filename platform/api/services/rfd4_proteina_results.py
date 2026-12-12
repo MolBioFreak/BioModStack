@@ -486,7 +486,7 @@ async def publish_native_generation(session, job, output_path):
     for relative, info in inventory.items():
         identity = str(uuid.uuid5(uuid.NAMESPACE_URL, f'bms:native:{job.id}:{attempt}:{prefix}/{relative}'))
         matching_records = records_by_document.get(relative, [])
-        declared_roles = {key: matching_records[0][1][key] for key in ('binder_chains', 'target_chains', 'target_state', 'fixed_positions', 'designable_positions')
+        declared_roles = {key: matching_records[0][1][key] for key in ('binder_chains', 'target_chains', 'target_state', 'model', 'model_number', 'model_numbers', 'fixed_positions', 'designable_positions')
                           if len(matching_records) == 1 and key in matching_records[0][1]}
         base_native_doc = {**declared_roles, 'path': relative, 'sha256': info['sha256'], 'producer_model_id': model}
         legacy_doc_provenance = {'model_id': job.model_id, 'native_document': base_native_doc}
@@ -837,25 +837,152 @@ async def _verify_inventory_and_collect(
     return owned, downloads, artifacts
 
 
+_EXCLUDED_POPULATIONS = frozenset({
+    'excluded', 'rejected', 'filtered_out', 'pruned', 'failed', 'failed_pre_oracle', 'dropped',
+})
+_RETAINED_POPULATIONS = frozenset({
+    'final_beam', 'retained', 'selected', 'passed', 'final', 'accepted',
+})
+_EVALUATED_POPULATIONS = frozenset({'evaluated', 'evaluation', 'scored'})
+
+
+def _has_sequence_payload(row) -> bool:
+    if isinstance(row.get('sequence'), str) and row['sequence'].strip():
+        return True
+    seqs = row.get('sequences')
+    if isinstance(seqs, list):
+        for entry in seqs:
+            if isinstance(entry, str) and entry.strip():
+                return True
+            if isinstance(entry, dict) and isinstance(entry.get('sequence'), str) and entry['sequence'].strip():
+                return True
+    return False
+
+
+def _record_target_state(raw) -> str | None:
+    value = raw.get('target_state')
+    return value if isinstance(value, str) and value else None
+
+
+def _record_model(raw) -> int | None:
+    for key in ('model', 'model_number'):
+        val = raw.get(key)
+        if not isinstance(val, bool) and isinstance(val, int):
+            return val
+    return None
+
+
+def _record_model_numbers(raw) -> list[int] | None:
+    vals = raw.get('model_numbers')
+    if not isinstance(vals, list):
+        return None
+    parsed = [v for v in vals if not isinstance(v, bool) and isinstance(v, int)]
+    return parsed if parsed else None
+
+
+def _document_file_model_numbers(storage_path: str) -> list[int] | None:
+    from services.storage_paths import resolve_storage_path
+    file_path = resolve_storage_path(storage_path)
+    if not file_path.is_file() or file_path.is_symlink():
+        return None
+    suffix = _structure_suffix(file_path)
+    if suffix not in _STRUCTURE_SUFFIXES:
+        return None
+    try:
+        raw = file_path.read_bytes()
+        if suffix.endswith('.gz'):
+            import gzip
+            raw = gzip.decompress(raw)
+        elif suffix.endswith('.zst'):
+            import pyarrow as pa
+            raw = pa.decompress(raw, codec='zstd').to_pybytes()
+        if suffix.startswith('.bcif'):
+            import io
+            from biotite.structure.io.pdbx import BinaryCIFFile
+            binary = BinaryCIFFile.read(io.BytesIO(raw))
+            block = binary.block
+            atom_site = block.get('atom_site')
+            if atom_site is None:
+                return None
+            if 'pdbx_PDB_model_num' in atom_site:
+                nums = [int(n) for n in atom_site['pdbx_PDB_model_num'].as_array(str).tolist()]
+                return list(dict.fromkeys(nums))
+            return [1]
+        if suffix.startswith(('.cif', '.mmcif')):
+            import io
+            from Bio.PDB.MMCIF2Dict import MMCIF2Dict
+            cols = MMCIF2Dict(io.StringIO(raw.decode('utf-8')))
+            if '_atom_site.id' not in cols:
+                return None
+            nums = [int(n) for n in cols.get('_atom_site.pdbx_PDB_model_num', ['1'] * len(cols['_atom_site.id']))]
+            return list(dict.fromkeys(nums))
+        if suffix == '.pdb':
+            import io
+            from Bio.PDB.PDBParser import PDBParser
+            structure = PDBParser(QUIET=True).get_structure('source', io.StringIO(raw.decode('utf-8')))
+            return [int(m.serial_num) for m in structure]
+    except Exception:
+        return None
+    return None
+
+
+def _population_accounting(record_counts: dict, *, mode: str | None = None) -> dict:
+    pops = dict(record_counts.get('populations') or {})
+    observations = int(record_counts.get('observations', 0))
+    molecular = int(record_counts.get('molecular_records', 0))
+    total = int(record_counts.get('total', 0))
+    excluded = sum(int(v) for k, v in pops.items() if str(k).lower() in _EXCLUDED_POPULATIONS)
+    retained = sum(int(v) for k, v in pops.items() if str(k).lower() in _RETAINED_POPULATIONS)
+    evaluated_explicit = sum(int(v) for k, v in pops.items() if str(k).lower() in _EVALUATED_POPULATIONS)
+    is_eval_mode = str(mode or '').strip().lower() == 'evaluate'
+    evaluated = evaluated_explicit if evaluated_explicit or not is_eval_mode else molecular
+    generated = 0 if is_eval_mode else max(0, molecular - excluded - evaluated_explicit)
+    return {
+        'generated': generated,
+        'evaluated': evaluated,
+        'retained': retained,
+        'excluded': excluded,
+        'observation_only': observations,
+        'total': total,
+        'by_population': pops,
+    }
+
+
 def _project_record(job, index_id, position, raw, owned, downloads, *, copy_raw, structure_suffix_fn=None):
     row = copy.deepcopy(raw) if copy_raw else raw
     # The event ordinal is scoped to the immutable publication, never used
     # to pair a metric with a neighboring document or candidate.
     key = f'{index_id}:{position}'
     document = owned.get(row.get('document'))
+    target_state = _record_target_state(row)
+    doc_model = _record_model(row)
+    model_numbers = _record_model_numbers(row)
     structures = []
     seen_structure_ids = set()
     if document is not None:
-        structures.append({
+        primary_doc = {
             'artifact_id': document.id,
             'logical_path': document.logical_path,
             'sha256': document.sha256,
             'primary': True,
             'download_url': downloads[document.id],
-        })
+        }
+        if target_state is not None:
+            primary_doc['target_state'] = target_state
+        if doc_model is not None:
+            primary_doc['model'] = doc_model
+        if model_numbers:
+            primary_doc['model_numbers'] = list(model_numbers)
+        if isinstance(row.get('role'), str) and row['role']:
+            primary_doc['role'] = row['role']
+        structures.append(primary_doc)
         seen_structure_ids.add(document.id)
         ref = {'kind': 'native_document', 'job_id': job.id, 'artifact_id': document.id}
-    elif isinstance(row.get('sequence'), str) and row['sequence']:
+        if target_state is not None:
+            ref['target_state'] = target_state
+        if doc_model is not None:
+            ref['model'] = doc_model
+    elif _has_sequence_payload(row):
         ref = {
             'kind': 'native_sequence',
             'job_id': job.id,
@@ -883,7 +1010,7 @@ def _project_record(job, index_id, position, raw, owned, downloads, *, copy_raw,
                 and (structure_suffix_fn or _structure_suffix)(Path(related.logical_path)) in _STRUCTURE_SUFFIXES
             ):
                 seen_structure_ids.add(related.id)
-                structures.append({
+                rel_struct = {
                     'artifact_id': related.id,
                     'logical_path': related.logical_path,
                     'sha256': related.sha256,
@@ -891,13 +1018,50 @@ def _project_record(job, index_id, position, raw, owned, downloads, *, copy_raw,
                     'primary': False,
                     'relation_role': relation['role'],
                     'producer_field': relation['producer_field'],
-                })
-    row.update(candidate_key=key, candidate_ref=ref, structures=structures)
-    row['record_kind'] = (
-        'document' if row.get('document')
-        else 'sequence' if row.get('sequence') or row.get('sequences')
+                }
+                rel_state = _record_target_state(relation)
+                rel_model = _record_model(relation)
+                if rel_state is not None:
+                    rel_struct['target_state'] = rel_state
+                if rel_model is not None:
+                    rel_struct['model'] = rel_model
+                structures.append(rel_struct)
+    record_kind = (
+        'document' if document is not None or row.get('document')
+        else 'sequence' if _has_sequence_payload(row)
         else 'observation'
     )
+    identity_context = {
+        'job_id': job.id,
+        'attempt': job.retry_count or 0,
+        'publication_ref': index_id,
+        'ordinal': position,
+        'record_kind': record_kind,
+    }
+    if getattr(job, 'remote_attempt_id', None) is not None:
+        identity_context['remote_attempt_id'] = job.remote_attempt_id
+    if document is not None:
+        identity_context['artifact_id'] = document.id
+    if target_state is not None:
+        identity_context['target_state'] = target_state
+    if doc_model is not None:
+        identity_context['model'] = doc_model
+    for ctx_key in ('seed', 'sample_index', 'example_id'):
+        ctx_val = row.get(ctx_key)
+        if ctx_val is not None and not isinstance(ctx_val, bool):
+            identity_context[ctx_key] = ctx_val
+    if isinstance(row.get('role'), str) and row['role']:
+        identity_context['role'] = row['role']
+    elif isinstance(row.get('population'), str) and row['population']:
+        identity_context['role'] = row['population']
+    relation_roles = [
+        rel['role'] for rel in row.get('relations', [])
+        if isinstance(rel, dict) and isinstance(rel.get('role'), str) and rel['role']
+    ]
+    if relation_roles:
+        identity_context['relation_roles'] = relation_roles
+    row.update(candidate_key=key, candidate_ref=ref, structures=structures, identity_context=identity_context)
+    row['record_kind'] = record_kind
     return row
 
 
@@ -1246,6 +1410,7 @@ async def read_published_generation_page(
         'limit': limit,
         'total': record_counts['total'],
         'record_counts': record_counts,
+        'population_accounting': _population_accounting(record_counts, mode=getattr(job, 'mode', None)),
         'native_request': native_req,
         'artifacts': artifacts if want_artifacts else [],
     }
@@ -1314,6 +1479,7 @@ async def read_published_generation_inventory(job, session):
         'limit': total,
         'total': total,
         'record_counts': record_counts,
+        'population_accounting': _population_accounting(record_counts, mode=getattr(job, 'mode', None)),
         'native_request': native_req,
         'artifacts': artifacts,
     }
@@ -1333,14 +1499,27 @@ async def read_published_generation_inventory(job, session):
 read_published_generation_results = read_published_generation_inventory
 
 
+_NATIVE_DOCUMENT_REF_KEYS = frozenset({'kind', 'job_id', 'artifact_id', 'target_state', 'model'})
+_NATIVE_SEQUENCE_REF_KEYS = frozenset({'kind', 'job_id', 'publication_ref', 'native_output_id'})
+_NATIVE_OBSERVATION_REF_KEYS = frozenset({'kind', 'job_id', 'publication_ref', 'native_record_id'})
+
+
 async def read_publication_document_record(job, session, ref):
     """Exact native_document lookup projecting only the requested document record and its relations."""
     if not isinstance(ref, dict) or ref.get('kind') != 'native_document':
+        raise ValueError('Invalid native record identity')
+    if not set(ref).issubset(_NATIVE_DOCUMENT_REF_KEYS):
         raise ValueError('Invalid native record identity')
     if ref.get('job_id') != job.id:
         raise ValueError('Native record publication owner differs')
     artifact_id = ref.get('artifact_id')
     if not isinstance(artifact_id, str) or not artifact_id:
+        raise ValueError('Invalid native record identity')
+    req_state = ref.get('target_state')
+    if req_state is not None and (not isinstance(req_state, str) or not req_state):
+        raise ValueError('Invalid native record identity')
+    req_model = ref.get('model')
+    if req_model is not None and (isinstance(req_model, bool) or not isinstance(req_model, int)):
         raise ValueError('Invalid native record identity')
     model, prefix, name, contract, owner, index, receipt, target = await _load_verified_publication_header(
         job, session, extra_artifact_id=artifact_id
@@ -1390,14 +1569,42 @@ async def read_publication_document_record(job, session, ref):
         downloads,
         copy_raw=source.shared_inline,
     )
-    if record['candidate_ref'] != ref:
-        raise ValueError('Native record identity differs from registered publication')
+    normalized_ref = {k: v for k, v in ref.items() if v is not None}
+    if record['candidate_ref'] != normalized_ref:
+        # Allow explicit model selection ONLY against an unsplit multi-model container
+        # whose actual models include the requested model; never fall back silently.
+        rec_ref = record['candidate_ref']
+        if (
+            req_model is not None
+            and rec_ref.get('model') is None
+            and {k: v for k, v in normalized_ref.items() if k != 'model'} == rec_ref
+        ):
+            declared_models = _record_model_numbers(raw)
+            available_models = declared_models if declared_models is not None else _document_file_model_numbers(target.storage_path)
+            if available_models is None or req_model not in available_models:
+                raise ValueError('Requested model is not present in this exact document')
+            record['candidate_ref'] = {**rec_ref, 'model': req_model}
+            record['identity_context'] = {**record['identity_context'], 'model': req_model}
+            if record.get('structures') and record['structures'][0].get('artifact_id') == artifact_id:
+                record['structures'][0] = {**record['structures'][0], 'model': req_model}
+        else:
+            raise ValueError('Native record identity differs from registered publication')
     return record, _narrow_publication(receipt, [name, *sorted(needed)])
 
 
 async def _read_bodyless_publication_record(job, session, ref):
     """Exact body-less native_sequence / native_observation lookup without page/sibling materialization."""
-    key = ref.get('native_output_id') or ref.get('native_record_id')
+    kind = ref.get('kind')
+    if kind == 'native_sequence':
+        if set(ref) != _NATIVE_SEQUENCE_REF_KEYS:
+            raise ValueError('Invalid native record identity')
+        key = ref.get('native_output_id')
+    elif kind == 'native_observation':
+        if set(ref) != _NATIVE_OBSERVATION_REF_KEYS:
+            raise ValueError('Invalid native record identity')
+        key = ref.get('native_record_id')
+    else:
+        raise ValueError('Invalid native record identity')
     try:
         publication, ordinal = key.rsplit(':', 1)
         offset = int(ordinal)

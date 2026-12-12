@@ -18,6 +18,8 @@ class NativeFileSource(BaseModel):
     kind: Literal['file']
     path: str
     expected_sha256: str | None = None
+    artifact_id: str | None = None
+    source_job_id: str | None = None
 
 
 NativeSourceBinding = StructureSourceRequest | NativeFileSource
@@ -156,6 +158,22 @@ async def prepare_native_sources(job, session):
                 digest = (hashlib.sha256(json.dumps(ledger).encode()).hexdigest() if path.is_dir() else ledger[0][1])
                 if binding.expected_sha256 is not None and binding.expected_sha256 != digest:
                     raise ValueError('Selected source bytes changed')
+                artifact_owner_job_id = binding.source_job_id
+                if binding.artifact_id is not None:
+                    from database import JobArtifact
+                    artifact_row = await session.get(JobArtifact, binding.artifact_id)
+                    if artifact_row is not None:
+                        if artifact_row.sha256 != digest:
+                            raise ValueError('Selected native file artifact digest differs')
+                        if binding.source_job_id is not None and artifact_row.owner_job_id != binding.source_job_id:
+                            raise ValueError('Selected native file artifact owner differs')
+                        artifact_owner_job_id = artifact_row.owner_job_id
+                    else:
+                        retained_files_root = (inputs / 'files').resolve()
+                        try:
+                            path.resolve().relative_to(retained_files_root)
+                        except ValueError as exc:
+                            raise ValueError('Selected native file artifact not found') from exc
                 target_key = digest
                 if model == 'laproteina' and slot == job.params[owner.REQUEST_FIELD]['config_slot']:
                     from scripts.lib.laproteina_motif_custody import motif_references
@@ -176,11 +194,17 @@ async def prepare_native_sources(job, session):
                         shutil.copyfile(path, target)
                 resolved[slot] = str(target)
                 identities[slot] = {'kind': 'file', 'sha256': digest, 'members': ledger}
+                if binding.artifact_id is not None:
+                    identities[slot]['artifact_id'] = binding.artifact_id
+                if artifact_owner_job_id is not None:
+                    identities[slot]['source_job_id'] = artifact_owner_job_id
                 if model == 'laproteina' and slot == job.params[owner.REQUEST_FIELD]['config_slot']:
                     from scripts.lib.laproteina_motif_custody import retain_motif_references
                     identities[slot]['motif_references'] = retain_motif_references(path, target, allowed_roots=roots)
-                retained[slot] = binding.model_copy(update={'path': to_allowed_relative(target),
-                    'expected_sha256': digest}).model_dump(mode='json', exclude_none=True)
+                retained_update = {'path': to_allowed_relative(target), 'expected_sha256': digest}
+                if artifact_owner_job_id is not None and binding.source_job_id is None:
+                    retained_update['source_job_id'] = artifact_owner_job_id
+                retained[slot] = binding.model_copy(update=retained_update).model_dump(mode='json', exclude_none=True)
             else:
                 # A PDB-only consumer requests a checked derivative, not renamed CIF.
                 source = binding.model_copy(update={'output_format': 'pdb'}) if model == 'complexa' else binding

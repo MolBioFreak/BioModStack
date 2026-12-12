@@ -121,6 +121,7 @@ function StructureSequenceResults({ job, launchContextId }: { job: Pick<Job, 'id
             const structures = toStructures(files);
             return {
                 candidate_key: row.record_id, candidate_ref: row.candidate_ref, native_record: row,
+                ...(typeof row.native?.seq === 'string' && row.native.seq.trim() ? { sequence: row.native.seq.trim() } : {}),
                 metrics: row.native, files, ...(structures.length ? { structures } : {}),
             };
         }) : ligand!.records.map(row => {
@@ -129,10 +130,11 @@ function StructureSequenceResults({ job, launchContextId }: { job: Pick<Job, 'id
             const structures = toStructures(files.filter((_, index) => row.artifacts[index].kind === 'structure'));
             return {
                 candidate_key: JSON.stringify(row.producer), candidate_ref: row.candidate_ref, native_record: row,
+                ...(typeof row.native_output?.designed_sequence === 'string' && row.native_output.designed_sequence.trim() ? { sequence: row.native_output.designed_sequence.trim() } : {}),
                 metrics: row.native_output, files, ...(structures.length ? { structures } : {}),
             };
         });
-        return { key: kind!, documentDestinations: ['prediction'], title: kind === 'caliby' ? 'Caliby native records' : 'LigandMPNN native records',
+        return { key: kind!, documentDestinations: ['prediction', 'conformational_mapping'], title: kind === 'caliby' ? 'Caliby native records' : 'LigandMPNN native records',
             label: row => String(row.candidate_key), recordLabel: 'Native records',
             fetchPage: async offset => ({ records: rows.slice(offset, offset + 100), offset, limit: 100, total: rows.length, receipt: {}, publication: {} }),
             inspect: row => <div className="space-y-3"><Values value={row.native_record} /><Files files={row.files as NativeFile[]} onView={setViewed} /></div>,

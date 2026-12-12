@@ -12,12 +12,12 @@ import { nativeComparisonOutcome, nativeOutcomePopulation } from '../lib/nativeB
 import { readBinderSelection, writeBinderSelection, readBinderNativeSources, writeBinderNativeSources, type NativeCandidateSource } from '../lib/binderContinuation';
 import { BinderCandidateSets } from './BinderCandidateSets';
 import { candidateKey, candidateIdentity, uniqueCandidates, readRoundStorage, writeRoundStorage, type CandidateRef } from '../lib/binderSelectedRound';
-import { continuationHref, continuationLabel, rfd4Destinations, type DeNovoDestination } from '../lib/deNovoContinuation';
+import { continuationHref, continuationLabel, rfd4Destinations, sequencePredictionHref, type DeNovoDestination } from '../lib/deNovoContinuation';
 import { DeNovoRepeatSettings } from './DeNovoRepeatSettings';
 import { NativeGeneratedSequences } from './NativeGeneratedSequences';
 import { Rfd4RetainedStateContinuation } from './Rfd4RetainedStateContinuation';
 import { buildResultsViewerMolecularDynamicsRoute } from './gen2StartingStructureState';
-import { mountedApplicationBase } from '../lib/sourceResultReturn';
+import { mountedApplicationBase, sourceResultReturn } from '../lib/sourceResultReturn';
 import type { CohortInitialMetrics } from './CohortAnalytics';
 import { CohortMetricPicker } from './CohortMetricPicker';
 import { describeCohortMetric } from '../lib/cohortMetricPresentation';
@@ -280,14 +280,17 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
     const returnCandidate = new URLSearchParams(window.location.search).get('native_candidate');
     const localSelection = local && (returnCandidate == null || local.key === returnCandidate)
         && (local.scope === scope || (!selectedDesignId && artifactId == null && targetState == null)) ? local : undefined;
+    // Never auto-promote non-primary relation artifacts (input/refold/trajectory) as the candidate's own structure.
+    const isPromotableDocument = (doc: NativeGenerationDocument): boolean =>
+        doc.primary !== false && !['input', 'refold', 'trajectory'].includes(String(doc.relation_role ?? ''));
     const defaultColdEntry = cohort.find(entry => {
         const item = byId.get(entry.id);
         if (!item) return false;
         const outcome = nativeComparisonOutcome(item) || String(entry.values.outcome ?? entry.values.disposition ?? '');
-        return nativeOutcomePopulation(outcome) === 'passed' && Boolean(item.design_id || item.structures?.length);
+        return nativeOutcomePopulation(outcome) === 'passed' && Boolean(item.design_id || item.structures?.some(isPromotableDocument));
     }) ?? cohort.find(entry => {
         const item = byId.get(entry.id);
-        return Boolean(item?.design_id || item?.structures?.length);
+        return Boolean(item?.design_id || item?.structures?.some(isPromotableDocument));
     }) ?? cohort[0];
     const activeId = localSelection?.key ?? (selectedDesignId ? cohort.find(entry => byId.get(entry.id)?.design_id === selectedDesignId)?.id : returnCandidate ?? (artifactId ? cohort.find(entry => byId.get(entry.id)?.structures?.some(doc => doc.artifact_id === artifactId))?.id : defaultColdEntry?.id));
     const row = activeId ? byId.get(activeId) : undefined;
@@ -298,34 +301,67 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
         return () => cancelAnimationFrame(frame);
     }, [view, row]);
     const documents = row?.structures ?? [];
-    const explicit = localSelection?.document != null || (!localSelection && (artifactId != null || targetState != null));
+    const promotableDocuments = documents.filter(isPromotableDocument);
+    const searchParams = new URLSearchParams(window.location.search);
+    const routeModel = searchParams.get('model_number');
+    const parsedRouteModel = routeModel != null && routeModel.trim() !== '' && Number.isInteger(Number(routeModel)) ? Number(routeModel) : undefined;
+    const explicit = localSelection?.document != null || (!localSelection && (artifactId != null || targetState != null || parsedRouteModel != null));
     const requestedArtifact = localSelection?.document?.artifact_id ?? artifactId;
     const requestedState = localSelection?.document ? localSelection.document.target_state : targetState;
     const nativeRef = row?.candidate_ref;
     const candidateDocument = nativeRef?.kind === 'design' ? nativeRef.document : nativeRef?.kind === 'native_document' ? nativeRef : undefined;
-    const searchParams = new URLSearchParams(window.location.search);
-    const routeModel = searchParams.get('model_number');
     const matchesCandidate = (doc: NativeGenerationDocument) => candidateDocument?.artifact_id === doc.artifact_id
         && (candidateDocument.target_state ?? null) === (doc.target_state ?? null);
     const matches = documents.filter(doc => (requestedArtifact == null || doc.artifact_id === requestedArtifact)
         && (localSelection?.document ? (doc.target_state ?? null) === (requestedState ?? null) : requestedState == null || doc.target_state === requestedState));
-    const parsedRouteModel = routeModel != null && routeModel.trim() !== '' && Number.isInteger(Number(routeModel)) ? Number(routeModel) : undefined;
-    const requestedMember = localSelection?.document?.model ?? parsedRouteModel;
+    const requestedMember = localSelection ? localSelection.document?.model : parsedRouteModel;
     const member = requestedMember ?? candidateDocument?.model;
+    const containerSupportsMember = (doc: NativeGenerationDocument, target: number): boolean => {
+        if (doc.model != null) return false;
+        const declared = (doc as NativeGenerationDocument & { model_numbers?: number[] }).model_numbers;
+        return !Array.isArray(declared) || declared.length === 0 || declared.includes(target);
+    };
     const document = explicit
         ? localSelection?.document ? matches.find(doc => doc.model === localSelection.document?.model)
-            : matches.find(doc => member != null && doc.model === member && (requestedMember != null || matchesCandidate(doc)))
-                ?? (matches.length === 1 ? matches[0] : matches.find(doc => doc.model == null))
+            : requestedMember != null
+                ? matches.find(doc => doc.model === requestedMember)
+                    ?? (!matches.some(doc => doc.model != null) ? matches.find(doc => containerSupportsMember(doc, requestedMember)) : undefined)
+                : matches.find(doc => member != null && doc.model === member && matchesCandidate(doc))
+                    ?? (matches.length === 1 ? matches[0] : matches.find(doc => doc.model == null))
         : documents.find(doc => matchesCandidate(doc) && (doc.model == null || doc.model === candidateDocument?.model))
-            ?? documents.find(doc => doc.primary) ?? (row ? adapter?.preferredDocument?.(row) : undefined) ?? (row?.design_id || documents.length === 1 ? documents[0] : undefined);
-    const sourceModel = document?.model ?? requestedMember ?? (document && matchesCandidate(document) ? candidateDocument?.model : undefined);
+            ?? promotableDocuments.find(doc => doc.primary)
+            ?? (row ? adapter?.preferredDocument?.(row) : undefined)
+            ?? (row?.design_id && promotableDocuments.length > 0 ? promotableDocuments[0] : promotableDocuments.length === 1 ? promotableDocuments[0] : undefined);
+    const sourceModel = explicit && requestedMember != null
+        ? requestedMember
+        : document?.model ?? (document && matchesCandidate(document) ? candidateDocument?.model : undefined);
     const continuationSource = document ? { job_id: jobId, expected_sha256: document.sha256,
         ...(row?.design_id ? { design_id: row.design_id } : {}),
         document: { artifact_id: document.artifact_id, ...(document.target_state != null ? { target_state: document.target_state } : {}) },
         ...(sourceModel != null ? { model_number: sourceModel } : {}),
     } : undefined;
+    const sequenceOnlyCandidate = !document && row && row.candidate_ref?.kind === 'native_sequence'
+        ? (() => {
+            const rawSeq = typeof row.sequence === 'string' && row.sequence.trim()
+                ? row.sequence.trim()
+                : (row.sequences && typeof row.sequences === 'object' && !Array.isArray(row.sequences)
+                    ? Object.values(row.sequences as Record<string, unknown>).filter((v): v is string => typeof v === 'string' && v.trim().length > 0).join(':')
+                    : '');
+            if (!rawSeq) return undefined;
+            const chainSeqs = row.sequences && typeof row.sequences === 'object' && !Array.isArray(row.sequences)
+                ? Object.fromEntries(Object.entries(row.sequences as Record<string, unknown>).filter(([, v]) => typeof v === 'string' && v.trim().length > 0).map(([k, v]) => [k, String(v).trim()]))
+                : undefined;
+            return {
+                candidate: row.candidate_ref,
+                sequence: rawSeq,
+                sequence_name: String(row.native_output_id ?? row.candidate_key ?? activeId ?? ''),
+                ...(chainSeqs && Object.keys(chainSeqs).length > 1 ? { chain_sequences: chainSeqs } : {}),
+            };
+        })()
+        : undefined;
     const inspect = (item: NativeGenerationRecord, doc?: NativeGenerationDocument) => {
-        const exact = doc ?? item.structures?.find(value => value.primary) ?? adapter?.preferredDocument?.(item) ?? (item.structures?.length === 1 ? item.structures[0] : undefined);
+        const itemPromotable = (item.structures ?? []).filter(isPromotableDocument);
+        const exact = doc ?? itemPromotable.find(value => value.primary) ?? adapter?.preferredDocument?.(item) ?? (itemPromotable.length === 1 ? itemPromotable[0] : undefined);
         setLocal({ scope, key: rowKey(item, rows.indexOf(item)), document: exact });
         const url = new URL(window.location.href);
         url.searchParams.set('native_candidate', rowKey(item, rows.indexOf(item)));
@@ -364,7 +400,8 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
             if (ref) return [];
             const chosen = nativeSources.filter(source => matchesSource(item, source));
             if (chosen.length) return chosen;
-            const primary = item.structures?.find(doc => doc.primary) ?? (item.structures?.length === 1 ? item.structures[0] : undefined);
+            const itemPromotable = (item.structures ?? []).filter(isPromotableDocument);
+            const primary = itemPromotable.find(doc => doc.primary) ?? (itemPromotable.length === 1 ? itemPromotable[0] : undefined);
             return primary?.artifact_id ? [{ job_id: jobId, artifact_id: primary.artifact_id, document: primary }] : [];
         }) : [];
         changeSources([...remaining, ...added]);
@@ -447,7 +484,8 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
         if (item.candidate_ref) return candidateIdentity(item.candidate_ref);
         if (item.design_id) return { kind: 'design', job_id: jobId, design_id: item.design_id };
         const selected = nativeSources.find(source => source.job_id === jobId && item.structures?.some(doc => doc.artifact_id === source.artifact_id));
-        const exact = selected?.document ?? item.structures?.find(doc => doc.primary) ?? (item.structures?.length === 1 ? item.structures[0] : undefined);
+        const itemPromotable = (item.structures ?? []).filter(isPromotableDocument);
+        const exact = selected?.document ?? itemPromotable.find(doc => doc.primary) ?? (itemPromotable.length === 1 ? itemPromotable[0] : undefined);
         if (exact?.artifact_id) return { kind: 'native_document', job_id: jobId, artifact_id: exact.artifact_id, ...(exact.target_state != null ? { target_state: exact.target_state } : {}) };
         const ref = item.candidate_ref as CandidateRef | undefined;
         return ref?.kind && ref.job_id ? ref : undefined;
@@ -470,7 +508,7 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
                 <th className="sticky left-0 z-10 min-w-48 bg-[var(--bg-primary)] px-4 py-3" aria-sort={sort.key === '$candidate' ? sort.descending ? 'descending' : 'ascending' : 'none'}><div className="flex items-center gap-3">{(adapter || onSelectedDesignIdsChange || onSelectedNativeSourcesChange) && <input type="checkbox" aria-label="Select this page" checked={allPageSelected} disabled={!pageIds.length} onChange={event => changeSelection(pageIds, event.target.checked)} />}<button type="button" onClick={() => toggleSort('$candidate')}>Candidate {sort.key === '$candidate' ? sort.descending ? '↓' : '↑' : '↕'}</button></div></th>
                 {tableKeys.map(key => <th key={key} className="whitespace-nowrap px-4 py-3 text-right" title={key} aria-sort={sort.key === key ? sort.descending ? 'descending' : 'ascending' : 'none'}><button type="button" aria-label={`Sort by ${key}`} onClick={() => toggleSort(key)}>{label(key)} {sort.key === key ? sort.descending ? '↓' : '↑' : '↕'}</button></th>)}
             </tr></thead><tbody>{pageRows.map(entry => { const item = byId.get(entry.id)!; return <tr key={entry.id} aria-selected={entry.id === activeId} className={`border-t border-[var(--border-color)] ${entry.id === activeId ? 'bg-blue-500/10' : 'hover:bg-blue-500/5'}`}>
-                <td className="sticky left-0 bg-[var(--bg-secondary)] px-4 py-2"><div className="flex items-center gap-3">{(adapter || onSelectedDesignIdsChange || onSelectedNativeSourcesChange) && selectionId(item) && <input aria-label={`Select ${entry.label}`} type="checkbox" checked={selectedSet.has(selectionId(item)!)} onChange={event => changeSelection([selectionId(item)!], event.target.checked)} />}<button type="button" className="max-w-72 break-words py-1 text-left font-medium text-[var(--text-primary)] hover:underline" onClick={() => inspect(item)}>{entry.label}</button></div>{!item.design_id && <small className="text-[var(--text-secondary)]">{!item.structures?.length ? 'No saved molecule' : item.structures.length > 1 ? 'Choose a saved structure in inspection' : 'Saved structure available'}</small>}</td>
+                <td className="sticky left-0 bg-[var(--bg-secondary)] px-4 py-2"><div className="flex items-center gap-3">{(adapter || onSelectedDesignIdsChange || onSelectedNativeSourcesChange) && selectionId(item) && <input aria-label={`Select ${entry.label}`} type="checkbox" checked={selectedSet.has(selectionId(item)!)} onChange={event => changeSelection([selectionId(item)!], event.target.checked)} />}<button type="button" className="max-w-72 break-words py-1 text-left font-medium text-[var(--text-primary)] hover:underline" onClick={() => inspect(item)}>{entry.label}</button></div>{!item.design_id && <small className="text-[var(--text-secondary)]">{!item.structures?.length ? 'No saved molecule' : !item.structures.some(isPromotableDocument) ? 'Related document only (choose explicitly)' : item.structures.length > 1 ? 'Choose a saved structure in inspection' : 'Saved structure available'}</small>}</td>
                 {tableKeys.map(key => <td key={key} className="whitespace-nowrap px-4 py-3 text-right tabular-nums" title={[nativeText(entry.values[key]), nativeGenerationMetricDetail(item, key)].filter(Boolean).join(' · ')}>{formatMetric(entry.values[key])}</td>)}
             </tr>; })}</tbody></table>
             {!matched.length && <p className="p-8 text-center text-[var(--text-secondary)]">No candidates match this view. Clear filters to return to the publication.</p>}
@@ -490,15 +528,16 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
         <div className={`${panel} p-3`}>
             <div className="mb-2 text-xs font-semibold text-[var(--text-primary)]">Continue from {cohort.find(entry => entry.id === activeId)?.label ?? 'candidate'}</div>
             <nav aria-label="Continue exact native document" className="flex flex-wrap items-center gap-1.5 text-xs">
-                {(adapter?.documentDestinations ?? (rfd4 ? [...rfd4Destinations, 'redesign', 'sequence', 'prediction'] as const : ['redesign', 'sequence', 'prediction'] as const)).map(destination => {
+                {(adapter?.documentDestinations ?? (rfd4 ? [...rfd4Destinations, 'redesign', 'sequence', 'prediction', 'conformational_mapping'] as const : ['redesign', 'sequence', 'prediction', 'conformational_mapping'] as const)).map(destination => {
                     const href = new URL(continuationHref(continuationSource!, destination), window.location.origin);
-                    const back = new URL(href.searchParams.get('return_to')!, window.location.origin);
+                    const back = new URL(href.searchParams.get('return_to') ?? window.location.href, window.location.origin);
                     back.searchParams.set('native_candidate', activeId!); back.searchParams.set('artifact_id', document.artifact_id);
                     if (document.target_state != null) back.searchParams.set('target_state', document.target_state); else back.searchParams.delete('target_state');
                     if (sourceModel != null) back.searchParams.set('model_number', String(sourceModel)); else back.searchParams.delete('model_number');
                     if (adapter) back.searchParams.set('native_scope', adapter.key);
                     if (launchContextId) { href.searchParams.set('launch_context_id', launchContextId); back.searchParams.set('launch_context_id', launchContextId); }
-                    href.searchParams.set('return_to', `${back.pathname}${back.search}${back.hash}`);
+                    const rawBack = `${back.pathname}${back.search}${back.hash}`;
+                    href.searchParams.set('return_to', sourceResultReturn(rawBack) ?? rawBack);
                     return <a className="rounded-md border border-[var(--border-color)] bg-[var(--bg-tertiary)] px-2.5 py-1 text-[var(--text-primary)] hover:border-[var(--accent-primary)] whitespace-nowrap" key={destination} href={`${href.pathname}${href.search}`}>{continuationLabel(destination)}</a>;
                 })}
                 <button className="rounded-md border border-[var(--border-color)] bg-[var(--bg-tertiary)] px-2.5 py-1 text-[var(--text-primary)] hover:border-[var(--accent-primary)] whitespace-nowrap" type="button" onClick={() => {
@@ -509,7 +548,9 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
                     if (document.target_state != null) back.searchParams.set('target_state', document.target_state); else back.searchParams.delete('target_state');
                     if (adapter) back.searchParams.set('native_scope', adapter.key);
                     if (sourceModel != null) back.searchParams.set('model_number', String(sourceModel)); else back.searchParams.delete('model_number');
-                    const route = buildResultsViewerMolecularDynamicsRoute(jobId, row?.design_id ?? null, { sourceRef: { kind: 'candidate', id: jobId, candidate_ref: ref }, returnTo: `${back.pathname}${back.search}${back.hash}` });
+                    if (launchContextId) back.searchParams.set('launch_context_id', launchContextId);
+                    const rawBack = `${back.pathname}${back.search}${back.hash}`;
+                    const route = buildResultsViewerMolecularDynamicsRoute(jobId, row?.design_id ?? null, { sourceRef: { kind: 'candidate', id: jobId, candidate_ref: ref }, returnTo: sourceResultReturn(rawBack) ?? rawBack });
                     const href = `${mountedApplicationBase().replace(/\/+$/, '')}${route}`;
                     window.location.assign(launchContextId ? `${href}&launch_context_id=${encodeURIComponent(launchContextId)}` : href);
                 }}>Use as MD starting structure</button>
@@ -522,6 +563,25 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
                     const selector = { artifact_id: document.artifact_id, ...(document.target_state != null ? { target_state: document.target_state } : {}), ...(sourceModel != null ? { model: sourceModel } : {}) };
                     onEditExactDocument(continuationSource, { candidateRef: row?.design_id ? { kind: 'design', job_id: jobId, design_id: row.design_id, document: selector } : { kind: 'native_document', job_id: jobId, ...selector }, returnTo: `${back.pathname}${back.search}${back.hash}` });
                 }}>Edit this exact document</button>}
+            </nav>
+        </div>
+    ) : sequenceOnlyCandidate ? (
+        <div className={`${panel} p-3`}>
+            <div className="mb-1 text-xs font-semibold text-[var(--text-primary)]">Continue sequence-only candidate {cohort.find(entry => entry.id === activeId)?.label ?? 'candidate'}</div>
+            <p className="mb-2 text-[11px] text-[var(--text-secondary)]">Sequence-only record: no coordinates are fabricated; Structure Prediction receives sequence and native identity only.</p>
+            <nav aria-label="Continue exact native sequence" className="flex flex-wrap items-center gap-1.5 text-xs">
+                {(() => {
+                    const back = new URL(window.location.href);
+                    if (activeId) back.searchParams.set('native_candidate', activeId);
+                    back.searchParams.delete('artifact_id');
+                    back.searchParams.delete('target_state');
+                    back.searchParams.delete('model_number');
+                    if (adapter) back.searchParams.set('native_scope', adapter.key);
+                    if (launchContextId) back.searchParams.set('launch_context_id', launchContextId);
+                    const rawBack = `${back.pathname}${back.search}${back.hash}`;
+                    const href = sequencePredictionHref(sequenceOnlyCandidate, { return_to: sourceResultReturn(rawBack) ?? rawBack, launch_context_id: launchContextId });
+                    return <a className="rounded-md border border-[var(--border-color)] bg-[var(--bg-tertiary)] px-2.5 py-1 text-[var(--text-primary)] hover:border-[var(--accent-primary)] whitespace-nowrap" href={href}>Predict sequence (Structure Prediction)</a>;
+                })()}
             </nav>
         </div>
     ) : null;
@@ -603,7 +663,7 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
             <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-sm font-semibold">{adapter?.title ?? 'Candidates'}</h3>
                 <span className="rounded-full border border-[var(--border-color)] px-2.5 py-0.5 text-xs text-[var(--text-secondary)]">{scopeText}</span>
-                <DeNovoRepeatSettings jobId={jobId} />
+                <DeNovoRepeatSettings jobId={jobId} launchContextId={launchContextId} />
             </div>
             {page && page.total > 0 && <div role="tablist" aria-label="Native result review" className="flex flex-wrap gap-1">
                 {([['candidates', 'Candidates'], ['structure', 'Structure'], ['table', 'Data table'], ['dashboard', 'Dashboard'], ['analytics', 'Custom charts']] as const).map(([key, tabLabel]) => <button key={key} type="button" role="tab" aria-selected={view === key} className={`rounded-md px-3 py-1.5 text-xs font-medium ${view === key ? 'border border-[var(--accent-primary)]/50 bg-blue-500/15 text-[var(--text-primary)]' : 'border border-transparent text-[var(--text-secondary)] hover:bg-blue-500/5 hover:text-[var(--text-primary)]'}`} onClick={event => { setView(key); const section = event?.currentTarget?.closest('section'); if (section && key === 'analytics') requestAnimationFrame(() => section.scrollIntoView({ block: 'start' })); }}>{adapter && key === 'structure' && !documents.length ? 'Inspect record' : tabLabel}</button>)}
@@ -649,7 +709,7 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
                                 {document?.download_url && <><button className={`${control} py-1 text-xs`} type="button" aria-expanded={viewerToolsOpen} onClick={() => setViewerToolsOpen(value => !value)}>{viewerToolsOpen ? 'Hide viewer tools' : 'Measurements and exports'}</button><a className="underline" href={resolveApiResourceUrl(document.download_url)} download>Download exact native document</a></>}
                                 {row.design_id && <a className="underline" href={nativeCandidateRoute(jobId, row.design_id, document, launchContextId)}>Open candidate workbench</a>}
                             </div>
-                            {rfd4 && continuationSource && <Rfd4RetainedStateContinuation key={`${document!.artifact_id}:${document!.target_state}:${sourceModel}`} candidate={activeId ?? undefined} page={page} source={{ ...continuationSource, expected_sha256: document!.sha256 }} />}
+                            {rfd4 && continuationSource && <Rfd4RetainedStateContinuation key={`${document!.artifact_id}:${document!.target_state}:${sourceModel}`} jobId={jobId} launchContextId={launchContextId} nativeScope={adapter?.key} candidate={activeId ?? undefined} page={page} source={{ ...continuationSource, expected_sha256: document!.sha256 }} />}
                             {adapter?.inspect?.(row)}
                             <div className="mt-2 grid gap-2 md:grid-cols-2">
                                 {(!adapter || documents.length > 0) && <details className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)]/40 px-3 py-2"><summary className="cursor-pointer text-xs font-medium">Native measurements ({Object.entries(values(row)).filter(([, value]) => value != null).length})</summary><aside className="mt-2 min-w-0"><dl aria-label="Native measurements" className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))] gap-x-4 text-xs">{Object.entries(values(row)).filter(([, value]) => value != null).map(([key, value]) => <div key={key} className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,1fr)] items-baseline gap-2 border-b border-[var(--border-color)] py-1.5" title={[key, nativeGenerationMetricDetail(row, key)].filter(Boolean).join(' · ')}><dt className="min-w-0 [overflow-wrap:anywhere] text-[var(--text-secondary)]">{label(key)}</dt><dd className="min-w-0 [overflow-wrap:anywhere] text-right tabular-nums">{formatMetric(value)}</dd></div>)}</dl>{Object.entries(values(row)).some(([, value]) => value == null) && <div className="mt-2 text-xs text-[var(--text-secondary)]"><button type="button" className="underline" aria-expanded={showUnreported} onClick={() => setShowUnreported(v => !v)}>{showUnreported ? 'Hide unreported fields' : 'Unreported fields'}</button>{showUnreported && Object.entries(values(row)).filter(([, value]) => value == null).map(([key, value]) => <p key={key}>{label(key)}: {formatMetric(value)}</p>)}</div>}</aside></details>}
@@ -701,6 +761,15 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
                                 {[
                                     [adapter?.recordLabel ?? 'Publication records', page.total, `${matched.length} in view · ${rows.length} loaded`],
                                     ...(page.record_counts ? [['Molecular records', page.record_counts.molecular_records, 'Not a unique candidate count'], ['Observations', page.record_counts.observations, 'Events, not generated candidates']] : []),
+                                    ...((() => {
+                                        const acct = (page as NativeGenerationPage & { population_accounting?: { generated: number; evaluated: number; retained: number; excluded: number; observation_only: number } }).population_accounting;
+                                        return acct ? [
+                                            ['Generated', acct.generated, 'Emitted generated records'],
+                                            ['Evaluated', acct.evaluated, 'Scored/evaluated records'],
+                                            ['Retained', acct.retained, 'Retained records'],
+                                            ['Excluded', acct.excluded, 'Excluded/rejected records'],
+                                        ] : [];
+                                    })()),
                                     ...headlineMetrics.map(metric => [isSubsetView ? `Median ${label(metric.key)} (subset)` : `Whole-job median ${label(metric.key)}`, metric.median == null ? '—' : formatMetric(metric.median), `${metric.inViewObserved} observations in this view`]),
                                     ['Selected', selection.length, 'Records for export; saved molecules for operations'],
                                 ].map(([metricTitle, count, detail]) => <div key={String(metricTitle)} className={`${panel} flex min-w-0 items-center justify-between gap-2 px-3 py-2`}><div className="min-w-0"><div title={String(metricTitle)} className="truncate text-xs text-[var(--text-secondary)]">{metricTitle}</div><div className="truncate text-[11px] text-[var(--text-secondary)]">{detail}</div></div><div title={String(detail)} className="text-base font-semibold tabular-nums">{count}</div></div>)}

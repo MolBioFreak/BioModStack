@@ -2,7 +2,7 @@ import { useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateA
 import { EXECUTION_TARGET_STORAGE_KEY, materializeExactStructure } from '../../lib/api';
 import { binderAuthoringKey, writeBinderAuthoringSession } from '../../lib/binderAuthoringSession';
 import type { BC2ShellSourceHandoff } from '../../lib/binderShell';
-import { nativeSequenceInput } from '../../lib/deNovoContinuation';
+import { nativeSequenceInput, prepareSequencePredictionContinuation } from '../../lib/deNovoContinuation';
 import { type initialExecutionPolicy, normalizeResultPolicy, setDraftExecutionPolicy } from '../../lib/executionPolicy';
 import { hasEmbeddedCmRequestAuthority, resolveConformationalMappingCloneData } from './cmCloneHydration';
 import { hydrateFrustratometerSettings, type FrustratometerSettings } from '../../lib/frustratometerApi';
@@ -99,6 +99,10 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
         launchContextQuery,
         routeTemplateId,
         continuationSource,
+        continuationSequence,
+        parsedContinuationSequence,
+        hasValidStructureContinuation,
+        hasValidSequenceContinuation,
         continuationDestination,
         continuationKey,
         appliedContinuation: appliedContinuationRef,
@@ -138,8 +142,20 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
         }
     }, [wizardMode, selectedModelId, selectedModeId, searchParams, setSearchParams, pendingTemplateRouteRef]);
 
+    const stripStaleContinuationKeys = (settings: Record<string, UntypedApiValue>) => {
+        const stale = new Set([
+            'source_structure', 'native_sources', 'input_structure', 'input_pdb', 'target_pdb', 'pdb_path',
+            'ensembles', 'structures', 'rfd4_request', 'complexa_request', 'native_recipe',
+            '_source_prepared', '_source_native_prepared', '_continuation_chains', '_continuation_recipe',
+            '_redesign_source', '_source_sequence_only', 'sequence', 'complex_components',
+            'sequence_continuation', 'model_id', 'mode', 'design_chains', 'context_chains',
+            'binder_chains', 'design_chain', 'designed_chains', 'binder_chain', 'target_chains', 'target_chain',
+        ]);
+        return Object.fromEntries(Object.entries(settings).filter(([key]) => !stale.has(key)));
+    };
+
     useEffect(() => {
-        if (!continuationQuery.data || appliedContinuationRef.current === continuationKey || (projectSetup.active && (!projectSetup.setup || projectSetup.settings.sequence_continuation))) return;
+        if (!continuationQuery.data || appliedContinuationRef.current === continuationKey || (projectSetup.active && !projectSetup.setup)) return;
         appliedContinuationRef.current = continuationKey;
         const preparedValues = continuationDestination === 'sequence'
             ? { sequence_continuation: true, ...continuationQuery.data, ...nativeSequenceInput(selectedModelId || 'proteinmpnn', continuationQuery.data._source_prepared, continuationQuery.data._source_native_prepared, selectedModeId || undefined) }
@@ -150,11 +166,28 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
                         : continuationDestination === 'rfd4_inverse' ? 'inverse' : 'annotated',
                 } : {}),
             };
-        const values = projectSetup.active ? { ...preparedValues, ...projectSetup.settings } : preparedValues;
+        // Explicit URL continuation takes precedence over stale Project setup source bindings.
+        const values = projectSetup.active
+            ? { ...stripStaleContinuationKeys(projectSetup.settings as Record<string, UntypedApiValue>), ...preparedValues }
+            : preparedValues;
         setClonedValues(values);
         setParams(values);
         setDedicatedTemplateVersion((version) => version + 1);
     }, [appliedContinuationRef, continuationDestination, continuationKey, continuationQuery.data, projectSetup.active, projectSetup.settings, projectSetup.setup, selectedModelId, selectedModeId, setClonedValues, setDedicatedTemplateVersion, setParams]);
+
+    useEffect(() => {
+        if (!hasValidSequenceContinuation || !parsedContinuationSequence || appliedContinuationRef.current === continuationKey || (projectSetup.active && !projectSetup.setup)) return;
+        appliedContinuationRef.current = continuationKey;
+        const preparedValues = prepareSequencePredictionContinuation(parsedContinuationSequence);
+        const values = projectSetup.active
+            ? { ...stripStaleContinuationKeys(projectSetup.settings as Record<string, UntypedApiValue>), ...preparedValues }
+            : preparedValues;
+        setWizardMode('templates');
+        setSelectedTemplateId('structure_prediction');
+        setClonedValues(values);
+        setParams(values);
+        setDedicatedTemplateVersion((version) => version + 1);
+    }, [appliedContinuationRef, continuationKey, hasValidSequenceContinuation, parsedContinuationSequence, projectSetup.active, projectSetup.settings, projectSetup.setup, setClonedValues, setDedicatedTemplateVersion, setParams, setSelectedTemplateId, setWizardMode]);
 
     useEffect(() => {
         if (clonedValues?.binder_native_drafts && typeof clonedValues.binder_native_drafts === 'object') {
@@ -196,10 +229,11 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
             else sessionStorage.removeItem(EXECUTION_TARGET_STORAGE_KEY);
             window.dispatchEvent(new Event('bms:execution-target-change'));
         }
-        if (draft.sequence_continuation) appliedContinuationRef.current = continuationKey;
+        const hasExplicitUrlContinuation = hasValidStructureContinuation || hasValidSequenceContinuation;
+        if (draft.sequence_continuation && !hasExplicitUrlContinuation) appliedContinuationRef.current = continuationKey;
         binderNativeDraftsRef.current = { ...draft.binder_native_drafts };
         if (draft.binder_workflow_draft) binderDraftRef.current = draft.binder_workflow_draft;
-        if ((
+        if (!hasExplicitUrlContinuation && (
             ['protonpottsmpnn', 'ppiflow', 'boltzgen', 'proteinmpnn', 'fampnn'].includes(String(draft.model_id))
             || (draft.model_id === 'opendde' && draft.mode === 'design_backbone')
             || (draft.model_id === 'caliby_experimental' && ['ensemble_design', 'sidechain_pack'].includes(draft.mode))
@@ -364,7 +398,7 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
     }, [launchContextQuery.data, setClonedValues, setDedicatedTemplateVersion, setJobName, setParams, setSelectedModeId, setSelectedModelId, setSelectedTemplateId, setWizardMode]);
 
     useEffect(() => {
-        if (continuationSource) return;
+        if (continuationSource || continuationSequence) return;
         const stored = localStorage.getItem('clonedJobData');
         if (!stored) return;
         try {
@@ -565,6 +599,21 @@ export function useJobSubmissionSyncEffects(input: UseJobSubmissionSyncEffectsIn
         setSequencePreparationError(null);
         const native = params._source_native_prepared;
         if (!isSequenceContinuation || !native || selectedModelId === 'caliby_experimental' || params.input_pdb || params.target_pdb) return;
+        // LigandMPNN and ProtonPottsMPNN consume mmCIF/CIF and PDB natively without lossy PDB conversion.
+        if (selectedModelId === 'ligandmpnn' || selectedModelId === 'protonpottsmpnn') {
+            const nativeConsumable = native.native_format === 'bcif'
+                ? native.decoded_path
+                : (native.native_path || native.path);
+            if (nativeConsumable) {
+                setParams((previous) => ({
+                    ...previous,
+                    input_pdb: nativeConsumable,
+                    target_pdb: nativeConsumable,
+                    _source_prepared: native,
+                }));
+                return;
+            }
+        }
         let current = true;
         const preparation = native.format === 'pdb'
             ? Promise.resolve(native)

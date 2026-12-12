@@ -1,4 +1,5 @@
 import { EXECUTION_TARGET_STORAGE_KEY, type Job } from '../../lib/api';
+import { sourceResultReturn } from '../../lib/sourceResultReturn';
 import { hydrateBinderRound } from '../../lib/binderRound';
 import { buildOpenDDEBackboneDesignPayload, hydrateOpenDDEBackboneDesignDraft } from '../opendde/backboneDesign/OpenDDEBackboneDesignModel';
 import type { FrustratometerSettings } from '../../lib/frustratometerApi';
@@ -177,6 +178,12 @@ export const buildWorkflowRequestPayload = (input: BuildWorkflowRequestInput): P
         delete filteredParams._source_prepared;
         delete filteredParams._continuation_chains;
         delete filteredParams._source_native_prepared;
+        delete filteredParams._source_sequence_only;
+        if (selectedModelId === 'caliby_experimental') {
+            for (const alias of ['binder_chains', 'design_chain', 'designed_chains', 'binder_chain', 'target_chains', 'target_chain']) {
+                delete filteredParams[alias];
+            }
+        }
         for (const key of Object.keys(filteredParams)) {
             if (!(key in fampnnUserParams(filteredParams)) || key === 'fampnn_analysis_overrides') delete filteredParams[key];
         }
@@ -198,6 +205,12 @@ export const buildWorkflowRequestPayload = (input: BuildWorkflowRequestInput): P
             ],
         } : governedFilteredParams;
 
+        const continuationReturnTo = typeof window !== 'undefined'
+            ? sourceResultReturn(new URLSearchParams(window.location.search).get('return_to'))
+            : null;
+        const paramsWithReturn = continuationReturnTo && params.source_structure
+            ? { ...finalParams, _return_to: continuationReturnTo }
+            : finalParams;
         return {
             name: jobName,
             source_structure: params.source_structure,
@@ -205,7 +218,7 @@ export const buildWorkflowRequestPayload = (input: BuildWorkflowRequestInput): P
             model_id: selectedModelId,
             mode: selectedModeId,
             ...(hasProteinBinderRound ? { binder_round: hydrateBinderRound(params).binder_round } : {}),
-            params: finalParams,
+            params: paramsWithReturn,
             ...(selectedModelId === 'fampnn' ? fampnnOverridePayload(fampnnOverrides) : {}),
         };
     }

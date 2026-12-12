@@ -71,6 +71,38 @@ async def binder_evidence(session: AsyncSession, job: Job, *, offset: int, limit
                     "limit": limit, "total": total, "records": []}
         from services.binder_selected_round import read_selected
         envelope["selected_rounds"] = await read_selected(session, job)
+        direct_children = list((await session.scalars(select(Job).where(
+            (Job.selection_source_job_id == job.id) | (Job.source_stage_job_id == job.id),
+            Job.id != job.id,
+        ).order_by(Job.created_at, Job.id))).all())
+        continuation_children = []
+        for child in direct_children:
+            child_prov = child.provenance if isinstance(child.provenance, dict) else {}
+            src_struct = child_prov.get("source_structure")
+            parent_ret = child_prov.get("parent_return")
+            if src_struct is None and parent_ret is None and child.selection_source_type not in {"structure", "native_sequence"}:
+                continue
+            if source_design_id is not None:
+                src_design = (
+                    (src_struct.get("design_id") if isinstance(src_struct, dict) else None)
+                    or (src_struct.get("candidate", {}).get("design_id") if isinstance(src_struct, dict) and isinstance(src_struct.get("candidate"), dict) else None)
+                    or (parent_ret.get("design_id") if isinstance(parent_ret, dict) else None)
+                )
+                if src_design != source_design_id:
+                    continue
+            continuation_children.append({
+                "job_id": child.id,
+                "name": child.name,
+                "status": child.status,
+                "model_id": child.model_id,
+                "mode": child.mode,
+                "retry_count": child.retry_count,
+                "error_message": getattr(child, "error_message", None),
+                "selection_source_type": child.selection_source_type,
+                "source_structure": src_struct,
+                "parent_return": parent_ret,
+            })
+        envelope["continuation_children"] = continuation_children
         if source_design_id is not None:
             envelope["source_design_id"] = source_design_id
         if not sources:

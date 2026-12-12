@@ -41,7 +41,9 @@ export function JobSubmission() {
         durableMdDetour,
         launchContextId,
         launchContextQuery,
-        continuationSource,
+        hasValidStructureContinuation,
+        hasValidSequenceContinuation,
+        continuationRouteError,
         continuationDestination,
         continuationKey,
         appliedContinuation,
@@ -105,23 +107,41 @@ export function JobSubmission() {
         savedTemplatesQuery,
     } = state;
 
-    if (continuationDestination !== 'sequence' && continuationSource && (continuationQuery.isPending || (continuationQuery.data && appliedContinuation.current !== continuationKey))) {
+    if (continuationRouteError) {
+        return <div role="alert" className="min-h-screen bg-[var(--bg-primary)] p-6 text-red-400">{continuationRouteError}</div>;
+    }
+    if (projectSetup.active && (projectSetup.isLoading || (projectSetup.setup && hydratedProjectSetup.current !== `${projectSetup.setup.project_id}:${projectSetup.setup.setup_context_id}`))) {
+        return <div className="min-h-screen bg-[var(--bg-primary)] p-6 text-[var(--text-primary)]">Loading Project workflow setup…</div>;
+    }
+    if (projectSetup.active && (projectSetup.error || !projectSetup.setup)) {
+        return <div role="alert" className="min-h-screen bg-[var(--bg-primary)] p-6 text-red-400">Project workflow setup is unavailable or invalid.</div>;
+    }
+    if (projectCard.isEditMode && (projectCard.isLoading || (projectCard.card && projectCard.hydratedIdentityRef.current !== projectCard.identity))) {
+        return <div role="status" className="min-h-screen bg-[var(--bg-primary)] p-6 text-[var(--text-primary)]">Loading Project job card...</div>;
+    }
+    if (projectCard.isEditMode && (projectCard.error || !projectCard.card)) {
+        return <div role="alert" className="min-h-screen bg-[var(--bg-primary)] p-6 text-red-400">Project job card is unavailable or invalid.</div>;
+    }
+    if (continuationDestination !== 'sequence' && hasValidStructureContinuation && (continuationQuery.isLoading || (continuationQuery.data && appliedContinuation.current !== continuationKey))) {
         return <p role="status">Preparing selected structure for the editor…</p>;
     }
-    if (continuationDestination !== 'sequence' && continuationSource && continuationQuery.isError) {
+    if (continuationDestination !== 'sequence' && hasValidStructureContinuation && continuationQuery.isError) {
         return <p role="alert">{String(continuationQuery.error)}</p>;
+    }
+    if (hasValidSequenceContinuation && appliedContinuation.current !== continuationKey) {
+        return <p role="status">Preparing selected sequence for structure prediction…</p>;
     }
     if (preparedStructureScheduler && !projectSetup.active && !projectCard.active) {
         return <PreparedStructureConfirmView state={state} />;
     }
     if (launchContextId && launchContextQuery.isLoading) {
-        return <div className="min-h-screen bg-slate-950 p-6 text-slate-100"><main className="mx-auto max-w-3xl rounded-2xl border border-blue-500/40 bg-blue-950/30 p-5">Resolving immutable Project launch authority…</main></div>;
+        return <div className="min-h-screen bg-[var(--bg-primary)] p-6 text-[var(--text-primary)]"><main className="mx-auto max-w-3xl rounded-2xl border border-[var(--accent-primary)]/40 bg-[var(--bg-secondary)] p-5">Resolving immutable Project launch authority…</main></div>;
     }
     if (launchContextId && launchContextQuery.isError) {
-        return <div className="min-h-screen bg-slate-950 p-6 text-slate-100"><main role="alert" className="mx-auto max-w-3xl rounded-2xl border border-red-500/40 bg-red-950/40 p-5">Project launch is blocked because the launch context is invalid, expired, claimed, or unavailable.</main></div>;
+        return <div className="min-h-screen bg-[var(--bg-primary)] p-6 text-[var(--text-primary)]"><main role="alert" className="mx-auto max-w-3xl rounded-2xl border border-red-500/40 bg-red-950/40 p-5">Project launch is blocked because the launch context is invalid, expired, claimed, or unavailable.</main></div>;
     }
     if (isPreparedStructureFamily) {
-        return <div className="min-h-screen bg-slate-950 p-6 text-slate-100"><main role="alert" className="mx-auto max-w-3xl rounded-2xl border border-red-500/40 bg-red-950/40 p-5">Project launch is blocked because the prepared Boltz-2/Protenix scheduler authority is incomplete or is not reserved by a Project Run Group.</main></div>;
+        return <div className="min-h-screen bg-[var(--bg-primary)] p-6 text-[var(--text-primary)]"><main role="alert" className="mx-auto max-w-3xl rounded-2xl border border-red-500/40 bg-red-950/40 p-5">Project launch is blocked because the prepared Boltz-2/Protenix scheduler authority is incomplete or is not reserved by a Project Run Group.</main></div>;
     }
     if ((standaloneMdOperation || (operationProject && operationSetup)) && durableMdDetour.isPending) {
         return <p>Loading saved MD operation…</p>;
@@ -130,19 +150,7 @@ export function JobSubmission() {
         return <p role="alert">{String(durableMdDetour.error)}</p>;
     }
     if (pendingCmClone) {
-        return <div role="status" className="min-h-screen bg-slate-950 p-6 text-slate-100">Loading cloned conformational-mapping request…</div>;
-    }
-    if (projectSetup.active && (projectSetup.isLoading || (projectSetup.setup && hydratedProjectSetup.current !== `${projectSetup.setup.project_id}:${projectSetup.setup.setup_context_id}`))) {
-        return <div className="min-h-screen bg-slate-950 p-6 text-slate-100">Loading Project workflow setup…</div>;
-    }
-    if (projectSetup.active && (projectSetup.error || !projectSetup.setup)) {
-        return <div role="alert" className="min-h-screen bg-slate-950 p-6 text-red-200">Project workflow setup is unavailable or invalid.</div>;
-    }
-    if (projectCard.isEditMode && (projectCard.isLoading || (projectCard.card && projectCard.hydratedIdentityRef.current !== projectCard.identity))) {
-        return <div role="status" className="min-h-screen bg-slate-950 p-6 text-slate-100">Loading Project job card...</div>;
-    }
-    if (projectCard.isEditMode && (projectCard.error || !projectCard.card)) {
-        return <div role="alert" className="min-h-screen bg-slate-950 p-6 text-red-200">Project job card is unavailable or invalid.</div>;
+        return <div role="status" className="min-h-screen bg-[var(--bg-primary)] p-6 text-[var(--text-primary)]">Loading cloned conformational-mapping request…</div>;
     }
 
     const browserDefaultPolicy = newJobExecutionPolicy().remote_result_policy;
@@ -163,7 +171,7 @@ export function JobSubmission() {
             <div className="min-h-screen px-4 py-5 sm:px-6">
                 <div className={`${selectedTemplateId === 'protein_modification_experimental' ? 'max-w-none' : 'max-w-[2240px]'} mx-auto w-full`}>
                     {!isSequenceContinuation && sourceResultReturn(searchParams.get('return_to')) && (
-                        <button type="button" onClick={handleDedicatedTemplateBack} className="mb-3 rounded-lg border border-slate-700 bg-[#151d2e] px-3 py-2 text-sm font-medium text-slate-200 transition-colors hover:border-slate-500 hover:bg-slate-800">
+                        <button type="button" onClick={handleDedicatedTemplateBack} className="mb-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-tertiary)] px-3 py-2 text-sm font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]">
                             Back to selected result
                         </button>
                     )}
