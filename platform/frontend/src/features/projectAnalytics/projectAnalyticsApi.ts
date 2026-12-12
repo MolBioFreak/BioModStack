@@ -36,9 +36,9 @@ export async function getAllProjectHub(
     let firstPage: ProjectHubResponse | null = null;
     const allInSilico = new Map<string, ProjectHubResponse['sections']['in_silico'][number]>();
     const allAnalyticsRuns = new Map<string, NonNullable<ProjectHubResponse['sections']['analytics_runs']>[number]>();
-    let pages = 0;
+    const seenCursors = new Set<string>();
 
-    while (pages < 25) {
+    while (true) {
         const page = await getProjectHub(projectId, { limit: 500, cursor, signal });
         if (!firstPage) firstPage = page;
         for (const item of page.sections.in_silico ?? []) {
@@ -47,8 +47,9 @@ export async function getAllProjectHub(
         for (const item of page.sections.analytics_runs ?? []) {
             if (!allAnalyticsRuns.has(item.id)) allAnalyticsRuns.set(item.id, item);
         }
-        pages += 1;
-        if (!page.next_cursor || page.next_cursor === cursor) break;
+        if (!page.next_cursor) break;
+        if (seenCursors.has(page.next_cursor)) throw Error('Project membership cursor repeated');
+        seenCursors.add(page.next_cursor);
         cursor = page.next_cursor;
     }
 
@@ -69,7 +70,7 @@ export async function getAllProjectHub(
 export async function fetchProjectJobsByIds(jobIds: readonly string[], signal?: AbortSignal): Promise<Job[]> {
     const uniqueIds = [...new Set(jobIds.map((id) => id.trim()).filter(Boolean))];
     if (uniqueIds.length === 0) return [];
-    const CHUNK = 200;
+    const CHUNK = 100;
     const out: Job[] = [];
     const seen = new Set<string>();
     for (let i = 0; i < uniqueIds.length; i += CHUNK) {
@@ -92,7 +93,10 @@ export async function fetchProjectJobsByIds(jobIds: readonly string[], signal?: 
             }
         }
     }
-    return out;
+    const indexed = new Map(out.map(j=>[j.id,j]));
+    const missing = uniqueIds.filter(id=>!indexed.has(id));
+    if(missing.length) throw Error(`Unable to load ${missing.length} selected jobs. Refresh the scope.`);
+    return uniqueIds.map(id=>indexed.get(id)!);
 }
 
 export async function getAnalysisRunEnvelope(

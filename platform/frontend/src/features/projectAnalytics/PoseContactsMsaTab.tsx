@@ -1,3 +1,4 @@
+import {collectModels} from './analyticsDataset';
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { Play, Link2, Sparkles } from 'lucide-react';
@@ -94,7 +95,11 @@ export function PoseContactsMsaTab({
     const cohortQuery = useQuery({
         queryKey: ['project-cohort-compare', cohortRunId],
         enabled: Boolean(cohortRunId),
-        queryFn: ({ signal }) => fetchCohortCompare(cohortRunId!, undefined, signal),
+        queryFn: async ({ signal }) => {
+            const load = (offset_models:number) => fetchCohortCompare(cohortRunId!, {offset_models,limit_models:1000}, signal);
+            const first = await load(0);
+            return first.status==='completed' ? collectModels(first,load) : first;
+        },
         refetchInterval: (q) => {
             const st = q.state.data?.status;
             return st && ['completed', 'failed'].includes(st) ? false : 2000;

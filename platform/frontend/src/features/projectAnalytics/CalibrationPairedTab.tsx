@@ -155,7 +155,7 @@ export function CalibrationPairedTab({
 
     const pairedMutation = useMutation({
         mutationFn: async () => {
-            const count = Math.min(pairAIds.length, pairBIds.length);
+            const count = pairAIds.length;
             const pairs = Array.from({ length: count }, (_, idx) => ({
                 pair_id: `pair_${idx + 1}`,
                 job_id_a: pairAIds[idx]!,
@@ -356,7 +356,7 @@ export function CalibrationPairedTab({
                     </div>
                     <Button
                         size="sm"
-                        disabled={pairedMutation.isPending || Math.min(pairAIds.length, pairBIds.length) < 2}
+                        disabled={pairedMutation.isPending || pairAIds.length < 2 || pairAIds.length !== pairBIds.length}
                         onClick={() => pairedMutation.mutate()}
                     >
                         <Play className="h-3.5 w-3.5" />
@@ -364,6 +364,11 @@ export function CalibrationPairedTab({
                     </Button>
                 </div>
 
+                {(pairAIds.length>0 || pairBIds.length>0) && <div className="text-xs">
+                    <strong>Manual pairs in selection list order. Review before running.</strong>
+                    {pairAIds.length!==pairBIds.length && <p>Unequal groups. Choose a counterpart for each row.</p>}
+                    {Array.from({length:Math.max(pairAIds.length,pairBIds.length)},(_,i)=><p key={i}>{jobs.find(j=>j.id===pairAIds[i])?.name??'Missing A'} ↔ {jobs.find(j=>j.id===pairBIds[i])?.name??'Missing B'}</p>)}
+                </div>}
                 <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-3">
                     <label className="min-w-0 space-y-1">
                         <span className="text-content-muted">Metric</span>

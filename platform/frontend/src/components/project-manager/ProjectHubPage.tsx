@@ -295,7 +295,7 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
     const launchProjectAnalytics = (ids: readonly string[] = selectedJobIds) => {
         const base = `/projects/${encodeURIComponent(projectId)}/analytics`;
         if (ids.length > 0) {
-            navigate(`${base}?jobs=${encodeURIComponent(ids.join(','))}`);
+            navigate(base, {state:{projectId,jobIds:[...ids]}});
         } else {
             navigate(base);
         }
@@ -422,9 +422,8 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                         </button>
                         {(capabilities.has_stats || capabilities.has_in_silico) && (
                             <Link
-                                to={selectedJobIds.length > 0
-                                    ? `/projects/${encodeURIComponent(projectId)}/analytics?jobs=${encodeURIComponent(selectedJobIds.join(','))}`
-                                    : `/projects/${encodeURIComponent(projectId)}/analytics`}
+                                to={`/projects/${encodeURIComponent(projectId)}/analytics`}
+                                state={selectedJobIds.length ? {projectId,jobIds:selectedJobIds} : null}
                                 className="rounded-lg border border-accent bg-accent/15 px-3 py-1.5 text-xs font-semibold text-accent hover:bg-accent/25"
                             >
                                 Project Analytics{selectedJobIds.length > 0 ? ` (${selectedJobIds.length})` : ''}
@@ -546,10 +545,10 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                             action={filteredInSilico.length >= 2 ? (
                                 <button
                                     type="button"
-                                    onClick={() => launchProjectAnalytics(selectedJobIds.length >= 2 ? selectedJobIds : filteredInSilico.map((i) => i.id))}
+                                    onClick={() => launchProjectAnalytics(selectedJobIds)}
                                     className="rounded-lg border border-cyan-500/60 bg-cyan-950/60 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-900/70"
                                 >
-                                    {selectedJobIds.length >= 2 ? `Analyze Selected (${selectedJobIds.length}) →` : 'Analyze All →'}
+                                    {selectedJobIds.length > 0 ? `Analyze Selected (${selectedJobIds.length}) →` : 'Analyze All →'}
                                 </button>
                             ) : undefined}
                         >
@@ -561,7 +560,7 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                                             onClick={() => setSelectedJobIds(filteredInSilico.map((i) => i.id))}
                                             className="rounded-full border border-slate-600 bg-slate-800 px-2.5 py-0.5 font-semibold text-slate-200 hover:border-cyan-400"
                                         >
-                                            Select all ({filteredInSilico.length})
+                                            Select loaded ({filteredInSilico.length})
                                         </button>
                                         {cohortChips.map((chip) => (
                                             <button

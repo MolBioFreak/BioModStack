@@ -1,3 +1,5 @@
+import {MeasurementImport} from './MeasurementImport';
+import type {CohortGroupCompareRequest} from './projectAnalyticsTypes';
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { ChevronDown, ChevronRight, Download, ExternalLink, Play, Plus, Trash2 } from 'lucide-react';
@@ -78,8 +80,10 @@ export function CohortGroupStatsTab({
     const [pairingMode, setPairingMode] = useState<'none' | 'strip_group_token' | 'regex_capture'>('none');
     const [pairingRegex, setPairingRegex] = useState('');
     const [selectedMetrics, setSelectedMetrics] = useState<string[]>(['ipsae', 'iptm', 'ptm', 'plddt']);
-    const [surfaceRunId, setSurfaceRunId] = useState<string>('');
-    const [crossRunId, setCrossRunId] = useState<string>('');
+    const [surfaceParts,setSurfaceParts]=useState<string[]>([]);
+    const surfaceRunId=surfaceParts[0]??'';
+    const [crossParts,setCrossParts]=useState<string[]>([]);
+    const crossRunId=crossParts[0]??'';
     const [correlateX, setCorrelateX] = useState<string>('');
     const [correlateY, setCorrelateY] = useState<string>('');
     const [runPca, setRunPca] = useState<boolean>(true);
@@ -174,7 +178,8 @@ export function CohortGroupStatsTab({
     };
 
     const mutation = useMutation({
-        mutationFn: () => {
+        mutationFn: (table?: CohortGroupCompareRequest) => {
+            if(table) return runCohortGroupCompare({...table,project_id:projectId,force_refresh:forceRefresh});
             const activeRules = rules
                 .filter((r) => r.name.trim() && r.pattern.trim())
                 .map((r) => ({ name: r.name.trim(), pattern: r.pattern.trim(), is_regex: Boolean(r.is_regex) }));
@@ -193,7 +198,9 @@ export function CohortGroupStatsTab({
                 pairing_regex: pairingMode === 'regex_capture' ? pairingRegex.trim() : null,
                 metrics: metricsToRun.length > 0 ? metricsToRun : ['ipsae', 'iptm'],
                 surface_run_id: surfaceRunId || null,
+                surface_run_ids: surfaceParts,
                 cross_run_id: crossRunId || null,
+                cross_run_ids: crossParts,
                 correlate_x: correlateX || null,
                 correlate_y: correlateY || null,
                 run_pca: runPca,
@@ -263,7 +270,7 @@ export function CohortGroupStatsTab({
             pr.pair_key,
             pr.label_a,
             pr.label_b,
-            ...metricKeys.flatMap((k): Array<string | number> => {
+            ...metricKeys.flatMap<string|number>((k) => {
                 const cell = pr.metrics[k];
                 return cell ? [cell.a, cell.b, cell.delta] : ['', '', ''];
             }),
@@ -287,12 +294,13 @@ export function CohortGroupStatsTab({
                             <input type="checkbox" checked={forceRefresh} onChange={(e) => setForceRefresh(e.target.checked)} />
                             Force recompute
                         </label>
-                        <Button size="sm" disabled={mutation.isPending || !canRun} onClick={() => mutation.mutate()}>
+                        <Button size="sm" disabled={mutation.isPending || !canRun} onClick={() => mutation.mutate(undefined)}>
                             <Play className="h-3.5 w-3.5" /> {mutation.isPending ? 'Running Stats Toolkit…' : 'Run Cohort Group Stats'}
                         </Button>
                     </div>
                 </div>
 
+                <MeasurementImport ids={selectedJobIds} busy={mutation.isPending} submit={request=>mutation.mutate(request)}/>
                 {/* Row 1: Grouping mode, granularity, pairing */}
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                     <label className="space-y-1">
@@ -426,11 +434,11 @@ export function CohortGroupStatsTab({
                 {/* Optional Biophysical Joins + Metrics + Correlation */}
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                     <label className="space-y-1">
-                        <span className="font-semibold text-content-muted">Join Saved Surface ESP Run (optional)</span>
+                        <span className="font-semibold text-content-muted">Join saved surface results (select compatible parts)</span>
                         <select
                             aria-label="Join saved surface run"
-                            value={surfaceRunId}
-                            onChange={(e) => setSurfaceRunId(e.target.value)}
+                            multiple value={surfaceParts}
+                            onChange={(e)=>setSurfaceParts(Array.from(e.target.selectedOptions,o=>o.value).filter(Boolean))}
                             className="w-full rounded-lg border border-border-primary bg-surface-tertiary px-2.5 py-1.5 text-xs text-content-primary"
                         >
                             <option value="">None (confidence metrics only)</option>
@@ -440,11 +448,11 @@ export function CohortGroupStatsTab({
                         </select>
                     </label>
                     <label className="space-y-1">
-                        <span className="font-semibold text-content-muted">Join Saved 3D Cross-Analysis Run (optional)</span>
+                        <span className="font-semibold text-content-muted">Join saved cross-analysis results (select compatible parts)</span>
                         <select
                             aria-label="Join saved cross-analysis run"
-                            value={crossRunId}
-                            onChange={(e) => setCrossRunId(e.target.value)}
+                            multiple value={crossParts}
+                            onChange={(e)=>setCrossParts(Array.from(e.target.selectedOptions,o=>o.value).filter(Boolean))}
                             className="w-full rounded-lg border border-border-primary bg-surface-tertiary px-2.5 py-1.5 text-xs text-content-primary"
                         >
                             <option value="">None</option>
@@ -522,6 +530,13 @@ export function CohortGroupStatsTab({
             {/* Results Area */}
             {result && (
                 <div className="space-y-4">
+                    {!!result.ambiguous_keys?.length && <p>Ambiguous keys excluded from pairs: {result.ambiguous_keys.join(', ')}</p>}
+                    {result.grouping_mode==='table' && <p>Imported observations · {result.groups.join(' / ')} · {result.n_units_grouped} rows</p>}
+                    {Object.entries(result.mixed_effects??{}).map(([metric,model])=><details key={metric}><summary>Mixed effects · {metric}</summary><pre className="overflow-auto text-xs">{JSON.stringify(model,null,2)}</pre></details>)}
+                    {!!activeSummary?.post_hoc?.length && <details><summary>Dunn–Holm comparisons · {activeSummary.label}</summary>
+                        {activeSummary.post_hoc.map((row,i)=><p key={i}>{String(row.first_level)} vs {String(row.second_level)} · adjusted p = {fmtP(Number(row.adjusted_p_value))}</p>)}
+                    </details>}
+                    {!!result.pca?.loadings?.length && <details><summary>PCA loadings · PC1 / PC2</summary>{result.pca.loadings.map(r=><p key={r.feature}>{r.label}: {r.pc1} / {r.pc2}</p>)}</details>}
                     {/* Result Summary Header */}
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-primary bg-surface-secondary px-4 py-2.5 text-xs">
                         <div className="flex flex-wrap items-center gap-2">
@@ -616,7 +631,7 @@ export function CohortGroupStatsTab({
                                             <td className="px-3 py-2 text-right">
                                                 {ms.stats_run?.run_id ? (
                                                     <a
-                                                        href={buildStatsToolkitRunUrl(ms.stats_run.run_id) ?? undefined}
+                                                        href={buildStatsToolkitRunUrl(ms.stats_run.run_id)??undefined}
                                                         target="_blank"
                                                         rel="noreferrer"
                                                         onClick={(e) => e.stopPropagation()}
@@ -673,7 +688,7 @@ export function CohortGroupStatsTab({
                                     </h3>
                                     {result.pca.stats_run?.run_id && (
                                         <a
-                                            href={buildStatsToolkitRunUrl(result.pca.stats_run.run_id) ?? undefined}
+                                            href={buildStatsToolkitRunUrl(result.pca.stats_run.run_id)??undefined}
                                             target="_blank"
                                             rel="noreferrer"
                                             className="inline-flex items-center gap-1 text-[11px] text-accent hover:underline"

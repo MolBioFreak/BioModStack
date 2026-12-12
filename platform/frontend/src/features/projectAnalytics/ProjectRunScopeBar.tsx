@@ -42,6 +42,7 @@ export function ProjectRunScopeBar({
     const [searchText, setSearchText] = useState('');
     const [useRegex, setUseRegex] = useState(false);
     const [statusFilter, setStatusFilter] = useState<'completed' | 'all'>('completed');
+    const [metricFilter,setMetricFilter]=useState<'all'|'max_ipsae'|'max_iptm'|'max_plddt'>('all');
     const [modeFilter, setModeFilter] = useState<string>('all');
     const [page, setPage] = useState(0);
     const [newCohortName, setNewCohortName] = useState('');
@@ -94,12 +95,13 @@ export function ProjectRunScopeBar({
         return allItems.filter((item) => {
             if (statusFilter === 'completed' && item.status !== 'completed') return false;
             if (modeFilter !== 'all' && item.mode !== modeFilter) return false;
+            if(metricFilter!=='all' && item[metricFilter]==null) return false;
             if (!q) return true;
-            const hay = `${item.title} ${item.subtitle ?? ''} ${item.batch_name ?? ''} ${item.model_id ?? ''} ${item.mode ?? ''}`;
+            const hay = `${item.id} ${item.experiment_id??''} ${item.title} ${item.subtitle ?? ''} ${item.batch_name ?? ''} ${item.model_id ?? ''} ${item.mode ?? ''}`;
             if (rx) return rx.test(hay);
             return hay.toLowerCase().includes(qLow);
         });
-    }, [allItems, searchText, useRegex, regexError, statusFilter, modeFilter]);
+    }, [allItems, searchText, useRegex, regexError, statusFilter, modeFilter,metricFilter]);
 
     const totalPages = Math.max(1, Math.ceil(filteredItems.length / PAGE_SIZE));
     const safePage = Math.min(page, totalPages - 1);
@@ -219,6 +221,9 @@ export function ProjectRunScopeBar({
                             <option value="completed">Completed only</option>
                             <option value="all">All statuses</option>
                         </select>
+                        <select aria-label="Available metric" className="rounded-lg bg-surface-tertiary p-1 text-xs" value={metricFilter} onChange={e=>{setMetricFilter(e.target.value as typeof metricFilter);setPage(0);}}>
+                            <option value="all">All metrics</option><option value="max_ipsae">Has ipSAE</option><option value="max_iptm">Has ipTM</option><option value="max_plddt">Has pLDDT</option>
+                        </select>
                         <select
                             aria-label="Filter mode"
                             value={modeFilter}
@@ -241,6 +246,7 @@ export function ProjectRunScopeBar({
                         >
                             Select Filtered ({filteredItems.length})
                         </Button>
+                        <Button size="sm" variant="secondary" onClick={()=>{const excluded=new Set(filteredItems.map(i=>i.id));onChangeSelectedJobIds(selectedJobIds.filter(id=>!excluded.has(id)));}}>Exclude filtered</Button>
                         <Button
                             size="sm"
                             variant="secondary"
@@ -284,7 +290,7 @@ export function ProjectRunScopeBar({
                             </div>
                             <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto pr-1">
                                 {batchGroups.map((bg) => {
-                                    const targetIds = statusFilter === 'completed' && bg.completedIds.length > 0
+                                    const targetIds = statusFilter === 'completed'
                                         ? bg.completedIds
                                         : bg.ids;
                                     const isExact = targetIds.length === selectedJobIds.length

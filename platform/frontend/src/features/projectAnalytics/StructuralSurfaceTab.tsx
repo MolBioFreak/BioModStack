@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import {referencePages} from './analyticsDataset';
+import { useEffect, useMemo, useState, useRef } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { Play, Layers, ChevronDown, ChevronRight, Download } from 'lucide-react';
 import type { Job } from '../../lib/api';
@@ -110,6 +111,7 @@ export function StructuralSurfaceTab({
     useEffect(() => {
         if (initialSurfaceRunId) setSurfaceRunId(initialSurfaceRunId);
     }, [initialSurfaceRunId]);
+    const [reference,setReference]=useState('');
     const [anchorChain, setAnchorChain] = useState('A');
     const [receptorChain, setReceptorChain] = useState('A');
     const [partnerChain, setPartnerChain] = useState('B');
@@ -142,12 +144,39 @@ export function StructuralSurfaceTab({
 
     const hasValidParalogPair = Boolean(paralogJobA && paralogJobB && paralogJobA !== paralogJobB);
 
+    const stopAfterPart = useRef(false);
+    const [progress,setProgress]=useState('');
+    useEffect(()=>()=>{stopAfterPart.current=true;},[]);
+    async function submitParts<T extends {run_id:string;status:string;error_message?:string|null}>(
+        payload:Record<string,unknown>, limit:number, start:(body:Record<string,unknown>)=>Promise<T>,
+        read:(id:string)=>Promise<T>, toolId:string, title:string, display:(id:string)=>void,
+    ) {
+        const pages=referencePages(jobIds,String(payload.reference_job_id),limit);
+        stopAfterPart.current=false;
+        for(const [index,part] of pages.entries()){
+            if(stopAfterPart.current) break;
+            const label=pages.length>1?` · part ${index+1}/${pages.length}`:'';
+            setProgress(label);
+            let response=await start({...payload,job_ids:part});
+            display(response.run_id);
+            onAnalysisRunReady?.({runId:response.run_id,toolId,title:`${config.title || 'Project'} · ${title}${label}`});
+            if(pages.length===1) return;
+            while(!['completed','failed','cancelled'].includes(response.status)){
+                if(stopAfterPart.current) return;
+                await new Promise(resolve=>setTimeout(resolve,3000));
+                response=await read(response.run_id);
+            }
+            if(response.status!=='completed') throw Error(response.error_message||response.status);
+        }
+        setProgress(stopAfterPart.current?'No further parts will be submitted':'All parts finished. Open Saved Analyses for individual results.');
+    }
     const crossStart = useMutation({
         mutationFn: async () => {
             const shouldComputeContacts = computeContactPersistence || hasValidParalogPair;
             const parsedCutoff = Number(contactCutoff);
             const payload: Record<string, unknown> = {
-                job_ids: jobIds.slice(0, MAX_CROSS_ANALYSIS_JOBS),
+                job_ids: jobIds,
+                reference_job_id: jobIds.includes(reference)?reference:jobIds[0],
                 anchor_chain: anchorChain,
                 cohort_run_id: cohortRunId,
                 reference_label: config.reference_label,
@@ -173,17 +202,7 @@ export function StructuralSurfaceTab({
                     partner_chain: partnerChain.trim() || null,
                 };
             }
-            return startStructuralCrossAnalysis(payload);
-        },
-        onSuccess: (data) => {
-            if (data.run_id) {
-                setCrossRunId(data.run_id);
-                onAnalysisRunReady?.({
-                    runId: data.run_id,
-                    toolId: 'structural_cross_analysis_v1',
-                    title: `${config.title || 'Project'} · Structural Cross-Analysis`,
-                });
-            }
+            return submitParts(payload, MAX_CROSS_ANALYSIS_JOBS, startStructuralCrossAnalysis, getStructuralCrossAnalysis, 'structural_cross_analysis_v1', 'Structural Cross-Analysis', setCrossRunId);
         },
     });
 
@@ -191,9 +210,10 @@ export function StructuralSurfaceTab({
         mutationFn: async () => {
             const parsedIfaceCutoff = Number(interfaceCutoff);
             const payload: Record<string, unknown> = {
-                job_ids: jobIds.slice(0, MAX_SURFACE_ANALYSIS_JOBS),
+                job_ids: jobIds,
+                reference_job_id: jobIds.includes(reference)?reference:jobIds[0],
                 anchor_chain: anchorChain,
-                cross_analysis_run_id: crossRunId,
+                cross_analysis_run_id: jobIds.length<=MAX_CROSS_ANALYSIS_JOBS ? crossRunId : null,
                 cohort_run_id: cohortRunId,
                 reference_label: config.reference_label,
                 reference_numbering_offset: config.reference_offset,
@@ -206,17 +226,7 @@ export function StructuralSurfaceTab({
                 payload.partner_chain = partnerChain.trim() || null;
                 payload.interface_distance_cutoff_angstrom = Number.isFinite(parsedIfaceCutoff) && parsedIfaceCutoff > 0 ? parsedIfaceCutoff : 6.0;
             }
-            return startStructuralSurface(payload);
-        },
-        onSuccess: (data) => {
-            if (data.run_id) {
-                setSurfaceRunId(data.run_id);
-                onAnalysisRunReady?.({
-                    runId: data.run_id,
-                    toolId: 'structural_surface_v1',
-                    title: `${config.title || 'Project'} · Surface SASA & Screened ESP`,
-                });
-            }
+            return submitParts(payload, MAX_SURFACE_ANALYSIS_JOBS, startStructuralSurface, getStructuralSurface, 'structural_surface_v1', 'Surface SASA & Screened ESP', setSurfaceRunId);
         },
     });
 
@@ -410,11 +420,13 @@ export function StructuralSurfaceTab({
                     </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                    <Button size="sm" disabled={crossStart.isPending || jobIds.length === 0} onClick={() => crossStart.mutate()}>
-                        <Play className="h-3.5 w-3.5" /> Run Medoids, RMSF &amp; Hinge ({Math.min(jobIds.length, MAX_CROSS_ANALYSIS_JOBS)})
+                    <label className="text-xs">Reference <select className="max-w-72 bg-surface-secondary" value={jobIds.includes(reference)?reference:jobIds[0]??''} onChange={e=>setReference(e.target.value)}>{jobs.map(j=><option key={j.id} value={j.id}>{j.name}</option>)}</select></label>
+                    <span className="text-xs">{jobIds.length>24?'Reference versus each':'All pairs'}</span>
+                    <Button size="sm" disabled={crossStart.isPending || surfaceStart.isPending || !jobIds.length || (hasValidParalogPair && jobIds.length > MAX_CROSS_ANALYSIS_JOBS)} onClick={() => crossStart.mutate()}>
+                        <Play className="h-3.5 w-3.5" /> Run Medoids, RMSF &amp; Hinge ({jobIds.length})
                     </Button>
-                    <Button size="sm" variant="secondary" disabled={surfaceStart.isPending || jobIds.length === 0} onClick={() => surfaceStart.mutate()}>
-                        <Layers className="h-3.5 w-3.5" /> Run Surface SASA &amp; ESP ({Math.min(jobIds.length, MAX_SURFACE_ANALYSIS_JOBS)})
+                    <Button size="sm" variant="secondary" disabled={surfaceStart.isPending || crossStart.isPending || !jobIds.length} onClick={() => surfaceStart.mutate()}>
+                        <Layers className="h-3.5 w-3.5" /> Run Surface SASA &amp; ESP ({jobIds.length})
                     </Button>
                     {crossData && ensembles.length > 0 && (
                         <Button
@@ -464,11 +476,13 @@ export function StructuralSurfaceTab({
                     )}
                 </div>
             </div>
+            {(crossStart.error||surfaceStart.error||crossQuery.error||surfaceQuery.error) && <p role="alert">{String(crossStart.error||surfaceStart.error||crossQuery.error||surfaceQuery.error)}</p>}
+            {progress && <p>{progress} {(crossStart.isPending||surfaceStart.isPending) && <button onClick={()=>{stopAfterPart.current=true;setProgress('Stopping after current submission');}}>Stop submitting more parts</button>}</p>}
             {(jobIds.length > MAX_CROSS_ANALYSIS_JOBS || crossData?.pairwise_mode === 'reference_vs_each' || surfaceData?.pairwise_mode === 'reference_vs_each') && (
                 <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                     {jobIds.length > MAX_CROSS_ANALYSIS_JOBS && (
                         <span>
-                            {jobIds.length} runs are currently scoped. 3D Cross-Analysis processes up to {MAX_CROSS_ANALYSIS_JOBS} runs and Surface ESP up to {MAX_SURFACE_ANALYSIS_JOBS} runs — narrow your selection in “Select Runs &amp; Cohorts” above if you want a specific subset.{' '}
+                            {jobIds.length} runs are currently scoped. Large selections run in separate parts (up to {MAX_CROSS_ANALYSIS_JOBS} cross or {MAX_SURFACE_ANALYSIS_JOBS} surface jobs each), with one shared reference. Stay on this tab for subsequent submissions. Each part has its own results; this is not an all-pairs matrix. Choose a single part for a paralog diff.{' '}
                         </span>
                     )}
                     {(crossData?.pairwise_mode === 'reference_vs_each' || surfaceData?.pairwise_mode === 'reference_vs_each') && (

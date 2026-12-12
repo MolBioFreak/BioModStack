@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from database import Design, Job, ProjectJobCard
+from services.project_report import report_scope, invoke_child
 from services.stats_toolkit_client import (
     STATS_TOOLKIT_UNAVAILABLE_REASON,
     StatsToolkitClient,
@@ -965,11 +966,7 @@ async def _run_tool_async(
     tool_id: str,
     inputs: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    runner = getattr(client, "run_tool_with_parquet_overflow", None)
-    if callable(runner):
-        run_ref, result = await asyncio.to_thread(runner, workspace_id, tool_id, inputs)
-    else:
-        run_ref, result = await asyncio.to_thread(client.run_tool, workspace_id, tool_id, inputs)
+    run_ref, result = await invoke_child(client, workspace_id, tool_id, inputs)
     return _normalize_stats_run(run_ref), result
 
 
@@ -1438,6 +1435,7 @@ async def run_ensemble_inference(
 # ---------------------------------------------------------------------------
 
 
+@report_scope
 async def run_paired_compare(
     session: AsyncSession,
     req: PairedCompareRequest,
@@ -1807,6 +1805,7 @@ class _PendingCalibrationUnit:
     metric_vectors: dict[str, list[float]]
 
 
+@report_scope
 async def run_calibration_screening(
     session: AsyncSession,
     req: CalibrationScreeningRequest,
@@ -2765,6 +2764,7 @@ def _euclidean_distance_matrix(rows: list[list[float]]) -> list[list[float]]:
     return matrix
 
 
+@report_scope
 async def run_factorial_matrix(
     session: AsyncSession,
     req: FactorialMatrixRequest,

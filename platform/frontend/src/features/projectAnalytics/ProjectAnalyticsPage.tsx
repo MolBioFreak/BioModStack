@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom';
+import { useMutation, useQuery, useQueries, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, BookmarkCheck, ExternalLink, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { projectManagerErrorMessage, type ProjectHubItem } from '../../lib/projectManager';
 import { Button } from '../../components/ui/Button';
@@ -56,6 +56,9 @@ const EMPTY_CONFIG: ProjectAnalyticsConfig = {
 
 export default function ProjectAnalyticsPage() {
     const { projectId = '' } = useParams<{ projectId: string }>();
+    return <AnalyticsWorkspace key={projectId} projectId={projectId}/>;
+}
+function AnalyticsWorkspace({projectId}:{projectId:string}) {
     const [searchParams, setSearchParams] = useSearchParams();
     const queryClient = useQueryClient();
 
@@ -94,7 +97,7 @@ export default function ProjectAnalyticsPage() {
     // Sync URL analysis_run_id changes (e.g. browser navigation)
     const urlAnalysisRunId = searchParams.get('analysis_run_id');
     useEffect(() => {
-        if (urlAnalysisRunId && urlAnalysisRunId !== activeAnalysisRunId) {
+        if (urlAnalysisRunId !== activeAnalysisRunId) {
             setActiveAnalysisRunId(urlAnalysisRunId);
         }
     }, [urlAnalysisRunId, activeAnalysisRunId]);
@@ -115,19 +118,23 @@ export default function ProjectAnalyticsPage() {
         [hubQuery.data?.sections.analytics_runs],
     );
 
+    const location = useLocation();
     const urlJobIds = useMemo(() => {
         const raw = searchParams.get('jobs');
         if (raw && raw.trim()) {
             return [...new Set(raw.split(',').map((s) => s.trim()).filter(Boolean))];
         }
-        return null;
-    }, [searchParams]);
+        return location.state?.projectId===projectId && Array.isArray(location.state.jobIds)
+            ? location.state.jobIds as string[] : null;
+    }, [searchParams,location.state,projectId]);
 
     const selectedJobIds = useMemo(() => {
         if (customSelectedJobIds !== null) return customSelectedJobIds;
-        if (urlJobIds && urlJobIds.length > 0) return urlJobIds;
+        if (urlJobIds && !activeAnalysisRunId) return urlJobIds;
+        const saved = savedAnalyticsRuns.find(item=>item.id===activeAnalysisRunId);
+        if(saved?.source_job_ids?.length) return saved.source_job_ids;
         return allInSilicoItems.map((item) => item.id);
-    }, [customSelectedJobIds, urlJobIds, allInSilicoItems]);
+    }, [customSelectedJobIds, urlJobIds, allInSilicoItems,savedAnalyticsRuns,activeAnalysisRunId]);
 
     // Only hydrate full Job details for up to active selected runs (chunked, never truncated at 500)
     const jobsQuery = useQuery({
@@ -153,6 +160,9 @@ export default function ProjectAnalyticsPage() {
     useEffect(() => {
         const env = analysisEnvelopeQuery.data;
         if (!env || !env.run_id) return;
+        setHydratedCrossRunId(null);setHydratedSurfaceRunId(null);setCohortRunId(null);
+        setHydratedCalibration(null);setHydratedPaired(null);setHydratedFactorial(null);setHydratedCohortGroup(null);
+        setActiveRunRef(null);
         const aType = env.analysis_type;
         if (aType === 'structural_cross_analysis_v1') {
             setActiveTab('structural');
@@ -198,9 +208,9 @@ export default function ProjectAnalyticsPage() {
     });
 
     const suggestFactorsMutation = useMutation({
-        mutationFn: () => suggestFactorTable({
+        mutationFn: () => !selectedJobIds.length ? Promise.reject(new Error("Select jobs first")) : suggestFactorTable({
             project_id: projectId,
-            job_ids: selectedJobIds.length > 0 ? selectedJobIds : undefined,
+            job_ids: selectedJobIds,
             include_completed_only: true,
         }),
         onSuccess: (data) => {
@@ -210,6 +220,7 @@ export default function ProjectAnalyticsPage() {
 
     const saveHandoffMutation = useMutation({
         mutationFn: async (overrideRef?: {
+            ids?:string[];
             runId: string;
             toolId: string;
             title: string;
@@ -222,8 +233,12 @@ export default function ProjectAnalyticsPage() {
                 entity_kind: target.entityKind,
                 tool_id: target.toolId,
                 title: target.title,
-                source_job_ids: selectedJobIds,
+                source_job_ids: overrideRef?.ids??selectedJobIds,
             });
+        },
+        onError: (error,ref)=>{
+            if(ref) autoSavedIdsRef.current.delete(ref.runId);
+            setHandoffNotice(`Report not linked. Retry Save. ${projectManagerErrorMessage(error)}`);
         },
         onSuccess: async (receipt) => {
             setHandoffNotice(`Saved verified receipt (${receipt.receipt_id.slice(0, 12)}) to Project Hub.`);
@@ -232,6 +247,27 @@ export default function ProjectAnalyticsPage() {
         },
     });
 
+    type PendingReport = {runId:string;toolId:string;title:string;entityKind:'analysis_run';ids:string[]};
+    const [pending,setPending]=useState<PendingReport[]>([]);
+    const pendingResults=useQueries({queries:pending.map(r=>({
+        queryKey:['pending-project-analysis',projectId,r.runId],
+        queryFn:()=>getAnalysisRunEnvelope(r.runId),
+        refetchInterval:2500,
+    }))});
+    useEffect(()=>{
+        pendingResults.forEach((q,i)=>{
+            const item=pending[i];
+            if(!item || autoSavedIdsRef.current.has(item.runId)) return;
+            if(q.isError || ['failed','cancelled'].includes(q.data?.status??'')){
+                setHandoffNotice(`Could not save ${item.title}: ${q.data?.status??'status unavailable'}`);
+                setPending(prev=>prev.filter(x=>x.runId!==item.runId));return;
+            }
+            if(q.data?.status!=='completed') return;
+            autoSavedIdsRef.current.add(item.runId);
+            setPending(prev=>prev.filter(x=>x.runId!==item.runId));
+            saveHandoffMutation.mutate(item);
+        });
+    },[pendingResults,pending,saveHandoffMutation]);
     const handleRunReady = (ref: {
         runId: string;
         toolId: string;
@@ -243,20 +279,14 @@ export default function ProjectAnalyticsPage() {
         const alreadySaved = savedAnalyticsRuns.some((item) => item.id === ref.runId)
             || autoSavedIdsRef.current.has(ref.runId);
         if (alreadySaved) return;
-        if (ref.entityKind === 'analysis_run' && selectedJobIds.length > 0) {
-            autoSavedIdsRef.current.add(ref.runId);
-            void registerProjectStatsHandoff(projectId, {
-                stats_run_id: ref.runId,
-                entity_kind: ref.entityKind,
-                tool_id: ref.toolId,
-                title: ref.title,
-                source_job_ids: selectedJobIds,
-            }).then(() => {
-                void queryClient.invalidateQueries({ queryKey: ['project-hub-analytics-scope-all', projectId] });
-                void queryClient.invalidateQueries({ queryKey: ['project-hub', projectId] });
-            }).catch(() => {
-                // Background auto-save must never interrupt interactive results or mocked tests.
-            });
+        if(ref.entityKind==='analysis_run') {
+            const item:PendingReport={...ref,entityKind:'analysis_run',ids:selectedJobIds};
+            if(['structural_cross_analysis_v1','structural_surface_v1','cohort_structural_compare_v1'].includes(ref.toolId)){
+                setPending(prev=>prev.some(r=>r.runId===ref.runId)?prev:[...prev,item]);
+            } else {
+                autoSavedIdsRef.current.add(ref.runId);
+                saveHandoffMutation.mutate(item);
+            }
         }
     };
 
@@ -265,13 +295,17 @@ export default function ProjectAnalyticsPage() {
     const effectiveConfig = configQuery.data?.config ?? EMPTY_CONFIG;
 
     const handleTabSwitch = (nextTab: AnalyticsTabId) => {
+        setActiveRunRef(null);
+        if(activeAnalysisRunId) setCustomSelectedJobIds(selectedJobIds);
         setActiveTab(nextTab);
         const nextParams = new URLSearchParams(searchParams);
+        nextParams.delete('analysis_run_id');
         nextParams.set('tab', nextTab);
-        setSearchParams(nextParams, { replace: true });
+        setSearchParams(nextParams, { replace: true,state:{projectId,jobIds:selectedJobIds} });
     };
 
     const handleLoadSavedAnalysisRun = (item: ProjectHubItem) => {
+        setCustomSelectedJobIds(item.source_job_ids?.length ? item.source_job_ids : null);
         setActiveAnalysisRunId(item.id);
         const nextParams = new URLSearchParams(searchParams);
         nextParams.set('analysis_run_id', item.id);
@@ -288,7 +322,7 @@ export default function ProjectAnalyticsPage() {
             setActiveTab('cohort_stats');
             nextParams.set('tab', 'cohort_stats');
         }
-        setSearchParams(nextParams, { replace: true });
+        setSearchParams(nextParams, { replace: true,state:{projectId,jobIds:selectedJobIds} });
     };
 
     const handleSaveCohort = async (name: string, jobIds: string[], filterQuery: string) => {
@@ -396,11 +430,21 @@ export default function ProjectAnalyticsPage() {
                 </div>
             </header>
 
+            {analysisEnvelopeQuery.data && <details className="text-xs"><summary>Saved settings and source data · {analysisEnvelopeQuery.data.status}</summary><pre className="max-h-64 overflow-auto">{JSON.stringify(analysisEnvelopeQuery.data.params,null,2)}</pre></details>}
+            {jobsQuery.isError && <p role="alert">{projectManagerErrorMessage(jobsQuery.error)}</p>}
+            {analysisEnvelopeQuery.isError && <p role="alert">{projectManagerErrorMessage(analysisEnvelopeQuery.error)}</p>}
+            <p className="text-xs text-content-muted">{jobs.length} loaded · {jobs.filter(j=>j.status==='completed').length} completed · Factorial and calibration use saved factor rows ({effectiveConfig.factor_rows.length}, {effectiveConfig.factor_rows.filter(r=>selectedJobIds.includes(r.job_id)).length} in scope). Use Auto-Suggest to preview replacement rows.</p>
             {/* Collapsible Run Scope, Cohort Selector & Saved Analyses Switcher */}
             <ProjectRunScopeBar
                 allItems={allInSilicoItems}
                 selectedJobIds={selectedJobIds}
-                onChangeSelectedJobIds={(nextIds) => setCustomSelectedJobIds(nextIds)}
+                onChangeSelectedJobIds={(nextIds) => {
+                    setActiveRunRef(null);setCustomSelectedJobIds(nextIds);setSuggestedFactors(null);
+                    setHydratedCrossRunId(null);setHydratedSurfaceRunId(null);setCohortRunId(null);
+                    setHydratedCohortGroup(null);setHydratedPaired(null);setHandoffNotice(null);
+                    const next=new URLSearchParams(searchParams);next.delete('analysis_run_id');next.delete('jobs');
+                    setSearchParams(next,{replace:true,state:{projectId,jobIds:nextIds}});
+                }}
                 savedCohorts={effectiveConfig.saved_cohorts ?? []}
                 onSaveCohort={handleSaveCohort}
                 onDeleteCohort={handleDeleteCohort}
@@ -521,8 +565,8 @@ export default function ProjectAnalyticsPage() {
             )}
 
             {activeTab === 'structural' && (
-                <StructuralSurfaceTab
-                    jobs={jobs}
+                <StructuralSurfaceTab key={activeAnalysisRunId??'new'}
+                    jobs={jobs.filter(j=>j.status==='completed')}
                     config={effectiveConfig}
                     cohortRunId={cohortRunId}
                     initialCrossRunId={hydratedCrossRunId}
@@ -539,10 +583,10 @@ export default function ProjectAnalyticsPage() {
             {activeTab === 'contacts' && (
                 <PoseContactsMsaTab
                     projectId={projectId}
-                    jobs={jobs}
+                    jobs={jobs.filter(j=>j.status==='completed')}
                     config={effectiveConfig}
                     cohortRunId={cohortRunId}
-                    onCohortRunIdChange={setCohortRunId}
+                    onCohortRunIdChange={runId=>{setCohortRunId(runId);handleRunReady({runId,entityKind:'analysis_run',toolId:'cohort_structural_compare_v1',title:'Pose geometry and contacts'});}}
                     msaProjection={msaProjection}
                     onMsaProjectionChange={setMsaProjection}
                     onFocusResidueInMolstar={(pos) => {

@@ -15,11 +15,11 @@ import json
 import math
 import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal, Mapping
 
-from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from pydantic import BaseModel, Field, FiniteFloat
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import AnalysisRun, Design, Job
@@ -28,6 +28,7 @@ from services.analysis_registry import (
     get_analysis_definition,
 )
 from services.analysis_runs import load_analysis_result
+from services.project_report import current, invoke_child, report_scope
 from services.stats_toolkit_client import (
     StatsToolkitClient,
     StatsToolkitError,
@@ -65,22 +66,22 @@ async def _build_jobs_data_signature(
     extra_run_ids: list[str] | None = None,
 ) -> str:
     unique_jids = sorted({str(j).strip() for j in job_ids if str(j).strip()})
-    job_parts: list[Any] = []
+    # Changes in place, child membership and renamed batches all change the observation set.
+    job_parts = []
+    from services.protein_advanced_stats import _scalar_design_query
     for i in range(0, len(unique_jids), 400):
-        chunk = unique_jids[i : i + 400]
-        rows = (
-            await session.execute(
-                select(
-                    Design.job_id,
-                    func.count(Design.id),
-                    func.max(Design.created_at),
-                )
-                .where(Design.job_id.in_(chunk))
-                .group_by(Design.job_id)
-            )
-        ).all()
-        for jid, cnt, max_ts in rows:
-            job_parts.append([str(jid), int(cnt or 0), max_ts.isoformat() if max_ts else ""])
+        chunk = unique_jids[i:i+400]
+        jobs = (await session.execute(select(Job.id, Job.name, Job.batch_id, Job.batch_name,
+            Job.model_id, Job.mode, Job.parent_job_id).where(
+                Job.id.in_(chunk) | Job.parent_job_id.in_(chunk)))).all()
+        job_parts.extend(_sha256_json(list(r)) for r in jobs)
+        targets = sorted(j.id for j in jobs)
+        for offset in range(0,len(targets),400):
+            query = _scalar_design_query().where(Design.job_id.in_(targets[offset:offset+400]))
+            rows = (await session.execute(query)).scalars()
+            for row in rows:
+                job_parts.append(_sha256_json({k:v for k,v in vars(row).items()
+                    if k in Design.__table__.columns and k not in {"pae_matrix","stability_data","residue_plddt","chain_metrics"}}))
     job_parts.sort()
 
     run_parts: list[Any] = []
@@ -142,7 +143,11 @@ async def lookup_cached_protein_stats_run(
     if rows:
         run = rows[0]
         cached = load_analysis_result(run)
-        if isinstance(cached, dict):
+        context = current.get()
+        previous = run.summary_json or {}
+        if context is not None:
+            context.reusable.update(previous.get("toolkit_children") or {})
+        if isinstance(cached, dict) and not previous.get("failed_children") and cached.get("stats_toolkit_status") not in {"partial", "unavailable"}:
             return str(run.id), dict(cached), selection_sig, params_hash, input_sig
     return None, None, selection_sig, params_hash, input_sig
 
@@ -173,13 +178,21 @@ async def persist_protein_stats_run(
         }
     )
     run_id = str(uuid.uuid4())
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     stored_payload = dict(response_dict)
     stored_payload["analysis_run_id"] = run_id
     stored_payload["cache_hit"] = False
+    context = current.get()
+    previous_id = await session.scalar(select(AnalysisRun.id).where(
+        AnalysisRun.analysis_type==analysis_type, AnalysisRun.subject_id==selection_sig,
+        AnalysisRun.params_hash==params_hash, AnalysisRun.status=="completed",
+    ).order_by(AnalysisRun.completed_at.desc()).limit(1))
     summary = {
+        "toolkit_children": context.children if context else {},
+        "failed_children": context.errors if context else [],
         "analysis_type": analysis_type,
         "selection_signature": selection_sig,
+        "source_job_ids": list(dict.fromkeys(job_ids)),
         "n_jobs": len({str(j).strip() for j in job_ids if str(j).strip()}),
         "stats_toolkit_status": stored_payload.get("stats_toolkit_status"),
         "tools_invoked": list(stored_payload.get("tools_invoked") or []),
@@ -190,6 +203,7 @@ async def persist_protein_stats_run(
         run = AnalysisRun(
             id=run_id,
             subject_kind="selection",
+            supersedes_run_id=previous_id,
             subject_id=selection_sig,
             analysis_type=analysis_type,
             status="completed",
@@ -215,7 +229,7 @@ async def persist_protein_stats_run(
             await session.rollback()
         except Exception:
             pass
-        return None
+        raise
 
 
 # ==============================================================================
@@ -229,16 +243,30 @@ class CohortGroupRule(BaseModel):
     is_regex: bool = False
 
 
+class TableObservation(BaseModel):
+    label: str
+    group: str = Field(min_length=1)
+    block: str | None = None
+    pair_key: str | None = None
+    metrics: dict[str, FiniteFloat]
+    source_job_ids: list[str] = Field(min_length=1)
+    source_rows: list[int] = Field(min_length=1)
+
+
 class CohortGroupCompareRequest(BaseModel):
+    observations: list[TableObservation] = Field(default_factory=list)
+    column_mapping: dict[str, Any] = Field(default_factory=dict)
     project_id: str | None = None
-    job_ids: list[str] = Field(..., min_length=2, max_length=2000)
-    grouping_mode: Literal["pattern_rules", "batch", "mode", "model"] = "pattern_rules"
+    job_ids: list[str] = Field(..., min_length=1)
+    grouping_mode: Literal["pattern_rules", "batch", "mode", "model", "table"] = "pattern_rules"
     group_rules: list[CohortGroupRule] = Field(default_factory=list)
     target_granularity: Literal["job", "target"] = "job"
-    pairing_mode: Literal["none", "strip_group_token", "regex_capture"] = "none"
+    pairing_mode: Literal["none", "strip_group_token", "regex_capture", "key"] = "none"
     pairing_regex: str | None = Field(default=None, max_length=256)
     metrics: list[str] = Field(default_factory=lambda: ["ipsae", "iptm", "ptm", "plddt"])
     chain_pair: tuple[int, int] | None = None
+    surface_run_ids: list[str] = Field(default_factory=list)
+    cross_run_ids: list[str] = Field(default_factory=list)
     surface_run_id: str | None = None
     cross_run_id: str | None = None
     correlate_x: str | None = None
@@ -300,6 +328,9 @@ class CohortGroupCorrelationSummary(BaseModel):
 
 
 class CohortGroupCompareResponse(BaseModel):
+    ambiguous_keys: list[str] = Field(default_factory=list)
+    mixed_effects: dict[str, Any] = Field(default_factory=dict)
+    column_mapping: dict[str, Any] = Field(default_factory=dict)
     analysis_run_id: str | None = None
     cache_hit: bool = False
     stats_toolkit_status: Literal["ready", "partial", "unavailable"]
@@ -321,6 +352,7 @@ class CohortGroupCompareResponse(BaseModel):
     correlation: CohortGroupCorrelationSummary | None = None
     units: list[dict[str, Any]] = Field(default_factory=list)
     paired_rows: list[dict[str, Any]] = Field(default_factory=list)
+    linked_run_ids: list[str] = Field(default_factory=list)
     linked_surface_run_id: str | None = None
     linked_cross_run_id: str | None = None
     tools_invoked: list[str] = Field(default_factory=list)
@@ -432,6 +464,7 @@ def _extract_surface_metrics_by_job(surface_result: Mapping[str, Any]) -> tuple[
         for src_key, dst_key in (
             ("pearson_r", "interface_esp_pearson_r"),
             ("cosine_sim", "interface_esp_cosine_sim"),
+            ("cosine_similarity", "interface_esp_cosine_sim"),
             ("opposing_charge_fraction", "interface_opposing_charge_frac"),
         ):
             val = _safe_float(ic.get(src_key))
@@ -562,7 +595,6 @@ def _match_group_and_pair_key(
             stripped = re.sub(re.escape(matched_rule_pat), "", label, flags=re.IGNORECASE)
         else:
             stripped = label
-        stripped = re.sub(r"^\d+[_\-]+", "", stripped.strip())
         stripped = re.sub(r"[_\-\s]+", "_", stripped).strip("_- ")
         pair_key = stripped or None
 
@@ -577,7 +609,7 @@ async def _run_toolkit_safe(
     tools_invoked: list[str],
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
     try:
-        run_ref, result = await asyncio.to_thread(client.run_tool, workspace_id, tool_id, inputs)
+        run_ref, result = await invoke_child(client, workspace_id, tool_id, inputs)
         if tool_id not in tools_invoked:
             tools_invoked.append(tool_id)
         ref_out = {
@@ -595,6 +627,7 @@ async def _run_toolkit_safe(
         return None, None, str(exc)
 
 
+@report_scope
 async def run_cohort_group_compare(
     session: AsyncSession,
     req: CohortGroupCompareRequest,
@@ -610,7 +643,12 @@ async def run_cohort_group_compare(
     )
 
     unique_jids = list(dict.fromkeys(str(j).strip() for j in req.job_ids if str(j).strip()))
-    if len(unique_jids) < 2:
+    table = req.grouping_mode == "table"
+    if table != bool(req.observations) or (req.pairing_mode == "key" and not table):
+        raise ProteinStatsInputError("Table mode requires explicit observations")
+    if table and {j for r in req.observations for j in r.source_job_ids} != set(unique_jids):
+        raise ProteinStatsInputError("Table sources do not match job selection")
+    if not table and len(unique_jids) < 2:
         raise ProteinStatsInputError("Select at least 2 jobs for cohort group comparison.")
 
     # Compile pattern rules & pairing regex up front for fast validation
@@ -636,7 +674,9 @@ async def run_cohort_group_compare(
         except re.error as exc:
             raise ProteinStatsInputError(f"Invalid pairing_regex: {exc}") from exc
 
-    extra_run_ids = [rid for rid in (req.surface_run_id, req.cross_run_id) if rid]
+    surface_ids = list(dict.fromkeys(filter(None,[req.surface_run_id,*req.surface_run_ids])))
+    cross_ids = list(dict.fromkeys(filter(None,[req.cross_run_id,*req.cross_run_ids])))
+    extra_run_ids = surface_ids + cross_ids
     req_dump = req.model_dump(mode="json")
     cached_id, cached_dict, sel_sig, params_hash, input_sig = await lookup_cached_protein_stats_run(
         session,
@@ -657,29 +697,31 @@ async def run_cohort_group_compare(
     linked_surface_id: str | None = None
     linked_cross_id: str | None = None
 
-    if req.surface_run_id:
-        s_run = await session.get(AnalysisRun, req.surface_run_id)
-        if s_run is None or s_run.status != "completed":
-            raise ProteinStatsInputError(f"Completed surface analysis run not found: {req.surface_run_id}")
-        s_res = load_analysis_result(s_run)
-        if isinstance(s_res, Mapping):
-            s_map, s_lbls = _extract_surface_metrics_by_job(s_res)
-            for jid, md in s_map.items():
-                biophys_by_job.setdefault(jid, {}).update(md)
-            biophys_labels.update(s_lbls)
-            linked_surface_id = str(s_run.id)
-
-    if req.cross_run_id:
-        c_run = await session.get(AnalysisRun, req.cross_run_id)
-        if c_run is None or c_run.status != "completed":
-            raise ProteinStatsInputError(f"Completed structural cross-analysis run not found: {req.cross_run_id}")
-        c_res = load_analysis_result(c_run)
-        if isinstance(c_res, Mapping):
-            c_map, c_lbls = _extract_cross_metrics_by_job(c_res)
-            for jid, md in c_map.items():
-                biophys_by_job.setdefault(jid, {}).update(md)
-            biophys_labels.update(c_lbls)
-            linked_cross_id = str(c_run.id)
+    for run_ids, run_type, extract in (
+        (surface_ids,"structural_surface_v1",_extract_surface_metrics_by_job),
+        (cross_ids,"structural_cross_analysis_v1",_extract_cross_metrics_by_job),
+    ):
+        baseline = None
+        for rid in run_ids:
+            saved = await session.get(AnalysisRun, rid)
+            if not saved or saved.status != "completed" or saved.analysis_type != run_type:
+                raise ProteinStatsInputError(f"Expected a completed {run_type} result: {rid}")
+            settings = {k:v for k,v in (saved.params_json or {}).items() if k != "job_ids"}
+            if baseline is not None and baseline != settings:
+                raise ProteinStatsInputError("Select parts with the same reference and analysis settings.")
+            baseline = settings
+            result = load_analysis_result(saved)
+            if not isinstance(result, Mapping):
+                raise ProteinStatsInputError(f"Missing result: {rid}")
+            extracted, labels = extract(result)
+            for jid, values in extracted.items():
+                merged = biophys_by_job.setdefault(jid,{})
+                if any(merged[k] != v for k,v in values.items() if k in merged):
+                    raise ProteinStatsInputError(f"Conflicting measurements for {jid}; review selected runs.")
+                merged.update(values)
+            biophys_labels.update(labels)
+    linked_surface_id = surface_ids[0] if surface_ids else None
+    linked_cross_id = cross_ids[0] if cross_ids else None
 
     # Chunk-load jobs & designs safely (immune to SQLite 999-parameter bind limit)
     jobs_by_id: dict[str, Job] = {}
@@ -689,6 +731,8 @@ async def run_cohort_group_compare(
         j_rows = (await session.execute(select(Job).where(Job.id.in_(chunk)))).scalars().all()
         for j in j_rows:
             jobs_by_id[str(j.id)] = j
+        if table:
+            continue
         d_rows = (
             await session.execute(
                 _scalar_design_query()
@@ -714,6 +758,8 @@ async def run_cohort_group_compare(
         available_metrics.append({"metric": bk, "label": bl, "source": "biophysical"})
 
     def _label_for_metric(m_key: str) -> str:
+        if table:
+            return m_key
         if m_key in biophys_labels:
             return biophys_labels[m_key]
         if m_key in _BIOPHYSICAL_LABELS:
@@ -727,7 +773,13 @@ async def run_cohort_group_compare(
     units: list[dict[str, Any]] = []
     n_unmatched = 0
 
-    for jid in unique_jids:
+    if table:
+        if set(jobs_by_id) != set(unique_jids):
+            raise ProteinStatsInputError("Unknown source job in table")
+        available_metrics = [dict(metric=m, label=m, source="imported") for m in requested_metrics]
+        units = [dict(**r.model_dump(), job_id=r.source_job_ids[0], unit_id=f"row:{i}",
+                      n_models=len(r.source_rows)) for i,r in enumerate(req.observations)]
+    for jid in ([] if table else unique_jids):
         job = jobs_by_id.get(jid)
         if job is None:
             continue
@@ -740,7 +792,7 @@ async def run_cohort_group_compare(
         if req.target_granularity == "target" and j_designs:
             buckets: dict[str, list[Design]] = {}
             for d in j_designs:
-                tname = _strip_target_seed_suffix(str(d.name or ""), job_name, getattr(d, "pdb_path", None))
+                tname = _strip_target_seed_suffix(str(d.name or ""), job_name, getattr(d,"pdb_path",None))
                 buckets.setdefault(tname, []).append(d)
         else:
             buckets = {job_name: j_designs}
@@ -771,7 +823,7 @@ async def run_cohort_group_compare(
                     metric_vals[cm] = round(sum(vals) / float(len(vals)), 6)
 
             # Attach job-level biophysical metrics if available
-            bmap = biophys_by_job.get(jid) or {}
+            bmap = (biophys_by_job.get(jid) or {}) if len(buckets) == 1 else {}
             for mk in requested_metrics:
                 if mk in bmap and math.isfinite(bmap[mk]):
                     metric_vals[mk] = round(float(bmap[mk]), 6)
@@ -803,6 +855,9 @@ async def run_cohort_group_compare(
         )
 
     # Resolve paired rows if exactly 2 groups and pairing requested
+    ambiguous_keys: list[str] = []
+    if req.pairing_mode != "none" and len(groups) != 2:
+        raise ProteinStatsInputError("Paired comparisons require exactly two groups")
     paired_rows: list[dict[str, Any]] = []
     if len(groups) == 2 and req.pairing_mode != "none":
         g_a, g_b = groups[0], groups[1]
@@ -811,9 +866,12 @@ async def run_cohort_group_compare(
             pk = u.get("pair_key")
             if pk:
                 by_pair.setdefault(str(pk), {}).setdefault(u["group"], []).append(u)
-        for pk in sorted(by_pair.keys()):
+        for pk in by_pair:
             lst_a = by_pair[pk].get(g_a) or []
             lst_b = by_pair[pk].get(g_b) or []
+            if len(lst_a)>1 or len(lst_b)>1:
+                ambiguous_keys.append(pk)
+                continue
             if not lst_a or not lst_b:
                 continue
             ua, ub = lst_a[0], lst_b[0]
@@ -823,8 +881,8 @@ async def run_cohort_group_compare(
                 vb = _safe_float(ub["metrics"].get(mk))
                 if va is not None and vb is not None:
                     pair_metrics[mk] = {
-                        "a": round(va, 6),
-                        "b": round(vb, 6),
+                        "a": va,
+                        "b": vb,
                         "delta": round(vb - va, 6),
                     }
             paired_rows.append(
@@ -980,7 +1038,7 @@ async def run_cohort_group_compare(
                     active_client,
                     workspace_id,
                     "inference.bootstrap_interval",
-                    {"sample1": deltas, "statistic": "mean", "interval_method": "percentile", "n_resamples": 1000, "seed": 42, "alpha": req.alpha},
+                    {"sample1": deltas, "statistic": "mean", "interval_method": "percentile", "n_resamples": 1999, "seed": 42, "alpha": req.alpha},
                     tools_invoked,
                 )
                 if bs_res is not None:
@@ -994,6 +1052,10 @@ async def run_cohort_group_compare(
                     else:
                         summary_item.delta_ci_low = _safe_float(bs_res.get("ci_low"))
                         summary_item.delta_ci_high = _safe_float(bs_res.get("ci_high"))
+            elif req.pairing_mode != "none":
+                summary_item.test_family = "paired_2group"
+                summary_item.n_pairs = len(p_a)
+                summary_item.reason = "Fewer than three complete unambiguous pairs; no independent test substituted."
             else:
                 v_a = [float(u["metrics"][mk]) for u in units if u["group"] == g_a and mk in u["metrics"]]
                 v_b = [float(u["metrics"][mk]) for u in units if u["group"] == g_b and mk in u["metrics"]]
@@ -1066,7 +1128,7 @@ async def run_cohort_group_compare(
                     if eta2 is not None:
                         summary_item.effect_size = eta2
                         summary_item.effect_size_label = "Epsilon²"
-                    ph = kw_res.get("post_hoc_results") or kw_res.get("pairwise_comparisons") or kw_res.get("post_hoc")
+                    ph = kw_res.get("pairwise") or kw_res.get("post_hoc_results") or kw_res.get("pairwise_comparisons") or kw_res.get("post_hoc")
                     if isinstance(ph, list):
                         summary_item.post_hoc = [dict(x) for x in ph if isinstance(x, Mapping)]
                 elif kw_err:
@@ -1235,7 +1297,7 @@ async def run_cohort_group_compare(
                 if isinstance(pairs_list, list) and pairs_list:
                     p0 = pairs_list[0]
                     if isinstance(p0, Mapping):
-                        return _safe_float(next((p0.get(k) for k in ("statistic", "r", "correlation", "rho") if p0.get(k) is not None), None)), _safe_float(p0.get("p_value"))
+                        return _safe_float(p0.get("statistic",p0.get("r",p0.get("correlation",p0.get("rho"))))), _safe_float(p0.get("p_value"))
                 mat_c = res_obj.get("correlation_matrix") or res_obj.get("matrix")
                 mat_p = res_obj.get("p_value_matrix") or res_obj.get("p_values")
                 r_val = _safe_float(mat_c[0][1]) if isinstance(mat_c, list) and len(mat_c) >= 2 and len(mat_c[0]) >= 2 else None
@@ -1272,7 +1334,24 @@ async def run_cohort_group_compare(
         else ("partial" if partial_errors else "ready")
     )
 
+    mixed = {}
+    if table and any(u.get("block") for u in units):
+        for metric in requested_metrics:
+            complete = [u for u in units if u.get("block") and metric in u["metrics"]]
+            ref, result, error = await _run_toolkit_safe(active_client, workspace_id,
+                "models.linear_mixed_effects", {
+                    "response": [u["metrics"][metric] for u in complete],
+                    "group_ids": [u["block"] for u in complete],
+                    "categorical_predictors": [{"condition":u["group"]} for u in complete],
+                    "interactions": [], "reference_levels": {"condition":groups[0]},
+                    "covariance_structure":"independent", "alpha":req.alpha, "max_iterations":300,
+                }, tools_invoked)
+            mixed[metric] = dict(n=len(complete), stats_run=ref, result=result, error=error)
+            if error:
+                st_status = "partial"
+                partial_errors.append(error)
     resp = CohortGroupCompareResponse(
+        mixed_effects=mixed, ambiguous_keys=ambiguous_keys, column_mapping=req.column_mapping,
         analysis_run_id=None,
         cache_hit=False,
         stats_toolkit_status=st_status,
@@ -1294,6 +1373,7 @@ async def run_cohort_group_compare(
         correlation=corr_summary,
         units=units,
         paired_rows=paired_rows,
+        linked_run_ids=extra_run_ids,
         linked_surface_run_id=linked_surface_id,
         linked_cross_run_id=linked_cross_id,
         tools_invoked=tools_invoked,

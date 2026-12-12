@@ -648,10 +648,14 @@ export interface CohortGroupRule {
 export interface CohortGroupCompareRequest {
     project_id?: string | null;
     job_ids: string[];
-    grouping_mode: 'pattern_rules' | 'batch' | 'mode' | 'model';
+    surface_run_ids?: string[];
+    cross_run_ids?: string[];
+    observations?: import('./analyticsDataset').Observation[];
+    column_mapping?: import('./analyticsDataset').TableMapping;
+    grouping_mode: 'table' | 'pattern_rules' | 'batch' | 'mode' | 'model';
     group_rules?: CohortGroupRule[];
     target_granularity?: 'job' | 'target';
-    pairing_mode?: 'none' | 'strip_group_token' | 'regex_capture';
+    pairing_mode?: 'key' | 'none' | 'strip_group_token' | 'regex_capture';
     pairing_regex?: string | null;
     metrics: string[];
     chain_pair?: [number, number] | null;
@@ -726,6 +730,9 @@ export interface CohortGroupCorrelationSummary {
 }
 
 export interface CohortGroupCompareResponse {
+    ambiguous_keys?: string[];
+    mixed_effects?: Record<string, unknown>;
+    column_mapping?: Record<string,unknown>;
     analysis_run_id?: string | null;
     cache_hit: boolean;
     stats_toolkit_status: 'ready' | 'partial' | 'unavailable';

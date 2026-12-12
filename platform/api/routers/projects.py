@@ -2087,7 +2087,13 @@ async def register_stats_toolkit_handoff(
                 )
             store_id = "core"
             verification_authority = ANALYSIS_RUN_VERIFIER
-            resolved_tool_id = resolved_tool_id or str(analysis_run.analysis_type)
+            resolved_tool_id = str(analysis_run.analysis_type)
+            params = analysis_run.params_json or {}
+            sources = (analysis_run.summary_json or {}).get("source_job_ids")
+            if sources is None and params.get("job_ids"):
+                sources = [*params["job_ids"], *(params.get("apo_job_ids") or [])]
+            if sources is not None:
+                validated_job_ids = list(dict.fromkeys(sources))
             resolved_revision = str(analysis_run.code_version or payload.result_generation_or_revision)
             from services.project_hub import analytics_open_href_for_run
             reopen_uri = analytics_open_href_for_run(project_id, payload.stats_run_id, str(analysis_run.analysis_type))

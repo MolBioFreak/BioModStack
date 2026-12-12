@@ -163,6 +163,7 @@ export function ProjectConfigDrawer({
             parsedSubdomains.push({ name, ranges });
         }
         const nextConfig: ProjectAnalyticsConfig = {
+            ...config,
             schema: PROJECT_ANALYTICS_CONFIG_SCHEMA,
             title: title.trim() || 'Project Analytics Configuration',
             reference_label: referenceLabel.trim() || null,

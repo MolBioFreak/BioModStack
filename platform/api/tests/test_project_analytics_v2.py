@@ -158,6 +158,9 @@ async def test_paired_compare_caches_to_analysis_run_and_hydrates() -> None:
             r3 = await run_paired_compare(session, req_refresh, client=client)
             assert r3.cache_hit is False
             assert r3.analysis_run_id != r1.analysis_run_id
+            revision = await session.get(AnalysisRun, r3.analysis_run_id)
+            assert revision.supersedes_run_id == r1.analysis_run_id
+            assert revision.summary_json["toolkit_children"]
             assert len(client.calls) > calls_after_first
     finally:
         await engine.dispose()
@@ -207,7 +210,13 @@ async def test_cohort_group_compare_paired_biophysical_multigroup_and_target_gra
                 id="surf-run-1", subject_kind="selection", subject_id="sig-surf", analysis_type=STRUCTURAL_SURFACE_V1,
                 status="completed", resource_class="cpu_heavy", params_json={}, params_hash="h1", input_signature="i1",
                 code_version="2026-12-06-v1", cache_key="ck-surf-1", summary_json={},
-                result_inline_json={"jobs": surf_jobs, "interface_complementarity": []}, completed_at=datetime.utcnow(),
+                result_inline_json={"jobs": surf_jobs[:6], "interface_complementarity": [{"job_id":ba_ids[0], "cosine_similarity":0.0}]}, completed_at=datetime.utcnow(),
+            ))
+            session.add(AnalysisRun(
+                id="surf-run-2", subject_kind="selection", subject_id="sig-surf2", analysis_type=STRUCTURAL_SURFACE_V1,
+                status="completed", resource_class="cpu_heavy", params_json={}, params_hash="h3", input_signature="i3",
+                code_version="2026-12-06-v1", cache_key="ck-surf-2", summary_json={},
+                result_inline_json={"jobs": surf_jobs[6:]},
             ))
             session.add(AnalysisRun(
                 id="cross-run-1", subject_kind="selection", subject_id="sig-cross", analysis_type=STRUCTURAL_CROSS_ANALYSIS_V1,
@@ -236,6 +245,27 @@ async def test_cohort_group_compare_paired_biophysical_multigroup_and_target_gra
             app.dependency_overrides[get_toolkit_client] = lambda: client
 
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as hc:
+                from services.project_cohort_stats import _build_jobs_data_signature
+                before = await _build_jobs_data_signature(session, ba_ids)
+                sample = await session.get(Design,f"d-{ba_ids[0]}-1")
+                sample.iptm = 0.715
+                await session.flush()
+                assert await _build_jobs_data_signature(session, ba_ids) != before
+                rows = [dict(label=g+str(i), group=g, pair_key=str(i), source_job_ids=[ids[0]],
+                             source_rows=[i+2], metrics={"charge": i+shift})
+                        for g, ids, shift in [("A",ba_ids,0),("B",bb_ids,1)] for i in range(4)]
+                payload = dict(job_ids=[ba_ids[0],bb_ids[0]], grouping_mode="table", observations=rows+[rows[0]],
+                               metrics=["charge"], pairing_mode="key", run_pca=False)
+                uri = "/api/analytics/protein-stats/cohort-group-compare"
+                table = await hc.post(uri,json=payload)
+                assert table.status_code == 200, table.text
+                assert table.json()["n_matched_pairs"] == 3
+                assert table.json()["ambiguous_keys"] == ["0"]
+                assert table.json()["metric_summaries"][0]["delta_mean"] == 1
+                payload["observations"] = rows[1:3]+rows[5:7]
+                short = (await hc.post(uri,json=payload)).json()
+                assert short["metric_summaries"][0]["test_family"] == "paired_2group"
+                assert short["metric_summaries"][0]["primary_test"] is None
                 # 1. Paired 2-group + biophysical Surface/Cross join + Spearman correlation + PCA
                 resp = await hc.post(
                     "/api/analytics/protein-stats/cohort-group-compare",
@@ -249,7 +279,7 @@ async def test_cohort_group_compare_paired_biophysical_multigroup_and_target_gra
                         ],
                         "pairing_mode": "strip_group_token",
                         "metrics": ["ipsae", "exposed_net_charge", "whole_rmsd_A", "hinge_angle_deg"],
-                        "surface_run_id": "surf-run-1",
+                        "surface_run_id": "surf-run-1", "surface_run_ids":["surf-run-2"],
                         "cross_run_id": "cross-run-1",
                         "correlate_x": "exposed_net_charge",
                         "correlate_y": "whole_rmsd_A",
@@ -258,6 +288,7 @@ async def test_cohort_group_compare_paired_biophysical_multigroup_and_target_gra
                 )
                 assert resp.status_code == 200, resp.text
                 data = resp.json()
+                assert sum("exposed_net_charge" in u["metrics"] for u in data["units"]) == 12
                 assert data["analysis_run_id"] is not None
                 assert data["cache_hit"] is False
                 assert data["groups"] == ["Ba", "Bb"]
@@ -294,7 +325,7 @@ async def test_cohort_group_compare_paired_biophysical_multigroup_and_target_gra
                         ],
                         "pairing_mode": "strip_group_token",
                         "metrics": ["ipsae", "exposed_net_charge", "whole_rmsd_A", "hinge_angle_deg"],
-                        "surface_run_id": "surf-run-1",
+                        "surface_run_id": "surf-run-1", "surface_run_ids":["surf-run-2"],
                         "cross_run_id": "cross-run-1",
                         "correlate_x": "exposed_net_charge",
                         "correlate_y": "whole_rmsd_A",
