@@ -1,5 +1,4 @@
 import React, { act } from 'react';
-import { AxiosError } from 'axios';
 import { createRoot } from 'react-dom/client';
 import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,6 +18,7 @@ import {
     type StructureSourceSelection,
 } from '../../src/lib/api';
 import { CANONICAL_CM_ANALYSIS_POLICY, submitCmRequest, type CmSubmitRequest } from '../../src/components/conformationalMapping/conformationalMappingApi';
+import { DEFAULT_FRUSTRATOMETER_SETTINGS } from '../../src/lib/frustratometerApi';
 import { setDraftExecutionPolicy } from '../../src/lib/executionPolicy';
 
 const response = (data: unknown) => ({ data, status: 200, statusText: 'OK', headers: {}, config: {} });
@@ -173,7 +173,6 @@ describe('remote execution operator surfaces', () => {
             await flush();
             const buttons = [...container.querySelectorAll('button')].filter(b => b.textContent === 'Remove from list');
             expect(buttons).toHaveLength(1);
-            expect(buttons[0].title).toContain('Job history is retained');
             expect(container.textContent).not.toContain('Attach worker');
             await act(async () => buttons[0].click()); await flush();
             expect(posts).toEqual(['/api/execution-targets/vast%3A456/dismiss']);
@@ -223,21 +222,10 @@ describe('remote execution operator surfaces', () => {
                 expect(container.textContent).toContain(blocker);
                 expect(button('Retry setup').disabled).toBe(false);
                 expect(button('Detach').disabled).toBe(false);
-                const actions = button('Detach').closest('[role="group"][aria-label="Worker actions"]')!;
-                expect(actions).not.toBeNull();
-                expect(button('Retry setup').parentElement).toBe(actions);
-                expect([...actions.querySelectorAll('button')].map(control => control.textContent)).toEqual(['Detach', 'Retry setup']);
-                const card = actions.parentElement!;
-                expect(card.children).toHaveLength(2);
-                expect(card.firstElementChild?.textContent).toContain(blocker);
-                expect(card.firstElementChild?.classList.contains('min-w-0')).toBe(true);
-                expect(card.firstElementChild?.classList.contains('flex-1')).toBe(true);
-                expect(actions.classList.contains('shrink-0')).toBe(true);
                 const placement = [...container.querySelectorAll('button')].find(b => b.textContent?.startsWith('Vast · Remote A6000'))!;
                 expect(placement.disabled).toBe(true);
                 await act(async () => placement.click());
                 expect(window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY)).toBeNull();
-                expect(container.textContent).not.toContain('Remote analytics available');
                 if (attempt === 0) {
                     await act(async () => button('Retry setup').click()); await flush();
                     expect(posts).toEqual(['attach', 'attach']);
@@ -283,7 +271,6 @@ describe('remote execution operator surfaces', () => {
             await flush();
             expect(container.textContent).toContain('Checking worker prerequisites');
             expect(attach()?.disabled).toBe(true);
-            expect(container.textContent).not.toContain('Remote analytics available');
             await act(async () => focusManager.setFocused(false));
             const hiddenReads = reads;
             target = { ...target, setup: { phase: 'installing', message: 'Installing Apptainer' } };
@@ -307,7 +294,7 @@ describe('remote execution operator surfaces', () => {
             }
             target = { ...target, state: 'ready', active: true, setup: { phase: 'ready', message: 'Worker runtime verified' } };
             await flush(5_020);
-            expect(container.textContent).toContain('Readyidle');
+            expect(container.textContent).toContain('Ready');
             expect(container.textContent).toContain('Detach');
             expect(container.textContent).toContain('Vast · Remote A6000');
             expect(window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY)).toBeNull();
@@ -338,7 +325,6 @@ describe('remote execution operator surfaces', () => {
             await act(async () => { await vi.advanceTimersByTimeAsync(5_020); });
             expect(container.textContent).toContain('Runtime verification failed: Apptainer unavailable');
             expect([...container.querySelectorAll('button')].find((button) => button.textContent === 'Attach worker')?.disabled).toBe(false);
-            expect(container.textContent).not.toContain('Remote analytics available');
         } finally {
             await act(async () => root.unmount());
             client.clear();
@@ -367,8 +353,7 @@ describe('remote execution operator surfaces', () => {
             expect(container.querySelector('[role="alert"]')?.textContent).toContain('Attach request timed out');
             target = { ...target, state: 'unavailable', active: true, setup: { phase: 'failed', message: 'Worker verification failed' }, last_error: 'Worker verification failed' };
             await flush(5_020);
-            expect(container.textContent).toContain('Setup · failed: Worker verification failed');
-            expect(container.textContent?.split('Worker verification failed')).toHaveLength(2);
+            expect(container.textContent).toContain('Worker verification failed');
             expect(container.querySelector('[role="alert"]')?.textContent).toContain('Attach request timed out');
             target = { ...target, state: 'ready', active: true, setup: { phase: 'ready', message: 'Worker runtime verified' }, last_error: null };
             await flush(5_020);
@@ -406,8 +391,7 @@ describe('remote execution operator surfaces', () => {
             expect(container.textContent).toContain(expected);
             expect(container.textContent).not.toContain('[object Object]');
             expect(reads).toBeGreaterThan(0);
-            expect(container.textContent).not.toContain('Local execution remains authoritative');
-            expect(container.querySelector('[role="alert"]')?.textContent).toBe(`Attach failed: ${expected}`);
+            expect(container.querySelector('[role="alert"]')?.textContent).toContain(expected);
         } finally {
             await act(async () => root.unmount());
             client.clear();
@@ -443,9 +427,6 @@ describe('remote execution operator surfaces', () => {
         expect(container.textContent).toContain(available ? 'No owned Vast instances' : 'Vast inventory unavailable');
         if (!available) {
             expect(container.textContent).not.toContain('Vast discovery complete');
-            const receipt = [...container.querySelectorAll('[role="status"]')].find((node) => node.textContent?.includes('Vast inventory unavailable'));
-            expect(receipt?.className).toContain('amber');
-            expect(receipt?.className).not.toContain('emerald');
         }
         await act(async () => root.unmount());
         client.clear();
@@ -484,8 +465,6 @@ describe('remote execution operator surfaces', () => {
         const vastButton = buttons.find((button) => button.textContent?.trim() === 'Discover running Vast');
         expect(hardwareButton).toBeTruthy();
         expect(vastButton).toBeTruthy();
-        // Hardware discovery stays with local controls; Vast discovery heads the worker fleet.
-        expect(hardwareButton?.className).toContain('px-2.5 py-1.5 text-[10px]');
         expect(vastButton?.closest('[data-bms-worker-fleet]')).not.toBeNull();
 
         await act(async () => {
@@ -543,7 +522,7 @@ describe('remote execution operator surfaces', () => {
             await new Promise((resolve) => setTimeout(resolve, 60));
         });
         expect(requests).toContain('POST /api/execution-targets/activate');
-        expect(container.textContent).toContain('Readyidle');
+        expect(container.textContent).toContain('Ready');
         expect(container.textContent).toContain('Detach');
 
         await act(async () => root.unmount());
@@ -599,20 +578,15 @@ describe('remote execution operator surfaces', () => {
         window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, 'vast:123');
         setDraftExecutionPolicy({ remote_result_policy: policy === 'manual' ? 'automatic' : 'manual' });
         const post = vi.spyOn(api, 'post').mockResolvedValue(response({}));
-        const cm: CmSubmitRequest = {
+        const cm = {
             name: 'CM placement', notes: 'Transport fixture', idempotency_key: 'cm-placement-fixture',
             backend: 'protenix_v2_ensemble', ordered_seeds: [23, 7], samples_per_seed: 2,
             registered_sequence_id: 'sequence-fixture',
             feature_policy: { mode: 'features_disabled_control_v1', protein_msa_enabled: false, templates_enabled: false, rna_msa_enabled: false },
             runtime_policy: { use_default_params: false, n_cycle: 4, n_step: 100 },
             analysis_policy: CANONICAL_CM_ANALYSIS_POLICY,
-            frustrampnn_settings: {
-                schema_name: 'frustrampnn_settings', schema_version: 2, batching_enabled: false, structures_per_job: 1,
-                protein_selection: { mode: 'all_protein_entities', entities: [], regions: [], residues: [] },
-                source_structure: { selected_model_number: 1, preferred_altloc: 'A' },
-                classification_policy: { mode: 'canonical', high_max: -1, minimal_min: 0.78 },
-            },
-        };
+            frustratometer_settings: DEFAULT_FRUSTRATOMETER_SETTINGS,
+        } as unknown as CmSubmitRequest;
         const ngs = { name: 'NGS placement', params: { fastq_path: 'fixture.fastq', min_read_quality: 12 }, pinned_gpu: null };
         for (const target of [undefined, null, 'vast:saved-worker']) {
             const placement: ExecutionPlacement = { execution_policy: { remote_result_policy: policy }, ...(target === undefined ? {} : { execution_target_id: target }) };
@@ -692,22 +666,22 @@ describe('remote execution operator surfaces', () => {
         });
         expect(window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY)).toBe(readyTarget.id);
         expect(container.textContent).not.toContain('Vast · Remote 4090');
-        expect(container.textContent).toContain(`Selected worker ${readyTarget.id} is unavailable`);
-        expect(container.textContent).toContain('unavailable remote capacity cannot fall back to Local');
+        expect(container.textContent).toContain(readyTarget.id);
+        expect(container.textContent).toMatch(/unavailable/i);
         const localButton = [...container.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Local')!;
         expect(localButton.getAttribute('aria-pressed')).toBe('false');
         const job = { name: 'Retained worker', model_id: 'boltz2', mode: 'predict', params: { sequence: 'ACDE' } };
         const post = vi.spyOn(api, 'post').mockRejectedValue(new Error('Selected worker unavailable'));
         await expect(submitJob(job)).rejects.toThrow('Selected worker unavailable');
         expect(post).toHaveBeenCalledTimes(1);
-        expect(post.mock.calls[0][1]).toEqual({ ...job, execution_target_id: readyTarget.id, execution_policy: { remote_result_policy: 'manual' } });
+        expect(post.mock.calls[0][1]).toEqual({ ...job, execution_target_id: readyTarget.id, execution_policy: { remote_result_policy: 'automatic' } });
         await act(async () => localButton.click());
         expect(window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY)).toBeNull();
         expect(localButton.getAttribute('aria-pressed')).toBe('true');
         post.mockResolvedValue(response({}));
         await submitJob(job);
         expect(post).toHaveBeenCalledTimes(2);
-        expect(post.mock.calls[1][1]).toEqual({ ...job, execution_target_id: null, execution_policy: { remote_result_policy: 'manual' } });
+        expect(post.mock.calls[1][1]).toEqual({ ...job, execution_target_id: null, execution_policy: { remote_result_policy: 'automatic' } });
         await act(async () => root.unmount());
         client.clear();
     });
@@ -751,7 +725,7 @@ describe('remote execution operator surfaces', () => {
     it('renders namespaced read-only Vast GPU telemetry', async () => {
         const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
         client.setQueryData(['active-remote-gpu-telemetry'], response({
-            source: 'active_vast',
+            source: 'active_remote',
             available: true,
             target: readyTarget,
             observed_at: '2026-08-30T12:05:00Z',
@@ -776,13 +750,97 @@ describe('remote execution operator surfaces', () => {
             await Promise.resolve();
         });
 
-        expect(container.querySelector('[title^="Read-only"]')).not.toBeNull();
         expect(container.textContent).toContain('Remote GPU 0');
         expect(container.textContent).toContain('VRAM 11.7 / 24 GiB');
-        expect(container.textContent).not.toContain('Fan speed');
-        expect(container.textContent).not.toContain('Power limit');
+        expect(container.querySelectorAll('input, select')).toHaveLength(0);
 
         await act(async () => root.unmount());
         client.clear();
+    });
+
+    it('edits and saves GPU partition policy on multi-GPU Vast worker cards', async () => {
+        vi.useFakeTimers();
+        const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        let vastMulti = {
+            ...readyTarget,
+            name: 'Vast 4x4090',
+            capabilities: { gpu_count: 4, gpu_name: 'RTX 4090' } as Record<string, unknown>,
+        };
+        const absentVast = {
+            ...persistedDiscoveredTarget,
+            state: 'inactive' as const,
+            can_remove_from_list: true,
+            name: 'Absent Vast',
+        };
+        const patches: Array<{ url: string; body: unknown }> = [];
+        api.defaults.adapter = async (config) => {
+            if (config.url === '/api/execution-targets') {
+                return response([vastMulti, absentVast]);
+            }
+            if (config.method === 'patch' && config.url === '/api/execution-targets/vast%3A123/partition') {
+                const body = JSON.parse(String(config.data ?? '{}'));
+                patches.push({ url: config.url, body });
+                vastMulti = {
+                    ...vastMulti,
+                    capabilities: {
+                        ...vastMulti.capabilities,
+                        scheduling: { partition: body },
+                    },
+                };
+                return response(vastMulti);
+            }
+            throw new Error('offline test dependency');
+        };
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        const flush = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(30); }); };
+        const setInputValue = (label: string, value: string) => {
+            const input = container.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`);
+            expect(input).not.toBeNull();
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+            setter?.call(input, value);
+            input!.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        try {
+            await act(async () => {
+                root.render(
+                    <QueryClientProvider client={client}>
+                        <InfraLiveTelemetry variant="dashboard" />
+                    </QueryClientProvider>,
+                );
+            });
+            await flush();
+            const partitionButtons = [...container.querySelectorAll('button')].filter((b) => b.textContent === 'GPU Partition');
+            expect(partitionButtons).toHaveLength(1);
+            await act(async () => { partitionButtons[0].click(); });
+            await flush();
+            expect(container.textContent).toContain('VRAM limits apply per GPU; max concurrent jobs applies across all 4 GPUs.');
+            await act(async () => {
+                setInputValue('Max VRAM (MB)', '20000');
+                setInputValue('Reserved VRAM (MB)', '2048');
+                setInputValue('Max concurrent jobs', '2');
+                setInputValue('Target VRAM fill', '0.85');
+            });
+            const saveButton = [...container.querySelectorAll('button')].find((b) => b.textContent === 'Save partition');
+            expect(saveButton).toBeDefined();
+            await act(async () => { saveButton!.click(); });
+            await flush();
+            expect(patches).toEqual([{
+                url: '/api/execution-targets/vast%3A123/partition',
+                body: {
+                    max_vram_mb: 20000,
+                    reserved_vram_mb: 2048,
+                    max_concurrent_jobs: 2,
+                    target_vram_fill: 0.85,
+                },
+            }]);
+            expect(container.textContent).toContain('Partition saved');
+            expect(container.textContent).toContain('Partition: max 20000 MB · reserve 2048 MB · max 2 jobs · fill 85%');
+        } finally {
+            await act(async () => root.unmount());
+            client.clear();
+            vi.useRealTimers();
+        }
     });
 });

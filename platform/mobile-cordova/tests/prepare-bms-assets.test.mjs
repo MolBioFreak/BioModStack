@@ -69,12 +69,12 @@ function exactCurrentSelectionReceipt(environment) {
       sequence_parent_foreign_key_current: true, status: 'healthy',
     },
     molbio_ngs: {
-      status: 'healthy', exists: true, path: '/srv/.biomodstack-dev/molbio_ngs.db',
+      status: 'healthy', exists: true, path: '/srv/bms-state-dev/molbio_ngs.db',
       journal_mode: 'wal', synchronous: 2, foreign_keys: true,
       migration: {
         version: 4, name: 'molbio_ngs_versioned_bindings_ordered_outbox_v4',
         checksum: '4'.repeat(64), description: 'Current governed NGS schema',
-        applied_at: '2026-08-14T20:02:13.154054+00:00',
+        applied_at: '2026-01-01T00:00:00+00:00',
       },
       attestation: {
         ok: true,
@@ -352,8 +352,8 @@ function exactCurrentSelectionReceipt(environment) {
       systemd_service: 'biomodstack-api.service',
       source_root: apiRoot,
       source_revision: developmentRevision,
-      state_root: '/srv/.biomodstack-dev',
-      database_path: '/srv/.biomodstack-dev/biomodstack.db',
+      state_root: '/srv/bms-state-dev',
+      database_path: '/srv/bms-state-dev/biomodstack.db',
     };
     receipt.api_listeners = [apiReport];
     delete receipt.managed_api_runtime;
@@ -1593,4 +1593,20 @@ test('the managed runtime comes from the launcher receipt or the environment, ne
     BMS_MANAGED_API_IMAGE_ID: MANAGED_RUNTIME.apiImageId, BMS_MANAGED_WEB_IMAGE_ID: MANAGED_RUNTIME.webImageId, BMS_HOST_DATA: MANAGED_RUNTIME.dataRoot,
   }), MANAGED_RUNTIME);
   assert.equal(await prepareAssets.readManagedRuntimeReceipt({ BMS_CORE_RUNTIME_ENV: '/nonexistent/core-runtime.env' }), null);
+});
+
+test('preflight host bridge docks the floating preflight gear and reopens panel on trusted postMessage', () => {
+  const script = buildPreflightScript({
+    apiBaseUrl: 'https://node.example.ts.net',
+    remoteUiUrl: 'https://node.example.ts.net/',
+  });
+  assert.match(script, /bms:mobile-shell-host/);
+  assert.match(script, /bms:mobile-shell-probe/);
+  assert.match(script, /bms:mobile-shell-settings-docked/);
+  assert.match(script, /bms:open-mobile-preflight/);
+  assert.match(script, /event\.origin !== expectedOrigin/);
+  assert.match(script, /event\.source !== remoteFrame\.contentWindow/);
+  assert.match(script, /setToggleDockedInUi\(true\)/);
+  const css = buildPreflightCss();
+  assert.match(css, /\.bms-cordova-preflight-toggle\[hidden\]/);
 });

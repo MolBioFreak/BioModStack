@@ -1,4 +1,5 @@
 import { hydrateEsmfold2Settings, buildEsmfold2Params, esmfold2SettingsError, type Esmfold2Settings } from '../esmfold2Settings';
+import { buildOpenDDEParams, hydrateOpenDDESettings, openddeSettingsErrors, type OpenDDESettings } from '../openddeChemistry';
 import { hydrateColabfoldMsaSettings, type ColabfoldMsaSettings, hydrateMsaProvider, hydrateNeurosnapMsaSettings, type NeurosnapMsaSettings, type SavedMsaProvider } from '../../lib/msaPolicy';
 import type { Job } from '../../lib/api.js';
 import {
@@ -26,10 +27,10 @@ type StructureRetryJob = Pick<Job, 'model_id' | 'mode' | 'params'>;
 // Placement is narrower than legacy predictor-hint retry controls.
 export const canChangeStructureExecutionTarget = (job: Job): boolean => (
     ['failed', 'cancelled'].includes(job.status)
-    && ((['boltz2', 'protenix', 'esmfold2'].includes(job.model_id) && ['predict', 'complex'].includes(job.mode))
+    && ((['boltz2', 'protenix', 'opendde', 'esmfold2'].includes(job.model_id) && ['predict', 'complex'].includes(job.mode))
         || (job.model_id === 'boltz_cp_experimental' && job.mode === 'design'))
     && !job.parent_job_id && !job.child_stage && !job.awaiting_input
-    && !isLegacyRf3StructureJob(job)
+    && !isLegacyEnsembleStructureJob(job)
 );
 
 export interface StructureReorchestrateSettings {
@@ -51,6 +52,7 @@ export interface StructureReorchestrateSettings {
         numSamples: number;
         maxParallelSamples: number;
         usePotentials: boolean;
+        gpuCount: number;
     };
     boltzCp: {
         enabled: boolean;
@@ -70,7 +72,9 @@ export interface StructureReorchestrateSettings {
         nSample: number;
         nStep: number;
         nCycle: number;
+        gpuCount: number;
     };
+    opendde: OpenDDESettings;
 }
 
 const DEFAULTS: StructureReorchestrateSettings = {
@@ -92,6 +96,7 @@ const DEFAULTS: StructureReorchestrateSettings = {
         numSamples: 1,
         maxParallelSamples: 1,
         usePotentials: false,
+        gpuCount: 1,
     },
     boltzCp: {
         enabled: false,
@@ -110,10 +115,12 @@ const DEFAULTS: StructureReorchestrateSettings = {
         nSample: 5,
         nStep: 200,
         nCycle: 10,
+        gpuCount: 1,
     },
+    opendde: hydrateOpenDDESettings(),
 };
 
-const PREDICTOR_ORDER: StructurePredictor[] = ['boltz', 'fold_cp', 'protenix', 'esmfold2'];
+const PREDICTOR_ORDER: StructurePredictor[] = ['boltz', 'fold_cp', 'protenix', 'opendde', 'esmfold2'];
 
 const toBoolean = (value: unknown, fallback: boolean): boolean => {
     if (typeof value === 'boolean') return value;
@@ -157,7 +164,7 @@ const normalizeBoltzCpSizeCp = (params: Record<string, unknown>): number => {
     return 4;
 };
 
-const normalizeProtenixModel = (_model?: string): string => 'protenix-v2';
+const normalizeProtenixModel = (): string => 'protenix-v2';
 
 const hasPredictorHints = (params: Record<string, unknown>, predictor: StructurePredictor): boolean => {
     if (predictor === 'boltz') {
@@ -168,6 +175,20 @@ const hasPredictorHints = (params: Record<string, unknown>, predictor: Structure
             'boltz_num_samples',
             'boltz_max_parallel_samples',
             'boltz_use_potentials',
+            'boltz_gpu_count',
+        ].some((key) => key in params);
+    }
+    if (predictor === 'opendde') {
+        return [
+            'opendde_checkpoint',
+            'opendde_use_msa',
+            'opendde_seeds',
+            'opendde_n_sample',
+            'opendde_n_step',
+            'opendde_n_cycle',
+            'opendde_dtype',
+            'opendde_kernel_mode',
+            'opendde_cp_size',
         ].some((key) => key in params);
     }
     return [
@@ -177,6 +198,7 @@ const hasPredictorHints = (params: Record<string, unknown>, predictor: Structure
         'protenix_n_sample',
         'protenix_n_step',
         'protenix_n_cycle',
+        'protenix_gpu_count',
     ].some((key) => key in params);
 };
 
@@ -211,7 +233,7 @@ const resolvePredictors = (job: StructureRetryJob): StructurePredictor[] => {
     if (predictionMode === 'complex' && (explicit === 'both' || explicit === 'all')) {
         return ['boltz', 'protenix'];
     }
-    if (isLegacyRf3StructureJob(job)) {
+    if (isLegacyEnsembleStructureJob(job)) {
         return [];
     }
     if (explicit) {
@@ -232,10 +254,13 @@ const resolvePredictors = (job: StructureRetryJob): StructurePredictor[] => {
     if (validator.includes('protenix') || modelId.includes('protenix') || hasPredictorHints(params, 'protenix')) {
         hinted.add('protenix');
     }
+    if (validator.includes('opendde') || modelId.includes('opendde') || hasPredictorHints(params, 'opendde')) {
+        hinted.add('opendde');
+    }
     if (isBoltzCpLaunch(job)) {
         hinted.add('fold_cp');
     }
-    if (validator.includes('esmfold2') || modelId.includes('esmfold2')) {
+    if (validator.includes('esmfold2') || modelId.includes('esmfold2') || 'esmfold2_gpu_count' in params) {
         hinted.add('esmfold2');
     }
 
@@ -243,17 +268,11 @@ const resolvePredictors = (job: StructureRetryJob): StructurePredictor[] => {
     return hintedPredictors;
 };
 
-export const isLegacyRf3StructureJob = (job: StructureRetryJob): boolean => {
+export const isLegacyEnsembleStructureJob = (job: StructureRetryJob): boolean => {
     const params = job.params || {};
     const explicit = String(params.pred_method || '').trim().toLowerCase();
     const predictionMode: StructurePredictionMode = String(job.mode || '').trim().toLowerCase() === 'complex' ? 'complex' : 'predict';
-    const validator = String(params.structure_validator || '').trim().toLowerCase();
-    const modelId = String(job.model_id || '').trim().toLowerCase();
-    return explicit === 'rf3'
-        || (predictionMode === 'predict' && (explicit === 'both' || explicit === 'all'))
-        || validator.includes('rf3')
-        || modelId.includes('rf3')
-        || ['rf3_use_msa', 'rf3_num_recycles', 'rf3_num_samples'].some((key) => key in params);
+    return predictionMode === 'predict' && (explicit === 'both' || explicit === 'all');
 };
 
 export const isStructureReorchestrateJob = (job: StructureRetryJob): boolean => resolvePredictors(job).length > 0;
@@ -266,7 +285,7 @@ export const deriveStructureReorchestrateSettings = (job: StructureRetryJob): St
 
     const settings: StructureReorchestrateSettings = {
         predictors: predictors.length > 0 ? predictors : DEFAULTS.predictors,
-        msaProvider: normalizeMsaProvider(params.msa_provider ?? (['none', 'esm'].includes(String(params.protenix_msa_backend)) ? undefined : params.protenix_msa_backend)),
+        msaProvider: normalizeMsaProvider(params.msa_provider ?? (['none', 'esm'].includes(String(params.protenix_msa_backend)) ? undefined : params.protenix_msa_backend) ?? (String(params.opendde_msa_backend) === 'none' ? undefined : params.opendde_msa_backend)),
         neurosnapMsa: hydrateNeurosnapMsaSettings(params),
         colabfoldMsa: hydrateColabfoldMsaSettings(params),
         msaPreset: normalizeMsaPreset(params.msa_preset),
@@ -283,6 +302,7 @@ export const deriveStructureReorchestrateSettings = (job: StructureRetryJob): St
             numSamples: toInteger(params.boltz_num_samples, DEFAULTS.boltz.numSamples),
             maxParallelSamples: toInteger(params.boltz_max_parallel_samples, DEFAULTS.boltz.maxParallelSamples),
             usePotentials: toBoolean(params.boltz_use_potentials, DEFAULTS.boltz.usePotentials),
+            gpuCount: Math.min(16, toInteger(params.boltz_gpu_count, DEFAULTS.boltz.gpuCount)),
         },
         boltzCp: {
             enabled: boltzCpEnabled,
@@ -297,17 +317,20 @@ export const deriveStructureReorchestrateSettings = (job: StructureRetryJob): St
 
         protenix: {
             useMsa: toBoolean(params.protenix_use_msa, DEFAULTS.protenix.useMsa),
-            modelWeights: normalizeProtenixModel(typeof params.protenix_model_weights === 'string' ? params.protenix_model_weights : undefined),
+            modelWeights: normalizeProtenixModel(),
             seeds: typeof params.protenix_seeds === 'string' && params.protenix_seeds.trim() ? params.protenix_seeds : DEFAULTS.protenix.seeds,
             nSample: toInteger(params.protenix_n_sample, DEFAULTS.protenix.nSample),
             nStep: toInteger(params.protenix_n_step, DEFAULTS.protenix.nStep),
             nCycle: toInteger(params.protenix_n_cycle, DEFAULTS.protenix.nCycle),
+            gpuCount: Math.min(16, toInteger(params.protenix_gpu_count, DEFAULTS.protenix.gpuCount)),
         },
+        opendde: hydrateOpenDDESettings(params),
     };
 
     const activeUseMsa = settings.predictors.map((predictor) => {
         if (predictor === 'boltz' || predictor === 'fold_cp') return settings.boltz.useMsa;
         if (predictor === 'protenix') return settings.protenix.useMsa;
+        if (predictor === 'opendde') return settings.opendde.opendde_use_msa;
         if (predictor === 'esmfold2') return settings.esmfold2.use_msa;
         return false;
     });
@@ -321,8 +344,8 @@ export const buildStructureReorchestrateOverrides = (
     next: StructureReorchestrateSettings,
     targetFallbackGpuIds?: string,
 ): Record<string, unknown> => {
-    if (isLegacyRf3StructureJob(job)) {
-        throw new Error('RF3 is retained for historical result review only and cannot be retried.');
+    if (isLegacyEnsembleStructureJob(job)) {
+        throw new Error('Legacy predict ensemble jobs are retained for historical result review only and cannot be retried.');
     }
     const previous = deriveStructureReorchestrateSettings(job);
     const overrides: Record<string, unknown> = {};
@@ -359,6 +382,9 @@ export const buildStructureReorchestrateOverrides = (
         maybeSet('boltz_num_samples', next.boltz.numSamples, previous.boltz.numSamples);
         maybeSet('boltz_max_parallel_samples', next.boltz.maxParallelSamples, previous.boltz.maxParallelSamples);
         maybeSet('boltz_use_potentials', next.boltz.usePotentials, previous.boltz.usePotentials);
+        if (next.predictors.includes('boltz') && !next.boltzCp.enabled) {
+            maybeSet('boltz_gpu_count', Math.max(1, Math.min(16, next.boltz.gpuCount)), previous.boltz.gpuCount);
+        }
     }
 
     if (next.boltzCp.enabled) {
@@ -435,7 +461,41 @@ export const buildStructureReorchestrateOverrides = (
         maybeSet('protenix_n_sample', next.protenix.nSample, previous.protenix.nSample);
         maybeSet('protenix_n_step', next.protenix.nStep, previous.protenix.nStep);
         maybeSet('protenix_n_cycle', next.protenix.nCycle, previous.protenix.nCycle);
+        maybeSet('protenix_gpu_count', Math.max(1, Math.min(16, next.protenix.gpuCount)), previous.protenix.gpuCount);
+    }
+
+    if (next.predictors.includes('opendde')) {
+        const effectiveOpendde: OpenDDESettings = {
+            ...next.opendde,
+            opendde_use_msa: next.skipMsa ? false : previous.skipMsa ? true : next.opendde.opendde_use_msa,
+        };
+        const errors = openddeSettingsErrors(effectiveOpendde);
+        if (errors.length > 0) throw new Error(errors[0]);
+        const priorParams = buildOpenDDEParams(previous.opendde);
+        const nextParams = buildOpenDDEParams(effectiveOpendde);
+        const allKeys = new Set([...Object.keys(priorParams), ...Object.keys(nextParams)]);
+        for (const key of allKeys) {
+            maybeSet(key, nextParams[key] ?? null, priorParams[key] ?? null);
+        }
+        if (next.msaProvider !== previous.msaProvider && effectiveOpendde.opendde_msa_backend !== 'none' && next.msaProvider !== 'local') {
+            overrides.opendde_msa_backend = next.msaProvider;
+        }
+        if (!next.skipMsa && previous.skipMsa && String(job.params?.opendde_msa_backend) === 'none' && next.msaProvider !== 'local') {
+            overrides.opendde_msa_backend = next.msaProvider;
+        }
     }
 
     return overrides;
+};
+
+export const resolveReorchestrateRequiredGpus = (settings: StructureReorchestrateSettings): number => {
+    if (settings.boltzCp.enabled) {
+        return Math.max(1, Math.min(16, settings.boltzCp.sizeCp || 1));
+    }
+    let count = 1;
+    if (settings.predictors.includes('boltz')) count = Math.max(count, Math.min(16, settings.boltz.gpuCount || 1));
+    if (settings.predictors.includes('protenix')) count = Math.max(count, Math.min(16, settings.protenix.gpuCount || 1));
+    if (settings.predictors.includes('esmfold2')) count = Math.max(count, Math.min(16, settings.esmfold2.esmfold2_gpu_count || 1));
+    if (settings.predictors.includes('opendde')) count = Math.max(count, Math.min(8, settings.opendde.opendde_cp_size || 1));
+    return count;
 };

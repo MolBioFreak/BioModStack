@@ -160,7 +160,9 @@ async def test_native_ipsae_projected_roles_persisted(tmp_path, monkeypatch, fau
             unchanged = deepcopy(selected)
             artifact = consumer.native_ipsae_artifact(selected)
             assert artifact.matrix.tolist() == [[0., 2.], [8., 0.]]
-            assert selected == unchanged
+            import numpy as np
+            assert np.array_equal(selected['native']['pae'], unchanged['native']['pae'])
+            assert {**selected, 'native': {k: v for k, v in selected['native'].items() if k != 'pae'}} == {**unchanged, 'native': {k: v for k, v in unchanged['native'].items() if k != 'pae'}}
             dispatched, _, _, updates = await worker._dispatch_ipsae_interface(row, {}, session, selected=selected)
             assert dispatched['status'] == ('ok' if fault is None else 'unavailable'), dispatched
             assert updates == {}
@@ -459,7 +461,7 @@ async def test_retained_external_publication_no_rewrite(tmp_path):
                     payload=response.json(); assert payload['status']=='ok',payload
                     if name == 'pae':
                         assert payload['size'] == 588
-                        assert payload['pae_matrix'] == selected['native']['pae']
+                        assert payload['pae_matrix'] == (selected['native']['pae'].tolist() if hasattr(selected['native']['pae'], 'tolist') else selected['native']['pae'])
                     output=os.environ.get('BMS_PROTENIX_RESPONSE_DIR')
                     if output:
                         Path(output).mkdir(parents=True,exist_ok=True)

@@ -158,8 +158,10 @@ def resolve_input_path(value, *, owner=None):
         return raw
     key = os.path.abspath(raw)
     roots = [Path(root).resolve(strict=False) for root in payload["roots"]]
+    raw_value_str = str(value).strip()
     matches = [item for item in payload.get("bindings", [])
-               if key in (item["reference"]["source_path"], item["reference"].get("reference_path"), item["path"])]
+               if key in (item["reference"]["source_path"], item["reference"].get("reference_path"), item["path"])
+               or (not Path(value).is_absolute() and raw_value_str and raw_value_str == item["reference"].get("relative_source_path"))]
     # Nextflow may stage an exact verified artifact through a task symlink.
     # Only its already-declared immutable target is accepted, never a new read.
     if not matches and raw.exists():
@@ -286,6 +288,12 @@ def native_reference_fields(document, format):
         for i, item in enumerate(settings.get("references", [])):
             yield from field(item, "staged_path", ("confornets", "references", i), "reference")
         yield from field(settings.get("transfer_source"), "staged_path", ("confornets", "transfer_source"), "transfer-source")
+        bioemu2 = document.get("bioemu2")
+        propagation = bioemu2.get("propagation") if isinstance(bioemu2, dict) else None
+        x0_sources = propagation.get("x0_sources") if isinstance(propagation, dict) else None
+        if isinstance(x0_sources, list):
+            for i, item in enumerate(x0_sources):
+                yield from field(item, "staged_path", ("bioemu2", "propagation", "x0_sources", i), "reference")
 
 
 def bind_native_document(document, format, *, owner=None):
@@ -363,8 +371,7 @@ def prepared_generation_source_fields(model_id, mode, params):
     if (model_id == 'ppiflow' and mode in {'protein_binder', 'antibody_binder', 'nanobody_binder'}
             and params.get('ppiflow_generation_request')):
         return {'target_pdb', 'framework_pdb', 'input_csv'}
-    if (model_id == 'boltzgen' and mode in {'protein_binder', 'peptide_binder', 'nanobody_binder'}
-            and params.get('boltzgen_yaml_config')):
+    if model_id in {'boltzgen', 'boltzgen_child'} and params.get('boltzgen_yaml_config'):
         return {'target_pdb', 'input_pdb', 'ligand_pdb', 'dna_structure', 'scaffold_path',
                 'boltzgen_target_pdb_path', 'boltzgen_input_pdb', 'boltzgen_ligand_pdb',
                 'boltzgen_dna_structure', 'boltzgen_scaffold_path', 'boltzgen_nanobody_scaffold_specs'}
@@ -414,9 +421,16 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
     runtime_references = runtime_references or {}
     document_owners = document_owners or {}
     def visit(value, owner, selector, role="input", lineage=(), source_owner=None, snapshot_sha256=None):
-        raw = Path(value)
+        orig_raw = Path(value)
+        raw = orig_raw
         if not raw.is_absolute():
             raw = Path(source_owner or owner).parent / raw if owner else Path(output_dir) / raw
+            if not raw.exists():
+                for root_candidate in roots:
+                    managed_candidate = root_candidate / orig_raw
+                    if managed_candidate.exists():
+                        raw = managed_candidate
+                        break
         if role == "runtime":
             # The dependency owner has already inventoried these bytes. Never
             # enumerate a model tree as biological input acquisition.
@@ -462,6 +476,12 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
         record = dict(logical_id=logical_id, role=role, format=path.suffix.lstrip(".") or "binary", source_path=str(path), sha256=digest, size_bytes=size, owner=str(owner or "params"), lineage=list(lineage), selector=list(selector))
         if os.path.abspath(raw) != str(path):
             record["reference_path"] = os.path.abspath(raw)
+        if not orig_raw.is_absolute():
+            record["relative_source_path"] = str(value).strip()
+            if owner:
+                owner_rel = os.path.abspath(Path(owner).parent / value)
+                if owner_rel != str(path):
+                    record["reference_path"] = owner_rel
         if source_owner and not Path(value).is_absolute():
             record["reference_path"] = os.path.abspath(Path(owner).parent / value)
         records.append(record)
@@ -489,7 +509,7 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
         else:
             document = json.loads(data)
         fmt = _format(document, path)
-        if model_id == "protenix" and fmt == "boltz-complex":
+        if model_id in {"protenix", "opendde"} and fmt == "boltz-complex":
             fmt = "protenix-complex"
         record["format"] = fmt
         for child_selector, child, child_role in native_reference_fields(document, fmt):
@@ -509,7 +529,10 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
         if fmt == "cm-request":
             visit(path.parent / "cm_runtime_registry_v1.json", path, ("runtime_registry",), "runtime-config", (*lineage, logical_id))
             visit(path.parent / "cm_coordinate_plan_v1.json", path, ("coordinate_plan",), "coordinate-plan", (*lineage, logical_id))
-    keys = {"complex_json_path", "sequence_batch_json_path", "msa_path", "bcp_input_path", "input_path", "cm_request_path", "cm_coordinate_plan_path", "md_job_config", "laproteina_motif_pdb", "disco_input_json_path", "disco_ligand_sdf", "protein_cad_request", "boltz_launch_authority_path", "boltz_prepared_msa_dir"}
+            snapshots_path = path.parent / "cm_complex_snapshots_v1.json"
+            if document.get("backend") in {"protenix_v2_ensemble", "opendde_v2_ensemble", "bioemu2_ensemble"} or snapshots_path.is_file():
+                visit(snapshots_path, path, ("complex_snapshots",), "complex-snapshots", (*lineage, logical_id))
+    keys = {"complex_json_path", "sequence_batch_json_path", "msa_path", "unpairedMsaPath", "pairedMsaPath", "bcp_input_path", "input_path", "cm_request_path", "cm_coordinate_plan_path", "md_job_config", "laproteina_motif_pdb", "disco_input_json_path", "disco_ligand_sdf", "protein_cad_request", "boltz_launch_authority_path", "boltz_prepared_msa_dir", "opendde_prepared_msa_dir", "opendde_complex_components_file", "opendde_distance_constraint_file", "opendde_tfg_constraint_file"}
     # The CAD compiler consumes the public names and emits pcad_* slots.
     # Discover the same immutable documents after compilation so nested FILE_
     # references reach the existing portable binding owner, not a JSON rewrite.
@@ -601,6 +624,8 @@ def discover_native_input_references(model_id, mode, params, generated_inputs, *
             # provenance, not another native document/path discovery surface.
             visit(params['complexa_request_dir'], None, ('complexa_request_dir',), 'native-snapshot')
         keys.add('complexa_request_dir')
+    if model_id in {'family_msa_protein', 'family_msa_nucleic'} and params.get('family_msa_request_dir'):
+        visit(params['family_msa_request_dir'], None, ('family_msa_request_dir',), 'native-snapshot')
     if model_id == 'bindcraft2':
         keys.add('bc2_compilation')
     if model_id == 'ppiflow' and mode in {'protein_binder', 'antibody_binder', 'nanobody_binder'}:

@@ -1,0 +1,11 @@
+export const detailsClass = 'rounded-xl border border-slate-700 bg-slate-900/50 p-4 space-y-3';
+export const summaryClass = 'cursor-pointer select-none text-sm font-semibold text-slate-200 hover:text-white';
+export const hintClass = 'text-xs text-slate-400 leading-relaxed';
+export const fieldsetClass = 'space-y-3 rounded-lg border border-slate-700/70 bg-slate-950/40 p-3';
+export const legendClass = 'px-1.5 text-xs font-semibold text-slate-200';
+export const labelClass = 'flex flex-col gap-1 text-xs text-slate-300';
+export const checkboxLabelClass = 'inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer';
+export const inputClass = 'bg-slate-900 border border-slate-600 text-slate-100 rounded px-2.5 py-1.5 text-xs focus:border-indigo-500 focus:outline-none w-full';
+export const checkboxClass = 'h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-indigo-500 focus:ring-indigo-500';
+export const addButtonClass = 'inline-flex items-center rounded-md border border-slate-600 bg-slate-800/80 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 hover:text-white transition-colors';
+export const removeButtonClass = 'inline-flex items-center rounded-md border border-red-500/30 bg-red-500/10 px-2 py-1 text-xs font-medium text-red-300 hover:bg-red-500/20 transition-colors';

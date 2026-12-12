@@ -440,7 +440,8 @@ async def test_actual_caliby_child_native_publication_and_round_readback(selecte
         monkeypatch.setitem(sys.modules, 'omegaconf', omega)
         runtime['run'].__globals__.update(preflight_caliby_runtime=lambda **kwargs: {'task': child.mode, 'model_name': 'inert-transport'},
                                          load_caliby_model=lambda _: InertModel())
-        document = runtime['run'](Path(child.params['caliby_request_dir']), Path(child.output_dir) / 'caliby_native')
+        from services.storage_paths import resolve_storage_path
+        document = runtime['run'](Path(child.params['caliby_request_dir']), resolve_storage_path(child.output_dir) / 'caliby_native')
         child.status = child.queue_status = 'running'
         await session.commit()
         finished = await finalize_successful_job(child, child.output_dir, session)

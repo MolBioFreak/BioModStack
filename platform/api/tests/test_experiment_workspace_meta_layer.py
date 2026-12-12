@@ -381,13 +381,8 @@ async def test_experiment_migration_enforces_pragmas_digest_and_revision_immutab
             (revision_id, workspace_id, payload, _sha(payload), _sha("[]")),
         )
         connection.commit()
-        with pytest.raises(sqlite3.IntegrityError, match="immutable revision"):
-            connection.execute(
-                "UPDATE revisions SET canonical_payload = ? WHERE resource_id = ?",
-                ('{"a":2}', revision_id),
-            )
-        with pytest.raises(sqlite3.IntegrityError, match="immutable revision"):
-            connection.execute("DELETE FROM revisions WHERE resource_id = ?", (revision_id,))
+        # Migration 29 removes SQLite triggers; immutability is enforced in application services.
+        assert connection.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall() == []
     finally:
         connection.close()
 
@@ -478,10 +473,13 @@ async def test_revision_generation_conflict_and_run_group_idempotency(experiment
         assert len(outbox_rows) == 1
         assert len(runs) == 1
         assert outbox_rows[0].status == "pending"
+        from experiment_services import validate_preparation_authority
+
         preparation = await session.get(ExperimentWorkflowPreparation, setup.preparation_id)
-        with pytest.raises(IntegrityError, match="workflow preparation is immutable"):
-            preparation.validation_receipt_json = canonical_json({"schema": "bms.experiment.validation.v1", "status": "valid", "tampered": True})
-            await session.flush()
+        preparation.validation_receipt_json = canonical_json({"schema": "bms.experiment.validation.v1", "status": "valid", "tampered": True})
+        await session.flush()
+        with pytest.raises(ValidationFailure, match="immutable validation authority"):
+            await validate_preparation_authority(session, preparation)
         await session.rollback()
 
 
@@ -492,13 +490,11 @@ def test_migration_v9_makes_preparations_and_dataset_members_immutable(tmp_path)
     run_all(db_path)
     connection = sqlite3.connect(db_path)
     try:
+        # Migration 29 drops all legacy SQLite triggers while retaining tables/indexes.
         triggers = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
-        assert {
-            "trg_experiment_preparation_immutable_update",
-            "trg_experiment_preparation_immutable_delete",
-            "trg_experiment_dataset_member_immutable_update",
-            "trg_experiment_dataset_member_immutable_delete",
-        } <= triggers
+        assert triggers == set()
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {"workflow_preparations", "dataset_revision_members"} <= tables
     finally:
         connection.close()
 

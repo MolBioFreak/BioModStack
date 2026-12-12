@@ -161,7 +161,7 @@ def expected_ids() -> List[str]:
     ids.extend(f"P0-CONFORNETS-LAYOUT-{i:03d}" for i in range(1, 4))
     ids.extend(f"P0-CONFORNETS-NEG-{i:03d}" for i in range(1, 5))
     ids.extend(f"P0-DEFAULTS-{i:03d}" for i in range(1, 8))
-    ids.extend(f"P0-FRUSTRAMPNN-{i:03d}" for i in range(1, 5))
+    ids.extend(f"P0-FRUSTRATOMETER-{i:03d}" for i in range(1, 5))
     ids.extend(["P0-NORMALIZE-001", "P0-USALIGN-001", "P0-BASELINE-001"])
     return ids
 
@@ -174,7 +174,7 @@ EXPECTED_FAMILY = {
     **{f"P0-CONFORNETS-LAYOUT-{i:03d}": "confornets-layout" for i in range(1, 4)},
     **{f"P0-CONFORNETS-NEG-{i:03d}": "confornets-negative" for i in range(1, 5)},
     **{f"P0-DEFAULTS-{i:03d}": "defaults" for i in range(1, 8)},
-    **{f"P0-FRUSTRAMPNN-{i:03d}": "frustrampnn" for i in range(1, 5)},
+    **{f"P0-FRUSTRATOMETER-{i:03d}": "frustratometer" for i in range(1, 5)},
     "P0-NORMALIZE-001": "normalize",
     "P0-USALIGN-001": "usalign",
     "P0-BASELINE-001": "baseline",
@@ -182,7 +182,7 @@ EXPECTED_FAMILY = {
 NEGATIVE_IDS = {
     *(f"P0-VECTOR-COMPLEX-NEG-{i:03d}" for i in range(1, 11)),
     *(f"P0-CONFORNETS-NEG-{i:03d}" for i in range(1, 5)),
-    "P0-FRUSTRAMPNN-004",
+    "P0-FRUSTRATOMETER-004",
 }
 
 
@@ -510,24 +510,24 @@ def validate_composition_and_confornets(documents: Mapping[str, Any]) -> None:
 
 
 def validate_frustration_normalize_usalign_baseline(documents: Mapping[str, Any]) -> None:
-    frustration = documents["frustrampnn.json"]
+    frustration = documents["frustratometer.json"]
     if frustration.get("aa_order") != AA_ORDER:
-        fail("FrustraMPNN canonical amino-acid order drift")
-    cases = load_fixture_cases(frustration, "frustrampnn.json")
-    slots = cases["P0-FRUSTRAMPNN-003"].get("residue", {}).get("slots")
+        fail("PyTorch Frustratometer canonical amino-acid order drift")
+    cases = load_fixture_cases(frustration, "frustratometer.json")
+    slots = cases["P0-FRUSTRATOMETER-003"].get("residue", {}).get("slots")
     if not isinstance(slots, list) or len(slots) != 20:
-        fail("P0-FRUSTRAMPNN-003: exactly 20 slots required")
+        fail("P0-FRUSTRATOMETER-003: exactly 20 slots required")
     observed = "".join(slot.get("mutation_aa", "") for slot in slots if isinstance(slot, dict))
     if observed != AA_ORDER or len({slot.get("mutation_aa") for slot in slots}) != 20:
-        fail("P0-FRUSTRAMPNN-003: exact ordered unique AA slots required")
-    if cases["P0-FRUSTRAMPNN-001"].get("checkpoint_sha256") is not None:
-        fail("P0-FRUSTRAMPNN-001: checkpoint hash cannot be claimed before evidence")
-    negative = cases["P0-FRUSTRAMPNN-004"]
+        fail("P0-FRUSTRATOMETER-003: exact ordered unique AA slots required")
+    if cases["P0-FRUSTRATOMETER-001"].get("checkpoint_sha256") is not None:
+        fail("P0-FRUSTRATOMETER-001: checkpoint hash cannot be claimed before evidence")
+    negative = cases["P0-FRUSTRATOMETER-004"]
     if negative.get("kind") != "negative" or negative.get("expected") != "reject_contract":
-        fail("P0-FRUSTRAMPNN-004: negative disposition drift")
+        fail("P0-FRUSTRATOMETER-004: negative disposition drift")
     statuses = {row.get("status") for row in negative.get("rows", [])}
     if statuses != {"malformed_row", "nonfinite_score"}:
-        fail("P0-FRUSTRAMPNN-004: malformed/nonfinite coverage required")
+        fail("P0-FRUSTRATOMETER-004: malformed/nonfinite coverage required")
 
     normalize = documents["normalize.json"]
     features = normalize.get("features", {})
@@ -894,7 +894,7 @@ def run_self_tests(registry: Mapping[str, Any], documents: Mapping[str, Any]) ->
     defaults["P0-DEFAULTS-001"]["value"][1] = defaults["P0-DEFAULTS-001"]["value"][0]
     expect_failure(lambda: validate_semantics(bad_documents), "five ordered unique seeds")
     bad_documents = copy.deepcopy(documents)
-    slots = load_fixture_cases(bad_documents["frustrampnn.json"], "self-test-frustration")["P0-FRUSTRAMPNN-003"]["residue"]["slots"]
+    slots = load_fixture_cases(bad_documents["frustratometer.json"], "self-test-frustration")["P0-FRUSTRATOMETER-003"]["residue"]["slots"]
     slots.pop()
     expect_failure(lambda: validate_semantics(bad_documents), "exactly 20 slots")
     expect_failure(

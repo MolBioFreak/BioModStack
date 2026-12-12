@@ -6,10 +6,10 @@ from typing import Awaitable, Callable
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import Job, MdAttemptSegment, MdReplicaRun
+from database import Job, MdAttemptSegment, MdReplicaRun, MdRun
 from services.nextflow import cancel_nextflow_job, get_running_jobs
 
-from .state import MdStateError, finalize_cancel, request_cancel
+from .state import MdStateError, TERMINAL_REPLICA_STATES, finalize_cancel, request_cancel
 
 CancelWorker = Callable[[str], Awaitable[bool]]
 WorkerIsRunning = Callable[[str], bool]
@@ -36,10 +36,23 @@ async def cancel_running_md_run(
     if parent is None:
         raise MdStateError("MD_RUN_NOT_FOUND", "MD run was not found")
 
+    existing_run = await session.get(MdRun, job_id)
+    if existing_run is None:
+        raise MdStateError("MD_RUN_NOT_FOUND", "MD run was not found")
+    if existing_run.phase == "cancelled":
+        return await request_cancel(
+            session,
+            job_id=job_id,
+            expected_version=expected_version,
+            idempotency_key=idempotency_key,
+        )
+
+    parent_was_paused = parent.status == "paused" or existing_run.phase == "paused"
+
     replicas = list((await session.scalars(
         select(MdReplicaRun).where(
             MdReplicaRun.md_job_id == job_id,
-            MdReplicaRun.active.is_(True),
+            ~MdReplicaRun.state.in_(TERMINAL_REPLICA_STATES),
         )
     )).all())
     # Attempt-local children are observations, not independent runner handles.
@@ -64,7 +77,11 @@ async def cancel_running_md_run(
             job_id, session, commit=False, before_intent_commit=persist_native_intent,
         )
         receipt = (parent.params or {}).get("cancellation_receipt") or {}
-        unverified = bool(parent.nextflow_run_id or parent.remote_attempt_id or parent.started_at) and not receipt.get("remote_stop_verified")
+        unverified = (
+            not parent_was_paused
+            and bool(parent.nextflow_run_id or parent.remote_attempt_id or parent.started_at)
+            and not receipt.get("remote_stop_verified")
+        )
         now = datetime.utcnow()
         for replica in replicas:
             replica.active = False
@@ -79,7 +96,6 @@ async def cancel_running_md_run(
                 if segment.state not in {"completed", "failed", "cancelled", "orphaned"}:
                     segment.state = replica.state
                     segment.completed_at = now
-        from database import MdRun
         run = await session.get(MdRun, job_id, populate_existing=True)
         return await finalize_cancel(session, job_id=job_id, expected_version=run.state_version,
                                      idempotency_key=f"{idempotency_key}:completed")

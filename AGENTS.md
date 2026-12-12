@@ -100,3 +100,10 @@ compensate for a missing test dependency.
 ## Code-retirement rule
 
 Deprecated source must be removed from `test` once an audit proves it is not required by current runtime entrypoints, dependency manifests, schemas, tests, supported workflows, or explicit migration/recovery needs. Do not retain dead code for archaeology; Git history is the archive. Remove associated stale tests, docs, package metadata, and UI references in the same change, then validate the surviving supported path.
+
+## Frontend UI and component standards
+
+- Build new and updated UI surfaces on the shared primitives in `platform/frontend/src/components/ui/` (`Button`, `Card`, `Badge`, `Tabs`, `Dialog`, `Popover`, `DropdownMenu`, `Input`, `Select`, `Checkbox`, `Slider`, `Table`, `EmptyState`, `SectionHeader`) and icons from `lucide-react`. Do not hand-roll `fixed inset-0` modals, duplicate tab bars, or ad-hoc inline SVG icons.
+- Style with semantic Tailwind v4 `@theme` tokens (`bg-surface`, `bg-surface-secondary`, `bg-surface-tertiary`, `text-content-primary`, `text-content-muted`, `border-border-primary`, `bg-accent`, etc.) instead of hardcoded `bg-slate-*`/`text-slate-*` classes or arbitrary `bg-[var(--...)]` utilities. Keep theme palettes in `src/styles/themes.css` and avoid adding per-feature CSS files outside specialized canvas/SVG/3D viewers.
+- Organize new frontend domains under `src/features/<domain>/` with focused modules under 500 lines (enforced by `eslint.config.js`; shrink `LEGACY_LARGE_FILES` as existing megafiles are split, never grow it).
+- Write minimal, high-signal behavioral tests under `platform/frontend/tests/vitest/` via Vitest + jsdom. Do not add `fs.readFileSync` source-text scraping tests or one-off Vitest config files.

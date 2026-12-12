@@ -86,8 +86,11 @@ with `Reconnect helper unavailable/not installed`.
 ## Native MinKNOW bridge
 
 A native installation may run `scripts/bms_host_agent.py` with the vendor
-MinKNOW Python environment in the fixed user service
-`bns-minknow-host-agent.service`, listening only on `127.0.0.1:18798`.
+MinKNOW Python environment in the fixed systemd unit
+`bms-minknow-host-agent.service` (system scope by default, or `--host-agent-scope user`
+if installed as a user service), listening only on `127.0.0.1:18798`. When MinKNOW is
+idle and no Mk1D position is healthy, the native helper also performs a guarded sysfs
+USB `authorized` toggle (0->1) on FTDI `0403:6030` before restarting the host-agent.
 Configure the API with `BMS_ONT_MINKNOW_ENABLED=1`, the local
 `BMS_HOST_AGENT_URL`, and `BMS_ONT_EXTERNAL_POD5_ROOT` set to the actual MinKNOW
 output root. Keep these in managed systemd configuration so desktop restarts

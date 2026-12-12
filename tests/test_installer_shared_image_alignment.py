@@ -45,7 +45,6 @@ def test_acquisition_lane_readers_and_handoff_share_one_object(cli, placement, m
     from publish_runtime_images import publish_references
     from prepare_runtime_image_attestation import create_verified_image_reference, resolve_verified_image_reference
     from dorado_p4_preflight import _verified_runtime_location
-    from services.frustrampnn import runtime
 
     store = configured(cli, placement)
     run, handler, root, env, _ = cli
@@ -87,12 +86,6 @@ def test_acquisition_lane_readers_and_handoff_share_one_object(cli, placement, m
         assert 'references/production.env' not in text
         assert 'Environment=BMS_RUNTIME_IMAGE_LANE=development' in text
     assert _verified_runtime_location(path, observed['sha256']) == (path, observed)
-    selected_identity = replace(runtime.FRUSTRAMPNN_RUNTIME_IDENTITY,
-                                configured_sif_path=str(path), sif_sha256=observed['sha256'])
-    monkeypatch.setenv('BMS_FRUSTRAMPNN_SIF', str(path))
-    selected = runtime.validate_configured_container_path(path, identity=selected_identity)
-    with runtime.open_verified_container(selected, observed['sha256']) as pinned:
-        assert os.fstat(pinned.fd).st_ino == observed['inode']
     reference, receipt = root / 'reference.json', root / 'receipt.json'
     create_verified_image_reference(image=path, expected_sha256=observed['sha256'],
                                     store_root=fixture_store, reference=reference, receipt=receipt)

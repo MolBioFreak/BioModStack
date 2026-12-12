@@ -1,7 +1,7 @@
 """Jobs-list output count for native-only RFD4 publications (no synthetic Design rows)."""
 import pytest
 from database import Job, JobArtifact
-from test_remote_lifecycle_gaps import store  # noqa: F401
+from _remote_fixtures import store  # noqa: F401
 from services.rfd4_proteina_results import native_result_counts
 
 

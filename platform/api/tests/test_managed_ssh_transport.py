@@ -50,6 +50,8 @@ async def test_all_rsync_consumers_share_managed_ssh(connection, tmp_path, monke
     assert len(calls) == 3
     for argv in calls:
         assert shlex.split(argv[argv.index('--rsh') + 1]) == t._ssh_base(connection)[:-1]
+        archive_idx = argv.index('--archive')
+        assert argv[archive_idx + 1:archive_idx + 3] == ['--no-owner', '--no-group']
 
 
 @pytest.mark.asyncio
@@ -112,3 +114,44 @@ async def test_changed_pin_is_not_overwritten(connection):
         await t.persist_host_key('[example.test]:2222 ssh-ed25519 ' + base64.b64encode(b'changed').decode(),
                                  hashlib.sha256(b'changed').hexdigest())
     assert t.known_hosts_path().read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_transport_known_hosts_blank_lines_prune_ipv6_and_large_stdin(tmp_path, monkeypatch):
+    import base64
+    import hashlib
+
+    known = tmp_path / "known_hosts"
+    known.write_text("\n# comment line\n\n[other.test]:2222 ssh-ed25519 YQ==\n", encoding="utf-8")
+    monkeypatch.setenv("BMS_REMOTE_KNOWN_HOSTS", str(known))
+
+    key = base64.b64encode(b"host-key-bytes").decode("ascii")
+    fp = hashlib.sha256(b"host-key-bytes").hexdigest()
+    await t.persist_host_key(f"[example.test]:2222 ssh-ed25519 {key}", fp)
+    assert "[example.test]:2222" in known.read_text(encoding="utf-8")
+
+    removed = await t.prune_host_key("example.test", 2222)
+    assert removed is True
+    remaining = known.read_text(encoding="utf-8")
+    assert "[example.test]:2222" not in remaining
+    assert "[other.test]:2222" in remaining
+
+    assert t._rsync_host("2001:db8::1") == "[2001:db8::1]"
+    assert t._rsync_host("[2001:db8::1]") == "[2001:db8::1]"
+    assert t._rsync_host("example.test") == "example.test"
+
+    # Large stdin (>128 KiB) + large stdout concurrently under establishment_timeout must not deadlock.
+    payload = b"x" * (160 * 1024)
+    script = (
+        "import sys; print('BMS_COMMAND_READY', flush=True); "
+        "data = sys.stdin.buffer.read(); "
+        "sys.stdout.buffer.write(data); sys.stdout.buffer.flush()"
+    )
+    res = await t._run(
+        [sys.executable, "-c", script],
+        input_bytes=payload,
+        establishment_timeout=5.0,
+        timeout=10.0,
+    )
+    assert res.returncode == 0
+    assert len(res.stdout) == len(payload)

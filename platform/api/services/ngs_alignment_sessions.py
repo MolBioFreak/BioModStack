@@ -11,14 +11,9 @@ import logging
 import math
 import mimetypes
 import os
-import random
 import re
-import signal
 import shutil
-import sqlite3
 import stat
-import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -26,23 +21,15 @@ from dataclasses import dataclass
 from collections import OrderedDict
 from concurrent.futures import Future
 from contextlib import contextmanager
-from functools import cmp_to_key, lru_cache, wraps
+from functools import cmp_to_key, wraps
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator, Mapping, cast
+from typing import Any, BinaryIO, Iterator, Mapping, Sequence, cast
 
 import rfc8785
 import pysam
 
 from paths import get_analysis_cache_dir, get_results_dir
-from services.ont_ngs_contract import DORADO_LOCK_PATH
 from build_identity import deployed_source_identity
-
-# Scientific task scripts and the API share one immutable image-store owner.
-_SCRIPTS_ROOT = Path(__file__).resolve().parents[3] / "scripts"
-if str(_SCRIPTS_ROOT) not in sys.path:
-    sys.path.insert(0, str(_SCRIPTS_ROOT))
-from lib.container_runtime import container_executable
-from lib.shared_runtime_images import SharedRuntimeImageError, publish_image, verify_image
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +40,7 @@ MAX_MANIFESTS = 64
 MAX_READ_PAGE = 200
 MAX_SEQUENCE_PAGE = 20
 MAX_READ_CURSOR = 9_999
-MAX_READ_SCAN = 10_000
+MAX_READ_SCAN = 100_000
 MAX_SORTABLE_READ_CURSOR_BYTES = 1024
 ALIGNMENT_PREVIEW_TARGET_READS = 2_000
 ALIGNMENT_PREVIEW_POLICY = "primary-read-presentation-v3"
@@ -69,10 +56,15 @@ ALIGNMENT_PRESENTATION_ENTRY_MAX_BYTES = (
     + ALIGNMENT_PRESENTATION_MANIFEST_MAX_BYTES
 )
 ALIGNMENT_PRESENTATION_WORK_MAX_BYTES = 256 * 1024 * 1024
-ALIGNMENT_PRESENTATION_CACHE_MAX_ENTRIES = 2
+ALIGNMENT_PRESENTATION_CACHE_MAX_ENTRIES = 16
 ALIGNMENT_PRESENTATION_CACHE_MAX_BYTES = max(
-    2 * ALIGNMENT_PRESENTATION_ENTRY_MAX_BYTES,
+    16 * ALIGNMENT_PRESENTATION_ENTRY_MAX_BYTES,
     ALIGNMENT_PRESENTATION_ENTRY_MAX_BYTES + ALIGNMENT_PRESENTATION_WORK_MAX_BYTES,
+)
+_MAX_PRESENTATION_BUFFERED_BYTES = 64 * 1024 * 1024
+_BGZF_EOF_BLOCK = (
+    b"\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\x06\x00BC\x02\x00"
+    b"\x1b\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 )
 ALIGNMENT_PREVIEW_MAX_RECORDS = 20_000
 ALIGNMENT_COVERAGE_MAX_BINS = 4_096
@@ -132,6 +124,41 @@ _snapshot_cache_leases: dict[str, int] = {}
 _snapshot_cache_bytes = 0
 _snapshot_inflight: set[str] = set()
 _snapshot_inflight_bytes = 0
+_STAT_DIGEST_CACHE: OrderedDict[tuple[int, int, int, int, int], str] = OrderedDict()
+_STAT_DIGEST_CACHE_LOCK = threading.RLock()
+_STAT_DIGEST_CACHE_MAX_ENTRIES = 2048
+
+
+def _stat_identity_tuple(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+def _get_cached_readonly_digest(metadata: os.stat_result) -> str | None:
+    if metadata.st_mode & 0o222:
+        return None
+    key = _stat_identity_tuple(metadata)
+    with _STAT_DIGEST_CACHE_LOCK:
+        digest = _STAT_DIGEST_CACHE.get(key)
+        if digest is not None:
+            _STAT_DIGEST_CACHE.move_to_end(key)
+        return digest
+
+
+def _remember_readonly_digest(metadata: os.stat_result, digest: str) -> None:
+    if metadata.st_mode & 0o222:
+        return
+    key = _stat_identity_tuple(metadata)
+    with _STAT_DIGEST_CACHE_LOCK:
+        _STAT_DIGEST_CACHE[key] = digest
+        _STAT_DIGEST_CACHE.move_to_end(key)
+        while len(_STAT_DIGEST_CACHE) > _STAT_DIGEST_CACHE_MAX_ENTRIES:
+            _STAT_DIGEST_CACHE.popitem(last=False)
 
 
 class AlignmentSessionError(ValueError):
@@ -468,14 +495,20 @@ def _borrow_retained_artifact(path: Path, expected_size: int, expected_sha256: s
             return None
         if before.st_size != expected_size:
             raise AlignmentSessionError("artifact integrity size mismatch")
+        cached_digest = _get_cached_readonly_digest(before)
+        if cached_digest is not None:
+            if cached_digest != expected_sha256:
+                raise AlignmentSessionError("artifact integrity digest mismatch")
+            source.seek(0)
+            return source
         digest = hashlib.sha256()
         while chunk := source.read(SNAPSHOT_CHUNK_BYTES):
             digest.update(chunk)
         after = os.fstat(source.fileno())
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
-            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns
-        ) or digest.hexdigest() != expected_sha256:
+        observed_digest = digest.hexdigest()
+        if _stat_identity_tuple(before) != _stat_identity_tuple(after) or observed_digest != expected_sha256:
             raise AlignmentSessionError("artifact integrity digest mismatch")
+        _remember_readonly_digest(after, observed_digest)
         source.seek(0)
         return source
     except BaseException:
@@ -604,7 +637,14 @@ def _sha256_file_and_size(path: Path) -> tuple[str, int]:
     from services.scientific_artifacts.writer import descriptor_content_digest, ScientificArtifactError
 
     try:
+        before = os.fstat(handle.fileno())
+        cached = _get_cached_readonly_digest(before)
+        if cached is not None:
+            return cached, before.st_size
         size, digest = descriptor_content_digest(handle.fileno(), scope=str(path.parent.resolve()))
+        after = os.fstat(handle.fileno())
+        if _stat_identity_tuple(before) == _stat_identity_tuple(after):
+            _remember_readonly_digest(after, digest)
         return digest, size
     except ScientificArtifactError as exc:
         raise AlignmentSessionError(str(exc)) from exc
@@ -854,301 +894,6 @@ def _pick_bundle(records: list[dict[str, Any]], mode: str) -> tuple[dict[str, di
     return {}, None
 
 
-def _runtime_stat_identity(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (
-        metadata.st_dev,
-        metadata.st_ino,
-        metadata.st_size,
-        metadata.st_mtime_ns,
-        metadata.st_ctime_ns,
-    )
-
-
-@dataclass(frozen=True)
-class _PinnedSamtoolsCommand:
-    argv: tuple[str, ...]
-    pass_fds: tuple[int, ...]
-    runtime_sha256: str | None
-    runtime_size: int | None
-    runtime_path: Path | None = None
-    runtime_identity: tuple[int, int, int, int, int] | None = None
-    runtime_directory_fd: int | None = None
-    runtime_directory_identity: tuple[int, int, int, int, int] | None = None
-
-    def __iter__(self):
-        return iter(self.argv)
-
-    def verify_runtime(self) -> None:
-        authority = (
-            self.runtime_sha256,
-            self.runtime_size,
-            self.runtime_path,
-            self.runtime_identity,
-            self.runtime_directory_fd,
-            self.runtime_directory_identity,
-        )
-        if all(value is None for value in authority) and not self.pass_fds:
-            return
-        if any(value is None for value in authority) or not self.pass_fds:
-            raise AlignmentSessionError("pinned NGS runtime authority is incomplete")
-        assert self.runtime_path is not None
-        assert self.runtime_identity is not None
-        assert self.runtime_directory_fd is not None
-        assert self.runtime_directory_identity is not None
-        runtime_fd = self.pass_fds[0]
-        try:
-            metadata = os.fstat(runtime_fd)
-            directory_metadata = os.fstat(self.runtime_directory_fd)
-            visible_directory_fd = _open_nofollow(
-                self.runtime_path.parent, directory=True, label="shared pinned NGS runtime directory",
-            )
-            try:
-                directory_path_metadata = os.fstat(visible_directory_fd)
-                path_metadata = os.stat(
-                    self.runtime_path.name, dir_fd=visible_directory_fd, follow_symlinks=False,
-                )
-            finally:
-                os.close(visible_directory_fd)
-        except OSError as exc:
-            raise AlignmentSessionError("shared pinned NGS runtime snapshot is unavailable") from exc
-        if (
-            _runtime_stat_identity(metadata) != self.runtime_identity
-            or _runtime_stat_identity(path_metadata) != self.runtime_identity
-            or not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_size != self.runtime_size
-            or stat.S_IMODE(metadata.st_mode) & 0o222
-            or _runtime_stat_identity(directory_metadata) != self.runtime_directory_identity
-            or _runtime_stat_identity(directory_path_metadata) != self.runtime_directory_identity
-            or not stat.S_ISDIR(directory_metadata.st_mode)
-            or stat.S_IMODE(directory_metadata.st_mode) & 0o222
-        ):
-            raise AlignmentSessionError("shared pinned NGS runtime snapshot is unsafe")
-
-
-_samtools_runtime_lock = threading.RLock()
-_samtools_runtime_cache: dict[tuple[str, str, str], _PinnedSamtoolsCommand] = {}
-
-
-def _clear_samtools_runtime_cache() -> None:
-    with _samtools_runtime_lock:
-        commands = tuple(_samtools_runtime_cache.values())
-        _samtools_runtime_cache.clear()
-    for command in commands:
-        for descriptor in command.pass_fds:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
-        if command.runtime_directory_fd is not None:
-            try:
-                os.close(command.runtime_directory_fd)
-            except OSError:
-                pass
-
-
-def _open_nofollow(path: Path, *, directory: bool, label: str) -> int:
-    raw = os.fspath(path)
-    if not path.is_absolute() or not raw or "\x00" in raw:
-        raise AlignmentSessionError(f"{label} path is invalid")
-    directory_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    leaf_flags = directory_flags if directory else (
-        os.O_RDONLY
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    current = os.open(os.sep, directory_flags)
-    try:
-        for component in path.parts[1:-1]:
-            child = os.open(component, directory_flags, dir_fd=current)
-            os.close(current)
-            current = child
-        descriptor = os.open(path.parts[-1], leaf_flags, dir_fd=current)
-    except OSError as exc:
-        raise AlignmentSessionError(f"{label} cannot be opened without following symlinks") from exc
-    finally:
-        os.close(current)
-    metadata = os.fstat(descriptor)
-    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
-    if not expected_type(metadata.st_mode):
-        os.close(descriptor)
-        raise AlignmentSessionError(f"{label} has the wrong file type")
-    return descriptor
-
-
-def _sha256_descriptor(descriptor: int) -> str:
-    digest = hashlib.sha256()
-    offset = 0
-    while chunk := os.pread(descriptor, 1024 * 1024, offset):
-        digest.update(chunk)
-        offset += len(chunk)
-    return digest.hexdigest()
-
-
-def _runtime_image_store(source: Path) -> Path:
-    from paths import get_container_dir
-
-    configured = os.environ.get("BMS_RUNTIME_IMAGE_STORE", "").strip()
-    if configured:
-        root = Path(configured).expanduser()
-    else:
-        # Resolve the installation profile as well as environment overrides.
-        # A source may already be an object; its parent is never a store root.
-        root = get_container_dir().expanduser() / ".image-store"
-    if not root.is_absolute():
-        raise AlignmentSessionError("shared NGS runtime image store path is invalid")
-    return root
-
-
-def _shared_runtime_snapshot(
-    source: Path,
-    *,
-    store_root: Path,
-    expected_digest: str,
-) -> tuple[int, int, Path, tuple[int, int, int, int, int], int, tuple[int, int, int, int, int]]:
-    """Publish centrally, then bind verified object bytes to retained no-follow FDs.
-
-    Publication and hashing belong to the shared store, not to each job. Cached
-    commands only check the immutable object identities; the mutable source is
-    not execution authority after admission.
-    """
-    runtime_fd: int | None = None
-    directory_fd: int | None = None
-    try:
-        runtime_path = publish_image(source, store_root, expected_digest)
-        record = verify_image(runtime_path, expected_digest)
-        runtime_fd = _open_nofollow(runtime_path, directory=False, label="shared pinned NGS runtime")
-        directory_fd = _open_nofollow(
-            runtime_path.parent, directory=True, label="shared pinned NGS runtime directory",
-        )
-        metadata = os.fstat(runtime_fd)
-        identity = _runtime_stat_identity(metadata)
-        verified_identity = tuple(record[key] for key in ("device", "inode", "size", "mtime_ns", "ctime_ns"))
-        if record["sha256"] != expected_digest or identity != verified_identity:
-            raise AlignmentSessionError("shared pinned NGS runtime changed during validation")
-        return (
-            runtime_fd, metadata.st_size, runtime_path, identity,
-            directory_fd, _runtime_stat_identity(os.fstat(directory_fd)),
-        )
-    except Exception as exc:
-        if runtime_fd is not None:
-            os.close(runtime_fd)
-        if directory_fd is not None:
-            os.close(directory_fd)
-        if isinstance(exc, (OSError, ValueError, SharedRuntimeImageError)):
-            raise AlignmentSessionError(f"shared pinned NGS runtime snapshot is unsafe: {exc}") from exc
-        raise
-
-
-def _version_tuple(value: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in re.findall(r"\d+", str(value))[:4])
-
-
-def _ngs_runtime_identity() -> tuple[str, str]:
-    try:
-        lock = json.loads(DORADO_LOCK_PATH.read_text(encoding="utf-8"))
-        expected_digest = lock["dorado"]["sif_sha256"]
-        expected_version = lock["scientific_tools"]["samtools"]["version"]
-    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise AlignmentSessionError("canonical NGS runtime lock is unavailable") from exc
-    if not isinstance(expected_digest, str) or re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None:
-        raise AlignmentSessionError("canonical NGS runtime digest is invalid")
-    return expected_digest, expected_version
-
-
-def _samtools_command() -> _PinnedSamtoolsCommand:
-    runtime_raw = os.environ.get("BMS_NGS_RUNTIME_SIF", "").strip()
-    runtime_sif = Path(runtime_raw).expanduser()
-    if not runtime_sif.is_absolute():
-        raise AlignmentSessionError("pinned NGS samtools runtime path is invalid")
-    store_root = _runtime_image_store(runtime_sif)
-    apptainer = container_executable()
-    if not apptainer:
-        raise AlignmentSessionError("Scientific container runtime is unavailable for the pinned NGS runtime")
-    key = (os.fspath(runtime_sif), os.fspath(store_root), apptainer)
-    with _samtools_runtime_lock:
-        # The small canonical lock stays fresh even when image bytes are cached.
-        expected_digest, expected_version = _ngs_runtime_identity()
-        # Version-aware: a published store object is identified by its own
-        # digest; samtools must be at least the locked version.
-        if (runtime_sif.name == "runtime.sif" and runtime_sif.parent.parent.name == "sha256"
-                and re.fullmatch(r"[0-9a-f]{64}", runtime_sif.parent.name)):
-            expected_digest = runtime_sif.parent.name
-        cached = _samtools_runtime_cache.get(key)
-        if cached is not None:
-            if cached.runtime_sha256 != expected_digest:
-                raise AlignmentSessionError("cached NGS runtime does not match the canonical lock")
-            cached.verify_runtime()
-            return cached
-        (
-            runtime_fd,
-            runtime_size,
-            runtime_path,
-            runtime_identity,
-            directory_fd,
-            directory_identity,
-        ) = _shared_runtime_snapshot(
-            runtime_sif,
-            store_root=store_root,
-            expected_digest=expected_digest,
-        )
-        try:
-            command = _PinnedSamtoolsCommand(
-                argv=(
-                    apptainer,
-                    "exec",
-                    "--no-home",
-                    f"/proc/self/fd/{runtime_fd}",
-                    "samtools",
-                ),
-                pass_fds=(runtime_fd,),
-                runtime_sha256=expected_digest,
-                runtime_size=runtime_size,
-                runtime_path=runtime_path,
-                runtime_identity=runtime_identity,
-                runtime_directory_fd=directory_fd,
-                runtime_directory_identity=directory_identity,
-            )
-            try:
-                command.verify_runtime()
-                probe = subprocess.run(
-                    [*command, "--version"],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    pass_fds=command.pass_fds,
-                )
-                command.verify_runtime()
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise AlignmentSessionError("pinned NGS runtime samtools probe failed") from exc
-            observed = re.match(r"samtools (\S+)", probe.stdout or "")
-            if not observed or _version_tuple(observed.group(1)) < _version_tuple(expected_version):
-                raise AlignmentSessionError("pinned NGS runtime samtools version mismatch")
-            _samtools_runtime_cache[key] = command
-            return command
-        except Exception:
-            os.close(runtime_fd)
-            os.close(directory_fd)
-            raise
-
-
-def _run_pinned_samtools(
-    command: _PinnedSamtoolsCommand,
-    args: list[str],
-    **kwargs: Any,
-) -> subprocess.CompletedProcess[Any]:
-    command.verify_runtime()
-    completed = subprocess.run([*command, *args], **kwargs)
-    command.verify_runtime()
-    return completed
-
-
 def _descriptor_path(descriptor: int) -> str:
     return f"/proc/self/fd/{descriptor}"
 
@@ -1217,15 +962,6 @@ def _validate_alignment_bundle(
     reference_sha256: str | None = None,
     reference_size: int | None = None,
 ) -> tuple[bool, str | None]:
-    # Runtime admission failure belongs to this session's readiness. Raising it
-    # would discard every session inventory entry, including its reason.
-    try:
-        samtools = _samtools_command()
-        samtools.verify_runtime()
-    except AlignmentSessionError as exc:
-        # Host paths stay server-side; the public reason names the failed gate.
-        logger.warning("alignment session runtime admission failed: %s", exc)
-        return False, "pinned NGS samtools runtime is unavailable or does not match the Dorado lock"
     snapshots: list[BinaryIO] = []
     try:
         if bam_sha256 is None or bam_size is None:
@@ -1245,44 +981,30 @@ def _validate_alignment_bundle(
             retained=True,
         )
         snapshots.append(reference_snapshot)
+        if bam_size < len(_BGZF_EOF_BLOCK):
+            return False, "alignment bundle validation failed: truncated BAM"
+        bam_snapshot.seek(bam_size - len(_BGZF_EOF_BLOCK))
+        eof_tail = bam_snapshot.read(len(_BGZF_EOF_BLOCK))
+        bam_snapshot.seek(0)
+        if eof_tail != _BGZF_EOF_BLOCK:
+            return False, "alignment bundle validation failed: missing BGZF EOF block"
         bam_path = _descriptor_path(bam_snapshot.fileno())
         index_path = _descriptor_path(index_snapshot.fileno())
-        pass_fds = (*samtools.pass_fds, *(snapshot.fileno() for snapshot in snapshots))
-        _run_pinned_samtools(
-            samtools,
-            ["quickcheck", "-v", bam_path],
-            check=True,
-            capture_output=True,
-            timeout=30,
-            pass_fds=pass_fds,
-        )
-        _run_pinned_samtools(
-            samtools,
-            ["idxstats", "-X", bam_path, index_path],
-            check=True,
-            capture_output=True,
-            timeout=30,
-            pass_fds=pass_fds,
-        )
-        header = _run_pinned_samtools(
-            samtools,
-            ["view", "-H", bam_path],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            pass_fds=pass_fds,
-        )
         bam_contigs: dict[str, tuple[int, str | None]] = {}
-        for line in header.stdout.splitlines():
-            if not line.startswith("@SQ\t"):
-                continue
-            fields = dict(field.split(":", 1) for field in line.split("\t")[1:] if ":" in field)
-            if fields.get("SN") and fields.get("LN", "").isdigit():
-                bam_contigs[fields["SN"]] = (int(fields["LN"]), fields.get("M5"))
+        with pysam.AlignmentFile(bam_path, "rb", index_filename=index_path) as bam_handle:
+            if not bam_handle.check_index():
+                return False, "alignment bundle validation failed: invalid BAM index"
+            bam_handle.get_index_statistics()
+            header_dict = bam_handle.header.to_dict()
+            for entry in header_dict.get("SQ", ()):
+                contig_name = entry.get("SN")
+                contig_len = entry.get("LN")
+                if isinstance(contig_name, str) and contig_name and isinstance(contig_len, int) and contig_len > 0:
+                    m5 = entry.get("M5")
+                    bam_contigs[contig_name] = (contig_len, str(m5) if isinstance(m5, str) and m5 else None)
         reference_contigs, normalized_reference = _fasta_contigs_from_handle(reference_snapshot)
         observed_sha256 = hashlib.sha256(normalized_reference).hexdigest()
-    except (AlignmentSessionError, OSError, subprocess.SubprocessError, UnicodeError) as exc:
+    except (AlignmentSessionError, OSError, ValueError, UnicodeError) as exc:
         return False, f"alignment bundle validation failed: {type(exc).__name__}"
     finally:
         for snapshot in reversed(snapshots):
@@ -1432,6 +1154,7 @@ def _session_records(
                 errors.append(reason or "alignment bundle validation failed")
         reference_contig: str | None = None
         reference_length: int | None = None
+        reference_contig_list: list[dict[str, Any]] = []
         reference_artifact = artifacts.get("reference")
         if reference_artifact is not None:
             try:
@@ -1440,11 +1163,18 @@ def _session_records(
                     expected_sha256=reference_artifact["sha256"],
                     expected_size=reference_artifact["size_bytes"],
                 )
-                if len(reference_contigs) == 1:
-                    reference_contig = next(iter(reference_contigs))
+                if reference_contigs:
+                    reference_contig = max(
+                        reference_contigs.items(),
+                        key=lambda item: item[1][0],
+                    )[0]
                     reference_length = reference_contigs[reference_contig][0]
+                    reference_contig_list = [
+                        {"contig": name, "length_bp": length}
+                        for name, (length, _md5) in reference_contigs.items()
+                    ]
                 elif not errors:
-                    errors.append("a single authoritative reference contig is required")
+                    errors.append("reference FASTA contains no contigs")
             except (AlignmentSessionError, OSError, UnicodeError) as exc:
                 if not errors:
                     errors.append(f"reference contig inspection failed: {type(exc).__name__}")
@@ -1498,6 +1228,8 @@ def _session_records(
                 "fasta_sha256": artifacts["reference"]["sha256"],
                 "fai_sha256": artifacts["reference_index"]["sha256"],
             }
+            if len(reference_contig_list) > 1:
+                reference["contigs"] = reference_contig_list
         sessions.append(
             {
                 "schema": "bms.ngs.alignment-session.v1",
@@ -1910,17 +1642,28 @@ def _stable_file_identity(path: str | Path, *, label: str) -> tuple[str, int]:
     candidate = Path(path).expanduser()
     if not candidate.is_absolute():
         raise AlignmentSessionError(f"{label} path is invalid")
-    descriptor = _open_nofollow(candidate, directory=False, label=label)
     try:
-        before = _runtime_stat_identity(os.fstat(descriptor))
-        digest = _sha256_descriptor(descriptor)
-        after_metadata = os.fstat(descriptor)
-        after = _runtime_stat_identity(after_metadata)
+        handle = _open_regular_file_no_symlinks(candidate)
+    except AlignmentSessionError as exc:
+        raise AlignmentSessionError(f"{label} cannot be opened without following symlinks") from exc
+    try:
+        before_meta = os.fstat(handle.fileno())
+        cached = _get_cached_readonly_digest(before_meta)
+        if cached is not None:
+            return cached, before_meta.st_size
+        before = _stat_identity_tuple(before_meta)
+        hasher = hashlib.sha256()
+        while chunk := handle.read(SNAPSHOT_CHUNK_BYTES):
+            hasher.update(chunk)
+        after_meta = os.fstat(handle.fileno())
+        after = _stat_identity_tuple(after_meta)
         if before != after:
             raise AlignmentSessionError(f"{label} changed during identity verification")
-        return digest, after_metadata.st_size
+        digest = hasher.hexdigest()
+        _remember_readonly_digest(after_meta, digest)
+        return digest, after_meta.st_size
     finally:
-        os.close(descriptor)
+        handle.close()
 
 
 def _manifest_artifact_identity(manifest: dict[str, Any], kind: str) -> tuple[str, int] | None:
@@ -2022,7 +1765,8 @@ def native_igv_references(artifacts: list[dict[str, Any]]) -> list[dict[str, Any
             continue
         alignment, index, fasta, fai = [by_path[path] for path in paths]
         tracks = [{"name": name, "type": "alignment", "format": "bam",
-                   "url": alignment["url"], "indexURL": index["url"]}]
+                   "url": alignment["url"], "indexURL": index["url"],
+                   "size_bytes": alignment.get("size_bytes")}]
         methylation = by_path.get("methylation/methylation.bed")
         if name == "primary" and methylation:
             tracks.append({"name": "Methylation", "type": "annotation", "format": "bed",
@@ -2344,6 +2088,36 @@ def resolve_session_alignment_bundle(
     raise AlignmentSessionError("ready alignment session not found")
 
 
+def resolve_alignment_session_and_bundle(
+    job_id: str,
+    session_id: str,
+    *,
+    source_reference_sha256: str,
+    package_artifact_set_sha256: str | None = None,
+    workflow_id: str = "ont_fastq_qc",
+    input_mode: str = "fastq",
+    results_dir: str | Path | None = None,
+    job_output_dir: str | Path | None = None,
+    pinned_root_descriptor: bool = False,
+    manifest_digests: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], Path, dict[str, Any], Path, dict[str, Any]]:
+    """Resolve session metadata and ready BAM/BAI bundle in a single manifest scan."""
+    safe_job_id, job_root = _safe_job_root(
+        job_id, results_dir, job_output_dir, pinned_root_descriptor=pinned_root_descriptor,
+    )
+    for session in _session_records(
+        safe_job_id, job_root, source_reference_sha256, workflow_id, input_mode, manifest_digests,
+    ):
+        if session["session_id"] == session_id:
+            public = _public_session(session, package_artifact_set_sha256)
+            if not public.get("ready"):
+                raise AlignmentSessionError(public.get("unavailable_reason") or "alignment session unavailable")
+            alignment = session["artifacts"]["alignment"]
+            index = session["artifacts"]["alignment_index"]
+            return public, alignment["_path"], alignment, index["_path"], index
+    raise AlignmentSessionError(f"alignment session not found for job_id: {safe_job_id}")
+
+
 def source_stat_identity(path: Path) -> dict[str, int]:
     absolute = Path(os.path.abspath(path))
     parts = absolute.parts
@@ -2466,172 +2240,95 @@ def _rank_read(source_sha256: str, read_id: str) -> str:
     return hashlib.sha256(f"{source_sha256}\0{read_id}".encode("utf-8")).hexdigest()
 
 
-_BOUNDED_BAM_WRITER = r"""
-import json
-import resource
-import sys
-
-import pysam
-
-source_path, output_path, ids_path, index_path, contig, start, end, include_supplementary, byte_limit = sys.argv[1:]
-limit = int(byte_limit)
-resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
-with open(ids_path, "r", encoding="utf-8") as handle:
-    selected_ids = set(json.load(handle))
-open_kwargs = {} if index_path == "-" else {"index_filename": index_path}
-written = 0
-with pysam.AlignmentFile(source_path, "rb", **open_kwargs) as source:
-    with pysam.AlignmentFile(output_path, "wb", header=source.header) as output:
-        records = (
-            source.fetch(until_eof=True)
-            if contig == "-"
-            else source.fetch(contig, int(start) - 1, int(end))
-        )
-        for record in records:
-            if record.query_name not in selected_ids or record.is_unmapped or record.is_secondary:
-                continue
-            if include_supplementary != "1" and record.is_supplementary:
-                continue
-            output.write(record)
-            written += 1
-print(written)
-"""
-
-
-def _path_descriptor_fds(*paths: Path | None) -> tuple[int, ...]:
-    descriptors: set[int] = set()
-    for path in paths:
-        if path is None:
-            continue
-        parts = path.parts
-        if len(parts) >= 5 and parts[1:4] == ("proc", "self", "fd") and parts[4].isdigit():
-            descriptors.add(int(parts[4]))
-    return tuple(sorted(descriptors))
-
-
-def _write_bam_for_ids_bounded(
+def _write_bam_segments_once(
     path: Path,
-    source_path: Path,
-    ids: list[str],
+    header: Any,
+    segments_by_id: Mapping[str, Sequence[tuple[int, pysam.AlignedSegment]]],
+    kept_ids: Sequence[str],
+    *,
+    deadline: float,
+    label: str,
+) -> int:
+    if time.monotonic() > deadline:
+        raise AlignmentSessionError(f"{label} time limit exceeded")
+    ordered: list[tuple[int, pysam.AlignedSegment]] = []
+    for read_id in kept_ids:
+        ordered.extend(segments_by_id.get(read_id, ()))
+    ordered.sort(key=lambda item: item[0])
+    path.unlink(missing_ok=True)
+    written = 0
+    with pysam.AlignmentFile(os.fspath(path), "wb", header=header) as output:
+        for _order, segment in ordered:
+            if time.monotonic() > deadline:
+                raise AlignmentSessionError(f"{label} time limit exceeded")
+            output.write(segment)
+            written += 1
+    return written
+
+
+def _write_segments_bam_bounded(
+    path: Path,
+    header: Any,
+    segments_by_id: Mapping[str, Sequence[tuple[int, pysam.AlignedSegment]]],
+    ranked_ids: list[str],
     *,
     byte_limit: int,
     deadline: float,
     label: str,
-    index_path: Path | None = None,
-    contig: str | None = None,
-    start: int | None = None,
-    end: int | None = None,
-    include_supplementary: bool = False,
-) -> int:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise AlignmentSessionError(f"{label} time limit exceeded")
-    ids_path = path.parent / ".selected-read-ids.json"
-    ids_bytes = rfc8785.dumps(ids)
-    if len(ids_bytes) > ALIGNMENT_SELECTED_IDS_MAX_BYTES:
-        raise AlignmentSessionError(f"{label} selected read identities exceed the byte limit")
-    ids_path.write_bytes(ids_bytes)
-    path.unlink(missing_ok=True)
-    try:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                _BOUNDED_BAM_WRITER,
-                os.fspath(source_path),
-                os.fspath(path),
-                os.fspath(ids_path),
-                os.fspath(index_path) if index_path is not None else "-",
-                contig or "-",
-                str(start or 0),
-                str(end or 0),
-                "1" if include_supplementary else "0",
-                str(byte_limit),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=remaining,
-            pass_fds=_path_descriptor_fds(source_path, index_path, path, ids_path),
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise AlignmentSessionError(f"{label} time limit exceeded") from exc
-    except OSError as exc:
-        raise AlignmentSessionError(f"{label} BAM generation failed") from exc
-    finally:
-        ids_path.unlink(missing_ok=True)
+) -> tuple[list[str], int, bool]:
+    """Write coordinate-ordered BAM in-process with deterministic binary-search byte cap."""
+    written = _write_bam_segments_once(path, header, segments_by_id, ranked_ids, deadline=deadline, label=label)
     observed_size = path.stat().st_size if path.exists() else 0
-    byte_limited = (
-        observed_size >= byte_limit
-        or "File too large" in result.stderr
-        or result.returncode == -signal.SIGXFSZ
-    )
-    if result.returncode != 0:
-        if byte_limited:
-            raise _AlignmentDerivativeByteLimit(f"{label} byte ceiling exceeded")
-        detail = result.stderr.strip() or result.stdout.strip() or "unknown error"
-        raise AlignmentSessionError(f"{label} BAM generation failed: {detail}")
-    if observed_size > byte_limit:
-        raise _AlignmentDerivativeByteLimit(f"{label} byte ceiling exceeded")
-    try:
-        return int(result.stdout.strip())
-    except ValueError as exc:
-        raise AlignmentSessionError(f"{label} BAM generation returned an invalid receipt") from exc
+    if observed_size <= byte_limit:
+        return list(ranked_ids), written, False
+    if not ranked_ids:
+        path.unlink(missing_ok=True)
+        raise AlignmentSessionError(f"{label} byte ceiling is too small")
+    lo = 0
+    hi = len(ranked_ids) - 1
+    best_k = -1
+    best_written = 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate_ids = ranked_ids[:mid]
+        candidate_written = _write_bam_segments_once(
+            path, header, segments_by_id, candidate_ids, deadline=deadline, label=label,
+        )
+        size = path.stat().st_size if path.exists() else 0
+        if size <= byte_limit:
+            best_k = mid
+            best_written = candidate_written
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best_k < 0:
+        path.unlink(missing_ok=True)
+        raise AlignmentSessionError(f"{label} byte ceiling is too small")
+    final_ids = ranked_ids[:best_k]
+    if not path.exists() or path.stat().st_size > byte_limit or best_k != hi + 1:
+        best_written = _write_bam_segments_once(
+            path, header, segments_by_id, final_ids, deadline=deadline, label=label,
+        )
+    return final_ids, best_written, True
 
 
-def _index_bam_with_deadline(
+def _index_bam_inprocess(
     path: Path,
     *,
     deadline: float,
     label: str,
     byte_limit: int | None = None,
 ) -> None:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
+    if time.monotonic() > deadline:
         raise AlignmentSessionError(f"{label} time limit exceeded")
-    parts = path.parts
-    pass_fds: tuple[int, ...] = ()
-    if len(parts) >= 5 and parts[1:4] == ("proc", "self", "fd") and parts[4].isdigit():
-        pass_fds = (int(parts[4]),)
     try:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                (
-                    "import resource,sys,pysam; "
-                    "limit=int(sys.argv[2]); "
-                    "resource.setrlimit(resource.RLIMIT_FSIZE,(limit,limit)) if limit else None; "
-                    "pysam.index(sys.argv[1])"
-                ),
-                os.fspath(path),
-                str(byte_limit or 0),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=remaining,
-            pass_fds=pass_fds,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise AlignmentSessionError(f"{label} time limit exceeded") from exc
-    except OSError as exc:
-        raise AlignmentSessionError(f"{label} indexing failed") from exc
+        pysam.index(os.fspath(path))
+    except (OSError, ValueError, pysam.SamtoolsError) as exc:
+        raise AlignmentSessionError(f"{label} indexing failed: {exc}") from exc
+    if time.monotonic() > deadline:
+        raise AlignmentSessionError(f"{label} time limit exceeded")
     index_path = Path(f"{path}.bai")
     observed_size = index_path.stat().st_size if index_path.exists() else 0
-    byte_limited = (
-        byte_limit is not None
-        and (
-            observed_size >= byte_limit
-            or "File too large" in result.stderr
-            or result.returncode == -signal.SIGXFSZ
-        )
-    )
-    if result.returncode != 0:
-        if byte_limited:
-            raise AlignmentSessionError(f"{label} index byte ceiling exceeded")
-        detail = result.stderr.strip() or result.stdout.strip() or "unknown error"
-        raise AlignmentSessionError(f"{label} indexing failed: {detail}")
     if byte_limit is not None and observed_size > byte_limit:
         raise AlignmentSessionError(f"{label} index byte ceiling exceeded")
 
@@ -3109,49 +2806,37 @@ _PRESENTATION_RECEIPT_MAX_ENTRIES = 128
 
 # Process-local notification only. The filesystem locks still govern publication;
 # a completion signal never authorizes reading a package from disk.
-_active_presentation: _PresentationProducer | None = None
+_active_presentations: dict[tuple[int, int], _PresentationProducer] = {}
 
 
 @contextmanager
 def _presentation_admission(key: _ReceiptKey, destination: Path, expected_digest: str | None):
-    global _active_presentation
+    namespace_key = key[:2]
     producer = None
     with _presentation_receipts_lock:
         digest = expected_digest or _presentation_receipts.get(key)
         if digest is None or not destination.exists():
             digest = None
-            if _active_presentation is not None:
-                raise AlignmentPresentationPending(_active_presentation, key)
+            active = _active_presentations.get(namespace_key)
+            if active is not None:
+                raise AlignmentPresentationPending(active, key)
             producer = _PresentationProducer(key, Future())
-            _active_presentation = producer
+            _active_presentations[namespace_key] = producer
     try:
         yield digest
     except BaseException as exc:
         if producer is not None:
             with _presentation_receipts_lock:
-                _active_presentation = None
+                if _active_presentations.get(namespace_key) is producer:
+                    _active_presentations.pop(namespace_key, None)
                 producer.done.set_exception(exc)
         raise
     else:
         if producer is not None:
             with _presentation_receipts_lock:
-                _active_presentation = None
+                if _active_presentations.get(namespace_key) is producer:
+                    _active_presentations.pop(namespace_key, None)
                 producer.done.set_result(None)
-
-
-@contextmanager
-def _alignment_presentation_generation_slot() -> Iterator[None]:
-    lock_root = get_analysis_cache_dir() / "ngs_alignment_presentation_generation"
-    lock_root.mkdir(parents=True, exist_ok=True)
-    with (lock_root / ".generation.lock").open("a+b") as lock_handle:
-        try:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise AlignmentPresentationBusy("alignment presentation concurrency limit exceeded") from exc
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
 def _load_trusted_presentation(
@@ -3166,8 +2851,9 @@ def _load_trusted_presentation(
             try:
                 fcntl.flock(reader_lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                if _active_presentation is not None and _active_presentation.key[:2] == key[:2]:
-                    raise AlignmentPresentationPending(_active_presentation, key) from exc
+                active = _active_presentations.get(key[:2])
+                if active is not None:
+                    raise AlignmentPresentationPending(active, key) from exc
                 raise AlignmentPresentationBusy("alignment presentation generation is already in progress") from exc
         with open_presentation_authority_root(destination, create=False) as pinned_destination:
             cached = _load_derived_package(
@@ -3191,7 +2877,7 @@ def _presentation_slot(namespace: Path, destination: Path, key: _ReceiptKey, exp
             0o640,
             dir_fd=int(namespace.parts[4]),
         )
-        with os.fdopen(lock_fd, "a+b") as producer_lock, _alignment_presentation_generation_slot():
+        with os.fdopen(lock_fd, "a+b") as producer_lock:
             try:
                 fcntl.flock(producer_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -3287,13 +2973,12 @@ def build_alignment_presentation(
             namespace,
             namespace_fd,
             protected_names=protected_names,
-            reserve_bytes=ALIGNMENT_PRESENTATION_WORK_MAX_BYTES,
+            reserve_bytes=ALIGNMENT_PRESENTATION_ENTRY_MAX_BYTES,
             reserve_entries=1,
         )
         os.mkdir(".generation.tmp", mode=0o750, dir_fd=namespace_fd)
         temporary = namespace / ".generation.tmp"
         source_handle = index_handle = None
-        candidate_db: sqlite3.Connection | None = None
         deadline = time.monotonic() + max_seconds
         try:
             source_handle = _open_regular_file_no_symlinks(bam)
@@ -3302,25 +2987,16 @@ def build_alignment_presentation(
             index_identity = _verify_descriptor(index_handle, index_size_bytes, index_sha256)
             if source_identity != admitted_source_identity or index_identity != admitted_index_identity:
                 raise AlignmentSessionError("alignment presentation source changed during materialization")
-            candidate_db_path = temporary / "preview-candidates.sqlite3"
-            candidate_db = sqlite3.connect(candidate_db_path)
-            candidate_db.execute("PRAGMA page_size=4096")
-            candidate_db.execute(
-                f"PRAGMA max_page_count={ALIGNMENT_PRESENTATION_WORK_MAX_BYTES // 4096}"
-            )
-            candidate_db.execute("PRAGMA journal_mode=OFF")
-            candidate_db.execute("PRAGMA synchronous=OFF")
-            candidate_db.execute("PRAGMA temp_store=FILE")
-            candidate_db.execute("PRAGMA cache_size=-8192")
-            candidate_db.execute(
-                "CREATE TABLE candidates (read_id TEXT PRIMARY KEY, contig TEXT NOT NULL, "
-                "tile INTEGER NOT NULL, strand TEXT NOT NULL, rank TEXT NOT NULL) WITHOUT ROWID"
-            )
-            candidate_db.execute(
-                "CREATE INDEX candidate_stratum_rank ON candidates (contig, tile, strand, rank, read_id)"
-            )
+
+            stratum_counts: dict[tuple[str, int, str], int] = {}
+            stratum_heaps: dict[tuple[str, int, str], list[tuple[int, str]]] = {}
+            buffered_segments: dict[str, list[tuple[int, pysam.AlignedSegment]]] = {}
+            buffered_bytes = 0
+            buffer_overflowed = False
+            seen_primary_ids: set[str] = set()
+
             with pysam.AlignmentFile(_descriptor_path(source_handle.fileno()), "rb") as source:
-                header = source.header.to_dict()
+                header = source.header.copy()
                 references = list(zip(source.references, source.lengths, strict=True))
                 bin_width = max(1, math.ceil(sum(length for _name, length in references) / max_coverage_bins))
                 tile_widths = {name: max(1, math.ceil(length / 64)) for name, length in references}
@@ -3333,7 +3009,7 @@ def build_alignment_presentation(
                 flag_counts: dict[str, int] = {}
                 source_contig_counts: dict[str, int] = {}
                 source_strand_counts = {"forward": 0, "reverse": 0}
-                for read in source.fetch(until_eof=True):
+                for order_idx, read in enumerate(source.fetch(until_eof=True)):
                     if time.monotonic() > deadline:
                         raise AlignmentSessionError("alignment presentation time limit exceeded")
                     source_alignment_records += 1
@@ -3347,7 +3023,8 @@ def build_alignment_presentation(
                         source_record_counts["supplementary"] += 1
                         continue
                     source_record_counts["mapped_primary"] += 1
-                    if not read.query_name:
+                    qname = read.query_name
+                    if not qname:
                         continue
                     source_records += 1
                     strand = "reverse" if read.is_reverse else "forward"
@@ -3357,16 +3034,6 @@ def build_alignment_presentation(
                     flag_counts[str(read.flag)] = flag_counts.get(str(read.flag), 0) + 1
                     contig = source.get_reference_name(read.reference_id)
                     source_contig_counts[contig] = source_contig_counts.get(contig, 0) + 1
-                    candidate_db.execute(
-                        "INSERT OR IGNORE INTO candidates(read_id, contig, tile, strand, rank) VALUES (?, ?, ?, ?, ?)",
-                        (
-                            read.query_name,
-                            contig,
-                            max(0, read.reference_start) // tile_widths[contig],
-                            strand,
-                            _rank_read(bam_sha256, read.query_name),
-                        ),
-                    )
                     for block_start, block_end in read.get_blocks():
                         first_bin = block_start // bin_width
                         last_bin = (block_end - 1) // bin_width
@@ -3374,14 +3041,38 @@ def build_alignment_presentation(
                             left = max(block_start, bin_index * bin_width)
                             right = min(block_end, (bin_index + 1) * bin_width)
                             coverage[contig][bin_index] += max(0, right - left)
-            candidate_db.commit()
-            stratum_counts = {
-                (str(contig), int(tile), str(strand)): int(count)
-                for contig, tile, strand, count in candidate_db.execute(
-                    "SELECT contig, tile, strand, COUNT(*) FROM candidates "
-                    "GROUP BY contig, tile, strand ORDER BY contig, tile, strand"
-                )
-            }
+                    if qname in seen_primary_ids:
+                        if not buffer_overflowed and qname in buffered_segments:
+                            buffered_segments[qname].append((order_idx, read))
+                        continue
+                    seen_primary_ids.add(qname)
+                    stratum = (contig, max(0, read.reference_start) // tile_widths[contig], strand)
+                    stratum_counts[stratum] = stratum_counts.get(stratum, 0) + 1
+                    rank = int(_rank_read(bam_sha256, qname), 16)
+                    heap = stratum_heaps.setdefault(stratum, [])
+                    admitted = False
+                    evicted_id: str | None = None
+                    if len(heap) < target_reads:
+                        heapq.heappush(heap, (-rank, qname))
+                        admitted = True
+                    elif rank < -heap[0][0]:
+                        _, evicted_id = heapq.heapreplace(heap, (-rank, qname))
+                        admitted = True
+                    if not buffer_overflowed:
+                        if evicted_id is not None:
+                            dropped = buffered_segments.pop(evicted_id, None)
+                            if dropped:
+                                buffered_bytes = max(0, buffered_bytes - sum(256 + (s.query_length or 0) * 2 for _, s in dropped))
+                        if admitted:
+                            est = 256 + (read.query_length or 0) * 2
+                            if buffered_bytes + est > _MAX_PRESENTATION_BUFFERED_BYTES:
+                                buffered_segments.clear()
+                                buffered_bytes = 0
+                                buffer_overflowed = True
+                            else:
+                                buffered_segments[qname] = [(order_idx, read)]
+                                buffered_bytes += est
+
             source_primary_read_count = sum(stratum_counts.values())
             strata = sorted(stratum_counts)
             quotas = {stratum: 0 for stratum in strata}
@@ -3405,37 +3096,43 @@ def build_alignment_presentation(
             selected_ids_set: set[str] = set()
             selected_strata: dict[str, tuple[str, int, str]] = {}
             for stratum in strata:
-                contig, tile, strand = stratum
-                for (read_id,) in candidate_db.execute(
-                    "SELECT read_id FROM candidates WHERE contig = ? AND tile = ? AND strand = ? "
-                    "ORDER BY rank, read_id LIMIT ?",
-                    (contig, tile, strand, quotas[stratum]),
-                ):
-                    selected_ids_set.add(str(read_id))
-                    selected_strata[str(read_id)] = stratum
-            candidate_db.close()
-            candidate_db = None
-            candidate_db_path.unlink()
-            selected: dict[str, list[Any]] = {read_id: [] for read_id in selected_ids_set}
-            selected_record_total = 0
-            source_handle.seek(0)
-            with pysam.AlignmentFile(_descriptor_path(source_handle.fileno()), "rb") as source:
-                for read in source.fetch(until_eof=True):
-                    if time.monotonic() > deadline:
-                        raise AlignmentSessionError("alignment presentation time limit exceeded")
-                    if (
-                        read.query_name in selected and not read.is_unmapped
-                        and not read.is_secondary and not read.is_supplementary
-                    ):
-                        selected[read.query_name].append(read)
-                        selected_record_total += 1
-                        if selected_record_total > ALIGNMENT_PREVIEW_MAX_RECORDS:
-                            evicted = max(
-                                (read_id for read_id, records in selected.items() if records),
-                                key=lambda value: _rank_read(bam_sha256, value),
-                            )
-                            selected_record_total -= len(selected[evicted])
-                            selected.pop(evicted)
+                quota = quotas[stratum]
+                if quota <= 0:
+                    continue
+                ranked_in_stratum = sorted(stratum_heaps.get(stratum, ()), key=lambda item: (-item[0], item[1]))
+                for _neg_rank, read_id in ranked_in_stratum[:quota]:
+                    selected_ids_set.add(read_id)
+                    selected_strata[read_id] = stratum
+
+            if not buffer_overflowed and selected_ids_set.issubset(buffered_segments):
+                selected: dict[str, list[tuple[int, pysam.AlignedSegment]]] = {
+                    read_id: buffered_segments[read_id] for read_id in selected_ids_set
+                }
+                selected_record_total = sum(len(items) for items in selected.values())
+                while selected_record_total > ALIGNMENT_PREVIEW_MAX_RECORDS and selected:
+                    evicted = max(selected, key=lambda value: _rank_read(bam_sha256, value))
+                    selected_record_total -= len(selected.pop(evicted))
+            else:
+                selected = {read_id: [] for read_id in selected_ids_set}
+                selected_record_total = 0
+                source_handle.seek(0)
+                with pysam.AlignmentFile(_descriptor_path(source_handle.fileno()), "rb") as source:
+                    for order_idx, read in enumerate(source.fetch(until_eof=True)):
+                        if time.monotonic() > deadline:
+                            raise AlignmentSessionError("alignment presentation time limit exceeded")
+                        if (
+                            read.query_name in selected and not read.is_unmapped
+                            and not read.is_secondary and not read.is_supplementary
+                        ):
+                            selected[read.query_name].append((order_idx, read))
+                            selected_record_total += 1
+                            if selected_record_total > ALIGNMENT_PREVIEW_MAX_RECORDS:
+                                evicted = max(
+                                    (read_id for read_id, recs in selected.items() if recs),
+                                    key=lambda value: _rank_read(bam_sha256, value),
+                                )
+                                selected_record_total -= len(selected.pop(evicted))
+
             coverage_path = temporary / "full-source-primary-coverage.bedgraph"
             with coverage_path.open("w", encoding="utf-8", newline="\n") as output:
                 for contig, length in references:
@@ -3443,29 +3140,21 @@ def build_alignment_presentation(
                         if aligned_bases:
                             start = bin_index * bin_width
                             end = min(length, start + bin_width)
-                            output.write(f"{contig}\t{start}\t{end}\t{aligned_bases / (end - start):.6f}\n")
+                            output.write(f"{contig}	{start}	{end}	{aligned_bases / (end - start):.6f}\n")
             if coverage_path.stat().st_size > ALIGNMENT_COVERAGE_MAX_BYTES:
                 raise AlignmentSessionError("alignment presentation coverage byte ceiling exceeded")
-            retained_ids = sorted(selected, key=lambda value: _rank_read(bam_sha256, value))
+            ranked_ids = sorted(selected, key=lambda value: _rank_read(bam_sha256, value))
             preview_path = temporary / "alignment-preview.bam"
-            while True:
-                try:
-                    selected_record_count = _write_bam_for_ids_bounded(
-                        preview_path,
-                        Path(_descriptor_path(source_handle.fileno())),
-                        retained_ids,
-                        byte_limit=max_output_bytes,
-                        deadline=deadline,
-                        label="alignment presentation",
-                    )
-                    break
-                except _AlignmentDerivativeByteLimit:
-                    if not retained_ids:
-                        raise AlignmentSessionError("alignment preview byte ceiling is too small")
-                    retained_ids.pop()
-            if time.monotonic() > deadline:
-                raise AlignmentSessionError("alignment presentation time limit exceeded")
-            _index_bam_with_deadline(
+            retained_ids, selected_record_count, _byte_capped = _write_segments_bam_bounded(
+                preview_path,
+                header,
+                selected,
+                ranked_ids,
+                byte_limit=max_output_bytes,
+                deadline=deadline,
+                label="alignment preview",
+            )
+            _index_bam_inprocess(
                 preview_path,
                 deadline=deadline,
                 label="alignment presentation",
@@ -3482,15 +3171,15 @@ def build_alignment_presentation(
                     "size_bytes": size,
                     "mtime_ns": str(path.stat().st_mtime_ns),
                 }
-            selected_forward = sum(not record.is_reverse for read_id in retained_ids for record in selected[read_id])
-            selected_reverse = sum(record.is_reverse for read_id in retained_ids for record in selected[read_id])
+            selected_forward = sum(not seg.is_reverse for read_id in retained_ids for _ord, seg in selected[read_id])
+            selected_reverse = sum(seg.is_reverse for read_id in retained_ids for _ord, seg in selected[read_id])
             selected_contig_counts: dict[str, int] = {}
             selected_stratum_counts: dict[str, int] = {}
             for read_id in retained_ids:
                 contig, tile, strand = selected_strata[read_id]
                 selected_contig_counts[contig] = selected_contig_counts.get(contig, 0) + 1
-                key = f"{contig}:{tile}:{strand}"
-                selected_stratum_counts[key] = selected_stratum_counts.get(key, 0) + 1
+                stratum_label = f"{contig}:{tile}:{strand}"
+                selected_stratum_counts[stratum_label] = selected_stratum_counts.get(stratum_label, 0) + 1
             unrepresented = [
                 f"{contig}:{tile}:{strand}" for contig, tile, strand in strata
                 if selected_stratum_counts.get(f"{contig}:{tile}:{strand}", 0) == 0
@@ -3545,7 +3234,8 @@ def build_alignment_presentation(
             package_size = len(manifest_bytes) + sum(item["size_bytes"] for item in outputs.values())
             if package_size > ALIGNMENT_PRESENTATION_ENTRY_MAX_BYTES:
                 raise AlignmentSessionError("alignment presentation package byte ceiling exceeded")
-            manifest_handle = (temporary / "manifest.json").open("wb")
+            manifest_path_tmp = temporary / "manifest.json"
+            manifest_handle = manifest_path_tmp.open("wb")
             try:
                 manifest_handle.write(manifest_bytes)
                 manifest_handle.flush()
@@ -3564,8 +3254,6 @@ def build_alignment_presentation(
                 raise
             raise AlignmentSessionError(f"alignment presentation generation failed: {exc}") from exc
         finally:
-            if candidate_db is not None:
-                candidate_db.close()
             if index_handle is not None:
                 index_handle.close()
             if source_handle is not None:
@@ -3589,23 +3277,6 @@ def build_alignment_presentation(
             while len(_presentation_receipts) > _PRESENTATION_RECEIPT_MAX_ENTRIES:
                 _presentation_receipts.popitem(last=False)
         return package
-
-def build_alignment_preview(
-    bam: Path, *, bam_sha256: str, bam_size_bytes: int, index: Path, index_sha256: str,
-    index_size_bytes: int, cache_root: Path | None = None,
-    target_reads: int = ALIGNMENT_PREVIEW_TARGET_READS,
-) -> tuple[Path, dict[str, Any], Path, dict[str, Any]]:
-    """Compatibility wrapper for the governed presentation package."""
-    package = build_alignment_presentation(
-        bam, bam_sha256=bam_sha256, bam_size_bytes=bam_size_bytes, index=index,
-        index_sha256=index_sha256, index_size_bytes=index_size_bytes,
-        source_manifest_sha256=hashlib.sha256(
-            rfc8785.dumps({"bam": bam_sha256, "bai": index_sha256})
-        ).hexdigest(),
-        job_id="legacy-preview", session_id=hashlib.sha256(bam_sha256.encode()).hexdigest()[:24],
-        mode="primary", cache_root=cache_root, target_reads=target_reads,
-    )
-    return package["bam_path"], package["bam_metadata"], package["index_path"], package["index_metadata"]
 
 
 @_pin_locus_cache_root(create=True)
@@ -3651,7 +3322,6 @@ def build_alignment_locus_slice(
     slice_id = hashlib.sha256(rfc8785.dumps(authority)).hexdigest()
     cache_base = _locus_cache_root(cache_root)
     root = cache_base / slice_id
-    manifest_path = root / "manifest.json"
     deadline = time.monotonic() + max_seconds
     slot, slot_handle = _acquire_locus_generation_slot(cache_base, slice_id)
     try:
@@ -3682,71 +3352,59 @@ def build_alignment_locus_slice(
         try:
             candidate_heap: list[tuple[int, str]] = []
             overlapping_ids: set[str] = set()
-            with pysam.AlignmentFile(
-                str(bam), "rb", index_filename=str(index),
-            ) as source:
-                header = source.header.to_dict()
-                for read in source.fetch(contig, start - 1, end):
+            primary_by_id: dict[str, list[tuple[int, pysam.AlignedSegment]]] = {}
+            supp_by_id: dict[str, list[tuple[int, pysam.AlignedSegment]]] = {}
+            with pysam.AlignmentFile(str(bam), "rb", index_filename=str(index)) as source:
+                header = source.header.copy()
+                for order_idx, read in enumerate(source.fetch(contig, start - 1, end)):
                     if time.monotonic() > deadline:
                         raise AlignmentSessionError("locus slice time limit exceeded")
-                    if read.is_unmapped or read.is_secondary or read.is_supplementary or not read.query_name:
+                    if read.is_unmapped or read.is_secondary or not read.query_name:
                         continue
-                    if read.query_name in overlapping_ids:
+                    qname = read.query_name
+                    if read.is_supplementary:
+                        supp_by_id.setdefault(qname, []).append((order_idx, read))
                         continue
-                    overlapping_ids.add(read.query_name)
-                    rank = int(_rank_read(bam_sha256, read.query_name), 16)
-                    item = (-rank, read.query_name)
-                    if len(candidate_heap) < max_reads:
-                        heapq.heappush(candidate_heap, item)
-                    elif rank < -candidate_heap[0][0]:
-                        heapq.heapreplace(candidate_heap, item)
+                    if qname not in overlapping_ids:
+                        overlapping_ids.add(qname)
+                        rank = int(_rank_read(bam_sha256, qname), 16)
+                        item = (-rank, qname)
+                        if len(candidate_heap) < max_reads:
+                            heapq.heappush(candidate_heap, item)
+                            primary_by_id[qname] = [(order_idx, read)]
+                        elif rank < -candidate_heap[0][0]:
+                            _, evicted_id = heapq.heapreplace(candidate_heap, item)
+                            primary_by_id.pop(evicted_id, None)
+                            supp_by_id.pop(evicted_id, None)
+                            primary_by_id[qname] = [(order_idx, read)]
+                    elif qname in primary_by_id:
+                        primary_by_id[qname].append((order_idx, read))
             overlapping = len(overlapping_ids)
             active_ids = {read_id for _rank, read_id in candidate_heap}
-            candidates: dict[str, list[Any]] = {}
+            candidates: dict[str, list[tuple[int, pysam.AlignedSegment]]] = {}
             total_records = 0
+            for read_id in active_ids:
+                recs = list(primary_by_id.get(read_id, ())) + list(supp_by_id.get(read_id, ()))
+                recs.sort(key=lambda item: item[0])
+                candidates[read_id] = recs
+                total_records += len(recs)
             record_cap_applied = False
-            with pysam.AlignmentFile(
-                str(bam), "rb", index_filename=str(index),
-            ) as source:
-                for read in source.fetch(contig, start - 1, end):
-                    if time.monotonic() > deadline:
-                        raise AlignmentSessionError("locus slice time limit exceeded")
-                    if read.query_name not in active_ids or read.is_unmapped or read.is_secondary:
-                        continue
-                    candidates.setdefault(read.query_name, []).append(read)
-                    total_records += 1
-                    while total_records > max_records and candidates:
-                        evicted = max(candidates, key=lambda read_id: _rank_read(bam_sha256, read_id))
-                        total_records -= len(candidates.pop(evicted))
-                        active_ids.discard(evicted)
-                        record_cap_applied = True
-            selected_ids = sorted(candidates, key=lambda read_id: _rank_read(bam_sha256, read_id))
+            while total_records > max_records and candidates:
+                evicted = max(candidates, key=lambda read_id: _rank_read(bam_sha256, read_id))
+                total_records -= len(candidates.pop(evicted))
+                record_cap_applied = True
+            ranked_ids = sorted(candidates, key=lambda read_id: _rank_read(bam_sha256, read_id))
             locus_bam = temporary / "locus.bam"
-            byte_cap_applied = False
-            while True:
-                try:
-                    selected_records = _write_bam_for_ids_bounded(
-                        locus_bam,
-                        bam,
-                        selected_ids,
-                        byte_limit=max_output_bytes,
-                        deadline=deadline,
-                        label="locus slice",
-                        index_path=index,
-                        contig=contig,
-                        start=start,
-                        end=end,
-                        include_supplementary=True,
-                    )
-                    break
-                except _AlignmentDerivativeByteLimit:
-                    if not selected_ids:
-                        raise AlignmentSessionError("locus slice byte ceiling is too small")
-                    selected_ids.pop()
-                    byte_cap_applied = True
-            if time.monotonic() > deadline:
-                raise AlignmentSessionError("locus slice time limit exceeded")
-            _index_bam_with_deadline(
+            selected_ids, selected_records, byte_cap_applied = _write_segments_bam_bounded(
+                locus_bam,
+                header,
+                candidates,
+                ranked_ids,
+                byte_limit=max_output_bytes,
+                deadline=deadline,
+                label="locus slice",
+            )
+            _index_bam_inprocess(
                 locus_bam,
                 deadline=deadline,
                 label="locus slice",
@@ -3794,17 +3452,17 @@ def build_alignment_locus_slice(
                 "flag_policy": "primary-overlap admission; associated supplementary retained; secondary and unmapped excluded",
                 "selected_record_counts": {
                     "primary": sum(
-                        not record.is_supplementary for read_id in selected_ids for record in candidates[read_id]
+                        not seg.is_supplementary for read_id in selected_ids for _ord, seg in candidates[read_id]
                     ),
                     "supplementary": sum(
-                        record.is_supplementary for read_id in selected_ids for record in candidates[read_id]
+                        seg.is_supplementary for read_id in selected_ids for _ord, seg in candidates[read_id]
                     ),
                     "secondary": 0, "unmapped": 0,
                     "forward": sum(
-                        not record.is_reverse for read_id in selected_ids for record in candidates[read_id]
+                        not seg.is_reverse for read_id in selected_ids for _ord, seg in candidates[read_id]
                     ),
                     "reverse": sum(
-                        record.is_reverse for read_id in selected_ids for record in candidates[read_id]
+                        seg.is_reverse for read_id in selected_ids for _ord, seg in candidates[read_id]
                     ),
                 },
                 "policy": policy,
@@ -3820,7 +3478,8 @@ def build_alignment_locus_slice(
             manifest_bytes = rfc8785.dumps(receipt)
             if len(manifest_bytes) > LOCUS_MANIFEST_MAX_BYTES:
                 raise AlignmentSessionError("locus slice manifest byte ceiling exceeded")
-            manifest_handle = (temporary / "manifest.json").open("wb")
+            manifest_tmp = temporary / "manifest.json"
+            manifest_handle = manifest_tmp.open("wb")
             try:
                 manifest_handle.write(manifest_bytes)
                 manifest_handle.flush()
@@ -3855,7 +3514,9 @@ def resolve_cached_alignment_locus_slice(slice_id: str, *, cache_root: Path | No
     manifest_path, bam_path, index_path = root / "manifest.json", root / "locus.bam", root / "locus.bam.bai"
     if not all(path.is_file() and not path.is_symlink() for path in (manifest_path, bam_path, index_path)):
         raise AlignmentSessionError("alignment locus slice not found")
-    receipt = json.loads(manifest_path.read_bytes())
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
+    receipt = json.loads(manifest_bytes)
     if receipt.get("slice_id") != slice_id:
         raise AlignmentSessionError("alignment locus slice integrity mismatch")
     authority = {
@@ -3878,20 +3539,32 @@ def resolve_cached_alignment_locus_slice(slice_id: str, *, cache_root: Path | No
     }
     if hashlib.sha256(rfc8785.dumps(authority)).hexdigest() != slice_id:
         raise AlignmentSessionError("alignment locus slice authority mismatch")
+    verified_outputs: dict[str, tuple[str, int]] = {}
     for key, path in (("bam", bam_path), ("index", index_path)):
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        if receipt["outputs"][key] != {"sha256": digest, "size_bytes": path.stat().st_size}:
+        digest, size = _sha256_file_and_size(path)
+        if receipt["outputs"][key] != {"sha256": digest, "size_bytes": size}:
             raise AlignmentSessionError("alignment locus slice integrity mismatch")
-    os.utime(manifest_path, None)
+        verified_outputs[key] = (digest, size)
+    try:
+        os.utime(manifest_path, None)
+    except OSError:
+        pass
     source_manifest = receipt["source_manifest_sha256"]
-    return {"slice_id": slice_id, "bam_path": bam_path, "index_path": index_path,
-            "manifest_path": manifest_path, "receipt": receipt,
-            "bam_metadata": _derived_metadata(bam_path, "alignment_locus_slice", source_manifest),
-            "index_metadata": _derived_metadata(index_path, "alignment_locus_slice_index", source_manifest),
-            "manifest_metadata": _derived_metadata(manifest_path, "alignment_locus_slice_manifest", source_manifest)}
+    bam_digest, bam_size = verified_outputs["bam"]
+    index_digest, index_size = verified_outputs["index"]
+    return {
+        "slice_id": slice_id,
+        "bam_path": bam_path,
+        "index_path": index_path,
+        "manifest_path": manifest_path,
+        "receipt": receipt,
+        "bam_metadata": _derived_metadata(bam_path, "alignment_locus_slice", source_manifest, digest=bam_digest, size=bam_size),
+        "index_metadata": _derived_metadata(index_path, "alignment_locus_slice_index", source_manifest, digest=index_digest, size=index_size),
+        "manifest_metadata": _derived_metadata(manifest_path, "alignment_locus_slice_manifest", source_manifest, digest=manifest_digest, size=len(manifest_bytes)),
+    }
 
 
-def _iter_sam_lines(
+def _iter_bam_records(
     bam: Path,
     *,
     bam_sha256: str | None = None,
@@ -3902,90 +3575,77 @@ def _iter_sam_lines(
     contig: str | None = None,
     start: int | None = None,
     end: int | None = None,
-    primary_only: bool = False,
-    scan_limit: int = MAX_READ_SCAN,
-) -> Iterator[str]:
-    if scan_limit < 1 or scan_limit > LOCUS_MAX_RECORDS:
+    primary_only: bool = True,
+    include_supplementary: bool = False,
+    scan_limit: int | None = None,
+) -> Iterator[pysam.AlignedSegment]:
+    if scan_limit is not None and scan_limit < 1:
         raise AlignmentSessionError("read scan limit is invalid")
-    samtools = _samtools_command()
-    samtools.verify_runtime()
+    if contig is not None:
+        if not SAFE_CONTIG_RE.fullmatch(contig):
+            raise AlignmentSessionError("unsafe contig")
+        if start is not None or end is not None:
+            if start is None or end is None or start < 1 or end < start:
+                raise AlignmentSessionError("invalid read locus")
     snapshots: list[BinaryIO] = []
     try:
         if bam_sha256 is None or bam_size_bytes is None:
             bam_sha256, bam_size_bytes = _sha256_file_and_size(bam)
-        bam_snapshot = open_verified_artifact_snapshot(bam, expected_size=bam_size_bytes, expected_sha256=bam_sha256, retained=True)
+        bam_snapshot = open_verified_artifact_snapshot(
+            bam, expected_size=bam_size_bytes, expected_sha256=bam_sha256, retained=True,
+        )
         snapshots.append(bam_snapshot)
-        command = [*samtools, "view"]
-        if primary_only:
-            command.extend(["-F", "2308"])
+        open_kwargs: dict[str, Any] = {}
         if index is not None:
             if index_sha256 is None or index_size_bytes is None:
                 index_sha256, index_size_bytes = _sha256_file_and_size(index)
             index_snapshot = open_verified_artifact_snapshot(
-                index,
-                expected_size=index_size_bytes,
-                expected_sha256=index_sha256,
-                retained=True,
+                index, expected_size=index_size_bytes, expected_sha256=index_sha256, retained=True,
             )
             snapshots.append(index_snapshot)
-            command.extend(["-X", _descriptor_path(bam_snapshot.fileno()), _descriptor_path(index_snapshot.fileno())])
-        else:
-            command.append(_descriptor_path(bam_snapshot.fileno()))
-        if contig is not None:
-            if not SAFE_CONTIG_RE.fullmatch(contig):
-                raise AlignmentSessionError("unsafe contig")
-            if start is not None or end is not None:
-                if start is None or end is None or start < 1 or end < start:
-                    raise AlignmentSessionError("invalid read locus")
-                command.append(f"{contig}:{start}-{end}")
+            open_kwargs["index_filename"] = _descriptor_path(index_snapshot.fileno())
+        with pysam.AlignmentFile(_descriptor_path(bam_snapshot.fileno()), "rb", **open_kwargs) as handle:
+            if contig is not None:
+                if start is not None and end is not None:
+                    records = handle.fetch(contig, start - 1, end)
+                else:
+                    records = handle.fetch(contig)
             else:
-                command.append(contig)
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            pass_fds=(*samtools.pass_fds, *(snapshot.fileno() for snapshot in snapshots)),
-        )
-    except Exception:
-        for snapshot in reversed(snapshots):
-            snapshot.close()
+                records = handle.fetch(until_eof=True)
+            yielded = 0
+            for record in records:
+                if primary_only:
+                    if record.is_unmapped or record.is_secondary:
+                        continue
+                    if not include_supplementary and record.is_supplementary:
+                        continue
+                yielded += 1
+                yield record
+                if scan_limit is not None and yielded > scan_limit:
+                    break
+    except AlignmentSessionError:
         raise
-    assert process.stdout is not None
-    lines: list[str] = []
-    bounded_stop = False
-    return_code: int | None = None
-    stderr = ""
-    try:
-        for line in process.stdout:
-            lines.append(line.rstrip("\n"))
-            if len(lines) > scan_limit:
-                bounded_stop = True
-                break
+    except (OSError, ValueError, KeyError) as exc:
+        raise AlignmentSessionError(f"BAM read inspection failed: {exc}") from exc
     finally:
-        process.stdout.close()
-        if bounded_stop and process.poll() is None:
-            process.terminate()
-        try:
-            return_code = process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            return_code = process.wait(timeout=5)
-        if process.stderr is not None:
-            stderr = process.stderr.read()
-            process.stderr.close()
-        samtools.verify_runtime()
         for snapshot in reversed(snapshots):
             snapshot.close()
-    if not bounded_stop and return_code != 0:
-        raise AlignmentSessionError(f"samtools read inspection failed: {stderr.strip() or 'unknown error'}")
-    yield from lines
 
 
-def _mean_quality(quality: str) -> float | None:
-    if not quality or quality == "*":
+def _mean_quality(quality: str | Sequence[int] | None) -> float | None:
+    """Compute error-space mean Phred quality (-10 * log10(mean(10**(-Q/10))))."""
+    if quality is None:
         return None
-    return sum(ord(char) - 33 for char in quality) / len(quality)
+    if isinstance(quality, str):
+        if not quality or quality == "*":
+            return None
+        phreds = [max(0, ord(char) - 33) for char in quality]
+    else:
+        if len(quality) == 0:
+            return None
+        phreds = [max(0, int(q)) for q in quality]
+    mean_error = sum(10.0 ** (-q / 10.0) for q in phreds) / len(phreds)
+    return -10.0 * math.log10(max(mean_error, 1e-12))
 
 
 def _alignment_quality_metrics(cigar: str, optional_fields: list[str], read_length: int | None) -> dict[str, Any]:
@@ -4048,45 +3708,58 @@ def _alignment_quality_metrics(cigar: str, optional_fields: list[str], read_leng
     }
 
 
-def _sam_line_to_read(line: str, *, include_sequence: bool) -> dict[str, Any] | None:
-    fields = line.split("\t")
-    if len(fields) < 11:
+def _optional_sam_fields(record: pysam.AlignedSegment) -> list[str]:
+    fields: list[str] = []
+    for tag, value, value_type in record.get_tags(with_value_type=True):
+        if tag not in {"NM", "mv", "ts", "ns"}:
+            continue
+        if tag == "mv" and isinstance(value_type, str) and value_type.startswith("B"):
+            sub = value_type[1:] or "c"
+            fields.append(f"mv:B:{sub}," + ",".join(str(int(v)) for v in value))
+        elif value_type in {"i", "c", "C", "s", "S", "I"}:
+            fields.append(f"{tag}:i:{int(value)}")
+        else:
+            fields.append(f"{tag}:{value_type}:{value}")
+    return fields
+
+
+def _pysam_record_to_read(record: pysam.AlignedSegment, *, include_sequence: bool) -> dict[str, Any] | None:
+    read_id = record.query_name
+    if not read_id:
         return None
-    flag = int(fields[1])
-    sequence = fields[9]
-    quality = fields[10]
-    read_length = None if sequence == "*" else len(sequence)
-    cigar = None if fields[5] == "*" else fields[5]
-    start_1based = int(fields[3]) if fields[3].isdigit() and int(fields[3]) > 0 else None
+    flag = int(record.flag)
+    sequence = record.query_sequence
+    read_length = len(sequence) if sequence is not None else None
+    quals = record.query_qualities
+    cigar = record.cigarstring or None
+    unmapped = bool(record.is_unmapped)
+    contig = None if unmapped or record.reference_id < 0 else record.reference_name
+    start_1based = None if unmapped or record.reference_start < 0 else int(record.reference_start) + 1
     alignment_end_1based = None
-    if start_1based is not None and cigar is not None and re.fullmatch(
-        r"(?:[1-9]\d*H)?(?:[1-9]\d*S)?(?:[1-9]\d*[MIDNP=X])+(?:[1-9]\d*S)?(?:[1-9]\d*H)?",
-        cigar,
-    ):
-        reference_span = sum(
-            int(length)
-            for length, operation in re.findall(r"(\d+)([MIDNSHP=X])", cigar)
-            if operation in {"M", "D", "N", "=", "X"}
-        )
-        if reference_span > 0:
-            alignment_end_1based = start_1based + reference_span - 1
+    if start_1based is not None and cigar is not None:
+        ref_end = record.reference_end
+        if ref_end is not None and ref_end >= start_1based:
+            alignment_end_1based = int(ref_end)
+    optional_fields = _optional_sam_fields(record)
     row: dict[str, Any] = {
-        "read_id": fields[0],
+        "read_id": read_id,
         "length": read_length,
-        "mean_quality": _mean_quality(quality),
-        "contig": None if fields[2] == "*" else fields[2],
+        "mean_quality": _mean_quality(quals),
+        "contig": contig,
         "start_1based": start_1based,
         "alignment_end_1based": alignment_end_1based,
-        "strand": "-" if flag & 16 else "+",
-        "mapq": int(fields[4]) if fields[4].isdigit() else None,
+        "strand": "-" if record.is_reverse else "+",
+        "mapq": int(record.mapping_quality) if record.mapping_quality is not None else None,
         "cigar": cigar,
         "flags": flag,
-        "unmapped": bool(flag & 4),
-        **_alignment_quality_metrics(fields[5], fields[11:], read_length),
+        "unmapped": unmapped,
+        **_alignment_quality_metrics(cigar or "*", optional_fields, read_length),
     }
     if include_sequence:
-        row["sequence"] = None if sequence == "*" else sequence
-        row["quality"] = None if quality == "*" else quality
+        row["sequence"] = sequence
+        row["quality"] = (
+            pysam.qualities_to_qualitystring(quals) if quals is not None and len(quals) else None
+        )
     return row
 
 
@@ -4171,20 +3844,19 @@ def read_locus_primary_rows(
     """Read every admitted primary identity from one immutable bounded locus slice."""
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for line in _iter_sam_lines(
+    for record in _iter_bam_records(
         bam, bam_sha256=bam_sha256, bam_size_bytes=bam_size_bytes,
         index=index, index_sha256=index_sha256, index_size_bytes=index_size_bytes,
         primary_only=True, scan_limit=LOCUS_MAX_RECORDS,
     ):
-        fields = line.split("\t")
-        row = _sam_line_to_read(line, include_sequence=False)
+        row = _pysam_record_to_read(record, include_sequence=False)
         if row is None:
             continue
         read_id = str(row["read_id"])
         if read_id in seen:
             raise AlignmentSessionError("locus slice contains duplicate primary read identities")
         seen.add(read_id)
-        row["_dorado_optional_fields"] = fields[11:]
+        row["_dorado_optional_fields"] = _optional_sam_fields(record)
         rows.append(row)
         if len(rows) > LOCUS_MAX_READS:
             raise AlignmentSessionError("locus slice exceeds the admitted read population")
@@ -4344,6 +4016,8 @@ def read_bam_page(
     cursor: str | None = None,
     limit: int = 50,
     include_sequence: bool = False,
+    primary_only: bool = True,
+    include_supplementary: bool = False,
 ) -> dict[str, Any]:
     if limit < 1 or limit > MAX_READ_PAGE:
         raise AlignmentSessionError(f"limit must be between 1 and {MAX_READ_PAGE}")
@@ -4362,7 +4036,7 @@ def read_bam_page(
     scanned = 0
     has_more = False
     scan_truncated = False
-    iterator = _iter_sam_lines(
+    iterator = _iter_bam_records(
         bam,
         bam_sha256=bam_sha256,
         bam_size_bytes=bam_size_bytes,
@@ -4372,10 +4046,13 @@ def read_bam_page(
         contig=contig,
         start=start,
         end=end,
+        primary_only=primary_only,
+        include_supplementary=include_supplementary,
+        scan_limit=MAX_READ_SCAN,
     )
     try:
-        for line in iterator:
-            row = _sam_line_to_read(line, include_sequence=include_sequence)
+        for record in iterator:
+            row = _pysam_record_to_read(record, include_sequence=include_sequence)
             if row is None:
                 continue
             scanned += 1
@@ -4418,10 +4095,12 @@ def read_bam_exact(
     contig: str | None = None,
     start: int | None = None,
     end: int | None = None,
+    primary_only: bool = True,
+    include_supplementary: bool = False,
 ) -> dict[str, Any]:
-    """Find one exact read name without confusing bounded scan exhaustion with absence."""
+    """Find one exact primary read without confusing bounded scan exhaustion with absence."""
     scanned = 0
-    iterator = _iter_sam_lines(
+    iterator = _iter_bam_records(
         bam,
         bam_sha256=bam_sha256,
         bam_size_bytes=bam_size_bytes,
@@ -4431,10 +4110,13 @@ def read_bam_exact(
         contig=contig,
         start=start,
         end=end,
+        primary_only=primary_only,
+        include_supplementary=include_supplementary,
+        scan_limit=MAX_READ_SCAN,
     )
     try:
-        for line in iterator:
-            row = _sam_line_to_read(line, include_sequence=True)
+        for record in iterator:
+            row = _pysam_record_to_read(record, include_sequence=True)
             if row is None:
                 continue
             scanned += 1

@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../lib/api';
 import { bioXpErrorText } from '../lib/bioxpClient';
+import { useBioXpDocumentVisible } from './BioXpObservationVisibility';
 
 interface ServiceControl {
     available: boolean;
@@ -22,12 +23,15 @@ interface ServiceRestartResult {
 export function BioXpServiceRestart({ generation }: { generation: number }) {
     const client = useQueryClient();
     const submitting = useRef(false);
+    const [confirmRestart, setConfirmRestart] = useState(false);
     const [confirmReboot, setConfirmReboot] = useState(false);
+    const documentVisible = useBioXpDocumentVisible();
     const control = useQuery({
         queryKey: ['bioxp', 'service-control', generation],
         queryFn: async ({ signal }) => (await api.get<ServiceControl>('/api/bioxp/service', { signal, timeout: 10000 })).data,
         staleTime: 0,
-        refetchInterval: 5000,
+        refetchInterval: documentVisible ? 5000 : false,
+        refetchIntervalInBackground: false,
         retry: false,
         refetchOnWindowFocus: false,
     });
@@ -52,21 +56,30 @@ export function BioXpServiceRestart({ generation }: { generation: number }) {
     // readiness and retained command outcomes. The API owns authorization.
     return <div aria-label="Robot service restart" className="bx-service-restart">
         <div className="bx-status-actions" title="Restart service restarts only the robot API: it interrupts robot work and does not home motors or reset coordinates. Reboot robot restarts the robot computer. Neither is a motor Stop.">
-            <button type="button" disabled={!ready}
+            <button type="button" disabled={!ready} aria-haspopup="dialog" aria-expanded={confirmRestart}
                 title={control.data?.available === true ? 'Restart the robot-control service, even if its API is unresponsive.' : unavailable}
-                onClick={() => {
-                    if (submitting.current || control.data?.available !== true) return;
-                    submitting.current = true;
-                    restart.mutate();
-                }}>
+                onClick={() => { setConfirmReboot(false); setConfirmRestart(true); }}>
                 {restart.isPending ? 'Restarting…' : 'Restart service'}
             </button>
             <button type="button" className="bx-danger" disabled={!ready} aria-haspopup="dialog" aria-expanded={confirmReboot}
                 title={control.data?.available === true ? 'Reboot the robot computer.' : unavailable}
-                onClick={() => setConfirmReboot(true)}>
+                onClick={() => { setConfirmRestart(false); setConfirmReboot(true); }}>
                 {reboot.isPending ? 'Rebooting…' : 'Reboot robot'}
             </button>
         </div>
+        {confirmRestart && <div role="dialog" aria-label="Restart the robot service" className="bx-popover bx-popover-danger">
+            <b>Restart the robot service?</b>
+            <p>Restarts only the robot API service. Interrupts any running robot work and does not home motors or reset coordinates.</p>
+            <div className="bx-popover-actions">
+                <button type="button" onClick={() => setConfirmRestart(false)}>Cancel</button>
+                <button type="button" className="bx-danger-fill" onClick={() => {
+                    setConfirmRestart(false);
+                    if (submitting.current || control.data?.available !== true) return;
+                    submitting.current = true;
+                    restart.mutate();
+                }}>Restart now</button>
+            </div>
+        </div>}
         {confirmReboot && <div role="dialog" aria-label="Reboot the robot computer" className="bx-popover bx-popover-danger">
             <b>Reboot the robot computer?</b>
             <p>Stops any running work. Motor power drops, so axes need homing afterwards. The robot is unreachable until it has started again.</p>

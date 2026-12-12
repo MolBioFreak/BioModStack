@@ -272,12 +272,12 @@ def _inspect_structure(suffix: str, prefix: bytes) -> None:
         raise ImportStagingError("registered artifact extension is unsupported")
 
 
-def _atomic_receipt(path: Path, receipt: Mapping[str, Any]) -> None:
+def _atomic_json(path: Path, payload: Any) -> None:
     descriptor, temporary_name = tempfile.mkstemp(prefix=".cm_import_receipt.", dir=path.parent)
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "wb") as handle:
-            handle.write(canonical_json_bytes(dict(receipt)))
+            handle.write(canonical_json_bytes(payload))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
@@ -288,6 +288,10 @@ def _atomic_receipt(path: Path, receipt: Mapping[str, Any]) -> None:
             os.close(directory_fd)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _atomic_receipt(path: Path, receipt: Mapping[str, Any]) -> None:
+    _atomic_json(path, dict(receipt))
 
 
 def stage_registered_artifacts(
@@ -610,6 +614,7 @@ def finalize_staged_import(
             os.close(receipt_fd)
         _atomic_receipt(temporary / "cm_native_artifacts_v1.json", native)
         _atomic_receipt(temporary / "cm_ensemble_v1.json", ensemble)
+        _atomic_json(temporary / "cm_complex_snapshots_v1.json", [dict(snapshot)])
         os.replace(temporary, output)
     except Exception:
         shutil.rmtree(temporary, ignore_errors=True)

@@ -2,7 +2,7 @@
 import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,7 +11,7 @@ from sqlalchemy import select
 from database import Job, JobArtifact, get_session
 from experiment_database import get_experiment_session
 from experiment_models import ExperimentArtifact, ExperimentExternalEntityReceipt, ExperimentResource, ExperimentAggregateHead, ExperimentRevision
-from experiment_services import ExperimentServiceError, ValidationFailure, create_dataset, save_dataset_revision, sha256_text
+from experiment_services import ExperimentServiceError, ValidationFailure, create_dataset, load_experiment_json, save_dataset_revision, sha256_text, verify_experiment_json_digest
 from molbio_database import get_molbio_session
 from routers._project_auth import _error, _operator_principal, _require_mutation_owner
 from services.family_msa.sources import browse_dataset_resources, freeze_dataset_resources, resolve_molecular_member, resolve_design_member
@@ -22,12 +22,12 @@ from services.family_msa.results import (
     document,
     native_output_check,
     project_result_data,
+    reference_similarity_document,
     unavailable,
 )
 from services.family_msa.shared import SharedState
-from services.global_experiments.adapters import AdapterError, _read_verified_file, registry
+from services.global_experiments.adapters import AdapterError, _read_verified_file, _resolve_persisted_job_result_root_compat, registry
 from services.global_experiments.result_surfaces import _acknowledgement, _validate_persisted_authority
-from services.job_result_roots import resolve_persisted_job_result_root
 
 router = APIRouter(prefix='/api/family-msa', tags=['family-msa-results'])
 
@@ -52,7 +52,8 @@ async def list_project_alignments(request: Request, project_id: str, after: str 
             receipts = [entry for entry in entries if entry['role'] == 'receipt']
             if len(receipts) != 1:
                 raise ValueError('missing receipt')
-            native = json.loads(await read(receipts[0]['id']))
+            from services.family_msa.execution import _hydrate_blob_tree
+            native = _hydrate_blob_tree(json.loads(await read(receipts[0]['id'])))
             roster = native['requested']['roster']
             labels = [r['header'] for r in roster['rows'][:3]]
             item['label'] = ' / '.join(label[:100] for label in labels)
@@ -220,7 +221,7 @@ async def job_result(request, session, job_id):
         if artifact is None or artifact.owner_job_id != job_id:
             raise HTTPException(404, detail='Artifact not found')
         try:
-            _, data = _read_verified_file(artifact.storage_path, artifact.sha256, artifact.bytes, canonical_root=resolve_persisted_job_result_root(job))
+            _, data = _read_verified_file(artifact.storage_path, artifact.sha256, artifact.bytes, canonical_root=_resolve_persisted_job_result_root_compat(job))
         except AdapterError as exc:
             raise unavailable(exc) from exc
         return data
@@ -254,6 +255,18 @@ async def get_job_document(request: Request, job_id: str, artifact_id: str, sess
     return await document(entries, read, artifact_id)
 
 
+@router.get('/jobs/{job_id}/documents/{artifact_id}/similarity')
+async def get_job_document_similarity(
+    request: Request,
+    job_id: str,
+    artifact_id: str,
+    reference_row_id: str = Query(..., min_length=1),
+    session: AsyncSession = Depends(get_session),
+):
+    entries, read = await job_result(request, session, job_id)
+    return await reference_similarity_document(entries, read, artifact_id, reference_row_id)
+
+
 @router.get('/projects/{project_id}/receipts/{receipt_id}')
 async def get_project(request: Request, project_id: str, receipt_id: str, session: AsyncSession = Depends(get_experiment_session)):
     entries, _ = await project_result(request, session, project_id, receipt_id)
@@ -277,6 +290,19 @@ async def get_project_artifact(request: Request, project_id: str, receipt_id: st
 async def get_project_document(request: Request, project_id: str, receipt_id: str, artifact_id: str, session: AsyncSession = Depends(get_experiment_session)):
     entries, read = await project_result(request, session, project_id, receipt_id)
     return await document(entries, read, artifact_id)
+
+
+@router.get('/projects/{project_id}/receipts/{receipt_id}/documents/{artifact_id}/similarity')
+async def get_project_document_similarity(
+    request: Request,
+    project_id: str,
+    receipt_id: str,
+    artifact_id: str,
+    reference_row_id: str = Query(..., min_length=1),
+    session: AsyncSession = Depends(get_experiment_session),
+):
+    entries, read = await project_result(request, session, project_id, receipt_id)
+    return await reference_similarity_document(entries, read, artifact_id, reference_row_id)
 
 
 class BrowserExport(BaseModel):
@@ -353,7 +379,8 @@ async def submit_operation(request: Request, project_id: str, payload: Operation
         source_molecule = None
         try:
             if len(receipts) == 1:
-                source_molecule = json.loads(await read(receipts[0]['id']))['requested']['roster']['molecule']
+                from services.family_msa.execution import _hydrate_blob_tree
+                source_molecule = _hydrate_blob_tree(json.loads(await read(receipts[0]['id'])))['requested']['roster']['molecule']
         except (ValueError, KeyError, TypeError, UnicodeError):
             source_molecule = None
         if source_molecule in ('protein', 'dna', 'rna') and payload.molecule != source_molecule:
@@ -494,7 +521,7 @@ def shared_revision(head, revision):
     return {'id': head.aggregate_id, 'project_id': head.workspace_id,
             'head_generation': head.head_generation, 'revision_id': revision.resource_id,
             'revision_number': revision.revision_number, 'payload_sha256': revision.payload_sha256,
-            'state': json.loads(revision.canonical_payload)}
+            'state': load_experiment_json(revision.canonical_payload)}
 
 
 async def shared_head(session, project_id, dataset_id):
@@ -544,7 +571,7 @@ async def get_shared_state(request: Request, project_id: str, dataset_id: str, r
     revision = await session.get(ExperimentRevision, revision_id or head.current_revision_id)
     if not revision or revision.subject_id != dataset_id:
         raise HTTPException(404, detail='Shared alignment revision not found')
-    if sha256_text(revision.canonical_payload) != revision.payload_sha256:
+    if not verify_experiment_json_digest(revision.canonical_payload, revision.payload_sha256):
         raise HTTPException(409, detail='Shared alignment revision corrupt')
     return shared_revision(head, revision)
 
@@ -848,3 +875,84 @@ async def import_bundle_zip(request: Request, project_id: str, replay_key: str,
     except (ValueError, KeyError, TypeError, OSError, CustodyError, zipfile.BadZipFile, RuntimeError) as exc:
         await session.rollback()
         raise HTTPException(400, detail='Invalid or unavailable import bundle') from exc
+
+
+class ConservationPositionInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    aligned_pos: StrictInt
+    residue: str = Field(max_length=8)
+
+
+class ConservationProjectionRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    receipt_id: str = Field(min_length=1, max_length=255)
+    target_sequence: str | None = None
+    positions: list[ConservationPositionInput] | None = None
+    reference_row_id: str | None = None
+    design_id: str | None = None
+    structure_digest: str | None = None
+    chain: str | None = None
+    artifact_id: str | None = None
+    min_identity: float = Field(default=0.25, ge=0.0, le=1.0)
+    clade_a_label: str | None = Field(default=None, max_length=128)
+    clade_b_label: str | None = Field(default=None, max_length=128)
+    clade_a_patterns: list[str] | None = None
+    clade_b_patterns: list[str] | None = None
+    clade_a_sequence_ids: list[str] | None = None
+    clade_b_sequence_ids: list[str] | None = None
+    interface_residues: list[StrictInt] | None = None
+    outgroup_sequence_id: str | None = Field(default=None, max_length=255)
+    persist_to_stats_toolkit: bool = False
+
+
+@router.get('/projects/{project_id}/linkable-msas')
+async def get_linkable_project_msas(
+    request: Request,
+    project_id: str,
+    session: AsyncSession = Depends(get_experiment_session),
+):
+    """List read-only Family MSA job results and imports linkable in this Project."""
+    from services.family_msa.conservation_bridge import list_linkable_project_msas
+
+    await _require_mutation_owner(request, session, resource_id=project_id)
+    items = await list_linkable_project_msas(session, project_id)
+    return {'items': items}
+
+
+@router.post('/projects/{project_id}/conservation-projection')
+async def post_project_conservation_projection(
+    request: Request,
+    project_id: str,
+    payload: ConservationProjectionRequest,
+    session: AsyncSession = Depends(get_experiment_session),
+):
+    """Project per-column conservation from a retained Family MSA onto a target sequence."""
+    from services.family_msa.conservation_bridge import project_msa_conservation_onto_sequence
+
+    await _require_mutation_owner(request, session, resource_id=project_id)
+    return await project_msa_conservation_onto_sequence(
+        session,
+        project_id,
+        payload.receipt_id,
+        target_sequence=payload.target_sequence,
+        positions=(
+            [pos.model_dump() for pos in payload.positions]
+            if payload.positions is not None
+            else None
+        ),
+        reference_row_id=payload.reference_row_id,
+        design_id=payload.design_id,
+        structure_digest=payload.structure_digest,
+        chain=payload.chain,
+        min_identity=payload.min_identity,
+        artifact_id=payload.artifact_id,
+        clade_a_label=payload.clade_a_label,
+        clade_b_label=payload.clade_b_label,
+        clade_a_patterns=payload.clade_a_patterns,
+        clade_b_patterns=payload.clade_b_patterns,
+        clade_a_sequence_ids=payload.clade_a_sequence_ids,
+        clade_b_sequence_ids=payload.clade_b_sequence_ids,
+        interface_residues=payload.interface_residues,
+        outgroup_sequence_id=payload.outgroup_sequence_id,
+        persist_to_stats_toolkit=payload.persist_to_stats_toolkit,
+    )

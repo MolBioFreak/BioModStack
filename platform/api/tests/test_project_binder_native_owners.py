@@ -19,5 +19,6 @@ def test_native_route_registration_is_exact(model, mode):
 
 
 def test_rfantibody_uses_actual_template_owner_not_fictitious_direct_route():
+    assert is_project_native_destination_registered("binder_design", "/submit?template=binder_design")
     assert is_project_native_destination_registered("antibody_denovo", "/submit?template=antibody_denovo")
     assert not is_project_native_destination_registered("rfantibody", "/submit?model=rfantibody&mode=binder")

@@ -138,7 +138,9 @@ async def read_selected(job, session):
     if not isinstance(binding, dict):
         raise ValueError('job has no selected interface-context request')
     verify_binding(binding)
-    root = Path(job.output_dir).absolute()
+    from paths import resolve_runtime_data_path
+    from services.storage_paths import same_storage_path
+    root = resolve_runtime_data_path(job.output_dir).resolve()
     rows = list((await session.scalars(select(JobArtifact).where(JobArtifact.owner_job_id == job.id)) ).all())
     by_path = {row.logical_path: row for row in rows}
     receipts = []
@@ -151,7 +153,7 @@ async def read_selected(job, session):
             logical = f'ligandmpnn_interface_context/{index:03d}/context_result/{name}'
             row = by_path.get(logical)
             path = result_dir / name
-            if (row is None or row.storage_path != str(path) or row.sha256 != descriptor['sha256']
+            if (row is None or not same_storage_path(row.storage_path, path) or row.sha256 != descriptor['sha256']
                     or row.bytes != descriptor['bytes'] or
                     hashlib.sha256(regular_bytes(path)).hexdigest() != row.sha256):
                 raise ValueError('registered native artifact differs from exact result bytes')
@@ -169,7 +171,9 @@ async def publish_selected(job, root: Path, session):
     if not isinstance(binding, dict):
         raise ValueError('missing selected interface-context request')
     verify_binding(binding)
-    root = Path(root).absolute()
+    from paths import resolve_runtime_data_path
+    from services.storage_paths import same_storage_path
+    root = resolve_runtime_data_path(root).resolve()
     existing = list((await session.scalars(select(JobArtifact).where(JobArtifact.owner_job_id == job.id))).all())
     by_path = {row.logical_path: row for row in existing}
     receipts = []
@@ -195,7 +199,7 @@ async def publish_selected(job, root: Path, session):
                                               'source_sha256': source['sha256'], 'model_id': 'ligandmpnn'})
                 session.add(row)
                 by_path[logical] = row
-            elif row.storage_path != str(path) or row.sha256 != descriptor['sha256'] or row.bytes != descriptor['bytes']:
+            elif not same_storage_path(row.storage_path, path) or row.sha256 != descriptor['sha256'] or row.bytes != descriptor['bytes']:
                 raise ValueError('native publication replay differs')
     await session.flush()
     # Provenance indexes the native files; only the model-owned reader exposes

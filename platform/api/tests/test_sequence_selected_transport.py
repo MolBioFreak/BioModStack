@@ -245,7 +245,7 @@ def test_bias_file_full_bundle_keeps_compiled_file_argument(roots, tmp_path, mon
     from dataclasses import replace
     from component_runtime import SourceIdentity
     from test_remote_cache_integration import cache_only_plan_fixture
-    from test_remote_bundle_runtime_gaps import bundle_assignment_fixture
+    from _remote_fixtures import bundle_assignment_fixture
 
     bias = roots['inputs'] / 'bias.jsonl'
     bias.write_text('{"A": 0}\n')

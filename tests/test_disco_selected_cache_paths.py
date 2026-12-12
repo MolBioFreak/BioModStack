@@ -7,9 +7,30 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'platform/api'))
 sys.path.insert(0, str(ROOT / 'platform/api/tests'))
-from test_denovo_remote_dependencies import assets, leaf, MODEL
+import paths
 from services.nextflow import compile_nextflow_invocation
 from services.remote_execution import bundle
+
+MODEL = 'protein_modification_experimental'
+
+
+@pytest.fixture
+def assets(tmp_path, monkeypatch):
+    roots = {name: tmp_path / name for name in ('containers', 'weights', 'data')}
+    for root in roots.values():
+        root.mkdir()
+    for module in (paths, bundle):
+        monkeypatch.setattr(module, 'get_container_dir', lambda: roots['containers'])
+        monkeypatch.setattr(module, 'get_weights_root', lambda: roots['weights'])
+        monkeypatch.setattr(module, 'get_data_root', lambda: roots['data'])
+    monkeypatch.setattr(bundle, 'get_code_root', lambda: ROOT)
+    return roots
+
+
+def leaf(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'offline asset fixture')
+    return path
 
 
 @pytest.mark.parametrize('custom_root', [False, True])

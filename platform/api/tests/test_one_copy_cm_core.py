@@ -71,7 +71,7 @@ def test_current_compile_preview_prepare_and_retry(roots, tmp_path, monkeypatch,
     monkeypatch.setattr(submission, 'get_weights_root', lambda: roots['weights'])
     original = materialized.request_path.read_bytes()
     before = checkpoint.stat()
-    params = dict(materialized.launch_params, run_frustrampnn=True)
+    params = dict(materialized.launch_params, run_frustratometer=True)
     preview = nextflow.compile_workflow_provision_request(dict(name='tiny CM preview', model_id='conformational_mapping', mode='map', params=params))
     assert 'gpu_id' not in preview.native_parameters
     assert not Path(preview.native_parameters['out_dir']).exists()
@@ -241,7 +241,7 @@ def test_current_cm_protenix_compiler_pins_layout_and_selected_member(roots, tmp
         output_dir=request_root, request_id='9d0a1104-01bf-4a12-8e2e-5d9a2baec3cb', principal_id='fixture')
     registry = request_root / 'cm_runtime_registry_v1.json'
     registry.write_text(json.dumps(dict(checkpoint_relative_path=member, checkpoint_sha256=digest)))
-    params = dict(materialized.launch_params, run_frustrampnn=True)
+    params = dict(materialized.launch_params, run_frustratometer=True)
     preview = nextflow.compile_workflow_provision_request(dict(name='Protenix tiny',
         model_id='conformational_mapping', mode='map', params=params))
     assert preview.native_parameters['protenix_weights'] == str(layout)
@@ -264,11 +264,11 @@ def test_current_cm_protenix_compiler_pins_layout_and_selected_member(roots, tmp
 
 def test_cm_retained_bundle_reopens_with_real_shared_frustra_validator(tmp_path, monkeypatch):
     import shutil
-    from tests.test_frustrampnn_manifests import _v2_bundle
-    from services.frustrampnn.manifests import load_result_manifest_bytes_and_document, validate_result_manifest
-    postprocess = load_script('postprocess_conformational_mapping_frustrampnn_v2', monkeypatch)
-    donor = tmp_path / 'completed-bundle'
-    manifest, _ = _v2_bundle(donor, monkeypatch)  # explicit CPU model-output fixture, real publisher
+    from services.frustratometer import reader as frustra_reader
+    from tests.test_frustratometer_backend import _stage_fixture_publication
+    postprocess = load_script('postprocess_conformational_mapping_frustratometer', monkeypatch)
+    donor = _stage_fixture_publication(tmp_path / 'completed-bundle', 'pdb')
+    expected = frustra_reader.read_summary(donor)
     target = tmp_path / 'cm-retained-bundle'
     target.mkdir()
     bodies = {}
@@ -281,12 +281,10 @@ def test_cm_retained_bundle_reopens_with_real_shared_frustra_validator(tmp_path,
             postprocess._retain_result_file(source, destination)
             bodies[destination.name] = (source.stat().st_ino, source.stat().st_size)
             assert source.stat().st_ino == destination.stat().st_ino
-    _, _, received = load_result_manifest_bytes_and_document(target)
-    assert received == manifest
-    payloads = validate_result_manifest(target, received)
-    assert payloads
+    received = frustra_reader.read_summary(target)
+    assert received == expected
     shutil.rmtree(donor)
-    assert validate_result_manifest(target, received) == payloads
+    assert frustra_reader.read_summary(target) == expected
     print(json.dumps(dict(shared_frustra_members=len(bodies),
         shared_frustra_bytes=sum(size for _, size in bodies.values()), additional_payload_bodies=0)))
 

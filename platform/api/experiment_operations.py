@@ -17,7 +17,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from experiment_migrations import LATEST_MIGRATION_VERSION, attest_schema, health, run_all
-from migrations.sqlite_sha256 import register_sqlite_sha256
+from db_dialect import is_sqlite_dialect, json_text
 from experiment_models import (
     ExperimentAggregateHead,
     ExperimentArtifact,
@@ -198,9 +198,12 @@ async def _rows_for_scope(session: AsyncSession, model: type[Any], scope: str, r
 async def build_workspace_export(session: AsyncSession, workspace_id: str) -> dict[str, Any]:
     """Write a deterministic metadata/artifact bundle for one workspace."""
     source_revision, source_tree = deployed_source_identity()
-    start_data_version = await session.scalar(text("PRAGMA data_version"))
-    if not isinstance(start_data_version, int):
-        raise ExperimentOperationError("workspace export data-version authority is unavailable")
+    sqlite_backend = is_sqlite_dialect(session)
+    start_data_version: int | None = None
+    if sqlite_backend:
+        start_data_version = await session.scalar(text("PRAGMA data_version"))
+        if not isinstance(start_data_version, int):
+            raise ExperimentOperationError("workspace export data-version authority is unavailable")
     resource_ids = await _workspace_resource_ids(session, workspace_id)
     tables: dict[str, list[dict[str, Any]]] = {}
     for table_name, model, scope in _WORKSPACE_TABLES:
@@ -236,14 +239,19 @@ async def build_workspace_export(session: AsyncSession, workspace_id: str) -> di
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         artifact_entries.append({"sha256": blob["sha256"], "size_bytes": size, "relative_path": f"artifacts/{blob['sha256']}", "available": True})
-    database_sha256, database_size_bytes = _consistent_database_digest(get_experiment_db_path())
-    end_data_version = await session.scalar(text("PRAGMA data_version"))
-    if end_data_version != start_data_version:
-        if directory.exists():
-            shutil.rmtree(directory)
-        raise ExperimentOperationError(
-            "experiment source changed while the workspace export was captured"
-        )
+    if sqlite_backend:
+        database_sha256, database_size_bytes = _consistent_database_digest(get_experiment_db_path())
+        end_data_version = await session.scalar(text("PRAGMA data_version"))
+        if end_data_version != start_data_version:
+            if directory.exists():
+                shutil.rmtree(directory)
+            raise ExperimentOperationError(
+                "experiment source changed while the workspace export was captured"
+            )
+    else:
+        serialized_tables = _canonical(tables).encode("utf-8")
+        database_sha256 = hashlib.sha256(serialized_tables).hexdigest()
+        database_size_bytes = len(serialized_tables)
     object_counts = {table_name: len(rows) for table_name, rows in sorted(tables.items())}
     manifest = {
         "schema": "bms.experiment.workspace-export.v1",
@@ -367,13 +375,13 @@ async def register_external_entity_receipt(
                 ExperimentExternalEntityReceipt.content_digest == content_digest,
                 ExperimentExternalEntityReceipt.availability == effective_availability,
                 func.coalesce(
-                    func.json_extract(
+                    json_text(
                         ExperimentExternalEntityReceipt.acknowledgement_json,
-                        "$.contract_digest",
+                        "contract_digest",
                     ),
-                    func.json_extract(
+                    json_text(
                         ExperimentExternalEntityReceipt.acknowledgement_json,
-                        "$.claimed_contract_digest",
+                        "claimed_contract_digest",
                     ),
                     "",
                 )

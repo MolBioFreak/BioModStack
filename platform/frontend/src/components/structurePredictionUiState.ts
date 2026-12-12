@@ -1,13 +1,10 @@
 import { hydrateColabfoldMsaSettings, type ColabfoldMsaSettings, resolveMsaSearchBackend, hydrateNeurosnapMsaSettings, type NeurosnapMsaSettings, type SavedMsaProvider } from '../lib/msaPolicy';
-import {
-    buildFrustraMpnnLaunchParams,
-    type FrustraMpnnRequestedSettings,
-} from './frustrampnn/frustraMpnnSettingsState.js';
+import { buildFrustratometerLaunchParams } from './frustratometer/frustratometerLaunchParams';
+import type { FrustratometerSettings } from '../lib/frustratometerApi';
 
 export type StructurePredictionMode = 'predict' | 'complex';
-export type StructurePredictorFamily = 'boltz' | 'fold_cp' | 'protenix' | 'esmfold2';
-export type LegacyStructurePredictorFamily = 'rf3';
-export type LegacyStructurePredictorSelection = LegacyStructurePredictorFamily | 'both' | 'all';
+export type StructurePredictorFamily = 'boltz' | 'fold_cp' | 'protenix' | 'opendde' | 'esmfold2';
+export type LegacyStructurePredictorSelection = 'both' | 'all';
 export type StructurePredictorSelection = StructurePredictorFamily | 'boltz_api' | 'boltz_protenix';
 export type StructurePredictorRequest = StructurePredictorSelection | LegacyStructurePredictorSelection;
 export type BoltzQualityPresetId = 'quick' | 'balanced' | 'max' | 'custom';
@@ -23,7 +20,7 @@ export interface StructurePredictorOption {
     id: StructurePredictorSelection;
     name: string;
     desc: string;
-    color: 'blue' | 'green' | 'violet' | 'purple' | 'amber';
+    color: 'blue' | 'green' | 'violet' | 'purple' | 'amber' | 'indigo';
     disabled?: boolean;
     disabledReason?: string;
 }
@@ -53,10 +50,19 @@ export interface TargetPreviewSelection {
 export interface TargetPreviewSourceInput {
     previewUrl?: string | null;
     stagedPath?: string | null;
+    detectedFormat?: 'pdb' | 'cif' | 'mmcif' | string | null;
+    contentType?: string | null;
     targetSource?: {
         name?: string | null;
         url?: string | null;
         path?: string | null;
+        format?: string | null;
+        contentType?: string | null;
+        document?: {
+            format?: string | null;
+            logical_path?: string | null;
+            download_url?: string | null;
+        } | null;
     } | null;
 }
 
@@ -79,7 +85,7 @@ export interface BoltzCpGpuLaunchInput {
 }
 
 export interface StructureSubmitTarget {
-    modelId: 'boltz2' | 'boltz_api' | 'protenix' | 'esmfold2' | 'boltz_cp_experimental';
+    modelId: 'boltz2' | 'boltz_api' | 'protenix' | 'opendde' | 'esmfold2' | 'boltz_cp_experimental';
     mode: 'predict' | 'complex' | 'design';
 }
 
@@ -254,7 +260,7 @@ export const resolveStructureLaunchConfig = (initialValues?: StructureInitialVal
             submitMode: 'design',
             allowPredictorSelection: true,
             showParallelJobs: false,
-            showSequenceBatch: false,
+            showSequenceBatch: true,
             showMsaControls: true,
             forcedPredictor: 'fold_cp',
         };
@@ -311,9 +317,11 @@ export const resolveStructureSubmitTarget = ({
                 ? 'boltz_cp_experimental'
                 : resolvedSelection.canonicalSelection === 'protenix'
                     ? 'protenix'
-                    : resolvedSelection.canonicalSelection === 'esmfold2'
-                        ? 'esmfold2'
-                        : 'boltz2',
+                    : resolvedSelection.canonicalSelection === 'opendde'
+                        ? 'opendde'
+                        : resolvedSelection.canonicalSelection === 'esmfold2'
+                            ? 'esmfold2'
+                            : 'boltz2',
         mode: resolvedSelection.canonicalSelection === 'fold_cp'
             ? 'design'
             : resolvedSelection.canonicalSelection === 'esmfold2' ? 'predict' : predictionMode,
@@ -347,24 +355,23 @@ export const buildBoltzCpSubmitParams = ({
     return params;
 };
 
-export type StructureFrustraMpnnSubmitParams =
+export type StructureFrustratometerSubmitParams =
     | {
-        run_frustrampnn: true;
-        frustrampnn_requiredness: 'required';
-        frustrampnn_settings: FrustraMpnnRequestedSettings;
+        run_frustratometer: true;
+        frustratometer_settings: FrustratometerSettings;
     }
     | {
-        run_frustrampnn: false;
-        frustrampnn_requiredness: 'required';
+        run_frustratometer: false;
     };
 
-export const buildStructureFrustraMpnnSubmitParams = (
+export const buildStructureFrustratometerSubmitParams = (
     enabled: boolean | undefined,
-    settings: FrustraMpnnRequestedSettings,
-): StructureFrustraMpnnSubmitParams => ({
-    ...buildFrustraMpnnLaunchParams(enabled !== false, settings),
-    frustrampnn_requiredness: 'required',
-});
+    settings: FrustratometerSettings,
+): StructureFrustratometerSubmitParams => (
+    enabled !== false
+        ? { run_frustratometer: true, frustratometer_settings: buildFrustratometerLaunchParams(true, settings).frustratometer_settings! }
+        : { run_frustratometer: false }
+);
 
 export const buildStructureMsaSubmitParams = ({
     provider,
@@ -391,26 +398,29 @@ export const BOLTZ_QUALITY_PRESETS = [
 
 const PREDICT_MODE_OPTIONS: StructurePredictorOption[] = [
     { id: 'boltz', name: 'Boltz-2', desc: 'Fast, SOTA accuracy', color: 'blue' },
-    { id: 'fold_cp', name: 'NVIDIA Fold-CP', desc: 'OEM context-parallel Boltz', color: 'amber' },
+    { id: 'fold_cp', name: 'NVIDIA Fold-CP', desc: 'Multi-GPU Boltz (2D / 1D)', color: 'amber' },
     { id: 'boltz_api', name: 'Boltz API', desc: 'Remote Boltz-2.1 queue', color: 'blue' },
     { id: 'protenix', name: 'Protenix', desc: 'AF3-level, multi-modal', color: 'violet' },
+    { id: 'opendde', name: 'OpenDDE v2', desc: '1B all-atom co-folding & constraints', color: 'indigo' },
     { id: 'esmfold2', name: 'ESMFold2', desc: 'Fast local all-atom folding', color: 'blue' },
+    { id: 'boltz_protenix', name: 'Boltz + Protenix', desc: 'Run Boltz-2 and Protenix together', color: 'amber' },
 ];
 
 const COMPLEX_MODE_OPTIONS: StructurePredictorOption[] = [
-    { id: 'boltz', name: 'Boltz-2', desc: 'Complex prediction with target conditioning', color: 'blue' },
-    { id: 'fold_cp', name: 'NVIDIA Fold-CP', desc: 'OEM context-parallel complex prediction', color: 'amber' },
-    { id: 'boltz_api', name: 'Boltz API', desc: 'Remote Boltz-2.1 complex prediction', color: 'blue' },
-    { id: 'protenix', name: 'Protenix', desc: 'Template-guided complex prediction', color: 'violet' },
-    { id: 'esmfold2', name: 'ESMFold2', desc: 'All-atom co-folding with optional MSA', color: 'blue' },
-    { id: 'boltz_protenix', name: 'Boltz + Protenix', desc: 'Truthful complex ensemble', color: 'amber' },
+    { id: 'boltz', name: 'Boltz-2', desc: 'Complexes with target conditioning', color: 'blue' },
+    { id: 'fold_cp', name: 'NVIDIA Fold-CP', desc: 'Multi-GPU complex (2D / 1D)', color: 'amber' },
+    { id: 'boltz_api', name: 'Boltz API', desc: 'Remote Boltz-2.1 queue', color: 'blue' },
+    { id: 'protenix', name: 'Protenix', desc: 'AF3-level multi-modal complex', color: 'violet' },
+    { id: 'opendde', name: 'OpenDDE v2', desc: '1B co-folding, distance & TFG constraints', color: 'indigo' },
+    { id: 'esmfold2', name: 'ESMFold2', desc: 'All-atom co-folding, optional MSA', color: 'blue' },
+    { id: 'boltz_protenix', name: 'Boltz + Protenix', desc: 'Run Boltz-2 and Protenix together', color: 'amber' },
 ];
 
 export const isLegacyStructurePredictorSelection = (
     value: string | null | undefined,
 ): value is LegacyStructurePredictorSelection => {
     const normalized = String(value || '').trim().toLowerCase();
-    return normalized === 'rf3' || normalized === 'both' || normalized === 'all';
+    return normalized === 'both' || normalized === 'all';
 };
 
 const toPredictorSelection = (value: string | null | undefined): string => {
@@ -418,7 +428,7 @@ const toPredictorSelection = (value: string | null | undefined): string => {
     if (isLegacyStructurePredictorSelection(normalized)) {
         return normalized;
     }
-    if (normalized === 'boltz_api' || normalized === 'fold_cp' || normalized === 'protenix' || normalized === 'esmfold2' || normalized === 'boltz_protenix') {
+    if (normalized === 'boltz_api' || normalized === 'fold_cp' || normalized === 'protenix' || normalized === 'opendde' || normalized === 'esmfold2' || normalized === 'boltz_protenix') {
         return normalized;
     }
     return normalized === 'boltz2' || !normalized ? 'boltz' : normalized;
@@ -434,13 +444,17 @@ export const resolveStructurePredictorSelection = (
 ): ResolvedStructurePredictorSelection => {
     const requestedSelection = toPredictorSelection(selection);
 
-    if (!['boltz', 'boltz_api', 'fold_cp', 'protenix', 'esmfold2', 'boltz_protenix', 'rf3', 'both', 'all'].includes(requestedSelection)) {
+    if (!['boltz', 'boltz_api', 'fold_cp', 'protenix', 'opendde', 'esmfold2', 'boltz_protenix', 'both', 'all'].includes(requestedSelection)) {
         return { requestedSelection, canonicalSelection: 'boltz', families: [], valid: false,
             error: `Unknown saved predictor ${requestedSelection}. Select a supported predictor explicitly.` };
     }
-    if (mode !== 'complex' && requestedSelection === 'boltz_protenix') {
-        return { requestedSelection, canonicalSelection: 'boltz_protenix', families: [], valid: false,
-            error: 'Boltz + Protenix requires complex mode. The saved ensemble was not replaced.' };
+    if (requestedSelection === 'boltz_protenix') {
+        return {
+            requestedSelection,
+            canonicalSelection: 'boltz_protenix',
+            families: ['boltz', 'protenix'],
+            valid: true,
+        };
     }
 
     // Match the existing complex API interpretation, retaining the literal saved token.
@@ -454,9 +468,7 @@ export const resolveStructurePredictorSelection = (
             canonicalSelection: 'boltz',
             families: [],
             valid: false,
-            error: requestedSelection === 'rf3'
-                ? 'RF3 is not accepted by the standalone or complex sequence-prediction API. Embedded PDB-input uses and historical results remain separate contexts.'
-                : `Saved ${requestedSelection} has no established non-complex replay interpretation. Its original token is retained; select a current predictor explicitly.`,
+            error: `Saved ${requestedSelection} has no established non-complex replay interpretation. Its original token is retained; select a current predictor explicitly.`,
         };
     }
 
@@ -486,19 +498,19 @@ export const resolveStructurePredictorSelection = (
                 valid: true,
             };
         }
-        if (requestedSelection === 'boltz_protenix') {
-            return {
-                requestedSelection,
-                canonicalSelection: 'boltz_protenix',
-                families: ['boltz', 'protenix'],
-                valid: true,
-            };
-        }
         if (requestedSelection === 'protenix') {
             return {
                 requestedSelection,
                 canonicalSelection: 'protenix',
                 families: ['protenix'],
+                valid: true,
+            };
+        }
+        if (requestedSelection === 'opendde') {
+            return {
+                requestedSelection,
+                canonicalSelection: 'opendde',
+                families: ['opendde'],
                 valid: true,
             };
         }
@@ -532,6 +544,15 @@ export const resolveStructurePredictorSelection = (
             requestedSelection,
             canonicalSelection: 'protenix',
             families: ['protenix'],
+            valid: true,
+        };
+    }
+
+    if (requestedSelection === 'opendde') {
+        return {
+            requestedSelection,
+            canonicalSelection: 'opendde',
+            families: ['opendde'],
             valid: true,
         };
     }
@@ -602,20 +623,83 @@ export const resolveBoltzSamplingStepsFromSlider = ({
     return BOLTZ_QUALITY_PRESETS[clampedSliderValue]?.samplingSteps ?? BOLTZ_QUALITY_PRESETS[BOLTZ_QUALITY_PRESETS.length - 1].samplingSteps;
 };
 
-export const inferTargetStructureFormat = (value: string | null | undefined): 'pdb' | 'cif' => {
+const detectTargetStructureFormatSignal = (value: string | null | undefined): 'pdb' | 'cif' | null => {
     const normalized = String(value || '').trim().toLowerCase();
-    if (normalized.endsWith('.cif') || normalized.endsWith('.mmcif')) {
+    if (!normalized) return null;
+
+    if (normalized === 'cif' || normalized === 'mmcif') return 'cif';
+    if (normalized === 'pdb') return 'pdb';
+
+    if (
+        normalized.startsWith('chemical/x-mmcif')
+        || normalized.startsWith('chemical/x-cif')
+        || normalized.includes('mmcif')
+    ) {
         return 'cif';
     }
-    return 'pdb';
+    if (normalized.startsWith('chemical/x-pdb')) {
+        return 'pdb';
+    }
+
+    const queryMatch = normalized.match(/(?:^|[?&])format=([^&#]+)/);
+    if (queryMatch) {
+        const queryFormat = queryMatch[1].trim().toLowerCase();
+        if (queryFormat === 'cif' || queryFormat === 'mmcif') return 'cif';
+        if (queryFormat === 'pdb') return 'pdb';
+    }
+
+    const pathOnly = normalized.split(/[?#]/, 1)[0];
+    if (pathOnly.endsWith('.cif') || pathOnly.endsWith('.mmcif')) {
+        return 'cif';
+    }
+    if (pathOnly.endsWith('.pdb') || pathOnly.endsWith('.ent')) {
+        return 'pdb';
+    }
+
+    return null;
 };
 
-export const resolveTargetPreviewSource = ({ previewUrl, stagedPath, targetSource }: TargetPreviewSourceInput): { structureUrl: string | null; format: 'pdb' | 'cif' } => {
-    const structureUrl = previewUrl || targetSource?.url || stagedPath || targetSource?.path || null;
-    const formatHint = stagedPath || targetSource?.name || targetSource?.url || targetSource?.path || previewUrl || null;
+export const inferTargetStructureFormat = (value: string | null | undefined): 'pdb' | 'cif' => (
+    detectTargetStructureFormatSignal(value) ?? 'pdb'
+);
+
+export const resolveTargetPreviewSource = ({
+    previewUrl,
+    stagedPath,
+    detectedFormat,
+    contentType,
+    targetSource,
+}: TargetPreviewSourceInput): { structureUrl: string | null; format: 'pdb' | 'cif' } => {
+    const structureUrl =
+        previewUrl
+        || targetSource?.url
+        || targetSource?.document?.download_url
+        || stagedPath
+        || targetSource?.path
+        || null;
+    const formatCandidates = [
+        detectedFormat,
+        targetSource?.document?.format,
+        targetSource?.format,
+        contentType,
+        targetSource?.contentType,
+        targetSource?.document?.logical_path,
+        stagedPath,
+        targetSource?.name,
+        targetSource?.url,
+        targetSource?.document?.download_url,
+        targetSource?.path,
+        previewUrl,
+    ];
+    for (const candidate of formatCandidates) {
+        const detected = detectTargetStructureFormatSignal(candidate);
+        if (detected) {
+            return { structureUrl, format: detected };
+        }
+    }
     return {
         structureUrl,
-        format: inferTargetStructureFormat(formatHint),
+        format: 'pdb',
     };
 };
 

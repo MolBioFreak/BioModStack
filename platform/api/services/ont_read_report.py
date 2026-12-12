@@ -1,51 +1,51 @@
 """Read-level report for any ONT job that published a reads BAM.
 
-Basecall-only and DNA-analysis runs have no FASTQ-QC verification package,
-but their BAM still carries what an operator needs first: yield, read-length
-distribution, basecall quality, mapping, and per-read modification calls.
-This is display evidence computed from the job's own published artifact.
+Delegates BAM scanning and MM/ML modification accounting to the single shared
+implementation in scripts/build_ont_read_report.py so CLI and API outputs stay
+bit-for-bit aligned.
 """
 
 from __future__ import annotations
 
-import array
-import hashlib
 import json
 import logging
-import math
 import os
 import re
 import stat
+import sys
 import tempfile
-from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Sequence
 
 import paths
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts import build_ont_read_report as _core
+
 logger = logging.getLogger(__name__)
 
-REPORT_SCHEMA = "bms.ngs.read-report.v1"
-REPORT_VERSION = 2
-QSCORE_METHOD = "base_weighted_error_probability"
-POLY_A_BIN_NT = 10
-REFERENCE_LIST_LIMIT = 50
-HISTOGRAM_BINS = 60
-MOD_PROBABILITY_THRESHOLD = 0.5
+REPORT_SCHEMA = _core.REPORT_SCHEMA
+REPORT_VERSION = _core.REPORT_VERSION
+QSCORE_METHOD = _core.QSCORE_METHOD
+POLY_A_BIN_NT = _core.POLY_A_BIN_NT
+REFERENCE_LIST_LIMIT = _core.REFERENCE_LIST_LIMIT
+HISTOGRAM_BINS = _core.HISTOGRAM_BINS
+MOD_PROBABILITY_THRESHOLD = _core.MOD_PROBABILITY_THRESHOLD
+MOD_CODE_NAMES = _core.MOD_CODE_NAMES
+RNA_MOD_CODE_NAMES = _core.RNA_MOD_CODE_NAMES
 MAX_PRECOMPUTED_REPORT_BYTES = 16 * 1024 * 1024
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-
-# SAM MM base-modification codes (SAMtags §1.7) plus ChEBI ids Dorado emits.
-MOD_CODE_NAMES = {
-    "m": "5mC", "h": "5hmC", "f": "5fC", "c": "5caC", "a": "6mA", "o": "8oxoG",
-    "21839": "4mC", "17596": "inosine", "17802": "pseU", "19227": "2OmeU",
-    "19228": "2OmeC", "19229": "2OmeG", "69426": "2OmeA",
-}
-
-# RNA names for the codes that DNA calls 6mA and 5mC.
-RNA_MOD_CODE_NAMES = {**MOD_CODE_NAMES, "a": "m6A", "m": "m5C"}
 _BAM_KINDS = ("alignment_bam", "basecall_bam", "calls_bam")
 _SOURCE_ARTIFACT_KEYS = ("artifact_id", "kind", "filename", "sha256", "size_bytes", "url")
+_INTERNAL_DIMER_KINDS = frozenset({
+    "dimer_alignment_bam",
+    "dimer_single_ref_alignment_bam",
+})
+_INTERNAL_DIMER_PREFIXES = ("multimer_qc/", "qc/dimer/")
+_INTERNAL_DIMER_EXACT_NAMES = frozenset({"dimer_reads.bam"})
 
 
 class OntReadReportError(RuntimeError):
@@ -53,202 +53,7 @@ class OntReadReportError(RuntimeError):
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _n50(length_counts: Counter[int]) -> int:
-    total = sum(length * count for length, count in length_counts.items())
-    running = 0
-    for length in sorted(length_counts, reverse=True):
-        running += length * length_counts[length]
-        if running * 2 >= total:
-            return length
-    return 0
-
-
-def _histogram(length_counts: Counter[int]) -> dict[str, Any]:
-    if not length_counts:
-        return {"bin_width_bp": 1, "bins": []}
-    high = max(length_counts)
-    width = max(1, math.ceil((high + 1) / HISTOGRAM_BINS))
-    counts: Counter[int] = Counter()
-    bases: Counter[int] = Counter()
-    for length, count in length_counts.items():
-        bucket = length // width
-        counts[bucket] += count
-        bases[bucket] += length * count
-    return {
-        "bin_width_bp": width,
-        "bins": [
-            {"start_bp": index * width, "end_bp_exclusive": (index + 1) * width,
-             "read_count": counts.get(index, 0), "base_count": bases.get(index, 0)}
-            for index in range(max(counts) + 1)
-        ],
-    }
-
-
-def _qscore_from_error_probability(p_err: float) -> float:
-    if p_err <= 0.0:
-        return 120.0
-    return -10.0 * math.log10(p_err)
-
-
-def _median_qscore(qualities: Sequence[float]) -> float | None:
-    if not qualities:
-        return None
-    ordered = sorted(qualities)
-    middle = len(ordered) // 2
-    if len(ordered) % 2:
-        return round(ordered[middle], 3)
-    return round((ordered[middle - 1] + ordered[middle]) / 2.0, 3)
-
-
-_COMPLEMENT = str.maketrans("ACGTN", "TGCAN")
-_DCM = {"CCAGG", "CCTGG"}
-
-
-def _motif_context(code_name: str, canonical: str, strand: int, sequence: str, index: int) -> str | None:
-    """Methylase motif at a called base, from the read's own forward sequence.
-
-    Dam methylates the A of GATC (forward A at index 1, or opposite-strand T
-    at index 2 paired with the other strand's target A). Dcm methylates the
-    second C of CCWGG (forward C at index 1, or opposite-strand G at index 3
-    paired with the other strand's target C). 5hmC is not Dcm.
-    """
-    if code_name == "6mA":
-        if canonical == "A" and strand == 0 and index >= 1 and sequence[index - 1:index + 3] == "GATC":
-            return "GATC"
-        if canonical == "T" and strand == 1 and index >= 2 and sequence[index - 2:index + 2] == "GATC":
-            return "GATC"
-    if code_name == "5mC":
-        if canonical == "C" and strand == 0 and index >= 1 and sequence[index - 1:index + 4] in _DCM:
-            return "CCWGG"
-        if canonical == "G" and strand == 1 and index >= 3 and sequence[index - 3:index + 2] in _DCM:
-            return "CCWGG"
-    return None
-
-
-def _implicit_modes_from_mm(tag: str) -> set[tuple[str, int, str]]:
-    """(canonical, strand, code) tuples whose MM mode is implicit ('.' or omitted).
-
-    In implicit mode a canonical base absent from the MM list was called
-    unmodified (SAMtags 1.7); only explicit '?' leaves unlisted bases uncalled.
-    """
-    implicit: set[tuple[str, int, str]] = set()
-    for entry in tag.split(";"):
-        head = entry.split(",", 1)[0]
-        if len(head) < 3:
-            continue
-        canonical = "T" if head[0].upper() == "U" else head[0].upper()
-        strand_char = head[1]
-        if strand_char not in ("+", "-"):
-            continue
-        strand = 1 if strand_char == "-" else 0
-        codes = head[2:]
-        mode = codes[-1] if codes and codes[-1] in ".?" else "."
-        codes = codes[:-1] if codes and codes[-1] in ".?" else codes
-        if mode != "." or not codes:
-            continue
-        for code in ([codes] if codes.isdigit() else list(codes)):
-            implicit.add((canonical, strand, code))
-    return implicit
-
-
-def _implicit_modes(read: Any) -> set[tuple[str, int, str]]:
-    if not read.has_tag("MM") and not read.has_tag("Mm"):
-        return set()
-    tag = str(read.get_tag("MM") if read.has_tag("MM") else read.get_tag("Mm"))
-    return _implicit_modes_from_mm(tag)
-
-
-def _modification_tallies(read: Any, totals: dict[str, dict[str, int]],
-                          motifs: dict[str, dict[str, int]] | None = None, *, rna: bool = False) -> None:
-    """Count called sites and sites with P(mod) >= 0.5, overall and at Dam/Dcm motifs."""
-    try:
-        mods = read.modified_bases_forward or read.modified_bases
-    except (ValueError, KeyError):
-        return
-    if not mods:
-        return
-    sequence = (read.get_forward_sequence() or "").upper()
-    implicit = _implicit_modes(read)
-    for (canonical, _strand, code), calls in mods.items():
-        strand = int(_strand)
-        sign = "-" if strand == 1 else "+"
-        name = (RNA_MOD_CODE_NAMES if rna else MOD_CODE_NAMES).get(str(code), str(code))
-        key = f"{canonical}{sign}{name}"
-        probability = {position: (quality + 0.5) / 256 for position, quality in calls}
-        if (canonical, strand, str(code)) in implicit and sequence:
-            if canonical == "N":
-                sites = list(range(len(sequence)))
-            else:
-                sites = [index for index, base in enumerate(sequence) if base == canonical]
-        else:
-            sites = sorted(probability)
-        entry = totals[key]
-        entry["called_sites"] += len(sites)
-        entry["modified_sites"] += sum(1 for index in sites if probability.get(index, 0.0) >= MOD_PROBABILITY_THRESHOLD)
-        entry["reads"] += 1
-        # Dam and Dcm are bacterial DNA methylases; an RNA run has no such motif.
-        if motifs is None or not sequence or rna:
-            continue
-        for index in sites:
-            motif = _motif_context(name, canonical, strand, sequence, index)
-            if motif is None:
-                continue
-            bucket = motifs[f"{key}@{motif}"]
-            bucket["called_sites"] += 1
-            bucket["modified_sites"] += int(probability.get(index, 0.0) >= MOD_PROBABILITY_THRESHOLD)
-
-
-def _poly_a_summary(estimated_counts: Counter[int], tagged_reads: int, reads: int) -> dict[str, Any] | None:
-    """Dorado's pt tag: a tail length per read, -1 where it made no estimate."""
-    if tagged_reads == 0:
-        return None
-    estimated_reads = sum(estimated_counts.values())
-    median: float | int | None = None
-    mean_tail: float | None = None
-    longest_tail: int | None = None
-    if estimated_reads:
-        sorted_items = sorted(estimated_counts.items())
-        longest_tail = sorted_items[-1][0]
-        total_tail = sum(value * count for value, count in sorted_items)
-        mean_tail = round(total_tail / estimated_reads, 2)
-
-        def _nth(target: int) -> int:
-            seen = 0
-            for value, count in sorted_items:
-                seen += count
-                if seen > target:
-                    return value
-            return sorted_items[-1][0]
-
-        middle = estimated_reads // 2
-        median = _nth(middle) if estimated_reads % 2 else (_nth(middle - 1) + _nth(middle)) / 2
-    bins: Counter[int] = Counter()
-    for value, count in estimated_counts.items():
-        bins[value // POLY_A_BIN_NT] += count
-    return {
-        "source": "Dorado pt tag, one value per read",
-        "reads": reads,
-        "estimated_reads": estimated_reads,
-        # Kept apart: no estimate (-1) is not a tail of length zero, and neither is a read with no tag.
-        "no_estimate_reads": tagged_reads - estimated_reads,
-        "zero_length_reads": estimated_counts.get(0, 0),
-        "reads_without_tag": reads - tagged_reads,
-        "median_tail_nt": median,
-        "mean_tail_nt": mean_tail,
-        "longest_tail_nt": longest_tail,
-        "histogram": {
-            "bin_width_nt": POLY_A_BIN_NT,
-            "bins": [{"start_nt": index * POLY_A_BIN_NT, "end_nt_exclusive": (index + 1) * POLY_A_BIN_NT, "read_count": count}
-                     for index, count in sorted(bins.items())],
-        },
-    }
+    return _core._sha256_file(path)
 
 
 def poly_a_tsv_text(bam_path: Path) -> str:
@@ -275,164 +80,29 @@ def poly_a_tsv_text(bam_path: Path) -> str:
 
 def build_read_report(bam_path: Path, *, artifact: dict[str, Any], molecule_type: str | None = None) -> dict[str, Any]:
     try:
-        import pysam
+        import pysam  # noqa: F401
     except ImportError as exc:  # pragma: no cover - pinned dependency
         raise OntReadReportError("pysam is unavailable") from exc
-    length_counts: Counter[int] = Counter()
-    qualities = array.array("d")
-    weighted_error_sum = 0.0
-    weighted_base_count = 0
-    unweighted_error_sum = 0.0
-    q_read_count = 0
-    reads_q10 = 0
-    reads_q20 = 0
-    read_count = 0
-    total_bases = 0
-    longest_read_bp = 0
-    mapped = unmapped = secondary = supplementary = 0
-    contigs: Counter[str] = Counter()
-    modifications: dict[str, dict[str, int]] = defaultdict(lambda: {"called_sites": 0, "modified_sites": 0, "reads": 0})
-    motif_calls: dict[str, dict[str, int]] = defaultdict(lambda: {"called_sites": 0, "modified_sites": 0})
-    move_tagged = 0
-    poly_a_estimated: Counter[int] = Counter()
-    poly_a_tagged = 0
-    try:
-        with pysam.AlignmentFile(str(bam_path), "rb", check_sq=False) as handle:
-            header = handle.header.to_dict()
-            # The job's molecule type wins; without it the basecall model name decides.
-            rna = (molecule_type or "").lower() == "rna" if molecule_type else any(
-                "basecall_model=rna" in str(item.get("DS") or "") for item in header.get("RG", []))
-            for read in handle.fetch(until_eof=True):
-                if read.is_secondary:
-                    secondary += 1
-                    continue
-                if read.is_supplementary:
-                    supplementary += 1
-                    continue
-                length = read.query_length or (len(read.query_sequence) if read.query_sequence else 0)
-                length_counts[length] += 1
-                read_count += 1
-                total_bases += length
-                if length > longest_read_bp:
-                    longest_read_bp = length
-                read_q: float | None = None
-                if read.has_tag("qs"):
-                    candidate_q = float(read.get_tag("qs"))
-                    if not math.isnan(candidate_q):
-                        read_q = candidate_q
-                elif read.query_qualities is not None and len(read.query_qualities):
-                    # Mean Phred via error probabilities, the convention Dorado uses for qs.
-                    errors = sum(10.0 ** (-q / 10.0) for q in read.query_qualities) / len(read.query_qualities)
-                    read_q = _qscore_from_error_probability(max(errors, 1e-12))
-                if read_q is not None:
-                    qualities.append(read_q)
-                    read_err = 10.0 ** (-read_q / 10.0)
-                    unweighted_error_sum += read_err
-                    q_read_count += 1
-                    if length > 0:
-                        weighted_error_sum += length * read_err
-                        weighted_base_count += length
-                    if read_q >= 10:
-                        reads_q10 += 1
-                    if read_q >= 20:
-                        reads_q20 += 1
-                if read.is_unmapped:
-                    unmapped += 1
-                else:
-                    mapped += 1
-                    contigs[read.reference_name] += 1
-                if read.has_tag("mv"):
-                    move_tagged += 1
-                if read.has_tag("pt"):
-                    poly_a_tagged += 1
-                    pt_value = int(read.get_tag("pt"))
-                    if pt_value >= 0:
-                        poly_a_estimated[pt_value] += 1
-                _modification_tallies(read, modifications, motif_calls, rna=rna)
-    except (OSError, ValueError) as exc:
-        raise OntReadReportError(f"reads BAM could not be read: {exc}") from exc
-    programs = [
-        {"id": item.get("ID"), "program": item.get("PN"), "version": item.get("VN"),
-         "command": (item.get("CL") or "")[:400]}
-        for item in header.get("PG", [])
-    ]
-    read_groups = [
-        {"id": item.get("ID"), "basecall_model": item.get("DS", "")[:400]}
-        for item in header.get("RG", [])
-    ]
-    references = [{"name": item.get("SN"), "length": item.get("LN")} for item in header.get("SQ", [])]
-    if q_read_count > 0:
-        unweighted_mean_qscore = round(_qscore_from_error_probability(unweighted_error_sum / q_read_count), 3)
-        if weighted_base_count > 0:
-            mean_qscore = round(_qscore_from_error_probability(weighted_error_sum / weighted_base_count), 3)
-        else:
-            mean_qscore = unweighted_mean_qscore
-    else:
-        mean_qscore = None
-        unweighted_mean_qscore = None
     source_sha = artifact.get("sha256")
     normalized_sha = str(source_sha).strip().lower() if isinstance(source_sha, str) and source_sha.strip() else None
+    valid_sha = normalized_sha if (normalized_sha and _SHA256_RE.fullmatch(normalized_sha)) else None
+    try:
+        report = _core.build_report_from_bam(
+            bam_path,
+            bam_sha256=valid_sha,
+            artifact_kind=str(artifact.get("kind") or "alignment_bam"),
+            molecule_type=molecule_type,
+            backend="pysam",
+            compute_sha256_if_missing=False,
+        )
+    except (OSError, ValueError) as exc:
+        raise OntReadReportError(f"reads BAM could not be read: {exc}") from exc
     source_artifact = {key: artifact.get(key) for key in _SOURCE_ARTIFACT_KEYS}
     if normalized_sha is not None:
         source_artifact["sha256"] = normalized_sha
-    return {
-        "schema": REPORT_SCHEMA,
-        "report_version": REPORT_VERSION,
-        "source_bam_sha256": normalized_sha,
-        "source_artifact": source_artifact,
-        "truncated_at_reads": None,
-        "reads": read_count,
-        "total_bases": total_bases,
-        "mean_read_length_bp": round(total_bases / read_count, 2) if read_count else 0,
-        "n50_read_length_bp": _n50(length_counts),
-        "longest_read_bp": longest_read_bp,
-        "mean_qscore": mean_qscore,
-        "unweighted_mean_qscore": unweighted_mean_qscore,
-        "qscore_method": QSCORE_METHOD,
-        "median_qscore": _median_qscore(qualities),
-        "reads_q10_or_better": reads_q10,
-        "reads_q20_or_better": reads_q20,
-        "read_length_histogram": _histogram(length_counts),
-        "alignment": {
-            "aligned": bool(references),
-            "mapped_reads": mapped,
-            "unmapped_reads": unmapped,
-            "secondary_records": secondary,
-            "supplementary_records": supplementary,
-            "references": references[:REFERENCE_LIST_LIMIT],
-            "reference_count": len(references),
-            "reads_per_reference": dict(contigs.most_common(REFERENCE_LIST_LIMIT)),
-            "references_with_reads": len(contigs),
-            "reference_list_limit": REFERENCE_LIST_LIMIT,
-        },
-        "move_tagged_reads": move_tagged,
-        "poly_a": _poly_a_summary(poly_a_estimated, poly_a_tagged, read_count),
-        "molecule_type": "rna" if rna else "dna",
-        "modifications": {
-            "probability_threshold": MOD_PROBABILITY_THRESHOLD,
-            # How these tallies are made, so they are not read as modkit's per-site estimates.
-            "method": {
-                "source": "read MM/ML tags",
-                "population": "primary reads",
-                "denominator": "called bases of the modified base type",
-                "filter": "none",
-            },
-            "by_code": [
-                {"code": key, **value,
-                 "modified_fraction": round(value["modified_sites"] / value["called_sites"], 6) if value["called_sites"] else 0.0}
-                for key, value in sorted(modifications.items())
-            ],
-            # Dam (6mA@GATC) and Dcm (5mC@CCWGG) status is read at its motif:
-            # whole-read fractions dilute a fully methylated GATC set to ~1%.
-            "by_motif": [
-                {"code": key.split("@")[0], "motif": key.split("@")[1], **value,
-                 "modified_fraction": round(value["modified_sites"] / value["called_sites"], 6) if value["called_sites"] else 0.0}
-                for key, value in sorted(motif_calls.items())
-            ],
-        },
-        "programs": programs,
-        "read_groups": read_groups,
-    }
+    report["source_bam_sha256"] = normalized_sha
+    report["source_artifact"] = source_artifact
+    return report
 
 
 def _read_json_nofollow(path: Path) -> dict[str, Any] | None:
@@ -595,12 +265,28 @@ def load_or_build_read_report(
     return report
 
 
+def _is_internal_dimer_bam(item: dict[str, Any]) -> bool:
+    kind = str(item.get("kind") or "").strip().lower()
+    if kind in _INTERNAL_DIMER_KINDS:
+        return True
+    rel = str(item.get("relative_path") or "").strip().replace("\\", "/").lstrip("/")
+    rel_lower = rel.lower()
+    for prefix in _INTERNAL_DIMER_PREFIXES:
+        if rel_lower.startswith(prefix) or f"/{prefix}" in rel_lower:
+            return True
+    filename = str(item.get("filename") or (Path(rel).name if rel else "")).strip().lower()
+    if filename.startswith("dimer_candidates.") or filename in _INTERNAL_DIMER_EXACT_NAMES:
+        return True
+    return False
+
+
 def select_reads_bam(artifacts: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Prefer the aligned BAM, then raw calls; skip BAM indexes and dimer subsets."""
+    """Prefer the aligned BAM, then raw calls; skip BAM indexes and internal dimer subsets."""
     present = [
         item for item in artifacts
-        if item.get("state") == "present" and str(item.get("filename") or item.get("relative_path") or "").endswith(".bam")
-        and "dimer" not in str(item.get("relative_path") or item.get("filename") or "")
+        if item.get("state") == "present"
+        and str(item.get("filename") or item.get("relative_path") or "").endswith(".bam")
+        and not _is_internal_dimer_bam(item)
     ]
     # Native publication labels every .bam "alignment_bam"; the aligned reads live under align/.
     for item in present:

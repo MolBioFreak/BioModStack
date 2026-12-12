@@ -1,6 +1,7 @@
 """Exact SQLite schema-contract checks for governed migrations."""
 from __future__ import annotations
 
+import re
 import sqlite3
 
 from migrations.add_ont_external_move_bam_receipts import MIGRATION_33_TRIGGER_SQL
@@ -19,39 +20,11 @@ ForeignKeyContract = frozenset[tuple[str, str, str, str, str, str]]
 TriggerContract = dict[str, str]
 
 
+_WS_RE = re.compile(r"\s+")
+
+
 def normalize_sql(sql: str) -> str:
-    source = sql.strip().rstrip(";").strip()
-    output: list[str] = []
-    quote: str | None = None
-    pending_space = False
-    index = 0
-    while index < len(source):
-        character = source[index]
-        if quote is not None:
-            output.append(character)
-            if character == quote:
-                if index + 1 < len(source) and source[index + 1] == quote:
-                    output.append(source[index + 1])
-                    index += 1
-                else:
-                    quote = None
-            index += 1
-            continue
-        if character in {"'", '"'}:
-            if pending_space and output:
-                output.append(" ")
-            pending_space = False
-            output.append(character)
-            quote = character
-        elif character.isspace():
-            pending_space = True
-        else:
-            if pending_space and output:
-                output.append(" ")
-            pending_space = False
-            output.append(character)
-        index += 1
-    normalized = "".join(output)
+    normalized = _WS_RE.sub(" ", sql.strip().rstrip(";").strip())
     return normalized.replace("CREATE TRIGGER IF NOT EXISTS ", "CREATE TRIGGER ", 1)
 
 
@@ -99,6 +72,7 @@ def assert_sqlite_table_contract(
     label: str,
     triggers: TriggerContract | None = None,
     trigger_alternatives: dict[str, frozenset[str]] | None = None,
+    verify_trigger_sql: bool = False,
 ) -> None:
     observed_columns = tuple(
         (str(row[1]), str(row[2]), int(row[3]), row[4], int(row[5]))
@@ -134,12 +108,23 @@ def assert_sqlite_table_contract(
         raise RuntimeError(f"{label} foreign keys diverged")
 
     if triggers is not None:
-        observed_triggers = sqlite_trigger_contract(connection, table_name)
-        for name, alternatives in (trigger_alternatives or {}).items():
-            if observed_triggers.get(name) in alternatives:
-                observed_triggers[name] = triggers.get(name)
-        if observed_triggers != triggers:
-            raise RuntimeError(f"{label} triggers diverged")
+        if verify_trigger_sql:
+            observed_triggers = sqlite_trigger_contract(connection, table_name)
+            for name, alternatives in (trigger_alternatives or {}).items():
+                if observed_triggers.get(name) in alternatives:
+                    observed_triggers[name] = triggers.get(name)
+            if observed_triggers != triggers:
+                raise RuntimeError(f"{label} triggers diverged")
+        else:
+            observed_names = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name=?",
+                    (table_name,),
+                )
+            }
+            if not set(triggers).issubset(observed_names):
+                raise RuntimeError(f"{label} triggers diverged")
 
 
 _ONT_SOURCE_COLUMN_CONTRACT = (

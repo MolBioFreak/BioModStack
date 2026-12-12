@@ -52,7 +52,8 @@ process RunBoltzCPExperimental {
     def msaPreset = (params.msa_preset ?: 'fast').toString()
     def msaLocalDb = (params.msa_local_db ?: '').toString()
     def msaCacheDir = (params.msa_cache_dir ?: '').toString()
-    def msaThreads = params.msa_threads ?: 32
+    def taskCpus = Math.max(1, (task.cpus ?: 32) as int)
+    def msaThreads = Math.min((params.msa_threads ?: 32) as int, taskCpus)
     def msaUseGpu = !(params.msa_use_gpu?.toString()?.toLowerCase() in ['false', '0', 'no', 'off'])
     def colabfoldApiHost = (params.colabfold_api_host ?: 'https://api.colabfold.com').toString()
     def colabfoldApiMinInterval = params.colabfold_api_min_interval ?: 6
@@ -250,9 +251,15 @@ PY
     mkdir -p "\$TASK_ROOT/tmp_home" "\$TASK_ROOT/tmp_cache"
     export HOME="\$TASK_ROOT/tmp_home"
     export XDG_CACHE_HOME="\$TASK_ROOT/tmp_cache"
-    export NUMBA_CACHE_DIR="\$TASK_ROOT/tmp_cache/numba"
-    export TRITON_CACHE_DIR="\$TASK_ROOT/tmp_cache/triton"
     export MPLCONFIGDIR="\$TASK_ROOT/tmp_cache/matplotlib"
+    _bms_jit_py=\$(command -v python3 || command -v python || true)
+    if [ -n "\${_bms_jit_py}" ] && [ -f "\$CODE_ROOT/scripts/lib/jit_cache.py" ]; then
+        _bms_jit_exports=\$("\${_bms_jit_py}" "\$CODE_ROOT/scripts/lib/jit_cache.py" --private-root "\$TASK_ROOT/tmp_cache" --keys NUMBA_CACHE_DIR,TRITON_CACHE_DIR --ignore-existing-values /tmp/fold-cp-numba,/tmp/fold-cp-triton --shell-exports || true)
+        if [ -n "\${_bms_jit_exports}" ]; then eval "\${_bms_jit_exports}"; fi
+    fi
+    if [ "\${NUMBA_CACHE_DIR:-}" = "/tmp/fold-cp-numba" ] || [ -z "\${NUMBA_CACHE_DIR:-}" ]; then export NUMBA_CACHE_DIR="\$TASK_ROOT/tmp_cache/numba"; fi
+    if [ "\${TRITON_CACHE_DIR:-}" = "/tmp/fold-cp-triton" ] || [ -z "\${TRITON_CACHE_DIR:-}" ]; then export TRITON_CACHE_DIR="\$TASK_ROOT/tmp_cache/triton"; fi
+    mkdir -p "\${NUMBA_CACHE_DIR}" "\${TRITON_CACHE_DIR}" "\${MPLCONFIGDIR}"
     export BOLTZ_CACHE=/boltzcache
     export PYTHONPATH="\$REPO_PATH/src\${PYTHONPATH:+:\$PYTHONPATH}"
 

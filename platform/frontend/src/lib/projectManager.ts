@@ -82,6 +82,7 @@ export interface ProjectHubCapabilities {
 
 export interface ProjectHubDetachTarget {
     method: string;
+    kind?: string | null;
     target_id: string;
     domain_experiment_id: string;
     expected_state_revision_id: string;
@@ -103,6 +104,20 @@ export interface ProjectHubItem {
     detach: ProjectHubDetachTarget | null;
     unavailable?: boolean;
     unavailable_reason?: string | null;
+    model_id?: string | null;
+    mode?: string | null;
+    batch_id?: string | null;
+    batch_name?: string | null;
+    design_count?: number;
+    max_ipsae?: number | null;
+    max_iptm?: number | null;
+    max_plddt?: number | null;
+    receipt_id?: string;
+    tool_id?: string;
+    verified?: boolean;
+    verification_authority?: string;
+    source_job_ids?: string[];
+    analytics_href?: string;
 }
 
 export interface ProjectHubExperimentSummary {
@@ -121,6 +136,28 @@ export interface ProjectHubLinkedLocalProject {
     counts?: ProjectSummaryCounts;
 }
 
+export interface ProjectHubWorkflowSetupItem {
+    id: string;
+    label: string;
+    state: string;
+    validation_state?: string | null;
+    capability_id?: string | null;
+    workflow_label?: string | null;
+    experiment_id?: string | null;
+    experiment_name?: string | null;
+    batch_id?: string | null;
+    batch_name?: string | null;
+    model_id?: string | null;
+    mode?: string | null;
+    settings_summary?: Array<{ key: string; label: string; value: string; span?: number }>;
+    job_id?: string | null;
+    job_status?: string | null;
+    job_open_href?: string | null;
+    created_at?: string | null;
+    updated_at?: string | null;
+    submitted_at?: string | null;
+}
+
 export interface ProjectHubResponse {
     next_cursor?: string | null;
     capabilities: ProjectHubCapabilities;
@@ -132,12 +169,13 @@ export interface ProjectHubResponse {
         project_scope: 'global' | 'ngs_molbio_local';
         created_at: string | null;
         updated_at: string | null;
-        workflow_setups?: { id: string; label: string; state: string }[];
+        workflow_setups?: ProjectHubWorkflowSetupItem[];
         experiments: ProjectHubExperimentSummary[];
         linked_local_projects: ProjectHubLinkedLocalProject[];
     };
     counts: {
         in_silico: number;
+        analytics_runs?: number;
         molecular_sequences: number;
         molecular_operations: number;
         ngs_ont: number;
@@ -145,6 +183,7 @@ export interface ProjectHubResponse {
     };
     sections: {
         in_silico: ProjectHubItem[];
+        analytics_runs?: ProjectHubItem[];
         molecular_sequences: ProjectHubItem[];
         molecular_operations: ProjectHubItem[];
         ngs_ont_and_alignments: ProjectHubItem[];
@@ -400,41 +439,6 @@ export interface ProjectResearchRecord {
     created_at: string;
 }
 
-export interface FrustraMpnnExperimentScopeItem {
-    result_receipt_id: string;
-    parent_job_id: string | null;
-    invocation_id: string | null;
-    candidate_id: string;
-    operator_label: string;
-    source_identity: {
-        design_id: string | null;
-        artifact_id: string;
-        artifact_sha256: string;
-        candidate_id: string;
-    };
-    state: 'completed' | 'failed' | 'missing' | 'skipped';
-    diagnostic: string | null;
-    statistics_analysis: {
-        state: 'not_started' | 'queued' | 'running' | 'completed' | 'failed';
-        diagnostic: string | null;
-    };
-    manifest_sha256: string | null;
-    content_digest: string;
-    reopen_uri: string | null;
-}
-
-export interface FrustraMpnnExperimentScope {
-    schema: 'bms.project-frustrampnn-result-scope.v1';
-    project_id: string;
-    global_experiment_id: string;
-    domain_experiment_id: string;
-    global_experiment_revision_id: string;
-    domain_revision_id: string;
-    items: FrustraMpnnExperimentScopeItem[];
-    count: number;
-    bounded: true;
-}
-
 export interface ProteinProjectSetupCapability {
     capability_id: string;
     label: string;
@@ -642,9 +646,21 @@ export async function getProjectHub(
     })).data;
 }
 
-export async function listProjectResearchRecords(projectId: string, cursor?: string, signal?: AbortSignal) {
+export async function listProjectResearchRecords(
+    projectId: string,
+    cursor?: string,
+    signal?: AbortSignal,
+    options?: { bodySchema?: string; excludeSchemas?: string[] },
+) {
     return (await api.get<{ items: ProjectResearchRecord[]; next_cursor: string | null }>(`/api/projects/${segment(projectId)}/records`, {
-        params: { include_descendants: true, limit: 50, cursor }, signal,
+        params: {
+            include_descendants: true,
+            limit: 50,
+            cursor,
+            body_schema: options?.bodySchema,
+            exclude_schemas: options?.excludeSchemas,
+        },
+        signal,
     })).data;
 }
 
@@ -658,12 +674,28 @@ export async function getProjectSequences(
     })).data;
 }
 
+async function listHierarchyHeads(path: string, signal?: AbortSignal): Promise<HierarchyMutationResult[]> {
+    const items: HierarchyMutationResult[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+        const page = await api.get<{ items: HierarchyMutationResult[]; next_cursor?: string | null }>(path, {
+            params: { limit: 100, cursor }, signal,
+        });
+        items.push(...page.data.items);
+        cursor = page.data.next_cursor ?? undefined;
+        if (cursor && seen.has(cursor)) throw new Error('Project hierarchy returned a repeated page cursor.');
+        if (cursor) seen.add(cursor);
+    } while (cursor);
+    return items;
+}
+
 export async function listGlobalExperiments(projectId: string, signal?: AbortSignal): Promise<HierarchyMutationResult[]> {
-    return (await api.get<{ items: HierarchyMutationResult[] }>(`/api/projects/${segment(projectId)}/experiments`, { signal })).data.items;
+    return listHierarchyHeads(`/api/projects/${segment(projectId)}/experiments`, signal);
 }
 
 export async function listDomainExperiments(projectId: string, experimentId: string, signal?: AbortSignal): Promise<HierarchyMutationResult[]> {
-    return (await api.get<{ items: HierarchyMutationResult[] }>(`/api/projects/${segment(projectId)}/experiments/${segment(experimentId)}/domains`, { signal })).data.items;
+    return listHierarchyHeads(`/api/projects/${segment(projectId)}/experiments/${segment(experimentId)}/domains`, signal);
 }
 
 export async function getGlobalExperiment(projectId: string, experimentId: string, signal?: AbortSignal): Promise<HierarchyMutationResult> {
@@ -672,31 +704,6 @@ export async function getGlobalExperiment(projectId: string, experimentId: strin
 
 export async function getDomainExperiment(projectId: string, experimentId: string, domainId: string, signal?: AbortSignal): Promise<HierarchyMutationResult> {
     return (await api.get<HierarchyMutationResult>(`/api/projects/${segment(projectId)}/experiments/${segment(experimentId)}/domains/${segment(domainId)}`, { signal })).data;
-}
-
-export async function fetchDomainFrustraMpnnResults(
-    projectId: string,
-    experimentId: string,
-    domainId: string,
-    globalExperimentRevisionId: string,
-    domainRevisionId: string,
-    signal?: AbortSignal,
-): Promise<FrustraMpnnExperimentScope> {
-    const data = (await api.get<FrustraMpnnExperimentScope>(
-        `/api/projects/${segment(projectId)}/experiments/${segment(experimentId)}/domains/${segment(domainId)}/frustrampnn-results`,
-        { params: { global_experiment_revision_id: globalExperimentRevisionId, domain_revision_id: domainRevisionId }, signal },
-    )).data;
-    if (
-        data.schema !== 'bms.project-frustrampnn-result-scope.v1'
-        || data.project_id !== projectId
-        || data.global_experiment_id !== experimentId
-        || data.domain_experiment_id !== domainId
-        || data.global_experiment_revision_id !== globalExperimentRevisionId
-        || data.domain_revision_id !== domainRevisionId
-    ) {
-        throw new Error('FrustraMPNN experiment scope does not match the requested Project hierarchy.');
-    }
-    return data;
 }
 
 export async function listDomainAdapters(signal?: AbortSignal): Promise<DomainAdapterRegistry> {
@@ -747,11 +754,35 @@ export async function attachExistingEntity(
 
 /** Same hierarchy and safe-return contract for both Project result entrypoints. */
 // Navigation only: this conveys no launch context, receipt or scientific authority.
+export interface ProjectExperimentContext {
+    projectId: string;
+    globalExperimentId: string;
+    domainExperimentId: string;
+    globalExperimentRevisionId: string;
+    domainRevisionId: string;
+}
+
+export function parseProjectExperimentContext(search: string): ProjectExperimentContext | null {
+    const params = new URLSearchParams(search);
+    const projectId = params.get('workspace_id')?.trim() ?? '';
+    const globalExperimentId = params.get('global_experiment_id')?.trim() ?? '';
+    const domainExperimentId = params.get('domain_experiment_id')?.trim() ?? '';
+    const globalExperimentRevisionId = params.get('global_experiment_revision_id')?.trim() ?? '';
+    const domainRevisionId = params.get('domain_revision_id')?.trim() ?? '';
+    return projectId && globalExperimentId && domainExperimentId && globalExperimentRevisionId && domainRevisionId
+        ? { projectId, globalExperimentId, domainExperimentId, globalExperimentRevisionId, domainRevisionId }
+        : null;
+}
+
 export function safeProjectNavigationReturn(raw: string | null): string | null {
     if (!raw || !raw.startsWith('/projects/') || /[\\\r\n]/.test(raw)) return null;
     try {
         const uri = new URL(raw, 'https://bms.local');
-        if (uri.origin !== 'https://bms.local' || !/^\/projects\/[^/\\\s]+$/.test(decodeURIComponent(uri.pathname))) return null;
+        const decodedPath = decodeURIComponent(uri.pathname);
+        if (
+            uri.origin !== 'https://bms.local'
+            || (!/^\/projects\/[^/\\\s]+$/.test(decodedPath) && !/^\/projects\/[^/\\\s]+\/analytics$/.test(decodedPath))
+        ) return null;
         return `${uri.pathname}${uri.search}${uri.hash}`;
     } catch { return null; }
 }
@@ -768,6 +799,8 @@ export function verifiedProjectReturnUri(context: Pick<LaunchContext, 'project_i
         if (path === `/projects/${context.project_id}`) {
             if (Array.from(query.keys()).some(key => !['focus', 'selected', 'view', 'candidate_source', 'candidate_search', 'candidate_family', 'state_revision_id', 'map_cursor'].includes(key))
                 || query.get('focus') !== context.global_experiment_id || !query.get('selected')) return null;
+        } else if (path === `/projects/${context.project_id}/analytics`) {
+            if (Array.from(query.keys()).some(key => !['jobs', 'tab', 'analysis_run_id', 'run_id'].includes(key))) return null;
         } else if (path === `/projects/${context.project_id}/experiments/${context.global_experiment_id}/domains/${context.domain_experiment_id}`) {
             if (Array.from(query.keys()).some(key => !['workspace', 'section'].includes(key))
                 || query.get('workspace') !== 'protein'
@@ -840,6 +873,27 @@ export async function listDomainDatasets(projectId: string, globalExperimentId: 
 
 export async function listDomainDatasetRevisions(projectId: string, globalExperimentId: string, domainExperimentId: string, datasetId: string, signal?: AbortSignal, cursor?: string | null): Promise<{ schema: string; items: DomainDatasetRevisionSummary[]; next_cursor: string | null; has_more: boolean }> {
     return (await api.get<{ schema: string; items: DomainDatasetRevisionSummary[]; next_cursor: string | null; has_more: boolean }>(`${domainOperatorPath(projectId, globalExperimentId, domainExperimentId)}/datasets/${segment(datasetId)}/revisions`, { params: { limit: 100, cursor: cursor ?? undefined }, signal })).data;
+}
+
+export interface ProjectDetachRequest {
+    target_id: string;
+    kind?: string | null;
+    receipt_id?: string | null;
+    domain_experiment_id?: string | null;
+    experiment_id?: string | null;
+}
+
+export interface ProjectDetachResponse {
+    schema: 'bms.project.detach-result.v1';
+    detached: boolean;
+    project_id: string;
+    target_id: string;
+    kind: string | null;
+    removed: Record<string, number>;
+}
+
+export async function detachProjectItem(projectId: string, request: ProjectDetachRequest): Promise<ProjectDetachResponse> {
+    return (await api.post<ProjectDetachResponse>(`/api/projects/${segment(projectId)}/detach`, request)).data;
 }
 
 export async function launchDomainRunGroup(projectId: string, globalExperimentId: string, domainExperimentId: string, preparationLaunches: PreparationLaunchRequest[]): Promise<DomainRunGroup> {

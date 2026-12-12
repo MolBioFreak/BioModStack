@@ -1,12 +1,15 @@
 """Canonical Project, Global Experiment, and Domain Experiment routes."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
+import hashlib
 import json
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any, Literal
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -51,6 +54,7 @@ from experiment_services import (
     create_domain_experiment,
     create_global_experiment,
     create_project,
+    load_experiment_json,
     new_id,
     public_workflow_payload,
     restore_aggregate,
@@ -453,7 +457,7 @@ async def _payload(session: AsyncSession, head: ExperimentAggregateHead) -> dict
     if not head.current_revision_id:
         return {}
     revision = await session.get(ExperimentRevision, head.current_revision_id)
-    return json.loads(revision.canonical_payload) if revision is not None else {}
+    return load_experiment_json(revision.canonical_payload) if revision is not None else {}
 
 
 def _require_current_contract(payload: dict[str, Any], *, aggregate_kind: str) -> None:
@@ -602,7 +606,7 @@ async def _list_json(
             exposed_kind=exposed_kind,
             storage_kind=storage_kind,
             parent_id=parent_id,
-            payload=json.loads(canonical_payload) if canonical_payload is not None else {},
+            payload=load_experiment_json(canonical_payload) if canonical_payload is not None else {},
         )
         for head, canonical_payload in page
     ]
@@ -639,7 +643,9 @@ async def _records(
     cursor: str | None,
     limit: int,
     body_schema: str | None = None,
-    *, include_descendants: bool = False,
+    *,
+    include_descendants: bool = False,
+    exclude_schemas: list[str] | None = None,
 ) -> dict[str, Any]:
     scope = ExperimentResearchRecord.workspace_id if include_descendants else ExperimentResearchRecord.subject_resource_id
     filters = [scope == subject_resource_id]
@@ -647,6 +653,11 @@ async def _records(
         filters.append(ExperimentResearchRecord.record_kind == kind)
     if body_schema is not None:
         filters.append(ExperimentResearchRecord.body.contains(f'"schema":"{body_schema}"'))
+    if exclude_schemas:
+        for schema_name in exclude_schemas:
+            cleaned = str(schema_name or "").strip()
+            if cleaned:
+                filters.append(~ExperimentResearchRecord.body.contains(f'"schema":"{cleaned}"'))
     if cursor is not None:
         anchor = await session.get(ExperimentResearchRecord, cursor)
         if anchor is None or getattr(anchor, scope.key) != subject_resource_id:
@@ -683,7 +694,7 @@ async def _records(
 
 
 def _revision_json(revision: ExperimentRevision) -> dict[str, Any]:
-    payload = json.loads(revision.canonical_payload)
+    payload = load_experiment_json(revision.canonical_payload)
     return {
         "id": revision.resource_id,
         "subject_id": revision.subject_id,
@@ -698,7 +709,7 @@ def _revision_json(revision: ExperimentRevision) -> dict[str, Any]:
         ),
         "payload_sha256": revision.payload_sha256,
         "dependency_graph_sha256": revision.dependency_graph_sha256,
-        "provenance": json.loads(revision.provenance_json),
+        "provenance": load_experiment_json(revision.provenance_json),
         "created_at": revision.created_at,
     }
 
@@ -820,17 +831,19 @@ async def search_projects(
     native_session: AsyncSession = Depends(get_molbio_ngs_session),
     molbio_session: AsyncSession = Depends(get_molbio_session),
 ) -> dict[str, Any]:
+    from db_dialect import json_text
+
     filters = [ExperimentAggregateHead.aggregate_kind == "workspace"]
     if project_scope == "global":
         filters.append(
             or_(
-                func.json_extract(ExperimentRevision.canonical_payload, "$.project_scope").is_(None),
-                func.json_extract(ExperimentRevision.canonical_payload, "$.project_scope") == "global",
+                json_text(ExperimentRevision.canonical_payload, "project_scope").is_(None),
+                json_text(ExperimentRevision.canonical_payload, "project_scope") == "global",
             )
         )
     elif project_scope == "ngs_molbio_local":
         filters.append(
-            func.json_extract(ExperimentRevision.canonical_payload, "$.project_scope") == "ngs_molbio_local"
+            json_text(ExperimentRevision.canonical_payload, "project_scope") == "ngs_molbio_local"
         )
     if archive == "active":
         filters.append(ExperimentAggregateHead.lifecycle_state != "archived")
@@ -856,9 +869,9 @@ async def search_projects(
         filters.append(
             or_(
                 ExperimentAggregateHead.display_name.ilike(pattern),
-                func.json_extract(ExperimentRevision.canonical_payload, "$.research_objective").ilike(pattern),
-                func.json_extract(ExperimentRevision.canonical_payload, "$.owner").ilike(pattern),
-                func.json_extract(ExperimentRevision.canonical_payload, "$.tags").ilike(pattern),
+                json_text(ExperimentRevision.canonical_payload, "research_objective").ilike(pattern),
+                json_text(ExperimentRevision.canonical_payload, "owner").ilike(pattern),
+                json_text(ExperimentRevision.canonical_payload, "tags").ilike(pattern),
             )
         )
     try:
@@ -928,7 +941,7 @@ async def search_projects(
     capabilities = resolve_hub_capabilities(request)
     summary_counts = await get_projects_summary_counts(session, native_session if capabilities["has_ngs_ont"] else None, molbio_session, project_ids)
     for head, payload_text in page:
-        item = await _head_json(session, head, exposed_kind="project", storage_kind="workspace", payload=json.loads(payload_text))
+        item = await _head_json(session, head, exposed_kind="project", storage_kind="workspace", payload=load_experiment_json(payload_text))
         item["has_ngs_molbio_links"] = head.aggregate_id in linked_project_ids
         item["active_experiment_count"] = int(active_counts.get(head.aggregate_id, 0))
         item["unresolved_failure_count"] = int(blocked_counts.get(head.aggregate_id, 0)) + int(failed_run_counts.get(head.aggregate_id, 0))
@@ -1742,13 +1755,24 @@ async def list_project_records(
     project_id: str,
     include_descendants: bool = False,
     kind: Literal["note", "observation", "decision", "conclusion"] | None = Query(default=None),
+    body_schema: str | None = Query(default=None),
+    exclude_schemas: list[str] | None = Query(default=None),
     cursor: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
     session: AsyncSession = Depends(get_experiment_session),
 ) -> dict[str, Any]:
     try:
         await _project(session, project_id)
-        return await _records(session, project_id, kind, cursor, limit, include_descendants=include_descendants)
+        return await _records(
+            session,
+            project_id,
+            kind,
+            cursor,
+            limit,
+            body_schema=body_schema,
+            include_descendants=include_descendants,
+            exclude_schemas=exclude_schemas,
+        )
     except ExperimentServiceError as exc:
         raise _error(exc) from exc
 
@@ -1837,13 +1861,150 @@ async def append_domain_experiment_record(
         raise _error(exc) from exc
 
 
+PROJECT_ANALYTICS_CONFIG_SCHEMA = "bms.project.analytics-config.v1"
+STATS_TOOLKIT_RUN_VERIFIER = "bms.stats-toolkit.run.adapter.v1"
+ANALYSIS_RUN_VERIFIER = "bms.analysis-run.adapter.v1"
+
+
+class ProjectAnalyticsFactorRow(StrictRequestModel):
+    job_id: str = Field(min_length=1, max_length=255)
+    row_factor: str = Field(min_length=1, max_length=128)
+    col_factor: str = Field(min_length=1, max_length=128)
+    expected_positive: bool | None = None
+    subgroup: str | None = Field(default=None, max_length=128)
+    label: str | None = Field(default=None, max_length=255)
+
+
+class ProjectAnalyticsSubdomain(StrictRequestModel):
+    name: str = Field(min_length=1, max_length=64)
+    ranges: list[tuple[int, int]] = Field(min_length=1, max_length=32)
+
+
+class ProjectAnalyticsPocketPair(StrictRequestModel):
+    label: str = Field(min_length=1, max_length=128)
+    pos_a: int
+    pos_b: int
+
+
+class ProjectAnalyticsConfigPayload(StrictRequestModel):
+    schema_name: Literal["bms.project.analytics-config.v1"] = Field(
+        default=PROJECT_ANALYTICS_CONFIG_SCHEMA,
+        alias="schema",
+    )
+    title: str = Field(default="Project Analytics Configuration", min_length=1, max_length=255)
+    reference_label: str | None = Field(default=None, max_length=128)
+    reference_offset: int = 1
+    rigid_core_plddt_cutoff: float = Field(default=80.0, ge=0.0, le=100.0)
+    exclude_ranges: list[tuple[int, int]] = Field(default_factory=list)
+    factor_rows: list[ProjectAnalyticsFactorRow] = Field(default_factory=list)
+    subdomains: list[ProjectAnalyticsSubdomain] = Field(default_factory=list)
+    pocket_pairs: list[ProjectAnalyticsPocketPair] = Field(default_factory=list)
+    residue_crosswalk: dict[str, dict[str, int]] = Field(default_factory=dict)
+    linked_msa_receipt_id: str | None = Field(default=None, max_length=255)
+
+
+@_projects_router.get("/{project_id}/analytics/config")
+async def get_project_analytics_config(
+    project_id: str,
+    session: AsyncSession = Depends(get_experiment_session),
+) -> dict[str, Any]:
+    try:
+        await _project(session, project_id)
+        page = await _records(
+            session,
+            project_id,
+            "decision",
+            None,
+            10,
+            body_schema=PROJECT_ANALYTICS_CONFIG_SCHEMA,
+        )
+        items = page.get("items") or []
+        if not items:
+            return {
+                "project_id": project_id,
+                "record_id": None,
+                "supersedes_record_id": None,
+                "created_at": None,
+                "author": None,
+                "config": ProjectAnalyticsConfigPayload().model_dump(mode="json", by_alias=True),
+            }
+        latest = items[0]
+        parsed = ProjectAnalyticsConfigPayload.model_validate_json(latest["body"])
+        return {
+            "project_id": project_id,
+            "record_id": latest["id"],
+            "supersedes_record_id": latest["supersedes_record_id"],
+            "created_at": latest["created_at"],
+            "author": latest["author"],
+            "config": parsed.model_dump(mode="json", by_alias=True),
+        }
+    except ExperimentServiceError as exc:
+        raise _error(exc) from exc
+
+
+@_projects_router.put("/{project_id}/analytics/config")
+async def save_project_analytics_config(
+    project_id: str,
+    payload: ProjectAnalyticsConfigPayload,
+    request: Request,
+    session: AsyncSession = Depends(get_experiment_session),
+) -> dict[str, Any]:
+    try:
+        actor = await _require_mutation_owner(request, session, resource_id=project_id)
+        await _project(session, project_id)
+        for sub in payload.subdomains:
+            for start, end in sub.ranges:
+                if start > end:
+                    raise HTTPException(422, detail=f"Subdomain {sub.name!r} has inverted interval [{start}, {end}]")
+        for start, end in payload.exclude_ranges:
+            if start > end:
+                raise HTTPException(422, detail=f"Excluded range has inverted interval [{start}, {end}]")
+        prev_page = await _records(
+            session,
+            project_id,
+            "decision",
+            None,
+            1,
+            body_schema=PROJECT_ANALYTICS_CONFIG_SCHEMA,
+        )
+        prev_id = prev_page["items"][0]["id"] if prev_page.get("items") else None
+        body = canonical_json(payload.model_dump(mode="json", by_alias=True))
+        record = await _append_record_route(
+            session,
+            project_id=project_id,
+            subject_resource_id=project_id,
+            payload=ResearchRecordRequest(
+                record_kind="decision",
+                body=body,
+                author=actor,
+                supersedes_record_id=prev_id,
+            ),
+        )
+        return {
+            "project_id": project_id,
+            "record_id": record["id"],
+            "supersedes_record_id": record["supersedes_record_id"],
+            "created_at": record["created_at"],
+            "author": record["author"],
+            "config": payload.model_dump(mode="json", by_alias=True),
+        }
+    except ExperimentServiceError as exc:
+        await session.rollback()
+        raise _error(exc) from exc
+
+
 class StatsHandoffRequest(StrictRequestModel):
     stats_run_id: str = Field(min_length=1, max_length=255)
-    toolkit_version: str = Field(min_length=1, max_length=128)
-    source_resource_ids: list[str] = Field(min_length=1)
-    source_content_digests: list[str] = Field(min_length=1)
-    result_content_digest: str = Field(min_length=64, max_length=64)
-    result_generation_or_revision: str = Field(min_length=1, max_length=255)
+    entity_kind: Literal["stats_toolkit_run", "analysis_run"] = "stats_toolkit_run"
+    toolkit_version: str = Field(default="1.3.0", min_length=1, max_length=128)
+    title: str | None = Field(default=None, max_length=255)
+    tool_id: str | None = Field(default=None, max_length=128)
+    source_resource_ids: list[str] = Field(default_factory=list)
+    source_content_digests: list[str] = Field(default_factory=list)
+    source_job_ids: list[str] = Field(default_factory=list)
+    analysis_run_ids: list[str] = Field(default_factory=list)
+    result_content_digest: str | None = Field(default=None, min_length=64, max_length=64)
+    result_generation_or_revision: str = Field(default="1", min_length=1, max_length=255)
     acknowledgement: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -1853,33 +2014,169 @@ async def register_stats_toolkit_handoff(
     payload: StatsHandoffRequest,
     request: Request,
     session: AsyncSession = Depends(get_experiment_session),
+    core_session: AsyncSession = Depends(get_core_session),
 ) -> dict[str, Any]:
     try:
         await _require_mutation_owner(request, session, resource_id=project_id)
+        await _project(session, project_id)
         if len(payload.source_resource_ids) != len(payload.source_content_digests):
             raise ExperimentOperationError("Stats Toolkit source IDs and digests must have equal length")
+        if not payload.source_resource_ids and not payload.source_job_ids and not payload.analysis_run_ids:
+            raise ExperimentOperationError(
+                "Stats Toolkit handoff requires at least one source_resource_id, source_job_id, or analysis_run_id"
+            )
         for resource_id, digest in zip(payload.source_resource_ids, payload.source_content_digests):
             resource = await session.get(ExperimentResource, resource_id)
-            if resource is None or resource.workspace_id not in {project_id, None} and resource.id != project_id:
+            if resource is None or (resource.id != project_id and resource.workspace_id != project_id):
                 raise ExperimentOperationError("Stats Toolkit source is not owned by this workspace")
             if len(digest) != 64 or digest != digest.lower() or any(char not in "0123456789abcdef" for char in digest):
                 raise ExperimentOperationError("Stats Toolkit source digest must be lowercase SHA-256")
+
+        from database import AnalysisRun, Job
+        from services.stats_toolkit_client import (
+            StatsToolkitError,
+            StatsToolkitUnavailableError,
+            get_stats_toolkit_client,
+        )
+
+        validated_job_ids: list[str] = []
+        if payload.source_job_ids:
+            unique_jids = list(dict.fromkeys(str(j).strip() for j in payload.source_job_ids if str(j).strip()))
+            if unique_jids:
+                existing_jids = set(
+                    (await core_session.execute(select(Job.id).where(Job.id.in_(unique_jids)))).scalars().all()
+                )
+                missing_jids = [jid for jid in unique_jids if jid not in existing_jids]
+                if missing_jids:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Referenced source jobs not found: {', '.join(missing_jids[:5])}",
+                    )
+                validated_job_ids = unique_jids
+
+        verified_at = datetime.now(timezone.utc).isoformat()
+        resolved_tool_id = payload.tool_id
+        resolved_toolkit_version = payload.toolkit_version
+        resolved_revision = payload.result_generation_or_revision
+        resolved_digest = payload.result_content_digest
+        store_id = "stats-toolkit"
+        verification_authority = STATS_TOOLKIT_RUN_VERIFIER
+        reopen_uri = f"/stats?run_id={quote(payload.stats_run_id, safe='')}"
+        verified_envelope_meta: dict[str, Any] = {}
+
+        if payload.entity_kind == "analysis_run":
+            analysis_run = await core_session.get(AnalysisRun, payload.stats_run_id)
+            if analysis_run is None:
+                raise HTTPException(status_code=404, detail=f"AnalysisRun not found: {payload.stats_run_id}")
+            if str(analysis_run.status) != "completed":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"AnalysisRun {payload.stats_run_id} is not completed (status={analysis_run.status})",
+                )
+            store_id = "core"
+            verification_authority = ANALYSIS_RUN_VERIFIER
+            resolved_tool_id = resolved_tool_id or str(analysis_run.analysis_type)
+            resolved_revision = str(analysis_run.code_version or payload.result_generation_or_revision)
+            reopen_uri = f"/projects/{quote(project_id, safe='')}/analytics?analysis_run_id={quote(payload.stats_run_id, safe='')}"
+            digest_basis = {
+                "analysis_run_id": str(analysis_run.id),
+                "analysis_type": str(analysis_run.analysis_type),
+                "cache_key": str(analysis_run.cache_key),
+                "code_version": str(analysis_run.code_version),
+                "input_signature": str(analysis_run.input_signature),
+            }
+            resolved_digest = resolved_digest or hashlib.sha256(canonical_json(digest_basis).encode("utf-8")).hexdigest()
+            verified_envelope_meta = {
+                "analysis_type": str(analysis_run.analysis_type),
+                "cache_key": str(analysis_run.cache_key),
+            }
+        else:
+            client = get_stats_toolkit_client()
+            try:
+                envelope = await asyncio.to_thread(client.get_run, payload.stats_run_id)
+            except StatsToolkitUnavailableError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except StatsToolkitError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            run_status = str(envelope.get("status") or "").strip().lower()
+            if run_status != "completed":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Stats Toolkit run {payload.stats_run_id} is not completed (status={run_status or 'unknown'})",
+                )
+            tool_obj = envelope.get("tool") if isinstance(envelope.get("tool"), dict) else {}
+            resolved_tool_id = str(envelope.get("tool_id") or tool_obj.get("id") or resolved_tool_id or "stats_toolkit")
+            resolved_toolkit_version = str(
+                envelope.get("tool_version") or tool_obj.get("version") or payload.toolkit_version
+            )
+            resolved_revision = str(envelope.get("method_version") or payload.result_generation_or_revision)
+            digest_basis = {
+                "run_id": str(envelope.get("run_id") or payload.stats_run_id),
+                "workspace_id": str(envelope.get("workspace_id") or ""),
+                "tool_id": resolved_tool_id,
+                "tool_version": resolved_toolkit_version,
+                "result": envelope.get("result"),
+            }
+            resolved_digest = resolved_digest or hashlib.sha256(canonical_json(digest_basis).encode("utf-8")).hexdigest()
+            verified_envelope_meta = {
+                "workspace_id": str(envelope.get("workspace_id") or ""),
+                "tool_id": resolved_tool_id,
+                "tool_version": resolved_toolkit_version,
+            }
+
+        if len(resolved_digest) != 64 or resolved_digest != resolved_digest.lower() or any(
+            char not in "0123456789abcdef" for char in resolved_digest
+        ):
+            raise ExperimentOperationError("Stats Toolkit result digest must be lowercase SHA-256")
+
+        contract_payload = {
+            "schema": "bms.experiment.stats-handoff.v1",
+            "store_id": store_id,
+            "entity_kind": payload.entity_kind,
+            "entity_id": payload.stats_run_id,
+            "entity_revision_id": resolved_revision,
+            "content_digest": resolved_digest,
+            "tool_id": resolved_tool_id,
+            "toolkit_version": resolved_toolkit_version,
+            "source_resource_ids": payload.source_resource_ids,
+            "source_content_digests": payload.source_content_digests,
+            "source_job_ids": validated_job_ids,
+            "analysis_run_ids": list(dict.fromkeys(str(a).strip() for a in payload.analysis_run_ids if str(a).strip())),
+        }
+        contract_digest = hashlib.sha256(canonical_json(contract_payload).encode("utf-8")).hexdigest()
+
+        verified_ack = {
+            "schema": "bms.global.external-entity-receipt.v1",
+            "verifier_id": verification_authority,
+            "store_id": store_id,
+            "entity_kind": payload.entity_kind,
+            "entity_id": payload.stats_run_id,
+            "entity_revision_id": resolved_revision,
+            "content_digest": resolved_digest,
+            "contract_digest": contract_digest,
+            "availability": "available",
+            "source_build_revision": resolved_toolkit_version,
+            "verified_at": verified_at,
+            "reopen_uri": reopen_uri,
+            "metadata": {
+                **contract_payload,
+                "title": payload.title or resolved_tool_id or payload.stats_run_id,
+                "verified_source": verified_envelope_meta,
+                "caller_acknowledgement": dict(payload.acknowledgement),
+            },
+        }
+
         receipt = await register_external_entity_receipt(
             session,
             workspace_id=project_id,
-            store_id="stats-toolkit",
-            entity_kind="stats_toolkit_run",
+            store_id=store_id,
+            entity_kind=payload.entity_kind,
             entity_id=payload.stats_run_id,
-            generation_or_revision=payload.result_generation_or_revision,
-            content_digest=payload.result_content_digest,
+            generation_or_revision=resolved_revision,
+            content_digest=resolved_digest,
             availability="available",
-            acknowledgement={
-                "schema": "bms.experiment.stats-handoff.v1",
-                "toolkit_version": payload.toolkit_version,
-                "source_resource_ids": payload.source_resource_ids,
-                "source_content_digests": payload.source_content_digests,
-                **payload.acknowledgement,
-            },
+            verification_authority=verification_authority,
+            acknowledgement=verified_ack,
         )
         await session.commit()
         return {
@@ -1887,10 +2184,202 @@ async def register_stats_toolkit_handoff(
             "receipt_id": receipt.id,
             "project_id": project_id,
             "workspace_id": project_id,
+            "entity_kind": payload.entity_kind,
             "stats_run_id": payload.stats_run_id,
+            "tool_id": resolved_tool_id,
+            "title": payload.title or resolved_tool_id or payload.stats_run_id,
             "result_content_digest": receipt.content_digest,
+            "contract_digest": contract_digest,
+            "verification_authority": receipt.verification_authority,
+            "availability": receipt.availability,
+            "reopen_uri": reopen_uri,
             "source_resource_ids": payload.source_resource_ids,
-            "toolkit_version": payload.toolkit_version,
+            "source_job_ids": validated_job_ids,
+            "toolkit_version": resolved_toolkit_version,
+        }
+    except ExperimentServiceError as exc:
+        await session.rollback()
+        raise _error(exc) from exc
+
+
+class ProjectDetachRequest(StrictRequestModel):
+    target_id: str = Field(min_length=1, max_length=255)
+    kind: str | None = Field(default=None, max_length=64)
+    receipt_id: str | None = Field(default=None, max_length=128)
+    domain_experiment_id: str | None = Field(default=None, max_length=128)
+    experiment_id: str | None = Field(default=None, max_length=128)
+
+
+@_projects_router.post("/{project_id}/detach")
+async def detach_project_item(
+    project_id: str,
+    payload: ProjectDetachRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_experiment_session),
+    core_session: AsyncSession = Depends(get_core_session),
+    native_session: AsyncSession = Depends(get_molbio_ngs_session),
+) -> dict[str, Any]:
+    """Detach a non-molecular item (NGS job, ONT run, sample, reference, or alignment) from a Project.
+
+    Canonical jobs, instrument runs, and files in their source stores remain untouched.
+    """
+    from sqlalchemy import delete as sa_delete, or_ as sa_or
+    from database import ProjectJobCard
+    from experiment_models import (
+        ExperimentExternalEntityReceipt,
+        ExperimentLaunchContext,
+        ExperimentLineageEdge,
+        ExperimentRunAttempt,
+    )
+    from molbio_ngs_models import MolBioNGSReferenceResource, MolBioNGSSample
+
+    try:
+        await _require_mutation_owner(request, session, resource_id=project_id)
+        await _project(session, project_id)
+
+        removed = {
+            "receipts": 0,
+            "samples": 0,
+            "references": 0,
+            "job_cards": 0,
+            "launch_contexts": 0,
+            "run_attempts": 0,
+        }
+        kind = (payload.kind or "").strip().lower() or None
+        target_id = payload.target_id.strip()
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        # 1. Detach matching external entity receipts & their project lineage edges.
+        receipt_cond = [ExperimentExternalEntityReceipt.workspace_id == project_id]
+        if payload.receipt_id:
+            receipt_cond.append(ExperimentExternalEntityReceipt.resource_id == payload.receipt_id)
+        else:
+            receipt_cond.append(ExperimentExternalEntityReceipt.entity_id == target_id)
+        receipt_rows = (
+            await session.execute(select(ExperimentExternalEntityReceipt).where(*receipt_cond))
+        ).scalars().all()
+        if receipt_rows:
+            res_ids = [r.resource_id for r in receipt_rows]
+            await session.execute(
+                sa_delete(ExperimentLineageEdge).where(
+                    ExperimentLineageEdge.workspace_id == project_id,
+                    sa_or(
+                        ExperimentLineageEdge.target_resource_id.in_(res_ids),
+                        ExperimentLineageEdge.source_resource_id.in_(res_ids),
+                    ),
+                )
+            )
+            for row in receipt_rows:
+                await session.delete(row)
+            removed["receipts"] = len(receipt_rows)
+
+        # 2. Detach native NGS sample / reference resources by archiving membership in this project's domains.
+        if kind in {"ngs_sample", "ngs_reference"}:
+            dom_stmt = select(ExperimentAggregateHead.aggregate_id).where(
+                ExperimentAggregateHead.workspace_id == project_id,
+                ExperimentAggregateHead.aggregate_kind == "domain_experiment",
+            )
+            if payload.domain_experiment_id:
+                dom_stmt = dom_stmt.where(
+                    ExperimentAggregateHead.aggregate_id == payload.domain_experiment_id
+                )
+            dom_ids = list((await session.execute(dom_stmt)).scalars().all())
+            if dom_ids:
+                try:
+                    if kind == "ngs_sample":
+                        samples = (
+                            await native_session.execute(
+                                select(MolBioNGSSample).where(
+                                    MolBioNGSSample.global_domain_experiment_id.in_(dom_ids),
+                                    MolBioNGSSample.id == target_id,
+                                    MolBioNGSSample.archived_at.is_(None),
+                                )
+                            )
+                        ).scalars().all()
+                        for sample in samples:
+                            sample.archived_at = now_iso
+                            sample.updated_at = now_iso
+                        removed["samples"] = len(samples)
+                    elif kind == "ngs_reference":
+                        refs = (
+                            await native_session.execute(
+                                select(MolBioNGSReferenceResource).where(
+                                    MolBioNGSReferenceResource.global_domain_experiment_id.in_(dom_ids),
+                                    MolBioNGSReferenceResource.id == target_id,
+                                    MolBioNGSReferenceResource.archived_at.is_(None),
+                                )
+                            )
+                        ).scalars().all()
+                        for ref in refs:
+                            ref.archived_at = now_iso
+                            ref.updated_at = now_iso
+                        removed["references"] = len(refs)
+                except HTTPException as exc:
+                    if exc.status_code != 503:
+                        raise
+
+        # 3. Detach job-card, launch-context, and run-attempt job associations for job-backed items.
+        if kind in {None, "ngs_job", "alignment", "in_silico"}:
+            cards = (
+                await core_session.execute(
+                    select(ProjectJobCard).where(ProjectJobCard.project_id == project_id)
+                )
+            ).scalars().all()
+            for card in cards:
+                changed = False
+                if card.active_job_id == target_id:
+                    card.active_job_id = None
+                    changed = True
+                if isinstance(card.run_history_job_ids, list) and target_id in card.run_history_job_ids:
+                    card.run_history_job_ids = [jid for jid in card.run_history_job_ids if jid != target_id]
+                    changed = True
+                if changed:
+                    removed["job_cards"] += 1
+
+            lcs = (
+                await session.execute(
+                    select(ExperimentLaunchContext).where(
+                        ExperimentLaunchContext.project_id == project_id,
+                        ExperimentLaunchContext.canonical_job_id == target_id,
+                    )
+                )
+            ).scalars().all()
+            for lc in lcs:
+                lc.canonical_job_id = None
+            removed["launch_contexts"] = len(lcs)
+
+            attempts = (
+                await session.execute(
+                    select(ExperimentRunAttempt).where(
+                        ExperimentRunAttempt.workspace_id == project_id,
+                        ExperimentRunAttempt.scheduler_job_id == target_id,
+                    )
+                )
+            ).scalars().all()
+            for attempt in attempts:
+                attempt.scheduler_job_id = None
+            removed["run_attempts"] = len(attempts)
+
+        total_removed = sum(removed.values())
+        if total_removed == 0:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "not_found", "message": "Project attachment not found"},
+            )
+
+        await session.commit()
+        if removed["job_cards"]:
+            await core_session.commit()
+        if removed["samples"] or removed["references"]:
+            await native_session.commit()
+
+        return {
+            "schema": "bms.project.detach-result.v1",
+            "detached": True,
+            "project_id": project_id,
+            "target_id": target_id,
+            "kind": kind,
+            "removed": removed,
         }
     except ExperimentServiceError as exc:
         await session.rollback()

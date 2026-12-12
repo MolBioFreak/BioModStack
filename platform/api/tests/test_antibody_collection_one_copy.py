@@ -35,12 +35,25 @@ def child(root, *, published=True):
     return root
 
 
+def _require_nextflow_jar() -> Path:
+    configured = (os.environ.get('BMS_TEST_NEXTFLOW_JAR') or os.environ.get('ONE_COPY_NEXTFLOW_JAR') or '').strip()
+    jar = Path(configured) if configured else JAR
+    if configured:
+        assert jar.is_file(), f'Nextflow jar missing: {jar}'
+    elif not jar.is_file():
+        pytest.skip('offline Nextflow jar not installed; set BMS_TEST_NEXTFLOW_JAR')
+    if shutil.which('java') is None:
+        pytest.skip('java executable not installed on PATH')
+    return jar
+
+
 def run_nf(tmp_path, harness, params, *, resume=False):
+    jar = _require_nextflow_jar()
     config = tmp_path / 'local.config'
     config.write_text("process.executor = 'local'\nprocess.shell = ['/bin/bash', '-euo', 'pipefail']\n")
     parameter_file = tmp_path / 'params.json'
     parameter_file.write_text(json.dumps(params))
-    command = ['java', '--add-opens=java.base/java.util=ALL-UNNAMED', '--add-opens=java.base/java.lang=ALL-UNNAMED', '--add-opens=java.base/java.io=ALL-UNNAMED', '-jar', str(JAR), '-trace', 'nextflow.processor.TaskProcessor,nextflow.cache', 'run', str(harness), '-c', str(config),
+    command = ['java', '--add-opens=java.base/java.util=ALL-UNNAMED', '--add-opens=java.base/java.lang=ALL-UNNAMED', '--add-opens=java.base/java.io=ALL-UNNAMED', '-jar', str(jar), '-trace', 'nextflow.processor.TaskProcessor,nextflow.cache', 'run', str(harness), '-c', str(config),
                '-params-file', str(parameter_file), '-work-dir', str(tmp_path / 'work'), '-ansi-log', 'false', '-dump-hashes', 'json', '-with-trace', str(tmp_path / ('resume-trace.tsv' if resume else 'trace.tsv'))]
     if resume:
         command.append('-resume')
@@ -51,6 +64,7 @@ def run_nf(tmp_path, harness, params, *, resume=False):
         shim.write_text(f'#!/bin/bash\ncase "$1" in\n"{ROOT}/scripts/result_ingester.py"|"{ROOT}/scripts/stage_reporter.py") exit 0;;\nesac\nexec "{sys.executable}" "$@"\n')
         shim.chmod(0o755)
     result = subprocess.run(command, cwd=tmp_path, env=dict(os.environ, NXF_OFFLINE='true',
+        NXF_HOME=str(tmp_path / 'nxf-home'),
         NXF_DISABLE_CHECK_LATEST='true', PATH=str(shim_dir) + os.pathsep + os.environ['PATH']),
         capture_output=True, text=True, timeout=150)
     (tmp_path / ('resume.log' if resume else 'nextflow.log')).write_text(result.stdout + result.stderr)
@@ -114,6 +128,7 @@ def test_real_nextflow_normal_recovery_parity_and_cached_republish(tmp_path, mon
 
 def test_nextflow_publication_across_real_private_filesystems(tmp_path):
     """A namespace-local tmpfs exercises actual Nextflow copy publication."""
+    _require_nextflow_jar()
     source = child(tmp_path / 'child')
     receipt = tmp_path / 'children.json'
     receipt.write_text(json.dumps({'child_output_dirs': [str(source)]}))
@@ -208,7 +223,8 @@ def test_cross_filesystem_retention_is_independent(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('validation', [True, False])
 def test_actual_closeout_ingestion_and_http_path_reader(tmp_path, monkeypatch, validation):
-    monkeypatch.setenv('BMS_TEST_NEXTFLOW_JAR', str(JAR))
+    monkeypatch.setenv('BMS_TEST_NEXTFLOW_JAR', str(_require_nextflow_jar()))
+    monkeypatch.setenv('NXF_HOME', str(tmp_path / 'nxf-home'))
     spec = importlib.util.spec_from_file_location('antibody_root_proof', ROOT / 'tests/test_antibody_full_root_publication.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -276,11 +292,7 @@ def test_validation_finalizer_and_readonly_gate_staging(tmp_path):
 
 @pytest.mark.parametrize('full_parent', [False, True])
 def test_native_controller_closed_root(tmp_path, monkeypatch, full_parent):
-    # A symlink exposes the existing offline binary; no native fixture tree copy.
-    jar = Path.home() / '.nextflow/framework/25.10.1/nextflow-25.10.1-one.jar'
-    jar.parent.mkdir(parents=True, exist_ok=True)
-    if not jar.exists():
-        jar.symlink_to(JAR)
+    monkeypatch.setenv('BMS_TEST_NEXTFLOW_JAR', str(_require_nextflow_jar()))
     from tests.test_antibody_remote_closeout import test_actual_native_spawn_child_and_global_collection
     test_actual_native_spawn_child_and_global_collection(tmp_path, monkeypatch, full_parent)
 

@@ -18,5 +18,5 @@
     "version": "0.5.0"
   },
   "wrapper": "scripts/ont_squigulator_runtime.py",
-  "wrapper_sha256": "ff83c9d41ac7eda3aa436721045eeae4a4778461b35e032c67ef3e7fcd9bf9da"
+  "wrapper_sha256": "eda83c77788d59a3ced4039c93242e61123fdf88ffcc7b0eda8cfa8b753c4fab"
 }

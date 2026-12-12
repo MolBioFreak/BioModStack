@@ -11,10 +11,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import AnalysisRun, Design, Job
+import metric_models  # noqa: F401  # Ensure design_metrics/job_metrics register on Base.metadata
 from paths import get_analysis_cache_dir, resolve_allowed_path, to_allowed_relative
 from services.analysis_registry import (
+    COHORT_STRUCTURAL_COMPARE_ANALYSIS,
     AnalysisDefinition,
     _design_supports_job_analysis,
+    analysis_persists_result_json,
     build_analysis_input_signature,
     get_analysis_definition,
 )
@@ -116,12 +119,13 @@ def is_stats_toolkit_unavailable_run(run: AnalysisRun | None) -> bool:
     return summary.get("reason") == STATS_TOOLKIT_UNAVAILABLE_REASON
 
 
-def _normalize_scope_tuple(params_json: dict[str, Any] | None) -> tuple[bool, tuple[str, ...]]:
+def _normalize_scope_tuple(params_json: dict[str, Any] | None) -> tuple[bool, tuple[str, ...], str]:
     params = params_json if isinstance(params_json, dict) else {}
     include_children = bool(params.get("include_children", True))
     raw_ids = params.get("design_ids") or []
     design_ids = tuple(sorted({str(item).strip() for item in raw_ids if str(item).strip()}))
-    return include_children, design_ids
+    cid = str(params.get("candidate_id") or "").strip()
+    return include_children, design_ids, cid
 
 
 def _order_superseding_runs(runs: list[AnalysisRun]) -> list[AnalysisRun]:
@@ -417,7 +421,7 @@ async def validate_job_analysis_request(
     analysis_type: str,
     raw_params: Optional[dict[str, Any]],
 ) -> None:
-    from services.analysis_registry import CONFORNETS_MDS_ANALYSIS, MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS
+    from services.analysis_registry import CONFORNETS_MDS_ANALYSIS, FRUSTRATOMETER_SUMMARY_ANALYSIS, MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS
     definition = get_analysis_definition(analysis_type)
     if definition is None or definition.subject_kind != "job":
         raise ValueError(f"Unknown job analysis type: {analysis_type}")
@@ -428,6 +432,15 @@ async def validate_job_analysis_request(
     if definition.analysis_type == MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS:
         if str(job.model_id or "") not in {"molecular_dynamics", "md"}:
             raise ValueError("MD convergence diagnostics requires a molecular_dynamics job")
+        return
+    if definition.analysis_type == FRUSTRATOMETER_SUMMARY_ANALYSIS:
+        from fastapi import HTTPException
+        from services.frustratometer.jobs import load_frustratometer_job_output_root
+        from services.frustratometer.reader import FrustratometerReadError
+        cid = definition.normalize_params(raw_params).get("candidate_id") or None
+        try: await load_frustratometer_job_output_root(session, str(job.id), cid)
+        except (HTTPException, FrustratometerReadError, ValueError, OSError) as exc:
+            raise ValueError(f"Frustratometer summary unavailable: {getattr(exc, 'detail', None) or exc}") from exc
         return
     params = definition.normalize_params(raw_params)
     job_ids = [str(job.id)]
@@ -663,6 +676,9 @@ def _assemble_toolkit_analysis_result(run: AnalysisRun, raw_outputs: Any) -> Any
     if stats_run is not None and "stats_run" not in merged_summary:
         merged_summary["stats_run"] = stats_run
 
+    if run.analysis_type == "frustratometer_summary":
+        return {**raw_outputs, "candidate_id": merged_summary.get("candidate_id", ""), "histogram_bins": merged_summary.get("histogram_bins", 20), "shared_bins": merged_summary.get("shared_bins", False), "stats_run": stats_run}
+
     if run.analysis_type == "md_convergence_diagnostics":
         from services.md.results import read_persisted_md_convergence_diagnostics
 
@@ -689,6 +705,16 @@ def _assemble_toolkit_analysis_result(run: AnalysisRun, raw_outputs: Any) -> Any
 
 
 def load_analysis_result(run: AnalysisRun) -> Any:
+    if analysis_persists_result_json(run.analysis_type):
+        if run.result_inline_json is not None:
+            return run.result_inline_json
+        result_path = _resolve_artifact_path(run, "result_json")
+        if result_path is None or not result_path.exists():
+            return None
+        try:
+            return json.loads(result_path.read_text())
+        except Exception:
+            return None
     stats_run = extract_stats_run(run)
     if stats_run is not None:
         raw_outputs = stats_toolkit_client.get_stats_toolkit_client().read_run_outputs(str(stats_run["run_id"]))
@@ -797,3 +823,76 @@ def serialize_analysis_run(
 async def get_analysis_run_by_id(session: AsyncSession, run_id: str) -> AnalysisRun | None:
     result = await session.execute(select(AnalysisRun).where(AnalysisRun.id == run_id))
     return result.scalar_one_or_none()
+
+
+async def sync_completed_analysis_run(
+    session: AsyncSession,
+    run: AnalysisRun,
+    *,
+    result_payload: Any = None,
+    summary_payload: Any = None,
+    update_design_columns: bool = True,
+    overwrite_core: bool = False,
+    commit: bool = False,
+) -> dict[str, Any]:
+    """Sync a completed AnalysisRun back into Design core columns + design_metrics/job_metrics.
+
+    Runs within the caller's existing transaction when ``commit=False``.
+    """
+    from services.metric_extractors.registry import sync_analysis_run_metrics
+
+    return await sync_analysis_run_metrics(
+        session,
+        run,
+        result_payload=result_payload,
+        summary_payload=summary_payload,
+        update_design_columns=update_design_columns,
+        overwrite_core=overwrite_core,
+        commit=commit,
+    )
+
+
+async def complete_analysis_run(
+    session: AsyncSession,
+    run: AnalysisRun,
+    *,
+    summary_record: dict[str, Any],
+    result_payload: Any = None,
+    inline_payload: Any = None,
+    artifact_manifest: Optional[dict[str, Any]] = None,
+    design_updates: Optional[dict[str, Any]] = None,
+    update_design_columns: bool = True,
+    overwrite_core: bool = False,
+    completed_at: Optional[datetime] = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Mark an AnalysisRun completed and sync its metrics atomically in the same transaction."""
+    ts = completed_at or datetime.utcnow()
+    if run.subject_kind == "design" and design_updates and update_design_columns:
+        design_result = await session.execute(select(Design).where(Design.id == run.subject_id))
+        design = design_result.scalar_one_or_none()
+        if design is not None:
+            for field, value in design_updates.items():
+                if hasattr(design, field):
+                    setattr(design, field, value)
+
+    run.summary_json = summary_record
+    run.result_inline_json = inline_payload
+    run.status = "completed"
+    run.completed_at = ts
+    run.last_accessed_at = ts
+    if artifact_manifest is not None:
+        run.artifact_manifest = artifact_manifest
+
+    sync_report = await sync_completed_analysis_run(
+        session,
+        run,
+        result_payload=result_payload,
+        summary_payload=summary_record,
+        update_design_columns=update_design_columns,
+        overwrite_core=overwrite_core,
+        commit=False,
+    )
+    if commit:
+        await session.commit()
+    return sync_report

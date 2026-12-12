@@ -261,14 +261,14 @@ def test_cli_plan_apply_purge(files, tmp_path):
     assert result["status"] == "purged" and not source.parent.exists()
 
 
-def test_frustrampnn_legacy_projection_already_supported(files):
+def test_protenix_legacy_projection_already_supported(files):
     source, survivor, store, digest = files
     obj = shared.publish_image(source, store, digest)
     with life.transaction(store) as root:
         life.atomic_write(root / "references" / "development.env", life.environment_text(root, {
-            "images": {"BMS_FRUSTRAMPNN_SIF": {"path": str(obj), "sha256": digest}}}))
+            "images": {"BMS_PROTENIX_CONTAINER_PATH": {"path": str(obj), "sha256": digest}}}))
     state = life.load_state(store)
-    assert state["releases"]["legacy-development"]["images"]["BMS_FRUSTRAMPNN_SIF"]["sha256"] == digest
+    assert state["releases"]["legacy-development"]["images"]["BMS_PROTENIX_CONTAINER_PATH"]["sha256"] == digest
     p = plan(files)
     assert p["generation"] == 0
 

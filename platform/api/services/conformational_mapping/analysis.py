@@ -14,6 +14,7 @@ from .contracts import (
     canonical_sha256,
     validate_schema,
 )
+from .bioemu2_contract import BIOEMU2_BACKEND
 from .clash import CLASH_DETECTOR_SHA256
 
 
@@ -34,7 +35,19 @@ def _ranked_universe_reference(common: Iterable[tuple[Any, ...]]) -> dict[str, A
 def _coordinate_axes(coordinate: Mapping[str, Any]) -> tuple[str, str]:
     backend = coordinate.get("backend")
     target_id = str(coordinate["target_id"])
-    if backend == "protenix_v2_ensemble":
+    if backend == BIOEMU2_BACKEND and coordinate.get("sampling_kind") == "propagation":
+        outer = canonical_json_bytes(
+            [
+                target_id,
+                "propagation",
+                coordinate["propagation_mode"],
+                coordinate["x0_index"],
+                coordinate["ordered_seed"],
+                coordinate["step_index"],
+            ]
+        ).decode("utf-8")
+        return outer, str(coordinate["sample_index"])
+    if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
         return canonical_json_bytes([target_id, coordinate["ordered_seed"]]).decode("utf-8"), str(coordinate["sample_index"])
     if backend == "confornets":
         outer = canonical_json_bytes(
@@ -51,7 +64,18 @@ def _coordinate_axes(coordinate: Mapping[str, Any]) -> tuple[str, str]:
 
 def _pair_coordinate_axes(coordinate: Mapping[str, Any]) -> tuple[str, str]:
     backend = coordinate.get("backend")
-    if backend == "protenix_v2_ensemble":
+    if backend == BIOEMU2_BACKEND and coordinate.get("sampling_kind") == "propagation":
+        outer = canonical_json_bytes(
+            [
+                "propagation",
+                coordinate["propagation_mode"],
+                coordinate["x0_index"],
+                coordinate["ordered_seed"],
+                coordinate["step_index"],
+            ]
+        ).decode("utf-8")
+        return outer, str(coordinate["sample_index"])
+    if backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
         return str(coordinate["ordered_seed"]), str(coordinate["sample_index"])
     if backend == "confornets":
         return canonical_json_bytes([
@@ -424,6 +448,7 @@ def analyze_landscapes(
     policy: Mapping[str, Any],
     clash_rows: Mapping[tuple[str, tuple[Any, ...], str], Mapping[str, Any]] | None = None,
     comparisons: Sequence[Mapping[str, Any]] | None = None,
+    scored_candidate_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Compute hotspot, sign, clash and rank support over exact manifest coordinates."""
 
@@ -431,7 +456,17 @@ def analyze_landscapes(
     expected_by_target: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     candidate_coordinate: dict[str, tuple[str, str]] = {}
     exclusions: list[dict[str, str]] = []
-    for candidate in ensemble["candidates"]:
+    scored_set: set[str] | None = None
+    if scored_candidate_ids is not None:
+        scored_set = {str(cid) for cid in scored_candidate_ids}
+        ensemble_ids = {str(candidate['candidate_id']) for candidate in ensemble['candidates']}
+        if not scored_set or not scored_set.issubset(ensemble_ids):
+            raise ConformationalAnalysisError(
+                'scored_candidate_ids must be a non-empty subset of ensemble candidates'
+            )
+    for candidate in ensemble['candidates']:
+        if scored_set is not None and candidate['candidate_id'] not in scored_set:
+            continue
         outer, inner = _coordinate_axes(candidate["backend_coordinates"])
         if inner in expected[outer]:
             raise ConformationalAnalysisError("duplicate inner coordinate in one outer stratum")
@@ -856,14 +891,16 @@ def refresh_cm_analysis_on_controller(
     policy: Mapping[str, Any],
     existing_analysis: Mapping[str, Any],
     comparisons: Sequence[Mapping[str, Any]] | None = None,
+    scored_candidate_ids: Sequence[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    clash_rows = clash_rows_from_records(existing_analysis.get("clash_records") or [])
+    clash_rows = clash_rows_from_records(existing_analysis.get('clash_records') or [])
     refreshed = analyze_landscapes(
         ensemble,
         landscapes_by_candidate,
         policy=policy,
         clash_rows=clash_rows,
         comparisons=comparisons,
+        scored_candidate_ids=scored_candidate_ids,
     )
     support, missingness = derive_cm_support_and_missingness(request_id, refreshed)
     return refreshed, support, missingness

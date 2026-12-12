@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
 # Installed root-owned helper. It accepts no arguments and ignores socket input.
-# Its one BMS lifecycle effect is restarting the fixed native host-agent unit
-# as its installed non-root owner. Active MinKNOW is never restarted.
+# Performs bounded, active-run-safe Mk1D recovery: ensures MinKNOW is active,
+# optionally power-cycles the Mk1D FTDI USB interface (0403:6030) only when no
+# protocol/acquisition is active, restarts the configured BMS host-agent unit,
+# and verifies loopback health/status.
 set -euo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 readonly MINKNOW_SERVICE='__MINKNOW_SYSTEMD_SERVICE__'
+readonly HOST_AGENT_SERVICE='__BMS_HOST_AGENT_SERVICE__'
+readonly HOST_AGENT_SCOPE='__BMS_HOST_AGENT_SCOPE__'
 readonly NATIVE_USER='__BMS_NATIVE_API_USER__'
 readonly LOCK_FILE='/run/biomodstack/mk1d-reconnect.lock'
 readonly MINKNOW_WAIT_SECONDS=45
 readonly HOST_AGENT_WAIT_SECONDS=45
-readonly HOST_AGENT_URL='http://127.0.0.1:18798'
+readonly HOST_AGENT_URL='__BMS_HOST_AGENT_URL__'
+readonly MK1D_USB_VENDOR='0403'
+readonly MK1D_USB_PRODUCT='6030'
 
 receipt_id="mk1d-reconnect-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 minknow_stage='not_attempted'
+usb_reset_stage='not_attempted'
 host_agent_recreate='not_attempted'
 host_agent_health='not_checked'
 
@@ -21,13 +28,13 @@ host_agent_health='not_checked'
 # socket-backed standard streams so the bounded receipt reaches the caller.
 emit_receipt() {
     local status="$1"
-    printf '{"schema":"bms.mk1d-reconnect-receipt.v1","receipt_id":"%s","status":"%s","minknow":"%s","host_agent_recreate":"%s","host_agent_health":"%s"}\n' \
-        "$receipt_id" "$status" "$minknow_stage" "$host_agent_recreate" "$host_agent_health"
+    printf '{"schema":"bms.mk1d-reconnect-receipt.v1","receipt_id":"%s","status":"%s","minknow":"%s","usb_reset":"%s","host_agent_recreate":"%s","host_agent_health":"%s"}\n' \
+        "$receipt_id" "$status" "$minknow_stage" "$usb_reset_stage" "$host_agent_recreate" "$host_agent_health"
 }
 
 emit_busy_receipt() {
     # Stable and intentionally data-free: callers can distinguish lock admission
-    # from a request that reached the MinKNOW or Docker stages.
+    # from a request that reached the MinKNOW or USB/host-agent stages.
     printf '%s\n' '{"schema":"bms.mk1d-reconnect-receipt.v1","receipt_id":"mk1d-reconnect-busy","status":"busy","minknow":"not_attempted","host_agent_recreate":"not_attempted","host_agent_health":"not_checked"}'
 }
 
@@ -42,12 +49,16 @@ wait_for_minknow_active() {
     return 1
 }
 
-native_agent() {
-    /usr/bin/systemctl --user --machine="$NATIVE_USER@.host" "$@"
+host_agent_ctl() {
+    if [[ "$HOST_AGENT_SCOPE" == 'user' ]]; then
+        /usr/bin/systemctl --user --machine="$NATIVE_USER@.host" "$@"
+    else
+        /usr/bin/systemctl "$@"
+    fi
 }
 
 host_agent_is_verified() {
-    native_agent is-active --quiet bns-minknow-host-agent.service || return 1
+    host_agent_ctl is-active --quiet "$HOST_AGENT_SERVICE" || return 1
     curl --fail --silent --show-error --max-time 2 "$HOST_AGENT_URL/health" >/dev/null 2>&1 || return 1
     # This is a GET-only host-agent MinKNOW status path; it does not start a
     # protocol, hardware check, or physical action.
@@ -65,6 +76,91 @@ wait_for_host_agent_verification() {
     return 1
 }
 
+probe_active_run_and_mk1d() {
+    # Returns one of: active_run | mk1d_connected | mk1d_missing | unknown
+    local body
+    body="$(curl --fail --silent --max-time 3 "$HOST_AGENT_URL/ont/status" 2>/dev/null || true)"
+    if [[ -z "$body" ]]; then
+        printf '%s' 'unknown'
+        return 0
+    fi
+    python3 - <<'PY' <<<"$body" 2>/dev/null || printf '%s' 'unknown'
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print('unknown', end='')
+    raise SystemExit(0)
+devices = data.get('live_devices') or []
+for dev in devices:
+    if not isinstance(dev, dict):
+        continue
+    if dev.get('current_protocol') or dev.get('running') is True:
+        print('active_run', end='')
+        raise SystemExit(0)
+for dev in devices:
+    if not isinstance(dev, dict):
+        continue
+    dtype = str(dev.get('device_type') or '').lower()
+    pos = str(dev.get('position') or '')
+    if (dtype == 'mk1d' or pos.startswith('MD-')) and not dev.get('connection_error'):
+        print('mk1d_connected', end='')
+        raise SystemExit(0)
+print('mk1d_missing', end='')
+PY
+}
+
+reset_mk1d_usb_if_safe() {
+    local probe
+    probe="$(probe_active_run_and_mk1d)"
+    case "$probe" in
+        active_run)
+            usb_reset_stage='skipped_active_run'
+            return 0
+            ;;
+        mk1d_connected)
+            usb_reset_stage='already_connected'
+            return 0
+            ;;
+    esac
+
+    local found=0
+    local reset_done=0
+    local dev_dir vendor product auth_file
+    for dev_dir in /sys/bus/usb/devices/*; do
+        [[ -f "$dev_dir/idVendor" && -f "$dev_dir/idProduct" ]] || continue
+        vendor="$(cat "$dev_dir/idVendor" 2>/dev/null || true)"
+        product="$(cat "$dev_dir/idProduct" 2>/dev/null || true)"
+        if [[ "${vendor,,}" == "$MK1D_USB_VENDOR" && "${product,,}" == "$MK1D_USB_PRODUCT" ]]; then
+            found=1
+            auth_file="$dev_dir/authorized"
+            if [[ -w "$auth_file" ]]; then
+                if printf '0' >"$auth_file" 2>/dev/null; then
+                    sleep 1
+                    printf '1' >"$auth_file" 2>/dev/null || true
+                    sleep 2
+                    reset_done=1
+                fi
+            fi
+        fi
+    done
+
+    if (( reset_done == 1 )); then
+        usb_reset_stage='sysfs_authorized_toggled'
+    elif command -v usbreset >/dev/null 2>&1 && (( found == 1 )); then
+        if usbreset "${MK1D_USB_VENDOR}:${MK1D_USB_PRODUCT}" >/dev/null 2>&1; then
+            sleep 2
+            usb_reset_stage='usbreset_completed'
+        else
+            usb_reset_stage='usbreset_failed'
+        fi
+    elif (( found == 0 )); then
+        usb_reset_stage='device_not_found'
+    else
+        usb_reset_stage='sysfs_unwritable'
+    fi
+}
+
 # The parent is root-owned/non-writable; tmpfiles creates this root-owned lock
 # before socket activation. Nonblocking flock serializes competing socket units.
 exec 9>"$LOCK_FILE"
@@ -76,7 +172,7 @@ fi
 minknow_state="$(systemctl show --property=ActiveState --value "$MINKNOW_SERVICE" 2>/dev/null || true)"
 case "$minknow_state" in
     active)
-        # Never touch active MinKNOW: it may own a protocol/acquisition.
+        # Never restart active MinKNOW directly: it may own a protocol/acquisition.
         minknow_stage='already_active'
         ;;
     inactive|failed)
@@ -109,9 +205,12 @@ case "$minknow_state" in
         ;;
 esac
 
-# No client input selects a user, command, or service. The user unit runs only
-# as its non-root owner; this helper does not execute checkout code as root.
-if ! native_agent restart bns-minknow-host-agent.service >/dev/null; then
+# Guarded USB recovery for FTDI 0403:6030 (MinION Mk1D) only when idle & missing.
+reset_mk1d_usb_if_safe
+
+# No client input selects a user, command, or service. Restart only the fixed
+# host-agent unit installed on this host.
+if ! host_agent_ctl restart "$HOST_AGENT_SERVICE" >/dev/null 2>&1; then
     host_agent_recreate='failed'
     emit_receipt failed
     exit 1

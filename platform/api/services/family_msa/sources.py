@@ -18,7 +18,7 @@ from experiment_models import (
     ExperimentExternalEntityReceipt,
     ExperimentRevision,
 )
-from experiment_services import NotFound, ValidationFailure, canonical_json, sha256_text
+from experiment_services import NotFound, ValidationFailure, canonical_json, is_canonical_json_text, load_experiment_json, sha256_text, verify_experiment_json_digest
 
 
 async def _dataset(session: AsyncSession, project_id: str, dataset_id: str, revision_id: str):
@@ -77,10 +77,10 @@ async def _ancestry(session, dataset_id, revision, row, *, revisions=None, membe
             seen.add(key)
             path.append(revision.resource_id)
             if payloads is None or revision.resource_id not in payloads:
-                payload = json.loads(revision.canonical_payload)
-                if (canonical_json(payload) != revision.canonical_payload or
-                        sha256_text(revision.canonical_payload) != revision.payload_sha256):
+                if (not is_canonical_json_text(revision.canonical_payload) or
+                        not verify_experiment_json_digest(revision.canonical_payload, revision.payload_sha256)):
                     raise ValueError("invalid_revision_hash")
+                payload = load_experiment_json(revision.canonical_payload)
                 if payloads is not None:
                     payloads[revision.resource_id] = payload
             else:
@@ -93,7 +93,7 @@ async def _ancestry(session, dataset_id, revision, row, *, revisions=None, membe
                 raise ValueError("invalid_member")
             value = item.get("value", item)
             value_json = canonical_json(value)
-            if (row.value_json != value_json or row.role != str(item.get("role") or "member") or
+            if ((row.value_json != value_json and (not is_canonical_json_text(row.value_json) or load_experiment_json(row.value_json) != value)) or row.role != str(item.get("role") or "member") or
                     row.semantic_identity != str(item.get("identity") or f"member:{row.ordinal}") or
                     row.content_sha256 != str(item.get("content_sha256") or sha256_text(value_json)) or
                     row.media_type != item.get("media_type")):

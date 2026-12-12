@@ -11,9 +11,9 @@ from services import job_submission
 from services.remote_execution import executor as ex
 from services.gpu_orchestrator import GPUOrchestrator
 from test_core_protein_scientific_admission import admission, request
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 from test_remote_manual_result_pull import ready
-from test_remote_return_policy_recovery import policy
+from _remote_fixtures import policy
 from test_remote_diagnostics_backend import terminal
 
 @pytest.mark.parametrize("bad", ["auto", True, None, 1, {}, "AUTOMATIC"])
@@ -26,7 +26,8 @@ def test_unknown_and_scientific_lane_rejected():
         ExecutionPolicy(remote_result_policy="automatic", diagnostics="automatic")
     with pytest.raises(ValidationError):
         JobCreate(name="test", model_id="boltz2", mode="predict", params={"remote_result_policy": "automatic"})
-    assert request().execution_policy.remote_result_policy == "manual"
+    assert request().execution_policy.remote_result_policy == "automatic"
+    assert ExecutionPolicy.from_params({}).remote_result_policy == "manual"
     schema = JobCreate.model_json_schema()["$defs"]["ExecutionPolicy"]
     assert schema["additionalProperties"] is False
     assert schema["properties"]["remote_result_policy"]["enum"] == ["manual", "automatic"]

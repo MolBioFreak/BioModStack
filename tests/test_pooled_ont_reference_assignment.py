@@ -528,3 +528,45 @@ def test_exact_count_closure_and_review_artifacts(tmp_path: Path) -> None:
             "sha256": sha256_file(output / "occurrence_map.json"),
         }
     ]
+
+
+def test_circular_origin_wrap_chains_disjoint_supplementary_but_rejects_overlap(tmp_path: Path) -> None:
+    from scripts.pooled_ont_reference_assignment import parse_sam_evidence
+
+    manifest = _write_manifest(tmp_path, [("target-a", "A" * 1000), ("target-b", "C" * 1000)])
+    refs = validate_reference_set(manifest)
+    sam_lines = [
+        "@HD\tVN:1.6\tSO:coordinate",
+        "@SQ\tSN:target-a\tLN:1000",
+        "@SQ\tSN:target-b\tLN:1000",
+        # r_wrap wraps target-a origin: primary 500M500S (AS=1000) + disjoint supp 500H500M (AS=1000) => 2000 > target-b 1850
+        "occurrence_1\t0\ttarget-a\t501\t60\t500M500S\t*\t0\t0\t*\t*\tAS:i:1000",
+        "occurrence_1\t2048\ttarget-a\t1\t60\t500H500M\t*\t0\t0\t*\t*\tAS:i:1000",
+        "occurrence_1\t256\ttarget-b\t1\t0\t1000M\t*\t0\t0\t*\t*\tAS:i:1850",
+        # r_ovl has overlapping supplementary on same query [0, 500) => must NOT chain!
+        "occurrence_2\t0\ttarget-a\t1\t60\t500M500S\t*\t0\t0\t*\t*\tAS:i:900",
+        "occurrence_2\t2048\ttarget-a\t100\t60\t500M500H\t*\t0\t0\t*\t*\tAS:i:900",
+        "occurrence_2\t256\ttarget-b\t1\t0\t1000M\t*\t0\t0\t*\t*\tAS:i:1500",
+    ]
+    evidence = parse_sam_evidence(sam_lines, refs, frozenset({"occurrence_1", "occurrence_2"}))
+    assignments = classify_assignments(
+        [_record("occurrence_1", ordinal=1), _record("occurrence_2", ordinal=2)],
+        evidence,
+        refs,
+        min_mapq=20,
+        min_alignment_score_margin=10,
+    )
+    assert assignments[0].disposition == "target:target-a"
+    assert (assignments[0].best_score, assignments[0].second_score) == (2000, 1850)
+    # Overlapping supplementary did not inflate target-a, so target-b secondary (1500 > 900) stays top (MAPQ 0 -> unclassified)
+    assert assignments[1].best_score == 1500
+    assert assignments[1].second_score == 900
+
+
+def test_pooled_and_comparison_nf_pass_secondary_n_and_p_flags() -> None:
+    root = Path(__file__).resolve().parents[1]
+    pooled_nf = (root / "workflows/ngs/ont_pooled_reference_assignment.nf").read_text(encoding="utf-8")
+    panel_nf = (root / "modules/ngs/comparison_panel_attribution.nf").read_text(encoding="utf-8")
+    for nf in (pooled_nf, panel_nf):
+        assert "--secondary=yes" in nf
+        assert r'-N "\${mm2_n}" -p 0.5' in nf

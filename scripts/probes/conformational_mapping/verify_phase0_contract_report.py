@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the authenticated Phase 0 admission/default/FrustraMPNN report."""
+"""Verify the authenticated Phase 0 admission/default/PyTorch Frustratometer report."""
 from __future__ import annotations
 
 import csv
@@ -15,7 +15,7 @@ from adjudicate_phase0_contracts import (
     admit_complex,
     adjudicate_confornets,
     parser_defaults,
-    validate_frustrampnn_contract_rows,
+    validate_frustratometer_contract_rows,
 )
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -82,8 +82,8 @@ def _derive_case(vector_id: str, observations_root: Path, repository_root: Path,
         passed = checks.get(vector_id, False)
         return {"result": "PASS" if passed else "STOP", "actual": "effective_configuration_authenticated" if passed else "configuration_mismatch", "checks": {"expected_value_matches_live_launcher_or_invocation": passed}}
 
-    item = fixture_case("frustrampnn.json")
-    frustra_dir = observations_root / "runtime_inventory/frustrampnn_fresh"
+    item = fixture_case("frustratometer.json")
+    frustra_dir = observations_root / "runtime_inventory/frustratometer_fresh"
     with (frustra_dir / "frustration.csv").open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
     positions = sorted({int(row["position"]) for row in rows})
@@ -94,12 +94,12 @@ def _derive_case(vector_id: str, observations_root: Path, repository_root: Path,
     malformed_rejected = False
     rejection_reason = None
     try:
-        validate_frustrampnn_contract_rows(item.get("rows", []))
+        validate_frustratometer_contract_rows(item.get("rows", []))
     except ValueError as exc:
         malformed_rejected = True
         rejection_reason = str(exc)
-    image_identity = identity.get("runtime_files", {}).get("frustrampnn_image", {})
-    checkpoint_identity = identity.get("frustrampnn_checkpoint", {})
+    image_identity = identity.get("runtime_files", {}).get("frustratometer_image", {})
+    checkpoint_identity = identity.get("frustratometer_runtime", {})
     meta_text = (frustra_dir / "run.meta").read_text(encoding="utf-8")
     frustra_checks = {
         "authenticated_runtime": "predict_rc=0" in meta_text and image_identity.get("available") is True and checkpoint_identity.get("available") is True,
@@ -107,11 +107,11 @@ def _derive_case(vector_id: str, observations_root: Path, repository_root: Path,
         "twenty_ordered_finite_slots_per_residue": len(rows) == 400 and len(positions) == 20 and aa_complete and all_finite,
         "malformed_and_nonfinite_rejected": malformed_rejected,
     }
-    if vector_id == "P0-FRUSTRAMPNN-001":
+    if vector_id == "P0-FRUSTRATOMETER-001":
         passed = frustra_checks["authenticated_runtime"]
-    elif vector_id == "P0-FRUSTRAMPNN-002":
+    elif vector_id == "P0-FRUSTRATOMETER-002":
         passed = frustra_checks["single_selected_chain"]
-    elif vector_id == "P0-FRUSTRAMPNN-003":
+    elif vector_id == "P0-FRUSTRATOMETER-003":
         passed = frustra_checks["twenty_ordered_finite_slots_per_residue"]
     else:
         passed = frustra_checks["malformed_and_nonfinite_rejected"]
@@ -119,7 +119,7 @@ def _derive_case(vector_id: str, observations_root: Path, repository_root: Path,
         "result": "PASS" if passed else "STOP",
         "actual": "authenticated_runtime_semantics" if passed else "runtime_semantics_failed",
         "checks": frustra_checks,
-        "rejection_reason": rejection_reason if vector_id == "P0-FRUSTRAMPNN-004" else None,
+        "rejection_reason": rejection_reason if vector_id == "P0-FRUSTRATOMETER-004" else None,
         "checkpoint_sha256": checkpoint_identity.get("sha256"),
         "container_sha256": image_identity.get("sha256"),
     }
@@ -161,15 +161,15 @@ def classify_contract_report(
     )
     fixture_dir = repository_root / "platform/api/tests/fixtures/conformational_mapping/phase_0_vectors"
     expected_artifact_paths = {
-        (fixture_dir / name).resolve(strict=True) for name in ("complex_cases.json", "confornets_cases.json", "defaults.json", "frustrampnn.json")
+        (fixture_dir / name).resolve(strict=True) for name in ("complex_cases.json", "confornets_cases.json", "defaults.json", "frustratometer.json")
     }
     expected_artifact_paths.update({
         (repository_root / "scripts/probes/conformational_mapping/adjudicate_phase0_contracts.py").resolve(strict=True),
         (repository_root / "scripts/run_protenix_inference.py").resolve(strict=True),
         (observations_root / "runtime_inventory/protenix_layout_attempt2/run.meta.json").resolve(strict=True),
-        (observations_root / "runtime_inventory/frustrampnn_fresh/frustration.csv").resolve(strict=True),
-        (observations_root / "runtime_inventory/frustrampnn_fresh/run.meta").resolve(strict=True),
-        (observations_root / "runtime_inventory/frustrampnn_fresh/predict.log").resolve(strict=True),
+        (observations_root / "runtime_inventory/frustratometer_fresh/frustration.csv").resolve(strict=True),
+        (observations_root / "runtime_inventory/frustratometer_fresh/run.meta").resolve(strict=True),
+        (observations_root / "runtime_inventory/frustratometer_fresh/predict.log").resolve(strict=True),
     })
     try:
         actual_artifact_paths = [Path(item.get("path", "")).resolve(strict=True) for item in artifacts if isinstance(item, dict)] if isinstance(artifacts, list) else []
@@ -194,13 +194,13 @@ def classify_contract_report(
             except (OSError, RuntimeError):
                 valid = False
 
-    frustra_identity = identity.get("runtime_files", {}).get("frustrampnn_image", {})
-    checkpoint_identity = identity.get("frustrampnn_checkpoint", {})
+    frustra_identity = identity.get("runtime_files", {}).get("frustratometer_image", {})
+    checkpoint_identity = identity.get("frustratometer_runtime", {})
     launcher_identity = identity.get("source_files", {}).get("scripts/run_protenix_inference.py", {})
     valid = valid and frustra_identity.get("available") is True and checkpoint_identity.get("available") is True and launcher_identity.get("available") is True
     valid = valid and all(SHA256_RE.fullmatch(str(item.get("sha256"))) is not None for item in (frustra_identity, checkpoint_identity, launcher_identity))
-    valid = valid and runtime.get("frustrampnn_container_sha256") == frustra_identity.get("sha256")
-    valid = valid and runtime.get("frustrampnn_checkpoint_sha256") == checkpoint_identity.get("sha256")
+    valid = valid and runtime.get("frustratometer_container_sha256") == frustra_identity.get("sha256")
+    valid = valid and runtime.get("frustratometer_package_sha256") == checkpoint_identity.get("sha256")
     launcher_path = repository_root / "scripts" / "run_protenix_inference.py"
     valid = valid and launcher_path.is_file() and _sha256(launcher_path) == launcher_identity.get("sha256")
 

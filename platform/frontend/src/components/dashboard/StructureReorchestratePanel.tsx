@@ -1,4 +1,5 @@
 import { Esmfold2SettingsControls } from '../Esmfold2SettingsControls';
+import { OpenDDERuntimeControls } from '../OpenDDEChemistryControls';
 import { MsaProviderReadiness } from '../MsaProviderReadiness';
 import { ColabfoldMsaControls } from '../ColabfoldMsaControls';
 import { NeurosnapMsaControls } from '../NeurosnapMsaControls';
@@ -20,6 +21,7 @@ const predictorLabel: Record<StructurePredictor, string> = {
     boltz: 'Boltz-2',
     fold_cp: 'NVIDIA Fold-CP',
     protenix: 'Protenix',
+    opendde: 'OpenDDE v2',
     esmfold2: 'ESMFold2',
 };
 
@@ -87,6 +89,7 @@ export function StructureReorchestratePanel({
                             checked={settings.skipMsa}
                             onChange={(event) => update({ skipMsa: event.target.checked,
                                 ...(settings.predictors.includes('esmfold2') ? { esmfold2: { ...settings.esmfold2, use_msa: !event.target.checked } } : {}),
+                                ...(settings.predictors.includes('opendde') ? { opendde: { ...settings.opendde, opendde_use_msa: !event.target.checked } } : {}),
                             })}
                             className="rounded border-slate-600 bg-slate-950"
                             disabled={disabled}
@@ -95,55 +98,39 @@ export function StructureReorchestratePanel({
                     </label>
                 </div>
 
-                <div className="mt-4 grid gap-4 md:grid-cols-[minmax(0,1fr)_14rem]">
-                    <div>
-                        <p className="text-sm font-medium text-slate-200">MSA source</p>
-                        <div className="mt-2 inline-flex rounded-lg border border-slate-600 bg-slate-900/80 p-1">
-                            <button
-                                type="button"
-                                onClick={() => update({ msaProvider: 'local' })}
-                                aria-disabled={true}
-                                className={`rounded-md px-3 py-2 text-sm transition-colors ${
-                                    settings.msaProvider === 'local'
-                                        ? 'bg-emerald-500/20 text-emerald-200'
-                                        : 'text-slate-300 hover:text-slate-100'
-                                }`}
-                                disabled
-                            >
-                                Local search disabled
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => update({ msaProvider: 'colabfold_api' })}
-                                className={`rounded-md px-3 py-2 text-sm transition-colors ${
-                                    settings.msaProvider === 'colabfold_api'
-                                        ? 'bg-cyan-500/20 text-cyan-200'
-                                        : 'text-slate-300 hover:text-slate-100'
-                                }`}
-                                disabled={disabled}
-                            >
-                                ColabFold API
-                            </button>
-                            <button type="button" disabled={disabled} aria-pressed={settings.msaProvider === 'neurosnap_api'} onClick={() => update({ msaProvider: 'neurosnap_api' })}>Neurosnap API</button>
-                        </div>
-                        <p className="mt-2 text-xs text-slate-500">
-                            Choose ColabFold or Neurosnap before re-launching. Local search is disabled. Sequences leave BMS; Neurosnap may consume credits.
-                        </p>
-                    </div>
-
-                    <label className="text-sm text-slate-300">
-                        MSA preset
-                        <select
-                            value={settings.msaPreset}
-                            onChange={(event) => update({ msaPreset: event.target.value as StructureReorchestrateSettings['msaPreset'] })}
-                            className="mt-1 w-full rounded border border-slate-600 bg-slate-900 px-3 py-2 text-slate-100"
+                <div className="mt-4">
+                    <p className="text-sm font-medium text-slate-200">MSA source</p>
+                    <div className="mt-2 inline-flex rounded-lg border border-slate-600 bg-slate-900/80 p-1">
+                        <button
+                            type="button"
+                            onClick={() => update({ msaProvider: 'colabfold_api' })}
+                            aria-pressed={settings.msaProvider === 'colabfold_api' || settings.msaProvider === 'auto'}
+                            className={`rounded-md px-3 py-2 text-sm transition-colors ${
+                                settings.msaProvider === 'colabfold_api' || settings.msaProvider === 'auto'
+                                    ? 'bg-cyan-500/20 text-cyan-200'
+                                    : 'text-slate-300 hover:text-slate-100'
+                            }`}
                             disabled={disabled}
                         >
-                            <option value="fast">Fast</option>
-                            <option value="balanced">Balanced</option>
-                            <option value="maximum">Maximum</option>
-                        </select>
-                    </label>
+                            ColabFold API
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => update({ msaProvider: 'neurosnap_api' })}
+                            aria-pressed={settings.msaProvider === 'neurosnap_api'}
+                            className={`rounded-md px-3 py-2 text-sm transition-colors ${
+                                settings.msaProvider === 'neurosnap_api'
+                                    ? 'bg-cyan-500/20 text-cyan-200'
+                                    : 'text-slate-300 hover:text-slate-100'
+                            }`}
+                            disabled={disabled}
+                        >
+                            Neurosnap API
+                        </button>
+                    </div>
+                    <p className="mt-2 text-xs text-slate-400">
+                        External MSA API (sequences leave BMS; Neurosnap uses credits).
+                    </p>
                 </div>
 
                 <MsaProviderReadiness provider={settings.msaProvider} />
@@ -166,7 +153,7 @@ export function StructureReorchestratePanel({
                     <div className="flex items-center justify-between gap-3">
                         <div>
                             <h3 className="text-base font-semibold text-slate-100">Boltz-2 settings</h3>
-                            <p className="mt-1 text-sm text-slate-400">Tune the Boltz runtime that will be reused on retry.</p>
+                            <p className="mt-1 text-sm text-slate-400">Boltz runtime settings for retry.</p>
                         </div>
                         <label className="inline-flex items-center gap-2 text-sm text-slate-300">
                             <input
@@ -224,6 +211,21 @@ export function StructureReorchestratePanel({
                                 disabled={disabled}
                             />
                         </label>
+                        {!settings.boltzCp.enabled && (
+                            <label className="text-sm text-content-secondary">
+                                GPUs (Sharded)
+                                <input
+                                    type="number"
+                                    aria-label="Boltz-2 GPUs (Sharded)"
+                                    min={1}
+                                    max={16}
+                                    value={settings.boltz.gpuCount}
+                                    onChange={(event) => updateBoltz({ gpuCount: Math.min(16, toPositiveInteger(event.target.value, settings.boltz.gpuCount)) })}
+                                    className="mt-1 w-full rounded border border-border-primary bg-surface px-3 py-2 text-sm text-content-primary"
+                                    disabled={disabled}
+                                />
+                            </label>
+                        )}
                     </div>
                 </div>
             )}
@@ -233,7 +235,7 @@ export function StructureReorchestratePanel({
                     <div>
                         <h3 className="text-base font-semibold text-orange-100">Fold-CP settings</h3>
                         <p className="mt-1 text-sm text-orange-100/70">
-                            Reuse the same CP runtime controls from the structure launcher when re-orchestrating this experimental job.
+                            Context-parallel runtime settings (2D / 1D).
                         </p>
                     </div>
 
@@ -350,7 +352,7 @@ export function StructureReorchestratePanel({
                 <div className={sectionClass}>
                     <div>
                         <h3 className="text-base font-semibold text-slate-100">Protenix settings</h3>
-                        <p className="mt-1 text-sm text-slate-400">Update the same Protenix runtime controls before launching the retry.</p>
+                        <p className="mt-1 text-sm text-slate-400">Protenix runtime settings for retry.</p>
                     </div>
                     <div className="mt-4 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
                         <label className="text-sm text-slate-300 xl:col-span-2">
@@ -406,7 +408,42 @@ export function StructureReorchestratePanel({
                                 disabled={disabled}
                             />
                         </label>
+                        <label className="text-sm text-content-secondary">
+                            GPUs (Sharded)
+                            <input
+                                type="number"
+                                aria-label="Protenix GPUs (Sharded)"
+                                min={1}
+                                max={16}
+                                value={settings.protenix.gpuCount}
+                                onChange={(event) => updateProtenix({ gpuCount: Math.min(16, toPositiveInteger(event.target.value, settings.protenix.gpuCount)) })}
+                                className="mt-1 w-full rounded border border-border-primary bg-surface px-3 py-2 text-sm text-content-primary"
+                                disabled={disabled}
+                            />
+                        </label>
                     </div>
+                </div>
+            )}
+
+            {settings.predictors.includes('opendde') && (
+                <div className={sectionClass}>
+                    <div className="mb-3">
+                        <h3 className="text-base font-semibold text-slate-100">OpenDDE v2 settings</h3>
+                        <p className="mt-1 text-sm text-slate-400">OpenDDE v2 runtime settings for retry (v2 checkpoints only).</p>
+                    </div>
+                    <OpenDDERuntimeControls
+                        settings={{ ...settings.opendde, opendde_use_msa: settings.skipMsa ? false : settings.opendde.opendde_use_msa }}
+                        onSettingsChange={(opendde) =>
+                            update({
+                                opendde,
+                                ...(opendde.opendde_use_msa !== (settings.skipMsa ? false : settings.opendde.opendde_use_msa)
+                                    ? { skipMsa: !opendde.opendde_use_msa }
+                                    : {}),
+                            })
+                        }
+                        disabled={disabled}
+                        showTfgControls
+                    />
                 </div>
             )}
         </div>

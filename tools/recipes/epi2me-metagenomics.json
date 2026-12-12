@@ -1,0 +1,70 @@
+{
+  "schema": "bms.tool-recipe.v2",
+  "id": "epi2me-metagenomics",
+  "name": "EPI2ME Metagenomics runtime (wf-metagenomics v2.14.2)",
+  "label": "starting-point",
+  "modules": [
+    "ont"
+  ],
+  "upstream": {
+    "homepage": "https://github.com/epi2me-labs/wf-metagenomics"
+  },
+  "notes": "Provisions pinned EPI2ME wf-metagenomics v2.14.2 source, required containers (wf-common, wf-metagenomics), and Nextflow 25.10.0 offline runtime via scripts/provision_epi2me_runtime.py. Pass --include-optional to also pull abricate. Multi-GB Kraken2/minimap2 taxonomic databases are NOT pre-downloaded by this recipe; supply a pre-staged directory via epi2me_database_dir or select a local epi2me_database_set.",
+  "images": [
+    {
+      "filename": "epi2me-metagenomics-v2.14.2",
+      "approx_size_gb": 4,
+      "script": {
+        "argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_metagenomics.lock.json"
+        ],
+        "check_argv": [
+          "python3",
+          "scripts/validate_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_metagenomics.lock.json",
+          "--check-installed"
+        ],
+        "update_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_metagenomics.lock.json",
+          "--replace"
+        ],
+        "uninstall_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_metagenomics.lock.json",
+          "--uninstall"
+        ],
+        "owned_dirs": [
+          "ngs/epi2me/wf-metagenomics/v2.14.2"
+        ]
+      },
+      "sources": [
+        "docker://ontresearch/wf-common:shafdd79f8e4a6faad77513c36f623693977b92b08e",
+        "docker://ontresearch/wf-metagenomics:sha38db033c15c74ae7cac3c609fdfe2c8d2a53ef6f",
+        "docker://ontresearch/abricate:shad8ebf2fc3b15d43612df71170bdd4d8669fe1731",
+        "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+        "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"
+      ],
+      "smoke": [
+        {
+          "name": "epi2me-metagenomics-runtime-smoke",
+          "argv": [
+            "python3",
+            "scripts/provision_epi2me_runtime.py",
+            "--lock",
+            "config/ngs/epi2me/wf_metagenomics.lock.json",
+            "--smoke"
+          ]
+        }
+      ]
+    }
+  ]
+}

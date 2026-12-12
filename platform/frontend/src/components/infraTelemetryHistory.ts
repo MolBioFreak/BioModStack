@@ -103,16 +103,18 @@ export function resolveTelemetryPlotDomain(
     bucketIntervalMs = 0,
 ): [number, number] {
     const [start, end] = nominalDomain;
-    // Trim at most one bucket of cadence padding, never an outage or a
-    // partially collected window. Only real plotted points can own an edge.
+    // Trim cadence + ceil/floor bucket rounding padding (up to 1 bucket on the
+    // left and up to 2 buckets on the right where end rounds up while SQLite
+    // buckets floor to bucket start), never an outage or stale/partial window.
     if (!fresh || !Number.isFinite(bucketIntervalMs) || bucketIntervalMs <= 0
         || firstPlottedTimestampMs == null || latestPlottedTimestampMs == null
         || !Number.isFinite(firstPlottedTimestampMs) || !Number.isFinite(latestPlottedTimestampMs)
         || firstPlottedTimestampMs < start || latestPlottedTimestampMs > end
         || firstPlottedTimestampMs >= latestPlottedTimestampMs) return [start, end];
+    const maxRightEdgePaddingMs = bucketIntervalMs * 2;
     return [
         firstPlottedTimestampMs - start <= bucketIntervalMs ? firstPlottedTimestampMs : start,
-        end - latestPlottedTimestampMs <= bucketIntervalMs ? latestPlottedTimestampMs : end,
+        end - latestPlottedTimestampMs <= maxRightEdgePaddingMs ? latestPlottedTimestampMs : end,
     ];
 }
 

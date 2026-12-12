@@ -2,7 +2,7 @@
 """Run local ESMFold2 prediction and publish real BMS artifacts.
 
 This wrapper deliberately does not use the Biohub remote API and defaults to
-``local_files_only=True`` so a launch fails closed when the ESMFold2/ESMC-6B
+``local_files_only=True`` so a launch fails closed when the ESMFold2.1/CCD
 cache is absent. It never creates demo structures.
 """
 
@@ -22,12 +22,11 @@ AMINO_ACID_RE = re.compile(r"^[A-Z]+$")
 DNA_RE = re.compile(r"^[ACGTUN]+$")
 RNA_RE = re.compile(r"^[ACGTUN]+$")
 MMCIF_DATA_BLOCK_SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
-DEFAULT_FAST_MODEL = "biohub/ESMFold2-Fast"
-DEFAULT_FULL_MODEL = "biohub/ESMFold2"
+DEFAULT_FAST_MODEL = "biohub/ESMFold2.1-Fast"
+DEFAULT_FULL_MODEL = "biohub/ESMFold2.1"
 NATIVE_SCALAR_DIALECT = {
     'name': 'biohub_esmfold2_token_scalar_v1',
-    'esm_commit': 'c94ed8d763bbd7088b296949e5b401e8ea12073a',
-    'transformers_commit': '3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf',
+    'esm_commit': '0e49787c701f63416d39b0007a2ee4269e740620',
 }
 
 PROTEIN_3TO1 = {
@@ -385,7 +384,7 @@ def parse_pdb_polymer_components(
 def native_scalar_metrics(sample: Any) -> dict:
     """Native token-mean fractions, with invalid distinct from absent/null.
 
-    Version identity follows the two immutable provider pins in esmfold2.def.
+    Version identity follows the immutable Biohub esm pin in esmfold2.def.
     This declaration is source semantics, not deployed-image attestation.
     """
     import math
@@ -1074,21 +1073,28 @@ def main(argv: list[str] | None = None, *, model_cache: dict | None = None) -> i
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
+    # Default to bf16 diffusion/atom-transformer GEMMs (residual stream and
+    # norms stay fp32); must be set before importing esm.models.esmfold2.layers.
+    os.environ.setdefault("ESMFOLD2_BF16_DIT_GEMM", "1")
+
     try:
         import torch
         from esm.models.esmfold2 import (
             DNAInput,
             ESMFold2InputBuilder,
+            EsmFold2Model as ESMFold2Model,
             LigandInput,
             ProteinInput,
             RNAInput,
             StructurePredictionInput,
         )
-        from esm.utils.msa import MSA
-        from transformers.models.esmfold2.modeling_esmfold2 import ESMFold2Model
+        try:
+            from esm.utils.msa import MSA
+        except ImportError:
+            from esm.models.esmfold2 import MSA
     except Exception as exc:  # pragma: no cover - depends on external runtime image
         raise SystemExit(
-            "ESMFold2 runtime import failed. Build/install the pinned Biohub esm + Biohub transformers "
+            "ESMFold2 runtime import failed. Build/install the pinned Biohub esm v3.5.1 "
             f"runtime before launching this workflow: {exc}"
         ) from exc
 
@@ -1112,12 +1118,17 @@ def main(argv: list[str] | None = None, *, model_cache: dict | None = None) -> i
     device = args.device
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
+    esmc_precision = "fp8" if device == "cuda" else "bf16"
+    kernel_backend = "fast" if device == "cuda" else None
     device_event: dict[str, Any] = {
         "event": "device_selected",
         "requested_device": args.device,
         "device": device,
         "cuda_available": bool(torch.cuda.is_available()),
         "cuda_device_count": int(torch.cuda.device_count()),
+        "esmc_precision": esmc_precision,
+        "kernel_backend": kernel_backend,
+        "bf16_dit_gemm": os.environ.get("ESMFOLD2_BF16_DIT_GEMM") == "1",
     }
     if device == "cuda":
         device_event["cuda_device_name"] = torch.cuda.get_device_name(torch.cuda.current_device())
@@ -1126,12 +1137,16 @@ def main(argv: list[str] | None = None, *, model_cache: dict | None = None) -> i
     try:
         # Native fold seeds prep and diffusion independently for explicit seeds.
         # Unseeded callers retain fresh-process initialization/RNG semantics.
-        cache_key = (model_id_or_path, args.local_files_only, device)
+        cache_key = (model_id_or_path, args.local_files_only, device, esmc_precision, kernel_backend)
         model = model_cache.get(cache_key) if model_cache is not None and args.seed is not None else None
         if model is None:
             model = ESMFold2Model.from_pretrained(
-                model_id_or_path, local_files_only=args.local_files_only,
+                model_id_or_path,
+                local_files_only=args.local_files_only,
+                esmc_precision=esmc_precision,
             ).to(device).eval()
+            if kernel_backend is not None and hasattr(model, "set_kernel_backend"):
+                model.set_kernel_backend(kernel_backend)
             if model_cache is not None and args.seed is not None:
                 model_cache[cache_key] = model
     except Exception as exc:  # pragma: no cover - depends on local HF cache

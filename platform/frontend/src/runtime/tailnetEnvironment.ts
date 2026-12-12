@@ -70,7 +70,17 @@ export function resolveConfiguredTailnetOrigin(apiBaseUrl?: string): string | nu
   }
 }
 
-export function resolveStatsToolkitEntryUrl(entryUrl: string, hostname: string, apiBaseUrl?: string, runId?: string | null): string {
+export interface StatsToolkitEntryOptions {
+  view?: 'run';
+}
+
+export function resolveStatsToolkitEntryUrl(
+  entryUrl: string,
+  hostname: string,
+  apiBaseUrl?: string,
+  runId?: string | null,
+  options?: StatsToolkitEntryOptions,
+): string {
   // Downloaded Cordova UI lives at localhost; its API owner is still remote.
   const configuredOrigin = resolveConfiguredTailnetOrigin(apiBaseUrl);
   const entry = configuredOrigin ? new URL(TAILNET_STATS_ENTRY, configuredOrigin).href
@@ -79,5 +89,8 @@ export function resolveStatsToolkitEntryUrl(entryUrl: string, hostname: string, 
   if (!runId) return entry;
   const url = new URL(entry, 'http://localhost');
   url.searchParams.set('run_id', runId);
+  if (options?.view === 'run') {
+    url.searchParams.set('view', 'run');
+  }
   return entry.startsWith('/') ? `${url.pathname}${url.search}${url.hash}` : url.href;
 }

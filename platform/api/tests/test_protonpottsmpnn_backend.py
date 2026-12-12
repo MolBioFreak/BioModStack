@@ -224,8 +224,10 @@ def test_actual_pinned_stage_is_the_complete_remote_image_dependency(tmp_path, m
 @pytest.mark.asyncio
 async def test_native_publication_real_artifact_rows_exact_endpoint_shape_no_fake_design(admission, target):
     response = await job_submission._create_job(request(target), BackgroundTasks(), admission)
+    from services.storage_paths import resolve_storage_path
     job = await admission.get(Job, response.id)
-    folder = Path(job.output_dir)/native.DIRECTORY
+    job_root = resolve_storage_path(job.output_dir)
+    folder = job_root/native.DIRECTORY
     folder.mkdir(parents=True)
     document = {'contract': contract.CONTRACT, 'request': native.read_prepared_request(job.mode, job.params),
         'designs': [{'design_id': 'source:criteria:sample', 'criteria_index': 0, 'native_design_id': 'native-id',
@@ -234,7 +236,7 @@ async def test_native_publication_real_artifact_rows_exact_endpoint_shape_no_fak
         'runtime': {'upstream_revision': '09682abfa7d20e0abcdeea0490b7a4b1c190aee3'}, 'artifacts': ['manifest.json']}
     document['source'] = document['request']['source']
     (folder/'manifest.json').write_text(json.dumps(document))
-    assert await publication.publish_native_results(job, Path(job.output_dir), admission) == 0
+    assert await publication.publish_native_results(job, job_root, admission) == 0
     await admission.commit()
     target.unlink()
     from routers.protonpottsmpnn import get_results

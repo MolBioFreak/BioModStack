@@ -6,7 +6,7 @@ import tempfile
 import pytest
 
 from database import Job
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 from test_remote_manual_result_pull import success
 from services.remote_execution import executor, transport
 

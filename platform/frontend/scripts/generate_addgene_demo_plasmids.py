@@ -13,7 +13,7 @@ import requests
 
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT_PATH = ROOT / "src/components/MolBioToolkit/demoConstructs.generated.ts"
+OUTPUT_PATH = ROOT / "src/assets/molbio-demo-plasmids.json"
 
 PLASMIDS: list[dict[str, str]] = [
     {"plasmid_id": "52961", "name": "lentiCRISPR v2"},
@@ -373,17 +373,13 @@ def browse_sequence_payload(plasmid_id: str, sequence_id: str, label: str) -> di
     }
 
 
-def generate_module(plasmids: list[dict[str, Any]]) -> str:
-    payload = json.dumps(prune_none(plasmids), indent=2, ensure_ascii=True)
-    return (
-        "/*\n"
-        " * Generated from public Addgene browse sequence pages.\n"
-        " * Run `python3 platform/frontend/scripts/generate_addgene_demo_plasmids.py` to refresh.\n"
-        " */\n\n"
-        "import type { SequenceData } from './types';\n\n"
-        f"export const DEMO_PLASMIDS: SequenceData[] = {payload};\n"
-    )
-
+def generate_json(plasmids: list[dict[str, Any]]) -> str:
+    cleaned = prune_none(plasmids)
+    for plasmid in cleaned:
+        for feature in plasmid.get("features") or []:
+            if feature.get("notes") == feature.get("qualifiers") and feature.get("notes"):
+                del feature["notes"]
+    return json.dumps(cleaned, separators=(",", ":"), ensure_ascii=True)
 
 def main() -> None:
     generated: list[dict[str, Any]] = []
@@ -392,7 +388,8 @@ def main() -> None:
         sequence_id = first_full_sequence_id(plasmid_id)
         generated.append(browse_sequence_payload(plasmid_id, sequence_id, plasmid["name"]))
 
-    OUTPUT_PATH.write_text(generate_module(generated))
+    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    OUTPUT_PATH.write_text(generate_json(generated))
     print(f"Wrote {len(generated)} demo plasmids to {OUTPUT_PATH}")
 
 

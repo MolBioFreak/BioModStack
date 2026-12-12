@@ -112,7 +112,9 @@ async def publish_retained_documents(session, job, output_path):
         expected = (str(root / name), info['sha256'], info['bytes'], receipt['attempt'])
         artifact = owned.get(name)
         if artifact is not None:
-            if (artifact.storage_path, artifact.sha256, artifact.bytes, artifact.attempt) != expected:
+            from services.storage_paths import same_storage_path
+            if ((artifact.sha256, artifact.bytes, artifact.attempt) != expected[1:]
+                    or not same_storage_path(artifact.storage_path, expected[0])):
                 raise ValueError('Retained native artifact changed')
             continue
         suffix = Path(name).suffix.lower()
@@ -157,7 +159,10 @@ async def publish_sequence_index(session, job, output_path, validated):
         JobArtifact.logical_path == RESULT_PATH))
     expected = (str(path), index_sha, path.stat().st_size, provenance)
     if existing is not None:
-        if existing.id != identity or (existing.storage_path, existing.sha256, existing.bytes, existing.provenance) != expected:
+        from services.storage_paths import same_storage_path
+        if (existing.id != identity
+                or (existing.sha256, existing.bytes, existing.provenance) != expected[1:]
+                or not same_storage_path(existing.storage_path, expected[0])):
             from scripts.sequence_design_results import SequenceDesignResultError
             raise SequenceDesignResultError('Sequence import replay has a different native source (native publication changed)')
         return existing

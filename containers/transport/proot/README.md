@@ -1,5 +1,31 @@
 # PRoot canonical-image reads and lazy private rootfs
 
+## Never follow symlinks in fake_id0 override_permissions (bms5)
+
+`override_permissions()` previously called `stat(path, &perms)` and `chmod(path, new_mode)`,
+which follows symbolic links on the host outside PRoot's bind table. When a guest process
+unlinked a symlink whose raw target string matched a protected host path shadowed by a CoW
+bind (`-b cow:src`), `fake_id0` followed the symlink directly onto the host `0555` directory,
+mutated it to `0755`, and then failed to restore `0555` after `unlink()` removed the link.
+Switch `override_permissions()` to `lstat()` and return immediately when `S_ISLNK(perms.st_mode)`
+(symlinks have no independent mode bits in POSIX and must never be `chmod()`ed). The versioned
+`bms5` installation leaves `bms4` consumers untouched.
+
+## Read-only access, openat2, execve, and pre-launch path lookups (bms4)
+
+`override_permissions()` previously checked only `open`, `openat`, and `stat*`
+for read-only permission narrowing. When a container ran bash file-permission
+tests (`[[ -r ]]`, `[[ -x ]]`), Python script execution/access checks
+(`access`, `faccessat`, `faccessat2`), `openat2(..., O_RDONLY)`, `execve`,
+`chdir`, `readlink*`, `getxattr*`, or PRoot's pre-launch CLI path resolution
+(`tracee->pid == getpid()`), `fake_id0` fell into the default `O_RDWR` path
+and temporarily added `S_IWUSR` (`0444 -> 0644 -> 0444`), changing `st_ctime_ns`
+on immutable `:ro` projected scripts and tripping `bms-container`'s exit-125
+unchanged-input guard. Narrow those read-only lookup syscalls (and pre-launch
+resolution) to `O_RDONLY` while preserving fake-root mutation emulation for
+`O_WRONLY`/`O_RDWR`/`O_TRUNC`/`O_CREAT` and inaccessible `0000` reads. The
+versioned `bms4` installation leaves `bms3` consumers untouched.
+
 ## Symlinked checkpoint reads (bms3)
 
 A regular file reached while resolving a symlink can be marked non-final by
@@ -97,10 +123,19 @@ quiescence and scientific code are unchanged.
 
 ## Rebuild and pins
 
+The compiled GPL-2.0 PRoot binary is **not** committed to this repository;
+instead, build it locally into the BioModStack runtime cache
+(`${XDG_DATA_HOME:-~/.local/share}/biomodstack/runtime/proot/<artifact_sha256>/proot-x86_64-4_8_0`):
+
 ```sh
-python containers/transport/proot/build.py --output /absolute/scratch/proot-rebuilt
-cmp containers/transport/proot/proot-x86_64-4_8_0 /absolute/scratch/proot-rebuilt
+python3 containers/transport/proot/build.py
 ```
+
+`critical_runtime.resolve_proot_binary` (and the PRoot test suites) read and
+SHA-256 verify the cached binary there (or via `BMS_PROOT_BINARY` or
+`<data_root>/runtime/proot/<artifact_sha256>/proot-x86_64-4_8_0`). Passing
+`--output /absolute/scratch/proot-rebuilt` still writes to a custom path for
+independent byte comparison.
 
 Requires Linux x86_64, Git, Docker and network access for pinned source/toolchain
 acquisition. `Dockerfile` uses a digest-pinned Debian base and frozen Debian
@@ -128,7 +163,7 @@ The critical-runtime producer bundles this artifact as
 `lib/proot-x86_64-4_8_0`, alongside the changed bootstrap and container launcher.
 Its normal managed installation invokes bootstrap's udocker mode, which verifies
 upstream archives and the bundled engine and publishes a **new** tool directory:
-`<worker-root>/tools/udocker-1.3.17-bms3`. Existing tool directories are not edited.
+`<worker-root>/tools/udocker-1.3.17-bms5`. Existing tool directories are not edited.
 `bms_managed_runtime.container_environment` selects that directory.
 
 A controller-only update is insufficient. Deployment must include these source

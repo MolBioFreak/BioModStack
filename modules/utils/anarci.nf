@@ -23,7 +23,8 @@ process ANARCII {
     script:
     def chainTimeout = params.anarcii_chain_timeout ?: 120
     def batchSize = params.anarcii_batch_size ?: 500
-    def cpuThreads = params.anarcii_cpu_threads ?: 24
+    def taskCpus = Math.max(1, (task.cpus ?: 1) as int)
+    def cpuThreads = Math.min((params.anarcii_cpu_threads ?: taskCpus) as int, taskCpus)
     def runtimeMode = (params.anarcii_execution_mode ?: 'auto').toString().toLowerCase()
     def useGpu = runtimeMode == 'gpu' && (params.anarcii_gpu_id != null || params.gpu_id != null)
     """

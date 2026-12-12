@@ -7,6 +7,7 @@ import type { NativeCandidateSource } from '../lib/binderContinuation';
 import { parseScientificNativeMetric, type ScientificNativeMetric } from '../lib/scientificViewerIdentity';
 import { comparisonChain, comparisonProfiles, type ComparisonProfile } from './nativeComparisonProfiles';
 import { useThemeColors } from './useThemeColors';
+import { InspectablePlotlyFrame } from './PlotlyFigureTools';
 const Plot = lazy(() => import('react-plotly.js'));
 
 interface Design { id: string; name: string; plddt_overall: number | null }
@@ -74,7 +75,8 @@ export function DesignComparePane({ designs, preSelectedId, selectedDesignIds, o
         <label>Chain <select aria-label="Comparison chain" value={chain} onChange={e => setChain(e.target.value)} className="bg-[var(--bg-secondary)] p-2">
             <option value="">All chains</option>{chains.map(id => <option key={id}>{id}</option>)}
         </select></label>
-        {metrics.isLoading ? <p role="status">Loading native profiles…</p> : chart.traces.length ? <Suspense fallback={<p>Loading chart…</p>}><Plot
+        {metrics.isLoading ? <p role="status">Loading native profiles…</p> : chart.traces.length ? <InspectablePlotlyFrame
+            figureLabel="Confidence overlay"
             data={chart.traces.map(t => ({ type: 'scatter', mode: 'lines', x: t.x, y: t.y, text: t.text, name: t.name,
                 line: { shape: 'linear', width: 1.5 }, connectgaps: false,
                 hovertemplate: '%{text}<br>pLDDT %{y:.2f} / 100<extra>%{fullData.name}</extra>' }))}
@@ -85,8 +87,11 @@ export function DesignComparePane({ designs, preSelectedId, selectedDesignIds, o
                     title: { text: 'Exact native identity labels (not structural alignment)' }, tickangle: 0, automargin: true },
                 yaxis: { range: [0, 100], dtick: 20, title: { text: 'pLDDT (0–100; native fraction)' } },
                 legend: { orientation: 'h', y: 1.05 }, hovermode: 'closest', dragmode: 'zoom' }}
+        >{(applied) => <Suspense fallback={<p>Loading chart…</p>}><Plot
+            data={applied.data}
+            layout={applied.layout}
             config={{ responsive: true, displaylogo: false, toImageButtonOptions: { format: 'svg', filename: 'native-confidence-comparison' } }}
-            useResizeHandler style={{ width: '100%', minWidth: 0 }} /> </Suspense> : <p>Native confidence unavailable for this selection. Retained rows remain below.</p>}
+            useResizeHandler style={{ width: '100%', minWidth: 0 }} /></Suspense>}</InspectablePlotlyFrame> : <p>Native confidence unavailable for this selection. Retained rows remain below.</p>}
         <a className="underline" download="native-confidence-comparison.json" href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify({ schema: 'bms.native-confidence-comparison.v1', correspondence: 'exact published identity labels; no alignment', selection: { design_ids: selectedIds, documents: candidateDocuments, native_sources: selectedNativeSources }, read_status: metrics.isFetching ? 'loading' : metrics.isError ? 'failed' : 'loaded', profiles, chain }, null, 2))}`}>Export native values and identities</a>
         <details><summary className="text-sm">Profile sources</summary><div className="overflow-auto"><table className="w-full text-sm text-left"><thead><tr><th>Candidate / document</th><th>Native scope / units</th><th>Displayed points</th><th>Shared labels / unmatched</th><th>Availability</th></tr></thead>
             <tbody>{profiles.map(({ id }) => {

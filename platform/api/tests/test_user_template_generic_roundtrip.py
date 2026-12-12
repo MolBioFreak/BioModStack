@@ -71,10 +71,16 @@ async def test_existing_antibody_template_repairs_only_legacy_identity(tmp_path)
             session.add(UserTemplate(id="legacy", name="legacy antibody", model_id="template_antibody_denovo",
                                      base_template_id="antibody_denovo", mode="antibody_denovo_pipeline",
                                      params={"antigen_chains": "A,B", "epitope_residues": "A12,B25"}))
+            session.add(UserTemplate(id="canonical", name="canonical binder", model_id=None,
+                                     base_template_id="binder_design", mode="antibody_denovo_pipeline",
+                                     params={"antigen_chains": "A,B", "epitope_residues": "A12,B25"}))
             await session.commit()
             repaired = await get_user_template("legacy", session=session)
             assert repaired.params["selected_chain"] == "A"
             assert repaired.params["selected_residues"] == ["A12", "B25"]
+            repaired_canonical = await get_user_template("canonical", session=session)
+            assert repaired_canonical.params["selected_chain"] == "A"
+            assert repaired_canonical.params["selected_residues"] == ["A12", "B25"]
         async with sessions() as session:
             assert (await session.get(UserTemplate, "legacy")).params["selected_chain"] == "A"
     finally:

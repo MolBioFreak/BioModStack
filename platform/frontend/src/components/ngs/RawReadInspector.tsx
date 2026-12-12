@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { fetchOntRawSignalWaveform, requestOntRawSignalWaveform, type OntRawSignalWaveform } from '../../lib/api';
+import { buildWaveformPoints, RawWaveformPlot } from './RawWaveformPlot';
 import {
     buildFastqDownload,
     alignmentReadIgvLocus,
@@ -92,13 +93,8 @@ function formatMetric(value: unknown, field: SortableReadField): string {
 export function rawSignalWaveformPoints(waveform: OntRawSignalWaveform | null): string {
     const samples = waveform?.state === 'ready' ? waveform.samples : null;
     if (!samples?.length) return '';
-    const min = Math.min(...samples);
-    const max = Math.max(...samples);
-    return samples.map((value, index) => {
-        const x = samples.length > 1 ? (index * 600) / (samples.length - 1) : 0;
-        const y = max > min ? 118 - ((value - min) * 116) / (max - min) : 60;
-        return `${x},${y}`;
-    }).join(' ');
+    const withIndices = waveform as (OntRawSignalWaveform & { sample_indices?: number[] | null }) | null;
+    return buildWaveformPoints(samples, 600, 120, 0, 2, 0, 2, withIndices?.sample_indices ?? null, waveform?.sample_count ?? null);
 }
 
 export function GovernedRawSignalWaveform({ runId, observedGeneration, representationId, readId }: GovernedRawSignalWaveformProps) {
@@ -115,8 +111,6 @@ export function GovernedRawSignalWaveform({ runId, observedGeneration, represent
         setError(null);
     }, [identityKey]);
     useEffect(() => () => { requestGenerationRef.current += 1; }, []);
-
-    const waveformPoints = useMemo(() => rawSignalWaveformPoints(waveform), [waveform]);
 
     const inspectWaveform = async () => {
         const exactReadId = readId.trim();
@@ -156,12 +150,18 @@ export function GovernedRawSignalWaveform({ runId, observedGeneration, represent
                 {loading ? 'Loading…' : 'Load waveform'}
             </button>
             {error && <div role="alert" className="text-[var(--warning)]">Waveform unavailable: {error}</div>}
-            {waveform?.state === 'ready' && waveformPoints && (
+            {waveform?.state === 'ready' && Boolean(waveform.samples?.length) && (
                 <div className="space-y-1">
                     <div>{waveform.sample_count ?? waveform.samples?.length ?? 0} samples · {waveform.samples?.length ?? 0} shown · pA</div>
-                    <svg aria-label="Raw electrical signal waveform" viewBox="0 0 600 120" className="h-36 w-full rounded bg-[var(--bg-tertiary)]" preserveAspectRatio="none">
-                        <polyline points={waveformPoints} fill="none" stroke="var(--success)" strokeWidth="1" vectorEffect="non-scaling-stroke" />
-                    </svg>
+                    <RawWaveformPlot
+                        waveform={waveform}
+                        variant="compact"
+                        width={600}
+                        height={120}
+                        stroke="var(--success)"
+                        svgClassName="h-36 w-full rounded bg-[var(--bg-tertiary)]"
+                        preserveAspectRatio="none"
+                    />
                 </div>
             )}
         </div>
@@ -363,18 +363,6 @@ export function RawReadInspector({
         }
     };
 
-    const waveformPoints = useMemo(() => {
-        const samples = waveform?.state === 'ready' ? waveform.samples : null;
-        if (!samples?.length) return '';
-        const min = Math.min(...samples);
-        const max = Math.max(...samples);
-        return samples.map((value, index) => {
-            const x = samples.length > 1 ? (index * 400) / (samples.length - 1) : 0;
-            const y = max > min ? 98 - ((value - min) * 96) / (max - min) : 50;
-            return `${x},${y}`;
-        }).join(' ');
-    }, [waveform]);
-
     const copySequence = async () => {
         if (selected?.sequence) await navigator.clipboard.writeText(selected.sequence);
     };
@@ -475,9 +463,14 @@ export function RawReadInspector({
                     {waveform?.state === 'ready' && waveform.samples && (
                         <div className="mt-2">
                             <div className="text-[10px] text-[var(--text-secondary)]">{waveform.sample_count ?? waveform.samples.length} samples · {waveform.samples.length} shown · pA</div>
-                            <svg viewBox="0 0 400 100" className="mt-1 h-24 w-full rounded bg-[var(--bg-primary)]" role="img" aria-label="Raw electrical signal waveform">
-                                <polyline fill="none" stroke="currentColor" strokeWidth="1" className="text-[var(--accent-primary)]" points={waveformPoints} />
-                            </svg>
+                            <RawWaveformPlot
+                                waveform={waveform}
+                                variant="compact"
+                                width={400}
+                                height={100}
+                                stroke="var(--accent-primary)"
+                                svgClassName="mt-1 h-24 w-full rounded bg-[var(--bg-primary)]"
+                            />
                         </div>
                     )}
                     {waveformError && <div className="mt-2 text-[10px] text-[var(--warning)]">Raw signal: {waveformError}</div>}

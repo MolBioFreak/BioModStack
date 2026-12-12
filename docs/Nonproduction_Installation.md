@@ -4,34 +4,31 @@ This is the human and automation interface for a clean **Development** installat
 Production deployment, model-license acceptance, scientific qualification and GPU
 acceptance are separate operations, not implied by a running control plane.
 
-## Native launcher
+## Native desktop launcher
 
-Reopen **BioModStack Control Panel** from the desktop launcher after an update.
-The **Setup** section is directly below Status. Choose **Check system** and click
-**Run** to get started. Expand **Details** for the full report and any errors.
-Use the Python and web interface actions to preview, install or check dependencies.
-Installs and settings updates ask for confirmation; opening the menu installs nothing.
+BioModStack ships a lightweight GTK4/Libadwaita external launcher (`scripts/bms_launcher/`)
+for day-to-day runtime status, start/restart/stop, log tailing, backups, and desktop
+shortcut management:
 
-Expand **Options** to enter the full path to a settings JSON file, a recovery ID,
-or comma-separated model IDs. Choose **Preview settings** before **Apply settings**.
-To resume an interrupted update, copy its operation ID from the previous report
-into **Recovery ID**, then choose **Resume settings update**. System checks and
-setup previews target Development, independent of Quick Actions.
+```sh
+./start_ui.sh launcher
+./start_ui.sh desktop-entry install
+```
 
-**Preview model requirements** and **Check models** only inspect models; they do
-not download them. Model downloads and license acceptance use the terminal commands
-documented below. Setup does not start services, rent remote hosts or change
-Production. Use Quick Actions to manage services after reviewing settings.
-Existing service ownership and permission checks remain unchanged.
+Initial setup, dependency installation, and scientific tool recipes run through the
+supported CLI entrypoints (`./start_ui.sh` and `./start_ui.sh tools`) rather than an
+in-panel wizard. Opening the launcher installs nothing and makes no mutations until you
+click an explicit action.
 
 ## Base prerequisites and boundaries
 
-Provide Linux, a supported Python with `pip`, and compatible Node/npm (Node 22 is
+Provide Linux, a supported Python 3 interpreter, and compatible Node/npm (Node 22 is
 recommended). A real `systemd --user` manager is required for managed Development
-startup. The installer does not elevate privileges, install host distro packages,
-start a system manager, or silently download a Python/Node interpreter. Missing
-base prerequisites produce an explicit blocker. Containers without systemd can
-exercise the setup interfaces but cannot establish managed-service acceptance.
+startup. Host `pip` is not required or invoked by managed Python prerequisites. The
+installer does not elevate privileges, install host distro packages, start a system
+manager, or silently download a Python/Node interpreter. Missing base prerequisites
+produce an explicit blocker. Containers without systemd can exercise the setup interfaces
+but cannot establish managed-service acceptance.
 
 Source may be a tracked Git archive: `.git`, existing caches, SIFs and developer
 virtual environments are not installation prerequisites. Python dependencies live

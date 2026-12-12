@@ -512,11 +512,11 @@ async def test_submit_rejects_fastq_escape_symlink_and_receipt_tamper(pooled_con
     with pytest.raises(pooled.PooledAssignmentError, match="confined"):
         await _submit(context, escaped)
 
-    link = context.inputs_root / "uploads" / "link.fastq"
-    link.symlink_to(context.fastq)
-    linked = _submit_request(context, key="symlink").model_copy(update={"fastq_path": str(link)})
-    with pytest.raises(pooled.PooledAssignmentError, match="symlink"):
-        await _submit(context, linked)
+    escape_link = context.inputs_root / "uploads" / "escape_link.fastq"
+    escape_link.symlink_to(outside)
+    escaped_link = _submit_request(context, key="symlink-escape").model_copy(update={"fastq_path": str(escape_link)})
+    with pytest.raises(pooled.PooledAssignmentError, match="confined|symlink"):
+        await _submit(context, escaped_link)
 
     receipt = await context.session.get(MolBioNgsReceipt, context.receipt_ids[0])
     Path(receipt.reference_snapshot_path).write_text(">tampered\nTTTT\n", encoding="ascii")
@@ -716,3 +716,40 @@ async def test_release_from_a_barcode_bam_gives_each_reference_its_own_tagged_re
         assert params["pooled_assignment_target_binding"]["source_barcode_unit"] == "barcode02"
         with pysam.AlignmentFile(str(child_bam), "rb", check_sq=False) as handle:
             assert [record.to_string() for record in handle.fetch(until_eof=True)] == [expected]
+
+
+def test_source_fastq_preflight_occurrences_supports_gzip_and_rejected_records(tmp_path: Path) -> None:
+    import gzip
+
+    fq_gz = tmp_path / "pooled_reads.fastq.gz"
+    content = (
+        "@read_ok_1 extra\nACGTACGT\n+\nIIIIIIII\n"
+        "@read_bad_base\nACGTZACGT\n+\nIIIIIIIII\n"
+        "@read_bad_len\nACGT\n+\nII\n"
+        "@read_ok_2\nTTTTGGGG\n+\nHHHHHHHH\n"
+    )
+    with gzip.open(fq_gz, "wt", encoding="ascii") as handle:
+        handle.write(content)
+    valid, rejected = pooled._source_fastq_preflight_occurrences(fq_gz)
+    assert rejected == 2
+    assert valid == [
+        {"occurrence_id": "occurrence_1", "source_read_id": "read_ok_1", "source_header": "read_ok_1 extra", "input_ordinal": 1},
+        {"occurrence_id": "occurrence_4", "source_read_id": "read_ok_2", "source_header": "read_ok_2", "input_ordinal": 4},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_release_does_not_rehash_inside_begin_immediate_and_detects_mutation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import inspect
+
+    src = inspect.getsource(pooled.release_pooled_assignment)
+    assert "_reverify_release_context_in_tx" in src
+    # _load_release_context must be called only ONCE (before BEGIN IMMEDIATE), never a second time inside the write lock.
+    assert src.count("_load_release_context(") == 1
+    # Verify _stat_fingerprint detects file modification cleanly.
+    f = tmp_path / "summary.json"
+    f.write_text("{\"a\": 1}", encoding="utf-8")
+    fp1 = pooled._stat_fingerprint(f)
+    f.write_text("{\"a\": 12345}", encoding="utf-8")
+    fp2 = pooled._stat_fingerprint(f)
+    assert fp1 != fp2

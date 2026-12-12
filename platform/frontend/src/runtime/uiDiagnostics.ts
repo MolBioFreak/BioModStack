@@ -1,15 +1,21 @@
 export type UiSurfaceProbe = {
   viteDev: boolean;
-  electronShell: boolean;
   cordovaShell: boolean;
+  tauriShell?: boolean;
+  tauriMobileShell?: boolean;
 };
 
 export type UiShellContext = {
+  shell?: string;
+  shellVersion?: string;
   runtimeMode?: string;
   frontendOrigin?: string;
   routerBasename?: string;
   windowUrl?: string;
   browserUrl?: string;
+  hideToTray?: boolean;
+  zoomFactor?: number;
+  lastRoute?: string | null;
 };
 
 export type UiDiagnosticsInput = {
@@ -53,11 +59,14 @@ function knownRevision(value: unknown): string | null {
 }
 
 export function resolveUiSurfaceLabel(surface: UiSurfaceProbe): string {
+  if (surface.tauriMobileShell) {
+    return 'APK/Tauri mobile shell';
+  }
   if (surface.cordovaShell) {
     return 'APK/Cordova stable shell';
   }
-  if (surface.electronShell) {
-    return 'Electron stable shell';
+  if (surface.tauriShell) {
+    return 'Tauri desktop shell';
   }
   if (surface.viteDev) {
     return 'Vite dev web';
@@ -89,6 +98,12 @@ export function buildUiDiagnosticsPayload(input: UiDiagnosticsInput): UiDiagnost
   );
 
   if (input.shellContext) {
+    if (input.shellContext.shell) {
+      addField(fields, 'Shell', input.shellContext.shell);
+    }
+    if (input.shellContext.shellVersion) {
+      addField(fields, 'Shell version', input.shellContext.shellVersion);
+    }
     addField(fields, 'Shell runtime', input.shellContext.runtimeMode);
     addField(fields, 'Shell frontend origin', input.shellContext.frontendOrigin);
     addField(fields, 'Shell router basename', input.shellContext.routerBasename);

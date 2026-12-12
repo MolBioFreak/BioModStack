@@ -188,7 +188,17 @@ def _prepare_esmfold2_task(job, root):
     prepared = {}
     for entry in entries:
         candidate = entry['sample_id']
-        structure, structure_bytes = _artifact(root, entry.get('cif'), candidate)
+        cif_decl = entry.get('cif')
+        pdb_decl = entry.get('pdb')
+        if cif_decl is not None and pdb_decl is not None:
+            raise CandidateIntegrityError('foreign_candidate_artifact', 'conflicting structure roles in manifest', candidate)
+        if cif_decl is not None:
+            structure_role, declared_structure = 'cif', cif_decl
+        elif pdb_decl is not None:
+            structure_role, declared_structure = 'pdb', pdb_decl
+        else:
+            raise CandidateIntegrityError('candidate_artifact_missing', 'declared artifact path is required', candidate)
+        structure, structure_bytes = _artifact(root, declared_structure, candidate)
         confidence = _structure_confidence(structure_bytes, structure['path'])
         metrics, metrics_bytes = _artifact(root, entry.get('metrics'), candidate)
         try:
@@ -197,7 +207,8 @@ def _prepare_esmfold2_task(job, root):
             raise CandidateIntegrityError('candidate_metrics_invalid', 'invalid candidate metrics JSON') from exc
         if not isinstance(payload, dict) or payload.get('sample_id') != candidate:
             raise CandidateIntegrityError('foreign_candidate_id', 'metrics candidate differs from declared candidate')
-        if payload.get('cif') != entry.get('cif'):
+        other_role = 'pdb' if structure_role == 'cif' else 'cif'
+        if payload.get(structure_role) != declared_structure or payload.get(other_role) is not None:
             raise CandidateIntegrityError('foreign_candidate_artifact', 'metrics structure differs from declared structure')
         from services.esmfold2_scientific_consumer import scalar_block
         block = scalar_block(payload, candidate_id=candidate, document_id=entry['metrics'],
@@ -297,6 +308,18 @@ def retained_usable_candidate_count(rows, root) -> int:
     return count
 
 
+def _same_storage_path(left: str | None, right: str | None) -> bool:
+    if left == right:
+        return True
+    if not left or not right:
+        return False
+    from services.storage_paths import resolve_storage_path
+    try:
+        return resolve_storage_path(left).resolve() == resolve_storage_path(right).resolve()
+    except (OSError, ValueError):
+        return False
+
+
 def _persisted_candidate_artifacts(receipt, row):
     """One persisted candidate binding policy for publication and selected reads."""
     artifacts = receipt['candidates'].get(row.name)
@@ -308,7 +331,7 @@ def _persisted_candidate_artifacts(receipt, row):
         native_extra = native_extra or (receipt['summary'].get('stage_id') == 'boltzgen' and role == 'native')
         native_extra = native_extra or (receipt['summary'].get('stage_id') == 'esmfold2' and role == 'native_confidence')
         field = row.pdb_path if role == 'structure' else row.json_path
-        if not native_extra and field != evidence['path']:
+        if not native_extra and not _same_storage_path(field, evidence['path']):
             raise CandidateIntegrityError('candidate_publication_mismatch', 'persisted artifact identity differs from declaration')
     return artifacts
 
@@ -398,8 +421,8 @@ async def read_addressed_native_file(job, session, publication, root, name, pref
     if len(rows) != 1:
         raise ValueError('Native registered artifact identity changed')
     row = rows[0]
-    if (row.attempt, row.storage_path, row.sha256, row.bytes) != (
-            publication['attempt'], str(root / name), info['sha256'], info['bytes']):
+    if ((row.attempt, row.sha256, row.bytes) != (publication['attempt'], info['sha256'], info['bytes'])
+            or not _same_storage_path(row.storage_path, str(root / name))):
         raise ValueError('Native registered artifact changed')
     byte_range = (record['offset'], record['bytes']) if record is not None else None
     path, raw = _regular(root, name, byte_range=byte_range)
@@ -413,11 +436,12 @@ def native_page_root(job, publication, *, schema, campaign_root):
     from pathlib import Path
     if (publication.get('schema') != schema or publication.get('job_id') != job.id
             or publication.get('campaign_root') != campaign_root
-            or not job.output_dir or publication.get('root') != str(Path(job.output_dir).absolute())
+            or not job.output_dir or not _same_storage_path(publication.get('root'), job.output_dir)
             or publication.get('attempt') != (job.retry_count or 0)
             or publication.get('remote_attempt_id') != job.remote_attempt_id):
         raise ValueError('Native publication owner, root or attempt changed')
-    output = Path(publication['root'])
+    from services.storage_paths import resolve_lexical_storage_path
+    output = resolve_lexical_storage_path(publication['root'])
     if output.is_symlink() or not output.is_dir():
         raise ValueError('Native published root unavailable')
     root = output
@@ -455,7 +479,7 @@ def verify_addressed_design_artifacts(job, row, root, *, verify_file):
                      if item.get('state') in {None, 'ready'}
                      and re.fullmatch(r'[0-9a-f]{64}', str(item.get('sha256') or ''))
                      and isinstance(item.get('path'), str)
-                     and Path(item['path']).resolve() == Path(row.pdb_path).resolve()), None)
+                     and _same_storage_path(item['path'], row.pdb_path)), None)
     if selected is None:
         raise CandidateIntegrityError('missing_candidate_declaration', 'design has no authoritative result digest')
     publication = (job.provenance or {}).get('core_protein_candidate_publication')
@@ -465,7 +489,7 @@ def verify_addressed_design_artifacts(job, row, root, *, verify_file):
             raise CandidateIntegrityError('missing_candidate_declaration', 'invalid native publication')
         native = _persisted_candidate_artifacts(publication, row)
         structure = native.get('structure')
-        if not isinstance(structure, dict) or structure.get('path') != row.pdb_path or structure.get('sha256') != selected['sha256']:
+        if not isinstance(structure, dict) or not _same_storage_path(structure.get('path'), row.pdb_path) or structure.get('sha256') != selected['sha256']:
             raise CandidateIntegrityError('candidate_publication_mismatch', 'selected structure differs from native authority')
         evidence = list(native.values()) + [candidate_manifest(publication, row.name)]
         evidence.extend(record['artifact'] for record in publication.get('execution_settings', []))

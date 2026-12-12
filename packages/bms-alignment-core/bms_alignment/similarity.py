@@ -1,14 +1,17 @@
 """Deterministic quick identity statistics for a rectangular displayed alignment.
 
 Exact, case-insensitive symbol identity; '-' and '.' are gaps. No substitution
-matrix or inference of biological function. Limits bound the optional pair table,
-not the all-row column calculation, and are reported explicitly to API callers.
+matrix or inference of biological function. Limits bound the optional pair table
+and per-reference comparison table, not the all-row column calculation, and are
+reported explicitly to API callers.
 """
 from collections.abc import Sequence
 from itertools import combinations
 
 PAIR_CELL_LIMIT = 5_000_000
 PAIR_COUNT_LIMIT = 200
+REFERENCE_PAIR_LIMIT = 5_000
+REFERENCE_CELL_LIMIT = 20_000_000
 MAP_BIN_LIMIT = 160
 POLICY = ('Exact symbol identity, ignoring case. Columns with a gap (- or .) in '
           'either row are excluded for that pair. Ambiguous symbols match only '
@@ -17,7 +20,7 @@ POLICY = ('Exact symbol identity, ignoring case. Columns with a gap (- or .) in 
           'multiple alignment; they do not perform a new pairwise alignment.')
 
 
-def alignment_similarity(rows: Sequence[tuple[str, str]]) -> dict:
+def _validate_rows(rows: Sequence[tuple[str, str]]) -> tuple[list[tuple[str, str]], int]:
     if (not rows or any(not isinstance(sequence, str) for _, sequence in rows)
             or len({len(sequence) for _, sequence in rows}) != 1 or not rows[0][1]):
         raise ValueError('a nonempty rectangular alignment is required')
@@ -32,14 +35,18 @@ def alignment_similarity(rows: Sequence[tuple[str, str]]) -> dict:
     if any(any(not '!' <= c <= '~' for c in sequence) for _, sequence in rows):
         raise ValueError('alignment sequences must contain printable ASCII symbols without whitespace')
     normalized = [(ident, sequence.upper()) for ident, sequence in rows]
-    columns = len(normalized[0][1])
+    return normalized, len(normalized[0][1])
+
+
+def alignment_similarity(rows: Sequence[tuple[str, str]]) -> dict:
+    normalized, columns = _validate_rows(rows)
     comparable = identical = 0
     for column in zip(*(sequence for _, sequence in normalized)):
         if any(symbol in '-.' for symbol in column):
             continue
         comparable += 1
         identical += len(set(column)) == 1
-    pair_count = len(rows) * (len(rows) - 1) // 2
+    pair_count = len(normalized) * (len(normalized) - 1) // 2
     complete = pair_count <= PAIR_COUNT_LIMIT and pair_count * columns <= PAIR_CELL_LIMIT
     lengths = {ident: sum(c not in '-.' for c in sequence) for ident, sequence in normalized}
     pairs = []
@@ -78,3 +85,56 @@ def alignment_similarity(rows: Sequence[tuple[str, str]]) -> dict:
             'mean_pairwise_identity_percent': sum(defined) / len(defined) if defined else None,
             'identical_columns': identical, 'compared_columns': comparable,
             'conserved_column_percent': 100 * identical / comparable if comparable else None}
+
+
+def reference_similarity(rows: Sequence[tuple[str, str]], reference_row_id: str) -> dict:
+    """Compare one reference sequence against every other row in linear O(N) time."""
+    normalized, columns = _validate_rows(rows)
+    by_id = dict(normalized)
+    if not isinstance(reference_row_id, str) or reference_row_id not in by_id:
+        raise KeyError(reference_row_id)
+    pair_count = len(normalized) - 1
+    complete = pair_count <= REFERENCE_PAIR_LIMIT and pair_count * columns <= REFERENCE_CELL_LIMIT
+    pairs = []
+    if complete and pair_count > 0:
+        ref = by_id[reference_row_id]
+        ref_length = sum(c != '-' and c != '.' for c in ref)
+        bin_count = min(MAP_BIN_LIMIT, ref_length)
+        ref_bin = []
+        pos = 0
+        for c in ref:
+            if c != '-' and c != '.':
+                ref_bin.append(pos * bin_count // ref_length)
+                pos += 1
+            else:
+                ref_bin.append(-1)
+        for other_id, other in normalized:
+            if other_id == reference_row_id:
+                continue
+            left_bins = [[0, 0, 0] for _ in range(bin_count)]
+            matches = denominator = other_length = 0
+            for a, b, bi in zip(ref, other, ref_bin):
+                has_other = b != '-' and b != '.'
+                if has_other:
+                    other_length += 1
+                if bi >= 0:
+                    if has_other:
+                        denominator += 1
+                        if a == b:
+                            matches += 1
+                            left_bins[bi][0] += 1
+                        else:
+                            left_bins[bi][1] += 1
+                    else:
+                        left_bins[bi][2] += 1
+            pairs.append({'left_row_id': reference_row_id, 'right_row_id': other_id,
+                          'identical': matches, 'compared': denominator,
+                          'identity_percent': 100 * matches / denominator if denominator else None,
+                          'left_length': ref_length, 'right_length': other_length,
+                          'left_aligned_percent': 100 * denominator / ref_length if ref_length else None,
+                          'right_aligned_percent': 100 * denominator / other_length if other_length else None,
+                          'left_map': left_bins})
+    return {'policy': POLICY, 'reference_row_id': reference_row_id,
+            'pairs': pairs, 'pairs_complete': complete,
+            'pair_count': pair_count, 'pair_count_limit': REFERENCE_PAIR_LIMIT,
+            'pair_cell_limit': REFERENCE_CELL_LIMIT, 'map_bin_limit': MAP_BIN_LIMIT}

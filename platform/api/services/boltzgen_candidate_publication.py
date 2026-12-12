@@ -176,8 +176,7 @@ async def verified_boltzgen_design(session, design):
             raise CandidateIntegrityError('missing_candidate_declaration', 'no marked BoltzGen owner')
         if not isinstance(job.output_dir, str) or not job.output_dir:
             raise CandidateIntegrityError('candidate_artifact_missing', 'no authorized output directory')
-        output = Path(job.output_dir)
-        output = resolve_runtime_data_path(output) if output.is_absolute() else get_data_root() / output
+        output = resolve_runtime_data_path(job.output_dir)
         if not isinstance((job.provenance or {}).get('core_protein_candidate_publication'), dict):
             raise CandidateIntegrityError('missing_candidate_declaration', 'no persisted publication authority')
         observations = {}
@@ -221,11 +220,14 @@ async def ingest(job, output, session, *, commit=True):
     revalidate_prepared_publication(root, receipt)
     # Entire set has been checked. Only now may review cleanup and writes occur.
     await session.execute(delete(Design).where(Design.job_id == job.id, Design.source_stage.is_not(None)))
+    from services.binder_diagnostic_selection import boltzgen_chain_roles
     for candidate, item in prepared.items():
         payload = item['payload']
         design_id = str(uuid.uuid4())
+        role_map = boltzgen_chain_roles(job, item['artifacts']['structure']['path'], payload)
         design = Design(id=design_id, job_id=job.id, name=candidate, producer_model_id='boltzgen',
             pdb_path=item['artifacts']['structure']['path'], json_path=item['artifacts']['metrics']['path'],
+            review_role_map=role_map,
             confidence_metrics={**payload, 'core_protein_scientific_contract': 1,
                                 'core_protein_scientific': scalar_block(item, design_id),
                                 'core_protein_candidate_artifacts': item['artifacts']})
@@ -271,7 +273,8 @@ async def _generation_publication(job, output, session, *, publish=False, offset
     """Wrap existing native accounting authority; do not re-rank or invent joins."""
     import asyncio
     from database import JobArtifact
-    if job.model_id != 'boltzgen' or not job.output_dir or Path(job.output_dir).absolute() != Path(output).absolute():
+    from services.storage_paths import same_storage_path
+    if job.model_id != 'boltzgen' or not job.output_dir or not same_storage_path(job.output_dir, output):
         raise ValueError('BoltzGen generation publication root or owner differs')
     if _prepared is None:
         observations = {}
@@ -304,8 +307,10 @@ async def _generation_publication(job, output, session, *, publish=False, offset
         files[path.relative_to(root).as_posix()] = {'sha256': entry['sha256'], 'bytes': path.stat().st_size}
     report_raw = observations[core['manifest']['path']][1]
     report = json.loads(report_raw)
+    from paths import resolve_runtime_data_path
+    resolved_output = resolve_runtime_data_path(output).resolve()
     publication = {'schema': 'boltzgen.generation-publication.v1', 'job_id': job.id,
-                   'root': str(Path(output).absolute()), 'campaign_root': 'collected/boltzgen_filtered',
+                   'root': str(resolved_output), 'campaign_root': 'collected/boltzgen_filtered',
                    'attempt': job.retry_count or 0, 'remote_attempt_id': job.remote_attempt_id, 'files': files}
     if previous is None or 'record_index' in previous:
         from services.core_protein_result_contract import native_record_index
@@ -333,7 +338,8 @@ async def _generation_publication(job, output, session, *, publish=False, offset
                               provenance={'model_id': 'boltzgen'})
             session.add(row)
             owned[name] = row
-        elif (row.storage_path, row.sha256, row.bytes, row.attempt) != (str(root / name), info['sha256'], info['bytes'], publication['attempt']):
+        elif (not same_storage_path(row.storage_path, root / name)
+              or (row.sha256, row.bytes, row.attempt) != (info['sha256'], info['bytes'], publication['attempt'])):
             raise ValueError('BoltzGen registered artifact changed')
     publication['candidates'] = []
     for design in sorted(designs, key=lambda d: d.name):
@@ -457,8 +463,24 @@ async def _observation_refs(job, session, page):
     artifact = await session.scalar(select(JobArtifact).where(
         JobArtifact.owner_job_id == job.id, JobArtifact.attempt == (job.retry_count or 0),
         JobArtifact.logical_path == 'boltzgen/native/filter_summary.json'))
-    if artifact is not None:
-        for record in page['records']:
+    for record in page['records']:
+        design_id = record.get('design_id')
+        structures = [item for item in (record.get('structures') or [])
+                      if isinstance(item, dict) and item.get('artifact_id')]
+        if design_id and structures:
+            primary = next((item for item in structures if item.get('primary')), structures[0])
+            document = {'artifact_id': primary['artifact_id']}
+            if primary.get('target_state') is not None:
+                document['target_state'] = primary['target_state']
+            if primary.get('model') is not None:
+                document['model'] = primary['model']
+            record['candidate_ref'] = {
+                'kind': 'design',
+                'job_id': job.id,
+                'design_id': design_id,
+                'document': document,
+            }
+        elif artifact is not None:
             record['candidate_ref'] = {'kind': 'native_observation', 'job_id': job.id,
                 'publication_ref': artifact.id, 'native_record_id': record['candidate_id']}
     return page

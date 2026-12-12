@@ -1,19 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-import array
 from dataclasses import dataclass
-import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
-import socket
 import stat
 import time
-import tempfile
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -43,7 +40,17 @@ from paths import get_allowed_roots, get_molbio_ngs_reference_root, get_results_
 from services import ngs_alignment_sessions, ont_raw_signal, ont_signal_workbench
 from services.ont_local_images import configured_container_runtime, local_image_identity
 from services.container_cli_environment import container_cli_environment as _container_cli_env, container_user_namespace_args
-from services.file_lease_signals import lease_break_generation
+from services.ont_signal_container import (
+    build_script_overlay_mounts,
+    cached_local_image_identity,
+    inject_container_name,
+    is_missing_container_error,
+    load_runtime_policy,
+    resolve_confined_path,
+    sha256_file_cached,
+    terminate_subprocess_group,
+    verify_file_content_identity,
+)
 
 logger = logging.getLogger(__name__)
 LEASE_SECONDS = 300
@@ -223,32 +230,16 @@ def _mapping_profile_render_args(profile: Any) -> list[str]:
     return ["--kmer-length", str(kmer_length)]
 
 
-def _identity_from_descriptor(descriptor: int) -> tuple[str, int, tuple[int, int, int, int, int]]:
-    before = os.fstat(descriptor)
-    if not stat.S_ISREG(before.st_mode) or before.st_size <= 0:
-        raise RuntimeError("governed parent must be a non-empty retained regular file")
-    digest = hashlib.sha256()
-    offset = 0
-    while chunk := os.pread(descriptor, 1024 * 1024, offset):
-        digest.update(chunk)
-        offset += len(chunk)
-    after = os.fstat(descriptor)
-    identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
-    if identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
-        raise RuntimeError("governed parent changed while hashing")
-    return digest.hexdigest(), offset, identity
-
-
 def _lexical_absolute(path: Path) -> Path:
     raw = str(path)
     if not os.path.isabs(raw) or any(part in {"", ".", ".."} for part in raw.split(os.sep)[1:]):
-        raise RuntimeError("retained parent path is not lexical absolute authority")
+        raise RuntimeError("governed parent path is not lexical absolute authority")
     return Path(os.path.abspath(raw))
 
 
-def _open_beneath_governed_root(path: Path, governed_roots: tuple[Path, ...]) -> int:
+def _resolve_under_governed_roots(path: Path, governed_roots: tuple[Path, ...], *, label: str) -> Path:
     candidate = _lexical_absolute(path)
-    matches: list[tuple[int, Path, Path]] = []
+    matches: list[tuple[int, Path]] = []
     for raw_root in governed_roots:
         try:
             root = _lexical_absolute(Path(raw_root))
@@ -256,69 +247,41 @@ def _open_beneath_governed_root(path: Path, governed_roots: tuple[Path, ...]) ->
         except (RuntimeError, ValueError):
             continue
         if relative.parts:
-            matches.append((len(root.parts), root, relative))
+            matches.append((len(root.parts), root))
     if not matches:
-        raise RuntimeError("retained parent is outside approved governed roots")
-    _depth, root, relative = max(matches, key=lambda item: item[0])
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    descriptor = os.open(os.sep, flags)
+        raise RuntimeError("governed parent is outside approved governed roots")
+    _depth, matched_root = max(matches, key=lambda item: item[0])
     try:
-        for component in root.parts[1:]:
-            child = os.open(component, flags, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
-        for component in relative.parts[:-1]:
-            child = os.open(component, flags, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
-        file_descriptor = os.open(
-            relative.parts[-1],
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-            dir_fd=descriptor,
-        )
-        if not stat.S_ISREG(os.fstat(file_descriptor).st_mode):
-            os.close(file_descriptor)
-            raise RuntimeError("governed parent must be a retained regular file")
-        return file_descriptor
-    except RuntimeError:
-        raise
-    except OSError as exc:
-        raise RuntimeError(
-            "retained parent cannot be traversed beneath its governed root without symbolic links"
-        ) from exc
-    finally:
-        os.close(descriptor)
+        return resolve_confined_path(candidate, matched_root, label=label)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 @dataclass(frozen=True)
-class RetainedParent:
-    fd: int
+class MountedParent:
+    path: Path
     alias: str
     sha256: str
     size_bytes: int
-    identity: tuple[int, int, int, int, int]
 
 
 @dataclass(frozen=True)
 class MoveBamAuthority:
-    path: Path | None
+    path: Path
     receipt: OntExternalMoveBamRegistrationReceipt | None
-    root_fd: int | None = None
-    relative: Path | None = None
+    external_root: Path | None = None
 
 
-class RetainedParentSet:
-    """Own read-leased descriptors until OCI cleanup and publication finish."""
+class MountedParentSet:
+    """Track content-verified read-only bind-mounted parent inputs for container stages."""
 
     def __init__(self, governed_roots: tuple[Path, ...] | None = None) -> None:
-        self._opened_at_generation = lease_break_generation()
-        self._parents: list[RetainedParent] = []
-        self._root_descriptors: list[tuple[int, tuple[int, int, int]]] = []
+        self._parents: list[MountedParent] = []
         self._closed = False
         self._governed_roots = governed_roots
 
     @property
-    def parents(self) -> tuple[RetainedParent, ...]:
+    def parents(self) -> tuple[MountedParent, ...]:
         return tuple(self._parents)
 
     async def pin_async(
@@ -328,9 +291,9 @@ class RetainedParentSet:
         alias: str,
         expected_sha256: str,
         expected_size: int,
-    ) -> RetainedParent:
+    ) -> MountedParent:
         if self._closed:
-            raise RuntimeError("retained-parent set is closed")
+            raise RuntimeError("parent set is closed")
         if (
             not alias
             or alias in {".", ".."}
@@ -339,183 +302,89 @@ class RetainedParentSet:
             or len(alias) > 128
             or any(parent.alias == alias for parent in self._parents)
         ):
-            raise RuntimeError("retained-parent alias is invalid or duplicated")
+            raise RuntimeError("parent alias is invalid or duplicated")
         governed_roots = self._governed_roots or (path.parent,)
-        descriptor = _open_beneath_governed_root(path, governed_roots)
-        leased = False
-        try:
-            if not hasattr(fcntl, "F_SETLEASE"):
-                raise RuntimeError("Linux file leases are unavailable")
-            fcntl.fcntl(descriptor, fcntl.F_SETOWN, os.getpid())
-            fcntl.fcntl(descriptor, fcntl.F_SETLEASE, fcntl.F_RDLCK)
-            leased = True
-            digest, size, identity = await asyncio.to_thread(_identity_from_descriptor, descriptor)
-            if digest != expected_sha256 or size != expected_size:
-                raise ParentAuthorityDrift("retained parent diverged from immutable hash/size authority")
-            parent = RetainedParent(descriptor, alias, digest, size, identity)
-            self._parents.append(parent)
-            self.assert_unbroken()
-            return parent
-        except BaseException:
-            if leased:
-                try:
-                    fcntl.fcntl(descriptor, fcntl.F_SETLEASE, fcntl.F_UNLCK)
-                except OSError:
-                    pass
-            os.close(descriptor)
-            raise
 
-    async def pin_beneath_root_async(
-        self,
-        root_fd: int,
-        relative: Path,
-        *,
-        alias: str,
-        expected_sha256: str,
-        expected_size: int,
-    ) -> RetainedParent:
-        if self._closed or not relative.parts or relative.is_absolute() or any(
-            part in {"", ".", ".."} for part in relative.parts
-        ):
-            os.close(root_fd)
-            raise RuntimeError("external retained-parent selector is invalid")
-        if (
-            not alias
-            or alias in {".", ".."}
-            or "/" in alias
-            or "\\" in alias
-            or len(alias) > 128
-            or any(parent.alias == alias for parent in self._parents)
-        ):
-            os.close(root_fd)
-            raise RuntimeError("retained-parent alias is invalid or duplicated")
-        root_info = os.fstat(root_fd)
-        if not stat.S_ISDIR(root_info.st_mode):
-            os.close(root_fd)
-            raise RuntimeError("external retained-parent root is not a directory")
-        root_identity = (root_info.st_dev, root_info.st_ino, root_info.st_ctime_ns)
-        self._root_descriptors.append((root_fd, root_identity))
-        descriptor: int | None = None
-        parent_fd = os.dup(root_fd)
-        leased = False
-        try:
-            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-            for component in relative.parts[:-1]:
-                child_fd = os.open(component, flags, dir_fd=parent_fd)
-                os.close(parent_fd)
-                parent_fd = child_fd
-            descriptor = os.open(
-                relative.parts[-1],
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=parent_fd,
-            )
-            if not hasattr(fcntl, "F_SETLEASE"):
-                raise RuntimeError("Linux file leases are unavailable")
-            fcntl.fcntl(descriptor, fcntl.F_SETOWN, os.getpid())
-            fcntl.fcntl(descriptor, fcntl.F_SETLEASE, fcntl.F_RDLCK)
-            leased = True
-            digest, size, identity = await asyncio.to_thread(
-                _identity_from_descriptor, descriptor
-            )
-            if digest != expected_sha256 or size != expected_size:
-                raise ParentAuthorityDrift("retained parent diverged from immutable hash/size authority")
-            parent = RetainedParent(descriptor, alias, digest, size, identity)
-            self._parents.append(parent)
-            self.assert_unbroken()
-            return parent
-        except BaseException:
-            if descriptor is not None:
-                if leased:
-                    try:
-                        fcntl.fcntl(descriptor, fcntl.F_SETLEASE, fcntl.F_UNLCK)
-                    except OSError:
-                        pass
-                os.close(descriptor)
-            self._root_descriptors.remove((root_fd, root_identity))
-            os.close(root_fd)
-            raise
-        finally:
-            os.close(parent_fd)
+        def _verify() -> MountedParent:
+            resolved = _resolve_under_governed_roots(path, governed_roots, label=f"parent {alias}")
+            try:
+                _resolved, digest, size = verify_file_content_identity(
+                    resolved,
+                    expected_sha256=expected_sha256,
+                    expected_size=expected_size,
+                    label=f"parent {alias}",
+                )
+            except ValueError as exc:
+                raise ParentAuthorityDrift("retained parent diverged from immutable hash/size authority") from exc
+            return MountedParent(resolved, alias, digest, size)
+
+        parent = await asyncio.to_thread(_verify)
+        self._parents.append(parent)
+        self.assert_unbroken()
+        return parent
 
     def assert_unbroken(self) -> None:
-        if self._closed or lease_break_generation() != self._opened_at_generation:
-            raise ParentAuthorityDrift("retained-parent read lease was broken")
+        if self._closed:
+            raise ParentAuthorityDrift("parent set is closed")
         for parent in self._parents:
-            current = os.fstat(parent.fd)
-            if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns) != parent.identity:
-                raise ParentAuthorityDrift("retained-parent descriptor identity changed")
-        for descriptor, identity in self._root_descriptors:
-            current = os.fstat(descriptor)
-            if (current.st_dev, current.st_ino, current.st_ctime_ns) != identity:
-                raise ParentAuthorityDrift("retained-parent root descriptor identity changed")
+            try:
+                verify_file_content_identity(
+                    parent.path,
+                    expected_sha256=parent.sha256,
+                    expected_size=parent.size_bytes,
+                    label=f"parent {parent.alias}",
+                )
+            except (OSError, ValueError) as exc:
+                raise ParentAuthorityDrift(f"parent {parent.alias} changed or disappeared") from exc
 
-    def metadata(self, operation_argv: list[str]) -> dict[str, Any]:
+    def mount_args(self) -> list[str]:
         self.assert_unbroken()
-        return {
-            "schema": "bms.ont-signal-fd-broker.v1",
-            "operation_argv": operation_argv,
-            "parents": [
-                {"alias": parent.alias, "sha256": parent.sha256, "size_bytes": parent.size_bytes}
-                for parent in self._parents
-            ],
-        }
+        args: list[str] = []
+        for parent in self._parents:
+            args.extend(["--mount", f"type=bind,src={parent.path},dst=/parents/{parent.alias},readonly"])
+        return args
 
-    def subset(self, aliases: set[str]) -> "RetainedParentView":
-        return RetainedParentView(self, aliases)
+    def subset(self, aliases: set[str]) -> "MountedParentView":
+        return MountedParentView(self, aliases)
 
     def close(self) -> None:
-        if self._closed:
-            return
-        for parent in reversed(self._parents):
-            try:
-                fcntl.fcntl(parent.fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
-            except OSError:
-                pass
-            try:
-                os.close(parent.fd)
-            except OSError:
-                pass
-        for descriptor, _identity in reversed(self._root_descriptors):
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
         self._closed = True
 
-    def __enter__(self) -> "RetainedParentSet":
+    def __enter__(self) -> "MountedParentSet":
         return self
 
     def __exit__(self, *_args: Any) -> None:
         self.close()
 
 
-class RetainedParentView:
-    """Expose only the retained descriptors needed by one runtime stage."""
+class MountedParentView:
+    """Expose only the mounted parent inputs needed by one runtime stage."""
 
-    def __init__(self, owner: RetainedParentSet, aliases: set[str]) -> None:
+    def __init__(self, owner: MountedParentSet, aliases: set[str]) -> None:
         owner.assert_unbroken()
         selected = tuple(parent for parent in owner.parents if parent.alias in aliases)
         if {parent.alias for parent in selected} != aliases:
-            raise RuntimeError("retained-parent subset is incomplete")
+            raise RuntimeError("parent subset is incomplete")
         self._owner, self._parents = owner, selected
 
     @property
-    def parents(self) -> tuple[RetainedParent, ...]:
+    def parents(self) -> tuple[MountedParent, ...]:
         return self._parents
 
     def assert_unbroken(self) -> None:
         self._owner.assert_unbroken()
 
-    def metadata(self, operation_argv: list[str]) -> dict[str, Any]:
+    def mount_args(self) -> list[str]:
         self.assert_unbroken()
-        return {
-            "schema": "bms.ont-signal-fd-broker.v1",
-            "operation_argv": operation_argv,
-            "parents": [
-                {"alias": parent.alias, "sha256": parent.sha256, "size_bytes": parent.size_bytes}
-                for parent in self._parents
-            ],
-        }
+        args: list[str] = []
+        for parent in self._parents:
+            args.extend(["--mount", f"type=bind,src={parent.path},dst=/parents/{parent.alias},readonly"])
+        return args
+
+
+RetainedParent = MountedParent
+RetainedParentSet = MountedParentSet
+RetainedParentView = MountedParentView
 
 
 def _append_lease_recovery_receipt(
@@ -585,9 +454,7 @@ class OntSignalWorker:
             except asyncio.CancelledError:
                 pass
         await self._remove_active_container()
-        if self._child is not None and self._child.returncode is None:
-            self._child.terminate()
-            await self._child.wait()
+        await terminate_subprocess_group(self._child)
         self._child = None
 
     @staticmethod
@@ -605,16 +472,19 @@ class OntSignalWorker:
             return uid, gid
 
         def outer_identity(path: str) -> int:
-            fields = Path(path).read_text(encoding="ascii").splitlines()[0].split()
+            try:
+                fields = Path(path).read_text(encoding="ascii").splitlines()[0].split()
+            except (OSError, IndexError):
+                return 0
             if len(fields) != 3 or fields[0] != "0" or fields[2] != "1":
                 return 0
             return int(fields[1])
 
         mapped_uid = outer_identity("/proc/self/uid_map")
         mapped_gid = outer_identity("/proc/self/gid_map")
-        if mapped_uid <= 0 or mapped_gid <= 0:
-            raise RuntimeError("SCM_RIGHTS broker requires a non-root host uid/gid")
-        return mapped_uid, mapped_gid
+        if mapped_uid > 0 and mapped_gid > 0:
+            return mapped_uid, mapped_gid
+        return uid, gid
 
     @staticmethod
     def _prepare_output_directory(path: Path, owner_id: str) -> None:
@@ -628,32 +498,14 @@ class OntSignalWorker:
 
     @staticmethod
     def _runtime_identity() -> dict[str, str]:
-        descriptor = os.open(
+        policy, policy_sha256 = load_runtime_policy(
             RUNTIME_POLICY_PATH,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            expected_schema="bms.ont-squigualiser-runtime-policy.v1",
         )
-        try:
-            raw = os.read(descriptor, 8193)
-            if len(raw) > 8192 or os.read(descriptor, 1):
-                raise RuntimeError("approved runtime policy manifest exceeds its bound")
-            opened = os.fstat(descriptor)
-            if not stat.S_ISREG(opened.st_mode):
-                raise RuntimeError("approved runtime policy manifest is not a regular file")
-        finally:
-            os.close(descriptor)
-        policy_sha256 = hashlib.sha256(raw).hexdigest()
-        try:
-            policy = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError("approved runtime policy manifest is invalid") from exc
-        if (
-            not isinstance(policy, dict)
-            or policy.get("schema") != "bms.ont-squigualiser-runtime-policy.v1"
-            or policy.get("network") != "none"
-        ):
-            raise RuntimeError("approved runtime policy manifest is invalid")
-        image, digest = local_image_identity(
-            "BMS_ONT_SQUIGUALISER_IMAGE", configured_container_runtime()
+        image, digest = cached_local_image_identity(
+            "BMS_ONT_SQUIGUALISER_IMAGE",
+            configured_container_runtime(),
+            resolver=local_image_identity,
         )
         return {
             "image": image,
@@ -667,9 +519,10 @@ class OntSignalWorker:
     def _container_command(
         self,
         output_dir: Path,
-        broker_dir: Path,
         *,
         kind: str,
+        parents: MountedParentSet | MountedParentView | None = None,
+        operation_argv: list[str] | None = None,
         identity: dict[str, str] | None = None,
     ) -> list[str]:
         identity = identity or self._runtime_identity()
@@ -678,9 +531,9 @@ class OntSignalWorker:
             raise RuntimeError("unsupported container runtime")
         uid, gid = self._container_user_identity()
         output = Path(os.path.abspath(output_dir))
-        broker = Path(os.path.abspath(broker_dir))
-        if not output.is_dir() or output.is_symlink() or not broker.is_dir() or broker.is_symlink():
-            raise RuntimeError("container output or broker directory is invalid")
+        if not output.is_dir() or output.is_symlink():
+            raise RuntimeError("container output directory is invalid")
+        parent_mounts = parents.mount_args() if parents is not None else []
         command = [
             runtime, "run", *container_user_namespace_args(runtime), "--pull=never", "--network", "none", "--read-only", "--user", f"{uid}:{gid}",
             "--pids-limit", "128", "--memory", "4g", "--cpus", "4", "--cap-drop", "ALL",
@@ -688,10 +541,10 @@ class OntSignalWorker:
             "--ulimit", f"fsize={FILE_SIZE_LIMITS[kind]}:{FILE_SIZE_LIMITS[kind]}",
             "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=512m",
             "--mount", f"type=bind,src={output},dst=/output",
-            "--mount", f"type=bind,src={broker},dst=/broker",
+            *parent_mounts,
+            *build_script_overlay_mounts("ont_signal_runtime.py"),
             identity["image"],
-            "python3", "/opt/bms/ont_signal_runtime.py", "broker",
-            "--socket", "/broker/parents.sock", "--timeout-seconds", "30",
+            "python3", "/opt/bms/ont_signal_runtime.py", *(operation_argv or []),
         ]
         return command
 
@@ -711,35 +564,22 @@ class OntSignalWorker:
             policy_path, image_env, schema = approvals[stage]
         except KeyError as exc:
             raise RuntimeError("unknown comparison runtime stage") from exc
-        descriptor = os.open(policy_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            raw = os.read(descriptor, 8193)
-            opened = os.fstat(descriptor)
-            if len(raw) > 8192 or os.read(descriptor, 1) or not stat.S_ISREG(opened.st_mode):
-                raise RuntimeError("approved comparison runtime policy is not a bounded regular file")
-        finally:
-            os.close(descriptor)
-        policy_sha256 = hashlib.sha256(raw).hexdigest()
-        try:
-            policy = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError("approved comparison runtime policy is invalid") from exc
-        if (
-            not isinstance(policy, dict)
-            or policy.get("schema") != schema
-            or policy.get("network") != "none"
-            or not HEX64.fullmatch(str(policy.get("wrapper_sha256", "")))
-        ):
+        policy, policy_sha256 = load_runtime_policy(policy_path, expected_schema=schema)
+        if not HEX64.fullmatch(str(policy.get("wrapper_sha256", ""))):
             raise RuntimeError("approved comparison runtime policy is invalid")
-        image, digest = local_image_identity(
-            image_env, configured_container_runtime()
+        image, digest = cached_local_image_identity(
+            image_env,
+            configured_container_runtime(),
+            resolver=local_image_identity,
         )
-        # The immutable image owns its wrapper, not an unused host-side copy.
         return {"stage": stage, "image": image, "image_digest": digest,
                 "policy_sha256": policy_sha256, "wrapper_sha256": policy["wrapper_sha256"]}
 
     def _comparison_container_command(
-        self, stage: str, output_dir: Path, broker_dir: Path,
+        self, stage: str, output_dir: Path,
+        *,
+        parents: MountedParentSet | MountedParentView | None = None,
+        operation_argv: list[str] | None = None,
         identity: dict[str, str] | None = None,
     ) -> list[str]:
         identity = identity or self._comparison_runtime_identity(stage)
@@ -748,34 +588,39 @@ class OntSignalWorker:
             raise RuntimeError("unsupported container runtime")
         uid, gid = self._container_user_identity()
         output = Path(os.path.abspath(output_dir))
-        broker = Path(os.path.abspath(broker_dir))
-        if not output.is_dir() or output.is_symlink() or not broker.is_dir() or broker.is_symlink():
-            raise RuntimeError("comparison output or broker directory is invalid")
+        if not output.is_dir() or output.is_symlink():
+            raise RuntimeError("comparison output directory is invalid")
+        parent_mounts = parents.mount_args() if parents is not None else []
         common = [runtime, "run", *container_user_namespace_args(runtime), "--pull=never", "--network", "none", "--read-only",
                   "--user", f"{uid}:{gid}", "--cap-drop", "ALL", "--label", WORKER_LABEL,
                   "--security-opt", "no-new-privileges", "--mount",
-                  f"type=bind,src={output},dst=/output", "--mount",
-                  f"type=bind,src={broker},dst=/broker"]
+                  f"type=bind,src={output},dst=/output", *parent_mounts]
         if stage == "squigulator_producer":
             return [*common, "--pids-limit", "64", "--memory", "1g", "--cpus", "1",
                     "--ulimit", f"fsize={FILE_SIZE_LIMITS[stage]}:{FILE_SIZE_LIMITS[stage]}",
-                    "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=256m", identity["image"],
-                    "python3", "/opt/bms/ont_squigulator_runtime.py", "broker",
-                    "--socket", "/broker/parents.sock", "--timeout-seconds", "30"]
+                    "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=256m",
+                    *build_script_overlay_mounts("ont_squigulator_runtime.py"),
+                    identity["image"],
+                    "python3", "/opt/bms/ont_squigulator_runtime.py", *(operation_argv or [])]
         return [*common, "--pids-limit", "128", "--memory", "4g", "--cpus", "4",
                 "--ulimit", f"fsize={FILE_SIZE_LIMITS[stage]}:{FILE_SIZE_LIMITS[stage]}",
-                "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=512m", identity["image"],
-                "python3", "/opt/bms/ont_signal_comparison_runtime.py", "broker",
-                "--socket", "/broker/parents.sock", "--timeout-seconds", "30"]
+                "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=512m",
+                *build_script_overlay_mounts("ont_signal_comparison_runtime.py"),
+                identity["image"],
+                "python3", "/opt/bms/ont_signal_comparison_runtime.py", *(operation_argv or [])]
 
     @staticmethod
     def _stable_file_identity(path: Path) -> tuple[str, int]:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            digest, size, _identity = _identity_from_descriptor(descriptor)
-            return digest, size
-        finally:
-            os.close(descriptor)
+        if path.is_symlink():
+            raise RuntimeError("governed artifact cannot be a symbolic link")
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+            raise RuntimeError("governed artifact must be a non-empty regular file")
+        digest, _size = sha256_file_cached(path)
+        after = path.stat()
+        if after.st_size != info.st_size or after.st_mtime_ns != info.st_mtime_ns:
+            raise RuntimeError("governed artifact changed while hashing")
+        return digest, after.st_size
 
     @staticmethod
     async def _stable_file_identity_async(path: Path) -> tuple[str, int]:
@@ -808,31 +653,19 @@ class OntSignalWorker:
 
     @staticmethod
     def _read_json_report_identity(path: Path) -> tuple[dict[str, Any], str, int]:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            opened = os.fstat(descriptor)
-            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or opened.st_size > 1024 * 1024:
-                raise RuntimeError("runtime JSON report violates the bounded regular-file policy")
-            chunks: list[bytes] = []
-            digest = hashlib.sha256()
-            size = 0
-            while chunk := os.read(descriptor, 64 * 1024):
-                size += len(chunk)
-                if size > 1024 * 1024:
-                    raise RuntimeError("runtime JSON report exceeds the 1 MiB policy")
-                digest.update(chunk)
-                chunks.append(chunk)
-            after = os.fstat(descriptor)
-        finally:
-            os.close(descriptor)
-        if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != (
-            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns
-        ):
-            raise RuntimeError("runtime JSON report changed while reading")
-        value = json.loads(b"".join(chunks))
+        if path.is_symlink():
+            raise RuntimeError("runtime JSON report cannot be a symbolic link")
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+            raise RuntimeError("runtime JSON report violates the bounded regular-file policy")
+        with path.open("rb") as handle:
+            raw = handle.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise RuntimeError("runtime JSON report exceeds the 1 MiB policy")
+        value = json.loads(raw)
         if not isinstance(value, dict):
             raise RuntimeError("runtime JSON report must be an object")
-        return value, digest.hexdigest(), size
+        return value, hashlib.sha256(raw).hexdigest(), len(raw)
 
     @classmethod
     def _resolve_selected_raw_partitions(
@@ -998,8 +831,10 @@ class OntSignalWorker:
             self._stop.set()
             raise ContainerCleanupError("timed out while removing the bounded Squigualiser container")
         if cleanup.returncode != 0:
-            self._stop.set()
-            raise ContainerCleanupError(stderr[-MAX_FAILURE:].decode("utf-8", "replace") or "bounded container cleanup failed")
+            stderr_text = stderr[-MAX_FAILURE:].decode("utf-8", "replace")
+            if not is_missing_container_error(stderr_text):
+                self._stop.set()
+                raise ContainerCleanupError(stderr_text or "bounded container cleanup failed")
         self._active_container = None
 
     async def _recover_stale_containers(self) -> None:
@@ -1045,46 +880,6 @@ class OntSignalWorker:
                 raise ContainerLogLimitExceeded(f"container {stream_name} log output limit exceeded")
         return {"sha256": digest.hexdigest(), "size_bytes": size, "tail": bytes(tail).decode("utf-8", "replace")}
 
-    async def _send_fd_request(
-        self,
-        socket_path: Path,
-        parents: RetainedParentSet | RetainedParentView,
-        operation_argv: list[str],
-    ) -> None:
-        payload = json.dumps(
-            parents.metadata(operation_argv),
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-        if len(payload) > 256 * 1024:
-            raise RuntimeError("SCM_RIGHTS broker request exceeds its bound")
-        deadline = time.monotonic() + 30
-        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        connection.setblocking(False)
-        try:
-            while True:
-                parents.assert_unbroken()
-                try:
-                    await asyncio.get_running_loop().sock_connect(connection, str(socket_path))
-                    break
-                except (FileNotFoundError, ConnectionRefusedError):
-                    if self._child is not None and self._child.returncode is not None:
-                        raise RuntimeError("SCM_RIGHTS broker exited before descriptor transfer")
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("SCM_RIGHTS broker socket did not become ready")
-                    await asyncio.sleep(0.01)
-            connection.setblocking(True)
-            ancillary = [(
-                socket.SOL_SOCKET,
-                socket.SCM_RIGHTS,
-                array.array("i", [parent.fd for parent in parents.parents]).tobytes(),
-            )]
-            sent = connection.sendmsg([payload], ancillary)
-            if sent != len(payload):
-                raise RuntimeError("SCM_RIGHTS broker request was only partially transferred")
-        finally:
-            connection.close()
-
     def _runtime_that_ran(self, kind: str, item_id: str) -> dict[str, str]:
         """The image a finished task was started with."""
         dispatched = self._dispatched_runtime.get((kind, item_id))
@@ -1096,7 +891,7 @@ class OntSignalWorker:
 
     async def _invoke(
         self,
-        parents: RetainedParentSet | RetainedParentView,
+        parents: MountedParentSet | MountedParentView,
         operation_argv: list[str],
         kind: str,
         item_id: str,
@@ -1104,34 +899,42 @@ class OntSignalWorker:
         output_dir: Path,
         allowed_output_names: set[str] | None = None,
     ) -> dict[str, Any]:
-        broker_dir = Path(tempfile.mkdtemp(prefix=f"bms-ont-{kind}-", dir="/tmp"))
-        os.chmod(broker_dir, 0o700)
-        try:
-            # The image is resolved once, here. The command runs that image and the
-            # finished result is attributed to it, even if its tag moves meanwhile.
-            comparison = kind in {"squigulator_producer", "squigualiser_comparison_renderer"}
-            identity = self._comparison_runtime_identity(kind) if comparison else self._runtime_identity()
-            if len(self._dispatched_runtime) >= 64:
-                self._dispatched_runtime.pop(next(iter(self._dispatched_runtime)))
-            self._dispatched_runtime[(kind, item_id)] = identity
-            command = (
-                self._comparison_container_command(kind, output_dir, broker_dir, identity=identity)
-                if comparison
-                else self._container_command(output_dir, broker_dir, kind=kind, identity=identity)
-            )
-            return await self._execute(
-                command,
+        # Resolve image identity off the event loop once; attribute the finished result to it.
+        comparison = kind in {"squigulator_producer", "squigualiser_comparison_renderer"}
+        identity = (
+            await asyncio.to_thread(self._comparison_runtime_identity, kind)
+            if comparison
+            else await asyncio.to_thread(self._runtime_identity)
+        )
+        if len(self._dispatched_runtime) >= 64:
+            self._dispatched_runtime.pop(next(iter(self._dispatched_runtime)))
+        self._dispatched_runtime[(kind, item_id)] = identity
+        command = (
+            self._comparison_container_command(
                 kind,
-                item_id,
-                claim_token,
                 output_dir,
-                allowed_output_names,
                 parents=parents,
                 operation_argv=operation_argv,
-                broker_socket=broker_dir / "parents.sock",
+                identity=identity,
             )
-        finally:
-            shutil.rmtree(broker_dir, ignore_errors=True)
+            if comparison
+            else self._container_command(
+                output_dir,
+                kind=kind,
+                parents=parents,
+                operation_argv=operation_argv,
+                identity=identity,
+            )
+        )
+        return await self._execute(
+            command,
+            kind,
+            item_id,
+            claim_token,
+            output_dir,
+            allowed_output_names,
+            parents=parents,
+        )
 
     async def _execute(
         self,
@@ -1142,9 +945,7 @@ class OntSignalWorker:
         output_dir: Path,
         allowed_output_names: set[str] | None = None,
         *,
-        parents: RetainedParentSet | RetainedParentView,
-        operation_argv: list[str],
-        broker_socket: Path,
+        parents: MountedParentSet | MountedParentView,
     ) -> dict[str, Any]:
         table = {
             "move": OntMoveTableSource, "calibration": OntSignalCalibrationJob,
@@ -1171,10 +972,9 @@ class OntSignalWorker:
                     raise asyncio.CancelledError()
                 raise TerminalFenceLost(f"{kind} execution lease was lost before launch")
             await session.commit()
-        runtime = command[0]
-        container_name = f"bms-ont-signal-{kind}-{hashlib.sha256(f'{item_id}:{claim_token}'.encode()).hexdigest()[:24]}"
-        command = [*command[:2], "--name", container_name, *command[2:]]
-        self._active_container = (runtime, container_name)
+        command, runtime, container_name = inject_container_name(
+            command, f"bms-ont-signal-{kind}", f"{item_id}-{claim_token}"
+        )
         drains: list[asyncio.Task[dict[str, Any]]] = []
         try:
             self._child = await asyncio.create_subprocess_exec(
@@ -1183,7 +983,7 @@ class OntSignalWorker:
                 env=_container_cli_env(),
                 start_new_session=True,
             )
-            await self._send_fd_request(broker_socket, parents, operation_argv)
+            self._active_container = (runtime, container_name)
             assert self._child.stdout is not None and self._child.stderr is not None
             drains = [
                 asyncio.create_task(self._drain_stream(self._child.stdout, "stdout")),
@@ -1246,9 +1046,7 @@ class OntSignalWorker:
                 raise RuntimeError(receipt["stderr_tail"] or "Squigualiser runtime failed")
             return receipt
         finally:
-            if self._child is not None and self._child.returncode is None:
-                self._child.kill()
-                await self._child.wait()
+            await terminate_subprocess_group(self._child)
             for task in drains:
                 if not task.done():
                     task.cancel()
@@ -1558,75 +1356,32 @@ class OntSignalWorker:
             or not relative.name.lower().endswith(".bam")
         ):
             raise RuntimeError("external move-BAM receipt path authority is invalid")
-        _root, root_fd, root_info = ont_signal_workbench._open_external_move_bam_root()
-        if (root_info.st_dev, root_info.st_ino) != (receipt.root_device, receipt.root_inode):
-            os.close(root_fd)
-            raise RuntimeError("external move BAM identity diverged from registration receipt")
+        root = ont_signal_workbench._resolve_external_move_bam_root()
+        try:
+            resolved = resolve_confined_path(root / relative, root, label="external move BAM")
+        except ValueError as exc:
+            raise RuntimeError("external move BAM identity diverged from registration receipt") from exc
         return MoveBamAuthority(
-            path=None,
+            path=resolved,
             receipt=receipt,
-            root_fd=root_fd,
-            relative=relative,
+            external_root=root,
         )
 
     @staticmethod
     async def _pin_move_bam_authority(
-        parents: RetainedParentSet,
+        parents: MountedParentSet,
         authority: MoveBamAuthority,
         *,
         alias: str,
         expected_sha256: str,
         expected_size: int,
-    ) -> RetainedParent:
-        if authority.root_fd is not None and authority.relative is not None:
-            return await parents.pin_beneath_root_async(
-                authority.root_fd,
-                authority.relative,
-                alias=alias,
-                expected_sha256=expected_sha256,
-                expected_size=expected_size,
-            )
-        if authority.path is None:
-            raise RuntimeError("move BAM authority has no retained source")
+    ) -> MountedParent:
         return await parents.pin_async(
             authority.path,
             alias=alias,
             expected_sha256=expected_sha256,
             expected_size=expected_size,
         )
-
-    @staticmethod
-    def _assert_external_move_bam_identity(
-        retained: RetainedParent,
-        authority: MoveBamAuthority,
-    ) -> None:
-        receipt = authority.receipt
-        if receipt is None:
-            return
-        if authority.root_fd is None:
-            raise RuntimeError("external move BAM root descriptor authority disappeared")
-        root_info = os.fstat(authority.root_fd)
-        current = os.fstat(retained.fd)
-        if (
-            root_info.st_dev,
-            root_info.st_ino,
-            current.st_dev,
-            current.st_ino,
-            current.st_size,
-            current.st_mtime_ns,
-            current.st_ctime_ns,
-            retained.sha256,
-        ) != (
-            receipt.root_device,
-            receipt.root_inode,
-            receipt.file_device,
-            receipt.file_inode,
-            receipt.artifact_size_bytes,
-            receipt.file_mtime_ns,
-            receipt.file_ctime_ns,
-            receipt.artifact_sha256,
-        ):
-            raise RuntimeError("external move BAM identity diverged from registration receipt")
 
     @staticmethod
     def _validate_move_source_producer_authority(
@@ -1735,7 +1490,6 @@ class OntSignalWorker:
                 expected_sha256=source.artifact_sha256,
                 expected_size=source.artifact_size_bytes,
             )
-            self._assert_external_move_bam_identity(retained_bam, bam_authority)
             raw_manifest_sha = (source.validation_receipt or {}).get("raw_manifest_sha256")
             self._require_hash_contract("raw manifest", raw_manifest_sha, representation.manifest_sha256)
             raw_pairs, raw_identities = await self._resolve_selected_raw_partitions_async(representation, None)
@@ -1757,11 +1511,7 @@ class OntSignalWorker:
         self._require_hash_contract("move inventory", inventory_sha, report.get("read_inventory_sha256"))
         # Final native products: later launches retain names, never mutate bodies.
         for retained_output in (filtered_path, inventory_path):
-            descriptor = os.open(retained_output, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            try:
-                os.fchmod(descriptor, 0o400)
-            finally:
-                os.close(descriptor)
+            os.chmod(retained_output, 0o400)
         async with self._session_factory() as session:
             parents.assert_unbroken()
             source = await session.get(OntMoveTableSource, item_id)
@@ -1810,7 +1560,6 @@ class OntSignalWorker:
                 expected_sha256=source.artifact_sha256,
                 expected_size=source.artifact_size_bytes,
             )
-            self._assert_external_move_bam_identity(retained_original, original_bam_authority)
             retained_filtered = await parents.pin_async(
                 filtered_bam,
                 alias="filtered_moves.bam",
@@ -1848,6 +1597,33 @@ class OntSignalWorker:
         score_evidence = report.get("score_evidence")
         selected_ids = selected.get("read_ids")
         selection_sha = hashlib.sha256(json.dumps(selected_ids, sort_keys=True, separators=(",", ":")).encode()).hexdigest() if isinstance(selected_ids, list) else None
+        rec_kmer = recommendation.get("kmer_length")
+        rec_offset = recommendation.get("signal_move_offset")
+        valid_kmer = isinstance(rec_kmer, int) and not isinstance(rec_kmer, bool) and 1 <= rec_kmer <= 9
+        valid_offset = (
+            valid_kmer
+            and isinstance(rec_offset, int)
+            and not isinstance(rec_offset, bool)
+            and 0 <= rec_offset < rec_kmer
+        )
+        valid_evidence = (
+            valid_kmer
+            and isinstance(score_evidence, list)
+            and 1 <= len(score_evidence) <= 9
+            and all(
+                isinstance(item, dict)
+                and isinstance(item.get("candidate_signal_move_offset"), int)
+                and not isinstance(item.get("candidate_signal_move_offset"), bool)
+                and 0 <= item["candidate_signal_move_offset"] < 9
+                and isinstance(item.get("read_count"), int)
+                and not isinstance(item.get("read_count"), bool)
+                and 1 <= item["read_count"] <= len(selected_ids or [])
+                and isinstance(item.get("score"), (int, float))
+                and not isinstance(item.get("score"), bool)
+                and math.isfinite(float(item["score"]))
+                for item in score_evidence
+            )
+        )
         if (
             report.get("schema") != "bms.ont-signal-calibration.v1"
             or report.get("parent_sha256s", {}).get("raw_manifest_sha256") != snapshot_parents.get("raw_manifest_sha256")
@@ -1864,12 +1640,8 @@ class OntSignalWorker:
             or len(set(selected_ids)) != len(selected_ids) or any(not isinstance(read_id, str) or not read_id for read_id in selected_ids)
             or selected.get("selection_sha256") != selection_sha
             or tool.get("version") != "0.7.0" or tool.get("commit") != "5a2404f1f43bc3227a85475c59b2b77970078b2e"
-            or recommendation.get("kmer_length") not in range(1, 10)
-            or recommendation.get("signal_move_offset") not in range(0, 9)
-            or recommendation.get("kmer_length") != recommendation.get("signal_move_offset") + 1
-            or not isinstance(score_evidence, list) or len(score_evidence) != 9
-            or [item.get("candidate_signal_move_offset") for item in score_evidence if isinstance(item, dict)] != list(range(9))
-            or any(not isinstance(item, dict) or item.get("read_count") != len(selected_ids) or not isinstance(item.get("score"), (int, float)) for item in score_evidence)
+            or not valid_offset
+            or not valid_evidence
         ):
             raise RuntimeError("calibration report failed governed validation")
         async with self._session_factory() as session:
@@ -1946,7 +1718,6 @@ class OntSignalWorker:
                 expected_sha256=source.artifact_sha256,
                 expected_size=source.artifact_size_bytes,
             )
-            self._assert_external_move_bam_identity(retained_original, original_bam_authority)
             retained_filtered = await parents.pin_async(
                 filtered_bam,
                 alias="filtered_moves.bam",

@@ -2,7 +2,7 @@
 nextflow.enable.dsl = 2
 
 include { RunBoltzCPExperimental ; FinalizeBoltzCPExperimental } from '../modules/boltz_cp_experimental.nf'
-include { SchedulerFrustraMPNNParentFanout } from '../modules/frustrampnn_parent_fanout.nf'
+include { FrustratometerParentFanout } from '../modules/frustratometer_parent.nf'
 
 workflow BOLTZ_CP_EXPERIMENTAL {
     main:
@@ -48,14 +48,12 @@ workflow BOLTZ_CP_EXPERIMENTAL {
         RunBoltzCPExperimental(Channel.fromList(tasks))
         FinalizeBoltzCPExperimental(RunBoltzCPExperimental.out.results_dir)
 
-        if (params.run_frustrampnn != false) {
+        if (params.get('run_frustratometer', false) == true) {
             if (!params.job_id) {
-                error("job_id is required when FrustraMPNN is enabled")
+                error("job_id is required when PyTorch Frustratometer is enabled")
             }
-            if ((params.frustrampnn_requiredness ?: 'required').toString() != 'required') {
-                error("FrustraMPNN must remain required when enabled")
-            }
-
+            def settingsText = (params.get('frustratometer_settings', null) ?: '{}').toString()
+            def settingsBase64 = settingsText.getBytes('UTF-8').encodeBase64().toString()
             def selectedStructures = (params.bcp_output_format ?: 'mmcif').toString().toLowerCase() == 'pdb'
                 ? FinalizeBoltzCPExperimental.out.pdbs
                 : FinalizeBoltzCPExperimental.out.cifs
@@ -69,22 +67,19 @@ workflow BOLTZ_CP_EXPERIMENTAL {
                     tuple([
                         candidate_id: candidateId,
                         parent_job_id: params.job_id.toString(),
-                        parent_workflow_id: 'structure_prediction',
+                        parent_workflow_id: 'boltz_cp_experimental',
                         producer_stage: 'structure_prediction:fold_cp',
                         producer_candidate_key: "fold_cp/${relativePath}",
-                        requiredness: 'required',
                     ], structureFile)
                 }
 
-            SchedulerFrustraMPNNParentFanout(
+            FrustratometerParentFanout(
                 foldCpCandidates,
                 Channel.value(params.job_id.toString()),
-                Channel.value('structure_prediction'),
-                Channel.value((params.frustrampnn_settings ?: '').toString()),
-                Channel.value(params.get('frustrampnn_settings_value_origin', 'bms_default').toString()),
+                Channel.value('boltz_cp_experimental'),
+                Channel.value(settingsBase64),
             )
         }
-
     emit:
         prediction_dir = RunBoltzCPExperimental.out.results_dir.map { name, directory -> directory }
         processed_dir = RunBoltzCPExperimental.out.processed_dir

@@ -1,7 +1,7 @@
 {
   "schema": "bms.tool-recipe.v1",
   "id": "rfd4-proteina",
-  "name": "RFD4-Proteina (with its OpenFold3 and AlphaFold2 oracles)",
+  "name": "RFD4-Proteina (uses Protenix V2 CUDA refolding oracle)",
   "label": "starting-point",
   "modules": [
     "design"
@@ -73,34 +73,6 @@
         "url": "https://huggingface.co/nvidia/RFD4-Proteina"
       },
       "approx_size_gb": 1.8
-    },
-    {
-      "id": "of3-oracle",
-      "required": true,
-      "present_if": [
-        "rfd4-oracles/of3/of3_ported_weights.bin.zst",
-        "rfd4-oracles/of3/of3_ported_weights.provenance.json"
-      ],
-      "fetch": {
-        "type": "url",
-        "files": [
-          {
-            "url": "https://huggingface.co/nvidia/RFD4-Proteina/resolve/48377e45eb25a4fce8d2aff56c1a659b726d2106/openfold3/weights/of3_ported_weights.bin.zst",
-            "dest": "rfd4-oracles/of3/of3_ported_weights.bin.zst",
-            "sha256": "7ae00e49f8507593d6a8c5a7c0389e2151fea9a79062069979c42ebb5bbf14d2"
-          },
-          {
-            "url": "https://huggingface.co/nvidia/RFD4-Proteina/resolve/48377e45eb25a4fce8d2aff56c1a659b726d2106/openfold3/weights/of3_ported_weights.provenance.json",
-            "dest": "rfd4-oracles/of3/of3_ported_weights.provenance.json",
-            "sha256": "b4e437d93b33c8b736c43c0238e9419c011f1890aafae6bbffc2c77b8a7cf416"
-          }
-        ]
-      },
-      "license": {
-        "id": "Apache-2.0",
-        "url": "https://huggingface.co/nvidia/RFD4-Proteina"
-      },
-      "approx_size_gb": 1.4
     }
   ]
 }

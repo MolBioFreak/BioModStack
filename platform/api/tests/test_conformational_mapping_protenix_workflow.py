@@ -57,12 +57,18 @@ def test_protenix_coordinate_ledger_appends_all_seeds_then_seals(tmp_path: Path,
 
 def test_protenix_binds_a_self_contained_declared_canonical_runtime() -> None:
     config = CONFIG_PATH.read_text(encoding="utf-8")
-    module_config = config[config.index("withLabel: Protenix {") :]
+    protenix_label_start = config.index("    withLabel: Protenix {")
+    protenix_label_end = config.index("\n    }", protenix_label_start)
+    protenix_label_block = config[protenix_label_start:protenix_label_end]
+    canonical_start = config.index("    withName: CanonicalProtenixEnsemble {")
+    canonical_end = config.index("\n    }", canonical_start)
+    canonical_block = config[canonical_start:canonical_end]
     launcher = ADAPTER_LAUNCHER_PATH.read_text(encoding="utf-8")
 
     assert "cm_api_runtime_dir = System.getenv('BMS_CM_API_RUNTIME_DIR')" in config
     assert 'api_python = System.getenv(\'BMS_API_PYTHON\') ?: "${params.cm_api_runtime_dir}/current/venv/bin/python"' in config
-    assert "--bind ${params.cm_api_runtime_dir}:${params.cm_api_runtime_dir}:ro" in module_config
+    assert "--bind ${params.cm_api_runtime_dir}:${params.cm_api_runtime_dir}:ro" not in protenix_label_block
+    assert "--bind ${params.cm_api_runtime_dir}:${params.cm_api_runtime_dir}:ro" in canonical_block
     assert 'CM_API_RUNTIME_DIR="${BMS_CM_API_RUNTIME_DIR:-${BMS_DATA:-$HOME/.biomodstack}/runtime/cm-api-python}"' in launcher
     assert "uv sync --locked" in launcher
     assert "provision_cm_api_runtime" in launcher

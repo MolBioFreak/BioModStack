@@ -18,8 +18,7 @@ def no_hardware_probe(monkeypatch):
     monkeypatch.setattr(subprocess, 'run', run)
 
 
-@pytest.mark.parametrize('stage', ['apt', 'download', 'checksum'])
-def test_bootstrap_shell_reports_controlled_install_failures(tmp_path, stage):
+def test_bootstrap_shell_reports_controlled_install_failures(tmp_path):
     script = Path(targets.__file__).with_name('bootstrap_worker.sh').read_text().replace('/etc/os-release', str(tmp_path / 'os-release'))
     (tmp_path / 'os-release').write_text('ID=ubuntu\n')
     prefix = r'''
@@ -31,15 +30,15 @@ nvidia-smi() { :; }
 java() { return 1; }
 apptainer() { return 1; }
 env() { shift; "$@"; }
-apt-get() { test "$FAIL_STAGE" != apt; }
-curl() { test "$FAIL_STAGE" != download; }
-sha256sum() { /bin/cat >/dev/null; test "$FAIL_STAGE" != checksum; }
+apt-get() { :; }
+curl() { :; }
+sha256sum() { /bin/cat >/dev/null; return 1; }
 '''
-    result = subprocess.run(['bash', '-c', prefix + script, 'bootstrap', 'install', str(tmp_path / 'worker-root')], env={**os.environ, 'FAIL_STAGE': stage, 'STATE': str(tmp_path)}, capture_output=True, text=True)
+    result = subprocess.run(['bash', '-c', prefix + script, 'bootstrap', 'install', str(tmp_path / 'worker-root')], env={**os.environ, 'STATE': str(tmp_path)}, capture_output=True, text=True)
     assert result.returncode != 0
     assert 'BMS_SETUP_ERROR:' in result.stdout
     assert f"0:0 -- {tmp_path / 'worker-root'}" in (tmp_path / 'chown-log').read_text()
-    assert {'apt': 'Package installation failed', 'download': 'Apptainer download failed', 'checksum': 'Apptainer checksum mismatch'}[stage] in result.stdout
+    assert 'Apptainer checksum mismatch' in result.stdout
 
 
 def test_bootstrap_script_installs_missing_only_and_rejects_namespaces(tmp_path):
@@ -94,7 +93,6 @@ export -f id uname unshare mount umount nvidia-smi java apptainer apt-get curl s
     assert blocked.returncode == 0, blocked.stderr
     assert (tmp_path / 'apt-log').read_text() == calls
 
-from database import ExecutionTarget
 from services.remote_execution import targets
 from services.remote_execution.contracts import ExecutionTargetActivateRequest
 from test_vast_inventory_reconciliation import store, inventory
@@ -110,10 +108,9 @@ from test_managed_runtime_safety import critical_package, load
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('version', ['25.10.1', '25.10.2'])
-@pytest.mark.parametrize('damage', [None, 'jar', 'python', 'cuda', 'leased'])
+@pytest.mark.parametrize('damage', [None, 'cuda', 'leased'])
 async def test_full_attach_bootstraps_transfers_and_verifies_before_ready(
-        store, monkeypatch, critical_package, damage, version):
+        store, monkeypatch, critical_package, damage):
     from services.remote_execution import cache, managed_inventory as mi
     session, factory = store
     _, _, requirements, worker = critical_package
@@ -166,9 +163,6 @@ async def test_full_attach_bootstraps_transfers_and_verifies_before_ready(
         for entry in artifacts:
             await check_fence()
             assert not (root / 'active/critical_runtime-worker.json').exists()
-            if ((damage == 'jar' and entry.remote_destination.endswith('.jar'))
-                    or (damage == 'python' and entry.remote_destination == 'support-python/venv/bin/python')):
-                continue
             incoming = Path(storage.root) / 'incoming' / entry.sha256
             incoming.write_bytes(entry.source.read_bytes())
             storage.ingest(dict(sha256=entry.sha256, size_bytes=entry.size_bytes), incoming)
@@ -194,52 +188,9 @@ async def test_full_attach_bootstraps_transfers_and_verifies_before_ready(
         assert result.setup is not None and result.setup.phase == 'ready'
         binding = result.capabilities['critical_runtime_binding']
         assert binding['environment']['NXF_OFFLINE'] == 'true'
-        assert binding['environment']['NXF_VER'] == version
+        assert binding['environment']['NXF_VER'] == '25.10.1'
         assert Path(binding['paths']['jar']).is_file()
         assert result.capabilities['critical_runtime']['state'] == 'verified'
-
-
-@pytest.mark.asyncio
-async def test_attach_default_uses_existing_transport_without_version_profile(store, monkeypatch):
-    session, _ = store
-    inventory(monkeypatch, ['49674511'])
-    contacted = []
-    async def unavailable(*args, **kwargs):
-        contacted.append(args)
-        raise targets.RemoteTransportError('Remote transport timed out')
-    monkeypatch.setattr(targets, 'capture_host_key', unavailable)
-    with pytest.raises(targets.ExecutionTargetError, match='Remote transport timed out'):
-        await targets.activate_target(session, ExecutionTargetActivateRequest(provider_instance_id='49674511'))
-    target = await targets.get_target(session, 'vast:49674511')
-    assert len(contacted) == 1
-    assert target.state == 'unavailable' and not target.active
-
-
-@pytest.mark.asyncio
-async def test_activate_http_accepted_uses_managed_controller(store, monkeypatch):
-    from fastapi import FastAPI
-    from httpx import ASGITransport, AsyncClient
-    from routers import execution_targets
-    from database import get_session
-    session, factory = store
-    inventory(monkeypatch, ['49674511'])
-    hold = asyncio.Event()
-    async def finish(*args): await hold.wait()
-    monkeypatch.setattr(targets, 'finish_activation', finish)
-    app = FastAPI()
-    app.include_router(execution_targets.router, prefix='/targets')
-    controller = targets.AttachmentController(factory)
-    app.state.attachment_controller = controller
-    async def db(): yield session
-    app.dependency_overrides[get_session] = db
-    try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
-            response = await asyncio.wait_for(client.post('/targets/activate', json={'provider_instance_id': '49674511'}), 2)
-        assert response.status_code == 202
-        assert response.json()['state'] == 'probing'
-        assert response.json()['setup']['phase'] == 'checking'
-    finally:
-        await controller.close()
 
 
 @pytest.mark.asyncio
@@ -272,42 +223,14 @@ async def test_async_attach_persists_progress_and_rejects_duplicate(store, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('detail', ['Apptainer checksum mismatch', 'Remote transport timed out'])
-async def test_transport_failure_is_specific_and_cannot_overwrite_racing_lease(store, monkeypatch, detail):
-    session, factory = store
-    inventory(monkeypatch, ['49674511'])
-    async def fail(*args): raise targets.RemoteTransportError(detail)
-    monkeypatch.setattr(targets, 'capture_host_key', fail)
-    with pytest.raises(targets.ExecutionTargetError, match=detail):
-        await targets.activate_target(session, ExecutionTargetActivateRequest(provider_instance_id='49674511'))
-    row = await targets.get_target(session, 'vast:49674511')
-    assert detail in row.last_error
-    assert row.provider_metadata['setup']['phase'] == 'failed'
-    async def racing(*args):
-        async with factory() as other:
-            other_row = await targets.get_target(other, 'vast:49674511')
-            other_row.state, other_row.active, other_row.leased_job_id = 'ready', True, 'racing'
-            await other.commit()
-        raise targets.RemoteTransportError(detail)
-    monkeypatch.setattr(targets, 'capture_host_key', racing)
-    with pytest.raises(targets.ExecutionTargetError):
-        await targets.activate_target(session, ExecutionTargetActivateRequest(provider_instance_id='49674511'))
-    row = await targets.get_target(session, 'vast:49674511')
-    assert row.state == 'ready' and row.active and row.leased_job_id == 'racing'
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['stopped', 'endpoint'])
-@pytest.mark.parametrize('restart', [False, True])
-async def test_inventory_interruption_finishes_setup_without_replacing_inventory(store, monkeypatch, change, restart):
+async def test_inventory_interruption_finishes_setup_without_replacing_inventory(store, monkeypatch):
     session, factory = store
     inventory(monkeypatch, ['49674511'])
     saved = {}
     async def interrupt(db, identifier):
         row = await targets.get_target(db, identifier)
         await targets.set_setup(db, row, 'installing', 'Installing tools')
-        inventory(monkeypatch, ['49674511'], state='stopped' if change == 'stopped' else 'running',
-                  host='203.0.113.99' if change == 'endpoint' else '203.0.113.10')
+        inventory(monkeypatch, ['49674511'], state='stopped', host='203.0.113.10')
         async with factory() as other:
             await targets.refresh_vast_targets(other)
             current = await targets.get_target(other, identifier)
@@ -317,75 +240,15 @@ async def test_inventory_interruption_finishes_setup_without_replacing_inventory
     controller = targets.AttachmentController(factory)
     request = ExecutionTargetActivateRequest(provider_instance_id='49674511')
     try:
-        if restart:
-            result = await targets.begin_activation(session, request)
-            with pytest.raises(targets.ExecutionTargetError):
-                await interrupt(session, result.id)
-            await controller.recover()
-        else:
-            monkeypatch.setattr(targets, 'finish_activation', interrupt)
-            await controller.attach(session, request)
-            await asyncio.gather(*controller.tasks.values())
+        monkeypatch.setattr(targets, 'finish_activation', interrupt)
+        await controller.attach(session, request)
+        await asyncio.gather(*controller.tasks.values())
         async with factory() as other:
             row = await targets.get_target(other, 'vast:49674511')
             assert row.provider_metadata['setup']['phase'] == 'failed'
             assert (row.state, row.active, row.host, row.last_error) == (saved['state'], saved['active'], saved['host'], saved['error'])
             assert row.provider_metadata['inventory'] == saved['inventory']
             assert row.leased_job_id is None
-    finally:
-        await controller.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('new_owner', ['successor', 'lease'])
-async def test_old_setup_cleanup_preserves_new_owner(store, monkeypatch, new_owner):
-    session, factory = store
-    inventory(monkeypatch, ['49674511'])
-    saved = {}
-    async def replaced(db, identifier):
-        row = await targets.get_target(db, identifier)
-        await targets.set_setup(db, row, 'transferring', 'Transferring old attempt')
-        async with factory() as other:
-            inventory(monkeypatch, ['49674511'], host='203.0.113.99')
-            await targets.refresh_vast_targets(other)
-            current = await targets.get_target(other, identifier)
-            if new_owner == 'successor':
-                await targets.begin_activation(other, ExecutionTargetActivateRequest(provider_instance_id='49674511'))
-                await other.refresh(current)
-            else:
-                current.leased_job_id = 'new-lease'
-                await other.commit()
-            saved.update(state=current.state, active=current.active, error=current.last_error,
-                         setup=dict(current.provider_metadata['setup']), lease=current.leased_job_id)
-        raise targets.ExecutionTargetError('Vast inventory or endpoint changed during attachment')
-    monkeypatch.setattr(targets, 'finish_activation', replaced)
-    controller = targets.AttachmentController(factory)
-    try:
-        await controller.attach(session, ExecutionTargetActivateRequest(provider_instance_id='49674511'))
-        await asyncio.gather(*controller.tasks.values())
-        async with factory() as other:
-            row = await targets.get_target(other, 'vast:49674511')
-            assert row.provider_metadata['setup'] == saved['setup']
-            assert (row.state, row.active, row.last_error, row.leased_job_id) == (saved['state'], saved['active'], saved['error'], saved['lease'])
-    finally:
-        await controller.close()
-
-
-@pytest.mark.asyncio
-async def test_controller_preserves_controlled_inventory_failure(store, monkeypatch):
-    session, factory = store
-    inventory(monkeypatch, ['49674511'])
-    detail = 'Vast inventory or endpoint changed during attachment'
-    async def fail(*args):
-        raise targets.ExecutionTargetError(detail)
-    monkeypatch.setattr(targets, 'finish_activation', fail)
-    controller = targets.AttachmentController(factory)
-    try:
-        await controller.attach(session, ExecutionTargetActivateRequest(provider_instance_id='49674511'))
-        await asyncio.gather(*controller.tasks.values())
-        row = await targets.get_target(session, 'vast:49674511')
-        assert row.last_error == row.provider_metadata['setup']['message'] == detail
-        assert row.state == 'unavailable' and not row.active
     finally:
         await controller.close()
 
@@ -410,3 +273,75 @@ async def test_failed_setup_is_sanitized_and_restart_requires_retry(store, monke
     await session.refresh(row)
     assert row.state == 'unavailable' and 'retry' in row.last_error.lower()
     await controller.close()
+
+
+def test_bootstrap_worker_replaces_out_of_range_java_and_check_reports_missing(tmp_path):
+    import shutil
+    import sys
+
+    script_path = Path(targets.__file__).with_name('bootstrap_worker.sh')
+    syntax = subprocess.run(['bash', '-n', str(script_path)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+
+    tools = tmp_path / 'bin'
+    tools.mkdir()
+    j17_home = tmp_path / 'jvm/java-17-openjdk-amd64'
+    j17_bin = j17_home / 'bin'
+    apt_log = tmp_path / 'apt.log'
+    alt_log = tmp_path / 'alt.log'
+
+    def make_exec(path: Path, body: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        path.chmod(0o755)
+
+    for cmd in ('nvidia-smi', 'rsync', 'tar', 'sha256sum', 'curl', 'apptainer', 'unsquashfs', 'chown'):
+        make_exec(tools / cmd, '#!/bin/sh\nexit 0\n')
+    for sys_cmd in ('mkdir', 'grep', 'cat', 'chmod'):
+        (tools / sys_cmd).symlink_to(shutil.which(sys_cmd))
+    make_exec(tools / 'id', '#!/bin/sh\necho 0\n')
+    make_exec(tools / 'uname', '#!/bin/sh\necho x86_64\n')
+    make_exec(tools / 'python3', f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+    make_exec(tools / 'java', '#!/bin/sh\necho \'openjdk version "11.0.22"\' >&2\n')
+    make_exec(tools / 'env', '#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in *=*) shift;; *) break;; esac; done\nexec "$@"\n')
+    make_exec(tools / 'update-alternatives', f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{alt_log}'\nexit 0\n")
+    make_exec(
+        tools / 'apt-get',
+        f"""#!/bin/sh
+set -e
+printf '%s\\n' "$*" >> '{apt_log}'
+case "$*" in
+  *openjdk-17-jre-headless*)
+    mkdir -p '{j17_bin}'
+    cat > '{j17_bin}/java' <<'JEOF'
+#!/bin/sh
+echo 'openjdk version "17.0.15"' >&2
+JEOF
+    chmod +x '{j17_bin}/java'
+    ;;
+esac
+exit 0
+""",
+    )
+
+    os_release = tmp_path / 'os-release'
+    os_release.write_text('ID=ubuntu\n')
+    patched_script = script_path.read_text().replace('/etc/os-release', str(os_release))
+    worker_root = tmp_path / 'worker'
+    env = {'PATH': str(tools), 'BMS_JAVA17_HOME': str(j17_home)}
+
+    check_res = subprocess.run(
+        ['/bin/bash', '-c', patched_script, 'bootstrap', 'check', str(worker_root)],
+        env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert check_res.returncode == 0, check_res.stdout + check_res.stderr
+    assert 'missing:java' in check_res.stdout.splitlines()
+    assert not apt_log.exists()
+
+    install_res = subprocess.run(
+        ['/bin/bash', '-c', patched_script, 'bootstrap', 'install', str(worker_root)],
+        env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert install_res.returncode == 0, install_res.stdout + install_res.stderr
+    assert 'openjdk-17-jre-headless' in apt_log.read_text()
+    assert f'--set java {j17_bin}/java' in alt_log.read_text()

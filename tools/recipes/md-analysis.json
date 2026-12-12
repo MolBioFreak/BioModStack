@@ -1,20 +1,26 @@
 {
   "schema": "bms.tool-recipe.v1",
   "id": "md-analysis",
-  "name": "MD analysis (MDAnalysis)",
-  "label": "starting-point",
+  "name": "MD analysis (MDAnalysis 2.9.0)",
+  "label": "builds-from-clean",
   "modules": [
     "molecular_dynamics"
   ],
   "upstream": {
     "homepage": "https://www.mdanalysis.org"
   },
-  "notes": "CPU only. No weights. Not yet built from clean by us: expect to fix things.",
+  "notes": "CPU-only MDAnalysis 2.9.0 runtime pinned by base digest and hash-locked requirements.lock. No weights.",
   "images": [
     {
       "filename": "md-analysis-1.0.0.sif",
       "def": "containers/md-analysis/md-analysis-1.0.0.def",
-      "approx_size_gb": 1
+      "approx_size_gb": 1,
+      "sources": [
+        "python@sha256:97983fa8cc88343512862c62307159a82261c3528dc025f79e5a3f7af43e50b4"
+      ],
+      "smoke": [
+        {"name": "mdanalysis-version", "argv": ["python", "-c", "import MDAnalysis, numpy, pyarrow, jsonschema; print(MDAnalysis.__version__)"]}
+      ]
     }
   ],
   "weights": []

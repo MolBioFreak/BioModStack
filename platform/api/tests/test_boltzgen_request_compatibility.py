@@ -43,8 +43,13 @@ def test_effective_rank_is_native_declared_and_typed():
     from types import SimpleNamespace
     job = SimpleNamespace(model_id='boltzgen', mode='peptide_binder', provenance={contract.REVISION_KEY: 1})
     params = contract.workflow_params(job, {'boltzgen_rank_design_ptm_weight': 2, 'boltzgen_rank_filter_rmsd_weight': None})
-    assert params['boltzgen_metrics_override'] == 'design_ptm=2.0 affinity_probability=1.0 filter_rmsd=none'
+    assert params['boltzgen_metrics_override'] == 'design_ptm=2.0 affinity_probability=none filter_rmsd=none'
     assert params['boltzgen_effective_rank'] == [
+        {'name': 'design_ptm', 'higher_is_better': True, 'weight': 2., 'unit': 'fraction'}]
+    ligand_job = SimpleNamespace(model_id='boltzgen', mode='ligand_binder', provenance={contract.REVISION_KEY: 1})
+    ligand_params = contract.workflow_params(ligand_job, {'boltzgen_rank_design_ptm_weight': 2, 'boltzgen_rank_filter_rmsd_weight': None})
+    assert ligand_params['boltzgen_metrics_override'] == 'design_ptm=2.0 affinity_probability=1.0 filter_rmsd=none'
+    assert ligand_params['boltzgen_effective_rank'] == [
         {'name': 'design_ptm', 'higher_is_better': True, 'weight': 2., 'unit': 'fraction'},
         {'name': 'affinity_probability', 'higher_is_better': True, 'weight': 1., 'unit': 'fraction'}]
     for value in [True, '2', 0, float('inf')]:

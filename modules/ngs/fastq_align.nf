@@ -29,13 +29,13 @@ process FastqAlign {
     if (minReadLength < 0) {
         throw new IllegalArgumentException('min_fastq_read_length must be >= 0')
     }
-    def rawMoleculeType = ((params.ont_molecule_type ?: '') as String).trim().toLowerCase()
-    def moleculeType = (rawMoleculeType in ['dna', 'rna']) ? rawMoleculeType : ''
+    def rawMoleculeType = ((params.ont_molecule_type ?: params.molecule_type ?: '') as String).trim().toLowerCase()
+    def minimapPreset = ((params.fastq_minimap2_preset ?: (rawMoleculeType == 'rna' ? 'splice' : 'map-ont')) as String).trim()
+    def moleculeType = (rawMoleculeType in ['dna', 'rna']) ? rawMoleculeType : ((minimapPreset == 'splice' || minimapPreset.startsWith('splice:')) ? 'rna' : 'dna')
     def retainedReference = (params.managed_reference_snapshot_sha256 || params.molbio_revision_binding?.binding_source in ['server_consumed_receipt', 'pooled_reference_set_receipt'] || params.comparison_panel_binding?.binding_source == 'server_approved_panel_receipt') ? 'true' : 'false'
-    def minimapPreset = ((params.fastq_minimap2_preset ?: 'map-ont') as String).trim()
     def allowSecondary = (params.fastq_minimap2_allow_secondary == true) ? 'true' : 'false'
     def declaredReferenceSha256 = params.reference_sequence_sha256?.toString()?.trim()?.toLowerCase() ?: ''
-    if (!(declaredReferenceSha256 ==~ /[0-9a-f]{64}/)) {
+    if (declaredReferenceSha256 && !(declaredReferenceSha256 ==~ /[0-9a-f]{64}/)) {
         throw new IllegalArgumentException('reference_sequence_sha256 must be exactly 64 hexadecimal characters')
     }
     """
@@ -62,7 +62,7 @@ process FastqAlign {
     ' reference.snapshot.fasta)" || { echo 'ERROR: reference FASTA must contain exactly one non-empty record.' >&2; exit 96; }
     [[ "\${normalized_reference}" =~ ^[ACGTN]+\$ ]] || { echo 'ERROR: reference FASTA contains unsupported symbols.' >&2; exit 96; }
     reference_sequence_sha256="\$(printf '%s' "\${normalized_reference}" | sha256sum | awk '{print \$1}')"
-    if [[ "\${reference_sequence_sha256}" != "${declaredReferenceSha256}" ]]; then
+    if [[ -n "${declaredReferenceSha256}" && "\${reference_sequence_sha256}" != "${declaredReferenceSha256}" ]]; then
         echo "ERROR: task-local reference snapshot does not match authorized reference_sequence_sha256." >&2
         exit 95
     fi

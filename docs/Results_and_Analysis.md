@@ -89,11 +89,7 @@ that produced it. Workflow-specific pages may add biological context and actions
 They shall route into the global model workbench rather than create a reduced
 parallel numerical authority.
 
-The first complete implementation of this rule is the active
-[FrustraMPNN global configuration and analysis workbench specification](specs/frustrampnn-global-configuration-analysis-workbench.md).
-A FrustraMPNN result from Structure Prediction, de novo design, conformational
-mapping, or an unrelated registered structure shall use the same authoritative
-rows, statistics, charts, selection behavior, capture, exports, and provenance.
+Frustration analysis uses the native PyTorch Frustratometer (`pytorch_frustratometer`) across Structure Prediction, de novo design, conformational mapping, and standalone structure analysis, sharing authoritative artifacts, visualization, exports, and provenance.
 
 ## Review Semantics
 

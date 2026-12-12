@@ -7,8 +7,9 @@ import json
 import os
 import shutil
 import stat
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import tempfile
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -16,7 +17,9 @@ from paths import get_code_root, get_data_root
 from .bundle import (CacheTransferArtifact, cache_transfer_artifacts, uncached_runtime_transfers, current_source_identity,
                      compile_remote_dependencies, _runtime_assets, _records_for_source, _published_runtime_records,
                      _staged_source_archive, _is_runtime_image, verify_selected_runtime_hashes, verify_selected_preparation_inputs)
-from .transport import run_remote, rsync_to_remote
+import base64
+from . import transport as _transport
+from .transport import RemoteHelperError, run_remote, rsync_to_remote
 from .images import image_reference
 from . import hf_assets
 
@@ -42,6 +45,15 @@ def _concurrency(name: str, default: int) -> int:
 # id, incoming directory and lock set, so concurrency does not share state.
 PROBE_CONCURRENCY = _concurrency('BMS_CACHE_PROBE_CONCURRENCY', 8)
 TRANSFER_CONCURRENCY = _concurrency('BMS_CACHE_TRANSFER_CONCURRENCY', 6)
+HF_TRANSFER_CONCURRENCY = _concurrency('BMS_HF_TRANSFER_CONCURRENCY', 2)
+HF_TRANSIENT_RETRIES = 2
+HF_TRANSIENT_RETRY_DELAY = 2.0
+HF_TRANSIENT_ERROR_CODES = frozenset({
+    'hf_transfer_timeout',
+    'hf_transport_timeout',
+    'hf_transport_failed',
+    'hf_range_length_mismatch',
+})
 MATERIALIZE_CONCURRENCY = _concurrency('BMS_CACHE_MATERIALIZE_CONCURRENCY', 4)
 
 
@@ -249,16 +261,53 @@ async def _cache_artifacts(*, connection, artifacts, operation_id, progress, che
             if use_hf:
                 name = activity[indices[key(entry)][0]]['name']
                 acquired = {}
-                for renewal in range(2):
-                    await report('transferring', name, 'Preparing private Hugging Face asset delivery')
-                    sources = await hf_assets.prepare_sources([entry], check_fence=check_fence)
-                    await report('transferring', name, 'Downloading artifact from Hugging Face')
-                    acquired = await call({'action': 'acquire_hf', 'artifact': identity(entry),
-                                           **owner, 'source': sources[key(entry)]})
+                busy_deadline = time.monotonic() + max(0.0, float(os.getenv('BMS_HF_BUSY_WAIT_SECONDS', '300')))
+                busy_wait = 1.0
+                transient_retries = 0
+                cached_by_peer = False
+                for _renewal in range(4):
+                    while True:
+                        await check_fence()
+                        await report('transferring', name, 'Preparing private Hugging Face asset delivery')
+                        sources = await hf_assets.prepare_sources([entry], check_fence=check_fence)
+                        await report('transferring', name, 'Downloading artifact from Hugging Face')
+                        try:
+                            acquired = await call({'action': 'acquire_hf', 'artifact': identity(entry),
+                                                   **owner, 'source': sources[key(entry)]})
+                            break
+                        except RemoteHelperError as exc:
+                            if exc.code == 'hf_acquisition_busy':
+                                if time.monotonic() >= busy_deadline:
+                                    raise
+                                await report('transferring', name, 'Waiting for concurrent Hugging Face download')
+                                await asyncio.sleep(min(busy_wait, max(0.1, busy_deadline - time.monotonic())))
+                                busy_wait = min(10.0, busy_wait * 1.5)
+                            elif exc.code in HF_TRANSIENT_ERROR_CODES and transient_retries < HF_TRANSIENT_RETRIES:
+                                transient_retries += 1
+                                await report('transferring', name, 'Resuming interrupted Hugging Face download')
+                                delay = HF_TRANSIENT_RETRY_DELAY * (2 ** (transient_retries - 1))
+                                if delay > 0:
+                                    await asyncio.sleep(delay)
+                            else:
+                                raise
+                            await check_fence()
+                            probed = await call({'action': 'probe', 'artifacts': [identity(entry)]})
+                            rows = probed.get('artifacts') or []
+                            if rows and rows[0].get('state') == 'cache_hit':
+                                cached_by_peer = True
+                                break
+                    if cached_by_peer:
+                        break
                     # A finite fresh-link retry is not a route fallback. Neither
                     # expiry nor cancellation publishes an unverified partial.
                     if acquired.get('state') != 'source_expired':
                         break
+                if cached_by_peer:
+                    await call({'action': 'remove_incoming', **owner})
+                    states[key(entry)] = 'cache_hit'
+                    if track_artifacts:
+                        await batch_progress(batch, 'verified')
+                    return
                 if (acquired.get('state') != 'downloaded'
                         or acquired.get('sha256') != entry.sha256
                         or acquired.get('size_bytes') != entry.size_bytes):
@@ -342,11 +391,17 @@ async def _cache_artifacts(*, connection, artifacts, operation_id, progress, che
         await report('transferring', None,
                      f'Transferring {len(staged_plans)} artifact batch(es), {TRANSFER_CONCURRENCY} at a time')
     transfer_limit = asyncio.Semaphore(TRANSFER_CONCURRENCY)
+    hf_transfer_limit = asyncio.Semaphore(max(1, min(TRANSFER_CONCURRENCY, HF_TRANSFER_CONCURRENCY)))
 
     async def run_plan(plan):
         batch, direct, use_hf = plan
-        async with transfer_limit:
-            await transfer(batch, direct=direct, use_hf=use_hf)
+        if use_hf:
+            async with hf_transfer_limit:
+                async with transfer_limit:
+                    await transfer(batch, direct=direct, use_hf=use_hf)
+        else:
+            async with transfer_limit:
+                await transfer(batch, direct=direct, use_hf=use_hf)
 
     # A fence failure or cancelled staging must not leave sibling batches
     # running: the group cancels them, and each batch owns its own incoming
@@ -413,7 +468,9 @@ def _weights_archive_artifact(artifacts=None):
         catalog = get_data_root() / 'remote-execution' / 'hf-archives' / digest / 'index.json'
         try:
             index = json.loads(catalog.read_bytes())
-            if index['archive'] == {'sha256': digest, 'size_bytes': size}:
+            if (isinstance(index, dict)
+                    and index.get('archive') == {'sha256': digest, 'size_bytes': size}
+                    and isinstance(index.get('digest_sizes'), dict)):
                 sizes = index['digest_sizes']
                 matched = {e.sha256: e.size_bytes for e in artifacts
                            if sizes.get(e.sha256) == e.size_bytes}
@@ -434,7 +491,7 @@ async def _install_weight_archive(*, connection, helper, layout, operation_id, p
     authenticated weight layout, and only then publishes the shared view.
     """
     archive = _weights_archive_artifact(artifacts)
-    if archive is None or hf_assets.configuration() is None:
+    if archive is None or hf_assets.configuration() is None or archive.size_bytes < hf_assets.MIN_BYTES:
         return None
     detail = {'sha256': archive.sha256, 'size_bytes': archive.size_bytes}
     root = f'{connection.remote_root}/cache/artifacts/v1'
@@ -462,13 +519,40 @@ async def _install_weight_archive(*, connection, helper, layout, operation_id, p
     await call({'action': 'prepare_incoming', **owner})
     await announce('Preparing private Hugging Face weight archive delivery')
     acquired = {}
-    for _renewal in range(2):
-        sources = await hf_assets.prepare_sources([archive], check_fence=check_fence)
-        if (False, archive.sha256) not in sources:
-            raise ValueError('Hugging Face weight archive is unavailable')
-        await announce('Downloading shared weight archive from Hugging Face')
-        acquired = await call({'action': 'acquire_hf', 'artifact': detail, **owner,
-                               'source': sources[(False, archive.sha256)]})
+    busy_deadline = time.monotonic() + max(0.0, float(os.getenv('BMS_HF_BUSY_WAIT_SECONDS', '300')))
+    busy_wait = 1.0
+    transient_retries = 0
+    for _renewal in range(4):
+        while True:
+            sources = await hf_assets.prepare_sources([archive], check_fence=check_fence)
+            if (False, archive.sha256) not in sources:
+                await call({'action': 'remove_incoming', **owner})
+                return None
+            await announce('Downloading shared weight archive from Hugging Face')
+            try:
+                acquired = await call({'action': 'acquire_hf', 'artifact': detail, **owner,
+                                       'source': sources[(False, archive.sha256)]})
+                break
+            except RemoteHelperError as exc:
+                if exc.code == 'hf_acquisition_busy':
+                    if time.monotonic() >= busy_deadline:
+                        raise
+                    await announce('Waiting for concurrent shared weight archive download')
+                    await asyncio.sleep(min(busy_wait, max(0.1, busy_deadline - time.monotonic())))
+                    busy_wait = min(10.0, busy_wait * 1.5)
+                elif exc.code in HF_TRANSIENT_ERROR_CODES and transient_retries < HF_TRANSIENT_RETRIES:
+                    transient_retries += 1
+                    await announce('Resuming interrupted shared weight archive download')
+                    delay = HF_TRANSIENT_RETRY_DELAY * (2 ** (transient_retries - 1))
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                else:
+                    raise
+                await check_fence()
+                observed = await call({'action': 'weights_archive_probe', 'archive': detail, 'layout': layout})
+                if observed.get('state') == 'ready':
+                    await call({'action': 'remove_incoming', **owner})
+                    return set(observed.get('matched', ()))
         # Same finite fresh-link renewal as every other HF acquisition; neither
         # expiry nor cancellation publishes an unverified partial.
         if acquired.get('state') != 'source_expired':
@@ -499,6 +583,11 @@ async def stage_cached_bundle(*, connection, bundle, progress=_noop, check_fence
             or bundle.remote_source_dir != generation + '/source'
             or bundle.remote_runtime_dir != generation + '/runtime'):
         raise ValueError('Cache materialization paths must belong to this attempt')
+    uncached = uncached_runtime_transfers(bundle)
+    uncached_parents = sorted({
+        str(PurePosixPath(transfer.remote_destination).parent)
+        for transfer in uncached
+    })
     script = """import pathlib,sys
 p=pathlib.Path(sys.argv[1])
 if not p.is_absolute() or '..' in p.parts: raise RuntimeError('unsafe generation path')
@@ -509,10 +598,56 @@ for part in p.parent.parts[1:]:
  q.mkdir(mode=0o700,exist_ok=True)
 p.mkdir(mode=0o700,exist_ok=False)
 (p/'source').mkdir(mode=0o700)
-(p/'runtime').mkdir(mode=0o700)
+runtime_dir=p/'runtime'
+runtime_dir.mkdir(mode=0o700)
+for extra in sys.argv[2:]:
+ target=pathlib.Path(extra)
+ if not target.is_absolute() or '..' in target.parts or not target.is_relative_to(runtime_dir):
+  raise RuntimeError('unsafe runtime directory')
+ target.mkdir(mode=0o700,parents=True,exist_ok=True)
 """
+    inline_uncached = []
+    rsync_uncached = list(uncached)
+    if (
+        uncached
+        and connection is not None
+        and getattr(connection, 'provision_operation_id', None) is None
+        and run_remote is _transport.run_remote
+        and rsync_to_remote is _transport.rsync_to_remote
+    ):
+        cand_inline = []
+        cand_bytes = 0
+        cand_rest = []
+        for transfer in uncached:
+            try:
+                st = os.lstat(transfer.source)
+            except OSError:
+                cand_rest.append(transfer)
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_size <= 512 * 1024 and cand_bytes + st.st_size <= 1024 * 1024:
+                cand_inline.append((transfer, st.st_mode & 0o777))
+                cand_bytes += st.st_size
+            else:
+                cand_rest.append(transfer)
+        if cand_inline:
+            inline_uncached = cand_inline
+            rsync_uncached = cand_rest
+    inline_payload = None
+    if inline_uncached:
+        script += "\nimport base64,json,os\nfor item in json.loads(sys.stdin.buffer.read()):\n dst=pathlib.Path(item['destination'])\n if not dst.is_absolute() or '..' in dst.parts or not dst.is_relative_to(runtime_dir):\n  raise RuntimeError('unsafe uncached destination')\n dst.parent.mkdir(mode=0o700,parents=True,exist_ok=True)\n data=base64.b64decode(item['data'])\n tmp=dst.with_name(dst.name+'.tmp.'+str(os.getpid()))\n fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|os.O_NOFOLLOW,0o600)\n try:\n  view=memoryview(data)\n  while view:\n   n=os.write(fd,view)\n   view=view[n:]\n  os.fchmod(fd,int(item['mode']))\n finally:\n  os.close(fd)\n os.replace(tmp,dst)\n"
+        inline_payload = json.dumps([
+            {
+                'destination': tr.remote_destination,
+                'mode': mode,
+                'data': base64.b64encode(tr.source.read_bytes()).decode('ascii'),
+            }
+            for tr, mode in inline_uncached
+        ]).encode('utf-8')
     await check_fence()
-    await run_remote(connection, ['python3', '-c', script, generation])
+    if inline_payload is not None:
+        await run_remote(connection, ['python3', '-c', script, generation, *uncached_parents], input_bytes=inline_payload)
+    else:
+        await run_remote(connection, ['python3', '-c', script, generation, *uncached_parents])
     links = [{'artifact': {'sha256': record.sha256, 'size_bytes': record.size_bytes},
               'destination': bundle.remote_runtime_dir.rstrip('/') + '/' + record.relative_path.removeprefix('runtime/'),
               'target': record.link_target}
@@ -522,9 +657,8 @@ p.mkdir(mode=0o700,exist_ok=False)
     helper = await _install_helper(connection, check_fence)
     transferable = cache_transfer_artifacts(bundle)
     receipts = []
-    for transfer in uncached_runtime_transfers(bundle):
+    for transfer in rsync_uncached:
         await check_fence()
-        await run_remote(connection, ['mkdir', '-p', str(Path(transfer.remote_destination).parent)])
         await rsync_to_remote(connection, transfer.source, transfer.remote_destination)
         await check_fence()
     if bundle.weight_layout:
@@ -619,13 +753,168 @@ def _prewarm_plan(job, command, source_revision, source_tree, directory, *, nati
     return entries
 
 
+_CF_CUDA_PRELOAD_IMAGE = 'colabfold_cuda.sif'
+_CF_CUDA_IMAGE_MODELS = frozenset({'protenix', 'boltz2', 'opendde', 'esmfold2', 'rfd4_proteina'})
+_CF_CUDA_LAYOUT_GROUPS: dict[str, tuple[str, ...]] = {
+    'protenix_cf_cuda': ('colabfold_cuda/af3am-protenix2', 'protenix/common/components.cif'),
+    'opendde_cf_cuda': ('colabfold_cuda/af3am-opendde_v2', 'opendde/common/components.cif'),
+    'boltz2_cf_cuda': ('colabfold_cuda/af3am-boltz2', 'protenix/common/components.cif'),
+    'esmfold2_fast_cf_cuda': ('colabfold_cuda/af3am-esmfold2_1_fast', 'colabfold_cuda/af3am-esmc', 'protenix/common/components.cif'),
+    'esmfold2_full_cf_cuda': ('colabfold_cuda/af3am-esmfold2_1', 'colabfold_cuda/af3am-esmc', 'protenix/common/components.cif'),
+    'rfd4_proteina_cf_cuda': ('colabfold_cuda/model-rfd4p-int8',),
+    'bioemu2_cf_cuda': ('colabfold_cuda/af3am-bioemu2',),
+}
+
+
+def _cf_cuda_preload_roots():
+    if os.environ.get('BMS_COLABFOLD_CUDA_DISABLE', '').strip().lower() in {'1', 'true', 'yes', 'on'}:
+        return None
+    from paths import get_container_dir, get_weights_root
+    try:
+        container_root = get_container_dir().resolve()
+        weights_root = get_weights_root().resolve()
+        sif_path, _ = image_reference(_CF_CUDA_PRELOAD_IMAGE, container_root)
+    except Exception:
+        return None
+    if not sif_path.is_file():
+        return None
+    return container_root, weights_root
+
+
+def _cf_paths_ready(weights_root: Path, rel_paths) -> bool:
+    for rel in rel_paths:
+        target = weights_root / rel
+        if not target.exists():
+            return False
+        if target.is_dir():
+            # Require at least one real weight file under the bundle directory.
+            if not any(child.is_file() for child in target.rglob('*')):
+                return False
+    return True
+
+
+def _apply_colabfold_cuda_preload_overrides(selection, refs):
+    """Route remote preload/HF preparation to colabfold_cuda.sif + compact bundles when installed."""
+    roots = _cf_cuda_preload_roots()
+    if roots is None:
+        return refs
+    _, weights_root = roots
+    from model_registry import RuntimeDependencyRef
+
+    ref_list = list(refs)
+    if selection.kind == 'image':
+        if getattr(selection, 'model_id', None) in _CF_CUDA_IMAGE_MODELS:
+            return (RuntimeDependencyRef(kind='image', relative_path=_CF_CUDA_PRELOAD_IMAGE),)
+        return tuple(ref_list)
+
+    present_images = {r.relative_path for r in ref_list if r.kind == 'image'}
+    has_fold_cp = 'fold-cp.sif' in present_images
+
+    replace_images: set[str] = set()
+    drop_weight_exact: set[str] = set()
+    drop_weight_prefixes: list[tuple[str, set[str]]] = []
+    add_refs: list[RuntimeDependencyRef] = []
+
+    def _enable(legacy_img: str, cf_weights: list[str], *, exact_drop=(), prefix_drop=()):
+        replace_images.add(legacy_img)
+        drop_weight_exact.update(exact_drop)
+        drop_weight_prefixes.extend(prefix_drop)
+        add_refs.append(RuntimeDependencyRef(kind='image', relative_path=_CF_CUDA_PRELOAD_IMAGE))
+        for w in cf_weights:
+            add_refs.append(RuntimeDependencyRef(kind='weights', relative_path=w))
+
+    if 'protenix.sif' in present_images and _cf_paths_ready(
+        weights_root, ('colabfold_cuda/af3am-protenix2', 'protenix/common/components.cif')
+    ):
+        _enable(
+            'protenix.sif',
+            ['colabfold_cuda/af3am-protenix2', 'protenix/common/components.cif'],
+            exact_drop=('protenix',),
+            prefix_drop=(('protenix/', {'protenix/common/components.cif'}),),
+        )
+
+    if 'opendde.sif' in present_images and _cf_paths_ready(
+        weights_root, ('colabfold_cuda/af3am-opendde_v2', 'opendde/common/components.cif')
+    ):
+        _enable(
+            'opendde.sif',
+            ['colabfold_cuda/af3am-opendde_v2', 'opendde/common/components.cif'],
+            exact_drop=('opendde',),
+            prefix_drop=(('opendde/', {'opendde/common/components.cif'}),),
+        )
+
+    if 'boltz2.sif' in present_images and _cf_paths_ready(
+        weights_root, ('colabfold_cuda/af3am-boltz2', 'protenix/common/components.cif')
+    ):
+        _enable(
+            'boltz2.sif',
+            ['colabfold_cuda/af3am-boltz2', 'protenix/common/components.cif'],
+            exact_drop=() if has_fold_cp else ('boltz',),
+            prefix_drop=() if has_fold_cp else (('boltz/', set()),),
+        )
+
+    if 'esmfold2.sif' in present_images and _cf_paths_ready(
+        weights_root, ('colabfold_cuda/af3am-esmc', 'protenix/common/components.cif')
+    ):
+        ef2_bundles = [
+            rel for rel in ('colabfold_cuda/af3am-esmfold2_1_fast', 'colabfold_cuda/af3am-esmfold2_1')
+            if _cf_paths_ready(weights_root, (rel,))
+        ]
+        if ef2_bundles:
+            _enable(
+                'esmfold2.sif',
+                [*ef2_bundles, 'colabfold_cuda/af3am-esmc', 'protenix/common/components.cif'],
+                exact_drop=('esmfold2',),
+                prefix_drop=(('esmfold2/', set()),),
+            )
+
+    if 'rfd4_proteina.sif' in present_images and _cf_paths_ready(
+        weights_root, ('colabfold_cuda/model-rfd4p-int8',)
+    ):
+        _enable(
+            'rfd4_proteina.sif',
+            ['colabfold_cuda/model-rfd4p-int8'],
+            exact_drop=('rfd4-proteina',),
+            prefix_drop=(('rfd4-proteina/', set()),),
+        )
+
+    if 'bioemu2.sif' in present_images and _cf_paths_ready(
+        weights_root, ('colabfold_cuda/af3am-bioemu2',)
+    ):
+        _enable(
+            'bioemu2.sif',
+            ['colabfold_cuda/af3am-bioemu2'],
+            exact_drop=('bioemu2',),
+            prefix_drop=(('bioemu2/', set()),),
+        )
+
+    if not replace_images:
+        return tuple(ref_list)
+
+    def _keep(ref) -> bool:
+        if ref.kind == 'image' and ref.relative_path in replace_images:
+            return False
+        if ref.kind == 'weights':
+            if ref.relative_path in drop_weight_exact:
+                return False
+            for prefix, keep_set in drop_weight_prefixes:
+                if ref.relative_path.startswith(prefix) and ref.relative_path not in keep_set:
+                    return False
+        return True
+
+    merged = [r for r in ref_list if _keep(r)] + add_refs
+    return tuple({(r.kind, r.relative_path): r for r in merged}.values())
+
+
 def _independent_dependencies(selection):
     from model_registry import (model_runtime_dependencies, model_image_dependencies,
                                 workflow_pack_dependencies)
     if selection.kind == 'workflow_pack':
-        return workflow_pack_dependencies(selection.workflow_id, selection.component_ids)
-    return (model_image_dependencies(selection.model_id) if selection.kind == 'image'
-            else model_runtime_dependencies(selection.model_id))
+        refs = workflow_pack_dependencies(selection.workflow_id, selection.component_ids)
+    else:
+        refs = (model_image_dependencies(selection.model_id) if selection.kind == 'image'
+                else model_runtime_dependencies(selection.model_id))
+    return _apply_colabfold_cuda_preload_overrides(selection, refs)
 
 
 def workflow_pack_weight_layouts(selection, entries):
@@ -636,11 +925,21 @@ def workflow_pack_weight_layouts(selection, entries):
     canonicalizes/deduplicates layout identities as it does for normal launch.
     """
     from model_registry import workflow_pack_weight_groups
-    groups = workflow_pack_weight_groups(selection.workflow_id)
+    groups = dict(workflow_pack_weight_groups(selection.workflow_id))
+    selected = {ref.relative_path for ref in _independent_dependencies(selection) if ref.kind == "weights"}
+    def _covered(member: str) -> bool:
+        return any(member == root or member.startswith(root + '/') for root in selected)
+    for cf_name, cf_members in _CF_CUDA_LAYOUT_GROUPS.items():
+        if all(_covered(m) for m in cf_members):
+            groups[cf_name] = cf_members
     if selection.component_ids is not None:
         # Never publish a partial combined layout as a complete consumer layout.
-        selected = {ref.relative_path for ref in _independent_dependencies(selection) if ref.kind == "weights"}
-        groups = {name: members for name, members in groups.items() if set(members) <= selected}
+        groups = {name: members for name, members in groups.items() if all(_covered(m) for m in members)}
+    else:
+        # Drop legacy groups whose weights were replaced by colabfold_cuda bundles on this host.
+        groups = {name: members for name, members in groups.items()
+                  if not name.endswith('_cf_cuda') and not any(m.startswith('colabfold_cuda/') for m in selected)
+                  or all(_covered(m) for m in members)}
     return {name: tuple(entry for entry in entries if any(
         entry.remote_destination == 'weights/' + member or
         entry.remote_destination.startswith('weights/' + member + '/')
@@ -670,15 +969,27 @@ def independent_plan(selection, *, dependencies=None, publication=None):
         root = {'image': get_container_dir, 'weights': get_weights_root,
                 'runtime_data': get_data_root}[ref.kind]().resolve()
         # Preserve installation selection authority before resolving legacy aliases.
+        source_owned = False
         if ref.kind == 'weights':
             from paths import resolve_weight_dependency
             path = resolve_weight_dependency(ref.relative_path, root)
+        elif (ref.kind == 'runtime_data'
+              and ref.relative_path == 'md-preparation/env-v2-explicit.txt'
+              and not (root / ref.relative_path).exists()):
+            source_root = Path(__file__).resolve().parents[4]
+            candidate = source_root / 'containers' / 'md-preparation' / 'env-v2-explicit.txt'
+            if candidate.is_file() and candidate.resolve().is_relative_to(source_root.resolve()):
+                path = candidate.resolve()
+                source_owned = True
+            else:
+                path = root / ref.relative_path
         else:
             path = (image_reference(ref.relative_path, root)[0].resolve() if ref.kind == 'image'
                     else root / ref.relative_path)
         from .bundle import _selected_weight_members
         selected = (_selected_weight_members(path, model_id, resolved=resolved) if ref.kind == 'weights' and path.exists() else None)
-        if ((path.is_symlink() and selected is None) or (ref.kind != 'image' and not path.resolve().is_relative_to(root))):
+        if ((path.is_symlink() and selected is None)
+                or (ref.kind != 'image' and not source_owned and not path.resolve().is_relative_to(root))):
             raise ValueError('Independent runtime asset is not a contained regular asset')
         prefix = {'image': 'containers/', 'weights': 'weights/',
                   'runtime_data': 'data/'}[ref.kind] + ref.relative_path
@@ -937,9 +1248,23 @@ async def _prepare_workflow_runtime(*, connection, entries, operation_id, progre
         await check_fence()
         return dict(path=path, sha256=ref['sha256'])
 
-    groups = (workflow_pack_weight_layouts(selection, entries)
-              if getattr(selection, 'kind', None) == 'workflow_pack' else
-              {'selected': tuple(e for e in entries if e.remote_destination.startswith('weights/'))})
+    if getattr(selection, 'kind', None) == 'workflow_pack':
+        groups = workflow_pack_weight_layouts(selection, entries)
+    else:
+        weight_entries = tuple(e for e in entries if e.remote_destination.startswith('weights/'))
+        groups = {'selected': weight_entries}
+        if getattr(selection, 'model_id', None) == 'esmfold2':
+            for cf_name in ('esmfold2_fast_cf_cuda', 'esmfold2_full_cf_cuda'):
+                cf_members = _CF_CUDA_LAYOUT_GROUPS[cf_name]
+                subset = tuple(e for e in weight_entries if any(
+                    e.remote_destination == 'weights/' + member or
+                    e.remote_destination.startswith('weights/' + member + '/')
+                    for member in cf_members))
+                if subset and all(any(
+                    e.remote_destination == 'weights/' + member or
+                    e.remote_destination.startswith('weights/' + member + '/')
+                    for e in subset) for member in cf_members):
+                    groups[cf_name] = subset
     layouts = {}
     for group in groups.values():
         if group:

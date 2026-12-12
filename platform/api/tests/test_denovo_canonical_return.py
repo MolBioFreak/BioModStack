@@ -19,8 +19,8 @@ from services.result_ingester import ingest_job_results
 from services.rfd4_proteina_results import read_published_generation_page, read_publication_record
 from services.global_experiments.adapters import NativeBinderJobResultAdapter
 from tools import bms_remote_worker as worker
-from test_remote_lifecycle_gaps import store
-from test_md_selected_model import ensemble
+from _remote_fixtures import store
+from md_test_helpers import ensemble
 
 
 def write(path, value):
@@ -121,10 +121,12 @@ async def test_native_worker_import_cold_project_and_exact_document(store, tmp_p
             assert (await adapter.verify(fresh, 'job'))['metadata']['canonical_state'] == state
             assert [r.canonical_state for r in await adapter.search(fresh, query='job', limit=10)] == [state]
         if population == 'partial':
+            from services.storage_paths import resolve_storage_path
             ref = page['records'][0]['candidate_ref']
             assert ref['kind'] == 'native_document'
             artifact = await fresh.get(JobArtifact, ref['artifact_id'])
-            raw = Path(artifact.storage_path).read_bytes()
+            artifact_path = resolve_storage_path(artifact.storage_path)
+            raw = artifact_path.read_bytes()
             assert (gzip.decompress(raw) if compressed else raw) == cif_ensemble()
             from services.md import starting_structures as sources
             exact = sources.StartingStructureSourceRef.model_validate({'kind': 'candidate', 'id': job.id,
@@ -137,7 +139,7 @@ async def test_native_worker_import_cold_project_and_exact_document(store, tmp_p
                 from services.binder_diagnostic_selection import CandidateDocument
                 path, identity = await resolve_structure_source(StructureSourceRequest(job_id=job.id,
                     document=CandidateDocument(artifact_id=artifact.id), model_number=2), fresh)
-                assert path == Path(artifact.storage_path)
+                assert path == artifact_path
                 derivative_root = tmp_path / 'derived'; derivative_root.mkdir(exist_ok=True)
                 derivative = materialize_source_bytes(raw, '.cif.gz', derivative_root,
                     output_format='cif', model_number=2, verified_original_sha256=artifact.sha256)

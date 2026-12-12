@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import inspect
 import os
 from pathlib import Path, PurePosixPath
@@ -299,6 +300,9 @@ def test_cm6_012_immutable_receipt_and_import_identity(tmp_path: Path) -> None:
     assert ensemble["source_snapshot_sha256"] == canonical_sha256(snapshot)
     assert native["files"][0]["backend_coordinates"]["staged_receipt_sha256"] == staged.receipt["receipt_sha256"]
     validate_contract_bundle({"cm_native_artifacts_v1": native, "cm_ensemble_v1": ensemble})
+    published_snapshots = tmp_path / "canonical" / "cm_complex_snapshots_v1.json"
+    assert published_snapshots.is_file()
+    assert json.loads(published_snapshots.read_text(encoding="utf-8")) == [snapshot]
 
     bound_mismatch = copy.deepcopy(snapshot)
     bound_mismatch["admission"]["atom_count"] += 1
@@ -433,3 +437,72 @@ def test_runtime_asset_second_copy_pass_enforces_bound_before_write(
         )
     assert written_sizes == []
     assert not (tmp_path / "runtime-copy-bound").exists()
+
+
+def test_finalize_staged_import_feeds_frustratometer_prepare_from_canonical_dir(tmp_path: Path) -> None:
+    import importlib.util
+
+    source_bytes = MMCIF
+    (tmp_path / "input.cif").write_bytes(source_bytes)
+    request_id = "7ab7e715-6f73-4e6a-a270-09f486d1da86"
+    staged = stage_registered_artifacts(
+        [_registered(tmp_path, "input.cif")], principal_id="alice",
+        request_id=request_id, destination_root=tmp_path / "staged",
+    )
+    entry = staged.receipt["entries"][0]
+    coordinates = {
+        "backend": "external_import", "target_id": "t", "staged_index": 0,
+        "source_content_sha256": entry["source_content_sha256"],
+        "staged_receipt_sha256": staged.receipt["receipt_sha256"],
+    }
+    stable_id = candidate_id(coordinates)
+    snapshot = build_import_snapshot_from_mmcif(
+        source_bytes, target_id="t", candidate_id=stable_id,
+        original_source_path="registered_import/" + entry["destination_relative_path"],
+    )
+    request_without_hash = {
+        "schema_name": "cm_request", "schema_version": 1, "request_id": request_id,
+        "backend": "external_import", "targets": [{"target_id": "t", "target_order": 0}],
+        "ordered_seeds": [0], "samples_per_seed": 1,
+        "feature_policy": {"mode": "features_disabled_control_v1"},
+        "runtime_policy": {"use_default_params": True},
+        "analysis_policy": {
+            "sign_zero_epsilon": 1e-6, "clash_detector_id": "bms_clash",
+            "clash_detector_version": "1", "outer_support_minimum": 1.0,
+            "inner_support_minimum": 1.0, "sign_consistency_minimum": 1.0,
+            "clash_free_minimum": 1.0, "rank_stability_minimum": 1.0,
+            "minimum_common_ranked_universe_size": 3,
+        },
+        "import_receipt_id": staged.receipt["receipt_sha256"],
+        "source_snapshot_sha256": canonical_sha256(snapshot),
+        "source": {"kind": "api_submission_v1", "sha256": "a" * 64},
+        "created_by": {"principal_id": "alice"},
+        "frustratometer_requiredness": "required",
+        "frustratometer_settings": {
+            "modes": ["singleresidue", "mutational"], "singleresidue_scan": True,
+            "mutational_contact_scan": False, "min_seq_sep": 3,
+            "electrostatics": 4.15, "cutoff": 9.5, "decoys": 100000,
+            "decoy_distribution": "sequence", "chains": None,
+        },
+    }
+    request = {**request_without_hash, "request_sha256": canonical_sha256(request_without_hash)}
+    request_path = tmp_path / "cm_request_v1.json"
+    request_path.write_text(json.dumps(request), encoding="utf-8")
+    canonical_dir = tmp_path / "canonical_import"
+    finalize_staged_import(request, snapshot, staged.root, canonical_dir)
+
+    script_path = Path(__file__).resolve().parents[3] / "scripts" / "prepare_conformational_mapping_frustratometer.py"
+    spec = importlib.util.spec_from_file_location("prepare_cm_frustra", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    manifest = mod.prepare_ensemble_candidates(
+        parent_job_id=request_id,
+        request_path=request_path,
+        snapshots_path=canonical_dir / "cm_complex_snapshots_v1.json",
+        canonical_dir=canonical_dir,
+        output_dir=tmp_path / "frustratometer_prepared",
+        manifest_path=tmp_path / "cm_frustratometer_preparation_manifest_v1.json",
+    )
+    assert manifest["expected_cardinality"] == 1
+    assert [c["candidate_id"] for c in manifest["candidates"]] == [stable_id]

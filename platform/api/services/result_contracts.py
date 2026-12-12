@@ -105,8 +105,8 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
     ),
     ResultContractDefinition(
         contract_id="de_novo_generation_v1",
-        model_ids=["boltzgen", "rf3", "rfdiffusionaa", "protein_cad_experimental"],
-        stage_families=["boltzgen", "rf3", "rfdiffusionaa", "protein_cad_experimental"],
+        model_ids=["boltzgen", "rfdiffusionaa", "protein_cad_experimental"],
+        stage_families=["boltzgen", "rfdiffusionaa", "protein_cad_experimental"],
         stage_modes=["backbone_generation", "de_novo", "generation"],
         artifact_classes=["generated_backbone", "generated_complex"],
         result_sets=["de_novo_backbones"],
@@ -118,8 +118,8 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
     ),
     ResultContractDefinition(
         contract_id="sequence_design_v1",
-        model_ids=["fampnn", "proteinmpnn", "antifold", "caliby"],
-        stage_families=["fampnn", "proteinmpnn", "antifold", "caliby"],
+        model_ids=["fampnn", "proteinmpnn", "antifold", "caliby", "caliby_binder"],
+        stage_families=["fampnn", "proteinmpnn", "antifold", "caliby", "caliby_binder"],
         artifact_classes=["sequence_designed_complex"],
         result_sets=["sequence_designs"],
         supported_analyzers=[*_STRUCTURE_ANALYZERS, "fampnn_psce_profile"],
@@ -129,9 +129,24 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
         notes="Sequence design outputs; individual models opt in by family/model id.",
     ),
     ResultContractDefinition(
+        contract_id="binder_refinement_v1",
+        model_ids=["binder_refinement"],
+        stage_families=["binder_refinement"],
+        stage_modes=[],
+        artifact_classes=[],
+        result_sets=[],
+        supported_analyzers=list(_STRUCTURE_ANALYZERS),
+        viewer_capabilities=["result_filter", "structure_viewer", "sequence_design_metrics"],
+        required_fields=["artifact_class"],
+        required_artifacts=["structure"],
+        notes="Selected binder refinement outputs (repack, anchor selection, partial flow, "
+              "optional FA-MPNN redesign) published under collected/binder_refinement/; "
+              "not independent structure validation.",
+    ),
+    ResultContractDefinition(
         contract_id="frustration_analysis_v1",
-        model_ids=["frustrampnn"],
-        stage_families=["frustrampnn"],
+        model_ids=["pytorch_frustratometer"],
+        stage_families=["pytorch_frustratometer"],
         supported_analyzers=["frustration_landscape"],
         viewer_capabilities=[
             "structure_viewer",
@@ -150,7 +165,7 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
             "execution_receipt",
             "result_manifest",
         ],
-        notes="FrustraMPNN residue-frustration mapping and complete substitution-landscape analysis; not sequence design.",
+        notes="PyTorch Frustratometer AWSEM energetic frustration and deep mutational frustration scanning analysis; not sequence design.",
     ),
     ResultContractDefinition(
         contract_id="binder_design_v1",
@@ -174,8 +189,8 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
     ),
     ResultContractDefinition(
         contract_id="structure_prediction_v1",
-        model_ids=["boltz2", "boltz_cp_experimental", "protenix", "esmfold2"],
-        stage_families=["validation", "boltz2", "protenix", "esmfold2"],
+        model_ids=["boltz2", "boltz_cp_experimental", "protenix", "opendde", "esmfold2"],
+        stage_families=["validation", "boltz2", "protenix", "opendde", "esmfold2"],
         artifact_classes=["validated_complex", "imported_structure"],
         result_sets=["validated"],
         supported_analyzers=[*_STRUCTURE_ANALYZERS, *_CONFIDENCE_ANALYZERS, "binder_pose_comparison"],
@@ -208,6 +223,28 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
         required_fields=["artifact_class", "candidate_id", "backend_coordinates", "manifest_sha256"],
         required_artifacts=["structure", "confidence", "full_data", "native_manifest", "ensemble_manifest"],
         notes="Complete-complex Protenix conformational hypotheses with seed/sample authority.",
+    ),
+    ResultContractDefinition(
+        contract_id="conformational_mapping_opendde_v1",
+        model_ids=["conformational_mapping"],
+        artifact_classes=["monomer_conformation"],
+        result_sets=["cm_opendde_ensemble"],
+        supported_analyzers=list(_CM_ANALYZERS),
+        viewer_capabilities=list(_CM_VIEWER_CAPABILITIES),
+        required_fields=["artifact_class", "candidate_id", "backend_coordinates", "manifest_sha256"],
+        required_artifacts=["structure", "confidence", "full_data", "native_manifest", "ensemble_manifest"],
+        notes="Complete-complex OpenDDE v2 conformational hypotheses with seed/sample authority.",
+    ),
+    ResultContractDefinition(
+        contract_id="conformational_mapping_bioemu2_v1",
+        model_ids=["conformational_mapping"],
+        artifact_classes=["monomer_conformation"],
+        result_sets=["cm_bioemu2_ensemble"],
+        supported_analyzers=list(_CM_ANALYZERS),
+        viewer_capabilities=list(_CM_VIEWER_CAPABILITIES),
+        required_fields=["artifact_class", "candidate_id", "backend_coordinates", "manifest_sha256"],
+        required_artifacts=["structure", "native_manifest", "ensemble_manifest"],
+        notes="Complete-complex BioEmu2 all-atom conformational ensembles with physicality metadata and Stats Toolkit MDS.",
     ),
     ResultContractDefinition(
         contract_id="conformational_mapping_confornets_v1",
@@ -262,6 +299,34 @@ _RESULT_CONTRACT_DEFINITIONS: List[ResultContractDefinition] = [
         required_fields=["artifact_class"],
         required_artifacts=["structure"],
         notes="Conformational mapping monomer outputs with normalized conformer artifacts.",
+    ),
+    ResultContractDefinition(
+        contract_id="family_msa_protein_v1",
+        model_ids=["family_msa_protein"],
+        stage_families=["family_msa_protein"],
+        stage_modes=[],
+        artifact_classes=[],
+        result_sets=[],
+        supported_analyzers=[],
+        viewer_capabilities=["family_msa_viewer", "content_addressed_download"],
+        required_fields=["job_id", "publication_id", "status", "artifacts"],
+        required_artifacts=["input", "alignment", "engine_log", "receipt", "result_manifest"],
+        notes="Protein family multiple sequence alignment outputs published under family_msa/ "
+              "with result-manifest.json; not a Design structure result.",
+    ),
+    ResultContractDefinition(
+        contract_id="family_msa_nucleic_v1",
+        model_ids=["family_msa_nucleic"],
+        stage_families=["family_msa_nucleic"],
+        stage_modes=[],
+        artifact_classes=[],
+        result_sets=[],
+        supported_analyzers=[],
+        viewer_capabilities=["family_msa_viewer", "content_addressed_download"],
+        required_fields=["job_id", "publication_id", "status", "artifacts"],
+        required_artifacts=["input", "alignment", "engine_log", "receipt", "result_manifest"],
+        notes="Nucleic acid family multiple sequence alignment outputs published under family_msa/ "
+              "with result-manifest.json; not a Design structure result.",
     ),
 ]
 
@@ -351,12 +416,23 @@ def resolve_result_contract(
     family = _token(stage_family)
     model_id = _token(model_type) or _token((provenance or {}).get("model_id"))
     if (model_id == "antibody_child" and _token(stage_mode) in {"validation", "validation_batch"}
-            and not family and not _token(artifact_class)):
+            and family in {None, "", "antibody", "validation"}
+            and _token(artifact_class) in {None, "", "validated_complex"}):
         # This child publishes predictor structures/confidence, not the parent's
         # aggregate closeout report. Reuse its existing prediction reader.
         definition = _definition_by_id("structure_prediction_v1")
         assert definition is not None
         return _contract_from_definition(definition)
+    if model_id == "opendde" and _token(stage_mode) == "design_backbone":
+        # OpenDDE v2-CO backbone design runs workflows/denovo_generation.nf under
+        # protein_cad_experimental and emits generated backbones rather than
+        # structure_prediction_v1 validation outputs.
+        if (family in {None, "", "opendde", "protein_cad_experimental"}
+                and _token(artifact_class) in {None, "", "generated_backbone", "generated_complex"}):
+            definition = _definition_by_id("de_novo_generation_v1")
+            assert definition is not None
+            return _contract_from_definition(definition)
+        return ResultContract()
     if (model_id == "conformational_mapping" and _token(stage_mode) == "map"
             and not family and not _token(artifact_class)):
         definition = _definition_by_id("conformational_mapping_ensemble_v1")
@@ -464,7 +540,7 @@ def build_review_artifact_manifest(design: Any) -> Dict[str, Any]:
         if text:
             candidate = Path(text).expanduser()
             try:
-                resolved = resolve_runtime_data_path(candidate) if candidate.is_absolute() else candidate.resolve()
+                resolved = resolve_runtime_data_path(candidate)
             except Exception:
                 resolved = None
         ready = bool(resolved and resolved.is_file() and metadata_ready)

@@ -5,8 +5,8 @@
 
 // Mode display names (job.mode -> human readable)
 export const MODE_DISPLAY_NAMES: Record<string, string> = {
-    // Antibody workflows
-    'antibody_denovo_pipeline': 'De Novo Nanobody Toolkit',
+    // Binder / antibody workflows
+    'antibody_denovo_pipeline': 'De Novo Binder Design',
     'antibody_refinement_pipeline': 'Antibody Refinement',
     'validation_batch': 'Batch Validation',
     'antibody_child': 'Antibody Validation',
@@ -42,13 +42,23 @@ export const MODE_DISPLAY_NAMES: Record<string, string> = {
     'local_redesign': 'Protein Local Redesign',
     'methylation_analysis': 'Nanopore Methylation',
     'nanopore_methylation': 'Nanopore Methylation',
+    'frustratometer_analysis': 'Frustration Analysis',
+    'wf_bacterial_genomes': 'EPI2ME Bacterial Genomes',
+    'wf_amplicon': 'EPI2ME Amplicon',
+    'wf_aav_qc': 'EPI2ME AAV QC',
+    'wf_metagenomics': 'EPI2ME Metagenomics',
+    'wf_16s': 'EPI2ME 16S',
+    'wf_transcriptomes': 'EPI2ME Transcriptomes',
+    'wf_single_cell': 'EPI2ME Single Cell',
+    'wf_human_variation': 'EPI2ME Human Variation',
+    'wf_somatic_variation': 'EPI2ME Somatic Variation',
 };
 
 // Model display names (job.model_id -> human readable)
 export const MODEL_DISPLAY_NAMES: Record<string, string> = {
     'boltz2': 'Boltz-2',
     'protenix': 'Protenix',
-    'rf3': 'RoseTTAFold3',
+    'opendde': 'OpenDDE v2',
     'af2': 'AlphaFold2',
     'fampnn': 'FAMPNN',
     'proteinmpnn': 'ProteinMPNN',
@@ -58,8 +68,9 @@ export const MODEL_DISPLAY_NAMES: Record<string, string> = {
     'thermompnn': 'ThermoMPNN',
     'antifold': 'AntiFold',
     'iggm': 'IgGM',
-    'antibody_denovo': 'De Novo Nanobody Toolkit',
-    'template_antibody_denovo': 'De Novo Nanobody Toolkit',
+    'binder_design': 'De Novo Binder Design',
+    'antibody_denovo': 'De Novo Binder Design',
+    'template_antibody_denovo': 'De Novo Binder Design',
 
     'antibody_child': 'Antibody Validation',
     'protein_local_redesign': 'Protein Local Redesign',
@@ -71,6 +82,16 @@ export const MODEL_DISPLAY_NAMES: Record<string, string> = {
     'md': 'Molecular Dynamics',
     'caliby_experimental': 'Caliby Experimental',
     'caliby': 'Caliby',
+    'pytorch_frustratometer': 'PyTorch Frustratometer',
+    'wf_bacterial_genomes': 'EPI2ME Bacterial Genomes',
+    'wf_amplicon': 'EPI2ME Amplicon',
+    'wf_aav_qc': 'EPI2ME AAV QC',
+    'wf_metagenomics': 'EPI2ME Metagenomics',
+    'wf_16s': 'EPI2ME 16S',
+    'wf_transcriptomes': 'EPI2ME Transcriptomes',
+    'wf_single_cell': 'EPI2ME Single Cell',
+    'wf_human_variation': 'EPI2ME Human Variation',
+    'wf_somatic_variation': 'EPI2ME Somatic Variation',
 };
 
 // Pipeline stage display names
@@ -96,6 +117,9 @@ export const STAGE_DISPLAY_NAMES: Record<string, string> = {
     'boltz2': 'Boltz-2',
     'boltz': 'Boltz-2',
     'protenix': 'Protenix',
+    'opendde': 'OpenDDE v2',
+    'openddepredict': 'OpenDDE v2',
+    'openddefromcomplex': 'OpenDDE v2',
     'antiberty': 'AntiBERTy',
     'thermompnn': 'ThermoMPNN',
     'iggm': 'IgGM',
@@ -111,7 +135,6 @@ export const STAGE_DISPLAY_NAMES: Record<string, string> = {
     'fastqalign': 'FASTQ Align',
     'runclonevalidation': 'wf-clone-validation',
     'af2': 'AlphaFold2',
-    'rf3': 'RoseTTAFold3',
     'esmfold2': 'ESMFold2',
     'ppiflow_backbone': 'PPIFlow Backbone',
     'ppiflow_maturation': 'PPIFlow Maturation',
@@ -129,6 +152,33 @@ export const STAGE_DISPLAY_NAMES: Record<string, string> = {
     'fastqmultimerqc': 'Multimer QC',
     'wf_clone_validation': 'wf-clone-validation',
     'wf-clone-validation': 'wf-clone-validation',
+    'runbacterialgenomes': 'EPI2ME Bacterial Genomes',
+    'wf_bacterial_genomes': 'EPI2ME Bacterial Genomes',
+    'wf-bacterial-genomes': 'EPI2ME Bacterial Genomes',
+    'runamplicon': 'EPI2ME Amplicon',
+    'wf_amplicon': 'EPI2ME Amplicon',
+    'wf-amplicon': 'EPI2ME Amplicon',
+    'runaavqc': 'EPI2ME AAV QC',
+    'wf_aav_qc': 'EPI2ME AAV QC',
+    'wf-aav-qc': 'EPI2ME AAV QC',
+    'runmetagenomics': 'EPI2ME Metagenomics',
+    'wf_metagenomics': 'EPI2ME Metagenomics',
+    'wf-metagenomics': 'EPI2ME Metagenomics',
+    'run16s': 'EPI2ME 16S',
+    'wf_16s': 'EPI2ME 16S',
+    'wf-16s': 'EPI2ME 16S',
+    'runtranscriptomes': 'EPI2ME Transcriptomes',
+    'wf_transcriptomes': 'EPI2ME Transcriptomes',
+    'wf-transcriptomes': 'EPI2ME Transcriptomes',
+    'runsinglecell': 'EPI2ME Single Cell',
+    'wf_single_cell': 'EPI2ME Single Cell',
+    'wf-single-cell': 'EPI2ME Single Cell',
+    'runhumanvariation': 'EPI2ME Human Variation',
+    'wf_human_variation': 'EPI2ME Human Variation',
+    'wf-human-variation': 'EPI2ME Human Variation',
+    'runsomaticvariation': 'EPI2ME Somatic Variation',
+    'wf_somatic_variation': 'EPI2ME Somatic Variation',
+    'wf-somatic-variation': 'EPI2ME Somatic Variation',
 };
 
 /**

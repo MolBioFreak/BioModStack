@@ -124,12 +124,15 @@ def parse_size_buckets(value: str | None) -> list[dict[str, int]]:
 
 def get_metric_value(metrics: Dict, design: Dict, key: str):
     key = METRIC_ALIASES.get(key, key)
-    if metrics.get("core_protein_scientific_contract") == 1 and not key.endswith("_fraction"):
+    if metrics.get("core_protein_scientific_contract") == 1:
         from lib.filtering.evidence import metric_evidence
         item = metrics.get("metric_evidence", {}).get(key)
         if item is not None:
             return item["value"] if item["state"] == "ok" else None
-        return metric_evidence(key, metrics.get(key), metrics.get("plddt_units"))["value"]
+        if not key.endswith("_fraction"):
+            return metric_evidence(key, metrics.get(key), metrics.get("plddt_units"))["value"]
+        if metrics.get(key) is not None:
+            return metric_evidence(key, metrics.get(key), metrics.get("plddt_units"))["value"]
     if key.endswith("_fraction"):
         residue_code = key[:-9].upper()
         sequence = (design.get("sequence", "") or metrics.get("designed_sequence", "") or "").upper()
@@ -439,8 +442,9 @@ def run_strict_filter(args):
             from lib.filtering.evidence import alias_value
             metrics['affinity_probability'] = alias_value(metrics, ('affinity_probability', 'affinity_probability_binary1'))
             sequence = metrics.get('designed_sequence') or ''
+            existing_evidence = metrics.get('metric_evidence') if isinstance(metrics.get('metric_evidence'), dict) else {}
             for name, _, _ in criteria:
-                if name.endswith('_fraction'):
+                if name.endswith('_fraction') and name not in existing_evidence and metrics.get(name) is None:
                     metrics[name] = get_metric_value(metrics, {'sequence': sequence}, name)
             from lib.filtering.native_gate import gate_evidence
             evidence = gate_evidence(metrics, matches[0] if matches else None, identity)

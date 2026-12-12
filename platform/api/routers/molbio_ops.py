@@ -320,6 +320,535 @@ async def preview_sequence_import(payload: SequenceImportRequest) -> dict[str, A
         raise HTTPException(status_code=422, detail="sequence import preview failed validation") from exc
 
 
+class SaveNgsConsensusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str = Field(min_length=1, max_length=128)
+    project_id: str | None = Field(default=None, max_length=128)
+    name: str | None = Field(default=None, max_length=255)
+    description: str | None = Field(default=None, max_length=2000)
+    topology: Literal["circular", "linear"] | None = None
+    include_plannotate_annotations: bool = True
+
+
+def _safe_confined_file(root: Path, relative: Path) -> Path | None:
+    """Return an existing regular file confined inside root without traversing symlinks."""
+    if relative.is_absolute() or ".." in relative.parts:
+        return None
+    cursor = root
+    for part in relative.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            return None
+    if not cursor.is_file():
+        return None
+    try:
+        resolved = cursor.resolve(strict=True)
+        resolved.relative_to(root.resolve(strict=True))
+    except (OSError, ValueError):
+        return None
+    return resolved
+
+
+def _find_confined_match(root: Path, directory: str, suffix: str) -> Path | None:
+    base = root / directory
+    if not base.is_dir() or base.is_symlink():
+        return None
+    try:
+        children = sorted(p for p in base.iterdir() if p.name.endswith(suffix) and not p.is_symlink() and p.is_file())
+    except OSError:
+        return None
+    if not children:
+        return None
+    return _safe_confined_file(root, children[0].relative_to(root))
+
+
+def _parse_plannotate_gbk(path: Path) -> tuple[str, str, str | None, list[dict[str, Any]]]:
+    """Parse consensus sequence, name, topology, and pLannotate features from a GenBank file."""
+    from Bio import SeqIO
+
+    record = next(iter(SeqIO.parse(str(path), "genbank")), None)
+    if record is None:
+        return "", "", None, []
+    seq = clean_sequence(str(record.seq))
+    seq_len = len(seq)
+    rec_name = str(record.name or record.id or "").strip()
+    raw_topo = str(record.annotations.get("topology") or "").strip().lower()
+    topo = raw_topo if raw_topo in {"circular", "linear"} else None
+    features: list[dict[str, Any]] = []
+    for idx, feat in enumerate(getattr(record, "features", []) or [], start=1):
+        ftype = str(getattr(feat, "type", "misc_feature") or "misc_feature")
+        if ftype.lower() == "source":
+            continue
+        loc = getattr(feat, "location", None)
+        if loc is None:
+            continue
+        parts = list(getattr(loc, "parts", None) or [loc])
+        segments: list[dict[str, int]] = []
+        for part in parts:
+            try:
+                s = max(0, min(seq_len, int(part.start)))
+                e = max(0, min(seq_len, int(part.end)))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if e > s:
+                segments.append({"start": s, "end": e})
+        if not segments:
+            continue
+        quals = {
+            str(k): [str(v) for v in vals] if isinstance(vals, (list, tuple)) else [str(vals)]
+            for k, vals in (getattr(feat, "qualifiers", {}) or {}).items()
+        }
+        label = (
+            (quals.get("label") or [None])[0]
+            or (quals.get("gene") or [None])[0]
+            or (quals.get("product") or [None])[0]
+            or (quals.get("note") or [None])[0]
+            or ftype
+        )
+        raw_strand = getattr(loc, "strand", 1)
+        strand = -1 if raw_strand == -1 else 1
+        features.append({
+            "id": f"plannotate-{idx}",
+            "name": str(label)[:200],
+            "type": ftype,
+            "start": min(seg["start"] for seg in segments),
+            "end": max(seg["end"] for seg in segments),
+            "strand": strand,
+            "segments": segments,
+            "qualifiers": quals,
+            "provenance": {"source": "plannotate_gbk", "filename": path.name},
+        })
+    return seq, rec_name, topo, features
+
+
+def _parse_bed_or_gff_features(path: Path, seq_len: int) -> list[dict[str, Any]]:
+    features: list[dict[str, Any]] = []
+    is_gff = path.name.lower().endswith((".gff", ".gff3"))
+    for idx, raw_line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if is_gff and len(cols) >= 9:
+            try:
+                start = max(0, int(cols[3]) - 1)
+                end = min(seq_len, int(cols[4]))
+            except ValueError:
+                continue
+            if end <= start:
+                continue
+            ftype = cols[2] or "misc_feature"
+            strand = -1 if cols[6].strip() == "-" else 1
+            attrs = {}
+            for pair in cols[8].split(";"):
+                if "=" in pair:
+                    k, v = pair.split("=", 1)
+                    attrs[k.strip()] = v.strip()
+            name = attrs.get("Name") or attrs.get("gene") or attrs.get("ID") or ftype
+            features.append({
+                "id": f"plannotate-gff-{idx}",
+                "name": name[:200],
+                "type": ftype,
+                "start": start,
+                "end": end,
+                "strand": strand,
+                "segments": [{"start": start, "end": end}],
+                "provenance": {"source": "plannotate_gff", "filename": path.name},
+            })
+        elif not is_gff and len(cols) >= 4:
+            try:
+                start = max(0, int(cols[1]))
+                end = min(seq_len, int(cols[2]))
+            except ValueError:
+                continue
+            if end <= start:
+                continue
+            strand = -1 if len(cols) > 5 and cols[5].strip() == "-" else (-1 if len(cols) > 4 and cols[4].strip() == "-" else 1)
+            features.append({
+                "id": f"plannotate-bed-{idx}",
+                "name": cols[3].strip()[:200] or "misc_feature",
+                "type": "misc_feature",
+                "start": start,
+                "end": end,
+                "strand": strand,
+                "segments": [{"start": start, "end": end}],
+                "provenance": {"source": "plannotate_bed", "filename": path.name},
+            })
+    return features
+
+
+def _extract_ngs_consensus_for_molbio(
+    result_root: Path,
+    *,
+    include_plannotate_annotations: bool,
+) -> dict[str, Any]:
+    """Extract consensus sequence, topology, and optional pLannotate annotations from a job root."""
+    from services.sequence_alignment import parse_fasta_records
+
+    summary_doc: dict[str, Any] | None = None
+    for rel in ("assembly/adapter/plasmid_summary/summary.json", "fastq_qc/plasmid_summary/summary.json"):
+        candidate = _safe_confined_file(result_root, Path(rel))
+        if candidate is not None:
+            try:
+                parsed = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    summary_doc = parsed
+                    break
+            except (OSError, ValueError):
+                pass
+
+    gbk_path = (
+        _find_confined_match(result_root, "assembly/wf_clone_out", ".annotations.gbk")
+        or _find_confined_match(result_root, "assembly/wf_clone_out", ".gbk")
+        or _find_confined_match(result_root, "fastq_qc", ".annotations.gbk")
+    )
+    fasta_path = (
+        _find_confined_match(result_root, "assembly/wf_clone_out", ".final.fasta")
+        or _safe_confined_file(result_root, Path("fastq_qc/fastq_consensus.fasta"))
+        or _find_confined_match(result_root, "assembly/adapter", ".consensus.fasta")
+        or _find_confined_match(result_root, "fastq_qc", ".consensus.fasta")
+    )
+    bed_or_gff_path = (
+        _find_confined_match(result_root, "assembly/wf_clone_out", ".annotations.bed")
+        or _find_confined_match(result_root, "assembly/wf_clone_out", ".annotations.gff3")
+        or _find_confined_match(result_root, "assembly/wf_clone_out", ".annotations.gff")
+        or _find_confined_match(result_root, "fastq_qc", ".annotations.bed")
+    )
+
+    sequence = ""
+    detected_name = ""
+    detected_topology: str | None = None
+    features: list[dict[str, Any]] = []
+    features_source = "none"
+    consensus_source = ""
+
+    if gbk_path is not None:
+        try:
+            gbk_seq, gbk_name, gbk_topo, gbk_features = _parse_plannotate_gbk(gbk_path)
+            if gbk_seq:
+                sequence = gbk_seq
+                detected_name = gbk_name
+                detected_topology = gbk_topo
+                consensus_source = str(gbk_path.relative_to(result_root))
+            if include_plannotate_annotations and gbk_features:
+                features = gbk_features
+                features_source = "plannotate_gbk"
+        except Exception:
+            pass
+
+    if not sequence and fasta_path is not None:
+        try:
+            records = parse_fasta_records(fasta_path.read_text(encoding="utf-8", errors="replace"))
+            if records:
+                header, raw_seq = records[0]
+                sequence = clean_sequence(raw_seq)
+                detected_name = header.split()[0] if header else fasta_path.stem
+                consensus_source = str(fasta_path.relative_to(result_root))
+        except OSError:
+            pass
+
+    if summary_doc is not None:
+        consensus_block = summary_doc.get("consensus") if isinstance(summary_doc.get("consensus"), dict) else {}
+        if not sequence and isinstance(consensus_block.get("sequence"), str):
+            sequence = clean_sequence(consensus_block["sequence"])
+            consensus_source = "plasmid_summary/summary.json"
+        if not detected_name:
+            detected_name = str(summary_doc.get("sample") or consensus_block.get("name") or "").strip()
+        if detected_topology is None and summary_doc.get("topology") in {"circular", "linear"}:
+            detected_topology = str(summary_doc["topology"])
+        if include_plannotate_annotations and not features and isinstance(summary_doc.get("features"), list) and sequence:
+            seq_len = len(sequence)
+            for idx, feat in enumerate(summary_doc["features"], start=1):
+                if not isinstance(feat, dict):
+                    continue
+                try:
+                    start = max(0, int(feat["start"]))
+                    end = min(seq_len, int(feat["end"]))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if end <= start:
+                    continue
+                features.append({
+                    "id": f"plannotate-summary-{idx}",
+                    "name": str(feat.get("name") or "misc_feature")[:200],
+                    "type": str(feat.get("type") or "misc_feature"),
+                    "start": start,
+                    "end": end,
+                    "strand": -1 if feat.get("strand") == -1 else 1,
+                    "segments": [{"start": start, "end": end}],
+                    "provenance": {"source": "plasmid_summary", "features_source": summary_doc.get("features_source")},
+                })
+            if features:
+                features_source = "plasmid_summary"
+
+    if include_plannotate_annotations and not features and bed_or_gff_path is not None and sequence:
+        try:
+            parsed_feats = _parse_bed_or_gff_features(bed_or_gff_path, len(sequence))
+            if parsed_feats:
+                features = parsed_feats
+                features_source = "plannotate_gff" if bed_or_gff_path.name.lower().endswith((".gff", ".gff3")) else "plannotate_bed"
+        except OSError:
+            pass
+
+    return {
+        "sequence": sequence,
+        "detected_name": detected_name,
+        "detected_topology": detected_topology,
+        "features": features if include_plannotate_annotations else [],
+        "features_source": features_source if include_plannotate_annotations else "excluded",
+        "consensus_source": consensus_source,
+    }
+
+
+@router.post("/sequences/from-ngs-consensus", status_code=201)
+async def save_ngs_consensus_to_molbio(
+    payload: SaveNgsConsensusRequest,
+    request: Request,
+    core_session: AsyncSession = Depends(get_session),
+    molbio_session: AsyncSession = Depends(get_molbio_session),
+) -> dict[str, Any]:
+    """Import an NGS job's consensus FASTA + optional pLannotate annotations into MolBio.
+
+    Creates a new NucleotideSequence + immutable MolecularRevision and optionally
+    links it to a Project's MolBio/NGS domain state (or external receipt fallback).
+    """
+    from urllib.parse import urlencode
+    from services.job_result_roots import JobResultRootError
+    from services.molbio_persistence import record_sequence_revision
+
+    job = await core_session.get(Job, payload.job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail={"code": "job_not_found", "message": "NGS job not found"})
+    try:
+        result_root = resolve_persisted_job_result_root(job)
+    except JobResultRootError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "result_root_unavailable", "message": str(exc)},
+        ) from exc
+
+    extracted = await run_in_threadpool(
+        _extract_ngs_consensus_for_molbio,
+        result_root,
+        include_plannotate_annotations=payload.include_plannotate_annotations,
+    )
+    sequence_text = extracted["sequence"]
+    if not sequence_text:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "consensus_not_found", "message": "No consensus sequence artifact was found for this job."},
+        )
+
+    params = job.params if isinstance(job.params, dict) else {}
+    workflow_id = str(params.get("ont_workflow_id") or params.get("workflow_id") or job.model_id or "").lower()
+    default_topology = "circular" if any(k in workflow_id for k in ("plasmid", "clone")) else "linear"
+    topology = payload.topology or extracted["detected_topology"] or default_topology
+    is_circular = topology == "circular"
+    seq_name = (
+        (payload.name or "").strip()
+        or extracted["detected_name"]
+        or f"{job.name or job.id} consensus"
+    )[:255]
+    description = (
+        (payload.description or "").strip()
+        or f"Consensus imported from NGS job {job.id} ({extracted['consensus_source'] or 'published output'})"
+    )
+
+    seq_id = str(uuid.uuid4())
+    gc_pct = round(float(gc_fraction(sequence_text) * 100.0), 2) if sequence_text else 0.0
+    seq_row = NucleotideSequence(
+        id=seq_id,
+        name=seq_name,
+        description=description,
+        sequence=sequence_text,
+        sequence_type="dna",
+        molecule_strandedness="double",
+        molecule_orientation="not_applicable",
+        is_circular=is_circular,
+        length=len(sequence_text),
+        features=extracted["features"],
+        primers=[],
+        source_file=extracted["consensus_source"] or None,
+        operation="ngs_consensus_import",
+        operation_params={
+            "source_job_id": job.id,
+            "consensus_source": extracted["consensus_source"],
+            "features_source": extracted["features_source"],
+            "include_plannotate_annotations": payload.include_plannotate_annotations,
+        },
+        version=1,
+        gc_content=gc_pct,
+    )
+    molbio_session.add(seq_row)
+    revision = await record_sequence_revision(
+        molbio_session,
+        seq_row,
+        change_kind="create",
+        provenance={
+            "source_kind": "ngs_consensus",
+            "source_job_id": job.id,
+            "consensus_source": extracted["consensus_source"],
+            "features_source": extracted["features_source"],
+            "project_id": payload.project_id,
+        },
+    )
+    await molbio_session.commit()
+
+    project_linked = False
+    project_link_mode: str | None = None
+    if payload.project_id:
+        try:
+            from contextlib import asynccontextmanager
+            from experiment_database import get_experiment_session
+            from experiment_models import ExperimentAggregateHead
+            from molbio_ngs_database import get_molbio_ngs_session
+            from molbio_ngs_models import MolBioNGSDomainState, MolBioNGSDomainStateMember
+            from molbio_ngs_services import StateMember, save_state_revision
+            from services.molbio_ngs_member_receipts import (
+                persist_member_receipt,
+                resolve_molecular_revision_receipt,
+            )
+
+            @asynccontextmanager
+            async def _open_optional_session(dep_fn):
+                fn = (
+                    request.app.dependency_overrides.get(dep_fn, dep_fn)
+                    if getattr(request, "app", None)
+                    else dep_fn
+                )
+                gen = fn()
+                try:
+                    yield await gen.__anext__()
+                finally:
+                    await gen.aclose()
+
+            async with _open_optional_session(get_experiment_session) as exp_session:
+                project_head = (
+                    await exp_session.execute(
+                        select(ExperimentAggregateHead).where(
+                            ExperimentAggregateHead.aggregate_id == payload.project_id,
+                            ExperimentAggregateHead.aggregate_kind == "workspace",
+                        )
+                    )
+                ).scalar_one_or_none()
+                if project_head is not None:
+                    dom_heads = (
+                        await exp_session.execute(
+                            select(ExperimentAggregateHead).where(
+                                ExperimentAggregateHead.workspace_id == payload.project_id,
+                                ExperimentAggregateHead.aggregate_kind == "domain_experiment",
+                            ).order_by(ExperimentAggregateHead.updated_at.desc())
+                        )
+                    ).scalars().all()
+                    dom_by_id = {d.aggregate_id: d for d in dom_heads}
+                    if dom_by_id:
+                        async with _open_optional_session(get_molbio_ngs_session) as native_session:
+                            states = (
+                                await native_session.execute(
+                                    select(MolBioNGSDomainState).where(
+                                        MolBioNGSDomainState.global_domain_experiment_id.in_(list(dom_by_id.keys()))
+                                    )
+                                )
+                            ).scalars().all()
+                            if states:
+                                state = states[0]
+                                dom_head = dom_by_id[state.global_domain_experiment_id]
+                                resolved_receipt = await resolve_molecular_revision_receipt(
+                                    molbio_session,
+                                    sequence_id=seq_row.id,
+                                    revision_id=revision.id,
+                                )
+                                receipt = await persist_member_receipt(native_session, resolved_receipt)
+                                existing_members: list[StateMember] = []
+                                if state.current_state_revision_id:
+                                    rows = (
+                                        await native_session.execute(
+                                            select(MolBioNGSDomainStateMember).where(
+                                                MolBioNGSDomainStateMember.state_revision_id == state.current_state_revision_id
+                                            )
+                                        )
+                                    ).scalars().all()
+                                    existing_members = [
+                                        StateMember(
+                                            receipt_id=m.receipt_id,
+                                            role=m.role,
+                                            ordinal=m.ordinal,
+                                            sample_revision_id=m.sample_revision_id,
+                                        )
+                                        for m in rows
+                                    ]
+                                next_ord = max((-1, *[m.ordinal for m in existing_members])) + 1
+                                existing_members.append(
+                                    StateMember(
+                                        receipt_id=receipt.receipt_id,
+                                        role="molecular_expected_construct",
+                                        ordinal=next_ord,
+                                        sample_revision_id=None,
+                                    )
+                                )
+                                default_state_payload = {
+                                    "schema": "bms.molbio-ngs.domain-state-revision.v1",
+                                    "design": {"sample_revision_ids": [], "conditions": [], "replicates": [], "expected_molecule_roles": []},
+                                    "reference_policy": {"required_roles": [], "coordinate_policy": "exact_revision"},
+                                    "acquisition_policy": {"platform": "none", "required_terminal_manifest": True},
+                                    "analysis_policy": {"allowed_workflow_ids": [], "required_manifest_schemas": []},
+                                    "assessment_policy": {"rule_id": "server-owned-rule", "completion_is_scientific_pass": False},
+                                    "notes": "",
+                                }
+                                if state.current_state_revision_id:
+                                    from molbio_ngs_models import MolBioNGSDomainStateRevision
+                                    cur_rev = await native_session.get(MolBioNGSDomainStateRevision, state.current_state_revision_id)
+                                    if cur_rev is not None and cur_rev.canonical_payload:
+                                        try:
+                                            default_state_payload = json.loads(cur_rev.canonical_payload)
+                                        except ValueError:
+                                            pass
+                                await save_state_revision(
+                                    native_session,
+                                    core_session=core_session,
+                                    global_domain_experiment_id=state.global_domain_experiment_id,
+                                    global_domain_experiment_revision_id=str(dom_head.current_revision_id),
+                                    payload=default_state_payload,
+                                    members=existing_members,
+                                    expected_head_generation=int(state.head_generation),
+                                    parent_revision_id=state.current_state_revision_id,
+                                    idempotency_key=f"ngs-consensus-save:{job.id}:{revision.id}",
+                                )
+                                await native_session.commit()
+                                project_linked = True
+                                project_link_mode = "domain_state_member"
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("Failed to link NGS consensus %s to project %s: %s", seq_row.id, payload.project_id, exc, exc_info=True)
+            project_linked = False
+
+    query_params: dict[str, str] = {
+        "molbio_sequence_id": seq_row.id,
+        "molbio_revision_id": revision.id,
+    }
+    if payload.project_id:
+        query_params["project_id"] = payload.project_id
+    return {
+        "schema": "bms.molbio.ngs-consensus-save.v1",
+        "sequence_id": seq_row.id,
+        "revision_id": revision.id,
+        "name": seq_row.name,
+        "length": seq_row.length,
+        "is_circular": seq_row.is_circular,
+        "topology": topology,
+        "gc_content": seq_row.gc_content,
+        "feature_count": len(extracted["features"]),
+        "features_source": extracted["features_source"],
+        "consensus_source": extracted["consensus_source"],
+        "source_job_id": job.id,
+        "project_id": payload.project_id,
+        "project_linked": project_linked,
+        "project_link_mode": project_link_mode,
+        "designer_href": "/designer?" + urlencode(query_params),
+    }
+
+
 @router.post("/sequences/import/commit", status_code=201)
 async def commit_sequence_import_route(
     payload: SequenceImportRequest,

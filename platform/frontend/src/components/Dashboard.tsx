@@ -2,9 +2,10 @@ import { useState } from 'react';
 import { useJobCategoryVisibility } from '../lib/useJobCategoryVisibility';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { fetchJobs, fetchJobById, cancelJob, resubmitJob, fetchJobLogs, resumeJob, deleteJobPermanently, forceRunJob, fetchExecutionTargets } from '../lib/api';
+import { fetchJobs, fetchJobById, cancelJob, resubmitJob, fetchJobLogs, resumeJob, deleteJobPermanently, forceRunJob, fetchExecutionTargets, isExecutionTargetPool } from '../lib/api';
 import type { JobLogs, Job } from '../lib/api';
 import { jobPollingInterval } from '../lib/queryPolling';
+import { stripBlobRefsForResubmission } from '../lib/blobRefs';
 
 import { QuickViewer } from './QuickViewer';
 import { JobQueuePanel } from './JobQueuePanel';
@@ -12,6 +13,7 @@ import { GpuSchedulerControls } from './dashboard/SystemResources';
 import { DashboardTelemetry } from './dashboard/DashboardTelemetry';
 import { JobQueueTable } from './dashboard/JobQueueTable';
 import { JobFilters } from './dashboard/JobFilters';
+import { SaveJobToProjectDialog } from './project-manager/SaveJobToProjectDialog';
 import { StructureReorchestratePanel } from './dashboard/StructureReorchestratePanel';
 import { ExecutionTargetPicker } from './ExecutionTargetPicker';
 import { buildGpuCatalog, listGpuCatalogEntries } from './gpuCatalog';
@@ -20,8 +22,9 @@ import {
     buildStructureReorchestrateOverrides,
     canChangeStructureExecutionTarget,
     deriveStructureReorchestrateSettings,
-    isLegacyRf3StructureJob,
+    isLegacyEnsembleStructureJob,
     isStructureReorchestrateJob,
+    resolveReorchestrateRequiredGpus,
     type StructureReorchestrateSettings,
 } from './dashboard/reorchestrateStructureSettings';
 
@@ -135,6 +138,7 @@ export function Dashboard() {
     const queryClient = useQueryClient();
 
     const [quickViewJobId, setQuickViewJobId] = useState<string | null>(null);
+    const [saveToProjectJob, setSaveToProjectJob] = useState<Job | null>(null);
     const [logsModalJobId, setLogsModalJobId] = useState<string | null>(null);
     const [logsData, setLogsData] = useState<JobLogs | null>(null);
     const [logsLoading, setLogsLoading] = useState(false);
@@ -151,10 +155,11 @@ export function Dashboard() {
         enabled: !!resumeSettingsJob && isStructureReorchestrateJob(resumeSettingsJob),
         refetchInterval: 15_000,
     });
-    const selectedWorker = !targetsQuery.isError
+    const resumeTargetIsPool = isExecutionTargetPool(resumeExecutionTargetId);
+    const selectedWorker = !targetsQuery.isError && !resumeTargetIsPool
         ? targetsQuery.data?.data.find((target) => target.id === resumeExecutionTargetId && target.active && target.state === 'ready')
         : undefined;
-    const remoteSelectionBlocked = resumeExecutionTargetId !== null && !selectedWorker;
+    const remoteSelectionBlocked = resumeExecutionTargetId !== null && !resumeTargetIsPool && !selectedWorker;
     const { gpuOptions: localGpuOptions } = useLiveGpuCatalog();
     const workerGpuCount = Number(selectedWorker?.capabilities.gpu_count ?? 0);
     const workerGpuOptions = listGpuCatalogEntries(buildGpuCatalog(
@@ -323,8 +328,8 @@ export function Dashboard() {
             navigate(`/designs/${encodeURIComponent(detailedJob.id)}`);
             return;
         }
-        if (isLegacyRf3StructureJob(detailedJob)) {
-            alert('RF3 is available for historical result review only. New Structure submissions and retries use current predictors.');
+        if (isLegacyEnsembleStructureJob(detailedJob)) {
+            alert('Legacy predict ensemble jobs are available for historical result review only. New Structure submissions and retries use current predictors.');
             return;
         }
 
@@ -482,7 +487,7 @@ export function Dashboard() {
             source_structure: detailedJob.source_structure,
             execution_target_id: detailedJob.execution_target_id ?? null,
             execution_policy: detailedJob.execution_policy ?? { remote_result_policy: 'manual' },
-            params: detailedJob.params || {},
+            params: stripBlobRefsForResubmission(detailedJob.params || {}),
             binder_round: detailedJob.binder_round,
             sequence_design: detailedJob.sequence_design,
             pinned_gpu: detailedJob.pinned_gpu ?? null,
@@ -612,6 +617,7 @@ export function Dashboard() {
                                     {canChooseResumeTarget ? <ExecutionTargetPicker
                                         value={resumeExecutionTargetId}
                                         onChange={changeResumeExecutionTarget}
+                                        requiredGpus={resolveReorchestrateRequiredGpus(structureReorchestrateSettings)}
                                         disabled={resumeMutation.isPending}
                                     /> : <p className="text-sm text-slate-400">Placement changes are available only for terminal structure root jobs. This continuation retains its source target.</p>}
                                     {resumeExecutionTargetId !== (resumeSettingsJob.execution_target_id ?? null) && (
@@ -970,6 +976,7 @@ export function Dashboard() {
                                 onViewLogs={handleViewLogs}
                                 onViewQuick={setQuickViewJobId}
                                 onClone={handleClone}
+                                onSaveToProject={setSaveToProjectJob}
                                 onDelete={handleDelete}
                                 onForceRun={handleForceRun}
                                 quickViewJobId={quickViewJobId}
@@ -989,6 +996,11 @@ export function Dashboard() {
                     );
                 })()}
             </section>
+            <SaveJobToProjectDialog
+                open={saveToProjectJob !== null}
+                job={saveToProjectJob}
+                onClose={() => setSaveToProjectJob(null)}
+            />
         </div >
     );
 }

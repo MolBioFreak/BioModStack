@@ -33,6 +33,14 @@ export const LOOP_SETTINGS: Record<string, readonly string[]> = {
     protenix_v2: [
         'protenix_n_sample', 'protenix_n_step', 'protenix_n_cycle', 'protenix_seeds', 'protenix_use_msa'
     ],
+    opendde_v2: [
+        'opendde_checkpoint', 'opendde_n_sample', 'opendde_n_step', 'opendde_n_cycle',
+        'opendde_seeds', 'opendde_use_msa', 'opendde_dtype', 'opendde_kernel_mode',
+        'opendde_low_memory', 'opendde_numeric_mode', 'opendde_triatt_kernel',
+        'opendde_trimul_kernel', 'opendde_enable_cache', 'opendde_enable_fusion',
+        'opendde_enable_tf32', 'opendde_deterministic', 'opendde_use_tfg_guidance',
+        'opendde_need_atom_confidence', 'opendde_cp_size'
+    ],
     boltz2: [
         'boltz_recycling_steps', 'boltz_sampling_steps', 'boltz_diffusion_samples', 'boltz_max_parallel_samples',
         'boltz_seed', 'boltz_use_potentials', 'boltz_method'
@@ -43,10 +51,10 @@ export const LOOP_SETTINGS: Record<string, readonly string[]> = {
 };
 const MODEL_ID: Record<string, string> = {
     ligandmpnn: 'ligandmpnn', caliby: 'caliby_experimental', protonpottsmpnn: 'protonpottsmpnn',
-    mpnn: 'proteinmpnn', fampnn: 'fampnn', protenix_v2: 'protenix', boltz2: 'boltz2', esmfold2: 'esmfold2',
+    mpnn: 'proteinmpnn', fampnn: 'fampnn', protenix_v2: 'protenix', opendde_v2: 'opendde', boltz2: 'boltz2', esmfold2: 'esmfold2',
 };
 // Validators run with the loop workflow's own fallbacks, which differ from the standalone model defaults.
-const LOOP_FALLBACK = new Set(['protenix_v2', 'boltz2', 'esmfold2']);
+const LOOP_FALLBACK = new Set(['protenix_v2', 'opendde_v2', 'boltz2', 'esmfold2']);
 const modeFor = (engine: string, mode: string) => engine === 'ligandmpnn' ? mode
     : engine === 'caliby' ? 'ensemble_design' : LOOP_FALLBACK.has(engine) ? 'predict' : engine === 'mpnn' || engine === 'fampnn' ? 'design' : 'redesign';
 const inputClass = 'w-full rounded border border-slate-600 bg-slate-900 p-2 text-sm';

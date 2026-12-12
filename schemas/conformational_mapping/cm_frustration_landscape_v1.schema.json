@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://biomodstack.org/schemas/conformational_mapping/cm_frustration_landscape_v1.schema.json",
-  "title": "BioModStack FrustraMPNN landscape v1",
+  "title": "BioModStack PyTorch Frustratometer landscape v1",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_name", "schema_version", "target_id", "candidate_id", "raw_csv_sha256", "checkpoint_id", "checkpoint_sha256", "tool_id", "tool_sha256", "threshold_policy_id", "threshold_policy_sha256", "input_issues", "residues"],
@@ -10,7 +10,7 @@
     "target_id": {"type": "string", "minLength": 1}, "candidate_id": {"type": "string", "minLength": 1},
     "raw_csv_sha256": {"$ref": "#/$defs/sha256"}, "checkpoint_id": {"type": "string", "minLength": 1}, "checkpoint_sha256": {"$ref": "#/$defs/sha256"},
     "tool_id": {"type": "string", "minLength": 1}, "tool_sha256": {"$ref": "#/$defs/sha256"}, "container_sha256": {"$ref": "#/$defs/sha256"},
-    "threshold_policy_id": {"const": "frustrampnn_class_v1"}, "threshold_policy_sha256": {"$ref": "#/$defs/sha256"},
+    "threshold_policy_id": {"const": "pytorch_frustratometer_singleresidue_v1"}, "threshold_policy_sha256": {"$ref": "#/$defs/sha256"},
     "input_issues": {"type": "array", "items": {"$ref": "#/$defs/input_issue"}},
     "residues": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/residue"}}
   },

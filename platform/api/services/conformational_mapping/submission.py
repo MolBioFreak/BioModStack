@@ -1,29 +1,57 @@
 """Normalize authorized conformational-mapping submissions before staging."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
+import inspect
 import json
 import os
 import re
 import secrets
 import stat
-from typing import Any, Mapping, Sequence
+from typing import Annotated, Any, Callable, Literal, Mapping, Sequence
 from sqlalchemy.ext.asyncio import AsyncSession
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, WithJsonSchema, field_validator, model_validator
+from schemas import ExecutionPolicy
 from services.conformational_mapping.request_builder import ConformationalMappingRequestError, validate_request_controls
 from database import ConformationalMappingSource
 from fastapi import HTTPException, Request
 from services.conformational_mapping.import_stager import ImportStagingError, RegisteredArtifact, read_registered_artifact
 from services.conformational_mapping.import_snapshot import MAX_IMPORT_MMCIF_BYTES
-from services.workflow_request_types import NativeWorkflowDependencyRequest, SubmitRequest
+from services.workflow_request_types import (
+    FrustratometerSelectionRequest,
+    NativeWorkflowDependencyRequest,
+    SubmitRequest,
+)
 from pathlib import Path
-from services.conformational_mapping.contracts import canonical_sha256
-from dataclasses import dataclass
+from services.conformational_mapping.contracts import FeaturePolicy, canonical_sha256, validate_feature_policy
+from services.conformational_mapping.bioemu2_contract import (
+    BIOEMU2_BACKEND,
+    BIOEMU2_CHECKPOINT_SHA256,
+    BIOEMU2_CONFIG_SHA256,
+    BIOEMU2_MODEL_ID,
+    BIOEMU2_UPSTREAM_COMMIT,
+    BIOEMU2_UPSTREAM_TAG,
+    BioEmu2ContractError,
+    is_bioemu2_propagation_settings,
+    normalize_cm_bioemu2_settings,
+)
+from services.conformational_mapping import frustratometer_adapter
+from services.conformational_mapping.frustratometer_adapter import (
+    FrustratometerAdapterError,
+    FrustratometerRuntimeError,
+    default_cm_frustratometer_settings,
+    normalize_cm_frustratometer_settings,
+)
+from dataclasses import dataclass, field
 from datetime import datetime
 from paths import get_container_dir, get_data_root, get_weights_root
+from scripts.attest_opendde_runtime import PINNED_CHECKPOINTS as _OPENDDE_PINNED_CHECKPOINTS
 from scripts.lib.runtime_image_lifecycle import load_state, object_path
 from scripts.lib.shared_runtime_images import verify_image
+
+PINNED_OPENDDE_V2_SHA256 = _OPENDDE_PINNED_CHECKPOINTS["opendde_v2"]["sha256"]
 
 
 _PERSONAL_WORKFLOW_PRINCIPAL = "local-personal-workflow"
@@ -71,10 +99,10 @@ def _bind_confornets_submission_policy(settings: Mapping[str, Any]) -> dict[str,
 
 def _bind_runtime_policy(backend: str, policy: Mapping[str, Any]) -> dict[str, Any]:
     values = dict(policy)
-    if backend != "protenix_v2_ensemble" and values != {"use_default_params": True}:
+    if backend not in {"protenix_v2_ensemble", "opendde_v2_ensemble"} and values != {"use_default_params": True}:
         raise HTTPException(
             status_code=422,
-            detail="runtime cycle/step overrides are supported only by Protenix",
+            detail="runtime cycle/step overrides are supported only by Protenix or OpenDDE",
         )
     return values
 
@@ -333,6 +361,10 @@ def _sha256_path(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _hash_regular_file_with_size(path: Path) -> tuple[str, int]:
+    return _sha256_path(path), path.stat().st_size
+
+
 def _registered_image_digest(selector: str) -> str:
     """Select approved release bytes, never promote an arbitrary path hash.
 
@@ -428,10 +460,9 @@ async def _read_managed_confornets_checkpoint(
             _confornets_discovery_digest = None
         return None
     if reuse_discovery_checksum:
-        digest, size = _confornets_discovery_checksum(checkpoint)
+        digest, size = await asyncio.to_thread(_confornets_discovery_checksum, checkpoint)
     else:
-        digest = _sha256_path(checkpoint)
-        size = checkpoint.stat().st_size
+        digest, size = await asyncio.to_thread(_hash_regular_file_with_size, checkpoint)
     source_id = f"cm_src_server_confornets_checkpoint_{digest[:32]}"
     existing = await session.get(ConformationalMappingSource, source_id)
     if existing is not None:
@@ -568,10 +599,10 @@ def _external_import_target_ids(
     return target_ids
 
 
-def _read_registered_json(source: ConformationalMappingSource) -> Any:
+def _read_registered_json_artifact(artifact: RegisteredArtifact) -> Any:
     try:
         payload = read_registered_artifact(
-            _registered(source), principal_id=source.principal_id,
+            artifact, principal_id=artifact.principal_id,
             maximum_bytes=_SOURCE_MAX_BYTES["complex_snapshot"],
         )
     except ImportStagingError as exc:
@@ -580,6 +611,56 @@ def _read_registered_json(source: ConformationalMappingSource) -> Any:
         return json.loads(payload)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=422, detail="registered source is not valid JSON") from exc
+
+
+def _read_registered_json(source: ConformationalMappingSource) -> Any:
+    return _read_registered_json_artifact(_registered(source))
+
+
+def build_bioemu2_x0_source_entry(
+    source: ConformationalMappingSource,
+    *,
+    x0_index: int,
+    staged_path: str,
+) -> dict[str, Any]:
+    """Build one server-bound BioEmu2 propagation x0_sources entry from an authorized source."""
+    metadata = source.metadata_json if isinstance(source.metadata_json, Mapping) else {}
+    raw_candidate_id = metadata.get("candidate_id")
+    x0_candidate_id = (
+        raw_candidate_id.strip()
+        if isinstance(raw_candidate_id, str) and raw_candidate_id.strip()
+        else None
+    )
+    x0_source_request_id: str | None = None
+    authority = _read_source_authority(source)
+    if (
+        isinstance(authority, Mapping)
+        and authority.get("authority_kind") == "completed_run_artifact"
+    ):
+        auth_payload = authority.get("payload")
+        if isinstance(auth_payload, Mapping):
+            raw_req_id = auth_payload.get("request_id")
+            if isinstance(raw_req_id, str) and raw_req_id.strip():
+                x0_source_request_id = raw_req_id.strip()
+            if x0_candidate_id is None:
+                auth_cid = auth_payload.get("candidate_id")
+                if isinstance(auth_cid, str) and auth_cid.strip():
+                    x0_candidate_id = auth_cid.strip()
+    raw_label = metadata.get("name")
+    label = (
+        raw_label.strip()
+        if isinstance(raw_label, str) and raw_label.strip()
+        else source.source_id
+    )
+    return {
+        "x0_index": x0_index,
+        "source_id": source.source_id,
+        "staged_path": staged_path,
+        "content_sha256": source.content_sha256,
+        "x0_candidate_id": x0_candidate_id,
+        "x0_source_request_id": x0_source_request_id,
+        "label": label,
+    }
 
 
 @dataclass
@@ -595,6 +676,7 @@ class _NormalizedCmSubmission:
     references: list[ConformationalMappingSource]
     config_source: ConformationalMappingSource | None
     transfer_source: ConformationalMappingSource | None
+    x0_sources: list[ConformationalMappingSource] = field(default_factory=list)
 
 
 async def _normalize_cm_submission(
@@ -611,30 +693,46 @@ async def _normalize_cm_submission(
         "runtime_policy": _bind_runtime_policy(body.backend, body.runtime_policy),
         "analysis_policy": _bind_analysis_policy(body.analysis_policy),
     }
-    if "frustrampnn_settings" in body.model_fields_set:
-        params["frustrampnn_settings"] = body.frustrampnn_settings.model_dump(
-            mode="json", exclude_none=False
+    params['frustratometer_requiredness'] = body.frustratometer_requiredness
+    if body.frustratometer_selection is not None:
+        params['frustratometer_selection'] = body.frustratometer_selection.model_dump(mode='json')
+    if body.frustratometer_requiredness == 'disabled':
+        if body.state_landscape_comparison is not None:
+            raise HTTPException(
+                status_code=422,
+                detail='state_landscape_comparison requires PyTorch Frustratometer',
+            )
+        if body.frustratometer_settings is not None:
+            params['frustratometer_settings'] = normalize_cm_frustratometer_settings(
+                body.frustratometer_settings
+            )
+    elif 'frustratometer_settings' in getattr(body, 'model_fields_set', set()):
+        params['frustratometer_settings'] = normalize_cm_frustratometer_settings(
+            body.frustratometer_settings
         )
     if body.state_landscape_comparison is not None:
-        params["state_landscape_comparison"] = body.state_landscape_comparison
+        params['state_landscape_comparison'] = body.state_landscape_comparison
     import_sources: list[ConformationalMappingSource] = []
     confor_sources: list[ConformationalMappingSource] = []
+    x0_sources: list[ConformationalMappingSource] = []
     snapshot_source: ConformationalMappingSource | None = None
     sequence_source: ConformationalMappingSource | None = None
     snapshots: list[Any] = []
     settings: dict[str, Any] = {}
-    if body.backend == "protenix_v2_ensemble":
+    if body.backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
         if (
             body.registered_artifact_ids or body.registered_sequence_id or body.confornets
             or body.registered_reference_ids or body.registered_checkpoint_id
             or body.registered_config_id or body.registered_transfer_id
+            or (body.backend != "opendde_v2_ensemble" and body.opendde is not None)
+            or (body.backend != BIOEMU2_BACKEND and (body.bioemu2 is not None or bool(body.registered_x0_artifact_ids)))
         ):
             raise HTTPException(status_code=422, detail="inactive backend fields are forbidden")
         snapshot_source = await _source(
             session, body.registered_snapshot_id, principal_id,
             {"complex_snapshot"},
         )
-        snapshots = _read_registered_json(snapshot_source)
+        snapshots = await asyncio.to_thread(_read_registered_json_artifact, _registered(snapshot_source))
         if isinstance(snapshots, dict):
             snapshots = [snapshots]
         if not isinstance(snapshots, list) or not snapshots:
@@ -648,12 +746,77 @@ async def _normalize_cm_submission(
             {"target_id": snapshot["target_id"], "target_order": index}
             for index, snapshot in enumerate(snapshots)
         ]
-        params["protenix_snapshot_id"] = snapshot_source.source_id
+        if body.backend == "protenix_v2_ensemble":
+            params["protenix_snapshot_id"] = snapshot_source.source_id
+        elif body.backend == "opendde_v2_ensemble":
+            params["opendde_snapshot_id"] = snapshot_source.source_id
+            if body.opendde is not None:
+                params["opendde"] = body.opendde
+        else:
+            raw_prop = body.bioemu2.get("propagation") if isinstance(body.bioemu2, Mapping) else None
+            if isinstance(raw_prop, Mapping) and "x0_sources" in raw_prop:
+                raw_x0 = raw_prop.get("x0_sources")
+                if raw_x0 is not None and raw_x0 != []:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="bioemu2.propagation.x0_sources is server-owned; supply registered_x0_artifact_ids instead",
+                    )
+            try:
+                bioemu2_settings = normalize_cm_bioemu2_settings(body.bioemu2, require_x0_sources=False)
+            except BioEmu2ContractError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if is_bioemu2_propagation_settings(bioemu2_settings):
+                if len(snapshots) != 1:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="bioemu2 propagation currently requires exactly one target complex",
+                    )
+                if not body.registered_x0_artifact_ids:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="registered_x0_artifact_ids is required for BioEmu2 propagation",
+                    )
+                if len(set(body.registered_x0_artifact_ids)) != len(body.registered_x0_artifact_ids):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="registered_x0_artifact_ids must not contain duplicates",
+                    )
+                x0_entries: list[dict[str, Any]] = []
+                for idx, sid in enumerate(body.registered_x0_artifact_ids):
+                    x0_src = await _source(
+                        session, sid, principal_id, {"structure_upload", "structure_artifact"}
+                    )
+                    suffix = Path(x0_src.relative_path).suffix.lower()
+                    if suffix not in {".cif", ".mmcif"}:
+                        raise HTTPException(
+                            status_code=422,
+                            detail="BioEmu2 propagation x0 sources must be mmCIF (.cif or .mmcif)",
+                        )
+                    x0_sources.append(x0_src)
+                    x0_entries.append(
+                        build_bioemu2_x0_source_entry(
+                            x0_src,
+                            x0_index=idx,
+                            staged_path=f"registered/{x0_src.source_id}{suffix}",
+                        )
+                    )
+                bioemu2_settings["propagation"]["x0_sources"] = x0_entries
+                try:
+                    bioemu2_settings = normalize_cm_bioemu2_settings(bioemu2_settings, require_x0_sources=True)
+                except BioEmu2ContractError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+            elif body.registered_x0_artifact_ids:
+                raise HTTPException(
+                    status_code=422,
+                    detail="registered_x0_artifact_ids is only valid for BioEmu2 propagation",
+                )
+            params["bioemu2"] = bioemu2_settings
     elif body.backend == "external_import":
         if (
-            body.registered_sequence_id or body.confornets or body.registered_reference_ids
+            body.registered_sequence_id or body.confornets or body.opendde is not None
+            or body.registered_reference_ids
             or body.registered_checkpoint_id or body.registered_config_id
-            or body.registered_transfer_id
+            or body.registered_transfer_id or body.registered_x0_artifact_ids
         ):
             raise HTTPException(status_code=422, detail="inactive backend fields are forbidden")
         if not body.registered_artifact_ids:
@@ -675,7 +838,7 @@ async def _normalize_cm_submission(
         params["ordered_seeds"] = [0]
         params["samples_per_seed"] = 1
     else:
-        if body.registered_snapshot_id or body.registered_artifact_ids:
+        if body.registered_snapshot_id or body.registered_artifact_ids or body.opendde is not None or body.bioemu2 is not None or body.registered_x0_artifact_ids:
             raise HTTPException(status_code=422, detail="inactive backend fields are forbidden")
         sequence_source = await _source(session, body.registered_sequence_id, principal_id, {"protein_sequence"})
         checkpoint_source = await _managed_checkpoint_for_submission(
@@ -730,7 +893,7 @@ async def _normalize_cm_submission(
         ]
         params["confornets"] = settings
 
-    if body.backend == "protenix_v2_ensemble":
+    if body.backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
         if snapshot_source is None:
             raise HTTPException(status_code=422, detail="registered snapshot authority is unavailable")
         selected_source = snapshot_source
@@ -763,7 +926,7 @@ async def _normalize_cm_submission(
     return _NormalizedCmSubmission(
         params, validated.request_fields, import_sources, confor_sources,
         snapshot_source, sequence_source, snapshots, checkpoint_source, references,
-        config_source, transfer_source,
+        config_source, transfer_source, x0_sources,
     )
 
 
@@ -775,7 +938,7 @@ async def normalize_cm_provision_request(
     with session.no_autoflush:
         normalized = await _normalize_cm_submission(body, principal_id, session)
     effective = normalized.request_fields
-    sources = [*normalized.import_sources, *normalized.confor_sources]
+    sources = [*normalized.import_sources, *normalized.confor_sources, *normalized.x0_sources]
     if normalized.snapshot_source is not None:
         sources.append(normalized.snapshot_source)
     bindings = tuple({
@@ -796,9 +959,14 @@ async def normalize_cm_provision_request(
 
 
 CM_VRAM_ESTIMATE_MB = {
-    "external_import": 12_000,
+    "external_import": 2_048,
     "confornets": 16_000,
-    "protenix_v2_ensemble": 24_000,
+    # Protenix V2 runs cleanly on an NVIDIA L4 (23,034 MiB physical / ~18,682 MiB
+    # packable under default 0.90 fill + 2,048 MiB safety margin), while still
+    # rejecting 15,360 MiB T4 targets and keeping one job per 23-24 GB card.
+    "protenix_v2_ensemble": 16_000,
+    "opendde_v2_ensemble": 16_000,
+    BIOEMU2_BACKEND: 10_000,
 }
 
 RETRY_REQUIRED_SIDECARS = frozenset({
@@ -833,16 +1001,275 @@ def cm_job_admission(backend: str, request_payload: Mapping[str, Any]) -> dict[s
     }
 
 
-def runtime_registry(backend: str) -> dict[str, Any]:
-    from services.frustrampnn import runtime as frustrampnn_runtime
+def _parse_positive_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        analysis_runtime = frustrampnn_runtime.cm_analysis_runtime_registry_v1(
-            get_container_dir()
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _target_reported_gpu_vram_mb(target: Any) -> int | None:
+    """Return the target's single-GPU VRAM in MiB: probe-measured first, else provider catalog."""
+    from services.remote_execution.contracts import effective_gpu_vram_mb
+
+    return effective_gpu_vram_mb(getattr(target, "capabilities", None))
+
+
+def validate_cm_target_vram(
+    target: Any,
+    *,
+    backend: str,
+    admission: Mapping[str, Any],
+    request_payload: Mapping[str, Any] | None = None,
+) -> None:
+    """Reject CM remote targets whose total or partition VRAM cannot ever fit the job."""
+    from services.gpu_orchestrator import extract_partition_policy
+    from services.remote_execution.targets import ExecutionTargetError
+
+    vram_estimate_mb = _parse_positive_int(admission.get("vram_estimate_mb"))
+    if vram_estimate_mb is None:
+        return
+    minimum_gpu_memory_mb = 0
+    if isinstance(request_payload, Mapping):
+        from native_components import cm_gpu_requirements
+
+        minimum_gpu_memory_mb = int(cm_gpu_requirements(dict(request_payload)).get("minimum_gpu_memory_mb") or 0)
+    gpu_vram_mb = _target_reported_gpu_vram_mb(target)
+    partition = extract_partition_policy(getattr(target, "provider_metadata", None))
+    max_vram_mb = partition.get("max_vram_mb")
+    reserved_vram_mb = int(partition.get("reserved_vram_mb") or 0)
+    target_id = str(getattr(target, "id", "") or "unknown")
+
+    if gpu_vram_mb is not None:
+        if minimum_gpu_memory_mb > 0 and gpu_vram_mb < minimum_gpu_memory_mb:
+            raise ExecutionTargetError(
+                f"Execution target '{target_id}' reports {gpu_vram_mb} MiB GPU VRAM, "
+                f"below the {minimum_gpu_memory_mb} MiB minimum required for conformational mapping backend '{backend}'"
+            )
+        available_vram_mb = max(0, gpu_vram_mb - reserved_vram_mb) if reserved_vram_mb > 0 else gpu_vram_mb
+        if available_vram_mb < vram_estimate_mb:
+            if reserved_vram_mb > 0:
+                raise ExecutionTargetError(
+                    f"Execution target '{target_id}' has {available_vram_mb} MiB unreserved GPU VRAM "
+                    f"({gpu_vram_mb} MiB total minus {reserved_vram_mb} MiB reserved), below the estimated "
+                    f"{vram_estimate_mb} MiB required for conformational mapping backend '{backend}'"
+                )
+            raise ExecutionTargetError(
+                f"Execution target '{target_id}' reports {gpu_vram_mb} MiB GPU VRAM, below the estimated "
+                f"{vram_estimate_mb} MiB required for conformational mapping backend '{backend}'"
+            )
+    if max_vram_mb is not None and max_vram_mb < vram_estimate_mb:
+        raise ExecutionTargetError(
+            f"Execution target '{target_id}' partition max_vram_mb ({max_vram_mb} MiB) is below the estimated "
+            f"{vram_estimate_mb} MiB required for conformational mapping backend '{backend}'"
         )
-    except frustrampnn_runtime.RuntimeValidationError as exc:
+
+
+async def validate_cm_submission_target_capacity(
+    session: AsyncSession,
+    execution_target_id: str | None,
+    *,
+    backend: str,
+    admission: Mapping[str, Any],
+    request_payload: Mapping[str, Any] | None = None,
+) -> None:
+    from services.remote_execution.targets import is_execution_target_pool
+    if not execution_target_id or is_execution_target_pool(execution_target_id):
+        return
+    from database import ExecutionTarget
+
+    target = await session.get(ExecutionTarget, execution_target_id, populate_existing=True)
+    if target is None:
+        return
+    validate_cm_target_vram(
+        target,
+        backend=backend,
+        admission=admission,
+        request_payload=request_payload,
+    )
+
+
+_CM_COLABFOLD_CUDA_SPECS: dict[str, dict[str, str]] = {
+    "protenix_v2_ensemble": {
+        "cf_model": "protenix",
+        "blob_relpath": "af3am-protenix2/protenix2.int8.bin.zst",
+        "model_id": "protenix-v2",
+        "backend_version": "protenix-v2",
+        "runtime_identity": "colabfold-cuda-protenix-v2",
+    },
+    "opendde_v2_ensemble": {
+        "cf_model": "opendde",
+        "blob_relpath": "af3am-opendde_v2/opendde_v2.int8.bin.zst",
+        "model_id": "opendde_v2",
+        "backend_version": "2.0.0",
+        "runtime_identity": "colabfold-cuda-opendde-v2",
+        "weights_license": "OpenDDE-v2 Community License",
+        "code_license": "Apache-2.0",
+    },
+    BIOEMU2_BACKEND: {
+        "cf_model": "bioemu2",
+        "blob_relpath": "af3am-bioemu2/bioemu2.int8.bin.zst",
+        "model_id": BIOEMU2_MODEL_ID,
+        "backend_version": BIOEMU2_UPSTREAM_TAG,
+        "runtime_identity": f"colabfold-cuda-{BIOEMU2_MODEL_ID}",
+    },
+}
+
+
+def _cm_colabfold_cuda_policy_params(
+    backend: str,
+    request_payload: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Translate a CM request payload into colabfold_cuda_policy parameters."""
+    cm_req: dict[str, Any] = copy.deepcopy(dict(request_payload)) if isinstance(request_payload, Mapping) else {}
+    cm_req.setdefault("backend", backend)
+    policy_params: dict[str, Any] = {"cm_request": cm_req}
+    if "runtime_backend" in cm_req:
+        policy_params["runtime_backend"] = cm_req["runtime_backend"]
+    if "use_colabfold_cuda" in cm_req:
+        policy_params["use_colabfold_cuda"] = cm_req["use_colabfold_cuda"]
+
+    feature_policy = cm_req.get("feature_policy")
+    if isinstance(feature_policy, Mapping):
+        if feature_policy.get("templates_enabled"):
+            policy_params["protenix_use_template"] = True
+            policy_params["opendde_use_template"] = True
+        if feature_policy.get("rna_msa_enabled"):
+            policy_params["opendde_use_rna_msa"] = True
+
+    opendde_cfg = cm_req.get("opendde")
+    if isinstance(opendde_cfg, Mapping):
+        if "cp_size" in opendde_cfg:
+            policy_params["opendde_cp_size"] = opendde_cfg["cp_size"]
+        if "checkpoint" in opendde_cfg:
+            policy_params["opendde_checkpoint"] = opendde_cfg["checkpoint"]
+
+    bio_cfg = cm_req.get("bioemu2")
+    if isinstance(bio_cfg, Mapping):
+        bio_copy = dict(bio_cfg)
+        phys = str(bio_copy.get("physicality_filter_mode") or "").strip().lower()
+        # BioEmu2's CM contract represents disabled physicality filtering as "no_filter".
+        if phys == "no_filter":
+            bio_copy["physicality_filter_mode"] = "none"
+        if is_bioemu2_propagation_settings(bio_copy):
+            bio_copy["sampling_kind"] = "propagation"
+        cm_req["bioemu2"] = bio_copy
+
+    return policy_params
+
+
+def _colabfold_cuda_image_digest(container_root: Path) -> str:
+    """Resolve and hash the selected colabfold_cuda.sif image."""
+    from services.colabfold_cuda_policy import resolve_colabfold_cuda_container
+
+    try:
+        return _registered_image_digest("BMS_COLABFOLD_CUDA_CONTAINER_PATH")
+    except HTTPException:
+        pass
+    sif = resolve_colabfold_cuda_container(container_root)
+    if sif is None or not sif.is_file():
         raise HTTPException(
-            status_code=503, detail="registered FrustraMPNN runtime is unavailable"
-        ) from exc
+            status_code=503,
+            detail="registered colabfold-cuda runtime image is unavailable",
+        )
+    return _sha256_path(sif)
+
+
+def _colabfold_cuda_runtime_registry(
+    backend: str,
+    *,
+    analysis_runtime: dict[str, str] | None,
+    request_payload: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Build a colabfold_cuda CM runtime registry entry when policy selects colabfold-cuda."""
+    spec = _CM_COLABFOLD_CUDA_SPECS.get(backend)
+    if spec is None:
+        return None
+    from services.colabfold_cuda_policy import (
+        COLABFOLD_CUDA_COMMIT,
+        COLABFOLD_CUDA_CPP_COMMIT,
+        COLABFOLD_CUDA_UPSTREAM_REPO,
+        should_use_colabfold_cuda,
+    )
+
+    container_root = get_container_dir()
+    weights_root = get_weights_root()
+    policy_params = _cm_colabfold_cuda_policy_params(backend, request_payload)
+    use_cf, _reasons = should_use_colabfold_cuda(
+        "conformational_mapping",
+        policy_params,
+        container_root=container_root,
+        weights_root=weights_root,
+        require_installed=True,
+    )
+    if not use_cf:
+        return None
+
+    cf_weights_dir = weights_root if weights_root.name == "colabfold_cuda" else (weights_root / "colabfold_cuda")
+    blob_relpath = spec["blob_relpath"]
+    blob = cf_weights_dir / blob_relpath
+    raw_done = Path(f"{blob}.raw") / "done"
+    if not blob.is_file() or blob.is_symlink() or not raw_done.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail=f"registered colabfold-cuda weights are unavailable for {backend}",
+        )
+    digest = _colabfold_cuda_image_digest(container_root)
+    blob_sha256 = _sha256_path(blob)
+    entry: dict[str, Any] = {
+        "schema_name": "cm_runtime_registry",
+        "schema_version": 1,
+        "runtime_backend": "colabfold_cuda",
+        "backend_version": spec["backend_version"],
+        "backend_commit": COLABFOLD_CUDA_COMMIT,
+        "colabfold_cuda_commit": COLABFOLD_CUDA_COMMIT,
+        "colabfold_cuda_cpp_commit": COLABFOLD_CUDA_CPP_COMMIT,
+        "colabfold_cuda_upstream_repo": COLABFOLD_CUDA_UPSTREAM_REPO,
+        "runtime_identity": spec["runtime_identity"],
+        "model_id": spec["model_id"],
+        "container_digest": f"sha256:{digest}",
+        "checkpoint_sha256": blob_sha256,
+        "checkpoint_relative_path": blob_relpath,
+        "expected_checkpoint_sha256": blob_sha256,
+        "analysis_runtime": analysis_runtime,
+    }
+    if "weights_license" in spec:
+        entry["weights_license"] = spec["weights_license"]
+    if "code_license" in spec:
+        entry["code_license"] = spec["code_license"]
+    if backend == BIOEMU2_BACKEND:
+        entry["config_sha256"] = blob_sha256
+        entry["config_relative_path"] = blob_relpath
+        entry["expected_config_sha256"] = blob_sha256
+    return entry
+
+
+def runtime_registry(
+    backend: str,
+    *,
+    run_frustratometer: bool = True,
+    request_payload: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    analysis_runtime: dict[str, str] | None = None
+    if run_frustratometer:
+        try:
+            analysis_runtime = frustratometer_adapter.cm_analysis_runtime_registry_v1(
+                get_container_dir()
+            )
+        except FrustratometerRuntimeError as exc:
+            raise HTTPException(
+                status_code=503, detail='registered PyTorch Frustratometer runtime is unavailable'
+            ) from exc
+    cf_entry = _colabfold_cuda_runtime_registry(
+        backend,
+        analysis_runtime=analysis_runtime,
+        request_payload=request_payload,
+    )
+    if cf_entry is not None:
+        return cf_entry
     if backend == "confornets":
         return {
             "schema_name": "cm_runtime_registry", "schema_version": 1,
@@ -860,6 +1287,58 @@ def runtime_registry(backend: str) -> dict[str, Any]:
             "container_digest": f"sha256:{digest}",
             "checkpoint_sha256": _sha256_path(checkpoint),
             "checkpoint_relative_path": "checkpoint/protenix-v2.pt",
+            "analysis_runtime": analysis_runtime,
+        }
+    if backend == "opendde_v2_ensemble":
+        digest = _registered_image_digest("BMS_OPENDDE_CONTAINER_PATH")
+        checkpoint = get_weights_root() / "opendde" / "checkpoint" / "opendde_v2.pt"
+        if not checkpoint.is_file() or checkpoint.is_symlink():
+            raise HTTPException(status_code=503, detail="registered OpenDDE v2 runtime is unavailable")
+        checkpoint_sha256 = _sha256_path(checkpoint)
+        if checkpoint_sha256 != PINNED_OPENDDE_V2_SHA256:
+            raise HTTPException(
+                status_code=503,
+                detail="registered OpenDDE v2 checkpoint digest does not match pinned opendde_v2.pt",
+            )
+        return {
+            "schema_name": "cm_runtime_registry", "schema_version": 1,
+            "backend_version": "2.0.0", "backend_commit": "19bd569566c62e19879f1fd7cf77b55490336b69",
+            "runtime_identity": "installed-opendde-v2", "model_id": "opendde_v2",
+            "weights_license": "OpenDDE-v2 Community License",
+            "code_license": "Apache-2.0",
+            "container_digest": f"sha256:{digest}",
+            "checkpoint_sha256": checkpoint_sha256,
+            "expected_checkpoint_sha256": PINNED_OPENDDE_V2_SHA256,
+            "checkpoint_relative_path": "checkpoint/opendde_v2.pt",
+            "analysis_runtime": analysis_runtime,
+        }
+    if backend == BIOEMU2_BACKEND:
+        digest = _registered_image_digest("BMS_BIOEMU2_CONTAINER_PATH")
+        weights_env = os.environ.get("BMS_BIOEMU2_WEIGHTS", "").strip()
+        weights_root = Path(weights_env) if weights_env else (get_weights_root() / "bioemu2")
+        checkpoint = weights_root / BIOEMU2_MODEL_ID / "checkpoint.ckpt"
+        config = weights_root / BIOEMU2_MODEL_ID / "config.yaml"
+        if (
+            not checkpoint.is_file()
+            or checkpoint.is_symlink()
+            or not config.is_file()
+            or config.is_symlink()
+        ):
+            raise HTTPException(status_code=503, detail="registered BioEmu2 runtime is unavailable")
+        return {
+            "schema_name": "cm_runtime_registry",
+            "schema_version": 1,
+            "backend_version": BIOEMU2_UPSTREAM_TAG,
+            "backend_commit": BIOEMU2_UPSTREAM_COMMIT,
+            "runtime_identity": f"installed-{BIOEMU2_MODEL_ID}",
+            "model_id": BIOEMU2_MODEL_ID,
+            "container_digest": f"sha256:{digest}",
+            "checkpoint_sha256": _sha256_path(checkpoint),
+            "checkpoint_relative_path": f"{BIOEMU2_MODEL_ID}/checkpoint.ckpt",
+            "config_sha256": _sha256_path(config),
+            "config_relative_path": f"{BIOEMU2_MODEL_ID}/config.yaml",
+            "expected_checkpoint_sha256": BIOEMU2_CHECKPOINT_SHA256,
+            "expected_config_sha256": BIOEMU2_CONFIG_SHA256,
             "analysis_runtime": analysis_runtime,
         }
     return {
@@ -945,3 +1424,41 @@ def build_retry_authority(root: Path) -> dict[str, Any]:
         "files": files,
     }
     return {**unsigned, "authority_sha256": canonical_sha256(unsigned)}
+
+
+def seal_cm_submission_runtime_and_retry_authority(
+    *,
+    root: Path,
+    backend: str,
+    run_frustratometer: bool,
+    runtime_registry_fn: Callable[..., dict[str, Any]] | None = None,
+    build_retry_authority_fn: Callable[[Path], dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Pure sync worker helper for SIF/checkpoint hashing and retry sealing.
+
+    Takes only resolved paths, plain scalar values, and optional pure sync
+    callables (never SQLAlchemy sessions or ORM objects).
+    """
+    reg_fn = runtime_registry_fn or runtime_registry
+    retry_fn = build_retry_authority_fn or build_retry_authority
+    request_payload: Mapping[str, Any] | None = None
+    req_path = root / "cm_request_v1.json"
+    if req_path.is_file() and not req_path.is_symlink():
+        try:
+            loaded = json.loads(req_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, Mapping):
+                request_payload = loaded
+        except (OSError, ValueError):
+            request_payload = None
+    sig_params = inspect.signature(reg_fn).parameters
+    reg_kwargs: dict[str, Any] = {}
+    if not run_frustratometer and "run_frustratometer" in sig_params:
+        reg_kwargs["run_frustratometer"] = False
+    if request_payload is not None and "request_payload" in sig_params:
+        reg_kwargs["request_payload"] = request_payload
+    registry_payload = reg_fn(backend, **reg_kwargs)
+    (root / "cm_runtime_registry_v1.json").write_bytes(
+        json.dumps(registry_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    retry_authority = retry_fn(root)
+    return registry_payload, retry_authority

@@ -29,6 +29,8 @@ from experiment_services import (
     archive_aggregate,
     canonical_json,
     create_dataset,
+    dump_compact_experiment_json,
+    load_experiment_json,
     now,
     restore_aggregate,
     save_dataset_revision,
@@ -58,17 +60,11 @@ PROTEIN_DATASET_KINDS: dict[str, dict[str, frozenset[str]]] = {
     },
     "protein.cm_ensemble_conformer_cohort.v1": {
         "bms.cm.protenix_v2.adapter.v1": frozenset({"protein_cm_ensemble"}),
+        "bms.cm.opendde_v2.adapter.v1": frozenset({"protein_cm_ensemble"}),
         "bms.cm.confornets.adapter.v1": frozenset({"protein_cm_ensemble"}),
     },
     "protein.md_replica_analysis_cohort.v1": {
         "bms.md.result-reference.adapter.v1": frozenset({"protein_md_run_result"}),
-    },
-    "protein.frustrampnn_landscape_guidance_cohort.v1": {
-        "bms.frustrampnn.result-reference.adapter.v1": frozenset({"protein_frustrampnn_landscape"}),
-        "bms.frustrampnn.guidance-reference.adapter.v1": frozenset({"protein_frustrampnn_guidance"}),
-    },
-    "protein.compatible_comparison_cohort.v1": {
-        "bms.frustrampnn.comparison-reference.adapter.v1": frozenset({"protein_compatible_comparison"}),
     },
 }
 
@@ -185,7 +181,7 @@ async def require_protein_domain_hierarchy(
     ):
         raise NotFound("Domain Experiment not found in Global Experiment")
     revision = await session.get(ExperimentRevision, domain.current_revision_id or "")
-    payload = json.loads(revision.canonical_payload) if revision is not None else {}
+    payload = load_experiment_json(revision.canonical_payload) if revision is not None else {}
     if payload.get("domain_kind") != PROTEIN_DOMAIN_KIND:
         raise ValidationFailure("unsupported_dataset_kind")
     return project, experiment, domain
@@ -276,7 +272,7 @@ async def create_protein_dataset(
     if claim is not None:
         if claim.request_sha256 != digest:
             raise IdempotencyConflict("idempotency key was reused with a different Dataset request")
-        return json.loads(claim.response_json)
+        return load_experiment_json(claim.response_json)
     head = await create_dataset(
         session, project_id, normalized_name, dataset_kind, experiment_id=domain_id
     )
@@ -296,7 +292,7 @@ async def create_protein_dataset(
             idempotency_key=idempotency_key,
             request_sha256=digest,
             result_resource_id=head.aggregate_id,
-            response_json=canonical_json(response),
+            response_json=dump_compact_experiment_json(response),
             created_at=now(),
         )
     )
@@ -366,7 +362,7 @@ async def verify_protein_dataset_member(
     if attached is None:
         raise ValidationFailure("Dataset member belongs to another Domain or is not attached")
     try:
-        persisted = json.loads(receipt.acknowledgement_json or "{}")
+        persisted = load_experiment_json(receipt.acknowledgement_json or "{}")
         fresh = await registry.get(receipt.verification_authority).verify(
             core_session, receipt.entity_id
         )
@@ -474,7 +470,7 @@ async def revise_protein_dataset(
     if claim is not None:
         if claim.request_sha256 != digest:
             raise IdempotencyConflict("idempotency key was reused with a different Dataset revision")
-        return json.loads(claim.response_json)
+        return load_experiment_json(claim.response_json)
     if head.lifecycle_state != "active":
         raise ValidationFailure("Dataset is not active")
     if head.head_generation != expected_head_generation:
@@ -524,7 +520,7 @@ async def revise_protein_dataset(
             idempotency_key=idempotency_key,
             request_sha256=digest,
             result_resource_id=revision.resource_id,
-            response_json=canonical_json(response),
+            response_json=dump_compact_experiment_json(response),
             created_at=now(),
         )
     )
@@ -586,7 +582,7 @@ async def set_protein_dataset_lifecycle(
             raise IdempotencyConflict(
                 f"idempotency key was reused with a different Dataset {operation} request"
             )
-        return json.loads(claim.response_json)
+        return load_experiment_json(claim.response_json)
     if operation == "archive":
         if head.lifecycle_state != "active":
             raise InvalidProteinDatasetLifecycle("Dataset is not active")
@@ -612,7 +608,7 @@ async def set_protein_dataset_lifecycle(
             idempotency_key=idempotency_key,
             request_sha256=digest,
             result_resource_id=dataset_id,
-            response_json=canonical_json(response),
+            response_json=dump_compact_experiment_json(response),
             created_at=now(),
         )
     )
@@ -671,7 +667,7 @@ async def browse_structure_sources(session, core_session, *, project_id=None, da
         members = select(ExperimentDatasetRevisionMember).where(ExperimentDatasetRevisionMember.revision_id == revision_id)
         if not receipt_id:
             return await page(members.order_by(ExperimentDatasetRevisionMember.ordinal), lambda row: {
-                **context, "kind": "resource", "name": json.loads(row.value_json).get("metadata", {}).get("display_label") or row.semantic_identity,
+                **context, "kind": "resource", "name": load_experiment_json(row.value_json).get("metadata", {}).get("display_label") or row.semantic_identity,
                 "receipt_id": row.semantic_identity})
         member = await session.scalar(members.where(ExperimentDatasetRevisionMember.semantic_identity == receipt_id))
         if member is None:
@@ -706,12 +702,12 @@ async def browse_structure_sources(session, core_session, *, project_id=None, da
     context["receipt_id"] = receipt_id
     adapter = registry.get(receipt.verification_authority)
     fresh = await adapter.verify(core_session, receipt.entity_id)
-    persisted = json.loads(receipt.acknowledgement_json or "{}")
+    persisted = load_experiment_json(receipt.acknowledgement_json or "{}")
     fields = ("store_id", "entity_kind", "entity_id", "entity_revision_id", "content_digest", "contract_digest", "verifier_id", "reopen_uri")
     if any(fresh.get(key) != persisted.get(key) for key in fields):
         raise ValidationFailure("Project resource differs from its attached native revision")
     if dataset_id:
-        bound = json.loads(member.value_json)
+        bound = load_experiment_json(member.value_json)
         if (bound.get("native_content_sha256") != fresh.get("content_digest")
                 or str(bound.get("native_revision_or_generation")) != str(fresh.get("entity_revision_id"))):
             raise ValidationFailure("Dataset member differs from its pinned native revision")

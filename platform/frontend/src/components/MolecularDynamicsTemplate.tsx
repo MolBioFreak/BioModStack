@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { savePredictionOperationDetour } from '../lib/binderSelectedRound';
+import { sanitizeDisplayValue } from '../lib/blobRefs';
 
 import { MolecularDynamicsNativeSettings } from './MolecularDynamicsNativeSettings';
 import { hydrateMolecularDynamicsNative, serializeMolecularDynamicsNativeDraft, type MolecularDynamicsNativeDraft, parseMolecularDynamicsNativePreview, type MolecularDynamicsNativeIntent, type MolecularDynamicsNativePreview } from './molecularDynamicsUiState';
@@ -14,8 +15,13 @@ import { Gen2StructureReviewPanel } from './Gen2StructureReviewPanel';
 import { Gen2PredictionReturnBridge, type Gen2PredictionCandidate, type Gen2PredictionPage } from './Gen2PredictionReturnBridge';
 import { Gen2WorkflowControl } from './Gen2WorkflowControl';
 import {
+    DEFAULT_MOLECULAR_DYNAMICS_FORM,
     applyMolecularDynamicsProfileDefaults,
     buildMolecularDynamicsLaunchIntent,
+    formatTitrationPhLadder,
+    hydrateMolecularDynamicsForm,
+    isConstantPhChemistryProfile,
+    parseTitrationPhLadder,
     buildMolecularDynamicsPredictionHandoff,
     buildMolecularDynamicsPredictionRoute,
     estimateMolecularDynamicsScope,
@@ -29,6 +35,7 @@ import {
     parseMolecularDynamicsStartingStructureInspection,
     resolveMolecularDynamicsCloneSource,
     molecularDynamicsSourceKey,
+    sanitizeRelativeReturnTo,
     storeMolecularDynamicsDraft,
     validateMolecularDynamicsChemistryProfile,
     validateMolecularDynamicsForm,
@@ -46,156 +53,55 @@ interface MolecularDynamicsTemplateProps {
     initialValues?: Record<string, unknown>;
     launchContextId?: string | null;
     onDraftChange?: (draft: Record<string, unknown>) => void;
-    onOpenStructurePrediction?: (initialValues: Record<string, unknown>) => void;
 }
-
-const DEFAULT_FORM: MolecularDynamicsForm = {
-    jobName: 'molecular_dynamics',
-    engine: 'gromacs',
-    inputMode: 'structure',
-    structurePath: '',
-    coordinatesPath: '',
-    topologyPath: '',
-    replicas: 1,
-    productionNs: 0.001,
-    randomSeed: 20260717,
-    forceField: 'profile-owned',
-    waterModel: 'profile-owned',
-    paddingNm: 1,
-    saltMolar: 0.15,
-    temperatureK: 300,
-    pressureBar: 1,
-    minimizationSteps: 50000,
-    nvtPs: 100,
-    nptPs: 100,
-    timestepFs: 2,
-    trajectoryIntervalPs: 1,
-    energyIntervalPs: 0.2,
-    checkpointIntervalMinutes: 15,
-    ntomp: 8,
-    neutralize: true,
-};
 
 const panelClass = 'rounded-2xl border border-slate-700/80 bg-slate-900/55 p-5 shadow-lg';
 const inputClass = 'mt-1 w-full rounded-lg border border-slate-700 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 outline-none transition focus:border-cyan-500 disabled:cursor-not-allowed disabled:opacity-65';
 const labelClass = 'block text-xs font-semibold uppercase tracking-[0.12em] text-slate-400';
 
-type SourceMode = 'fixture' | 'rcsb' | 'upload' | 'prediction' | 'design' | 'prior_md_input' | 'server_file' | 'candidate';
+type SourceMode = 'fixture' | 'rcsb' | 'upload' | 'prediction' | 'design' | 'prior_md_input' | 'server_file' | 'candidate' | 'cm_candidate';
+
+const defaultCmJobName = (label: string | null | undefined, candidateId: string): string => {
+    const raw = (label || candidateId).trim().replace(/\s+/g, ' ');
+    const clean = raw.replace(/[^A-Za-z0-9._ -]+/g, '-').replace(/^[ ._-]+|[ ._-]+$/g, '').slice(0, 120);
+    return clean ? `MD - ${clean}` : `MD - ${candidateId.slice(0, 120)}`;
+};
 
 const displayError = (error: unknown, fallback: string): string => {
     if (error && typeof error === 'object') {
         const response = (error as { response?: { data?: { detail?: unknown } } }).response;
         const detail = response?.data?.detail;
-        if (detail && typeof detail === 'object' && 'message' in detail && typeof detail.message === 'string') {
+        if (detail && typeof detail === 'object' && !Array.isArray(detail) && 'message' in detail && typeof detail.message === 'string') {
             return detail.message;
         }
-        if (typeof detail === 'string') return detail;
+        if (typeof detail === 'string' && detail.trim()) return detail;
+        if (Array.isArray(detail) && detail.length > 0) {
+            return detail
+                .map((entry) => {
+                    if (entry && typeof entry === 'object' && 'msg' in entry) {
+                        const loc = Array.isArray((entry as { loc?: unknown[] }).loc)
+                            ? (entry as { loc: unknown[] }).loc.filter((part) => part !== 'body').join('.')
+                            : '';
+                        return loc ? `${loc}: ${String((entry as { msg: unknown }).msg)}` : String((entry as { msg: unknown }).msg);
+                    }
+                    return String(entry);
+                })
+                .join('; ');
+        }
     }
     return error instanceof Error ? error.message : fallback;
 };
 
 const initialForm = (initialValues?: Record<string, unknown>): MolecularDynamicsForm => {
-    const initialSpec = (initialValues?.md_job_spec ?? initialValues?.md_job_config) as Record<string, unknown> | undefined;
-    const intent = initialValues?.intent as Record<string, unknown> | undefined;
-    const requested = intent?.requested_settings as Record<string, unknown> | undefined;
-    const stages = initialSpec?.stages as Record<string, Record<string, unknown>> | undefined;
-    const preparation = initialSpec?.preparation as Record<string, unknown> | undefined;
-    const execution = initialSpec?.execution as Record<string, unknown> | undefined;
-    const production = stages?.production;
-    const nvt = stages?.nvt;
-    const npt = stages?.npt;
-    const timestep = Number(production?.timestep_fs ?? DEFAULT_FORM.timestepFs);
-    const finite = (value: unknown, fallback: number): number => {
-        const parsed = Number(value);
-        return Number.isFinite(parsed) ? parsed : fallback;
-    };
-    const result: MolecularDynamicsForm = {
-        ...DEFAULT_FORM,
-        jobName: String(initialValues?.name ?? initialValues?.job_name ?? intent?.name ?? DEFAULT_FORM.jobName),
-        replicas: finite(requested?.replicas ?? initialSpec?.replicas, DEFAULT_FORM.replicas),
-        randomSeed: finite(requested?.random_seed ?? initialSpec?.random_seed, DEFAULT_FORM.randomSeed),
-        paddingNm: finite(requested?.padding_nm ?? preparation?.padding_nm, DEFAULT_FORM.paddingNm),
-        saltMolar: finite(requested?.salt_molar ?? preparation?.salt_molar, DEFAULT_FORM.saltMolar),
-        neutralize: requested?.neutralize !== undefined ? requested.neutralize !== false : preparation?.neutralize !== false,
-        temperatureK: finite(requested?.temperature_k ?? production?.temperature_k, DEFAULT_FORM.temperatureK),
-        pressureBar: finite(requested?.pressure_bar ?? production?.pressure_bar, DEFAULT_FORM.pressureBar),
-        timestepFs: finite(requested?.timestep_fs, timestep),
-        minimizationSteps: finite(requested?.minimization_steps ?? stages?.minimization?.steps, DEFAULT_FORM.minimizationSteps),
-        nvtPs: finite(requested?.nvt_ps, finite(nvt?.steps, (DEFAULT_FORM.nvtPs * 1000) / timestep) * timestep / 1000),
-        nptPs: finite(requested?.npt_ps, finite(npt?.steps, (DEFAULT_FORM.nptPs * 1000) / timestep) * timestep / 1000),
-        productionNs: finite(requested?.production_ns, finite(production?.steps, (DEFAULT_FORM.productionNs * 1_000_000) / timestep) * timestep / 1_000_000),
-        trajectoryIntervalPs: finite(requested?.trajectory_interval_ps, finite(production?.trajectory_interval_steps, (DEFAULT_FORM.trajectoryIntervalPs * 1000) / timestep) * timestep / 1000),
-        energyIntervalPs: finite(requested?.energy_interval_ps, finite(production?.energy_interval_steps, (DEFAULT_FORM.energyIntervalPs * 1000) / timestep) * timestep / 1000),
-        checkpointIntervalMinutes: finite(requested?.checkpoint_interval_minutes ?? production?.checkpoint_interval_minutes, DEFAULT_FORM.checkpointIntervalMinutes),
-        ntomp: finite(requested?.ntomp ?? execution?.ntomp, DEFAULT_FORM.ntomp),
-    };
-    const draft = initialValues?.md_form;
-    if (draft && typeof draft === 'object' && !Array.isArray(draft)) {
-        const record = draft as Record<string, unknown>;
-        (Object.keys(result) as Array<keyof MolecularDynamicsForm>).forEach((key) => {
-            const value = record[key];
-            if (typeof value === typeof result[key]) (result as unknown as Record<string, unknown>)[key] = value;
-        });
-        // Handoff drafts already remove paths at their owner; Project drafts
-        // retain the exact operator-selected inputs for cold reopen.
-    }
-    return result;
+    const cmRequestId = typeof initialValues?.source_cm_request_id === 'string' ? initialValues.source_cm_request_id.trim() : '';
+    const cmCandidateId = typeof initialValues?.source_cm_candidate_id === 'string' ? initialValues.source_cm_candidate_id.trim() : '';
+    const cmLabel = typeof initialValues?.source_cm_label === 'string' ? initialValues.source_cm_label.trim() : '';
+    const fallbackJobName = cmRequestId && cmCandidateId ? defaultCmJobName(cmLabel, cmCandidateId) : DEFAULT_MOLECULAR_DYNAMICS_FORM.jobName;
+    return hydrateMolecularDynamicsForm(initialValues, fallbackJobName);
 };
 
 function SectionTitle({ children, note }: { children: string; note?: string }) {
     return <div className="mb-4"><h2 className="text-base font-semibold text-slate-100">{children}</h2>{note && <p className="mt-1 text-xs text-slate-500">{note}</p>}</div>;
-}
-
-function NumberField({
-    label, value, onChange, min, max, step = 1, unit, description, fixed = false, slider = false, setting,
-}: {
-    label: string;
-    value: number;
-    onChange: (value: number) => void;
-    min?: number;
-    max?: number;
-    step?: number;
-    unit?: string;
-    description?: string;
-    fixed?: boolean;
-    slider?: boolean;
-    setting?: string;
-}) {
-    const number = (
-        <input
-            className={inputClass}
-            type="number"
-            value={value}
-            min={min}
-            max={max}
-            step={step}
-            disabled={fixed}
-            data-md-setting={setting}
-            onChange={(event) => onChange(Number(event.target.value))}
-        />
-    );
-    return (
-        <label className={labelClass}>
-            <span className="flex items-center justify-between gap-2"><span>{label}{unit ? ` (${unit})` : ''}</span>{fixed && <span className="normal-case tracking-normal text-cyan-300">Fixed by profile</span>}</span>
-            {slider && min !== undefined && max !== undefined ? (
-                <div className="grid grid-cols-[minmax(0,1fr)_7rem] items-center gap-3">
-                    <input
-                        className="mt-2 w-full accent-cyan-400"
-                        type="range"
-                        value={value}
-                        min={min}
-                        max={max}
-                        step={step}
-                        disabled={fixed}
-                        aria-label={`${label} slider`}
-                        onChange={(event) => onChange(Number(event.target.value))}
-                    />
-                    {number}
-                </div>
-            ) : number}
-            {description && <span className="mt-1 block normal-case tracking-normal text-[11px] font-normal text-slate-500">{description}</span>}
-        </label>
-    );
 }
 
 export function MolecularDynamicsTemplate({
@@ -216,6 +122,8 @@ export function MolecularDynamicsTemplate({
         retry: (failureCount, error) => !String(error).includes('Invalid chemistry profile inventory response') && failureCount < 1,
     });
     const [form, setForm] = useState<MolecularDynamicsForm>(() => initialForm(initialValues));
+    const [phLadderText, setPhLadderText] = useState<string>(() => formatTitrationPhLadder(form.ph_values));
+    const [phLadderError, setPhLadderError] = useState<string | null>(null);
     const [selectedModelNumber, setSelectedModelNumber] = useState('');
     const [native, setNative] = useState<MolecularDynamicsNativeDraft | null>(() => hydrateMolecularDynamicsNative(initialValues));
     const [nativeEnabled, setNativeEnabled] = useState(() => hydrateMolecularDynamicsNative(initialValues) !== null);
@@ -230,15 +138,49 @@ export function MolecularDynamicsTemplate({
     const routedDesignId = typeof initialValues?.source_design_id === 'string'
         ? initialValues.source_design_id
         : '';
+    const routedCmRequestId = typeof initialValues?.source_cm_request_id === 'string'
+        ? initialValues.source_cm_request_id.trim()
+        : '';
+    const routedCmCandidateId = typeof initialValues?.source_cm_candidate_id === 'string'
+        ? initialValues.source_cm_candidate_id.trim()
+        : '';
+    const routedCmLabel = typeof initialValues?.source_cm_label === 'string'
+        ? initialValues.source_cm_label.trim()
+        : '';
+    const isCmCandidateHandoff = Boolean(routedCmRequestId && routedCmCandidateId);
+    const routedCmSourceRef = useMemo<MolecularDynamicsStartingStructureRef | null>(
+        () => isCmCandidateHandoff
+            ? { kind: 'cm_candidate', id: routedCmRequestId, cm_candidate_id: routedCmCandidateId }
+            : null,
+        [isCmCandidateHandoff, routedCmRequestId, routedCmCandidateId],
+    );
+    const cmReturnTo = useMemo<string | null>(() => {
+        const raw = typeof initialValues?.md_return_to === 'string'
+            ? initialValues.md_return_to
+            : typeof initialValues?.return_to === 'string'
+                ? initialValues.return_to
+                : null;
+        return sanitizeRelativeReturnTo(raw);
+    }, [initialValues?.md_return_to, initialValues?.return_to]);
+    const userEditedJobNameRef = useRef<boolean>(Boolean(
+        initialValues?.name
+        || initialValues?.job_name
+        || initialIntent?.name
+        || (initialValues?.md_form && typeof initialValues.md_form === 'object' && !Array.isArray(initialValues.md_form)
+            && typeof (initialValues.md_form as Record<string, unknown>).jobName === 'string'),
+    ));
     const isResultsViewerDesignHandoff = Boolean(routedPredictionJobId && routedDesignId);
     const cloneSource = useMemo(
-        () => isResultsViewerDesignHandoff ? null : resolveMolecularDynamicsCloneSource(initialValues || {}),
-        [initialValues, isResultsViewerDesignHandoff],
+        () => (isResultsViewerDesignHandoff || isCmCandidateHandoff) ? null : resolveMolecularDynamicsCloneSource(initialValues || {}),
+        [initialValues, isResultsViewerDesignHandoff, isCmCandidateHandoff],
     );
     const [selectedProfileId, setSelectedProfileId] = useState(String(initialValues?.md_selected_profile_id ?? native?.input.chemistry_profile_id ?? initialIntent?.chemistry_profile_id ?? initialChemistry?.profile_id ?? initialPreparation?.chemistry_profile_id ?? ''));
     const [selectedProfileDigest, setSelectedProfileDigest] = useState(String(initialValues?.md_selected_profile_digest ?? native?.input.chemistry_profile_sha256 ?? initialIntent?.chemistry_profile_sha256 ?? initialChemistry?.profile_sha256 ?? initialPreparation?.chemistry_profile_sha256 ?? ''));
     const returnedPredictionJobId = cloneSource?.kind === 'design' ? '' : routedPredictionJobId;
-    const [sourceMode, setSourceMode] = useState<SourceMode>((initialValues?.md_source_mode as SourceMode | undefined) ?? (cloneSource?.kind === 'design' ? 'design' : returnedPredictionJobId ? 'prediction' : 'rcsb'));
+    const [sourceMode, setSourceMode] = useState<SourceMode>(
+        (initialValues?.md_source_mode as SourceMode | undefined)
+        ?? (isCmCandidateHandoff ? 'cm_candidate' : cloneSource?.kind === 'cm_candidate' ? 'cm_candidate' : cloneSource?.kind === 'design' ? 'design' : returnedPredictionJobId ? 'prediction' : 'rcsb'),
+    );
     const [inspection, setInspection] = useState<MolecularDynamicsStartingStructureInspection | null>(null);
     const [admissionAuthority, setAdmissionAuthority] = useState<{
         sourceSha256: string;
@@ -257,6 +199,7 @@ export function MolecularDynamicsTemplate({
     const [uploadFile, setUploadFile] = useState<File | null>(null);
     const [predictionJobId, setPredictionJobId] = useState(String(initialValues?.md_prediction_job_id ?? returnedPredictionJobId));
     const loadedReturnedPredictionRef = useRef<string | null>(null);
+    const loadedCmCandidateRef = useRef<string | null>(null);
     const [predictionPage, setPredictionPage] = useState<Gen2PredictionPage | null>(null);
     const [selectedPredictionCandidate, setSelectedPredictionCandidate] = useState<Gen2PredictionCandidate | null>(null);
     const retainedSequence = initialValues?.md_sequence_snapshot
@@ -301,6 +244,7 @@ export function MolecularDynamicsTemplate({
         [chemistryCatalogQuery.data?.profiles],
     );
     const selectedProfile = chemistryProfiles.find((profile) => profile.id === selectedProfileId);
+    const isCphmdProfile = isConstantPhChemistryProfile(selectedProfile);
     const profileDigestIsStale = Boolean(selectedProfile && selectedProfile.profile_sha256 !== selectedProfileDigest);
     const constraints = selectedProfile?.launch_constraints;
     const currentPreviewAuthorityIdentity = useMemo(() => JSON.stringify({
@@ -461,6 +405,10 @@ export function MolecularDynamicsTemplate({
     const selectProfile = (profile: MolecularDynamicsChemistryProfile) => {
         setSelectedProfileId(profile.id);
         setSelectedProfileDigest(profile.profile_sha256);
+        if (!isConstantPhChemistryProfile(profile)) {
+            setPhLadderText('');
+            setPhLadderError(null);
+        }
         if (!nativeEnabled) setForm((current) => applyMolecularDynamicsProfileDefaults(current, profile));
         invalidatePreview();
         if (inspection && promotedSha256 === inspection.identity.sha256) {
@@ -534,12 +482,33 @@ export function MolecularDynamicsTemplate({
     };
 
     useEffect(() => {
+        if (!routedCmSourceRef) return;
+        const routeKey = `${routedCmSourceRef.id}:${routedCmSourceRef.cm_candidate_id}`;
+        if (loadedCmCandidateRef.current === routeKey) return;
+        loadedCmCandidateRef.current = routeKey;
+        setSourceMode('cm_candidate');
+        void inspectSource(routedCmSourceRef, selectedProfile);
+        // Pinned CM candidate route is immutable for this mount generation.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [routedCmSourceRef]);
+
+    useEffect(() => {
+        if (!routedCmSourceRef || userEditedJobNameRef.current || routedCmLabel) return;
+        if (!inspection || inspection.source_ref.kind !== 'cm_candidate') return;
+        if (inspection.source_ref.id !== routedCmSourceRef.id || inspection.source_ref.cm_candidate_id !== routedCmSourceRef.cm_candidate_id) return;
+        const nextName = defaultCmJobName(inspection.identity.label, routedCmSourceRef.cm_candidate_id || '');
+        setForm((current) => (current.jobName === nextName ? current : { ...current, jobName: nextName }));
+    }, [inspection, routedCmLabel, routedCmSourceRef]);
+
+    useEffect(() => {
         if (!returnedPredictionJobId) return;
         const routeGeneration = `${returnedPredictionJobId}:${routedDesignId}:${JSON.stringify(initialValues?.source_ref)}`;
         if (loadedReturnedPredictionRef.current === routeGeneration) return;
         loadedReturnedPredictionRef.current = routeGeneration;
         if (initialValues?.source_ref) {
-            void inspectSource(initialValues.source_ref as MolecularDynamicsStartingStructureRef, undefined, returnedPredictionJobId);
+            const ref = initialValues.source_ref as MolecularDynamicsStartingStructureRef;
+            setSourceMode(ref.kind === 'managed_fixture' ? 'fixture' : ref.kind);
+            void inspectSource(ref, undefined, returnedPredictionJobId);
         } else if (routedDesignId) {
             // An exact ResultsViewer Design may come from any producer. The
             // existing Design resolver owns its bytes and source Job identity.
@@ -578,9 +547,6 @@ export function MolecularDynamicsTemplate({
                 form: {
                     ...form,
                     native_intent: nativeEnabled ? native : undefined,
-                    structurePath: undefined,
-                    coordinatesPath: undefined,
-                    topologyPath: undefined,
                 },
                 sequenceSnapshot: exact, sequenceSource,
                 ...(initialValues?.complex_components !== undefined ? { complex_components: JSON.parse(JSON.stringify(initialValues.complex_components)) } : {}),
@@ -604,8 +570,8 @@ export function MolecularDynamicsTemplate({
                 round_plan: { schema_version: 2 as const, stages: [] }, md_draft: retainedDraft,
                 destination_launch_context_id: launchContextId,
                 ...(initialValues?.candidate_ref ? { candidate_ref: JSON.parse(JSON.stringify(initialValues.candidate_ref)) } : {}),
-                ...(typeof initialValues?.md_return_to === 'string' ? { return_to: initialValues.md_return_to }
-                    : typeof initialValues?.return_to === 'string' ? { return_to: initialValues.return_to } : {}),
+                ...(typeof initialValues?.md_return_to === 'string' && initialValues.md_return_to.startsWith('/designs/') ? { return_to: initialValues.md_return_to }
+                    : typeof initialValues?.return_to === 'string' && initialValues.return_to.startsWith('/designs/') ? { return_to: initialValues.return_to } : {}),
             };
             if (project_id && setup_context_id) {
                 await savePredictionOperationDetour({ project_id, setup_context_id }, detour);
@@ -626,7 +592,7 @@ export function MolecularDynamicsTemplate({
     };
 
     const formErrors = useMemo(() => {
-        if (nativeEnabled) return [];
+        if (nativeEnabled && native?.input.kind !== 'guided') return [];
         const chemistryErrors = chemistryCatalogQuery.isPending
             ? ['Loading the deployed chemistry profile catalog.']
             : chemistryCatalogQuery.isError
@@ -634,14 +600,17 @@ export function MolecularDynamicsTemplate({
                 : !selectedProfileId
                     ? ['Select a chemistry profile after promoting a starting structure.']
                     : validateMolecularDynamicsChemistryProfile(selectedProfile, 'gromacs', true, selectedProfileDigest);
-        const typedForm = { ...form, engine: 'gromacs' as const, structurePath: inspection ? 'typed-source' : '' };
-        return [...validateMolecularDynamicsForm(typedForm, selectedProfile), ...chemistryErrors];
-    }, [nativeEnabled, chemistryCatalogQuery.isError, chemistryCatalogQuery.isPending, form, inspection, selectedProfile, selectedProfileDigest, selectedProfileId]);
+        if (nativeEnabled) return chemistryErrors;
+        return [
+            ...validateMolecularDynamicsForm(form, selectedProfile, Boolean(inspection)),
+            ...(isCphmdProfile && phLadderError ? [phLadderError] : []),
+            ...chemistryErrors,
+        ];
+    }, [nativeEnabled, native?.input.kind, chemistryCatalogQuery.isError, chemistryCatalogQuery.isPending, form, inspection, isCphmdProfile, phLadderError, selectedProfile, selectedProfileDigest, selectedProfileId]);
     const scope = useMemo(() => estimateMolecularDynamicsScope(form), [form]);
 
-    const typedReady = nativeEnabled ? Boolean(native && (native.input.kind !== 'guided' || inspection && selectedProfile)) : form.inputMode === 'structure'
-        && formErrors.length === 0
-        && !sourceBusy
+    const guidedStructureReady = Boolean(
+        !sourceBusy
         && inspection?.admission.state === 'admitted'
         && inspection.admission.profile_id === selectedProfileId
         && admissionAuthority?.sourceSha256 === inspection.identity.sha256
@@ -649,10 +618,15 @@ export function MolecularDynamicsTemplate({
         && admissionAuthority.profileDigest === selectedProfileDigest
         && selectedProfile?.id === selectedProfileId
         && selectedProfile.profile_sha256 === selectedProfileDigest
+        && selectedProfile.states.selectable
         && viewerState === 'loaded'
         && viewerLoadedSha256 === inspection?.identity.sha256
         && promotedSha256 === inspection?.identity.sha256
-        && !profileDigestIsStale;
+        && !profileDigestIsStale,
+    );
+    const typedReady = nativeEnabled
+        ? Boolean(native && (native.input.kind !== 'guided' || (formErrors.length === 0 && guidedStructureReady)))
+        : formErrors.length === 0 && guidedStructureReady;
     const previewIsCurrent = Boolean(
         typedReady
         && preview
@@ -669,7 +643,7 @@ export function MolecularDynamicsTemplate({
         }
         if (!inspection || !selectedProfile || !chemistryCatalogQuery.data) throw new Error('Inspect and admit one starting structure before preview.');
         return buildMolecularDynamicsLaunchIntent({
-            form: { ...form, engine: 'gromacs', inputMode: 'structure' },
+            form,
             source: inspection,
             profile: selectedProfile,
             catalogDigest: chemistryCatalogQuery.data.catalog_digest,
@@ -781,6 +755,16 @@ export function MolecularDynamicsTemplate({
         };
     }, [activeInspectionSha256]);
     const viewerCurrent = viewerState === 'loaded' && viewerLoadedSha256 === activeInspectionSha256;
+    const pinnedCmCandidate = routedCmSourceRef
+        ?? (inspection?.source_ref.kind === 'cm_candidate' ? inspection.source_ref : null)
+        ?? (cloneSource?.kind === 'cm_candidate' ? cloneSource : null);
+    const isCmInspectionActive = Boolean(
+        pinnedCmCandidate
+        && inspection
+        && inspection.source_ref.kind === 'cm_candidate'
+        && inspection.source_ref.id === pinnedCmCandidate.id
+        && inspection.source_ref.cm_candidate_id === pinnedCmCandidate.cm_candidate_id,
+    );
     const activeSourceTab: Gen2StructureSourceTab = sourceMode === 'rcsb'
         ? 'rcsb'
         : sourceMode === 'upload'
@@ -796,7 +780,14 @@ export function MolecularDynamicsTemplate({
 
     return (
         <div className="mx-auto w-full space-y-5" data-bms-md-launcher="gen2">
-            <ExecutionTargetPicker {...(nativeEnabled ? { value: placement.execution_target_id, onChange: (execution_target_id: string | null) => { invalidatePreview(); setPlacement(current => ({ ...current, execution_target_id })); } } : {})} workflowRequest={nativeProvisionRequest ? { workflow_type: 'molecular_dynamics', request: nativeProvisionRequest } : null} />
+            <ExecutionTargetPicker
+                value={placement.execution_target_id}
+                onChange={(execution_target_id: string | null) => {
+                    invalidatePreview();
+                    setPlacement((current) => ({ ...current, execution_target_id }));
+                }}
+                workflowRequest={nativeProvisionRequest ? { workflow_type: 'molecular_dynamics', request: nativeProvisionRequest } : null}
+            />
 
             <header className="flex flex-wrap items-start justify-between gap-4">
                 <div>
@@ -804,15 +795,65 @@ export function MolecularDynamicsTemplate({
                     <div className="flex items-center gap-3"><h1 className="text-2xl font-bold text-slate-100">Molecular Dynamics</h1></div>
                     <p className="mt-2 max-w-3xl text-sm text-slate-400">Select a starting structure and chemistry, then preview and launch.</p>
                 </div>
-                <ModelDocumentationLinks topics={['gromacs']} title="MD references" compact summary="Product scope, engine references, and chemistry limits remain visible before launch." />
+                <ModelDocumentationLinks topics={['gromacs', 'ambertools', 'parmed', 'mdanalysis']} title="MD references" compact summary="GROMACS 2026.2 simulation, AmberTools + ParmEd preparation, and MDAnalysis trajectory references." />
             </header>
             <Gen2StartingStructure returned={Boolean(returnedPredictionJobId && predictionPage)} />
+            {pinnedCmCandidate && (
+                <section
+                    aria-label="Pinned conformational-mapping conformer"
+                    data-bms-cm-candidate-banner="true"
+                    className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-emerald-100"
+                >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                                <span className="inline-flex items-center rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-200">
+                                    Pinned conformer
+                                </span>
+                                <span className="text-sm font-semibold text-emerald-50">
+                                    {routedCmLabel || (isCmInspectionActive && inspection ? inspection.identity.label : pinnedCmCandidate.cm_candidate_id)}
+                                </span>
+                            </div>
+                            <div className="text-xs text-emerald-200/80">
+                                Candidate <span className="font-mono text-emerald-100">{pinnedCmCandidate.cm_candidate_id}</span>
+                                {' · '}
+                                CM request <span className="font-mono text-emerald-100">{pinnedCmCandidate.id}</span>
+                            </div>
+                            <div className="text-xs text-emerald-200/90">
+                                {isCmInspectionActive && inspection ? (
+                                    <>
+                                        <span className="font-semibold text-emerald-300">SHA-256 verified</span>
+                                        {' · '}
+                                        <span className="break-all font-mono text-[11px] text-emerald-100/90">
+                                            {inspection.identity.sha256}
+                                        </span>
+                                    </>
+                                ) : sourceBusy ? (
+                                    <span>Verifying pinned mmCIF SHA-256…</span>
+                                ) : sourceError ? (
+                                    <span className="text-amber-200">Verification failed — see source error below.</span>
+                                ) : (
+                                    <span>Awaiting server SHA-256 verification…</span>
+                                )}
+                            </div>
+                        </div>
+                        {cmReturnTo && (
+                            <Link
+                                to={cmReturnTo}
+                                className="shrink-0 rounded-lg border border-emerald-400/40 bg-emerald-950/50 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition hover:border-emerald-300 hover:bg-emerald-900/50"
+                            >
+                                ← Back to Conformational Mapping
+                            </Link>
+                        )}
+                    </div>
+                </section>
+            )}
 
             <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_22rem]">
                 <div className="space-y-5">
                     <section className={panelClass}>
                         <SectionTitle children="Starting structure" note="Inspect and select exact coordinates." />
-                        <label className={labelClass}>Job name<input className={inputClass} value={form.jobName} onChange={(event) => update('jobName', event.target.value)} /></label>
+                        <label className={labelClass}>Job name<input className={inputClass} value={form.jobName} onChange={(event) => { userEditedJobNameRef.current = true; update('jobName', event.target.value); }} /></label>
                         <label className={`${labelClass} mt-4`}>Protocol<select aria-label="Protocol" className={inputClass} value={nativeEnabled ? native?.input.kind : 'original'} onChange={event => {
                             const kind = event.target.value; invalidatePreview();
                             if (kind === 'original') { setNativeEnabled(false); return; }
@@ -824,12 +865,12 @@ export function MolecularDynamicsTemplate({
                                 stages: mode === 'compiled' ? [] : structuredClone(native?.stages ?? []),
                                 replicas: native?.replicas ?? 1, random_seed: native?.random_seed ?? 20260717,
                                 execution: native?.execution ?? { ntmpi: 1, ntomp: form.ntomp, gpu_offload: 'auto', pin: 'on' },
-                                input: mode === 'guided' ? { kind: 'guided', padding_nm: form.paddingNm, salt_molar: form.saltMolar, neutralize: form.neutralize ?? true } : { kind: mode },
+                                input: mode === 'guided' ? { kind: 'guided', padding_nm: form.paddingNm, salt_molar: form.saltMolar, neutralize: form.neutralize ?? true, ...(form.ph != null ? { ph: form.ph } : {}), ...(form.ph_values?.length ? { ph_values: [...form.ph_values] } : {}), ...(form.titratable_groups?.length ? { titratable_groups: [...form.titratable_groups] } : {}) } : { kind: mode },
                             });
                         }}><option value="original">Original guided protocol (historical defaults)</option><option value="guided">Guided preparation → native protocol</option><option value="prepared">Prepared native system</option><option value="compiled">Compiled TPR / CPT</option></select></label>
                         {(!nativeEnabled || native?.input.kind === 'guided') && <>
                         <div className="mt-4"><Gen2StructureSourceSelector active={activeSourceTab} onChange={changeSourceTab} /></div>
-                        {activeSourceTab === 'runs' && <label className={`${labelClass} mt-3`}>Existing source<select aria-label="Existing source" className={inputClass} value={sourceMode} onChange={event => setSourceMode(event.target.value as SourceMode)}><option value="prediction">Prediction Job</option><option value="design">Design</option><option value="prior_md_input">Prior MD input</option><option value="server_file">Governed server file</option></select></label>}
+                        {activeSourceTab === 'runs' && <label className={`${labelClass} mt-3`}>Existing source<select aria-label="Existing source" className={inputClass} value={sourceMode} onChange={event => setSourceMode(event.target.value as SourceMode)}>{pinnedCmCandidate && <option value="cm_candidate">Pinned CM conformer</option>}<option value="prediction">Prediction Job</option><option value="design">Design</option><option value="prior_md_input">Prior MD input</option><option value="server_file">Governed server file</option></select></label>}
                         {sourceMode !== 'prediction' && <button type="button" onClick={() => setSourceMode('prediction')} className="mt-4 w-full rounded-xl border border-violet-500/30 bg-violet-500/10 p-4 text-left"><span className="block text-sm font-semibold text-violet-100">Predict structure from sequence</span><span className="mt-1 block text-xs text-violet-200/70">Open Structure Prediction with your sequence.</span></button>}
 
                         <div className="mt-4 grid gap-4 xl:grid-cols-2">
@@ -854,6 +895,7 @@ export function MolecularDynamicsTemplate({
                                     <div className="border-t border-slate-800 pt-4"><label className={labelClass}>Completed prediction Job ID<input className={inputClass} value={predictionJobId} onChange={(event) => setPredictionJobId(event.target.value)} /></label><button type="button" disabled={sourceBusy || !predictionJobId.trim()} onClick={() => void loadPredictionCandidates()} className="mt-3 rounded-lg bg-cyan-500 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">Load prediction candidates</button></div>
                                 </div>}
                                 {sourceMode === 'candidate' && <p className="text-xs text-slate-300">Exact selected producer document. Changing another source does not retarget this selection.</p>}
+                                {sourceMode === 'cm_candidate' && pinnedCmCandidate && <div className="space-y-2"><h3 className="text-sm font-semibold text-emerald-200">Pinned Conformational Mapping conformer</h3><p className="text-xs text-slate-400">Exact authoritative mmCIF for candidate <span className="font-mono text-slate-200">{pinnedCmCandidate.cm_candidate_id}</span> from request <span className="font-mono text-slate-200">{pinnedCmCandidate.id}</span>. Server SHA-256 verification binds the starting bytes.</p><button type="button" disabled={sourceBusy} onClick={() => void inspectSource(pinnedCmCandidate, selectedProfile)} className="mt-2 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-semibold text-emerald-100 disabled:opacity-50">Re-inspect pinned conformer</button></div>}
                                 {sourceMode === 'design' && <div><label className={labelClass}>Completed Design ID<input className={inputClass} value={designId} onChange={(event) => setDesignId(event.target.value)} /></label><button type="button" disabled={sourceBusy || !designId.trim()} onClick={() => void inspectSource({ kind: 'design', id: designId.trim() })} className="mt-3 rounded-lg bg-cyan-500 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">Inspect Design</button></div>}
                                 {sourceMode === 'prior_md_input' && <div><label className={labelClass}>Prior MD Job ID<input className={inputClass} value={priorMdJobId} onChange={(event) => setPriorMdJobId(event.target.value)} /></label><p className="mt-2 text-xs text-slate-500">Reopen the prior Job-owned immutable input; browser-visible host paths are never reused.</p><button type="button" disabled={sourceBusy || !priorMdJobId.trim()} onClick={() => void inspectSource({ kind: 'prior_md_input', id: priorMdJobId.trim() })} className="mt-3 rounded-lg bg-cyan-500 px-3 py-2 text-sm font-semibold text-slate-950 disabled:opacity-50">Inspect prior MD input</button></div>}
                                 {sourceMode === 'server_file' && <div><label className={labelClass}>Search governed server files<input className={inputClass} value={serverSearch} onChange={(event) => { setServerSearch(event.target.value); setServerCursor(null); }} /></label>{serverFilesQuery.isError && <p className="mt-3 text-xs text-amber-300">The policy-controlled server-file browser is unavailable.</p>}<div className="mt-3 max-h-64 space-y-2 overflow-auto">{serverFilesQuery.data?.items.map((item) => <button key={item.id} type="button" onClick={() => void inspectSource({ kind: 'server_file', id: item.id })} className="block w-full rounded border border-slate-700 p-2 text-left text-xs text-slate-300"><span className="font-semibold">{item.label}</span><span className="ml-2 text-slate-500">{item.format.toUpperCase()} · {item.bytes.toLocaleString()} bytes</span></button>)}</div></div>}
@@ -898,27 +940,78 @@ export function MolecularDynamicsTemplate({
                     </section>
                     {nativeEnabled && native && <MolecularDynamicsNativeSettings value={native} onChange={value => { invalidatePreview(); setNative(value); }} />}
                     {!nativeEnabled && <section className={panelClass}>
-                        <SectionTitle children="Simulation" note="Profile-fixed values remain visible; editable values are preserved in the request." />
+                        <SectionTitle children="Simulation" note="Compiles straight into a canonical bms.md.job.v3 GROMACS 2026 protocol within profile bounds." />
                         <h3 className="mb-3 text-sm text-slate-300">Run</h3><div className="grid gap-4 md:grid-cols-3">
-                            <Gen2WorkflowControl label="Independent replicas" value={form.replicas} min={constraints?.replicas ?? 1} max={constraints?.replicas ?? 8} fixed={Boolean(constraints)} onChange={(value) => update('replicas', value)} description="Fixed by the selected validated profile." />
-                            <NumberField label="Base random seed" value={form.randomSeed} min={1} max={2147483647} step={1} setting="random_seed" onChange={(value) => update('randomSeed', value)} description="Replica i derives a deterministic independent seed." />
-                            <NumberField label="Production per replica" unit="ns" value={form.productionNs} min={0.001} max={constraints ? constraints.max_production_steps * constraints.timestep_fs / 1_000_000 : 100} step={0.001} slider onChange={(value) => update('productionNs', value)} description="Recommended default: 0.001 ns for bounded launch acceptance; scientific campaigns require separate qualification." />
+                            <Gen2WorkflowControl label="Independent replicas" value={form.replicas} min={1} max={constraints?.replicas ?? 8} step={1} onChange={(value) => update('replicas', value)} description={`Up to ${constraints?.replicas ?? 8} independent replicas for the selected profile.`} />
+                            <Gen2WorkflowControl label="Base random seed" value={form.randomSeed} min={1} max={2147483647} step={1} setting="random_seed" onChange={(value) => update('randomSeed', value)} description="Replica i derives a deterministic independent seed." />
+                            <Gen2WorkflowControl label="Production per replica" unit="ns" value={form.productionNs} min={0.001} max={constraints ? constraints.max_production_steps * form.timestepFs / 1_000_000 : 100} step={0.001} slider onChange={(value) => update('productionNs', value)} description="Production duration per replica within the selected profile's step cap." />
                         </div><h3 className="my-3 text-sm text-slate-300">Preparation</h3><div className="grid gap-4 md:grid-cols-3">
-                            <NumberField label="Box padding" unit="nm" value={form.paddingNm} min={constraints?.padding_nm ?? 0.5} max={constraints?.padding_nm ?? 5} step={0.1} fixed={Boolean(constraints)} onChange={(value) => update('paddingNm', value)} />
-                            <NumberField label="Salt" unit="M" value={form.saltMolar} min={constraints?.salt_molar ?? 0} max={constraints?.salt_molar ?? 2} step={0.01} fixed={Boolean(constraints)} onChange={(value) => update('saltMolar', value)} />
-                            <label className={labelClass}>Neutralize system<span className="mt-3 flex items-center gap-2 normal-case tracking-normal text-slate-300"><input type="checkbox" checked={form.neutralize !== false} disabled /> Add counterions to neutralize net charge · Fixed by profile (on)</span>{form.neutralize === false && <span role="alert" className="block normal-case tracking-normal text-amber-200">Saved OFF conflicts with profile policy. <button type="button" onClick={() => update('neutralize', true)} className="underline">Use profile neutralization</button></span>}</label>
+                            <Gen2WorkflowControl label="Box padding" unit="nm" value={form.paddingNm} min={0.5} max={5} step={0.1} onChange={(value) => update('paddingNm', value)} />
+                            <Gen2WorkflowControl label="Salt" unit="M" value={form.saltMolar} min={0} max={2} step={0.01} onChange={(value) => update('saltMolar', value)} />
+                            <label className={labelClass}>Neutralize system<span className="mt-3 flex items-center gap-2 normal-case tracking-normal text-slate-300"><input type="checkbox" checked={form.neutralize !== false} disabled /> Add counterions to neutralize net charge · Required by profile</span>{form.neutralize === false && <span role="alert" className="block normal-case tracking-normal text-amber-200">Saved OFF conflicts with profile policy. <button type="button" onClick={() => update('neutralize', true)} className="underline">Use profile neutralization</button></span>}</label>
+                            <label className={labelClass}>
+                                <span>pH</span>
+                                <input
+                                    aria-label="pH"
+                                    data-md-setting="ph"
+                                    className={inputClass}
+                                    type="number"
+                                    min={0}
+                                    max={14}
+                                    step={0.1}
+                                    placeholder={isCphmdProfile ? '7.0' : 'Default'}
+                                    value={form.ph ?? ''}
+                                    onChange={(event) => {
+                                        const raw = event.target.value.trim();
+                                        if (raw === '') {
+                                            update('ph', null);
+                                        } else {
+                                            const parsed = Number(raw);
+                                            update('ph', Number.isFinite(parsed) ? parsed : null);
+                                        }
+                                    }}
+                                />
+                                <span className="mt-1 block normal-case tracking-normal text-[11px] font-normal text-slate-500">
+                                    {isCphmdProfile
+                                        ? 'Dynamic constant-pH target (0–14, default 7.0).'
+                                        : 'Optional static PROPKA/PDB2PQR protonation pH (0–14).'}
+                                </span>
+                            </label>
+                            {isCphmdProfile && (
+                                <label className={`${labelClass} md:col-span-2`}>
+                                    <span>Titration pH ladder</span>
+                                    <input
+                                        aria-label="Titration pH ladder"
+                                        data-md-setting="ph_values"
+                                        className={inputClass}
+                                        type="text"
+                                        placeholder="4.0, 5.0, 6.0, 7.0"
+                                        value={phLadderText}
+                                        onChange={(event) => {
+                                            const nextText = event.target.value;
+                                            setPhLadderText(nextText);
+                                            const parsed = parseTitrationPhLadder(nextText);
+                                            setPhLadderError(parsed.error);
+                                            update('ph_values', parsed.values);
+                                        }}
+                                    />
+                                    <span className="mt-1 block normal-case tracking-normal text-[11px] font-normal text-slate-500">
+                                        Optional comma-separated pH windows for multi-pH titration (e.g. 4.0, 5.0, 6.0, 7.0).
+                                    </span>
+                                </label>
+                            )}
                         </div><h3 className="my-3 text-sm text-slate-300">Equilibration</h3><div className="grid gap-4 md:grid-cols-3">
-                            <NumberField label="Temperature" unit="K" value={form.temperatureK} min={constraints?.temperature_k ?? 1} max={constraints?.temperature_k ?? 500} fixed={Boolean(constraints)} onChange={(value) => update('temperatureK', value)} />
-                            <NumberField label="Pressure" unit="bar" value={form.pressureBar} min={constraints?.pressure_bar ?? 0.1} max={constraints?.pressure_bar ?? 100} step={0.1} fixed={Boolean(constraints)} onChange={(value) => update('pressureBar', value)} />
-                            <NumberField label="Timestep" unit="fs" value={form.timestepFs} min={constraints?.timestep_fs ?? 0.5} max={constraints?.timestep_fs ?? 4} step={0.5} fixed={Boolean(constraints)} onChange={(value) => update('timestepFs', value)} />
-                            <NumberField label="Minimization" unit="steps" value={form.minimizationSteps} min={1} max={constraints?.max_minimization_steps ?? 5_000_000} step={1000} slider onChange={(value) => update('minimizationSteps', value)} />
-                            <NumberField label="NVT equilibration" unit="ps" value={form.nvtPs} min={0.002} max={constraints ? constraints.max_nvt_steps * form.timestepFs / 1000 : 10_000} step={1} slider onChange={(value) => update('nvtPs', value)} />
-                            <NumberField label="NPT equilibration" unit="ps" value={form.nptPs} min={0.002} max={constraints ? constraints.max_npt_steps * form.timestepFs / 1000 : 10_000} step={1} slider onChange={(value) => update('nptPs', value)} />
+                            <Gen2WorkflowControl label="Temperature" unit="K" value={form.temperatureK} min={200} max={500} step={1} onChange={(value) => update('temperatureK', value)} />
+                            <Gen2WorkflowControl label="Pressure" unit="bar" value={form.pressureBar} min={0.1} max={1000} step={0.1} onChange={(value) => update('pressureBar', value)} />
+                            <Gen2WorkflowControl label="Timestep" unit="fs" value={form.timestepFs} min={0.5} max={2.0} step={0.5} onChange={(value) => update('timestepFs', value)} />
+                            <Gen2WorkflowControl label="Minimization" unit="steps" value={form.minimizationSteps} min={1} max={constraints?.max_minimization_steps ?? 5_000_000} step={100} slider onChange={(value) => update('minimizationSteps', value)} />
+                            <Gen2WorkflowControl label="NVT equilibration" unit="ps" value={form.nvtPs} min={0.002} max={constraints ? constraints.max_nvt_steps * form.timestepFs / 1000 : 10_000} step={0.5} slider onChange={(value) => update('nvtPs', value)} />
+                            <Gen2WorkflowControl label="NPT equilibration" unit="ps" value={form.nptPs} min={0.002} max={constraints ? constraints.max_npt_steps * form.timestepFs / 1000 : 10_000} step={0.5} slider onChange={(value) => update('nptPs', value)} />
                         </div><h3 className="my-3 text-sm text-slate-300">Output and resources</h3><div className="grid gap-4 md:grid-cols-3">
-                            <NumberField label="Trajectory interval" unit="ps" value={form.trajectoryIntervalPs} min={0.002} max={form.productionNs * 1000} step={0.002} slider onChange={(value) => update('trajectoryIntervalPs', value)} />
-                            <NumberField label="Energy/log interval" unit="ps" value={form.energyIntervalPs} min={0.002} max={form.productionNs * 1000} step={0.002} slider onChange={(value) => update('energyIntervalPs', value)} />
-                            <NumberField label="Checkpoint interval" unit="minutes" value={form.checkpointIntervalMinutes} min={1} max={1440} step={1} slider onChange={(value) => update('checkpointIntervalMinutes', value)} />
-                            <NumberField label="CPU threads per replica" value={form.ntomp} min={1} max={128} step={1} onChange={(value) => update('ntomp', value)} description="Provider-neutral CPU request; GPU placement remains scheduler-owned." />
+                            <Gen2WorkflowControl label="Trajectory interval" unit="ps" value={form.trajectoryIntervalPs} min={0.002} max={form.productionNs * 1000} step={0.002} slider onChange={(value) => update('trajectoryIntervalPs', value)} />
+                            <Gen2WorkflowControl label="Energy/log interval" unit="ps" value={form.energyIntervalPs} min={0.002} max={form.productionNs * 1000} step={0.002} slider onChange={(value) => update('energyIntervalPs', value)} />
+                            <Gen2WorkflowControl label="Checkpoint interval" unit="minutes" value={form.checkpointIntervalMinutes} min={1} max={1440} step={1} slider onChange={(value) => update('checkpointIntervalMinutes', value)} />
+                            <Gen2WorkflowControl label="CPU threads per replica" value={form.ntomp} min={1} max={128} step={1} onChange={(value) => update('ntomp', value)} description="Provider-neutral CPU request; GPU placement remains scheduler-owned." />
                         </div>
                         {selectedProfile && <div className="mt-4 rounded-lg border border-slate-700 bg-slate-950/50 p-3 text-xs text-slate-400">Engine <span className="text-slate-200">GROMACS</span> · profile chemistry <span className="text-slate-200">{constraints?.force_field} + {constraints?.water_model}</span> · scope <span className="text-slate-200">{selectedProfile.scientific_validation.scope.launch_scope}</span></div>}
                     </section>}
@@ -928,11 +1021,11 @@ export function MolecularDynamicsTemplate({
                 <aside className="space-y-4 lg:sticky lg:top-5 lg:self-start">
                     <section className={panelClass}>
                         <h2 className="text-sm font-semibold text-slate-200">Launch summary</h2>
-                        {nativeEnabled ? <p className="mt-3 text-xs text-slate-300">{native?.input.kind} · {native?.stages.length} ordered stages · {native?.replicas} replicas per window · {native?.windows?.length ?? 0} explicit windows. Effective native time and output follow each stage MDP or the compiled TPR.</p> : <dl className="mt-4 space-y-3 text-xs"><div className="flex justify-between gap-3"><dt className="text-slate-500">Source</dt><dd className="max-w-40 truncate text-right text-slate-200">{inspection?.identity.label ?? 'Not inspected'}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Profile admission</dt><dd className={inspection?.admission.state === 'admitted' ? 'text-cyan-300' : 'text-amber-300'}>{inspection?.admission.state ?? 'pending'}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Engine</dt><dd className="text-slate-200" data-md-active-engine>GROMACS</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Replicas</dt><dd className="text-slate-200">{form.replicas}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Aggregate simulation</dt><dd className="font-semibold text-cyan-300">{scope.aggregateSimulationNs.toLocaleString()} ns</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Steps / replica</dt><dd className="text-slate-200">{scope.productionStepsPerReplica.toLocaleString()}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Total frames</dt><dd className="text-slate-200">{scope.totalTrajectoryFrames.toLocaleString()}</dd></div></dl>}
+                        {nativeEnabled ? <p className="mt-3 text-xs text-slate-300">{native?.input.kind} · {native?.stages.length} ordered stages · {native?.replicas} replicas per window · {native?.windows?.length ?? 0} explicit windows. Effective native time and output follow each stage MDP or the compiled TPR.</p> : <dl className="mt-4 space-y-3 text-xs"><div className="flex justify-between gap-3"><dt className="text-slate-500">Source</dt><dd className="max-w-40 truncate text-right text-slate-200">{inspection?.identity.label ?? 'Not inspected'}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Profile admission</dt><dd className={inspection?.admission.state === 'admitted' ? 'text-cyan-300' : 'text-amber-300'}>{inspection?.admission.state ?? 'pending'}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Engine</dt><dd className="text-slate-200" data-md-active-engine>GROMACS</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Replicas</dt><dd className="text-slate-200">{form.replicas}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Aggregate simulation</dt><dd className="font-semibold text-cyan-300">{scope.aggregateSimulationNs.toLocaleString()} ns</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Steps / replica</dt><dd className="text-slate-200">{scope.productionStepsPerReplica.toLocaleString()}</dd></div><div className="flex justify-between gap-3"><dt className="text-slate-500">Total frames</dt><dd className="text-slate-200">{scope.totalTrajectoryFrames.toLocaleString()}</dd></div>{(form.ph != null || (form.ph_values && form.ph_values.length > 0)) && <div className="flex justify-between gap-3"><dt className="text-slate-500">{form.ph_values && form.ph_values.length > 0 ? 'Titration pH' : 'pH'}</dt><dd className="text-right text-slate-200">{form.ph_values && form.ph_values.length > 0 ? form.ph_values.join(', ') : form.ph}</dd></div>}</dl>}
                     </section>
                     {formErrors.length > 0 && <section className="rounded-xl border border-red-500/30 bg-red-500/8 p-4"><h2 className="text-xs font-semibold uppercase tracking-wider text-red-300">Resolve before preview</h2><ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-red-200/80">{formErrors.map((error) => <li key={error}>{error}</li>)}</ul></section>}
                     {submitError && <div role="alert" className="rounded-xl border border-red-500/30 bg-red-500/8 p-3 text-xs text-red-200">{submitError}</div>}
-                    {previewIsCurrent && preview && <section className="rounded-xl border border-cyan-500/30 bg-cyan-500/8 p-4 text-xs text-cyan-100"><div className="font-semibold">Effective request digest</div><p className="mt-2">Execution target: {preview.execution_target_id ?? 'Local'} · Successful result return: {preview.execution_policy.remote_result_policy}</p><div className="mt-2 break-all font-mono text-[10px]">{preview.preview_digest}</div>{preview.execution_plan && <p className="mt-2 break-all">Shared plan: {preview.execution_plan.plan_sha256}<br />Source: {preview.execution_plan.source_identity.revision}<br />Components: {[...preview.execution_plan.metadata.static_components, ...preview.execution_plan.metadata.dynamic_templates].map(row => row.component_key).join(', ')}</p>}{preview.warnings.map((warning) => <div key={warning.code} className="mt-2 text-amber-200">{warning.message}</div>)}{preview.blockers.map((blocker) => <div key={blocker.code} className="mt-2 text-red-200">{blocker.message}</div>)}<details className="mt-3"><summary className="cursor-pointer text-cyan-200">Effective JSON</summary><pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap rounded bg-slate-950 p-2 text-[10px] text-slate-300">{JSON.stringify(preview.effective_request, null, 2)}</pre></details></section>}
+                    {previewIsCurrent && preview && <section className="rounded-xl border border-cyan-500/30 bg-cyan-500/8 p-4 text-xs text-cyan-100"><div className="font-semibold">Effective request digest</div><p className="mt-2">Execution target: {preview.execution_target_id ?? 'Local'} · Successful result return: {preview.execution_policy.remote_result_policy}</p><div className="mt-2 break-all font-mono text-[10px]">{preview.preview_digest}</div>{preview.execution_plan && <p className="mt-2 break-all">Shared plan: {preview.execution_plan.plan_sha256}<br />Source: {preview.execution_plan.source_identity.revision}<br />Components: {[...preview.execution_plan.metadata.static_components, ...preview.execution_plan.metadata.dynamic_templates].map(row => row.component_key).join(', ')}</p>}{preview.warnings.map((warning) => <div key={warning.code} className="mt-2 text-amber-200">{warning.message}</div>)}{preview.blockers.map((blocker) => <div key={blocker.code} className="mt-2 text-red-200">{blocker.message}</div>)}<details className="mt-3"><summary className="cursor-pointer text-cyan-200">Effective JSON</summary><pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap rounded bg-slate-950 p-2 text-[10px] text-slate-300">{JSON.stringify(sanitizeDisplayValue(preview.effective_request), null, 2)}</pre></details></section>}
                     {<><button type="button" disabled={!typedReady || previewRequestIsCurrent || isSubmitting} onClick={() => void previewLaunch()} className="w-full rounded-xl border border-cyan-500/50 px-4 py-3 text-sm font-bold text-cyan-200 disabled:cursor-not-allowed disabled:border-slate-700 disabled:text-slate-500">{previewRequestIsCurrent ? 'Compiling preview…' : 'Preview'}</button><button type="button" disabled={!previewIsCurrent || (preview?.blockers.length ?? 0) > 0 || isSubmitting} onClick={() => void launchTyped()} className="w-full rounded-xl bg-cyan-500 px-4 py-3 text-sm font-bold text-slate-950 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-500">{isSubmitting ? 'Materializing MD job…' : 'Launch'}</button></>}
                     <p className="text-center text-[11px] text-slate-600">Launch creates one scheduler-visible Job. Managed input references are resolved by the server; GPU placement and materialization remain server-owned.</p>
                 </aside>

@@ -10,8 +10,10 @@ import {
     uploadFile,
 } from '../lib/api';
 import type { ExternalImportPreview, Job } from '../lib/api';
-import FrustraMpnnUploadAnalysisPanel from './FrustraMpnnUploadAnalysisPanel';
+import { batchPullJobResults, resolveJobChainLabels } from '../lib/api/proteinChainLabels';
+import FrustratometerUploadPanel from './frustratometer/FrustratometerUploadPanel';
 import { isNativeBinderGeneration } from '../lib/nativeBinderResults';
+import { remoteResultsState } from './remoteResultsState';
 
 type RequestedFormat = 'auto' | 'proteinbase_bundle' | 'tabular_csv' | 'jsonl_records' | 'boltz_api_run';
 type ResolvedFormat = 'proteinbase_csv' | 'proteinbase_jsonl' | 'tabular_csv' | 'jsonl_records' | 'unknown';
@@ -431,10 +433,40 @@ function formatRelativeTime(timestamp: string): string {
 
 function formatJobSubtitle(job: Job): string {
     const source = job.selection_dataset_name || job.stage_mode || job.model_id || job.mode;
-    // A registered native generation publishes records, not Design rows.
-    const count = !job.design_count && isNativeBinderGeneration(job) ? 'native results' : `${job.design_count.toLocaleString()} designs`;
-    return `${source} • ${count} • ${formatRelativeTime(job.created_at)}`;
+    // Registered native generations and standalone PyTorch Frustratometer jobs publish native results, not Design rows.
+    const isNativeResultJob = isNativeBinderGeneration(job) || job.model_id === 'pytorch_frustratometer';
+    const count = !job.design_count && isNativeResultJob ? 'native results' : `${(job.design_count ?? 0).toLocaleString()} designs`;
+    const chainEntries = Object.entries(resolveJobChainLabels(job));
+    const chainSummary = chainEntries.length > 0
+        ? ` • ${chainEntries.slice(0, 3).map(([id, name]) => `${id}: ${name}`).join(', ')}`
+        : '';
+    return `${source} • ${count}${chainSummary} • ${formatRelativeTime(job.created_at)}`;
 }
+
+function isPullReadyJob(job: Job): boolean {
+    const remote = remoteResultsState(job);
+    if (remote) return !remote.busy;
+    return (job.remote_state === 'results_available' || job.remote_state === 'result_pull_failed')
+        && !['completed', 'running', 'cancelled'].includes(job.status);
+}
+
+function getJobBatchId(job: Job): string | null {
+    const fromField = typeof job.batch_id === 'string' ? job.batch_id.trim() : '';
+    if (fromField) return fromField;
+    const fromParams = typeof job.params?.batch_id === 'string' ? job.params.batch_id.trim() : '';
+    return fromParams || null;
+}
+
+function getJobBatchName(job: Job, batchId: string): string {
+    const fromField = typeof job.batch_name === 'string' ? job.batch_name.trim() : '';
+    if (fromField) return fromField;
+    const fromParams = typeof job.params?.batch_name === 'string' ? job.params.batch_name.trim() : '';
+    return fromParams || batchId;
+}
+
+type JobListEntry =
+    | { kind: 'batch'; batchId: string; batchName: string; jobs: Job[]; readyIds: string[]; latestAt: number }
+    | { kind: 'single'; job: Job; latestAt: number };
 
 export function DataViewerLanding({
     jobs,
@@ -455,13 +487,77 @@ export function DataViewerLanding({
     const [preview, setPreview] = useState<ImportPreview | null>(null);
     const [previewBusy, setPreviewBusy] = useState(false);
     const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
+    const [listMode, setListMode] = useState<'grouped' | 'flat'>('grouped');
+    const [collapsedBatches, setCollapsedBatches] = useState<Record<string, boolean>>({});
+    const [pullFeedback, setPullFeedback] = useState<FeedbackMessage | null>(null);
 
-    const recentJobs = useMemo(
-        () => [...jobs]
-            .sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at))
-            .slice(0, 6),
+    // Show every available job chronologically — never cap at 6 or hide non-_msa batch runs.
+    const allJobs = useMemo(
+        () => [...jobs].sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at)),
         [jobs],
     );
+
+    const pullReadyJobs = useMemo(() => allJobs.filter(isPullReadyJob), [allJobs]);
+
+    const groupedEntries = useMemo<JobListEntry[]>(() => {
+        const batches = new Map<string, { batchId: string; batchName: string; jobs: Job[]; readyIds: string[]; latestAt: number }>();
+        const singles: Array<{ kind: 'single'; job: Job; latestAt: number }> = [];
+        for (const job of allJobs) {
+            const timestamp = Date.parse(job.created_at) || 0;
+            const batchId = getJobBatchId(job);
+            if (!batchId) {
+                singles.push({ kind: 'single', job, latestAt: timestamp });
+                continue;
+            }
+            let group = batches.get(batchId);
+            if (!group) {
+                group = {
+                    batchId,
+                    batchName: getJobBatchName(job, batchId),
+                    jobs: [],
+                    readyIds: [],
+                    latestAt: timestamp,
+                };
+                batches.set(batchId, group);
+            }
+            group.jobs.push(job);
+            if (isPullReadyJob(job)) group.readyIds.push(job.id);
+            if (timestamp > group.latestAt) group.latestAt = timestamp;
+        }
+        const entries: JobListEntry[] = [
+            ...Array.from(batches.values(), (group) => ({ kind: 'batch' as const, ...group })),
+            ...singles,
+        ];
+        entries.sort((left, right) => right.latestAt - left.latestAt);
+        return entries;
+    }, [allJobs]);
+
+    const batchPullMutation = useMutation({
+        mutationFn: async (jobIds: string[]) => (await batchPullJobResults(jobIds, 3)).data,
+        onMutate: () => {
+            setPullFeedback(null);
+        },
+        onSuccess: async (result) => {
+            const parts: string[] = [];
+            if (result.accepted.length > 0) parts.push(`Queued pull for ${result.accepted.length} job${result.accepted.length === 1 ? '' : 's'}`);
+            if (result.skipped.length > 0) parts.push(`${result.skipped.length} skipped`);
+            if (result.errors.length > 0) parts.push(`${result.errors.length} failed`);
+            setPullFeedback({
+                kind: result.errors.length > 0 && result.accepted.length === 0 ? 'error' : 'success',
+                text: parts.join(' · ') || 'Batch pull request accepted.',
+            });
+            await Promise.all([
+                queryClient.invalidateQueries({ queryKey: ['jobs'] }),
+                queryClient.invalidateQueries({ queryKey: ['queue'] }),
+            ]);
+        },
+        onError: (error) => {
+            setPullFeedback({
+                kind: 'error',
+                text: error instanceof Error ? error.message : 'Batch pull failed.',
+            });
+        },
+    });
 
     useEffect(() => {
         let cancelled = false;
@@ -955,57 +1051,246 @@ export function DataViewerLanding({
                         </div>
                     </div>
 
-                    <div className="space-y-4 rounded-2xl border border-slate-800 bg-slate-950/65 p-4 sm:p-5">
-                        <div>
-                            <div className="text-xs font-semibold uppercase tracking-[0.24em] text-slate-500">Existing data</div>
-                            <h3 className="mt-2 text-lg font-semibold text-white">Open a recent workflow or imported dataset</h3>
-                            <p className="mt-2 text-sm text-slate-400">
-                                Recent jobs and imported datasets appear here.
-                            </p>
+                    <div className="space-y-3 rounded-2xl border border-slate-800 bg-slate-950/65 p-4 sm:p-5">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div>
+                                <div className="text-xs font-semibold uppercase tracking-[0.24em] text-slate-500">Existing data</div>
+                                <h3 className="mt-1.5 text-lg font-semibold text-white">Workflows &amp; imported datasets</h3>
+                                <p className="mt-1 text-xs text-slate-400">
+                                    {allJobs.length.toLocaleString()} {allJobs.length === 1 ? 'job' : 'jobs'} available
+                                </p>
+                            </div>
+                            <div role="group" aria-label="Job list grouping" className="inline-flex rounded-xl border border-slate-800 bg-slate-900/90 p-0.5 text-xs">
+                                <button
+                                    type="button"
+                                    aria-pressed={listMode === 'grouped'}
+                                    onClick={() => setListMode('grouped')}
+                                    className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${listMode === 'grouped'
+                                        ? 'bg-cyan-500/20 text-cyan-200'
+                                        : 'text-slate-400 hover:text-slate-200'
+                                        }`}
+                                >
+                                    Grouped by batch
+                                </button>
+                                <button
+                                    type="button"
+                                    aria-pressed={listMode === 'flat'}
+                                    onClick={() => setListMode('flat')}
+                                    className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${listMode === 'flat'
+                                        ? 'bg-cyan-500/20 text-cyan-200'
+                                        : 'text-slate-400 hover:text-slate-200'
+                                        }`}
+                                >
+                                    Flat list
+                                </button>
+                            </div>
                         </div>
 
-                        {jobsLoading && recentJobs.length === 0 ? (
+                        {pullReadyJobs.length > 0 && (
+                            <div
+                                data-testid="batch-pull-banner"
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-100"
+                            >
+                                <span className="font-medium">
+                                    {pullReadyJobs.length} remote {pullReadyJobs.length === 1 ? 'job' : 'jobs'} ready to pull
+                                </span>
+                                <button
+                                    type="button"
+                                    disabled={batchPullMutation.isPending}
+                                    onClick={() => batchPullMutation.mutate(pullReadyJobs.map((job) => job.id))}
+                                    className="rounded-lg bg-emerald-500 px-3 py-1 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60"
+                                >
+                                    {batchPullMutation.isPending
+                                        ? `Pulling ${pullReadyJobs.length}...`
+                                        : `Pull all ${pullReadyJobs.length} ready`}
+                                </button>
+                            </div>
+                        )}
+
+                        {pullFeedback && (
+                            <div
+                                role="status"
+                                className={`rounded-xl border px-3 py-2 text-xs ${pullFeedback.kind === 'error'
+                                    ? 'border-rose-500/30 bg-rose-500/10 text-rose-100'
+                                    : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-100'
+                                    }`}
+                            >
+                                {pullFeedback.text}
+                            </div>
+                        )}
+
+                        {jobsLoading && allJobs.length === 0 ? (
                             <div className="rounded-2xl border border-slate-800 bg-slate-900/70 px-4 py-6 text-sm text-slate-400">
                                 Loading jobs...
                             </div>
-                        ) : recentJobs.length === 0 ? (
+                        ) : allJobs.length === 0 ? (
                             <div className="rounded-2xl border border-dashed border-slate-700 bg-slate-900/70 px-4 py-6 text-sm text-slate-400">
                                 No existing protein-design jobs yet. Import a ProteinBase bundle to seed the viewer.
                             </div>
                         ) : (
-                            <div className="max-h-[430px] space-y-2.5 overflow-y-auto pr-1">
-                                {recentJobs.map((job) => (
-                                    <button
-                                        key={job.id}
-                                        type="button"
-                                        onClick={() => onSelectJob(job.id)}
-                                        className="w-full rounded-2xl border border-slate-800 bg-slate-900/80 px-4 py-3 text-left transition-colors hover:border-cyan-500/40 hover:bg-slate-900"
-                                    >
-                                        <div className="flex items-start justify-between gap-3">
-                                            <div className="min-w-0">
-                                                <div className="truncate text-sm font-semibold text-white">{job.name}</div>
-                                                <div className="mt-1 truncate text-xs text-slate-400">{formatJobSubtitle(job)}</div>
+                            <div className="max-h-[560px] space-y-2.5 overflow-y-auto pr-1">
+                                {listMode === 'flat'
+                                    ? allJobs.map((job) => {
+                                        const ready = isPullReadyJob(job);
+                                        const batchId = getJobBatchId(job);
+                                        return (
+                                            <button
+                                                key={job.id}
+                                                type="button"
+                                                onClick={() => onSelectJob(job.id)}
+                                                className="w-full rounded-2xl border border-slate-800 bg-slate-900/80 px-4 py-3 text-left transition-colors hover:border-cyan-500/40 hover:bg-slate-900"
+                                            >
+                                                <div className="flex items-start justify-between gap-3">
+                                                    <div className="min-w-0">
+                                                        <div className="flex items-center gap-2">
+                                                            <span className="truncate text-sm font-semibold text-white">{job.name}</span>
+                                                            {batchId && (
+                                                                <span className="shrink-0 rounded-md border border-slate-700 bg-slate-950/80 px-1.5 py-0.5 text-[10px] text-slate-300">
+                                                                    {getJobBatchName(job, batchId)}
+                                                                </span>
+                                                            )}
+                                                        </div>
+                                                        <div className="mt-1 truncate text-xs text-slate-400">{formatJobSubtitle(job)}</div>
+                                                    </div>
+                                                    <div className="flex shrink-0 items-center gap-1.5">
+                                                        {ready && (
+                                                            <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                                                                {job.remote_state === 'result_pull_failed' ? 'Retry pull' : 'Pull ready'}
+                                                            </span>
+                                                        )}
+                                                        <span className={`rounded-full px-2 py-0.5 text-[11px] ${job.status === 'completed'
+                                                            ? 'bg-emerald-500/15 text-emerald-200'
+                                                            : job.status === 'running'
+                                                                ? 'bg-cyan-500/15 text-cyan-200'
+                                                                : job.status === 'failed'
+                                                                    ? 'bg-rose-500/15 text-rose-200'
+                                                                    : 'bg-slate-700 text-slate-300'
+                                                            }`}>
+                                                            {job.status}
+                                                        </span>
+                                                    </div>
+                                                </div>
+                                            </button>
+                                        );
+                                    })
+                                    : groupedEntries.map((entry) => {
+                                        if (entry.kind === 'single') {
+                                            const { job } = entry;
+                                            const ready = isPullReadyJob(job);
+                                            return (
+                                                <button
+                                                    key={job.id}
+                                                    type="button"
+                                                    onClick={() => onSelectJob(job.id)}
+                                                    className="w-full rounded-2xl border border-slate-800 bg-slate-900/80 px-4 py-3 text-left transition-colors hover:border-cyan-500/40 hover:bg-slate-900"
+                                                >
+                                                    <div className="flex items-start justify-between gap-3">
+                                                        <div className="min-w-0">
+                                                            <div className="truncate text-sm font-semibold text-white">{job.name}</div>
+                                                            <div className="mt-1 truncate text-xs text-slate-400">{formatJobSubtitle(job)}</div>
+                                                        </div>
+                                                        <div className="flex shrink-0 items-center gap-1.5">
+                                                            {ready && (
+                                                                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                                                                    {job.remote_state === 'result_pull_failed' ? 'Retry pull' : 'Pull ready'}
+                                                                </span>
+                                                            )}
+                                                            <span className={`rounded-full px-2 py-0.5 text-[11px] ${job.status === 'completed'
+                                                                ? 'bg-emerald-500/15 text-emerald-200'
+                                                                : job.status === 'running'
+                                                                    ? 'bg-cyan-500/15 text-cyan-200'
+                                                                    : job.status === 'failed'
+                                                                        ? 'bg-rose-500/15 text-rose-200'
+                                                                        : 'bg-slate-700 text-slate-300'
+                                                                }`}>
+                                                                {job.status}
+                                                            </span>
+                                                        </div>
+                                                    </div>
+                                                </button>
+                                            );
+                                        }
+
+                                        const isCollapsed = Boolean(collapsedBatches[entry.batchId]);
+                                        return (
+                                            <div
+                                                key={`batch:${entry.batchId}`}
+                                                data-batch-group={entry.batchId}
+                                                className="rounded-2xl border border-slate-800 bg-slate-900/60 p-2.5"
+                                            >
+                                                <div className="flex flex-wrap items-center justify-between gap-2 px-1.5 py-1">
+                                                    <button
+                                                        type="button"
+                                                        aria-expanded={!isCollapsed}
+                                                        onClick={() => setCollapsedBatches((prev) => ({ ...prev, [entry.batchId]: !prev[entry.batchId] }))}
+                                                        className="flex min-w-0 items-center gap-2 text-left text-xs font-semibold text-cyan-200 hover:text-white"
+                                                    >
+                                                        <span>{isCollapsed ? '▸' : '▾'}</span>
+                                                        <span className="truncate">{entry.batchName}</span>
+                                                        <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                                                            {entry.jobs.length} {entry.jobs.length === 1 ? 'run' : 'runs'}
+                                                        </span>
+                                                    </button>
+                                                    {entry.readyIds.length > 0 && (
+                                                        <button
+                                                            type="button"
+                                                            disabled={batchPullMutation.isPending}
+                                                            onClick={() => batchPullMutation.mutate(entry.readyIds)}
+                                                            className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                                                        >
+                                                            Pull {entry.readyIds.length} ready
+                                                        </button>
+                                                    )}
+                                                </div>
+                                                {!isCollapsed && (
+                                                    <div className="mt-2 space-y-1.5">
+                                                        {entry.jobs.map((job) => {
+                                                            const ready = isPullReadyJob(job);
+                                                            return (
+                                                                <button
+                                                                    key={job.id}
+                                                                    type="button"
+                                                                    onClick={() => onSelectJob(job.id)}
+                                                                    className="w-full rounded-xl border border-slate-800/80 bg-slate-950/70 px-3 py-2.5 text-left transition-colors hover:border-cyan-500/40 hover:bg-slate-900"
+                                                                >
+                                                                    <div className="flex items-start justify-between gap-3">
+                                                                        <div className="min-w-0">
+                                                                            <div className="truncate text-sm font-medium text-white">{job.name}</div>
+                                                                            <div className="mt-0.5 truncate text-xs text-slate-400">{formatJobSubtitle(job)}</div>
+                                                                        </div>
+                                                                        <div className="flex shrink-0 items-center gap-1.5">
+                                                                            {ready && (
+                                                                                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                                                                                    {job.remote_state === 'result_pull_failed' ? 'Retry pull' : 'Pull ready'}
+                                                                                </span>
+                                                                            )}
+                                                                            <span className={`rounded-full px-2 py-0.5 text-[11px] ${job.status === 'completed'
+                                                                                ? 'bg-emerald-500/15 text-emerald-200'
+                                                                                : job.status === 'running'
+                                                                                    ? 'bg-cyan-500/15 text-cyan-200'
+                                                                                    : job.status === 'failed'
+                                                                                        ? 'bg-rose-500/15 text-rose-200'
+                                                                                        : 'bg-slate-700 text-slate-300'
+                                                                                }`}>
+                                                                                {job.status}
+                                                                            </span>
+                                                                        </div>
+                                                                    </div>
+                                                                </button>
+                                                            );
+                                                        })}
+                                                    </div>
+                                                )}
                                             </div>
-                                            <span className={`rounded-full px-2 py-0.5 text-[11px] ${job.status === 'completed'
-                                                ? 'bg-emerald-500/15 text-emerald-200'
-                                                : job.status === 'running'
-                                                    ? 'bg-cyan-500/15 text-cyan-200'
-                                                    : job.status === 'failed'
-                                                        ? 'bg-rose-500/15 text-rose-200'
-                                                        : 'bg-slate-700 text-slate-300'
-                                                }`}>
-                                                {job.status}
-                                            </span>
-                                        </div>
-                                    </button>
-                                ))}
+                                        );
+                                    })}
                             </div>
                         )}
                     </div>
                 </div>
             </section>
             <div className="mt-6">
-                <FrustraMpnnUploadAnalysisPanel onOpenJob={onSelectJob} />
+                <FrustratometerUploadPanel onOpenJob={onSelectJob} />
             </div>
         </div>
     );

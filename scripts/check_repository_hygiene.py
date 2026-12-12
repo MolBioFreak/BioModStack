@@ -8,6 +8,7 @@ credential/history scanner. Approved package/fixture exceptions are hash-bound.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -36,6 +37,7 @@ OUTPUT_SUFFIXES = (
     ".zip", ".tar", ".tar.gz", ".tgz", ".deb", ".rpm", ".msi",
     ".exe", ".dmg", ".jks", ".keystore", ".p12", ".pfx",
     ".pt", ".pth", ".ckpt", ".safetensors",
+    ".duckdb", ".duckdb.wal", ".pod5", ".blow5",
 )
 SECRET_PATTERNS = {
     "private-key block": re.compile(
@@ -195,9 +197,17 @@ def audit(root: Path) -> tuple[list[str], int, int]:
         reason = violation(path, len(data))
         if reason and path not in exceptions:
             errors.append(f"{path}: {reason}")
-        # Byte patterns avoid disclosing values. Binary artifacts are NOT unpacked.
+        # Byte patterns avoid disclosing values. Also scan bounded gzip text fixtures.
+        payloads = [data]
+        if path.lower().endswith(".gz") and not path.lower().endswith((".tar.gz", ".tgz")):
+            try:
+                decompressed = gzip.decompress(data)
+                if len(decompressed) <= MAX_SCANNABLE_BLOB_BYTES:
+                    payloads.append(decompressed)
+            except (OSError, EOFError):
+                pass
         for name, pattern in SECRET_PATTERNS.items():
-            if pattern.search(data):
+            if any(pattern.search(blob) for blob in payloads):
                 errors.append(f"{path}: possible {name}; value suppressed")
     for path in ignored_index_paths(root, indexed):
         errors.append(f"{path}: tracked file is masked by a staged ignore rule")

@@ -120,6 +120,73 @@ def _round(value: Any, digits: int = 6) -> float | None:
     return round(numeric, digits)
 
 
+_DIST_PAIR_CHUNK_SIZE = 500_000
+
+
+@dataclass(frozen=True)
+class _PreparedIpsaeContext:
+    residues: list[ResidueRecord]
+    strict_identity: bool
+    pae_matrix: np.ndarray
+    coords: np.ndarray
+    residue_numbers: np.ndarray
+    chain_indices: dict[str, np.ndarray]
+    chain_slices: dict[str, slice | None]
+    chain_types: dict[str, str]
+    unique_chains: list[str]
+
+
+def _prepare_ipsae_context(artifact: AlignedErrorArtifact) -> _PreparedIpsaeContext:
+    residues = artifact.residues
+    strict_identity = artifact.contract_revision == 1
+    if strict_identity:
+        validate_numeric_chain_projection(residues)
+    pae_matrix = np.asarray(artifact.matrix, dtype=float)
+    if artifact.row_positions is not None and artifact.column_positions is not None:
+        row_pos = np.asarray(artifact.row_positions, dtype=np.intp)
+        col_pos = np.asarray(artifact.column_positions, dtype=np.intp)
+        expected_order = np.arange(pae_matrix.shape[0], dtype=np.intp)
+        if not (np.array_equal(row_pos, expected_order) and np.array_equal(col_pos, expected_order)):
+            # Compute in structure order without modifying the native provider matrix.
+            pae_matrix = pae_matrix[np.ix_(np.argsort(row_pos), np.argsort(col_pos))]
+
+    coords = np.asarray([residue.cb_coord for residue in residues], dtype=float)
+    residue_numbers = np.asarray([residue.residue_number for residue in residues], dtype=np.int64)
+    chain_buckets: dict[str, list[int]] = {}
+    chain_types: dict[str, str] = {}
+    for idx, residue in enumerate(residues):
+        chain_id = residue.chain_id
+        bucket = chain_buckets.get(chain_id)
+        if bucket is None:
+            chain_buckets[chain_id] = [idx]
+        else:
+            bucket.append(idx)
+        chain_types[chain_id] = residue.chain_type
+
+    unique_chains = list(chain_buckets.keys())
+    chain_indices: dict[str, np.ndarray] = {}
+    chain_slices: dict[str, slice | None] = {}
+    for chain_id, bucket in chain_buckets.items():
+        idx_arr = np.asarray(bucket, dtype=np.intp)
+        chain_indices[chain_id] = idx_arr
+        if idx_arr.size and int(idx_arr[-1] - idx_arr[0] + 1) == idx_arr.size:
+            chain_slices[chain_id] = slice(int(idx_arr[0]), int(idx_arr[-1]) + 1)
+        else:
+            chain_slices[chain_id] = None
+
+    return _PreparedIpsaeContext(
+        residues=residues,
+        strict_identity=strict_identity,
+        pae_matrix=pae_matrix,
+        coords=coords,
+        residue_numbers=residue_numbers,
+        chain_indices=chain_indices,
+        chain_slices=chain_slices,
+        chain_types=chain_types,
+        unique_chains=unique_chains,
+    )
+
+
 def _directed_pair_summary(
     artifact: AlignedErrorArtifact,
     *,
@@ -127,112 +194,167 @@ def _directed_pair_summary(
     chain_2: str,
     pae_cutoff: float,
     dist_cutoff: float,
+    _context: _PreparedIpsaeContext | None = None,
 ) -> DirectedPairSummary:
-    residues = artifact.residues
-    strict_identity = artifact.contract_revision == 1
-    if strict_identity:
-        validate_numeric_chain_projection(residues)
-    pae_matrix = artifact.matrix
-    if artifact.row_positions is not None and artifact.column_positions is not None:
-        # Compute in structure order without modifying the native provider matrix.
-        pae_matrix = pae_matrix[np.ix_(np.argsort(artifact.row_positions), np.argsort(artifact.column_positions))]
-    chains = np.asarray([residue.chain_id for residue in residues], dtype=object)
-    coords = np.asarray([residue.cb_coord for residue in residues], dtype=float)
-    distances = np.sqrt(((coords[:, np.newaxis, :] - coords[np.newaxis, :, :]) ** 2).sum(axis=2))
+    ctx = _context if _context is not None else _prepare_ipsae_context(artifact)
+    residues = ctx.residues
+    strict_identity = ctx.strict_identity
 
-    chain_1_mask = chains == chain_1
-    chain_2_mask = chains == chain_2
-    residue_chain_types = {residue.chain_id: residue.chain_type for residue in residues}
+    c1_idx = ctx.chain_indices.get(chain_1)
+    if c1_idx is None or not c1_idx.size:
+        raise ValueError(f"No residues found for chain {chain_1}")
+    c2_idx = ctx.chain_indices.get(chain_2)
+    if c2_idx is None:
+        c2_idx = np.empty(0, dtype=np.intp)
+
+    n1 = int(c1_idx.size)
+    n2 = int(c2_idx.size)
     pair_type = (
         "nucleic_acid"
-        if residue_chain_types.get(chain_1) == "nucleic_acid" or residue_chain_types.get(chain_2) == "nucleic_acid"
+        if ctx.chain_types.get(chain_1) == "nucleic_acid" or ctx.chain_types.get(chain_2) == "nucleic_acid"
         else "protein"
     )
 
-    n0chn = int(np.sum(chain_1_mask) + np.sum(chain_2_mask))
+    n0chn = n1 + n2
     d0chn = calc_d0(n0chn, pair_type)
-    ptm_matrix_d0chn = _ptm_func(pae_matrix, d0chn)
-    valid_pairs_matrix = np.outer(chain_1_mask, chain_2_mask) & (pae_matrix < pae_cutoff)
 
-    size = len(residues)
-    iptm_d0chn_byres = np.zeros(size, dtype=float)
-    ipsae_d0chn_byres = np.zeros(size, dtype=float)
-    ipsae_d0dom_byres = np.zeros(size, dtype=float)
-    ipsae_d0res_byres = np.zeros(size, dtype=float)
+    c1_slice = ctx.chain_slices.get(chain_1)
+    c2_slice = ctx.chain_slices.get(chain_2)
+    if n2 == 0:
+        sub_pae = np.empty((n1, 0), dtype=float)
+    elif c1_slice is not None and c2_slice is not None:
+        sub_pae = ctx.pae_matrix[c1_slice, c2_slice]
+    else:
+        sub_pae = ctx.pae_matrix[np.ix_(c1_idx, c2_idx)]
 
-    valid_pair_count = 0
-    dist_valid_pair_count = 0
-    unique_residues_chain_1: set[int] = set()
-    unique_residues_chain_2: set[int] = set()
-    dist_unique_residues_chain_1: set[int] = set()
-    dist_unique_residues_chain_2: set[int] = set()
+    sub_valid = sub_pae < pae_cutoff
+    n0res_byres = sub_valid.sum(axis=1)
+    valid_pair_count = int(n0res_byres.sum())
 
-    for idx, residue in enumerate(residues):
-        if residue.chain_id != chain_1:
-            continue
+    if n2 > 0:
+        sub_ptm_d0chn = _ptm_func(sub_pae, d0chn)
+        iptm_d0chn_byres = sub_ptm_d0chn.mean(axis=1)
+    else:
+        sub_ptm_d0chn = None
+        iptm_d0chn_byres = np.zeros(n1, dtype=float)
 
-        valid_pairs_ipsae = valid_pairs_matrix[idx]
-        iptm_d0chn_byres[idx] = float(ptm_matrix_d0chn[idx, chain_2_mask].mean()) if np.any(chain_2_mask) else 0.0
-        ipsae_d0chn_byres[idx] = float(ptm_matrix_d0chn[idx, valid_pairs_ipsae].mean()) if np.any(valid_pairs_ipsae) else 0.0
+    ipsae_d0chn_byres = np.zeros(n1, dtype=float)
+    ipsae_d0dom_byres = np.zeros(n1, dtype=float)
+    ipsae_d0res_byres = np.zeros(n1, dtype=float)
 
-        valid_pair_count += int(np.sum(valid_pairs_ipsae))
-        if np.any(valid_pairs_ipsae):
-            unique_residues_chain_1.add(idx if strict_identity else residue.residue_number)
-            for match_idx in np.where(valid_pairs_ipsae)[0]:
-                unique_residues_chain_2.add(int(match_idx) if strict_identity else residues[int(match_idx)].residue_number)
-
-        valid_pairs_dist = chain_2_mask & (pae_matrix[idx] < pae_cutoff) & (distances[idx] < dist_cutoff)
-        dist_valid_pair_count += int(np.sum(valid_pairs_dist))
-        if np.any(valid_pairs_dist):
-            dist_unique_residues_chain_1.add(idx if strict_identity else residue.residue_number)
-            for match_idx in np.where(valid_pairs_dist)[0]:
-                dist_unique_residues_chain_2.add(int(match_idx) if strict_identity else residues[int(match_idx)].residue_number)
-
-    n0dom = len(unique_residues_chain_1) + len(unique_residues_chain_2)
-    d0dom = calc_d0(n0dom, pair_type)
-    ptm_matrix_d0dom = _ptm_func(pae_matrix, d0dom)
-    n0res_byres = valid_pairs_matrix.sum(axis=1)
     d0res_byres = calc_d0_array(n0res_byres, pair_type)
 
-    chain_1_indices = np.where(chain_1_mask)[0]
-    for idx in chain_1_indices:
-        valid_pairs = valid_pairs_matrix[idx]
-        ipsae_d0dom_byres[idx] = float(ptm_matrix_d0dom[idx, valid_pairs].mean()) if np.any(valid_pairs) else 0.0
-        ptm_row_d0res = _ptm_func(pae_matrix[idx], float(d0res_byres[idx]))
-        ipsae_d0res_byres[idx] = float(ptm_row_d0res[valid_pairs].mean()) if np.any(valid_pairs) else 0.0
+    if valid_pair_count > 0:
+        has_valid_1 = n0res_byres > 0
+        has_valid_2 = sub_valid.any(axis=0)
+        active_counts = n0res_byres[has_valid_1]
+        active_valid = sub_valid[has_valid_1]
+        ipsae_d0chn_byres[has_valid_1] = (
+            np.where(active_valid, sub_ptm_d0chn[has_valid_1], 0.0).sum(axis=1) / active_counts
+        )
 
-    if not chain_1_indices.size:
-        raise ValueError(f"No residues found for chain {chain_1}")
+        if strict_identity:
+            interface_residue_count_chain_1 = int(has_valid_1.sum())
+            interface_residue_count_chain_2 = int(has_valid_2.sum())
+        else:
+            c1_resnums = ctx.residue_numbers[c1_idx]
+            c2_resnums = ctx.residue_numbers[c2_idx]
+            interface_residue_count_chain_1 = int(np.unique(c1_resnums[has_valid_1]).size)
+            interface_residue_count_chain_2 = int(np.unique(c2_resnums[has_valid_2]).size)
 
-    best_iptm_idx = int(chain_1_indices[np.argmax(iptm_d0chn_byres[chain_1_indices])])
-    best_d0chn_idx = int(chain_1_indices[np.argmax(ipsae_d0chn_byres[chain_1_indices])])
-    best_d0dom_idx = int(chain_1_indices[np.argmax(ipsae_d0dom_byres[chain_1_indices])])
-    best_d0res_idx = int(chain_1_indices[np.argmax(ipsae_d0res_byres[chain_1_indices])])
+        c1_coords = ctx.coords[c1_slice] if c1_slice is not None else ctx.coords[c1_idx]
+        c2_coords = ctx.coords[c2_slice] if c2_slice is not None else ctx.coords[c2_idx]
+        valid_rows, valid_cols = np.nonzero(sub_valid)
+        if valid_rows.size <= _DIST_PAIR_CHUNK_SIZE:
+            diff = c1_coords[valid_rows] - c2_coords[valid_cols]
+            dist_mask = np.sqrt(np.square(diff).sum(axis=1)) < dist_cutoff
+            dist_rows = valid_rows[dist_mask]
+            dist_cols = valid_cols[dist_mask]
+        else:
+            dist_row_chunks: list[np.ndarray] = []
+            dist_col_chunks: list[np.ndarray] = []
+            for start in range(0, valid_rows.size, _DIST_PAIR_CHUNK_SIZE):
+                stop = start + _DIST_PAIR_CHUNK_SIZE
+                r_chunk = valid_rows[start:stop]
+                c_chunk = valid_cols[start:stop]
+                diff = c1_coords[r_chunk] - c2_coords[c_chunk]
+                mask = np.sqrt(np.square(diff).sum(axis=1)) < dist_cutoff
+                if np.any(mask):
+                    dist_row_chunks.append(r_chunk[mask])
+                    dist_col_chunks.append(c_chunk[mask])
+            if dist_row_chunks:
+                dist_rows = np.concatenate(dist_row_chunks)
+                dist_cols = np.concatenate(dist_col_chunks)
+            else:
+                dist_rows = np.empty(0, dtype=np.intp)
+                dist_cols = np.empty(0, dtype=np.intp)
+
+        dist_valid_pair_count = int(dist_rows.size)
+        if dist_valid_pair_count > 0:
+            if strict_identity:
+                interface_dist_residue_count_chain_1 = int(np.unique(dist_rows).size)
+                interface_dist_residue_count_chain_2 = int(np.unique(dist_cols).size)
+            else:
+                interface_dist_residue_count_chain_1 = int(np.unique(c1_resnums[dist_rows]).size)
+                interface_dist_residue_count_chain_2 = int(np.unique(c2_resnums[dist_cols]).size)
+        else:
+            interface_dist_residue_count_chain_1 = 0
+            interface_dist_residue_count_chain_2 = 0
+
+        n0dom = interface_residue_count_chain_1 + interface_residue_count_chain_2
+        d0dom = calc_d0(n0dom, pair_type)
+        active_pae = sub_pae[has_valid_1]
+        active_ptm_d0dom = _ptm_func(active_pae, d0dom)
+        ipsae_d0dom_byres[has_valid_1] = (
+            np.where(active_valid, active_ptm_d0dom, 0.0).sum(axis=1) / active_counts
+        )
+        active_ptm_d0res = _ptm_func(active_pae, d0res_byres[has_valid_1, np.newaxis])
+        ipsae_d0res_byres[has_valid_1] = (
+            np.where(active_valid, active_ptm_d0res, 0.0).sum(axis=1) / active_counts
+        )
+    else:
+        interface_residue_count_chain_1 = 0
+        interface_residue_count_chain_2 = 0
+        interface_dist_residue_count_chain_1 = 0
+        interface_dist_residue_count_chain_2 = 0
+        dist_valid_pair_count = 0
+        n0dom = 0
+        d0dom = calc_d0(0, pair_type)
+
+    best_iptm_local = int(np.argmax(iptm_d0chn_byres))
+    best_d0chn_local = int(np.argmax(ipsae_d0chn_byres))
+    best_d0dom_local = int(np.argmax(ipsae_d0dom_byres))
+    best_d0res_local = int(np.argmax(ipsae_d0res_byres))
+
+    best_iptm_idx = int(c1_idx[best_iptm_local])
+    best_d0chn_idx = int(c1_idx[best_d0chn_local])
+    best_d0dom_idx = int(c1_idx[best_d0dom_local])
+    best_d0res_idx = int(c1_idx[best_d0res_local])
 
     return DirectedPairSummary(
         chain_1=chain_1,
         chain_2=chain_2,
         pair_type=pair_type,
-        iptm_d0chn_asym=float(iptm_d0chn_byres[best_iptm_idx]),
-        ipsae_d0chn_asym=float(ipsae_d0chn_byres[best_d0chn_idx]),
-        ipsae_d0dom_asym=float(ipsae_d0dom_byres[best_d0dom_idx]),
-        ipsae_d0res_asym=float(ipsae_d0res_byres[best_d0res_idx]),
+        iptm_d0chn_asym=float(iptm_d0chn_byres[best_iptm_local]),
+        ipsae_d0chn_asym=float(ipsae_d0chn_byres[best_d0chn_local]),
+        ipsae_d0dom_asym=float(ipsae_d0dom_byres[best_d0dom_local]),
+        ipsae_d0res_asym=float(ipsae_d0res_byres[best_d0res_local]),
         n0chn=int(n0chn),
         n0dom=int(n0dom),
-        n0res=int(n0res_byres[best_d0res_idx]),
+        n0res=int(n0res_byres[best_d0res_local]),
         d0chn=float(d0chn),
         d0dom=float(d0dom),
-        d0res=float(d0res_byres[best_d0res_idx]),
+        d0res=float(d0res_byres[best_d0res_local]),
         best_iptm_residue=residues[best_iptm_idx],
         best_ipsae_d0chn_residue=residues[best_d0chn_idx],
         best_ipsae_d0dom_residue=residues[best_d0dom_idx],
         best_ipsae_d0res_residue=residues[best_d0res_idx],
-        interface_residue_count_chain_1=len(unique_residues_chain_1),
-        interface_residue_count_chain_2=len(unique_residues_chain_2),
-        interface_dist_residue_count_chain_1=len(dist_unique_residues_chain_1),
-        interface_dist_residue_count_chain_2=len(dist_unique_residues_chain_2),
-        valid_pair_count=int(valid_pair_count),
-        dist_valid_pair_count=int(dist_valid_pair_count),
+        interface_residue_count_chain_1=interface_residue_count_chain_1,
+        interface_residue_count_chain_2=interface_residue_count_chain_2,
+        interface_dist_residue_count_chain_1=interface_dist_residue_count_chain_1,
+        interface_dist_residue_count_chain_2=interface_dist_residue_count_chain_2,
+        valid_pair_count=valid_pair_count,
+        dist_valid_pair_count=dist_valid_pair_count,
     )
 
 
@@ -242,9 +364,8 @@ def _pair_summaries(
     pae_cutoff: float,
     dist_cutoff: float,
 ) -> list[IpsaePairSummary]:
-    if artifact.contract_revision == 1:
-        validate_numeric_chain_projection(artifact.residues)
-    unique_chains = _ordered_unique([residue.chain_id for residue in artifact.residues])
+    ctx = _prepare_ipsae_context(artifact)
+    unique_chains = ctx.unique_chains
     directed: dict[tuple[str, str], DirectedPairSummary] = {}
     for chain_1 in unique_chains:
         for chain_2 in unique_chains:
@@ -256,6 +377,7 @@ def _pair_summaries(
                 chain_2=chain_2,
                 pae_cutoff=pae_cutoff,
                 dist_cutoff=dist_cutoff,
+                _context=ctx,
             )
 
     pair_summaries: list[IpsaePairSummary] = []

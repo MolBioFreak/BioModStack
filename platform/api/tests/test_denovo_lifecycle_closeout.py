@@ -14,7 +14,7 @@ from services.gpu_orchestrator import GPUOrchestrator
 from services.remote_execution import executor, targets, telemetry
 from services.remote_execution.claims import outstanding_claim_clause, target_idle_clause
 from test_local_gate_review_rows import store, _job, _isolate
-from test_remote_gate_review_rows import _retrieved
+from _remote_fixtures import retrieved_review_root as _retrieved
 
 
 @pytest.mark.asyncio

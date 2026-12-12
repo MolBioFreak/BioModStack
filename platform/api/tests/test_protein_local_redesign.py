@@ -4,6 +4,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -426,18 +428,79 @@ def test_resolve_redesign_regions_accepts_plain_manual_ranges(tmp_path: Path) ->
 
 
 
-def test_plr_profile_does_not_override_scheduler_gpu_concurrency() -> None:
-    launcher = (["java", "-jar", os.environ["BMS_TEST_NEXTFLOW_JAR"]]
-                if os.environ.get("BMS_TEST_NEXTFLOW_JAR") else [resolve_nextflow_executable()])
+def _resolve_java_17_plus() -> Path | None:
+    candidates: list[Path] = []
+    for env_var in ("BMS_NEXTFLOW_JAVA_HOME", "JAVA_HOME"):
+        java_home = os.environ.get(env_var, "").strip()
+        if java_home:
+            candidates.append(Path(java_home).expanduser() / "bin" / "java")
+    candidates.append(Path.home() / ".local" / "jdks" / "temurin-17" / "bin" / "java")
+    which_java = shutil.which("java")
+    if which_java:
+        candidates.append(Path(which_java))
+    for jdk in (
+        "/usr/lib/jvm/java-17-openjdk",
+        "/usr/lib/jvm/java-17-openjdk-amd64",
+        "/usr/lib/jvm/java-21-openjdk",
+        "/usr/lib/jvm/java-21-openjdk-amd64",
+    ):
+        candidates.append(Path(jdk) / "bin" / "java")
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen or not (cand.is_file() and os.access(cand, os.X_OK)):
+            continue
+        seen.add(key)
+        probe = subprocess.run([str(cand), "-version"], capture_output=True, text=True, check=False)
+        out = (probe.stdout or "") + (probe.stderr or "")
+        match = re.search(r'version "(\d+)', out)
+        if match and int(match.group(1)) >= 17:
+            return cand
+    return None
+
+
+def _resolve_nextflow_launcher() -> tuple[list[str], dict[str, str]]:
+    java_bin = _resolve_java_17_plus()
+    if java_bin is None:
+        pytest.skip("Java 17+ runtime is unavailable for Nextflow execution")
+    java_home = str(java_bin.resolve().parent.parent)
+    java_env = {
+        "JAVA_HOME": java_home,
+        "JAVA_CMD": str(java_bin),
+        "PATH": f"{java_bin.parent}:{os.environ.get('PATH', '')}",
+    }
+    jar = os.environ.get("BMS_TEST_NEXTFLOW_JAR", "").strip()
+    if jar:
+        if not Path(jar).is_file():
+            pytest.skip(f"BMS_TEST_NEXTFLOW_JAR does not exist: {jar}")
+        return [str(java_bin), "-jar", jar], java_env
+    exe = resolve_nextflow_executable()
+    if not exe or (not Path(exe).is_file() and not shutil.which(exe)):
+        pytest.skip("nextflow executable is unavailable; set BMS_TEST_NEXTFLOW_JAR or install nextflow")
+    return [exe], java_env
+
+
+def test_plr_profile_does_not_override_scheduler_gpu_concurrency(tmp_path: Path) -> None:
+    launcher, java_env = _resolve_nextflow_launcher()
+    env = {
+        **os.environ,
+        **java_env,
+        "NXF_HOME": str(tmp_path / "nxf-home"),
+        "NXF_OFFLINE": "true",
+        "NXF_DISABLE_CHECK_LATEST": "true",
+    }
     rendered = subprocess.run(
         [
             *launcher,
+            "-log",
+            str(tmp_path / "nextflow.log"),
             "config",
             "-profile",
             "workstation_ryzen7960x",
             "-flat",
         ],
         cwd=REPO_ROOT,
+        env=env,
         check=True,
         capture_output=True,
         text=True,
@@ -498,13 +561,19 @@ def test_boltz_suite_counts_only_successful_exports(tmp_path, case, completed, o
     program += "workflow {\nRunBoltz(Channel.value(0))\nExportProteinLocalBoltzPredictions(RunBoltz.out.sample_artifacts)\ndef summary = " + summary
     program += "\nFinalizeProteinLocalValidatorSuite(Channel.value(" + repr(requested) + "), Channel.value(2), summary" + extra + ".collect())\nEnforceProteinLocalValidatorSuite(FinalizeProteinLocalValidatorSuite.out.receipt)\n}\n"
     (tmp_path / "main.nf").write_text(program)
-    launcher = (["java", "-jar", os.environ["BMS_TEST_NEXTFLOW_JAR"]]
-                if os.environ.get("BMS_TEST_NEXTFLOW_JAR") else [resolve_nextflow_executable()])
+    launcher, java_env = _resolve_nextflow_launcher()
+    env = {
+        **os.environ,
+        **java_env,
+        "NXF_HOME": str(tmp_path / "nxf-home"),
+        "NXF_OFFLINE": "true",
+        "NXF_DISABLE_CHECK_LATEST": "true",
+    }
     result = subprocess.run(
-        [*launcher, "run", "main.nf",
+        [*launcher, "-log", str(tmp_path / "nextflow.log"), "run", "main.nf",
          "-work-dir", str(tmp_path / "work"), "--fixture", str(tmp_path / "completion.json"),
          "--out_dir", str(tmp_path / "out")],
-        cwd=tmp_path, capture_output=True, text=True, timeout=90,
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=90,
     )
     receipt_path = tmp_path / "out/validation/validator_suite_receipt.json"
     assert receipt_path.exists(), result.stdout + result.stderr

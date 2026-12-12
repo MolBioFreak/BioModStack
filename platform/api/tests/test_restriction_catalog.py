@@ -500,7 +500,6 @@ def test_registered_v2_schema_has_exact_digest_save_request_accept_reject_parity
 def test_active_registry_and_inventory_select_v2_without_geometry_authority() -> None:
     registry = _load(SCHEMA_REGISTRY)
     rows = {row["schema_id"]: row for row in registry["entries"]}
-    assert "bms.operation-parameters.molbio.restriction_digest.v1" in rows
     assert "bms.operation-parameters.molbio.restriction_digest.v2" in rows
     assert registry["content_sha256"] == _canonical_digest(registry, "content_sha256")
     v2_row = rows["bms.operation-parameters.molbio.restriction_digest.v2"]

@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AxiosResponse } from 'axios';
 import type { RemoteGpuTelemetry as Telemetry, RemoteTelemetrySample } from '../lib/api';
 import { TimeSeriesPlot } from './telemetryMetricPlot';
-import { mergeRemoteTelemetry, remoteCadenceSeconds, remoteMetricSeries } from './remoteTelemetryHistory';
+import { mergeRemoteTelemetry, remoteCadenceSeconds, remoteMetricSeries, remoteTelemetryDomain } from './remoteTelemetryHistory';
 import { PanelFrame, PLOT_TICK, METRIC_COLORS, legendName, formatDuration } from './telemetryCards';
 import { loadPersistedTelemetryPreferences, TELEMETRY_PREFERENCES_EVENT } from './infraTelemetryHistory';
 
@@ -86,7 +86,27 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
             </div>
         );
     }
+    const targetProvider = inferExecutionTargetProvider(telemetry.target, telemetry.provider);
     const hourly = asNumber(telemetry.target.pricing.hourly_rate);
+    const gcpProvisioningModelLabel = (() => {
+        const raw = telemetry.target.capabilities?.provisioning_model;
+        if (raw === 'SPOT') return 'Spot';
+        if (raw === 'FLEX_START') return 'Flex-start';
+        if (raw === 'STANDARD') return 'Standard';
+        return null;
+    })();
+    const isGcpEstimate = targetProvider === 'gcp' && telemetry.target.capabilities?.rate_source === 'estimate';
+    const rateDisplay = (() => {
+        if (hourly != null) {
+            if (isGcpEstimate) {
+                return `est. $${hourly.toFixed(3)}/hr${gcpProvisioningModelLabel ? ` (${gcpProvisioningModelLabel})` : ''}`;
+            }
+            return `$${hourly.toFixed(3)}/hr`;
+        }
+        if (targetProvider === 'colab') return 'Billed in Colab CCU';
+        if (targetProvider === 'gcp') return 'Billed by GCP';
+        return 'Rate unavailable';
+    })();
     const startedAt = typeof telemetry.target.pricing.provider_started_at === 'string'
         ? Date.parse(telemetry.target.pricing.provider_started_at)
         : Number.NaN;
@@ -94,13 +114,11 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
     const estimatedCost = hourly != null && uptimeMs != null ? uptimeMs / 3_600_000 * hourly : null;
 
     const history = telemetry.history ?? [];
-    const now = Date.now();
-    const windowStart = now - windowMinutes * 60_000;
-    const firstSample = history.map(s => Date.parse(s.observed_at ?? '')).find(Number.isFinite);
-    // A young worker fills the chart with what it has instead of an empty hour.
-    const collecting = firstSample != null && firstSample > windowStart;
-    const sampleMs = (telemetry.sample_interval_seconds ?? REMOTE_SAMPLE_MS / 1000) * 1000;
-    const xDomain: [number, number] = [collecting ? Math.min(firstSample!, now - sampleMs) : windowStart, now];
+    const { xDomain, collecting, historySpanMs } = remoteTelemetryDomain(
+        history,
+        windowMinutes,
+        telemetry.sample_interval_seconds,
+    );
     const latest = history.at(-1);
 
     type Strip = { title: string; suffix: string; color: string; label: string; current: string; decimals?: number; value: (s: RemoteTelemetrySample) => number | null | undefined; range?: [number, number] };
@@ -130,14 +148,14 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
             {!telemetry.available && <div role="alert" className="text-sm text-amber-200">Remote telemetry unavailable. {telemetry.error}</div>}
             <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 rounded-2xl border border-[var(--border-primary)] bg-[var(--surface-card,var(--bg-secondary))] px-4 py-2 text-xs text-[var(--text-secondary)]">
                 <div>
-                    <span className="text-sm font-semibold text-[var(--text-primary)]">{formatProviderLabel(inferExecutionTargetProvider(telemetry.target, telemetry.provider))} instance {telemetry.target.provider_instance_id}</span>
+                    <span className="text-sm font-semibold text-[var(--text-primary)]">{formatProviderLabel(targetProvider)} instance {telemetry.target.provider_instance_id}</span>
                     <span className="ml-2" title={`Read-only. The worker reports every ${remoteCadenceSeconds(telemetry.sample_interval_seconds)} seconds and keeps one hour of history.`}>
                         {telemetry.observed_at ? `updated ${new Date(telemetry.observed_at).toLocaleTimeString([], { hour12: false })}` : 'waiting for first sample'}
-                        {collecting ? ` · ${formatDuration(now - firstSample!)} of history` : ''}
+                        {collecting ? ` · ${formatDuration(historySpanMs)} of history` : ''}
                     </span>
                 </div>
                 <div className="tabular-nums" title={estimatedCost != null ? `Estimated session cost $${estimatedCost.toFixed(2)}` : undefined}>
-                    {hourly == null ? 'Rate unavailable' : `$${hourly.toFixed(3)}/hr`}
+                    {rateDisplay}
                     {uptimeMs != null && ` · up ${formatDuration(uptimeMs)}`}
                 </div>
             </div>
@@ -174,6 +192,16 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
                             { title: 'Disk free', suffix: ' GiB', decimals: 0, ...(diskTotal ? { range: [0, diskTotal / GIB] as [number, number] } : {}), color: METRIC_COLORS.secondary, label: 'Free',
                                 current: `${fixed(latest?.disk?.free_bytes != null ? latest.disk.free_bytes / GIB : null, 0, '')} / ${fixed(diskTotal != null ? diskTotal / GIB : null, 0, ' GiB')}`,
                                 value: s => s.disk?.free_bytes == null ? null : s.disk.free_bytes / GIB },
+                            ...(latest?.pids?.current != null ? [{
+                                title: 'Processes (PIDs)',
+                                suffix: '',
+                                decimals: 0,
+                                ...(latest.pids.limit ? { range: [0, latest.pids.limit] as [number, number] } : {}),
+                                color: METRIC_COLORS.temperature,
+                                label: 'PIDs',
+                                current: `${latest.pids.current}${latest.pids.limit != null ? ` / ${latest.pids.limit}` : ''}${latest.pids.events_max ? ` (${latest.pids.events_max} limit hits)` : ''}`,
+                                value: (s: RemoteTelemetrySample) => s.pids?.current ?? null,
+                            }] : []),
                         ])}
                     </PanelFrame>
                 </article>

@@ -73,6 +73,13 @@ Availability is capability- and installation-dependent. A workflow is only
 launchable when its configured runtime, dependencies, authorization, and
 preflight checks all succeed.
 
+## Companion add-ons
+
+- **[BioModStack Stats Toolkit](https://github.com/MolBioFreak/BioModStack-StatsToolkit)**: standalone statistical analysis service (34 validated tools), stdio MCP adapter, and interactive Plotly workbench. BMS connects over loopback HTTP with no git submodule required:
+  - Clone and start it alongside BMS with `scripts/deploy-stats-toolkit.sh --execute`.
+  - Default loopback endpoints: `BMS_STATS_TOOLKIT_URL=http://127.0.0.1:18181` (API) and `BMS_STATS_TOOLKIT_ENTRY_URL=http://127.0.0.1:18180/stats/` (embedded UI).
+  - Controlled by `BMS_FEATURE_STATS` (enabled by default in `compose.core-runtime.yml`); optional zero-copy Parquet sharing uses `BMS_STATS_PARQUET_ROOT_MAP`.
+
 ## Architecture
 
 ```text
@@ -166,7 +173,9 @@ and retirement rules.
 | Legacy-compatible workflow wrapper | [`main.nf`](main.nf) |
 | API | [`platform/api/main.py`](platform/api/main.py) |
 | Frontend | [`platform/frontend/src/App.tsx`](platform/frontend/src/App.tsx) |
-| Electron launcher | [`start_ui_electron.sh`](start_ui_electron.sh) |
+| Native desktop launcher | `./start_ui.sh launcher` ([`scripts/bms_launcher/`](scripts/bms_launcher/)) |
+| Desktop shortcut manager | `./start_ui.sh desktop-entry install` |
+| Tool installer CLI | `./start_ui.sh tools` ([`biomodstack_tools.py`](biomodstack_tools.py)) |
 | Runtime composition | [`compose.core-runtime.yml`](compose.core-runtime.yml) |
 
 ## Repository layout
@@ -174,7 +183,7 @@ and retirement rules.
 | Owner | Contents |
 | --- | --- |
 | `platform/api`, `platform/frontend` | Managed API and hosted workbench source/tests |
-| `platform/desktop-electron`, `platform/mobile-cordova` | Optional clients and first-party plugins |
+| `platform/mobile-cordova` | Optional Android thin-shell client and first-party plugins |
 | `packages` | Shared libraries |
 | `workflows`, `modules`, `lib` | Scientific workflow implementation |
 | `config`, `schemas` | Runtime settings and versioned contracts |

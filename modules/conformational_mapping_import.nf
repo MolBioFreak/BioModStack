@@ -14,9 +14,10 @@ process CanonicalConformationalImport {
     path 'canonical_import/cm_ensemble_v1.json', emit: ensemble_manifest
 
     script:
+    def apiPython = (params.get('api_python', null) ?: 'python3').toString()
     """
     set -euo pipefail
-    python3 ${params.code_root}/scripts/finalize_import_conformational_mapping.py \
+    '${apiPython}' '${params.code_root}/scripts/finalize_import_conformational_mapping.py' \
       --request ${request_root}/cm_request_v1.json \
       --snapshot ${request_root}/cm_complex_snapshots_v1.json \
       --staged-root ${request_root}/registered_import \

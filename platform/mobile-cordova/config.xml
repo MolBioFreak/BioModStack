@@ -23,7 +23,7 @@
     <preference name="hostname" value="localhost" />
     <preference name="android-minSdkVersion" value="24" />
     <preference name="android-targetSdkVersion" value="35" />
-    <preference name="AndroidWindowSplashScreenBackground" value="#0f172a" />
+    <preference name="AndroidWindowSplashScreenBackground" value="#141c2f" />
     <preference name="AndroidWindowSplashScreenAnimatedIcon" value="resources/android/icon/bms-splash-icon.png" />
     <preference name="SplashScreenDelay" value="0" />
     <preference name="LoadUrlTimeoutValue" value="700000" />

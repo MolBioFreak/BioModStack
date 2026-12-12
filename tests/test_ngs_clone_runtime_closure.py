@@ -241,3 +241,14 @@ def test_released_dorado_models_selected_and_verified(native, tmp_path, monkeypa
         native_invocation=invocation, only_kinds=frozenset({'weights'}))
     assert selected == [(models / model['id'], 'weights/dorado/2.1.2/' + model['id'])]
     verify_model_identity(model, selected[0][0])
+
+
+def test_wf_clone_container_config_emits_resource_limits_for_constrained_workers(tmp_path):
+    from scripts.lib.component_adapter import wf_clone_container_config
+    lock = json.loads((ROOT / 'config/ngs/wf_clone_validation_v1.8.4.lock.json').read_text())
+    lock_file = tmp_path / 'runtime.lock.json'
+    lock_file.write_text(json.dumps(lock))
+    cfg = wf_clone_container_config(lock_file, 'flye', max_cpus=2, max_memory='11 GB')
+    assert "resourceLimits = [ cpus: 2, memory: '11 GB' ]" in cfg
+    unclamped = wf_clone_container_config(lock_file, 'flye')
+    assert 'resourceLimits' not in unclamped

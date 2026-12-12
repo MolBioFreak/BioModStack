@@ -307,11 +307,17 @@ async def test_remote_shared_review_missing_approval_rolls_back_claims(launch):
     body = {**payload(launch, panel=True), "execution_target_id": "fixture-worker"}
     first = await prepare(launch, body, "ont_plasmid_qc")
     print("REMOTE_COMPILER_REVIEW", first["preview"]["admissible"], first["preview"]["blockers"])
-    response = await launch.client.post("/api/ont/ngs/ont_plasmid_qc/submit", json=first["request"])
+    response = await launch.client.post(
+        "/api/ont/ngs/ont_plasmid_qc/submit",
+        json={**first["request"], "execution_plan_approval": "0" * 64},
+    )
     assert response.status_code == 409, response.text
-    assert "requires explicit execution-plan preview approval" in response.text
+    assert "Execution plan approval is stale" in response.text
     await no_claims(launch)
     assert await prepare(launch, first["request"], "ont_plasmid_qc") == first
+    # Omitting execution_plan_approval is opt-in and succeeds.
+    accepted = await launch.client.post("/api/ont/ngs/ont_plasmid_qc/submit", json=first["request"])
+    assert accepted.status_code == 201, accepted.text
 
 
 @pytest.mark.asyncio

@@ -7,6 +7,27 @@
       "protenix_seeds": "protenix_seeds",
       "protenix_use_msa": "protenix_use_msa"
     },
+    "opendde_v2": {
+      "opendde_checkpoint": "opendde_checkpoint",
+      "opendde_n_sample": "opendde_n_sample",
+      "opendde_n_step": "opendde_n_step",
+      "opendde_n_cycle": "opendde_n_cycle",
+      "opendde_seeds": "opendde_seeds",
+      "opendde_use_msa": "opendde_use_msa",
+      "opendde_dtype": "opendde_dtype",
+      "opendde_kernel_mode": "opendde_kernel_mode",
+      "opendde_low_memory": "opendde_low_memory",
+      "opendde_numeric_mode": "opendde_numeric_mode",
+      "opendde_triatt_kernel": "opendde_triatt_kernel",
+      "opendde_trimul_kernel": "opendde_trimul_kernel",
+      "opendde_enable_cache": "opendde_enable_cache",
+      "opendde_enable_fusion": "opendde_enable_fusion",
+      "opendde_enable_tf32": "opendde_enable_tf32",
+      "opendde_deterministic": "opendde_deterministic",
+      "opendde_use_tfg_guidance": "opendde_use_tfg_guidance",
+      "opendde_need_atom_confidence": "opendde_need_atom_confidence",
+      "opendde_cp_size": "opendde_cp_size"
+    },
     "boltz2": {
       "boltz_recycling_steps": "boltz_recycling_steps",
       "boltz_sampling_steps": "boltz_sampling_steps",

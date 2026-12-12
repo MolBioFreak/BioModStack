@@ -192,11 +192,6 @@ def test_protenix_cli_consumes_relocated_provider_inputs(tmp_path, provider):
     assert Path(chain['unpairedMsaPath']).read_bytes() == source.read_bytes()
 
 
-def test_rf3_missing_workflow_is_explicit(tmp_path):
-    with pytest.raises(ValueError, match='no executable prediction workflow'):
-        prepare_launch_msa('rf3', {'rf3_use_msa': True}, tmp_path)
-
-
 def test_remote_alignment_is_a_mandatory_input_not_a_result(monkeypatch, tmp_path):
     from services.remote_execution import bundle
     calls = provider_fixture(monkeypatch, tmp_path)

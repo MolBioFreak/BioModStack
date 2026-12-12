@@ -21,7 +21,7 @@ KEY = 'selected_rounds'
 TERMINAL = {'completed', 'failed', 'cancelled'}
 MODES = {'proteinmpnn': 'design', 'fampnn': 'binder_design', 'caliby_binder': 'design',
          'protonpottsmpnn': 'redesign', 'binder_refinement': 'refine',
-         'protenix': 'complex', 'boltz2': 'complex', 'esmfold2': 'predict',
+         'protenix': 'complex', 'boltz2': 'complex', 'esmfold2': 'predict', 'opendde': 'complex',
          'boltz_cp_experimental': 'design', 'molecular_dynamics': 'simulate'}
 
 
@@ -106,6 +106,14 @@ def normalize(request):
                 chemistry = {'covalent_bonds', 'constraint'}
                 for key in chemistry & invocation.params.keys():
                     TypeAdapter(ProtenixChemistry.model_fields[key].annotation).validate_python(invocation.params[key])
+                errors = registry.validate_job_params(model, mode,
+                    {key: value for key, value in invocation.params.items() if key not in chemistry})
+            elif model == 'opendde' and stage.kind == 'prediction':
+                # Validate native OpenDDE v2 chemistry/checkpoint & opt-in constraint shapes now;
+                # entity/chain/role references bind once complex_components is built.
+                from services.binder_round_inputs import validate_opendde_round_conditioning_shape
+                validate_opendde_round_conditioning_shape(invocation.params)
+                chemistry = {'covalent_bonds', 'distance_constraint', 'constraint', 'opendde_tfg_rigid'}
                 errors = registry.validate_job_params(model, mode,
                     {key: value for key, value in invocation.params.items() if key not in chemistry})
             else:
@@ -206,8 +214,9 @@ async def operation_document(session, owner, ref):
     if len(matches) != 1:
         raise UnpublishedOperationDocument('Selected native document is not an exact published record')
     artifact = await session.get(JobArtifact, ref['artifact_id'])
+    from paths import resolve_runtime_data_path
     # The model reader has already checked attempt/path/hash/provenance equality.
-    return Path(artifact.storage_path), {'artifact_id': artifact.id, 'artifact_sha256': artifact.sha256,
+    return resolve_runtime_data_path(artifact.storage_path), {'artifact_id': artifact.id, 'artifact_sha256': artifact.sha256,
         'owner_job_id': owner.id, 'producer_model_id': owner.model_id,
         'lineage_root_job_id': (owner.provenance or {}).get(rounds.STEP, {}).get('root_job_id', owner.id),
         'producer_document': {'sha256': artifact.sha256, 'native_record': matches[0]}}
@@ -252,7 +261,8 @@ async def retained_native_row(session, root, owner, ref):
     if not artifact_id:
         return None
     artifact = await session.get(JobArtifact, artifact_id)
-    if artifact is None or Path(artifact.storage_path).exists():
+    from paths import resolve_runtime_data_path
+    if artifact is None or resolve_runtime_data_path(artifact.storage_path).exists():
         return None
     for row in retained_rows(root):
         if row.get('ref') != ref or not row.get('source_publication'):
@@ -343,6 +353,10 @@ async def resolve_ref(session, root, ref, *, snapshot=True, output_format="pdb")
         document = identity.get('producer_document') or {}
         row.update(binder_chains=document.get('binder_chains') or prior.get('binder_chains', []),
                    target_chains=document.get('target_chains') or prior.get('target_chains', []))
+        if isinstance(document.get('fixed_positions'), dict):
+            row['fixed_positions'] = deepcopy(document['fixed_positions'])
+        if isinstance(document.get('designable_positions'), dict):
+            row['designable_positions'] = deepcopy(document['designable_positions'])
         if ref.get('model') is not None:
             row['model'] = ref['model']
         if snapshot:
@@ -385,7 +399,8 @@ async def resolve_ref(session, root, ref, *, snapshot=True, output_format="pdb")
                   '!_Ranked.csv': 'retained', 'ranked.csv': 'retained', 'accepted.csv': 'retained'}
         if name not in stages:
             raise ValueError('Select a registered native candidate table')
-        records = _rows(Path(artifact.storage_path), None, stages[name])
+        from paths import resolve_runtime_data_path
+        records = _rows(resolve_runtime_data_path(artifact.storage_path), None, stages[name])
         matches = [r for r in records if r.design == ref['native_record_id']]
         if len(matches) != 1:
             raise ValueError('Native observation identity is missing or ambiguous')
@@ -490,8 +505,14 @@ async def resolve_ref(session, root, ref, *, snapshot=True, output_format="pdb")
 async def output_refs(session, child):
     refs = [{'kind': 'design', 'job_id': child.id, 'design_id': d.id}
             for d in await session.scalars(select(Design).where(Design.job_id == child.id).order_by(Design.id))]
+    opendde_co_native = False
     if (child.provenance or {}).get('native_generation_publication'):
-        from services.rfd4_proteina_results import read_published_generation_page
+        from services.rfd4_proteina_results import publication_model, read_published_generation_page
+        pub = (child.provenance or {}).get('native_generation_publication') or {}
+        opendde_co_native = (
+            publication_model(child) == 'opendde_co'
+            or pub.get('contract') == 'opendde_co_native_v1'
+        )
         offset = 0
         while True:
             page = await read_published_generation_page(child, session, offset=offset, limit=1000)
@@ -532,19 +553,25 @@ async def output_refs(session, child):
             refs.extend(wire(record['candidate_ref']) for record in records
                         if not (record.get('selected') and record['native_output_id'] in projected))
     # Registered molecular outputs not projected as Designs remain reusable.
-    design_paths = {d.pdb_path for d in await session.scalars(select(Design).where(Design.job_id == child.id))}
-    for artifact in await session.scalars(select(JobArtifact).where(JobArtifact.owner_job_id == child.id,
-            JobArtifact.attempt == (child.retry_count or 0)).order_by(JobArtifact.logical_path)):
-        doc = (artifact.provenance or {}).get('native_document')
-        if doc and artifact.storage_path not in design_paths and artifact.media_type in {'chemical/x-pdb', 'chemical/x-mmcif'}:
-            refs.append({'kind': 'native_document', 'job_id': child.id, 'artifact_id': artifact.id})
+    # OpenDDE v2-CO native publications already enumerate every canonical sample
+    # via read_published_generation_page; avoid duplicating archived original/ UNK CIFs.
+    from paths import resolve_runtime_data_path
+    design_paths = {str(resolve_runtime_data_path(d.pdb_path).resolve()) for d in await session.scalars(select(Design).where(Design.job_id == child.id)) if d.pdb_path}
+    if not opendde_co_native:
+        for artifact in await session.scalars(select(JobArtifact).where(JobArtifact.owner_job_id == child.id,
+                JobArtifact.attempt == (child.retry_count or 0)).order_by(JobArtifact.logical_path)):
+            doc = (artifact.provenance or {}).get('native_document')
+            art_path = str(resolve_runtime_data_path(artifact.storage_path).resolve()) if artifact.storage_path else None
+            if doc and art_path not in design_paths and artifact.media_type in {'chemical/x-pdb', 'chemical/x-mmcif'}:
+                refs.append({'kind': 'native_document', 'job_id': child.id, 'artifact_id': artifact.id})
     # One registered coordinate projection and its Design are the same source;
     # sequence rows sharing that backbone remain distinct native candidates.
     unique = {}
     for ref in refs:
         if ref['kind'] == 'native_document':
             artifact = await session.get(JobArtifact, ref['artifact_id'])
-            if artifact is not None and artifact.storage_path in design_paths:
+            art_path = str(resolve_runtime_data_path(artifact.storage_path).resolve()) if (artifact is not None and artifact.storage_path) else None
+            if artifact is not None and art_path in design_paths:
                 continue
         unique[digest(ref)] = ref
     return list(unique.values())
@@ -731,22 +758,26 @@ def prediction_request(root, row, target, model, params, placement, *, scope='bi
                             'sequence': component.get('sequence')})
     ref = row['ref']
     params = deepcopy(params)
-    # Strip source-pose conditioning, not native chemistry or MSA controls.
-    from services.binder_round_inputs import BLIND_FIXED_PARAMETERS
-    for key in BLIND_FIXED_PARAMETERS:
-        if key in params:
-            params[key] = False
-    for key in ('constraint', 'templates', 'template_path', 'initial_guess', 'pocket', 'contact', 'distogram_conditioning', 'esmf_distogram_conditioning'):
-        params.pop(key, None)
-    if model == 'boltz2' and isinstance(params.get('constraints'), list):
-        # Bond chemistry is not pose conditioning. Pocket/contact restraints are.
-        params['constraints'] = [entry for entry in params['constraints']
-                                 if not isinstance(entry, dict) or not ({'pocket', 'contact'} & entry.keys())]
-    for component in components:
-        for key in ('templatesPath', 'template', 'initial_guess', 'structure', 'coordinates'):
-            component.pop(key, None)
     if 'covalent_bonds' not in params and bonds:
         params['covalent_bonds'] = bonds
+    # Separate opt-in user OpenDDE constraints from generated-pose / structural-template leakage.
+    from services.binder_round_inputs import BLIND_FIXED_PARAMETERS, prepare_opendde_round_conditioning
+    if model == 'opendde':
+        params, validation_conditioning = prepare_opendde_round_conditioning(params, components, mapping)
+    else:
+        for key in BLIND_FIXED_PARAMETERS:
+            if key in params:
+                params[key] = False
+        for key in ('constraint', 'distance_constraint', 'opendde_tfg_rigid', 'templates', 'template_path', 'initial_guess', 'pocket', 'contact', 'distogram_conditioning', 'esmf_distogram_conditioning'):
+            params.pop(key, None)
+        if model == 'boltz2' and isinstance(params.get('constraints'), list):
+            # Bond chemistry is not pose conditioning. Pocket/contact restraints are.
+            params['constraints'] = [entry for entry in params['constraints']
+                                     if not isinstance(entry, dict) or not ({'pocket', 'contact'} & entry.keys())]
+        for component in components:
+            for key in ('templatesPath', 'template', 'initial_guess', 'structure', 'coordinates'):
+                component.pop(key, None)
+        validation_conditioning = 'blind'
     params.update(complex_components=components,
         sequence=('' if model == 'esmfold2' else ':').join(c.get('sequence', '') for c in components if c.get('type') == 'protein'),
         sequence_name=ref.get('design_id') or ref.get('native_output_id') or ref.get('native_record_id') or ref.get('artifact_id'),
@@ -763,6 +794,7 @@ def prediction_request(root, row, target, model, params, placement, *, scope='bi
                    'unresolved_chemistry': deepcopy(row.get('unresolved_chemistry', [])),
                    'binder_chains': [m['id'] for m in mapping if m['role'] == 'binder'],
                    'target_chains': [m['id'] for m in mapping if m['role'] == 'target'],
+                   'validation_conditioning': validation_conditioning,
                    **({'composition_notes': composition_notes} if composition_notes else {})}
 
 
@@ -808,6 +840,70 @@ def structural_selection(row, root_id):
         raise
 
 
+def _compress_int_ranges(nums: list[int]) -> list[tuple[int, int]]:
+    ordered = sorted({int(n) for n in nums if isinstance(n, int) and not isinstance(n, bool)})
+    if not ordered:
+        return []
+    spans: list[tuple[int, int]] = []
+    start = prev = ordered[0]
+    for val in ordered[1:]:
+        if val == prev + 1:
+            prev = val
+        else:
+            spans.append((start, prev))
+            start = prev = val
+    spans.append((start, prev))
+    return spans
+
+
+def _partial_mask_fixed_positions(row: dict) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+    raw_fixed = row.get('fixed_positions')
+    if not isinstance(raw_fixed, dict) or not raw_fixed:
+        return {}, {}
+    binder_chains = [str(c).strip() for c in (row.get('binder_chains') or []) if str(c).strip()]
+    if not binder_chains:
+        return {}, {}
+    cleaned_all: dict[str, list[int]] = {}
+    for ch, positions in raw_fixed.items():
+        if not isinstance(positions, list):
+            continue
+        ints = sorted({int(p) for p in positions if isinstance(p, int) and not isinstance(p, bool)})
+        if ints:
+            cleaned_all[str(ch).strip()] = ints
+    binder_fixed = {ch: cleaned_all[ch] for ch in binder_chains if cleaned_all.get(ch)}
+    if not binder_fixed:
+        return {}, {}
+    return binder_fixed, cleaned_all
+
+
+def _format_colon_fixed_positions(pos_map: dict[str, list[int]], chain_order: list[str] | None = None) -> str:
+    keys = [c for c in (chain_order or list(pos_map)) if pos_map.get(c)]
+    for c in pos_map:
+        if c not in keys and pos_map[c]:
+            keys.append(c)
+    tokens: list[str] = []
+    for ch in keys:
+        for lo, hi in _compress_int_ranges(pos_map[ch]):
+            tokens.append(f'{ch}:{lo}' if lo == hi else f'{ch}:{lo}-{hi}')
+    return ','.join(tokens)
+
+
+def _format_caliby_fixed_positions(pos_map: dict[str, list[int]]) -> str:
+    tokens: list[str] = []
+    for ch, positions in pos_map.items():
+        for lo, hi in _compress_int_ranges(positions):
+            tokens.append(f'{ch}{lo}' if lo == hi else f'{ch}{lo}-{hi}')
+    return ','.join(tokens)
+
+
+def _format_ligandmpnn_fixed_residues(pos_map: dict[str, list[int]]) -> list[str]:
+    tokens: list[str] = []
+    for ch, positions in pos_map.items():
+        for pos in sorted({int(p) for p in positions if isinstance(p, int) and not isinstance(p, bool)}):
+            tokens.append(f'{ch}{pos}')
+    return tokens
+
+
 def role_defaults(model, params, explicit, row):
     """Approved producer-role initialization; saved edits/clears win."""
     result = deepcopy(params)
@@ -819,6 +915,14 @@ def role_defaults(model, params, explicit, row):
     for field, role in fields.items():
         if field not in explicit and row.get(role):
             result[field] = ','.join(row[role])
+    if model in {'proteinmpnn', 'fampnn'}:
+        user_locked = 'fixed_positions' in explicit or (model == 'fampnn' and 'redesign_positions' in explicit)
+        if not user_locked and not result.get('fixed_positions'):
+            binder_fixed, _ = _partial_mask_fixed_positions(row)
+            if binder_fixed:
+                formatted = _format_colon_fixed_positions(binder_fixed, list(row.get('binder_chains') or []))
+                if formatted:
+                    result['fixed_positions'] = formatted
     return result
 
 
@@ -974,13 +1078,21 @@ async def plan(session, root, retained):
                                         if not resolved.get('path'):
                                             raise ValueError('Caliby requires selected coordinates, not an ancestral sequence backbone')
                                         refs.append(resolved['ref'])
-                                        states.append({'state_id': state.state_id, 'path': resolved['path'],
-                                            **(state.settings.model_dump(mode='json') if state.settings is not None else {})})
+                                        st_cfg = state.settings.model_dump(mode='json') if state.settings is not None else {}
+                                        if not any(st_cfg.get(k) for k in ('fixed_pos_seq', 'fixed_pos_scn', 'pos_restrict_aatype')):
+                                            _, all_fixed = _partial_mask_fixed_positions(resolved)
+                                            if all_fixed:
+                                                st_cfg['fixed_pos_seq'] = _format_caliby_fixed_positions(all_fixed)
+                                        states.append({'state_id': state.state_id, 'path': resolved['path'], **st_cfg})
                                     groups.append({'ensemble_id': group.ensemble_id, 'states': states})
                                 if not groups:
                                     if not row.get('path'):
                                         raise ValueError('Caliby requires selected coordinates')
-                                    groups = [{'ensemble_id': digest(row['ref']), 'states': [{'state_id': digest(row['ref']), 'path': row['path']}]}]
+                                    st_cfg = {}
+                                    _, all_fixed = _partial_mask_fixed_positions(row)
+                                    if all_fixed:
+                                        st_cfg['fixed_pos_seq'] = _format_caliby_fixed_positions(all_fixed)
+                                    groups = [{'ensemble_id': digest(row['ref']), 'states': [{'state_id': digest(row['ref']), 'path': row['path'], **st_cfg}]}]
                                     refs = [row['ref']]
                                 child = JobCreate(name='selected-caliby', model_id=model, mode=mode,
                                     params=bind_operation(mode, invocation.params, groups), execution_target_id=placement)
@@ -990,8 +1102,18 @@ async def plan(session, root, retained):
                                     raise ValueError('LigandMPNN requires selected coordinates')
                                 directory = Path(row['selection_dir'])
                                 manifest = json.loads((directory / 'selection_manifest.json').read_text())
+                                explicit_stage = next(s for s in retained.get('submitted_request', retained['request'])['round_plan']['stages'] if s['id'] == stage.id)
+                                explicit_lmpnn = (explicit_stage['params'] if stage.kind == 'maturation' else
+                                    next(m['params'] for m in explicit_stage['models'] if
+                                         (m.get('invocation_id') or m['model_id']) == invocation_key(invocation)))
+                                lmpnn_params = {**deepcopy(invocation.params), 'target_pdb': manifest['designs'][0]['selection_pdb_path']}
+                                _lmpnn_lock_keys = ('fixed_residues', 'designed_residues', 'fixed_chains', 'designed_chains')
+                                if not any(k in explicit_lmpnn or lmpnn_params.get(k) for k in _lmpnn_lock_keys):
+                                    _, all_fixed = _partial_mask_fixed_positions(row)
+                                    if all_fixed:
+                                        lmpnn_params['fixed_residues'] = _format_ligandmpnn_fixed_residues(all_fixed)
                                 child = JobCreate(name='selected-ligandmpnn', model_id=model, mode=mode,
-                                    params={**deepcopy(invocation.params), 'target_pdb': manifest['designs'][0]['selection_pdb_path']},
+                                    params=lmpnn_params,
                                     execution_target_id=placement)
                             else:
                                 if not row.get('selection_dir'):

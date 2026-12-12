@@ -3,17 +3,20 @@
 set -euo pipefail
 fail() { printf 'BMS_SETUP_ERROR:%s\n' "$1"; exit 20; }
 priv=()
-if [ "$(id -u)" != 0 ]; then
-    command -v sudo >/dev/null && sudo -n true || fail 'Root or noninteractive sudo is required'
+has_priv=0
+if [ "$(id -u)" = 0 ]; then
+    has_priv=1
+elif command -v sudo >/dev/null && sudo -n true 2>/dev/null; then
     priv=(sudo -n)
+    has_priv=1
 fi
+require_priv() { [ "$has_priv" = 1 ] || fail 'Root or noninteractive sudo is required'; }
 # Namespace availability is not a setup prerequisite. The managed actor
 # qualifies execution with the real selected backend before activation.
 nvidia-smi >/dev/null || fail 'NVIDIA driver unavailable; automatic setup does not change drivers'
 [ "$(uname -m)" = x86_64 ] || fail 'Automatic setup supports x86_64 only'
 . /etc/os-release
 case "$ID" in ubuntu|debian) ;; *) fail 'Automatic setup supports Ubuntu or Debian only';; esac
-command -v apt-get >/dev/null || fail 'apt-get is required'
 # The managed/cache helpers and provisioning envelope run under system python3,
 # before the support runtime exists. 3.11 is the qualified stdlib helper floor;
 # command presence (or the boot path's 3.9 dict union alone) is not qualification.
@@ -25,8 +28,9 @@ packages=()
 for pair in 'rsync:rsync' 'tar:tar' 'sha256sum:coreutils' 'curl:curl' 'unsquashfs:squashfs-tools'; do
     command -v "${pair%%:*}" >/dev/null || packages+=("${pair#*:}")
 done
-if ! java -version 2>&1 | grep -Eq 'version "(17|18|19|2[0-5])\.'; then
-    command -v java >/dev/null && java -version >/dev/null 2>&1 && fail 'Existing Java is unsupported; Java 17-25 required'
+need_java17=0
+if ! java -version 2>&1 | grep -Eq 'version "(17|18|19|2[0-5])(\.|")'; then
+    need_java17=1
     packages+=(openjdk-17-jre-headless)
 fi
 need_apptainer=0
@@ -34,13 +38,24 @@ if ! apptainer --version >/dev/null 2>&1; then
     need_apptainer=1
     packages+=(ca-certificates)
 fi
-[ "${1:-}" != check ] || exit 0
+if [ "${#packages[@]}" -gt 0 ] || [ "$need_apptainer" = 1 ]; then
+    require_priv
+    command -v apt-get >/dev/null || fail 'apt-get is required'
+fi
+if [ "${1:-}" = check ]; then
+    [ "$need_java17" = 0 ] || printf 'missing:java\n'
+    exit 0
+fi
 case "${2:-}" in /*) ;; *) fail 'Explicit absolute worker root is required';; esac
 # Only create the explicitly requested worker root; never take over an existing tree.
 if [ -n "${2:-}" ]; then
     if [ ! -e "$2" ]; then
-        "${priv[@]}" mkdir -p -- "$2" || fail 'Worker root creation failed'
-        "${priv[@]}" chown "$(id -u):$(id -g)" -- "$2" || fail 'Worker root ownership setup failed'
+        if [ "$has_priv" = 1 ]; then
+            "${priv[@]}" mkdir -p -- "$2" || fail 'Worker root creation failed'
+            "${priv[@]}" chown "$(id -u):$(id -g)" -- "$2" || fail 'Worker root ownership setup failed'
+        else
+            mkdir -p -- "$2" 2>/dev/null || fail 'Root or noninteractive sudo is required'
+        fi
     fi
     [ -d "$2" ] && [ -w "$2" ] && [ ! -L "$2" ] || fail 'Worker root is not a writable directory'
 fi
@@ -49,6 +64,19 @@ if [ "${#packages[@]}" -gt 0 ] || [ "$need_apptainer" = 1 ]; then
     if [ "${#packages[@]}" -gt 0 ]; then
         "${priv[@]}" env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends "${packages[@]}" || fail 'Package installation failed; check apt repository access and retry'
     fi
+fi
+if [ "$need_java17" = 1 ] && ! java -version 2>&1 | grep -Eq 'version "(17|18|19|2[0-5])(\.|")'; then
+    for jhome in "${BMS_JAVA17_HOME:-}" /usr/lib/jvm/java-17-openjdk-amd64 /usr/lib/jvm/java-17-openjdk; do
+        if [ -n "$jhome" ] && [ -x "$jhome/bin/java" ]; then
+            export JAVA_HOME="$jhome"
+            export PATH="$jhome/bin:$PATH"
+            hash -r 2>/dev/null || true
+            if command -v update-alternatives >/dev/null 2>&1; then
+                "${priv[@]}" update-alternatives --set java "$jhome/bin/java" >/dev/null 2>&1 || true
+            fi
+            break
+        fi
+    done
 fi
 if [ "$need_apptainer" = 1 ]; then
     temp=$(mktemp -d)
@@ -59,7 +87,7 @@ if [ "$need_apptainer" = 1 ]; then
     printf '%s  %s\n' ad1dc126e45edaacb4ac08fc7bb09d6d1cdc7f163710edf2b0309af8123258f3 "$temp/apptainer.deb" | sha256sum -c - || fail 'Apptainer checksum mismatch'
     "${priv[@]}" env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y --no-install-recommends "$temp/apptainer.deb" || fail 'Apptainer package installation failed'
 fi
-java -version >/dev/null 2>&1 || fail 'Java installation failed'
+java -version 2>&1 | grep -Eq 'version "(17|18|19|2[0-5])(\.|")' || fail 'Java installation failed'
 apptainer --version >/dev/null || fail 'Apptainer installation failed'
 # Only the managed actor requests the fallback toolset after real Apptainer
 # execution fails. Normal bootstrap leaves working Apptainer workers alone.
@@ -69,14 +97,14 @@ apptainer --version >/dev/null || fail 'Apptainer installation failed'
 python3 - "$2" "$(dirname "$0")/proot-x86_64-4_8_0" <<'PY_INSTALL'
 import hashlib, json, os, pathlib, shutil, tarfile, tempfile, urllib.request, zipfile
 root = pathlib.Path(__import__('sys').argv[1])
-final = root / 'tools/udocker-1.3.17-bms3'
+final = root / 'tools/udocker-1.3.17-bms5'
 final.parent.mkdir(parents=True, exist_ok=True)
 if final.parent.is_symlink():
     raise ValueError('udocker tool root must not be a symlink')
 # Derived from both checksum-pinned upstream archives, bundled PRoot and launcher.
 # This independently authenticates the receipt; a locally rewritten receipt
 # must never be able to bless altered installed files.
-INSTALLED_MANIFEST_SHA256 = 'ace679f37035a12ce7d8da7f1db5f73a97c0cfa138c373b02620ca4c7867a28a'
+INSTALLED_MANIFEST_SHA256 = 'cdc07bafff90b287d31bfacc820881a36afae7040ca080bd04d64d8f548e876b'
 
 def installed_file(name, *, retain=False):
     import stat
@@ -129,8 +157,20 @@ if not installed():
         (stage / 'bin').mkdir(parents=True)
         for name, url, digest, size in assets:
             path = tmp / name
-            with urllib.request.urlopen(url, timeout=180) as response, path.open('wb') as out:
-                shutil.copyfileobj(response, out)
+            last_err = None
+            for attempt in range(3):
+                try:
+                    with urllib.request.urlopen(url, timeout=180) as response, path.open('wb') as out:
+                        shutil.copyfileobj(response, out)
+                    last_err = None
+                    break
+                except OSError as exc:
+                    last_err = exc
+                    if attempt < 2:
+                        import time as _time
+                        _time.sleep(2 ** attempt)
+            if last_err is not None:
+                raise last_err
             with path.open('rb') as stream:
                 if path.stat().st_size != size or hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
                     raise ValueError('upstream checksum mismatch')
@@ -154,7 +194,7 @@ if not installed():
         # Only the modern-kernel engine changes; udocker and the legacy engine
         # remain byte-pinned upstream. Recipe/source: containers/transport/proot.
         patched = pathlib.Path(__import__('sys').argv[2]).read_bytes()
-        if hashlib.sha256(patched).hexdigest() != '55047d1f180eb3a93483ea3d68da6b2f87eeba0fd68ca50642e9697fa3bf3ec3':
+        if hashlib.sha256(patched).hexdigest() != 'ec158d179ad55c8984af063c7660d0e7c164d0efc85ca8c5edbb8341837b8c54':
             raise ValueError('bundled PRoot checksum mismatch')
         (stage / 'engines/bin/proot-x86_64-4_8_0').write_bytes(patched)
         launcher = stage / 'bin/udocker'

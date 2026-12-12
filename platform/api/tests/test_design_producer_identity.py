@@ -158,6 +158,7 @@ def test_registered_structural_upgrade_does_not_infer_data(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     path = tmp_path / 'core.db'
     with sqlite3.connect(path) as connection:
+        connection.execute('DROP INDEX IF EXISTS ix_designs_producer_model_passed_screen')
         connection.execute('ALTER TABLE designs DROP COLUMN producer_model_id')
         connection.execute('DELETE FROM schema_migrations WHERE version>=47')
         connection.execute("INSERT INTO jobs(id,name,model_id,mode,status,queue_status,params) VALUES('job','j','fampnn','design','completed','completed','{}')")

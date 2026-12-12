@@ -97,55 +97,20 @@ EXPOSE 18000
 
 CMD ["/bin/sh", "-ec", "/app/platform/api/.venv/bin/python run_migrations.py && exec /app/platform/api/.venv/bin/uvicorn main:app --host 127.0.0.1 --port 18000"]
 
+# Core API runtime stays lean and module-agnostic: pLannotate lives in the
+# standalone Tier 3 container (docker/bms-plannotate.Dockerfile).
 FROM api-base AS api-runtime-prepared
 
 USER root
-ARG MAMBA_ROOT_PREFIX=/opt/micromamba
-ARG MICROMAMBA_URL=https://github.com/mamba-org/micromamba-releases/releases/download/2.5.0-2/micromamba-linux-64
-ARG MICROMAMBA_SHA256=c04571cfb0750e5432d530a3068b8fcd232ebed3133358e056e59a90b9852b00
-ENV MAMBA_ROOT_PREFIX=${MAMBA_ROOT_PREFIX} \
-    BMS_MICROMAMBA_BIN=/usr/local/bin/micromamba \
-    BMS_MICROMAMBA_ROOT_PREFIX=${MAMBA_ROOT_PREFIX} \
-    BMS_PLANNOTATE_ENV=plannotate \
-    BMS_PLANNOTATE_VERSION=2.0.0 \
-    BMS_PLANNOTATE_STREAMLIT_VERSION=1.59.2
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        bzip2 \
-        ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-        /var/log/apt/* \
-        /var/log/dpkg.log \
-        /var/log/alternatives.log \
-        /var/cache/ldconfig/aux-cache
-
-RUN mkdir -p "${MAMBA_ROOT_PREFIX}" \
-    && curl -fsSL "${MICROMAMBA_URL}" -o /usr/local/bin/micromamba \
-    && echo "${MICROMAMBA_SHA256}  /usr/local/bin/micromamba" | sha256sum -c - \
-    && chmod 0755 /usr/local/bin/micromamba \
-    && micromamba --root-prefix "${MAMBA_ROOT_PREFIX}" create -y -n "${BMS_PLANNOTATE_ENV}" \
-        --file /app/docker/plannotate-conda-linux-64.lock \
-    && micromamba --root-prefix "${MAMBA_ROOT_PREFIX}" run -n "${BMS_PLANNOTATE_ENV}" python -c "from importlib.metadata import version; expected={'plannotate': '2.0.0', 'streamlit': '1.59.2', 'pandas': '2.3.3', 'bokeh': '3.9.1'}; actual={name: version(name) for name in expected}; assert actual == expected, (actual, expected); import plannotate.streamlit_app" \
-    && micromamba --root-prefix "${MAMBA_ROOT_PREFIX}" run -n "${BMS_PLANNOTATE_ENV}" plannotate setupdb \
-    && micromamba --root-prefix "${MAMBA_ROOT_PREFIX}" run -n "${BMS_PLANNOTATE_ENV}" plannotate databases >/tmp/plannotate-databases.json \
-    && test -s /tmp/plannotate-databases.json \
-    && python /app/scripts/check_removed_vocabulary.py --mode sanitize \
+RUN python /app/scripts/check_removed_vocabulary.py --mode sanitize \
         /app/platform/api/.venv/lib/python3.10/site-packages \
-        "${MAMBA_ROOT_PREFIX}/envs/${BMS_PLANNOTATE_ENV}/lib/python3.12/site-packages" \
-    && micromamba --root-prefix "${MAMBA_ROOT_PREFIX}" clean -a -y \
-    && rm -rf "${MAMBA_ROOT_PREFIX}/pkgs" \
+    && rm -rf \
         /root/.cache \
-        /root/.conda \
-        /root/.mamba \
         /usr/local/lib/python3.10/site-packages/pip* \
         /usr/local/lib/python3.10/site-packages/setuptools* \
         /usr/local/lib/python3.10/site-packages/uv* \
         /usr/local/bin/pip* /usr/local/bin/uv /usr/local/bin/uvx \
-    && rm -f "${MAMBA_ROOT_PREFIX}/envs/${BMS_PLANNOTATE_ENV}/conda-meta/history" \
-        /tmp/plannotate-databases.json \
-        /tmp/uv-*.lock \
-    && chown -R biomodstack:biomodstack "${MAMBA_ROOT_PREFIX}" \
+    && rm -f /tmp/uv-*.lock \
     && python -c 'import os; from pathlib import Path; epoch=int(os.environ["SOURCE_DATE_EPOCH"]); excluded={"/etc/hosts", "/etc/hostname", "/etc/resolv.conf"}; roots=[Path(value) for value in ("/app", "/bin", "/etc", "/home", "/lib", "/lib64", "/opt", "/root", "/run", "/sbin", "/srv", "/tmp", "/usr", "/var") if Path(value).exists()]; [os.utime(path, (epoch, epoch), follow_symlinks=False) for root in roots for path in [root, *root.rglob("*")] if str(path) not in excluded]; os.utime(Path("/"), (epoch, epoch), follow_symlinks=False)'
 
 FROM scratch AS api-runtime
@@ -171,11 +136,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     BMS_HOME=/app \
     BMS_DATA=/var/lib/biomodstack \
     BMS_INPUTS=/var/lib/biomodstack/inputs \
-    BMS_DB_PATH=/var/lib/biomodstack/biomodstack.db \
-    MAMBA_ROOT_PREFIX=/opt/micromamba \
-    BMS_MICROMAMBA_BIN=/usr/local/bin/micromamba \
-    BMS_MICROMAMBA_ROOT_PREFIX=/opt/micromamba \
-    BMS_PLANNOTATE_ENV=plannotate
+    BMS_DB_PATH=/var/lib/biomodstack/biomodstack.db
 
 WORKDIR /app/platform/api
 

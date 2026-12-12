@@ -2,7 +2,7 @@
 Analytics API router - Aggregated metrics and batch comparisons.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.params import Param
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, desc
@@ -10,18 +10,22 @@ from sqlalchemy.orm import defer
 from typing import List, Dict, Any, Optional
 import hashlib
 import json
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from services.scientific_analytics import MetricState, MetricDescriptor, MetricSource, ScientificCohort, owning_jobs, projection, persisted_projection, revision_for_job, partition, native_scalar_owner
 from database import get_session, Job, Design
 from services.analysis_registry import (
+    COHORT_STRUCTURAL_COMPARE_ANALYSIS,
     JOB_CORRELATION_MATRIX_ANALYSIS,
     JOB_METRIC_SUMMARY_ANALYSIS,
     SELECTION_BATCH_SUMMARY_ANALYSIS,
     SELECTION_METRIC_SUMMARY_ANALYSIS,
+    STRUCTURAL_CROSS_ANALYSIS_V1,
+    STRUCTURAL_SURFACE_V1,
 )
 from services.analysis_runs import (
     extract_stats_run,
+    get_analysis_run_by_id,
     get_latest_job_analysis_run_for_scope,
     get_matching_job_analysis_run,
     is_stats_toolkit_unavailable_run,
@@ -118,6 +122,15 @@ def extract_metrics(designs: List[Design]) -> Dict[str, List[float]]:
         "mpnn_score": [],
         "conf_score": [],
         "ptm": [],
+        "iptm": [],
+        "ipsae": [],
+        "ipsae_min": [],
+        "pdockq": [],
+        "pdockq2": [],
+        "lis": [],
+        "ranking_score": [],
+        "buried_sasa": [],
+        "interface_ddg": [],
         "rog": [],
         "ligand_iptm": [],
         "affinity_score": [],
@@ -153,6 +166,15 @@ def extract_metrics(designs: List[Design]) -> Dict[str, List[float]]:
         if has_sequence and d.mpnn_score is not None: metrics["mpnn_score"].append(d.mpnn_score)
         if d.conf_score is not None: metrics["conf_score"].append(d.conf_score)
         if d.ptm is not None: metrics["ptm"].append(d.ptm)
+        if d.iptm is not None: metrics["iptm"].append(d.iptm)
+        if d.ipsae is not None: metrics["ipsae"].append(d.ipsae)
+        if d.ipsae_min is not None: metrics["ipsae_min"].append(d.ipsae_min)
+        if d.pdockq is not None: metrics["pdockq"].append(d.pdockq)
+        if d.pdockq2 is not None: metrics["pdockq2"].append(d.pdockq2)
+        if d.lis is not None: metrics["lis"].append(d.lis)
+        if d.ranking_score is not None: metrics["ranking_score"].append(d.ranking_score)
+        if d.buried_sasa is not None: metrics["buried_sasa"].append(d.buried_sasa)
+        if d.interface_ddg is not None: metrics["interface_ddg"].append(d.interface_ddg)
         if d.rog is not None: metrics["rog"].append(d.rog)
         if has_interface and d.ligand_iptm is not None: metrics["ligand_iptm"].append(d.ligand_iptm)
         if has_interface and d.affinity_score is not None: metrics["affinity_score"].append(d.affinity_score)
@@ -390,12 +412,21 @@ async def get_job_design_metrics(
             id=d.id,
             name=d.name,
             metrics={
-                "plddt_overall": d.plddt_overall or 0,
-                "pae_overall": d.pae_overall or 0,
-                "ptm": d.ptm or 0,
+                **({"plddt_overall": d.plddt_overall} if d.plddt_overall is not None else {}),
+                **({"pae_overall": d.pae_overall} if d.pae_overall is not None else {}),
+                **({"ptm": d.ptm} if d.ptm is not None else {}),
+                **({"iptm": d.iptm} if d.iptm is not None else {}),
+                **({"ipsae": d.ipsae} if d.ipsae is not None else {}),
+                **({"ipsae_min": d.ipsae_min} if d.ipsae_min is not None else {}),
+                **({"pdockq": d.pdockq} if d.pdockq is not None else {}),
+                **({"pdockq2": d.pdockq2} if d.pdockq2 is not None else {}),
+                **({"lis": d.lis} if d.lis is not None else {}),
+                **({"ranking_score": d.ranking_score} if d.ranking_score is not None else {}),
+                **({"buried_sasa": d.buried_sasa} if d.buried_sasa is not None else {}),
+                **({"interface_ddg": d.interface_ddg} if d.interface_ddg is not None else {}),
                 **(
                     {
-                        "rmsd_binder": d.rmsd_binder or 0,
+                        **({"rmsd_binder": d.rmsd_binder} if d.rmsd_binder is not None else {}),
                     }
                     if "complex_interface_metrics" in resolve_result_contract(
                         review_profile_id=d.review_profile_id,
@@ -403,8 +434,9 @@ async def get_job_design_metrics(
                     else {}
                 ),
                 **(
-                    {"fampnn_psce": d.fampnn_psce or 0}
-                    if "sequence_design_metrics" in resolve_result_contract(
+                    {"fampnn_psce": d.fampnn_psce}
+                    if d.fampnn_psce is not None
+                    and "sequence_design_metrics" in resolve_result_contract(
                         review_profile_id=d.review_profile_id,
                     ).viewer_capabilities
                     else {}
@@ -422,14 +454,18 @@ async def get_job_design_metrics(
                 ),
                 **(
                     {
-                        "maturation_interface_score": d.maturation_interface_score or 0,
-                        "maturation_rmsd": d.maturation_rmsd or 0,
-                        "maturation_delta_interface": d.maturation_delta_interface or 0,
-                        "maturation_selected_interface_score": d.maturation_selected_interface_score or 0,
-                        "maturation_selected_rmsd": d.maturation_selected_rmsd or 0,
-                        "maturation_nonselected_rmsd": d.maturation_nonselected_rmsd or 0,
-                        "ppiflow_objective_score": d.ppiflow_objective_score or 0,
-                        "ppiflow_primary_loop_rmsd": d.ppiflow_primary_loop_rmsd or 0,
+                        key: val
+                        for key, val in (
+                            ("maturation_interface_score", d.maturation_interface_score),
+                            ("maturation_rmsd", d.maturation_rmsd),
+                            ("maturation_delta_interface", d.maturation_delta_interface),
+                            ("maturation_selected_interface_score", d.maturation_selected_interface_score),
+                            ("maturation_selected_rmsd", d.maturation_selected_rmsd),
+                            ("maturation_nonselected_rmsd", d.maturation_nonselected_rmsd),
+                            ("ppiflow_objective_score", d.ppiflow_objective_score),
+                            ("ppiflow_primary_loop_rmsd", d.ppiflow_primary_loop_rmsd),
+                        )
+                        if val is not None
                     }
                     if "ppiflow_maturation_metrics" in resolve_result_contract(
                         review_profile_id=d.review_profile_id,
@@ -813,3 +849,604 @@ async def get_cdr_sequence_logos(
     if not isinstance(payload, dict):
         raise HTTPException(status_code=500, detail="Cached cdr-logo payload is unavailable")
     return CDRAnalysisResponse.model_validate(payload)
+
+
+# === SLICE 4: COHORT STRUCTURAL COMPARE ENDPOINTS ===
+
+
+class CohortCompareRequest(BaseModel):
+    job_ids: List[str] = Field(..., min_length=1)
+    reference_job_id: Optional[str] = None
+    anchor_chain: str = "A"
+    partner_chain: Optional[str] = "B"
+    apo_job_ids: List[str] = Field(default_factory=list)
+    plddt_threshold: float = Field(default=80.0, ge=0.0, le=100.0)
+    contact_cutoff_angstrom: float = Field(default=4.5, gt=0.0, le=20.0)
+    alignment_mode: str = "sequence_global"
+    reference_sequence: Optional[str] = None
+    reference_numbering_offset: int = 1
+    reference_label: Optional[str] = None
+    max_models_per_job: Optional[int] = Field(default=None, ge=1)
+    force_refresh: bool = False
+
+
+class CohortCompareResponse(BaseModel):
+    run_id: str
+    status: str
+    cache_hit: bool = False
+    selection_signature: str
+    error_message: Optional[str] = None
+    config: Dict[str, Any] = Field(default_factory=dict)
+    runs: List[Dict[str, Any]] = Field(default_factory=list)
+    models: List[Dict[str, Any]] = Field(default_factory=list)
+    models_total: int = 0
+    models_offset: int = 0
+    models_limit: int = 500
+    contacts: List[Dict[str, Any]] = Field(default_factory=list)
+    residue_plddt: List[Dict[str, Any]] = Field(default_factory=list)
+    parquet_artifacts: Dict[str, Any] = Field(default_factory=dict)
+    stats_toolkit: Dict[str, Any] = Field(default_factory=dict)
+
+
+def _unwrap_query_param(value: Any) -> Any:
+    return value.default if isinstance(value, Param) else value
+
+
+@router.post("/cohort-compare", response_model=CohortCompareResponse)
+async def request_cohort_structural_compare(
+    request: CohortCompareRequest,
+    response: Response,
+    session: AsyncSession = Depends(get_session),
+):
+    """Queue or reuse a cohort structural comparison run (200 on completed cache hit, 202 when queued/running)."""
+    from services.cohort_structural_analytics import (
+        apply_cohort_response_window,
+        compute_cohort_selection_signature,
+        normalize_cohort_structural_compare_params,
+    )
+
+    raw_params = request.model_dump(exclude={"force_refresh"})
+    try:
+        normalized = normalize_cohort_structural_compare_params(raw_params)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    all_job_ids = sorted(set(normalized["job_ids"]) | set(normalized.get("apo_job_ids") or []))
+    existing_jobs = set(
+        (await session.execute(select(Job.id).where(Job.id.in_(all_job_ids)))).scalars().all()
+    )
+    missing = [jid for jid in all_job_ids if jid not in existing_jobs]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"Job(s) not found: {', '.join(missing)}")
+
+    selection_signature = await compute_cohort_selection_signature(session, normalized)
+    try:
+        run, cache_hit = await request_selection_analysis(
+            session,
+            selection_signature,
+            COHORT_STRUCTURAL_COMPARE_ANALYSIS,
+            raw_params=normalized,
+            force_refresh=bool(request.force_refresh),
+            requested_by="ui",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if run.status == "completed" and cache_hit:
+        response.status_code = 200
+    elif run.status in {"queued", "running"}:
+        response.status_code = 202
+    else:
+        response.status_code = 200
+
+    full_result = load_analysis_result(run) if run.status == "completed" else None
+    payload = apply_cohort_response_window(
+        full_result,
+        run_id=str(run.id),
+        status=str(run.status),
+        cache_hit=bool(cache_hit),
+        selection_signature=selection_signature,
+        config=run.params_json or normalized,
+        error_message=run.error_message,
+        limit_models=500,
+        offset_models=0,
+        min_contact_persistence=0.05,
+        job_id=None,
+    )
+    return CohortCompareResponse.model_validate(payload)
+
+
+@router.get("/cohort-compare/{run_id}", response_model=CohortCompareResponse)
+async def get_cohort_structural_compare(
+    run_id: str,
+    limit_models: int = Query(500, ge=1, le=5000),
+    offset_models: int = Query(0, ge=0),
+    min_contact_persistence: float = Query(0.05, ge=0.0, le=1.0),
+    job_id: Optional[str] = Query(None),
+    session: AsyncSession = Depends(get_session),
+):
+    """Fetch status and windowed results of a cohort structural compare run."""
+    from services.cohort_structural_analytics import apply_cohort_response_window
+
+    run = await get_analysis_run_by_id(session, run_id)
+    if run is None or run.analysis_type != COHORT_STRUCTURAL_COMPARE_ANALYSIS:
+        raise HTTPException(status_code=404, detail="Cohort comparison run not found")
+
+    lim_val = int(_unwrap_query_param(limit_models))
+    off_val = int(_unwrap_query_param(offset_models))
+    min_p_val = float(_unwrap_query_param(min_contact_persistence))
+    jid_val = _unwrap_query_param(job_id)
+
+    full_result = load_analysis_result(run) if run.status == "completed" else None
+    payload = apply_cohort_response_window(
+        full_result,
+        run_id=str(run.id),
+        status=str(run.status),
+        cache_hit=bool(run.status == "completed"),
+        selection_signature=str(run.subject_id),
+        config=run.params_json or {},
+        error_message=run.error_message,
+        limit_models=lim_val,
+        offset_models=off_val,
+        min_contact_persistence=min_p_val,
+        job_id=str(jid_val).strip() if jid_val else None,
+    )
+    return CohortCompareResponse.model_validate(payload)
+
+
+@router.get("/cohort-compare/{run_id}/export.tsv")
+async def export_cohort_structural_compare_tsv(
+    run_id: str,
+    job_id: Optional[str] = Query(None),
+    session: AsyncSession = Depends(get_session),
+):
+    """Export full cohort model table as tab-separated values."""
+    from services.cohort_structural_analytics import render_cohort_tsv
+
+    run = await get_analysis_run_by_id(session, run_id)
+    if run is None or run.analysis_type != COHORT_STRUCTURAL_COMPARE_ANALYSIS:
+        raise HTTPException(status_code=404, detail="Cohort comparison run not found")
+    if run.status != "completed":
+        raise HTTPException(status_code=409, detail=f"Cohort comparison run status is {run.status}")
+    full_result = load_analysis_result(run)
+    if not isinstance(full_result, dict):
+        raise HTTPException(status_code=500, detail="Cohort comparison result payload is unavailable")
+
+    jid_val = _unwrap_query_param(job_id)
+    tsv_text = render_cohort_tsv(full_result, job_id=str(jid_val).strip() if jid_val else None)
+    return Response(
+        content=tsv_text,
+        media_type="text/tab-separated-values",
+        headers={"Content-Disposition": f'attachment; filename="cohort-compare-{run_id[:8]}.tsv"'},
+    )
+
+
+@router.get("/cohort-compare/{run_id}/aligned-cif")
+async def get_cohort_structural_compare_aligned_cif(
+    run_id: str,
+    job_id: Optional[str] = Query(None),
+    design_id: Optional[str] = Query(None),
+    session: AsyncSession = Depends(get_session),
+):
+    """Stream an in-memory Kabsch-aligned mmCIF with _entity.pdbx_description chain labels."""
+    import re
+    from paths import resolve_runtime_data_path
+    from pathlib import Path
+    from services.cohort_structural_analytics import render_aligned_mmcif, resolve_job_chain_labels
+
+    run = await get_analysis_run_by_id(session, run_id)
+    if run is None or run.analysis_type != COHORT_STRUCTURAL_COMPARE_ANALYSIS:
+        raise HTTPException(status_code=404, detail="Cohort comparison run not found")
+    if run.status != "completed":
+        raise HTTPException(status_code=409, detail=f"Cohort comparison run status is {run.status}")
+    full_result = load_analysis_result(run)
+    if not isinstance(full_result, dict):
+        raise HTTPException(status_code=500, detail="Cohort comparison result payload is unavailable")
+
+    jid_val = _unwrap_query_param(job_id)
+    did_val = _unwrap_query_param(design_id)
+    jid_str = str(jid_val).strip() if jid_val else None
+    did_str = str(did_val).strip() if did_val else None
+
+    runs_entries = [r for r in (full_result.get("runs") or []) if isinstance(r, dict)]
+    models_entries = [m for m in (full_result.get("models") or []) if isinstance(m, dict)]
+
+    target_model: Optional[Dict[str, Any]] = None
+    if did_str:
+        for m in models_entries:
+            if str(m.get("design_id")) == did_str and (not jid_str or str(m.get("job_id")) == jid_str):
+                target_model = m
+                break
+    elif jid_str:
+        run_entry = next((r for r in runs_entries if str(r.get("job_id")) == jid_str), None)
+        if run_entry and run_entry.get("representative_design_id"):
+            rep_did = str(run_entry["representative_design_id"])
+            target_model = next((m for m in models_entries if str(m.get("design_id")) == rep_did), None)
+    else:
+        ref_run = next((r for r in runs_entries if r.get("is_reference")), runs_entries[0] if runs_entries else None)
+        if ref_run and ref_run.get("representative_design_id"):
+            rep_did = str(ref_run["representative_design_id"])
+            target_model = next((m for m in models_entries if str(m.get("design_id")) == rep_did), None)
+
+    if target_model is None:
+        raise HTTPException(status_code=404, detail="Requested model not found in cohort comparison run")
+
+    target_did = str(target_model["design_id"])
+    target_jid = str(target_model["job_id"])
+    design = (await session.execute(select(Design).where(Design.id == target_did))).scalar_one_or_none()
+    if design is None:
+        raise HTTPException(status_code=404, detail="Design not found")
+    job = (await session.execute(select(Job).where(Job.id == target_jid))).scalar_one_or_none()
+
+    raw_pdb = str(design.pdb_path or "").strip()
+    if not raw_pdb:
+        raise HTTPException(status_code=404, detail="Structure file not found on disk")
+    structure_path = resolve_runtime_data_path(raw_pdb)
+    if not structure_path.exists():
+        raise HTTPException(status_code=404, detail="Structure file not found on disk")
+
+    chain_labels = resolve_job_chain_labels(job)
+    if not chain_labels:
+        run_entry = next((r for r in runs_entries if str(r.get("job_id")) == target_jid), None)
+        if run_entry and isinstance(run_entry.get("chain_labels"), dict):
+            chain_labels = dict(run_entry["chain_labels"])
+
+    transform = target_model.get("transform_row_major_4x4")
+    if not isinstance(transform, list) or len(transform) != 16:
+        raise HTTPException(status_code=500, detail="Invalid superposition transform matrix")
+
+    cif_text = render_aligned_mmcif(structure_path, transform, chain_labels)
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(design.name or target_did))[:80] or target_did
+    return Response(
+        content=cif_text,
+        media_type="chemical/x-mmcif",
+        headers={"Content-Disposition": f'inline; filename="{safe_name}_aligned.cif"'},
+    )
+
+
+# === SLICE 3: STRUCTURAL CROSS-ANALYSIS ENDPOINTS ===
+
+
+class StructuralCrossAnalysisRequest(BaseModel):
+    job_ids: List[str] = Field(..., min_length=1, max_length=24)
+    anchor_chain: str = "A"
+    cohort_run_id: Optional[str] = None
+    reference_job_id: Optional[str] = None
+    reference_sequence: Optional[str] = None
+    reference_numbering_offset: Optional[int] = None
+    reference_label: Optional[str] = None
+    residue_crosswalk: Optional[Dict[str, Dict[str, int]]] = None
+    rigid_core_plddt_cutoff: float = Field(default=80.0, ge=0.0, le=100.0)
+    subdomains: List[Dict[str, Any]] = Field(default_factory=list)
+    exclude_ranges: List[List[int]] = Field(default_factory=list)
+    pocket_pairs: List[Dict[str, Any]] = Field(default_factory=list)
+    shift_peak_threshold_angstrom: float = Field(default=1.5, gt=0.0, le=50.0)
+    max_models_per_job: Optional[int] = Field(default=None, ge=1)
+    compute_contact_persistence: bool = False
+    contact_distance_cutoff_angstrom: float = Field(default=4.5, gt=0.0, le=20.0)
+    receptor_chain: Optional[str] = None
+    partner_chain: Optional[str] = None
+    paralog_diff_pair: Optional[Dict[str, Any]] = None
+    force_refresh: bool = False
+
+
+class StructuralCrossAnalysisResponse(BaseModel):
+    run_id: str
+    status: str
+    cache_hit: bool = False
+    selection_signature: str
+    error_message: Optional[str] = None
+    config: Dict[str, Any] = Field(default_factory=dict)
+    jobs: List[Dict[str, Any]] = Field(default_factory=list)
+    pairwise_comparisons: List[Dict[str, Any]] = Field(default_factory=list)
+    pocket_widths: List[Dict[str, Any]] = Field(default_factory=list)
+    residue_rmsf: List[Dict[str, Any]] = Field(default_factory=list)
+    contact_persistence: Optional[Dict[str, List[Dict[str, Any]]]] = None
+    paralog_diff: Optional[Dict[str, Any]] = None
+    parquet_artifacts: Dict[str, Any] = Field(default_factory=dict)
+    stats_toolkit_status: str = "unavailable"
+    stats_toolkit: Dict[str, Any] = Field(default_factory=dict)
+
+
+@router.post("/structural-cross-analysis", response_model=StructuralCrossAnalysisResponse)
+async def request_structural_cross_analysis(
+    request: StructuralCrossAnalysisRequest,
+    response: Response,
+    session: AsyncSession = Depends(get_session),
+):
+    """Queue or reuse a structural cross-analysis run (200 on completed cache hit, 202 when queued/running)."""
+    from services.structural_cross_analysis import (
+        compute_structural_cross_analysis_selection_signature,
+        format_structural_cross_analysis_response,
+        normalize_structural_cross_analysis_params,
+    )
+
+    raw_params = request.model_dump(exclude={"force_refresh"})
+    try:
+        normalized = normalize_structural_cross_analysis_params(raw_params)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    all_job_ids = list(normalized["job_ids"])
+    existing_jobs = set(
+        (await session.execute(select(Job.id).where(Job.id.in_(all_job_ids)))).scalars().all()
+    )
+    missing = [jid for jid in all_job_ids if jid not in existing_jobs]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"Job(s) not found: {', '.join(missing)}")
+
+    cohort_run_id = normalized.get("cohort_run_id")
+    if cohort_run_id:
+        linked_cohort = await get_analysis_run_by_id(session, str(cohort_run_id))
+        if linked_cohort is None or linked_cohort.analysis_type != COHORT_STRUCTURAL_COMPARE_ANALYSIS:
+            raise HTTPException(status_code=404, detail=f"Linked cohort_run_id not found: {cohort_run_id}")
+        if linked_cohort.status != "completed":
+            raise HTTPException(status_code=409, detail=f"Linked cohort_run_id status is {linked_cohort.status}")
+
+    selection_signature = await compute_structural_cross_analysis_selection_signature(session, normalized)
+    try:
+        run, cache_hit = await request_selection_analysis(
+            session,
+            selection_signature,
+            STRUCTURAL_CROSS_ANALYSIS_V1,
+            raw_params=normalized,
+            force_refresh=bool(request.force_refresh),
+            requested_by="ui",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if run.status == "completed" and cache_hit:
+        response.status_code = 200
+    elif run.status in {"queued", "running"}:
+        response.status_code = 202
+    else:
+        response.status_code = 200
+
+    full_result = load_analysis_result(run) if run.status == "completed" else None
+    payload = format_structural_cross_analysis_response(
+        full_result,
+        run_id=str(run.id),
+        status=str(run.status),
+        cache_hit=bool(cache_hit),
+        selection_signature=selection_signature,
+        config=run.params_json or normalized,
+        error_message=run.error_message,
+    )
+    return StructuralCrossAnalysisResponse.model_validate(payload)
+
+
+@router.get("/structural-cross-analysis/{run_id}", response_model=StructuralCrossAnalysisResponse)
+async def get_structural_cross_analysis(
+    run_id: str,
+    session: AsyncSession = Depends(get_session),
+):
+    """Fetch status and persisted results of a structural cross-analysis run."""
+    from services.structural_cross_analysis import format_structural_cross_analysis_response
+
+    run = await get_analysis_run_by_id(session, run_id)
+    if run is None or run.analysis_type != STRUCTURAL_CROSS_ANALYSIS_V1:
+        raise HTTPException(status_code=404, detail="Structural cross-analysis run not found")
+
+    full_result = load_analysis_result(run) if run.status == "completed" else None
+    payload = format_structural_cross_analysis_response(
+        full_result,
+        run_id=str(run.id),
+        status=str(run.status),
+        cache_hit=bool(run.status == "completed"),
+        selection_signature=str(run.subject_id),
+        config=run.params_json or {},
+        error_message=run.error_message,
+    )
+    return StructuralCrossAnalysisResponse.model_validate(payload)
+
+
+@router.get("/structural-cross-analysis/{run_id}/aligned-cif")
+async def get_structural_cross_analysis_aligned_cif(
+    run_id: str,
+    job_id: Optional[str] = Query(None),
+    session: AsyncSession = Depends(get_session),
+):
+    """Stream an in-memory Kabsch-aligned medoid mmCIF for Mol* superposition."""
+    import re
+    from pathlib import Path
+    from paths import resolve_runtime_data_path
+    from services.cohort_structural_analytics import render_aligned_mmcif, resolve_job_chain_labels
+
+    run = await get_analysis_run_by_id(session, run_id)
+    if run is None or run.analysis_type != STRUCTURAL_CROSS_ANALYSIS_V1:
+        raise HTTPException(status_code=404, detail="Structural cross-analysis run not found")
+    if run.status != "completed":
+        raise HTTPException(status_code=409, detail=f"Structural cross-analysis run status is {run.status}")
+    full_result = load_analysis_result(run)
+    if not isinstance(full_result, dict):
+        raise HTTPException(status_code=500, detail="Structural cross-analysis result payload is unavailable")
+
+    jid_val = _unwrap_query_param(job_id)
+    jid_str = str(jid_val).strip() if jid_val else None
+
+    jobs_entries = [j for j in (full_result.get("jobs") or []) if isinstance(j, dict)]
+    if jid_str:
+        target_job = next((j for j in jobs_entries if str(j.get("job_id")) == jid_str), None)
+    else:
+        target_job = next(
+            (j for j in jobs_entries if j.get("is_reference")),
+            jobs_entries[0] if jobs_entries else None,
+        )
+
+    if target_job is None or not target_job.get("medoid_design_id"):
+        raise HTTPException(status_code=404, detail="Requested job medoid not found in structural cross-analysis run")
+
+    target_did = str(target_job["medoid_design_id"])
+    target_jid = str(target_job["job_id"])
+    design = (await session.execute(select(Design).where(Design.id == target_did))).scalar_one_or_none()
+    if design is None:
+        raise HTTPException(status_code=404, detail="Medoid design not found")
+    job = (await session.execute(select(Job).where(Job.id == target_jid))).scalar_one_or_none()
+
+    raw_pdb = str(design.pdb_path or "").strip()
+    if not raw_pdb:
+        raise HTTPException(status_code=404, detail="Structure file not found on disk")
+    structure_path = resolve_runtime_data_path(raw_pdb)
+    if not structure_path.exists():
+        raise HTTPException(status_code=404, detail="Structure file not found on disk")
+
+    chain_labels = resolve_job_chain_labels(job)
+    if not chain_labels and isinstance(target_job.get("chain_labels"), dict):
+        chain_labels = dict(target_job["chain_labels"])
+
+    transform = target_job.get("transform_row_major_4x4")
+    if not isinstance(transform, list) or len(transform) != 16:
+        raise HTTPException(status_code=500, detail="Invalid superposition transform matrix")
+
+    cif_text = render_aligned_mmcif(structure_path, transform, chain_labels)
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(design.name or target_did))[:80] or target_did
+    return Response(
+        content=cif_text,
+        media_type="chemical/x-mmcif",
+        headers={"Content-Disposition": f'inline; filename="{safe_name}_medoid_aligned.cif"'},
+    )
+
+
+# === SLICE 4: STRUCTURAL SURFACE BIOPHYSICS ENDPOINTS ===
+
+
+class StructuralSurfaceRequest(BaseModel):
+    job_ids: List[str] = Field(..., min_length=1, max_length=24)
+    anchor_chain: str = "A"
+    cross_analysis_run_id: Optional[str] = None
+    cohort_run_id: Optional[str] = None
+    reference_job_id: Optional[str] = None
+    reference_sequence: Optional[str] = None
+    reference_numbering_offset: Optional[int] = None
+    reference_label: Optional[str] = None
+    subdomains: List[Dict[str, Any]] = Field(default_factory=list)
+    custom_patches: Dict[str, List[int]] = Field(default_factory=dict)
+    residue_crosswalk: Optional[Dict[str, Dict[str, int]]] = None
+    ionic_strength_mM: float = Field(default=150.0, gt=0.0, le=5000.0)
+    salt_bridge_cutoff_angstrom: float = Field(default=4.0, gt=0.0, le=15.0)
+    exposed_sasa_threshold_angstrom2: float = Field(default=20.0, ge=0.0, le=500.0)
+    compute_interface_complementarity: bool = False
+    receptor_chain: Optional[str] = None
+    partner_chain: Optional[str] = None
+    interface_distance_cutoff_angstrom: float = Field(default=5.0, gt=0.0, le=20.0)
+    force_refresh: bool = False
+
+
+class StructuralSurfaceResponse(BaseModel):
+    run_id: str
+    status: str
+    cache_hit: bool = False
+    selection_signature: str
+    error_message: Optional[str] = None
+    config: Dict[str, Any] = Field(default_factory=dict)
+    physics: Dict[str, Any] = Field(default_factory=dict)
+    patch_definitions: Dict[str, Any] = Field(default_factory=dict)
+    jobs: List[Dict[str, Any]] = Field(default_factory=list)
+    pairwise_charge_diffs: List[Dict[str, Any]] = Field(default_factory=list)
+    residue_surface: List[Dict[str, Any]] = Field(default_factory=list)
+    interface_complementarity: Optional[List[Dict[str, Any]]] = None
+    parquet_artifacts: Dict[str, Any] = Field(default_factory=dict)
+    stats_toolkit_status: str = "unavailable"
+    stats_toolkit: Dict[str, Any] = Field(default_factory=dict)
+
+
+@router.post("/structural-surface", response_model=StructuralSurfaceResponse)
+async def request_structural_surface(
+    request: StructuralSurfaceRequest,
+    response: Response,
+    session: AsyncSession = Depends(get_session),
+):
+    """Queue or reuse a structural surface biophysics run (200 on completed cache hit, 202 when queued/running)."""
+    from services.structural_surface_analytics import (
+        compute_structural_surface_selection_signature,
+        format_structural_surface_response,
+        normalize_structural_surface_params,
+    )
+
+    raw_params = request.model_dump(exclude={"force_refresh"})
+    try:
+        normalized = normalize_structural_surface_params(raw_params)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    all_job_ids = list(normalized["job_ids"])
+    existing_jobs = set(
+        (await session.execute(select(Job.id).where(Job.id.in_(all_job_ids)))).scalars().all()
+    )
+    missing = [jid for jid in all_job_ids if jid not in existing_jobs]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"Job(s) not found: {', '.join(missing)}")
+
+    cross_run_id = normalized.get("cross_analysis_run_id")
+    if cross_run_id:
+        linked_cross = await get_analysis_run_by_id(session, str(cross_run_id))
+        if linked_cross is None or linked_cross.analysis_type != STRUCTURAL_CROSS_ANALYSIS_V1:
+            raise HTTPException(status_code=404, detail=f"Linked cross_analysis_run_id not found: {cross_run_id}")
+        if linked_cross.status != "completed":
+            raise HTTPException(status_code=409, detail=f"Linked cross_analysis_run_id status is {linked_cross.status}")
+
+    cohort_run_id = normalized.get("cohort_run_id")
+    if cohort_run_id:
+        linked_cohort = await get_analysis_run_by_id(session, str(cohort_run_id))
+        if linked_cohort is None or linked_cohort.analysis_type != COHORT_STRUCTURAL_COMPARE_ANALYSIS:
+            raise HTTPException(status_code=404, detail=f"Linked cohort_run_id not found: {cohort_run_id}")
+        if linked_cohort.status != "completed":
+            raise HTTPException(status_code=409, detail=f"Linked cohort_run_id status is {linked_cohort.status}")
+
+    selection_signature = await compute_structural_surface_selection_signature(session, normalized)
+    try:
+        run, cache_hit = await request_selection_analysis(
+            session,
+            selection_signature,
+            STRUCTURAL_SURFACE_V1,
+            raw_params=normalized,
+            force_refresh=bool(request.force_refresh),
+            requested_by="ui",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if run.status == "completed" and cache_hit:
+        response.status_code = 200
+    elif run.status in {"queued", "running"}:
+        response.status_code = 202
+    else:
+        response.status_code = 200
+
+    full_result = load_analysis_result(run) if run.status == "completed" else None
+    payload = format_structural_surface_response(
+        full_result,
+        run_id=str(run.id),
+        status=str(run.status),
+        cache_hit=bool(cache_hit),
+        selection_signature=selection_signature,
+        config=run.params_json or normalized,
+        error_message=run.error_message,
+    )
+    return StructuralSurfaceResponse.model_validate(payload)
+
+
+@router.get("/structural-surface/{run_id}", response_model=StructuralSurfaceResponse)
+async def get_structural_surface(
+    run_id: str,
+    session: AsyncSession = Depends(get_session),
+):
+    """Fetch status and persisted results of a structural surface biophysics run."""
+    from services.structural_surface_analytics import format_structural_surface_response
+
+    run = await get_analysis_run_by_id(session, run_id)
+    if run is None or run.analysis_type != STRUCTURAL_SURFACE_V1:
+        raise HTTPException(status_code=404, detail="Structural surface analysis run not found")
+
+    full_result = load_analysis_result(run) if run.status == "completed" else None
+    payload = format_structural_surface_response(
+        full_result,
+        run_id=str(run.id),
+        status=str(run.status),
+        cache_hit=bool(run.status == "completed"),
+        selection_signature=str(run.subject_id),
+        config=run.params_json or {},
+        error_message=run.error_message,
+    )
+    return StructuralSurfaceResponse.model_validate(payload)

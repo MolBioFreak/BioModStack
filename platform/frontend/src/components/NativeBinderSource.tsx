@@ -3,7 +3,7 @@ import { materializeExactStructure } from '../lib/api';
 import { TargetAntigenSelector, type SelectedTarget } from './TargetAntigenSelector';
 import { FrameworkBrowser } from './FrameworkBrowser';
 import { StructureWorkbench } from '../structureViewer/StructureWorkbench';
-import { EpitopeSelector } from './EpitopeSelector';
+import { EpitopeSelector, buildUnambiguousCompactKeySet, isResidueSelected } from './EpitopeSelector';
 import { createBC2SourceSession, preparePdbStructureSource, type BC2Document, type BC2Source } from '../lib/bindcraft2StructureInputs';
 import { boltzgenPositionsFromSelection, fetchBoltzgenSourcePositions, nativeBinderField, portableNativeSource, ppiflowHotspotsFromSelection, type NativeBinderModel } from '../lib/nativeBinderAuthoring';
 import type { ResidueRef } from '../structureViewer/contracts/structureIdentity';
@@ -53,7 +53,21 @@ export function NativeBinderSource({ model, mode, field, label, values, onPatch,
             setDocument(doc); setFamily(families.get(inspectedPath) || doc);
             const selected = doc.models.find(item => item.number === savedReference?.modelNumber) || (doc.models.length === 1 ? doc.models[0] : undefined);
             latest.current.onChains(field, selected?.chains.map(chain => chain.id) || []);
-            if (model === 'ppiflow' && (doc.format === 'cif' || (doc.models.length > 1 && savedReference?.modelNumber !== undefined)) && (doc.models.length === 1 || savedReference?.modelNumber !== undefined)) void choose({ name: inspectedPath, ...savedReference, path: inspectedPath }, doc, true);
+            if (model === 'ppiflow' && (doc.format === 'cif' || (doc.models.length > 1 && savedReference?.modelNumber !== undefined)) && (doc.models.length === 1 || savedReference?.modelNumber !== undefined)) {
+                void choose({ name: inspectedPath, ...savedReference, path: inspectedPath }, doc, true);
+            } else if (model === 'boltzgen' && doc.models.length > 1 && savedReference?.modelNumber !== undefined) {
+                const chosen = doc.models.find(item => item.number === savedReference.modelNumber);
+                if (!chosen) {
+                    setError(`Source model ${savedReference.modelNumber} is not available in this exact document. The source reference is retained; no primary fallback was applied.`);
+                    return;
+                }
+                void choose({
+                    name: `model-${savedReference.modelNumber}.${doc.format}`,
+                    file: new File([chosen.content], `model-${savedReference.modelNumber}.${doc.format}`),
+                    derivedFrom: savedReference,
+                    modelNumber: savedReference.modelNumber,
+                }, doc);
+            }
         }).catch(error => { if (epoch.current === token) setError(errorText(error)); });
         return () => { epoch.current++; };
         // A native path is the authoritative document identity. Saved metadata is
@@ -104,16 +118,27 @@ export function NativeBinderSource({ model, mode, field, label, values, onPatch,
     };
     const adopted = useRef(false);
     useEffect(() => {
-        if (adopted.current || role !== 'target_pdb' || Object.hasOwn(values, field) || !values.target_source) return;
+        const hasFieldValue = Object.hasOwn(values, field) && values[field] !== undefined && values[field] !== null;
+        if (adopted.current || role !== 'target_pdb' || hasFieldValue || !values.target_source) return;
         adopted.current = true;
         const source = values.target_source as BC2Source;
-        const number = typeof values.target_model_number === 'number' ? values.target_model_number : undefined;
+        const number = typeof values.target_model_number === 'number'
+            ? values.target_model_number
+            : (typeof source.modelNumber === 'number' ? source.modelNumber : undefined);
         if (number === undefined) { void choose(source); return; }
         const token = ++epoch.current;
         void session.read(source).then(family => {
             if (epoch.current !== token) return;
+            if (source.derivedFrom && source.modelNumber === number && family.models.length === 1) {
+                void choose(source, family);
+                return;
+            }
             const selected = family.models.find(item => item.number === number);
             if (!selected) { setError(`Source model ${number} is not available in this exact document. The source reference is retained; no primary fallback was applied.`); return; }
+            if (family.models.length === 1) {
+                void choose({ ...source, modelNumber: number }, family);
+                return;
+            }
             void choose({ name: `model-${number}.${family.format}`, file: new File([selected.content], `model-${number}.${family.format}`), derivedFrom: source, modelNumber: number }, family);
         }).catch(error => { if (epoch.current === token) setError(errorText(error)); });
         // The source handoff is adopted once, only into an untouched native field.
@@ -161,7 +186,7 @@ export function NativeBinderSource({ model, mode, field, label, values, onPatch,
                 selectResidues(refs.some(same) ? refs.filter(other => !same(other)) : [...refs, ref]);
             }} />
             </div>
-            <div hidden={view !== 'sequence' && !fullView}><EpitopeSelector chains={chains} selectedResidues={new Set(refs.map(ref => `${ref.authAsymId}${ref.authSeqId}${ref.insertionCode || ''}`))} onSelectionChange={keys => selectResidues(chains.flatMap(chain => chain.residues.filter(residue => keys.has(`${chain.id}${residue.resNum}${residue.iCode || ''}`)).map(residue => ({ documentId, authAsymId: chain.id, authSeqId: residue.resNum, insertionCode: residue.iCode }))))} selectedLabel="Inspection selection (author numbering)" /></div>
+            <div hidden={view !== 'sequence' && !fullView}><EpitopeSelector chains={chains} selectedResidues={new Set(refs.map(ref => `${ref.authAsymId}:${ref.authSeqId}${ref.insertionCode || ''}`))} onSelectionChange={keys => { const unambiguous = buildUnambiguousCompactKeySet(chains); selectResidues(chains.flatMap(chain => chain.residues.filter(residue => isResidueSelected(residue, keys, unambiguous, chain.id)).map(residue => ({ documentId, authAsymId: chain.id, authSeqId: residue.resNum, insertionCode: residue.iCode })))); }} selectedLabel="Inspection selection (author numbering)" /></div>
             {isTarget && model === 'ppiflow' ? <button type="button" className={button} onClick={() => {
                 try { onPatch({ specified_hotspots: ppiflowHotspotsFromSelection(document, documentId, refs, String(values[mode === 'protein_binder' ? 'target_chain' : 'antigen_chain'] || ''), mode) }); setError(''); }
                 catch (error) { setError(errorText(error)); }

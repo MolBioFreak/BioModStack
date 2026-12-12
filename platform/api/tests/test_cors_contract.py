@@ -30,6 +30,7 @@ def test_cors_contract_limits_defaults_to_local_cordova_and_loopback_origins() -
     origins = load_default_origins()
 
     assert "https://localhost" in origins
+    assert "https://tauri.localhost" in origins
     assert "http://localhost" in origins
     assert "https://127.0.0.1" in origins
     assert "https://node.example.ts.net" not in origins

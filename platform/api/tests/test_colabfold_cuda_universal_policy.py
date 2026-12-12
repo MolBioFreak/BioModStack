@@ -1,0 +1,667 @@
+"""Unit tests for universal colabfold_cuda routing policy, asset closure, and child propagation (R1, R4, R5 / C1, C2, C4)."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from model_registry import native_checkpoint_dependencies, selected_execution_metadata
+from services.colabfold_cuda_policy import (
+    COLABFOLD_CUDA_MODEL_FLAG_KEYS,
+    COLABFOLD_CUDA_SIF_NAME,
+    WEIGHT_MARKERS,
+    colabfold_cuda_fallback_reasons,
+    colabfold_cuda_required_weight_keys,
+    is_colabfold_cuda_enabled_for,
+    resolve_workflow_cf_models,
+    resolve_workflow_colabfold_cuda_flags,
+)
+
+SAMPLE_PDB = (
+    "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 20.00           N\n"
+    "ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 20.00           C\n"
+    "ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00 20.00           C\n"
+    "ATOM      4  O   ALA A   1       1.251   2.390   0.000  1.00 20.00           O\n"
+    "END\n"
+)
+
+
+def _install_fake_cf_assets(tmp_path: Path, weight_keys: list[str] | tuple[str, ...] | None = None) -> tuple[Path, Path]:
+    container_root = tmp_path / "containers"
+    container_root.mkdir(parents=True, exist_ok=True)
+    (container_root / COLABFOLD_CUDA_SIF_NAME).write_bytes(b"fake-sif")
+
+    weights_root = tmp_path / "weights"
+    cf_dir = weights_root / "colabfold_cuda"
+    keys = list(WEIGHT_MARKERS.keys()) if weight_keys is None else list(weight_keys)
+    for key in keys:
+        for rel in WEIGHT_MARKERS[key]:
+            marker = cf_dir / rel
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_bytes(b"ok")
+    return container_root, weights_root
+
+
+def test_per_model_flag_helpers_and_precedence():
+    assert COLABFOLD_CUDA_MODEL_FLAG_KEYS == {
+        "protenix": "use_colabfold_cuda_protenix",
+        "boltz2": "use_colabfold_cuda_boltz2",
+        "opendde": "use_colabfold_cuda_opendde",
+        "esmfold2": "use_colabfold_cuda_esmfold2",
+        "bioemu2": "use_colabfold_cuda_bioemu2",
+        "rfd4_proteina": "use_colabfold_cuda_rfd4_proteina",
+    }
+
+    assert is_colabfold_cuda_enabled_for("boltz2", {}) is False
+    assert is_colabfold_cuda_enabled_for("boltz2", {"use_colabfold_cuda": True}) is True
+    assert is_colabfold_cuda_enabled_for("boltz", {"use_colabfold_cuda": True}) is True
+    assert is_colabfold_cuda_enabled_for("protenix_v2", {"use_colabfold_cuda": "true"}) is True
+
+    # Per-model boolean overrides global flag in both directions
+    mixed = {"use_colabfold_cuda": True, "use_colabfold_cuda_boltz2": False}
+    assert is_colabfold_cuda_enabled_for("boltz2", mixed) is False
+    assert is_colabfold_cuda_enabled_for("protenix", mixed) is True
+
+    override_on = {"use_colabfold_cuda": False, "use_colabfold_cuda_esmfold2": True}
+    assert is_colabfold_cuda_enabled_for("esmfold2", override_on) is True
+    assert is_colabfold_cuda_enabled_for("boltz2", override_on) is False
+
+    # CM runtime registry fallback
+    cm_params = {"cm_runtime_registry": {"runtime_backend": "colabfold_cuda"}}
+    assert is_colabfold_cuda_enabled_for("bioemu2", cm_params) is True
+    assert is_colabfold_cuda_enabled_for("bioemu2", {**cm_params, "use_colabfold_cuda_bioemu2": False}) is False
+    assert is_colabfold_cuda_enabled_for("bioemu2", {**cm_params, "use_colabfold_cuda": False}) is False
+
+    # Forbidden OpenDDE v1 and unknown models never enable
+    assert is_colabfold_cuda_enabled_for("opendde_v1", {"use_colabfold_cuda": True}) is False
+    assert is_colabfold_cuda_enabled_for("rosettafold3", {"use_colabfold_cuda": True}) is False
+
+
+def test_resolve_workflow_cf_models_universal_coverage(tmp_path: Path):
+    # Direct 6 models + blind_pose mode
+    assert resolve_workflow_cf_models("protenix", {}) == ["protenix"]
+    assert resolve_workflow_cf_models("boltz2", {}) == ["boltz2"]
+    assert resolve_workflow_cf_models("boltz", {}) == ["boltz2"]
+    assert resolve_workflow_cf_models("opendde", {}) == ["opendde"]
+    assert resolve_workflow_cf_models("esmfold2", {}) == ["esmfold2"]
+    assert resolve_workflow_cf_models("esmfold2", {}, mode="blind_pose") == ["esmfold2"]
+    assert resolve_workflow_cf_models("binder_blind_pose", {}) == ["esmfold2"]
+    assert resolve_workflow_cf_models("bioemu2", {}) == ["bioemu2"]
+    assert resolve_workflow_cf_models("rfd4_proteina", {}, mode="generate") == ["rfd4_proteina"]
+
+    # Wrappers: structure_prediction & complex_prediction
+    assert resolve_workflow_cf_models("structure_prediction", {}) == ["boltz2"]
+    assert resolve_workflow_cf_models("structure_prediction", {"pred_method": "protenix"}) == ["protenix"]
+    assert resolve_workflow_cf_models("structure_prediction", {"pred_method": "esmfold2"}) == ["esmfold2"]
+    assert resolve_workflow_cf_models("structure_prediction", {"pred_method": "opendde"}) == ["opendde"]
+    assert resolve_workflow_cf_models("structure_prediction", {"pred_method": "boltz_protenix"}) == ["boltz2", "protenix"]
+    assert resolve_workflow_cf_models("complex_prediction", {}) == ["boltz2"]
+    assert resolve_workflow_cf_models("complex_prediction", {"pred_method": "opendde"}) == ["opendde"]
+    assert resolve_workflow_cf_models("complex_prediction", {"pred_method": "boltz_protenix"}) == ["boltz2", "protenix"]
+    assert resolve_workflow_cf_models("structure_prediction", {"pred_method": "fold_cp"}) == []
+
+    # Conformational mapping (inline dict and cm_request_path)
+    assert resolve_workflow_cf_models("conformational_mapping", {"cm_request": {"backend": "bioemu2_ensemble"}}) == ["bioemu2"]
+    assert resolve_workflow_cf_models("conformational_mapping", {"cm_request": {"backend": "protenix_v2_ensemble"}}) == ["protenix"]
+    assert resolve_workflow_cf_models("conformational_mapping", {"cm_request": {"backend": "opendde_v2_ensemble"}}) == ["opendde"]
+    assert resolve_workflow_cf_models("conformational_mapping", {"cm_request": {"backend": "confornets"}}) == []
+    req_file = tmp_path / "cm_req.json"
+    req_file.write_text(json.dumps({"backend": "bioemu2_ensemble"}), encoding="utf-8")
+    assert resolve_workflow_cf_models("conformational_mapping", {"cm_request_path": str(req_file)}) == ["bioemu2"]
+
+    # antibody_child (matches workflows/antibody_child.nf defaults & aliases)
+    assert resolve_workflow_cf_models("antibody_child", {}) == ["boltz2"]
+    assert resolve_workflow_cf_models("antibody_child", {"structure_validator": "boltz"}) == ["boltz2"]
+    assert resolve_workflow_cf_models("antibody_child", {"structure_validator": "protenix_v2"}) == ["protenix"]
+    assert resolve_workflow_cf_models("antibody_child", {"structure_validator": "esmfold2"}) == ["esmfold2"]
+    assert resolve_workflow_cf_models("antibody_child", {"structure_validator": "opendde_v2"}) == ["opendde"]
+    assert resolve_workflow_cf_models("antibody_child", {"structure_validator": "opendde_v2_co"}) == ["opendde"]
+    assert resolve_workflow_cf_models("antibody_child", {"structure_validator": "opendde_v1"}) == []
+
+    # antibody_denovo & template_antibody_denovo
+    assert resolve_workflow_cf_models("antibody_denovo", {"target_pdb": "/t.pdb"}) == ["boltz2"]
+    assert resolve_workflow_cf_models(
+        "antibody_denovo",
+        {"target_protein_seq": "MKTLL", "structure_validator": "protenix_v2"},
+    ) == ["boltz2", "protenix"]
+    assert resolve_workflow_cf_models(
+        "template_antibody_denovo",
+        {"target_protein_seq": "MKTLL", "structure_validator": "esmfold2"},
+    ) == ["boltz2", "esmfold2"]
+    assert resolve_workflow_cf_models(
+        "antibody_denovo",
+        {"target_protein_seq": "MKTLL", "run_structure_validation": False},
+    ) == ["boltz2"]
+    assert resolve_workflow_cf_models(
+        "antibody_denovo",
+        {"target_pdb": "/t.pdb", "run_structure_validation": False},
+    ) == []
+    assert resolve_workflow_cf_models(
+        "antibody_denovo",
+        {"target_protein_seq": "MKTLL", "structure_validator": "boltz2"},
+    ) == ["boltz2"]
+    # Non-antibody_denovo.nf modes route to BoltzGen/PPIFlow only
+    assert resolve_workflow_cf_models("template_antibody_denovo", {}, mode="maturation_child") == []
+    assert resolve_workflow_cf_models("antibody_denovo", {}, mode="generator_backbone_refine") == []
+    assert resolve_workflow_cf_models("antibody_denovo", {}, mode="nanobody_binder") == []
+
+    # protein_design
+    assert resolve_workflow_cf_models("protein_design", {}) == ["boltz2"]
+    assert resolve_workflow_cf_models("protein_design", {"pred_method": "opendde"}) == ["opendde"]
+    assert resolve_workflow_cf_models("protein_design", {"structure_validator": "opendde_v2"}) == ["opendde"]
+    assert resolve_workflow_cf_models("protein_design", {"sequence_input": "MKTLL", "pred_method": "protenix"}) == ["protenix"]
+    assert resolve_workflow_cf_models("protein_design", {"sequence_input": "MKTLL", "pred_method": "boltz_protenix"}) == ["boltz2", "protenix"]
+    assert resolve_workflow_cf_models("protein_design", {"diffusion_method": "boltzgen"}) == []
+    assert resolve_workflow_cf_models("protein_design", {"run_rfd_only": True}) == []
+    assert resolve_workflow_cf_models("protein_design", {"skip_pred": True}) == []
+
+    # protein_modification_experimental (region_redesign & de_novo_design) + region_redesign alias
+    assert resolve_workflow_cf_models("protein_modification_experimental", {}, mode="region_redesign") == ["protenix"]
+    assert resolve_workflow_cf_models(
+        "protein_modification_experimental",
+        {"plr_structure_validators": "boltz2,esmfold2,protenix_v2,opendde_v2"},
+        mode="region_redesign",
+    ) == ["boltz2", "esmfold2", "protenix", "opendde"]
+    assert resolve_workflow_cf_models(
+        "region_redesign",
+        {"validators": ["protenix_v2", "boltz2", "protenix"]},
+    ) == ["protenix", "boltz2"]
+    assert resolve_workflow_cf_models(
+        "region_redesign",
+        {"validation_methods": "esmfold2,opendde_v2"},
+    ) == ["esmfold2", "opendde"]
+    assert resolve_workflow_cf_models(
+        "protein_modification_experimental",
+        {"plr_validation_input_pdbs": "/some/dir"},
+        mode="region_redesign",
+    ) == []
+    assert resolve_workflow_cf_models("protein_modification_experimental", {}, mode="de_novo_design") == ["rfd4_proteina"]
+    assert resolve_workflow_cf_models(
+        "protein_modification_experimental",
+        {"generator": "rfd4_proteina"},
+        mode="de_novo_design",
+    ) == ["rfd4_proteina"]
+    for non_cf_gen in ("disco", "laproteina", "complexa", "opendde_co"):
+        assert resolve_workflow_cf_models(
+            "protein_modification_experimental",
+            {"generator": non_cf_gen},
+            mode="de_novo_design",
+        ) == []
+
+    # Out-of-scope workflows
+    for unrelated in ("boltzgen", "bindcraft2", "caliby", "nanopore", "rosettafold3", "pytorch_frustratometer"):
+        assert resolve_workflow_cf_models(unrelated, {}) == []
+
+
+def test_c1_resolve_workflow_colabfold_cuda_flags_all_workflows(tmp_path: Path):
+    container_root, weights_root = _install_fake_cf_assets(tmp_path)
+
+    cases = [
+        ("protenix", None, {}, ["protenix"]),
+        ("boltz2", None, {}, ["boltz2"]),
+        ("opendde", None, {}, ["opendde"]),
+        ("esmfold2", "predict", {}, ["esmfold2"]),
+        ("esmfold2", "blind_pose", {"esmfold2_validation_variant": "full"}, ["esmfold2"]),
+        ("bioemu2", None, {"mode": "equilibrium"}, ["bioemu2"]),
+        ("rfd4_proteina", "generate", {}, ["rfd4_proteina"]),
+        ("structure_prediction", None, {"pred_method": "protenix"}, ["protenix"]),
+        ("complex_prediction", None, {"pred_method": "boltz_protenix"}, ["boltz2", "protenix"]),
+        ("conformational_mapping", "map", {"cm_request": {"backend": "bioemu2_ensemble"}}, ["bioemu2"]),
+        ("antibody_child", "validation_batch", {"structure_validator": "opendde_v2"}, ["opendde"]),
+        (
+            "antibody_denovo",
+            "antibody_denovo_pipeline",
+            {"target_protein_seq": "MKTLL", "structure_validator": "protenix_v2"},
+            ["boltz2", "protenix"],
+        ),
+        ("protein_design", None, {"pred_method": "boltz"}, ["boltz2"]),
+        (
+            "protein_modification_experimental",
+            "region_redesign",
+            {"plr_structure_validators": "boltz2,esmfold2,protenix_v2,opendde_v2"},
+            ["boltz2", "esmfold2", "protenix", "opendde"],
+        ),
+        (
+            "protein_modification_experimental",
+            "de_novo_design",
+            {"generator": "rfd4_proteina"},
+            ["rfd4_proteina"],
+        ),
+    ]
+
+    for model_id, mode, params, expected_models in cases:
+        res = resolve_workflow_colabfold_cuda_flags(
+            model_id,
+            params,
+            mode=mode,
+            container_root=container_root,
+            weights_root=weights_root,
+            require_installed=True,
+        )
+        assert res["eligible_models"] == expected_models, (model_id, mode)
+        assert res["active_models"] == expected_models, (model_id, mode)
+        assert res["fallback_reasons_by_model"] == {}, (model_id, mode)
+        updates = res["params_updates"]
+        assert updates["use_colabfold_cuda"] is True, (model_id, mode)
+        for m in expected_models:
+            assert updates[COLABFOLD_CUDA_MODEL_FLAG_KEYS[m]] is True
+        assert updates["colabfold_cuda_container_path"].endswith("colabfold_cuda.sif")
+        assert updates["colabfold_cuda_weights"] == str(weights_root / "colabfold_cuda")
+
+
+def test_c2_mixed_validator_partial_fallback_and_explicit_opt_outs(tmp_path: Path):
+    container_root, weights_root = _install_fake_cf_assets(tmp_path)
+
+    # Boltz affinity head falls back ONLY Boltz-2; Protenix, ESMFold2, OpenDDE remain on colabfold_cuda
+    params = {
+        "plr_structure_validators": ["boltz2", "esmfold2", "protenix_v2", "opendde_v2"],
+        "boltz_predict_affinity": True,
+    }
+    res = resolve_workflow_colabfold_cuda_flags(
+        "protein_modification_experimental",
+        params,
+        mode="region_redesign",
+        container_root=container_root,
+        weights_root=weights_root,
+        require_installed=True,
+    )
+    assert res["eligible_models"] == ["boltz2", "esmfold2", "protenix", "opendde"]
+    assert res["active_models"] == ["esmfold2", "protenix", "opendde"]
+    assert list(res["fallback_reasons_by_model"].keys()) == ["boltz2"]
+    assert "boltz2_affinity_head_requires_pytorch" in res["fallback_reasons_by_model"]["boltz2"]
+
+    updates = res["params_updates"]
+    assert updates["use_colabfold_cuda_boltz2"] is False
+    assert updates["use_colabfold_cuda_esmfold2"] is True
+    assert updates["use_colabfold_cuda_protenix"] is True
+    assert updates["use_colabfold_cuda_opendde"] is True
+    assert "use_colabfold_cuda" not in updates
+    assert updates["colabfold_cuda_container_path"].endswith("colabfold_cuda.sif")
+    assert updates["colabfold_cuda_weights"] == str(weights_root / "colabfold_cuda")
+
+    # Per-model explicit opt-out only disables that model
+    assert colabfold_cuda_fallback_reasons("protenix", {"use_colabfold_cuda_protenix": False}) == [
+        "explicit_colabfold_cuda_disabled:protenix"
+    ]
+    assert colabfold_cuda_fallback_reasons("boltz2", {"use_colabfold_cuda_protenix": False}) == []
+
+    # Global pytorch opt-out disables all models and preserves use_colabfold_cuda=False
+    opt_out = resolve_workflow_colabfold_cuda_flags(
+        "protein_modification_experimental",
+        {"plr_structure_validators": "boltz2,protenix_v2", "runtime_backend": "pytorch"},
+        mode="region_redesign",
+        container_root=container_root,
+        weights_root=weights_root,
+        require_installed=True,
+    )
+    assert opt_out["active_models"] == []
+    assert opt_out["params_updates"]["use_colabfold_cuda"] is False
+    assert opt_out["params_updates"]["use_colabfold_cuda_boltz2"] is False
+    assert opt_out["params_updates"]["use_colabfold_cuda_protenix"] is False
+    assert "colabfold_cuda_container_path" not in opt_out["params_updates"]
+
+    # Partial installed weights: missing full ESMFold2 weight falls back ONLY ESMFold2 (zero refusal gate)
+    partial_c, partial_w = _install_fake_cf_assets(tmp_path / "partial", weight_keys=["boltz2", "protenix2", "esmc", "esmfold2_1_fast"])
+    partial_res = resolve_workflow_colabfold_cuda_flags(
+        "antibody_denovo",
+        {
+            "target_protein_seq": "MKTLL",
+            "structure_validator": "esmfold2",
+            "esmfold2_validation_variant": "full",
+        },
+        container_root=partial_c,
+        weights_root=partial_w,
+        require_installed=True,
+    )
+    assert partial_res["eligible_models"] == ["boltz2", "esmfold2"]
+    assert partial_res["active_models"] == ["boltz2"]
+    assert partial_res["params_updates"]["use_colabfold_cuda_boltz2"] is True
+    assert partial_res["params_updates"]["use_colabfold_cuda_esmfold2"] is False
+    assert any("af3am-esmfold2_1/" in r for r in partial_res["fallback_reasons_by_model"]["esmfold2"])
+
+    # OpenDDE CM multi-GPU CP fallback
+    cm_od = resolve_workflow_colabfold_cuda_flags(
+        "conformational_mapping",
+        {"cm_request": {"backend": "opendde_v2_ensemble", "opendde": {"cp_size": 2}}},
+        mode="map",
+        container_root=container_root,
+        weights_root=weights_root,
+        require_installed=True,
+    )
+    assert cm_od["active_models"] == []
+    assert "opendde_multigpu_cp_requires_opendde_sif" in cm_od["fallback_reasons_by_model"]["opendde"]
+
+
+def test_esmfold2_validation_variant_weight_keys_and_checkpoint_deps():
+    assert colabfold_cuda_required_weight_keys("esmfold2", {"esmfold2_validation_variant": "full"}) == ["esmc", "esmfold2_1"]
+    assert colabfold_cuda_required_weight_keys("esmfold2", {"esmfold2_validation_variant": "fast"}) == ["esmc", "esmfold2_1_fast"]
+    assert colabfold_cuda_required_weight_keys(
+        "esmfold2",
+        {"esmfold2_validation_variant": "full", "esmf_model_variant": "fast"},
+    ) == ["esmc", "esmfold2_1"]
+
+    for proc in ("ESMFold2FromPdb", "BinderBlindPoseESMFold2", "BatchESMFold2Validation"):
+        full_deps, blockers = native_checkpoint_dependencies(
+            proc,
+            {"use_colabfold_cuda_esmfold2": True, "esmfold2_validation_variant": "full"},
+        )
+        assert not blockers
+        assert {d.relative_path for d in full_deps} == {
+            "colabfold_cuda/af3am-esmfold2_1",
+            "colabfold_cuda/af3am-esmc",
+            "protenix/common/components.cif",
+        }
+        fast_deps, blockers = native_checkpoint_dependencies(
+            proc,
+            {"use_colabfold_cuda_esmfold2": True, "esmfold2_validation_variant": "fast"},
+        )
+        assert not blockers
+        assert {d.relative_path for d in fast_deps} == {
+            "colabfold_cuda/af3am-esmfold2_1_fast",
+            "colabfold_cuda/af3am-esmc",
+            "protenix/common/components.cif",
+        }
+
+    ptc_deps, ptc_blockers = native_checkpoint_dependencies("PredictTargetComplex", {"use_colabfold_cuda_boltz2": True})
+    assert not ptc_blockers
+    assert {d.relative_path for d in ptc_deps} == {
+        "colabfold_cuda/af3am-boltz2",
+        "protenix/common/components.cif",
+    }
+    # When Boltz-2 colabfold_cuda is disabled, PredictTargetComplex does not emit CF weights
+    ptc_off, _ = native_checkpoint_dependencies(
+        "PredictTargetComplex",
+        {"use_colabfold_cuda": True, "use_colabfold_cuda_boltz2": False},
+    )
+    assert ptc_off == ()
+
+
+def test_c2_c4_native_components_mixed_region_redesign_exact_images_and_weights(tmp_path: Path):
+    container_root, weights_root = _install_fake_cf_assets(tmp_path)
+    base_params = {
+        "plr_sequence_input_pdbs": str(tmp_path),
+        "plr_structure_validators": ["boltz2", "esmfold2", "protenix_v2", "opendde_v2"],
+        "boltz_predict_affinity": True,
+        "esmfold2_validation_variant": "fast",
+        "interactive_gating": False,
+    }
+    decision = resolve_workflow_colabfold_cuda_flags(
+        "protein_modification_experimental",
+        base_params,
+        mode="region_redesign",
+        container_root=container_root,
+        weights_root=weights_root,
+        require_installed=True,
+    )
+    merged = {**base_params, **decision["params_updates"]}
+
+    meta = selected_execution_metadata(
+        "protein_modification_experimental",
+        "region_redesign",
+        merged,
+        "workflows/region_redesign.nf",
+    )
+    deps = {(d.kind, d.relative_path) for d in meta.dependencies}
+
+    # Boltz-2 fell back -> boltz2.sif + PyTorch boltz weights
+    assert ("image", "boltz2.sif") in deps
+    assert ("weights", "boltz/boltz2_conf.ckpt") in deps
+    assert ("weights", "colabfold_cuda/af3am-boltz2") not in deps
+
+    # Sibling validators stay on colabfold_cuda.sif + exact compact bundles ONLY
+    assert ("image", "colabfold_cuda.sif") in deps
+    assert ("image", "protenix.sif") not in deps
+    assert ("image", "esmfold2.sif") not in deps
+    assert ("image", "opendde.sif") not in deps
+    assert ("weights", "colabfold_cuda/af3am-protenix2") in deps
+    assert ("weights", "colabfold_cuda/af3am-esmfold2_1_fast") in deps
+    assert ("weights", "colabfold_cuda/af3am-esmc") in deps
+    assert ("weights", "colabfold_cuda/af3am-opendde_v2") in deps
+    assert ("weights", "esmfold2") not in deps
+    assert ("weights", "protenix/checkpoint/protenix-v2.pt") not in deps
+    assert ("weights", "opendde/checkpoint/opendde_v2.pt") not in deps
+    assert ("weights", "colabfold_cuda/af3am-bioemu2") not in deps
+    assert ("weights", "colabfold_cuda/model-rfd4p-int8") not in deps
+
+    # All-4 eligible region_redesign selects ZERO PyTorch validator SIFs
+    all_cf_params = {
+        "plr_sequence_input_pdbs": str(tmp_path),
+        "plr_structure_validators": ["boltz2", "esmfold2", "protenix_v2", "opendde_v2"],
+        "interactive_gating": False,
+    }
+    all_cf_decision = resolve_workflow_colabfold_cuda_flags(
+        "protein_modification_experimental",
+        all_cf_params,
+        mode="region_redesign",
+        container_root=container_root,
+        weights_root=weights_root,
+        require_installed=True,
+    )
+    all_meta = selected_execution_metadata(
+        "protein_modification_experimental",
+        "region_redesign",
+        {**all_cf_params, **all_cf_decision["params_updates"]},
+        "workflows/region_redesign.nf",
+    )
+    all_deps = {(d.kind, d.relative_path) for d in all_meta.dependencies}
+    assert ("image", "colabfold_cuda.sif") in all_deps
+    for py_sif in ("boltz2.sif", "protenix.sif", "esmfold2.sif", "opendde.sif"):
+        assert ("image", py_sif) not in all_deps
+    assert ("weights", "colabfold_cuda/af3am-boltz2") in all_deps
+
+
+def test_c4_antibody_blind_pose_and_protein_design_zero_pytorch_sif_leakage(tmp_path: Path):
+    container_root, weights_root = _install_fake_cf_assets(tmp_path)
+
+    # 1. antibody_denovo with PredictTargetComplex + BatchProtenixValidation
+    ab_params = {
+        "target_protein_seq": "MKTLLILAVVAAALA",
+        "skip_rfantibody": True,
+        "selected_input_dir": str(tmp_path),
+        "structure_validator": "protenix_v2",
+        "protenix_use_msa": False,
+        "run_immunogenicity_scoring": False,
+        "run_frustratometer": False,
+    }
+    ab_dec = resolve_workflow_colabfold_cuda_flags(
+        "antibody_denovo", ab_params, container_root=container_root, weights_root=weights_root
+    )
+    ab_meta = selected_execution_metadata(
+        "antibody_denovo",
+        "antibody_denovo_pipeline",
+        {**ab_params, **ab_dec["params_updates"]},
+        "workflows/antibody_denovo.nf",
+    )
+    ab_deps = {(d.kind, d.relative_path) for d in ab_meta.dependencies}
+    assert ("image", "colabfold_cuda.sif") in ab_deps
+    assert ("image", "boltz2.sif") not in ab_deps
+    assert ("image", "protenix.sif") not in ab_deps
+    assert ("weights", "boltz") not in ab_deps
+    assert ("weights", "colabfold_cuda/af3am-boltz2") in ab_deps
+    assert ("weights", "colabfold_cuda/af3am-protenix2") in ab_deps
+    assert ("weights", "colabfold_cuda/af3am-esmc") not in ab_deps
+
+    # 2. antibody_child across all 4 validators -> zero PyTorch SIF leakage and zero sibling weights
+    expected_bundles = {
+        "boltz2": ("boltz2.sif", {"colabfold_cuda/af3am-boltz2"}),
+        "protenix": ("protenix.sif", {"colabfold_cuda/af3am-protenix2"}),
+        "esmfold2": ("esmfold2.sif", {"colabfold_cuda/af3am-esmfold2_1_fast", "colabfold_cuda/af3am-esmc"}),
+        "opendde": ("opendde.sif", {"colabfold_cuda/af3am-opendde_v2"}),
+    }
+    for validator, (py_sif, expected_cf_weights) in expected_bundles.items():
+        c_params = {"structure_validator": validator, "run_immunogenicity_scoring": False}
+        c_dec = resolve_workflow_colabfold_cuda_flags(
+            "antibody_child", c_params, mode="validation_batch",
+            container_root=container_root, weights_root=weights_root,
+        )
+        c_meta = selected_execution_metadata(
+            "antibody_child", "validation_batch",
+            {**c_params, **c_dec["params_updates"]}, "workflows/antibody_child.nf",
+        )
+        c_deps = {(d.kind, d.relative_path) for d in c_meta.dependencies}
+        assert ("image", "colabfold_cuda.sif") in c_deps, validator
+        assert ("image", py_sif) not in c_deps, validator
+        cf_weight_paths = {p for k, p in c_deps if k == "weights" and p and p.startswith("colabfold_cuda/")}
+        assert cf_weight_paths == expected_cf_weights, validator
+
+    # 3. esmfold2 blind_pose (colabfold_cuda fast/full AND PyTorch fallback)
+    bp_params = {"esmfold2_validation_variant": "full"}
+    bp_dec = resolve_workflow_colabfold_cuda_flags(
+        "esmfold2", bp_params, mode="blind_pose",
+        container_root=container_root, weights_root=weights_root,
+    )
+    bp_meta = selected_execution_metadata(
+        "esmfold2", "blind_pose", {**bp_params, **bp_dec["params_updates"]}, "workflows/binder_blind_pose.nf",
+    )
+    bp_deps = {(d.kind, d.relative_path) for d in bp_meta.dependencies}
+    assert ("image", "colabfold_cuda.sif") in bp_deps
+    assert ("image", "esmfold2.sif") not in bp_deps
+    assert ("weights", "esmfold2") not in bp_deps
+    assert ("weights", "colabfold_cuda/af3am-esmfold2_1") in bp_deps
+    assert ("weights", "colabfold_cuda/af3am-esmc") in bp_deps
+
+    bp_py_meta = selected_execution_metadata(
+        "esmfold2", "blind_pose", {"use_colabfold_cuda_esmfold2": False}, "workflows/binder_blind_pose.nf",
+    )
+    bp_py_deps = {(d.kind, d.relative_path) for d in bp_py_meta.dependencies}
+    assert ("image", "esmfold2.sif") in bp_py_deps
+    assert ("image", "colabfold_cuda.sif") not in bp_py_deps
+    assert ("weights", "esmfold2") in bp_py_deps
+
+    # 4. structure_prediction boltz_protenix partial fallback via model_registry managed()
+    sp_params = {
+        "pred_method": "boltz_protenix",
+        "boltz_predict_affinity": True,
+        "boltz_use_msa": False,
+        "protenix_use_msa": False,
+    }
+    sp_dec = resolve_workflow_colabfold_cuda_flags(
+        "structure_prediction", sp_params, container_root=container_root, weights_root=weights_root
+    )
+    sp_meta = selected_execution_metadata(
+        "structure_prediction", "predict",
+        {**sp_params, **sp_dec["params_updates"]}, "workflows/structure_prediction.nf",
+    )
+    sp_deps = {(d.kind, d.relative_path) for d in sp_meta.dependencies}
+    assert ("image", "boltz2.sif") in sp_deps
+    assert ("image", "colabfold_cuda.sif") in sp_deps
+    assert ("image", "protenix.sif") not in sp_deps
+    assert ("weights", "colabfold_cuda/af3am-protenix2") in sp_deps
+    assert ("weights", "colabfold_cuda/af3am-boltz2") not in sp_deps
+
+    # 5. protein_design with pred_method=opendde
+    pd_params = {"skip_rfd_seq": True, "pred_method": "opendde", "opendde_use_msa": False}
+    pd_dec = resolve_workflow_colabfold_cuda_flags(
+        "protein_design", pd_params, container_root=container_root, weights_root=weights_root
+    )
+    pd_meta = selected_execution_metadata(
+        "protein_design", "binder_denovo",
+        {**pd_params, **pd_dec["params_updates"]}, "workflows/protein_design.nf",
+    )
+    pd_deps = {(d.kind, d.relative_path) for d in pd_meta.dependencies}
+    assert ("image", "colabfold_cuda.sif") in pd_deps
+    assert ("image", "opendde.sif") not in pd_deps
+    assert ("weights", "colabfold_cuda/af3am-opendde_v2") in pd_deps
+
+
+def test_r5_spawn_antibody_children_runtime_override_propagation(tmp_path: Path, monkeypatch):
+    import spawn_antibody_children
+
+    for idx in (1, 2):
+        (tmp_path / f"cand_0{idx}.pdb").write_text(SAMPLE_PDB, encoding="utf-8")
+
+    monkeypatch.setattr(spawn_antibody_children, "component_runtime_enabled", lambda: False)
+    monkeypatch.setattr(spawn_antibody_children, "check_existing_children", lambda *a, **kw: (False, [], {}))
+
+    posted: list[dict] = []
+
+    class _FakeResp:
+        ok = True
+        status_code = 200
+        text = ""
+
+        def __init__(self, idx: int):
+            self._idx = idx
+
+        def json(self):
+            return {"id": f"child-{self._idx}"}
+
+    def _fake_post(url, json=None, timeout=None):
+        posted.append(json)
+        return _FakeResp(len(posted))
+
+    monkeypatch.setattr(spawn_antibody_children.requests, "post", _fake_post)
+
+    # 1. Default parent params + null/empty runtime keys -> never forces use_colabfold_cuda=False
+    spawn_antibody_children.spawn_children(
+        parent_job_id="parent-1",
+        pdb_dir=str(tmp_path),
+        batch_name="batch-1",
+        display_prefix="Ab",
+        params_json=json.dumps({
+            "structure_validator": "boltz2",
+            "runtime_backend": None,
+            "use_colabfold_cuda": None,
+            "use_colabfold_cuda_boltz2": "",
+        }),
+        seqs_per_validation_job=10,
+        api_url="http://127.0.0.1:8000",
+    )
+    assert len(posted) == 1
+    default_params = posted[0]["params"]
+    assert "use_colabfold_cuda" not in default_params
+    assert "use_colabfold_cuda_boltz2" not in default_params
+    assert "runtime_backend" not in default_params
+
+    # 2. Explicit overrides in params_json (coerced to bool/normalized)
+    posted.clear()
+    spawn_antibody_children.spawn_children(
+        parent_job_id="parent-2",
+        pdb_dir=str(tmp_path),
+        batch_name="batch-2",
+        display_prefix="Ab",
+        params_json=json.dumps({
+            "structure_validator": "protenix_v2",
+            "runtime_backend": "PyTorch",
+            "use_colabfold_cuda": "false",
+            "use_colabfold_cuda_protenix": "false",
+        }),
+        seqs_per_validation_job=10,
+        api_url="http://127.0.0.1:8000",
+    )
+    assert len(posted) == 2  # Protenix MSA defaults to 1 seq/job
+    for child_payload in posted:
+        p2 = child_payload["params"]
+        assert p2["structure_validator"] == "protenix"
+        assert p2["runtime_backend"] == "pytorch"
+        assert p2["use_colabfold_cuda"] is False
+        assert p2["use_colabfold_cuda_protenix"] is False
+
+    # 3. Explicit CLI/kwarg overrides + ESMFold2 validator preservation
+    posted.clear()
+    spawn_antibody_children.spawn_children(
+        parent_job_id="parent-3",
+        pdb_dir=str(tmp_path),
+        batch_name="batch-3",
+        display_prefix="Ab",
+        params_json=json.dumps({"structure_validator": "esmfold2"}),
+        seqs_per_validation_job=10,
+        api_url="http://127.0.0.1:8000",
+        runtime_backend="colabfold_cuda",
+        use_colabfold_cuda="true",
+        cf_model_overrides={"use_colabfold_cuda_esmfold2": "true"},
+    )
+    assert len(posted) == 1
+    assert posted[0]["name"] == "Ab · ESMFold2"
+    p3 = posted[0]["params"]
+    assert p3["structure_validator"] == "esmfold2"
+    assert p3["runtime_backend"] == "colabfold_cuda"
+    assert p3["use_colabfold_cuda"] is True
+    assert p3["use_colabfold_cuda_esmfold2"] is True

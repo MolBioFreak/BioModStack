@@ -167,7 +167,7 @@ def _referenced_patch_paths(
 
 
 def _is_workspace_package_json(relpath: str) -> bool:
-    if relpath in {"package.json", "platform/frontend/package.json", "platform/desktop-electron/package.json"}:
+    if relpath in {"package.json", "platform/frontend/package.json"}:
         return True
     parts = relpath.split("/")
     if len(parts) == 3 and parts[0] == "packages" and parts[2] == "package.json":
@@ -239,7 +239,6 @@ def identity(project_root: Path) -> dict:
     }
     for pattern in (
         "packages/*/package.json",
-        "platform/desktop-electron/package.json",
         "platform/frontend/alignment-viewers/*/package.json",
     ):
         for p in source.glob(pattern):
@@ -288,7 +287,7 @@ def source_guard(source: Path, writable: bool = False) -> None:
 
 def environment(root: Path) -> dict:
     env = {k: v for k, v in os.environ.items() if not k.lower().startswith(("npm_config_", "pnpm_")) and k not in {"NODE_OPTIONS", "NODE_PATH"}}
-    env.update(npm_config_cache=str(root / "cache/npm"), npm_config_userconfig=str(root / "npm-user.conf"), npm_config_globalconfig=str(root / "npm-global.conf"), ELECTRON_SKIP_BINARY_DOWNLOAD="1", CI="true")
+    env.update(npm_config_cache=str(root / "cache/npm"), npm_config_userconfig=str(root / "npm-user.conf"), npm_config_globalconfig=str(root / "npm-global.conf"), CI="true")
     return env
 
 

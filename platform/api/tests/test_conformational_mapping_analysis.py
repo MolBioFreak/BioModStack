@@ -193,7 +193,7 @@ def test_cm8_010_persisted_components_reconstruct_rank() -> None:
 
 
 def test_cm8_011_no_thermodynamic_language() -> None:
-    labels = json.dumps({"difference": "FrustraMPNN score difference", "status": "independent generated hypotheses"})
+    labels = json.dumps({"difference": "PyTorch Frustratometer score difference", "status": "independent generated hypotheses"})
     assert "free energy" not in labels.lower()
     assert "ddg" not in labels.lower()
 

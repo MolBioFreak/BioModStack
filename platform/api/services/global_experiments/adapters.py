@@ -26,10 +26,6 @@ from database import (
     ConformationalMappingRecord,
     ConformationalMappingRequest,
     Design,
-    FrustraMPNNResult,
-    FrustraMPNNStatisticsAnalysis,
-    FrustraMPNNComparison,
-    FrustraMPNNGuidancePlan,
     Job,
     MdRun,
     MolBioNgsReceipt,
@@ -59,8 +55,7 @@ from molbio_ngs_models import (
     MolBioNGSReferenceRevision,
     MolBioNGSSampleRevision,
 )
-from services.conformational_mapping.contracts import canonical_sha256 as cm_canonical_sha256
-from services.frustrampnn.contracts import canonical_json_bytes as frustrampnn_canonical_bytes
+from services.canonical_json import canonical_sha256 as cm_canonical_sha256
 from services.md.read_model import md_run_snapshot
 from services.md.results import MDResultError, summary as md_result_summary
 from services.md.state import canonical_sha256 as md_canonical_sha256
@@ -71,7 +66,7 @@ from services.ont_barcode_batches import BarcodeBatchError, get_reference_set
 from services.result_contracts import resolve_result_contract
 from services.sequence_qc_manifest import SequenceQcManifestError, load_sequence_qc_manifest
 from services.ont_run_control import TERMINAL_RUN_STATES, _valid_terminal_manifest, terminal_artifact_roots
-from services.job_result_roots import resolve_persisted_job_result_root
+from services.job_result_roots import JobResultRootError, resolve_persisted_job_result_root
 from services.molbio_ngs_member_receipts import (
     ExternalMemberReceipt,
     resolve_approved_comparison_panel_receipt,
@@ -108,6 +103,15 @@ _NGS_MODEL_IDS = frozenset(
         "ont_plasmid_qc",
         "ont_construct_screening",
         "wf_clone_validation",
+        "wf_bacterial_genomes",
+        "wf_amplicon",
+        "wf_aav_qc",
+        "wf_metagenomics",
+        "wf_16s",
+        "wf_transcriptomes",
+        "wf_single_cell",
+        "wf_human_variation",
+        "wf_somatic_variation",
     }
 )
 
@@ -256,6 +260,71 @@ def _open_canonical_root(root: Path) -> int:
         raise
 
 
+def _resolve_persisted_job_result_root_compat(job: Any) -> Path:
+    """Resolve persisted job result root supporting portable $BMS_DATA_DIR-relative paths."""
+    try:
+        return resolve_persisted_job_result_root(job)
+    except JobResultRootError:
+        raw = getattr(job, "child_output_dir", None) or getattr(job, "output_dir", None)
+        if not isinstance(raw, str) or not raw.strip():
+            raise
+        from types import SimpleNamespace
+        from services.storage_paths import _strip_legacy_prefix, get_data_dir
+
+        declared = Path(raw.strip()).expanduser()
+        if any(part in {"", ".", ".."} for part in declared.parts if part != declared.anchor):
+            raise
+        base = get_data_dir()
+        if not declared.is_absolute():
+            candidate = base / declared
+            return resolve_persisted_job_result_root(SimpleNamespace(output_dir=str(candidate), child_output_dir=None))
+        rel = _strip_legacy_prefix(declared, data_dir=base)
+        if rel:
+            candidate = base / rel
+            return resolve_persisted_job_result_root(SimpleNamespace(output_dir=str(candidate), child_output_dir=None))
+        raise
+
+
+def _relative_under_canonical_root(path_value: str, canonical_root: Path) -> Path:
+    """Resolve path_value lexically relative to canonical_root without following symlinks."""
+    root = Path(canonical_root).expanduser()
+    candidate = Path(path_value).expanduser()
+    if any(part in {"", ".", ".."} for part in candidate.parts if part != candidate.anchor):
+        raise ValueError("native artifact path traverses its canonical root")
+    if candidate.is_absolute():
+        try:
+            relative = candidate.relative_to(root)
+        except ValueError:
+            root_resolved = root.resolve()
+            try:
+                relative = candidate.relative_to(root_resolved)
+            except ValueError:
+                from services.storage_paths import _strip_legacy_prefix, get_data_dir
+                base = get_data_dir()
+                rel_from_legacy = _strip_legacy_prefix(candidate, data_dir=base)
+                if not rel_from_legacy:
+                    raise
+                rebased_lexical = base / rel_from_legacy
+                try:
+                    relative = rebased_lexical.relative_to(root_resolved)
+                except ValueError:
+                    relative = rebased_lexical.relative_to(root)
+    else:
+        from services.storage_paths import get_data_dir
+        base = get_data_dir()
+        lexical_under_data = base / candidate
+        try:
+            relative = lexical_under_data.relative_to(root.resolve())
+        except ValueError:
+            try:
+                relative = lexical_under_data.relative_to(root)
+            except ValueError:
+                relative = candidate
+    if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
+        raise ValueError("native artifact path traverses its canonical root")
+    return relative
+
+
 def _read_verified_file(
     path_value: Any,
     expected_sha256: Any = None,
@@ -267,14 +336,8 @@ def _read_verified_file(
     if not isinstance(path_value, str) or not path_value.strip() or path_value != path_value.strip():
         raise AdapterError("source_contract_invalid", "native artifact path is unavailable")
     root = Path(canonical_root).expanduser()
-    candidate = Path(path_value).expanduser()
     try:
-        if candidate.is_absolute():
-            relative = candidate.relative_to(root)
-        else:
-            relative = candidate
-        if not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
-            raise ValueError("native artifact path traverses its canonical root")
+        relative = _relative_under_canonical_root(path_value, root)
 
         directory_fd = _open_canonical_root(root)
         try:
@@ -475,7 +538,8 @@ class CoreProteinResultAdapter:
             raise AdapterError("source_contract_unavailable", "design review contract cannot be resolved")
         manifest = design.review_artifact_manifest
         if design.review_contract_source not in {"producer", "review"} or not isinstance(manifest, dict):
-            publication = (job.provenance or {}).get("core_protein_candidate_publication")
+            from services.storage_blobs import hydrate_if_blob_ref
+            publication = hydrate_if_blob_ref((job.provenance or {}).get("core_protein_candidate_publication"))
             if not isinstance(publication, dict) or design.source_stage is not None:
                 raise AdapterError("source_contract_unavailable", "design has no authoritative review/producer manifest")
             # Native-only ingested Designs have no legacy review receipt. Bind
@@ -491,7 +555,7 @@ class CoreProteinResultAdapter:
                 native = verify_publication(job, design, artifact_root, confidence=False)
                 authoritative = native["artifacts"]["structure"]
             else:
-                artifact_root = resolve_persisted_job_result_root(job)
+                artifact_root = _resolve_persisted_job_result_root_compat(job)
                 from services.core_protein_scientific_contract import revision_for_job
                 if job.model_id in {"boltz", "boltz2"} and revision_for_job(job) == 1 and design.source_stage is None:
                     from services.boltz_scientific_consumer import verified_boltz_design
@@ -617,15 +681,16 @@ class _ConformationalMappingAdapter:
         if str(request.status) == "completed" and (not records or not artifacts):
             raise AdapterError("source_contract_unavailable", "completed conformational-mapping result is incomplete")
         try:
-            artifact_root = resolve_persisted_job_result_root(job)
+            artifact_root = _resolve_persisted_job_result_root_compat(job)
         except (OSError, ValueError) as exc:
             raise AdapterError(
                 "source_contract_unavailable",
                 "conformational-mapping result root is unavailable",
             ) from exc
         record_digests: list[dict[str, str]] = []
+        from services.storage_blobs import hydrate_if_blob_ref
         for record in records:
-            observed = cm_canonical_sha256(record.payload_json)
+            observed = cm_canonical_sha256(hydrate_if_blob_ref(record.payload_json))
             if observed != _sha256(record.content_sha256, "conformational-mapping record digest"):
                 raise AdapterError("source_digest_mismatch", "conformational-mapping record digest is invalid")
             record_digests.append({"record_type": record.record_type, "record_key": record.record_key, "sha256": observed})
@@ -681,10 +746,22 @@ class ConformationalMappingProtenixAdapter(_ConformationalMappingAdapter):
     backend = "protenix_v2_ensemble"
 
 
+class ConformationalMappingOpenDDEAdapter(_ConformationalMappingAdapter):
+    adapter_id = "bms.cm.opendde_v2.adapter.v1"
+    display_name = "Conformational Mapping — OpenDDE v2"
+    backend = "opendde_v2_ensemble"
+
+
 class ConformationalMappingConfornetsAdapter(_ConformationalMappingAdapter):
     adapter_id = "bms.cm.confornets.adapter.v1"
     display_name = "Conformational Mapping — ConforNets"
     backend = "confornets"
+
+
+class ConformationalMappingBioEmu2Adapter(_ConformationalMappingAdapter):
+    adapter_id = "bms.cm.bioemu2.adapter.v1"
+    display_name = "Conformational Mapping — BioEmu2"
+    backend = "bioemu2_ensemble"
 
 
 class MolecularDynamicsResultAdapter:
@@ -762,306 +839,6 @@ class MolecularDynamicsResultAdapter:
                 "replica_count": int(summary.get("replica_count") or 0),
                 "artifact_count": int(summary.get("artifact_count") or 0),
                 "result_contract_id": "molecular_dynamics_v1",
-            },
-        )
-
-
-class FrustraMpnnResultAdapter:
-    adapter_id = "bms.frustrampnn.result-reference.adapter.v1"
-    adapter_version = 1
-    display_name = "FrustraMPNN result"
-    entity_kind = "frustrampnn_result"
-    domain_kind = "protein_in_silico"
-    store_id = "core"
-
-    @staticmethod
-    def _entity_id(parent_job_id: str, invocation_id: str) -> str:
-        return urlencode({"parent_job_id": parent_job_id, "invocation_id": invocation_id})
-
-    async def search(self, core_session: AsyncSession, *, query: str, limit: int) -> list[EntityProjection]:
-        normalized = _search_inputs(query, limit)
-        statement = select(FrustraMPNNResult)
-        if normalized:
-            pattern = f"%{normalized}%"
-            statement = statement.where(
-                or_(
-                    FrustraMPNNResult.parent_job_id.ilike(pattern),
-                    FrustraMPNNResult.invocation_id.ilike(pattern),
-                    FrustraMPNNResult.candidate_id.ilike(pattern),
-                )
-            )
-        rows = list((await core_session.scalars(statement.order_by(FrustraMPNNResult.created_at.desc()).limit(limit))).all())
-        return [
-            EntityProjection(
-                entity_id=self._entity_id(row.parent_job_id, row.invocation_id),
-                entity_kind=self.entity_kind,
-                label=_bounded_label(row.candidate_id, row.invocation_id),
-                canonical_state=str((row.terminal_result_json or {}).get("status") or "completed"),
-                metadata={"parent_job_id": row.parent_job_id, "invocation_id": row.invocation_id, "candidate_id": row.candidate_id},
-            )
-            for row in rows
-        ]
-
-    async def verify(self, core_session: AsyncSession, entity_id: str) -> dict[str, Any]:
-        identity = _parse_composite_identity(entity_id, ("parent_job_id", "invocation_id"))
-        row = await core_session.get(FrustraMPNNResult, (identity["parent_job_id"], identity["invocation_id"]))
-        if row is None:
-            raise AdapterError("entity_not_found", "FrustraMPNN result does not exist")
-        job = await core_session.get(Job, row.parent_job_id)
-        if job is None:
-            raise AdapterError("source_contract_invalid", "FrustraMPNN result has no native parent job")
-        design = await core_session.get(Design, row.design_id) if row.design_id else None
-        statistics_analysis = await core_session.scalar(
-            select(FrustraMPNNStatisticsAnalysis)
-            .where(
-                FrustraMPNNStatisticsAnalysis.parent_job_id == row.parent_job_id,
-                FrustraMPNNStatisticsAnalysis.invocation_id == row.invocation_id,
-            )
-            .order_by(FrustraMPNNStatisticsAnalysis.created_at.desc())
-            .limit(1)
-        )
-        manifest_sha = hashlib.sha256(frustrampnn_canonical_bytes(row.manifest_json)).hexdigest()
-        summary_sha = hashlib.sha256(frustrampnn_canonical_bytes(row.summary_json)).hexdigest()
-        if manifest_sha != _sha256(row.manifest_sha256, "FrustraMPNN manifest digest"):
-            raise AdapterError("source_digest_mismatch", "FrustraMPNN manifest digest is invalid")
-        if summary_sha != _sha256(row.summary_sha256, "FrustraMPNN summary digest"):
-            raise AdapterError("source_digest_mismatch", "FrustraMPNN summary digest is invalid")
-        request_sha = _sha256(row.request_sha256, "FrustraMPNN request digest")
-        source_sha = _sha256(row.source_artifact_sha256, "FrustraMPNN source artifact digest")
-        manifest = row.manifest_json
-        source_manifest_field = (
-            "source_artifact_sha256"
-            if manifest.get("schema_version") in {2, 3}
-            else "source_sha256"
-        ) if isinstance(manifest, dict) else "source_sha256"
-        if not isinstance(manifest, dict) or any(
-            (
-                manifest.get("parent_job_id") != row.parent_job_id,
-                manifest.get("invocation_id") != row.invocation_id,
-                manifest.get("candidate_id") != row.candidate_id,
-                manifest.get("request_sha256") != request_sha,
-                manifest.get(source_manifest_field) != source_sha,
-            )
-        ):
-            raise AdapterError("source_digest_mismatch", "FrustraMPNN manifest identity is not bound to native result")
-        terminal = row.terminal_result_json if isinstance(row.terminal_result_json, dict) else {}
-        return _receipt(
-            self,
-            entity_id=entity_id,
-            content_digest=manifest_sha,
-            contract_digest=request_sha,
-            reopen_uri=_query_uri(
-                f"/designs/{row.parent_job_id}",
-                frustrampnn_invocation_id=row.invocation_id,
-            ),
-            metadata={
-                "canonical_state": str(terminal.get("status") or "completed"),
-                "job_status": str(job.status),
-                "parent_job_id": row.parent_job_id,
-                "invocation_id": row.invocation_id,
-                "candidate_id": row.candidate_id,
-                "operator_label": _bounded_label(
-                    design.name if design is not None else row.candidate_id,
-                    row.candidate_id,
-                ),
-                "design_id": row.design_id,
-                "source_artifact_id": row.source_artifact_id,
-                "source_artifact_sha256": source_sha,
-                "canonical_state": str(terminal.get("status") or "completed"),
-                "diagnostic": (
-                    str(terminal.get("failure_detail"))[:240]
-                    if terminal.get("failure_detail")
-                    else None
-                ),
-                "statistics_analysis_state": (
-                    str(statistics_analysis.state)
-                    if statistics_analysis is not None
-                    else "not_started"
-                ),
-                "statistics_analysis_diagnostic": (
-                    str(statistics_analysis.diagnostic)[:240]
-                    if statistics_analysis is not None and statistics_analysis.diagnostic
-                    else None
-                ),
-                "manifest_sha256": manifest_sha,
-                "summary_sha256": summary_sha,
-                "result_contract_id": "frustrampnn_result_v1",
-            },
-        )
-
-
-class FrustraMpnnComparisonAdapter:
-    adapter_id = "bms.frustrampnn.comparison-reference.adapter.v1"
-    adapter_version = 1
-    display_name = "FrustraMPNN comparison"
-    entity_kind = "frustrampnn_comparison"
-    domain_kind = "protein_in_silico"
-    store_id = "core"
-
-    async def search(self, core_session: AsyncSession, *, query: str, limit: int) -> list[EntityProjection]:
-        normalized = _search_inputs(query, limit)
-        statement = select(FrustraMPNNComparison)
-        if normalized:
-            pattern = f"%{normalized}%"
-            statement = statement.where(
-                or_(
-                    FrustraMPNNComparison.comparison_id.ilike(pattern),
-                    FrustraMPNNComparison.reference_parent_job_id.ilike(pattern),
-                    FrustraMPNNComparison.target_parent_job_id.ilike(pattern),
-                )
-            )
-        rows = list((await core_session.scalars(
-            statement.order_by(FrustraMPNNComparison.created_at.desc()).limit(limit)
-        )).all())
-        return [
-            EntityProjection(
-                entity_id=row.comparison_id,
-                entity_kind=self.entity_kind,
-                label=f"{row.reference_parent_job_id} → {row.target_parent_job_id}"[:160],
-                canonical_state="immutable",
-                metadata={
-                    "compatibility_status": (row.payload_json or {}).get("compatibility", {}).get("status"),
-                    "comparison_status": str(row.status),
-                },
-            )
-            for row in rows
-        ]
-
-    async def verify(self, core_session: AsyncSession, entity_id: str) -> dict[str, Any]:
-        row = await core_session.get(FrustraMPNNComparison, entity_id)
-        if row is None or not isinstance(row.payload_json, dict):
-            raise AdapterError("entity_not_found", "FrustraMPNN comparison does not exist")
-        declared = _sha256(row.comparison_sha256, "FrustraMPNN comparison digest")
-        if _canonical_json_sha256(row.payload_json) != declared:
-            raise AdapterError("source_digest_mismatch", "FrustraMPNN comparison digest is invalid")
-        compatibility = row.payload_json.get("compatibility")
-        if not isinstance(compatibility, dict) or compatibility.get("status") not in {"comparable", "incompatible"}:
-            raise AdapterError("source_contract_invalid", "FrustraMPNN compatibility receipt is invalid")
-        reference_landscape_sha256 = _sha256(
-            row.reference_landscape_sha256,
-            "FrustraMPNN reference landscape digest",
-        )
-        target_landscape_sha256 = _sha256(
-            row.target_landscape_sha256,
-            "FrustraMPNN target landscape digest",
-        )
-
-        return _receipt(
-            self,
-            entity_id=row.comparison_id,
-            content_digest=declared,
-            contract_digest=_sha256(row.configuration_sha256 or declared, "FrustraMPNN comparison contract digest"),
-            reopen_uri=_query_uri(
-                f"/designs/{row.reference_parent_job_id}",
-                frustrampnn_comparison_id=row.comparison_id,
-                frustrampnn_invocation_id=row.reference_invocation_id,
-            ),
-            metadata={
-                "canonical_state": "immutable",
-                "comparison_status": str(row.status),
-                "compatibility": compatibility,
-                "reference_landscape_sha256": reference_landscape_sha256,
-                "target_landscape_sha256": target_landscape_sha256,
-                "reference_parent_job_id": row.reference_parent_job_id,
-                "reference_invocation_id": row.reference_invocation_id,
-                "target_parent_job_id": row.target_parent_job_id,
-                "target_invocation_id": row.target_invocation_id,
-                "native_lineage": [
-                    {
-                        "relation": "compares",
-                        "entity_kind": "frustrampnn_result",
-                        "entity_id": FrustraMpnnResultAdapter._entity_id(
-                            row.reference_parent_job_id,
-                            row.reference_invocation_id,
-                        ),
-                    },
-                    {
-                        "relation": "compares",
-                        "entity_kind": "frustrampnn_result",
-                        "entity_id": FrustraMpnnResultAdapter._entity_id(
-                            row.target_parent_job_id,
-                            row.target_invocation_id,
-                        ),
-                    },
-                ],
-                "result_contract_id": "frustrampnn_comparison_v1",
-            },
-        )
-
-
-class FrustraMpnnGuidanceAdapter:
-    adapter_id = "bms.frustrampnn.guidance-reference.adapter.v1"
-    adapter_version = 1
-    display_name = "FrustraMPNN guidance plan"
-    entity_kind = "frustrampnn_guidance"
-    domain_kind = "protein_in_silico"
-    store_id = "core"
-
-    async def search(self, core_session: AsyncSession, *, query: str, limit: int) -> list[EntityProjection]:
-        normalized = _search_inputs(query, limit)
-        statement = select(FrustraMPNNGuidancePlan)
-        if normalized:
-            pattern = f"%{normalized}%"
-            statement = statement.where(
-                or_(
-                    FrustraMPNNGuidancePlan.guidance_id.ilike(pattern),
-                    FrustraMPNNGuidancePlan.source_parent_job_id.ilike(pattern),
-                    FrustraMPNNGuidancePlan.source_comparison_id.ilike(pattern),
-                )
-            )
-        rows = list((await core_session.scalars(
-            statement.order_by(FrustraMPNNGuidancePlan.created_at.desc()).limit(limit)
-        )).all())
-        return [
-            EntityProjection(
-                entity_id=row.guidance_id,
-                entity_kind=self.entity_kind,
-                label=_bounded_label(row.source_parent_job_id, row.guidance_id),
-                canonical_state="immutable",
-                metadata={"source_comparison_id": row.source_comparison_id},
-            )
-            for row in rows
-        ]
-
-    async def verify(self, core_session: AsyncSession, entity_id: str) -> dict[str, Any]:
-        row = await core_session.get(FrustraMPNNGuidancePlan, entity_id)
-        if row is None or not isinstance(row.payload_json, dict):
-            raise AdapterError("entity_not_found", "FrustraMPNN guidance plan does not exist")
-        declared = _sha256(row.guidance_sha256, "FrustraMPNN guidance digest")
-        if _canonical_json_sha256(row.payload_json) != declared:
-            raise AdapterError("source_digest_mismatch", "FrustraMPNN guidance digest is invalid")
-        lineage = []
-        if row.source_comparison_id:
-            lineage.append({"relation": "derived_from", "entity_kind": "frustrampnn_comparison", "entity_id": row.source_comparison_id})
-        if row.source_invocation_id and row.source_parent_job_id:
-            lineage.append({
-                "relation": "derived_from",
-                "entity_kind": "frustrampnn_result",
-                "entity_id": FrustraMpnnResultAdapter._entity_id(row.source_parent_job_id, row.source_invocation_id),
-                "source_landscape_sha256": _sha256(row.source_landscape_sha256, "FrustraMPNN source landscape digest"),
-            })
-        reopen_params: dict[str, Any] = {
-            "frustrampnn_guidance_id": row.guidance_id,
-            "frustrampnn_invocation_id": row.source_invocation_id,
-        }
-        if row.source_comparison_id:
-            reopen_params["frustrampnn_comparison_id"] = row.source_comparison_id
-        return _receipt(
-            self,
-            entity_id=row.guidance_id,
-            content_digest=declared,
-            contract_digest=_sha256(row.configuration_sha256 or declared, "FrustraMPNN guidance contract digest"),
-            reopen_uri=_query_uri(
-                f"/designs/{row.source_parent_job_id}" if row.source_parent_job_id else "/designs",
-                **reopen_params,
-            ),
-            metadata={
-                "canonical_state": "immutable",
-                "source_comparison_id": row.source_comparison_id,
-                "source_parent_job_id": row.source_parent_job_id,
-                "source_invocation_id": row.source_invocation_id,
-                "native_lineage": lineage,
-                "result_contract_id": "frustrampnn_guidance_v1",
             },
         )
 
@@ -1455,7 +1232,7 @@ class NgsReferenceSetAdapter:
 
 def _sequence_qc_manifest_path(job: Job) -> Path:
     try:
-        root = resolve_persisted_job_result_root(job)
+        root = _resolve_persisted_job_result_root_compat(job)
     except ValueError as exc:
         raise AdapterError("source_contract_invalid", "NGS job result root is invalid") from exc
     params = job.params if isinstance(job.params, dict) else {}
@@ -1515,7 +1292,7 @@ class SequenceQcReferenceAdapter:
         if not isinstance(expected_input_mode, str) or not expected_input_mode:
             raise AdapterError("source_contract_invalid", "sequence-QC Job has no canonical input_mode")
         try:
-            result_root = resolve_persisted_job_result_root(job)
+            result_root = _resolve_persisted_job_result_root_compat(job)
             _, manifest_bytes = _read_verified_file(
                 str(manifest_path),
                 None,
@@ -1598,7 +1375,7 @@ class NgsAlignmentViewerReferenceAdapter:
                 source_reference_sha256=str(job.params.get("reference_sequence_sha256") or ""),
                 workflow_id=str(job.params.get("ont_workflow_id") or job.params.get("workflow_id") or ""),
                 input_mode=str(job.params.get("ont_input_mode") or job.params.get("input_mode") or ""),
-                job_output_dir=job.child_output_dir or job.output_dir,
+                job_output_dir=str(resolve_runtime_data_path(job.child_output_dir or job.output_dir)) if (job.child_output_dir or job.output_dir) else None,
             )
         except (AlignmentSessionError, OSError, ValueError) as exc:
             raise AdapterError("source_contract_unavailable", "native NGS alignment sessions could not be validated") from exc
@@ -1798,7 +1575,7 @@ class NgsPooledAssignmentReleaseAdapter:
         if assignment_job is None:
             raise AdapterError("source_contract_invalid", "pooled assignment release has no persisted Job")
         try:
-            root = resolve_persisted_job_result_root(assignment_job)
+            root = _resolve_persisted_job_result_root_compat(assignment_job)
         except ValueError as exc:
             raise AdapterError("source_contract_invalid", "pooled assignment result root is invalid") from exc
         summary_sha = _sha256(release.assignment_summary_sha256, "assignment summary digest")
@@ -1992,7 +1769,7 @@ class NgsAnalysisReferenceAdapter(SequenceQcReferenceAdapter):
             raise AdapterError("entity_not_found", "NGS analysis job does not exist")
         params = dict(job.params or {})
         try:
-            root = resolve_persisted_job_result_root(job)
+            root = _resolve_persisted_job_result_root_compat(job)
             artifacts = await run_in_threadpool(
                 build_ngs_package_artifacts, job.id, native_outputs=True, job_output_dir=root,
             )
@@ -3156,7 +2933,8 @@ class TypedCoreJobResultAdapter:
                 "source_contract_unavailable",
                 "typed core Job has no successful producer-native result authority",
             )
-        publication = (job.provenance or {}).get("core_protein_candidate_publication")
+        from services.storage_blobs import hydrate_if_blob_ref
+        publication = hydrate_if_blob_ref((job.provenance or {}).get("core_protein_candidate_publication"))
         expected = None
         if publication is not None and not legacy_all_designs:
             if not isinstance(publication, dict) or not isinstance(publication.get("candidates"), dict):
@@ -3250,6 +3028,7 @@ class NativeBinderJobResultAdapter:
         **_SEQUENCE_MODES,
         "caliby_experimental": _CALIBY_MODES,
         "protonpottsmpnn": _PROTON_MODES,
+        "pytorch_frustratometer": {"analyze"},
         "bindcraft2": {"campaign", "resume", "score", "rank", "filter", "campaign_output", "archive", "unarchive"},
         "ligandmpnn": {"interface_context", *_LIGAND_MODES},
         "laproteina": {"evaluate"},
@@ -3323,6 +3102,17 @@ class NativeBinderJobResultAdapter:
                 artifact, records = await native_sequences(core_session, job)
                 publication = {"artifact_id": artifact.id, "sha256": artifact.sha256}
                 record_count = len(records)
+            elif self.model_id == "pytorch_frustratometer":
+                from services.frustratometer.jobs import read_published_native_results
+                doc = await read_published_native_results(job, core_session)
+                publication = {"receipt": doc["receipt"], "summary": doc["summary"]}
+                mode_summaries = doc["summary"].get("mode_summaries") or {}
+                sr_summary = mode_summaries.get("singleresidue") or {}
+                record_count = int(
+                    sr_summary.get("total")
+                    or (doc["summary"].get("repair") or {}).get("total_mapped_residues")
+                    or max((int(m.get("total") or 0) for m in mode_summaries.values() if isinstance(m, dict)), default=0)
+                )
             elif self.model_id == "caliby_experimental" or (
                     self.model_id == "ligandmpnn" and job.mode in self._LIGAND_MODES):
                 from services.binder_selected_round import native_operation_records
@@ -3353,18 +3143,17 @@ class NativeBinderJobResultAdapter:
 
 _TYPED_CORE_RESULT_MODELS = {
     "boltz2", "boltz_cp_experimental", "boltzgen", "esmfold2", "ppiflow",
-    "protein_modification_experimental", "protenix", "rf3", "template_antibody_denovo",
+    "protein_modification_experimental", "protenix", "template_antibody_denovo",
 }
 
 
 for _adapter in (
     CoreProteinResultAdapter(),
     ConformationalMappingProtenixAdapter(),
+    ConformationalMappingOpenDDEAdapter(),
+    ConformationalMappingBioEmu2Adapter(),
     ConformationalMappingConfornetsAdapter(),
     MolecularDynamicsResultAdapter(),
-    FrustraMpnnResultAdapter(),
-    FrustraMpnnComparisonAdapter(),
-    FrustraMpnnGuidanceAdapter(),
     MolBioRevisionAdapter(),
     MolBioConstructAdapter(),
     MolBioOperationAdapter(),
@@ -3398,7 +3187,7 @@ for _model_id in sorted(NativeBinderJobResultAdapter._MODES):
 
 # Historical normalized child Plans used the launch adapter ID as their result
 # adapter. Keep that exact identity readable, backed by native publications.
-for _model_id in ("proteinmpnn", "fampnn", "caliby_experimental", "ligandmpnn", "protonpottsmpnn"):
+for _model_id in ("proteinmpnn", "fampnn", "caliby_experimental", "ligandmpnn", "protonpottsmpnn", "pytorch_frustratometer"):
     _adapter = NativeBinderJobResultAdapter(_model_id)
     _adapter.adapter_id = f"bms.core-job.{_model_id}.adapter.v1"
     registry.register(_adapter)

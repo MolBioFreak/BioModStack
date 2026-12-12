@@ -19,7 +19,7 @@ from services.binder_result_observation import observe_retained_binder_results
 from services.binder_native_selection import resolve_native_source
 from services import binder_source_materialization as materializer
 from tools import bms_remote_worker as worker
-from test_remote_lifecycle_gaps import store, receipt
+from _remote_fixtures import store, receipt
 
 REPO = Path(__file__).resolve().parents[3]
 

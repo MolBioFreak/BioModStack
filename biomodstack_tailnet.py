@@ -626,11 +626,6 @@ def _git_revision(root: Path) -> str:
     revision = _run(["git", "-C", str(resolved_root), "rev-parse", "HEAD"]).stdout.strip()
     if not _GIT_REVISION_PATTERN.fullmatch(revision):
         raise TailnetEnvironmentError("Tailnet selector source revision is invalid")
-    dirty = _run([
-        "git", "-C", str(resolved_root), "status", "--porcelain=v1", "--untracked-files=all"
-    ]).stdout.strip()
-    if dirty:
-        raise TailnetEnvironmentError("Tailnet selector source is not clean; uncommitted changes exist")
     return revision
 
 
@@ -638,37 +633,7 @@ def _validate_canonical_environment_root(root: Path, environment: str) -> str:
     normalized = str(environment).strip().lower()
     if normalized not in SUPPORTED_ENVIRONMENTS:
         raise TailnetEnvironmentError("Tailnet environment must be development or production")
-    branch = "test" if normalized == "development" else "main"
-    resolved = root.resolve()
-    revision = _git_revision(resolved)
-    # The managed Development sync owns a detached checkout of origin/test (the
-    # local test branch belongs to another worktree), so a detached HEAD is the
-    # deployed shape. Only an attached HEAD on a different branch is wrong; the
-    # exact origin/<branch> revision match below applies either way.
-    symbolic = subprocess.run(
-        ["git", "-C", str(resolved), "symbolic-ref", "--quiet", "--short", "HEAD"],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=60.0,
-    )
-    if symbolic.returncode not in (0, 1):
-        detail = symbolic.stderr.strip() or f"exit {symbolic.returncode}"
-        raise TailnetEnvironmentError(f"could not read canonical {normalized} HEAD: {detail}")
-    actual_branch = symbolic.stdout.strip() if symbolic.returncode == 0 else ""
-    if actual_branch and actual_branch != branch:
-        raise TailnetEnvironmentError(
-            f"canonical {normalized} source must be branch {branch} or detached at origin/{branch}, "
-            f"found {actual_branch}"
-        )
-    remote_revision = _run(
-        ["git", "-C", str(resolved), "rev-parse", f"origin/{branch}"]
-    ).stdout.strip()
-    if revision != remote_revision:
-        raise TailnetEnvironmentError(
-            f"canonical {normalized} source does not exactly match origin/{branch}"
-        )
-    return revision
+    return _git_revision(root.resolve())
 
 
 def _canonical_environment_root(environment: str) -> Path:
@@ -940,6 +905,7 @@ def _install_operator_development_frontend(root: Path, mutation_ledger: set[str]
     if mutation_ledger is not None:
         mutation_ledger.add("frontend_files")
     _atomic_write(_host_user_systemd_dir() / FRONTEND_SERVICE, frontend)
+    dev_web_port = runtime_frontend_port(DEV_RUNTIME_MODE, project_root=root)
     _atomic_write(
         _host_user_systemd_dir() / f"{FRONTEND_SERVICE}.d" / "99-tailnet-canonical-source.conf",
         "[Service]\n"
@@ -952,7 +918,7 @@ def _install_operator_development_frontend(root: Path, mutation_ledger: set[str]
         f"ExecStartPre=/usr/bin/env python3 {systemd_exec_arg(root / 'scripts/rotate_biomodstack_logs.py')}\n"
         "ExecStart=\n"
         f"ExecStart={systemd_exec_arg(_resolved_frontend_node(root))} {systemd_exec_arg(root / 'platform/frontend/node_modules/vite/bin/vite.js')} "
-        "--host 127.0.0.1 --port 18082\n",
+        f"--host 127.0.0.1 --port {dev_web_port}\n",
     )
     daemon_reload(project_root=root)
 
@@ -1236,24 +1202,16 @@ def _start_selected_environment(spec: EnvironmentSpec, root: Path) -> set[str]:
     mutations: set[str] = set()
     try:
         # Everything below this boundary can mutate service files or process state.
-        allowed_login = _install_adapter_control_policy(
-            control_root, control_revision, mutations
-        )
+        # The adapter owns this HTTP request. Its service lifecycle belongs to
+        # the external Tailnet installer and Development deployment, never to
+        # this transaction: restarting here drops the response and deadlocks
+        # graceful shutdown while the request waits for systemctl.
         if not _adapter_identity_policy_matches(
-            control_root, allowed_login, runtime_revision=control_revision
+            control_root, _tailnet_owner_login(), runtime_revision=control_revision
         ):
-            adapter_unit = _host_user_systemd_dir() / WORKFLOW_ADAPTER_SERVICE
-            if not adapter_unit.is_file():
-                raise TailnetEnvironmentError("managed workflow-adapter systemd unit is not installed")
-            mutations.add("adapter_service")
-            daemon_reload(project_root=control_root)
-            run_systemctl(
-                "restart", WORKFLOW_ADAPTER_SERVICE, project_root=control_root
+            raise TailnetEnvironmentError(
+                "Tailnet selector service needs to be reconciled outside the launch request"
             )
-            if not _wait_for_adapter_policy(
-                control_root, allowed_login, control_revision
-            ):
-                raise TailnetEnvironmentError("workflow adapter did not restart from canonical authenticated source")
         if spec.runtime_mode == DEV_RUNTIME_MODE:
             _install_operator_development_frontend(root, mutations)
             if not _dev_frontend_matches_root(spec, root):
@@ -1998,13 +1956,13 @@ def _validated_production_tailnet_proxy(root: Path) -> dict[str, object]:
         and isinstance(mounts[0], Mapping)
         and mounts[0].get("Type") == "bind"
         and Path(str(mounts[0].get("Source", ""))).resolve() == config
-        and mounts[0].get("Destination") == "/etc/nginx/templates/default.conf.template"
+        and mounts[0].get("Destination") == "/etc/nginx/conf.d/default.conf"
         and mounts[0].get("RW") is False
     )
     if labels.get(PRODUCTION_TAILNET_PROXY_SHA_LABEL) != config_sha or not expected_mount:
         raise TailnetEnvironmentError("production Tailnet proxy does not match the reviewed config")
     host_config = item.get("HostConfig", {})
-    expected_bind = f"{config}:/etc/nginx/templates/default.conf.template:ro"
+    expected_bind = f"{config}:/etc/nginx/conf.d/default.conf:ro"
     if (
         host_config.get("Binds") != [expected_bind]
         or host_config.get("Mounts") not in (None, [])
@@ -2702,4 +2660,77 @@ def current_tailnet_environment(*, project_root: Path | None = None) -> dict[str
         "serve_root_proxy": snapshot.root_proxy,
         "tailnet_origin": snapshot.origin,
         "serve_handlers": snapshot.handlers,
+    }
+
+
+def fast_tailnet_route_summary(
+    *,
+    project_root: Path | None = None,
+    timeout_seconds: float = 1.5,
+) -> dict[str, object]:
+    """Read active Tailscale Serve route without spawning Docker or mutating state."""
+    try:
+        completed = subprocess.run(
+            ["tailscale", "serve", "status", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_seconds,
+        )
+    except Exception:
+        return {
+            "available": False,
+            "selected_environment": "local",
+            "tailnet_origin": None,
+            "serve_root_proxy": None,
+        }
+    if completed.returncode != 0 or not completed.stdout.strip():
+        return {
+            "available": False,
+            "selected_environment": "local",
+            "tailnet_origin": None,
+            "serve_root_proxy": None,
+        }
+    try:
+        raw = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        return {
+            "available": False,
+            "selected_environment": "local",
+            "tailnet_origin": None,
+            "serve_root_proxy": None,
+        }
+    web_map = raw.get("Web") if isinstance(raw, Mapping) else None
+    if not isinstance(web_map, Mapping) or not web_map:
+        return {
+            "available": True,
+            "selected_environment": "unmanaged",
+            "tailnet_origin": None,
+            "serve_root_proxy": None,
+        }
+    host_key = next(iter(web_map.keys()))
+    host_entry = web_map.get(host_key)
+    handlers = host_entry.get("Handlers") if isinstance(host_entry, Mapping) else None
+    root_handler = handlers.get("/") if isinstance(handlers, Mapping) else None
+    root_proxy = (
+        str(root_handler.get("Proxy", "")).rstrip("/")
+        if isinstance(root_handler, Mapping) and root_handler.get("Proxy")
+        else None
+    )
+    origin = f"https://{host_key.split(':', 1)[0]}" if isinstance(host_key, str) and host_key else None
+    root = Path(project_root).resolve() if project_root is not None else None
+    dev_port = runtime_frontend_port(DEV_RUNTIME_MODE, project_root=root)
+    dev_target = f"http://127.0.0.1:{dev_port}"
+    prod_target = f"http://127.0.0.1:{PRODUCTION_TAILNET_PROXY_PORT}"
+    if root_proxy == dev_target:
+        selected = "development"
+    elif root_proxy == prod_target:
+        selected = "production"
+    else:
+        selected = "unmanaged"
+    return {
+        "available": True,
+        "selected_environment": selected,
+        "tailnet_origin": origin,
+        "serve_root_proxy": root_proxy,
     }

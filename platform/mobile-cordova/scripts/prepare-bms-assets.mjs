@@ -1562,7 +1562,9 @@ export function buildUpdateLoaderScript(bundledDescriptor = { version: 'bundled'
     frame.addEventListener('load', () => {
       bootStatus.ready = true;
       bootStatus.detail = { mode: 'remote', url: remoteUiUrl };
-    }, { once: true });
+      window.dispatchEvent(new CustomEvent('bms:remote-ui-frame-loaded', { detail: { url: remoteUiUrl } }));
+    });
+    window.dispatchEvent(new CustomEvent('bms:remote-ui-frame-mounting', { detail: { url: remoteUiUrl } }));
     frame.addEventListener('error', () => {
       bootStatus.error = 'The live BioModStack UI could not be loaded.';
     }, { once: true });
@@ -2605,6 +2607,69 @@ export function buildPreflightScript() {
       document.body.appendChild(toggle);
     }
 
+    function resolveRemoteUiOrigin() {
+      const rawRemote = String((window.__BMS_CORDOVA_RUNTIME__ || {}).remoteUiUrl || '').trim();
+      if (!rawRemote) return '';
+      try {
+        return new URL(rawRemote).origin;
+      } catch (_) {
+        return '';
+      }
+    }
+
+    function setToggleDockedInUi(docked) {
+      const activeToggle = document.getElementById(toggleId);
+      if (!activeToggle) return;
+      activeToggle.hidden = Boolean(docked);
+      activeToggle.dataset.dockedInUi = docked ? 'true' : 'false';
+    }
+
+    function announceHostToRemoteFrame() {
+      const expectedOrigin = resolveRemoteUiOrigin();
+      const remoteFrame = document.getElementById('bms-cordova-remote-ui');
+      if (!expectedOrigin || !remoteFrame || !remoteFrame.contentWindow) {
+        return;
+      }
+      try {
+        remoteFrame.contentWindow.postMessage(
+          { type: 'bms:mobile-shell-host', capabilities: ['preflight-settings'] },
+          expectedOrigin,
+        );
+      } catch (_) {
+        // Ignore cross-origin postMessage errors while loading.
+      }
+    }
+
+    if (!window.__BMS_PREFLIGHT_HOST_BRIDGE_ATTACHED__) {
+      window.__BMS_PREFLIGHT_HOST_BRIDGE_ATTACHED__ = true;
+      window.addEventListener('bms:remote-ui-frame-mounting', () => {
+        setToggleDockedInUi(false);
+      });
+      window.addEventListener('bms:remote-ui-frame-loaded', () => {
+        announceHostToRemoteFrame();
+      });
+      window.addEventListener('message', (event) => {
+        const expectedOrigin = resolveRemoteUiOrigin();
+        const remoteFrame = document.getElementById('bms-cordova-remote-ui');
+        if (!expectedOrigin || !remoteFrame || event.origin !== expectedOrigin || event.source !== remoteFrame.contentWindow) {
+          return;
+        }
+        const payload = event.data && typeof event.data === 'object' ? event.data : null;
+        if (!payload) return;
+        if (payload.type === 'bms:mobile-shell-probe') {
+          announceHostToRemoteFrame();
+          return;
+        }
+        if (payload.type === 'bms:mobile-shell-settings-docked') {
+          setToggleDockedInUi(true);
+          return;
+        }
+        if (payload.type === 'bms:open-mobile-preflight') {
+          showPanel();
+        }
+      });
+    }
+
     const apiBaseUrlInput = panel.querySelector('[data-role="api-base-url"]');
     const tailnetEnvironmentInput = panel.querySelector('[data-role="tailnet-environment"]');
     const uiUpdateChannelInput = panel.querySelector('[data-role="ui-update-channel"]');
@@ -2735,8 +2800,9 @@ export function buildPreflightScript() {
 }
 
 export function buildPreflightCss() {
-  return `.bms-cordova-preflight[hidden] {
-  display: none;
+  return `.bms-cordova-preflight[hidden],
+.bms-cordova-preflight-toggle[hidden] {
+  display: none !important;
 }
 
 .bms-cordova-preflight {

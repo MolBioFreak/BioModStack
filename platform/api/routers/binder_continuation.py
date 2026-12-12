@@ -11,7 +11,7 @@ from database import Job, get_session
 from experiment_database import get_experiment_session
 from services.binder_continuation import individual_model_requests, model_request, resolve_selection, resolve_candidate_documents, snapshot_selection
 from services.binder_diagnostic_selection import CandidateDocument
-from services.frustrampnn.settings import FrustraMPNNRequestedSettings, default_settings
+from services.frustratometer.settings import default_settings as default_frustratometer_settings, normalize_settings as normalize_frustratometer_settings
 
 router = APIRouter()
 
@@ -121,9 +121,9 @@ class SelectedOperationRequest(BaseModel):
     source_job_id: str
     design_ids: list[str] = Field(default_factory=list)
     native_sources: list[NativeSource] = Field(default_factory=list)
-    operation: Literal['refine', 'caliby', 'frustrampnn', 'fampnn', 'proteinmpnn', 'protonpottsmpnn', 'predict_boltz2', 'predict_protenix']
+    operation: Literal['refine', 'caliby', 'pytorch_frustratometer', 'fampnn', 'proteinmpnn', 'protonpottsmpnn', 'predict_boltz2', 'predict_protenix', 'predict_opendde']
     params: dict[str, Any] = Field(default_factory=dict)
-    frustrampnn_settings: FrustraMPNNRequestedSettings | None = None
+    frustratometer_settings: dict[str, Any] | None = None
     execution_target_id: str | None = None
     candidate_documents: dict[str, CandidateDocument] = Field(default_factory=dict)
     launch_context_id: str | None = None
@@ -144,55 +144,32 @@ async def _launch_selected(request: SelectedOperationRequest, background_tasks: 
         native = await resolve_native_sources(session, root, request.native_sources)
     except (ValueError, OSError) as exc:
         raise HTTPException(422, str(exc)) from exc
-    if request.operation == 'frustrampnn':
-        from services.frustrampnn.jobs import FrustraMPNNChildError, design_selections
-        from services.structure_dataset_fanout import StructureDatasetFanoutError
-        from routers.frustrampnn import _fanout_design_selections
+    if request.operation == 'pytorch_frustratometer':
+        from services.frustratometer.jobs import submit_selected_binder_frustratometer
         if request.params:
-            raise HTTPException(422, 'FrustraMPNN uses its model-owned settings')
+            raise HTTPException(422, 'PyTorch Frustratometer uses its model-owned frustratometer_settings')
         try:
-            # Resolve each exact persisted owner through the full model adapter;
-            # the shared same-root check above permits repeated-round siblings.
-            selections = []
-            for design in designs:
-                owner = await session.get(Job, design.job_id)
-                selected = {design.id: request.candidate_documents[design.id]} if design.id in documents else {}
-                selections.extend(await design_selections(session, source_parent=owner,
-                    design_ids=[design.id], **({'candidate_documents': selected} if selected else {})))
-            for ordinal, selection in enumerate(selections):
-                selection.producer_coordinates.update({
-                    'selection_ordinal': ordinal,
-                    'lineage_root_job_id': root.id,
-                    'parent_design_id': designs[ordinal].id,
-                    'source_design_provenance': designs[ordinal].provenance,
-                    'source_review_artifact_manifest': designs[ordinal].review_artifact_manifest,
-                    'source_review_role_map': designs[ordinal].review_role_map,
-                })
-            from services.binder_native_selection import frustra_native_selections
-            selections.extend(frustra_native_selections(native))
-            for ordinal, selection in enumerate(selections):
-                selection.producer_coordinates['selection_ordinal'] = ordinal
-            if request.execution_target_id is not None or request.launch_context_id:
-                from services.frustrampnn.jobs import submit_selected_analysis
-                launched = await submit_selected_analysis(session, experiment_session, background_tasks,
-                    selections=selections, source_parent=source,
-                    requested_settings=request.frustrampnn_settings or default_settings(),
-                    execution_target_id=request.execution_target_id,
-                    destination_launch_context_id=request.launch_context_id,
-                    idempotency_key=request.idempotency_key,
-                    response_context={'source_job_id': source.id, 'root_job_id': root.id,
-                                      'operation': request.operation, 'selected_design_count': len(designs), 'selected_native_count': len(native)})
-            else:
-                fanout = await _fanout_design_selections(session, parent=source, selections=selections,
-                    requested_settings=request.frustrampnn_settings or default_settings(),
-                    trigger='binder_selected')
-                launched = [await get_job(child.id, session) for child in fanout.child_jobs]
-        except (FrustraMPNNChildError, StructureDatasetFanoutError, ValueError, OSError) as exc:
+            norm_settings = default_frustratometer_settings() if request.frustratometer_settings is None else normalize_frustratometer_settings(request.frustratometer_settings)
+            launched = await submit_selected_binder_frustratometer(
+                session,
+                experiment_session,
+                background_tasks,
+                source_job=source,
+                root_job=root,
+                designs=designs,
+                candidate_documents=documents,
+                native_sources=native,
+                settings=norm_settings,
+                execution_target_id=request.execution_target_id,
+                launch_context_id=request.launch_context_id,
+                idempotency_key=request.idempotency_key,
+            )
+        except (ValueError, OSError) as exc:
             await session.rollback()
             raise HTTPException(422, str(exc)) from exc
     else:
-        if request.frustrampnn_settings is not None:
-            raise HTTPException(422, 'FrustraMPNN settings belong to the FrustraMPNN operation')
+        if request.frustratometer_settings is not None:
+            raise HTTPException(422, 'Frustratometer settings belong to the pytorch_frustratometer operation')
         try:
             directory = snapshot_selection(source, root, designs, candidate_documents=documents, native_sources=native)
         except (ValueError, OSError) as exc:

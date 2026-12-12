@@ -8,14 +8,26 @@ import sys
 
 import pytest
 
+import importlib.util
+
 ROOT = Path(__file__).resolve().parents[1]
-PROOT = ROOT / 'containers/transport/proot/proot-x86_64-4_8_0'
 pytestmark = pytest.mark.skipif(sys.platform != 'linux' or platform.machine() != 'x86_64',
                               reason='the pinned worker transport is Linux x86_64')
 
 
+def _proot() -> Path:
+    spec = importlib.util.spec_from_file_location('bms_proot_build', ROOT / 'containers/transport/proot/build.py')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        return module.resolve_proot_binary()
+    except FileNotFoundError as exc:
+        pytest.skip(f'PRoot binary not pre-built in local runtime cache: {exc}')
+
+
 def run_guest(code, *args):
-    result = subprocess.run([str(PROOT), '-0', '-r', '/', sys.executable, '-B', '-c', code, *map(str, args)],
+    result = subprocess.run([str(_proot()), '-0', '-r', '/', sys.executable, '-B', '-c', code, *map(str, args)],
                             text=True, capture_output=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout
@@ -27,7 +39,49 @@ def identity(path):
 
 
 def test_shipped_proot_pin():
-    assert hashlib.sha256(PROOT.read_bytes()).hexdigest() == '55047d1f180eb3a93483ea3d68da6b2f87eeba0fd68ca50642e9697fa3bf3ec3'
+    assert hashlib.sha256(_proot().read_bytes()).hexdigest() == 'ec158d179ad55c8984af063c7660d0e7c164d0efc85ca8c5edbb8341837b8c54'
+
+
+def test_readonly_access_openat2_exec_and_python_script_preserve_identity(tmp_path):
+    script = tmp_path / 'report.py'
+    script.write_text('#!/usr/bin/env python3\nprint("ok")\n')
+    script.chmod(0o555)
+    readonly_file = tmp_path / 'readonly.py'
+    readonly_file.write_text('print("ok")\n')
+    readonly_file.chmod(0o444)
+    ro_dir = tmp_path / 'rodir'
+    ro_dir.mkdir()
+    ro_dir.chmod(0o555)
+    before = identity(script), identity(readonly_file), identity(ro_dir)
+    try:
+        run_guest(
+            '''import ctypes, os, struct, subprocess, sys
+libc = ctypes.CDLL(None, use_errno=True)
+script, ro_file, ro_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+for mode in (os.F_OK, os.R_OK, os.X_OK, os.W_OK):
+    os.access(ro_file, mode)
+assert libc.syscall(21, ro_file.encode(), os.R_OK) == 0
+assert libc.syscall(269, -100, ro_file.encode(), os.R_OK) == 0
+assert libc.syscall(439, -100, ro_file.encode(), os.R_OK, 0) == 0
+how = struct.pack('<QQQ', os.O_RDONLY, 0, 0)
+fd = libc.syscall(437, -100, ro_file.encode(), how, len(how))
+assert fd >= 0, ctypes.get_errno()
+os.close(fd)
+os.chdir(ro_dir)
+subprocess.run(['/bin/bash', '-c', f'[[ -r "{ro_file}" ]]'], check=True)
+subprocess.run([sys.executable, '-B', ro_file], check=True)
+subprocess.run([script], check=True)
+''',
+            script,
+            readonly_file,
+            ro_dir,
+        )
+        # Also test direct PRoot launch of an immutable 0555 script (pre-launch CLI resolution).
+        direct = subprocess.run([str(_proot()), '-0', '-r', '/', str(script)], text=True, capture_output=True, timeout=30)
+        assert direct.returncode == 0, direct.stdout + direct.stderr
+        assert before == (identity(script), identity(readonly_file), identity(ro_dir))
+    finally:
+        ro_dir.chmod(0o700)
 
 
 @pytest.mark.parametrize('call', ['open', 'openat'])
@@ -143,7 +197,48 @@ assert str(p)==sys.argv[6]
         assert before == (identity(image), identity(image.parent))
     run_guest('import os,sys; os.chmod(sys.argv[1],0o600); os.chmod(sys.argv[1],0o400)', image)
     assert hashlib.sha256(image.read_bytes()).hexdigest() == digest
-    result = subprocess.run([str(PROOT), '-0', '-r', '/', sys.executable, '-B', '-c', code, *map(str,args)],
+    result = subprocess.run([str(_proot()), '-0', '-r', '/', sys.executable, '-B', '-c', code, *map(str,args)],
                             text=True, capture_output=True, timeout=30)
     assert result.returncode != 0
     assert 'identity changed since preflight' in result.stderr
+
+
+def test_unlink_symlink_does_not_escape_bind_or_mutate_readonly_target(tmp_path):
+    """Unlinking a symlink whose raw target matches a bound host path must never
+    follow the symlink in fake_id0.override_permissions() or chmod the host target."""
+    src = tmp_path / 'host_weights'
+    target_dir = src / 'vanilla_model_weights'
+    target_dir.mkdir(parents=True)
+    blob = target_dir / 'v_48_020.pt'
+    blob.write_bytes(b'weights')
+    blob.chmod(0o444)
+    target_dir.chmod(0o555)
+    src.chmod(0o555)
+
+    cow = tmp_path / 'cow_view'
+    (cow / 'vanilla_model_weights').mkdir(parents=True)
+    (cow / 'vanilla_model_weights' / 'v_48_020.pt').write_bytes(b'weights')
+    work = tmp_path / 'work'
+    work.mkdir()
+
+    before_dir = identity(target_dir)
+    before_blob = identity(blob)
+    try:
+        snippet = (
+            'from pathlib import Path; import sys; '
+            'lnk = Path(sys.argv[1]); lnk.symlink_to(sys.argv[2], target_is_directory=True); '
+            'lnk.unlink()'
+        )
+        result = subprocess.run(
+            [str(_proot()), '-0', '-r', '/', '-b', f'{cow}:{src}', '-w', str(work),
+             sys.executable, '-B', '-c', snippet, str(work / 'link'), str(target_dir)],
+            text=True, capture_output=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert identity(target_dir) == before_dir
+        assert identity(blob) == before_blob
+    finally:
+        src.chmod(0o755)
+        target_dir.chmod(0o755)
+        blob.chmod(0o644)
+

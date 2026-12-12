@@ -3,7 +3,7 @@ import type { CandidateRef, SelectedRoundModel, SelectedRoundPlan, SelectedRound
 export const invocationModes: Record<string, string[]> = {
     proteinmpnn: ['design'], fampnn: ['design', 'binder_design'], caliby_binder: ['design'],
     caliby_experimental: ['ensemble_design', 'sidechain_pack'], ligandmpnn: ['ligand_aware', 'ntp_aware', 'metal_aware', 'dna_aware'],
-    protonpottsmpnn: ['redesign'], protenix: ['complex', 'predict'], boltz2: ['complex', 'predict'],
+    protonpottsmpnn: ['redesign'], protenix: ['complex', 'predict'], opendde: ['complex', 'predict'], boltz2: ['complex', 'predict'],
     esmfold2: ['predict'], boltz_cp_experimental: ['design'], molecular_dynamics: ['simulate'],
 };
 export interface InvocationDraftStage {
@@ -45,7 +45,7 @@ export function invocationCandidateLabel(ref: CandidateRef, label?: string): str
 export const invocationNames: Record<string, string> = {
     proteinmpnn: 'ProteinMPNN', fampnn: 'FA-MPNN', caliby_binder: 'Caliby binder',
     caliby_experimental: 'Caliby experimental', ligandmpnn: 'LigandMPNN', protonpottsmpnn: 'ProtonPottsMPNN',
-    protenix: 'Protenix', boltz2: 'Boltz-2', esmfold2: 'ESMFold2', boltz_cp_experimental: 'Fold-CP experimental',
+    protenix: 'Protenix', opendde: 'OpenDDE v2', boltz2: 'Boltz-2', esmfold2: 'ESMFold2', boltz_cp_experimental: 'Fold-CP experimental',
     molecular_dynamics: 'Molecular dynamics',
 };
 export function invocationLabel(call: SelectedRoundModel, index: number): string {

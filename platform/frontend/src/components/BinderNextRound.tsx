@@ -24,8 +24,8 @@ export interface NativeRoundEditorProps {
 }
 type DraftStage = InvocationDraftStage;
 interface Draft { stages: DraftStage[]; target: string | null; policy?: ExecutionPolicy; selection_set?: import('../lib/binderSelectedRound').SelectedOperationDraft['selection_set'] }
-const labels: Record<string, string> = { fampnn: 'FA-MPNN', proteinmpnn: 'ProteinMPNN', caliby_binder: 'Caliby', protonpottsmpnn: 'ProtonPottsMPNN', binder_refinement: 'PPIFlow', protenix: 'Protenix', boltz2: 'Boltz-2', esmfold2: 'ESMFold2' };
-const operations: Record<string, BinderOperation> = { fampnn: 'fampnn', proteinmpnn: 'proteinmpnn', caliby_binder: 'caliby', protonpottsmpnn: 'protonpottsmpnn', binder_refinement: 'refine', protenix: 'predict_protenix', boltz2: 'predict_boltz2', esmfold2: 'predict_esmfold2' };
+const labels: Record<string, string> = { fampnn: 'FA-MPNN', proteinmpnn: 'ProteinMPNN', caliby_binder: 'Caliby', protonpottsmpnn: 'ProtonPottsMPNN', binder_refinement: 'PPIFlow', protenix: 'Protenix', opendde: 'OpenDDE v2', boltz2: 'Boltz-2', esmfold2: 'ESMFold2' };
+const operations: Record<string, BinderOperation> = { fampnn: 'fampnn', proteinmpnn: 'proteinmpnn', caliby_binder: 'caliby', protonpottsmpnn: 'protonpottsmpnn', binder_refinement: 'refine', protenix: 'predict_protenix', opendde: 'predict_opendde', boltz2: 'predict_boltz2', esmfold2: 'predict_esmfold2' };
 const names = { sequence_design: 'Sequence design', maturation: 'Maturation', prediction: 'Blind prediction', md: 'Molecular dynamics' };
 const control = 'min-w-0 max-w-full whitespace-normal rounded border border-[var(--border-color)] bg-[var(--bg-primary)] px-3 py-2 text-sm';
 const identity = () => crypto.randomUUID();

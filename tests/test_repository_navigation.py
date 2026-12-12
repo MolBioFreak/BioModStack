@@ -34,9 +34,6 @@ class RepositoryNavigationTest(unittest.TestCase):
     def test_frontend_readme(self) -> None:
         self.check_links("platform/frontend/README.md")
 
-    def test_desktop_readme(self) -> None:
-        self.check_links("platform/desktop-electron/README.md")
-
     def test_mobile_readme(self) -> None:
         self.check_links("platform/mobile-cordova/README.md")
 

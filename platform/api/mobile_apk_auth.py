@@ -139,3 +139,32 @@ def require_mk1d_reconnect_local_bms_web(request: Request) -> None:
     supplied_secret = request.headers.get('X-BMS-MK1D-Reconnect-Proxy-Secret', '')
     if not supplied_secret or not secrets.compare_digest(proxy_secret, supplied_secret):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f'{purpose} authentication is required.')
+
+def is_authorized_tailscale_read_only_request(request: Request) -> bool:
+    # Fail closed unless an allowed Tailscale user arrives from a trusted proxy/tailnet host.
+    try:
+        allowed_entries = (
+            _policy_entries(_TAILNET_CONTROL_ALLOWED_USERS_ENV, purpose='Tailnet read-only')
+            + _policy_entries(_ALLOWED_USERS_ENV, purpose='Tailnet read-only')
+        )
+        allowed_users = tuple(dict.fromkeys(value.casefold() for value in allowed_entries))
+        if not allowed_users or len(allowed_users) > _MAX_POLICY_ENTRIES:
+            return False
+        trusted_entries = (
+            _policy_entries(_TAILNET_CONTROL_TRUSTED_PROXY_ENV, purpose='Tailnet read-only')
+            + _policy_entries(_TRUSTED_PROXY_ENV, purpose='Tailnet read-only')
+        )
+        trusted_proxies = tuple(dict.fromkeys(trusted_entries)) or ('127.0.0.1', '::1', 'localhost')
+    except HTTPException:
+        return False
+
+    client_host = request.client.host if request.client is not None else ''
+    if not _trusted_proxy(client_host, trusted_proxies):
+        return False
+
+    identity = request.headers.get('Tailscale-User-Login', '').strip()
+    if not _IDENTITY_PATTERN.fullmatch(identity):
+        return False
+
+    normalized_identity = identity.casefold()
+    return any(secrets.compare_digest(normalized_identity, allowed) for allowed in allowed_users)

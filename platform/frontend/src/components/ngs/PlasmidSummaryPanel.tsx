@@ -1,7 +1,16 @@
-import Plot from 'react-plotly.js';
+import { useState } from 'react';
+import { InspectablePlot } from '../InspectablePlot';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../lib/api';
 import { withAlignmentAccessRecovery } from '../../lib/ngsAlignmentSession';
+import {
+    buildAlignmentsHandoffHref,
+    buildMolBioAlignmentHandoffHref,
+    formatFastaRecord,
+    stageAlignmentsFastaHandoff,
+    stageMolBioAlignmentHandoff,
+    type SaveNgsConsensusResponse,
+} from '../../lib/ngsResultRouting';
 import { SequenceViewer } from '../MolBioToolkit/SequenceViewer';
 import { DEFAULT_VISIBILITY } from '../MolBioToolkit/sequenceViewerConstants';
 import { PileupChromatogram } from './PileupChromatogram';
@@ -65,15 +74,69 @@ function gelY(bp: number, top = 16, bottom = 196): number {
 
 const n = (value: number | null | undefined, suffix = '') => (value == null ? '—' : `${value.toLocaleString()}${suffix}`);
 
-interface PlasmidSummaryPanelProps { jobId: string; onOpenIgv?: () => void; onOpenSignal?: () => void }
+interface PlasmidSummaryPanelProps {
+    jobId: string;
+    projectId?: string | null;
+    onOpenIgv?: () => void;
+    onOpenSignal?: () => void;
+}
 
 /** One summary per sample, restating outputs the run already wrote. Hidden when the job has none. */
-export function PlasmidSummaryPanel({ jobId, onOpenIgv, onOpenSignal }: PlasmidSummaryPanelProps) {
+export function PlasmidSummaryPanel({ jobId, projectId, onOpenIgv, onOpenSignal }: PlasmidSummaryPanelProps) {
     const query = useQuery({ queryKey: ['ngs-plasmid-summary', jobId], queryFn: () => fetchPlasmidSummary(jobId), retry: false, staleTime: 60_000 });
+    const [savingToMolBio, setSavingToMolBio] = useState(false);
+    const [savedMolBio, setSavedMolBio] = useState<SaveNgsConsensusResponse | null>(null);
+    const [saveError, setSaveError] = useState<string | null>(null);
     if (query.isLoading) return null;
     if (query.isError) return <p className="text-xs text-[var(--text-secondary)]">The plasmid summary could not be loaded. The other results below are unaffected.</p>;
     const data = query.data;
     if (!data) return null;
+
+    const handleSaveToMolBio = async () => {
+        setSavingToMolBio(true);
+        setSaveError(null);
+        try {
+            const response = await api.post<SaveNgsConsensusResponse>('/api/molbio/sequences/from-ngs-consensus', {
+                job_id: jobId,
+                project_id: projectId ?? null,
+                name: data.summary.sample || data.summary.consensus.name || null,
+                topology: data.summary.topology,
+                include_plannotate_annotations: true,
+            });
+            setSavedMolBio(response.data);
+        } catch (err) {
+            const detail = (err as { response?: { data?: { detail?: { message?: string } | string } } })?.response?.data?.detail;
+            setSaveError(typeof detail === 'string' ? detail : detail?.message || (err instanceof Error ? err.message : 'Could not save consensus to MolBio.'));
+        } finally {
+            setSavingToMolBio(false);
+        }
+    };
+
+    const alignmentsHref = buildAlignmentsHandoffHref({ molecule: 'dna', projectId });
+    const molBioCompareHref = buildMolBioAlignmentHandoffHref({ projectId });
+    const stageConsensusForMsa = () => {
+        const seq = data.summary.consensus.sequence;
+        if (!seq) return;
+        stageAlignmentsFastaHandoff({
+            fasta: formatFastaRecord(data.summary.sample || data.summary.consensus.name || `consensus_${jobId}`, seq),
+            molecule: 'dna',
+            sourceLabel: `Plasmid consensus (${data.summary.sample || jobId})`,
+            jobId,
+            plasmidPreset: data.summary.topology === 'circular',
+            projectId,
+        });
+    };
+    const stageConsensusForMolBioAlign = () => {
+        const seq = data.summary.consensus.sequence;
+        if (!seq) return;
+        stageMolBioAlignmentHandoff({
+            queryName: data.summary.sample || data.summary.consensus.name || `NGS consensus (${jobId})`,
+            querySequence: seq,
+            sourceJobId: jobId,
+            sourceLabel: data.summary.sample || jobId,
+            projectId,
+        });
+    };
     const { summary, files } = data;
     const file = (key: string) => files.find(item => item.key === key && item.url) ?? null;
     const coverage = summary.coverage;
@@ -107,6 +170,35 @@ export function PlasmidSummaryPanel({ jobId, onOpenIgv, onOpenSignal }: PlasmidS
                     </p>
                 </div>
                 <div className="flex flex-wrap gap-2 text-xs">
+                    <button
+                        type="button"
+                        disabled={savingToMolBio || !summary.consensus.sequence}
+                        onClick={() => void handleSaveToMolBio()}
+                        data-testid="plasmid-save-to-molbio"
+                        className="rounded border border-[var(--accent-primary)]/60 px-3 py-1.5 font-semibold text-[var(--accent-primary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-50"
+                    >
+                        {savingToMolBio ? 'Saving…' : 'Save to MolBio'}
+                    </button>
+                    {summary.consensus.sequence && (
+                        <>
+                            <a
+                                href={alignmentsHref}
+                                onClick={stageConsensusForMsa}
+                                data-testid="plasmid-send-to-alignments"
+                                className="rounded border border-[var(--border-primary)] px-3 py-1.5 text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]"
+                            >
+                                Send to Alignments (MSA)
+                            </a>
+                            <a
+                                href={molBioCompareHref}
+                                onClick={stageConsensusForMolBioAlign}
+                                data-testid="plasmid-compare-in-molbio"
+                                className="rounded border border-[var(--border-primary)] px-3 py-1.5 text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]"
+                            >
+                                Compare in MolBio
+                            </a>
+                        </>
+                    )}
                     <button type="button" disabled={!onOpenIgv} onClick={onOpenIgv}
                         className="rounded border border-[var(--border-primary)] px-3 py-1.5 text-[var(--text-primary)] disabled:opacity-50">View in IGV</button>
                     <button type="button" disabled={!onOpenSignal} onClick={onOpenSignal} title={onOpenSignal ? undefined : 'This result has no raw signal bound to it.'}
@@ -115,6 +207,21 @@ export function PlasmidSummaryPanel({ jobId, onOpenIgv, onOpenSignal }: PlasmidS
                         className="rounded border border-[var(--border-primary)] px-3 py-1.5 text-[var(--accent-primary)]">Download all</a>
                 </div>
             </div>
+            {savedMolBio && (
+                <div role="status" data-testid="plasmid-saved-molbio-banner" className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--success)]/40 bg-[var(--bg-tertiary)] px-3 py-2 text-xs">
+                    <span className="text-[var(--text-primary)]">
+                        Saved <strong className="font-mono">{savedMolBio.name}</strong> ({savedMolBio.length.toLocaleString()} bp, {savedMolBio.feature_count} feature{savedMolBio.feature_count === 1 ? '' : 's'}{savedMolBio.project_linked ? ' · linked to project' : ''}) to MolBio.
+                    </span>
+                    <a href={savedMolBio.designer_href} className="font-semibold text-[var(--accent-primary)] underline">
+                        Open in MolBio
+                    </a>
+                </div>
+            )}
+            {saveError && (
+                <p role="alert" className="rounded border border-[var(--error)]/40 bg-[var(--bg-tertiary)] px-3 py-2 text-xs text-[var(--error)]">
+                    {saveError}
+                </p>
+            )}
             <div className="grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-8" aria-label="Summary numbers">
                 {tiles.map(([label, value, detail]) => (
                     <div key={label} className="rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)] px-3 py-2">
@@ -145,7 +252,8 @@ export function PlasmidSummaryPanel({ jobId, onOpenIgv, onOpenSignal }: PlasmidS
                 <div className="rounded border border-[var(--border-primary)] p-2 xl:col-span-2">
                     <h5 className="text-xs font-semibold text-[var(--text-primary)]">Coverage across the {summary.coordinates === 'consensus' ? 'consensus' : 'expected sequence'}</h5>
                     <p className="text-[11px] text-[var(--text-secondary)]">Depth {n(coverage.minimum_depth)} to {n(coverage.maximum_depth)}. Each point is the lowest depth in its window, so a narrow dip stays visible.</p>
-                    <Plot
+                    <InspectablePlot
+                        figureLabel="Coverage across construct"
                         data={[{ type: 'scatter', mode: 'lines', fill: 'tozeroy', x: coverage.points.map(point => point.position_1based), y: coverage.points.map(point => point.minimum_depth), line: { color: '#55a7ff' } }]}
                         layout={{ title: { text: 'Coverage' }, height: 260, margin: { l: 60, r: 10, t: 30, b: 40 }, xaxis: { title: { text: 'Position (bp)' } }, yaxis: { title: { text: 'Depth' }, rangemode: 'tozero' } }}
                         config={{ displayModeBar: false, responsive: true }} style={{ width: '100%' }} useResizeHandler
@@ -156,7 +264,8 @@ export function PlasmidSummaryPanel({ jobId, onOpenIgv, onOpenSignal }: PlasmidS
                 <div className="rounded border border-[var(--border-primary)] p-2 xl:col-span-2">
                     <h5 className="text-xs font-semibold text-[var(--text-primary)]">Read-length distribution</h5>
                     <p className="text-[11px] text-[var(--text-secondary)]">Reads per {summary.read_length_histogram.bin_width_bp} bp. Longest read {n(summary.reads.longest_read_bp, ' bp')}.</p>
-                    <Plot
+                    <InspectablePlot
+                        figureLabel="Read-length distribution"
                         data={[{ type: 'bar', x: bins.map(bin => (bin.start_bp + bin.end_bp_exclusive) / 2), y: bins.map(bin => bin.read_count), marker: { color: '#55a7ff' } }]}
                         layout={{ title: { text: 'Read count by read length' }, height: 260, margin: { l: 60, r: 10, t: 30, b: 40 }, xaxis: { title: { text: 'Read length (bp)' } }, yaxis: { title: { text: 'Reads' } } }}
                         config={{ displayModeBar: false, responsive: true }} style={{ width: '100%' }} useResizeHandler

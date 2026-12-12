@@ -18,7 +18,7 @@ from services.job_readback import SavedReviewFilterSet, _resolve_stage_state_for
 from services.job_submission import _candidate_child_batch_aliases
 from services.job_requests import _coerce_nonempty_text, _dedupe_preserve_order
 from datetime import datetime
-from services.stage_review import ensure_stage_review_rows, gate_file_for_stage, nextflow_history_status_for_run_dir, refresh_gate_payload, resolve_nextflow_run_dir
+from services.stage_review import ensure_stage_review_rows, gate_file_for_stage, nextflow_history_status_for_run_dir, refresh_gate_payload, resolve_nextflow_run_dir, write_gate_snapshot
 from sqlalchemy import func, or_, select, update
 from services.job_stage_progress import project_execution_stages
 from services.job_control import reject_generic_md_lifecycle_control
@@ -35,17 +35,7 @@ UUID_SUFFIX_RE = re.compile(
 
 
 def _write_gate_snapshot(job: Job) -> None:
-    if not job.awaiting_stage or not isinstance(job.awaiting_payload, dict):
-        return
-    gate_file = gate_file_for_stage(job)
-    if gate_file is None:
-        return
-    gate_file.parent.mkdir(parents=True, exist_ok=True)
-    gate_file.write_text(json.dumps({
-        "awaiting_stage": job.awaiting_stage,
-        "awaiting_payload": job.awaiting_payload,
-        "written_at": datetime.utcnow().isoformat() + "Z",
-    }, indent=2))
+    write_gate_snapshot(job)
 
 
 def _canonical_child_batch_key(batch_name: Any, parent_job_id: Any = None) -> str:
@@ -171,11 +161,13 @@ async def _resolve_child_lineage_context(
     parent_params = parent_job.params if isinstance(parent_job.params, dict) else {}
     root_job_id = _coerce_nonempty_text(parent_params.get("resume_root_job_id")) or parent_id
 
+    from db_dialect import json_text
+
     lineage_result = await session.execute(
         select(Job.id).where(
             or_(
                 Job.id == root_job_id,
-                func.json_extract(Job.params, "$.resume_root_job_id") == root_job_id,
+                json_text(Job.params, "resume_root_job_id") == root_job_id,
             )
         )
     )
@@ -224,7 +216,7 @@ def _persist_saved_review_filter_entries(job: Job, entries: List[Dict[str, Any]]
     pruned_entries = list(entries[:50])
     job.saved_selection_sets = pruned_entries
 
-    if isinstance(job.awaiting_payload, dict):
+    if bool(getattr(job, "awaiting_input", False)) and isinstance(job.awaiting_payload, dict):
         payload = dict(job.awaiting_payload or {})
         payload["review_filter_sets"] = pruned_entries
         job.awaiting_payload = refresh_gate_payload(payload, job.output_dir)
@@ -243,7 +235,8 @@ def _iter_saved_review_filter_sets(job: Optional[Job]) -> List[SavedReviewFilter
 
 def _anchor_dorado_demux_products(job: Job) -> dict[str, Any]:
     from services.ont_ngs_completion import prepare_dorado_demux_products
-    root = Path(str(job.output_dir or "")).expanduser()
+    from paths import resolve_runtime_data_path
+    root = resolve_runtime_data_path(str(job.output_dir or ""))
     return prepare_dorado_demux_products(job, read_root=root, persisted_root=root.absolute())
 
 

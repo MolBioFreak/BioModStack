@@ -1,13 +1,16 @@
 import { lazy, Suspense } from 'react';
 import { Navigate, Routes, Route, useLocation, useParams } from 'react-router-dom';
-import { HotkeysProvider } from '@blueprintjs/core';
 import { Layout } from './components/Layout';
+import { ExecutionPlacementProvider } from './contexts/ExecutionPlacementContext';
 import { GlobalExperimentProvider } from './components/experiments/GlobalExperimentContext';
-import NgsMolBioProjectHub from './components/molbio-ngs/NgsMolBioProjectHub';
+import { DesktopShellNotifications } from './runtime/DesktopShellNotifications';
 import { useResolvedBmsFeatures } from './runtime/installFeatures';
+
+const NgsMolBioProjectHub = lazy(() => import('./components/molbio-ngs/NgsMolBioProjectHub'));
 
 const Dashboard = lazy(() => import('./components/Dashboard').then((module) => ({ default: module.Dashboard })));
 const ProjectCmSourcePage = lazy(() => import('./components/conformationalMapping/ProjectCmSourcePage'));
+const ProjectAnalyticsPage = lazy(() => import('./features/projectAnalytics/ProjectAnalyticsPage'));
 const ProjectManager = lazy(() => import('./pages/ProjectManager').then((module) => ({ default: module.ProjectManager })));
 const JobSubmission = lazy(() => import('./components/JobSubmission').then((module) => ({ default: module.JobSubmission })));
 const ResultsViewer = lazy(() => import('./components/ResultsViewer').then((module) => ({ default: module.ResultsViewer })));
@@ -77,14 +80,16 @@ function App() {
   const { features: bmsFeatures, resolved: bmsFeaturesResolved, known: bmsFeaturesKnown } = useResolvedBmsFeatures();
 
   return (
-    <HotkeysProvider>
-      <GlobalExperimentProvider>
-        <Layout>
+      <ExecutionPlacementProvider>
+        <GlobalExperimentProvider>
+          <DesktopShellNotifications />
+          <Layout>
           <Suspense fallback={<RouteLoadingFallback />}>
             <Routes>
             <Route path="/" element={<Dashboard />} />
             <Route path="/projects" element={<ProjectManager />} />
             <Route path="/projects/:projectId/conformational-sources/:sourceId" element={<ProjectCmSourcePage />} />
+            <Route path="/projects/:projectId/analytics" element={<ProjectAnalyticsPage />} />
             <Route path="/projects/:projectId" element={<ProjectManager />} />
             <Route path="/projects/:projectId/experiments/:experimentId" element={<ProjectManager />} />
             <Route path="/projects/:projectId/experiments/:experimentId/domains/:domainId" element={<ProjectManager />} />
@@ -108,11 +113,19 @@ function App() {
             {/* Molecular Biology Toolkit - Seqviz-based sequence editor */}
             <Route
               path="/designer"
-              element={(
-                  <div className="flex h-full min-h-0 w-full flex-col">
-                    <NgsMolBioProjectHub presentation="viewer"><MolBioToolkitV2 /></NgsMolBioProjectHub>
-                  </div>
-                )}
+              element={!bmsFeaturesResolved
+                ? <RouteLoadingFallback />
+                : bmsFeatures.ngs_ont || !bmsFeaturesKnown
+                  ? (
+                    <div className="flex h-full min-h-0 w-full flex-col">
+                      <NgsMolBioProjectHub presentation="viewer"><MolBioToolkitV2 /></NgsMolBioProjectHub>
+                    </div>
+                  )
+                  : (
+                    <div className="flex h-full min-h-0 w-full flex-col">
+                      <MolBioToolkitV2 />
+                    </div>
+                  )}
             />
             {/* NGS Data Visualization Toolkit - Nanopore-focused orchestration surface */}
             <Route
@@ -169,9 +182,9 @@ function App() {
             />
             </Routes>
           </Suspense>
-        </Layout>
-      </GlobalExperimentProvider>
-    </HotkeysProvider>
+          </Layout>
+        </GlobalExperimentProvider>
+      </ExecutionPlacementProvider>
   );
 }
 

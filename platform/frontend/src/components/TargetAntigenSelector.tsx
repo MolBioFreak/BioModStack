@@ -1,16 +1,25 @@
 /**
- * TargetAntigenSelector - Select a target PDB for antibody design
+ * TargetAntigenSelector - Select a target structure for design or prediction
  *
- * Tabs: Upload | Your Runs | Presets | RCSB Fetch
- * Allows selecting PDBs from previous job results, presets, or RCSB
+ * Tabs: Upload | Your Runs | Project resources | Presets | RCSB
+ * Allows selecting structures from uploads, prior runs, projects, presets, or RCSB
  */
 
-import React, { useCallback, useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { fetchInputPresets, fetchDesigns, listCachedRcsbPdbs, type CachedRcsbEntry } from '../lib/api';
-import type { Job, ProjectStructureQuery, StructureMaterialization } from '../lib/api';
+import {
+    fetchInputPresets,
+    fetchJobStructureSources,
+    fetchJobStructureSourceItems,
+    listCachedRcsbPdbs,
+    type CachedRcsbEntry,
+    type JobStructureSourceItem,
+    type JobStructureSourceJob,
+    type ProjectStructureQuery,
+    type StructureMaterialization,
+} from '../lib/api';
 import { createBC2SourceSession, preparePdbStructureSource } from '../lib/bindcraft2StructureInputs';
-import { JobBrowser } from './JobBrowser';
+import { getModelDisplayName, getModeDisplayName } from '../constants/displayNames';
 import { StructuralSourceFiles, ProjectStructureSources } from './StructuralSourceFiles';
 import { fetchDiagnosticSelectionContext } from '../lib/binderDiagnosticSelection';
 
@@ -57,6 +66,14 @@ interface PdbPreset {
     category: string;
 }
 
+const formatBadgeClass = (format?: string | null) =>
+    format === 'mmcif' || format === 'cif'
+        ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
+        : 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30';
+
+const formatBadgeLabel = (format?: string | null) =>
+    format === 'mmcif' || format === 'cif' ? 'mmCIF' : 'PDB';
+
 export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, label = 'Target Antigen PDB', onInspect, requiredFormat = 'native' }: TargetAntigenSelectorProps) {
     const selectionEpoch = useRef(0);
     const alive = useRef(true);
@@ -94,22 +111,24 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
     const [activeTab, setActiveTab] = useState<'upload' | 'runs' | 'presets' | 'rcsb' | 'project'>(initialTab ?? 'upload');
     const [pdbIdInput, setPdbIdInput] = useState('');
     const [fetchError, setFetchError] = useState<string | null>(null);
-    const [selectedJob, setSelectedJob] = useState<Job | null>(null);
+    const [selectedJob, setSelectedJob] = useState<JobStructureSourceJob | null>(null);
+    const [runsSearch, setRunsSearch] = useState('');
+    const [debouncedRunsSearch, setDebouncedRunsSearch] = useState('');
+    const [runsModelFilter, setRunsModelFilter] = useState('');
+    const [runsPage, setRunsPage] = useState(0);
     const [searchQuery, setSearchQuery] = useState('');
     const [debouncedSearch, setDebouncedSearch] = useState('');
-    const [designsPage, setDesignsPage] = useState(0);
+    const [itemsPage, setItemsPage] = useState(0);
     const [sortBy, setSortBy] = useState<'plddt' | 'iptm' | 'ptm' | 'pae' | 'conf_score' | 'created_at'>('plddt');
     const [sortDesc, setSortDesc] = useState(true);
-    const [reingestStatus, setReingestStatus] = useState<'idle' | 'running' | 'done' | 'error'>('idle');
-    const [reingestMessage, setReingestMessage] = useState<string | null>(null);
     const [cachedRcsbSortBy, setCachedRcsbSortBy] = useState<'last_used_at' | 'cached_at' | 'pdb_id'>('last_used_at');
-    const reingestAttempted = useRef<Set<string>>(new Set());
-    const DESIGNS_PER_PAGE = 50;
+    const RUNS_PER_PAGE = 20;
+    const ITEMS_PER_PAGE = 50;
     const queryClient = useQueryClient();
 
-    // Reset page when job changes
+    // Reset item page and alternate document panel when job changes
     useEffect(() => {
-        setDesignsPage(0);
+        setItemsPage(0);
         setDocumentDesign(null);
     }, [selectedJob]);
 
@@ -119,7 +138,18 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
         }
     }, [initialTab]);
 
-    // Debounce search input
+    // Debounce Your Runs search input
+    useEffect(() => {
+        const trimmed = runsSearch.trim();
+        if (trimmed === debouncedRunsSearch) return;
+        const timer = setTimeout(() => {
+            setDebouncedRunsSearch(trimmed);
+            setRunsPage(0);
+        }, 250);
+        return () => clearTimeout(timer);
+    }, [runsSearch, debouncedRunsSearch]);
+
+    // Debounce RCSB search input
     useEffect(() => {
         const timer = setTimeout(() => {
             if (searchQuery.length >= 3) {
@@ -159,7 +189,8 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
         const entries = [...cachedRcsb];
         entries.sort((a, b) => {
             if (cachedRcsbSortBy === 'pdb_id') {
-                return a.pdb_id.localeCompare(b.pdb_id);
+                const cmp = a.pdb_id.localeCompare(b.pdb_id);
+                return cmp !== 0 ? cmp : (a.format || 'pdb').localeCompare(b.format || 'pdb');
             }
 
             const aTime = Date.parse(a[cachedRcsbSortBy] || '') || 0;
@@ -170,60 +201,46 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
             const bCached = Date.parse(b.cached_at || '') || 0;
             if (bCached !== aCached) return bCached - aCached;
 
-            return a.pdb_id.localeCompare(b.pdb_id);
+            const cmp = a.pdb_id.localeCompare(b.pdb_id);
+            return cmp !== 0 ? cmp : (a.format || 'pdb').localeCompare(b.format || 'pdb');
         });
         return entries;
     }, [cachedRcsb, cachedRcsbSortBy]);
 
-    // Fetch designs for selected job
-    const { data: designsData, isLoading: designsLoading } = useQuery({
-        queryKey: ['designs', selectedJob?.id, designsPage, sortBy, sortDesc],
-        queryFn: () => fetchDesigns({
-            job_id: selectedJob?.id,
-            include_children: true,
-            limit: DESIGNS_PER_PAGE,
-            offset: designsPage * DESIGNS_PER_PAGE,
-            sort_by: sortBy === 'created_at' ? undefined : sortBy,
-            sort_desc: sortDesc
+    // Fetch structure-bearing runs for Your Runs tab
+    const { data: structureJobsData, isLoading: structureJobsLoading, isError: structureJobsError } = useQuery({
+        queryKey: ['job-structure-sources', debouncedRunsSearch, runsModelFilter, runsPage],
+        queryFn: () => fetchJobStructureSources({
+            search: debouncedRunsSearch || undefined,
+            model_id: runsModelFilter || undefined,
+            limit: RUNS_PER_PAGE,
+            offset: runsPage * RUNS_PER_PAGE,
         }),
-        enabled: !!selectedJob,
+        enabled: activeTab === 'runs' && !selectedJob,
     });
-    const designsResponse = (designsData as UntypedApiValue)?.data;
-    const designs = designsResponse?.designs ?? (designsData as UntypedApiValue)?.designs ?? [];
-    const totalDesigns = designsResponse?.total ?? 0;
-    const totalPages = Math.ceil(totalDesigns / DESIGNS_PER_PAGE);
+    const structureJobs = structureJobsData?.jobs ?? [];
+    const totalStructureJobs = structureJobsData?.total ?? 0;
+    const totalRunsPages = Math.ceil(totalStructureJobs / RUNS_PER_PAGE);
+    const runModelFacets = structureJobsData?.models ?? [];
+    const totalModelFacetCount = useMemo(
+        () => runModelFacets.reduce((sum, facet) => sum + facet.count, 0),
+        [runModelFacets],
+    );
 
-    const triggerReingest = useCallback(async (jobId: string) => {
-        try {
-            setReingestStatus('running');
-            setReingestMessage('Re-ingesting designs…');
-            const res = await fetch(`/api/jobs/${jobId}/reingest?include_children=true`, { method: 'POST' });
-            const rawText = await res.text();
-            let data: UntypedApiValue = null;
-            try {
-                data = rawText ? JSON.parse(rawText) : null;
-            } catch {
-                data = { message: rawText };
-            }
-            if (!res.ok) {
-                throw new Error(data?.detail || data?.message || 'Re-ingest failed');
-            }
-            setReingestStatus('done');
-            setReingestMessage(data?.message || 'Re-ingest complete');
-            queryClient.invalidateQueries({ queryKey: ['designs'] });
-        } catch (err: UntypedApiValue) {
-            setReingestStatus('error');
-            setReingestMessage(err?.message || 'Re-ingest failed');
-        }
-    }, [queryClient]);
-
-    useEffect(() => {
-        if (!selectedJob || designsLoading) return;
-        if (designs.length === 0 && selectedJob.design_count > 0 && !reingestAttempted.current.has(selectedJob.id)) {
-            reingestAttempted.current.add(selectedJob.id);
-            triggerReingest(selectedJob.id);
-        }
-    }, [selectedJob, designsLoading, designs.length, triggerReingest]);
+    // Fetch structure items for selected job
+    const { data: structureItemsData, isLoading: structureItemsLoading, isError: structureItemsError } = useQuery({
+        queryKey: ['job-structure-source-items', selectedJob?.id, itemsPage, sortBy, sortDesc],
+        queryFn: () => fetchJobStructureSourceItems(selectedJob!.id, {
+            limit: ITEMS_PER_PAGE,
+            offset: itemsPage * ITEMS_PER_PAGE,
+            sort_by: sortBy === 'created_at' ? undefined : sortBy,
+            sort_desc: sortDesc,
+        }),
+        enabled: activeTab === 'runs' && !!selectedJob,
+    });
+    const structureItems = structureItemsData?.items ?? [];
+    const totalStructureItems = structureItemsData?.total ?? 0;
+    const totalItemsPages = Math.ceil(totalStructureItems / ITEMS_PER_PAGE);
 
     // Fetch preset PDBs
     const { data: presetsData } = useQuery({
@@ -241,9 +258,11 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
     }, {} as Record<string, PdbPreset[]>);
 
     // Mutation to fetch from RCSB
+    const defaultRcsbFormat: 'cif' | 'pdb' = requiredFormat === 'pdb' ? 'pdb' : 'cif';
     const fetchRcsbMutation = useMutation({
-        mutationFn: async ({ pdbId, epoch, preset }: { pdbId: string; epoch: number; preset?: PdbPreset }) => {
-            const res = await fetch(`/api/rcsb/${pdbId.toUpperCase()}`);
+        mutationFn: async ({ pdbId, epoch, preset, format }: { pdbId: string; epoch: number; preset?: PdbPreset; format?: 'cif' | 'pdb' }) => {
+            const requestedFormat = requiredFormat === 'pdb' ? 'pdb' : (format ?? defaultRcsbFormat);
+            const res = await fetch(`/api/rcsb/${pdbId.toUpperCase()}?format=${requestedFormat}`);
             if (!res.ok) {
                 const err = await res.json();
                 throw new Error(err.detail || 'Fetch failed');
@@ -254,13 +273,21 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
             queryClient.invalidateQueries({ queryKey: ['rcsb-cached'] });
             if (!alive.current || epoch !== selectionEpoch.current) return;
             setFetchError(null);
-            select({
+            const target: SelectedTarget = {
                 type: preset ? 'preset' : 'rcsb',
                 url: data.url,
                 path: data.path,
                 name: preset?.name ?? `RCSB: ${data.pdb_id}`,
-                pdbId: data.pdb_id
-            });
+                pdbId: data.pdb_id,
+            };
+            if (data.format || data.filename) {
+                target.document = {
+                    format: data.format,
+                    logical_path: data.filename || data.path,
+                    download_url: data.url,
+                };
+            }
+            select(target);
             setPdbIdInput('');
         },
         onError: (err: Error, variables) => {
@@ -280,15 +307,29 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
         }
     };
 
-    const handleDesignSelect = (design: UntypedApiValue) => {
+    const handleStructureItemSelect = (item: JobStructureSourceItem) => {
+        if (!selectedJob) return;
         select({
             type: 'run',
-            url: `/api/designs/${design.id}/pdb`,
-            name: design.name,
-            designId: design.id,
-            jobId: design.job_id || selectedJob?.id,
+            url: item.download_url,
+            name: item.name || item.filename,
+            designId: item.design_id || undefined,
+            jobId: selectedJob.id,
+            document: {
+                artifact_id: item.artifact_id || undefined,
+                logical_path: item.filename,
+                download_url: item.download_url,
+                sha256: item.sha256 || undefined,
+                format: item.format,
+            },
         });
     };
+
+    const isStructureItemSelected = (item: JobStructureSourceItem) =>
+        selectedTarget?.type === 'run' && (
+            selectedTarget.url === item.download_url ||
+            (!!item.design_id && selectedTarget.designId === item.design_id && (!item.artifact_id || selectedTarget.document?.artifact_id === item.artifact_id))
+        );
 
     const handlePresetSelect = (preset: PdbPreset) => {
         // The RCSB owner handles both cache hits and acquisition; preset paths
@@ -356,7 +397,16 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
                             {selectedTarget.type === 'preset' && 'Preset: '}
                             {selectedTarget.type === 'rcsb' && !/^RCSB:\s*/i.test(selectedTarget.name) && 'RCSB: '}
                             {selectedTarget.name}
-                            {selectedTarget.document && <span className="block text-xs">{selectedTarget.document.target_state ?? 'State not recorded'} · {selectedTarget.document.logical_path ?? selectedTarget.document.artifact_id}</span>}
+                            {selectedTarget.document && (
+                                <span className="block text-xs">
+                                    {selectedTarget.document.target_state
+                                        ? `${selectedTarget.document.target_state} · `
+                                        : selectedTarget.document.format
+                                            ? `${formatBadgeLabel(selectedTarget.document.format)} · `
+                                            : 'State not recorded · '}
+                                    {selectedTarget.document.logical_path ?? selectedTarget.document.artifact_id}
+                                </span>
+                            )}
                         </span>
                     </div>
                     {onInspect && <button type="button" className="text-xs text-accent" onClick={() => onInspect(selectedTarget)}>Inspect source</button>}
@@ -403,15 +453,126 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
                 )}
 
                 {activeTab === 'project' && <ProjectStructureSources onSelect={select} />}
+
                 {/* Your Runs Tab */}
                 {activeTab === 'runs' && (
                     <div className="space-y-3">
                         {!selectedJob ? (
-                            <div className="h-96">
-                                <JobBrowser
-                                    onSelect={(job) => setSelectedJob(job)}
-                                    className="h-full"
+                            <div className="space-y-2.5">
+                                <input
+                                    type="text"
+                                    aria-label="Search structure runs"
+                                    placeholder="Search runs by name..."
+                                    value={runsSearch}
+                                    onChange={(e) => setRunsSearch(e.target.value)}
+                                    className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-lg text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
                                 />
+
+                                {(runModelFacets.length > 0 || runsModelFilter) && (
+                                    <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter runs by model">
+                                        <button
+                                            type="button"
+                                            aria-pressed={runsModelFilter === ''}
+                                            onClick={() => { setRunsModelFilter(''); setRunsPage(0); }}
+                                            className={`px-2 py-1 rounded-md text-xs font-medium transition-colors ${runsModelFilter === ''
+                                                ? 'bg-blue-500/20 text-blue-300 border border-blue-500/40'
+                                                : 'bg-slate-900/70 text-slate-400 border border-slate-700 hover:text-slate-200'
+                                                }`}
+                                        >
+                                            All{totalModelFacetCount > 0 ? ` (${totalModelFacetCount})` : ''}
+                                        </button>
+                                        {runModelFacets.map((facet) => (
+                                            <button
+                                                type="button"
+                                                key={facet.model_id}
+                                                aria-pressed={runsModelFilter === facet.model_id}
+                                                onClick={() => { setRunsModelFilter(facet.model_id); setRunsPage(0); }}
+                                                className={`px-2 py-1 rounded-md text-xs font-medium transition-colors ${runsModelFilter === facet.model_id
+                                                    ? 'bg-blue-500/20 text-blue-300 border border-blue-500/40'
+                                                    : 'bg-slate-900/70 text-slate-400 border border-slate-700 hover:text-slate-200'
+                                                    }`}
+                                            >
+                                                {getModelDisplayName(facet.model_id)} ({facet.count})
+                                            </button>
+                                        ))}
+                                    </div>
+                                )}
+
+                                <div className="max-h-72 overflow-y-auto border border-slate-700 rounded-lg bg-slate-900/50 divide-y divide-slate-700/50">
+                                    {structureJobsLoading ? (
+                                        <div className="text-center py-6 text-slate-400 text-xs">Loading runs...</div>
+                                    ) : structureJobsError ? (
+                                        <div className="text-center py-6 text-red-400 text-xs">Error loading runs.</div>
+                                    ) : structureJobs.length === 0 ? (
+                                        <div className="text-center py-6 text-slate-500 text-xs">No runs with structures found.</div>
+                                    ) : (
+                                        structureJobs.map((job) => (
+                                            <button
+                                                type="button"
+                                                key={job.id}
+                                                onClick={() => setSelectedJob(job)}
+                                                className="w-full text-left p-2.5 hover:bg-slate-800/70 transition-colors"
+                                            >
+                                                <div className="flex items-start justify-between gap-2">
+                                                    <div className="min-w-0">
+                                                        <div className="text-sm font-medium text-slate-200 truncate">{job.name}</div>
+                                                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                                                            <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                                                                {getModelDisplayName(job.model_id)}
+                                                            </span>
+                                                            {job.mode && <span>{getModeDisplayName(job.mode)}</span>}
+                                                            {job.created_at && <span>· {new Date(job.created_at).toLocaleDateString()}</span>}
+                                                        </div>
+                                                    </div>
+                                                    <div className="shrink-0 text-right space-y-1">
+                                                        <div className="flex items-center justify-end gap-1">
+                                                            {(job.formats ?? []).map((fmt) => (
+                                                                <span key={fmt} className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${formatBadgeClass(fmt)}`}>
+                                                                    {formatBadgeLabel(fmt)}
+                                                                </span>
+                                                            ))}
+                                                            <span
+                                                                className={`inline-flex px-1.5 py-0.5 text-[10px] rounded ${job.status === 'completed'
+                                                                    ? 'bg-emerald-500/20 text-emerald-400'
+                                                                    : job.status === 'failed'
+                                                                        ? 'bg-red-500/20 text-red-400'
+                                                                        : 'bg-slate-600/30 text-slate-400'
+                                                                    }`}
+                                                            >
+                                                                {job.status}
+                                                            </span>
+                                                        </div>
+                                                        <div className="text-[11px] text-slate-400">
+                                                            {job.structure_count} {job.structure_count === 1 ? 'structure' : 'structures'}
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            </button>
+                                        ))
+                                    )}
+                                </div>
+
+                                {totalRunsPages > 1 && (
+                                    <div className="flex items-center justify-between pt-1 text-xs text-slate-400">
+                                        <button
+                                            type="button"
+                                            disabled={runsPage === 0}
+                                            onClick={() => setRunsPage(p => Math.max(0, p - 1))}
+                                            className="px-2.5 py-1 bg-slate-800 border border-slate-700 rounded text-slate-300 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed"
+                                        >
+                                            Previous
+                                        </button>
+                                        <span>Page {runsPage + 1} of {totalRunsPages}</span>
+                                        <button
+                                            type="button"
+                                            disabled={runsPage >= totalRunsPages - 1}
+                                            onClick={() => setRunsPage(p => Math.min(totalRunsPages - 1, p + 1))}
+                                            className="px-2.5 py-1 bg-slate-800 border border-slate-700 rounded text-slate-300 hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed"
+                                        >
+                                            Next
+                                        </button>
+                                    </div>
+                                )}
                             </div>
                         ) : (
                             <div className="space-y-3">
@@ -419,23 +580,34 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
                                     onClick={() => setSelectedJob(null)}
                                     className="text-sm text-blue-400 hover:text-blue-300 flex items-center gap-1"
                                 >
-                                    ← Back to Job Browser
+                                    ← Back to Runs
                                 </button>
 
-                                <div className="bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm text-white">
-                                    <span className="ml-2 text-slate-400 text-xs">({selectedJob.design_count} designs)</span>
-                                </div>
-                                {reingestMessage && (
-                                    <div className={`text-xs ${reingestStatus === 'error' ? 'text-red-400' : 'text-slate-400'}`}>
-                                        {reingestMessage}
+                                <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm text-white">
+                                    <div className="min-w-0 flex items-center gap-2">
+                                        <span className="font-medium truncate">{selectedJob.name}</span>
+                                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 text-[11px]">
+                                            {getModelDisplayName(selectedJob.model_id)}
+                                        </span>
+                                        <span className="text-slate-400 text-xs">
+                                            ({selectedJob.structure_count} {selectedJob.structure_count === 1 ? 'structure' : 'structures'})
+                                        </span>
                                     </div>
-                                )}
+                                    <div className="flex items-center gap-1">
+                                        {(selectedJob.formats ?? []).map((fmt) => (
+                                            <span key={fmt} className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${formatBadgeClass(fmt)}`}>
+                                                {formatBadgeLabel(fmt)}
+                                            </span>
+                                        ))}
+                                    </div>
+                                </div>
 
                                 {/* Sort Controls */}
                                 <div className="flex gap-2 text-xs">
                                     <select
+                                        aria-label="Sort structures"
                                         value={sortBy}
-                                        onChange={(e) => setSortBy(e.target.value as UntypedApiValue)}
+                                        onChange={(e) => { setSortBy(e.target.value as typeof sortBy); setItemsPage(0); }}
                                         className="bg-slate-900 border border-slate-600 rounded px-2 py-1 text-slate-300 outline-none focus:border-blue-500"
                                     >
                                         <option value="plddt">Sort by pLDDT</option>
@@ -446,7 +618,7 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
                                         <option value="created_at">Sort by Date</option>
                                     </select>
                                     <button type="button"
-                                        onClick={() => setSortDesc(!sortDesc)}
+                                        onClick={() => { setSortDesc(prev => !prev); setItemsPage(0); }}
                                         className="px-2 py-1 bg-slate-900 border border-slate-600 rounded text-slate-300 hover:bg-slate-800"
                                     >
                                         {sortDesc ? 'Desc' : 'Asc'}
@@ -454,39 +626,56 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
                                 </div>
 
                                 <div className="space-y-1 max-h-64 overflow-y-auto">
-                                    {designsLoading ? (
-                                        <div className="text-center py-2 text-slate-500 text-sm">Loading designs...</div>
-                                    ) : designs.length === 0 ? (
-                                        <div className="text-center py-2 text-slate-500 text-sm space-y-2">
-                                            <div>No designs in this job</div>
-                                            <button type="button"
-                                                onClick={() => selectedJob && triggerReingest(selectedJob.id)}
-                                                className="px-3 py-1.5 text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 rounded"
-                                                disabled={reingestStatus === 'running'}
-                                            >
-                                                {reingestStatus === 'running' ? 'Re-ingesting…' : 'Re-ingest Designs'}
-                                            </button>
+                                    {structureItemsLoading ? (
+                                        <div className="text-center py-2 text-slate-500 text-sm">Loading structures...</div>
+                                    ) : structureItemsError ? (
+                                        <div className="text-center py-2 text-red-400 text-sm">Error loading structures.</div>
+                                    ) : structureItems.length === 0 ? (
+                                        <div className="text-center py-2 text-slate-500 text-sm">
+                                            No structures found in this run.
                                         </div>
                                     ) : (
-                                        designs.map((design: UntypedApiValue) => (
-                                            <div key={design.id}>
-                                            <button type="button"
-                                                onClick={() => handleDesignSelect(design)}
-                                                className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm transition-colors ${selectedTarget?.designId === design.id
-                                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                                                    : 'bg-slate-900/50 text-slate-300 hover:bg-slate-700/50'
-                                                    }`}
-                                            >
-                                                <span className="truncate">{design.name}</span>
-                                                {design.plddt_overall && (
-                                                    <span className="text-xs text-slate-500 ml-2">
-                                                        pLDDT: {design.plddt_overall.toFixed(1)}
-                                                    </span>
-                                                )}
-                                            </button>
-                                            <button type="button" className="px-3 py-1 text-xs text-blue-400 hover:text-blue-300" onClick={() => setDocumentDesign({ id: design.id, name: design.name, jobId: design.job_id || selectedJob.id })}>Documents / states for {design.name}</button>
-                                            </div>
-                                        ))
+                                        structureItems.map((item) => {
+                                            const displayName = item.name || item.filename;
+                                            return (
+                                                <div key={`${item.source_kind}:${item.source_id}`}>
+                                                    <button type="button"
+                                                        onClick={() => handleStructureItemSelect(item)}
+                                                        className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm transition-colors ${isStructureItemSelected(item)
+                                                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                                            : 'bg-slate-900/50 text-slate-300 hover:bg-slate-700/50'
+                                                            }`}
+                                                    >
+                                                        <div className="min-w-0 text-left">
+                                                            <div className="flex items-center gap-1.5">
+                                                                <span className="truncate">{displayName}</span>
+                                                                <span className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-medium ${formatBadgeClass(item.format)}`}>
+                                                                    {formatBadgeLabel(item.format)}
+                                                                </span>
+                                                                {item.role && (
+                                                                    <span className="shrink-0 text-[10px] text-slate-400">
+                                                                        {item.role}
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                            {item.filename && item.filename !== displayName && (
+                                                                <div className="text-[11px] text-slate-500 truncate">{item.filename}</div>
+                                                            )}
+                                                        </div>
+                                                        <div className="shrink-0 flex flex-wrap items-center justify-end gap-2 text-xs text-slate-400">
+                                                            {item.plddt != null && Number.isFinite(item.plddt) && <span>pLDDT: {item.plddt.toFixed(1)}</span>}
+                                                            {item.iptm != null && Number.isFinite(item.iptm) && <span>ipTM: {item.iptm.toFixed(2)}</span>}
+                                                            {item.ptm != null && Number.isFinite(item.ptm) && <span>pTM: {item.ptm.toFixed(2)}</span>}
+                                                            {item.pae != null && Number.isFinite(item.pae) && <span>pAE: {item.pae.toFixed(1)}</span>}
+                                                            {item.conf_score != null && Number.isFinite(item.conf_score) && <span>Conf: {item.conf_score.toFixed(2)}</span>}
+                                                        </div>
+                                                    </button>
+                                                    {item.design_id && (
+                                                        <button type="button" className="px-3 py-1 text-xs text-blue-400 hover:text-blue-300" onClick={() => setDocumentDesign({ id: item.design_id!, name: displayName, jobId: selectedJob.id })}>Documents / states for {displayName}</button>
+                                                    )}
+                                                </div>
+                                            );
+                                        })
                                     )}
                                 </div>
 
@@ -501,21 +690,21 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
                                 </div>}
 
                                 {/* Pagination Controls */}
-                                {selectedJob && totalPages > 1 && (
+                                {selectedJob && totalItemsPages > 1 && (
                                     <div className="flex items-center justify-between pt-2 border-t border-slate-700/50">
                                         <button type="button"
-                                            onClick={() => setDesignsPage(p => Math.max(0, p - 1))}
-                                            disabled={designsPage === 0}
+                                            onClick={() => setItemsPage(p => Math.max(0, p - 1))}
+                                            disabled={itemsPage === 0}
                                             className="px-2 py-1 text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 rounded disabled:opacity-50 disabled:cursor-not-allowed"
                                         >
                                             Previous
                                         </button>
                                         <span className="text-xs text-slate-500">
-                                            Page {designsPage + 1} of {totalPages}
+                                            Page {itemsPage + 1} of {totalItemsPages}
                                         </span>
                                         <button type="button"
-                                            onClick={() => setDesignsPage(p => Math.min(totalPages - 1, p + 1))}
-                                            disabled={designsPage >= totalPages - 1}
+                                            onClick={() => setItemsPage(p => Math.min(totalItemsPages - 1, p + 1))}
+                                            disabled={itemsPage >= totalItemsPages - 1}
                                             className="px-2 py-1 text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 rounded disabled:opacity-50 disabled:cursor-not-allowed"
                                         >
                                             Next
@@ -651,15 +840,24 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
                                 <div className="space-y-1 max-h-40 overflow-y-auto">
                                     {sortedCachedRcsb.map((entry) => (
                                         <button type="button"
-                                            key={entry.pdb_id}
-                                            onClick={() => fetchRcsbMutation.mutate({ pdbId: entry.pdb_id, epoch: ++selectionEpoch.current })}
+                                            key={`${entry.pdb_id}:${entry.format || 'pdb'}`}
+                                            onClick={() => fetchRcsbMutation.mutate({
+                                                pdbId: entry.pdb_id,
+                                                epoch: ++selectionEpoch.current,
+                                                format: entry.format === 'mmcif' ? 'cif' : entry.format === 'pdb' ? 'pdb' : undefined,
+                                            })}
                                             disabled={fetchRcsbMutation.isPending}
                                             className="w-full text-left px-2 py-1.5 rounded-lg bg-slate-900/50 hover:bg-slate-700/50 transition-colors"
                                         >
                                             <div className="flex items-center justify-between gap-2">
-                                                <span className="font-mono text-xs text-blue-400 font-medium">
-                                                    {entry.pdb_id}
-                                                </span>
+                                                <div className="flex items-center gap-1.5">
+                                                    <span className="font-mono text-xs text-blue-400 font-medium">
+                                                        {entry.pdb_id}
+                                                    </span>
+                                                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${formatBadgeClass(entry.format)}`}>
+                                                        {formatBadgeLabel(entry.format)}
+                                                    </span>
+                                                </div>
                                                 <span className="text-xs text-slate-500">
                                                     {(entry.size_bytes / 1024).toFixed(1)} KB
                                                 </span>
@@ -676,7 +874,7 @@ export function TargetAntigenSelector({ onSelect, selectedTarget, initialTab, la
                     </div>
                 )}
             </div>
-        </div >
+        </div>
     );
 }
 

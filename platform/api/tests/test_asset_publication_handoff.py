@@ -69,6 +69,8 @@ def test_shared_owner_rendering_and_explicit_precedence(installation, monkeypatc
         assert environment(units[name])[KEY] == expected
         if mode == 'dev':
             assert environment(units[manager.API_SERVICE])[KEY] == expected
+            assert f'EnvironmentFile=-{installation}' in units[manager.API_SERVICE]
+            assert f'EnvironmentFile=-{installation}' in units[manager.WORKER_SERVICE]
         assert 'DO_NOT_FORWARD' not in '\n'.join(units.values())
         assert str(installation) not in units[name]  # Not a whole credential EnvironmentFile.
         directives = '\n'.join(line.strip() for line in units[name].splitlines()
@@ -149,7 +151,7 @@ def test_generated_launcher_runner_selects_one_shared_body(installation, tmp_pat
     index.chmod(0o444)
     if binding == 'absent':
         monkeypatch.delenv(KEY)
-    params = dict(sequence='AAAA', boltz_use_msa=False, run_frustrampnn=False)
+    params = dict(sequence='AAAA', boltz_use_msa=False, run_frustratometer=False)
     plan = build_selected_execution_plan(model_id='boltz2', mode='predict',
         entrypoint='structure_prediction.nf', requested=canonical_bytes(params),
         effective=canonical_bytes(params), native_parameters=params,

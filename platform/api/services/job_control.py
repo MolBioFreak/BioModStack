@@ -69,10 +69,13 @@ async def retain_permanent_delete_cleanup(session: AsyncSession, job: Job) -> bo
     its unused output paths and the hidden row.
     """
     from services.remote_execution.claims import outstanding_claim_clause
+    from services.remote_execution.targets import is_execution_target_pool
     await session.refresh(job)
     if not job.execution_target_id:
         return False
     outstanding = await session.scalar(select(Job.id).where(Job.id == job.id, outstanding_claim_clause()))
+    if is_execution_target_pool(job.execution_target_id) and not outstanding and not job.remote_attempt_id and not job.nextflow_run_id:
+        return False
     receipt = (job.params or {}).get("cancellation_receipt") or {}
     if not outstanding and receipt.get("remote_stop_verified") is True:
         return False
@@ -107,7 +110,7 @@ async def cleanup_permanent_delete_outputs(session: AsyncSession, job: Job) -> N
     protected.extend((_controlled_root("BMS_EXPERIMENT_ARTIFACT_ROOT", "experiment-artifacts").resolve(),
                       artifact_root().resolve()))
     for raw in candidates:
-        path = Path(raw)
+        path = resolve_output_dir(raw) or Path(raw)
         if any(path == other or path in other.parents or other in path.parents for other in protected):
             continue
         try:
@@ -142,6 +145,63 @@ async def finalize_permanent_delete_cleanup(session: AsyncSession, job_id: str) 
             return False
         job = await session.get(Job, job_id, populate_existing=True)
         await cleanup_permanent_delete_outputs(session, job)
+        from database import (
+            ConformationalMappingArtifact,
+            ConformationalMappingLandscapeRow,
+            ConformationalMappingRecord,
+            ConformationalMappingRequest,
+            ConformationalMappingStateLandscapeAnalysisHeader,
+            ConformationalMappingStateLandscapeAnalysisPair,
+            ConformationalMappingStateLandscapeAnalysisRow,
+            ViewerSnapshotRecord,
+        )
+        cm_request_ids = list((
+            await session.scalars(
+                select(ConformationalMappingRequest.request_id).where(
+                    ConformationalMappingRequest.job_id == job_id
+                )
+            )
+        ).all())
+        if cm_request_ids:
+            await session.execute(
+                ConformationalMappingStateLandscapeAnalysisRow.__table__.delete().where(
+                    ConformationalMappingStateLandscapeAnalysisRow.request_id.in_(cm_request_ids)
+                )
+            )
+            await session.execute(
+                ConformationalMappingStateLandscapeAnalysisPair.__table__.delete().where(
+                    ConformationalMappingStateLandscapeAnalysisPair.request_id.in_(cm_request_ids)
+                )
+            )
+            await session.execute(
+                ConformationalMappingStateLandscapeAnalysisHeader.__table__.delete().where(
+                    ConformationalMappingStateLandscapeAnalysisHeader.request_id.in_(cm_request_ids)
+                )
+            )
+            await session.execute(
+                ConformationalMappingArtifact.__table__.delete().where(
+                    ConformationalMappingArtifact.request_id.in_(cm_request_ids)
+                )
+            )
+            await session.execute(
+                ConformationalMappingLandscapeRow.__table__.delete().where(
+                    ConformationalMappingLandscapeRow.request_id.in_(cm_request_ids)
+                )
+            )
+            await session.execute(
+                ConformationalMappingRecord.__table__.delete().where(
+                    ConformationalMappingRecord.request_id.in_(cm_request_ids)
+                )
+            )
+            await session.execute(
+                ConformationalMappingRequest.__table__.delete().where(
+                    ConformationalMappingRequest.request_id.in_(cm_request_ids)
+                )
+            )
+        await session.execute(ViewerSnapshotRecord.__table__.delete().where(ViewerSnapshotRecord.job_id == job_id))
+        from metric_models import delete_design_metrics_for_job_ids, delete_job_metrics_for_job_ids
+        await delete_design_metrics_for_job_ids(session, [job_id])
+        await delete_job_metrics_for_job_ids(session, [job_id])
         await session.execute(Design.__table__.delete().where(Design.job_id == job_id))
         await session.delete(job)
         await session.commit()
@@ -264,6 +324,65 @@ async def retry_job(job_id: str, session: AsyncSession) -> Job:
     if job.retry_count >= job.max_retries:
         raise HTTPException(status_code=400, detail=f"Max retries ({job.max_retries}) exceeded")
 
+    if getattr(job, "execution_target_id", None):
+        from database import ExecutionTarget
+        from services.remote_execution.claims import job_has_claim
+        from services.remote_execution.executor import _controller_attempt_guard
+
+        with _controller_attempt_guard(str(job.id)) as owned:
+            if not owned:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Remote attempt controller is busy; wait for active pull or reconciliation before retrying",
+                )
+            await session.refresh(job)
+            if job.queue_status != 'failed':
+                raise HTTPException(status_code=409, detail="Job state changed before retry could be committed")
+            if job.retry_count >= job.max_retries:
+                raise HTTPException(status_code=400, detail=f"Max retries ({job.max_retries}) exceeded")
+            from services.remote_execution.targets import is_execution_target_pool
+            target = (
+                None
+                if is_execution_target_pool(job.execution_target_id)
+                else await session.get(ExecutionTarget, str(job.execution_target_id), populate_existing=True)
+            )
+            if target is not None and job_has_claim(target, job):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Remote Job still holds a worker GPU claim; wait for terminal reconciliation before retrying",
+                )
+            diagnostics = (job.provenance or {}).get("remote_diagnostics") or {}
+            if diagnostics.get("state") == "returning":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Remote diagnostic archive pull is currently in progress; wait before retrying",
+                )
+            job.retry_count += 1
+            job.status = 'queued'
+            job.queue_status = 'queued'
+            job.paused = False
+            job.error_message = None
+            job.assigned_gpu = None
+            job.started_at = None
+            job.completed_at = None
+            job.current_stage = None
+            job.stage_progress = None
+            provenance = dict(getattr(job, "provenance", None) or {})
+            prior_receipt = provenance.pop("remote_execution_receipt", None)
+            provenance.pop("remote_execution_assignment", None)
+            if isinstance(prior_receipt, dict):
+                history = list(provenance.get("remote_execution_attempt_history") or [])
+                history.append(prior_receipt)
+                provenance["remote_execution_attempt_history"] = history
+            job.provenance = provenance
+            job.nextflow_run_id = None
+            job.remote_attempt_id = None
+            job.execution_bundle_sha256 = None
+            job.remote_state = "queued"
+            job.params = release_scheduler_gpu_assignment(job.params)
+            await session.commit()
+            return job
+
     job.retry_count += 1
     job.status = 'queued'
     job.queue_status = 'queued'
@@ -274,20 +393,6 @@ async def retry_job(job_id: str, session: AsyncSession) -> Job:
     job.completed_at = None
     job.current_stage = None
     job.stage_progress = None
-    if getattr(job, "execution_target_id", None):
-        provenance = dict(getattr(job, "provenance", None) or {})
-        prior_receipt = provenance.pop("remote_execution_receipt", None)
-        provenance.pop("remote_execution_assignment", None)
-        if isinstance(prior_receipt, dict):
-            history = list(provenance.get("remote_execution_attempt_history") or [])
-            history.append(prior_receipt)
-            provenance["remote_execution_attempt_history"] = history
-        job.provenance = provenance
-        job.nextflow_run_id = None
-        job.remote_attempt_id = None
-        job.execution_bundle_sha256 = None
-        job.remote_state = "queued"
-        job.params = release_scheduler_gpu_assignment(job.params)
     await session.commit()
     return job
 
@@ -506,28 +611,44 @@ async def cancel_job_lineage(
         if remote_fence:
             # Terminal UI publication cannot acquire a changed attempt.
             predicates.extend(getattr(Job, field) == value for field, value in remote_fence.items())
+        terminal_values = dict(
+            status=JobStatus.CANCELLED.value,
+            queue_status="cancelled",
+            paused=False,
+            assigned_gpu=None,
+            awaiting_input=False,
+            awaiting_stage=None,
+            awaiting_payload={},
+            retry_count=0,
+            current_stage=None,
+            stage_progress=None,
+            completed_at=terminal_time,
+            error_message=job.error_message or error_message,
+            params=params,
+        )
+        if job.execution_target_id:
+            if not job.remote_attempt_id and not job.nextflow_run_id:
+                terminal_values["remote_state"] = "cancelled"
+            elif job.remote_state in {"results_available", "result_pull_failed", "returning"}:
+                from services.remote_execution.claims import job_has_claim
+                from services.remote_execution.targets import get_compact_target, ExecutionTargetError
+                try:
+                    cancel_target = await get_compact_target(session, str(job.execution_target_id))
+                except ExecutionTargetError:
+                    cancel_target = None
+                if not job_has_claim(cancel_target, job):
+                    terminal_values["remote_state"] = "cancelled"
         terminalized = await session.execute(
             update(Job)
             .where(*predicates)
-            .values(
-                status=JobStatus.CANCELLED.value,
-                queue_status="cancelled",
-                paused=False,
-                assigned_gpu=None,
-                awaiting_input=False,
-                awaiting_stage=None,
-                awaiting_payload={},
-                retry_count=0,
-                current_stage=None,
-                stage_progress=None,
-                completed_at=terminal_time,
-                error_message=job.error_message or error_message,
-                params=params,
-            )
+            .values(**terminal_values)
             .execution_options(synchronize_session=False)
         )
         if terminalized.rowcount != 1:
             terminal_conflicts.append(str(job.id))
+        else:
+            from services.stage_review import remove_owned_gate_snapshots
+            remove_owned_gate_snapshots(job)
 
     if terminal_conflicts:
         await session.rollback()
@@ -547,7 +668,10 @@ async def cancel_job_lineage(
             # and won terminal publication. Observe bytes without success handling.
             from services.nextflow import observe_local_terminal_binder_results
 
-            await observe_local_terminal_binder_results(session, str(job.id), job.output_dir)
+            resolved_output = resolve_output_dir(job.output_dir)
+            await observe_local_terminal_binder_results(
+                session, str(job.id), str(resolved_output) if resolved_output is not None else job.output_dir
+            )
 
     if before_terminal_commit is not None:
         await before_terminal_commit()
@@ -907,10 +1031,11 @@ async def resume_workflow_job(job_id, session, request, from_stage, background_t
     execution_source_tree = job.execution_source_tree if cached_ont else None
     source_changed = False
     if execution_target_id:
-        from services.remote_execution.targets import target_eligible
-        target = await session.get(ExecutionTarget, execution_target_id, populate_existing=True)
-        if target is None or not target_eligible(target):
-            raise HTTPException(status_code=422, detail="execution_target_id is not an active ready execution target")
+        from services.remote_execution.targets import is_execution_target_pool, target_eligible
+        if not is_execution_target_pool(execution_target_id):
+            target = await session.get(ExecutionTarget, execution_target_id, populate_existing=True)
+            if target is None or not target_eligible(target):
+                raise HTTPException(status_code=422, detail="execution_target_id is not an active ready execution target")
         if not cached_ont and not target_changed and (not job.execution_source_revision or not job.execution_source_tree):
             raise HTTPException(status_code=409, detail="Remote source Job is missing its immutable source identity")
         try:
@@ -1051,6 +1176,8 @@ async def resume_workflow_job(job_id, session, request, from_stage, background_t
             "resume_mode": "spawn_refinement",
         })
         job.decision_history = history
+        from services.stage_review import close_review_gate
+        close_review_gate(job)
         await session.commit()
 
         return {

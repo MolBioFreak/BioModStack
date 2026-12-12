@@ -1,4 +1,5 @@
 import React from 'react';
+import { formatBmsBlobRefSummary, isBmsBlobRef } from '../lib/blobRefs';
 
 export type BindCraft2Stage = 'trajectory' | 'draw' | 'retained' | 'attempt' | 'document';
 export interface BindCraft2NativePage {
@@ -23,6 +24,7 @@ const object = (value: unknown): Record<string, unknown> => value !== null && ty
 /** Read-only nested settings, retaining false, zero, null and empty collections. */
 export function BindCraft2SettingsReadback({ value }: { value: unknown }) {
   if (value === null) return <span>Explicit null</span>;
+  if (isBmsBlobRef(value)) return <span className="font-mono text-xs text-slate-300">{formatBmsBlobRefSummary(value)}</span>;
   if (Array.isArray(value)) return value.length ? <ol className="space-y-1">{value.map((item, index) => <li key={index}><BindCraft2SettingsReadback value={item} /></li>)}</ol> : <span>Empty list</span>;
   if (typeof value !== 'object') return <span>{scalar(value)}</span>;
   const entries = Object.entries(object(value));

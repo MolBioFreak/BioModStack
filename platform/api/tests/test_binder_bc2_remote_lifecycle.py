@@ -123,10 +123,10 @@ async def test_remote_prepares_once_reviews_and_submits_exact_snapshot(remote_ac
         assert list(await session.scalars(select(Job.id))) == ['source']
     assert len(calls) == 1
 
-    # Unapproved prepared POST cannot queue, and does not materialize again.
-    denied = await client.post('/api/jobs', json=request)
+    # Explicit stale/mismatched approval cannot queue, and does not materialize again.
+    denied = await client.post('/api/jobs', json={**request, 'execution_plan_approval': '0' * 64})
     assert denied.status_code == 409, denied.text
-    assert 'explicit execution-plan preview approval' in denied.json()['detail']
+    assert 'Execution plan approval is stale' in denied.json()['detail']
     preview = await client.post('/api/jobs/execution-plan/preview', json=request)
     assert preview.status_code == 200, preview.text
     reviewed = preview.json()
@@ -146,7 +146,8 @@ async def test_remote_prepares_once_reviews_and_submits_exact_snapshot(remote_ac
     async with sessions() as session:
         child = await session.get(Job, job_id)
         assert child.status == 'queued'
-        assert child.output_dir == str(output)
+        from services.storage_paths import resolve_storage_path
+        assert resolve_storage_path(child.output_dir) == output.resolve()
         assert child.parent_job_id is None
         assert child.lineage_root_job_id == 'scientific-root'
         assert child.selection_source_job_id == 'source'
@@ -213,3 +214,19 @@ async def test_native_source_and_target_checks_precede_materialization(remote_ac
     assert calls == []
     async with sessions() as session:
         assert list(await session.scalars(select(Job.id))) == ['source']
+
+@pytest.mark.asyncio
+async def test_remote_prepared_omitted_approval_succeeds_opt_in(remote_action):
+    client, sessions, _root, calls = remote_action
+    request = await prepare(client, action_request('rank'))
+    job_id, _output = bindcraft2_launch._bc2_prepared_action_output(request['params'], 'rank')
+    assert request['execution_plan_approval'] is None
+    assert len(calls) == 1
+    response = await client.post('/api/jobs', json=request)
+    assert response.status_code == 201, response.text
+    assert response.json()['id'] == job_id
+    async with sessions() as session:
+        child = await session.get(Job, job_id)
+        assert child is not None and child.status == 'queued'
+        assert 'execution_plan_approval' not in (child.provenance or {})
+    assert len(calls) == 1

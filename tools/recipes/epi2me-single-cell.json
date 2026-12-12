@@ -1,0 +1,73 @@
+{
+  "schema": "bms.tool-recipe.v2",
+  "id": "epi2me-single-cell",
+  "name": "EPI2ME Single Cell runtime (wf-single-cell v3.3.4)",
+  "label": "starting-point",
+  "modules": [
+    "ont"
+  ],
+  "upstream": {
+    "homepage": "https://github.com/epi2me-labs/wf-single-cell",
+    "also": [
+      "https://github.com/TrinityCTAT/CTAT-LR-fusion"
+    ]
+  },
+  "notes": "Provisions pinned EPI2ME wf-single-cell v3.3.4 source, required containers (wf-common, wf-single-cell), and Nextflow 25.10.0 offline runtime via scripts/provision_epi2me_runtime.py. Pass --include-optional to also pull trinityctat/ctat_lr_fusion:1.1.0. Multi-GB 10x/CellRanger reference genome directories and GTF/GFF annotations are NOT pre-downloaded; supply epi2me_database_dir or reference_fasta and epi2me_ref_annotation at launch.",
+  "images": [
+    {
+      "filename": "epi2me-single-cell-v3.3.4",
+      "approx_size_gb": 5,
+      "script": {
+        "argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_single_cell.lock.json"
+        ],
+        "check_argv": [
+          "python3",
+          "scripts/validate_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_single_cell.lock.json",
+          "--check-installed"
+        ],
+        "update_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_single_cell.lock.json",
+          "--replace"
+        ],
+        "uninstall_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_single_cell.lock.json",
+          "--uninstall"
+        ],
+        "owned_dirs": [
+          "ngs/epi2me/wf-single-cell/v3.3.4"
+        ]
+      },
+      "sources": [
+        "docker://ontresearch/wf-common:shafdd79f8e4a6faad77513c36f623693977b92b08e",
+        "docker://ontresearch/wf-single-cell:sha69b55755e85ed2abf209bf19d9f72d7b5dd5f807",
+        "docker://trinityctat/ctat_lr_fusion:1.1.0",
+        "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+        "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"
+      ],
+      "smoke": [
+        {
+          "name": "epi2me-single-cell-runtime-smoke",
+          "argv": [
+            "python3",
+            "scripts/provision_epi2me_runtime.py",
+            "--lock",
+            "config/ngs/epi2me/wf_single_cell.lock.json",
+            "--smoke"
+          ]
+        }
+      ]
+    }
+  ]
+}

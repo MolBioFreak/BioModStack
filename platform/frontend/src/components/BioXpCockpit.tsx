@@ -1,9 +1,12 @@
 import { BioXpUnknownTipGuard } from './BioXpUnknownTipGuard';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInRouterContext, useLocation, useNavigate, type NavigateFunction } from 'react-router-dom';
+import { api } from '../lib/api';
 import { useBioXpDocumentVisible } from './BioXpObservationVisibility';
 import { BioXpServiceRestart } from './BioXpServiceRestart';
 import { BioXpMovePreparation, useBioXpMovePreparation } from './BioXpMovePreparation';
+import { BioXpUiLayoutContext, useBioXpUiLayoutState, type BioXpUiLayout } from '../lib/bioxpUiLayout';
 
 import {
     useBioXpTipTrays,
@@ -11,6 +14,7 @@ import {
     bioXpErrorPresentation,
     bioXpErrorText,
     bioXpPostDispatchCommandIdentity,
+    isActiveBioXpWorkflow,
     BIOXP_Y_ABSOLUTE_MAX_STEPS,
     BIOXP_Y_ABSOLUTE_MIN_STEPS,
     BIOXP_Y_RELATIVE_MAX_STEPS,
@@ -28,6 +32,7 @@ import {
     useInvokeBioXpDeckActionV2,
     useInvokeBioXpOperatorAction,
     type BioXpOperatorActionV2Request,
+    type BioXpOperatorControlCatalog,
     type BioXpDeckDestinationV1,
     type BioXpDeckSubmission,
     type BioXpXYTarget,
@@ -38,6 +43,8 @@ import {
     type BioXpOperatorInputSpec,
     type BioXpOperatorLiveActionReceipt,
     type BioXpOperatorReceiptV2,
+    type BioXpWorkflowJob,
+    type BioXpWorkflowJobSummary,
 } from '../lib/bioxpClient';
 
 import { bioXpDeckReadinessText, bioXpReceiptFailureText, bioXpReceiptStatusText } from '../lib/bioxpEvidencePresentation';
@@ -63,6 +70,7 @@ import { BioXpStatusStrip } from './BioXpStatusStrip';
 import { RepairManualViewer, RepairManualFields } from './repairManualViewers';
 import { repairManualLatestRequest } from '../lib/repairManualFeedback';
 import './BioXpRobotControls.css';
+import './BioXpBetaUi.css';
 import { BioXpMovementFailureEvidence } from './BioXpMovementFailureEvidence';
 import { BioXpTransferControls } from './BioXpTransferControls';
 import { BioXpManualPlateControls, type BioXpManualPlateIntent } from './BioXpManualPlateControls';
@@ -367,7 +375,69 @@ function InterruptOutcome({ label, receipt, error, pending, generation, connecte
 const CONTROL_TABS = ['robot', 'pipettes', 'workflows', 'live-deck'] as const;
 type ControlTab = typeof CONTROL_TABS[number];
 
-export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab }) {
+type CockpitRouterBridge = {
+    navigate: NavigateFunction;
+    pathname: string;
+    search: string;
+};
+
+type ActiveBetaRunSummary = {
+    jobId: string;
+    name: string;
+    status: string;
+    tone: 'running' | 'hold';
+};
+
+const BETA_ACTIVE_STATUSES = new Set([
+    'running', 'waiting', 'queued', 'paused', 'dispatched', 'issued_pending', 'interrupting', 'stop_requested', 'abort_requested',
+]);
+
+function controlTabRoute(tab: ControlTab, currentSearch = '', activeLayout?: BioXpUiLayout): string {
+    const existingUi = new URLSearchParams(currentSearch).get('ui');
+    const params = new URLSearchParams();
+    if (tab === 'pipettes') params.set('tab', 'pipettes');
+    if (existingUi === 'beta' || existingUi === 'classic') params.set('ui', activeLayout ?? existingUi);
+    const query = params.toString();
+    const base = tab === 'workflows' ? '/bioxp/workflows' : tab === 'live-deck' ? '/bioxp/live-deck' : '/bioxp';
+    return query ? `${base}?${query}` : base;
+}
+
+function BioXpCockpitWithRouter({ initialTab }: { initialTab?: ControlTab }) {
+    const navigate = useNavigate();
+    const location = useLocation();
+    return <BioXpCockpitInner initialTab={initialTab} router={{ navigate, pathname: location.pathname, search: location.search }} />;
+}
+
+export function BioXpCockpit({ initialTab }: { initialTab?: ControlTab }) {
+    const inRouter = useInRouterContext();
+    return inRouter ? <BioXpCockpitWithRouter initialTab={initialTab} /> : <BioXpCockpitInner initialTab={initialTab} />;
+}
+
+function BioXpCockpitInner({ initialTab, router }: { initialTab?: ControlTab; router?: CockpitRouterBridge }) {
+    const [uiLayout, setUiLayoutState] = useBioXpUiLayoutState();
+    const setUiLayout = useCallback((next: BioXpUiLayout) => {
+        setUiLayoutState(next);
+        if (router && router.pathname.startsWith('/bioxp')) {
+            const params = new URLSearchParams(router.search);
+            const existingUi = params.get('ui');
+            if ((existingUi === 'beta' || existingUi === 'classic') && existingUi !== next) {
+                params.set('ui', next);
+                const query = params.toString();
+                router.navigate(query ? `${router.pathname}?${query}` : router.pathname, { replace: true });
+            }
+        }
+    }, [router, setUiLayoutState]);
+    const [pendingRunFocus, setPendingRunFocus] = useState<{ jobId?: string; nonce: number } | null>(null);
+    const routeTab: ControlTab | undefined = router
+        ? router.pathname === '/bioxp/workflows'
+            ? 'workflows'
+            : router.pathname === '/bioxp/live-deck'
+                ? 'live-deck'
+                : router.pathname === '/bioxp'
+                    ? (new URLSearchParams(router.search).get('tab') === 'pipettes' ? 'pipettes' : 'robot')
+                    : undefined
+        : undefined;
+    const effectiveInitialTab: ControlTab = initialTab ?? routeTab ?? 'robot';
     const documentVisible = useBioXpDocumentVisible();
     const statusQuery = useBioXpStatus(documentVisible);
     const status = statusQuery.data;
@@ -415,30 +485,87 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
     const historyLimit = 8;
     const [pipetteSection, setPipetteSection] = useState<PipetteSection>('Move & pipette');
     const [advancedOpen, setAdvancedOpen] = useState(false);
-    const [controlTab, setControlTab] = useState<ControlTab>(initialTab);
+    const [controlTab, setControlTab] = useState<ControlTab>(effectiveInitialTab);
     const operationalVisible = documentVisible;
     const robotVisible = documentVisible && controlTab === 'robot';
     const liveDeckVisible = documentVisible && controlTab === 'live-deck';
     // Same query as the deck record panel; shades recorded tips on the live map.
     const liveTipTrays = useBioXpTipTrays(generation, linkConnected && liveDeckVisible);
     const controlsVisible = operationalVisible && controlTab !== 'live-deck' && controlTab !== 'workflows';
-    const [pipettesOpened, setPipettesOpened] = useState(initialTab === 'pipettes');
-    const [workflowsOpened, setWorkflowsOpened] = useState(initialTab === 'workflows');
-    const [liveDeckOpened, setLiveDeckOpened] = useState(initialTab === 'live-deck');
+    const [pipettesOpened, setPipettesOpened] = useState(effectiveInitialTab === 'pipettes');
+    const [workflowsOpened, setWorkflowsOpened] = useState(effectiveInitialTab === 'workflows');
+    const [liveDeckOpened, setLiveDeckOpened] = useState(effectiveInitialTab === 'live-deck');
     const [liveDeckIntent, setLiveDeckIntent] = useState<{ generation: number; selection: BioXpDeckSelection } | null>(null);
-    const selectControlTab = (tab: ControlTab) => {
+    const openControlTab = useCallback((tab: ControlTab) => {
         setControlTab(tab);
         if (tab === 'pipettes') setPipettesOpened(true);
         if (tab === 'workflows') setWorkflowsOpened(true);
         if (tab === 'live-deck') setLiveDeckOpened(true);
+    }, []);
+    const selectControlTab = (tab: ControlTab) => {
+        openControlTab(tab);
+        if (router && router.pathname.startsWith('/bioxp')) {
+            const target = controlTabRoute(tab, router.search, uiLayout);
+            const current = `${router.pathname}${router.search}`;
+            if (target !== current) router.navigate(target, { replace: true });
+        }
     };
-    useEffect(() => { selectControlTab(initialTab); }, [initialTab]);
+    useEffect(() => { openControlTab(effectiveInitialTab); }, [effectiveInitialTab, openControlTab]);
+    const betaActiveRunsQuery = useQuery({
+        queryKey: ['bioxp', 'beta-active-runs', generation],
+        queryFn: async () => (await api.get<{ rows?: Array<BioXpWorkflowJob | BioXpWorkflowJobSummary> } | Array<BioXpWorkflowJob | BioXpWorkflowJobSummary>>(
+            '/api/bioxp/methods/runs',
+            { params: { expected_connection_generation: generation, limit: 5 }, timeout: 8000 },
+        )).data,
+        enabled: uiLayout === 'beta' && linkConnected && documentVisible && generation > 0 && controlTab !== 'workflows',
+        retry: false,
+        refetchInterval: uiLayout === 'beta' && linkConnected && documentVisible && controlTab !== 'workflows' ? 10_000 : false,
+        refetchIntervalInBackground: false,
+    });
+    const activeBetaRun = useMemo<ActiveBetaRunSummary | null>(() => {
+        if (uiLayout !== 'beta' || !linkConnected) return null;
+        const raw = betaActiveRunsQuery.data;
+        const rows = Array.isArray(raw) ? raw : Array.isArray(raw?.rows) ? raw.rows : [];
+        const match = rows.find(row => {
+            if (!row || typeof row !== 'object') return false;
+            if (isActiveBioXpWorkflow(row)) return true;
+            const dryRun = 'dry_run' in row ? row.dry_run : row.execution?.dry_run;
+            if (dryRun === true || row.command?.terminal === true) return false;
+            return BETA_ACTIVE_STATUSES.has(String(row.status ?? '').toLowerCase());
+        });
+        if (!match) return null;
+        const record = match as BioXpWorkflowJob & BioXpWorkflowJobSummary & {
+            method_name?: unknown;
+            method_snapshot?: { method?: { name?: unknown } };
+        };
+        const workflowPhase = record.execution?.runtime_state?.workflow?.phase;
+        const statusLower = String(record.status ?? '').toLowerCase();
+        const isHold = workflowPhase === 'waiting'
+            || statusLower === 'waiting'
+            || statusLower === 'paused'
+            || record.pending_review != null
+            || record.operator?.pending_review != null;
+        const name = (typeof record.method_name === 'string' && record.method_name.trim())
+            || (typeof record.method_snapshot?.method?.name === 'string' && record.method_snapshot.method.name.trim())
+            || (typeof record.protocol_id === 'string' && record.protocol_id.trim())
+            || 'Active workflow';
+        return { jobId: record.job_id, name, status: String(record.status ?? (isHold ? 'waiting' : 'running')), tone: isHold ? 'hold' : 'running' };
+    }, [uiLayout, linkConnected, betaActiveRunsQuery.data]);
     const [absoluteTargets, setAbsoluteTargets] = useState<Record<'x' | 'z' | 'g', number>>({ x: 60, z: 65000, g: 0 });
+    const [debouncedZTarget, setDebouncedZTarget] = useState<number | undefined>(() =>
+        Number.isInteger(absoluteTargets.z) ? absoluteTargets.z : undefined,
+    );
+    useEffect(() => {
+        const next = Number.isInteger(absoluteTargets.z) ? absoluteTargets.z : undefined;
+        if (next === debouncedZTarget) return;
+        const timer = setTimeout(() => setDebouncedZTarget(next), 250);
+        return () => clearTimeout(timer);
+    }, [absoluteTargets.z, debouncedZTarget]);
     const operatorCatalog = useBioXpOperatorControlCatalog(
         generation,
         linkConnected && operationalVisible,
         null,
-        Number.isInteger(absoluteTargets.z) ? absoluteTargets.z : undefined,
+        debouncedZTarget,
     );
     const catalogV2Query = { ...operatorCatalog, data: operatorCatalog.data?.canonical };
     // Observation age is presentation, not a second host admission policy.
@@ -735,6 +862,35 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
             && action.request_schema_version === 'bioxp.operator_interrupt_request.v1'
             && action.response_schema_version === 'bioxp.operator_action_receipt.v2',
     );
+    const retainedInterruptsRef = useRef<{
+        generation: number;
+        abortAction?: NonNullable<BioXpOperatorControlCatalog['canonical']>['actions'][number];
+        gripperStopAction?: BioXpOperatorControlCatalog['actions'][number];
+    }>({ generation: 0 });
+    if (!active || generation <= 0 || retainedInterruptsRef.current.generation !== generation) {
+        retainedInterruptsRef.current = { generation: active ? generation : 0 };
+    }
+    const liveAbortAction = v2InterruptActionById('oem.abort_all');
+    if (currentCatalogV2 !== undefined) {
+        retainedInterruptsRef.current.abortAction = liveAbortAction;
+    }
+    const effectiveAbortAction = currentCatalogV2 !== undefined
+        ? liveAbortAction
+        : retainedInterruptsRef.current.abortAction;
+    const abortAvailable = currentCatalogV2 !== undefined
+        ? liveAbortAction?.enabled === true
+        : retainedInterruptsRef.current.abortAction !== undefined
+            ? retainedInterruptsRef.current.abortAction.enabled === true
+            : false;
+    const liveGripperStopAction = operatorActionForPath('/motion/diagnostics/stop');
+    if (catalog !== undefined) {
+        retainedInterruptsRef.current.gripperStopAction = liveGripperStopAction;
+    }
+    const effectiveGripperStopAction = catalog !== undefined
+        ? liveGripperStopAction
+        : retainedInterruptsRef.current.gripperStopAction;
+    const gripperStopAvailable = effectiveGripperStopAction?.enabled === true
+        && effectiveGripperStopAction.safety_class === 'stop';
     const yActionDisabledReason = (actionId: string, fallback: string) => {
         const action = v2NormalActionById(actionId);
         if (action == null) return fallback;
@@ -1191,7 +1347,7 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
         reason: string,
     ) => {
         if (!linkConnected || generation <= 0 || interruptPending(actionId)) return;
-        if (actionId === 'oem.abort_all' && v2InterruptActionById(actionId)?.enabled !== true) return;
+        if (actionId === 'oem.abort_all' && !abortAvailable) return;
         clearManualQueue(true);
         const idempotencyKey = nextIdempotencyKey('bioxp-stop');
         interruptMutation(actionId).mutate({
@@ -1211,8 +1367,8 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
         : axis === 'z'
             ? invokeInterrupt('oem.z.stop', 'BMS operator requested recovered-OEM Z STOP')
             : (() => {
-                const action = operatorActionForPath('/motion/diagnostics/stop');
-                if (!linkConnected || generation <= 0 || componentStop.isPending || action?.enabled !== true || action.safety_class !== 'stop') return;
+                const action = effectiveGripperStopAction;
+                if (!linkConnected || generation <= 0 || componentStop.isPending || !action || !gripperStopAvailable) return;
                 clearManualQueue(false);
                 invokeAction(action.action_id, { axis }, componentStop);
             })();
@@ -1522,8 +1678,18 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
     };
     const axisPresentation = (axis: Axis | 'y') => {
         const telemetry = displayTelemetry?.axes.find(item => item.axis === axis);
-        return { reference: axis === 'x' ? xReference : axis === 'y' ? yAxisV2?.reference_state : axis === 'z' ? dashboard?.z_axis?.status?.reference : telemetry?.reference,
-            position: axis === 'x' ? xPosition : axis === 'y' ? (yAxisV2?.position_reply_valid === false || yAxisV2?.position_source === 'oem_error_sentinel' || yAxisV2?.position_source === 'oem_cached' ? null : yAxisV2?.position_steps) : axis === 'z' ? dashboard?.z_axis?.status?.position_steps : telemetry?.position_steps };
+        const yPositionInvalid = yAxisV2?.position_reply_valid === false || yAxisV2?.position_source === 'oem_error_sentinel';
+        const yPosition = yPositionInvalid
+            ? null
+            : typeof yAxisV2?.position_steps === 'number' && Number.isFinite(yAxisV2.position_steps)
+                ? yAxisV2.position_steps
+                : typeof telemetry?.position_steps === 'number' && Number.isFinite(telemetry.position_steps)
+                    ? telemetry.position_steps
+                    : null;
+        return {
+            reference: axis === 'x' ? xReference : axis === 'y' ? yAxisV2?.reference_state : axis === 'z' ? dashboard?.z_axis?.status?.reference : telemetry?.reference,
+            position: axis === 'x' ? xPosition : axis === 'y' ? yPosition : axis === 'z' ? dashboard?.z_axis?.status?.position_steps : telemetry?.position_steps,
+        };
     };
     // Full sweep: one absolute move from the current position to the axis end point
     // (published limit less the 20-step OEM margin). Refused unless the axis is homed.
@@ -1551,7 +1717,8 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
         } };
     };
     return (
-        <div className="bioxp-cockpit space-y-3 p-3 md:p-4" style={{ color: controlTab === 'live-deck' ? 'var(--text-primary)' : '#f1f5f9' }}>
+        <BioXpUiLayoutContext.Provider value={uiLayout}>
+        <div className="bioxp-cockpit space-y-3 p-3 md:p-4" data-bioxp-ui={uiLayout} style={{ color: 'var(--text-primary)' }}>
             <header className="bx-ui bx-header">
                 <h1>BioXP 3200</h1>
                 <div role="tablist" aria-label="Robot controls" className="bx-tabs">
@@ -1572,19 +1739,39 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
                         {tab === 'robot' ? 'Robot controls' : tab === 'pipettes' ? 'Pipettes & plates' : tab === 'workflows' ? 'Workflows' : 'Live deck'}
                     </button>)}
                 </div>
+                <div className="bx-ui-toggle" role="group" aria-label="Interface layout">
+                    <button type="button" aria-pressed={uiLayout === 'classic'} onClick={() => setUiLayout('classic')}>Classic</button>
+                    <button type="button" aria-pressed={uiLayout === 'beta'} onClick={() => setUiLayout('beta')}>Beta UI</button>
+                </div>
+                {uiLayout === 'beta' && activeBetaRun && (
+                    <button
+                        type="button"
+                        className={`bx-beta-run-pill is-${activeBetaRun.tone}`}
+                        data-testid="beta-active-run-pill"
+                        title={`Open active workflow run (${activeBetaRun.status})`}
+                        onClick={() => {
+                            setPendingRunFocus({ jobId: activeBetaRun.jobId, nonce: Date.now() });
+                            selectControlTab('workflows');
+                        }}
+                    >
+                        <span aria-hidden="true">{activeBetaRun.tone === 'hold' ? '⚠' : '●'}</span>
+                        <span>{activeBetaRun.tone === 'hold' ? 'Hold' : 'Running'}: {activeBetaRun.name}</span>
+                    </button>
+                )}
                 <div title="Cancels software waiters, not motor motion. Motors may continue. This is not a physical emergency stop. Use Stop for motors." aria-label="Stop controls" className="bx-stops">
                     {(['x', 'y', 'z'] as const).map(axis => <button key={axis} type="button"
                         disabled={!linkConnected || generation <= 0 || interruptPending(`oem.${axis}.stop`)}
                         title={`Immediate ${axis.toUpperCase()} stop`}
                         onClick={() => axis === 'y' ? interruptY() : stopAxis(axis)} className="rounded bg-[var(--surface-control,var(--bg-tertiary))] px-3 py-2 text-sm ">Stop {axis.toUpperCase()}</button>)}
-                    <button type="button" disabled={!linkConnected || generation <= 0 || operatorActionForPath('/motion/diagnostics/stop')?.enabled !== true || operatorActionForPath('/motion/diagnostics/stop')?.safety_class !== 'stop' || componentStop.isPending}
+                    <button type="button" disabled={!linkConnected || generation <= 0 || !gripperStopAvailable || componentStop.isPending}
+                        title={effectiveGripperStopAction?.disabled_reason ?? 'Immediate gripper motor stop'}
                         onClick={() => stopAxis('g')} className="rounded bg-[var(--surface-control,var(--bg-tertiary))] px-3 py-2 text-sm ">Stop gripper</button>
-                    <button type="button" disabled={!linkConnected || generation <= 0 || interruptPending('oem.abort_all') || v2InterruptActionById('oem.abort_all')?.enabled !== true}
-                        title={v2InterruptActionById('oem.abort_all')?.disabled_reason ?? 'Software Abort cancels waiters only; motors may continue. Use Stop for motors.'}
+                    <button type="button" disabled={!linkConnected || generation <= 0 || interruptPending('oem.abort_all') || !abortAvailable}
+                        title={effectiveAbortAction?.disabled_reason ?? 'Software Abort cancels waiters only; motors may continue. Use Stop for motors.'}
                         onClick={abortXAggregate} className="rounded bg-[var(--surface-control,var(--bg-tertiary))] px-3 py-2 text-sm ring-1  " aria-label="Software Abort (cancel waiters)">Software Abort</button>
                 </div>
             </header>
-            <BioXpStatusStrip connected={displayConnected} data={displayTelemetry} stale={showingLastKnown}
+            <BioXpStatusStrip uiLayout={uiLayout} connected={displayConnected} data={displayTelemetry} stale={showingLastKnown}
                 connectedLabel={connectedLabel} motionControlsAvailable={motionControlsAvailable} motionLabel={motionLabel}
                 observedAt={connection?.observed_at} hardwareFresh={connection?.hardware_fresh} hardwareObservedAt={connection?.hardware_observed_at} ownershipLabel={ownershipLabel}
                 connectionControls={<><button
@@ -1649,7 +1836,7 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
             </div>
             <div role="tabpanel" id="control-panel-workflows" aria-labelledby="control-tab-workflows" hidden={controlTab !== 'workflows'}>
                 {workflowsOpened && <BioXpWorkflowMutationProvider><section className="w-full" aria-label="BioXP workflows workspace">
-                    <BioXpMethodsWorkspace holderTargets={deckDestinations.filter(destination => destination.xy != null)} visible={documentVisible && controlTab === 'workflows'} generation={generation} connected={linkConnected} controlsEnabled={robotControlReady} />
+                    <BioXpMethodsWorkspace uiLayout={uiLayout} openRunsRequest={pendingRunFocus} holderTargets={deckDestinations.filter(destination => destination.xy != null)} visible={documentVisible && controlTab === 'workflows'} generation={generation} connected={linkConnected} controlsEnabled={robotControlReady} />
                 </section></BioXpWorkflowMutationProvider>}
             </div>
             <div role="tabpanel" id="control-panel-live-deck" aria-labelledby="control-tab-live-deck" hidden={controlTab !== 'live-deck'}>
@@ -1968,7 +2155,7 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
                                         type="button"
                                         disabled={!linkConnected || ((axis === 'x' || axis === 'z')
                                             ? generation <= 0 || (axis === 'x' ? interruptPending('oem.x.stop') : interruptPending('oem.z.stop'))
-                                            : generation <= 0 || operatorActionForPath('/motion/diagnostics/stop')?.enabled !== true || operatorActionForPath('/motion/diagnostics/stop')?.safety_class !== 'stop' || componentStop.isPending)}
+                                            : generation <= 0 || !gripperStopAvailable || componentStop.isPending)}
                                         title={axis === 'x'
                                             ? actionUnavailableReason('oem.x.stop', 'Immediate X motor stop')
                                             : axis === 'z'
@@ -2149,7 +2336,7 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
                         disabled={!linkConnected || operatorActionForPath('/motion/oem/position_table')?.enabled !== true || invokeOperatorAction.isPending} />
                     <details className="bx-catalog" open={advancedOpen} onToggle={(event) => setAdvancedOpen(event.currentTarget.open)}>
                         <summary>Full command catalog{catalog?.actions ? ` · ${catalog.actions.length}` : ''}</summary>
-                        {advancedOpen && <BioXpOperatorControlTabs visible={controlsVisible} generation={generation} connected={robotControlReady} catalogObservation={operatorCatalog} zTargetSteps={Number.isInteger(absoluteTargets.z) ? absoluteTargets.z : undefined} />}
+                        {advancedOpen && <BioXpOperatorControlTabs visible={controlsVisible} generation={generation} connected={robotControlReady} catalogObservation={operatorCatalog} zTargetSteps={debouncedZTarget} />}
                     </details>
                 </section>
             </div>
@@ -2159,5 +2346,6 @@ export function BioXpCockpit({ initialTab = 'robot' }: { initialTab?: ControlTab
 </div>
             </div>
         </div>
+        </BioXpUiLayoutContext.Provider>
     );
 }

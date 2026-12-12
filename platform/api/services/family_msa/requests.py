@@ -22,7 +22,9 @@ def prepare_request(payload: dict) -> tuple[str, dict]:
         operation = ManagedOperation.model_validate(payload['managed_operation'])
         model = MODEL_PROTEIN if operation.request.molecule == 'protein' else MODEL_NUCLEIC
         return model, {'managed_operation': operation.model_dump(mode='json')}
-    requested = payload.get('_family_msa_requested', payload)
-    request = AlignmentRequest.model_validate({key: value for key, value in payload.items() if key != '_family_msa_requested'})
+    from services.family_msa.execution import _hydrate_family_msa_payload
+    hydrated_payload = _hydrate_family_msa_payload(payload)
+    requested = hydrated_payload.get('_family_msa_requested', hydrated_payload)
+    request = AlignmentRequest.model_validate({key: value for key, value in hydrated_payload.items() if key != '_family_msa_requested'})
     model = MODEL_PROTEIN if request.roster.molecule == 'protein' else MODEL_NUCLEIC
     return model, {**request.model_dump(mode='json'), '_family_msa_requested': requested}

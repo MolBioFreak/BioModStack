@@ -166,4 +166,36 @@ describe('Mol* public load-state contract', () => {
         });
         await vi.waitFor(() => expect(onLoadStateChange).toHaveBeenLastCalledWith('failed', 'decoder rejected current structure'));
     });
+
+    it('does not re-emit loaded or loop when an inline onLoadStateChange updates parent state', async () => {
+        let loadedCalls = 0;
+        function Parent() {
+            const [epoch, setEpoch] = React.useState(0);
+            return (
+                <div data-epoch={epoch}>
+                    <StructureViewerHost
+                        structureUrl="/api/structure.cif"
+                        format="cif"
+                        onLoadStateChange={(state) => {
+                            if (state === 'loaded') {
+                                loadedCalls += 1;
+                                setEpoch((value) => value + 1);
+                            }
+                        }}
+                        showMetricWorkbench={false}
+                        showSequenceTrack={false}
+                        showMeasurements={false}
+                        showComplexWorkbench={false}
+                        showM6Workbench={false}
+                    />
+                </div>
+            );
+        }
+        await act(async () => {
+            root.render(<Parent />);
+        });
+        await vi.waitFor(() => expect(loadedCalls).toBe(1));
+        expect(container.querySelector('[data-epoch]')?.getAttribute('data-epoch')).toBe('1');
+        expect(loadedCalls).toBe(1);
+    });
 });

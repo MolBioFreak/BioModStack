@@ -9,9 +9,78 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator, model_serializer
 from schemas import JobCreate
 
+def _positive_mb(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def measured_gpu_vram_mb(capabilities: Any) -> int | None:
+    """Largest single-GPU VRAM (MiB) measured by the worker readiness probe.
+
+    The probe stores nvidia-smi rows either as dicts with ``memory_total_mb`` or as
+    raw ``"index, uuid, name, memory.total"`` CSV strings; both are accepted.
+    """
+    if not isinstance(capabilities, dict):
+        return None
+    readiness = capabilities.get("readiness")
+    if not isinstance(readiness, dict):
+        return None
+    observed: list[int] = []
+    for gpu in readiness.get("gpus") or []:
+        if isinstance(gpu, dict):
+            mem = _positive_mb(gpu.get("memory_total_mb"))
+        elif isinstance(gpu, str):
+            cells = [cell.strip() for cell in gpu.split(",")]
+            mem = _positive_mb(cells[-1]) if len(cells) >= 4 else None
+        else:
+            mem = None
+        if mem is not None:
+            observed.append(mem)
+    if observed:
+        return max(observed)
+    return _positive_mb(readiness.get("gpu_vram_mb"))
+
+
+def effective_gpu_vram_mb(capabilities: Any) -> int | None:
+    """Measured VRAM when the worker has been probed, else the provider's catalog value."""
+    measured = measured_gpu_vram_mb(capabilities)
+    if measured is not None:
+        return measured
+    return _positive_mb(capabilities.get("gpu_vram_mb")) if isinstance(capabilities, dict) else None
+
+
 SHA256_PATTERN = r"^[0-9a-f]{64}$"
-ProviderName = Literal["vast", "colab"]
-REGISTERED_PROVIDERS: tuple[str, ...] = ("vast", "colab")
+ProviderName = Literal["vast", "colab", "gcp"]
+REGISTERED_PROVIDERS: tuple[str, ...] = ("vast", "colab", "gcp")
+GcpProvisioningModel = Literal["SPOT", "FLEX_START", "STANDARD"]
+GcpTerminationAction = Literal["DELETE", "STOP"]
+GCP_REGION_PATTERN = r"^[a-z]+-[a-z]+[0-9]$"
+GCP_ZONE_PATTERN = r"^[a-z]+-[a-z]+[0-9]-[a-z]$"
+GCP_INSTANCE_NAME_PATTERN = r"^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$"
+GCP_MACHINE_TYPE_PATTERN = r"^[a-z][a-z0-9-]{2,62}$"
+GcpWorkerRole = Literal["compute_worker", "msa_server"]
+GcpMsaServerProfile = Literal["full", "fast"]
+GcpWorkflowPackId = Literal[
+    "structure_prediction",
+    "antibody_denovo",
+    "de_novo_design",
+    "nanopore",
+    "conformational_mapping",
+    "molecular_dynamics",
+]
+GCP_WORKFLOW_PACK_IDS: tuple[GcpWorkflowPackId, ...] = (
+    "structure_prediction",
+    "antibody_denovo",
+    "de_novo_design",
+    "nanopore",
+    "conformational_mapping",
+    "molecular_dynamics",
+)
 
 
 def _clean_relative_posix_path(value: str, *, field: str) -> str:
@@ -69,6 +138,19 @@ class DiscoveredExecutionTarget(StrictModel):
     accelerator: str | None = Field(default=None, max_length=64)
     machine_shape: str | None = Field(default=None, max_length=64)
     notebook_url: str | None = Field(default=None, max_length=512)
+    zone: str | None = Field(default=None, max_length=64)
+    machine_type: str | None = Field(default=None, max_length=64)
+    provisioning_model: str | None = Field(default=None, max_length=32)
+    gcp_status: str | None = Field(default=None, max_length=32)
+    preempted: bool | None = None
+    rate_source: str | None = Field(default=None, max_length=32)
+    disk_size_gb: int | None = Field(default=None, ge=0)
+    gcp_instance_id: str | None = Field(default=None, max_length=64)
+    worker_role: GcpWorkerRole | None = None
+    msa_server_profile: GcpMsaServerProfile | None = None
+    msa_use_env: bool | None = None
+    intended_packs: list[str] | None = None
+    local_ssd_count: int | None = Field(default=None, ge=0, le=32)
     raw: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -101,7 +183,14 @@ class PreloadRequest(StrictModel):
 
 class WorkflowPackSelection(StrictModel):
     kind: Literal["workflow_pack"]
-    workflow_id: Literal["structure_prediction", "antibody_denovo", "de_novo_design"]
+    workflow_id: Literal[
+        "structure_prediction",
+        "antibody_denovo",
+        "de_novo_design",
+        "nanopore",
+        "conformational_mapping",
+        "molecular_dynamics",
+    ]
     component_ids: list[str] | None = Field(default=None, description=(
         "Preparation components from provision/catalog. Omitted or null selects the full pack; "
         "an explicit list selects only those components and their native dependencies. "
@@ -146,12 +235,9 @@ class ConformationalMappingProvisionWorkflow(StrictModel):
     request: SubmitRequest
 
     # Persist/replay an actual caller request, not server-authored provenance.
-    # SubmitRequest's native validator deliberately rejects supplied origin.
     @field_serializer("request")
     def serialize_request(self, value):
-        excluded = ({"frustrampnn_settings": {"settings_value_origin"}}
-                    if "frustrampnn_settings" in value.model_fields_set else {"frustrampnn_settings": True})
-        return value.model_dump(mode="json", exclude=excluded)
+        return value.model_dump(mode="json")
 
 
 class MolecularDynamicsProvisionWorkflow(StrictModel):
@@ -424,6 +510,149 @@ class ColabCreateRuntimeRequest(StrictModel):
 
 class ColabStopRuntimeRequest(StrictModel):
     confirm: bool = False
+    force: bool = False
+
+
+class ColabStopRuntimeResponse(StrictModel):
+    stopped: bool
+    endpoint: str
+    target_id: str
+
+
+class GcpQuotaSummary(StrictModel):
+    quotas_available: bool
+    gpus_all_regions: int | None = None
+    rtx_pro_6000_preemptible: dict[str, int] = Field(default_factory=dict)
+    rtx_pro_6000_standard: dict[str, int] = Field(default_factory=dict)
+    l4_preemptible: dict[str, int] = Field(default_factory=dict)
+    l4_standard: dict[str, int] = Field(default_factory=dict)
+    hyperdisk_balanced_gb: dict[str, int] = Field(default_factory=dict)
+    local_ssd_g4_gb: dict[str, int] = Field(default_factory=dict)
+    local_ssd_g2_gb: dict[str, int] = Field(default_factory=dict)
+    provisioning_availability: dict[str, dict[str, bool]] = Field(default_factory=dict)
+    notice: str | None = None
+
+
+class GcpMachinePreset(StrictModel):
+    machine_type: str
+    label: str
+    family: str
+    gpu_name: str
+    gpu_count: int = Field(ge=0, le=64)
+    gpu_vram_mb: int = Field(ge=0)
+    vcpus: int = Field(ge=1)
+    memory_gb: int = Field(ge=1)
+    disk_type: str
+    max_local_ssds: int = Field(default=0, ge=0, le=32)
+    fractional: bool = False
+    candidate_zones: list[str] = Field(default_factory=list)
+    estimated_hourly_usd: dict[str, float] = Field(default_factory=dict)
+    advisory: str | None = None
+
+
+class GcpProviderConfigStatus(StrictModel):
+    configured: bool
+    available: bool
+    project: str | None = None
+    auth_mode: str = "unconfigured"
+    default_zones: list[str] = Field(default_factory=list)
+    default_g2_zones: list[str] = Field(default_factory=list)
+    all_us_g4_zones: list[str] = Field(default_factory=list)
+    all_us_g2_zones: list[str] = Field(default_factory=list)
+    ssh_user: str = "bmsworker"
+    image_uri: str = ""
+    quotas: GcpQuotaSummary
+    presets: list[GcpMachinePreset] = Field(default_factory=list)
+    message: str = ""
+
+
+class GcpCreateInstanceRequest(StrictModel):
+    machine_type: str = Field(default="g4-standard-48", pattern=GCP_MACHINE_TYPE_PATTERN)
+    provisioning_model: GcpProvisioningModel = "SPOT"
+    termination_action: GcpTerminationAction = "DELETE"
+    zone: str = Field(default="auto", min_length=1, max_length=64)
+    regions: list[str] = Field(default_factory=list, max_length=16)
+    role: GcpWorkerRole = "compute_worker"
+    msa_server_profile: GcpMsaServerProfile | None = None
+    workflow_packs: list[GcpWorkflowPackId] = Field(default_factory=list, max_length=6)
+    local_ssd_count: int = Field(default=0, ge=0, le=8)
+    boot_disk_gb: int = Field(default=200, ge=50, le=450)
+    max_run_duration_seconds: int = Field(default=14400, ge=600, le=604800)
+    request_valid_for_seconds: int = Field(default=0, ge=0, le=7200)
+    name: str | None = Field(default=None, max_length=63)
+    confirm: bool = False
+
+    @field_validator("zone")
+    @classmethod
+    def validate_zone(cls, value: str) -> str:
+        if value == "auto" or re.fullmatch(GCP_ZONE_PATTERN, value):
+            return value
+        raise ValueError("zone must be 'auto' or a valid GCP Compute Engine zone")
+
+    @field_validator("regions")
+    @classmethod
+    def validate_regions(cls, value: list[str]) -> list[str]:
+        deduped: list[str] = []
+        for region in value:
+            if not isinstance(region, str) or not re.fullmatch(GCP_REGION_PATTERN, region):
+                raise ValueError(f"regions contains invalid GCP region: {region!r}")
+            if region not in deduped:
+                deduped.append(region)
+        return deduped
+
+    @field_validator("workflow_packs")
+    @classmethod
+    def validate_workflow_packs(cls, value: list[GcpWorkflowPackId]) -> list[GcpWorkflowPackId]:
+        deduped: list[GcpWorkflowPackId] = []
+        for pack in value:
+            if pack not in deduped:
+                deduped.append(pack)
+        return deduped
+
+    @model_validator(mode="after")
+    def validate_zone_and_regions(self) -> "GcpCreateInstanceRequest":
+        if self.zone != "auto" and self.regions:
+            zone_region = self.zone.rsplit("-", 1)[0]
+            if zone_region not in self.regions:
+                raise ValueError(
+                    f"zone '{self.zone}' (region '{zone_region}') is not in requested regions"
+                )
+        if self.role == "msa_server":
+            if self.msa_server_profile is None:
+                self.msa_server_profile = "full"
+        elif self.msa_server_profile is not None:
+            raise ValueError("msa_server_profile is only valid when role is 'msa_server'")
+        return self
+
+    @field_validator("request_valid_for_seconds")
+    @classmethod
+    def validate_request_valid_for_seconds(cls, value: int) -> int:
+        if value == 0 or 90 <= value <= 7200:
+            return value
+        raise ValueError("request_valid_for_seconds must be 0 or between 90 and 7200")
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not re.fullmatch(GCP_INSTANCE_NAME_PATTERN, value):
+            raise ValueError("name must match GCP instance naming rules")
+        return value
+
+
+class GcpInstanceActionRequest(StrictModel):
+    confirm: bool = False
+    force: bool = False
+
+
+class GcpInstanceActionResponse(StrictModel):
+    action: Literal["start", "stop", "delete"]
+    ok: bool
+    instance_id: str
+    target_id: str | None = None
+    requires_reattach: bool = False
+    message: str = ""
 
 
 class TargetPartitionPolicy(StrictModel):
@@ -433,8 +662,11 @@ class TargetPartitionPolicy(StrictModel):
     target_vram_fill: float | None = Field(default=None, ge=0.05, le=0.99)
 
 
-class TargetPartitionPatchRequest(TargetPartitionPolicy):
-    pass
+class TargetPartitionPatchRequest(StrictModel):
+    max_vram_mb: int | None = Field(default=None, ge=512)
+    reserved_vram_mb: int | None = Field(default=None, ge=0)
+    max_concurrent_jobs: int | None = Field(default=None, ge=1, le=64)
+    target_vram_fill: float | None = Field(default=None, ge=0.05, le=0.99)
 
 
 class RemoteFileRecord(StrictModel):
@@ -491,7 +723,7 @@ class RemoteAttemptStatus(StrictModel):
     attempt_id: str
     job_id: str
     state: Literal[
-        "prepared", "running", "paused", "awaiting_input", "cancelling", "cancelled", "succeeded", "failed", "lost"
+        "staging", "prepared", "running", "paused", "awaiting_input", "cancelling", "cancelled", "succeeded", "failed", "lost"
     ]
     supervisor_pid: int | None = None
     supervisor_start_ticks: int | None = None

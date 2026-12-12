@@ -26,18 +26,18 @@ def support_image(project_root: Path) -> Path | None:
 
     # Preserve installed legacy support-host behavior, without registering or
     # approving either image. Frustra-only installations do not need Protenix.
-    frustra = os.environ.get("BMS_FRUSTRAMPNN_SIF", "").strip()
+    frustra = (
+        os.environ.get("BMS_SELECTED_IMAGE_PYTORCH_FRUSTRATOMETER_SIF", "").strip()
+        or os.environ.get("BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF", "").strip()
+    )
     if frustra:
         path = Path(frustra)
-        # Reuse the immutable object constraints. This is only a support import
-        # probe; the Frustra registry still authenticates its pinned digest,
-        # executable and checkpoint at scientific admission/execution.
         digest = path.parent.name
         if path != object_path(root, digest):
-            raise ValueError("configured Frustra image is not a canonical shared object")
+            raise ValueError("configured PyTorch Frustratometer image is not a canonical shared object")
         verify_image(path, digest)
         return path
-    for name in ("protenix.sif", "frustrampnn.sif"):
+    for name in ("protenix.sif", "pytorch_frustratometer.sif"):
         path = container_dir / name
         if path.exists() or path.is_symlink():
             if not path.is_file() or path.is_symlink():

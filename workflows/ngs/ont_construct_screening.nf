@@ -12,7 +12,7 @@ nextflow.enable.dsl = 2
 
 include { DoradoPreflight; DoradoBasecall } from '../../modules/ngs/dorado_basecall.nf'
 include { DoradoAlign } from '../../modules/ngs/dorado_align.nf'
-include { PrepareBamForAnalysis; ValidateMappedBam; BamToFastqForQC } from '../../modules/ngs/bam_prepare.nf'
+include { PrepareBamForAnalysis; ValidateMappedBam; BamToFastqForQC; isUnalignedBam } from '../../modules/ngs/bam_prepare.nf'
 include { FastqAlign } from '../../modules/ngs/fastq_align.nf'
 include { FastqPlasmidQC } from '../../modules/ngs/fastq_plasmid_qc.nf'
 include { FastqDimerAnalysis; BuildDimerCanonicalOutputs } from '../../modules/ngs/fastq_dimer_qc.nf'
@@ -120,7 +120,7 @@ workflow ONT_CONSTRUCT_SCREENING {
             error("BAM file not found: ${params.bam_path}")
         }
 
-        if (forceBamRealign) {
+        if (forceBamRealign || isUnalignedBam(bam_input)) {
             DoradoAlign(Channel.of(bam_input), Channel.of(reference_file))
             DoradoAlign.out.aligned.subscribe { bam, bai ->
                 reportStage(params, "dorado_align", [

@@ -3,6 +3,7 @@ from __future__ import annotations
 from services.md import native_launch
 
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -20,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import Job, JobArtifact, MdAttemptSegment, MdCheckpoint, MdEvent, MdReplicaRun, MdRun, get_session
 from experiment_database import experiment_session_factory
+from scripts.bms_md.native_config import INPUT_FILE_FIELDS, NATIVE_JOB_SCHEMA
 from services.global_experiments.launch_contexts import LaunchContextError
 from schemas import ExecutionPolicy, JobCreate, JobResponse
 from paths import get_results_dir
@@ -31,8 +33,10 @@ from services.md.chemistry_catalog import ChemistryCatalogError, get_chemistry_c
 from services.md.feature_gate import molecular_dynamics_feature_enabled, require_molecular_dynamics_feature
 from services.workflow_request_types import NativeWorkflowDependencyRequest
 from services.md.launch_contract import (
-    MDLaunchError, approved_pack_inventory, normalize_md_job_spec, native_input_identity,
-    V2_SERVER_RESOLVED_CHEMISTRY_FIELDS,
+    MDLaunchError,
+    SERVER_RESOLVED_CHEMISTRY_FIELDS,
+    normalize_md_job_spec,
+    native_input_identity,
 )
 from services.md.chemistry_catalog import ChemistryProfileSelectionError
 from services.md.pause_actuator import pause_running_md_run
@@ -50,9 +54,9 @@ from services.md.starting_structures import (
     StartingStructureInspection,
     StartingStructureServerFilePage,
     StartingStructureSourceRef,
+    compile_guided_md_job_v3,
     compile_launch_preview,
     normalize_typed_launch_settings,
-    compile_md_job_v2,
     inline_filename,
     inspect_resolved_structure,
     list_server_files,
@@ -65,24 +69,32 @@ from services.md.starting_structures import (
     resolve_source,
 )
 from services.md.state import (
-    MdStateError, create_replica_attempt, resume_run,
+    MdStateError,
+    resume_run,
     retry_replica_attempt,
 )
 
 router = APIRouter(prefix="/api/molecular-dynamics", tags=["molecular-dynamics"])
 
 
-@router.post("/prediction-detours", status_code=201)
+def _require_md_feature() -> None:
+    require_molecular_dynamics_feature("molecular_dynamics")
+
+
+_MD_FEATURE_DEP = [Depends(_require_md_feature)]
+
+
+@router.post("/prediction-detours", status_code=201, dependencies=_MD_FEATURE_DEP)
 async def create_prediction_detour(payload: MdPredictionDetour, session: AsyncSession = Depends(get_session)):
     return {"id": await save_prediction_detour(payload, session)}
 
 
-@router.get("/prediction-detours/{identity}", response_model=MdPredictionDetour, response_model_exclude_unset=True)
+@router.get("/prediction-detours/{identity}", response_model=MdPredictionDetour, response_model_exclude_unset=True, dependencies=_MD_FEATURE_DEP)
 async def read_prediction_detour(identity: str, session: AsyncSession = Depends(get_session)):
     return await load_prediction_detour(identity, session)
 
 
-@router.get("/native-parameters")
+@router.get("/native-parameters", dependencies=_MD_FEATURE_DEP)
 async def get_native_parameters() -> dict[str, Any]:
     """Discover the same versioned MDP metadata used by native authoring."""
     from scripts.bms_md.native_parameters import native_parameter_catalog
@@ -107,15 +119,23 @@ class RetryCommand(LifecycleCommand):
     replica_index: int = Field(ge=0, le=63)
 
 
-def sanitize_materialized_v2_contract(contract: dict[str, Any]) -> dict[str, Any]:
-    """Turn the immutable server materialization back into a caller-safe v2 request."""
+def sanitize_materialized_v3_contract(contract: dict[str, Any]) -> dict[str, Any]:
+    """Turn an immutable server-materialized bms.md.job.v3 contract back into a caller-safe request."""
     raw = copy.deepcopy({key: value for key, value in contract.items() if key != "engine_runtime"})
     raw["input"] = dict(raw.get("input") or {})
-    for key in ("structure_sha256", "coordinates_sha256", "topology_sha256", "structure_bytes", "coordinates_bytes", "topology_bytes", "topology_closure"):
-        raw["input"].pop(key, None)
-    raw["chemistry"] = dict(raw.get("chemistry") or {})
-    for key in ("assurance", "family", "version", "resolved_preparation", "runtime_identity", "resolved_approved_packs"):
-        raw["chemistry"].pop(key, None)
+    for field in INPUT_FILE_FIELDS:
+        raw["input"].pop(f"{field}_sha256", None)
+        raw["input"].pop(f"{field}_bytes", None)
+    raw["input"].pop("topology_closure", None)
+    if isinstance(raw.get("windows"), list):
+        for window in raw["windows"]:
+            if isinstance(window, dict):
+                window.pop("coordinates_sha256", None)
+                window.pop("coordinates_bytes", None)
+    if isinstance(raw.get("chemistry"), dict):
+        raw["chemistry"] = dict(raw["chemistry"])
+        for key in (*SERVER_RESOLVED_CHEMISTRY_FIELDS, "resolved_approved_packs"):
+            raw["chemistry"].pop(key, None)
     return raw
 
 
@@ -170,7 +190,7 @@ def _trusted_reorchestration_input_resolver(job: Job, contract: dict[str, Any]):
     admitted: dict[str, tuple[str, str, int]] = {}
     input_value = contract.get("input")
     input_contract: dict[str, Any] = input_value if isinstance(input_value, dict) else {}
-    for field in ("structure", "coordinates", "topology"):
+    for field in INPUT_FILE_FIELDS:
         value = input_contract.get(field)
         if not isinstance(value, str) or not value.strip():
             continue
@@ -222,14 +242,6 @@ def _trusted_reorchestration_input_resolver(job: Job, contract: dict[str, Any]):
     return resolve
 
 
-class ReplicaAttemptCommand(BaseModel):
-    replica_index: int = Field(ge=0, le=63)
-    attempt: int = Field(ge=0, le=100)
-    engine: str = Field(pattern=r"^gromacs$")
-    execution_plan_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    compatibility_key: str = Field(pattern=r"^[0-9a-f]{64}$")
-
-
 def _state_http_error(exc: MdStateError) -> NoReturn:
     status = 404 if exc.code.endswith("NOT_FOUND") else 409
     raise HTTPException(status_code=status, detail={"code": exc.code, "message": str(exc)}) from exc
@@ -244,7 +256,7 @@ def molecular_dynamics_capabilities() -> dict:
         "schema": "bms.md.capabilities.v1",
         "feature_enabled": molecular_dynamics_feature_enabled(),
         "experimental": True,
-        "contract_schemas": ["bms.md.job.v3", "bms.md.job.v2", "bms.md.job.v1"],
+        "contract_schemas": [NATIVE_JOB_SCHEMA],
         "catalog_schema": "bms.md.chemistry-profile.v1",
         "catalog_digest": view.catalog_digest,
         "automatic_preparation": {
@@ -257,7 +269,7 @@ def molecular_dynamics_capabilities() -> dict:
     }
 
 
-@router.get("/chemistry-profiles")
+@router.get("/chemistry-profiles", dependencies=_MD_FEATURE_DEP)
 def list_molecular_dynamics_chemistry_profiles() -> dict:
     view = native_launch._catalog_view_or_503()
     profiles = view.list_profiles()
@@ -273,18 +285,7 @@ def list_molecular_dynamics_chemistry_profiles() -> dict:
     }
 
 
-@router.get("/approved-packs")
-def list_molecular_dynamics_approved_packs() -> dict:
-    try:
-        return approved_pack_inventory()
-    except MDLaunchError as exc:
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail={"code": exc.code, "message": str(exc)},
-        ) from exc
-
-
-@router.get("/chemistry-profiles/{profile_id}")
+@router.get("/chemistry-profiles/{profile_id}", dependencies=_MD_FEATURE_DEP)
 def get_molecular_dynamics_chemistry_profile(profile_id: str) -> dict:
     view = native_launch._catalog_view_or_503()
     profile = view.get_profile(profile_id)
@@ -319,6 +320,7 @@ def _starting_structure_profile(profile_id: str | None) -> dict[str, Any] | None
 @router.post(
     "/starting-structures/inspect",
     response_model=StartingStructureInspection,
+    dependencies=_MD_FEATURE_DEP,
 )
 async def inspect_starting_structure(
     request: StartingStructureInspectRequest,
@@ -327,10 +329,12 @@ async def inspect_starting_structure(
     resolved = None
     try:
         resolved = await resolve_source(request.source_ref, session)
-        return inspect_resolved_structure(
+        profile = _starting_structure_profile(request.chemistry_profile_id)
+        return await asyncio.to_thread(
+            inspect_resolved_structure,
             resolved,
             chemistry_profile_id=request.chemistry_profile_id,
-            profile=_starting_structure_profile(request.chemistry_profile_id),
+            profile=profile,
         )
     except StartingStructureError as exc:
         native_launch._starting_structure_http_error(exc)
@@ -343,16 +347,23 @@ async def inspect_starting_structure(
     "/starting-structures/upload",
     response_model=StartingStructureInspection,
     status_code=201,
+    dependencies=_MD_FEATURE_DEP,
 )
 async def upload_starting_structure(
     file: UploadFile = File(...),
 ) -> StartingStructureInspection:
     try:
-        resolved = publish_upload(
-            filename=str(file.filename or ""),
-            file_object=file.file,
-        )
-        return inspect_resolved_structure(resolved)
+        def _publish_and_inspect() -> StartingStructureInspection:
+            resolved = publish_upload(
+                filename=str(file.filename or ""),
+                file_object=file.file,
+            )
+            try:
+                return inspect_resolved_structure(resolved)
+            finally:
+                resolved.close()
+
+        return await asyncio.to_thread(_publish_and_inspect)
     except StartingStructureError as exc:
         native_launch._starting_structure_http_error(exc)
     finally:
@@ -362,6 +373,7 @@ async def upload_starting_structure(
 @router.get(
     "/starting-structures/server-files",
     response_model=StartingStructureServerFilePage,
+    dependencies=_MD_FEATURE_DEP,
 )
 def browse_starting_structure_server_files(
     search: str = Query(default="", max_length=256),
@@ -376,29 +388,41 @@ def browse_starting_structure_server_files(
 
 @router.get(
     "/starting-structures/{source_kind}/{source_id}/content",
+    dependencies=_MD_FEATURE_DEP,
 )
 async def starting_structure_content(
     source_kind: Literal[
-        "rcsb", "design", "upload", "managed_fixture", "prior_md_input", "server_file", "candidate"
+        "rcsb", "design", "upload", "managed_fixture", "prior_md_input", "server_file", "candidate", "cm_candidate"
     ],
     source_id: str,
     expected_sha256: str = Query(pattern=r"^[0-9a-f]{64}$"),
     selection: str | None = Query(default=None, max_length=8192),
+    cm_candidate_id: str | None = Query(default=None, min_length=1, max_length=256),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
     resolved = None
     try:
         expected = require_expected_sha256(expected_sha256)
         try:
-            source_ref = (StartingStructureSourceRef.model_validate_json(selection) if selection else
-                          StartingStructureSourceRef(kind=source_kind, id=source_id))
+            if selection:
+                source_ref = StartingStructureSourceRef.model_validate_json(selection)
+            elif cm_candidate_id is not None:
+                source_ref = StartingStructureSourceRef(kind=source_kind, id=source_id, cm_candidate_id=cm_candidate_id)
+            else:
+                source_ref = StartingStructureSourceRef(kind=source_kind, id=source_id)
         except ValueError as exc:
             raise StartingStructureError("MD_STARTING_STRUCTURE_SOURCE_INVALID", "Invalid exact source selection.") from exc
-        if source_ref.kind != source_kind or source_ref.id != source_id:
+        if (
+            source_ref.kind != source_kind
+            or source_ref.id != source_id
+            or (cm_candidate_id is not None and source_ref.cm_candidate_id != cm_candidate_id)
+        ):
             raise StartingStructureError("MD_STARTING_STRUCTURE_SOURCE_ID_MISMATCH", "Selection differs from content owner.", status_code=409)
         resolved = await resolve_source(source_ref, session)
-        snapshot = open_resolved_structure_snapshot(
-            resolved, expected_sha256=expected
+        snapshot = await asyncio.to_thread(
+            open_resolved_structure_snapshot,
+            resolved,
+            expected_sha256=expected,
         )
         filename = inline_filename(resolved.label, snapshot.canonical_suffix)
         return StreamingResponse(
@@ -465,6 +489,7 @@ async def _compile_typed_preview(
 @router.post(
     "/launch-preview",
     response_model=MdLaunchPreview | MdNativeLaunchPreview,
+    dependencies=_MD_FEATURE_DEP,
 )
 async def preview_typed_md_launch(
     request: MdLaunchPreviewRequest,
@@ -495,6 +520,7 @@ async def preview_typed_md_launch(
     "/launch",
     response_model=JobResponse,
     status_code=201,
+    dependencies=_MD_FEATURE_DEP,
 )
 async def launch_typed_md_job(
     request: MdLaunchRequest,
@@ -512,7 +538,7 @@ async def launch_typed_md_job(
                 status_code=409,
             )
         source_token = f"bms-md-starting-structure:{uuid.uuid4()}"
-        md_job_spec = compile_md_job_v2(
+        md_job_spec = compile_guided_md_job_v3(
             preview=preview,
             profile=profile,
             job_id="assigned-by-server",
@@ -624,6 +650,7 @@ async def launch_typed_md_job(
 @router.get(
     "/prediction-jobs/{job_id}/source-candidates",
     response_model=PredictionSourceCandidatePage,
+    dependencies=_MD_FEATURE_DEP,
 )
 async def list_prediction_source_candidates(
     job_id: str,
@@ -642,7 +669,7 @@ async def list_prediction_source_candidates(
         native_launch._starting_structure_http_error(exc)
 
 
-@router.get("/runs")
+@router.get("/runs", dependencies=_MD_FEATURE_DEP)
 async def list_md_runs(
     limit: int = Query(default=25, ge=1, le=100),
     session: AsyncSession = Depends(get_session),
@@ -650,7 +677,7 @@ async def list_md_runs(
     return await md_queue_snapshot(session, limit=limit)
 
 
-@router.get("/runs/{job_id}")
+@router.get("/runs/{job_id}", dependencies=_MD_FEATURE_DEP)
 async def get_md_run(job_id: str, session: AsyncSession = Depends(get_session)) -> dict:
     payload = await md_run_snapshot(session, job_id)
     if payload is None:
@@ -658,7 +685,7 @@ async def get_md_run(job_id: str, session: AsyncSession = Depends(get_session)) 
     return payload
 
 
-@router.post("/runs/{job_id}/pause")
+@router.post("/runs/{job_id}/pause", dependencies=_MD_FEATURE_DEP)
 async def pause_md_run(job_id: str, command: LifecycleCommand,
                        session: AsyncSession = Depends(get_session)) -> dict:
     try:
@@ -681,7 +708,7 @@ async def pause_md_run(job_id: str, command: LifecycleCommand,
     return payload
 
 
-@router.post("/runs/{job_id}/resume")
+@router.post("/runs/{job_id}/resume", dependencies=_MD_FEATURE_DEP)
 async def resume_md_run(job_id: str, command: ResumeCommand,
                         session: AsyncSession = Depends(get_session)) -> dict:
     try:
@@ -691,12 +718,16 @@ async def resume_md_run(job_id: str, command: ResumeCommand,
         )
         await session.commit()
     except MdStateError as exc:
-        await session.rollback(); _state_http_error(exc)
+        if exc.code == "MD_RESUME_ACTUATION_FAILED":
+            await session.commit()
+        else:
+            await session.rollback()
+        _state_http_error(exc)
     return {"schema": "bms.md.resume-receipt.v1", "job_id": job_id,
             "segment_ids": [segment.id for segment in segments]}
 
 
-@router.post("/runs/{job_id}/cancel")
+@router.post("/runs/{job_id}/cancel", dependencies=_MD_FEATURE_DEP)
 async def cancel_md_run(job_id: str, command: LifecycleCommand,
                         session: AsyncSession = Depends(get_session)) -> dict:
     try:
@@ -719,7 +750,7 @@ async def cancel_md_run(job_id: str, command: LifecycleCommand,
     return payload
 
 
-@router.post("/runs/{job_id}/retry")
+@router.post("/runs/{job_id}/retry", dependencies=_MD_FEATURE_DEP)
 async def retry_md_replica(job_id: str, command: RetryCommand,
                            session: AsyncSession = Depends(get_session)) -> dict:
     try:
@@ -749,10 +780,10 @@ async def retry_md_replica(job_id: str, command: RetryCommand,
     }
 
 
-@router.post("/runs/{job_id}/reorchestrate", status_code=201)
+@router.post("/runs/{job_id}/reorchestrate", status_code=201, dependencies=_MD_FEATURE_DEP)
 async def reorchestrate_failed_md_run(job_id: str, command: LifecycleCommand,
                                       session: AsyncSession = Depends(get_session)) -> dict:
-    """Create a fresh MD root from an eligible failed pre-replica launch."""
+    """Create a fresh MD root from an eligible failed pre-replica v3 launch."""
     existing = await session.scalar(select(MdEvent).where(MdEvent.idempotency_key == command.idempotency_key))
     if existing is not None:
         if existing.md_job_id != job_id or existing.event_type != "reorchestrate" or existing.expected_state_version != command.expected_state_version:
@@ -763,9 +794,9 @@ async def reorchestrate_failed_md_run(job_id: str, command: LifecycleCommand,
         parent, run = await _pre_replica_terminal_parent(session, job_id)
         if run.state_version != command.expected_state_version:
             raise HTTPException(status_code=409, detail={"code": "MD_STATE_VERSION_CONFLICT", "message": "MD state changed; refresh and retry."})
-        raw = sanitize_materialized_v2_contract(dict(run.normalized_request or {}))
-        if raw.get("schema") != "bms.md.job.v2":
-            raise HTTPException(status_code=409, detail={"code": "MD_REORCHESTRATE_CONTRACT_INVALID", "message": "Only a materialized MD v2 launch can be re-orchestrated."})
+        raw = sanitize_materialized_v3_contract(dict(run.normalized_request or {}))
+        if raw.get("schema") != NATIVE_JOB_SCHEMA:
+            raise HTTPException(status_code=409, detail={"code": "MD_REORCHESTRATE_CONTRACT_INVALID", "message": "Only a materialized MD v3 launch can be re-orchestrated."})
         new_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"bms-md-reorchestrate:{job_id}:{command.idempotency_key}"))
         from fastapi import BackgroundTasks
         from services.job_submission import submit_job
@@ -787,7 +818,14 @@ async def reorchestrate_failed_md_run(job_id: str, command: LifecycleCommand,
         if parent.execution_target_id:
             from component_runtime import canonical_bytes
             from services.job_requests import ApprovedExecutionPlan
-            approved = (parent.provenance or {}).get('execution_plan_approval') or {}
+            from services.remote_execution.manifest_store import hydrate_execution_plan_approval
+            try:
+                approved = hydrate_execution_plan_approval(
+                    (parent.provenance or {}).get('execution_plan_approval'),
+                    require_plan=True,
+                ) or {}
+            except ValueError:
+                approved = {}
             if not approved.get('approval_digest') or not isinstance(approved.get('plan'), dict):
                 raise HTTPException(status_code=409, detail='Remote MD re-orchestration requires its retained approved plan; launch a new typed preview')
             approved_plan = ApprovedExecutionPlan(canonical_bytes(job_data.model_dump(mode='json')),
@@ -808,7 +846,7 @@ async def reorchestrate_failed_md_run(job_id: str, command: LifecycleCommand,
             new_job.execution_source_tree = parent.execution_source_tree
         source_input = (run.normalized_request or {}).get("input") or {}
         new_input = (new_run.normalized_request or {}).get("input") or {}
-        for field in ("structure", "coordinates", "topology"):
+        for field in INPUT_FILE_FIELDS:
             if field not in source_input:
                 continue
             if (
@@ -837,11 +875,21 @@ async def reorchestrate_failed_md_run(job_id: str, command: LifecycleCommand,
         raise HTTPException(status_code=409, detail={"code": "MD_REORCHESTRATE_FAILED", "message": "MD re-orchestration could not be completed."}) from exc
 
 
-@router.delete("/runs/{job_id}/failed-launch")
+@router.delete("/runs/{job_id}/failed-launch", dependencies=_MD_FEATURE_DEP)
 async def delete_failed_md_launch(job_id: str, command: FailedLaunchDeleteCommand,
                                   session: AsyncSession = Depends(get_session)) -> dict:
     job, run = await _pre_replica_terminal_parent(session, job_id)
     if run.state_version != command.expected_state_version:
+        raise HTTPException(status_code=409, detail={"code": "MD_STATE_VERSION_CONFLICT", "message": "MD state changed; refresh and retry."})
+    # Acquire an atomic CAS claim on MdRun before touching the filesystem so two
+    # concurrent delete/reorchestrate requests cannot race on the output directory.
+    cas_claim = await session.execute(
+        update(MdRun)
+        .where(MdRun.job_id == job_id, MdRun.state_version == command.expected_state_version)
+        .values(state_version=command.expected_state_version + 1)
+    )
+    if cas_claim.rowcount != 1:
+        await session.rollback()
         raise HTTPException(status_code=409, detail={"code": "MD_STATE_VERSION_CONFLICT", "message": "MD state changed; refresh and retry."})
     root = _canonical_failed_launch_root(job)
     quarantine: Path | None = None
@@ -850,8 +898,12 @@ async def delete_failed_md_launch(job_id: str, command: FailedLaunchDeleteComman
         os.replace(root, quarantine)
         if quarantine.is_symlink() or not quarantine.is_dir():
             os.replace(quarantine, root)
+            await session.rollback()
             raise HTTPException(status_code=409, detail={"code": "MD_OUTPUT_ROOT_CHANGED", "message": "The failed launch result root changed during deletion."})
     try:
+        from metric_models import delete_design_metrics_for_job_ids, delete_job_metrics_for_job_ids
+        await delete_design_metrics_for_job_ids(session, [job_id])
+        await delete_job_metrics_for_job_ids(session, [job_id])
         await session.delete(job)
         await session.commit()
     except Exception:
@@ -873,19 +925,3 @@ async def delete_failed_md_launch(job_id: str, command: FailedLaunchDeleteComman
         "deleted": True,
         "output_deleted": output_deleted,
     }
-
-
-@router.post("/runs/{job_id}/replica-attempts", status_code=201)
-async def register_md_replica_attempt(job_id: str, command: ReplicaAttemptCommand,
-                                      session: AsyncSession = Depends(get_session)) -> dict:
-    try:
-        replica, segment = await create_replica_attempt(
-            session, job_id=job_id, replica_index=command.replica_index, attempt=command.attempt,
-            engine=command.engine, execution_plan_sha256=command.execution_plan_sha256,
-            compatibility_key=command.compatibility_key,
-        )
-        await session.commit()
-    except MdStateError as exc:
-        await session.rollback(); _state_http_error(exc)
-    return {"schema": "bms.md.replica-attempt-receipt.v1", "replica_run_id": replica.id,
-            "segment_id": segment.id}

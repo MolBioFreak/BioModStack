@@ -25,7 +25,7 @@ def params():
         'protenix_use_msa': True, 'protenix_use_template': False,
         'msa_provider': 'colabfold_api', 'protenix_msa_backend': 'colabfold_api',
         'msa_cache_only': True,  # Explicit supplied-MSA, no provider submission.
-        'run_frustrampnn': False,
+        'run_frustratometer': False,
         'sequence': 'ACD:YAQGTFTSDYSILLDKKAQAAFIEYLLEGG',
         'sequence_name': 'chemistry-roundtrip',
         'complex_components': [

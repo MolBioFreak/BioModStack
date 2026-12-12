@@ -49,7 +49,7 @@ def liquid_field_matrix():
         **UNMAPPED_REASONS,
         'dispense_top_speed_ul_s': 'Native dispense speed belongs to each ordered segment; no single speed replaces segmented/multi speeds.',
         'dispense_speed_ul_s': 'Native dispense speed belongs to each ordered segment; no segment volume/order is inferred.',
-        'final_empty_tip': 'Boolean does not specify native final_empty_speed_ul_s or final_empty_before; author these explicitly.',
+        'final_empty_tip': 'Boolean does not specify native final_empty_speed_ul_s or final_empty_before; single-dispense air-gap transfers default final_empty_speed_ul_s to the final dispense segment speed unless explicitly set (or null/0 to disable).',
         'excess_destination': 'Native multi.excess requires explicit ordered positioning and segments; a destination label cannot supply these.',
         'separate_carry_dispense_speed_ul_s': 'Recipe has no separate carry-air dispense phase; explicit segments/motions stay native-owned.',
         'separate_blowout_dispense_speed_ul_s': 'Recipe has no separate blowout-air dispense phase; final empty requires its explicit native speed.',
@@ -306,7 +306,19 @@ def _plain(value):
     return text
 
 
-def conditioned_single(inputs):
+def _resolve_liquid_entry(selection, name, dependencies=None):
+    """Resolve an embedded liquid-class dict or a pinned string ID from dependencies."""
+    value = selection.get(name) if isinstance(selection, dict) else None
+    if isinstance(value, str):
+        entries = (dependencies or {}).get('liquid_classes', [])
+        matches = [x for x in entries if isinstance(x, dict) and x.get('id') == value]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def conditioned_single(inputs, dependencies=None):
     """A single transfer whose class (or request) carries a conditioning volume.
 
     Native Recipe holds conditioning only in its multi block, so such a transfer
@@ -317,7 +329,7 @@ def conditioned_single(inputs):
     if not isinstance(recipe, dict) or not isinstance(liquid, dict) or recipe.get('mode', 'single') != 'single':
         return False
     requested = liquid.get('requested') if isinstance(liquid.get('requested'), dict) else {}
-    cls = liquid.get('liquid_class') if isinstance(liquid.get('liquid_class'), dict) else {}
+    cls = _resolve_liquid_entry(liquid, 'liquid_class', dependencies) or {}
     explicit = 'conditioning_volume_ul' in requested
     amount = _dec(requested.get('conditioning_volume_ul', (cls.get('settings') or {}).get('conditioning_volume_ul')))
     if amount is None or amount < 0 or (amount == 0 and not explicit):
@@ -358,10 +370,13 @@ def apply_conditioning(recipe, volume):
 
 
 def scale_class_volume(recipe, volume, class_target):
-    """A class measured at a different volume: scale its corrected aspiration.
+    """A class measured at a different volume: scale its corrected aspiration and dispense segments.
 
     The class ratio (corrected / target) is kept, e.g. 1.175/1 for 0.5 uL gives
     0.5875 uL. Only class-supplied values are scaled; the record says so.
+    For 2-segment starters, the final fast tail segment is preserved whenever
+    scaled > last_vol (setting first_vol = scaled - last_vol), and collapsed to
+    a single segment at the final speed when scaled <= last_vol.
     """
     resolution = (recipe.get('liquid_settings') or {}).get('bms_resolution') or {}
     fields = resolution.get('fields') or {}
@@ -371,28 +386,142 @@ def scale_class_volume(recipe, volume, class_target):
     target = _dec(volume)
     measured = _dec(class_target)
     corrected = _dec(recipe.get('commanded_aspiration_ul'))
-    if None in (target, measured, corrected) or measured <= 0 or target == measured or not from_class('commanded_corrected_aspiration_ul'):
+    if (None in (target, measured, corrected) or target <= 0 or measured <= 0
+            or target == measured or not from_class('commanded_corrected_aspiration_ul')):
         return
     ratio = corrected / measured
     scaled = (target * ratio).quantize(Decimal('0.0001'))
+    if scaled <= 0:
+        return
     recipe['commanded_aspiration_ul'] = _plain(scaled)
     segments = recipe.get('dispense_segments') or []
-    if len(segments) == 1 and from_class('dispense_segments') and _dec(segments[0].get('volume_ul')) == corrected:
-        segments[0]['volume_ul'] = _plain(scaled)
+    if segments and from_class('dispense_segments'):
+        seg_vols = [_dec(seg.get('volume_ul')) for seg in segments if isinstance(seg, dict)]
+        if (len(seg_vols) == len(segments)
+                and all(v is not None and v > 0 for v in seg_vols)
+                and sum(seg_vols, Decimal(0)) == corrected):
+            if len(segments) == 1:
+                segments[0]['volume_ul'] = _plain(scaled)
+            elif len(segments) == 2:
+                last_vol = seg_vols[-1]
+                if scaled > last_vol:
+                    segments[0]['volume_ul'] = _plain(scaled - last_vol)
+                    segments[1]['volume_ul'] = _plain(last_vol)
+                else:
+                    recipe['dispense_segments'] = [
+                        {'volume_ul': _plain(scaled), 'speed_ul_s': deepcopy(segments[-1]['speed_ul_s'])}
+                    ]
+            else:
+                last_vol = seg_vols[-1]
+                if scaled <= last_vol:
+                    recipe['dispense_segments'] = [
+                        {'volume_ul': _plain(scaled), 'speed_ul_s': deepcopy(segments[-1]['speed_ul_s'])}
+                    ]
+                else:
+                    scaled_vols = [(v * scaled / corrected).quantize(Decimal('0.0001')) for v in seg_vols[:-1]]
+                    remainder = scaled - sum(scaled_vols, Decimal(0))
+                    if remainder > 0 and all(v > 0 for v in scaled_vols):
+                        for seg, vol in zip(segments[:-1], scaled_vols):
+                            seg['volume_ul'] = _plain(vol)
+                        segments[-1]['volume_ul'] = _plain(remainder)
+                    else:
+                        recipe['dispense_segments'] = [
+                            {'volume_ul': _plain(scaled), 'speed_ul_s': deepcopy(segments[-1]['speed_ul_s'])}
+                        ]
     recipe.setdefault('liquid_settings', {})['volume_scaling'] = {
         'class_target_ul': _plain(measured), 'step_volume_ul': _plain(target), 'ratio': _plain(ratio.quantize(Decimal('0.0001'))),
         'commanded_aspiration_ul': _plain(scaled), 'basis': 'class corrected/target ratio applied to the step volume; editable'}
 
 
+def default_single_blowout(recipe, *, explicit, conditioned=False):
+    """Default Tecan 399156 single-dispense blowout (final_empty_speed_ul_s) when air gaps exist.
+
+    Explicitly authored final_empty_speed_ul_s (including null or 0 to disable)
+    is always respected. When omitted on a single-dispense (or conditioned single)
+    transfer that aspirates leading/trailing air gaps, default to the final
+    dispense segment speed so carry + sample + blowout empty cleanly to plunger 0.
+    """
+    if explicit:
+        raw = recipe.get('final_empty_speed_ul_s')
+        if raw is not None and not isinstance(raw, bool) and _dec(raw) == Decimal(0):
+            recipe['final_empty_speed_ul_s'] = None
+        return
+    is_single = recipe.get('mode', 'single') == 'single' or conditioned
+    if not is_single:
+        recipe.setdefault('final_empty_speed_ul_s', None)
+        return
+    has_air = any(
+        isinstance(recipe.get(phase), dict) and (_dec(recipe[phase].get('volume_ul')) or Decimal(0)) > 0
+        for phase in ('leading_air', 'trailing_air')
+    )
+    if not has_air:
+        recipe.setdefault('final_empty_speed_ul_s', None)
+        return
+    if conditioned:
+        aliquots = (recipe.get('multi') or {}).get('aliquots') or []
+        segments = (aliquots[-1].get('segments') or []) if aliquots and isinstance(aliquots[-1], dict) else []
+    else:
+        segments = recipe.get('dispense_segments') or []
+    if not segments or not isinstance(segments[-1], dict):
+        recipe.setdefault('final_empty_speed_ul_s', None)
+        return
+    speed = segments[-1].get('speed_ul_s')
+    speed_dec = _dec(speed)
+    if speed_dec is None or speed_dec <= 0:
+        recipe.setdefault('final_empty_speed_ul_s', None)
+        return
+    recipe['final_empty_speed_ul_s'] = deepcopy(speed)
+    recipe.setdefault('liquid_settings', {})['final_empty_default'] = {
+        'speed_ul_s': deepcopy(speed),
+        'basis': 'default: Tecan 399156 single-dispense blowout at final dispense segment speed to empty leading/trailing air gaps; set final_empty_speed_ul_s to null or 0 to disable',
+    }
+
+
+def validate_single_recipe_volume_conservation(recipe):
+    """Reject single-dispense recipes whose dispense segments exceed total aspirated stroke volume."""
+    if not isinstance(recipe, dict) or recipe.get('mode') != 'single':
+        return
+    if recipe.get('commanded_aspiration_ul') is None:
+        return  # selected_correction is evaluated once by the native runtime
+    aspirated = _dec(recipe.get('commanded_aspiration_ul'))
+    if aspirated is None:
+        return
+    leading_air = recipe.get('leading_air')
+    trailing_air = recipe.get('trailing_air')
+    leading = _dec(leading_air.get('volume_ul')) if isinstance(leading_air, dict) else Decimal(0)
+    trailing = _dec(trailing_air.get('volume_ul')) if isinstance(trailing_air, dict) else Decimal(0)
+    if leading is None or trailing is None:
+        return
+    segments = recipe.get('dispense_segments') or []
+    if not isinstance(segments, list) or not segments:
+        return
+    seg_vols = [_dec(seg.get('volume_ul')) for seg in segments if isinstance(seg, dict)]
+    if len(seg_vols) != len(segments) or any(v is None for v in seg_vols):
+        return
+    dispensed = sum(seg_vols, Decimal(0))
+    total_aspirated = aspirated + leading + trailing
+    if dispensed > total_aspirated:
+        air_total = leading + trailing
+        raise ValueError(
+            f'Single-dispense segments total {_plain(dispensed)} uL, exceeding total aspirated stroke '
+            f'{_plain(total_aspirated)} uL ({_plain(aspirated)} uL commanded aspiration + '
+            f'{_plain(air_total)} uL leading/trailing air); plunger would bottom out before completing dispense'
+        )
+
+
 def default_transfer_timeout(recipe):
     """Unset command timeout: twice the expected plunger time plus 1 s, at least 2 s.
 
-    Expected time sums each stroke's volume over its speed plus the aspiration
-    delay. Stays unset when any needed speed is unknown; an authored value wins.
+    Expected time sums each stroke's volume over its speed (including multi
+    aliquots, conditioning returns, excess, and reaspiration) plus aspiration,
+    dispense, and dispense-to-reaspiration delays. Stays unset when any needed
+    speed is unknown; an authored value wins.
     """
     if 'timeout_ms' in recipe:
         return
     def number(value):
+        if isinstance(value, bool):
+            return None
         try:
             result = Decimal(str(value))
             return result if result.is_finite() and result > 0 else None
@@ -401,13 +530,61 @@ def default_transfer_timeout(recipe):
     strokes = [(recipe.get('commanded_aspiration_ul') or recipe.get('target_liquid_ul'), recipe.get('aspiration_speed_ul_s'))]
     strokes += [(phase.get('volume_ul'), phase.get('speed_ul_s')) for phase in (recipe.get('leading_air'), recipe.get('trailing_air')) if isinstance(phase, dict)]
     strokes += [(seg.get('volume_ul'), seg.get('speed_ul_s')) for seg in recipe.get('dispense_segments') or [] if isinstance(seg, dict)]
+    multi = recipe.get('multi')
+    extra_empty_volume = Decimal(0)
+    dispense_delay_count = 1
+    reasp_delay_ms = Decimal(0)
+    if isinstance(multi, dict):
+        cond_vol = number(multi.get('conditioning_volume_ul'))
+        raw_cond_count = multi.get('conditioning_back_to_source_count', 1)
+        cond_count = raw_cond_count if isinstance(raw_cond_count, int) and not isinstance(raw_cond_count, bool) and raw_cond_count > 0 else 0
+        if cond_vol is not None and cond_count > 0:
+            strokes.append((cond_vol * Decimal(cond_count), multi.get('conditioning_speed_ul_s')))
+        aliquots = [a for a in (multi.get('aliquots') or []) if isinstance(a, dict)]
+        for aliquot in aliquots:
+            strokes += [(seg.get('volume_ul'), seg.get('speed_ul_s')) for seg in aliquot.get('segments') or [] if isinstance(seg, dict)]
+        excess = multi.get('excess')
+        if isinstance(excess, dict):
+            if 'segments' in excess:
+                strokes += [(seg.get('volume_ul'), seg.get('speed_ul_s')) for seg in excess.get('segments') or [] if isinstance(seg, dict)]
+            elif 'volume_ul' in excess:
+                strokes.append((excess.get('volume_ul'), excess.get('speed_ul_s')))
+        else:
+            retained_excess = number(multi.get('excess_volume_ul'))
+            if retained_excess is not None:
+                extra_empty_volume += retained_excess
+        raw_sample_count = multi.get('sample_count')
+        sample_count = raw_sample_count if isinstance(raw_sample_count, int) and not isinstance(raw_sample_count, bool) and raw_sample_count > 0 else 0
+        aliquot_count = len(aliquots) or sample_count
+        reasp = multi.get('reaspiration')
+        if isinstance(reasp, dict):
+            reasp_vol = number(reasp.get('volume_ul'))
+            if reasp_vol is not None:
+                reasp_total = reasp_vol * Decimal(max(1, aliquot_count))
+                strokes.append((reasp_total, reasp.get('speed_ul_s')))
+                extra_empty_volume += reasp_total
+        reasp_delay = number(multi.get('dispense_to_reaspiration_delay_ms'))
+        if reasp_delay is not None:
+            reasp_delay_ms = reasp_delay * Decimal(max(1, aliquot_count))
+        dispense_delay_count = max(1, aliquot_count + (1 if isinstance(excess, dict) else 0))
+    final_empty_speed = number(recipe.get('final_empty_speed_ul_s'))
+    if final_empty_speed is not None:
+        air_total = sum((number(phase.get('volume_ul')) or Decimal(0) for phase in (recipe.get('leading_air'), recipe.get('trailing_air')) if isinstance(phase, dict)), Decimal(0))
+        empty_total = air_total + extra_empty_volume
+        if empty_total > 0:
+            strokes.append((empty_total, final_empty_speed))
     seconds = Decimal(0)
     for volume, speed in strokes:
         volume, speed = number(volume), number(speed)
         if volume is None or speed is None:
             return
         seconds += volume / speed
-    expected_ms = seconds * 1000 + (number(recipe.get('aspiration_delay_ms')) or 0) + (number(recipe.get('dispense_delay_ms')) or 0)
+    expected_ms = (
+        seconds * 1000
+        + (number(recipe.get('aspiration_delay_ms')) or 0)
+        + (number(recipe.get('dispense_delay_ms')) or 0) * Decimal(dispense_delay_count)
+        + reasp_delay_ms
+    )
     timeout = max(2000, int((expected_ms * 2 + 1000).to_integral_value(rounding='ROUND_CEILING')))
     recipe['timeout_ms'] = timeout
     recipe.setdefault('liquid_settings', {})['timeout_default'] = {
@@ -426,11 +603,11 @@ def prepare_class_transfer(inputs):
     if 'channels' not in inputs:
         raise ValueError('Transfer has no plunger channels yet; choose them under Plunger channels in the step editor')
     bindings = {'mode': mode, 'channels': inputs['channels']}
-    # Structural parts only: no extra positioning hooks, no final empty, no multi block.
-    # Scientific values (speeds, segments, timeout) still come from the class or the author.
+    # Structural parts only: no extra positioning hooks, no multi block.
+    # Scientific values (speeds, segments, timeout) still come from the class or the author;
+    # omitted final_empty_speed_ul_s is resolved after liquid_resolution by default_single_blowout.
     for key in ('before_leading_air', 'before_liquid', 'after_liquid', 'before_dispense', 'after_dispense', 'final_empty_before'):
         recipe.setdefault(key, [])
-    recipe.setdefault('final_empty_speed_ul_s', None)
     if mode != 'multi':
         recipe.setdefault('multi', None)
     if mode == 'multi':
@@ -489,7 +666,7 @@ def positioned_transfer_recipes(inputs, detected_wells=None):
     (holder, target, channel) identities already searched across this method.
     """
     from bioxp_workflow_authoring import native_intent, TransferEndpoint
-    from bioxp_holder_endpoints import holder_row
+    from bioxp_holder_endpoints import holder_row, validate_holder_channels
     allowed = {'source', 'destination', 'channels', 'volume_ul', 'aspirate_speed', 'recipe',
                'source_position_flag', 'destination_position_flag',
                'source_lift_height_steps', 'destination_lift_height_steps', 'liquid_detection',
@@ -499,6 +676,8 @@ def positioned_transfer_recipes(inputs, detected_wells=None):
     source, destination = inputs['source'], inputs['destination']
     for endpoint in (source, destination):
         TransferEndpoint.model_validate(endpoint)
+        validate_holder_channels(endpoint.get('target'), inputs['channels'])
+        validate_holder_channels(endpoint.get('target'), inputs['recipe'].get('channels'))
     names = {'source_position_flag': 'source move height', 'destination_position_flag': 'destination move height',
              'source_lift_height_steps': 'source lift height', 'destination_lift_height_steps': 'destination lift height'}
     missing = [label for key, label in names.items() if key not in inputs]
@@ -654,17 +833,41 @@ def prepare_occurrences(occurrences, method, dependencies):
             materials = resolve_occurrence_materials(row, method, dependencies)
             if materials:
                 row['material_endpoints'] = materials
+            explicit_final_empty = (
+                row['action'] == 'transfer'
+                and isinstance(inputs.get('recipe'), dict)
+                and 'final_empty_speed_ul_s' in inputs['recipe']
+            )
             if row['action'] == 'transfer' and 'liquid' in inputs:
                 prepare_class_transfer(inputs)
-            conditioned = row['action'] == 'transfer' and 'liquid' in inputs and conditioned_single(inputs)
-            class_entry = (inputs.get('liquid') or {}).get('liquid_class') if isinstance(inputs.get('liquid'), dict) else None
-            measured = ((class_entry or {}).get('context') or {}).get('target_volume_ul') if isinstance(class_entry, dict) else None
+            conditioned = row['action'] == 'transfer' and 'liquid' in inputs and conditioned_single(inputs, dependencies)
+            class_entry = _resolve_liquid_entry(inputs.get('liquid'), 'liquid_class', dependencies)
+            water_entry = _resolve_liquid_entry(inputs.get('liquid'), 'water', dependencies)
+            measured = ((class_entry or {}).get('context') or {}).get('target_volume_ul')
+            if measured is None:
+                measured = ((water_entry or {}).get('context') or {}).get('target_volume_ul')
             resolution = liquid_resolution(inputs, dependencies)
+            if resolution:
+                mismatches = [i for i in resolution['issues'] if i.get('code') == 'liquid_context_mismatch']
+                if mismatches and isinstance(inputs.get('recipe'), dict):
+                    rec = inputs['recipe']
+                    missing_core = (
+                        rec.get('aspiration_speed_ul_s') is None
+                        or (rec.get('commanded_aspiration_ul') is None and rec.get('selected_correction') is None)
+                        or (rec.get('mode', 'single') == 'single' and not rec.get('dispense_segments'))
+                    )
+                    if missing_core:
+                        raise ValueError(' '.join(i['message'] for i in mismatches))
             if row['action'] == 'transfer' and resolution:
                 scale_class_volume(inputs['recipe'], inputs.get('volume_ul'), measured)
                 if conditioned:
                     apply_conditioning(inputs['recipe'], inputs.get('volume_ul'))
+                default_single_blowout(inputs['recipe'], explicit=explicit_final_empty, conditioned=conditioned)
                 default_transfer_timeout(inputs['recipe'])
+            elif row['action'] == 'transfer' and isinstance(inputs.get('recipe'), dict):
+                inputs['recipe'].setdefault('final_empty_speed_ul_s', None)
+            if row['action'] in ('transfer', 'liquid_recipe') and isinstance(inputs.get('recipe'), dict):
+                validate_single_recipe_volume_conservation(inputs['recipe'])
         except ValueError as exc:
             failures.append({'code': 'representation_error', 'category': 'representation', 'message': str(exc),
                 'path': row.get('path', ''), 'step_id': row.get('step_id'), 'occurrence_id': row['occurrence_id']})

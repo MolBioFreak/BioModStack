@@ -7,12 +7,12 @@ params.md_retry_spawn_receipt = null
 params.md_analysis_retry_spawn_receipt = null
 params.md_input_root = null
 params.md_source_provenance = null
-params.api_url = System.getenv('API_BASE_URL') ?: 'http://127.0.0.1:8000'
+params.api_url = System.getenv('API_BASE_URL') ?: 'http://127.0.0.1:18002'
 params.job_id = null
 params.job_name = 'Molecular Dynamics'
 params.md_child_poll_seconds = 5
-params.md_analysis_enabled = (System.getenv('BMS_MD_ANALYSIS_ENABLED') ?: '0') == '1'
-params.md_analysis_sif_sha256 = System.getenv('BMS_MD_ANALYSIS_SIF_SHA256') ?: '3a74031e20dbd5012b7e532134f81816d596521dde47c4439fd1d6ae54fa5c68'
+params.md_analysis_enabled = (System.getenv('BMS_MD_ANALYSIS_ENABLED') ?: '1') == '1'
+params.md_analysis_sif_sha256 = System.getenv('BMS_MD_ANALYSIS_SIF_SHA256') ?: 'f9ecfc7067744c2e11ab3d4546377bb62a3fcf6b76c8083bb2a550352d49e3b5'
 params.md_analysis_implementation_sha256 = System.getenv('BMS_MD_ANALYSIS_IMPLEMENTATION_SHA256')
 
 process MD_SPAWN_REPLICAS {

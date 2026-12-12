@@ -57,12 +57,36 @@ def get_data_root() -> Path:
 
 
 def get_md_preparation_runtime_lock() -> Path:
-    """Installation-owned preparation identity; never a scientific setting."""
-    return get_data_root() / "md-preparation/env-v1-explicit.txt"
+    """Checked-in preparation lockfile; never a scientific setting."""
+    override = str(os.getenv("BMS_MD_PREPARATION_RUNTIME_LOCK") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    repo_lock = Path(__file__).resolve().parents[2] / "containers" / "md-preparation" / "env-v2-explicit.txt"
+    if repo_lock.is_file():
+        return repo_lock
+    return get_data_root() / "md-preparation/env-v2-explicit.txt"
 
 
 def resolve_runtime_data_path(path: str | Path) -> Path:
-    candidate = Path(path).expanduser().resolve()
+    raw = Path(path).expanduser()
+    if not raw.is_absolute():
+        resolved_rel: Path | None = None
+        try:
+            from services.storage_paths import resolve_storage_path
+            resolved_rel = resolve_storage_path(str(path), data_dir=get_data_root())
+            if resolved_rel is not None and resolved_rel.exists():
+                return resolved_rel
+        except Exception:
+            pass
+        rel_under_root = (get_data_root().resolve() / raw).resolve()
+        if rel_under_root.exists():
+            return rel_under_root
+        cwd_candidate = raw.resolve()
+        if cwd_candidate.exists():
+            return cwd_candidate
+        candidate = resolved_rel if resolved_rel is not None else rel_under_root
+    else:
+        candidate = raw.resolve()
     if candidate.exists():
         return candidate
 
@@ -107,6 +131,14 @@ def resolve_runtime_data_path(path: str | Path) -> Path:
         remapped = (current_data_root / relative_path).resolve()
         if remapped.exists():
             return remapped
+
+    try:
+        from services.storage_paths import rebase_legacy_path
+        rebased = rebase_legacy_path(str(candidate), data_dir=current_data_root)
+        if rebased is not None and rebased.exists():
+            return rebased
+    except Exception:
+        pass
 
     return candidate
 
@@ -264,7 +296,11 @@ def get_db_path() -> Path:
 
 
 def get_db_url() -> str:
-    return os.getenv("DATABASE_URL") or f"sqlite+aiosqlite:///{get_db_path()}"
+    return (
+        os.getenv("BMS_DATABASE_URL")
+        or os.getenv("DATABASE_URL")
+        or f"sqlite+aiosqlite:///{get_db_path()}"
+    )
 
 
 def get_experiment_db_path() -> Path:

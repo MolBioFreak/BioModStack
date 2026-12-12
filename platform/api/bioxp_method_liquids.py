@@ -164,13 +164,17 @@ def starter_entries() -> list[dict]:
     return entries
 
 
-def _matches(entry: dict | None, context: dict) -> bool:
+def _context_mismatches(entry: dict | None, context: dict) -> dict[str, dict]:
     if not entry or not isinstance(entry.get("context"), dict):
-        return False
+        return {"context": {"declared": None, "requested": deepcopy(context)}}
     required = {"generation", "tip_profile_id", "filter_type", "mode", "recipe_context"}
     required |= ({"aliquot_volume_ul", "sample_count"} if context.get("mode") == "multi-dispense"
                  else {"target_volume_ul"})
     declared = entry["context"]
+    mismatches: dict[str, dict] = {}
+    for key in sorted(required - declared.keys()):
+        mismatches[key] = {"declared": None, "requested": deepcopy(context.get(key))}
+
     def same(key, value):
         if key not in context:
             return False
@@ -183,7 +187,77 @@ def _matches(entry: dict | None, context: dict) -> bool:
             except (InvalidOperation, ValueError):
                 return False
         return context[key] == value
-    return required <= declared.keys() and all(same(k, v) for k, v in declared.items() if k != "composition")
+
+    for key, value in declared.items():
+        if key == "composition":
+            continue
+        if not same(key, value):
+            mismatches[key] = {"declared": deepcopy(value), "requested": deepcopy(context.get(key))}
+    return mismatches
+
+
+def _matches(entry: dict | None, context: dict) -> bool:
+    return not _context_mismatches(entry, context)
+
+
+def _available_measured_points_ul(entry: dict) -> list[int | float]:
+    declared = entry.get("context") if isinstance(entry.get("context"), dict) else {}
+    tip_profile = declared.get("tip_profile_id")
+    mode = declared.get("mode")
+    if mode != "single-dispense" or not tip_profile:
+        return []
+    entries = starter_entries()
+    family_id = entry.get("family_id")
+    if not family_id and entry.get("id"):
+        matched = next((e for e in entries if e.get("id") == entry["id"]), None)
+        if matched:
+            family_id = matched.get("family_id")
+    candidates = [
+        e for e in entries
+        if e["context"].get("mode") == mode
+        and e["context"].get("tip_profile_id") == tip_profile
+        and (family_id is None or e.get("family_id") == family_id)
+        and e["context"].get("target_volume_ul") is not None
+    ]
+    points = sorted({e["context"]["target_volume_ul"] for e in candidates}, key=lambda v: Decimal(str(v)))
+    return points
+
+
+def _context_mismatch_issue(kind: str, entry: dict, context: dict) -> dict:
+    mismatches = _context_mismatches(entry, context)
+    entry_id = entry.get("id") or kind
+    label = "Liquid class" if kind == "class" else "Water fallback"
+    detail_parts = [
+        f"{field} (class has {vals['declared']!r}, liquid.context has {vals['requested']!r})"
+        for field, vals in mismatches.items()
+    ]
+    message = (
+        f"{label} {entry_id!r} context mismatch on {', '.join(detail_parts)}; "
+        "no interpolation performed."
+    )
+    issue: dict = {
+        "code": "liquid_context_mismatch",
+        "category": "advisory",
+        "path": f"/{kind}",
+        "entry_id": entry_id,
+        "mismatches": mismatches,
+        "message": message,
+    }
+    if "target_volume_ul" in mismatches:
+        points = _available_measured_points_ul(entry)
+        declared_vol = mismatches["target_volume_ul"]["declared"]
+        requested_vol = mismatches["target_volume_ul"]["requested"]
+        if points:
+            issue["available_measured_points_ul"] = points
+            message += f" Available measured points for this class/tip: {points} uL."
+        if declared_vol is not None:
+            message += (
+                f" To apply proportional volume scaling, keep liquid.context.target_volume_ul at the class's "
+                f"measured volume ({declared_vol} uL) and set the transfer step's volume_ul to "
+                f"{requested_vol if requested_vol is not None else 'your target volume'}."
+            )
+        issue["message"] = message
+    return issue
 
 
 def resolve_liquid_settings(requested: dict, *, liquid_class: dict | None = None,
@@ -199,8 +273,7 @@ def resolve_liquid_settings(requested: dict, *, liquid_class: dict | None = None
     class_ok, water_ok = _matches(liquid_class, context), _matches(water, context)
     for kind, entry, matches in (("class", liquid_class, class_ok), ("water", water, water_ok)):
         if entry and not matches:
-            issues.append({"code": "liquid_context_mismatch", "category": "advisory",
-                           "path": f"/{kind}", "message": "Exact recipe context does not match; no interpolation performed."})
+            issues.append(_context_mismatch_issue(kind, entry, context))
     cls = liquid_class.get("settings", {}) if class_ok and liquid_class else {}
     wat = water.get("settings", {}) if water_ok and water else {}
     authored = (liquid_class or {}).get("authored_settings", {}) if class_ok else {}

@@ -9,6 +9,7 @@ from services.result_contracts import (
     _parse_job_params,
 )
 
+import asyncio
 import csv
 import copy
 import hashlib
@@ -37,7 +38,6 @@ from antibody_pipeline_contract import (
 )
 from database import (
     Design,
-    FrustraMPNNResult,
     ConformationalMappingRequest,
     Job,
 )
@@ -52,26 +52,13 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-from .conformational_mapping.persistence import (
-    ConformationalPersistenceError,
-    ingest_result_bundle as ingest_cm_result_bundle,
-)
-from .frustrampnn.contracts import canonical_json_bytes, canonical_json_loads, validate_schema
-from .frustrampnn.identity import deterministic_candidate_id
-from .frustrampnn.manifests import (
-    MANIFEST_PATH,
-    V2_MANIFEST_PATH,
-    V3_MANIFEST_PATH,
-    _read_regular as read_frustrampnn_regular,
-    result_manifest_path,
-)
-from .frustrampnn.structure import StructureNormalizationError, read_structure_bytes
-from .frustrampnn.persistence import (
-    FrustraMPNNPersistenceError,
-    _exact_design_link,
-    ingest_result_bundle as ingest_frustrampnn_result_bundle,
-    load_and_validate_result_bundle as validate_frustrampnn_result_bundle,
-)
+from .canonical_json import canonical_json_bytes, canonical_json_loads, deterministic_candidate_id
+
+
+class CanonicalPublicationError(ValueError):
+    """Raised when canonical workflow publication metadata or artifacts fail validation."""
+
+
 from .structure_utils import calculate_epitope_contacts, compute_contact_geometry_metrics, compute_gyration_radius
 
 
@@ -421,7 +408,7 @@ def _strict_aligned_error_fields(
 
     artifact_path, artifact_format, artifact_key = detected
     fields: Dict[str, Any] = {
-        "aligned_error_path": str(artifact_path),
+        "aligned_error_path": _portable_design_path(artifact_path),
         "aligned_error_format": artifact_format,
         "aligned_error_key": artifact_key,
     }
@@ -573,6 +560,34 @@ def _trusted_producer_review_fields(job: Optional[Job], payload: Any) -> Dict[st
             }
         )
     return fields
+
+
+def _resolve_protenix_dialect_producer_model_id(
+    job: Optional[Job],
+    job_params: Dict[str, Any],
+    metrics: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Distinguish OpenDDE v2 from Protenix when sharing the Protenix-dialect ingester."""
+    opendde_tokens = {"opendde", "opendde_v2", "opendde_v2_co"}
+    if isinstance(metrics, dict):
+        validator = str(metrics.get("validator") or "").strip().lower()
+        if validator in opendde_tokens:
+            return "opendde"
+        if validator in {"protenix", "protenix_v2"}:
+            return "protenix"
+        if str(metrics.get("model_version") or "").strip().lower() == "opendde_v2":
+            return "opendde"
+        if str(metrics.get("aligned_error_format") or "").strip().lower() == "opendde_full_json":
+            return "opendde"
+    if (
+        str(getattr(job, "model_id", "") or "").strip().lower() == "opendde"
+        or str(job_params.get("pred_method", "") or "").strip().lower() in opendde_tokens
+        or str(job_params.get("structure_validator", "") or "").strip().lower() in opendde_tokens
+        or str(job_params.get("generator", "") or "").strip().lower() == "opendde_co"
+        or str(job_params.get("pcad_backend", "") or "").strip().lower() == "opendde_co"
+    ):
+        return "opendde"
+    return "protenix"
 
 
 def _fampnn_producer_identity(payload: Any, structure_path: Optional[Path]) -> Optional[str]:
@@ -1180,14 +1195,15 @@ def _job_stage_context(job: Optional[Job]) -> Dict[str, Any]:
     selection_manifest_path = None
     selection_dir = params.get("selected_input_dir") or params.get("iteration_selection_dir")
     manifest_candidate = params.get("selected_input_manifest") or params.get("source_selection_manifest_path")
+    from services.storage_paths import resolve_storage_path, to_relative_storage_path
     if manifest_candidate:
         try:
-            selection_manifest_path = Path(str(manifest_candidate)).expanduser()
+            selection_manifest_path = resolve_storage_path(str(manifest_candidate))
         except Exception:
             selection_manifest_path = None
     elif selection_dir:
         try:
-            selection_manifest_path = Path(str(selection_dir)).expanduser() / "selection_manifest.json"
+            selection_manifest_path = resolve_storage_path(str(selection_dir)) / "selection_manifest.json"
         except Exception:
             selection_manifest_path = None
     if selection_manifest_path:
@@ -1288,6 +1304,22 @@ def _job_stage_context(job: Optional[Job]) -> Dict[str, Any]:
         }
     review_contract_source = "job_identity" if review_profile_id else None
 
+    portable_manifest_path = (
+        to_relative_storage_path(selection_manifest_path) if selection_manifest_path else None
+    )
+    portable_selection_dir = (
+        to_relative_storage_path(selection_dir) if selection_dir else None
+    )
+    compact_selection_manifest = None
+    if isinstance(selection_manifest, dict):
+        compact_selection_manifest = {
+            k: v for k, v in selection_manifest.items() if k != "designs"
+        }
+        if isinstance(selection_manifest.get("designs"), list):
+            compact_selection_manifest["design_count"] = len(selection_manifest["designs"])
+        if portable_manifest_path:
+            compact_selection_manifest["manifest_path"] = portable_manifest_path
+
     provenance = {
         "job_id": getattr(job, "id", None),
         "job_name": getattr(job, "name", None),
@@ -1304,10 +1336,10 @@ def _job_stage_context(job: Optional[Job]) -> Dict[str, Any]:
         "source_stage_job_id": source_stage_job_id,
         "source_stage_family": source_stage_family,
         "source_stage_mode": source_stage_mode,
-        "source_selection_manifest_path": str(selection_manifest_path) if selection_manifest_path else None,
+        "source_selection_manifest_path": portable_manifest_path,
         "source_selection_count": source_selection_count,
-        "selected_input_dir": str(selection_dir) if selection_dir else None,
-        "selected_input_manifest": str(selection_manifest_path) if selection_manifest_path else None,
+        "selected_input_dir": portable_selection_dir,
+        "selected_input_manifest": portable_manifest_path,
         "selected_input_artifact_class": selected_input_artifact_class,
         "selected_input_schema_version": selected_input_schema_version,
         "artifact_class": artifact_class,
@@ -1320,7 +1352,7 @@ def _job_stage_context(job: Optional[Job]) -> Dict[str, Any]:
         "ppiflow_stage_target": params.get("ppiflow_stage_target"),
         "ppiflow_stage_mode": params.get("ppiflow_stage_mode"),
         "stage_settings": stage_settings,
-        "selection_manifest": selection_manifest,
+        "selection_manifest": compact_selection_manifest,
     }
     if round_step is not None:
         # The server-owned handoff is an identity link, not inherited numerical
@@ -1514,7 +1546,7 @@ async def _resolve_parent_design_lineage(
             result = await session.execute(
                 select(Design).options(
                     load_only(*_SOURCE_LINEAGE_LOAD_ONLY_COLUMNS)
-                ).where(Design.pdb_path == source_pdb_path,
+                ).where(Design.pdb_path.in_(list({source_pdb_path, _portable_design_path(source_pdb_path) or source_pdb_path})),
                         Design.job_id == source_stage_job_id)
             )
             matches = result.scalars().all()
@@ -1843,6 +1875,14 @@ async def ingest_esmfold2_results(
     # The dispatcher delegates review cleanup here so every strict candidate is
     # validated once, before any DELETE, autoflush, or publication mutation.
     if remove_stage_reviews:
+        from metric_models import delete_design_metrics_for_design_ids
+        _review_ids = [
+            str(r) for r in (await session.execute(
+                select(Design.id).where(Design.job_id == job_id, Design.source_stage.is_not(None))
+            )).scalars().all() if r
+        ]
+        if _review_ids:
+            await delete_design_metrics_for_design_ids(session, _review_ids)
         await session.execute(delete(Design).where(Design.job_id == job_id, Design.source_stage.is_not(None)))
 
     job_context = _job_stage_context(current_job)
@@ -1868,6 +1908,7 @@ async def ingest_esmfold2_results(
                 sample_id = str(combined_payload.get("sample_id") or "").strip()
             structure_path = (
                 _resolve_existing_child_path(final_root, combined_payload.get("cif"))
+                or _resolve_existing_child_path(final_root, combined_payload.get("pdb"))
                 or _resolve_existing_child_path(final_root, combined_payload.get("structure_path"))
                 or (final_root / f"{sample_id}.cif" if sample_id and (final_root / f"{sample_id}.cif").exists() else None)
                 or (final_root / f"{sample_id}.mmcif" if sample_id and (final_root / f"{sample_id}.mmcif").exists() else None)
@@ -1883,7 +1924,7 @@ async def ingest_esmfold2_results(
         seen_names.add(design_name)
 
         structure_plddt, residue_plddt = (prepared[sample_id]["structure_confidence"] if strict
-                                          else extract_plddt_from_pdb(structure_path))
+                                          else await asyncio.to_thread(extract_plddt_from_pdb, structure_path))
         native_scalars = {}
         if strict:
             native_scalars = {m['metric_key']: m['value'] for m in prepared[sample_id]['block']['metrics']}
@@ -1935,8 +1976,12 @@ async def ingest_esmfold2_results(
 
         design_fields = {
             "producer_model_id": "esmfold2",
-            "pdb_path": str(structure_path),
-            "json_path": str(metrics_path) if metrics_path else (str(manifest_path) if manifest_path.exists() else None),
+            "pdb_path": str(structure_path) if strict else _portable_design_path(structure_path),
+            "json_path": (
+                (str(metrics_path) if metrics_path else (str(manifest_path) if manifest_path.exists() else None))
+                if strict
+                else (_portable_design_path(metrics_path) if metrics_path else (_portable_design_path(manifest_path) if manifest_path.exists() else None))
+            ),
             "stage_family": "esmfold2",
             "stage_mode": job_context.get("stage_mode") or "predict",
             "artifact_group": "esmfold2",
@@ -1978,46 +2023,10 @@ async def ingest_esmfold2_results(
             persisted_job.provenance = {**persisted_job.provenance,
                 "core_protein_execution_settings": receipt["execution_settings"]}
     if created > 0 and commit:
+        await _finalize_ingested_designs(session, job_id, job=persisted_job, output_path=output_path)
         await session.commit()
         print(f"[Ingester] Ingested {created} ESMFold2 designs for job {job_id}")
     return created
-
-
-_FRUSTRAMPNN_TERMINAL_STAGES = frozenset({"frustrampnn", "canonical_frustrampnn"})
-_FRUSTRAMPNN_TERMINAL_RESULT = "workflow_component_result_v1.json"
-_FRUSTRAMPNN_TERMINAL_RESULTS = frozenset(
-    {
-        _FRUSTRAMPNN_TERMINAL_RESULT,
-        "workflow_component_result_v2.json",
-        "workflow_component_result_v3.json",
-    }
-)
-_FRUSTRAMPNN_RESULT_MANIFESTS = frozenset(
-    {MANIFEST_PATH, V2_MANIFEST_PATH, V3_MANIFEST_PATH}
-)
-_FRUSTRAMPNN_RESULT_PAIRS = {
-    MANIFEST_PATH: _FRUSTRAMPNN_TERMINAL_RESULT,
-    V2_MANIFEST_PATH: "workflow_component_result_v2.json",
-    V3_MANIFEST_PATH: "workflow_component_result_v3.json",
-}
-
-
-def _explicit_stage_paths(value: Any) -> list[str]:
-    """Flatten only values persisted under an explicit FrustraMPNN stage key."""
-
-    if isinstance(value, (str, Path)):
-        return [str(value)]
-    if isinstance(value, (list, tuple)):
-        paths: list[str] = []
-        for item in value:
-            paths.extend(_explicit_stage_paths(item))
-        return paths
-    if isinstance(value, dict):
-        paths = []
-        for item in value.values():
-            paths.extend(_explicit_stage_paths(item))
-        return paths
-    return []
 
 
 def _open_absolute_no_symlinks(path: Path, *, directory: bool | None) -> int:
@@ -2058,66 +2067,20 @@ def _stage_path(path: str, output_path: Path) -> Path:
     try:
         candidate.relative_to(job_root)
     except ValueError as exc:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN terminal stage output escapes the exact job root"
+        raise CanonicalPublicationError(
+            "canonical terminal stage output escapes the exact job root"
         ) from exc
     descriptor = -1
     try:
         descriptor = _open_absolute_no_symlinks(candidate, directory=None)
     except OSError as exc:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN terminal stage output is missing, unsafe, or traverses a symlink"
+        raise CanonicalPublicationError(
+            "canonical terminal stage output is missing, unsafe, or traverses a symlink"
         ) from exc
     finally:
         if descriptor >= 0:
             os.close(descriptor)
     return candidate
-
-
-def _read_explicit_terminal_envelope(
-    bundle_root: Path, terminal_result_name: str = _FRUSTRAMPNN_TERMINAL_RESULT
-) -> dict[str, Any]:
-    """Read the exact terminal child without following root or leaf symlinks."""
-
-    if terminal_result_name not in _FRUSTRAMPNN_TERMINAL_RESULTS:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN explicit terminal result generation is unsupported"
-        )
-
-    leaf_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    root_fd = -1
-    terminal_fd = -1
-    try:
-        root_fd = _open_absolute_no_symlinks(bundle_root, directory=True)
-        terminal_fd = os.open(terminal_result_name, leaf_flags, dir_fd=root_fd)
-        metadata = os.fstat(terminal_fd)
-        if not stat.S_ISREG(metadata.st_mode):
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN explicit terminal result is not a regular file"
-            )
-        with os.fdopen(terminal_fd, "rb", closefd=True) as handle:
-            terminal_fd = -1
-            payload = handle.read()
-    except OSError as exc:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN explicit terminal result is missing or unsafe"
-        ) from exc
-    finally:
-        if terminal_fd >= 0:
-            os.close(terminal_fd)
-        if root_fd >= 0:
-            os.close(root_fd)
-    try:
-        terminal = canonical_json_loads(payload)
-    except Exception as exc:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN explicit terminal result is invalid JSON"
-        ) from exc
-    if not isinstance(terminal, dict) or canonical_json_bytes(terminal) != payload:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN explicit terminal result is not canonical JSON"
-        )
-    return terminal
 
 
 _PROTEIN_DESIGN_INTEGER_PROJECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -2153,8 +2116,8 @@ def _protein_design_numeric_error(
     candidate_id: str,
     field: str,
     detail: str,
-) -> FrustraMPNNPersistenceError:
-    return FrustraMPNNPersistenceError(
+) -> CanonicalPublicationError:
+    return CanonicalPublicationError(
         f"canonical protein_design metadata candidate {candidate_id!r} "
         f"field {field!r} {detail}"
     )
@@ -2248,7 +2211,7 @@ def _typed_protein_design_metadata_row(
     try:
         canonical_json_bytes(typed)
     except (TypeError, ValueError) as exc:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             f"canonical protein_design metadata candidate {candidate_id!r} "
             "is not strict JSON serializable"
         ) from exc
@@ -2264,21 +2227,21 @@ def _read_strict_authoritative_csv_rows(
         with csv_path.open("r", encoding="utf-8", newline="") as handle:
             records = list(csv.reader(handle, strict=True))
     except (OSError, UnicodeError, csv.Error) as exc:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata is unreadable or malformed"
         ) from exc
     if not records or not records[0]:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata has no header"
         )
     header = records[0]
     if any(not field for field in header):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata header contains an empty field"
         )
     normalized = [field.strip().casefold() for field in header]
     if len(set(normalized)) != len(normalized):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata header contains duplicate or whitespace-colliding fields"
         )
     if any(
@@ -2287,13 +2250,13 @@ def _read_strict_authoritative_csv_rows(
         or _AUTHORITATIVE_CSV_HEADER.fullmatch(field) is None
         for field in header
     ):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata header contains invalid, confusable, or noncanonical fields"
         )
     rows: list[dict[str, str]] = []
     for record in records[1:]:
         if len(record) != len(header):
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "canonical protein_design metadata row does not match its authoritative header"
             )
         rows.append(dict(zip(header, record, strict=True)))
@@ -2308,12 +2271,12 @@ def _prevalidate_protein_design_metadata(
 
     csv_path = output_path / "results" / "all_designs.csv"
     if not csv_path.exists():
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design all_designs.csv is required"
         )
     fieldnames, raw_rows = _read_strict_authoritative_csv_rows(csv_path)
     if "candidate_id" not in fieldnames:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design all_designs.csv header requires candidate_id authority"
         )
     rows: dict[str, dict[str, Any]] = {}
@@ -2321,16 +2284,16 @@ def _prevalidate_protein_design_metadata(
         row: dict[str, Any] = dict(raw_row)
         candidate_id = row["candidate_id"]
         if not candidate_id:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "canonical protein_design metadata has a missing candidate_id"
             )
         if candidate_id in rows:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 f"canonical protein_design metadata candidate {candidate_id!r} "
                 "has a duplicate candidate_id"
             )
         if candidate_id not in candidate_ids:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 f"canonical protein_design metadata candidate {candidate_id!r} "
                 "is an unmatched candidate_id"
             )
@@ -2339,7 +2302,7 @@ def _prevalidate_protein_design_metadata(
             candidate_id=candidate_id,
         )
     if set(rows) != candidate_ids:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata candidate set is incomplete"
         )
     return rows
@@ -2367,9 +2330,6 @@ def _canonical_protein_design_claim(row: Mapping[str, Any]) -> bool:
     return (
         str(row.get("parent_workflow_id") or "").strip() == "protein_design"
         or str(row.get("producer_stage") or "").strip().startswith("protein_design:")
-        or str(row.get("producer_candidate_key") or "").strip().startswith(
-            "frustrampnn/sources/"
-        )
     )
 
 
@@ -2380,23 +2340,23 @@ def _validate_canonical_protein_design_identity(
     for field in _PROTEIN_DESIGN_CANONICAL_IDENTITY_FIELDS:
         value = row.get(field)
         if not isinstance(value, str) or not value.strip():
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 f"canonical protein_design metadata candidate {candidate_id!r} "
                 f"has an incomplete {field} identity field"
             )
     if row["parent_workflow_id"] != "protein_design" or row["parent_job_id"] != parent_job_id:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             f"canonical protein_design metadata candidate {candidate_id!r} "
             "does not belong to the persisted protein_design job"
         )
     if _PROTEIN_DESIGN_METHOD.fullmatch(row["producer_method"]) is None:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             f"canonical protein_design metadata candidate {candidate_id!r} "
             "has an invalid producer_method"
         )
     for field in ("producer_identity_sha256", "producer_artifact_sha256"):
         if _PROTEIN_DESIGN_HASH.fullmatch(row[field]) is None:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 f"canonical protein_design metadata candidate {candidate_id!r} "
                 f"has an invalid {field}"
             )
@@ -2404,7 +2364,7 @@ def _validate_canonical_protein_design_identity(
             or Path(row["producer_output_key"]).suffix.lower() not in (
                 {".pdb"} if row["source_format"] == "pdb" else {".cif", ".mmcif"}
             )):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             f"canonical protein_design metadata candidate {candidate_id!r} "
             "has an invalid source_format"
         )
@@ -2416,7 +2376,7 @@ def _validate_canonical_protein_design_identity(
             or path.is_absolute()
             or any(part in {"", ".", ".."} for part in path.parts)
         ):
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 f"canonical protein_design metadata candidate {candidate_id!r} "
                 f"has an unsafe {field}"
             )
@@ -2427,7 +2387,7 @@ def _validate_canonical_protein_design_identity(
         producer_candidate_key=row["producer_candidate_key"],
     )
     if candidate_id != expected:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata candidate_id is not deterministic"
         )
 
@@ -2452,14 +2412,14 @@ def _prevalidate_published_protein_design_metadata(
     _fieldnames, raw_rows = _read_strict_authoritative_csv_rows(csv_path)
     claims = [_canonical_protein_design_claim(row) for row in raw_rows]
     if not raw_rows or not all(claims):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata cannot mix canonical and historical rows"
         )
     candidate_ids = {
         str(row.get("candidate_id") or "").strip() for row in raw_rows
     }
     if "" in candidate_ids or len(candidate_ids) != len(raw_rows):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata candidate set is incomplete or duplicated"
         )
     typed_rows = _prevalidate_protein_design_metadata(output_path, candidate_ids)
@@ -2540,7 +2500,7 @@ def _assert_protein_design_metadata_replay(
     if observed != expected or not _strict_canonical_json_equal(
         provenance.get("all_designs_metadata"), row
     ):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "canonical protein_design metadata replay contradicts persisted Design fields"
         )
 
@@ -2555,326 +2515,18 @@ async def _validate_protein_design_primary_rows(
         Design.job_id == job_id, Design.source_stage.is_(None),
     ))).scalars())
     if {str(row.id) for row in rows} != set(metadata):
-        raise FrustraMPNNPersistenceError("canonical primary Design candidate set conflicts with publication")
+        raise CanonicalPublicationError("canonical primary Design candidate set conflicts with publication")
     for row in rows:
-        if row.pdb_path != physical_paths[str(row.id)]:
-            raise FrustraMPNNPersistenceError("canonical primary Design source path conflicts with publication")
+        expected_pdb_path = physical_paths[str(row.id)]
+        row_resolved = _resolve_design_path(row.pdb_path)
+        expected_resolved = _resolve_design_path(expected_pdb_path)
+        if (
+            row.pdb_path != expected_pdb_path
+            and (row_resolved is None or expected_resolved is None or row_resolved.resolve() != expected_resolved.resolve())
+        ):
+            raise CanonicalPublicationError("canonical primary Design source path conflicts with publication")
         _assert_protein_design_metadata_replay(row, metadata[str(row.id)])
     session.info.setdefault("protein_design_primary_prevalidated", set()).add(job_id)
-
-
-async def _ingest_explicit_frustrampnn_results(
-    current_job: Job | SimpleNamespace | None,
-    output_path: Path,
-    session: AsyncSession,
-    *,
-    commit: bool,
-) -> int | None:
-    """Ingest exact terminal stage products, or return None when none exist."""
-
-    if current_job is None:
-        return None
-
-    provenance = (
-        current_job.provenance if isinstance(current_job.provenance, dict) else {}
-    )
-    terminal_states = provenance.get("stage_terminal_states")
-    frustrampnn_terminal_entries = (
-        [
-            (stage, state)
-            for stage, state in terminal_states.items()
-            if str(stage).strip().lower() in _FRUSTRAMPNN_TERMINAL_STAGES
-        ]
-        if isinstance(terminal_states, dict)
-        else []
-    )
-    not_requested_entries = [
-        (stage, state)
-        for stage, state in frustrampnn_terminal_entries
-        if isinstance(state, dict) and state.get("status") == "not_requested"
-    ]
-    if not_requested_entries:
-        if (
-            len(frustrampnn_terminal_entries) != 1
-            or frustrampnn_terminal_entries[0]
-            != ("frustrampnn", {"status": "not_requested", "outputs": []})
-        ):
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN not-requested terminal state must be exact"
-            )
-        frustrampnn_output_entries = (
-            [
-                (stage, outputs)
-                for stage, outputs in current_job.stage_outputs.items()
-                if str(stage).strip().lower() in _FRUSTRAMPNN_TERMINAL_STAGES
-            ]
-            if isinstance(current_job.stage_outputs, dict)
-            else []
-        )
-        if (
-            len(frustrampnn_output_entries) != 1
-            or frustrampnn_output_entries[0] != ("frustrampnn", [])
-        ):
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN not-requested persisted stage outputs must be exactly empty"
-            )
-        # This terminal component intentionally has no candidate bundle to ingest.
-        # Continue with ordinary parent-result ingestion rather than returning a
-        # canonical candidate count and bypassing the parent workflow's Designs.
-        return None
-
-    if not isinstance(current_job.stage_outputs, dict):
-        return None
-    explicit: list[str] = []
-    discovered_stage = False
-    for stage, outputs in current_job.stage_outputs.items():
-        if str(stage).strip().lower() not in _FRUSTRAMPNN_TERMINAL_STAGES:
-            continue
-        discovered_stage = True
-        explicit.extend(_explicit_stage_paths(outputs))
-    if not discovered_stage:
-        return None
-
-    paths = [_stage_path(path, output_path) for path in explicit]
-    manifests = [path for path in paths if path.name in _FRUSTRAMPNN_RESULT_MANIFESTS]
-    terminal_paths = [
-        path for path in paths if path.name in _FRUSTRAMPNN_TERMINAL_RESULTS
-    ]
-    if not terminal_paths:
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN terminal stage output has no explicit terminal result"
-        )
-    manifest_roots = [os.fspath(path.parent.absolute()) for path in manifests]
-    terminal_roots_list = [
-        os.fspath(path.parent.absolute()) for path in terminal_paths
-    ]
-    if (
-        len(manifest_roots) != len(set(manifest_roots))
-        or len(terminal_roots_list) != len(set(terminal_roots_list))
-    ):
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN terminal stage output contains duplicate bundle roots"
-        )
-    if not set(manifest_roots).issubset(set(terminal_roots_list)):
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN canonical manifest lacks its terminal envelope root"
-        )
-
-    roots: list[Path] = []
-    seen_roots: set[str] = set()
-    for manifest_path in manifests:
-        root = manifest_path.parent.absolute()
-        root_key = os.fspath(root)
-        if root_key not in seen_roots:
-            roots.append(root)
-            seen_roots.add(root_key)
-    terminal_roots = {os.fspath(path.parent.absolute()) for path in terminal_paths}
-    if any(os.fspath(root) not in terminal_roots for root in roots):
-        raise FrustraMPNNPersistenceError(
-            "FrustraMPNN canonical manifest lacks its explicit terminal envelope output"
-        )
-
-    failed_terminal_roots = set(terminal_roots_list) - set(manifest_roots)
-    failed_terminal_count = 0
-    failed_identities: set[tuple[str, str]] = set()
-    for root_value in sorted(failed_terminal_roots):
-        root = Path(root_value)
-        terminal = _read_explicit_terminal_envelope(root, "workflow_component_result_v3.json")
-        request = canonical_json_loads(
-            read_frustrampnn_regular(root, "workflow_component_request_v3.json")
-        )
-        try:
-            validate_schema("workflow_component_result_v3", terminal)
-            validate_schema("workflow_component_request_v3", request)
-        except Exception as exc:
-            raise FrustraMPNNPersistenceError(
-                "classified FrustraMPNN failure terminal/request contract is invalid"
-            ) from exc
-        if (
-            terminal["status"] != "failed"
-            or terminal["result_manifest"] is not None
-            or terminal["result_payload"] is not None
-            or terminal["parent_job_id"] != str(current_job.id)
-            or request["parent_job_id"] != str(current_job.id)
-            or terminal["request_sha256"] != hashlib.sha256(canonical_json_bytes(request)).hexdigest()
-            or terminal["candidate_id"] != request["candidate_id"]
-            or terminal["invocation_id"] != request["invocation_id"]
-        ):
-            raise FrustraMPNNPersistenceError(
-                "classified FrustraMPNN failure does not bind immutable request authority"
-            )
-        identity = (terminal["invocation_id"], terminal["candidate_id"])
-        if identity in failed_identities:
-            raise FrustraMPNNPersistenceError("classified FrustraMPNN failure identity is duplicated")
-        failed_identities.add(identity)
-        failed_terminal_count += 1
-
-    if failed_terminal_count:
-        raise FrustraMPNNPersistenceError(
-            f"FrustraMPNN terminal stage contains {failed_terminal_count} failed candidate(s)"
-        )
-
-    validated_candidates = []
-    parent_designs: list[tuple[str, str, Path, Any]] = []
-    invocation_roots: dict[str, Path] = {}
-    candidate_roots: dict[str, Path] = {}
-    terminal_paths_by_root = {
-        os.fspath(path.parent.absolute()): path for path in terminal_paths
-    }
-    for root in roots:
-        terminal_path = terminal_paths_by_root[os.fspath(root)]
-        manifest_path = next(path for path in manifests if path.parent.absolute() == root)
-        if _FRUSTRAMPNN_RESULT_PAIRS[manifest_path.name] != terminal_path.name:
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN canonical manifest and terminal result generations are mixed"
-            )
-        terminal = _read_explicit_terminal_envelope(root, terminal_path.name)
-        bundle = validate_frustrampnn_result_bundle(
-            root,
-            expected_parent_job_id=str(current_job.id),
-            terminal_envelope=terminal,
-        )
-        invocation_id = bundle.manifest["invocation_id"]
-        prior_root = invocation_roots.get(invocation_id)
-        if prior_root is not None:
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN terminal stage output contains duplicate invocation IDs "
-                "across distinct bundle roots"
-            )
-        invocation_roots[invocation_id] = root
-        validated_candidates.append((root, terminal, bundle))
-
-        request = bundle.request
-        if request["parent_workflow_id"] not in {
-            "structure_prediction",
-            "protein_design",
-            "complex_prediction",
-        }:
-            continue
-        source_artifact = request["source_artifact"]
-        candidate_id = str(bundle.manifest["candidate_id"])
-        producer_stage = str(source_artifact.get("producer_stage") or "").strip()
-        producer_candidate_key = str(source_artifact.get("relative_path") or "").strip()
-        if ":" not in producer_stage or not all(
-            part.strip() for part in producer_stage.split(":", 1)
-        ):
-            # Historical bundles retain their explicit source-Design-ID join.
-            # Modern typed candidates additionally bind native producer identity.
-            continue
-        expected_candidate_id = deterministic_candidate_id(
-            parent_job_id=str(current_job.id),
-            parent_workflow_id=request["parent_workflow_id"],
-            producer_stage=producer_stage,
-            producer_candidate_key=producer_candidate_key,
-        )
-        if (
-            candidate_id != expected_candidate_id
-            or source_artifact.get("artifact_id") != candidate_id
-        ):
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN parent manifest violates deterministic candidate identity"
-            )
-        prior_candidate_root = candidate_roots.get(candidate_id)
-        if prior_candidate_root is not None:
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN terminal stage output contains duplicate candidate IDs"
-            )
-        candidate_roots[candidate_id] = root
-
-        source_path = _stage_path(producer_candidate_key, output_path)
-        try:
-            source_sha256 = hashlib.sha256(read_structure_bytes(source_path)).hexdigest()
-        except (OSError, StructureNormalizationError) as exc:
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN parent source structure is missing or unsafe"
-            ) from exc
-        if source_sha256 != source_artifact["sha256"]:
-            raise FrustraMPNNPersistenceError(
-                "FrustraMPNN parent source structure SHA-256 does not match request authority"
-            )
-        parent_designs.append(
-            (candidate_id, producer_candidate_key, source_path, bundle)
-        )
-
-    # Finish the complete physical/identity preflight and all read-only replay
-    # checks before the first ORM write. Protein-design metadata is keyed only by
-    # the canonical candidate identity; basename/path heuristics are forbidden.
-    protein_candidate_ids = {
-        candidate_id
-        for candidate_id, _candidate_key, _source_path, candidate_bundle in parent_designs
-        if candidate_bundle.request["parent_workflow_id"] == "protein_design"
-    }
-    protein_metadata = (
-        _prevalidate_protein_design_metadata(output_path, protein_candidate_ids)
-        if protein_candidate_ids
-        else {}
-    )
-
-    # Primary rows are already flushed by the caller; components only attach
-    # to those native owners and cannot synthesize replacement projections.
-    existing_results: dict[str, FrustraMPNNResult | None] = {}
-    for _root, _terminal, bundle in validated_candidates:
-        invocation_id = bundle.manifest["invocation_id"]
-        existing_results[invocation_id] = await session.get(
-            FrustraMPNNResult, (str(current_job.id), invocation_id)
-        )
-    primary_designs: dict[str, Design] = {}
-    for candidate_id, _candidate_key, _source_path, bundle in parent_designs:
-        source = bundle.request["source_artifact"]
-        design = await _exact_design_link(
-            session,
-            source_artifact_id=source.get("artifact_id"),
-            source_artifact_sha256=source["sha256"],
-            normalized_source_sha256=bundle.request.get("normalized_pdb_sha256", source["sha256"]),
-            parent_job_id=str(current_job.id),
-            parent_workflow_id=bundle.request["parent_workflow_id"],
-            candidate_id=candidate_id,
-            source_artifact=source,
-            producer_provenance=bundle.request.get("producer_provenance"),
-        )
-        if design is None:
-            raise FrustraMPNNPersistenceError("FrustraMPNN candidate lacks its native primary Design")
-        from services.core_protein_scientific_contract import revision_for_job
-        if getattr(current_job, 'model_id', None) == 'boltz2' and revision_for_job(current_job) == 1:
-            from services.boltz_scientific_consumer import verified_boltz_design
-            producer = bundle.request.get('producer_provenance') or {}
-            selected = await verified_boltz_design(design, session)
-            if (any(producer.get(key) != value for key, value in selected['block']['producer'].items())
-                    or producer.get('original_source_sha256') != selected['artifacts']['structure']['sha256']):
-                raise FrustraMPNNPersistenceError('FrustraMPNN native Boltz producer binding differs')
-        primary_designs[candidate_id] = design
-        existing_result = existing_results[bundle.manifest["invocation_id"]]
-        if existing_result is not None and candidate_id in protein_metadata:
-            metadata_row = protein_metadata[candidate_id]
-            if not _strict_canonical_json_equal(existing_result.parent_metadata_json, metadata_row):
-                raise FrustraMPNNPersistenceError(
-                    "canonical protein_design metadata replay conflicts with immutable metadata snapshot"
-                )
-            _assert_protein_design_metadata_replay(design, metadata_row)
-
-    created = 0
-    for candidate_id, row in protein_metadata.items():
-        _enrich_protein_design_from_metadata(primary_designs[candidate_id], row)
-    for root, terminal, bundle in validated_candidates:
-        invocation_id = bundle.manifest["invocation_id"]
-        await ingest_frustrampnn_result_bundle(
-            session,
-            root,
-            parent_job_id=str(current_job.id),
-            terminal_envelope=terminal,
-            commit=False,
-            validated_bundle=bundle,
-            parent_metadata_snapshot=(
-                protein_metadata[str(bundle.manifest["candidate_id"])]
-                if bundle.request["parent_workflow_id"] == "protein_design"
-                else None
-            ),
-        )
-        if existing_results[invocation_id] is None:
-            created += 1
-    if commit:
-        await session.commit()
-    return created
 
 
 def _canonical_protein_design_row_id(
@@ -2883,7 +2535,6 @@ def _canonical_protein_design_row_id(
     """Return a validated workflow-owned Design ID, when the row declares one."""
     if str(row.get("parent_workflow_id") or "").strip() != "protein_design":
         return None
-    from .frustrampnn.identity import deterministic_candidate_id
 
     fields = {
         "candidate_id": str(row.get("candidate_id") or "").strip(),
@@ -2892,11 +2543,11 @@ def _canonical_protein_design_row_id(
         "producer_candidate_key": str(row.get("producer_candidate_key") or "").strip(),
     }
     if any(not value for value in fields.values()):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "protein_design metadata declares canonical ownership without complete identity fields"
         )
     if fields["parent_job_id"] != parent_job_id:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "protein_design metadata parent_job_id does not match the persisted job"
         )
     expected = deterministic_candidate_id(
@@ -2906,7 +2557,7 @@ def _canonical_protein_design_row_id(
         producer_candidate_key=fields["producer_candidate_key"],
     )
     if fields["candidate_id"] != expected:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "protein_design metadata candidate_id is not deterministic"
         )
     return expected
@@ -2920,7 +2571,8 @@ async def _persist_cm_bundle_atomically(
     result_root: Path,
     commit: bool,
 ) -> None:
-    """Keep canonical FrustraMPNN rows and CM records in one transaction."""
+    """Keep canonical CM records in one transaction."""
+    from .conformational_mapping.persistence import ingest_result_bundle as ingest_cm_result_bundle
 
     try:
         await ingest_cm_result_bundle(
@@ -2951,8 +2603,12 @@ async def _ingest_protenix_primary_publications(
     rows_by_path: dict[Path, list[Design]] = {}
     for row in rows:
         if row.pdb_path:
-            path = Path(row.pdb_path)
-            rows_by_path.setdefault((path if path.is_absolute() else output_root / path).resolve(), []).append(row)
+            resolved_row_path = _resolve_design_path(row.pdb_path)
+            if resolved_row_path is None or not resolved_row_path.exists():
+                resolved_row_path = resolve_runtime_data_path(row.pdb_path)
+                if not resolved_row_path.exists() and not os.path.isabs(str(row.pdb_path)):
+                    resolved_row_path = output_root / str(row.pdb_path)
+            rows_by_path.setdefault(resolved_row_path.resolve(), []).append(row)
     prepared: dict[str, tuple[Design, dict[str, Any], dict[str, Any]]] = {}
     inventory = []
     seen_keys: set[str] = set()
@@ -2993,7 +2649,8 @@ async def _ingest_protenix_primary_publications(
             design = matches[0]
             if design.name in prepared:
                 raise RuntimeError("Protenix primary Design identity is duplicated")
-            metrics, _ = artifact(design.json_path)
+            metrics_resolved = _resolve_design_path(design.json_path)
+            metrics, _ = artifact(str(metrics_resolved) if metrics_resolved is not None else design.json_path)
             artifacts = {"structure": structure, "metrics": metrics}
             provenance = design.provenance if isinstance(design.provenance, dict) else {}
             prior = provenance.get("native_producer")
@@ -3021,6 +2678,309 @@ async def _ingest_protenix_primary_publications(
                           "summary": summary, "manifest": inventory[0]["publication"],
                           "candidates": {name: value[2] for name, value in prepared.items()},
                       }}
+
+
+_OPENDDE_V2_CHECKPOINTS = frozenset({"opendde_v2", "opendde_v2_co"})
+_OPENDDE_WEIGHTS_LICENSE = "OpenDDE-v2 Community License"
+
+
+def _validate_opendde_run_manifest(manifest_path: Path) -> dict[str, Any]:
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise RuntimeError("OpenDDE run manifest is not a JSON object")
+    if raw.get("schema_name") != "opendde_run_manifest" or raw.get("schema_version") != 1:
+        raise RuntimeError("OpenDDE run manifest schema is invalid")
+    if raw.get("v2_only") is not True or raw.get("model_version") != "opendde_v2":
+        raise RuntimeError("OpenDDE v1 run manifest rejected; v2-only policy enforced")
+    checkpoint = raw.get("checkpoint_name")
+    if checkpoint not in _OPENDDE_V2_CHECKPOINTS:
+        raise RuntimeError(f"OpenDDE v1 or invalid checkpoint rejected: {checkpoint!r}")
+    if raw.get("weights_license") != _OPENDDE_WEIGHTS_LICENSE:
+        raise RuntimeError("OpenDDE run manifest weights_license mismatch")
+    if raw.get("use_template") is not False or raw.get("use_rna_msa") is not False:
+        raise RuntimeError("OpenDDE run manifest violates --use_template false / --use_rna_msa false policy")
+    return {
+        "model_version": "opendde_v2",
+        "v2_only": True,
+        "checkpoint_name": checkpoint,
+        "checkpoint_filename": raw.get("checkpoint_filename"),
+        "weights_license": raw.get("weights_license"),
+        "code_license": raw.get("code_license"),
+        "cp_size": raw.get("cp_size"),
+        "dtype": raw.get("dtype"),
+        "use_msa": raw.get("use_msa"),
+        "use_template": False,
+        "use_rna_msa": False,
+        "use_tfg_guidance": raw.get("use_tfg_guidance"),
+        "kernel_mode": raw.get("kernel_mode"),
+        "low_memory": raw.get("low_memory"),
+        "numeric_mode": raw.get("numeric_mode"),
+    }
+
+
+def _discover_opendde_run_manifests(output_root: Path) -> dict[str, Any]:
+    producer_paths = sorted(
+        p for p in (output_root / "run" / "opendde" / "producer").glob("*/opendde_run_manifest.json")
+        if p.is_file()
+    )
+    task_paths = sorted(
+        p for p in (output_root / "run" / "opendde" / "tasks").glob("*/opendde_run_manifest.json")
+        if p.is_file()
+    ) + sorted(
+        p for p in (output_root / "run" / "opendde_complex" / "tasks").glob("*/opendde_run_manifest.json")
+        if p.is_file()
+    )
+    co_paths = [
+        p for p in (
+            output_root / "collected" / "protein_cad_native" / "opendde_run_manifest.json",
+            output_root / "collected" / "protein_cad_native" / "original" / "opendde_run_manifest.json",
+        )
+        if p.is_file()
+    ]
+    legacy_paths = [
+        p for p in (
+            output_root / "run" / "opendde" / "opendde_run_manifest.json",
+            output_root / "run" / "opendde_complex" / "opendde_run_manifest.json",
+            output_root / "run" / "opendde" / "original" / "opendde_run_manifest.json",
+            output_root / "run" / "opendde_complex" / "original" / "opendde_run_manifest.json",
+        )
+        if p.is_file()
+    ]
+
+    # Validate every discovered OpenDDE run manifest so no v1 or invalid manifest can slip through.
+    validated: dict[Path, tuple[dict[str, Any], Path]] = {}
+    for path in (*producer_paths, *task_paths, *co_paths, *legacy_paths):
+        resolved = path.resolve()
+        if resolved not in validated:
+            validated[resolved] = (_validate_opendde_run_manifest(path), path)
+
+    by_digest: dict[str, tuple[dict[str, Any], Path]] = {
+        p.parent.name: validated[p.resolve()] for p in producer_paths
+    }
+    by_task: dict[str, tuple[dict[str, Any], Path]] = {}
+    for p in task_paths:
+        by_task.setdefault(p.parent.name, validated[p.resolve()])
+
+    if producer_paths:
+        primary_records = [validated[p.resolve()] for p in producer_paths]
+    elif task_paths:
+        primary_records = [validated[p.resolve()] for p in task_paths]
+    elif co_paths:
+        primary_records = [validated[co_paths[0].resolve()]]
+    elif legacy_paths:
+        primary_records = [validated[legacy_paths[0].resolve()]]
+    else:
+        primary_records = []
+
+    return {
+        "by_digest": by_digest,
+        "by_task": by_task,
+        "primary_records": primary_records,
+    }
+
+
+def _load_opendde_run_manifest(output_root: Path) -> tuple[Optional[dict[str, Any]], Optional[Path]]:
+    discovered = _discover_opendde_run_manifests(output_root)
+    records = discovered["primary_records"]
+    if not records:
+        return None, None
+    return records[0]
+
+
+def _match_opendde_task_manifest(
+    publication_path: Path,
+    candidate: dict[str, Any],
+    design: Design,
+    discovered: dict[str, Any],
+) -> Optional[tuple[dict[str, Any], Path]]:
+    import re
+
+    by_digest: dict[str, tuple[dict[str, Any], Path]] = discovered["by_digest"]
+    pub_digest = publication_path.parent.name
+    if pub_digest in by_digest:
+        return by_digest[pub_digest]
+
+    by_task: dict[str, tuple[dict[str, Any], Path]] = discovered["by_task"]
+    if by_task:
+        raw_tokens: list[str] = []
+        for field in ("producer_sample", "producer_artifact_key", "producer_submission_name"):
+            val = candidate.get(field)
+            if isinstance(val, str) and val.strip():
+                raw_tokens.append(val.strip())
+        out_key = candidate.get("producer_output_key")
+        if isinstance(out_key, str) and "/" in out_key:
+            first_seg = out_key.split("/", 1)[0].strip()
+            if first_seg:
+                raw_tokens.append(first_seg)
+        if design.name:
+            raw_tokens.append(design.name)
+            if design.name.startswith("opendde_"):
+                raw_tokens.append(design.name[len("opendde_"):])
+
+        norm_tokens: list[str] = []
+        for tok in raw_tokens:
+            norm = re.sub(r"[^A-Za-z0-9._-]+", "_", tok)
+            for variant in (tok, norm):
+                if variant in by_task:
+                    return by_task[variant]
+            if norm not in norm_tokens:
+                norm_tokens.append(norm)
+
+        # Longest-prefix match avoids collisions between e.g. task_1 and task_10.
+        for task_id in sorted(by_task, key=len, reverse=True):
+            for tok in norm_tokens:
+                if tok == task_id or tok.startswith(task_id + "_") or tok.startswith(task_id + "/"):
+                    return by_task[task_id]
+
+    primary_records: list[tuple[dict[str, Any], Path]] = discovered["primary_records"]
+    if len(primary_records) == 1:
+        return primary_records[0]
+    return None
+
+
+async def _ingest_opendde_primary_publications(
+    job: Job, output_root: Path, session: AsyncSession,
+) -> None:
+    """Bind existing native OpenDDE v2 Designs to exact published producer keys and bytes."""
+    from .core_protein_result_contract import _artifact, validate_candidate_accounting
+    from .core_protein_execution_settings import KEY as EXEC_SETTINGS_KEY, prepare_receipt
+
+    def artifact(raw: str) -> tuple[dict[str, Any], bytes]:
+        return _artifact(output_root, os.fspath(_stage_path(raw, output_root)))
+
+    discovered = _discover_opendde_run_manifests(output_root)
+    primary_records: list[tuple[dict[str, Any], Path]] = list(discovered["primary_records"])
+    receipt_cache: dict[Path, dict[str, Any]] = {}
+
+    def receipt_for(manifest_path: Path) -> dict[str, Any]:
+        resolved = manifest_path.resolve()
+        if resolved not in receipt_cache:
+            receipt_cache[resolved] = prepare_receipt(job, output_root, manifest_path)
+        return receipt_cache[resolved]
+
+    v2_provenance = primary_records[0][0] if primary_records else None
+    exec_receipts = [receipt_for(p) for _, p in primary_records] if primary_records else None
+
+    publications = sorted((output_root / "run/opendde/producer").glob("*/publication.json"))
+    if not publications:
+        if v2_provenance is not None:
+            updated_prov = {**(job.provenance or {}), "opendde_v2_provenance": v2_provenance}
+            if exec_receipts is not None:
+                updated_prov[EXEC_SETTINGS_KEY] = exec_receipts
+            job.provenance = updated_prov
+        return
+    rows = list((await session.execute(select(Design).where(
+        Design.job_id == str(job.id), Design.source_stage.is_(None),
+    ))).scalars())
+    rows_by_path: dict[Path, list[Design]] = {}
+    for row in rows:
+        if row.pdb_path:
+            resolved_row_path = _resolve_design_path(row.pdb_path)
+            if resolved_row_path is None or not resolved_row_path.exists():
+                resolved_row_path = resolve_runtime_data_path(row.pdb_path)
+                if not resolved_row_path.exists() and not os.path.isabs(str(row.pdb_path)):
+                    resolved_row_path = output_root / str(row.pdb_path)
+            rows_by_path.setdefault(resolved_row_path.resolve(), []).append(row)
+    prepared: dict[str, tuple[Design, dict[str, Any], dict[str, Any], Optional[tuple[dict[str, Any], Path]]]] = {}
+    inventory = []
+    seen_keys: set[str] = set()
+    for publication_path in publications:
+        publication_artifact, raw = artifact(str(publication_path))
+        publication = json.loads(raw)
+        if (publication.get("schema_name") != "structure_producer_publication"
+                or publication.get("schema_version") != 1):
+            raise RuntimeError("OpenDDE native publication schema is invalid")
+        descriptor = publication["producer_manifest"]
+        manifest_artifact, manifest_raw = artifact(descriptor["relative_path"])
+        if manifest_artifact["sha256"] != descriptor["sha256"]:
+            raise RuntimeError("OpenDDE original producer manifest hash mismatch")
+        manifest = json.loads(manifest_raw)
+        if (manifest.get("schema_name") not in {"structure_producer_candidates", "sequence_structure_producer_candidates"}
+                or manifest.get("schema_version") != 1 or not isinstance(manifest.get("candidates"), list)):
+            raise RuntimeError("OpenDDE original producer candidate schema is invalid")
+        candidates = {item["producer_output_key"]: item for item in manifest["candidates"]}
+        bindings = publication.get("bindings")
+        if (len(candidates) != len(manifest["candidates"]) or not candidates or not isinstance(bindings, list)
+                or len(bindings) != len(candidates) or {item["producer_output_key"] for item in bindings} != set(candidates)):
+            raise RuntimeError("OpenDDE native publication candidate set is incomplete or duplicated")
+        inventory.append({"publication": publication_artifact, "producer_manifest": manifest_artifact})
+        for binding in bindings:
+            key = binding["producer_output_key"]
+            candidate = candidates[key]
+            if key in seen_keys or candidate.get("producer_method") != "opendde":
+                raise RuntimeError("OpenDDE native producer identity is foreign or duplicated")
+            seen_keys.add(key)
+            structure, structure_bytes = artifact(binding["published_relative_path"])
+            if (structure["sha256"] != binding["sha256"] or len(structure_bytes) != binding["size_bytes"]
+                    or structure["sha256"] != candidate["producer_artifact_sha256"]
+                    or binding["source_format"] != candidate["source_format"]):
+                raise RuntimeError("OpenDDE native structure identity differs from original producer")
+            matches = rows_by_path.get(Path(structure["path"]).resolve(), [])
+            if len(matches) != 1:
+                raise RuntimeError("OpenDDE publication must match exactly one primary Design path")
+            design = matches[0]
+            if design.name in prepared:
+                raise RuntimeError("OpenDDE primary Design identity is duplicated")
+            metrics_resolved = _resolve_design_path(design.json_path)
+            metrics, _ = artifact(str(metrics_resolved) if metrics_resolved is not None else design.json_path)
+            artifacts = {"structure": structure, "metrics": metrics}
+            provenance = design.provenance if isinstance(design.provenance, dict) else {}
+            prior = provenance.get("native_producer")
+            if prior is not None and not _strict_canonical_json_equal(prior, candidate):
+                raise RuntimeError("OpenDDE immutable native producer replay conflicts")
+            confidence = design.confidence_metrics if isinstance(design.confidence_metrics, dict) else {}
+            prior_artifacts = confidence.get("core_protein_candidate_artifacts")
+            if prior_artifacts is not None and not _strict_canonical_json_equal(prior_artifacts, artifacts):
+                raise RuntimeError("OpenDDE immutable native artifact replay conflicts")
+            task_record = _match_opendde_task_manifest(publication_path, candidate, design, discovered)
+            prepared[design.name] = (design, candidate, artifacts, task_record)
+    summary = validate_candidate_accounting(
+        stage_id="opendde", requested_count=None, generated_ids=list(prepared),
+        dispositions=[{"candidate_id": name, "disposition": "selected"} for name in prepared],
+        expected_publication_ids=list(prepared), persisted_ids=[row.name for row in rows],
+    )
+    prior_inventory = (job.provenance or {}).get("opendde_primary_publication")
+    if prior_inventory is not None and not _strict_canonical_json_equal(prior_inventory, inventory):
+        raise RuntimeError("OpenDDE native publication inventory replay conflicts")
+    job_manifest_paths: list[Path] = []
+    seen_manifest_paths: set[Path] = set()
+    for _, mpath in primary_records:
+        resolved = mpath.resolve()
+        if resolved not in seen_manifest_paths:
+            seen_manifest_paths.add(resolved)
+            job_manifest_paths.append(mpath)
+    for design, candidate, artifacts, task_record in prepared.values():
+        design.producer_model_id = candidate["producer_method"]
+        design_prov = {**(design.provenance or {}), "native_producer": candidate}
+        design_v2_prov = task_record[0] if task_record is not None else v2_provenance
+        if design_v2_prov is not None:
+            design_prov["opendde_v2_provenance"] = design_v2_prov
+        design.provenance = design_prov
+        design_conf = {**(design.confidence_metrics or {}), "core_protein_candidate_artifacts": artifacts}
+        if task_record is not None:
+            resolved_task_path = task_record[1].resolve()
+            if resolved_task_path not in seen_manifest_paths:
+                seen_manifest_paths.add(resolved_task_path)
+                job_manifest_paths.append(task_record[1])
+            design_conf[EXEC_SETTINGS_KEY] = [receipt_for(task_record[1])]
+        elif exec_receipts is not None:
+            design_conf[EXEC_SETTINGS_KEY] = exec_receipts
+        design.confidence_metrics = design_conf
+    all_job_receipts = [receipt_for(p) for p in job_manifest_paths] if job_manifest_paths else None
+    job_prov = {
+        **(job.provenance or {}),
+        "opendde_primary_publication": inventory,
+        "core_protein_candidate_publication": {
+            "summary": summary,
+            "manifest": inventory[0]["publication"],
+            "candidates": {name: value[2] for name, value in prepared.items()},
+        },
+    }
+    if v2_provenance is not None:
+        job_prov["opendde_v2_provenance"] = v2_provenance
+    if all_job_receipts is not None:
+        job_prov[EXEC_SETTINGS_KEY] = all_job_receipts
+    job.provenance = job_prov
 
 
 async def ingest_component_projection(
@@ -3363,7 +3323,7 @@ async def _ingest_public_sequence_results(job: Job, output_path: Path, session: 
         }
         design = Design(
             id=str(uuid.uuid5(uuid.NAMESPACE_URL, f'bms:sequence-design:{job.id}:{name}')),
-            job_id=job.id, name=name, pdb_path=str(structure), json_path=str(metrics),
+            job_id=job.id, name=name, pdb_path=_portable_design_path(structure), json_path=_portable_design_path(metrics),
             stage_family=job.model_id, stage_mode=job.mode, producer_model_id=job.model_id, **fields,
             provenance=provenance, confidence_metrics={job.model_id: native_metrics},
             mpnn_score=safe_float(native_metrics.get('score')) if job.model_id == 'proteinmpnn' else None,
@@ -3373,6 +3333,179 @@ async def _ingest_public_sequence_results(job: Job, output_path: Path, session: 
         session.add(design)
         created += 1
     return created
+
+
+def _resolve_ingester_output_dir(output_dir: str) -> Path:
+    from services.storage_paths import resolve_storage_path
+    try:
+        resolved = resolve_storage_path(output_dir)
+        if resolved.exists():
+            return resolved
+    except ValueError:
+        resolved = None
+    output_path = Path(output_dir)
+    if output_path.is_absolute():
+        candidate = resolve_runtime_data_path(output_path)
+        if candidate.exists() or resolved is None:
+            return candidate
+        return resolved
+    return resolved if resolved is not None else (get_data_root() / output_dir)
+
+
+def _portable_design_path(raw: Any) -> Optional[str]:
+    if not raw:
+        return None
+    from services.storage_paths import to_relative_storage_path
+    try:
+        return to_relative_storage_path(raw)
+    except ValueError:
+        return str(raw)
+
+
+def _resolve_design_path(raw: Any) -> Optional[Path]:
+    if not raw:
+        return None
+    from services.storage_paths import resolve_storage_path
+    try:
+        return resolve_storage_path(raw)
+    except ValueError:
+        return Path(str(raw))
+
+
+def _is_under_active_data_root(path: Optional[Path]) -> bool:
+    if os.getenv("BMS_DATA_DIR", "").strip():
+        return True
+    if path is None:
+        return False
+    try:
+        return path.resolve().is_relative_to(get_data_root().resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _save_ingested_heavy_arrays(
+    job_id: str,
+    entries: Dict[str, Dict[str, Any]],
+    *,
+    output_path: Optional[Path] = None,
+) -> Optional[Path]:
+    if not entries:
+        return None
+    from services.metric_extractors import heavy_arrays
+
+    if _is_under_active_data_root(output_path):
+        return heavy_arrays.save_job_design_arrays(str(job_id), entries, merge=True)
+    if output_path is not None and output_path.is_dir():
+        target = output_path / heavy_arrays.SIDECAR_FILENAME
+        existing_payload = heavy_arrays._read_gzip_json(target) or {}
+        existing_designs = (
+            dict(existing_payload.get("designs"))
+            if isinstance(existing_payload.get("designs"), dict)
+            else {}
+        )
+        for design_id, fields in entries.items():
+            bucket = existing_designs.setdefault(str(design_id), {})
+            for k, v in fields.items():
+                if v is not None:
+                    bucket[str(k)] = v
+        payload = {
+            "schema_version": heavy_arrays.SIDECAR_SCHEMA_VERSION,
+            "job_id": str(job_id),
+            "designs": existing_designs,
+        }
+        return heavy_arrays._atomic_write_gzip_json(target, payload)
+    return None
+
+
+async def _finalize_ingested_designs(
+    session: AsyncSession,
+    job_id: str,
+    *,
+    job: Optional[Job] = None,
+    output_path: Optional[Path] = None,
+    sync_metrics: bool = True,
+) -> None:
+    """Offload residue_plddt to heavy_arrays sidecar and sync unified metrics to DB."""
+    from services.design_metrics import (
+        extract_and_apply_design_metrics,
+        sync_design_metrics_to_db,
+        sync_job_metrics_to_db,
+    )
+    from services.metric_extractors import heavy_arrays
+
+    await session.flush()
+    if job is None:
+        job = await session.get(Job, job_id)
+    designs = list(
+        (
+            await session.execute(
+                select(Design).where(
+                    Design.job_id == job_id,
+                    Design.source_stage.is_(None),
+                )
+            )
+        ).scalars()
+    )
+
+    # 1. Offload per-residue residue_plddt (and heavy arrays) to per-job compressed sidecar
+    sidecar_entries: Dict[str, Dict[str, Any]] = {}
+    designs_to_clear_plddt: List[Design] = []
+    for design in designs:
+        entry: Dict[str, Any] = {}
+        raw_plddt = getattr(design, "residue_plddt", None)
+        if isinstance(raw_plddt, (list, tuple)) and len(raw_plddt) > 0:
+            normalized = heavy_arrays._normalize_plddt_sequence(raw_plddt)
+            if normalized:
+                entry["residue_plddt"] = normalized
+                designs_to_clear_plddt.append(design)
+        cm = design.confidence_metrics if isinstance(design.confidence_metrics, dict) else None
+        if cm is not None:
+            if isinstance(cm.get("interface_residues"), dict) and cm["interface_residues"]:
+                entry["interface_residues"] = dict(cm["interface_residues"])
+            pb = cm.get("proteinbase")
+            if isinstance(pb, dict) and isinstance(pb.get("raw_evaluations"), list) and pb["raw_evaluations"]:
+                entry["proteinbase_raw_evaluations"] = list(pb["raw_evaluations"])
+        if entry:
+            sidecar_entries[str(design.id)] = entry
+
+    if sidecar_entries:
+        saved_path = _save_ingested_heavy_arrays(job_id, sidecar_entries, output_path=output_path)
+        if saved_path is not None:
+            for design in designs_to_clear_plddt:
+                design.residue_plddt = None
+
+    if not sync_metrics:
+        return
+
+    # 2. Extract and apply universal Design scalar columns + sync normalized design_metrics rows
+    is_strict_contract_v1 = False
+    if job is not None:
+        try:
+            from services.core_protein_scientific_contract import revision_for_job
+            is_strict_contract_v1 = revision_for_job(job) == 1
+        except Exception:
+            is_strict_contract_v1 = False
+
+    model_id = str(getattr(job, "model_id", None) or "").strip().lower()
+    preserve_strict_null_scalars = is_strict_contract_v1 and model_id in {
+        "esmfold2",
+        "boltzgen",
+        "boltzgen_child",
+    }
+
+    for design in designs:
+        if not preserve_strict_null_scalars:
+            extract_and_apply_design_metrics(design, job=job, overwrite=False)
+        await sync_design_metrics_to_db(
+            session,
+            design,
+            job=job,
+            update_design_columns=not preserve_strict_null_scalars,
+            commit=False,
+        )
+
+    if job is not None:
+        await sync_job_metrics_to_db(session, job, designs=designs, commit=False)
 
 
 async def _publish_primary_results(
@@ -3388,16 +3521,29 @@ async def _publish_primary_results(
     The caller reads the closeout and owns commit, savepoint and rollback.
     """
     model_id = str(job.model_id or "").strip().lower() if job else ""
-    # Native primary owners publish full scientific projections first. Component
-    # results attach to those rows; they must never replace primary ingestion.
-    count = 0 if model_id == "frustrampnn" else await _ingest_job_results(
+    # Native primary owners publish full scientific projections first.
+    count = await _ingest_job_results(
         job_id, output_dir, session, epitope_residues,
     )
     if model_id == "protenix" and job is not None:
-        output_path = Path(output_dir)
-        output_path = (resolve_runtime_data_path(output_path) if output_path.is_absolute()
-                       else get_data_root() / output_dir)
+        output_path = _resolve_ingester_output_dir(output_dir)
         await _ingest_protenix_primary_publications(job, output_path, session)
+    job_params = job.params if (job is not None and isinstance(job.params, dict)) else {}
+    is_opendde_job = (
+        model_id == "opendde"
+        or str(job_params.get("generator") or "").strip().lower() == "opendde_co"
+        or str(job_params.get("pcad_backend") or "").strip().lower() == "opendde_co"
+    )
+    if is_opendde_job and job is not None:
+        output_path = _resolve_ingester_output_dir(output_dir)
+        await _ingest_opendde_primary_publications(job, output_path, session)
+    resolved_output_path = _resolve_ingester_output_dir(output_dir)
+    await _finalize_ingested_designs(
+        session,
+        job_id,
+        job=job,
+        output_path=resolved_output_path,
+    )
     await session.flush()
     if closeout is not None and job is not None:
         job.provenance = {**(job.provenance or {}),
@@ -3416,9 +3562,7 @@ async def ingest_job_results(
     """Import native results, or join a caller-owned transaction.
 
     With commit=False the caller owns both commit and rollback, including after
-    partial writes. With commit=True, verified primary publication is durable
-    before an optional FrustraMPNN attachment is attempted; attachment failure
-    still raises and never certifies an invalid component.
+    partial writes.
     """
     session.info.setdefault("protein_design_primary_prevalidated", set()).discard(job_id)
     current_job = None
@@ -3431,33 +3575,11 @@ async def ingest_job_results(
         closeout = None
         if current_job is not None:
             from services.result_contracts import antibody_pipeline_closeout
-            native_root = Path(output_dir)
-            native_root = (resolve_runtime_data_path(native_root) if native_root.is_absolute()
-                           else get_data_root() / output_dir)
+            native_root = _resolve_ingester_output_dir(output_dir)
             closeout = antibody_pipeline_closeout(current_job, native_root)
         count = await _publish_primary_results(
             job_id, current_job, output_dir, session, epitope_residues, closeout,
         )
-        output_path = Path(output_dir)
-        output_path = (resolve_runtime_data_path(output_path) if output_path.is_absolute()
-                       else get_data_root() / output_dir)
-        # The primary owner has finished verification and publication. Commit
-        # before the optional component only when it was selected: its native
-        # validation may fail without revoking an already verified generator.
-        optional_outputs = current_job.stage_outputs if current_job is not None else None
-        has_optional_stage = isinstance(optional_outputs, dict) and any(
-            str(stage).strip().lower() in _FRUSTRAMPNN_TERMINAL_STAGES
-            for stage in optional_outputs
-        )
-        if commit and has_optional_stage and model_id != "frustrampnn":
-            await session.commit()
-        # CM owns its exact reference-set join inside its native bundle transaction.
-        if model_id != "conformational_mapping":
-            component_count = await _ingest_explicit_frustrampnn_results(
-                current_job, output_path, session, commit=False,
-            )
-            if model_id == "frustrampnn":
-                count = component_count or 0
         if commit:
             await session.commit()
         else:
@@ -3489,12 +3611,8 @@ async def _ingest_job_results(
     Returns:
         Number of designs ingested
     """
-    # Resolve relative paths to absolute using data root
-    output_path = Path(output_dir)
-    if output_path.is_absolute():
-        output_path = resolve_runtime_data_path(output_path)
-    else:
-        output_path = get_data_root() / output_dir
+    # Resolve relative or legacy paths using active storage root
+    output_path = _resolve_ingester_output_dir(output_dir)
 
     with session.no_autoflush:
         job_result = await session.execute(select(Job).where(Job.id == job_id))
@@ -3531,9 +3649,6 @@ async def _ingest_job_results(
         from services.ligandmpnn_interface_publication import publish_selected
         await publish_selected(current_job, output_path, session)
         return 0
-    if current_job is not None:
-        from services.rf_filter_stage_accounting import prepare_filter_stages, retain_filter_stages
-        retain_filter_stages(current_job, prepare_filter_stages(current_job, output_path))
     if _is_esmfold2_job(current_job):
         from services.core_protein_scientific_contract import revision_for_job
         if revision_for_job(current_job) == 1:
@@ -3562,6 +3677,7 @@ async def _ingest_job_results(
     job_result = await session.execute(select(Job).where(Job.id == job_id))
     current_job = job_result.scalar_one_or_none()
     if current_job and str(current_job.model_id or "") == "conformational_mapping":
+        from .conformational_mapping.persistence import ConformationalPersistenceError
         cm_request = (await session.execute(select(ConformationalMappingRequest).where(
             ConformationalMappingRequest.job_id == str(current_job.id),
         ))).scalar_one_or_none()
@@ -3573,6 +3689,8 @@ async def _ingest_job_results(
             )
         backend_directory = {
             "protenix_v2_ensemble": "canonical_protenix",
+            "opendde_v2_ensemble": "canonical_opendde",
+            "bioemu2_ensemble": "canonical_bioemu2",
             "confornets": "canonical_confornets",
             "external_import": "canonical_import",
         }.get(cm_request.backend)
@@ -3615,20 +3733,12 @@ async def _ingest_job_results(
                 required_index_fields = {
                     "schema_name", "schema_version", "request_id", "source_ensemble_sha256",
                     "records", "analysis", "lineage", "support", "missingness", "resampling",
+                    "structure_maps", "landscapes",
                 }
-                legacy_result_fields = {"structure_maps", "landscapes"}
-                global_result_fields = {"frustrampnn_result_references"}
-                allowed_index_fields = (
-                    required_index_fields | legacy_result_fields | global_result_fields
-                    | {"state_landscape_analyses"}
-                )
-                has_legacy_results = legacy_result_fields.issubset(derived)
-                has_global_results = global_result_fields.issubset(derived)
+                allowed_index_fields = required_index_fields | {"state_landscape_analyses", "frustratometer_summary"}
                 if (
                     not required_index_fields.issubset(derived)
                     or set(derived) - allowed_index_fields
-                    or has_legacy_results == has_global_results
-                    or (set(derived) & legacy_result_fields and not has_legacy_results)
                 ):
                     raise ConformationalPersistenceError("canonical derived index fields are incomplete or unknown")
                 if derived["schema_name"] != "cm_derived_index" or derived["schema_version"] != 1:
@@ -3661,166 +3771,22 @@ async def _ingest_job_results(
                     digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
                     if digest != item["sha256"] or artifact.stat().st_size != item["bytes"]:
                         raise ConformationalPersistenceError("canonical derived artifact identity mismatch")
-                if has_global_results:
-                    snapshots_path = result_root / "cm_complex_snapshots_v1.json"
-                    if snapshots_path.is_symlink() or not snapshots_path.is_file():
-                        raise ConformationalPersistenceError(
-                            "canonical CM snapshot authority is absent or unsafe"
-                        )
-                    snapshots = json.loads(snapshots_path.read_text(encoding="utf-8"))
-                    if not isinstance(snapshots, list) or not snapshots:
-                        raise ConformationalPersistenceError(
-                            "canonical CM snapshot authority is malformed"
-                        )
-                    references = derived["frustrampnn_result_references"]
-                    if (
-                        not isinstance(references, dict)
-                        or references.get("schema_name") != "cm_frustrampnn_result_references"
-                        or references.get("schema_version") != 1
-                        or references.get("parent_job_id") != str(current_job.id)
-                        or references.get("parent_workflow_id") != "conformational_mapping"
-                        or references.get("expected_cardinality") != len(ensemble["candidates"])
-                        or not isinstance(references.get("results"), list)
-                        or len(references["results"]) != len(ensemble["candidates"])
-                    ):
-                        raise ConformationalPersistenceError(
-                            "canonical FrustraMPNN result references are incomplete or unbound"
-                        )
-                    global_maps: list[dict[str, Any]] = []
-                    global_landscapes: list[dict[str, Any]] = []
-                    referenced_stage_paths: list[str] = []
-                    for reference in references["results"]:
-                        if not isinstance(reference, dict):
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result reference is malformed"
-                            )
-                        relative = Path(str(reference.get("bundle_relative_path") or ""))
-                        relative_text = relative.as_posix()
-                        if (
-                            relative.is_absolute()
-                            or relative_text != str(reference.get("bundle_relative_path") or "")
-                            or any(part in {"", ".", ".."} for part in relative.parts)
-                            or "\\" in str(reference.get("bundle_relative_path") or "")
-                        ):
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result reference path is unsafe"
-                            )
-                        unresolved_bundle_root = result_root / relative
-                        current_bundle_path = result_root
-                        try:
-                            for part in relative.parts:
-                                current_bundle_path = current_bundle_path / part
-                                if stat.S_ISLNK(os.lstat(current_bundle_path).st_mode):
-                                    raise ConformationalPersistenceError(
-                                        "canonical FrustraMPNN result bundle path is unsafe: contains a symlink"
-                                    )
-                        except OSError as exc:
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result bundle is unavailable"
-                            ) from exc
-                        bundle_root = unresolved_bundle_root.resolve(strict=True)
-                        bundle_root.relative_to(result_root.resolve())
-                        if not bundle_root.is_dir():
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result bundle is unsafe"
-                            )
-                        manifest_name = result_manifest_path(bundle_root)
-                        if manifest_name not in {V2_MANIFEST_PATH, V3_MANIFEST_PATH}:
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result generation is unsupported"
-                            )
-                        generation = 3 if manifest_name == V3_MANIFEST_PATH else 2
-                        manifest_path = bundle_root / manifest_name
-                        landscape_path = bundle_root / (
-                            f"frustrampnn_landscape_v{generation}.json"
-                        )
-                        structure_map_path = bundle_root / "frustrampnn_structure_map_v1.json"
-                        for artifact_path in (manifest_path, landscape_path, structure_map_path):
-                            if artifact_path.is_symlink() or not artifact_path.is_file():
-                                raise ConformationalPersistenceError(
-                                    "canonical FrustraMPNN result artifact is unsafe"
-                                )
-                        terminal_path = bundle_root / (
-                            f"workflow_component_result_v{generation}.json"
-                        )
-                        if terminal_path.is_symlink() or not terminal_path.is_file():
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN terminal result is unsafe"
-                            )
-                        if (
-                            hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-                            != reference.get("result_manifest_sha256")
-                            or hashlib.sha256(landscape_path.read_bytes()).hexdigest()
-                            != reference.get("landscape_sha256")
-                            or hashlib.sha256(structure_map_path.read_bytes()).hexdigest()
-                            != reference.get("structure_map_sha256")
-                        ):
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result reference hash mismatch"
-                            )
-                        landscape = json.loads(landscape_path.read_text(encoding="utf-8"))
-                        structure_map = json.loads(structure_map_path.read_text(encoding="utf-8"))
-                        candidate_id = str(reference.get("candidate_id") or "")
-                        if (
-                            landscape.get("candidate_id") != candidate_id
-                            or structure_map.get("candidate_id") != candidate_id
-                        ):
-                            raise ConformationalPersistenceError(
-                                "canonical FrustraMPNN result candidate binding mismatch"
-                            )
-                        global_landscapes.append(landscape)
-                        global_maps.append(structure_map)
-                        referenced_stage_paths.extend(
-                            (os.fspath(manifest_path), os.fspath(terminal_path))
-                        )
-                    await _ingest_explicit_frustrampnn_results(
-                        SimpleNamespace(
-                            id=current_job.id,
-                            provenance=current_job.provenance,
-                            stage_outputs={"frustrampnn": referenced_stage_paths},
-                        ),
-                        result_root,
-                        session,
-                        commit=False,
-                    )
-                    referenced_invocation_ids = {
-                        str(reference.get("invocation_id") or "")
-                        for reference in references["results"]
-                    }
-                    if "" in referenced_invocation_ids or len(referenced_invocation_ids) != len(
-                        references["results"]
-                    ):
-                        raise ConformationalPersistenceError(
-                            "canonical FrustraMPNN referenced result identities are incomplete"
-                        )
-                    referenced_count = int(
-                        await session.scalar(
-                            select(func.count())
-                            .select_from(FrustraMPNNResult)
-                            .where(
-                                FrustraMPNNResult.parent_job_id == str(current_job.id),
-                                FrustraMPNNResult.invocation_id.in_(referenced_invocation_ids),
-                            )
-                        )
-                        or 0
-                    )
-                    if referenced_count != len(referenced_invocation_ids):
-                        raise ConformationalPersistenceError(
-                            "canonical FrustraMPNN referenced result persistence is incomplete"
-                        )
-                    bundle["cm_frustrampnn_result_references"] = references
-                    bundle["cm_complex_snapshots"] = snapshots
-                    bundle["frustrampnn_structure_maps"] = global_maps
-                    bundle["frustrampnn_landscapes"] = global_landscapes
-                else:
-                    bundle["cm_structure_maps"] = derived.get("structure_maps", [])
-                    bundle["cm_frustration_landscapes"] = derived.get("landscapes", [])
+                bundle["cm_structure_maps"] = derived.get("structure_maps", [])
+                bundle["cm_frustration_landscapes"] = derived.get("landscapes", [])
                 bundle["cm_analysis_v1"] = derived.get("analysis")
                 bundle["cm_state_landscape_analyses"] = derived.get("state_landscape_analyses")
                 bundle["cm_lineage"] = derived.get("lineage")
                 bundle["cm_support"] = derived.get("support")
                 bundle["cm_missingness"] = derived.get("missingness")
                 bundle["cm_resampling_v1"] = derived.get("resampling")
+                if derived.get("frustratometer_summary") is not None:
+                    bundle["cm_frustratometer_summary_v1"] = derived["frustratometer_summary"]
+                if bundle.get("cm_analysis_v1") is None:
+                    bundle.pop("cm_analysis_v1", None)
+                if bundle.get("cm_support") is None:
+                    bundle.pop("cm_support", None)
+                if bundle.get("cm_missingness") is None:
+                    bundle.pop("cm_missingness", None)
                 bundle["cm_derived_files"] = records
             except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
                 raise ConformationalPersistenceError(
@@ -3836,17 +3802,19 @@ async def _ingest_job_results(
                 from starlette.concurrency import run_in_threadpool
                 from .conformational_mapping.analysis import refresh_cm_analysis_on_controller
 
-                landscapes_list = (
-                    bundle.get("frustrampnn_landscapes")
-                    if bundle.get("frustrampnn_landscapes") is not None
-                    else bundle.get("cm_frustration_landscapes")
-                ) or []
+                landscapes_list = bundle.get("cm_frustration_landscapes") or []
                 landscapes_map = {
                     str(item["candidate_id"]): item
                     for item in landscapes_list
                     if isinstance(item, dict) and item.get("candidate_id")
                 }
                 cm_policy = (cm_request.request_json or {}).get("analysis_policy") or existing_cm_analysis.get("ranking_policy")
+                frustra_summary = bundle.get("cm_frustratometer_summary_v1")
+                scored_ids: list[str] | None = None
+                if isinstance(frustra_summary, Mapping) and frustra_summary.get("status") == "partial":
+                    raw_scored = frustra_summary.get("scored_candidate_ids")
+                    if isinstance(raw_scored, list) and raw_scored:
+                        scored_ids = [str(cid) for cid in raw_scored]
                 if landscapes_map and isinstance(cm_policy, dict):
                     refreshed_analysis, refreshed_support, refreshed_missingness = await run_in_threadpool(
                         lambda: refresh_cm_analysis_on_controller(
@@ -3855,6 +3823,7 @@ async def _ingest_job_results(
                             landscapes_by_candidate=landscapes_map,
                             policy=cm_policy,
                             existing_analysis=existing_cm_analysis,
+                            scored_candidate_ids=scored_ids,
                         )
                     )
                     if refreshed_analysis.get("stats_status") == "available":
@@ -3879,6 +3848,43 @@ async def _ingest_job_results(
                 result_root=result_root,
                 output_path=output_path,
             )
+        if cm_request.backend == "bioemu2_ensemble":
+            from .conformational_mapping.bioemu2_mds import ingest_bioemu2_mds_for_job
+            from .conformational_mapping.bioemu2_convergence import ingest_bioemu2_convergence_for_job
+
+            try:
+                async with session.begin_nested():
+                    await ingest_bioemu2_mds_for_job(
+                        session,
+                        current_job,
+                        request_id=str(cm_request.request_id),
+                        result_root=result_root,
+                    )
+            except Exception as exc:
+                print(
+                    f"[Ingester] BioEmu2 optional MDS ingestion failed for job {current_job.id}: {exc}"
+                )
+            req_bioemu2 = (cm_request.request_json or {}).get("bioemu2")
+            req_prop = req_bioemu2.get("propagation") if isinstance(req_bioemu2, Mapping) else None
+            is_bioemu2_rollout = (
+                isinstance(req_bioemu2, Mapping)
+                and req_bioemu2.get("sampling_kind") == "propagation"
+                and isinstance(req_prop, Mapping)
+                and req_prop.get("propagation_mode") == "rollout"
+            )
+            if is_bioemu2_rollout:
+                try:
+                    async with session.begin_nested():
+                        await ingest_bioemu2_convergence_for_job(
+                            session,
+                            current_job,
+                            request_id=str(cm_request.request_id),
+                            result_root=result_root,
+                        )
+                except Exception as exc:
+                    print(
+                        f"[Ingester] BioEmu2 optional rollout convergence ingestion failed for job {current_job.id}: {exc}"
+                    )
         return len(ensemble["candidates"])
     # These newly connected public callers have one native, byte-bound
     # sequence-only collection. Do not treat preparation files, retained raw
@@ -3913,7 +3919,7 @@ async def _ingest_job_results(
                 output_path,
                 parent_job_id=str(current_job.id),
             )
-        except FrustraMPNNPersistenceError:
+        except CanonicalPublicationError:
             await session.rollback()
             raise
         if canonical_preflight is not None:
@@ -3921,6 +3927,17 @@ async def _ingest_job_results(
 
     # Stage-review rows are ephemeral parent-review artifacts. Remove them before
     # real final-stage ingestion so completed jobs don't double-count review rows.
+    from metric_models import delete_design_metrics_for_design_ids
+    _ephemeral_review_ids = [
+        str(r) for r in (await session.execute(
+            select(Design.id).where(
+                Design.job_id == job_id,
+                Design.source_stage.is_not(None),
+            )
+        )).scalars().all() if r
+    ]
+    if _ephemeral_review_ids:
+        await delete_design_metrics_for_design_ids(session, _ephemeral_review_ids)
     await session.execute(
         delete(Design).where(
             Design.job_id == job_id,
@@ -4028,8 +4045,8 @@ async def _ingest_job_results(
                         producer_model_id=_fampnn_producer_identity(fam_payload, structure_path),
                         job_id=job_id,
                         name=design_name,
-                        pdb_path=str(structure_path) if structure_path else None,
-                        json_path=str(fam_json_path) if fam_json_path and fam_json_path.exists() else None,
+                        pdb_path=_portable_design_path(structure_path) if structure_path else None,
+                        json_path=_portable_design_path(fam_json_path) if fam_json_path and fam_json_path.exists() else None,
                         
                         # Backbone grouping
                         backbone_id=parse_backbone_id(design_name),
@@ -4108,7 +4125,7 @@ async def _ingest_job_results(
             
             print(f"[Ingester] Ingested {designs_created} designs for job {job_id}")
             
-        except FrustraMPNNPersistenceError:
+        except CanonicalPublicationError:
             await session.rollback()
             raise
         except Exception as e:
@@ -4435,7 +4452,6 @@ def _verify_maturation_comparison_binding(design: "Design", job: "Job", score_da
     score-supplied path or digest to select the reference or request to verify.
     """
     import hashlib
-    from services.frustrampnn.contracts import canonical_json_loads
 
     if design.job_id != job.id:
         raise ValueError("comparison ingress requires the design's owning Job")
@@ -4448,9 +4464,9 @@ def _verify_maturation_comparison_binding(design: "Design", job: "Job", score_da
             raise ValueError("maturation comparison evidence missing for full-domain metrics")
         return
     try:
-        candidate_path = Path(design.pdb_path)
+        candidate_path = _resolve_design_path(design.pdb_path) or resolve_runtime_data_path(design.pdb_path)
         candidate = candidate_path.read_bytes()
-        reference = Path(design.source_pdb_path).read_bytes()
+        reference = (_resolve_design_path(design.source_pdb_path) or resolve_runtime_data_path(design.source_pdb_path)).read_bytes()
         request_bytes = Path(str(candidate_path) + ".comparison.json").read_bytes()
         request = canonical_json_loads(request_bytes)
     except (OSError, TypeError, ValueError) as exc:
@@ -4553,7 +4569,7 @@ def _inherit_source_design_metrics(
     same_structure = False
     if source_design is not None and structure_path and getattr(source_design, "pdb_path", None):
         try:
-            same_structure = file_sha256(structure_path) == file_sha256(Path(source_design.pdb_path))
+            same_structure = file_sha256(structure_path) == file_sha256(_resolve_design_path(source_design.pdb_path) or resolve_runtime_data_path(source_design.pdb_path))
         except OSError:
             pass
     # Lineage is not fresh evidence for modified coordinates or sequence. Keep
@@ -4643,7 +4659,6 @@ def _persist_ppiflow_rank_evidence(
     """
     import hashlib
     from services.core_protein_scientific_contract import revision_for_job
-    from services.frustrampnn.contracts import canonical_json_loads
     from services.design_metrics import build_ppiflow_rank_envelope
 
     if revision_for_job(job) != 1:
@@ -4658,7 +4673,7 @@ def _persist_ppiflow_rank_evidence(
         raise ValueError("invalid maturation score document")
     source_hash = hashlib.sha256(score_snapshot).hexdigest()
     try:
-        structure_hash = hashlib.sha256(Path(design.pdb_path).read_bytes()).hexdigest()
+        structure_hash = hashlib.sha256((_resolve_design_path(design.pdb_path) or resolve_runtime_data_path(design.pdb_path)).read_bytes()).hexdigest()
     except (OSError, TypeError):
         structure_hash = None
     binding = {"candidate_id": design.name, "document_id": "primary",
@@ -4815,8 +4830,7 @@ async def ingest_maturation_data(
             import json as json_mod
             score_snapshot = json_path.read_bytes()
             if strict_maturation:
-                from services.frustrampnn.contracts import canonical_json_loads
-                data = canonical_json_loads(score_snapshot)
+                            data = canonical_json_loads(score_snapshot)
             else:
                 data = json_mod.loads(score_snapshot)
         except Exception as e:
@@ -4891,7 +4905,7 @@ async def ingest_maturation_data(
         if epitope_residues and design.id not in geometry_applied_design_ids:
             try:
                 geometry_metrics = compute_contact_geometry_metrics(
-                    pdb_path=Path(design.pdb_path),
+                    pdb_path=_resolve_design_path(design.pdb_path) or resolve_runtime_data_path(design.pdb_path),
                     epitope_residues=epitope_residues,
                     antibody_chain=design.detected_antibody_chains or antibody_chain_hint,
                     target_chain=design.detected_target_chain or target_chain_hint,
@@ -4904,12 +4918,13 @@ async def ingest_maturation_data(
                 print(f"[Ingester] Failed PPIFlow contact-geometry scoring for {design.name}: {exc}")
             geometry_applied_design_ids.add(design.id)
 
-        fam_json_path = _find_fampnn_sidecar_path(Path(design.pdb_path), output_path)
+        resolved_mat_pdb = _resolve_design_path(design.pdb_path) or resolve_runtime_data_path(design.pdb_path)
+        fam_json_path = _find_fampnn_sidecar_path(resolved_mat_pdb, output_path)
         fam_payload = _load_json_payload(fam_json_path)
-        fam_metrics = _extract_fampnn_metrics(fam_payload, Path(design.pdb_path))
+        fam_metrics = _extract_fampnn_metrics(fam_payload, resolved_mat_pdb)
         fampnn_record = _build_fampnn_payload(fam_payload, fam_metrics)
         if fam_json_path and not design.json_path:
-            design.json_path = str(fam_json_path)
+            design.json_path = _portable_design_path(fam_json_path)
         if fam_metrics.get("avg_psce") is not None:
             design.fampnn_psce = fam_metrics["avg_psce"]
         if fam_metrics.get("binder_length") is not None:
@@ -4936,7 +4951,7 @@ async def ingest_maturation_data(
             else None
         )
         structure_cdr_lengths = _coalesce_cdr_lengths(
-            _parse_hlt_cdr_lengths(Path(design.pdb_path) if design.pdb_path else None),
+            _parse_hlt_cdr_lengths(_resolve_design_path(design.pdb_path) if design.pdb_path else None),
             _parse_source_cdr_lengths(
                 provenance_ppiflow.get("source_pdb_path") if isinstance(provenance_ppiflow, dict) else None
             ),
@@ -5157,8 +5172,8 @@ async def ingest_published_maturation_structures(
             id=str(uuid.uuid4()),
             job_id=job_id,
             name=design_name,
-            pdb_path=str(structure_path),
-            json_path=str(fam_json_path) if fam_json_path else None,
+            pdb_path=_portable_design_path(structure_path),
+            json_path=_portable_design_path(fam_json_path) if fam_json_path else None,
             backbone_id=parse_backbone_id(design_name),
             **_design_lineage_fields(job_context, lineage),
             producer_model_id="ppiflow",
@@ -5190,6 +5205,7 @@ async def ingest_published_maturation_structures(
         created += 1
 
     if created > 0 and commit:
+        await _finalize_ingested_designs(session, job_id, job=current_job, output_path=output_path)
         await session.commit()
         print(f"[Ingester] Backfilled {created} published maturation structures for job {job_id}")
 
@@ -5316,8 +5332,8 @@ async def ingest_collected_ppiflow_structures(
             id=str(uuid.uuid4()),
             job_id=job_id,
             name=design_name,
-            pdb_path=str(structure_path),
-            json_path=str(fam_json_path) if fam_json_path and fam_json_path.exists() else None,
+            pdb_path=_portable_design_path(structure_path),
+            json_path=_portable_design_path(fam_json_path) if fam_json_path and fam_json_path.exists() else None,
             backbone_id=parse_backbone_id(design_name),
             **_design_lineage_fields(
                 job_context,
@@ -5356,6 +5372,7 @@ async def ingest_collected_ppiflow_structures(
         created += 1
 
     if created > 0 and commit:
+        await _finalize_ingested_designs(session, job_id, job=current_job, output_path=output_path)
         await session.commit()
         print(f"[Ingester] Backfilled {created} collected PPIFlow structures for job {job_id}")
 
@@ -5477,7 +5494,7 @@ async def ingest_loose_files(
             fields["artifact_schema_version"] = 1 if fields["artifact_class"] else None
             design = Design(
                 id=str(uuid.uuid4()), job_id=job_id, name=structure_path.stem,
-                pdb_path=str(structure_path), json_path=str(json_path),
+                pdb_path=_portable_design_path(structure_path), json_path=_portable_design_path(json_path),
                 producer_model_id=producer,
                 stage_family=producer or current_model_id,
                 stage_mode=payload.get("stage_mode") or current_mode,
@@ -5501,6 +5518,7 @@ async def ingest_loose_files(
             existing_documents.add(str(structure_path.resolve()))
             created += 1
         if created and commit:
+            await _finalize_ingested_designs(session, job_id, job=current_job, output_path=output_path)
             await session.commit()
         return created
 
@@ -5538,7 +5556,6 @@ async def ingest_loose_files(
 
     # Locations to search for confidence/metrics JSONs
     # Boltz outputs often in pdb_files/predictions/
-    # RF3 outputs in pdb_files/rf3/output/*/
     if is_fold_cp:
         search_paths = [output_path / "json_files" / "predictions"]
     elif plr_final_path is not None:
@@ -5557,25 +5574,15 @@ async def ingest_loose_files(
             output_path,
         ]
     
-    # Also search RF3 nested output directories
-    if plr_final_path is None and boltzgen_filtered_path is None:
-        rf3_base = output_path / "pdb_files" / "rf3" / "output"
-        if rf3_base.exists():
-            for subdir in rf3_base.iterdir():
-                if subdir.is_dir():
-                    search_paths.append(subdir)
-                    # Also search seed-*/sample-* subdirs
-                    for sample_dir in subdir.glob("seed-*_sample-*"):
-                        if sample_dir.is_dir():
-                            search_paths.append(sample_dir)
-
     # Protenix outputs: predictions/{design_name}/ containing .cif + confidence.json
     if plr_final_path is None and boltzgen_filtered_path is None:
         protenix_base = output_path / "pdb_files" / "predictions"
         if not protenix_base.exists():
             protenix_base = output_path / "run" / "protenix" / "predictions"
         protenix_run_base = output_path / "run" / "protenix_complex" / "predictions"
-        for pbase in [protenix_base, protenix_run_base]:
+        opendde_run_base = output_path / "run" / "opendde" / "predictions"
+        opendde_complex_base = output_path / "run" / "opendde_complex" / "predictions"
+        for pbase in [protenix_base, protenix_run_base, opendde_run_base, opendde_complex_base]:
             if pbase.exists():
                 for subdir in pbase.iterdir():
                     if subdir.is_dir():
@@ -5662,12 +5669,14 @@ async def ingest_loose_files(
                 existing_fold_cp = fold_cp_by_path.get(str(fold_cp_structure)) if fold_cp_structure else None
                 if fold_cp_structure and not existing_fold_cp:
                     named_row = fold_cp_by_name.get(design_name)
-                    if named_row and named_row.pdb_path == str(fold_cp_structure):
+                    from services.storage_paths import same_storage_path
+                    if named_row and same_storage_path(named_row.pdb_path, fold_cp_structure):
                         existing_fold_cp = named_row
                 if design_name in ingested_names and not existing_fold_cp:
                     metric_results_found = True
                     continue
-                if existing_fold_cp and existing_fold_cp.json_path == str(json_file):
+                from services.storage_paths import same_storage_path
+                if existing_fold_cp and same_storage_path(existing_fold_cp.json_path, json_file):
                     metric_results_found = True
                     continue
 
@@ -5750,11 +5759,12 @@ async def ingest_loose_files(
                     except Exception as e:
                         print(f"[Ingester] Error parsing affinity file {affinity_file}: {e}")
 
-                # Extract per-residue pLDDT from PDB B-factors
-                _, residue_plddt = extract_plddt_from_pdb(structure_path)
-                structure_cdr_lengths = _parse_hlt_cdr_lengths(Path(structure_path))
+                # Extract per-residue pLDDT, roles, and geometry off the event loop
+                _, residue_plddt = await asyncio.to_thread(extract_plddt_from_pdb, structure_path)
+                structure_cdr_lengths = await asyncio.to_thread(_parse_hlt_cdr_lengths, Path(structure_path))
                 
-                structure_role_fields = _resolve_validation_structure_role_fields(
+                structure_role_fields = await asyncio.to_thread(
+                    _resolve_validation_structure_role_fields,
                     structure_path=Path(structure_path),
                     job_params=job_params,
                     detected_antibody_chains=detected_antibody_chains,
@@ -5763,7 +5773,8 @@ async def ingest_loose_files(
                 geometry_fields = dict(structure_role_fields)
                 if allow_validation_interface_metrics:
                     geometry_fields.update(
-                        _compute_validation_geometry_fields(
+                        await asyncio.to_thread(
+                            _compute_validation_geometry_fields,
                             structure_path=Path(structure_path),
                             job_params=job_params,
                             detected_antibody_chains=structure_role_fields.get("detected_antibody_chains"),
@@ -5805,7 +5816,8 @@ async def ingest_loose_files(
                 combined_confidence = dict(metrics) if isinstance(metrics, dict) else {}
                 if fampnn_record:
                     combined_confidence["fampnn"] = fampnn_record
-                aligned_error_fields = _strict_aligned_error_fields(
+                aligned_error_fields = await asyncio.to_thread(
+                    _strict_aligned_error_fields,
                     structure_path=Path(structure_path),
                     summary_json_path=Path(json_file) if json_file else None,
                     detected_antibody_chains=structure_role_fields.get("detected_antibody_chains"),
@@ -5816,8 +5828,8 @@ async def ingest_loose_files(
                     id=str(uuid.uuid4()),
                     job_id=job_id,
                     name=design_name,
-                    pdb_path=str(structure_path),
-                    json_path=str(json_file) if json_file else (str(fam_json_path) if fam_json_path.exists() else None),
+                    pdb_path=_portable_design_path(structure_path),
+                    json_path=_portable_design_path(json_file) if json_file else (_portable_design_path(fam_json_path) if fam_json_path.exists() else None),
                     producer_model_id="boltz_cp_experimental" if is_fold_cp else "boltz2",
                     
                     # Backbone grouping
@@ -5909,141 +5921,13 @@ async def ingest_loose_files(
             except Exception as e:
                 print(f"[Ingester] Error parsing Boltz2 file {json_file}: {e}")
         
-        # RF3: Look for *_summary_confidences.json patterns
-        rf3_jsons = list(search_dir.rglob("*_summary_confidences.json")) if recursive_scan else list(search_dir.glob("*_summary_confidences.json"))
-        for json_file in rf3_jsons:
-            try:
-                # Filename format: DESIGNNAME_summary_confidences.json
-                design_name = json_file.stem.replace("_summary_confidences", "")
-                
-                if design_name in ingested_names:
-                    metric_results_found = True
-                    continue
-                
-                # Look for corresponding structure file (RF3 outputs .cif not .pdb)
-                # Try CIF first (RF3 default), then PDB as fallback
-                structure_path = None
-                
-                # Check for CIF with _model suffix
-                cif_path = search_dir / f"{design_name}_model.cif"
-                if not cif_path.exists():
-                    cif_path = search_dir / f"{design_name}.cif"
-                if not cif_path.exists():
-                    cif_path = search_dir.parent / f"{design_name}_model.cif"
-                if not cif_path.exists():
-                    cif_path = search_dir.parent / f"{design_name}.cif"
-                
-                if cif_path.exists():
-                    structure_path = cif_path
-                else:
-                    # Fallback to PDB
-                    pdb_path = search_dir / f"{design_name}.pdb"
-                    if not pdb_path.exists():
-                        pdb_path = search_dir.parent / f"{design_name}.pdb"
-                    if not pdb_path.exists():
-                        pdb_path = search_dir.parent.parent / f"{design_name}.pdb"
-                    if not pdb_path.exists():
-                        # Try without seed/sample suffix
-                        base_name = design_name.rsplit("_seed-", 1)[0]
-                        pdb_path = output_path / "pdb_files" / f"{base_name}.pdb"
-                    if pdb_path.exists():
-                        structure_path = pdb_path
-                
-                if not structure_path:
-                    print(f"[Ingester] No structure file found for RF3 design {design_name}")
-                    continue
-                    
-                # Read RF3 metrics
-                with open(json_file, 'r') as f:
-                    metrics = json.load(f)
-                
-                # RF3 format: overall_plddt, ptm, iptm, overall_pae, ranking_score
-                plddt = metrics.get('overall_plddt')
-                if plddt is not None and plddt <= 1.0:
-                    plddt = plddt * 100.0
-                
-                pae = metrics.get('overall_pae')
-                ptm = metrics.get('ptm')
-                iptm = metrics.get('iptm')
-                ranking_score = metrics.get('ranking_score')
-                
-                # Use ranking_score as confidence if available
-                conf_score = ranking_score if ranking_score is not None else None
-                
-                # Extract per-residue pLDDT from structure B-factors (works for both PDB and CIF via Biotite)
-                from .structure_utils import get_residue_plddt
-                _, residue_plddt = get_residue_plddt(structure_path)
-                structure_cdr_lengths = _parse_hlt_cdr_lengths(Path(structure_path))
-                lineage = await _resolve_parent_design_lineage(
-                    session,
-                    job_context,
-                    design_name,
-                    cache=lineage_cache,
-                )
-                aligned_error_fields = _strict_aligned_error_fields(
-                    structure_path=Path(structure_path),
-                    summary_json_path=Path(json_file),
-                    detected_antibody_chains=detected_antibody_chains,
-                    detected_target_chain=detected_target_chain,
-                )
-                
-                # Create design
-                design = Design(
-                    id=str(uuid.uuid4()),
-                    job_id=job_id,
-                    name=design_name,
-                    pdb_path=str(structure_path),  # Can be .cif or .pdb
-                    json_path=str(json_file),
-                    
-                    # Backbone grouping
-                    backbone_id=parse_backbone_id(design_name),
-                    **_design_lineage_fields(
-                        job_context,
-                        lineage,
-                        producer_job=current_job,
-                        producer_payload=metrics,
-                    ),
-                    stage_family=job_context.get("stage_family"),
-                    stage_mode=job_context.get("stage_mode"),
-                    selected_loop_scope=job_context.get("selected_loop_scope"),
-                    provenance=job_context.get("provenance", {}),
-                    producer_model_id="rf3",
-                    
-                    # Metrics
-                    plddt_overall=safe_float(plddt),
-                    pae_overall=safe_float(pae),
-                    ptm=safe_float(ptm),
-                    iptm=safe_float(iptm),  # NEW: Store RF3 iptm
-                    conf_score=safe_float(conf_score),
-                    residue_plddt=residue_plddt,
-                    confidence_metrics=metrics,
-                    detected_antibody_chains=detected_antibody_chains,
-                    detected_target_chain=detected_target_chain,
-                    cdr_h1_length=structure_cdr_lengths.get("H1"),
-                    cdr_h2_length=structure_cdr_lengths.get("H2"),
-                    cdr_h3_length=structure_cdr_lengths.get("H3"),
-                    cdr_l1_length=structure_cdr_lengths.get("L1"),
-                    cdr_l2_length=structure_cdr_lengths.get("L2"),
-                    cdr_l3_length=structure_cdr_lengths.get("L3"),
-                    **aligned_error_fields,
-                    
-                    # Defaults for others
-                    is_favorite=False,
-                    created_at=datetime.utcnow()
-                )
-                
-                session.add(design)
-                designs_created += 1
-                ingested_names.add(design_name)
-                
-            except Exception as e:
-                print(f"[Ingester] Error parsing RF3 file {json_file}: {e}")
-
         # PROTENIX: Current CLI emits *_summary_confidence_sample_*.json alongside
         # *_sample_*.cif in predictions/. Keep legacy confidence.json parsing too.
         protenix_jsons = set()
         if search_dir.name in {"pdb_files", "predictions", "validated_designs", "collected"}:
             for json_path in search_dir.rglob("*_summary_confidence_sample_*.json"):
+                protenix_jsons.add(json_path)
+            for json_path in search_dir.rglob("*_summary_confidences.json"):
                 protenix_jsons.add(json_path)
             for sub in search_dir.iterdir():
                 if sub.is_dir():
@@ -6052,6 +5936,8 @@ async def ingest_loose_files(
                         protenix_jsons.add(conf_json)
         else:
             for json_path in search_dir.glob("*_summary_confidence_sample_*.json"):
+                protenix_jsons.add(json_path)
+            for json_path in search_dir.glob("*_summary_confidences.json"):
                 protenix_jsons.add(json_path)
             conf_json = search_dir / "confidence.json"
             if conf_json.exists():
@@ -6066,9 +5952,12 @@ async def ingest_loose_files(
                 # New format:
                 #   <name>_summary_confidence_sample_<rank>.json
                 #   <name>_sample_<rank>.cif
-                if "_summary_confidence_sample_" in stem:
-                    base_name, sample_rank = stem.rsplit("_summary_confidence_sample_", 1)
-                    design_name = f"{base_name}_sample_{sample_rank}"
+                if "_summary_confidence_sample_" in stem or stem.endswith("_summary_confidences"):
+                    if "_summary_confidence_sample_" in stem:
+                        base_name, sample_rank = stem.rsplit("_summary_confidence_sample_", 1)
+                        design_name = f"{base_name}_sample_{sample_rank}"
+                    else:
+                        design_name = stem[: -len("_summary_confidences")]
                     candidate = json_file.with_name(f"{design_name}.cif")
                     if not candidate.exists():
                         candidate = json_file.with_name(f"{design_name}.pdb")
@@ -6086,7 +5975,8 @@ async def ingest_loose_files(
                                 import re
                                 label = re.sub(r"[^A-Za-z0-9._-]", "_", relative.with_suffix('').as_posix())[:100]
                                 digest = hashlib.sha256(relative.as_posix().encode()).hexdigest()[:12]
-                                design_name = f"protenix_{label}_{digest}"
+                                _producer = _resolve_protenix_dialect_producer_model_id(current_job, job_params)
+                                design_name = f"{_producer}_{label}_{digest}"
 
                 if design_name in ingested_names:
                     metric_results_found = True
@@ -6121,11 +6011,21 @@ async def ingest_loose_files(
                     metrics.get('full_plddt')
                     or metrics.get('complex_plddt')
                     or metrics.get('plddt')
+                    if (
+                        metrics.get('full_plddt') is not None
+                        or metrics.get('complex_plddt') is not None
+                        or metrics.get('plddt') is not None
+                    )
+                    else metrics.get('mean_plddt')
                 )
                 if plddt is not None and plddt <= 1.0:
                     plddt = plddt * 100.0
 
-                conf_score = metrics.get('ranking_score') or metrics.get('confidence_score')
+                conf_score = (
+                    metrics.get('ranking_score') if metrics.get('ranking_score') is not None
+                    else metrics.get('pb_ranking_score') if metrics.get('pb_ranking_score') is not None
+                    else metrics.get('confidence_score')
+                )
                 ptm = metrics.get('full_ptm') or metrics.get('ptm')
                 iptm = metrics.get('full_iptm') or metrics.get('iptm')
                 protein_iptm = metrics.get('protein_iptm')
@@ -6145,6 +6045,8 @@ async def ingest_loose_files(
                 disorder = metrics.get('disorder')
                 if disorder is None:
                     disorder = metrics.get('full_disorder_prob_mean')
+                if disorder is None:
+                    disorder = metrics.get('fraction_disordered')
                 num_recycles = metrics.get('num_recycles')
                 rmsd_overall = metrics.get('rmsd_overall') or metrics.get('protenix_overall_rmsd')
                 rmsd_binder = metrics.get('rmsd_binder') or metrics.get('protenix_binder_rmsd')
@@ -6154,9 +6056,9 @@ async def ingest_loose_files(
                 # backfilled into the PAE column if we want strict downstream interface scoring.
                 pae = metrics.get('complex_pae') or metrics.get('pae')
 
-                # Extract per-residue pLDDT from CIF B-factors
-                _, residue_plddt = extract_plddt_from_pdb(structure_path)
-                structure_cdr_lengths = _parse_hlt_cdr_lengths(Path(structure_path))
+                # Extract per-residue pLDDT, roles, geometry, and aligned-error off the event loop
+                _, residue_plddt = await asyncio.to_thread(extract_plddt_from_pdb, structure_path)
+                structure_cdr_lengths = await asyncio.to_thread(_parse_hlt_cdr_lengths, Path(structure_path))
 
                 plddt_binder = None
                 plddt_target = None
@@ -6168,14 +6070,16 @@ async def ingest_loose_files(
                     if plddt_target is not None and plddt_target <= 1.0:
                         plddt_target *= 100.0
 
-                structure_role_fields = _resolve_validation_structure_role_fields(
+                structure_role_fields = await asyncio.to_thread(
+                    _resolve_validation_structure_role_fields,
                     structure_path=Path(structure_path),
                     job_params=job_params,
                     detected_antibody_chains=detected_antibody_chains,
                     detected_target_chain=detected_target_chain,
                 )
                 geometry_fields = (
-                    _compute_validation_geometry_fields(
+                    await asyncio.to_thread(
+                        _compute_validation_geometry_fields,
                         structure_path=Path(structure_path),
                         job_params=job_params,
                         detected_antibody_chains=structure_role_fields.get("detected_antibody_chains"),
@@ -6190,7 +6094,8 @@ async def ingest_loose_files(
                     design_name,
                     cache=lineage_cache,
                 )
-                aligned_error_fields = _strict_aligned_error_fields(
+                aligned_error_fields = await asyncio.to_thread(
+                    _strict_aligned_error_fields,
                     structure_path=Path(structure_path),
                     summary_json_path=Path(json_file),
                     detected_antibody_chains=structure_role_fields.get("detected_antibody_chains"),
@@ -6201,8 +6106,8 @@ async def ingest_loose_files(
                     id=str(uuid.uuid4()),
                     job_id=job_id,
                     name=design_name,
-                    pdb_path=str(structure_path),
-                    json_path=str(json_file),
+                    pdb_path=_portable_design_path(structure_path),
+                    json_path=_portable_design_path(json_file),
 
                     backbone_id=parse_backbone_id(design_name),
                     **_design_lineage_fields(
@@ -6215,7 +6120,9 @@ async def ingest_loose_files(
                     stage_mode=(metrics.get("stage_mode") or job_context.get("stage_mode")),
                     selected_loop_scope=job_context.get("selected_loop_scope"),
                     provenance=job_context.get("provenance", {}),
-                    producer_model_id="protenix",
+                    producer_model_id=_resolve_protenix_dialect_producer_model_id(
+                        current_job, job_params, metrics,
+                    ),
                     **_geometry_design_fields(geometry_fields),
 
                     plddt_overall=safe_float(plddt),
@@ -6277,7 +6184,7 @@ async def ingest_loose_files(
         else:
             structure_paths = []
             existing_documents = {
-                str(Path(path).resolve()) for path in (await session.scalars(
+                str((_resolve_design_path(path) or Path(path)).resolve()) for path in (await session.scalars(
                     select(Design.pdb_path).where(Design.job_id == job_id,
                                                   Design.source_stage.is_(None))
                 )).all() if path
@@ -6373,17 +6280,18 @@ async def ingest_loose_files(
                     allow_structure_psce=job_context.get("stage_family") == "fampnn" and not is_fold_cp)
                 fampnn_record = _build_fampnn_payload(fam_payload, fam_metrics)
                     
-                plddt, residue_plddt = extract_plddt_from_pdb(structure_path)
+                plddt, residue_plddt = await asyncio.to_thread(extract_plddt_from_pdb, structure_path)
                 if fampnn_record and str(job_context.get("stage_family") or "").strip().lower() == "fampnn":
                     if plddt is not None and plddt <= 0:
                         plddt = None
                     if isinstance(residue_plddt, list) and not any(safe_float(value) and safe_float(value) > 0 for value in residue_plddt):
                         residue_plddt = None
-                structure_cdr_lengths = _parse_hlt_cdr_lengths(Path(structure_path))
+                structure_cdr_lengths = await asyncio.to_thread(_parse_hlt_cdr_lengths, Path(structure_path))
                 epitope_contact_count = None
                 epitope_min_distance = None
                 if epitope_residues and structure_path:
-                    epitope_contact_count, epitope_min_distance = calculate_epitope_contacts(
+                    epitope_contact_count, epitope_min_distance = await asyncio.to_thread(
+                        calculate_epitope_contacts,
                         structure_path,
                         epitope_residues,
                         antibody_chain="A",
@@ -6407,8 +6315,8 @@ async def ingest_loose_files(
                     id=str(uuid.uuid4()),
                     job_id=job_id,
                     name=design_name,
-                    pdb_path=str(structure_path),
-                    json_path=str(fam_json_path) if fam_json_path and fam_json_path.exists() else None,
+                    pdb_path=_portable_design_path(structure_path),
+                    json_path=_portable_design_path(fam_json_path) if fam_json_path and fam_json_path.exists() else None,
                     
                     backbone_id=parse_backbone_id(design_name),
                     **_design_lineage_fields(
@@ -6469,6 +6377,7 @@ async def ingest_loose_files(
 
     if (designs_created > 0 or designs_enriched > 0) and commit:
         try:
+            await _finalize_ingested_designs(session, job_id, job=current_job, output_path=output_path)
             await session.commit()
             print(f"[Ingester] Ingested {designs_created} designs from loose files for job {job_id}")
         except Exception as e:
@@ -6502,8 +6411,7 @@ def extract_pdb_files(output_path: Path) -> Path:
     # Look for result tar.gz files to extract
     tar_locations = [
         output_path / "run" / "af2" / "af2_results.tar.gz",
-        output_path / "run" / "boltz" / "boltz_results.tar.gz", 
-        output_path / "run" / "rf3" / "rf3_results.tar.gz",
+        output_path / "run" / "boltz" / "boltz_results.tar.gz",
         output_path / "results" / "best_designs.tar.gz",
     ]
     
@@ -6544,12 +6452,12 @@ def find_pdb_path(
     raw_key = (producer_output_key or "").strip()
     if raw_key:
         if "\\" in raw_key:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "protein_design producer output key is unsafe"
             )
         key_path = Path(raw_key)
         if key_path.is_absolute() or any(part in {"", ".", ".."} for part in key_path.parts):
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "protein_design producer output key is unsafe"
             )
         filename = key_path.name
@@ -6560,7 +6468,7 @@ def find_pdb_path(
         or Path(filename).name != filename
         or Path(filename).suffix.lower() not in ({".pdb", ".cif", ".mmcif"} if raw_key else {".pdb"})
     ):
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             "protein_design published structure identity is unsafe"
         )
 
@@ -6575,7 +6483,7 @@ def find_pdb_path(
         try:
             present = candidate.exists() or candidate.is_symlink()
         except OSError as exc:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "protein_design published structure is unsafe"
             ) from exc
         if not present:
@@ -6591,18 +6499,18 @@ def find_pdb_path(
                     digest.update(chunk)
             finally:
                 os.close(fd)
-        except (OSError, FrustraMPNNPersistenceError) as exc:
-            raise FrustraMPNNPersistenceError(
+        except (OSError, CanonicalPublicationError) as exc:
+            raise CanonicalPublicationError(
                 "protein_design published structure is an unsafe symlink or non-regular file"
             ) from exc
         matches.append((candidate, digest.hexdigest()))
 
     if not matches:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             f"protein_design published structure is missing: {filename}"
         )
     if len(matches) != 1:
-        raise FrustraMPNNPersistenceError(
+        raise CanonicalPublicationError(
             f"protein_design published structure is ambiguous: {filename}"
         )
 
@@ -6610,11 +6518,11 @@ def find_pdb_path(
     expected_sha256 = (producer_artifact_sha256 or "").strip().lower()
     if expected_sha256:
         if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "protein_design producer artifact SHA-256 is invalid"
             )
         if observed_sha256 != expected_sha256:
-            raise FrustraMPNNPersistenceError(
+            raise CanonicalPublicationError(
                 "protein_design published structure SHA-256 contradicts producer identity"
             )
     return os.fspath(selected)
@@ -6695,7 +6603,7 @@ async def get_job_summary_metrics(output_dir: str) -> dict:
     """
     Read success_metrics.json for job summary stats.
     """
-    metrics_path = Path(output_dir) / "results" / "success_metrics.json"
+    metrics_path = _resolve_ingester_output_dir(output_dir) / "results" / "success_metrics.json"
     
     if not metrics_path.exists():
         return {}
@@ -6715,9 +6623,6 @@ parse_job_params = _parse_job_params
 async def publish_primary_results(*args, **kwargs):
     return await _publish_primary_results(*args, **kwargs)
 
-
-async def ingest_explicit_frustrampnn_results(*args, **kwargs):
-    return await _ingest_explicit_frustrampnn_results(*args, **kwargs)
 apply_ppiflow_filter_fields = _apply_ppiflow_filter_fields
 apply_ppiflow_score_fields = _apply_ppiflow_score_fields
 design_lineage_fields = _design_lineage_fields

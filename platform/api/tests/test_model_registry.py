@@ -33,9 +33,9 @@ def _model_record(model_id: str, *, enabled: bool = True, public_launch: bool = 
 
 
 def _integration_record() -> dict[str, Any]:
-    record = _model_record("frustrampnn", public_launch=False)
+    record = _model_record("pytorch_frustratometer", public_launch=False)
     record["integration"] = {
-        "stage_parameter": "run_frustrampnn",
+        "stage_parameter": "run_frustratometer",
         "operator_label": "Frustration analysis",
         "checkpoint_label": "MegaScale-trained checkpoint",
         "model_summary": "Maps residue-level energetic frustration.",
@@ -72,12 +72,13 @@ def test_de_novo_public_references_are_serialized_from_model_registry(monkeypatc
     response = _client_for(registry, monkeypatch).get('/api/models/protein_modification_experimental')
     assert response.status_code == 200
     references = response.json()['engine_references']
-    assert set(references) == {'rfd4_proteina', 'disco', 'laproteina', 'complexa'}
+    assert set(references) == {'rfd4_proteina', 'disco', 'laproteina', 'complexa', 'opendde_co'}
     expected = {
         'rfd4_proteina': ('https://github.com/RosettaCommons/RFD4-Proteina', 'https://rfd4-proteina.org/assets/paper/RFD4-Proteina.pdf', 'https://rfd4-proteina.org/latest/'),
         'disco': ('https://github.com/DISCO-design/DISCO', 'https://arxiv.org/abs/2604.05181', 'https://github.com/DISCO-design/DISCO#readme'),
         'laproteina': ('https://github.com/NVIDIA-BioNeMo/la-proteina', 'https://arxiv.org/abs/2507.09466', 'https://github.com/NVIDIA-BioNeMo/la-proteina#inference'),
         'complexa': ('https://github.com/NVIDIA-BioNeMo/Proteina-Complexa', 'https://arxiv.org/abs/2603.27950', 'https://github.com/NVIDIA-BioNeMo/Proteina-Complexa#readme'),
+        'opendde_co': ('https://github.com/aurekaresearch/OpenDDE', 'https://huggingface.co/aurekaresearch/OpenDDE', 'https://github.com/aurekaresearch/OpenDDE#readme'),
     }
     for key, urls in expected.items():
         entry = references[key]
@@ -154,14 +155,14 @@ def test_internal_model_integration_route_returns_only_bounded_projection(
     registry = _write_registry(tmp_path / "models", [_integration_record()])
     client = _client_for(registry, monkeypatch)
 
-    response = client.get("/api/models/frustrampnn/integration")
+    response = client.get("/api/models/pytorch_frustratometer/integration")
 
     assert response.status_code == 200
     assert response.json() == {
-        "model_id": "frustrampnn",
-        "model_name": "Frustrampnn",
+        "model_id": "pytorch_frustratometer",
+        "model_name": "Pytorch Frustratometer",
         "model_version": "1.0",
-        "stage_parameter": "run_frustrampnn",
+        "stage_parameter": "run_frustratometer",
         "operator_label": "Frustration analysis",
         "checkpoint_label": "MegaScale-trained checkpoint",
         "model_summary": "Maps residue-level energetic frustration.",
@@ -174,13 +175,13 @@ def test_internal_model_integration_route_returns_only_bounded_projection(
         },
     }
     assert "container" not in response.json()
-    assert client.get("/api/models/frustrampnn").status_code == 404
+    assert client.get("/api/models/pytorch_frustratometer").status_code == 404
 
     disabled_record = _integration_record()
     disabled_record["enabled"] = False
     disabled_registry = _write_registry(tmp_path / "disabled-models", [disabled_record])
     disabled_client = _client_for(disabled_registry, monkeypatch)
-    assert disabled_client.get("/api/models/frustrampnn/integration").status_code == 404
+    assert disabled_client.get("/api/models/pytorch_frustratometer/integration").status_code == 404
 
 
 @pytest.mark.parametrize(
@@ -220,7 +221,7 @@ def test_failed_reload_preserves_the_last_complete_registry(tmp_path: Path) -> N
     record = _integration_record()
     config_dir = tmp_path / "models"
     config_dir.mkdir()
-    yaml_path = config_dir / "frustrampnn.yaml"
+    yaml_path = config_dir / "pytorch_frustratometer.yaml"
     yaml_path.write_text(yaml.safe_dump(record), encoding="utf-8")
     registry = ModelRegistry(config_dir=config_dir)
 
@@ -231,7 +232,7 @@ def test_failed_reload_preserves_the_last_complete_registry(tmp_path: Path) -> N
     with pytest.raises(ValueError, match="duplicate semantic role"):
         registry.reload()
 
-    retained = registry.get_internal_model_definition("frustrampnn")
+    retained = registry.get_internal_model_definition("pytorch_frustratometer")
     assert retained is not None
     assert retained.integration is not None
     assert retained.integration.semantic_roles == record["integration"]["semantic_roles"]

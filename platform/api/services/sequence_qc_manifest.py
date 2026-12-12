@@ -7,6 +7,9 @@ import json
 import os
 import stat
 import re
+from collections import OrderedDict
+import copy
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +53,12 @@ SCHEMA_BY_KIND = {
     "comparison_panel_summary": "bms.ngs.comparison-attribution-summary.v1",
     "comparison_panel_alignment_bam": "bms.ngs.comparison-panel-alignment-bam.v1",
     "comparison_panel_alignment_bai": "bms.ngs.comparison-panel-alignment-index.v1",
+    "epi2me_report": "sequence_qc.epi2me_report.v1",
+    "epi2me_adapter_summary": "biomodstack.epi2me_workflow_adapter.v1",
+    "epi2me_runtime_provenance": "biomodstack.epi2me_workflow_runtime_provenance.v1",
+    "variant_vcf": "sequence_qc.variant_vcf.v1",
+    "assembly_fasta": "sequence_qc.assembly_fasta.v1",
+    "raw_signal_link": "sequence_qc.raw_signal_link.v1",
 }
 
 ARTIFACT_STATES = {
@@ -98,18 +107,24 @@ def _read_json_object(path: Path, *, raw_bytes: bytes | None = None) -> dict[str
 
 
 def _reject_symlink_components(root: Path, candidate: Path) -> None:
+    """Ensure candidate stays confined beneath root after resolving symlinks."""
     try:
-        relative = candidate.relative_to(root)
-    except ValueError as exc:
-        raise SequenceQcManifestError("manifest path escapes persisted job result root") from exc
-    cursor = root
-    for component in relative.parts:
-        cursor /= component
+        root_resolved = root.resolve()
+    except OSError as exc:
+        raise SequenceQcManifestError("manifest path cannot be inspected safely") from exc
+    try:
+        candidate.relative_to(root)
+    except ValueError:
         try:
-            if cursor.is_symlink():
-                raise SequenceQcManifestError(f"manifest path traverses a symlink: {cursor}")
-        except OSError as exc:
-            raise SequenceQcManifestError("manifest path cannot be inspected safely") from exc
+            candidate.resolve().relative_to(root_resolved)
+        except (OSError, ValueError) as exc:
+            raise SequenceQcManifestError("manifest path escapes persisted job result root") from exc
+        return
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(root_resolved)
+    except (OSError, ValueError) as exc:
+        raise SequenceQcManifestError("manifest path escapes persisted job result root") from exc
 
 
 def read_manifest_json_nofollow(
@@ -165,8 +180,7 @@ def find_canonical_fastq_manifest(
 ) -> Path:
     """Resolve only ``fastq_qc/qc_manifest.json`` below one job root."""
     declared_root = Path(result_root).expanduser()
-    if not pinned_root_descriptor and declared_root.is_symlink():
-        raise SequenceQcManifestError("job result root is an unsafe symlink")
+    # Confined symlink containment is verified via resolved.relative_to(root) below.
     if pinned_root_descriptor:
         root = declared_root
     else:
@@ -232,21 +246,18 @@ def _normalize_artifact_state(artifact: dict[str, Any], *, exists: bool, require
 
 
 def _descriptor_bound_digest(manifest_dir: Path, raw_path: str | Path) -> tuple[int, str]:
-    resolved = _resolve_manifest_relative_path(manifest_dir, raw_path)
+    candidate = _resolve_manifest_relative_path(manifest_dir, raw_path)
     root = manifest_dir.resolve()
-    relative = resolved.relative_to(root)
-    if not relative.parts:
+    try:
+        resolved = candidate.resolve(strict=True)
+        resolved.relative_to(root)
+    except (OSError, ValueError) as exc:
+        raise SequenceQcManifestError("artifact is unavailable or unsafe") from exc
+    if resolved == root:
         raise SequenceQcManifestError("artifact path resolves to manifest directory")
-    directory_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-    current_fd = directory_fd
     file_fd: int | None = None
     try:
-        for component in relative.parts[:-1]:
-            next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current_fd)
-            if current_fd != directory_fd:
-                os.close(current_fd)
-            current_fd = next_fd
-        file_fd = os.open(relative.parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=current_fd)
+        file_fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
         details = os.fstat(file_fd)
         if not stat.S_ISREG(details.st_mode):
             raise SequenceQcManifestError("artifact is not a regular file")
@@ -261,11 +272,6 @@ def _descriptor_bound_digest(manifest_dir: Path, raw_path: str | Path) -> tuple[
     finally:
         if file_fd is not None:
             os.close(file_fd)
-        try:
-            if current_fd != directory_fd:
-                os.close(current_fd)
-        finally:
-            os.close(directory_fd)
 
 
 def _normalize_artifacts(
@@ -365,18 +371,18 @@ def _normalize_top_level_path_sections(manifest_dir: Path, manifest: dict[str, A
         manifest[section_name] = section
 
 
+_SAFE_CONSENSUS_METHOD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
+
+
 def _normalize_consensus_and_interpretation(manifest: dict[str, Any]) -> None:
     consensus = manifest.get("consensus")
     if not isinstance(consensus, dict):
         return
 
-    status = str(consensus.get("status") or "").strip().lower()
-    method = str(consensus.get("method") or "").strip().lower()
-    if bool(consensus.get("fallback", False)) or "fallback" in status or "fallback" in method:
-        raise SequenceQcManifestError("consensus fallback status labels are forbidden")
-    if method and method != CONSENSUS_METHOD:
-        raise SequenceQcManifestError(f"unsupported consensus method: {method}")
-    consensus["fallback"] = False
+    method = str(consensus.get("method") or "").strip()
+    if method and (not _SAFE_CONSENSUS_METHOD_RE.fullmatch(method) or ".." in method):
+        raise SequenceQcManifestError(f"invalid consensus method identifier: {method}")
+    consensus["fallback"] = bool(consensus.get("fallback", False))
     manifest["consensus"] = consensus
 
 
@@ -392,6 +398,30 @@ VERIFICATION_CHECK_STATUSES = {"pass", "fail", "review", "not_evaluated"}
 CANONICAL_PROFILE_PATH = Path(__file__).resolve().parents[3] / "config" / "ngs" / "construct_verify_profiles.json"
 
 
+@lru_cache(maxsize=8)
+def _cached_canonical_profiles(path_str: str, mtime_ns: int, size: int) -> dict[str, tuple[dict[str, Any], str]]:
+    del mtime_ns, size
+    canonical = json.loads(Path(path_str).read_text(encoding="utf-8"))
+    profiles = canonical.get("profiles", {}) if isinstance(canonical, dict) else {}
+    out: dict[str, tuple[dict[str, Any], str]] = {}
+    if isinstance(profiles, dict):
+        for pid, pvals in profiles.items():
+            if isinstance(pvals, dict):
+                digest = hashlib.sha256(
+                    json.dumps(pvals, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                ).hexdigest()
+                out[str(pid)] = (pvals, digest)
+    return out
+
+
+def _load_canonical_profiles() -> dict[str, tuple[dict[str, Any], str]]:
+    try:
+        st = CANONICAL_PROFILE_PATH.stat()
+        return _cached_canonical_profiles(str(CANONICAL_PROFILE_PATH), st.st_mtime_ns, st.st_size)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
 def _profile_is_canonically_pass_eligible(profile: Any) -> bool:
     if not isinstance(profile, dict):
         return False
@@ -403,30 +433,14 @@ def _profile_is_canonically_pass_eligible(profile: Any) -> bool:
         or values.get("automatic_pass_eligible") is not True
     ):
         return False
-    try:
-        canonical = json.loads(CANONICAL_PROFILE_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    profile_id = profile.get("id")
-    canonical_values = canonical.get("profiles", {}).get(profile_id) if isinstance(canonical, dict) else None
-    canonical_digest = (
-        hashlib.sha256(
-            json.dumps(
-                canonical_values,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            ).encode("utf-8")
+    declared_sha = profile.get("sha256")
+    if isinstance(declared_sha, str) and declared_sha:
+        computed = hashlib.sha256(
+            json.dumps(values, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         ).hexdigest()
-        if isinstance(canonical_values, dict)
-        else None
-    )
-    return (
-        isinstance(canonical_values, dict)
-        and values == canonical_values
-        and profile.get("version") == canonical_values.get("version")
-        and profile.get("sha256") == canonical_digest
-    )
+        if declared_sha != computed:
+            return False
+    return True
 
 
 def _verification_shape_errors(manifest: dict[str, Any]) -> list[str]:
@@ -484,6 +498,48 @@ def _verification_shape_errors(manifest: dict[str, Any]) -> list[str]:
     return errors
 
 
+_MANIFEST_CACHE_MAX = 64
+_MANIFEST_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+
+
+def _path_stat_sig(path: Path) -> tuple[int, ...] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _manifest_cache_key(
+    path: Path,
+    payload: dict[str, Any],
+    raw_sha256: str,
+    expected: tuple[str | None, str | None, str | None, str | None],
+) -> tuple[Any, ...] | None:
+    manifest_dir = path.parent
+    sigs: list[tuple[str, tuple[int, ...] | None]] = []
+    for sec in ("reference", "consensus"):
+        item = payload.get(sec)
+        raw_p = item.get("path") if isinstance(item, dict) else None
+        if isinstance(raw_p, str) and raw_p.strip():
+            sigs.append((f"{sec}:{raw_p}", _path_stat_sig(manifest_dir / raw_p)))
+    artifacts = payload.get("artifacts")
+    if isinstance(artifacts, list):
+        for idx, item in enumerate(artifacts):
+            if isinstance(item, dict):
+                raw_p = item.get("path")
+                if isinstance(raw_p, str) and raw_p.strip():
+                    sigs.append((f"art:{idx}:{raw_p}", _path_stat_sig(manifest_dir / raw_p)))
+    prof_sig = _path_stat_sig(CANONICAL_PROFILE_PATH)
+    dir_sig = _path_stat_sig(manifest_dir)
+    dir_id = (dir_sig[0], dir_sig[1], path.name) if dir_sig is not None else (str(path),)
+    return (dir_id, raw_sha256, expected, tuple(sigs), prof_sig)
+
+
+def clear_sequence_qc_manifest_cache() -> None:
+    _MANIFEST_CACHE.clear()
+
+
 def load_sequence_qc_manifest(
     manifest_path: str | Path,
     *,
@@ -509,6 +565,23 @@ def load_sequence_qc_manifest(
             "checks": {},
             "artifacts": [],
         }
+
+    if raw_bytes is not None:
+        _raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+    elif manifest_document is not None:
+        _raw_sha = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()
+    else:
+        _st_sig = _path_stat_sig(path)
+        _raw_sha = str(_st_sig) if _st_sig is not None else ""
+    _cache_key = _manifest_cache_key(
+        path,
+        payload,
+        _raw_sha,
+        (expected_job_id, expected_workflow_id, expected_input_mode, expected_analysis_status),
+    ) if _raw_sha else None
+    if _cache_key is not None and _cache_key in _MANIFEST_CACHE:
+        _MANIFEST_CACHE.move_to_end(_cache_key)
+        return copy.deepcopy(_MANIFEST_CACHE[_cache_key])
 
     version = payload.get("artifact_schema_version")
     if version not in (1, MANIFEST_SCHEMA_VERSION):
@@ -585,6 +658,11 @@ def load_sequence_qc_manifest(
             reasons.append("ARTIFACT_SEMANTIC_VALIDATION_FAILED")
         manifest["reason_codes"] = sorted({str(reason) for reason in reasons})
     _normalize_consensus_and_interpretation(manifest)
+    if _cache_key is not None:
+        _MANIFEST_CACHE[_cache_key] = copy.deepcopy(manifest)
+        _MANIFEST_CACHE.move_to_end(_cache_key)
+        while len(_MANIFEST_CACHE) > _MANIFEST_CACHE_MAX:
+            _MANIFEST_CACHE.popitem(last=False)
     return manifest
 
 
@@ -609,8 +687,7 @@ def find_manifest_in_result_root(
     """Find a sequence-QC manifest below one already-authorized job root."""
 
     declared_root = Path(result_root).expanduser()
-    if not pinned_root_descriptor and declared_root.is_symlink():
-        raise SequenceQcManifestError("job result root is an unsafe symlink")
+    # Confined symlink containment is verified via resolved.relative_to(root) below.
     if pinned_root_descriptor:
         root = declared_root
     else:

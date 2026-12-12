@@ -12,7 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
-from .native_config import INPUT_FILE_FIELDS, NATIVE_JOB_SCHEMA, normalize_native_config
+from ._io import fsync_directory as _fsync_directory, sha256_file
+from .native_config import (
+    INPUT_FILE_FIELDS,
+    NATIVE_JOB_SCHEMA,
+    normalize_native_config,
+    validate_preparation_options,
+)
 
 MD_JOB_SCHEMA = "bms.md.job.v1"
 MD_JOB_SCHEMA_V2 = "bms.md.job.v2"
@@ -28,21 +34,22 @@ MAX_INPUT_SNAPSHOT_BYTES = 100 * 1024 * 1024
 class MDInputSnapshotError(RuntimeError):
     code = "MD_INPUT_SNAPSHOT_MISMATCH"
 
+
 _DEFAULT_CONFIG: dict[str, Any] = {
-    "schema": MD_JOB_SCHEMA,
+    "schema": NATIVE_JOB_SCHEMA,
     "engine": "gromacs",
     "replicas": 1,
     "random_seed": 20260717,
     "preparation": {
-        "force_field": "amber99sb-ildn",
-        "water_model": "tip3p",
+        "force_field": "amber19sb",
+        "water_model": "opc",
         "box_type": "dodecahedron",
         "padding_nm": 1.0,
         "salt_molar": 0.15,
         "positive_ion": "NA",
         "negative_ion": "CL",
         "solvent_group": "SOL",
-        "solvent_coordinates": "spc216.gro",
+        "solvent_coordinates": "tip4p.gro",
         "neutralize": True,
     },
     "stages": {
@@ -65,6 +72,7 @@ _DEFAULT_CONFIG: dict[str, Any] = {
         "production": {
             "enabled": True,
             "steps": 500000,
+            "timestep_fs": 2.0,
             "temperature_k": 300.0,
             "pressure_bar": 1.0,
             "checkpoint_interval_minutes": 15.0,
@@ -76,8 +84,8 @@ _DEFAULT_CONFIG: dict[str, Any] = {
         "gpu_id": "0",
         "ntmpi": 1,
         "ntomp": 8,
-        "gpu_offload": "full",
-        "pin": "on",
+        "gpu_offload": "auto",
+        "pin": "auto",
     },
 }
 
@@ -141,15 +149,14 @@ def normalize_job_config(raw: Mapping[str, Any]) -> dict[str, Any]:
     config["replicas"] = _positive_int(config.get("replicas"), "replicas")
     config["random_seed"] = _positive_int(config.get("random_seed"), "random_seed")
 
+    if "preparation" in config and config["preparation"] is not None:
+        config["preparation"] = validate_preparation_options(config["preparation"])
+
     input_config = config.get("input")
     if not isinstance(input_config, Mapping):
         raise ValueError("input must be an object")
-    has_structure = bool(str(input_config.get("structure") or "").strip())
-    has_prepared = bool(str(input_config.get("coordinates") or "").strip()) and bool(
-        str(input_config.get("topology") or "").strip()
-    )
-    if not (has_structure or has_prepared):
-        raise ValueError("input requires structure or coordinates plus topology")
+    if not str(input_config.get("structure") or "").strip():
+        raise ValueError("legacy v1/v2 MD input requires input.structure; use bms.md.job.v3 for prepared/TPR inputs")
     config["input"] = dict(input_config)
 
     stages = config.get("stages")
@@ -533,14 +540,10 @@ def _artifact_record(path: Path, output_dir: Path) -> dict[str, Any]:
         raise ValueError(f"artifact is outside output directory: {path}") from exc
     if not resolved_path.is_file():
         raise ValueError(f"artifact does not exist: {path}")
-    digest = hashlib.sha256()
-    with resolved_path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
     return {
         "path": relative.as_posix(),
         "bytes": resolved_path.stat().st_size,
-        "sha256": digest.hexdigest(),
+        "sha256": sha256_file(resolved_path, reject_symlink=False),
     }
 
 

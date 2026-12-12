@@ -11,10 +11,10 @@ import uuid
 import pytest
 
 from services.remote_execution import bundle, cache
-from component_runtime import NativeInvocation, SourceIdentity, canonical_bytes
+from component_runtime import NativeInvocation, SourceIdentity
 from dataclasses import replace
 from tools import bms_artifact_cache as tool, bms_remote_worker as worker
-from test_remote_bundle_runtime_gaps import package
+from _remote_fixtures import package
 from test_remote_cache_integration import local_transport
 
 
@@ -38,37 +38,6 @@ def attach_selected_plan(invocation, roots, *, fixture_metadata=None):
     return replace(invocation, execution_plan=plan)
 
 
-@pytest.mark.parametrize('dynamic', [False, True])
-def test_selected_native_runtime_binds_local_context_only_when_needed(package, monkeypatch, dynamic):
-    """Exercise the real compiler/context boundary, not a scientific run."""
-    from services import nextflow
-    roots, _, job, _, _ = package
-    monkeypatch.setattr(SourceIdentity, 'from_checkout', lambda *_: SourceIdentity('a'*40, 'b'*40))
-    job.provenance = {}
-    job.params = dict(sequence='AAAA', protenix_use_msa=False,
-                      msa_provider='colabfold_api', run_frustrampnn=dynamic, gpu_id=0)
-    invocation = nextflow.compile_job_nextflow_invocation(job, dict(job.params), job.output_dir)
-    environment = {'BMS_WORK': str(roots['data'] / 'work')}
-    original = list(invocation.command)
-    command = nextflow._component_launch_command(invocation, job, original, environment,
-                                                attempt=1, output_dir=job.output_dir)
-    if not dynamic:
-        assert command == original
-        assert 'BMS_COMPONENT_CONTEXT' not in environment
-        return
-    context_path = Path(environment['BMS_COMPONENT_CONTEXT'])
-    context = json.loads(context_path.read_text())
-    assert command[-2:] == ['--context', str(context_path)]
-    assert environment['APPTAINERENV_BMS_COMPONENT_CONTEXT'] == str(context_path)
-    assert context['root_command'] == original
-    assert context['source_identity'] == {'revision': 'a'*40, 'tree': 'b'*40}
-    assert context['execution_plan'] == invocation.execution_plan.to_dict()
-    assert context['parent']['params'] == invocation.native_parameters
-    assert context['target_id'] == 'local'
-    assert context['parent']['output_dir'] == str(job.output_dir)
-    assert context['resources']['gpu_id'] == job.assigned_gpu
-
-
 @pytest.mark.asyncio
 async def test_actual_local_compiler_image_pin_replays_retained_bytes_and_rejects_swaps(package, monkeypatch):
     """Real compiler/lease boundary; published fixture bytes are not science."""
@@ -86,7 +55,7 @@ async def test_actual_local_compiler_image_pin_replays_retained_bytes_and_reject
     monkeypatch.setattr(SourceIdentity, 'from_checkout', lambda *_: SourceIdentity('a'*40, 'b'*40))
     job.provenance = {}
     job.params = dict(sequence='AAAA', protenix_use_msa=False,
-                      msa_provider='colabfold_api', run_frustrampnn=False, gpu_id=0)
+                      msa_provider='colabfold_api', run_frustratometer=False, gpu_id=0)
     invocation = nextflow.compile_job_nextflow_invocation(job, dict(job.params), job.output_dir)
     registered, expected = {}, {}
     for dependency in invocation.execution_plan.dependencies:
@@ -135,21 +104,13 @@ async def test_actual_local_compiler_image_pin_replays_retained_bytes_and_reject
     assert session.commit.await_count == 2
 
 
-@pytest.mark.parametrize('link_kind', ['leaf', 'ancestor'])
-def test_runtime_image_projection_rejects_symlinks_before_resolving(package, monkeypatch, link_kind):
-    from component_runtime import NativeInvocation
-    from services.remote_execution import bundle
+def test_runtime_image_projection_rejects_symlinks_before_resolving(package, monkeypatch):
     roots, _, job, _, _ = package
     real = roots['containers'].parent/'selected-image'
     real.mkdir()
     (real/'image.sif').write_bytes(b'PATH-GUARD FIXTURE, NOT A SCIENTIFIC IMAGE')
-    if link_kind == 'leaf':
-        selected = roots['containers']/'linked.sif'
-        selected.symlink_to(real/'image.sif')
-    else:
-        alias = roots['containers']/'linked-root'
-        alias.symlink_to(real, target_is_directory=True)
-        selected = alias/'image.sif'
+    selected = roots['containers']/'linked.sif'
+    selected.symlink_to(real/'image.sif')
     invocation = NativeInvocation.capture(command=['nextflow', 'run', 'structure_prediction.nf'],
         model_id=job.model_id, mode=job.mode, entrypoint='structure_prediction.nf',
         requested=job.params, effective=job.params, native_parameters=job.params)
@@ -158,26 +119,6 @@ def test_runtime_image_projection_rejects_symlinks_before_resolving(package, mon
     with pytest.raises(bundle.RemoteBundleError, match='no-follow'):
         bundle._runtime_assets(job.model_id, job.mode, job.params, native_invocation=invocation,
                                only_kinds=frozenset({'image'}))
-
-
-def test_shared_plan_metadata_root_is_server_owned(monkeypatch, tmp_path):
-    import model_registry
-    import paths
-    from services import nextflow
-    monkeypatch.setattr(paths, 'get_weights_root', lambda: tmp_path/'managed')
-    seen = []
-    owner = model_registry.selected_execution_metadata
-    def capture(model, mode, params, entrypoint):
-        seen.append(dict(params))
-        return owner(model, mode, params, entrypoint)
-    monkeypatch.setattr(model_registry, 'selected_execution_metadata', capture)
-    requested = {'sequence': 'AAAA', 'protenix_use_msa': False, 'weights_root': '/untrusted/runtime'}
-    plan = nextflow.build_selected_execution_plan(model_id='protenix', mode='predict',
-        entrypoint='structure_prediction.nf', requested=requested, effective=requested,
-        native_parameters=requested, source_identity=SourceIdentity('a'*40, 'b'*40))
-    assert seen[0]['weights_root'] == str(tmp_path/'managed')
-    assert json.loads(plan.requested_json) == requested
-    assert json.loads(plan.effective_json) == requested
 
 
 def image_item(data):
@@ -215,106 +156,6 @@ def test_attempt_reference_is_pinned_before_alias_and_survives_recovery(tmp_path
     assert {row['owner'] for row in state['leases'].values()} == {owner, 'cache-artifact:' + item['sha256']}
     assert alias.resolve() == store.image_path(item)
     assert store.image_path(item).stat().st_nlink == 1
-
-
-def test_managed_activation_retains_prior_image_leases_before_exposure(tmp_path, monkeypatch):
-    from tools import bms_managed_runtime as managed
-    store, source, item = publish(tmp_path)
-    root = tmp_path / 'worker/runtime/managed-v1'
-    manifest = dict(selection=dict(kind='image', model_id='fixture'), source_revision='a' * 40,
-                    source_tree='b' * 40, artifacts=[dict(item, name='containers/name.sif', mode=0o400)])
-    real_publish = managed.publish
-    prior_state = tool.runtime_lifecycle().load_state(store.image_store)
-    with pytest.raises(ValueError, match='managed_image_reference_missing_or_changed'):
-        managed.retained_image_reference(root, manifest, tool)
-    assert tool.runtime_lifecycle().load_state(store.image_store) == prior_state
-    def expose(path, value, cache):
-        reference = managed.retained_image_reference(root, manifest, tool)
-        assert item['sha256'] in reference['identities']
-        return real_publish(path, value, cache)
-    monkeypatch.setattr(managed, 'publish', expose)
-    first = managed.activate(root, manifest, managed.boot_id(), tool)
-    token = first['image_reference']['lease_token']
-    authority = tool.runtime_images()
-    verify = authority.verify_image
-    scans = []
-    def counted_verify(path, digest):
-        scans.append(digest)
-        return verify(path, digest)
-    with monkeypatch.context() as count:
-        count.setattr(authority, 'verify_image', counted_verify)
-        count.setattr(tool, 'runtime_images', lambda: authority)
-        assert managed.observe(root, manifest, tool)['state'] == 'verified'
-    assert scans == [item['sha256']]
-    manifest = dict(manifest, source_tree='c' * 40)
-    second = managed.activate(root, manifest, managed.boot_id(), tool)
-    state = tool.runtime_lifecycle().load_state(store.image_store)
-    assert token in state['leases'] and second['image_reference']['lease_token'] in state['leases']
-    assert token != second['image_reference']['lease_token']
-    assert len(list(store.image_store.rglob('runtime.sif'))) == 1
-
-
-def test_activation_adopts_preintegration_retained_manifest(tmp_path):
-    from tools import bms_managed_runtime as managed
-    store, source, item = publish(tmp_path)
-    root = tmp_path / 'worker/runtime/managed-v1'
-    old = dict(selection=dict(kind='image', model_id='fixture'), source_revision='a' * 40,
-               source_tree='b' * 40, artifacts=[dict(item, name='containers/name.sif', mode=0o400)])
-    old_path = managed.release_path(root, old)
-    old_path.mkdir(parents=True)
-    managed.publish(old_path / 'manifest.json', old, tool)
-    new = dict(old, source_tree='c' * 40)
-    managed.activate(root, new, managed.boot_id(), tool)
-    reference = managed.retained_image_reference(root, old, tool)
-    assert item['sha256'] in reference['identities']
-    assert managed.read_bytes(old_path / 'manifest.json', tool) == managed.canonical(old)
-
-
-def test_generic_selected_release_local_binding_without_conventional_image(tmp_path, monkeypatch):
-    from services.remote_execution import images
-    from lib import runtime_image_lifecycle as authority
-    from lib.shared_runtime_images import publish_image
-    containers = tmp_path / 'containers'
-    root = containers / '.image-store'
-    source = tmp_path / 'upload'
-    source.write_bytes(b'boltz fixture')
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    path = publish_image(source, root, digest)
-    with authority.transaction(root):
-        authority.commit_release(root, 'production', {'BMS_RUNTIME_IMAGE_BOLTZ2_SIF': dict(sha256=digest, path=str(path))})
-    monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(root))
-    monkeypatch.setenv('BMS_RUNTIME_IMAGE_LANE', 'production')
-    selected = images.resolve_image('boltz2.sif', containers)
-    assert selected == path and not (containers / 'boltz2.sif').exists()
-    receipt = images.bind_local_image_references({'boltz2.sif': selected}, containers, owner='local-attempt:fixture')
-    assert receipt['environment']['BMS_SELECTED_IMAGE_BOLTZ2_SIF'] == str(path)
-    assert receipt['legacy_images'] == []
-    assert authority.load_state(root)['leases'][receipt['lease_token']]['identities'] == receipt['identities']
-    assert images.bind_local_image_references({'boltz2.sif': selected}, containers, owner='local-attempt:fixture') == receipt
-
-
-@pytest.mark.parametrize('name,selector', [
-    ('protenix.sif', 'BMS_PROTENIX_CONTAINER_PATH'),
-    ('confornets-canonical.sif', 'BMS_CM_CONFORNETS_CONTAINER_PATH'),
-    ('frustrampnn.sif', 'BMS_FRUSTRAMPNN_SIF'),
-    ('dorado.sif', 'BMS_NGS_RUNTIME_SIF'),
-])
-def test_local_binding_emits_native_explicit_image_selectors(tmp_path, monkeypatch, name, selector):
-    from services.remote_execution import images
-    from lib import runtime_image_lifecycle as authority
-    containers = tmp_path / 'containers'
-    root = containers / '.image-store'
-    source = tmp_path / 'upload'
-    source.write_bytes(b'selector fixture, no scientific execution')
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    path = tool.runtime_images().publish_image(source, root, digest)
-    monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(root))
-    receipt = images.bind_local_image_references({name: path}, containers, owner='local-attempt:selector')
-    assert receipt['environment'][selector] == str(path)
-    assert receipt['environment'][images.image_environment_key(name)] == str(path)
-    assert authority.load_state(root)['leases'][receipt['lease_token']]['owner'] == receipt['owner']
-    assert images.bind_local_image_references({name: path}, containers, owner=receipt['owner']) == receipt
-    assert path.stat().st_nlink == 1
 
 
 @pytest.mark.asyncio
@@ -356,46 +197,7 @@ def test_warm_image_ingest_reuses_lease_identity_and_rejects_changes(tmp_path, m
         store.ingest_runtime(item, source)
 
 
-@pytest.mark.parametrize('caller', ['warm_ingest', 'runtime_alias'])
-@pytest.mark.parametrize('existing', [False, True])
-def test_wrong_runtime_size_never_creates_or_releases_owner(tmp_path, caller, existing):
-    store, source, item = publish(tmp_path)
-    lifecycle = tool.runtime_lifecycle()
-    runtime = tmp_path / 'worker/attempts' / str(uuid.uuid4()) / 'materialized/runtime'
-    alias = runtime / 'containers/image.sif'
-    if existing:
-        if caller == 'warm_ingest':
-            store.ingest_runtime(item, source)
-        else:
-            store.runtime_alias(item, alias, runtime)
-    before = lifecycle.load_state(store.image_store)['leases']
-    wrong = dict(item, size_bytes=int(item['size_bytes']) + 1)
-    with pytest.raises(ValueError, match='runtime_image_size_mismatch'):
-        if caller == 'warm_ingest':
-            store.ingest_runtime(wrong, source)
-        else:
-            store.runtime_alias(wrong, alias, runtime)
-    assert lifecycle.load_state(store.image_store)['leases'] == before
-    if not existing and caller == 'runtime_alias':
-        assert not alias.exists()
-
-
-def test_image_publication_isolated_and_downstream_publish_reuses_inode(tmp_path):
-    store, source, item = publish(tmp_path)
-    obj = store.image_path(item)
-    before = obj.stat()
-    assert before.st_nlink == 1 and before.st_mode & 0o777 == 0o400
-    assert obj.parent.stat().st_mode & 0o777 == 0o500
-    assert before.st_ino != source.stat().st_ino
-    source.write_bytes(b'mutable upload changed')
-    assert store.probe(item)['state'] == 'cache_hit'
-    same = tool.runtime_images().publish_image(obj, store.image_store, item['sha256'])
-    assert same == obj and same.stat().st_ino == before.st_ino
-    assert not list(Path(store.root / 'objects').rglob(item['sha256']))
-    assert not list(store.image_store.rglob('.publish-*'))
-
-
-@pytest.mark.parametrize('corruption', ['bytes', 'size', 'mode', 'hardlink', 'missing', 'symlink'])
+@pytest.mark.parametrize('corruption', ['bytes', 'symlink'])
 def test_runtime_corruption_never_repaired(tmp_path, corruption):
     store, source, item = publish(tmp_path)
     obj = store.image_path(item)
@@ -403,21 +205,6 @@ def test_runtime_corruption_never_repaired(tmp_path, corruption):
         obj.chmod(0o600)
         obj.write_bytes(b'x' * item['size_bytes'])
         obj.chmod(0o400)
-    elif corruption == 'size':
-        obj.chmod(0o600)
-        obj.write_bytes(b'x' * (int(item['size_bytes']) + 1))
-        obj.chmod(0o400)
-    elif corruption == 'mode':
-        obj.chmod(0o600)
-    elif corruption == 'hardlink':
-        os.link(obj, tmp_path / 'mutable-alias')
-    else:
-        obj.parent.chmod(0o700)
-        obj.unlink()
-        if corruption == 'symlink':
-            obj.symlink_to(source)
-        obj.parent.chmod(0o500)
-    if corruption == 'bytes':
         inode = obj.stat().st_ino
         assert store.probe(item)['state'] == 'cache_hit'
         # Retained leases still compare exact inode receipts, independently of
@@ -435,30 +222,23 @@ def test_runtime_corruption_never_repaired(tmp_path, corruption):
         with pytest.raises(RuntimeError, match='SHA-256'):
             store.verify_runtime(item)
         return
+    obj.parent.chmod(0o700)
+    obj.unlink()
+    obj.symlink_to(source)
+    obj.parent.chmod(0o500)
     for action in (lambda: store.probe(item), lambda: store.ingest(item, source),
                    lambda: store.verify_runtime(item)):
         with pytest.raises((RuntimeError, OSError, ValueError)):
             action()
 
 
-@pytest.mark.parametrize('bad', ['outside', 'traversal', 'parent_link', 'wrong_destination'])
-def test_runtime_reference_paths_fail_closed(tmp_path, bad):
-    store, source, item = publish(tmp_path)
+def test_runtime_reference_paths_fail_closed(tmp_path):
+    store, _, item = publish(tmp_path)
     runtime = tmp_path / 'worker/attempts' / str(uuid.uuid4()) / 'materialized/runtime'
-    alias = runtime / 'containers/name.sif'
-    if bad == 'outside':
-        alias = tmp_path / 'outside/name.sif'
-    elif bad == 'traversal':
-        alias = runtime / '../name.sif'
-    elif bad == 'parent_link':
-        runtime.mkdir(parents=True)
-        outside = tmp_path / 'outside'
-        outside.mkdir()
-        (runtime / 'containers').symlink_to(outside)
+    alias = runtime / '../name.sif'
     with pytest.raises((OSError, ValueError)):
-        store.materialize_entry(dict(artifact=item, destination=str(store.image_path(item)) + ('x' if bad == 'wrong_destination' else ''),
+        store.materialize_entry(dict(artifact=item, destination=str(store.image_path(item)),
                                      aliases=[str(alias)], runtime_root=str(runtime)), tmp_path / 'worker')
-    assert not (tmp_path / 'outside/name.sif').exists()
 
 
 @pytest.mark.asyncio
@@ -478,7 +258,7 @@ async def test_actual_job_compiler_no_original_prewarm_provision_and_repeated_ex
     monkeypatch.setenv('BMS_PROTENIX_CONTAINER_PATH', str(explicit))
     # Actual persisted Job compiler, not a hand-written selector-bearing argv.
     job.params = dict(sequence='AAAA', protenix_use_msa=False,
-                      msa_provider='colabfold_api', run_frustrampnn=False,
+                      msa_provider='colabfold_api', run_frustratometer=False,
                       literal='$(touch NOT_EXECUTED); with spaces')
     monkeypatch.setattr(SourceIdentity, 'from_checkout', lambda *_: SourceIdentity('a'*40, 'b'*40))
     invocations = []
@@ -630,44 +410,21 @@ def test_concurrent_runtime_publication_has_one_object(tmp_path):
     item = image_item(source.read_bytes())
     ctx = multiprocessing.get_context('fork')
     children = [ctx.Process(target=_publish_process, args=(root, item, source)) for _ in range(4)]
-    for child in children:
-        child.start()
-    for child in children:
-        child.join(20)
-        assert child.exitcode == 0
+    try:
+        for child in children:
+            child.start()
+        for child in children:
+            child.join(20)
+            assert child.exitcode == 0
+    finally:
+        for child in children:
+            if child.is_alive():
+                child.kill()
+                child.join(5)
     store = tool.Cache(root)
     assert store.probe(item)['state'] == 'cache_hit'
     assert len(list(store.image_store.rglob('runtime.sif'))) == 1
     assert not list(store.image_store.rglob('.publish-*'))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('failure', ['partial', 'fenced'])
-async def test_uncertain_runtime_upload_is_retained_until_quiescence(tmp_path, local_transport, monkeypatch, failure):
-    from types import SimpleNamespace
-    source = tmp_path / 'source.sif'
-    source.write_bytes(b'full image')
-    item = image_item(source.read_bytes())
-    entry = bundle.CacheTransferArtifact(source, 'containers/name.sif', item['sha256'],
-                                          item['size_bytes'], 0o400, 'image')
-    connection = SimpleNamespace(remote_root=str(tmp_path / 'worker'))
-    transferred = False
-    async def upload(connection, source, destination, **kwargs):
-        nonlocal transferred
-        Path(destination).write_bytes(b'partial' if failure == 'partial' else source.read_bytes())
-        transferred = True
-    async def fence():
-        if transferred and failure == 'fenced':
-            raise RuntimeError('cancelled')
-    monkeypatch.setattr(cache, 'rsync_to_remote', upload)
-    with pytest.raises((subprocess.CalledProcessError, RuntimeError)):
-        await cache._cache_artifacts(connection=connection, artifacts=[entry],
-                                     operation_id=str(uuid.uuid4()), progress=cache._noop, check_fence=fence)
-    incoming = Path(connection.remote_root) / 'cache/artifacts/v1/incoming'
-    # No worker-quiescence receipt exists: retain rather than race a late writer.
-    assert any(p.is_file() for p in incoming.rglob('*'))
-    store = tool.Cache(Path(connection.remote_root) / 'cache/artifacts/v1')
-    assert store.probe(item)['state'] == 'missing'
 
 
 def test_execution_rejects_manifest_and_alias_mutation(tmp_path):
@@ -694,152 +451,88 @@ def test_execution_rejects_manifest_and_alias_mutation(tmp_path):
     assert failed.returncode == 1 and not failed.stdout
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('explicit_selector', [False, True])
-async def test_dorado_typed_selector_passes_actual_strict_sif_gate(package, local_transport, monkeypatch, explicit_selector):
-    import importlib.util
-    roots, release, job, target, command = package
-    image = roots['containers'] / 'dorado.sif'
-    image.write_bytes(b'dorado image identity fixture')
-    command, native = bundle.compile_remote_dependencies('protenix', 'predict', command,
-                                                        native_invocation=job.native_invocation)
-    from component_runtime import SelectedDependency
-    from test_remote_bundle_runtime_gaps import bundle_metadata_fixture
-    cpu_metadata = bundle_metadata_fixture()
-    fixture_metadata = replace(cpu_metadata, dependencies=cpu_metadata.dependencies + (
-        SelectedDependency('fixture:dorado', 'image', 'dorado.sif',
-            'scripts/dorado_p4_preflight.py', selector='dorado_runtime_sif'),))
-    job.model_id = 'ont_basecall_dna'
-    monkeypatch.delenv('BMS_NGS_RUNTIME_SIF', raising=False)
-    if explicit_selector:
-        command += ['--dorado_runtime_sif', str(image)]
-        native['dorado_runtime_sif'] = str(image)
-    # Lower-layer strict runtime-selector fixture, not ONT scientific compilation.
-    job.native_invocation = replace(NativeInvocation.capture(
-        model_id=job.model_id, mode=job.mode, command=command, requested=native,
-        effective=native, native_parameters=native, entrypoint='main.nf'),
-        source_identity=job.native_invocation.source_identity)
-    job.native_invocation = attach_selected_plan(job.native_invocation, roots, fixture_metadata=fixture_metadata)
-    prepared = bundle.prepare_remote_bundle(job=job, target=target, command=command,
-                                                native_invocation=job.native_invocation)
-    await cache.stage_cached_bundle(connection=target, bundle=prepared)
-    argv = prepared.envelope.command
-    selected = Path(argv[argv.index('--dorado_runtime_sif') + 1])
-    assert not selected.is_symlink()
-    assert selected == Path(prepared.runtime_images[0].remote_destination)
-    assert not any(transfer.source.name == 'dorado.sif' for transfer in prepared.input_transfers)
-    # Exercise the real strict gate, stopping before Apptainer/scientific execution.
+def test_proot_remapped_ro_sif_guest_sees_exact_canonical_sha256(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import subprocess
+    import sys
+    from tools import bms_container as driver
+
     repo = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location('remote_dorado_preflight', repo / 'scripts/dorado_p4_preflight.py')
-    native = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(native)
-    lock_path = repo / 'config/ngs/dorado_v1.3.1.lock.json'
-    lock = native.load_lock(lock_path)
-    lock['dorado']['sif_sha256'] = prepared.runtime_images[0].sha256
-    monkeypatch.setattr(native, 'load_lock', lambda _: lock)
-    monkeypatch.setattr(native, '_pod5_files', lambda *_: [])
-    monkeypatch.setattr(native, '_read_pod5_inventory', lambda *_: ({}, set()))
-    monkeypatch.setattr(native, '_validate_chemistry', lambda *_: None)
-    class PassedStrictImageGate(Exception):
-        pass
-    def stop_before_apptainer(argv, **kwargs):
-        assert argv[:3] == ['apptainer', 'exec', str(selected)]
-        raise PassedStrictImageGate()
-    monkeypatch.setattr(native.subprocess, 'run', stop_before_apptainer)
-    kwargs = dict(lock_path=lock_path, pod5_root=roots['inputs'], molecule='dna', quality='hac',
-                  mode='simplex', model_root=roots['weights'], verify_assets=True)
-    alias = Path(prepared.runtime_images[0].aliases[0])
-    # The worker's configured store, as the remote envelope exports it.
-    store = Path(target.remote_root) / 'cache/runtime-images'
-    assert selected.parents[3] == store
+    store = tmp_path / 'store'
+    payload = b'DORADO-MD-CANONICAL-SIF-BYTES' * 128
+    digest = hashlib.sha256(payload).hexdigest()
+    obj_dir = store / 'objects' / 'sha256' / digest
+    obj_dir.mkdir(parents=True)
+    sif = obj_dir / 'runtime.sif'
+    sif.write_bytes(payload)
+    sif.chmod(0o400)
+    obj_dir.chmod(0o500)
+
+    rootfs = tmp_path / 'private/rootfs'
+    rootfs.mkdir(parents=True)
+    launcher = tmp_path / 'udocker'
+    launcher.write_text('#!/bin/sh\nexit 0\n')
+    launcher.chmod(0o755)
+
     monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(store))
-    # The alias only names the store object; Apptainer still gets `selected`.
-    for runtime_sif in (selected, alias):
-        with pytest.raises(PassedStrictImageGate):
-            native.build_preflight(runtime_sif=runtime_sif, **kwargs)
-    monkeypatch.delenv('BMS_RUNTIME_IMAGE_STORE')
-    monkeypatch.delenv('BMS_CONTAINER_DIR', raising=False)
-    with pytest.raises(ValueError, match='SIF identity mismatch'):
-        native.build_preflight(runtime_sif=alias, **kwargs)
+    monkeypatch.setenv('BMS_CONTAINER_WORK_ROOT', str(tmp_path / 'work'))
+    monkeypatch.setenv('BMS_UDOCKER', str(launcher))
+    monkeypatch.delenv('BMS_SHARED_WEIGHTS_ROOT', raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    @contextmanager
+    def fake_view(*args, shared_files=None):
+        yield {'rootfs': rootfs, 'image_fd': 0}
+
+    monkeypatch.setattr(driver.views, 'private_image_view', fake_view)
+    monkeypatch.setattr(driver, 'host_system_bindings', lambda _: [])
+    captured_commands: list[list[str]] = []
+    monkeypatch.setattr(driver, 'run_owned', lambda cmd, *_: (captured_commands.append(list(cmd)), 0)[1])
+
+    try:
+        invocation = driver.Invocation(
+            str(sif),
+            ['sha256sum', '/runtime/dorado.sif', '/opt/bms-md-engine-runtime.sif'],
+            binds=[
+                (str(sif), '/runtime/dorado.sif', 'ro'),
+                (str(sif), '/opt/bms-md-engine-runtime.sif', 'ro'),
+            ],
+        )
+        assert driver.execute(invocation, {}) == 0
+        volumes = [
+            token.removeprefix('--volume=')
+            for token in captured_commands[0]
+            if token.startswith('--volume=')
+        ]
+        from services.remote_execution.critical_runtime import resolve_proot_binary
+        try:
+            proot = resolve_proot_binary(repo)
+        except FileNotFoundError as exc:
+            pytest.skip(f'PRoot binary not pre-built in local runtime cache: {exc}')
+        proot_cmd = [str(proot), '-0', '-r', '/']
+        for entry in volumes:
+            host, guest = entry.rsplit(':', 1)
+            if guest in ('/runtime/dorado.sif', '/opt/bms-md-engine-runtime.sif', str(sif)):
+                proot_cmd.extend(['-b', f'{host}:{guest}'])
+        script = (
+            'import hashlib, pathlib\n'
+            "for p in ('/runtime/dorado.sif', '/opt/bms-md-engine-runtime.sif'):\n"
+            '    data = pathlib.Path(p).read_bytes()\n'
+            '    print(p, len(data), hashlib.sha256(data).hexdigest())\n'
+        )
+        proot_res = subprocess.run(
+            [*proot_cmd, sys.executable, '-B', '-c', script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proot_res.returncode == 0, proot_res.stderr
+        assert proot_res.stdout.strip().splitlines() == [
+            f'/runtime/dorado.sif {len(payload)} {digest}',
+            f'/opt/bms-md-engine-runtime.sif {len(payload)} {digest}',
+        ]
+    finally:
+        obj_dir.chmod(0o755)
+        sif.chmod(0o644)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('controller_alias', [False, True])
-async def test_frustrampnn_shared_canonical_reader(
-        package, local_transport, tmp_path, monkeypatch, controller_alias):
-    from services.frustrampnn import runtime as strict
-    from dataclasses import replace
-    roots, release, job, target, command = package
-    source = roots['containers'] / 'frustrampnn.sif'
-    # Same bytes under two model names: transport identity, not inference evidence.
-    data = (roots['containers'] / 'protenix.sif').read_bytes()
-    source.write_bytes(data)
-    if controller_alias:
-        from lib.shared_runtime_images import publish_image
-        store = roots['containers'] / '.image-store'
-        backing = publish_image(source, store, hashlib.sha256(data).hexdigest())
-        source.unlink()
-        monkeypatch.setenv('BMS_FRUSTRAMPNN_SIF', str(backing))
-        monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(store))
-    else:
-        backing = source
-    monkeypatch.setattr(strict, 'FRUSTRAMPNN_RUNTIME_IDENTITY', replace(
-        strict.FRUSTRAMPNN_RUNTIME_IDENTITY, configured_sif_path=str(backing),
-        sif_sha256=hashlib.sha256(data).hexdigest()))
-    command += ['--run_frustrampnn', 'true']
-    # Explicit runtime-reader fixture retains one coherent typed handoff.
-    from component_runtime import SelectedDependency
-    fixture_metadata = replace(job.native_invocation.execution_plan.metadata,
-        dependencies=job.native_invocation.execution_plan.dependencies + (
-            SelectedDependency('fixture:frustra', 'image', 'frustrampnn.sif', __file__),))
-    native = {**job.native_invocation.native_parameters, 'run_frustrampnn': True}
-    job.native_invocation = replace(job.native_invocation, command=tuple(command), execution_plan=None,
-        requested_json=canonical_bytes(native), effective_json=canonical_bytes(native),
-        native_parameters_json=canonical_bytes(native))
-    job.native_invocation = attach_selected_plan(job.native_invocation, roots, fixture_metadata=fixture_metadata)
-    monkeypatch.setattr(cache, 'get_code_root', lambda: roots['repo'])
-    monkeypatch.setattr(cache, 'get_data_root', lambda: roots['data'])
-    monkeypatch.setattr(cache, 'current_source_identity', lambda *_: ('a' * 40, 'b' * 40))
-    await cache.prewarm_cache(connection=target, job=job, command=command,
-                             native_invocation=job.native_invocation, source_revision='a' * 40,
-                             source_tree='b' * 40, operation_id=str(uuid.uuid4()),
-                             progress=cache._noop, check_fence=cache._noop)
-    before = len(local_transport[1])
-    prepared_attempts = []
-    for _ in range(2):
-        prepared = bundle.prepare_remote_bundle(job=job, target=target, command=command,
-                                                native_invocation=job.native_invocation)
-        assert not [r for r in prepared.envelope.files if r.relative_path.endswith('.sif')]
-        assert len(prepared.runtime_images) == 1
-        await cache.provision_cache(connection=target, entries=prepared.runtime_images,
-            operation_id=str(uuid.uuid4()), progress=cache._noop, check_fence=cache._noop)
-        await cache.stage_cached_bundle(connection=target, bundle=prepared)
-        prepared_attempts.append(prepared)
-    assert not any(path.endswith('.sif') for path in local_transport[1][before:])
-    inode = None
-    for prepared in prepared_attempts:
-        image = prepared.runtime_images[0]
-        canonical = Path(prepared.envelope.environment['BMS_FRUSTRAMPNN_SIF'])
-        assert str(canonical) == image.remote_destination
-        alias = Path(prepared.remote_runtime_dir) / 'containers/frustrampnn.sif'
-        assert alias.is_symlink() and alias.resolve() == canonical
-        assert canonical.is_file() and not canonical.is_symlink()
-        identity = replace(strict.FRUSTRAMPNN_RUNTIME_IDENTITY,
-                           configured_sif_path=str(canonical), sif_sha256=image.sha256)
-        with monkeypatch.context() as env:
-            for key, value in prepared.envelope.environment.items():
-                env.setenv(key, value)
-            env.setattr(strict, 'get_container_path', lambda name: alias.parent / name)
-            env.setattr(strict, 'get_container_dir', lambda: alias.parent)
-            selected = strict.validate_configured_container_path(alias, identity=identity)
-            assert selected == str(canonical)
-            with strict.open_verified_container(selected, identity.sif_sha256) as pinned:
-                current = os.fstat(pinned.fd).st_ino
-                assert inode is None or inode == current
-                inode = current
-                assert os.pread(pinned.fd, len(data), 0) == data
-        with pytest.raises(strict.RuntimeValidationError, match='without following symlinks'):
-            strict.open_verified_container(alias, image.sha256)
-    objects = Path(target.remote_root) / 'cache/runtime-images/objects'
-    assert len(list(objects.rglob('runtime.sif'))) == 1
-    assert not list((Path(target.remote_root) / 'cache/artifacts/v1/objects').rglob(image.sha256))

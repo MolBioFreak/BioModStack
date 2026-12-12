@@ -31,7 +31,7 @@ def test_preflight_rejects_negative_and_noninteger_before_input_access(tmp_path,
 def test_preflight_preserves_auto_large_and_defaults(tmp_path, monkeypatch, mode, default):
     # This isolates the batch policy; real POD5/native controls run separately.
     monkeypatch.setattr(preflight, '_pod5_files', lambda *_: [])
-    monkeypatch.setattr(preflight, '_read_pod5_inventory', lambda *_: ({}, set()))
+    monkeypatch.setattr(preflight, '_read_pod5_inventory', lambda *_, **__: ({}, set()))
     monkeypatch.setattr(preflight, '_validate_chemistry', lambda *_: None)
     monkeypatch.setattr(preflight, '_validate_pairs', lambda *_: {'pair_count': 1})
     (tmp_path/'pairs.txt').write_text('fixture')

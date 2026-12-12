@@ -89,13 +89,15 @@ class Invocation:
     no_home: bool = False
     cwd: str | None = None
     writable: bool = False
+    contain: bool = False
 
 
 def parse_exec(args):
     binds, environment, flags = [], {}, {}
     i = 0
     valued = {'--bind', '-B', '--env', '--pwd', '--home'}
-    boolean = {'--nv': 'gpu', '--cleanenv': 'cleanenv', '--no-home': 'no_home', '--writable-tmpfs': 'writable'}
+    boolean = {'--nv': 'gpu', '--cleanenv': 'cleanenv', '--no-home': 'no_home',
+               '--writable-tmpfs': 'writable', '--contain': 'contain'}
     while i < len(args) and args[i].startswith('-'):
         word = args[i]
         if word == '--':
@@ -104,6 +106,10 @@ def parse_exec(args):
         key, sep, value = word.partition('=')
         if key in boolean and not sep:
             flags[boolean[key]] = True
+        elif key == '--containall' and not sep:
+            flags['contain'] = True
+            flags['cleanenv'] = True
+            flags['no_home'] = True
         elif key in valued:
             if not sep:
                 i += 1
@@ -137,6 +143,55 @@ def parse_exec(args):
     return Invocation(args[i], args[i + 1:], binds, environment, **flags)
 
 
+def _managed_runtime_roots():
+    """Return explicit allowlisted managed runtime roots for verified .img images."""
+    roots = []
+    for key in ('BMS_MANAGED_RUNTIME_ROOT', 'BMS_REMOTE_ROOT', 'BMS_CONTAINER_DIR'):
+        raw = os.environ.get(key, '').strip()
+        if not raw:
+            continue
+        candidate = Path(raw)
+        if not candidate.is_absolute() or '..' in candidate.parts or candidate == Path('/'):
+            continue
+        try:
+            if candidate.is_symlink() or not candidate.is_dir():
+                continue
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved != Path('/'):
+            roots.append((key, resolved))
+    return roots
+
+
+def _is_managed_runtime_img(path: Path) -> bool:
+    """Allow only staged wf-clone-validation .img leaves inside an allowlisted runtime root."""
+    if path.suffix != '.img' or not path.name or path.name.startswith('.'):
+        return False
+    for key, root in _managed_runtime_roots():
+        if not path.is_relative_to(root):
+            continue
+        rel = path.relative_to(root).parts
+        if len(rel) < 4 or rel[-2] != 'images':
+            continue
+        if key == 'BMS_CONTAINER_DIR':
+            # <BMS_CONTAINER_DIR>/ngs/wf-clone-validation/[<version>/]images/<name>.img
+            if (len(rel) in (4, 5)
+                    and rel[:2] == ('ngs', 'wf-clone-validation')
+                    and (len(rel) == 4 or (rel[2] and not rel[2].startswith('.')))):
+                return True
+        else:
+            # <root>/.../containers/ngs/wf-clone-validation/[<version>/]images/<name>.img
+            if len(rel) >= 5 and rel[-5:-1] == ('containers', 'ngs', 'wf-clone-validation', 'images'):
+                return True
+            if (len(rel) >= 6
+                    and rel[-6:-3] == ('containers', 'ngs', 'wf-clone-validation')
+                    and rel[-3] and not rel[-3].startswith('.')
+                    and rel[-2] == 'images'):
+                return True
+    return False
+
+
 def canonical_image(value, store):
     inherited = None
     if re.fullmatch(r'/proc/self/fd/[0-9]+', value):
@@ -145,8 +200,22 @@ def canonical_image(value, store):
     else:
         if '://' in value:
             raise ValueError('scientific exec requires a published local image, not an image download')
-        path = Path(value).resolve(strict=True)
-    relative = path.relative_to(store)
+        raw = Path(value)
+        if raw.suffix == '.img' and raw.is_absolute() and '..' not in raw.parts:
+            if any(part.is_symlink() for part in (raw, *raw.parents)):
+                raise ValueError('managed container image must not traverse a symlink')
+            if _is_managed_runtime_img(raw):
+                with _file(raw) as (fd, parent, info):
+                    if stat.S_IMODE(info.st_mode) & 0o222:
+                        raise ValueError('managed container image must be read-only')
+                    digest = views._hash(fd)
+                    _check_file(raw, fd, parent, info)
+                return raw, digest
+        path = raw.resolve(strict=True)
+    try:
+        relative = path.relative_to(store)
+    except ValueError as exc:
+        raise ValueError('container image is not a canonical published SIF') from exc
     if (len(relative.parts) != 4 or relative.parts[:2] != ('objects', 'sha256')
             or relative.name != 'runtime.sif' or not re.fullmatch('[0-9a-f]{64}', relative.parts[2])):
         raise ValueError('container image is not a canonical published SIF')
@@ -156,6 +225,127 @@ def canonical_image(value, store):
             if (previous.st_dev, previous.st_ino, previous.st_size, previous.st_ctime_ns) != (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns):
                 raise ValueError('inherited image descriptor identity changed')
     return path, relative.parts[2]
+
+
+def _recover_managed_img_stages(cache_root, digest):
+    prefix = '.derive-' + digest + '-'
+    with _directory(cache_root) as fd:
+        for name in os.listdir(fd):
+            if not name.startswith(prefix):
+                continue
+            suffix = name[len(prefix):]
+            if len(suffix) != 32 or any(c not in '0123456789abcdef' for c in suffix):
+                raise ValueError('unknown derivation staging name')
+            with _directory(cache_root / name) as stage:
+                if set(os.listdir(stage)) - {'rootfs', 'manifest.json'}:
+                    raise ValueError('unknown derivation staging contents')
+            views._remove(fd, name)
+            os.fsync(fd)
+
+
+def _derive_managed_img(store, digest, image_fd, image, image_parent, before, source_identity, extract, *, verification=None):
+    cache_root = store / 'managed-img-views'
+    with _directory(cache_root, create=True) as parent:
+        _recover_managed_img_stages(cache_root, digest)
+        path = cache_root / ('.rootfs-' + digest)
+        if path.name in views._listdir(parent):
+            return path, views.verify_derivation(path, source_identity, verification=verification, full=False)[1]
+        name = '.derive-' + digest + '-' + uuid.uuid4().hex
+        os.mkdir(name, 0o700, dir_fd=parent)
+        stage = cache_root / name
+        try:
+            os.lseek(image_fd, 0, os.SEEK_SET)
+            extract(image_fd, stage / 'rootfs')
+            tree = {}
+            original = views._inventory(stage / 'rootfs', freeze=True, identities=tree)
+            frozen = {rel: dict(row) for rel, row in original.items()}
+            for row in frozen.values():
+                if row['kind'] in {'file', 'directory'}:
+                    row['mode'] = (row['mode'] & ~0o222) | (0o400 if row['kind'] == 'file' else 0o500)
+            _check_file(image, image_fd, image_parent, before)
+            if stat.S_IMODE(before.st_mode) & 0o222:
+                raise ValueError('managed container image must be read-only')
+            manifest = {'schema_version': 1, 'source': source_identity, 'original': original, 'frozen': frozen}
+            lifecycle.atomic_write(stage / 'manifest.json', json.dumps(manifest, sort_keys=True))
+            with _file(stage / 'manifest.json') as (fd, _, _):
+                os.fchmod(fd, 0o400)
+                os.fsync(fd)
+            with _directory(stage) as fd:
+                os.fchmod(fd, 0o500)
+                views._sync_filesystem(fd)
+            stage_verification = {}
+            views.verify_derivation(stage, source_identity, verification=stage_verification, full=False)
+            if views.snapshot_tree(stage / 'rootfs') != tree:
+                raise ValueError('derived rootfs integrity changed before publication')
+            views._check_directory(cache_root, parent)
+            if path.name in views._listdir(parent):
+                raise ValueError('derivation appeared during publication')
+            os.rename(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+            os.fsync(parent)
+            with _directory(path) as published:
+                envelope = views._identity(os.fstat(published))
+            if (envelope[:-1] != stage_verification['envelope'][:-1]
+                    or envelope[-1] < stage_verification['envelope'][-1]):
+                raise ValueError('derived rootfs envelope changed during publication')
+            stage_verification.update(path=str(path), envelope=envelope)
+            views.verify_derivation(path, source_identity, verification=stage_verification, full=False)
+            if views.snapshot_tree(path / 'rootfs') != tree:
+                raise ValueError('derived rootfs integrity changed during publication')
+        finally:
+            if name in views._listdir(parent):
+                views._remove(parent, name)
+        if verification is not None:
+            verification.update(stage_verification)
+        return path, manifest
+
+
+@contextmanager
+def _managed_img_view(store, image, digest, workspace, extract, *, shared_files=None):
+    """Extract/cache a verified read-only managed .img by SHA-256 and clone a private view."""
+    if workspace == store or workspace.is_relative_to(store):
+        raise ValueError('private execution workspace must be outside the image store')
+    with _file(image) as (image_fd, image_parent, before):
+        def check_source():
+            _check_file(image, image_fd, image_parent, before)
+            if stat.S_IMODE(before.st_mode) & 0o222:
+                raise ValueError('managed container image must be read-only')
+        check_source()
+        if views._hash(image_fd) != digest:
+            raise ValueError('managed container image digest changed before extraction')
+        check_source()
+        source_identity = {'kind': 'managed_img', 'sha256': digest, 'size': before.st_size}
+        verification = {}
+        with views._lock(store, 'managed-img-' + digest):
+            derived, manifest = _derive_managed_img(
+                store, digest, image_fd, image, image_parent, before, source_identity, extract,
+                verification=verification,
+            )
+        with _directory(workspace, create=True) as parent:
+            name = '.image-view-' + uuid.uuid4().hex
+            os.mkdir(name, 0o700, dir_fd=parent)
+            private = workspace / name / 'rootfs'
+            try:
+                if shared_files is None:
+                    views._clone(derived / 'rootfs', private, manifest)
+                else:
+                    views._clone(derived / 'rootfs', private, manifest, shared_files=shared_files)
+                views.verify_derivation(derived, source_identity, verification=verification, full=False)
+                check_source()
+                views._check_directory(workspace, parent)
+                os.lseek(image_fd, 0, os.SEEK_SET)
+                try:
+                    yield {'rootfs': private, 'image': image, 'image_fd': image_fd, 'identity': source_identity}
+                finally:
+                    check_source()
+                    views.verify_derivation(derived, source_identity, verification=verification, full=False)
+            finally:
+                views._remove(parent, name)
+
+
+def _image_view(store, image, digest, workspace, *, shared_files=None):
+    if image.suffix == '.img' and _is_managed_runtime_img(image):
+        return _managed_img_view(store, image, digest, workspace, extract_sif, shared_files=shared_files)
+    return views.private_image_view(store, digest, workspace, extract_sif, shared_files=shared_files)
 
 
 # One extraction/partition implementation serves preload and normal execution.
@@ -287,6 +477,63 @@ def snapshot(path, excluded=()):
     return views.snapshot_tree(path, excluded=excluded)
 
 
+_LAUNCH_SOURCE_RUNTIME_EXCLUDED = (
+    '.nextflow',
+    '.nextflow.log',
+    *(f'.nextflow.log.{index}' for index in range(1, 10)),
+    '.nextflow.pid',
+    'component-root.log',
+    'component-retries',
+    'component-resumes',
+)
+
+
+def _is_launch_source_root(source: Path) -> bool:
+    home = os.environ.get('BMS_HOME')
+    if not home:
+        return False
+    try:
+        return source == Path(home).resolve(strict=False)
+    except OSError:
+        return False
+
+
+def _excluded_for_source(source: Path, writable: set[Path]) -> list[str]:
+    excluded = [p.relative_to(source).as_posix() for p in writable if p != source and p.is_relative_to(source)]
+    if _is_launch_source_root(source):
+        excluded.extend(_LAUNCH_SOURCE_RUNTIME_EXCLUDED)
+    return excluded
+
+
+def _source_snapshot(source: Path, excluded=()):
+    snap = snapshot(source, excluded)
+    if _is_launch_source_root(source) and '.' in snap:
+        # Nextflow and component_adapter run with cwd == BMS_HOME and write/rotate
+        # excluded launch logs or runtime state directly under BMS_HOME. Keep every
+        # non-excluded source entry and the root directory's inode/mode strictly pinned.
+        root = snap['.']
+        snap = dict(snap)
+        snap['.'] = (root[0], root[1], root[2], root[-1])
+    return snap
+
+
+def _describe_snapshot_diff(before, after, *, limit=8):
+    added = sorted(set(after) - set(before))
+    removed = sorted(set(before) - set(after))
+    modified = sorted(key for key in (set(before) & set(after)) if before[key] != after[key])
+    parts = []
+    for label, items in (('added', added), ('removed', removed), ('modified', modified)):
+        if items:
+            sample = ', '.join(items[:limit])
+            if len(items) > limit:
+                sample += f' (+{len(items) - limit} more)'
+            parts.append(f'{label}=[{sample}]')
+    if modified:
+        first = modified[0]
+        parts.append(f'first_diff({first}): {before[first]!r} -> {after[first]!r}')
+    return ', '.join(parts) if parts else 'unknown'
+
+
 def _weight_acquisition_object(path):
     # Pinned weight acquisitions share the filename runtime.sif, not the image
     # store or its execution/attestation contract. Declared weight roots only.
@@ -396,26 +643,50 @@ def project_bindings(requested, inputs, direct_images, *, shared=None, writable_
                for source, _, mode in explicit):
             selected.add(shared)
         if weight_paths is not None:
-            selected = {shared / member for member in weight_paths} | {path for path in selected if path != shared}
+            declared = {shared / member for member in weight_paths}
+            # Narrow broad ancestor weight binds (such as shared itself or
+            # shared/colabfold_cuda when only shared/colabfold_cuda/<bundle> is
+            # declared) so unrelated sibling weight directories are never copied
+            # in userspace CoW mode.
+            narrowed_explicit = {
+                path
+                for path in selected
+                if path != shared
+                and not any(member != path and member.is_relative_to(path) for member in declared)
+            }
+            selected = declared | narrowed_explicit
         omitted = _unused_weight_paths(shared, selected)
         roots.add(shared)
     # Project each maximal protected root only once, including nested ro aliases.
     roots = sorted((root for root in roots if not any(root != other and root.is_relative_to(other)
                     for other in roots)), key=str)
-    projected, guarded, strict_views = {}, [], {}
+    projected, guarded, strict_views, root_direct_images = {}, [], {}, {}
     writable = {Path(s).resolve(strict=True) for s, _, mode in writable_overrides if mode == "rw"}
     writable -= {source for source, _, mode in requested if mode == "ro"}
+    def _record_direct(host_path, guest_path):
+        pair = (str(host_path), str(guest_path))
+        if pair not in direct_images:
+            direct_images.append(pair)
     for index, source in enumerate(roots):
         view = inputs / str(index)
-        excluded = [p.relative_to(source).as_posix() for p in writable if p != source and p.is_relative_to(source)]
+        writable_excluded = [p.relative_to(source).as_posix() for p in writable if p != source and p.is_relative_to(source)]
+        runtime_omitted = list(_LAUNCH_SOURCE_RUNTIME_EXCLUDED) if _is_launch_source_root(source) else []
+        excluded = [*writable_excluded, *runtime_omitted]
         # Guard the original layout, including omitted aliases, but allocate
         # private bytes only for this task's bindings.
-        before = snapshot(source, excluded)
-        copy_input(source, view, str(source), direct_images, excluded=excluded,
-                   omitted=[p.relative_to(source).as_posix() for p in omitted if p.is_relative_to(source)],
+        before = _source_snapshot(source, excluded)
+        root_direct = []
+        copy_input(source, view, str(source), root_direct, excluded=writable_excluded,
+                   omitted=[*(p.relative_to(source).as_posix() for p in omitted if p.is_relative_to(source)),
+                            *runtime_omitted],
                    writable=shared is not None and source.is_relative_to(shared), allocation=allocation)
-        if snapshot(source, excluded) != before:
-            raise ValueError('declared input changed during projection')
+        root_direct_images[source] = [Path(orig) for orig, _ in root_direct]
+        for orig, host_guest in root_direct:
+            _record_direct(orig, host_guest)
+        after_projection = _source_snapshot(source, excluded)
+        if after_projection != before:
+            diff = _describe_snapshot_diff(before, after_projection)
+            raise ValueError(f'declared input changed during projection (source={source}, {diff})')
         strict = any(mode == 'ro' and source == path for path, _, mode in requested)
         # The strict view snapshot is taken below, after the object mirrors hardlink into the view.
         guarded.append((source, before, view, snapshot(view, excluded) if strict else None))
@@ -460,18 +731,37 @@ def project_bindings(requested, inputs, direct_images, *, shared=None, writable_
     for source, target, mode in requested:
         donor = next((root for root in roots if source.is_relative_to(root)), None)
         if donor is not None:
-            volumes.append((str(projected[donor] / source.relative_to(donor)), target))
+            donor_direct = root_direct_images.get(donor, ())
+            if source in donor_direct:
+                # Remapped or direct :ro SIF bind: expose the real canonical SIF
+                # directly at target rather than the 0-byte placeholder stub.
+                volumes.append((str(source), target))
+                _record_direct(source, target)
+            else:
+                volumes.append((str(projected[donor] / source.relative_to(donor)), target))
+                for orig in donor_direct:
+                    if orig.is_relative_to(source):
+                        _record_direct(orig, PurePosixPath(target) / orig.relative_to(source))
         else:
             volumes.append((str(source), target))
             for protected, view in aliases.items():
                 if protected.is_relative_to(source):
-                    shadows.append((str(view),
-                                    str(PurePosixPath(target) / protected.relative_to(source))))
+                    shadow_target = str(PurePosixPath(target) / protected.relative_to(source))
+                    protected_direct = root_direct_images.get(protected, ())
+                    if protected in protected_direct:
+                        shadows.append((str(protected), shadow_target))
+                        _record_direct(protected, shadow_target)
+                    else:
+                        shadows.append((str(view), shadow_target))
+                        for orig in protected_direct:
+                            if orig.is_relative_to(protected):
+                                _record_direct(orig, PurePosixPath(shadow_target) / orig.relative_to(protected))
     # Later nested binds must override *every* broad alias, including auto-mounts/home.
     volumes.extend(shadows)
     # Absolute scientific paths/symlink referents must see the same private view,
     # even when the declared guest target is different from the host path.
-    volumes.extend((str(view), str(source)) for source, view in aliases.items())
+    volumes.extend((str(source) if source in root_direct_images.get(source, ()) else str(view),
+                    str(source)) for source, view in aliases.items())
     # Explicit native cache/output binds remain writable through every alias of
     # a protected ancestor. Automatic cwd/home mounts are not override authority.
     for source, target, mode in writable_overrides:
@@ -492,7 +782,8 @@ def project_bindings(requested, inputs, direct_images, *, shared=None, writable_
         if mode == 'ro' and source not in projected:
             donor = next(root for root in roots if source.is_relative_to(root))
             view = projected[donor] / source.relative_to(donor)
-            guarded.append((source, snapshot(source), view, snapshot(view)))
+            excluded = _excluded_for_source(source, writable)
+            guarded.append((source, _source_snapshot(source, excluded), view, snapshot(view, excluded)))
     guarded = [(source, _without_writable(before, source, writable), view,
                 _without_writable(original, source, writable) if original is not None else None)
                for source, before, view, original in guarded]
@@ -585,20 +876,27 @@ def execute(invocation, identity):
     image, digest = canonical_image(invocation.image, store)
     original_fds = inherited_fds()
     shared_files = []
-    with views.private_image_view(store, digest, workspace, extract_sif, shared_files=shared_files) as view:
+    with _image_view(store, image, digest, workspace, shared_files=shared_files) as view:
         rootfs = view['rootfs']
         private = rootfs.parent
         inputs = private / 'inputs'
         inputs.mkdir(mode=0o700)
         guarded, volumes, direct_images = [], [], []
         cwd = Path.cwd()
-        volumes.append((str(cwd), str(cwd)))
-        # Nextflow normally auto-mounts absolute targets of staged symlinks.
-        for node in cwd.iterdir():
-            if node.is_symlink():
-                resolved = node.resolve(strict=True)
-                mount = resolved if resolved.is_dir() else resolved.parent
-                volumes.append((str(mount), str(mount)))
+        if not invocation.contain:
+            volumes.append((str(cwd), str(cwd)))
+            # Nextflow normally auto-mounts absolute targets of staged symlinks.
+            for node in cwd.iterdir():
+                if node.is_symlink():
+                    try:
+                        resolved = node.resolve(strict=True)
+                    except FileNotFoundError:
+                        # Nextflow stages optional-input sentinels (for example
+                        # NO_MSA or NO_TARGET_PDB) as dangling symlinks; leave
+                        # the link visible in cwd without auto-mounting a target.
+                        continue
+                    mount = resolved if resolved.is_dir() else resolved.parent
+                    volumes.append((str(mount), str(mount)))
         volumes.extend(host_system_bindings(private))
         if invocation.home is not None:
             home_parts = invocation.home.split(':')
@@ -619,6 +917,8 @@ def execute(invocation, identity):
         # Logical reflink bytes are shared extents, not newly allocated bytes.
         # Full-copy bytes are per-task transient scratch, not persistent CAS.
         os.write(2, ('BMS_PRIVATE_INPUT_ALLOCATION ' + json.dumps(allocation, sort_keys=True) + '\n').encode())
+        direct_set = set(direct_images)
+        volumes = [pair for pair in volumes if pair not in direct_set]
         volumes.extend(direct_images)
         # Bind the canonical object directory, not only the SIF: attestation
         # verifies its real 0500 parent as well as the file's inode and ctime.
@@ -659,8 +959,13 @@ def execute(invocation, identity):
         launcher = Path(environment['BMS_UDOCKER'])
         if not launcher.is_absolute() or not launcher.is_file():
             raise ValueError('pinned udocker launcher unavailable')
+        cwd_bound = any(
+            str(cwd) == target or PurePosixPath(str(cwd)).is_relative_to(PurePosixPath(target))
+            for _, target, _ in invocation.binds
+        )
+        workdir = invocation.cwd or (str(cwd) if (not invocation.contain or cwd_bound) else '/')
         command = [str(launcher), '--allow-root', 'run', '--nobanner', '--nosysdirs', '--containerauth',
-                   '--location=' + str(rootfs), '--workdir=' + (invocation.cwd or str(cwd))]
+                   '--location=' + str(rootfs), '--workdir=' + workdir]
         if not invocation.cleanenv:
             command.append('--hostenv')
         else:
@@ -672,9 +977,18 @@ def execute(invocation, identity):
         writable = {Path(s).resolve(strict=True) for s, _, mode in invocation.binds if mode == "rw"}
         writable -= {Path(s).resolve(strict=True) for s, _, mode in invocation.binds if mode == "ro"}
         for source, before, projected, original_view in guarded:
-            excluded = [p.relative_to(source).as_posix() for p in writable if p != source and p.is_relative_to(source)]
-            if snapshot(source, excluded) != before or (original_view is not None and snapshot(projected, excluded) != original_view):
-                raise ValueError('declared scientific input changed during execution')
+            excluded = _excluded_for_source(source, writable)
+            after_source = _source_snapshot(source, excluded)
+            if after_source != before:
+                diff = _describe_snapshot_diff(before, after_source)
+                raise ValueError(f'declared scientific input changed during execution (source={source}, {diff})')
+            if original_view is not None:
+                after_view = snapshot(projected, excluded)
+                if after_view != original_view:
+                    diff = _describe_snapshot_diff(original_view, after_view)
+                    raise ValueError(
+                        f'declared scientific input changed during execution (projected={projected} from {source}, {diff})'
+                    )
         return result
 
 

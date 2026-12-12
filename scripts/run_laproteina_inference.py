@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
@@ -15,6 +16,36 @@ from lib.laproteina_contract import (
     MOTIF_CONTROLS, RUNTIME_RELEASE, SOURCE_REVISION, apply_controls, resolve_profile,
 )
 from lib.portable_inputs import bind_native_document, resolve_input_path
+
+
+def _load_jit_cache_module():
+    candidate = Path(__file__).resolve().parent / "lib" / "jit_cache.py"
+    if not candidate.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("bms_jit_cache", candidate)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _apply_laproteina_jit_cache_env(env: dict[str, str], private_root: Path):
+    jit_mod = _load_jit_cache_module()
+    if jit_mod is None:
+        return None
+    ignore = ("/tmp/triton", "/cache/triton") if (env.get("BMS_JIT_CACHE_ROOT") or "").strip() else None
+    try:
+        updates, report = jit_mod.resolve_jit_cache_env(
+            env,
+            private_root=private_root,
+            keys=("TRITON_CACHE_DIR", "TORCH_EXTENSIONS_DIR", "TORCHINDUCTOR_CACHE_DIR", "CUEQ_TRITON_CACHE_DIR"),
+            ignore_existing_values=ignore,
+        )
+        env.update(updates)
+        return report
+    except Exception:
+        return None
 
 
 def _sanitize_name(value: str) -> str:
@@ -80,6 +111,7 @@ def _configure_laproteina(request: dict, output_dir: Path) -> dict:
     env["LAPROTEINA_MOTIF_FEATURE"] = profile["feature_mode"]
     if settings.get("data_path"):
         env["DATA_PATH"] = settings["data_path"]
+    _apply_laproteina_jit_cache_env(env, attempt / ".cache")
     # hydra.initialize resolves relative to the absolute generate.py, not cwd.
     # A relative traversal points at this attempt without modifying native code.
     config_subdir = os.path.relpath(config_root, upstream / "configs")
@@ -191,9 +223,15 @@ def evaluate_native(request: dict, output_dir: Path, *, prepare_only=False):
     # Bind the existing selected checkpoint layout without changing its CLI defaults.
     previous_cwd = Path.cwd()
     cache_keys = ('CACHE_DIR', 'HF_HUB_CACHE', 'TRANSFORMERS_CACHE')
-    previous_cache = {key: os.environ.get(key) for key in cache_keys}
+    jit_keys = ('TRITON_CACHE_DIR', 'TORCH_EXTENSIONS_DIR', 'TORCHINDUCTOR_CACHE_DIR', 'CUEQ_TRITON_CACHE_DIR')
+    previous_cache = {key: os.environ.get(key) for key in (*cache_keys, *jit_keys)}
     hf_view = attempt / '.cache' / 'hf-evaluators'
     try:
+        jit_env = os.environ.copy()
+        _apply_laproteina_jit_cache_env(jit_env, attempt / '.cache')
+        for key in jit_keys:
+            if key in jit_env:
+                os.environ[key] = jit_env[key]
         metric = cfg.generation.metric
         folding_models = set()
         if metric.get('compute_designability'):
@@ -216,11 +254,29 @@ def evaluate_native(request: dict, output_dir: Path, *, prepare_only=False):
             receipt['proteinmpnn_weights'] = str(weights)
         os.chdir(attempt)
         from proteinfoundation import evaluate
+        try:
+            from proteinfoundation.metrics import designability as _la_designability
+        except ImportError:
+            _la_designability = None
+        _orig_run_proteinmpnn = getattr(_la_designability, 'run_proteinmpnn', None) if _la_designability else None
+        _patched_mpnn = False
+        if (callable(_orig_run_proteinmpnn)
+                and (attempt / 'ProteinMPNN/vanilla_model_weights').exists()
+                and not (attempt / 'ProteinMPNN/ca_model_weights').exists()):
+            def _vanilla_default_run_proteinmpnn(*args, **kwargs):
+                kwargs.setdefault('ca_only', False)
+                return _orig_run_proteinmpnn(*args, **kwargs)
+            _la_designability.run_proteinmpnn = _vanilla_default_run_proteinmpnn
+            _patched_mpnn = True
         evaluate.cfg = cfg
         evaluate.root_path = str(samples)
         paths = evaluate.split_by_job(cfg, request['job_id'], is_des=True)
-        frame = evaluate.compute_traditional_metrics(cfg.generation.metric, paths,
-                                                     request['job_id'], request['ncpus'])
+        try:
+            frame = evaluate.compute_traditional_metrics(cfg.generation.metric, paths,
+                                                         request['job_id'], request['ncpus'])
+        finally:
+            if _patched_mpnn:
+                _la_designability.run_proteinmpnn = _orig_run_proteinmpnn
         result = attempt / 'results.csv'
         frame.to_csv(result, index=False)
         receipt.update(execution_status='completed', result_path=str(result), sample_count=len(paths))

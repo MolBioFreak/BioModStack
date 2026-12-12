@@ -13,7 +13,10 @@ import logging
 import uuid
 
 from fastapi import BackgroundTasks, HTTPException
-from sqlalchemy import select, update
+from sqlalchemy import Boolean, select, update
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.visitors import InternalTraversal
 
 from database import Design, Job
 from schemas import BinderRoundRequest, BinderRoundStepReference, JobCreate, SequenceDesignRequest
@@ -47,7 +50,10 @@ async def lock_root(session, root_id):
 
 
 def progress_of(root):
-    return deepcopy((root.provenance or {}).get(PROGRESS) or
+    from services.storage_blobs import hydrate_if_blob_ref
+
+    raw = hydrate_if_blob_ref((root.provenance or {}).get(PROGRESS))
+    return deepcopy(raw if isinstance(raw, dict) else
                     {'schema_version': 1, 'state': 'pending', 'steps': {}, 'errors': {}})
 
 
@@ -208,17 +214,80 @@ async def bind_step(session, request, preallocated_id=None, *, project_bound=Fal
     return step['metadata'], preallocated_id if isinstance(preallocated_id, str) else reference.step_id, None
 
 
-async def _plan_invocations(session, root, progress, request):
+def _binder_round_to_selected_plan(root, request: BinderRoundRequest):
+    from types import SimpleNamespace
+    from schemas import SelectedRoundPlan
+    from services import binder_selected_round as selected
+    from services.binder_round_inputs import requires_design
+
+    try:
+        needs_design = requires_design(root, SimpleNamespace(artifact_class=None, provenance={}))
+    except ValueError:
+        needs_design = bool(request.design_stages)
+
+    def _design_stage_params(stage):
+        params = deepcopy(stage.params)
+        if request.binder_chains:
+            binder_csv = ','.join(request.binder_chains)
+            if stage.model_id in {'proteinmpnn', 'fampnn'}:
+                params.setdefault('design_chain', binder_csv)
+            elif stage.model_id == 'caliby_binder':
+                params.setdefault('binder_chains', binder_csv)
+        if request.target_chains:
+            target_csv = ','.join(request.target_chains)
+            if stage.model_id == 'fampnn':
+                params.setdefault('target_chain', target_csv)
+            elif stage.model_id == 'caliby_binder':
+                params.setdefault('target_chains', target_csv)
+        return params
+
+    stages = []
+    if needs_design:
+        stages.append({
+            'id': 'sequence_design',
+            'kind': 'sequence_design',
+            'input': {'selected': True},
+            'models': [
+                {
+                    'invocation_id': f'design-{idx}-{stage.model_id}',
+                    'model_id': stage.model_id,
+                    'mode': selected.MODES[stage.model_id],
+                    'params': _design_stage_params(stage),
+                }
+                for idx, stage in enumerate(request.design_stages)
+            ],
+        })
+    stages.append({
+        'id': 'prediction',
+        'kind': 'prediction',
+        'input': {'stage_id': 'sequence_design'} if needs_design else {'selected': True},
+        'models': [
+            {
+                'invocation_id': f'pred-{idx}-{stage.model_id}',
+                'model_id': stage.model_id,
+                'mode': selected.MODES[stage.model_id],
+                'params': deepcopy(stage.params),
+            }
+            for idx, stage in enumerate(request.prediction_stages)
+        ],
+    })
+    return SelectedRoundPlan.model_validate({'schema_version': 2, 'stages': stages})
+
+
+async def _plan_invocations(session, root, progress, request, *, round_plan=None, branch=None):
     """Initial outputs enter the same invocation compiler as selected outputs."""
     from schemas import SelectedRoundRequest, ExecutionPolicy
     from services import binder_selected_round as selected
+    plan_to_use = round_plan if round_plan is not None else request.round_plan
     if 'request' not in progress:
+        idem_key = f'initial:{branch}' if branch else 'initial'
+        round_id = f'initial:{root.id}:{branch}' if branch else ('initial:' + root.id)
         submitted = SelectedRoundRequest(operation='round', source_job_id=root.id,
-            idempotency_key='initial', round_plan=request.round_plan,
+            idempotency_key=idem_key, round_plan=plan_to_use,
             execution_target_id=root.execution_target_id,
             launch_context_id=(root.provenance or {}).get('launch_context_id'),
             execution_policy=ExecutionPolicy.from_params(root.params))
-        progress.update(round_id='initial:' + root.id, source_job_id=root.id, root_job_id=root.id,
+        progress.update(round_id=round_id, source_job_id=root.id, root_job_id=root.id,
             submitted_request=submitted.model_dump(mode='json'),
             request=selected.normalize(submitted).model_dump(mode='json'),
             selection={'candidate_refs': [], 'resolved': []}, resolved_outputs={})
@@ -243,7 +312,13 @@ async def _plan_invocations(session, root, progress, request):
         if any(row['ref'] == ref for row in rows):
             continue
         try:
-            rows.append(await selected.resolve_ref(session, root, ref, output_format='native'))
+            resolved = await selected.resolve_ref(session, root, ref, output_format='native')
+            if isinstance(request, BinderRoundRequest):
+                if request.binder_chains and not resolved.get('binder_chains'):
+                    resolved['binder_chains'] = list(request.binder_chains)
+                if request.target_chains and not resolved.get('target_chains'):
+                    resolved['target_chains'] = list(request.target_chains)
+            rows.append(resolved)
             progress['selection']['candidate_refs'].append(ref)
             progress['errors'].pop(key, None)
         except (ValueError, OSError, HTTPException) as exc:
@@ -293,8 +368,24 @@ async def _plan(session, root, progress, request, *, retry=False, branch=None):
     from services.binder_diagnostic_selection import declared_targets
     from services.binder_round_inputs import candidate_roles, requires_design, design_request, prediction_request
     from services.job_requests import normalize_job_request
-    sources = [(root, design, design.id, None) for design in await session.scalars(
-        select(Design).where(Design.job_id == root.id).order_by(Design.id))]
+    root_designs = list(await session.scalars(
+        select(Design).where(Design.job_id == root.id).order_by(Design.id)))
+    if isinstance(request, BinderRoundRequest) and not root_designs:
+        from services.rfd4_proteina_results import has_native_publication
+        if (
+            has_native_publication(root)
+            or bool((root.provenance or {}).get('native_generation_publication'))
+            or 'selection' in progress
+        ):
+            return await _plan_invocations(
+                session,
+                root,
+                progress,
+                request,
+                round_plan=_binder_round_to_selected_plan(root, request),
+                branch=branch,
+            )
+    sources = [(root, design, design.id, None) for design in root_designs]
     # Only the exact sequence-design owners in this round contribute descendants.
     for child in await session.scalars(select(Job).where(
             Job.provenance[STEP]['root_job_id'].as_string() == root.id,
@@ -576,19 +667,77 @@ async def reconcile_selected(session, experiments, root_id, round_id, *, retry=F
     return (await read_selected(session, root, round_id=round_id))[0]
 
 
+class _JsonBoolTrue(ColumnElement[bool]):
+    """Portable JSON boolean == true predicate preserving SQLite partial-index match."""
+
+    type = Boolean()
+    inherit_cache = True
+    _traverse_internals = [("expr", InternalTraversal.dp_clauseelement)]
+
+    def __init__(self, expr: ColumnElement[Any]) -> None:
+        self.expr = expr
+
+
+@compiles(_JsonBoolTrue)
+@compiles(_JsonBoolTrue, "sqlite")
+def _compile_json_bool_true_sqlite(element: _JsonBoolTrue, compiler, **kw) -> str:
+    return f"{compiler.process(element.expr, **kw)} = 1"
+
+
+@compiles(_JsonBoolTrue, "postgresql")
+def _compile_json_bool_true_postgresql(element: _JsonBoolTrue, compiler, **kw) -> str:
+    return f"({compiler.process(element.expr, **kw)} IN ('true', '1'))"
+
+
+def binder_recovery_roots_query():
+    from sqlalchemy import func, literal_column, or_
+    from db_dialect import json_text
+
+    return select(Job.id).where(
+        Job.status == literal_column("'completed'"),
+        or_(
+            _JsonBoolTrue(json_text(Job.provenance, "binder_round_request", "enabled")),
+            _JsonBoolTrue(json_text(Job.provenance, "sequence_design_request", "enabled")),
+        ),
+        func.coalesce(json_text(Job.provenance, PROGRESS, "state"), "pending").not_in(
+            ["completed", "completed_with_errors", "cancelled", "generation_only"]
+        ),
+    )
+
+
+def binder_recovery_predictions_query():
+    from sqlalchemy import literal_column
+    from db_dialect import json_text
+
+    return select(Job.id).where(
+        Job.status == literal_column("'completed'"),
+        json_text(Job.provenance, "binder_round_step", "stage") == literal_column("'prediction'"),
+    )
+
+
+def binder_recovery_selected_query():
+    from db_dialect import json_text
+
+    return select(Job.id, Job.provenance).where(
+        json_text(Job.provenance, "binder_round_progress", "selected_rounds").is_not(None)
+    )
+
+
+def binder_recovery_compacted_progress_query():
+    from db_dialect import json_text
+    from services.storage_blobs import BLOB_REF_KEY
+
+    return select(Job.id, Job.provenance).where(
+        _JsonBoolTrue(json_text(Job.provenance, PROGRESS, BLOB_REF_KEY))
+    )
+
+
 async def recover_rounds(session_factory, experiment_session_factory):
     """Existing scheduler recovery, including remote-return completion."""
-    from sqlalchemy import func, or_
     from services.analysis_autorun import recently_settled, schedule_viewer_minimum_analyses_for_job
     async with session_factory() as session:
-        roots = list(await session.scalars(select(Job.id).where(
-            Job.status == 'completed', or_(
-                Job.provenance[REQUEST]['enabled'].as_boolean().is_(True),
-                Job.provenance[SEQUENCE_REQUEST]['enabled'].as_boolean().is_(True)),
-            func.coalesce(Job.provenance[PROGRESS]['state'].as_string(), 'pending').not_in(
-                ['completed', 'completed_with_errors', 'cancelled', 'generation_only']))))
-        predictions = list(await session.scalars(select(Job.id).where(
-            Job.status == 'completed', Job.provenance[STEP]['stage'].as_string() == 'prediction')))
+        roots = list(await session.scalars(binder_recovery_roots_query()))
+        predictions = list(await session.scalars(binder_recovery_predictions_query()))
     for child_id in predictions:
         if recently_settled(child_id):
             continue
@@ -596,11 +745,23 @@ async def recover_rounds(session_factory, experiment_session_factory):
             schedule_viewer_minimum_analyses_for_job(child_id)
         except Exception:
             logger.exception('Binder prediction analysis recovery failed for %s', child_id)
+    from services.storage_blobs import hydrate_if_blob_ref
     async with session_factory() as session:
-        selected = [(job.id, r['round_id']) for job in await session.scalars(select(Job).where(
-            Job.provenance[PROGRESS]['selected_rounds'].as_string().is_not(None)))
-            for r in progress_of(job).get('selected_rounds', [])
-            if r['state'] not in {'completed', 'completed_with_errors'}]
+        selected_rows = list((await session.execute(binder_recovery_selected_query())).all())
+        seen_selected_ids = {job_id for job_id, _ in selected_rows}
+        compacted_rows = (await session.execute(binder_recovery_compacted_progress_query())).all()
+        for job_id, prov in compacted_rows:
+            if job_id not in seen_selected_ids:
+                selected_rows.append((job_id, prov))
+                seen_selected_ids.add(job_id)
+        selected = []
+        for job_id, prov in selected_rows:
+            hydrated = hydrate_if_blob_ref((prov or {}).get(PROGRESS))
+            if not isinstance(hydrated, dict):
+                continue
+            for r in hydrated.get('selected_rounds', []):
+                if isinstance(r, dict) and r.get('state') not in {'completed', 'completed_with_errors'}:
+                    selected.append((job_id, r['round_id']))
     from services.binder_selected_round import reconcile
     for root_id, round_id in selected:
         try:

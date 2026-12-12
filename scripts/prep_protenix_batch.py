@@ -70,6 +70,7 @@ def extract_chain_sequences(
     chain_filter: set[str] | None = None,
     model_number: int | None = None,
     residue_positions: dict[tuple[str, int, str], int] | None = None,
+    residue_identities: dict[str, list[list[object]]] | None = None,
 ) -> list[tuple[str, str]]:
     chain_sequences: "OrderedDict[str, list[str]]" = OrderedDict()
     seen_residues: dict[str, set[tuple[int, str]]] = {}
@@ -122,6 +123,8 @@ def extract_chain_sequences(
             chain_sequences[chain_id].append(aa)
             if residue_positions is not None:
                 residue_positions[(chain_id, res_num, insertion_code)] = len(chain_sequences[chain_id])
+            if residue_identities is not None:
+                residue_identities.setdefault(chain_id, []).append([res_num, insertion_code, res_name])
 
     return [(chain_id, "".join(seq)) for chain_id, seq in chain_sequences.items() if seq]
 
@@ -385,12 +388,22 @@ def build_entry(
     }
     if binder_chain_id and target_chain_ids and epitope_residues:
         entity_by_chain = {chain_id: index for index, (chain_id, _sequence) in enumerate(chain_sequences, start=1)}
+        seq_len_by_chain = {chain_id: len(sequence) for chain_id, sequence in chain_sequences}
         binder_entity = entity_by_chain.get(binder_chain_id)
-        contact_residues = [
-            {"entity": entity_by_chain[chain_id], "copy": 1, "position": position}
-            for chain_id, position in epitope_residues
-            if chain_id in target_chain_ids and chain_id in entity_by_chain
-        ]
+        contact_residues = []
+        seen_contacts: set[tuple[int, int]] = set()
+        for chain_id, position in epitope_residues:
+            pos = int(position)
+            if (
+                chain_id in target_chain_ids
+                and chain_id in entity_by_chain
+                and chain_id != binder_chain_id
+                and 1 <= pos <= seq_len_by_chain[chain_id]
+            ):
+                key = (entity_by_chain[chain_id], pos)
+                if key not in seen_contacts:
+                    seen_contacts.add(key)
+                    contact_residues.append({"entity": entity_by_chain[chain_id], "copy": 1, "position": pos})
         if binder_entity and contact_residues:
             entry["constraint"] = {
                 "pocket": {
@@ -423,31 +436,75 @@ def infer_internal_chain_roles(
 def resolve_epitope_residues(raw: str, residue_positions: dict, aliases: dict[str, str]) -> list[tuple[str, int]]:
     """Translate author selectors; preserve the existing CHAIN:ordinal syntax.
 
-    The UI's compact X42A denotes author residue 42, insertion A. The legacy
-    CLI X:2 already denotes native sequence position 2. Both use source chain
+    Supports compact author selectors (X42A, 142A, x-3, AA102A), colon author
+    selectors (X:42A, AA:102A, A:-5, X:42), and legacy CLI CHAIN:ordinal (X:2)
+    when no matching author residue exists for that chain. Both use source chain
     IDs, which are renamed only after resolving the source authority.
     """
-    result = []
+    import warnings
+
+    reverse_aliases: dict[str, list[str]] = {}
+    for src_chain, dst_chain in (aliases or {}).items():
+        reverse_aliases.setdefault(dst_chain, []).append(src_chain)
+
+    max_pos_by_chain: dict[str, int] = {}
+    for (cid, _num, _ins), pos in residue_positions.items():
+        if pos > max_pos_by_chain.get(cid, 0):
+            max_pos_by_chain[cid] = pos
+
+    result: list[tuple[str, int]] = []
     for token in (raw or "").split(","):
         token = token.strip()
         if not token:
             continue
-        positional = re.fullmatch(r"([^:\s]+)\s*:\s*(-?[0-9]+)", token)
-        if positional:
-            chain, position = positional.group(1), int(positional.group(2))
-        else:
-            # Bind the prefix to the actual source chain, including numeric IDs.
-            # Parsing an arbitrary alphabetic prefix would omit valid PDB chains.
-            matches = [(chain, position) for (chain, number, insertion), position in residue_positions.items()
-                       if token == f"{chain}{number}{insertion}"]
-            if len(matches) != 1:
-                # No invented correspondence or new launch gate. Report the
-                # unresolved selector instead of silently substituting a residue.
-                import warnings
-                warnings.warn(f"Epitope {token!r} has no unique selected source residue")
+        colon = re.fullmatch(r"([^:\s]+)\s*:\s*(-?[0-9]+)([A-Za-z]?)", token)
+        if colon:
+            chain, number, insertion = colon.group(1), int(colon.group(2)), colon.group(3)
+            if (chain, number, insertion) in residue_positions:
+                result.append((aliases.get(chain, chain), residue_positions[(chain, number, insertion)]))
                 continue
-            chain, position = matches[0]
-        result.append((aliases.get(chain, chain), position))
+            rev_matches = [
+                (chain, residue_positions[(src_c, number, insertion)])
+                for src_c in reverse_aliases.get(chain, ())
+                if (src_c, number, insertion) in residue_positions
+            ]
+            if len(rev_matches) == 1:
+                result.append(rev_matches[0])
+                continue
+            if not insertion and number >= 1:
+                if chain in max_pos_by_chain:
+                    if number <= max_pos_by_chain[chain]:
+                        result.append((aliases.get(chain, chain), number))
+                        continue
+                elif chain in reverse_aliases:
+                    rev_max = max((max_pos_by_chain.get(src_c, 0) for src_c in reverse_aliases[chain]), default=0)
+                    if number <= rev_max:
+                        result.append((chain, number))
+                        continue
+                elif not residue_positions:
+                    result.append((aliases.get(chain, chain), number))
+                    continue
+            warnings.warn(f"Epitope {token!r} has no unique selected source residue")
+            continue
+        # Bind the prefix to the actual source chain, including numeric IDs.
+        # Parsing an arbitrary alphabetic prefix would omit valid PDB chains.
+        matches = [
+            (aliases.get(chain, chain), position)
+            for (chain, number, insertion), position in residue_positions.items()
+            if token == f"{chain}{number}{insertion}"
+        ]
+        if not matches:
+            matches = [
+                (aliases[chain], position)
+                for (chain, number, insertion), position in residue_positions.items()
+                if chain in aliases and token == f"{aliases[chain]}{number}{insertion}"
+            ]
+        if len(matches) != 1:
+            # No invented correspondence or new launch gate. Report the
+            # unresolved selector instead of silently substituting a residue.
+            warnings.warn(f"Epitope {token!r} has no unique selected source residue")
+            continue
+        result.append(matches[0])
     return result
 
 
@@ -528,10 +585,15 @@ def main() -> None:
     all_target_chain_ids: list[str] = []
     for pdb_path in pdb_files:
         residue_positions: dict[tuple[str, int, str], int] = {}
+        entry_residue_identities: dict[str, list[list[object]]] = {}
         if args.external_target_as_target:
             if target_pdb is None:
                 raise ValueError("--external-target-as-target requires --target_pdb")
-            source_chain_sequences = extract_chain_sequences(pdb_path, model_number=1)
+            source_identities: dict[str, list[list[object]]] = {}
+            target_identities: dict[str, list[list[object]]] = {}
+            source_chain_sequences = extract_chain_sequences(
+                pdb_path, model_number=1, residue_identities=source_identities
+            )
             if not source_chain_sequences:
                 raise ValueError(f"No amino-acid binder chains found in {pdb_path}")
             source_chain_ids = [chain_id for chain_id, _seq in source_chain_sequences]
@@ -540,6 +602,7 @@ def main() -> None:
                 chain_filter=target_chains or None,
                 model_number=args.target_model_number,
                 residue_positions=residue_positions,
+                residue_identities=target_identities,
             )
             if not external_target_sequences:
                 raise ValueError(
@@ -563,6 +626,12 @@ def main() -> None:
                 target_chain_count=len(target_source_chain_ids),
             )
             target_alias_map = dict(zip(target_source_chain_ids, target_alias_ids))
+            for cid in binder_chain_ids:
+                if cid in source_identities:
+                    entry_residue_identities[cid] = list(source_identities[cid])
+            for src_cid in target_source_chain_ids:
+                if src_cid in target_identities:
+                    entry_residue_identities[target_alias_map[src_cid]] = list(target_identities[src_cid])
             target_sequences = [
                 (target_alias_map[chain_id], sequence)
                 for chain_id, sequence in external_target_sequences
@@ -588,7 +657,16 @@ def main() -> None:
                     target_model_number=args.target_model_number,
                 )
         else:
-            entry_sequences = extract_chain_sequences(pdb_path, model_number=1, residue_positions=residue_positions)
+            source_identities: dict[str, list[list[object]]] = {}
+            entry_sequences = extract_chain_sequences(
+                pdb_path,
+                model_number=1,
+                residue_positions=residue_positions,
+                residue_identities=source_identities,
+            )
+            for cid, _seq in entry_sequences:
+                if cid in source_identities:
+                    entry_residue_identities[cid] = list(source_identities[cid])
             binder_chain_ids_for_entry, target_chain_ids_for_entry = infer_internal_chain_roles(
                 entry_sequences,
                 default_binder_chains=default_binder_chains,
@@ -619,6 +697,7 @@ def main() -> None:
                 "name": pdb_path.stem,
                 "binder_chain_ids": list(binder_chain_ids_for_entry),
                 "target_chain_ids": list(target_chain_ids_for_entry),
+                "residue_identities": entry_residue_identities,
             }
         )
         all_binder_chain_ids.extend(binder_chain_ids_for_entry)

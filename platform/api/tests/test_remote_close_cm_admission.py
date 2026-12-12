@@ -14,7 +14,7 @@ def private_cm_images(placement, monkeypatch):
     from services.remote_execution import images
     original = images.image_reference
     def reference(name, root, params=None):
-        return ((roots['containers'] / name, None) if name == 'frustrampnn.sif'
+        return ((roots['containers'] / name, None) if name == 'pytorch_frustratometer.sif'
                 else original(name, root, params))
     monkeypatch.setattr(bundle, 'image_reference', reference)
     monkeypatch.setattr(images, 'image_reference', reference)
@@ -49,8 +49,12 @@ def test_canonical_root_preview_and_bundle(placement, monkeypatch, backend):
         controls['feature_policy'].update(rna_msa_enabled=False, msa_settings=dict(msa_provider='colabfold_api', colabfold_use_env=False))
     materialized = materialize_trusted_internal_request(controls, output_dir=roots['results']/'canonical', request_id='9d0a1104-01bf-4a12-8e2e-5d9a2baec3cb', principal_id='offline-operator')
     (materialized.request_path.parent / "cm_runtime_registry_v1.json").write_text(json.dumps({"schema_name":"cm_runtime_registry", "schema_version":1}))
+    if backend == 'protenix_v2_ensemble':
+        from pathlib import Path
+        fixture = json.loads((Path(__file__).parent / 'fixtures/conformational_mapping/schemas/positive/all_schemas.json').read_text())
+        (materialized.request_path.parent / "cm_complex_snapshots_v1.json").write_text(json.dumps([fixture['cm_complex_snapshot_v1']]))
     before = materialized.request_path.read_bytes()
-    job.params = dict(materialized.launch_params, gpu_id=0, run_frustrampnn=True)
+    job.params = dict(materialized.launch_params, gpu_id=0, run_frustratometer=True)
     invocation = compile_installed(placement, 'conformational_mapping', 'map')
     assert invocation.execution_plan.complete, invocation.execution_plan.blockers
     if backend == "confornets":
@@ -71,10 +75,13 @@ def test_canonical_root_preview_and_bundle(placement, monkeypatch, backend):
     from services.remote_execution import bundle
     real_resolve = bundle.resolve_image
     monkeypatch.setattr(bundle, 'resolve_image', lambda name, root, params:
-        root / name if name == 'frustrampnn.sif' else real_resolve(name, root, params))
+        root / name if name == 'pytorch_frustratometer.sif' else real_resolve(name, root, params))
     result = pack(placement, invocation)
     assert result.envelope is not None
     assert materialized.request_path.read_bytes() == before
+    if backend == 'protenix_v2_ensemble':
+        assert any(row.relative_path.endswith('/cm_complex_snapshots_v1.json') for row in result.envelope.files)
+        assert any(transfer.source.name == 'cm_complex_snapshots_v1.json' for transfer in result.input_transfers)
 
 
 @pytest.mark.asyncio
@@ -102,7 +109,7 @@ async def test_actual_cm_operator_route_stored_job_bundle(placement, monkeypatch
     monkeypatch.setattr(submission, '_server_confornets_identity', lambda: dict(identity))
     monkeypatch.setattr(cm, '_runtime_registry', lambda _: {'schema_name':'cm_runtime_registry', 'schema_version':1, 'offline_fixture':True})
     real_resolve = bundle.resolve_image
-    monkeypatch.setattr(bundle, 'resolve_image', lambda name, root, params: root / name if name == 'frustrampnn.sif' else real_resolve(name, root, params))
+    monkeypatch.setattr(bundle, 'resolve_image', lambda name, root, params: root / name if name == 'pytorch_frustratometer.sif' else real_resolve(name, root, params))
     controls = _request_params(backend)
     controls['feature_policy'].update(rna_msa_enabled=False, msa_settings=dict(msa_provider='colabfold_api', colabfold_use_env=False))
     if backend == 'protenix_v2_ensemble':
@@ -151,6 +158,9 @@ async def test_actual_cm_operator_route_stored_job_bundle(placement, monkeypatch
         result = pack((roots,job,target),invocation)
         assert result.envelope is not None
         assert all(p.read_bytes()==raw for p,raw in documents.items())
+        if backend == 'protenix_v2_ensemble':
+            assert any(row.relative_path.endswith('/cm_complex_snapshots_v1.json') for row in result.envelope.files)
+            assert any(transfer.source.name == 'cm_complex_snapshots_v1.json' for transfer in result.input_transfers)
         if backend == 'confornets':
             checkpoint.write_bytes(b'changed selected runtime source')
             with pytest.raises(ValueError, match='CM selected checkpoint digest/identity mismatch'):
@@ -169,3 +179,63 @@ async def test_actual_cm_operator_route_stored_job_bundle(placement, monkeypatch
             with pytest.raises(bundle.RemoteBundleError, match='Native input closure is invalid: CM checkpoint digest is not a selected dependency'):
                 pack((roots,job,target),invocation)
     await engine.dispose()
+
+
+@pytest.mark.parametrize("backend", ["confornets", "protenix_v2_ensemble"])
+def test_cm_compile_strips_scheduler_and_resource_execution_metadata(placement, backend):
+    from services.execution_ownership import (
+        EXECUTION_ATTEMPTS_PARAM,
+        SCHEDULER_GPU_ASSIGNMENT_PARAM,
+        attach_scheduler_gpu_assignment,
+    )
+    from services.resource_usage_evidence import (
+        GLOBAL_DISPATCH_AUTHORITY_PARAM,
+        GLOBAL_RESOURCE_ADMISSION_PARAM,
+    )
+
+    roots, job, _ = placement
+    controls = _request_params(backend)
+    if backend == 'confornets':
+        checkpoint = roots['weights'] / 'openfold3/of3-p2-155k.pt'
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint.write_bytes(b'explicit offline checkpoint transport double')
+        import hashlib
+        controls['confornets']['checkpoint'] = dict(
+            path=str(checkpoint),
+            sha256=hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
+        )
+        controls['confornets']['backend_identity']['repo_path'] = str(roots['inputs'])
+        controls['confornets']['skip_msa'] = False
+        controls['confornets']['backend_identity']['backend_commit'] = '4df561a1fbd0fd2b9c7a230fa62957a837d9f72d'
+        controls['feature_policy']['msa_settings'] = dict(msa_provider='colabfold_api', colabfold_use_env=False)
+    else:
+        controls['feature_policy'].update(
+            rna_msa_enabled=False,
+            msa_settings=dict(msa_provider='colabfold_api', colabfold_use_env=False),
+        )
+    materialized = materialize_trusted_internal_request(
+        controls,
+        output_dir=roots['results'] / f'canonical-{backend}',
+        request_id='9d0a1104-01bf-4a12-8e2e-5d9a2baec3cb',
+        principal_id='offline-operator',
+    )
+    (materialized.request_path.parent / "cm_runtime_registry_v1.json").write_text(
+        json.dumps({"schema_name": "cm_runtime_registry", "schema_version": 1})
+    )
+    base_params = dict(materialized.launch_params, run_frustratometer=True)
+    claimed = attach_scheduler_gpu_assignment(base_params, 0)
+    claimed[EXECUTION_ATTEMPTS_PARAM] = [{'attempt': 1}]
+    claimed[GLOBAL_RESOURCE_ADMISSION_PARAM] = {'schema': 'test'}
+    claimed[GLOBAL_DISPATCH_AUTHORITY_PARAM] = {'schema': 'test'}
+    job.params = claimed
+    invocation = compile_installed(placement, 'conformational_mapping', 'map')
+    assert invocation.execution_plan.complete, invocation.execution_plan.blockers
+    effective = json.loads(invocation.effective_json.decode('utf-8'))
+    for forbidden in (
+        SCHEDULER_GPU_ASSIGNMENT_PARAM,
+        EXECUTION_ATTEMPTS_PARAM,
+        GLOBAL_RESOURCE_ADMISSION_PARAM,
+        GLOBAL_DISPATCH_AUTHORITY_PARAM,
+    ):
+        assert forbidden not in effective
+        assert not any(forbidden in arg for arg in invocation.command)

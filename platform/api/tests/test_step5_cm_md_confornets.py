@@ -92,7 +92,7 @@ def test_c21_cm_unavailable_when_toolkit_off(monkeypatch: pytest.MonkeyPatch) ->
 
 @pytest.mark.asyncio
 async def test_short_md_trace_opens_without_creating_an_unusable_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from test_md_analysis_results import _completed_md_report_tree
+    from test_md_results_and_convergence import _completed_md_report_tree
 
     record, _, _, _ = _completed_md_report_tree(tmp_path, monkeypatch, point_count=11)
     def unexpected_client():
@@ -176,7 +176,7 @@ async def test_c22_md_convergence_persists_reuses_and_recomputes(optional: bool,
         "services.stats_toolkit_client.get_stats_toolkit_client",
         lambda **_: StatsToolkitClient(base_url="http://stats.test", transport=httpx.MockTransport(handler)),
     )
-    from test_md_analysis_results import _completed_md_report_tree
+    from test_md_results_and_convergence import _completed_md_report_tree
 
     record, _, _, _ = _completed_md_report_tree(tmp_path, monkeypatch, point_count=12)
     if optional:

@@ -23,8 +23,11 @@ IMAGE_SELECTORS = {
     'protonpottsmpnn.sif': ('protonpottsmpnn_container_path', 'BMS_PROTONPOTTSMPNN_CONTAINER_PATH'),
     'fold-cp.sif': ('bcp_container_path', 'BMS_FOLD_CP_CONTAINER_PATH'),
     'protenix.sif': ('protenix_container_path', 'BMS_PROTENIX_CONTAINER_PATH'),
+    'opendde.sif': ('opendde_container_path', 'BMS_OPENDDE_CONTAINER_PATH'),
     'confornets-canonical.sif': ('cm_confornets_container_path', 'BMS_CM_CONFORNETS_CONTAINER_PATH'),
-    'frustrampnn.sif': ('frustrampnn_container_path', 'BMS_FRUSTRAMPNN_SIF'),
+    'pytorch_frustratometer.sif': ('pytorch_frustratometer_container_path', 'BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF'),
+    'bioemu2.sif': ('bioemu2_container_path', 'BMS_BIOEMU2_CONTAINER_PATH'),
+    'colabfold_cuda.sif': ('colabfold_cuda_container_path', 'BMS_COLABFOLD_CUDA_CONTAINER_PATH'),
 }
 
 
@@ -52,13 +55,6 @@ def image_reference(name: str, container_root: Path, params: dict | None = None)
     root = Path(os.environ.get('BMS_RUNTIME_IMAGE_STORE', '').strip() or container_root / '.image-store')
     if not root.is_absolute() or '..' in root.parts:
         raise ValueError('Runtime image store must be absolute without traversal')
-    if name == 'frustrampnn.sif':
-        from services.frustrampnn import runtime
-        identity = runtime.FRUSTRAMPNN_RUNTIME_IDENTITY
-        # Central scientific digest remains authoritative, independent of release
-        # membership. The central reader also enforces configured path policy.
-        path = Path(runtime.validate_configured_container_path(configured or identity.configured_sif_path))
-        return path, identity.sif_sha256
     state = load_state(root)
     if (configured == str(conventional) and not os.environ.get(selector, '').strip()
             and not any(selector in release['images'] for release in state['releases'].values())):
@@ -93,12 +89,7 @@ def image_reference(name: str, container_root: Path, params: dict | None = None)
 def resolve_image(name: str, container_root: Path, params: dict | None = None) -> Path:
     path, digest = image_reference(name, container_root, params)
     if digest is not None:
-        if name == 'frustrampnn.sif':
-            from services.frustrampnn import runtime
-            with runtime.open_verified_container(path, digest):
-                pass
-        else:
-            verify_image(path, digest)
+        verify_image(path, digest)
     return path
 
 

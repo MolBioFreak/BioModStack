@@ -66,7 +66,7 @@ def apply_msa_policy(model_id: str, params: Mapping[str, Any] | None) -> dict[st
     if model_id == "msa_batch":
         # This launcher still runs local batch search. It is NOT an API adapter.
         reject_local_search()
-    if model_id in {"boltz2", "rf3", "protenix", "boltz_cp_experimental"}:
+    if model_id in {"boltz2", "protenix", "boltz_cp_experimental"}:
         effective.setdefault("msa_provider", "colabfold_api")
     if model_id == "protenix":
         if "msa_provider" not in (params or {}) and effective.get("protenix_msa_backend") in POLICY["enabled_search_backends"]:
@@ -75,7 +75,12 @@ def apply_msa_policy(model_id: str, params: Mapping[str, Any] | None) -> dict[st
         if effective["protenix_msa_backend"] in POLICY["enabled_search_backends"] and effective["msa_provider"] != effective["protenix_msa_backend"]:
             raise ValueError("Conflicting msa_provider and protenix_msa_backend selections; explicitly select the same provider and re-preview.")
     for key in effective:
-        if key.startswith("colabfold_") and not key.startswith("colabfold_api_") and key not in POLICY["colabfold_settings"]:
+        if (
+            key.startswith("colabfold_")
+            and not key.startswith("colabfold_api_")
+            and not key.startswith("colabfold_cuda_")
+            and key not in POLICY["colabfold_settings"]
+        ):
             raise ValueError(f"Unknown ColabFold MSA setting: {key}")
         if key.startswith("msa_neurosnap_") and key not in POLICY["neurosnap_settings"]:
             raise ValueError(f"Unknown Neurosnap MSA setting: {key}")
@@ -83,6 +88,13 @@ def apply_msa_policy(model_id: str, params: Mapping[str, Any] | None) -> dict[st
         if "colabfold_use_env" in effective and effective["colabfold_use_env"] != effective["msa_use_env"]:
             raise ValueError("Conflicting msa_use_env and colabfold_use_env values")
         effective.setdefault("colabfold_use_env", effective["msa_use_env"])
+    if effective.get("msa_paired_provider") not in (None, ""):
+        if effective["msa_paired_provider"] != "colabfold_api":
+            raise ValueError("msa_paired_provider supports only colabfold_api")
+        if model_id != "protenix" or effective.get("msa_provider") != "neurosnap_api":
+            raise ValueError("msa_paired_provider adds ColabFold paired rows to Neurosnap unpaired Protenix MSAs; with ColabFold as the primary provider use colabfold_pairing_mode")
+    elif "msa_paired_provider" in effective:
+        effective.pop("msa_paired_provider")
     scientific_fields = {**POLICY["neurosnap_settings"], **POLICY["colabfold_settings"]}
     for key, field in scientific_fields.items():
         if effective.get("msa_provider") == field["provider"]:

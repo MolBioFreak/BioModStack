@@ -21,7 +21,6 @@ from experiment_models import (
     ExperimentAggregateHead,
     ExperimentAuditEvent,
     ExperimentDatasetRevisionMember,
-    ExperimentDispatchOutbox,
     ExperimentExternalEntityReceipt,
     ExperimentIdempotencyClaim,
     ExperimentLineageEdge,
@@ -52,10 +51,6 @@ from experiment_services import (
 from services.global_experiments.adapters import AdapterError, registry
 from services.ngs_molbio_capabilities import NgsMolBioCapabilityError, contract_registry
 from build_identity import deployed_source_identity
-from services.payload_ownership_audit import (
-    PayloadOwnershipError,
-    validate_retained_payload_ownership_receipt,
-)
 from services.resource_usage_evidence import (
     HISTORICAL_OWNER_ABSENCE_PARAM,
     ResourceUsageEvidenceError,
@@ -703,10 +698,13 @@ async def persist_attempt_validation(
         raise ValidationFailure("validation reason must contain 1 to 1024 characters")
     if not re.fullmatch(r"[0-9a-f]{64}", input_graph_sha256):
         raise ValidationFailure("validation input graph SHA-256 is invalid")
+    from experiment_services import dump_compact_experiment_json
+
     public_receipt = _public_operational_value(dict(receipt))
-    receipt_json = canonical_json(public_receipt)
-    if len(receipt_json.encode("utf-8")) > 1024 * 1024:
+    raw_receipt_json = canonical_json(public_receipt)
+    if len(raw_receipt_json.encode("utf-8")) > 1024 * 1024:
         raise ValidationFailure("validation receipt exceeds 1 MiB")
+    receipt_json = dump_compact_experiment_json(public_receipt)
     receipt_sha256 = sha256_text(receipt_json)
     validation_id = "validation-" + hashlib.sha256(
         f"{attempt_id}\x00{name}\x00{version}\x00{input_graph_sha256}\x00{public_reason}\x00{receipt_sha256}".encode("utf-8")
@@ -782,32 +780,44 @@ async def operational_status(session: AsyncSession) -> dict[str, Any]:
         )
         or 0
     )
-    connector = (0, None)
-    dead_letters = 0
-    receipts = list((await session.scalars(select(ExperimentOperationalReceipt).order_by(ExperimentOperationalReceipt.occurred_at.desc(), ExperimentOperationalReceipt.receipt_id.desc()).limit(100))).all())
+    receipts = list(
+        (
+            await session.scalars(
+                select(ExperimentOperationalReceipt)
+                .order_by(
+                    ExperimentOperationalReceipt.occurred_at.desc(),
+                    ExperimentOperationalReceipt.receipt_id.desc(),
+                )
+                .limit(100)
+            )
+        ).all()
+    )
     latest = {}
     for row in receipts:
-        latest.setdefault(row.operation_kind, {"receipt_id": row.receipt_id, "native_identity": row.native_identity, "state": row.state, "occurred_at": row.occurred_at, "verified_at": row.verified_at, "source_revision": row.source_revision})
+        latest.setdefault(
+            row.operation_kind,
+            {
+                "receipt_id": row.receipt_id,
+                "native_identity": row.native_identity,
+                "state": row.state,
+                "occurred_at": row.occurred_at,
+                "verified_at": row.verified_at,
+                "source_revision": row.source_revision,
+            },
+        )
+    policy = applied_local_policy()
     return {
         "schema": "bms.ngs-molbio.operational-status.v1",
-        "queue": {"depth": 0, "oldest_age_seconds": None},
-        "resource_admission": {
-            "cpu_threads_reserved": 0,
-            "cpu_thread_limit": applied_local_policy().cpu_threads,
-            "dram_bytes_reserved": 0,
-            "dram_byte_limit": applied_local_policy().memory_bytes,
-            "active_reservations": 0,
-            "actual_cpu_threads_observed": 0,
-            "actual_dram_bytes_observed": 0,
-            "actual_evidence_missing": 0,
-            "allocation_drift": 0,
+        "resource_limits": {
+            "cpu_thread_limit": policy.cpu_threads,
+            "dram_byte_limit": policy.memory_bytes,
         },
         "verification_failures": failed_validations,
-        "connector": {"lagged_or_failed": int(connector[0]), "dead_letters": int(dead_letters or 0), "oldest_pending_at": connector[1]},
-        "projection_cursor": None,
-        "provenance": {"backup": latest.get("backup"), "export": latest.get("export"), "restoration": latest.get("restoration")},
-        "payload_audit": latest.get("payload_audit"),
-        "package_acceptance": latest.get("package_acceptance"),
+        "provenance": {
+            "backup": latest.get("backup"),
+            "export": latest.get("export"),
+            "restoration": latest.get("restoration"),
+        },
         "observed_at": current.isoformat(),
     }
 
@@ -817,77 +827,9 @@ def operational_receipt(*, operation_kind: str, native_identity: str, state: str
     return ExperimentOperationalReceipt(receipt_id=str(uuid.uuid4()), operation_kind=operation_kind, workspace_id=workspace_id, native_identity=native_identity, state=state, receipt_json=body, receipt_sha256=sha256_text(body), source_revision=str(receipt.get("source_revision") or receipt.get("source_commit") or "") or None, occurred_at=now(), verified_at=verified_at)
 
 
-async def persist_payload_audit_operational_receipt(
-    session: AsyncSession,
-    retention_receipt: Mapping[str, Any],
-) -> ExperimentOperationalReceipt:
-    """Idempotently project one immutable retained payload audit into operations.
-
-    The retained store is written first.  The retained audit digest is then used
-    as this row's deterministic identity, allowing an interrupted cross-store
-    publication to be reconciled from the exact retained receipt without a new
-    scan or mutation of either immutable record.
-    """
-
-    try:
-        receipt = validate_retained_payload_ownership_receipt(retention_receipt)
-    except PayloadOwnershipError as exc:
-        raise ValidationFailure("payload audit retention receipt is invalid or digest-divergent") from exc
-    audit_id = str(receipt.get("audit_id") or "")
-    source_commit = str(receipt.get("source_commit") or "")
-    retained_at = str(receipt.get("retained_at") or "").strip()
-
-    body = canonical_json(receipt)
-    receipt_id = f"payload-audit-{audit_id}"
-    expected = {
-        "receipt_id": receipt_id,
-        "operation_kind": "payload_audit",
-        "workspace_id": None,
-        "native_identity": audit_id,
-        "state": "verified",
-        "receipt_json": body,
-        "receipt_sha256": sha256_text(body),
-        "source_revision": source_commit,
-        "occurred_at": retained_at,
-        "verified_at": retained_at,
-    }
-    existing_native = list(
-        (
-            await session.scalars(
-                select(ExperimentOperationalReceipt).where(
-                    ExperimentOperationalReceipt.operation_kind == "payload_audit",
-                    ExperimentOperationalReceipt.native_identity == audit_id,
-                )
-            )
-        ).all()
-    )
-    if existing_native:
-        if len(existing_native) != 1 or any(
-            getattr(existing_native[0], field) != value for field, value in expected.items()
-        ):
-            raise ValidationFailure("payload audit operational receipt binding conflict")
-        return existing_native[0]
-
-    await session.execute(
-        text(
-            "INSERT OR IGNORE INTO operational_receipts "
-            "(receipt_id, operation_kind, workspace_id, native_identity, state, receipt_json, "
-            "receipt_sha256, source_revision, occurred_at, verified_at) "
-            "VALUES (:receipt_id, :operation_kind, :workspace_id, :native_identity, :state, "
-            ":receipt_json, :receipt_sha256, :source_revision, :occurred_at, :verified_at)"
-        ),
-        expected,
-    )
-    persisted = await session.get(ExperimentOperationalReceipt, receipt_id)
-    if persisted is None or any(getattr(persisted, field) != value for field, value in expected.items()):
-        raise ValidationFailure("payload audit operational receipt identity conflict")
-    return persisted
-
-
 __all__ = [
     "DATASET_KINDS", "InvalidLifecycleTransition", "ResourceAdmissionDenied", "ResourceUsageEvidenceUnavailable", "create_project_dataset", "enabled_dataset_kind_records",
     "decode_cursor", "encode_cursor", "operational_receipt", "operational_status",
-    "persist_payload_audit_operational_receipt",
     "persist_attempt_validation", "release_attempt_admissions", "require_dataset_read",
     "require_domain_hierarchy", "require_mutable_dataset", "revise_project_dataset",
     "set_project_dataset_lifecycle",

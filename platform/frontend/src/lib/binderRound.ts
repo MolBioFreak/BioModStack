@@ -1,7 +1,8 @@
+import { activeInvocationPlan, type InvocationDraftStage } from './binderInvocationPlan';
 import type { NativeBinderParameter } from './nativeBinderAuthoring';
 
 export const binderRoundDesigners = ['proteinmpnn', 'fampnn', 'caliby_binder'] as const;
-export const binderRoundPredictors = ['protenix', 'boltz2', 'esmfold2'] as const;
+export const binderRoundPredictors = ['protenix', 'opendde', 'boltz2', 'esmfold2'] as const;
 export type BinderRoundDesigner = typeof binderRoundDesigners[number];
 export type BinderRoundPredictor = typeof binderRoundPredictors[number];
 export interface BinderRoundStage { model_id: string; params: Record<string, UntypedApiValue> }
@@ -33,21 +34,47 @@ const boundInputs = new Set(['input_pdb', 'pdb_paths', 'source_identity_json', '
     'dna_sequence', 'dna_chain_id', 'rna_sequence', 'rna_chain_id', 'ligand_smiles', 'ligand_ccd', 'ligand_chain_id',
     'complex_components', 'complex_components_json']);
 export const roundParameterIsBound = (name: string) => boundInputs.has(name);
-export const blindFixedParameters = new Set(['protenix_use_template', 'colabfold_use_templates',
+export const blindFixedParameters = new Set(['protenix_use_template', 'opendde_use_template', 'colabfold_use_templates',
     'protenix_anchor_target', 'protenix_anchor_strict', 'boltz_anchor_target', 'boltz_anchor_strict']);
 export const roundCountParameter = (model: string) => model === 'caliby_binder' ? 'caliby_num_seqs_per_pdb' : 'seqs_per_design';
 
 export function roundStageParams(model: string, values: Record<string, UntypedApiValue>) {
     const prediction = (binderRoundPredictors as readonly string[]).includes(model);
-    return Object.fromEntries(Object.entries(values).filter(([key]) => !roundParameterIsBound(key))
+    return Object.fromEntries(Object.entries(values)
+        .filter(([key, value]) => value !== undefined && !roundParameterIsBound(key))
         .map(([key, value]) => [key, prediction && blindFixedParameters.has(key) ? false : value]));
+}
+
+function isDisabledV2PostGenerationPlan(values?: Record<string, UntypedApiValue>): boolean {
+    if (!values) return false;
+    const rawInvocation = values.invocation_draft as { enabled?: unknown; stages?: unknown } | null | undefined;
+    if (rawInvocation && typeof rawInvocation === 'object' && !Array.isArray(rawInvocation)) {
+        if (rawInvocation.enabled === false) return true;
+        if (Array.isArray(rawInvocation.stages)) {
+            const stages = rawInvocation.stages.filter(
+                (item): item is InvocationDraftStage => Boolean(item && typeof item === 'object' && 'stage' in item),
+            );
+            return activeInvocationPlan(stages).stages.length === 0;
+        }
+    }
+    if (Object.hasOwn(values, 'sequence_design')) {
+        const seq = values.sequence_design as { schema_version?: unknown; enabled?: unknown; round_plan?: { stages?: unknown } } | null | undefined;
+        if (seq === null) return true;
+        if (seq && typeof seq === 'object' && !Array.isArray(seq) && seq.schema_version === 2) {
+            if (seq.enabled === false) return true;
+            if (Array.isArray(seq.round_plan?.stages) && seq.round_plan.stages.length === 0) return true;
+        }
+    }
+    return false;
 }
 
 export function hydrateBinderRound(values?: Record<string, UntypedApiValue>): BinderRoundDraft {
     const saved = values?.binder_round as BinderRoundRequest | undefined;
     const request: BinderRoundRequest = saved ? structuredClone(saved) : {
-        // An explicit null is a retained generation-only request, not a fresh default.
-        schema_version: 1, enabled: !Object.hasOwn(values ?? {}, 'binder_round'),
+        // An explicit null or disabled v2 post-generation plan is a retained
+        // generation-only request, not a fresh default.
+        schema_version: 1,
+        enabled: !Object.hasOwn(values ?? {}, 'binder_round') && !isDisabledV2PostGenerationPlan(values),
         sequence_design: { model_id: 'fampnn', params: {} },
         prediction: { model_id: 'protenix', params: {} }, binder_chains: [], target_chains: [],
     };

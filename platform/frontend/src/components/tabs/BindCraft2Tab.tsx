@@ -4,7 +4,7 @@ import { Link, useLocation } from 'react-router-dom';
 export function bindCraft2EntrySearch(search: string, mode = 'campaign') {
     const query = new URLSearchParams(search);
     query.delete('engine'); query.delete('template'); query.delete('model'); query.delete('mode');
-    if (mode === 'campaign') { query.set('template', 'antibody_denovo'); query.set('engine', 'bindcraft2'); }
+    if (mode === 'campaign') { query.set('template', 'binder_design'); query.set('engine', 'bindcraft2'); }
     else { query.set('model', 'bindcraft2'); query.set('mode', mode); }
     return `?${query}`;
 }

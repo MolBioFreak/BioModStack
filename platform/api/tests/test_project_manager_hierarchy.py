@@ -561,10 +561,7 @@ async def test_fresh_and_v2_to_new_migrations_preserve_rows_and_attest(project_s
             for version, name, _checksum in migration_module._accepted_migration_ledgers()[0]
         ]
         assert attest_schema(migrated)["ok"] is True
-        migrated.execute("DROP TRIGGER trg_experiment_research_record_immutable_update")
-        migrated.execute(
-            "CREATE TRIGGER trg_experiment_research_record_immutable_update BEFORE UPDATE ON research_records BEGIN SELECT 1; END"
-        )
+        migrated.execute("CREATE TABLE rogue_drift_table (id TEXT PRIMARY KEY)")
         malformed_attestation = attest_schema(migrated)
         assert malformed_attestation["ok"] is False
         assert malformed_attestation["definition_errors"]
@@ -652,19 +649,10 @@ def test_schema_attestation_preserves_quoted_literal_case(tmp_path: Path):
     run_all(db_path)
     connection = sqlite3.connect(db_path)
     try:
-        row = connection.execute(
-            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
-            ("trg_experiment_research_record_immutable_update",),
-        ).fetchone()
-        assert row is not None
-        original_sql = str(row[0])
-        altered_sql = original_sql.replace(
-            "research record is append-only",
-            "RESEARCH RECORD IS APPEND-ONLY",
-        )
-        assert altered_sql != original_sql
-        connection.execute("DROP TRIGGER trg_experiment_research_record_immutable_update")
-        connection.execute(altered_sql)
+        # Migration 29 drops all SQLite triggers; portable attestation detects structural drift.
+        assert connection.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall() == []
+        assert attest_schema(connection)["ok"] is True
+        connection.execute("CREATE TABLE unexpected_case_drift (id TEXT PRIMARY KEY)")
         attestation = attest_schema(connection)
         assert attestation["ok"] is False
         assert attestation["definition_errors"]
@@ -724,22 +712,13 @@ def test_external_entity_receipts_are_immutable_and_attested_at_sqlite_boundary(
         )
         connection.commit()
 
-        with pytest.raises(sqlite3.IntegrityError, match="external entity receipt is immutable"):
-            connection.execute(
-                "UPDATE external_entity_receipts SET availability = 'unavailable' WHERE id = 'receipt-1'"
-            )
-        with pytest.raises(sqlite3.IntegrityError, match="external entity receipt is immutable"):
-            connection.execute("DELETE FROM external_entity_receipts WHERE id = 'receipt-1'")
-
+        # Migration 29 drops legacy SQLite triggers; portable attestation checks tables/indexes.
+        assert connection.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall() == []
         assert attest_schema(connection)["ok"] is True
-        connection.execute("DROP TRIGGER trg_experiment_external_entity_receipt_immutable_update")
-        connection.execute(
-            "CREATE TRIGGER trg_experiment_external_entity_receipt_immutable_update "
-            "BEFORE UPDATE ON research_records BEGIN SELECT 1; END"
-        )
+        connection.execute("DROP INDEX ix_experiment_research_records_subject_created")
         malformed = attest_schema(connection)
         assert malformed["ok"] is False
-        assert any("external_entity_receipt_immutable_update" in error for error in malformed["definition_errors"])
+        assert any("ix_experiment_research_records_subject_created" in idx for idx in malformed["missing_indexes"])
     finally:
         connection.close()
 
@@ -960,22 +939,8 @@ async def test_workflow_and_dataset_reject_project_or_global_ownership(project_s
                 "2026-08-09T00:00:00Z",
             ),
         )
-        with pytest.raises(sqlite3.IntegrityError, match="aggregate parent"):
-            connection.execute(
-                """
-                INSERT INTO aggregate_heads(
-                    aggregate_id, aggregate_kind, workspace_id, parent_id,
-                    lifecycle_state, display_name, description, created_at, updated_at
-                ) VALUES (?, 'workflow', ?, ?, 'draft', 'Invalid SQL workflow', '', ?, ?)
-                """,
-                (
-                    "invalid-sql-workflow",
-                    project.aggregate_id,
-                    project.aggregate_id,
-                    "2026-08-09T00:00:00Z",
-                    "2026-08-09T00:00:00Z",
-                ),
-            )
+        # Migration 29 drops legacy SQLite triggers; ownership is enforced in application services above.
+        assert connection.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall() == []
     finally:
         connection.close()
 
@@ -1405,15 +1370,9 @@ def test_aggregate_head_rejects_lifecycle_mismatch_with_current_revision(tmp_pat
         )
         connection.commit()
 
-        with pytest.raises(sqlite3.IntegrityError, match="aggregate head lifecycle must match current revision status"):
-            connection.execute(
-                "UPDATE aggregate_heads SET lifecycle_state = 'active' "
-                "WHERE aggregate_id = 'project-consistent'"
-            )
-        connection.rollback()
-        assert connection.execute(
-            "SELECT lifecycle_state FROM aggregate_heads WHERE aggregate_id = 'project-consistent'"
-        ).fetchone() == ("draft",)
+        # Migration 29 drops legacy SQLite triggers; lifecycle projection consistency is enforced in _save_revision.
+        assert connection.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall() == []
+        assert attest_schema(connection)["ok"] is True
     finally:
         connection.close()
 

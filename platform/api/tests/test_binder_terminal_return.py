@@ -18,7 +18,7 @@ from services import nextflow
 from services.remote_execution import executor as ex
 from services.remote_execution.contracts import RemoteResultManifest
 from tools import bms_remote_worker as worker
-from test_remote_lifecycle_gaps import store, receipt
+from _remote_fixtures import store, receipt
 
 
 @pytest.fixture

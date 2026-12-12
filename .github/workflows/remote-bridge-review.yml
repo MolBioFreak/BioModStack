@@ -3,6 +3,8 @@ name: Remote bridge review
 on:
   push:
     branches: [test]
+  pull_request:
+    branches: [test]
   workflow_dispatch:
 
 # No deployment, provider credentials, rental operations, or repository writes.
@@ -31,7 +33,18 @@ jobs:
           version: '0.12.17'
           python-version: '3.12'
           enable-cache: false
-      - name: Run locked provisioning, transport and multiworker tests
+      - name: Build pinned PRoot transport binary into local runtime cache
+        run: python3 containers/transport/proot/build.py
+      - name: Run pinned PRoot transport tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd platform/api && uv sync --frozen --group dev)
+          "$PWD/platform/api/.venv/bin/python" -m pytest -vv --basetemp="$RUNNER_TEMP/proot-basetemp" \
+            tests/test_proot_readonly.py \
+            tests/test_proot_lazy.py \
+            --junitxml="$RUNNER_TEMP/remote-bridge-evidence/junit-proot.xml"
+      - name: Run locked provisioning, transport, lifecycle, and multiworker tests
         working-directory: platform/api
         shell: bash
         run: |
@@ -40,10 +53,20 @@ jobs:
           # namespace. Never disable the repository's collection-time guards.
           uv sync --frozen --group dev
           parent_namespace="$(readlink /proc/self/ns/net)"
-          sudo env HOME="$HOME" USER="$USER" LOGNAME="$USER" PATH="$PATH" UV_PYTHON="$UV_PYTHON" UV_CACHE_DIR="$UV_CACHE_DIR" \
+          sudo env HOME="$HOME" XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}" USER="$USER" LOGNAME="$USER" PATH="$PATH" UV_PYTHON="$UV_PYTHON" UV_CACHE_DIR="$UV_CACHE_DIR" \
             _BIOXP_PYTEST_NETNS=1 _BIOXP_PYTEST_PARENT_NETNS="$parent_namespace" \
             unshare --net --setgid="$(id -g)" --setuid="$(id -u)" \
             timeout --signal=TERM --kill-after=15s 900s uv run --offline --frozen --group dev python -m pytest -vv --capture=no -o addopts="" -o faulthandler_timeout=90 \
+            tests/test_colab_transport_and_billing.py \
+            tests/test_colab_lifecycle_and_partitioning.py \
+            tests/test_gcp_execution_targets.py \
+            tests/test_hf_asset_sources.py \
+            tests/test_hf_asset_routes.py \
+            tests/test_family_msa_remote.py \
+            tests/test_remote_bridge_phase1_contracts.py \
+            tests/test_workflow_packs.py \
+            tests/test_native_profile_resource_binding.py \
+            tests/test_nextflow_entrypoint_registry.py \
             tests/test_remote_provision_isolation.py \
             tests/test_remote_incremental_admission.py \
             tests/test_remote_helper_diagnostics.py \
@@ -61,6 +84,20 @@ jobs:
             tests/test_vast_ssh_endpoint_selection.py \
             tests/test_hf_worker_acquisition.py \
             tests/test_remote_telemetry.py \
+            tests/test_remote_lifecycle_authority.py \
+            tests/test_remote_manual_result_pull.py \
+            tests/test_remote_diagnostics_backend.py \
+            tests/test_remote_execution_bridge.py \
+            tests/test_remote_workflow_closure.py \
+            tests/test_vast_inventory_reconciliation.py \
+            tests/test_remote_worker_dismissal.py \
+            tests/test_remote_compact_status.py \
+            tests/test_remote_ont_return.py \
+            tests/test_remote_live_logs.py \
+            tests/test_remote_worker_runtime.py \
+            tests/test_remote_one_copy_runtime.py \
+            tests/test_remote_stage_receipts.py \
+            tests/test_remote_provisioning_contracts.py \
             --junitxml="$RUNNER_TEMP/remote-bridge-evidence/junit-review.xml"
       - name: Preserve revision and case-level evidence even on failure
         if: always()
@@ -70,3 +107,48 @@ jobs:
           path: ${{ runner.temp }}/remote-bridge-evidence/
           retention-days: 14
           if-no-files-found: error
+
+  frontend-remote-bridge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '26.13.0'
+      - name: Install pinned package manager and frozen frontend workspace
+        run: |
+          npm install --prefix "$RUNNER_TEMP/frontend-tools" --no-audit --no-fund --ignore-scripts pnpm@10.11.0
+          echo "$RUNNER_TEMP/frontend-tools/node_modules/.bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/frontend-tools/node_modules/.bin/pnpm" --filter 'frontend...' install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+      - name: Build alignment viewer workspace bundles
+        working-directory: platform/frontend
+        run: |
+          set -euo pipefail
+          pnpm --filter @bms/jbrowse-viewer build
+          pnpm --filter @bms/av2-viewer build
+          pnpm --filter @bms/biojs-viewer build
+      - name: Typecheck complete app source
+        working-directory: platform/frontend
+        run: pnpm exec tsc -p tsconfig.app.json --noEmit
+      - name: Run remote bridge Vitest suites
+        working-directory: platform/frontend
+        env:
+          BMS_VITE_CACHE_DIR: ${{ runner.temp }}/frontend-vite
+          NODE_OPTIONS: --no-experimental-webstorage
+        run: |
+          set -euo pipefail
+          pnpm exec vitest run --config vitest.md.config.ts --configLoader runner --no-file-parallelism \
+            src/components/__tests__/ColabWorkerFleet.test.tsx \
+            src/components/__tests__/GcpWorkerFleet.test.tsx \
+            tests/vitest/remoteExecutionSurfaces.test.tsx \
+            tests/vitest/remoteTelemetryAndDiagnostics.test.tsx \
+            tests/vitest/remoteProvisioning.test.tsx \
+            tests/vitest/foldCpPlacementMounted.test.tsx \
+            tests/vitest/jobQuickSummaryMounted.test.tsx \
+            tests/vitest/remoteAdmissionMounted.test.tsx \
+            tests/vitest/alignmentEditor.test.tsx \
+            tests/vitest/alignmentEditorProject.test.tsx \
+            tests/vitest/alignmentPage.test.tsx

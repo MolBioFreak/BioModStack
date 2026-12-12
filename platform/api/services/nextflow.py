@@ -23,7 +23,7 @@ from typing import Callable, Deque, Dict, Any, Iterable, Iterator, Optional, Lis
 import logging
 
 from services import ont_submission_trust, stage_reporting
-from services.frustrampnn.contracts import canonical_json_bytes
+from services.canonical_json import canonical_json_bytes
 
 if TYPE_CHECKING:
     from component_runtime import NativeInvocation, NativeInvocationPreview
@@ -42,7 +42,6 @@ DEFAULT_NEXTFLOW_LOG_READ_BYTES = 256 * 1024
 NEXTFLOW_LOG_TAIL_MAX_LINES = 2_048
 NEXTFLOW_ATTEMPT_LOG_MAX_LINES = 1_024
 NEXTFLOW_LOG_MAX_LINE_CHARS = 16_384
-FRUSTRAMPNN_SETTINGS_MAX_BYTES = 64 * 1024
 GPU_REQUIRED_MODEL_IDS: Set[str] = set()
 
 
@@ -88,6 +87,9 @@ async def publish_terminal_job_changes(
         or (snapshot.get("awaiting_payload") not in (None, {}) and not gate_to_review)
     ):
         return 0
+    from db_dialect import is_sqlite_dialect
+
+    sqlite_backend = is_sqlite_dialect(session)
     predicates = [Job.id == job_id]
     for index, (field, value) in enumerate(snapshot.items()):
         column = columns[field]
@@ -95,8 +97,8 @@ async def publish_terminal_job_changes(
             parameter_name = f"snapshot_json_{index}"
             expected_json = json.dumps(value, sort_keys=True, separators=(",", ":"))
             column_name = f'jobs."{field}"'
-            predicates.append(
-                text(
+            if sqlite_backend:
+                json_predicate = text(
                     f"""
                     (
                       ({column_name} IS NULL AND json_type(:{parameter_name}) = 'null')
@@ -125,7 +127,19 @@ async def publish_terminal_job_changes(
                     )
                     """
                 ).bindparams(bindparam(parameter_name, expected_json))
-            )
+            else:
+                json_predicate = text(
+                    f"""
+                    (
+                      ({column_name} IS NULL AND CAST(:{parameter_name} AS jsonb) = 'null'::jsonb)
+                      OR (
+                        {column_name} IS NOT NULL
+                        AND ({column_name})::jsonb = CAST(:{parameter_name} AS jsonb)
+                      )
+                    )
+                    """
+                ).bindparams(bindparam(parameter_name, expected_json))
+            predicates.append(json_predicate)
         else:
             predicates.append(column.is_(None) if value is None else column == value)
     result = await session.execute(
@@ -489,6 +503,15 @@ WORKFLOW_ENTRYPOINTS: Dict[str, str] = {
     "ont_fastq_qc": "workflows/ngs/ont_fastq_qc.nf",
     "ont_pooled_reference_assignment": "workflows/ngs/ont_pooled_reference_assignment.nf",
     "wf_clone_validation": "workflows/ngs/wf_clone_validation.nf",
+    "wf_bacterial_genomes": "workflows/ngs/epi2me_workflow.nf",
+    "wf_amplicon": "workflows/ngs/epi2me_workflow.nf",
+    "wf_aav_qc": "workflows/ngs/epi2me_workflow.nf",
+    "wf_metagenomics": "workflows/ngs/epi2me_workflow.nf",
+    "wf_16s": "workflows/ngs/epi2me_workflow.nf",
+    "wf_transcriptomes": "workflows/ngs/epi2me_workflow.nf",
+    "wf_single_cell": "workflows/ngs/epi2me_workflow.nf",
+    "wf_human_variation": "workflows/ngs/epi2me_workflow.nf",
+    "wf_somatic_variation": "workflows/ngs/epi2me_workflow.nf",
     "region_redesign": "workflows/region_redesign.nf",
     "denovo_generation": "workflows/denovo_generation.nf",
 
@@ -509,6 +532,7 @@ from services.ligandmpnn_design import MODES as LIGANDMPNN_DESIGN_MODES
 MODEL_MODE_WORKFLOW_ENTRYPOINTS: Dict[Tuple[str, str], str] = {
     ('laproteina', 'evaluate'): 'workflows/laproteina_evaluation.nf',
     ('protonpottsmpnn', 'redesign'): 'workflows/protonpottsmpnn_design.nf',
+    ('pytorch_frustratometer', 'analyze'): 'workflows/frustratometer_analysis.nf',
     **{('bindcraft2', native_mode): 'workflows/bindcraft2.nf'
        for native_mode in ('campaign', *BC2_NATIVE_ACTIONS)},
     ('binder_refinement', 'refine'): 'workflows/binder_refinement.nf',
@@ -535,13 +559,15 @@ MODEL_MODE_WORKFLOW_ENTRYPOINTS: Dict[Tuple[str, str], str] = {
     ("template_antibody_denovo", "maturation_child"): "workflows/maturation_child.nf",
 
     ("boltz2", "predict"): STRUCTURE_PREDICTION_ENTRYPOINT,
-    ("rf3", "predict"): STRUCTURE_PREDICTION_ENTRYPOINT,
     ("protenix", "predict"): STRUCTURE_PREDICTION_ENTRYPOINT,
     ("esmfold2", "predict"): STRUCTURE_PREDICTION_ENTRYPOINT,
     ("esmfold2", "complex"): STRUCTURE_PREDICTION_ENTRYPOINT,
     ("esmfold2", "blind_pose"): "workflows/binder_blind_pose.nf",
     ("boltz2", "complex"): COMPLEX_PREDICTION_ENTRYPOINT,
     ("protenix", "complex"): COMPLEX_PREDICTION_ENTRYPOINT,
+    ("opendde", "predict"): STRUCTURE_PREDICTION_ENTRYPOINT,
+    ("opendde", "complex"): COMPLEX_PREDICTION_ENTRYPOINT,
+    ("opendde", "design_backbone"): "workflows/denovo_generation.nf",
 
     # Internal generators selected through the supported antibody parent only.
     ("antibody_denovo", "nanobody_binder"): "workflows/protein_design.nf",
@@ -551,13 +577,14 @@ MODEL_MODE_WORKFLOW_ENTRYPOINTS: Dict[Tuple[str, str], str] = {
     ("fampnn_child", "sequence_design"): "workflows/fampnn_child.nf",
     **{('boltzgen_child', mode): 'workflows/boltzgen_child.nf'
        for mode in ('nanobody_binder', 'peptide_binder', 'protein_binder')},
-    ("frustrampnn", "analyze"): "workflows/frustrampnn_analysis.nf",
     ("protein_modification_experimental", "de_novo_design"): "workflows/rfd4_proteina.nf",
     ("protein_modification_experimental", "region_redesign"): "workflows/region_redesign.nf",
     ("molecular_dynamics", "simulate"): "workflows/experimental/molecular_dynamics/orchestrator.nf",
     ("molecular_dynamics", "replica"): "workflows/experimental/molecular_dynamics/replica.nf",
     ("molecular_dynamics", "analyze"): "workflows/experimental/molecular_dynamics/analyze.nf",
     ("conformational_mapping", "map"): "workflows/conformational_mapping.nf",
+    ("family_msa_protein", "family_msa"): "workflows/family_msa.nf",
+    ("family_msa_nucleic", "family_msa"): "workflows/family_msa.nf",
 }
 
 
@@ -570,6 +597,7 @@ def _params_request_complex_prediction(params: Optional[Dict[str, Any]]) -> bool
             "complex_components",
             "complex_json_path",
             "complex_batch_dir",
+            "opendde_complex_components_file",
         )
     )
 
@@ -620,11 +648,15 @@ def resolve_nextflow_entrypoint(
         and normalized_mode == "de_novo_design"
     ):
         gen = str((params or {}).get("generator") or "rfd4_proteina").strip().lower()
-        if gen in {"disco", "laproteina"}:
+        if gen in {"disco", "laproteina", "opendde_co"}:
             return "workflows/denovo_generation.nf"
         raise ValueError(f"Unsupported de_novo_design generator: '{gen}'")
 
-    if normalized_model_id in {"boltz2", "protenix"} and _params_request_complex_prediction(params):
+    if (
+        normalized_model_id in {"boltz2", "protenix", "opendde"}
+        and normalized_mode != "design_backbone"
+        and _params_request_complex_prediction(params)
+    ):
         return COMPLEX_PREDICTION_ENTRYPOINT
 
     model_mode_entrypoint = MODEL_MODE_WORKFLOW_ENTRYPOINTS.get((normalized_model_id, normalized_mode))
@@ -1339,6 +1371,47 @@ def _normalize_protenix_msa_backend(value: object) -> str:
     return ""
 
 
+def _is_opendde_job(model_id: str, params: Dict[str, Any]) -> bool:
+    if (model_id or "").lower() == "opendde":
+        return True
+    pred_method = str(params.get("pred_method", "")).strip().lower()
+    if pred_method in {"opendde", "opendde_v2", "opendde_v2_co"}:
+        return True
+    structure_validator = str(params.get("structure_validator", "")).strip().lower()
+    if structure_validator in {"opendde", "opendde_v2", "opendde_v2_co"}:
+        return True
+    if str(params.get("pcad_backend", "")).strip().lower() == "opendde_co":
+        return True
+    if (
+        (model_id or "").lower() == "protein_modification_experimental"
+        and str(params.get("generator", "")).strip().lower() == "opendde_co"
+    ):
+        return True
+    raw_validators = params.get("structure_validators") or params.get("plr_structure_validators")
+    if isinstance(raw_validators, list):
+        tokens = [str(v).strip().lower() for v in raw_validators]
+    elif isinstance(raw_validators, str):
+        tokens = [v.strip().lower() for v in raw_validators.split(",") if v.strip()]
+    else:
+        tokens = []
+    return any(tok in {"opendde", "opendde_v2", "opendde_v2_co"} for tok in tokens)
+
+
+def _normalize_opendde_msa_backend(value: object) -> str:
+    if value is None:
+        return ""
+    backend = str(value).strip().lower()
+    if not backend:
+        return ""
+    if backend == "local":
+        raise ValueError("OpenDDE local MSA search is forbidden; use Neurosnap or ColabFold API controller preparation")
+    if backend == "neurosnap":
+        return "neurosnap_api"
+    if backend in {"auto", "colabfold_api", "neurosnap_api", "none"}:
+        return backend
+    raise ValueError(f"Unsupported opendde_msa_backend: {value!r}; expected auto, colabfold_api, neurosnap_api, or none")
+
+
 def _dynamic_gpu_cpu_pool_threads() -> int:
     from biomodstack_local_resources import applied_local_policy
     return applied_local_policy().cpu_threads
@@ -1938,7 +2011,7 @@ async def _validate_ont_fastq_qc_terminal_completion(
 async def _persist_boltz_launch_authority(session, job, command, *, compiled_transport=None):
     """Commit trusted inputs before any remote handoff or scientific spawn."""
     from services.boltz_launch_authority import KEY, build_authority, transport, validate_launch_settings, command_params
-    from services.frustrampnn.contracts import canonical_json_bytes
+    from services.canonical_json import canonical_json_bytes
     authority = build_authority(job, command)
     if authority is None:
         return list(command)
@@ -2003,8 +2076,14 @@ async def _prepare_launch_msa_on_controller(session, job, model_id, params, dest
             if (observed != authority or job.status != 'queued'
                     or job.queue_status != 'preparing' or job.remote_state not in {'preparing', 'staging'}):
                 raise asyncio.CancelledError()
+            from types import SimpleNamespace
+            from sqlalchemy import select as sa_select
             from database import ExecutionTarget
-            target = await session.get(ExecutionTarget, job.execution_target_id, populate_existing=True)
+            target_row = (await session.execute(
+                sa_select(ExecutionTarget.id, ExecutionTarget.leased_job_id)
+                .where(ExecutionTarget.id == job.execution_target_id)
+            )).first()
+            target = SimpleNamespace(id=target_row[0], leased_job_id=target_row[1]) if target_row is not None else None
             from services.remote_execution.claims import job_has_claim
             if target is None or not job_has_claim(target, job):
                 raise asyncio.CancelledError()
@@ -2227,7 +2306,7 @@ def component_launch_context(invocation, job, *, command, context_path, artifact
     """Bind the ordinary native invocation to the shared attempt owner."""
     from schemas import ExecutionPolicy
     plan = invocation.execution_plan
-    return {
+    context = {
         'ledger_path': str(Path(context_path).with_suffix('.sqlite')),
         'artifact_root': str(artifact_root), 'attempt_id': str(attempt_id),
         'root_job_id': str(getattr(job, 'root_job_id', None) or job.id),
@@ -2247,6 +2326,19 @@ def component_launch_context(invocation, job, *, command, context_path, artifact
                    'output_dir': str(artifact_root),
                    'child_output_dir': str(getattr(job, 'child_output_dir', None) or '')},
     }
+    if 'anarcii_execution_mode' not in invocation.native_parameters:
+        effective = json.loads(invocation.effective_json) if invocation.effective_json else {}
+        assigned = resources.get('gpu_id')
+        permitted = resources.get('gpu_ids') or ([] if assigned is None else [assigned])
+        anarcii_mode = effective.get('anarcii_execution_mode')
+        anarcii_gpu = effective.get('anarcii_gpu_id') if anarcii_mode == 'gpu' else None
+        if anarcii_mode not in {'cpu', 'gpu'} or (anarcii_mode == 'gpu' and anarcii_gpu not in permitted):
+            anarcii_mode, anarcii_gpu = 'cpu', None
+        context['native_runtime'] = {
+            'anarcii_execution_mode': anarcii_mode,
+            'anarcii_gpu_id': anarcii_gpu,
+        }
+    return context
 
 
 def needs_component_runtime(invocation):
@@ -2458,6 +2550,7 @@ def _component_launch_command(invocation, job, command, environment, *, attempt,
         working_directory=PROJECT_ROOT, attempt_id=local_attempt_id, target_id='local',
         lease_id=receipt.get('lease_token') or f'local:{job.id}',
         resources=resources)
+    context['root_log_path'] = str(Path(output_dir) / 'component-root.log')
     context_path.write_text(json.dumps(context, sort_keys=True))
     environment['BMS_COMPONENT_CONTEXT'] = str(context_path)
     environment['APPTAINERENV_BMS_COMPONENT_CONTEXT'] = str(context_path)
@@ -2533,9 +2626,8 @@ async def _observe_local_terminal_binder_results(session, job_id, output_dir):
     job = await session.get(Job, job_id, populate_existing=True)
     if job is None or job.status not in {'failed', 'cancelled'} or job.execution_target_id:
         return
-    output = Path(job.child_output_dir or output_dir)
-    if not output.is_absolute():
-        output = get_data_root() / output
+    from paths import resolve_runtime_data_path
+    output = resolve_runtime_data_path(job.child_output_dir or output_dir)
     if not output.is_dir():
         return
     try:
@@ -2586,20 +2678,20 @@ def _map_nextflow_process_to_stage(raw_stage: str) -> str:
         stage = 'rfantibody'
     elif 'boltz' in stage_clean:
         stage = 'boltz2' # Frontend uses boltz2
-    elif 'rf3' in stage_clean:
-        stage = 'rf3'
     # ──────────────────────────────────────────────────────────────
     # MPNN VARIANTS - Check specific variants BEFORE generic 'mpnn'
     # Order matters: most specific first, generic last
     # ──────────────────────────────────────────────────────────────
     elif 'frustra' in stage_clean:
-        stage = 'frustrampnn'  # FrustraMPNN (frustration analysis)
+        stage = 'pytorch_frustratometer'  # PyTorch Frustratometer (frustration analysis)
     elif 'ligandmpnn' in stage_clean or 'ligand_mpnn' in stage_clean:
         stage = 'ligandmpnn'   # LigandMPNN (ligand-aware design)
     elif 'proteinmpnn' in stage_clean or ('mpnn' in stage_clean and 'fa' not in stage_clean):
         stage = 'proteinmpnn'  # ProteinMPNN (vanilla)
     elif 'protenix' in stage_clean:
         stage = 'protenix'  # Protenix structure prediction
+    elif 'opendde' in stage_clean:
+        stage = 'opendde'  # OpenDDE v2 structure prediction
     elif 'doradobasecall' in stage_clean:
         stage = 'dorado_basecall'
     elif 'doradoalign' in stage_clean:
@@ -2636,6 +2728,8 @@ def _map_nextflow_process_to_stage(raw_stage: str) -> str:
         or 'wf-clone' in stage_clean
     ):
         stage = 'wf_clone_validation'
+    elif 'runepi2meworkflow' in stage_clean or 'epi2me' in stage_clean:
+        stage = 'epi2me_workflow'
     return stage
 
 
@@ -3107,6 +3201,30 @@ async def launch_nextflow_job(
                 if _normalize_msa_preset(launch_params.get("msa_preset", "fast")) == "maximum"
                 else "auto"
             )
+    if _is_opendde_job(model_id, launch_params):
+        _co_nested = launch_params.get("pcad_opendde_co_settings_json")
+        if isinstance(_co_nested, str) and _co_nested.strip():
+            try:
+                _co_nested = json.loads(_co_nested)
+            except Exception:
+                _co_nested = {}
+        if not isinstance(_co_nested, dict):
+            _co_nested = {}
+        _is_co_design = (
+            (model_id == "opendde" and str(mode or "").strip().lower() == "design_backbone")
+            or str(launch_params.get("pcad_backend") or launch_params.get("generator") or "").strip().lower() == "opendde_co"
+        )
+        _default_use_msa = not _is_co_design
+        _raw_use_msa = launch_params.get("opendde_use_msa", _co_nested.get("opendde_use_msa", _default_use_msa))
+        use_opendde_msa = _coerce_bool(_raw_use_msa, default=_default_use_msa)
+        if _is_co_design and "opendde_use_msa" not in launch_params and "opendde_use_msa" in _co_nested:
+            launch_params["opendde_use_msa"] = use_opendde_msa
+        _raw_backend = launch_params.get("opendde_msa_backend") or _co_nested.get("opendde_msa_backend")
+        normalized_opendde_backend = _normalize_opendde_msa_backend(_raw_backend)
+        if normalized_opendde_backend:
+            launch_params["opendde_msa_backend"] = normalized_opendde_backend
+        elif use_opendde_msa:
+            launch_params["opendde_msa_backend"] = "auto"
 
     async with async_session() as session:
         # Update job to running
@@ -3134,6 +3252,7 @@ async def launch_nextflow_job(
                 launch_params, boltzgen_notes = await prepare_boltzgen_params_for_launch(launch_params)
             preflight_notes: List[str] = list(boltzgen_notes)
             is_protenix = _is_protenix_job(model_id, launch_params)
+            is_opendde = _is_opendde_job(model_id, launch_params)
             if is_protenix:
                 launch_params, preflight_notes = _apply_protenix_preflight(launch_params)
                 if preflight_notes:
@@ -3183,7 +3302,7 @@ async def launch_nextflow_job(
             logger.info(f"Job {job_id} was cancelled just before spawn, aborting")
             return
 
-        # Canonical conformational-mapping and FrustraMPNN launch parameters
+        # Canonical conformational-mapping launch parameters
         # are intentionally closed. Their request/manifest is authority and
         # gpu_id is the only scheduler-owned addition. Generic CPU-share hints
         # must not weaken those boundaries or make valid requests fail closed;
@@ -3202,7 +3321,7 @@ async def launch_nextflow_job(
             and launch_workflow_id == "ont_fastq_qc"
             and launch_input_mode == "fastq"
         )
-        if model_id not in {"conformational_mapping", "frustrampnn", "family_msa_protein", "family_msa_nucleic"} and not is_fastq_only_ont_launch:
+        if model_id not in {"conformational_mapping", "family_msa_protein", "family_msa_nucleic"} and not is_fastq_only_ont_launch:
             dynamic_gpu_cpus = await _resolve_dynamic_gpu_cpu_share(session, job, launch_params)
         if dynamic_gpu_cpus is not None:
             launch_params["cpus_per_gpu"] = dynamic_gpu_cpus
@@ -3213,12 +3332,46 @@ async def launch_nextflow_job(
             )
 
         try:
+            from paths import get_container_dir, get_weights_root
+            from services.colabfold_cuda_policy import resolve_workflow_colabfold_cuda_flags
+            _cf_res = resolve_workflow_colabfold_cuda_flags(
+                model_id,
+                launch_params,
+                mode=mode,
+                container_root=get_container_dir(),
+                weights_root=get_weights_root(),
+                require_installed=True,
+            )
+            if _cf_res['params_updates']:
+                launch_params = {**launch_params, **_cf_res['params_updates']}
+            if _cf_res['active_models']:
+                logger.info(
+                    '[COLABFOLD-CUDA] Job %s (%s) routed models [%s] to untouched colabfold_cuda.sif fast path',
+                    job_id,
+                    model_id,
+                    ', '.join(_cf_res['active_models']),
+                )
+            if _cf_res['fallback_reasons_by_model']:
+                _cf_fb_summary = '; '.join(
+                    f"{_m}: {', '.join(_rs)}"
+                    for _m, _rs in _cf_res['fallback_reasons_by_model'].items()
+                )
+                logger.info(
+                    '[COLABFOLD-CUDA] Job %s (%s) PyTorch fallback(s): %s',
+                    job_id,
+                    model_id,
+                    _cf_fb_summary,
+                )
             # Native input construction precedes MSA preparation. Reuse this
             # exact invocation afterwards; complex/batch science is not rebuilt
             # by a separate controller parser or compiled twice.
             prepared_invocation = None
             msa_params = launch_params
-            if not checkpoint_resume and model_id in {'protenix', 'boltz2', 'boltz_cp_experimental'}:
+            _is_opendde_co_launch = (
+                model_id == 'protein_modification_experimental'
+                and str(launch_params.get('pcad_backend') or launch_params.get('generator') or '').strip().lower() == 'opendde_co'
+            )
+            if not checkpoint_resume and (model_id in {'protenix', 'opendde', 'boltz2', 'boltz_cp_experimental'} or _is_opendde_co_launch):
                 gpu_id = _resolve_launch_gpu_id(job, launch_params, model_id)
                 if gpu_id is not None:
                     launch_params['gpu_id'] = gpu_id
@@ -3246,6 +3399,7 @@ async def launch_nextflow_job(
             else:
                 launch_params = {**launch_params, **{key: prepared_params[key]
                     for key in ('protenix_prepared_msa_dir', 'protenix_prepared_msa_sha256',
+                                'opendde_prepared_msa_dir', 'opendde_prepared_msa_sha256',
                                 'boltz_prepared_msa_dir', 'boltz_prepared_msa_sha256', 'bcp_input_path')
                     if key in prepared_params}}
             if job.execution_target_id:
@@ -3262,7 +3416,7 @@ async def launch_nextflow_job(
                     **({'prepared_invocation': prepared_invocation} if prepared_invocation is not None else {}))
                 remote_command = list(remote_invocation.command)
                 remote_environment = {"NXF_ANSI_LOG": "false"}
-                if is_protenix:
+                if is_protenix or is_opendde:
                     remote_environment["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
                 stage_report_token, stage_report_digest = stage_reporting.issue_stage_report_token()
                 provenance = dict(job.provenance or {})
@@ -3387,19 +3541,25 @@ async def launch_nextflow_job(
                             stale_log_message="Skipped stale Nextflow Java preflight failure publication for job %s",
                         )
                 return
-            gpu_id_str = None
-            if gpu_id is not None:
+            from services.sharded_gpu_policy import normalize_gpu_id_list, resolve_assigned_gpu_ids
+            assigned_gpu_ids = normalize_gpu_id_list(launch_params.get("gpu_ids")) or resolve_assigned_gpu_ids(job)
+            if not assigned_gpu_ids and gpu_id is not None:
                 try:
-                    gpu_id_str = str(int(gpu_id))
+                    assigned_gpu_ids = [int(gpu_id)]
                 except (TypeError, ValueError):
-                    gpu_id_str = None
+                    assigned_gpu_ids = []
+            gpu_id_str = ",".join(str(g) for g in assigned_gpu_ids) if assigned_gpu_ids else None
             if gpu_id_str is not None:
                 env["CUDA_VISIBLE_DEVICES"] = gpu_id_str
-                logger.info(f"[GPU] Job {job_id} pinned to GPU {gpu_id_str} via CUDA_VISIBLE_DEVICES")
+                if len(assigned_gpu_ids) > 1:
+                    env["BMS_ASSIGNED_GPU_IDS"] = gpu_id_str
+                    env.setdefault("NCCL_ASYNC_ERROR_HANDLING", "1")
+                    env.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+                logger.info(f"[GPU] Job {job_id} pinned to GPU(s) {gpu_id_str} via CUDA_VISIBLE_DEVICES")
             else:
                 env.pop("CUDA_VISIBLE_DEVICES", None)
                 logger.info(f"[GPU] Job {job_id} has no scheduler GPU assignment; CUDA visibility cleared")
-            if is_protenix:
+            if is_protenix or is_opendde:
                 # Reduces allocator fragmentation spikes on large pair/MSA tensors.
                 env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
             
@@ -3514,8 +3674,6 @@ async def launch_nextflow_job(
                 env.update(image_environment)
                 cmd = list(invocation.command)
                 launch_source_root = _local_nextflow_source_root(invocation, launch_params, env)
-                from services import rf_filter_task_roster
-                await rf_filter_task_roster.begin_command(session, job, cmd)
                 cmd = _component_launch_command(invocation, job, cmd, env,
                     attempt=attempt, output_dir=output_dir)
                 if env.get('BMS_COMPONENT_CONTEXT'):
@@ -3546,10 +3704,6 @@ async def launch_nextflow_job(
                     nonlocal last_oom_line, last_resume_lock_line, last_stage
                     attempt_log.append(line_str)
                     full_log.append(line_str)
-                    if ('Submitted process >' in line_str or 'Cached process >' in line_str):
-                        await session.refresh(job)
-                        if rf_filter_task_roster.observe(job, line_str):
-                            await session.commit()
                     if resume_lock_pattern in line_str:
                         attempt_resume_lock_seen = True
                         last_resume_lock_line = line_str.strip()
@@ -3741,11 +3895,6 @@ async def launch_nextflow_job(
                     finally:
                         _running_units.pop(job_id, None)
 
-                # EOF was drained above; only the existing runtime owner may
-                # seal a complete roster. Failed/lost attempts remain open.
-                await session.refresh(job)
-                if rf_filter_task_roster.finish(job, exit_code):
-                    await session.commit()
                 lock_failed = exit_code != 0 and attempt_resume_lock_seen
                 if lock_failed and resume_lock_retries_used < max_resume_lock_retries:
                     resume_lock_retries_used += 1
@@ -3933,7 +4082,7 @@ def resolve_nextflow_executable() -> str:
     )
 
 
-PLR_STRUCTURE_VALIDATORS = ("boltz2", "esmfold2", "protenix_v2")
+PLR_STRUCTURE_VALIDATORS = ("boltz2", "esmfold2", "protenix_v2", "opendde_v2")
 
 
 def normalize_plr_structure_validators(params: Dict[str, Any]) -> Dict[str, Any]:
@@ -3945,7 +4094,7 @@ def normalize_plr_structure_validators(params: Dict[str, Any]) -> Dict[str, Any]
         if legacy is True:
             selected = ["boltz2"]
         elif legacy is False:
-            raise ValueError("structure_validators must select between one and three validators")
+            raise ValueError("structure_validators must select between one and four validators")
         else:
             selected = ["protenix_v2"]
     else:
@@ -3954,7 +4103,7 @@ def normalize_plr_structure_validators(params: Dict[str, Any]) -> Dict[str, Any]
     if not isinstance(selected, list):
         raise ValueError("structure_validators must be a list")
     if not 1 <= len(selected) <= len(PLR_STRUCTURE_VALIDATORS):
-        raise ValueError("structure_validators must select between one and three validators")
+        raise ValueError("structure_validators must select between one and four validators")
     if any(not isinstance(value, str) or value not in PLR_STRUCTURE_VALIDATORS for value in selected):
         raise ValueError("structure_validators contains an unsupported validator")
     if len(set(selected)) != len(selected):
@@ -4001,14 +4150,22 @@ def compile_controller_protenix_input(params: Dict[str, Any]) -> list:
     return load_native_protenix_input(params)
 
 
+def compile_controller_opendde_input(params: Dict[str, Any]) -> list:
+    """Use the same native adapter as OpenDDEPredict/PrepOpenDDEComplex."""
+    from scripts.prepare_opendde_msa import load_native_opendde_input
+    return load_native_opendde_input(params)
+
+
 def build_job_nextflow_command(job, params, output_dir, *, compiled_parameters=None,
                                materialize_inputs=True, native_invocations=None):
     """Compatibility rendering of the same persisted-Job native invocation."""
-    invocation = compile_job_nextflow_invocation(job, params, output_dir)
+    from services.storage_paths import resolve_storage_path
+    resolved_output_dir = str(resolve_storage_path(output_dir)) if output_dir else output_dir
+    invocation = compile_job_nextflow_invocation(job, params, resolved_output_dir)
     if native_invocations is not None:
         native_invocations[:] = [invocation]
     if materialize_inputs:
-        invocation.materialize_inputs(Path(output_dir))
+        invocation.materialize_inputs(Path(resolved_output_dir))
     if compiled_parameters is not None:
         compiled_parameters.clear()
         compiled_parameters.update(invocation.native_parameters)
@@ -4114,6 +4271,10 @@ def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: b
     from paths import get_code_root
     from services.core_protein_scientific_contract import workflow_params
 
+    from services.storage_blobs import hydrate_if_blob_ref
+    from services.storage_paths import resolve_storage_path
+    if output_dir:
+        output_dir = str(resolve_storage_path(output_dir))
     source = SourceIdentity.from_checkout(get_code_root())
     pinned_revision = getattr(job, 'execution_source_revision', None)
     pinned_tree = getattr(job, 'execution_source_tree', None)
@@ -4123,12 +4284,24 @@ def compile_job_nextflow_invocation(job, params, output_dir, *, _preview_only: b
                 return _compile_retained_ont_invocation(job, params, output_dir,
                     SourceIdentity(pinned_revision, pinned_tree), preview_only=_preview_only)
             raise ValueError('Job source identity changed; explicit re-preview is required')
-    requested = (job.provenance or {}).get('core_protein_requested_params')
+    requested = hydrate_if_blob_ref((job.provenance or {}).get('core_protein_requested_params'))
     # Preserve request identity separately from the existing native provenance
     # input. Supplying a new requested_params fallback to the native compiler
     # would change its legacy scientific transport flags.
     requested_json = canonical_bytes(dict(job.params or {}) if requested is None else requested)
     prepared = workflow_params(job, params)
+    from paths import get_container_dir, get_weights_root
+    from services.colabfold_cuda_policy import resolve_workflow_colabfold_cuda_flags
+    _cf_res = resolve_workflow_colabfold_cuda_flags(
+        job.model_id,
+        prepared,
+        mode=job.mode,
+        container_root=get_container_dir(),
+        weights_root=get_weights_root(),
+        require_installed=True,
+    )
+    if _cf_res['params_updates']:
+        prepared = {**prepared, **_cf_res['params_updates']}
     if job.model_id == 'nanopore':
         from services.ont_ngs_contract import replay_expected_plasmid_size
         prepared = replay_expected_plasmid_size(prepared, job.provenance, mode=job.mode)
@@ -4190,7 +4363,7 @@ def _native_plan_metadata_settings(model_id, params):
     if not isinstance(document, dict):
         raise ValueError('Selected native configuration must be an object')
     settings[key] = document
-    if key == 'cm_request' and document.get('backend') == 'protenix_v2_ensemble':
+    if key == 'cm_request' and document.get('backend') in {'protenix_v2_ensemble', 'opendde_v2_ensemble', 'bioemu2_ensemble'}:
         registry_path = path.parent / 'cm_runtime_registry_v1.json'
         if registry_path.is_file():
             from scripts.lib.portable_inputs import _contained
@@ -4276,12 +4449,23 @@ async def compile_native_workflow_provision_request(workflow_request, http_reque
     native_parameters: dict[str, Any] = {'input_bindings': normalized.input_bindings}
     if normalized.model_id == 'molecular_dynamics':
         from paths import get_md_preparation_runtime_lock
-        from scripts.bms_md.chemistry.prepare import preparation_owner
+        from services.md.chemistry_catalog import (
+            effective_preparation_owner,
+            md_preparation_needs_container,
+            resolve_md_engine_image,
+            runtime_image_name_for_config,
+        )
         cfg = normalized.effective_params.get('md_config', {})
-        owner = preparation_owner(cfg)
+        owner = effective_preparation_owner(cfg)
+        needs_prep = md_preparation_needs_container(cfg)
         native_parameters['md_preparation_owner'] = owner or 'prepared'
-        if owner == 'amber':
+        native_parameters['md_preparation_needs_container'] = needs_prep
+        if needs_prep:
             native_parameters['md_preparation_runtime_lock'] = str(get_md_preparation_runtime_lock())
+        image_name = runtime_image_name_for_config(cfg)
+        resolved_engine_image = resolve_md_engine_image(image_name)
+        if resolved_engine_image is not None:
+            native_parameters['md_gromacs_container'] = str(resolved_engine_image)
     plan = build_selected_execution_plan(
         model_id=normalized.model_id, mode=normalized.mode, entrypoint=normalized.entrypoint,
         requested=normalized.requested_params, effective=normalized.effective_params,
@@ -4358,21 +4542,6 @@ def compile_workflow_provision_request(request):
     typed = JobCreate.model_validate(payload)
     original = deepcopy(typed.params)
     registry = get_registry()
-    if (typed.model_id, typed.mode) == ('frustrampnn', 'analyze'):
-        from services.frustrampnn.jobs import load_prepared_child
-        errors = registry.validate_job_params(typed.model_id, typed.mode, typed.params,
-            native_entrypoint=MODEL_MODE_WORKFLOW_ENTRYPOINTS[(typed.model_id, typed.mode)])
-        if errors:
-            raise ValueError('; '.join(errors))
-        # The immutable batch embeds its retained Job ID and output root.
-        # Review reopens that construction; it must not invent a preview owner.
-        child = load_prepared_child(typed)
-        child.provenance = {**(child.provenance or {}), 'core_protein_requested_params': original}
-        invocation = compile_job_nextflow_invocation(
-            child, typed.params, child.output_dir, _preview_only=True)
-        if invocation.requested_json != canonical_bytes(original):
-            raise ValueError('Workflow provision changed requested scientific identity')
-        return invocation
     model = registry.get_model(typed.model_id)
     native_entrypoint = None
     if (typed.model_id == 'template_antibody_denovo'
@@ -4388,7 +4557,7 @@ def compile_workflow_provision_request(request):
         raise ValueError('Workflow provision requires a supported typed model and mode')
     typed.params = apply_msa_policy(typed.model_id, typed.params)
     typed = normalize_job_request(typed, registry=registry, native_entrypoint=native_entrypoint)
-    revision = scientific_contract.admission_revision(typed.model_id, typed.mode)
+    revision = scientific_contract.admission_revision(typed.model_id, typed.mode, params=typed.params)
     if revision is None and typed.fampnn_analysis_overrides is not None:
         raise ValueError('FA-MPNN analysis overrides require a supported core-protein caller')
     provenance = {}
@@ -4456,9 +4625,10 @@ def _bind_prepared_protenix_plan(invocation, supplied):
     manifest = json.loads(raw)
     system_keys = {'msa_cache_dir', 'msa_local_db', 'protenix_container_path',
         'protenix_model_dir', 'protenix_download_cache_dir',
-        'protenix_prepared_msa_dir', 'protenix_prepared_msa_sha256'}
+        'protenix_prepared_msa_dir', 'protenix_prepared_msa_sha256',
+        'protenix_gpu_count', 'colabfold_cuda_container_path', 'colabfold_cuda_weights'}
     settings = apply_msa_policy('protenix', {key: value for key, value in native.items()
-        if key.startswith(('msa_', 'protenix_', 'colabfold_')) and key not in system_keys})
+        if key.startswith(('msa_', 'protenix_', 'colabfold_')) and not key.startswith('colabfold_cuda_') and key not in system_keys})
     if manifest.get('settings') != settings:
         raise ValueError('Prepared MSA manifest scientific settings mismatch')
     tasks = load_native_protenix_input(native)
@@ -4489,6 +4659,71 @@ def _bind_prepared_protenix_plan(invocation, supplied):
             if row.role_id == 'protenix:msa_artifacts' else row for row in metadata.artifact_roles),
         blockers=tuple(row for row in metadata.blockers if not (
             row.component_or_dependency_id == 'protenix:msa' and row.field == 'external_service_roles'))))
+
+
+def _bind_prepared_opendde_plan(invocation, supplied):
+    """Resolve the selected OpenDDE v2 MSA role from the verified native task package."""
+    from dataclasses import replace
+    from biomodstack_msa_handoff import digest, hydrate_prepared_protenix_task
+    from services.model_msa_handoff import load_opendde_msa_tasks, opendde_msa_settings
+
+    plan = invocation.execution_plan
+    if plan is None:
+        raise ValueError('Prepared OpenDDE MSA requires its selected execution plan')
+    native = invocation.native_parameters
+    source = Path(str(supplied['opendde_prepared_msa_dir']))
+    output = Path(str(native['out_dir']))
+    if (not source.is_absolute() or not output.is_absolute()
+            or any(path.is_symlink() for path in (source, *source.parents))
+            or not source.resolve().is_relative_to(output.resolve())):
+        raise ValueError('Prepared MSA transport unavailable outside compiled job output')
+    manifest_path = source / 'msa-inputs.json'
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError('Prepared MSA manifest must be a regular native input')
+    raw = manifest_path.read_bytes()
+    manifest_sha256 = supplied['opendde_prepared_msa_sha256']
+    if digest(raw) != manifest_sha256:
+        raise ValueError('Prepared OpenDDE MSA manifest digest mismatch')
+    manifest = json.loads(raw)
+    settings = opendde_msa_settings(native)
+    if manifest.get('settings') != settings:
+        raise ValueError('Prepared OpenDDE MSA manifest scientific settings mismatch')
+    tasks = load_opendde_msa_tasks(native)
+    prepared = manifest.get('model_input')
+    if (not isinstance(prepared, list) or len(prepared) != len(tasks)
+            or any({k: v for k, v in a.items() if k != 'sequences'} !=
+                   {k: v for k, v in b.items() if k != 'sequences'}
+                   for a, b in zip(tasks, prepared))):
+        raise ValueError('Prepared OpenDDE MSA native task order/name/seed/constraint identity mismatch')
+    hydrate_prepared_protenix_task(tasks, source, manifest_sha256)
+    metadata = plan.metadata
+    svc_id = 'opendde:msa'
+    role_id = 'opendde:msa_artifacts'
+    services = tuple(row for row in metadata.external_services if row.logical_id == svc_id)
+    roles = tuple(row for row in metadata.artifact_roles if row.role_id == role_id)
+    if not services or not roles:
+        svc_id = 'opendde:generated_msa'
+        role_id = 'opendde:generated_msa'
+        services = tuple(row for row in metadata.external_services if row.logical_id == svc_id)
+        roles = tuple(row for row in metadata.artifact_roles if row.role_id == role_id)
+    if len(services) != 1 or len(roles) != 1 or services[0].state == 'disabled':
+        raise ValueError('Prepared OpenDDE MSA has no selected service/artifact role')
+    authority = 'biomodstack_msa_handoff.py:hydrate_prepared_protenix_task'
+    identity = 'sha256:' + manifest_sha256
+    if services[0].operation_identity not in (None, identity):
+        raise ValueError('Prepared OpenDDE MSA plan operation identity changed')
+    from component_runtime import canonical_bytes
+    return replace(plan,
+        native_parameters_json=canonical_bytes({**native, **supplied}),
+        metadata=replace(metadata,
+        external_services=tuple(replace(row, state='prepared', operation_identity=identity)
+            if row.logical_id == svc_id else row for row in metadata.external_services),
+        artifact_roles=tuple(replace(row, identity_authority=authority,
+            format='bms.msa-inputs.v1', cardinality_authority=authority,
+            native_declaration='msa-inputs.json@' + identity)
+            if row.role_id == role_id else row for row in metadata.artifact_roles),
+        blockers=tuple(row for row in metadata.blockers if not (
+            row.component_or_dependency_id == svc_id and row.field == 'external_service_roles'))))
 
 
 def _bind_prepared_boltz_plan(invocation, supplied):
@@ -4579,6 +4814,10 @@ def _bind_protenix_msa_transport(invocation, params):
         keys = ('bcp_input_path', 'boltz_prepared_msa_sha256')
     elif invocation.model_id == 'boltz2':
         keys = ('boltz_prepared_msa_dir', 'boltz_prepared_msa_sha256')
+    elif invocation.model_id == 'opendde' or (
+        invocation.model_id == 'protein_modification_experimental' and params.get('opendde_prepared_msa_dir')
+    ):
+        keys = ('opendde_prepared_msa_dir', 'opendde_prepared_msa_sha256')
     else:
         keys = ('protenix_prepared_msa_dir', 'protenix_prepared_msa_sha256')
     supplied = {key: params[key] for key in keys if params.get(key)}
@@ -4608,6 +4847,8 @@ def _bind_protenix_msa_transport(invocation, params):
             if invocation.model_id == 'boltz_cp_experimental' else
             _bind_prepared_protenix_plan(invocation, supplied)
             if invocation.model_id == 'protenix' else
+            _bind_prepared_opendde_plan(invocation, supplied)
+            if (invocation.model_id == 'opendde' or (invocation.model_id == 'protein_modification_experimental' and 'opendde_prepared_msa_dir' in supplied)) else
             _bind_prepared_boltz_plan(invocation, supplied)
             if invocation.model_id == 'boltz2' else invocation.execution_plan)
     return replace(invocation, command=tuple(command), native_parameters_json=canonical_bytes(native),
@@ -4667,11 +4908,21 @@ def _component_native_settings(invocation, requested, prior_provenance=None):
     from copy import deepcopy
     from types import SimpleNamespace
     from services import core_protein_scientific_contract as science
+    from services.storage_blobs import compact_large_value, hydrate_if_blob_ref
     params = json.loads(invocation.effective_json)
     provenance = dict(prior_provenance or {})
     for key in (science.REVISION_KEY, 'fampnn_analysis_declaration'):
         provenance.pop(key, None)
-    provenance['core_protein_requested_params'] = deepcopy(requested)
+    sel_manifest = provenance.get('selection_manifest')
+    if isinstance(sel_manifest, dict) and 'designs' in sel_manifest:
+        compact_sel = {k: v for k, v in sel_manifest.items() if k != 'designs'}
+        if isinstance(sel_manifest.get('designs'), list):
+            compact_sel['design_count'] = len(sel_manifest['designs'])
+        provenance['selection_manifest'] = compact_sel
+    hydrated_requested = hydrate_if_blob_ref(requested)
+    provenance['core_protein_requested_params'] = compact_large_value(
+        deepcopy(hydrated_requested), threshold_bytes=8192
+    )
     revision = params.pop(science.REVISION_KEY, None)
     declaration = params.pop('fampnn_analysis_declaration', None)
     if revision is not None:
@@ -4707,6 +4958,66 @@ def component_checkpoint_parent_snapshot(invocation, context):
         json.loads(invocation.requested_json), context['parent'].get('provenance'))
     return dict(context['parent'], model_id=invocation.model_id, mode=invocation.mode,
                 params=params, output_dir=invocation.native_parameters['out_dir'], provenance=provenance)
+
+
+def _materialize_component_frustratometer_inputs(
+    mode: str,
+    params: Dict[str, Any],
+    prep_dir: Path,
+    *,
+    allowed_roots: tuple[Path, ...],
+) -> dict[str, str]:
+    import hashlib
+    from scripts.lib.portable_inputs import _contained
+    from services.frustratometer.jobs import (
+        ALLOWED_STRUCTURE_EXTENSIONS,
+        INPUT_FIELD,
+        REQUEST_FIELD,
+        _SAFE_NAME_RE,
+        prepare_for_job,
+        science_params,
+    )
+    from services.ligandmpnn_interface_publication import regular_bytes
+
+    if prep_dir.is_symlink() or prep_dir.parent.is_symlink():
+        raise ValueError('PyTorch Frustratometer prepared directory must not be a symlink')
+    prep_params = params
+    req_file = prep_dir / 'request.json'
+    if (
+        not params.get(REQUEST_FIELD)
+        and not params.get(INPUT_FIELD)
+        and prep_dir.is_dir()
+        and not req_file.is_symlink()
+        and req_file.is_file()
+    ):
+        roots = [Path(root).resolve() for root in allowed_roots]
+        science = science_params(mode, params)
+        source = _contained(Path(science['target_pdb']), roots)
+        source_sha = hashlib.sha256(regular_bytes(source)).hexdigest()
+        ext = source.suffix.lower()
+        if ext not in ALLOWED_STRUCTURE_EXTENSIONS:
+            raise ValueError('PyTorch Frustratometer requires a PDB or mmCIF structure')
+        stem = _SAFE_NAME_RE.sub('_', source.stem).strip('._') or 'source'
+        owned = prep_dir / f'{stem}{ext}'
+        if owned.is_symlink() or not owned.is_file():
+            raise ValueError('Existing PyTorch Frustratometer prepared source is missing or unsafe')
+        prep_resolved = prep_dir.resolve()
+        if owned.resolve().parent != prep_resolved or req_file.resolve().parent != prep_resolved:
+            raise ValueError('Existing PyTorch Frustratometer prepared inputs escape component directory')
+        if hashlib.sha256(regular_bytes(owned)).hexdigest() != source_sha:
+            raise ValueError('PyTorch Frustratometer source bytes changed since preparation')
+        prep_params = {
+            **params,
+            REQUEST_FIELD: str(req_file.resolve()),
+            INPUT_FIELD: str(owned.resolve()),
+        }
+    return prepare_for_job(
+        mode,
+        prep_params,
+        prep_dir,
+        allowed_roots=allowed_roots,
+        retain_prepared=True,
+    )
 
 
 def compile_component_nextflow_invocation(request, context: dict):
@@ -4780,33 +5091,25 @@ def compile_component_nextflow_invocation(request, context: dict):
             raise ValueError('BoltzGen child roster conflicts with parent partition')
         payload = deepcopy(payload)
         payload['params'] = {**inherited, **requested}
-    if model_id == 'frustrampnn':
-        # The internal scheduler manifest/envelope is not a public JobCreate.
-        # Its canonical native adapter and compiler retain all byte/owner guards.
-        params = deepcopy(requested)
-        if 'frustrampnn_component_group' in params:
-            from scripts.run_frustrampnn_parent_fanout import prepare_runtime_child
-            params = prepare_runtime_child(payload, child_id=request.component_id, output_root=output_dir)
-    else:
-        from schemas import JobCreate
-        from services.job_requests import normalize_job_request
-        normalized = normalize_job_request(JobCreate.model_validate(payload),
-            native_entrypoint=MODEL_MODE_WORKFLOW_ENTRYPOINTS.get((model_id, mode)))
-        revision = science.admission_revision(model_id, mode, parent=parent, scientific_child=True)
-        declaration = (compile_declaration(model_id, mode, normalized.params,
-            normalized.fampnn_analysis_overrides.model_dump() if normalized.fampnn_analysis_overrides else None,
-            parent=parent) if revision is not None else None)
-        if model_id == 'fampnn_child' and declaration and 'materialization' in declaration:
-            settings = declaration['materialization']['settings']
-            for key, value in settings.items():
-                if key in normalized.params and normalized.params[key] != value:
-                    raise ValueError(f'child {key} conflicts with parent declaration')
-            normalized.params.update(settings)
-            normalized.params['fampnn_constraint_mode'] = 'antibody'
-        params, provenance = science.admitted_payload(normalized.params, {}, revision)
-        if declaration is not None:
-            provenance['fampnn_analysis_declaration'] = declaration
-        params = science.workflow_params(SimpleNamespace(model_id=model_id, provenance=provenance), params)
+    from schemas import JobCreate
+    from services.job_requests import normalize_job_request
+    normalized = normalize_job_request(JobCreate.model_validate(payload),
+        native_entrypoint=MODEL_MODE_WORKFLOW_ENTRYPOINTS.get((model_id, mode)))
+    revision = science.admission_revision(model_id, mode, parent=parent, scientific_child=True)
+    declaration = (compile_declaration(model_id, mode, normalized.params,
+        normalized.fampnn_analysis_overrides.model_dump() if normalized.fampnn_analysis_overrides else None,
+        parent=parent) if revision is not None else None)
+    if model_id == 'fampnn_child' and declaration and 'materialization' in declaration:
+        settings = declaration['materialization']['settings']
+        for key, value in settings.items():
+            if key in normalized.params and normalized.params[key] != value:
+                raise ValueError(f'child {key} conflicts with parent declaration')
+        normalized.params.update(settings)
+        normalized.params['fampnn_constraint_mode'] = 'antibody'
+    params, provenance = science.admitted_payload(normalized.params, {}, revision)
+    if declaration is not None:
+        provenance['fampnn_analysis_declaration'] = declaration
+    params = science.workflow_params(SimpleNamespace(model_id=model_id, provenance=provenance), params)
 
     if (model_id, mode) == ('molecular_dynamics', 'replica'):
         # Retain production bytes outside Nextflow task staging, including a
@@ -4815,6 +5118,23 @@ def compile_component_nextflow_invocation(request, context: dict):
         continuation = context.get('md_resume', {}).get(request.component_id)
         if continuation:
             params.update({key: value for key, value in continuation.items() if key.startswith('md_resume_')})
+
+    if (model_id, mode) == ('molecular_dynamics', 'analyze'):
+        from services.md.results import expected_analysis_implementation_sha256
+        params.setdefault(
+            'md_analysis_implementation_sha256',
+            os.environ.get('BMS_MD_ANALYSIS_IMPLEMENTATION_SHA256') or expected_analysis_implementation_sha256(),
+        )
+
+    if (model_id, mode) == ('pytorch_frustratometer', 'analyze'):
+        from paths import get_inputs_dir, get_results_dir
+        prep_dir = output_dir / 'inputs' / 'frustratometer-analysis'
+        params.update(_materialize_component_frustratometer_inputs(
+            mode,
+            params,
+            prep_dir,
+            allowed_roots=(get_data_root(), get_inputs_dir(), get_results_dir(), artifact_root),
+        ))
 
     resources = context['resources']
     # MD analysis is natively CPU-only even when its root reserves a GPU.
@@ -4920,8 +5240,9 @@ def compile_component_retry_invocation(context, *, component_id, operation_id,
     # Preserve bound metadata when the compiler relocates generated config inputs.
     params['md_config'] = _native_plan_metadata_settings('molecular_dynamics', params)['md_config']
     params['work_dir'] = str(work / 'work')
-    requested = deepcopy(parent.get('provenance', {}).get(
-        'core_protein_requested_params', parent['params']))
+    from services.storage_blobs import hydrate_if_blob_ref
+    requested = deepcopy(hydrate_if_blob_ref(parent.get('provenance', {}).get(
+        'core_protein_requested_params', parent['params'])))
     resources = context['resources']
     gpu_id = resources.get('gpu_id')
     gpu_ids = resources.get('gpu_ids') or ([] if gpu_id is None else [gpu_id])
@@ -5025,139 +5346,6 @@ def compile_component_checkpoint_continuation(context, checkpoint, decision):
 
 
 
-def _compile_frustrampnn_invocation(
-    *,
-    model_id: str,
-    mode: str,
-    params: Dict[str, Any],
-    output_dir: str,
-    job_id: Optional[str],
-    native_parameters: Dict[str, Any],
-    finish_command,
-    _preview_only: bool,
-):
-    """Compile Nextflow invocation for FrustraMPNN analysis jobs."""
-    if str(mode or "").strip() != "analyze":
-        raise ValueError("frustrampnn supports only mode=analyze")
-    unknown = sorted(set(params) - {
-        "frustrampnn_batch_manifest_path", "_frustrampnn_child_v1", "gpu_id",
-        "workflow_adapter", "_global_resource_admission", "_global_dispatch_authority",
-    })
-    if unknown:
-        raise ValueError(
-            "scheduler-owned FrustraMPNN launch parameters fail closed: "
-            + ", ".join(unknown)
-        )
-    batch_manifest_path = str(params.get("frustrampnn_batch_manifest_path") or "").strip()
-    if not batch_manifest_path:
-        raise ValueError("frustrampnn_batch_manifest_path is required")
-    if not job_id:
-        raise ValueError("FrustraMPNN scheduler launch requires job_id")
-    output_root = Path(os.path.abspath(str(output_dir)))
-    expected_manifest = output_root / "inputs" / "frustrampnn_scheduler_batch_v3.json"
-    manifest_path = Path(os.path.abspath(batch_manifest_path))
-    if manifest_path != expected_manifest or manifest_path.is_symlink() or not manifest_path.is_file():
-        raise ValueError("FrustraMPNN batch manifest is not the job-owned immutable authority")
-    envelope = params.get("_frustrampnn_child_v1")
-    if not isinstance(envelope, dict) or envelope.get("schema_name") != "bms.frustrampnn.scheduler-child.v1":
-        raise ValueError("FrustraMPNN scheduler-child envelope is required")
-    if envelope.get("execution_owner_job_id") != str(job_id):
-        raise ValueError("FrustraMPNN execution owner does not match job_id")
-    if envelope.get("batch_manifest_relative_path") != "inputs/frustrampnn_scheduler_batch_v3.json":
-        raise ValueError("FrustraMPNN manifest relative authority is invalid")
-    manifest_payload = manifest_path.read_bytes()
-    if len(manifest_payload) != envelope.get("batch_manifest_size_bytes"):
-        raise ValueError("FrustraMPNN batch manifest size binding is invalid")
-    if hashlib.sha256(manifest_payload).hexdigest() != envelope.get("batch_manifest_sha256"):
-        raise ValueError("FrustraMPNN batch manifest digest binding is invalid")
-    try:
-        batch = json.loads(manifest_payload)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError("FrustraMPNN batch manifest is invalid JSON") from exc
-    records = batch.get("records") if isinstance(batch, dict) else None
-    batching_enabled = batch.get("batching_enabled") if isinstance(batch, dict) else None
-    structures_per_job = batch.get("structures_per_job") if isinstance(batch, dict) else None
-    if (
-        not isinstance(batch, dict)
-        or set(batch) != {
-            "schema_name",
-            "schema_version",
-            "execution_owner_job_id",
-            "batching_enabled",
-            "structures_per_job",
-            "settings_sha256",
-            "expected_cardinality",
-            "records",
-        }
-        or batch.get("schema_name") != "bms_frustrampnn_scheduler_batch"
-        or batch.get("schema_version") != 3
-        or batch.get("execution_owner_job_id") != str(job_id)
-        or not isinstance(batching_enabled, bool)
-        or isinstance(structures_per_job, bool)
-        or not isinstance(structures_per_job, int)
-        or not 1 <= structures_per_job <= 250
-        or batch.get("settings_sha256") != envelope.get("settings_sha256")
-        or not isinstance(records, list)
-        or not records
-        or batch.get("expected_cardinality") != len(records)
-        or len(records) > structures_per_job
-        or (not batching_enabled and len(records) != 1)
-        or len(records) != len(envelope.get("component_invocation_ids") or [])
-    ):
-        raise ValueError("FrustraMPNN batch manifest authority is invalid")
-    for record in records:
-        if not isinstance(record, dict):
-            raise ValueError("FrustraMPNN batch record is invalid")
-        for kind, expected_prefix in (("request", ("inputs", "requests")), ("source", ("inputs", "sources"))):
-            relative = record.get(f"{kind}_relative_path")
-            relative_path = Path(str(relative or ""))
-            if (
-                not relative
-                or relative_path.is_absolute()
-                or ".." in relative_path.parts
-                or relative_path.parts[:2] != expected_prefix
-            ):
-                raise ValueError(f"FrustraMPNN {kind} path authority is invalid")
-            artifact = output_root / relative_path
-            if artifact.is_symlink() or not artifact.is_file():
-                raise ValueError(f"FrustraMPNN {kind} snapshot is missing or unsafe")
-            payload = artifact.read_bytes()
-            if len(payload) != record.get(f"{kind}_size_bytes"):
-                raise ValueError(f"FrustraMPNN {kind} size binding is invalid")
-            if hashlib.sha256(payload).hexdigest() != record.get(f"{kind}_sha256"):
-                raise ValueError(f"FrustraMPNN {kind} digest binding is invalid")
-    gpu_id = params.get("gpu_id")
-    if not _preview_only and (isinstance(gpu_id, bool) or not isinstance(gpu_id, int) or gpu_id < 0):
-        raise ValueError("FrustraMPNN requires a non-negative scheduler-assigned gpu_id")
-    workflow_entrypoint = resolve_nextflow_entrypoint(
-        effective_profile="frustrampnn",
-        model_id="frustrampnn",
-        mode="analyze",
-        params=params,
-    )
-    command = [
-        resolve_nextflow_executable(),
-        "run",
-        workflow_entrypoint,
-        "-profile",
-        "workstation_ryzen7960x",
-        "-w",
-        str(get_work_dir()),
-        "--out_dir",
-        str(output_dir),
-        "--frustrampnn_batch_manifest_path",
-        batch_manifest_path,
-    ]
-    if not _preview_only:
-        command.extend(["--frustrampnn_physical_gpu_id", str(gpu_id)])
-        native_parameters['frustrampnn_physical_gpu_id'] = gpu_id
-    if job_id:
-        command.extend(["--job_id", str(job_id)])
-    native_parameters.update(out_dir=str(output_dir), job_id=str(job_id),
-        frustrampnn_batch_manifest_path=batch_manifest_path)
-    return finish_command(command, entrypoint=workflow_entrypoint)
-
-
 def _compile_conformational_mapping_invocation(
     *,
     model_id: str,
@@ -5179,7 +5367,15 @@ def _compile_conformational_mapping_invocation(
         raise ValueError("cm_request_path is required")
     msa_params = canonical_msa_params(cm_request)
     unknown = sorted(set(params) - {
-        "cm_request_path", "gpu_id", "resume_work_dir", "run_frustrampnn",
+        "cm_request_path", "gpu_id", "gpu_ids", "protenix_gpu_count",
+        "resume_work_dir", "run_frustratometer",
+        "pytorch_frustratometer_container_path",
+        "bioemu2_container_path", "bioemu2_weights",
+        "runtime_backend",
+        "use_colabfold_cuda", "colabfold_cuda_container_path", "colabfold_cuda_weights",
+        "use_colabfold_cuda_protenix", "use_colabfold_cuda_boltz2",
+        "use_colabfold_cuda_opendde", "use_colabfold_cuda_esmfold2",
+        "use_colabfold_cuda_bioemu2", "use_colabfold_cuda_rfd4_proteina",
         *msa_params,
     })
     if unknown:
@@ -5195,8 +5391,6 @@ def _compile_conformational_mapping_invocation(
     request_path = str(params.get("cm_request_path") or "").strip()
     if not request_path:
         raise ValueError("cm_request_path is required")
-    if params.get("run_frustrampnn") is not True:
-        raise ValueError("conformational_mapping requires canonical FrustraMPNN")
     canonical_work_dir = Path(get_work_dir()).resolve()
     resume_work_dir = params.get("resume_work_dir")
     if resume_work_dir not in (None, ""):
@@ -5242,22 +5436,94 @@ def _compile_conformational_mapping_invocation(
     command.extend(["--cm_request_path", request_path])
     for key, value in msa_params.items():
         command.extend(['--' + key, str(value).lower() if isinstance(value, bool) else str(value)])
-    command.extend(["--run_frustrampnn", "true"])
-    native_parameters.update(out_dir=str(output_dir), cm_request_path=request_path,
-        run_frustrampnn=True)
+    native_parameters.update(out_dir=str(output_dir), cm_request_path=request_path)
+    req_disabled = cm_request.get('frustratometer_requiredness') == 'disabled'
+    if 'run_frustratometer' in params:
+        run_fm = bool(params.get('run_frustratometer'))
+        if req_disabled and run_fm:
+            raise ValueError('run_frustratometer=True conflicts with frustratometer_requiredness=disabled')
+        command.extend(['--run_frustratometer', str(run_fm).lower()])
+        native_parameters['run_frustratometer'] = run_fm
+    elif req_disabled:
+        run_fm = False
+        command.extend(['--run_frustratometer', 'false'])
+        native_parameters['run_frustratometer'] = False
+    else:
+        run_fm = True
+    if run_fm:
+        fm_sif = str(params.get('pytorch_frustratometer_container_path') or os.environ.get('BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF', '')).strip()
+        if fm_sif:
+            command.extend(['--pytorch_frustratometer_container_path', fm_sif])
+            native_parameters['pytorch_frustratometer_container_path'] = fm_sif
     if not _preview_only:
-        command.extend(["--gpu_id", str(normalized_gpu_id),
-            "--frustrampnn_physical_gpu_id", str(normalized_gpu_id)])
-        native_parameters.update(gpu_id=normalized_gpu_id,
-            frustrampnn_physical_gpu_id=normalized_gpu_id)
+        command.extend(["--gpu_id", str(normalized_gpu_id)])
+        native_parameters.update(gpu_id=normalized_gpu_id)
+    from services.colabfold_cuda_policy import COLABFOLD_CUDA_MODEL_FLAG_KEYS, is_colabfold_cuda_enabled_for
+    _cm_backend_name = str(cm_request.get('backend') or '').strip().lower()
+    _cm_cf_model = (
+        'bioemu2' if 'bioemu' in _cm_backend_name else (
+            'opendde' if 'opendde' in _cm_backend_name else (
+                'protenix' if 'protenix' in _cm_backend_name else None
+            )
+        )
+    )
+    _cm_use_cf = bool(_cm_cf_model and is_colabfold_cuda_enabled_for(_cm_cf_model, params))
+    for _cf_flag_key in COLABFOLD_CUDA_MODEL_FLAG_KEYS.values():
+        if _cf_flag_key in params and params[_cf_flag_key] is not None:
+            _raw_cf_val = params[_cf_flag_key]
+            _bool_cf_val = (
+                _raw_cf_val
+                if isinstance(_raw_cf_val, bool)
+                else str(_raw_cf_val).strip().lower() in ('1', 'true', 'yes', 'on')
+            )
+            native_parameters[_cf_flag_key] = _bool_cf_val
+            command.extend([f'--{_cf_flag_key}', 'true' if _bool_cf_val else 'false'])
+    if _cm_use_cf:
+        native_parameters['use_colabfold_cuda'] = True
+        command.extend(['--use_colabfold_cuda', 'true'])
+        _cf_sif = str(params.get('colabfold_cuda_container_path') or os.environ.get('BMS_COLABFOLD_CUDA_CONTAINER_PATH', '')).strip()
+        if _cf_sif:
+            native_parameters['colabfold_cuda_container_path'] = _cf_sif
+            command.extend(['--colabfold_cuda_container_path', _cf_sif])
+        _cf_weights = str(params.get('colabfold_cuda_weights') or os.environ.get('BMS_COLABFOLD_CUDA_WEIGHTS_DIR', '') or (get_weights_root() / 'colabfold_cuda')).strip()
+        if _cf_weights and Path(_cf_weights).is_dir():
+            native_parameters['colabfold_cuda_weights'] = str(Path(_cf_weights).resolve(strict=True))
+            command.extend(['--colabfold_cuda_weights', native_parameters['colabfold_cuda_weights']])
     if cm_request.get('backend') == 'protenix_v2_ensemble':
         weights = Path(os.environ.get('BMS_PROTENIX_WEIGHTS') or get_weights_root() / 'protenix')
-        # Pin an installed generation, not a mutable activation alias beneath
-        # the preflight and native consumer. Missing runtime stays with the
-        # existing acquisition/preflight owner, not a new compiler gate.
         if weights.is_dir():
             native_parameters['protenix_weights'] = str(weights.resolve(strict=True))
             command.extend(['--protenix_weights', native_parameters['protenix_weights']])
+    elif cm_request.get('backend') == 'opendde_v2_ensemble':
+        if not _cm_use_cf:
+            opendde_sif = str(
+                params.get('opendde_container_path')
+                or os.environ.get('BMS_OPENDDE_CONTAINER_PATH', '')
+            ).strip()
+            if opendde_sif:
+                native_parameters['opendde_container_path'] = opendde_sif
+                command.extend(['--opendde_container_path', opendde_sif])
+        weights = Path(os.environ.get('BMS_OPENDDE_WEIGHTS') or get_weights_root() / 'opendde')
+        if weights.is_dir():
+            native_parameters['opendde_weights'] = str(weights.resolve(strict=True))
+            command.extend(['--opendde_weights', native_parameters['opendde_weights']])
+    elif cm_request.get('backend') == 'bioemu2_ensemble':
+        if not _cm_use_cf:
+            bioemu2_sif = str(
+                params.get('bioemu2_container_path')
+                or os.environ.get('BMS_BIOEMU2_CONTAINER_PATH', '')
+            ).strip()
+            if bioemu2_sif:
+                native_parameters['bioemu2_container_path'] = bioemu2_sif
+                command.extend(['--bioemu2_container_path', bioemu2_sif])
+            bioemu2_weights_raw = str(
+                params.get('bioemu2_weights')
+                or os.environ.get('BMS_BIOEMU2_WEIGHTS', '')
+            ).strip()
+            weights = Path(bioemu2_weights_raw) if bioemu2_weights_raw else (get_weights_root() / 'bioemu2')
+            if weights.is_dir():
+                native_parameters['bioemu2_weights'] = str(weights.resolve(strict=True))
+                command.extend(['--bioemu2_weights', native_parameters['bioemu2_weights']])
     envelope = cm_portable_bindings(params)
     if envelope is not None:
         binding_path = Path(output_dir) / '.cm-portable-input-bindings.json'
@@ -5320,6 +5586,51 @@ def _compile_native_model_overrides(
         cmd.extend(['--protonpottsmpnn_design_request', str(request_path),
                     '--protonpottsmpnn_design_input', str(source_path)])
         for key in (*explicit_path_defaults, 'cpus',):
+            if key in params and params[key] is not None:
+                cmd.extend(['--' + key, str(params[key])])
+                native_parameters[key] = params[key]
+        return finish_command(cmd)
+
+    if model_id == 'pytorch_frustratometer' and mode == 'analyze':
+        from services.frustratometer.jobs import (
+            INPUT_FIELD,
+            REQUEST_FIELD,
+            prepare_frustratometer_request,
+            read_prepared_request,
+            science_params,
+        )
+        science = science_params(mode, params)
+        params.update(science)
+        native_parameters.update(science)
+        from services.remote_execution.images import image_reference
+        image_path, _ = image_reference('pytorch_frustratometer.sif', Path(explicit_container_dir), params)
+        native_parameters['pytorch_frustratometer_container_path'] = str(image_path)
+        cmd.extend(['--pytorch_frustratometer_container_path', str(image_path)])
+        request_path = params.get(REQUEST_FIELD)
+        source_path = params.get(INPUT_FIELD)
+        if request_path:
+            from paths import get_inputs_dir, get_results_dir
+            read_prepared_request(
+                mode,
+                params,
+                allowed_roots=(
+                    get_data_root(),
+                    get_inputs_dir(),
+                    get_results_dir(),
+                    Path(output_dir).resolve(),
+                ),
+            )
+            native_parameters.update({REQUEST_FIELD: str(request_path), INPUT_FIELD: str(source_path)})
+        elif _preview_only:
+            request_path = Path(output_dir) / '.frustratometer-request.json'
+            plan_input(request_path, json.dumps(prepare_frustratometer_request(mode, science),
+                       sort_keys=True, allow_nan=False).encode('utf-8'))
+            source_path = science['target_pdb']
+        else:
+            raise ValueError('PyTorch Frustratometer requires its materialized native request')
+        cmd.extend(['--frustratometer_request', str(request_path),
+                    '--frustratometer_input', str(source_path)])
+        for key in (*explicit_path_defaults, 'cpus', 'gpu_id'):
             if key in params and params[key] is not None:
                 cmd.extend(['--' + key, str(params[key])])
                 native_parameters[key] = params[key]
@@ -5561,7 +5872,7 @@ def _apply_model_specific_nextflow_params(
         params.setdefault('diffusion_method', 'boltzgen')
         if model_id == 'antibody_denovo':
             from services.boltzgen_request_compatibility import compile_boltzgen_settings
-            params = compile_boltzgen_settings(params)
+            params = compile_boltzgen_settings(params, mode=mode)
         # For BoltzGen: Apply all BoltzGen-specific parameter mappings
         # These were previously in global param_mapping and broke other workflows!
         if 'boltzgen_binding_site_residues' not in params:
@@ -5679,6 +5990,10 @@ def _apply_model_specific_nextflow_params(
                 requested_msa_provider = str(params.get('msa_provider', '')).strip().lower()
                 if requested_msa_provider in {'local', 'colabfold_api'}:
                     params['protenix_msa_backend'] = requested_msa_provider
+            if 'opendde_v2' in selected_validators and not params.get('opendde_msa_backend'):
+                requested_msa_provider = str(params.get('msa_provider', '')).strip().lower()
+                if requested_msa_provider in {'auto', 'colabfold_api', 'neurosnap_api'}:
+                    params['opendde_msa_backend'] = requested_msa_provider
 
         if 'plr_num_designs' in params and 'rfd_num_designs' not in params:
             params['rfd_num_designs'] = params['plr_num_designs']
@@ -5688,6 +6003,24 @@ def _apply_model_specific_nextflow_params(
             params['rfd_mode'] = 'protein_local_redesign'
         if model_id == 'protein_modification_experimental':
             params['modification_mode'] = 'region_redesign'
+    elif (
+        model_id == 'protein_modification_experimental'
+        and mode == 'de_novo_design'
+        and str(params.get('generator') or '').strip().lower() == 'opendde_co'
+    ):
+        params.setdefault('pcad_backend', 'opendde_co')
+        params.setdefault('opendde_checkpoint', 'opendde_v2_co')
+        for src_key, dest_key in (
+            ('design_task', 'pcad_task'),
+            ('num_designs', 'pcad_num_designs'),
+            ('target_lengths', 'pcad_target_lengths'),
+        ):
+            if src_key in params:
+                if dest_key not in params:
+                    params[dest_key] = params[src_key]
+                params.pop(src_key, None)
+        params.pop('backend', None)
+        params['modification_mode'] = 'de_novo_design'
     elif (
         model_id == 'protein_modification_experimental'
         and mode == 'de_novo_design'
@@ -5900,10 +6233,19 @@ def _apply_model_specific_nextflow_params(
                    'esmfold2_validation_variant', 'esmf_model_id_or_path',
                    'esmfold2_validation_num_loops', 'esmfold2_validation_num_sampling_steps',
                    'esmfold2_validation_num_diffusion_samples', 'esmf_seed')
+        optional_runtime = (
+            'runtime_backend',
+            'use_colabfold_cuda',
+            'use_colabfold_cuda_esmfold2',
+            'colabfold_cuda_container_path',
+            'colabfold_cuda_weights',
+            'esmfold2_gpu_count',
+            'gpu_ids',
+        )
         missing = [key for key in allowed[:-1] if key not in params]
         if missing:
             raise ValueError('Selected blind pose missing ' + ', '.join(missing))
-        params = {key: params[key] for key in allowed if key in params}
+        params = {key: params[key] for key in (*allowed, *optional_runtime) if key in params}
     elif model_id == 'esmfold2' and mode != 'blind_pose':
         if 'core_protein_scientific_contract' in params:
             # Validate typed values before stringifying them into Nextflow flags.
@@ -6001,14 +6343,14 @@ def _apply_model_specific_nextflow_params(
         if variant not in {'fast', 'full'}:
             variant = 'fast'
         params['esmf_model_variant'] = variant
-        default_model_id = 'biohub/ESMFold2' if variant == 'full' else 'biohub/ESMFold2-Fast'
+        default_model_id = 'biohub/ESMFold2.1' if variant == 'full' else 'biohub/ESMFold2.1-Fast'
         current_model_id = str(params.get('esmf_model_id_or_path') or '').strip()
         if (
             not current_model_id
             or (
                 ui_model_variant_present
                 and not ui_model_path_present
-                and current_model_id in {'biohub/ESMFold2-Fast', 'biohub/ESMFold2'}
+                and current_model_id in {'biohub/ESMFold2-Fast', 'biohub/ESMFold2', 'biohub/ESMFold2.1-Fast', 'biohub/ESMFold2.1'}
                 and current_model_id != default_model_id
             )
         ):
@@ -6069,17 +6411,22 @@ def _append_nextflow_cli_parameters(
                 cmd.extend(['--md_source_provenance_json',
                     json.dumps(value, allow_nan=False, separators=(',', ':'))])
             continue
-        if key in {'pcad_laproteina_settings_json', 'pcad_disco_settings_json', 'pcad_disco_jobs_json'}:
+        if key in {'pcad_laproteina_settings_json', 'pcad_disco_settings_json', 'pcad_disco_jobs_json', 'pcad_opendde_co_settings_json'}:
             wire = value if isinstance(value, str) else json.dumps(value, allow_nan=False, separators=(',', ':'))
             cmd.extend([f'--{key}', wire])
             native_parameters[key] = deepcopy(value)
             continue
-        # Physical GPU assignment is exclusively scheduler-owned.  Never pass a
-        # request-supplied component override through the generic parameter lane.
-        if key in {
-            "frustrampnn_physical_gpu_id",
-            "frustrampnn_settings_value_origin",
-        }:
+        if (
+            (
+                (model_id == 'opendde' and mode == 'design_backbone')
+                or str(params.get('pcad_backend') or '').strip().lower() == 'opendde_co'
+            )
+            and key in {'complex_components', 'covalent_bonds', 'distance_constraint', 'constraint', 'opendde_motif_ranges', 'opendde_masked_chains'}
+            and value is not None
+        ):
+            wire = value if isinstance(value, str) else json.dumps(value, allow_nan=False, separators=(',', ':'))
+            cmd.extend([f'--{key}', wire])
+            native_parameters[key] = deepcopy(value)
             continue
         if value is not None:
             # Skip empty strings - they would become valueless flags interpreted as boolean true
@@ -6103,63 +6450,21 @@ def _append_nextflow_cli_parameters(
                 cmd.extend([f"--{nf_key}", str(value).lower()])
                 native_parameters[nf_key] = value
             elif isinstance(value, list):
+                if key == 'opendde_tfg_rigid' and not value:
+                    continue
                 # Convert list to comma-separated string for Nextflow
                 cmd.extend([f"--{nf_key}", ",".join(str(v) for v in value)])
                 native_parameters[nf_key] = list(value)
             elif isinstance(value, dict):
                 if key == 'fampnn_analysis_declaration':
                     bind_fampnn_declaration(cmd, value)
-                elif key == "frustrampnn_settings":
-                    transport_value = dict(value)
-                    protein_selection = transport_value.get("protein_selection")
-                    if (
-                        isinstance(protein_selection, dict)
-                        and "regions" not in protein_selection
-                    ):
-                        transport_value["protein_selection"] = {
-                            **protein_selection,
-                            "regions": [],
-                        }
-                    settings_value_origin = transport_value.pop(
-                        "settings_value_origin", None
-                    )
-                    if settings_value_origin not in {
-                        "bms_default",
-                        "operator_request",
-                    }:
-                        raise ValueError(
-                            "frustrampnn_settings_value_origin must be "
-                            "bms_default or operator_request"
-                        )
-                    separate_origin = params.get(
-                        "frustrampnn_settings_value_origin"
-                    )
-                    if separate_origin is not None and separate_origin != settings_value_origin:
-                        raise ValueError(
-                            "frustrampnn_settings_value_origin disagrees with durable settings"
-                        )
+                elif key == "frustratometer_settings":
                     try:
-                        serialized = canonical_json_bytes(transport_value)
+                        serialized = canonical_json_bytes(value).decode("utf-8")
                     except ValueError as exc:
-                        raise ValueError(
-                            "frustrampnn_settings contains invalid canonical JSON: "
-                            f"{exc}"
-                        ) from exc
-                    if len(serialized) > FRUSTRAMPNN_SETTINGS_MAX_BYTES:
-                        raise ValueError(
-                            "frustrampnn_settings exceeds "
-                            f"{FRUSTRAMPNN_SETTINGS_MAX_BYTES} byte limit"
-                        )
-                    cmd.extend(
-                        [
-                            "--frustrampnn_settings_value_origin",
-                            settings_value_origin,
-                            f"--{nf_key}",
-                            serialized.decode("utf-8"),
-                        ]
-                    )
-                    native_parameters['frustrampnn_settings_value_origin'] = settings_value_origin
-                    native_parameters[nf_key] = transport_value
+                        raise ValueError(f"frustratometer_settings contains invalid canonical JSON: {exc}") from exc
+                    cmd.extend(["--frustratometer_settings", serialized])
+                    native_parameters["frustratometer_settings"] = deepcopy(value)
                 else:
                     # Unsupported nested values are not broadened into generic
                     # JSON transport or included in the native projection.
@@ -6209,9 +6514,14 @@ def compile_nextflow_invocation(
     from copy import deepcopy
     if type(_preview_only) is not bool or (_preview_only and execution_context is not None):
         raise ValueError('native preview cannot carry an execution reservation')
-    if _preview_only and any(params.get(key) not in (None, [], ())
-            for key in ('gpu_id', 'gpu_ids', 'frustrampnn_physical_gpu_id')):
-        raise ValueError('native preview cannot carry physical GPU bindings')
+    if _preview_only:
+        if params.get('gpu_id') not in (None, [], ()):
+            raise ValueError('native preview cannot carry physical GPU bindings')
+        raw_gpu_ids = params.get('gpu_ids')
+        if raw_gpu_ids not in (None, [], ()) and not (
+            model_id == 'boltz_cp_experimental' and isinstance(raw_gpu_ids, str)
+        ):
+            raise ValueError('native preview cannot carry physical GPU bindings')
     requested_snapshot = deepcopy(params if requested_params is None else requested_params)
     params = deepcopy(params)
     if (model_id, mode) == ('template_structure_prediction', 'structure_prediction'):
@@ -6300,11 +6610,16 @@ def compile_nextflow_invocation(
     from services.msa_policy import apply_msa_policy
     params = apply_msa_policy(model_id, params)
     # Controller execution metadata is not a scientific Nextflow parameter.
+    from services.execution_ownership import strip_execution_metadata
+    from services.resource_usage_evidence import strip_resource_execution_metadata
+    params = strip_resource_execution_metadata(strip_execution_metadata(params))
     params.pop("remote_result_policy", None)
     params.pop("execution_policy", None)
     # Only the persisted launch owner may add this transport after compilation.
     params.pop('protenix_prepared_msa_dir', None)
     params.pop('protenix_prepared_msa_sha256', None)
+    params.pop('opendde_prepared_msa_dir', None)
+    params.pop('opendde_prepared_msa_sha256', None)
     params.pop('boltz_launch_authority_base64', None)
     params.pop('boltz_launch_authority_path', None)
     params.pop('boltz_launch_authority_sha256', None)
@@ -6325,18 +6640,6 @@ def compile_nextflow_invocation(
     ):
         params = normalize_plr_structure_validators(params)
 
-    if str(model_id or "").strip() == "frustrampnn":
-        return _compile_frustrampnn_invocation(
-            model_id=model_id,
-            mode=mode,
-            params=params,
-            output_dir=output_dir,
-            job_id=job_id,
-            native_parameters=native_parameters,
-            finish_command=finish_command,
-            _preview_only=_preview_only,
-        )
-
     if str(model_id or "").strip() == "conformational_mapping":
         return _compile_conformational_mapping_invocation(
             model_id=model_id,
@@ -6349,6 +6652,38 @@ def compile_nextflow_invocation(
             finish_command=finish_command,
             _preview_only=_preview_only,
         )
+
+    if str(model_id or "").strip() in {"family_msa_protein", "family_msa_nucleic"}:
+        from services.family_msa.remote import REQUEST_SUBDIR, build_remote_family_msa_inputs
+
+        if str(mode or "").strip() != "family_msa":
+            raise ValueError(f"{model_id} supports only mode=family_msa")
+        staged_files, _ = build_remote_family_msa_inputs(params)
+        request_dir = Path(os.path.abspath(str(output_dir))) / REQUEST_SUBDIR
+        for relative_name, payload_bytes in sorted(staged_files.items()):
+            plan_input(request_dir / relative_name, payload_bytes)
+        family_entrypoint = MODEL_MODE_WORKFLOW_ENTRYPOINTS[(str(model_id).strip(), "family_msa")]
+        family_cmd = [
+            resolve_nextflow_executable(),
+            "run",
+            family_entrypoint,
+            "-profile",
+            "workstation_ryzen7960x",
+            "-w",
+            str(get_work_dir()),
+            "--out_dir",
+            str(output_dir),
+            "--family_msa_request_dir",
+            str(request_dir),
+        ]
+        if job_id:
+            family_cmd.extend(["--job_id", str(job_id)])
+        native_parameters.update(
+            out_dir=str(output_dir),
+            family_msa_request_dir=str(request_dir),
+            **({"job_id": str(job_id)} if job_id else {}),
+        )
+        return finish_command(family_cmd, entrypoint=family_entrypoint)
 
     normalized_model_id = str(model_id or "").strip().lower()
     normalized_mode = str(mode or "").strip().lower()
@@ -6412,8 +6747,8 @@ def compile_nextflow_invocation(
         normalized = str(pred_method or 'boltz').strip().lower()
         if normalized == 'protenix':
             return 'protenix'
-        if normalized == 'rf3':
-            return 'rf3'
+        if normalized == 'opendde':
+            return 'opendde'
         if normalized == 'esmfold2':
             return 'esmfold2'
         return 'boltz'
@@ -6432,14 +6767,17 @@ def compile_nextflow_invocation(
     # Model + mode to profile mapping (for API-driven jobs)
     model_mode_to_profile = {
         ('protonpottsmpnn', 'redesign'): 'protonpottsmpnn_design',
+        ('pytorch_frustratometer', 'analyze'): 'frustratometer_analysis',
         **{pair: 'protein_sequence_design' for pair in PUBLIC_SEQUENCE_MODES},
         ('boltz2', 'predict'): 'boltz',
         ('boltz2', 'complex'): 'boltz',
-        ('rf3', 'predict'): 'rf3',
+        ('opendde', 'predict'): 'opendde',
+        ('opendde', 'complex'): 'opendde',
+        ('opendde', 'design_backbone'): 'opendde',
 
         # Mutagenesis batch workflow - routes to boltz for structure prediction
         ('mutagenesis', 'batch_predict'): 'boltz',
-        # De Novo Nanobody workflow uses Boltz-2 as its structure predictor.
+        # De Novo Binder Design workflow uses Boltz-2 as its structure predictor.
         ('antibody_denovo', ANTIBODY_DENOVO_PIPELINE): 'boltz',
         ('antibody_denovo', ANTIBODY_REFINEMENT_PIPELINE): 'boltz',
         ('antibody_denovo', 'default'): 'boltz',
@@ -6468,6 +6806,9 @@ def compile_nextflow_invocation(
         **{('ppiflow', generation_mode): 'workstation_ryzen7960x'
            for generation_mode in ('protein_binder', 'antibody_binder', 'nanobody_binder')},
         ('ligandmpnn', 'interface_context'): 'ligandmpnn_interface_context',
+        **{('ligandmpnn', native_mode): 'protein_sequence_design'
+           for native_mode in LIGANDMPNN_DESIGN_MODES},
+        ('laproteina', 'evaluate'): 'workstation_ryzen7960x',
         ('esmfold2', 'blind_pose'): 'esmfold2',
         ('esmfold2', 'predict'): 'esmfold2',
         ('esmfold2', 'complex'): 'esmfold2',
@@ -6479,8 +6820,27 @@ def compile_nextflow_invocation(
         ('nanopore', 'construct_screening'): 'ont_construct_screening',
         ('nanopore', 'methylation_analysis'): 'ont_methylation_analysis',
         ('nanopore', 'fastq_qc'): 'ont_fastq_qc',
+        ('nanopore', 'pooled_reference_assignment'): 'ont_pooled_reference_assignment',
         ('nanopore', 'wf_clone_validation'): 'wf_clone_validation',
         ('nanopore', 'clone_validation'): 'wf_clone_validation',
+        ('nanopore', 'wf_bacterial_genomes'): 'wf_bacterial_genomes',
+        ('nanopore', 'bacterial_genomes'): 'wf_bacterial_genomes',
+        ('nanopore', 'wf_amplicon'): 'wf_amplicon',
+        ('nanopore', 'amplicon'): 'wf_amplicon',
+        ('nanopore', 'wf_aav_qc'): 'wf_aav_qc',
+        ('nanopore', 'aav_qc'): 'wf_aav_qc',
+        ('nanopore', 'wf_metagenomics'): 'wf_metagenomics',
+        ('nanopore', 'metagenomics'): 'wf_metagenomics',
+        ('nanopore', 'wf_16s'): 'wf_16s',
+        ('nanopore', '16s'): 'wf_16s',
+        ('nanopore', 'wf_transcriptomes'): 'wf_transcriptomes',
+        ('nanopore', 'transcriptomes'): 'wf_transcriptomes',
+        ('nanopore', 'wf_single_cell'): 'wf_single_cell',
+        ('nanopore', 'single_cell'): 'wf_single_cell',
+        ('nanopore', 'wf_human_variation'): 'wf_human_variation',
+        ('nanopore', 'human_variation'): 'wf_human_variation',
+        ('nanopore', 'wf_somatic_variation'): 'wf_somatic_variation',
+        ('nanopore', 'somatic_variation'): 'wf_somatic_variation',
         # Protenix structure prediction
         ('protenix', 'predict'): 'protenix',
         ('protenix', 'complex'): 'protenix',
@@ -6514,6 +6874,8 @@ def compile_nextflow_invocation(
             return 'protenix'
         if validator == 'esmfold2':
             return 'esmfold2'
+        if validator in {'opendde', 'opendde_v2', 'opendde_v2_co'}:
+            return 'opendde'
         return 'boltz'
     
     # Determine profile based on model and mode
@@ -6528,7 +6890,7 @@ def compile_nextflow_invocation(
         model_id == 'protein_modification_experimental'
         and mode == 'de_novo_design'
         and str(params.get('generator') or 'rfd4_proteina').strip().lower()
-        in {'disco', 'laproteina'}
+        in {'disco', 'laproteina', 'opendde_co'}
     ):
         effective_profile = 'workstation_ryzen7960x'
 
@@ -6538,7 +6900,9 @@ def compile_nextflow_invocation(
         effective_profile = 'workstation_ryzen7960x'
         from paths import default_weight_location
         if selected_generator == 'rfd4_proteina':
-            params.setdefault('rfd4_proteina_bundle', str(default_weight_location('rfd4-proteina', params.get('weights_root'))))
+            from services.colabfold_cuda_policy import is_colabfold_cuda_enabled_for
+            if not is_colabfold_cuda_enabled_for('rfd4_proteina', params):
+                params.setdefault('rfd4_proteina_bundle', str(default_weight_location('rfd4-proteina', params.get('weights_root'))))
         else:
             params.setdefault('complexa_weights_dir', str(default_weight_location('complexa', params.get('weights_root'))))
 
@@ -6563,9 +6927,140 @@ def compile_nextflow_invocation(
         elif params.get('pred_method') != 'boltz_protenix':
             params['pred_method'] = 'protenix'
 
-    if model_id == 'nanopore' or str(effective_profile).startswith('ont_') or effective_profile == 'nanopore_methylation':
+    is_opendde_co_generator = (
+        model_id == 'protein_modification_experimental'
+        and mode == 'de_novo_design'
+        and str(params.get('generator') or '').strip().lower() == 'opendde_co'
+    )
+    uses_opendde = (
+        model_id == 'opendde'
+        or effective_profile == 'opendde'
+        or str(params.get('pred_method') or '').strip().lower() in {'opendde', 'opendde_v2', 'opendde_v2_co'}
+        or str(params.get('structure_validator') or '').strip().lower() in {'opendde', 'opendde_v2', 'opendde_v2_co'}
+        or str(params.get('pcad_backend') or '').strip().lower() == 'opendde_co'
+        or is_opendde_co_generator
+        or 'opendde_v2' in (params.get('structure_validators') or [])
+    )
+    is_opendde_backbone_design = (
+        (model_id == 'opendde' and mode == 'design_backbone')
+        or is_opendde_co_generator
+        or str(params.get('pcad_backend') or '').strip().lower() == 'opendde_co'
+    )
+    if uses_opendde:
+        from scripts.opendde_chemistry import validate_checkpoint_name
+        _co_nested: dict[str, Any] = {}
+        if is_opendde_backbone_design:
+            _raw_co_settings = params.get('pcad_opendde_co_settings_json')
+            if isinstance(_raw_co_settings, str) and _raw_co_settings.strip():
+                try:
+                    _parsed_co = json.loads(_raw_co_settings)
+                    if isinstance(_parsed_co, dict):
+                        _co_nested = _parsed_co
+                except ValueError as exc:
+                    raise ValueError(f'Invalid pcad_opendde_co_settings_json: {exc}') from exc
+            elif isinstance(_raw_co_settings, dict):
+                _co_nested = _raw_co_settings
+
+        if is_opendde_backbone_design:
+            from scripts.opendde_backbone_design import validate_design_checkpoint
+            if params.get('opendde_checkpoint') is not None and str(params.get('opendde_checkpoint')).strip():
+                validate_design_checkpoint(params.get('opendde_checkpoint'))
+            if _co_nested.get('opendde_checkpoint') is not None and str(_co_nested.get('opendde_checkpoint')).strip():
+                validate_design_checkpoint(_co_nested.get('opendde_checkpoint'))
+            selected_opendde_ckpt = 'opendde_v2_co'
+            params['opendde_checkpoint'] = selected_opendde_ckpt
+            params.setdefault('pcad_backend', 'opendde_co')
+        else:
+            selected_opendde_ckpt = validate_checkpoint_name(params.get('opendde_checkpoint') or 'opendde_v2')
+            params['opendde_checkpoint'] = selected_opendde_ckpt
+
+        if params.get('opendde_msa_backend') is not None:
+            params['opendde_msa_backend'] = _normalize_opendde_msa_backend(params.get('opendde_msa_backend')) or (
+                'none' if is_opendde_backbone_design else 'auto'
+            )
+        nested_msa_backend = _co_nested.get('opendde_msa_backend') if is_opendde_backbone_design else None
+        if nested_msa_backend is not None:
+            nested_msa_backend = _normalize_opendde_msa_backend(nested_msa_backend)
+        effective_msa_backend = (
+            nested_msa_backend
+            if nested_msa_backend
+            else (
+                str(params.get('opendde_msa_backend') or '').strip().lower()
+                or ('' if is_opendde_backbone_design else 'auto')
+            )
+        )
+        if params.get('opendde_layernorm_type') is not None:
+            top_layernorm = str(params.get('opendde_layernorm_type') or 'torch').strip().lower()
+            if top_layernorm not in {'torch', 'fast_layernorm'}:
+                raise ValueError(
+                    f'Unsupported opendde_layernorm_type: {top_layernorm!r}; expected torch or fast_layernorm'
+                )
+        raw_layernorm = (
+            _co_nested.get('opendde_layernorm_type')
+            if is_opendde_backbone_design and _co_nested.get('opendde_layernorm_type') is not None
+            else params.get('opendde_layernorm_type')
+        )
+        opendde_layernorm = str(raw_layernorm or 'torch').strip().lower()
+        if opendde_layernorm not in {'torch', 'fast_layernorm'}:
+            raise ValueError(
+                f'Unsupported opendde_layernorm_type: {opendde_layernorm!r}; expected torch or fast_layernorm'
+            )
+        if params.get('opendde_layernorm_type') is not None:
+            params['opendde_layernorm_type'] = opendde_layernorm
+
+        default_use_msa = not is_opendde_backbone_design
+        raw_use_msa = (
+            _co_nested['opendde_use_msa']
+            if is_opendde_backbone_design and _co_nested.get('opendde_use_msa') is not None
+            else params.get('opendde_use_msa', default_use_msa)
+        )
+        effective_use_msa = _coerce_bool(raw_use_msa, default=default_use_msa) and effective_msa_backend != 'none'
+        raw_use_rna_msa = (
+            _co_nested['opendde_use_rna_msa']
+            if is_opendde_backbone_design and _co_nested.get('opendde_use_rna_msa') is not None
+            else params.get('opendde_use_rna_msa', False)
+        )
+        if _coerce_bool(raw_use_rna_msa, default=False) and not effective_use_msa:
+            raise ValueError(
+                'OpenDDE v2 RNA MSA (opendde_use_rna_msa=true) requires opendde_use_msa=true and opendde_msa_backend != none'
+            )
+        opendde_dtype = str(params.get('opendde_dtype') or 'bf16').strip().lower()
+        if opendde_dtype not in {'bf16', 'fp32'}:
+            raise ValueError(f'Unsupported opendde_dtype: {opendde_dtype!r}; expected bf16 or fp32')
+        opendde_kernel_mode = str(params.get('opendde_kernel_mode') or 'auto').strip()
+        if opendde_kernel_mode not in {'auto', '1', '0', 'torch', 'triton', 'cuEquivariance', 'layernorm', 'all'}:
+            raise ValueError(f'Unsupported opendde_kernel_mode: {opendde_kernel_mode!r}')
+        opendde_numeric_mode = str(params.get('opendde_numeric_mode') or 'default').strip().lower()
+        if opendde_numeric_mode not in {'default', 'compat'}:
+            raise ValueError(f'Unsupported opendde_numeric_mode: {opendde_numeric_mode!r}')
+        opendde_triatt = str(params.get('opendde_triatt_kernel') or 'auto').strip().lower()
+        if opendde_triatt not in {'auto', 'torch', 'triattention', 'cuequivariance', 'deepspeed'}:
+            raise ValueError(f'Unsupported opendde_triatt_kernel: {opendde_triatt!r}')
+        opendde_trimul = str(params.get('opendde_trimul_kernel') or 'auto').strip().lower()
+        if opendde_trimul not in {'auto', 'torch', 'cuequivariance'}:
+            raise ValueError(f'Unsupported opendde_trimul_kernel: {opendde_trimul!r}')
+        raw_cp = params.get('opendde_cp_size', 1)
+        if isinstance(raw_cp, bool) or not isinstance(raw_cp, int) or not 1 <= raw_cp <= 8:
+            raise ValueError(f'opendde_cp_size must be an integer between 1 and 8, got {raw_cp!r}')
+        raw_rigid = params.get('opendde_tfg_rigid')
+        if raw_rigid is not None:
+            items = raw_rigid if isinstance(raw_rigid, list) else str(raw_rigid).split(',')
+            for entry in items:
+                tok = str(entry).strip()
+                if tok and '=' not in tok:
+                    raise ValueError(f'Invalid opendde_tfg_rigid entry {tok!r}; expected KEY=VALUE')
+        if (model_id == 'opendde' and mode in {'predict', 'complex'}) or str(params.get('pred_method') or '').strip().lower() in {'opendde', 'opendde_v2', 'opendde_v2_co'}:
+            params['pred_method'] = 'opendde'
+
+    from services.ont_ngs_contract import EPI2ME_LABS_WORKFLOW_IDS, EPI2ME_LOCK_PATHS
+    if model_id == 'nanopore' or str(effective_profile).startswith('ont_') or effective_profile == 'nanopore_methylation' or effective_profile in EPI2ME_LABS_WORKFLOW_IDS:
         effective_profile = resolve_ont_workflow_alias(effective_profile)
-        params = normalize_ont_launch_params(effective_profile, params)
+        _already_normalized = (
+            params.get('ont_workflow_id') == effective_profile
+            and params.get('manifest_contract') == 'sequence_qc.manifest.v1'
+            and (effective_profile == 'ont_fastq_qc' or bool(params.get('dorado_resolved_model_id')))
+        )
+        params = dict(params) if _already_normalized else normalize_ont_launch_params(effective_profile, params)
         params['workflow_id'] = effective_profile
         # Server-generated from the selected publication/owned POD5 version.
         params.pop('dorado_input_binding_json', None)
@@ -6579,19 +7074,41 @@ def compile_nextflow_invocation(
             # Carry the installed engine selection into the plan and argv. The
             # task must not invent a different cache after inventory selected it.
             params['wf_clone_nxf_home'] = str(resolve_nextflow_home(params.get('wf_clone_nxf_home')))
+        if effective_profile in EPI2ME_LABS_WORKFLOW_IDS:
+            from scripts.validate_epi2me_runtime import resolve_nextflow_home as resolve_epi2me_nxf_home
+            params['epi2me_workflow_id'] = effective_profile
+            params['epi2me_runtime_lock'] = str(EPI2ME_LOCK_PATHS[effective_profile])
+            params['epi2me_nxf_home'] = str(resolve_epi2me_nxf_home(params.get('epi2me_nxf_home')))
     is_fastq_only_ont_command = (
         effective_profile == 'ont_fastq_qc'
         and str(params.get('ont_input_mode') or params.get('input_mode') or '').strip() == 'fastq'
     )
 
-    if model_id == 'molecular_dynamics' and mode == 'simulate':
-        from paths import get_md_preparation_runtime_lock
-        from scripts.bms_md.chemistry.prepare import preparation_owner
-        cfg = _native_plan_metadata_settings(model_id, params)['md_config']
-        owner = preparation_owner(cfg)
-        params['md_preparation_owner'] = owner or 'prepared'
-        if owner == 'amber':
-            params['md_preparation_runtime_lock'] = str(get_md_preparation_runtime_lock())
+    if model_id == 'molecular_dynamics' and mode in {'simulate', 'replica'}:
+        from paths import get_container_dir, get_md_preparation_runtime_lock
+        from services.md.chemistry_catalog import (
+            DEFAULT_GROMACS_IMAGE,
+            effective_preparation_owner,
+            md_preparation_needs_container,
+            resolve_md_engine_image,
+            runtime_image_name_for_config,
+        )
+        cfg = _native_plan_metadata_settings(model_id, params).get('md_config')
+        if isinstance(cfg, dict):
+            if mode == 'simulate':
+                owner = effective_preparation_owner(cfg)
+                needs_prep = md_preparation_needs_container(cfg)
+                params['md_preparation_owner'] = owner or 'prepared'
+                params['md_preparation_needs_container'] = needs_prep
+                if needs_prep:
+                    params['md_preparation_runtime_lock'] = str(get_md_preparation_runtime_lock())
+            if not params.get('md_gromacs_container'):
+                image_name = runtime_image_name_for_config(cfg)
+                resolved_engine_image = resolve_md_engine_image(image_name)
+                if resolved_engine_image is not None:
+                    params['md_gromacs_container'] = str(resolved_engine_image)
+                elif image_name != DEFAULT_GROMACS_IMAGE:
+                    params['md_gromacs_container'] = str(get_container_dir() / image_name)
 
     if model_id == 'molecular_dynamics' and params.get('md_job_config'):
         params = dict(params)
@@ -6616,8 +7133,11 @@ def compile_nextflow_invocation(
     # Handle GPU priority forcing
     gpu_priority = params.get('gpu_priority', 'auto')
     
-    profile = (effective_profile if effective_profile == 'workstation_ryzen7960x'
-               else f"{effective_profile},workstation_ryzen7960x")
+    if effective_profile in EPI2ME_LABS_WORKFLOW_IDS:
+        profile = 'wf_clone_validation,workstation_ryzen7960x'
+    else:
+        profile = (effective_profile if effective_profile == 'workstation_ryzen7960x'
+                   else f"{effective_profile},workstation_ryzen7960x")
 
     if model_id == 'molecular_dynamics':
         profile = {
@@ -6884,10 +7404,6 @@ def compile_nextflow_invocation(
         'boltz_sampling_steps_affinity': 'boltz_sampling_steps_affinity',
         'boltz_diffusion_samples_affinity': 'boltz_diffusion_samples_affinity',
         'boltz_affinity_mw_correction': 'boltz_affinity_mw_correction',
-        # RF3 structure prediction params
-        'rf3_num_recycles': 'rf3_num_recycles',
-        'rf3_num_samples': 'rf3_num_samples',
-        'rf3_early_stopping_plddt': 'rf3_early_stopping_plddt',
         # Protenix structure prediction params
         'protenix_model_weights': 'protenix_model_weights',
         'protenix_seeds': 'protenix_seeds',
@@ -6904,6 +7420,77 @@ def compile_nextflow_invocation(
         'protenix_enable_fusion': 'protenix_enable_fusion',
         'protenix_auto_oom_retry': 'protenix_auto_oom_retry',
         'protenix_oom_retry_attempts': 'protenix_oom_retry_attempts',
+        # OpenDDE v2 structure prediction params (strictly v2-only)
+        'opendde_checkpoint': 'opendde_checkpoint',
+        'opendde_seeds': 'opendde_seeds',
+        'opendde_n_sample': 'opendde_n_sample',
+        'opendde_n_step': 'opendde_n_step',
+        'opendde_n_cycle': 'opendde_n_cycle',
+        'opendde_dtype': 'opendde_dtype',
+        'opendde_enable_cache': 'opendde_enable_cache',
+        'opendde_enable_fusion': 'opendde_enable_fusion',
+        'opendde_enable_tf32': 'opendde_enable_tf32',
+        'opendde_deterministic': 'opendde_deterministic',
+        'opendde_kernel_mode': 'opendde_kernel_mode',
+        'opendde_low_memory': 'opendde_low_memory',
+        'opendde_numeric_mode': 'opendde_numeric_mode',
+        'opendde_triatt_kernel': 'opendde_triatt_kernel',
+        'opendde_trimul_kernel': 'opendde_trimul_kernel',
+        'opendde_use_msa': 'opendde_use_msa',
+        'opendde_msa_backend': 'opendde_msa_backend',
+        'opendde_use_template': 'opendde_use_template',
+        'opendde_use_rna_msa': 'opendde_use_rna_msa',
+        'opendde_layernorm_type': 'opendde_layernorm_type',
+        'opendde_use_tfg_guidance': 'opendde_use_tfg_guidance',
+        'opendde_tfg_rigid': 'opendde_tfg_rigid',
+        'opendde_need_atom_confidence': 'opendde_need_atom_confidence',
+        'opendde_cp_size': 'opendde_cp_size',
+        'protenix_gpu_count': 'protenix_gpu_count',
+        'boltz_gpu_count': 'boltz_gpu_count',
+        'esmfold2_gpu_count': 'esmfold2_gpu_count',
+        'gpu_ids': 'gpu_ids',
+        'runtime_backend': 'runtime_backend',
+        'use_colabfold_cuda': 'use_colabfold_cuda',
+        'use_colabfold_cuda_protenix': 'use_colabfold_cuda_protenix',
+        'use_colabfold_cuda_boltz2': 'use_colabfold_cuda_boltz2',
+        'use_colabfold_cuda_opendde': 'use_colabfold_cuda_opendde',
+        'use_colabfold_cuda_esmfold2': 'use_colabfold_cuda_esmfold2',
+        'use_colabfold_cuda_bioemu2': 'use_colabfold_cuda_bioemu2',
+        'use_colabfold_cuda_rfd4_proteina': 'use_colabfold_cuda_rfd4_proteina',
+        'colabfold_cuda_container_path': 'colabfold_cuda_container_path',
+        'colabfold_cuda_weights': 'colabfold_cuda_weights',
+        'opendde_weights': 'opendde_weights',
+        'opendde_container_path': 'opendde_container_path',
+        'opendde_complex_components_file': 'opendde_complex_components_file',
+        'opendde_distance_constraint_file': 'opendde_distance_constraint_file',
+        'opendde_tfg_constraint_file': 'opendde_tfg_constraint_file',
+        'opendde_gpu_ids': 'opendde_gpu_ids',
+        'opendde_enable_epitope_constraint': 'opendde_enable_epitope_constraint',
+        'opendde_epitope_max_distance': 'opendde_epitope_max_distance',
+        'opendde_binder_source_chains': 'opendde_binder_source_chains',
+        'opendde_design_task': 'opendde_design_task',
+        'opendde_target_lengths': 'opendde_target_lengths',
+        'opendde_masked_sequence': 'opendde_masked_sequence',
+        'opendde_masked_chains': 'opendde_masked_chains',
+        'opendde_binder_polymer_type': 'opendde_binder_polymer_type',
+        'opendde_binder_count': 'opendde_binder_count',
+        'opendde_motif_structure_path': 'opendde_motif_structure_path',
+        'opendde_motif_model_number': 'opendde_motif_model_number',
+        'opendde_motif_contig': 'opendde_motif_contig',
+        'opendde_motif_ranges': 'opendde_motif_ranges',
+        'opendde_target_structure_path': 'opendde_target_structure_path',
+        'opendde_target_model_number': 'opendde_target_model_number',
+        'opendde_target_chains': 'opendde_target_chains',
+        'opendde_target_sequence': 'opendde_target_sequence',
+        'opendde_target_dna_sequence': 'opendde_target_dna_sequence',
+        'opendde_target_rna_sequence': 'opendde_target_rna_sequence',
+        'opendde_target_ligand_smiles': 'opendde_target_ligand_smiles',
+        'opendde_target_ligand_ccd': 'opendde_target_ligand_ccd',
+        'opendde_target_ligand_sdf': 'opendde_target_ligand_sdf',
+        'opendde_target_ion': 'opendde_target_ion',
+        'opendde_emit_poly_gly_pdb': 'opendde_emit_poly_gly_pdb',
+        'opendde_preserve_original_unk_cif': 'opendde_preserve_original_unk_cif',
+        'pcad_opendde_co_settings_json': 'pcad_opendde_co_settings_json',
         # Sequence input
         'sequence': 'sequence_input',
         'sequence_name': 'sequence_name',
@@ -6955,6 +7542,78 @@ def compile_nextflow_invocation(
     if model_id == 'protenix' or params.get('pred_method') == 'boltz_protenix':
         from services.protenix_chemistry import stage_component_files
         params = stage_component_files(params, output_dir=output_dir, write_input=plan_input)
+    if uses_opendde:
+        if isinstance(params.get('complex_components'), dict):
+            doc = params['complex_components']
+            params['complex_components'] = doc.get('components', doc.get('sequences', []))
+            for key in ('covalent_bonds', 'distance_constraint', 'constraint'):
+                if key in doc:
+                    params.setdefault(key, doc[key])
+        from scripts.opendde_chemistry import (
+            stage_component_files as stage_opendde_component_files,
+            validate_chemistry as validate_opendde_chemistry,
+        )
+        if is_opendde_backbone_design:
+            from paths import resolve_allowed_path as _resolve_opendde_managed
+            _design_path_keys = ('opendde_motif_structure_path', 'opendde_target_structure_path', 'opendde_target_ligand_sdf')
+            for _pk in _design_path_keys:
+                _raw_p = str(params.get(_pk) or '').strip()
+                if _raw_p and not Path(_raw_p).is_absolute():
+                    try:
+                        params[_pk] = str(_resolve_opendde_managed(_raw_p))
+                    except ValueError:
+                        pass
+            _raw_co = params.get('pcad_opendde_co_settings_json')
+            _co_was_str = isinstance(_raw_co, str)
+            _co_obj = None
+            if _co_was_str and _raw_co.strip():
+                try:
+                    _co_obj = json.loads(_raw_co)
+                except Exception:
+                    _co_obj = None
+            elif isinstance(_raw_co, dict):
+                _co_obj = dict(_raw_co)
+            if isinstance(_co_obj, dict):
+                _co_changed = False
+                for _pk in _design_path_keys:
+                    _raw_p = str(_co_obj.get(_pk) or '').strip()
+                    if _raw_p and not Path(_raw_p).is_absolute():
+                        try:
+                            _resolved_p = str(_resolve_opendde_managed(_raw_p))
+                            _co_obj[_pk] = _resolved_p
+                            params.setdefault(_pk, _resolved_p)
+                            _co_changed = True
+                        except ValueError:
+                            pass
+                    elif _raw_p:
+                        params.setdefault(_pk, _raw_p)
+                if _co_changed:
+                    params['pcad_opendde_co_settings_json'] = json.dumps(_co_obj, separators=(',', ':')) if _co_was_str else _co_obj
+            if params.get('complex_components') is not None:
+                validate_opendde_chemistry({
+                    'complex_components': params['complex_components'],
+                    'opendde_checkpoint': params.get('opendde_checkpoint'),
+                })
+            params = stage_opendde_component_files(params, output_dir=output_dir, write_input=plan_input)
+        else:
+            # Normalize batch-validation prefixed constraint aliases onto canonical keys
+            for _alias, _canon in (
+                ('opendde_distance_constraint', 'distance_constraint'),
+                ('opendde_tfg_constraint', 'constraint'),
+            ):
+                _alias_val = params.pop(_alias, None)
+                if _alias_val is not None:
+                    if params.get(_canon) is not None and params[_canon] != _alias_val:
+                        raise ValueError(f'Conflicting {_alias} and {_canon} payloads supplied')
+                    params[_canon] = _alias_val
+            if model_id in {'antibody_denovo', 'template_antibody_denovo'}:
+                # BatchOpenDDEValidation assembles per-design complexes inside prep_opendde_batch.py,
+                # so validate opt-in constraint shapes here (allowing role/chain selectors & auto movable_chains).
+                from services.binder_round_inputs import validate_opendde_round_conditioning_shape
+                validate_opendde_round_conditioning_shape(params)
+            else:
+                validate_opendde_chemistry(params)
+                params = stage_opendde_component_files(params, output_dir=output_dir, write_input=plan_input)
     task_chemistry = {}
     if model_id == 'esmfold2' and isinstance(params.get('complex_components'), dict):
         document = params['complex_components']
@@ -6962,7 +7621,17 @@ def compile_nextflow_invocation(
         for key in ('covalent_bonds', 'distogram_conditioning'):
             if key in document:
                 params.setdefault(key, document[key])
-    if model_id == 'protenix' or params.get('complex_components'):
+    if uses_opendde and not is_opendde_backbone_design:
+        task_chemistry = {key: params.pop(key) for key in ('covalent_bonds', 'distance_constraint', 'constraint') if key in params}
+        if task_chemistry.get('distance_constraint') is not None:
+            dist_path = Path(output_dir) / 'opendde_distance_constraint.json'
+            plan_input(dist_path, json.dumps(task_chemistry['distance_constraint'], indent=2).encode('utf-8'))
+            params['opendde_distance_constraint_file'] = str(dist_path)
+        if task_chemistry.get('constraint') is not None:
+            tfg_path = Path(output_dir) / 'opendde_tfg_constraint.json'
+            plan_input(tfg_path, json.dumps(task_chemistry['constraint'], indent=2).encode('utf-8'))
+            params['opendde_tfg_constraint_file'] = str(tfg_path)
+    elif not is_opendde_backbone_design and (model_id == 'protenix' or params.get('complex_components')):
         task_chemistry = {key: params.pop(key) for key in ('covalent_bonds', 'constraint', 'constraints') if key in params}
     if model_id == 'boltz2' or params.get('pred_method') in {'boltz', 'boltz_protenix'}:
         task_chemistry.update({key: params.pop(key) for key in ('constraints', 'templates', 'properties') if key in params})
@@ -6972,7 +7641,7 @@ def compile_nextflow_invocation(
             if key in params or 'esmf_' + key in params:
                 task_chemistry[key] = params.pop(key, params.pop('esmf_' + key, None))
     # Handle complex_components specially - write JSON file for BoltzFromComplex process
-    complex_components = params.pop('complex_components', None)
+    complex_components = None if is_opendde_backbone_design else params.pop('complex_components', None)
     sequence_batch_json_path, complex_batch_dir, complex_components = _write_sequence_batch_payloads(
         output_dir=output_dir,
         params=params,
@@ -7027,14 +7696,12 @@ def compile_nextflow_invocation(
         bind_fampnn_declaration=bind_fampnn_declaration,
     )
 
-    if params.get("run_frustrampnn") is True and not _preview_only:
-        component_gpu = params.get("gpu_id")
-        if isinstance(component_gpu, bool) or not str(component_gpu).isdigit():
-            raise ValueError(
-                "Enabled FrustraMPNN requires a scheduler-assigned physical GPU ID"
-            )
-        cmd.extend(["--frustrampnn_physical_gpu_id", str(component_gpu)])
-        native_parameters['frustrampnn_physical_gpu_id'] = int(str(component_gpu))
+    if params.get("run_frustratometer") is True:
+        if "pytorch_frustratometer_container_path" not in params:
+            env_sif = os.environ.get("BMS_RUNTIME_IMAGE_PYTORCH_FRUSTRATOMETER_SIF", "").strip()
+            if env_sif:
+                cmd.extend(["--pytorch_frustratometer_container_path", env_sif])
+                native_parameters["pytorch_frustratometer_container_path"] = env_sif
 
     return finish_command(cmd)
 

@@ -1,8 +1,8 @@
 {
   "schema": "bms.tool-recipe.v1",
   "id": "antibody-tools",
-  "name": "Antibody tools (ANARCII, AntiFold)",
-  "label": "starting-point",
+  "name": "Antibody tools (ANARCII, AntiFold, AntiBERTy)",
+  "label": "builds-from-clean",
   "modules": [
     "design"
   ],
@@ -12,13 +12,47 @@
       "https://github.com/oxpig/ANARCII"
     ]
   },
-  "notes": "AntiFold fetches its own model on first use unless you place it under <weights>/antifold. Not yet built from clean by us: expect to fix things.",
+  "notes": "Builds ANARCII, AntiFold, and AntiBERTy in one unified uv resolve on CUDA 13.5 / PyTorch 2.15+cu134. AntiFold uses <weights>/antifold/model.pt.",
   "images": [
     {
       "filename": "antibody_tools.sif",
       "def": "apptainer/antibody_tools.def",
       "approx_size_gb": 8,
-      "run_definition_test": false
+      "sources": [
+        "nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04",
+        "https://download.pytorch.org/whl/cu134 (torch 2.15.0+cu134)",
+        "https://github.com/oxpig/ANARCII",
+        "https://github.com/oxpig/AntiFold",
+        "https://pypi.org/project/antiberty/"
+      ],
+      "smoke": [
+        {
+          "name": "antifold-help",
+          "argv": [
+            "python3",
+            "-m",
+            "antifold.main",
+            "--help"
+          ]
+        },
+        {
+          "name": "anarcii-antiberty-imports",
+          "argv": [
+            "python3",
+            "-c",
+            "import anarcii, antifold.main, antiberty, pandas, numpy"
+          ]
+        },
+        {
+          "name": "torch-cuda",
+          "gpu": true,
+          "argv": [
+            "python3",
+            "-c",
+            "import torch; assert torch.cuda.is_available()"
+          ]
+        }
+      ]
     }
   ],
   "weights": []

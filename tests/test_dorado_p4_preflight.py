@@ -120,26 +120,26 @@ def test_real_dna_and_rna_fixtures_are_chemistry_qualified() -> None:
     assert rna["selection"]["model_id"] == "rna004_130bps_sup@v5.2.0"
 
 
-def test_chemistry_rejects_missing_sequencing_kit_metadata() -> None:
+def test_chemistry_warns_on_missing_sequencing_kit_metadata() -> None:
     module = _load_module()
     files = module._pod5_files(_fixtures() / "barcode", set())
     inventory, _read_ids = module._read_pod5_inventory(files, _fixtures() / "barcode")
     inventory["sequencing_kits"] = []
-    with pytest.raises(ValueError, match="sequencing kits"):
-        module._validate_chemistry(module.load_lock(LOCK), "dna", inventory)
+    warnings = module._validate_chemistry(module.load_lock(LOCK), "dna", inventory)
+    assert any("sequencing kit" in w for w in warnings)
 
 
-def test_dna_rejects_4000hz_rna_fixture_and_mixed_inputs(tmp_path: Path) -> None:
+def test_dna_warns_on_4000hz_rna_fixture_and_mixed_inputs(tmp_path: Path) -> None:
     module = _load_module()
-    with pytest.raises(ValueError, match="sample rate"):
-        _preflight(module, _fixtures() / "rna", molecule="dna")
+    rna_as_dna = _preflight(module, _fixtures() / "rna", molecule="dna")
+    assert any("sample rate" in w for w in rna_as_dna["inputs"]["compatibility_warnings"])
 
     mixed = tmp_path / "mixed"
     mixed.mkdir()
     shutil.copy2(next((_fixtures() / "barcode").glob("*.pod5")), mixed / "dna.pod5")
     shutil.copy2(next((_fixtures() / "rna").glob("*.pod5")), mixed / "rna.pod5")
-    with pytest.raises(ValueError, match="mixed|sample rate"):
-        _preflight(module, mixed)
+    mixed_preflight = _preflight(module, mixed)
+    assert any("sample rate" in w for w in mixed_preflight["inputs"]["compatibility_warnings"])
 
 
 def test_pod5_inventory_rejects_fast5_empty_and_symlink_escape(tmp_path: Path) -> None:
@@ -162,11 +162,12 @@ def test_pod5_inventory_rejects_fast5_empty_and_symlink_escape(tmp_path: Path) -
         _preflight(module, escaped)
 
 
-def test_duplex_requires_confined_valid_pairs_and_rejects_rna(tmp_path: Path) -> None:
+def test_duplex_supports_auto_pairing_and_optional_confined_pairs_and_rejects_rna(tmp_path: Path) -> None:
     module = _load_module()
     duplex_root = _fixtures() / "duplex"
-    with pytest.raises(ValueError, match="pairs"):
-        _preflight(module, duplex_root, mode="duplex")
+    auto_paired = _preflight(module, duplex_root, mode="duplex")
+    assert auto_paired["selection"]["stereo_model_id"] == "dna_r10.4.1_e8.2_5khz_stereo@v1.4"
+    assert auto_paired["pairs"] is None
     with pytest.raises(ValueError, match="duplex.*RNA|RNA.*duplex"):
         _preflight(module, _fixtures() / "rna", molecule="rna", mode="duplex")
 
@@ -361,7 +362,7 @@ def test_min_qscore_zero_is_preserved_and_out_of_range_fails() -> None:
         _preflight(module, _fixtures() / "barcode", min_qscore=31)
 
 
-def test_multiple_runs_are_refused_by_default_and_accepted_when_allowed(tmp_path: Path) -> None:
+def test_multiple_runs_emit_warning_by_default_and_clean_when_allowed(tmp_path: Path) -> None:
     import uuid
     module = _load_module()
     pod5 = importlib.import_module("pod5")
@@ -374,9 +375,23 @@ def test_multiple_runs_are_refused_by_default_and_accepted_when_allowed(tmp_path
             read = record.to_read()
             writer.add_read(replace(read, read_id=uuid.uuid4(),
                                     run_info=replace(read.run_info, acquisition_id="second-run")))
-    with pytest.raises(ValueError, match="holds 2 runs"):
-        _preflight(module, two_runs)
+    warned = _preflight(module, two_runs)
+    assert len(warned["inputs"]["run_ids"]) == 2 and warned["inputs"]["read_count"] == 14
+    assert any("acquisition run IDs" in w for w in warned["inputs"]["compatibility_warnings"])
     allowed = _preflight(module, two_runs, allow_multiple_runs=True)
     assert len(allowed["inputs"]["run_ids"]) == 2 and allowed["inputs"]["read_count"] == 14
+    assert not any("acquisition run IDs" in w for w in allowed["inputs"]["compatibility_warnings"])
     # One run is unaffected by the setting.
     assert len(_preflight(module, _fixtures() / "barcode", allow_multiple_runs=True)["inputs"]["run_ids"]) == 1
+
+
+def test_container_probe_timeout_scales_for_udocker_and_env_override(monkeypatch) -> None:
+    module = _load_module()
+    monkeypatch.delenv("BMS_CONTAINER_BACKEND", raising=False)
+    monkeypatch.delenv("BMS_DORADO_PROBE_TIMEOUT_SECONDS", raising=False)
+    assert module._container_probe_timeout_seconds() == 60
+    monkeypatch.setenv("BMS_CONTAINER_BACKEND", "udocker")
+    assert module._container_probe_timeout_seconds() == 600
+    monkeypatch.setenv("BMS_DORADO_PROBE_TIMEOUT_SECONDS", "900")
+    assert module._container_probe_timeout_seconds() == 900
+

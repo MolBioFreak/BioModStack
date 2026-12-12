@@ -20,7 +20,6 @@ DEFAULT_PATHS = (
     REPO_ROOT / "platform/api/.pytest_cache",
     REPO_ROOT / "platform/frontend/dist",
     REPO_ROOT / "platform/frontend/node_modules/.vite",
-    REPO_ROOT / "platform/desktop-electron/dist",
 )
 
 

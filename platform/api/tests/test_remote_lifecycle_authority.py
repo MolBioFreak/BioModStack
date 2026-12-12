@@ -1,12 +1,13 @@
 """Regression probes for lease, poll isolation, and live preparation authority."""
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
 from database import Job, ExecutionTarget
 from services.remote_execution import executor as ex
-from test_remote_lifecycle_gaps import store, preparing, receipt, lifecycle_invocation
+from _remote_fixtures import store, receipt
 
 
 @pytest.mark.asyncio
@@ -123,79 +124,245 @@ def test_controller_guard_is_cross_process_and_released_on_crash(tmp_path, monke
         child.close()
 
 
+@pytest_asyncio.fixture
+async def isolated_db(tmp_path):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from database import MdRun
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/lifecycle_extra.db")
+    async with engine.begin() as conn:
+        await conn.run_sync(lambda c: ExecutionTarget.__table__.create(c))
+        await conn.run_sync(lambda c: Job.__table__.create(c))
+        await conn.run_sync(lambda c: MdRun.__table__.create(c))
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        yield session, factory
+    await engine.dispose()
+
+
+def test_executor_preparation_expired_handles_aware_datetime():
+    from datetime import timezone
+
+    job = SimpleNamespace(
+        provenance={},
+        started_at=datetime.now(timezone.utc),
+        created_at=datetime.now(timezone.utc),
+    )
+    assert ex._preparation_expired(job) is False
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize('shared', [False, True])
-async def test_live_staging_producer_is_not_expired(store, monkeypatch, shared):
-    await preparing(store)
-    if shared:
-        async with store() as s:
-            job = await s.get(Job, 'job')
-            job.provenance = dict(job.provenance or {}, remote_execution_assignment=dict(
-                policy='vram_packing', lease_id='claim', root_job_id='job', execution_target_id='target',
-                claimed_at=datetime.utcnow().isoformat() + 'Z'))
-            (await s.get(ExecutionTarget, 'target')).leased_job_id = 'legacy-sibling'
-            await s.commit()
-    entered, release = asyncio.Event(), asyncio.Event()
-    async def ready(s, *_):
-        return await s.get(ExecutionTarget, 'target')
-    async def noop(*_, **__):
-        pass
-    async def staging(*_):
-        entered.set()
-        await release.wait()
-    async def unavailable(*_, **__):
-        raise ex.RemoteTransportError('transfer has not finished')
-    monkeypatch.setattr(ex, 'get_ready_target', ready)
-    monkeypatch.setattr(ex.RemoteConnection, 'from_target', lambda *_: None)
-    monkeypatch.setattr(ex, '_verify_remote_runner', noop)
-    monkeypatch.setattr(ex, '_stage_bundle', staging)
-    monkeypatch.setattr(ex, '_stage_secret_environment', noop)
-    monkeypatch.setattr(ex, '_archive_envelope', lambda *_: None)
-    monkeypatch.setattr(ex, '_cleanup_local_bundle', lambda *_: None)
-    monkeypatch.setattr(ex, '_worker_argv', lambda *_: [])
-    monkeypatch.setattr(ex, '_connection_for_attempt', lambda *_: (None, '/attempt'))
-    monkeypatch.setattr(ex, '_remote_receipt', lambda b, t, **kw: {'state': kw['state']})
-    bundle = SimpleNamespace(attempt_id='attempt', envelope_sha256='hash', remote_attempt_dir='/attempt', envelope=SimpleNamespace(source_revision='rev', source_tree='tree', environment={'BMS_TARGET_RESOURCES': '{"required":{"cpus":1,"memory_bytes":1,"scratch_bytes":0},"gpu_ids":[0]}' }))
-    monkeypatch.setattr(ex, 'prepare_remote_bundle', lambda **_: bundle)
-    # Resource admission is independently covered; exercise the publication fence.
-    from services.remote_execution import targets, bundle as bundle_module
-    monkeypatch.setattr(bundle_module, 'bind_resource_admission',
-                        lambda value, admission, *, resource_monitor=None: value)
-    async def admitted(target, **requirements):
-        return {'schema': 'bms.target-resource-admission.v1', 'execution_target_id': target.id,
-                'required': {'cpus': 1, 'memory_bytes': 1, 'scratch_bytes': 0},
-                'available': {'cpus': 1, 'memory_bytes': 1, 'scratch_bytes': 0},
-                'devices': [{'gpu_index': 0, 'gpu_uuid': 'fixture-gpu'}]}
-    monkeypatch.setattr(targets, 'admit_target_resources', admitted)
-    monkeypatch.setattr(ex, 'run_remote', unavailable)
-    async def launch():
-        async with store() as s:
-            # This fixture deliberately changed the claim snapshot while staging;
-            # its eventual publication must lose the generation fence.
-            with pytest.raises(ex.RemoteExecutionError, match='Remote staging attempt or lease was superseded'):
-                await ex.launch_remote_job(s, await s.get(Job, 'job'), command=['true'],
-                                           native_invocation=lifecycle_invocation(['true']))
-    producer = asyncio.create_task(launch())
-    stage_entered = asyncio.create_task(entered.wait())
-    try:
-        done, _ = await asyncio.wait({producer, stage_entered}, timeout=5,
-                                     return_when=asyncio.FIRST_COMPLETED)
-        if producer in done:
-            await producer  # Surface the producer error rather than a misleading event timeout.
-            pytest.fail('Producer exited before staging')
-        assert stage_entered in done, 'Producer did not reach staging within 5 seconds'
-        async with store() as s:
-            j = await s.get(Job, 'job')
-            j.provenance = dict(j.provenance, remote_execution_assignment={'claimed_at': (datetime.utcnow() - timedelta(hours=1)).isoformat() + 'Z'})
-            await s.commit()
-        async with store() as s:
-            await ex.reconcile_remote_job(s, await s.get(Job, 'job'))
-        async with store() as s:
-            j = await s.get(Job, 'job')
-            assert (j.status, j.queue_status, j.remote_state) == ('queued', 'preparing', 'staging')
-            assert (await s.get(ExecutionTarget, 'target')).leased_job_id == ('legacy-sibling' if shared else 'job')
-    finally:
-        release.set()
-        stage_entered.cancel()
-        await asyncio.gather(stage_entered, return_exceptions=True)
-        await asyncio.wait_for(producer, 5)
+async def test_executor_remote_status_accepts_expected_generation_for_md_resume(isolated_db, monkeypatch):
+    import json
+    from services.remote_execution import transport
+
+    session, _ = isolated_db
+    now = datetime.utcnow()
+    session.add(
+        ExecutionTarget(
+            id="vast:1",
+            provider="vast",
+            provider_instance_id="1",
+            state="ready",
+            active=True,
+            host="203.0.113.1",
+            port=22,
+            username="root",
+            remote_root="/opt/biomodstack",
+            provider_metadata={},
+            capabilities={},
+            pricing={},
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    job = Job(
+        id="job-md",
+        name="job-md",
+        model_id="molecular_dynamics",
+        mode="simulate",
+        params={},
+        status="running",
+        queue_status="running",
+        execution_target_id="vast:1",
+        remote_attempt_id="att-1",
+        nextflow_run_id="remote:att-1",
+        remote_state="md_resume_requested",
+        provenance={"remote_execution_receipt": {"generation": 0, "boot_id": "boot-1"}},
+    )
+    session.add(job)
+    await session.commit()
+
+    payload = {
+        "job_id": "job-md",
+        "attempt_id": "att-1",
+        "state": "running",
+        "boot_id": "boot-1",
+        "generation": 1,
+        "continuation_lease_id": "lease-gen-1",
+        "quiescent": False,
+    }
+
+    async def _fake_run_remote(*args, **kwargs):
+        return transport.CommandResult(0, json.dumps(payload), "")
+
+    monkeypatch.setattr(ex, "run_remote", _fake_run_remote)
+
+    # Without expected_generation, generation 1 vs receipt generation 0 fails closed.
+    with pytest.raises(ex.RemoteExecutionError, match="generation observation is stale"):
+        await ex.remote_status(session, job, include_activity=False)
+
+    # With expected_generation=1 and expected_continuation_lease_id, remote_status succeeds.
+    observed = await ex.remote_status(
+        session,
+        job,
+        include_activity=False,
+        expected_generation=1,
+        expected_continuation_lease_id="lease-gen-1",
+    )
+    assert observed.generation == 1
+    assert observed.continuation_lease_id == "lease-gen-1"
+
+
+@pytest.mark.asyncio
+async def test_executor_cancelled_staging_releases_claim_on_staging_incomplete(isolated_db, monkeypatch):
+    session, _ = isolated_db
+    now = datetime.utcnow()
+    target = ExecutionTarget(
+        id="vast:2",
+        provider="vast",
+        provider_instance_id="2",
+        state="ready",
+        active=True,
+        host="203.0.113.2",
+        port=22,
+        username="root",
+        remote_root="/opt/biomodstack",
+        provider_metadata={},
+        capabilities={},
+        pricing={},
+        created_at=now,
+        updated_at=now,
+    )
+    job = Job(
+        id="job-stage-cancel",
+        name="job-stage-cancel",
+        model_id="boltz2",
+        mode="monomer",
+        params={"pinned_gpus": [0]},
+        status="cancelled",
+        queue_status="cancelled",
+        execution_target_id="vast:2",
+        remote_attempt_id="att-2",
+        nextflow_run_id="remote:att-2",
+        remote_state="staging",
+        provenance={
+            "remote_execution_assignment": {
+                "policy": "vram_packing",
+                "lease_id": "lease-2",
+                "execution_target_id": "vast:2",
+                "root_job_id": "job-stage-cancel",
+                "gpu_indices": [0],
+                "released_at": None,
+            }
+        },
+    )
+    session.add(target)
+    session.add(job)
+    await session.commit()
+
+    async def _incomplete(*args, **kwargs):
+        raise ex.RemoteStagingIncomplete("never prepared")
+
+    async def _quiescent(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(ex, "remote_status", _incomplete)
+    monkeypatch.setattr(ex, "cancel_local_result_transfer", _quiescent)
+
+    changed = await ex._reconcile_remote_job_owned(session, job)
+    assert changed is True
+    await session.refresh(job)
+    assert job.remote_state == "cancelled"
+    assert job.provenance["remote_execution_assignment"]["released_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_retry_job_blocks_remote_claim_or_returning_diagnostics(isolated_db):
+    from fastapi import HTTPException
+    from services import job_control
+
+    session, _ = isolated_db
+    now = datetime.utcnow()
+    target = ExecutionTarget(
+        id="vast:3",
+        provider="vast",
+        provider_instance_id="3",
+        state="ready",
+        active=True,
+        host="203.0.113.3",
+        port=22,
+        username="root",
+        remote_root="/opt/biomodstack",
+        provider_metadata={},
+        capabilities={},
+        pricing={},
+        created_at=now,
+        updated_at=now,
+    )
+    job = Job(
+        id="job-retry-remote",
+        name="job-retry-remote",
+        model_id="boltz2",
+        mode="monomer",
+        params={},
+        status="failed",
+        queue_status="failed",
+        retry_count=0,
+        max_retries=3,
+        execution_target_id="vast:3",
+        remote_attempt_id="att-3",
+        nextflow_run_id="remote:att-3",
+        remote_state="failed",
+        provenance={
+            "remote_execution_assignment": {
+                "policy": "vram_packing",
+                "lease_id": "lease-3",
+                "execution_target_id": "vast:3",
+                "root_job_id": "job-retry-remote",
+                "released_at": None,
+            }
+        },
+    )
+    session.add(target)
+    session.add(job)
+    await session.commit()
+
+    # Active GPU claim blocks retry with 409.
+    with pytest.raises(HTTPException) as exc1:
+        await job_control.retry_job("job-retry-remote", session)
+    assert exc1.value.status_code == 409
+
+    # Release claim, set diagnostic pull returning -> still blocked with 409.
+    job.provenance = {
+        "remote_execution_assignment": {
+            "policy": "vram_packing",
+            "lease_id": "lease-3",
+            "execution_target_id": "vast:3",
+            "root_job_id": "job-retry-remote",
+            "released_at": "2026-11-28T00:00:00Z",
+        },
+        "remote_diagnostics": {"state": "returning"},
+    }
+    await session.commit()
+    with pytest.raises(HTTPException) as exc2:
+        await job_control.retry_job("job-retry-remote", session)
+    assert exc2.value.status_code == 409
+
+    # Finish diagnostic pull -> retry succeeds cleanly.
+    job.provenance = {**job.provenance, "remote_diagnostics": {"state": "returned"}}
+    await session.commit()
+    retried = await job_control.retry_job("job-retry-remote", session)
+    assert retried.status == "queued"
+    assert retried.remote_attempt_id is None
+    assert retried.remote_state == "queued"

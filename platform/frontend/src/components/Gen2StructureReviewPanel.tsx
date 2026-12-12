@@ -1,4 +1,5 @@
 import MolstarViewer from './MolstarViewer';
+import { resolveApiResourceUrl } from '../runtime/tailnetEnvironment';
 import type { MolecularDynamicsStartingStructureInspection } from './molecularDynamicsUiState';
 
 export function Gen2StructureReviewPanel({
@@ -23,7 +24,7 @@ export function Gen2StructureReviewPanel({
     return (
         <div className="min-h-64 overflow-hidden rounded-xl border border-slate-800 bg-slate-950/45" data-gen2-structure-review>
             {inspection ? <>
-                <MolstarViewer structureUrl={inspection.viewer.url} format={inspection.viewer.format} height={320} onLoadStateChange={onLoadStateChange} />
+                <MolstarViewer structureUrl={resolveApiResourceUrl(inspection.viewer.url)} format={inspection.viewer.format} height={320} onLoadStateChange={onLoadStateChange} />
                 <div className="space-y-2 border-t border-slate-800 p-4 text-xs">
                     <div className="font-semibold text-slate-200">{inspection.identity.label}</div>
                     <div className="text-slate-400">{inspection.inspection.atom_count.toLocaleString()} atoms · {inspection.inspection.model_count} model{inspection.inspection.model_count === 1 ? '' : 's'} · chains {inspection.inspection.chains.join(', ')}</div>

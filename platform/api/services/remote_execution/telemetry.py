@@ -7,6 +7,7 @@ from copy import deepcopy
 from datetime import datetime, timezone, timedelta
 import json
 import logging
+import os
 from pathlib import Path
 import time
 import uuid
@@ -53,7 +54,27 @@ def derive(raw, previous):
             delta = counters[key] - old[key] if key in old else -1
             rates[direction + '_bytes_per_second'] = delta / elapsed if elapsed > 0 and delta >= 0 else None
         network.append({'interface': name, **rates})
-    return {'cpu': cpu, 'ram': raw.get('ram', {}), 'disk': raw.get('disk', {}), 'network': network}
+    raw_pids = raw.get('pids') if isinstance(raw.get('pids'), dict) else None
+    pids = None
+    if raw_pids is not None:
+        cur = raw_pids.get('current')
+        lim = raw_pids.get('limit')
+        ev_max = raw_pids.get('events_max')
+        cur_i = int(cur) if isinstance(cur, (int, float)) and not isinstance(cur, bool) and cur >= 0 else None
+        lim_i = int(lim) if isinstance(lim, (int, float)) and not isinstance(lim, bool) and lim > 0 else None
+        ev_i = int(ev_max) if isinstance(ev_max, (int, float)) and not isinstance(ev_max, bool) and ev_max >= 0 else None
+        pct = round(min(100.0, (cur_i / lim_i) * 100.0), 1) if (cur_i is not None and lim_i) else None
+        pids = {
+            'scope': raw_pids.get('scope') if isinstance(raw_pids.get('scope'), str) else None,
+            'current': cur_i,
+            'limit': lim_i,
+            'events_max': ev_i,
+            'percent': pct,
+        }
+    derived = {'cpu': cpu, 'ram': raw.get('ram', {}), 'disk': raw.get('disk', {}), 'network': network}
+    if pids is not None:
+        derived['pids'] = pids
+    return derived
 
 
 class RemoteTelemetry:
@@ -62,6 +83,7 @@ class RemoteTelemetry:
         self.epoch = uuid.uuid4().hex
         self.sequence = 0
         self._persist = persist
+        self._snapshot_cache: tuple[str, int, int, int, dict] | None = None
 
     @staticmethod
     def _snapshot_path() -> Path:
@@ -75,38 +97,58 @@ class RemoteTelemetry:
     def _write_snapshot(self) -> None:
         if not self._persist:
             return
+        tmp: Path | None = None
         try:
             path = self._snapshot_path()
             path.parent.mkdir(parents=True, exist_ok=True)
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            entries_payload = {}
+            for key, entry in self.entries.items():
+                history = entry.get("history")
+                if not history:
+                    continue
+                serialized = []
+                for item in history:
+                    if len(item) == 4:
+                        seq, _mono, wall_ts, sample = item
+                    else:
+                        seq, mono_ts, sample = item
+                        wall_ts = now_wall - max(0.0, now_mono - float(mono_ts))
+                    serialized.append([seq, wall_ts, sample])
+                entries_payload[self._key_str(key)] = {
+                    "epoch": entry.get("epoch", self.epoch),
+                    "history": serialized,
+                }
             payload = {
                 "epoch": self.epoch,
                 "sequence": self.sequence,
-                "entries": {
-                    self._key_str(key): {
-                        "epoch": entry.get("epoch", self.epoch),
-                        "history": [
-                            [seq, wall_ts, sample]
-                            for seq, _mono, wall_ts, sample in entry["history"]
-                        ],
-                    }
-                    for key, entry in self.entries.items()
-                    if entry.get("history")
-                },
+                "entries": entries_payload,
             }
-            tmp = path.with_suffix(".json.tmp")
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
             tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
             tmp.replace(path)
-        except OSError:
-            pass
+            self._snapshot_cache = None
+        except (OSError, RuntimeError, ValueError, TypeError):
+            logging.getLogger(__name__).warning("Failed to persist remote telemetry snapshot", exc_info=True)
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _load_shared_entry(self, key: tuple) -> tuple[dict | None, int | None]:
         if not self._persist:
             return None, None
         try:
             path = self._snapshot_path()
-            if not path.is_file():
-                return None, None
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            stat_result = path.stat()
+            cache_sig = (str(path), stat_result.st_ino, stat_result.st_mtime_ns, stat_result.st_size)
+            if self._snapshot_cache is not None and self._snapshot_cache[:4] == cache_sig:
+                payload = self._snapshot_cache[4]
+            else:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                self._snapshot_cache = (*cache_sig, payload)
             raw_entry = (payload.get("entries") or {}).get(self._key_str(key))
             if not isinstance(raw_entry, dict) or not raw_entry.get("history"):
                 return None, None
@@ -122,7 +164,7 @@ class RemoteTelemetry:
 
     def read(self, target, since=None, *, include_history=True):
         from .targets import _target_response, telemetry_eligible
-        base = {'source': 'active_vast', 'available': False, 'target': None, 'gpus': [],
+        base = {'source': 'active_remote', 'available': False, 'target': None, 'gpus': [],
                 'history': [], 'cursor': f'{self.epoch}:{self.sequence}', 'reset': since is None,
                 'sample_interval_seconds': INTERVAL, 'retention_seconds': HISTORY_SECONDS}
         if target is not None:
@@ -224,11 +266,11 @@ class RemoteTelemetry:
                 sample['error'] = 'Remote telemetry execution timed out'
             else:
                 sample['error'] = 'Remote collection failed or timed out'
+                logging.getLogger(__name__).warning('Remote telemetry collection failed for target %s (%s)', target.id, type(exc).__name__)
         sample['collection_duration_ms'] = round((time.monotonic() - started) * 1000, 2)
         self.sequence += 1
         sample['sequence'] = self.sequence
-        wall_observed = time.time() - max(0.0, time.monotonic() - observed)
-        entry['history'].append((self.sequence, observed, wall_observed, sample))
+        entry['history'].append((self.sequence, observed, sample))
         self._prune(entry, time.monotonic())
         self._write_snapshot()
         # Success: period is INTERVAL from collection START (collection time
@@ -249,12 +291,26 @@ class RemoteTelemetry:
                         targets = [target for target in targets if telemetry_eligible(target)]
                         # Detached scalar snapshots; no full ORM JSON load or DB lock during SSH.
                     wanted = {identity(target) for target in targets}
+                    wanted_ids = {str(target.id) for target in targets}
                     for key in list(self.entries):
                         if key not in wanted:
                             entry = self.entries.pop(key)
                             if entry.get('task'):
                                 entry['task'].cancel()
                                 await asyncio.gather(entry['task'], return_exceptions=True)
+                            target_id_str = str(key[0])
+                            if target_id_str.startswith('colab:') and target_id_str not in wanted_ids:
+                                endpoint = target_id_str.removeprefix('colab:')
+                                if endpoint:
+                                    try:
+                                        from .colab_proxy_bridge import colab_control_master
+                                        await colab_control_master.close_master(endpoint)
+                                    except Exception:
+                                        logging.getLogger(__name__).warning(
+                                            'Failed closing Colab ControlMaster for inactive target %s',
+                                            target_id_str,
+                                            exc_info=True,
+                                        )
                     for target in targets:
                         key = identity(target)
                         entry = self.entries.setdefault(key, {'history': deque(maxlen=361), 'failures': 0, 'due': 0, 'epoch': uuid.uuid4().hex})

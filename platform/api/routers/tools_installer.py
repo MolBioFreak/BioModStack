@@ -43,6 +43,21 @@ class AdoptPayload(BaseModel):
     copy_image: bool = False
 
 
+class VerifyPayload(BaseModel):
+    adopt_local: bool = False
+
+
+class UpdatePayload(BaseModel):
+    accept_licenses: list[str] = []
+    weights: list[str] = []
+    skip_weights: bool = False
+
+
+class RemovePayload(BaseModel):
+    purge_weights: bool = False
+    purge_cache: bool = False
+
+
 def _require_local(request: Request) -> None:
     if request.client and request.client.host not in LOCAL_ADMIN_HOSTS:
         raise HTTPException(status_code=403, detail="Tool installation is limited to local requests")
@@ -71,7 +86,9 @@ def _overview() -> dict:
         row["notes"] = recipe.get("notes")
         tools.append(row)
     return {**engine.modules_overview(where, REPO_ROOT), "tools": tools,
-            "container_runtime_present": engine._apptainer() is not None}
+            "container_runtime_present": engine._apptainer() is not None,
+            "docker_runtime_present": engine._docker() is not None,
+            "manifest_schema": engine.MANIFEST_SCHEMA}
 
 
 @router.get("")
@@ -140,7 +157,7 @@ async def post_build(request: Request, tool: str, payload: BuildPayload):
             document = json.loads(done.stdout)
         except ValueError as exc:
             raise engine.ToolError("build_start_failed", (done.stderr or done.stdout)[-400:]) from exc
-        if done.returncode != 0:
+        if done.returncode != 0 and not document.get("started"):
             raise engine.ToolError(document.get("reason_code") or "build_start_failed",
                                    document.get("message") or "The build could not be started.")
         return document
@@ -153,13 +170,40 @@ def _check_action_result(result: dict) -> dict:
     return result
 
 
+@router.get("/{tool}/manifest")
+async def get_manifest(tool: str):
+    def work():
+        recipe, where = _recipe_and_where(tool)
+        return {"tool": recipe["id"], "manifest": engine.read_manifest(where, recipe["id"])}
+    return await run_in_threadpool(_call, work)
+
+
 @router.post("/{tool}/verify")
-async def post_verify(request: Request, tool: str):
+async def post_verify(request: Request, tool: str, payload: VerifyPayload | None = None):
     _require_local(request)
 
     def work():
         recipe, where = _recipe_and_where(tool)
-        return _check_action_result(engine.verify_tool(recipe, where, REPO_ROOT))
+        adopt_local = bool(payload.adopt_local) if payload is not None else False
+        return _check_action_result(engine.verify_tool(recipe, where, REPO_ROOT, adopt_local=adopt_local))
+    return await run_in_threadpool(_call, work)
+
+
+@router.post("/{tool}/update")
+async def post_update(request: Request, tool: str, payload: UpdatePayload | None = None):
+    _require_local(request)
+
+    def work():
+        recipe, where = _recipe_and_where(tool)
+        body = payload or UpdatePayload()
+        return _check_action_result(
+            engine.update_tool(
+                recipe, where, REPO_ROOT,
+                weights=body.weights,
+                accepted_licenses=body.accept_licenses,
+                skip_weights=body.skip_weights,
+            )
+        )
     return await run_in_threadpool(_call, work)
 
 
@@ -177,10 +221,17 @@ async def post_adopt(request: Request, tool: str, payload: AdoptPayload):
 
 
 @router.post("/{tool}/remove")
-async def post_remove(request: Request, tool: str):
+async def post_remove(request: Request, tool: str, payload: RemovePayload | None = None):
     _require_local(request)
 
     def work():
         recipe, where = _recipe_and_where(tool)
-        return _check_action_result(engine.remove_tool(recipe, where, REPO_ROOT))
+        body = payload or RemovePayload()
+        return _check_action_result(
+            engine.remove_tool(
+                recipe, where, REPO_ROOT,
+                purge_weights=body.purge_weights,
+                purge_cache=body.purge_cache,
+            )
+        )
     return await run_in_threadpool(_call, work)

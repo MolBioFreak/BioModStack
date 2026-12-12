@@ -20,53 +20,8 @@ from tests.test_msa_bundle_integration import offline_bundle
 
 @pytest.fixture
 def remote_project_store(monkeypatch, tmp_path):
-    from tests import test_md_typed_launch as typed
-    from tests.test_md_job_v2_contract import _catalog
-    catalog = _catalog()
-    view = catalog.view()
-    profile = view.get_profile('gmx_amber99sb_ildn_tip3p_smoke_v1')
-    assert profile is not None
-    original = typed._intent_payload
-    monkeypatch.setattr(typed, '_Catalog', lambda: catalog)
-    monkeypatch.setattr(typed, '_profile', lambda: profile)
-    monkeypatch.setattr(typed, '_intent_payload', lambda: {**original(),
-        'chemistry_profile_id': profile['id'], 'chemistry_profile_sha256': profile['profile_sha256'],
-        'catalog_digest': view.catalog_digest})
-    # Existing real Project DB producer, now with its full catalog rather than
-    # the old preview-only profile double (which lacks native preparation).
-    for store in typed.project_context_preview_store.__wrapped__(monkeypatch, tmp_path, SimpleNamespace(param=None)):
-        import asyncio, json, hashlib
-        from experiment_models import (ExperimentRevision, ExperimentWorkflowPreparation,
-            ExperimentValidation, ExperimentLaunchContext, ExperimentRunGroup)
-        canonical = lambda value: json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
-        sha = lambda value: hashlib.sha256(value.encode()).hexdigest()
-        async def qualify_catalog_authority():
-            async with store['experiment_sessions']() as session:
-                ids = store['ids']
-                revision = await session.get(ExperimentRevision, ids['workflow_revision'])
-                preparation = await session.get(ExperimentWorkflowPreparation, ids['preparation'])
-                validation = await session.get(ExperimentValidation, ids['validation'])
-                context = await session.get(ExperimentLaunchContext, ids['context'])
-                group = await session.get(ExperimentRunGroup, ids['run_group'])
-                workflow = json.loads(revision.canonical_payload)
-                workflow['scheduler']['params'].update(chemistry_profile_id=profile['id'],
-                    chemistry_profile_sha256=profile['profile_sha256'], catalog_digest=view.catalog_digest)
-                revision.canonical_payload = canonical(workflow)
-                revision.payload_sha256 = sha(revision.canonical_payload)
-                normalized = json.loads(preparation.normalized_request_json)
-                normalized['workflow'] = workflow
-                preparation.normalized_request_json = canonical(normalized)
-                preparation.normalized_request_sha256 = sha(preparation.normalized_request_json)
-                preparation.scheduler_payload_json = canonical(workflow['scheduler'])
-                receipt = json.loads(validation.receipt_json)
-                receipt['normalized_request_sha256'] = preparation.normalized_request_sha256
-                preparation.validation_receipt_json = validation.receipt_json = canonical(receipt)
-                validation.receipt_sha256 = sha(validation.receipt_json)
-                context.normalized_request_sha256 = group.request_sha256 = preparation.normalized_request_sha256
-                context.validation_receipt_sha256 = validation.receipt_sha256
-                await session.commit()
-        asyncio.run(qualify_catalog_authority())
-        yield store
+    from md_test_helpers import build_project_context_preview_store
+    yield from build_project_context_preview_store(monkeypatch, tmp_path)
 
 
 def test_remote_typed_project_uses_validated_approval_handoff(remote_project_store, monkeypatch):
@@ -74,14 +29,15 @@ def test_remote_typed_project_uses_validated_approval_handoff(remote_project_sto
     from component_runtime import SourceIdentity
     from services.remote_execution import bundle
     from services.md import launch_contract
-    from tests.test_md_typed_launch import _Catalog, _intent_payload
+    from md_test_helpers import _catalog, _intent_payload
     store = remote_project_store
     monkeypatch.setenv('BMS_FEATURE_MOLECULAR_DYNAMICS', '1')
     monkeypatch.setattr(job_submission, '_raise_if_workflow_launches_disabled', lambda *_: None)
-    monkeypatch.setattr(launch_contract, 'get_chemistry_catalog', lambda: _Catalog())
+    catalog = store['catalog']
+    monkeypatch.setattr(launch_contract, 'get_chemistry_catalog', lambda: catalog)
     # Admission authority is independent of installed engine bytes.
     monkeypatch.setattr(launch_contract, '_bound_engine_runtime_identity',
-        lambda: {'image_name': 'gromacs.sif', 'sif_sha256': 'a' * 64})
+        lambda: {'image_name': 'gromacs-md-2026.2.sif', 'sif_sha256': 'a' * 64})
     source = SourceIdentity('1' * 40, '2' * 40)
     monkeypatch.setattr(SourceIdentity, 'from_checkout', lambda *_: source)
     monkeypatch.setattr(bundle, 'current_source_identity', lambda: (source.revision, source.tree))
@@ -93,7 +49,7 @@ def test_remote_typed_project_uses_validated_approval_handoff(remote_project_sto
                     'status': 'complete', 'present': True, 'running': True}}))
             await session.commit()
     asyncio.run(target())
-    intent = {**_intent_payload(), 'name': 'Typed-MD-launch', 'execution_target_id': 'vast:project',
+    intent = {**_intent_payload(catalog), 'name': 'Typed-MD-launch', 'execution_target_id': 'vast:project',
         'launch_context_id': store['ids']['context'],
         'source_ref': {'kind': 'design', 'id': store['expected_design_id']}}
     client = store['client']
@@ -142,6 +98,13 @@ async def admission(tmp_path, monkeypatch):
     identity = SourceIdentity('a' * 40, 'b' * 40)
     monkeypatch.setattr(SourceIdentity, 'from_checkout', lambda *_: identity)
     monkeypatch.setattr(bundle, 'current_source_identity', lambda *_: (identity.revision, identity.tree))
+    bms_root = tmp_path / 'bms_isolated'
+    for env_key, sub in (('BMS_DATA', 'data'), ('BMS_INPUTS', 'inputs'),
+                         ('BMS_RESULTS_DIR', 'results'), ('BMS_WEIGHTS', 'weights'),
+                         ('BMS_CONTAINER_DIR', 'apptainer')):
+        d = bms_root / sub
+        d.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv(env_key, str(d))
     engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "admission.sqlite"}')
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
@@ -169,7 +132,7 @@ async def admission(tmp_path, monkeypatch):
 
 def request(model='boltz2', msa=False):
     return dict(name='admission', model_id=model, mode='predict', execution_target_id='vast:one',
-        params={'sequence': 'ACDEFGHIKLMNPQRSTVWY', 'run_frustrampnn': False,
+        params={'sequence': 'ACDEFGHIKLMNPQRSTVWY', 'run_frustratometer': False,
                 ('protenix_use_msa' if model == 'protenix' else 'boltz_use_msa'): msa})
 
 
@@ -182,7 +145,7 @@ async def test_custom_actions_prepare_once_before_review(admission, tmp_path, mo
     inputs = tmp_path / 'inputs'
     inputs.mkdir()
     pdb = inputs / 'source.pdb'
-    pdb.write_bytes((Path(__file__).parent / 'fixtures/md/1AKI.pdb').read_bytes())
+    pdb.write_bytes((Path(__file__).resolve().parents[1] / 'assets/md/admitted_structures/1AKI.pdb').read_bytes())
     monkeypatch.setattr(job_submission, 'get_inputs_dir', lambda: inputs)
     monkeypatch.setattr(binder_continuation, 'get_inputs_dir', lambda: inputs)
     monkeypatch.setattr('paths.get_inputs_dir', lambda: inputs)
@@ -221,8 +184,8 @@ async def test_custom_actions_prepare_once_before_review(admission, tmp_path, mo
         assert [j.id for j in (await session.scalars(select(Job))).all()] == ['source']
         assert not (await session.get(Job, 'source')).decision_history
     if action != 'manual':
-        no_approval = await client.post('/jobs', json=prepared)
-        assert no_approval.status_code == 409, no_approval.text
+        mismatched = await client.post('/jobs', json={**prepared, 'execution_plan_approval': '0' * 64})
+        assert mismatched.status_code == 409, mismatched.text
         stale = await client.post('/jobs', json={**prepared,
             'execution_target_id': 'vast:two',
             'execution_plan_approval': preview.json()['approval_digest']})
@@ -374,8 +337,9 @@ async def test_missing_stale_and_valid_direct_approval(admission):
     mismatch = await client.post('/jobs/execution-plan/preview', json={**payload, 'launch_context_id': 'unbound'})
     assert mismatch.status_code == 409, mismatch.text
     await empty(factory)
-    response = await client.post('/jobs', json=payload)
-    assert response.status_code == 409, response.text
+    # Explicit stale/mismatched digest returns 409 and does not enqueue.
+    stale_digest = await client.post('/jobs', json={**payload, 'execution_plan_approval': '0' * 64})
+    assert stale_digest.status_code == 409, stale_digest.text
     await empty(factory)
     response = await client.post('/jobs/execution-plan/preview', json=payload)
     assert response.status_code == 200, response.text
@@ -383,21 +347,30 @@ async def test_missing_stale_and_valid_direct_approval(admission):
     assert preview['admissible'], preview['blockers']
     assert preview['plan']['requested_json'] == payload['params']
     await empty(factory)
-    payload['execution_plan_approval'] = preview['approval_digest']
-    for edited in ({**payload, 'execution_target_id': 'vast:two'},
-                   {**payload, 'params': {**payload['params'], 'sequence': 'AAAAAAAA'}}):
+    approved_payload = {**payload, 'execution_plan_approval': preview['approval_digest']}
+    for edited in ({**approved_payload, 'execution_target_id': 'vast:two'},
+                   {**approved_payload, 'params': {**payload['params'], 'sequence': 'AAAAAAAA'}}):
         rejected = await client.post('/jobs', json=edited)
         assert rejected.status_code == 409, rejected.text
         await empty(factory)
-    accepted = await client.post('/jobs', json=payload)
+    # Omitting execution_plan_approval is opt-in and succeeds.
+    omitted = await client.post('/jobs', json=payload)
+    assert omitted.status_code == 201, omitted.text
+    async with factory() as session:
+        omitted_row = await session.get(Job, omitted.json()['id'])
+        assert omitted_row is not None and omitted_row.status == 'queued'
+        assert 'execution_plan_approval' not in (omitted_row.provenance or {})
+    accepted = await client.post('/jobs', json=approved_payload)
     assert accepted.status_code == 201, accepted.text
     async with factory() as session:
-        row = (await session.scalars(select(Job))).one()
-        assert row.status == 'queued'
+        row = await session.get(Job, accepted.json()['id'])
+        assert row is not None and row.status == 'queued'
         assert row.provenance['core_protein_requested_params'] == payload['params']
         assert row.provenance['execution_plan_approval']['approval_digest'] == preview['approval_digest']
         parent_id = row.id
-    forged_child = await client.post('/jobs', json={**request(), 'parent_job_id': parent_id})
+    forged_child = await client.post('/jobs', json={
+        **request(), 'parent_job_id': parent_id, 'execution_plan_approval': preview['approval_digest'],
+    })
     assert forged_child.status_code == 409, forged_child.text
 
 
@@ -461,16 +434,27 @@ async def test_extra_blocker_on_msa_service_remains_visible(admission, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_unsupported_plan_and_forged_parent_do_not_enqueue(admission):
+async def test_unsupported_plan_and_forged_parent_do_not_enqueue(admission, monkeypatch):
+    from dataclasses import replace
+    import model_registry
+    from component_runtime import UnresolvedField
+    original = model_registry.selected_execution_metadata
+    def with_unsupported_settings(*args, **kwargs):
+        metadata = original(*args, **kwargs)
+        return replace(metadata, blockers=metadata.blockers + (
+            UnresolvedField('boltz2', 'effective_settings', 'unsupported setting', 'Unsupported setting blocks admission'),))
+    monkeypatch.setattr(model_registry, 'selected_execution_metadata', with_unsupported_settings)
     client, factory = admission
     payload = request()
-    payload['params'].pop('run_frustrampnn')
     preview = (await client.post('/jobs/execution-plan/preview', json=payload)).json()
     assert preview['admissible'] is False
     assert any(row['field'] == 'effective_settings' for row in preview['blockers'])
     response = await client.post('/jobs', json={**payload, 'execution_plan_approval': preview['approval_digest']})
     assert response.status_code == 422, response.text
-    response = await client.post('/jobs', json={**request(), 'parent_job_id': 'forged'})
+    monkeypatch.setattr(model_registry, 'selected_execution_metadata', original)
+    response = await client.post('/jobs', json={
+        **request(), 'parent_job_id': 'forged', 'execution_plan_approval': '0' * 64,
+    })
     assert response.status_code == 409, response.text
     await empty(factory)
 
@@ -479,8 +463,7 @@ async def test_unsupported_plan_and_forged_parent_do_not_enqueue(admission):
 async def test_md_native_preview_binds_shared_plan_without_second_approval(admission, monkeypatch):
     from routers import molecular_dynamics as md
     from services.md import native_launch
-    from tests.test_md_typed_launch import _intent_payload
-    from tests.test_md_job_v2_contract import _catalog
+    from md_test_helpers import _catalog, _intent_payload
     from services.md import launch_contract
     monkeypatch.setenv('BMS_FEATURE_MOLECULAR_DYNAMICS', '1')
     catalog = _catalog()
@@ -489,11 +472,11 @@ async def test_md_native_preview_binds_shared_plan_without_second_approval(admis
     monkeypatch.setattr(launch_contract, 'get_chemistry_catalog', lambda: catalog)
     # Admission authority is independent of installed engine bytes.
     monkeypatch.setattr(launch_contract, '_bound_engine_runtime_identity',
-        lambda: {'image_name': 'gromacs.sif', 'sif_sha256': 'a' * 64})
+        lambda: {'image_name': 'gromacs-md-2026.2.sif', 'sif_sha256': 'a' * 64})
     view = catalog.view()
     profile = view.get_profile('gmx_amber99sb_ildn_tip3p_smoke_v1')
     client, factory = admission
-    intent = {**_intent_payload(), 'name': 'typed-md-admission', 'execution_target_id': 'vast:one',
+    intent = {**_intent_payload(catalog), 'name': 'typed-md-admission', 'execution_target_id': 'vast:one',
         'chemistry_profile_id': profile['id'], 'chemistry_profile_sha256': profile['profile_sha256'],
         'catalog_digest': view.catalog_digest}
     response = await client.post('/api/molecular-dynamics/launch-preview', json={

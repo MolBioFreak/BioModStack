@@ -1,161 +1,152 @@
-# BNS NGS / MolBio runtime deployment
+# BioModStack Sequencing / MolBio Runtime Deployment
 
-The NGS/ONT/MolBio edition is published on `bns-plasmid-development-toolkit-test`.
-The full BMS reference for this runtime audit is upstream `test` commit
-`8348ec0b01c36ab212a2f75b9209951e627104b5`. The native NGS workflows, signal
-workbench, model locks, scientific controls and shared persistence remain the
-BMS implementations. Their scientific readiness and hardware admission gates
-remain authoritative. Rechecking upstream `test` at
-`366cdc0dd8f703dce0cb2508938f61bcc67a6dbe` on 2026-10-26 found no newer
-changes in the audited NGS runtime paths.
+## Single Codebase & Optional `bms-sequencing` Module (BNS Fork Retirement)
 
-## Runtime inventory
+Sequencing, Oxford Nanopore (ONT), and MolBio workflows ship as the optional
+`bms-sequencing` module (`features.ngs_ont` / `BMS_FEATURE_NGS_ONT` /
+`./start_ui.sh tools select ont`) inside the single BioModStack repository
+(`test` / `main`). The separate `bns-plasmid-development-toolkit-test` fork is
+retired: a sequencing-only deployment is a standard `bms.install.v1` install
+profile (`install_profile.json`) with non-sequencing add-ons disabled:
 
-| Component | Pinned version / identity | Existing application use |
-| --- | --- | --- |
-| Dorado | 2.1.2+8b8fc5d | DNA/RNA basecalling, move tables, modified bases |
-| Dorado models | Nine bundles, aggregate hashes in the Dorado lock | DNA/RNA fast, HAC, SUP; stereo; 5mC/5hmC and 6mA |
-| samtools | 1.24 in Dorado runtime | Mapping products, Bayesian consensus and QC |
-| modkit | 0.6.4 | Modified-base summaries / methylation analysis |
-| igv-reports | 1.16.3, bundled IGV.js 3.5.2 | Standalone alignment / variant reports |
-| wf-clone-validation | v1.8.4, BMS compatibility commit ebc97a46a08dc79eb5628a00f680db18aef9865d | Clone assembly and validation |
-| Flye, Canu, wf-common | Exact images in the clone-validation lock | Assembly and native EPI2ME workflow stages |
-| Medaka | 2.2.2; all five model archives checked by SHA-256 | Consensus polishing |
-| pLannotate | 2.0.0 in the API annotation environment; locked workflow image | Sequence annotation / clone reports |
-| blue-crab | 0.5.0 | POD5 ↔ SLOW5/BLOW5 conversion |
-| SLOW5tools / pyslow5 | 1.4.0 / 1.4.0 | Validation, indexing, routing, waveform lookup |
-| Squigualiser | 0.7.0, commit 5a2404f1f43bc3227a85475c59b2b77970078b2e | Read/reference/pileup views, reform, realign, calibration |
-| Squigulator | 0.5.0, commit c5f0c619a28b9532388877096acb7568c34b9c4b | Bounded ideal trace production and comparison |
-| ViennaRNA, Biopython, pydna | Locked API environment | RNA structure, molecular operations, PCR, primers, digests and alignment |
-| MinKNOW | Host installation and existing host bridge | Mk1D management and instrument acquisition |
-
-Project data records accept FASTQ, POD5, SLOW5, BLOW5, BAM/CRAM, FASTA and
-analysis records. **NGS → Raw signal tools** exposes source import and the
-existing raw-signal ledger. BLOW5 imports require their matching adjacent index.
-Registration preserves unknown fidelity until native validation succeeds. It
-never asserts scientific acceptance. SLOW5 can be retained as native source;
-waveform and Squigualiser workbench consumers use validated indexed BLOW5.
-The alignment result's **Read & Signal Workbench** retains the existing complete
-mapping, calibration, rendering and ideal-comparison controls.
-
-DNA basecalling has one task card: strand mode, barcoding and per-read
-modification calling are configured once below it. Methylation analysis is a
-separate task for reference-based modification tables, including existing tagged
-BAM input. Molecule type follows the selected task; optional basecalling
-references open on request. Model details and expert settings remain available
-without duplicating task cards. Older duplex, barcode and BAM-QC selections
-reopen under their parent task with saved parameters retained. Modification tags
-alone do not change a saved DNA basecalling job into an analysis workflow.
-
-## Installation identities
-
-The four OCI policies under `platform/api/config/ont_signal_workbench` name
-measured local immutable image IDs. They are distinct from the previously built
-upstream images. The two NGS locks record measured SIF bytes for this edition's
-builds. Tool source revisions, model hashes and scientific settings were retained.
-`config/ngs/bns_runtime_builds_v1.json` records the upstream and edition build
-identities. A rebuilt SIF must never be labelled as the old SIF: build timestamps
-and packaging metadata can change its bytes.
-
-Build the four signal images from the Tools screen, or with `./start_ui.sh tools build ont-signal-tools`. To build under a different tag, set the image's `<NAME>_IMAGE_TAG` variable (for example `BMS_ONT_SQUIGULATOR_IMAGE_TAG`); the API looks the image up under the same variable.
-They report measured candidates; they do not automatically select a new image.
-Squigualiser definitions use the signed Debian snapshot of 2026-08-10 to retain
-the released package pins after packages leave the live repository indexes.
-Qualify the candidate before updating its policy. Scientific jobs remain
-network-disabled and use `--pull=never`.
-
-Use the repository's Dorado and Medaka Apptainer definitions and the exact
-clone-validation image URIs. `scripts/provision_wf_clone_runtime.py
---image-source-dir <released-image-directory>` installs matching released SIF
-bytes without overwriting a conflicting artifact. Build outputs, model weights,
-databases, recorded input data and runtime logs stay outside Git.
-
-Alignment sessions, read pages and FASTQ-QC result views run samtools from the
-same Dorado SIF named by `config/ngs/dorado_v2.1.2.lock.json`. Publish the
-edition SIF into the shared image store and select it for the API lane:
-
-```sh
-python scripts/publish_runtime_images.py --store-root "$BMS_RUNTIME_IMAGE_STORE" \
-  --lane development --manifest <manifest.json>
-# manifest: {"BMS_NGS_RUNTIME_SIF": {"source": "<edition dorado.sif>",
-#            "sha256": "<dorado.sif_sha256 from the lock>"}}
+```json
+{
+  "features": {
+    "ngs_ont": true,
+    "bioxp": false,
+    "molecular_dynamics": false,
+    "protein_compute": false,
+    "stats": false
+  }
+}
 ```
 
-An upstream BMS Dorado object in the store does not satisfy this lock. Without
-the edition object every alignment session reports `pinned NGS samtools runtime
-is unavailable or does not match the Dorado lock`; the rest of the result stays
-readable.
+Conversely, hosts that do not use sequencing can disable the module completely
+(`BMS_FEATURE_NGS_ONT=0` or `features.ngs_ont: false`). When disabled:
 
-## Sequencing runs on the Mk1D
+- The API starts without importing `molbio_ngs_database`, sequencing routers,
+  or ONT background workers, and skips sequencing-only SQLite startup schema
+  attestations.
+- Core platform routes (`/api/health`, `/api/projects`, `/api/sequences`,
+  `/api/molbio`, `/api/designs`, `/api/jobs`) remain fully operational while
+  `/api/ont*`, `/api/ngs*`, `/api/sequence-qc*`, `/api/molbio-ngs*`, and
+  `/api/molbio/.../ngs-*` routes are not mounted.
+- The frontend lazy-loads sequencing views only when `features.ngs_ont` is
+  enabled and suppresses `/ngs-workup` API queries in the MolBio workspace.
 
-BMS manages runs; MinKNOW carries them out. Install the bridge with
-`config/bns-native-installation/install-minknow-bridge.py`, then in **NGS → ONT
-instrument control**:
+## Four Portable Container Tiers
 
-1. Pick the Mk1D position and the sequencing kit used for the library. BMS asks
-   MinKNOW for the matching sequencing protocol and its default (HAC) basecalling
-   model for the inserted flow cell.
-2. Set the run length and press **Start sequencing**. BMS records the run before
-   it calls MinKNOW, then saves MinKNOW's run id.
-3. BMS polls MinKNOW every 10 seconds. When the run completes, or is stopped
-   with **Stop run**, BMS seals the FASTQ/POD5 files from MinKNOW's run folder,
-   registers the POD5 for raw-signal work and enables plasmid-QC handoff.
+All third-party scientific runtimes are built or pulled outside the core API
+image using portable `bms.tool-recipe.v2` recipes under `tools/recipes/`.
+Machine-local image digests and host-specific filesystem paths are never
+committed to Git.
 
-The host bridge retains start receipts in
-`$XDG_STATE_HOME/biomodstack/ont-start-receipts.sqlite3` (default
-`~/.local/state/biomodstack/`). Preserve this state with the host installation.
-If the API loses the bridge's reply, polling recovers the exact run binding
-from that receipt without sending another start. A timeout between the bridge
-and MinKNOW itself remains `unknown`: check MinKNOW before starting another run.
-The bridge never retries an uncertain physical start or guesses a binding from
-sample names. Hardware checks and power cycling are done from MinKNOW itself.
+| Tier | Recipe(s) | Image(s) / Provisioner | Purpose & Runtime Support |
+| --- | --- | --- | --- |
+| **Tier 1: Basecalling & BAM/Methylation** | `dorado` | `dorado.sif` (`apptainer/dorado.def`: CUDA 13.5 / Ubuntu 24.04, Dorado 2.1.2, modkit 0.6.4, samtools 1.25) | DNA/RNA basecalling, move tables, modified bases, alignment QC, and samtools inspection. Activated in `${BMS_RUNTIME_IMAGE_STORE}` (`BMS_NGS_RUNTIME_SIF`) and verified by active store digest without refusing locally rebuilt images against stale lock hashes. |
+| **Tier 2: Raw Signal & Squiggle Suite** | `ont-signal-tools` | `biomodstack/bms-ont-raw-signal:1.5.0` (`blue-crab 0.6.0`, `slow5tools 1.5.0`, `pyslow5 1.5.0`, `pod5 0.3.49`) and `biomodstack/bms-ont-squiggle:0.7.0` (`Squigualiser 0.7.0`, comparison renderer, `Squigulator 0.5.0`, `bms-slow5-index`, `slow5tools`/`pyslow5 1.5.0`) | POD5 <-> SLOW5/BLOW5 conversion, indexed waveform retrieval, Squigualiser plots, and ideal-signal simulation. Runs under Docker, rootless Podman, or Apptainer/Singularity (`BMS_ONT_CONTAINER_RUNTIME=docker|podman|apptainer|singularity`) with `--network none` and no hardcoded `sha256:` pins. |
+| **Tier 3: Plasmid Annotation & Workflows** | `bms-plannotate`, `ont-clone-validation`, `epi2me-*` (9 workflows) | `biomodstack/bms-plannotate:2.0.0` (`docker/bms-plannotate.Dockerfile` + external `${BMS_WEIGHTS}/plannotate`); `scripts/provision_wf_clone_runtime.py` and `scripts/provision_epi2me_runtime.py` | Keeps micromamba and BLAST/DIAMOND/Rfam databases out of `docker/api.Dockerfile`. Nextflow 25.10.0 and EPI2ME/clone-validation SIFs share one deduplicated hardlinked cache at `${BMS_CONTAINER_DIR}/ngs/shared_cache` with reference-counted `refs.json` garbage collection. |
+| **Tier 4: Opt-in ONT Instrument Stack** | `ont-minknow` | `biomodstack/bms-ont-minknow:local` (`docker/ont-minknow/Dockerfile`, `compose.ont-instrument.yml`, `60-minknow-core-standalone.rules`) | Optional Ubuntu 22.04 container running `minknow-core-standalone`, `ont-dorado-server`, `certs-gend`, and loopback `bms_host_agent.py` via NVIDIA CDI (`nvidia.com/gpu=all`) and `/dev/bus/usb` passthrough. Only needed on hosts with a physical USB MinION/Mk1B/Mk1D/Flongle instrument. |
 
-The installed MinKNOW catalog was checked read-only for DNA V14
-(`FLO-MIN114` / `SQK-LSK114`, 5 kHz) and direct RNA004
-(`FLO-MIN004RA` / `SQK-RNA004`, 4 kHz). Both resolve their sequencing protocols
-and MinKNOW's default HAC model through the BNS bridge. This catalog check uses
-sequencing-cell fixtures; it does not qualify physical acquisition with the
-test cell inserted. The test cell is for hardware checks, and its empty
-sequencing-kit list does not mean DNA or RNA support is missing. The bridge
-accepts both string identifiers and native `ProtocolInfo` lookup results.
+## Transactional Tool Lifecycle (`bms.tool-recipe.v2`)
 
-Configure `BMS_ONT_CONTAINER_RUNTIME=podman` and `BMS_CONTAINER_RUNTIME=podman`
-in the supported host environment for rootless Podman. Managed units preserve
-both selectors. Rootless worker commands keep the host UID so their output
-mounts and descriptor broker sockets remain accessible. Image admission still
-requires the exact approved hash. Docker remains supported.
+Every sequencing runtime is managed through the unified installer engine
+(`biomodstack_tools.py` / `./start_ui.sh tools` / `/api/tools/*`), which tracks
+owned artifacts, `.image-store` bindings, script directories, and weights in
+`${XDG_CONFIG_HOME:-$HOME/.config}/biomodstack/tools-v2/<tool>/manifest.json`:
 
-## Acceptance boundaries
+```sh
+# 1. Enable the sequencing module and inspect plan
+./start_ui.sh tools select ont
+./start_ui.sh tools plan dorado
 
-The ONT-platform receiving checks exercised the actual pinned tools: conversion
-and indexed lookup with exact ADC equality, the production descriptor broker and
-partitioning path, native Squigualiser plotting, bounded Squigulator production,
-and the offline two-track comparison renderer. All nine Dorado model aggregates
-and all five Medaka archive hashes matched their locks. CPU native basecalling
-checks covered DNA, RNA and modified bases. These checks qualify those receiving
-paths; they do not replace every workflow's governed live acceptance.
+# 2. Build / provision and verify with real container smoke checks
+./start_ui.sh tools build dorado --accept-license ONT-PL-1.0
+./start_ui.sh tools build ont-signal-tools
+./start_ui.sh tools build bms-plannotate
+./start_ui.sh tools build ont-clone-validation
 
-Managed-service acceptance also exercised native upload and external source
-registration, POD5 conversion by the running worker, external indexed BLOW5
-validation, and waveform retrieval of all 2,552 samples in the recorded-read
-fixture. External source provenance remains distinct from MinKNOW acquisition
-receipts. The descriptor broker supports long deployment paths without changing
-the persistent staging root or relaxing file confinement.
+# 3. Verify existing local artifacts (optionally adopting into tools-v2 manifest)
+./start_ui.sh tools verify ont-signal-tools --adopt-local
 
-A saved MolBio revision issued the immutable reference receipt for a synthetic
-12-read FASTQ job through the native prepare/preview/submit API. The managed CPU
-workflow completed alignment, dimer analysis, Bayesian consensus, IGV reporting
-and construct verification. Its observed consensus matched all 2,746 expected
-bases. The scientific verdict remained **REVIEW**, correctly retaining depth,
-strand-balance and topology limitations of this synthetic fixture. Workflow
-completion is not biological acceptance. Mounted UI tests, TypeScript checking
-and production compilation passed; these checks are not browser click-through
-or physical instrument acceptance.
+# 4. Atomic stage -> smoke -> swap -> prune update
+./start_ui.sh tools update ont-signal-tools
+./start_ui.sh tools update dorado --skip-weights
 
-BMS's governed Dorado execution currently requires its CUDA device and VRAM
-policy. A native CPU Dorado smoke check does not prove that BMS submits CPU
-basecalling jobs. A host without a compatible local NVIDIA device can acquire
-signal through MinKNOW and perform supported asynchronous analysis of existing
-reads. GPU, recorded-data and instrument-dependent acceptance must remain
-explicit wherever it has not run. Instrument acquisition is never started by
-the installation checks.
+# 5. Clean uninstall (unbinds .image-store / GCs unreferenced blobs; preserves weights by default)
+./start_ui.sh tools remove dorado
+./start_ui.sh tools remove dorado --purge-weights
+./start_ui.sh tools remove epi2me-16s --purge-cache
+```
+
+- **Atomic updates (`tools update`)** build into a staging path or staging OCI
+  tag, execute the recipe smoke checks against the staged artifact, swap only
+  after smoke passes, and prune superseded `.image-store` objects or Docker
+  image IDs. If smoke fails, the live image remains untouched.
+- **Clean uninstall (`tools remove`)** removes only installer-owned files,
+  unbinds `.image-store` lane selectors and GCs unreferenced objects, runs
+  script `uninstall_argv` with shared-cache refcount decrement, preserves
+  weights unless `--purge-weights` is passed (reporting reclaimable bytes),
+  and refuses to remove `ont-minknow` while an active MinKNOW protocol run is
+  reported by the host agent.
+- **Container runtime selection:** Set `BMS_ONT_CONTAINER_RUNTIME` (or
+  `BMS_CONTAINER_RUNTIME`) to `docker`, `podman`, `apptainer`, or `singularity`.
+  To override a Tier 2/3/4 OCI tag, set `<ENV>_TAG` (for example
+  `BMS_ONT_SQUIGUALISER_IMAGE_TAG`); the installer and API resolve the same
+  variable.
+
+## Opt-in Instrument Stack & Native Ubuntu MinKNOW Compatibility
+
+`compose.core-runtime.yml` contains zero MinKNOW host mounts, zero USB device
+rules, and defaults `BMS_ONT_MINKNOW_ENABLED=0`. Hosts with a physical ONT
+instrument choose one of two supported deployments:
+
+1. **Containerized Tier 4 stack (any Linux host with Docker/Podman + NVIDIA CDI):**
+   - Install the udev rule `docker/ont-minknow/60-minknow-core-standalone.rules`
+     into `/etc/udev/rules.d/` and reload udev (`udevadm control --reload-rules`).
+   - Build the image via `./start_ui.sh tools build ont-minknow --accept-license ONT-PL-1.0`.
+   - Start core + instrument together:
+     ```sh
+     BMS_ONT_MINKNOW_ENABLED=1 docker compose \
+       -f compose.core-runtime.yml \
+       -f compose.ont-instrument.yml up -d
+     ```
+2. **Native Ubuntu MinKNOW host (existing system MinKNOW packages):**
+   - Keep MinKNOW installed natively on Ubuntu and run only the loopback host
+     agent profile (`native-host-agent`):
+     ```sh
+     BMS_ONT_MINKNOW_ENABLED=1 docker compose \
+       -f compose.core-runtime.yml \
+       -f compose.ont-instrument.yml --profile native-host-agent up -d
+     ```
+
+In both modes, the API communicates exclusively over loopback HTTP
+(`BMS_HOST_AGENT_URL`, default `http://127.0.0.1:18798`), and start receipts
+are retained under `$XDG_STATE_HOME/biomodstack/ont-start-receipts.sqlite3`
+(default `$HOME/.local/state/biomodstack/`) so polling recovers active run
+bindings without issuing duplicate physical starts.
+
+## Portability & Clean-Clone Verification
+
+Every repository change is verified for host independence:
+
+- Run `scripts/check_portability_paths.sh` to verify zero host-specific home
+  directories, site mount points, tailnet addresses, or private scratch paths
+  exist in tracked files.
+- Run clean-clone smoke checks (`git clone --no-hardlinks`) under `env -i`
+  with isolated `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `BMS_DATA` to
+  confirm `./start_ui.sh discover --json` and `./start_ui.sh plan --runtime dev --json`
+  succeed without mutating the source tree.
+
+## Operational & Scientific Boundaries
+
+- Build outputs, container images, model weights, pLannotate databases, and
+  sequencing data stay outside Git under `${BMS_DATA}`, `${BMS_CONTAINER_DIR}`,
+  and `${BMS_WEIGHTS}`.
+- Scientific containers execute offline (`--network none`) without pulling
+  unverified images at job runtime.
+- Hosts without an NVIDIA GPU can run MolBio operations, raw-signal/squiggle
+  analysis, FASTQ/BAM inspection, and MinKNOW acquisition while GPU-dependent
+  Dorado basecalling remains explicitly gated on CUDA availability.
+- Instrument acquisition is never started automatically by installation or
+  verification commands.

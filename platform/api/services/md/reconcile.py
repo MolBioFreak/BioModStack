@@ -36,7 +36,8 @@ def _completed_segment_bounds(parent: Job | None, replica: MdReplicaRun) -> tupl
     if parent is None or not parent.output_dir:
         return None
     try:
-        root = Path(parent.output_dir).expanduser().resolve(strict=True)
+        from paths import resolve_runtime_data_path
+        root = resolve_runtime_data_path(parent.output_dir).resolve(strict=True)
         manifest = root / "replicas" / f"replica_{replica.replica_index}" / "manifest.json"
         if manifest.is_symlink() or not manifest.is_file():
             return None
@@ -54,7 +55,21 @@ def _completed_segment_bounds(parent: Job | None, replica: MdReplicaRun) -> tupl
     stages = payload.get("stages")
     if not isinstance(config, dict) or not isinstance(stages, dict):
         return None
-    production = config.get("stages", {}).get("production")
+    if config.get("schema") == "bms.md.job.v3" or isinstance(config.get("stages"), list):
+        final_stage = str(payload.get("final_stage") or "production")
+        endpoints = payload.get("native_endpoints")
+        endpoint = endpoints.get(final_stage) if isinstance(endpoints, dict) else None
+        if isinstance(endpoint, dict):
+            step = endpoint.get("step")
+            time_ps = endpoint.get("time_ps")
+            if (
+                isinstance(step, int) and not isinstance(step, bool) and step >= 0
+                and isinstance(time_ps, (int, float)) and not isinstance(time_ps, bool)
+            ):
+                return step, float(time_ps)
+        return None
+    config_stages = config.get("stages")
+    production = config_stages.get("production") if isinstance(config_stages, dict) else None
     observed = stages.get("production")
     if not isinstance(production, dict) or not isinstance(observed, dict):
         return None
@@ -280,53 +295,60 @@ async def reconcile_md_state(
     if not apply:
         return receipt
     for run, parent, projections, next_phase in planned:
-        if (parent is not None and next_phase in _ACTIVE_PARENT_PHASES
-                and parent.status != "cancelled" and not parent.awaiting_input
-                and not parent.execution_target_id
-                and not (parent.provenance or {}).get("component_context_path")):
-            parent.status = "running"
-            parent.queue_status = "running"
-            parent.error_message = None
-            parent.completed_at = None
-        for replica, segment, state in projections:
-            replica.state = state
-            if state in _TERMINAL_REPLICA_STATES:
-                if replica.failure is None:
-                    child = await session.get(Job, replica.child_job_id, populate_existing=True) if replica.child_job_id else None
-                    replica.failure = _failure_from_child(child, state)
-                replica.active = False
-                replica.completed_at = datetime.utcnow()
-                if segment is not None and segment.state not in _TERMINAL_REPLICA_STATES:
-                    segment.state = state
-                    segment.completed_at = datetime.utcnow()
-                    if state == "completed":
-                        from types import SimpleNamespace
-                        from services.remote_execution.executor import _joined_thread
-                        parent_record = (SimpleNamespace(id=parent.id, output_dir=parent.output_dir)
-                            if parent is not None else None)
-                        bounds = await _joined_thread(_completed_segment_bounds, parent_record,
-                            SimpleNamespace(replica_index=replica.replica_index))
-                        if bounds is not None:
-                            segment.end_step, segment.end_time_ps = bounds
-        if run.phase == "checkpointing":
-            try:
-                await finalize_pause(
-                    session,
-                    job_id=run.job_id,
-                    expected_version=run.state_version,
-                    idempotency_key=f"reconcile-pause:{run.job_id}:{run.state_version}",
-                )
+        try:
+            async with session.begin_nested():
+                if (parent is not None and next_phase in _ACTIVE_PARENT_PHASES
+                        and parent.status != "cancelled" and not parent.awaiting_input
+                        and not parent.execution_target_id
+                        and not (parent.provenance or {}).get("component_context_path")):
+                    parent.status = "running"
+                    parent.queue_status = "running"
+                    parent.error_message = None
+                    parent.completed_at = None
+                for replica, segment, state in projections:
+                    replica.state = state
+                    if state in _TERMINAL_REPLICA_STATES:
+                        if replica.failure is None:
+                            child = await session.get(Job, replica.child_job_id, populate_existing=True) if replica.child_job_id else None
+                            replica.failure = _failure_from_child(child, state)
+                        replica.active = False
+                        replica.completed_at = datetime.utcnow()
+                        if segment is not None and segment.state not in _TERMINAL_REPLICA_STATES:
+                            segment.state = state
+                            segment.completed_at = datetime.utcnow()
+                            if state == "completed":
+                                from types import SimpleNamespace
+                                from services.remote_execution.executor import _joined_thread
+                                parent_record = (SimpleNamespace(id=parent.id, output_dir=parent.output_dir)
+                                    if parent is not None else None)
+                                bounds = await _joined_thread(_completed_segment_bounds, parent_record,
+                                    SimpleNamespace(replica_index=replica.replica_index))
+                                if bounds is not None:
+                                    segment.end_step, segment.end_time_ps = bounds
+                if run.phase == "checkpointing":
+                    try:
+                        await finalize_pause(
+                            session,
+                            job_id=run.job_id,
+                            expected_version=run.state_version,
+                            idempotency_key=f"reconcile-pause:{run.job_id}:{run.state_version}",
+                        )
+                        continue
+                    except MdStateError as exc:
+                        if exc.code not in {"MD_PAUSE_INCOMPLETE"}:
+                            raise
+                if next_phase != run.phase:
+                    await append_event_cas(
+                        session, job_id=run.job_id,
+                        idempotency_key=f"reconcile:{run.job_id}:{run.state_version}:{next_phase}",
+                        event_type="reconciled", expected_version=run.state_version,
+                        next_phase=next_phase, payload={"replica_updates": len(projections)},
+                    )
+        except MdStateError as exc:
+            if exc.code == "MD_STATE_VERSION_CONFLICT":
+                logger.warning("Skipping MD reconciliation for %s due to concurrent state update: %s", run.job_id, exc)
                 continue
-            except MdStateError as exc:
-                if exc.code not in {"MD_PAUSE_INCOMPLETE"}:
-                    raise
-        if next_phase != run.phase:
-            await append_event_cas(
-                session, job_id=run.job_id,
-                idempotency_key=f"reconcile:{run.job_id}:{run.state_version}:{next_phase}",
-                event_type="reconciled", expected_version=run.state_version,
-                next_phase=next_phase, payload={"replica_updates": len(projections)},
-            )
+            raise
     await session.flush()
     receipt["applied"] = True
     return receipt

@@ -1,8 +1,8 @@
 # Protenix, built from upstream sources only.
 #   apptainer build protenix.sif apptainer/protenix.def
 # Inputs, all public:
-# - nvcr.io/nvidia/cuda 12.8 devel base (nvcc is needed for the LayerNorm kernel)
-# - PyTorch 2.7.1 cu128 wheels from download.pytorch.org
+# - nvcr.io/nvidia/cuda 13.5 devel base (nvcc prebuilds the LayerNorm CUDA extension)
+# - PyTorch 2.15.0+cu134 wheels from download.pytorch.org
 # - https://github.com/bytedance/Protenix at a fixed commit, with its own requirements.txt
 # - NVIDIA CUTLASS v3.5.1 (headers for the DeepSpeed attention kernel), as in the upstream Dockerfile
 # Weights and data files are not part of the image; they are bound at run time.
@@ -44,9 +44,12 @@ From: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
     uv --version
     uv python install 3.11
     uv venv --python 3.11 /opt/venv
-    export PATH="/opt/venv/bin:${PATH}"
+    export PATH="/opt/venv/bin:/usr/local/cuda/bin:${PATH}"
     export VIRTUAL_ENV=/opt/venv
     export PYTHONNOUSERSITE=1
+    export CUDA_HOME=/usr/local/cuda
+    export CUDA_PATH=/usr/local/cuda
+    unset NVCC_CCBIN || true
     PYTHON_BIN="/opt/venv/bin/python3"
 
     # Hold the chosen CUDA wheels during later tool dependency resolution.
@@ -59,140 +62,347 @@ From: nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04
 
     # Upstream Protenix at a fixed commit that includes Protenix-v2 model support.
     git clone https://github.com/bytedance/Protenix.git /opt/protenix
-    git -C /opt/protenix checkout bd54a05d047b8925a241056f36d619700604068a
+    git -C /opt/protenix checkout 85767b811c40ed46e73a9b39519cf6bfca8701ba
     # Drop upstream triton==3.3.1 pin (conflicts with torch 2.15+cu134 triton>=3.9) and use cu13 cuequivariance ops.
     sed -i -e "/^triton==/d" -e "s/^cuequivariance-ops-torch-cu12==0.8.0$/cuequivariance-ops-torch-cu13==0.8.0/" /opt/protenix/requirements.txt
     uv pip install --python /opt/venv/bin/python --compile --no-cache --override "$UV_CONSTRAINT" --index-strategy unsafe-best-match /opt/protenix
     git clone --depth 1 -b v3.5.1 https://github.com/NVIDIA/cutlass.git /opt/cutlass
     rm -rf /opt/protenix/.git /opt/cutlass/.git
 
-    # Patch Protenix CUDA extension build flags for Blackwell.
+    # Patch Protenix torch_ext_compile.py (honor explicit TORCH_CUDA_ARCH_LIST and
+    # support sm_120) and layer_norm.py (load prebuilt sibling .so directly without
+    # os.access rootfs mutation; prefer TORCH_EXTENSIONS_DIR on any fallback compile).
     "$PYTHON_BIN" - << 'PY'
+import re
 import site
 from pathlib import Path
 
-targets = [Path(p) for p in site.getsitepackages()]
-patched = False
-for base in targets:
-    path = base / "protenix" / "model" / "layer_norm" / "torch_ext_compile.py"
-    if not path.exists():
-        continue
-    text = path.read_text()
-    updated = text.replace(
-        'os.environ["TORCH_CUDA_ARCH_LIST"] = "7.0;8.0"',
-        'os.environ["TORCH_CUDA_ARCH_LIST"] = "7.0;8.0;8.6;9.0;12.0"',
-    )
-    updated = updated.replace("-std=c++17", "-std=c++20")
-    for arch_tok in ("arch=compute_100,code=sm_100", "arch=compute_90,code=sm_90"):
-        if "arch=compute_120,code=sm_120" not in updated and arch_tok in updated:
-            target_str = chr(34) + arch_tok + chr(34) + ","
-            add_str = target_str + chr(10) + "            " + chr(34) + "-gencode" + chr(34) + "," + chr(10) + "            " + chr(34) + "arch=compute_120,code=sm_120" + chr(34) + ","
-            updated = updated.replace(target_str, add_str, 1)
-            break
-    if updated != text:
-        path.write_text(updated)
-        print(f"Patched Blackwell CUDA flags in {path}")
-    else:
-        print(f"Blackwell CUDA flags already present in {path}")
-    patched = True
-    break
+PATCHED_TORCH_EXT_COMPILE = '''# [BMS-PROTENIX-TORCH-EXT-COMPILE]
+# Patched from upstream protenix/model/layer_norm/torch_ext_compile.py to honor
+# explicit TORCH_CUDA_ARCH_LIST (single-arch runtime fallback or multi-arch
+# image prebuild) and include sm_120 when supported by nvcc.
 
-if not patched:
-    raise SystemExit("Could not locate protenix/model/layer_norm/torch_ext_compile.py")
-PY
-
-    # If nvcc in this base image cannot compile sm_120, bake in a safe fallback
-    # so Blackwell runs do not fail at runtime.
-    "$PYTHON_BIN" - << 'PY'
+import os
+import re
+import shutil
 import subprocess
-import site
-from pathlib import Path
+from typing import Any, Optional
 
-nvcc_has_120 = False
-try:
-    out = subprocess.check_output(
-        ["/usr/local/cuda/bin/nvcc", "--list-gpu-arch"],
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    nvcc_has_120 = "compute_120" in out
-except Exception:
-    pass
-
-if nvcc_has_120:
-    print("nvcc supports compute_120; not forcing LayerNorm fallback.")
-    raise SystemExit(0)
-
-fallback_code = '''# [BMS-BLACKWELL-FALLBACK]
-import numbers
-from typing import Union
-
-import torch
-from torch.nn.parameter import Parameter
+from torch.utils.cpp_extension import CUDA_HOME, load
 
 
-class FusedLayerNorm(torch.nn.Module):
-    def __init__(
-        self,
-        normalized_shape: Union[int, list[int], torch.Size],
-        create_scale: bool = True,
-        create_offset: bool = True,
-        eps: float = 1e-5,
-    ) -> None:
-        super().__init__()
-        if isinstance(normalized_shape, numbers.Integral):
-            normalized_shape = (normalized_shape,)
-        self.normalized_shape = torch.Size(normalized_shape)
-        self.eps = eps
-        self.weight = Parameter(torch.ones(*normalized_shape)) if create_scale else None
-        self.bias = Parameter(torch.zeros(*normalized_shape)) if create_offset else None
-        self.reset_parameters()
+def _parse_arch_tokens(raw: str) -> list[tuple[str, bool]]:
+    parsed: list[tuple[str, bool]] = []
+    seen: set[tuple[str, bool]] = set()
+    for token in re.split(r"[;,\\s]+", raw.strip()):
+        if not token:
+            continue
+        include_ptx = token.upper().endswith("+PTX")
+        base = token[:-4] if include_ptx else token
+        match = re.fullmatch(r"(\\d+)\\.(\\d+)", base.strip())
+        if not match:
+            continue
+        code = f"{int(match.group(1))}{int(match.group(2))}"
+        item = (code, include_ptx)
+        if item not in seen:
+            seen.add(item)
+            parsed.append(item)
+    return parsed
 
-    def reset_parameters(self) -> None:
-        if self.weight is not None:
-            torch.nn.init.ones_(self.weight)
-        if self.bias is not None:
-            torch.nn.init.zeros_(self.bias)
 
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
-        weight = self.weight.to(dtype=input.dtype, device=input.device) if self.weight is not None else None
-        bias = self.bias.to(dtype=input.dtype, device=input.device) if self.bias is not None else None
-        return torch.nn.functional.layer_norm(
-            input,
-            self.normalized_shape,
-            weight,
-            bias,
-            self.eps,
+def _code_to_arch_str(code: str, include_ptx: bool = False) -> str:
+    value = int(code)
+    arch = f"{value // 10}.{value % 10}"
+    return f"{arch}+PTX" if include_ptx else arch
+
+
+def compile(
+    name: str,
+    sources: list[str],
+    extra_include_paths: list[str],
+    build_directory: Optional[str] = None,
+) -> Any:
+    _nvcc = shutil.which("nvcc")
+    if CUDA_HOME:
+        _candidate = os.path.join(CUDA_HOME, "bin", "nvcc")
+        if os.path.isfile(_candidate):
+            _nvcc = _candidate
+
+    _supported: set[str] = set()
+    try:
+        out = subprocess.check_output(
+            [_nvcc, "--list-gpu-arch"], text=True, stderr=subprocess.STDOUT
         )
+        _supported = set(re.findall(r"compute_(\\d+)", out))
+    except Exception:
+        _supported = {"80", "86", "89", "90", "100"}
+
+    explicit_raw = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
+    if explicit_raw:
+        requested = _parse_arch_tokens(explicit_raw)
+        selected = [
+            (code, ptx) for code, ptx in requested if (not _supported or code in _supported)
+        ]
+    else:
+        default_codes = ("80", "86", "89", "90", "100", "120")
+        selected = [
+            (code, False) for code in default_codes if (not _supported or code in _supported)
+        ]
+
+    if not selected:
+        fallback_code = "80" if (not _supported or "80" in _supported) else sorted(_supported, key=int)[0]
+        selected = [(fallback_code, False)]
+
+    gencode_flags: list[str] = []
+    for code, include_ptx in selected:
+        gencode_flags += ["-gencode", f"arch=compute_{code},code=sm_{code}"]
+        if include_ptx:
+            gencode_flags += ["-gencode", f"arch=compute_{code},code=compute_{code}"]
+
+    os.environ["TORCH_CUDA_ARCH_LIST"] = ";".join(
+        _code_to_arch_str(code, include_ptx) for code, include_ptx in selected
+    )
+
+    return load(
+        name=name,
+        sources=sources,
+        extra_include_paths=extra_include_paths,
+        extra_cflags=[
+            "-O3",
+            "-DVERSION_GE_1_1",
+            "-DVERSION_GE_1_3",
+            "-DVERSION_GE_1_5",
+        ],
+        extra_cuda_cflags=[
+            "-O3",
+            "--use_fast_math",
+            "-DVERSION_GE_1_1",
+            "-DVERSION_GE_1_3",
+            "-DVERSION_GE_1_5",
+            "-std=c++20",
+            "-maxrregcount=32",
+            "-U__CUDA_NO_HALF_OPERATORS__",
+            "-U__CUDA_NO_HALF_CONVERSIONS__",
+            "--expt-relaxed-constexpr",
+            "--expt-extended-lambda",
+        ]
+        + gencode_flags,
+        verbose=True,
+        build_directory=build_directory,
+    )
 '''
 
-updated_any = False
+PATCHED_LAYER_NORM_LOADER = '''# [BMS-PREBUILT-LAYERNORM-LOADER]
+def _bms_load_fast_layer_norm_cuda_v2():
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+
+    # 1. Load prebuilt sibling extension directly without probing os.access or
+    #    mutating the container rootfs (safe under read-only SIF and udocker).
+    if current_dir not in sys.path:
+        sys.path.insert(0, current_dir)
+    try:
+        return importlib.import_module("fast_layer_norm_cuda_v2")
+    except ImportError:
+        pass
+
+    # 2. If fallback JIT compilation is ever required at runtime, prefer an
+    #    explicit TORCH_EXTENSIONS_DIR over current_dir so udocker --allow-root
+    #    never writes into an ephemeral .image-view rootfs.
+    explicit_ext_dir = os.environ.get("TORCH_EXTENSIONS_DIR", "").strip()
+    if explicit_ext_dir:
+        build_directory = None
+    else:
+        build_directory = current_dir if os.access(current_dir, os.W_OK | os.X_OK) else None
+
+    if build_directory is None:
+        from torch.utils.cpp_extension import _get_build_directory
+
+        cache_dir = _get_build_directory("fast_layer_norm_cuda_v2", False)
+        if cache_dir not in sys.path:
+            sys.path.insert(0, cache_dir)
+        try:
+            return importlib.import_module("fast_layer_norm_cuda_v2")
+        except ImportError:
+            pass
+
+    from protenix.model.layer_norm.torch_ext_compile import compile
+
+    return compile(
+        name="fast_layer_norm_cuda_v2",
+        sources=[
+            os.path.join(f"{current_dir}/kernel", file)
+            for file in ["layer_norm_cuda.cpp", "layer_norm_cuda_kernel.cu"]
+        ],
+        extra_include_paths=[f"{current_dir}/kernel"],
+        build_directory=build_directory,
+    )
+
+
+fast_layer_norm_cuda_v2 = _bms_load_fast_layer_norm_cuda_v2()'''
+
+LOADER_BLOCK_RE = re.compile(
+    r'current_dir = os\.path\.dirname\(__file__\).*?build_directory=build_directory,\s*\)',
+    re.DOTALL,
+)
+
+patched_ext = False
+patched_ln = False
 for base in [Path(p) for p in site.getsitepackages()]:
     layer_dir = base / "protenix" / "model" / "layer_norm"
-    layer_norm_py = layer_dir / "layer_norm.py"
-    if not layer_norm_py.exists():
+    ext_path = layer_dir / "torch_ext_compile.py"
+    ln_path = layer_dir / "layer_norm.py"
+    if not ext_path.exists() or not ln_path.exists():
         continue
-    for so in layer_dir.glob("fast_layer_norm_cuda_v2*.so"):
-        so.unlink(missing_ok=True)
-    layer_norm_py.write_text(fallback_code)
-    print(f"Installed Blackwell-safe LayerNorm fallback at {layer_norm_py}")
-    updated_any = True
+
+    ext_path.write_text(PATCHED_TORCH_EXT_COMPILE, encoding="utf-8")
+    print(f"Patched torch_ext_compile.py at {ext_path}")
+    patched_ext = True
+
+    ln_text = ln_path.read_text(encoding="utf-8")
+    if "# [BMS-PREBUILT-LAYERNORM-LOADER]" not in ln_text:
+        updated_ln, count = LOADER_BLOCK_RE.subn(PATCHED_LAYER_NORM_LOADER, ln_text, count=1)
+        if count != 1:
+            raise SystemExit(f"Could not match loader block in {ln_path}")
+        ln_path.write_text(updated_ln, encoding="utf-8")
+        print(f"Patched prebuilt-first loader in {ln_path}")
+    patched_ln = True
     break
 
-if not updated_any:
-    raise SystemExit("Could not locate protenix/model/layer_norm/layer_norm.py")
+if not (patched_ext and patched_ln):
+    raise SystemExit("Could not locate protenix/model/layer_norm/{torch_ext_compile.py,layer_norm.py}")
+PY
+
+    # Precompile fast_layer_norm_cuda_v2.so in-image across supported datacenter
+    # and workstation GPUs (Ampere/Ada/Hopper/Blackwell) so runtime never pays
+    # multi-minute CUDA JIT compilation or writes into ephemeral udocker rootfs.
+    export MAX_JOBS=8
+    "$PYTHON_BIN" - << 'PY'
+import json
+import os
+import re
+import shutil
+import site
+import subprocess
+import sys
+from pathlib import Path
+
+layer_dir = None
+for base in [Path(p) for p in site.getsitepackages()]:
+    cand = base / "protenix" / "model" / "layer_norm"
+    if (cand / "torch_ext_compile.py").exists():
+        layer_dir = cand
+        break
+if layer_dir is None:
+    raise SystemExit("Could not locate protenix/model/layer_norm for prebuild")
+
+nvcc = "/usr/local/cuda/bin/nvcc" if os.path.isfile("/usr/local/cuda/bin/nvcc") else (shutil.which("nvcc") or "nvcc")
+nvcc_out = subprocess.check_output([nvcc, "--list-gpu-arch"], stderr=subprocess.STDOUT, text=True)
+supported_compute = sorted(set(re.findall(r"compute_(\d+)", nvcc_out)), key=int)
+supported_set = set(supported_compute)
+
+def _arch_code(arch: str) -> str:
+    major, minor = arch.split(".")
+    return f"{int(major)}{int(minor)}"
+
+base_archs = [arch for arch in ("8.0", "8.6", "8.9", "9.0", "10.0") if _arch_code(arch) in supported_set]
+if not base_archs:
+    raise SystemExit(f"nvcc supports none of the target LayerNorm architectures: {supported_compute}")
+
+candidate_plans = [base_archs + ["12.0"], base_archs] if "120" in supported_set else [base_archs]
+
+def _cleanup_build_artifacts(directory: Path, *, remove_so: bool = False) -> None:
+    patterns = ["*.o", "*.d", "build.ninja", ".ninja_deps", ".ninja_log", "lock"]
+    if remove_so:
+        patterns.append("fast_layer_norm_cuda_v2*.so")
+    for pattern in patterns:
+        for item in directory.glob(pattern):
+            item.unlink(missing_ok=True)
+
+from protenix.model.layer_norm.torch_ext_compile import compile as compile_layer_norm_ext
+
+sources = [
+    str(layer_dir / "kernel" / fname)
+    for fname in ("layer_norm_cuda.cpp", "layer_norm_cuda_kernel.cu")
+]
+include_paths = [str(layer_dir / "kernel")]
+
+compiled_archs = None
+last_error = None
+for archs in candidate_plans:
+    _cleanup_build_artifacts(layer_dir, remove_so=True)
+    sys.modules.pop("fast_layer_norm_cuda_v2", None)
+    os.environ["MAX_JOBS"] = os.environ.get("MAX_JOBS", "8")
+    os.environ["TORCH_CUDA_ARCH_LIST"] = ";".join(archs)
+    print(f"Prebuilding fast_layer_norm_cuda_v2 with TORCH_CUDA_ARCH_LIST={os.environ['TORCH_CUDA_ARCH_LIST']}")
+    try:
+        compile_layer_norm_ext(
+            name="fast_layer_norm_cuda_v2",
+            sources=sources,
+            extra_include_paths=include_paths,
+            build_directory=str(layer_dir),
+        )
+        compiled_archs = list(archs)
+        break
+    except Exception as exc:
+        last_error = exc
+        print(f"Prebuild attempt for {archs} failed: {exc}")
+
+if compiled_archs is None:
+    raise SystemExit(f"Failed to prebuild fast_layer_norm_cuda_v2: {last_error}")
+
+_cleanup_build_artifacts(layer_dir, remove_so=False)
+
+so_files = sorted(layer_dir.glob("fast_layer_norm_cuda_v2*.so"))
+if not so_files:
+    raise SystemExit(f"Prebuild succeeded but no fast_layer_norm_cuda_v2*.so found in {layer_dir}")
+so_path = so_files[0]
+
+verified_sm_cubins: list[str] = []
+cuobjdump = "/usr/local/cuda/bin/cuobjdump" if os.path.isfile("/usr/local/cuda/bin/cuobjdump") else shutil.which("cuobjdump")
+if cuobjdump:
+    try:
+        elf_out = subprocess.check_output([cuobjdump, "--list-elf", str(so_path)], stderr=subprocess.STDOUT, text=True)
+        verified_sm_cubins = sorted(
+            {f"sm_{m}" for m in re.findall(r"sm_(\d+)", elf_out)},
+            key=lambda s: int(s[3:]),
+        )
+    except Exception as exc:
+        print(f"Warning: cuobjdump inspection failed: {exc}")
+
+metadata = {
+    "schema_version": 1,
+    "extension": "fast_layer_norm_cuda_v2",
+    "so_filename": so_path.name,
+    "so_path": str(so_path),
+    "compiled_archs": compiled_archs,
+    "verified_sm_cubins": verified_sm_cubins,
+    "nvcc_supported_compute": supported_compute,
+}
+metadata_text = json.dumps(metadata, indent=2, sort_keys=True) + "\n"
+for dest in (Path("/opt/protenix/fast_layer_norm_archs.json"), layer_dir / "fast_layer_norm_archs.json"):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(metadata_text, encoding="utf-8")
+print("Recorded prebuilt LayerNorm metadata:", json.dumps(metadata, sort_keys=True))
 PY
 
 %environment
-    export PATH="/opt/venv/bin:$PATH"
+    export CUDA_HOME=/usr/local/cuda
+    export CUDA_PATH=/usr/local/cuda
+    unset NVCC_CCBIN || true
+    export PATH="/opt/venv/bin:/usr/local/cuda/bin:$PATH"
     export PYTHONNOUSERSITE=1
     export CUTLASS_PATH=/opt/cutlass
-    export XDG_CACHE_HOME=/tmp
-    export TRITON_CACHE_DIR=/tmp/triton
+    export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp}"
+    if [ -z "${BMS_JIT_CACHE_ROOT:-}" ]; then
+        export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/tmp/triton}"
+    fi
 
 %test
     set -eu
-    export PATH="/opt/venv/bin:$PATH"
+    export CUDA_HOME=/usr/local/cuda
+    export CUDA_PATH=/usr/local/cuda
+    unset NVCC_CCBIN || true
+    export PATH="/opt/venv/bin:/usr/local/cuda/bin:$PATH"
     export PYTHONNOUSERSITE=1
     export MPLCONFIGDIR=/tmp/matplotlib
     mkdir -p "$MPLCONFIGDIR"
@@ -201,11 +411,13 @@ PY
     hmmsearch -h | head -3
     python3 - << 'PY'
 import inspect
+import json
+import os
 import site
 import torch
+import torch.utils.cpp_extension as cpp_ext
 import protenix
 from pathlib import Path
-from protenix.model.layer_norm import layer_norm
 
 print("protenix", getattr(protenix, "__version__", "unknown"))
 print("torch", torch.__version__, "cuda", torch.version.cuda)
@@ -217,7 +429,37 @@ else:
     print("CUDA arch list unavailable in build-time test environment; skipping sm_120 assert")
 assert "/home/" not in str(Path(protenix.__file__)), f"protenix imported from user/home path: {protenix.__file__}"
 
-from runner.inference import URL
+# Verify prebuilt fast_layer_norm_cuda_v2*.so + metadata exist and import cleanly
+# in read-only mode without invoking nvcc or cpp_extension.load.
+layer_dir = Path(protenix.__file__).resolve().parent / "model" / "layer_norm"
+so_files = sorted(layer_dir.glob("fast_layer_norm_cuda_v2*.so"))
+assert so_files, f"Prebuilt fast_layer_norm_cuda_v2*.so missing from {layer_dir}"
+meta_path = Path("/opt/protenix/fast_layer_norm_archs.json")
+assert meta_path.is_file(), f"Missing LayerNorm metadata: {meta_path}"
+meta = json.loads(meta_path.read_text(encoding="utf-8"))
+assert meta.get("compiled_archs"), f"Empty compiled_archs in {meta_path}: {meta}"
+print("Prebuilt LayerNorm metadata:", json.dumps(meta, sort_keys=True))
+
+def _forbid_compile(*args, **kwargs):
+    raise AssertionError("fast_layer_norm_cuda_v2 attempted runtime compilation/nvcc")
+
+orig_load = cpp_ext.load
+orig_access = os.access
+try:
+    cpp_ext.load = _forbid_compile
+    os.access = lambda *args, **kwargs: False
+    from protenix.model.layer_norm import layer_norm
+finally:
+    cpp_ext.load = orig_load
+    os.access = orig_access
+
+assert hasattr(layer_norm, "FusedLayerNorm"), "FusedLayerNorm missing"
+assert hasattr(layer_norm, "fast_layer_norm_cuda_v2"), "fast_layer_norm_cuda_v2 extension not loaded"
+ext_file = Path(layer_norm.fast_layer_norm_cuda_v2.__file__).resolve()
+assert ext_file.parent == layer_dir.resolve(), f"Loaded extension outside image dir: {ext_file}"
+
+from runner.inference import URL, fix_cterminal_carboxyl_oxygens
+assert callable(fix_cterminal_carboxyl_oxygens), 'C-terminal carboxyl oxygen fix missing from Protenix runtime'
 assert "protenix-v2" in URL, "Protenix-v2 checkpoint mapping missing from runtime"
 print("Protenix-v2 checkpoint mapping available")
 
@@ -225,22 +467,24 @@ layer_norm_module_path = Path(inspect.getfile(layer_norm)).resolve()
 assert layer_norm_module_path.exists(), f"LayerNorm module path missing: {layer_norm_module_path}"
 print("Protenix import path:", protenix.__file__)
 print("LayerNorm module path:", layer_norm_module_path)
+print("Prebuilt LayerNorm .so:", ext_file)
 PY
     echo "Protenix container tests passed"
 
 %labels
     Author BioModStack
     Version 2.0-upstream
-    Description "Protenix built from upstream sources with a CUDA 13.5 runtime"
+    Description "Protenix built from upstream sources with a CUDA 13.5 runtime and prebuilt LayerNorm"
 
 %help
-    Protenix structure prediction container with Blackwell-safe runtime.
+    Protenix structure prediction container with prebuilt LayerNorm and Blackwell-safe runtime.
 
     Key properties:
     - Protenix upstream revision with Protenix-v2 support installed in-image
     - PyTorch 2.15.0+cu134 + CUDA 13.5 runtime (sm_120 support)
+    - Prebuilt fast_layer_norm_cuda_v2.so across Ampere/Ada/Hopper/Blackwell with arch metadata
+    - Read-only / udocker-safe LayerNorm loader (no rootfs mutation on import)
     - No dependency on host/user-site Python packages
-    - LayerNorm fallback baked when base nvcc cannot target compute_120
 
     Usage:
       apptainer exec --nv protenix.sif protenix pred --input input.json --out_dir results

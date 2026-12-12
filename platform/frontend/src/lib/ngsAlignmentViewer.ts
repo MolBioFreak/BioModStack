@@ -304,9 +304,13 @@ export interface BrowserAlignmentTrackInput {
     locusSlice?: AlignmentLocusSlice | null;
 }
 
+export const IGV_LOCUS_TRACK_ID = 'ngs-alignment-locus-slice';
+export const IGV_LOCUS_TRACK_NAME = 'Locus reads';
+export const IGV_PRIMARY_TRACK_ID = 'ngs-alignment-reads';
+
 export interface BrowserAlignmentTrackSource {
     kind: 'full' | 'preview' | 'locus';
-    name: 'Reads' | 'Read preview' | 'Locus reads';
+    name: 'Reads' | 'Read preview' | typeof IGV_LOCUS_TRACK_NAME;
     bamUrl: string;
     baiUrl: string;
     byteSize: number;
@@ -326,7 +330,7 @@ export function resolveBrowserAlignmentTrackSource(input: BrowserAlignmentTrackI
     };
     if (input.locusSlice) {
         return {
-            kind: 'locus', name: 'Locus reads', bamUrl: input.locusSlice.bam.url,
+            kind: 'locus', name: IGV_LOCUS_TRACK_NAME, bamUrl: input.locusSlice.bam.url,
             baiUrl: input.locusSlice.index.url, byteSize: input.locusSlice.bam.size_bytes,
             selectedReadCount: input.locusSlice.selected_read_count,
             availableReadCount: input.locusSlice.overlapping_read_count,
@@ -358,6 +362,7 @@ export function buildAlignmentTrackConfig(
     options: { displayMode?: string; colorBy?: string; groupBy?: string } = {},
 ): Record<string, unknown> {
     return {
+        id: source.kind === 'locus' ? IGV_LOCUS_TRACK_ID : IGV_PRIMARY_TRACK_ID,
         name: source.name, type: 'alignment', format: 'bam', url: source.bamUrl, indexURL: source.baiUrl,
         showSoftClips: true, showCoverage: source.kind === 'full', showMismatches: true, showAllBases: true,
         showInsertionText: true, autoHeight: false, height, displayMode: options.displayMode || 'EXPANDED',
@@ -400,16 +405,21 @@ export function parseLocalIgvRange(
     value: string,
     referenceContig: string,
     referenceLength: number,
+    contigs?: Array<{ contig: string; length_bp: number }> | null,
 ): string | null {
     if (!referenceContig || !Number.isInteger(referenceLength) || referenceLength < 1) return null;
     const match = /^([^:\s]+):(\d+)-(\d+)$/.exec(value.trim());
-    if (!match || match[1] !== referenceContig) return null;
+    if (!match) return null;
+    const requestedContig = match[1];
+    const allowedContig = contigs?.find((item) => item.contig === requestedContig)
+        ?? (requestedContig === referenceContig ? { contig: referenceContig, length_bp: referenceLength } : null);
+    if (!allowedContig || !Number.isInteger(allowedContig.length_bp) || allowedContig.length_bp < 1) return null;
     const start = Number(match[2]);
     const end = Number(match[3]);
-    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end > referenceLength) {
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end > allowedContig.length_bp) {
         return null;
     }
-    return `${referenceContig}:${start}-${end}`;
+    return `${allowedContig.contig}:${start}-${end}`;
 }
 
 export function resolveBoundSessionLocus(

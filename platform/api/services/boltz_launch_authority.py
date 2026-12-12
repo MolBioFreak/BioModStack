@@ -1,21 +1,36 @@
 """Private launch-owned Boltz input roster. No workflow/output can mint authority."""
 import base64
+from collections.abc import Mapping
 import hashlib
 import json
 from pathlib import Path
 import re
 
 from services.core_protein_scientific_contract import revision_for_job
-from services.frustrampnn.contracts import canonical_json_bytes
+from services.canonical_json import canonical_json_bytes
 
 KEY = 'boltz_launch_authority'
 TRANSPORT = ('boltz_launch_authority_path', 'boltz_launch_authority_sha256')
 TRANSPORT_FILENAME = '.boltz-launch-authority.json'
 MAX_BYTES = 2 * 1024 * 1024
+RUNTIME_BOOKKEEPING_KEYS = frozenset({
+    'execution_attempts',
+    'cancellation_receipt',
+    '_global_resource_admission',
+    '_global_dispatch_authority',
+    'resource_usage_receipts',
+})
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def request_digest(params):
+    source = params or {}
+    if isinstance(source, Mapping):
+        source = {k: v for k, v in source.items() if k not in RUNTIME_BOOKKEEPING_KEYS}
+    return digest(canonical_json_bytes(source))
 
 
 def sequence_metadata(sequence, name):
@@ -74,8 +89,12 @@ def build_authority(job, command):
     params = command_params(command)
     if any(key in params for key in TRANSPORT):
         raise ValueError('Boltz launch authority transport is server-owned')
-    root = str(Path(job.output_dir).absolute())
-    if params.get('out_dir', root) != root or params.get('job_id', str(job.id)) != str(job.id):
+    from paths import resolve_runtime_data_path
+    from services.storage_paths import same_storage_path
+    if not job.output_dir:
+        raise ValueError('missing Boltz launch output directory')
+    root = str(resolve_runtime_data_path(job.output_dir).resolve())
+    if not same_storage_path(params.get('out_dir', root), root) or params.get('job_id', str(job.id)) != str(job.id):
         raise ValueError('foreign Boltz launch binding')
     attempt = job.retry_count
     if type(attempt) is not int or attempt < 0:
@@ -144,7 +163,7 @@ def build_authority(job, command):
         raise ValueError('unsafe Boltz task namespace')
     authority = dict(schema_name='boltz_launch_authority', schema_version=1, job_id=str(job.id),
         model_id=job.model_id, mode=job.mode,
-        attempt=attempt, result_root=root, request_sha256=digest(canonical_json_bytes(job.params or {})),
+        attempt=attempt, result_root=root, request_sha256=request_digest(job.params),
         tasks=sorted(tasks, key=lambda task: task['namespace']), input_files=files)
     if len(canonical_json_bytes(authority)) > MAX_BYTES:
         raise ValueError('Boltz launch authority exceeds byte bound')

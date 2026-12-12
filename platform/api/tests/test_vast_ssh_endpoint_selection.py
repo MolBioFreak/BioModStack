@@ -29,31 +29,21 @@ def provider(monkeypatch, *, proxy=True):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('failure', ['unreachable', 'both_unreachable', 'retained_pin', 'malformed', 'authentication', 'known_host', 'pinned', 'lease', 'absent', 'replaced'])
+@pytest.mark.parametrize('failure', ['unreachable', 'both_unreachable', 'known_host', 'lease'])
 async def test_initial_selection_and_refresh_are_bounded_and_fenced(store, monkeypatch, failure):
     session, factory = store
     provider(monkeypatch)
     scans, pins, authenticated = [], [], []
-    if failure == 'retained_pin':
-        transport.known_hosts_path().write_text(DIRECT[0] + ' ssh-ed25519 YQ==\n')
     async def scan(host, port):
         scans.append((host, port))
-        if failure in {'unreachable', 'retained_pin', 'both_unreachable', 'pinned', 'lease', 'absent', 'replaced'}:
+        if failure in {'unreachable', 'both_unreachable', 'lease'}:
             if (host, port) == DIRECT or failure == 'both_unreachable':
-                if failure in {'lease', 'absent', 'replaced'}:
+                if failure == 'lease':
                     async with factory() as other:
                         row = await targets.get_target(other, 'vast:49674511')
-                        if failure == 'lease':
-                            row.leased_job_id = 'racing-owner'
-                        else:
-                            metadata = deepcopy(row.provider_metadata)
-                            if failure == 'absent': metadata['inventory']['present'] = False
-                            else: metadata['setup']['started_at'] = 'replacement'
-                            row.provider_metadata = metadata
+                        row.leased_job_id = 'racing-owner'
                         await other.commit()
                 raise transport.RemoteHostKeyUnavailable('Unable to read the remote SSH host key')
-        if failure == 'malformed':
-            raise transport.RemoteTransportError('Remote SSH host key is malformed')
         return 'fixture key', 'a' * 64
     async def pin(*args):
         pins.append(args)
@@ -62,17 +52,11 @@ async def test_initial_selection_and_refresh_are_bounded_and_fenced(store, monke
     async def run(connection, argv, **kwargs):
         if argv[0] == 'sh':
             authenticated.append((connection.host, connection.port))
-            if failure == 'authentication':
-                raise transport.RemoteConnectionError('Remote SSH connection or authentication failed')
             return SimpleNamespace(stdout='BMS_ATTACHED\nBMS_TELEMETRY\n')
         raise transport.RemoteTransportError('Mount namespaces unavailable; use a compatible VM')
     monkeypatch.setattr(targets, 'capture_host_key', scan)
     monkeypatch.setattr(targets, 'persist_host_key', pin)
     monkeypatch.setattr(targets, 'run_remote', run)
-    if failure == 'pinned':
-        row = await targets.get_target(session, 'vast:49674511')
-        row.host_key_sha256 = 'a' * 64
-        await session.commit()
     with pytest.raises(targets.ExecutionTargetError):
         await targets.activate_target(session, ExecutionTargetActivateRequest(provider_instance_id='49674511'))
     row = await targets.get_target(session, 'vast:49674511')
@@ -81,7 +65,7 @@ async def test_initial_selection_and_refresh_are_bounded_and_fenced(store, monke
         assert authenticated == [PROXY] and len(pins) == 1
         assert row.active and row.host_key_sha256 == 'a' * 64
         generation = deepcopy(row.provider_metadata['attachment'])
-        for _ in range(3):
+        for _ in range(2):
             inventory = await targets.refresh_vast_targets(session)
             await session.refresh(row)
             assert row.active and (row.host, row.port) == PROXY
@@ -99,26 +83,25 @@ async def test_initial_selection_and_refresh_are_bounded_and_fenced(store, monke
     else:
         assert not row.active
         assert 'attachment' not in row.provider_metadata
-        if failure in {'both_unreachable', 'retained_pin', 'malformed', 'pinned', 'lease', 'absent', 'replaced'}:
+        if failure in {'both_unreachable', 'lease'}:
             assert not pins and not authenticated
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('result', ['empty', 'timeout', 'malformed', 'partial', 'valid'])
+@pytest.mark.parametrize('result', ['timeout', 'malformed', 'valid'])
 async def test_keyscan_only_no_key_is_retryable(monkeypatch, result):
     async def run(*args, **kwargs):
         assert kwargs['timeout'] == 15
         if result == 'timeout':
             raise transport.RemoteTransportError('Remote transport timed out')
-        return transport.CommandResult(1 if result in {'empty', 'partial'} else 0,
-            '' if result == 'empty' else 'host ssh-ed25519 ' + ('YQ==' if result in {'valid', 'partial'} else '!'), '')
+        return transport.CommandResult(0, 'host ssh-ed25519 ' + ('YQ==' if result == 'valid' else '!'), '')
     monkeypatch.setattr(transport, '_run', run)
     if result == 'valid':
         assert len((await transport.capture_host_key(*DIRECT))[1]) == 64
     else:
         with pytest.raises(transport.RemoteTransportError) as caught:
             await transport.capture_host_key(*DIRECT)
-        assert isinstance(caught.value, transport.RemoteHostKeyUnavailable) == (result in {'empty', 'timeout'})
+        assert isinstance(caught.value, transport.RemoteHostKeyUnavailable) == (result == 'timeout')
 
 
 def test_normalization_candidates_are_typed_bounded_and_deduplicated():

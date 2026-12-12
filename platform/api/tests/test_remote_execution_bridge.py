@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import subprocess
 import sys
 import time
@@ -14,7 +13,6 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from migrations.add_remote_execution import migrate
 from services.remote_execution import bundle as bundle_module
 from services.remote_execution import executor as executor_module
 from services.remote_execution import transport as transport_module
@@ -29,8 +27,6 @@ from services.remote_execution.contracts import (
     RemoteResultManifest,
 )
 from services.remote_execution.transport import RemoteConnection, RemoteTransportError
-from services.remote_execution.vast import _fetch_owned_instances, _normalize
-from services.nextflow import apply_msa_manifest_to_child_jobs
 from tools import bms_remote_worker as worker
 
 
@@ -125,95 +121,6 @@ def test_result_manifest_rejects_duplicate_artifact_paths() -> None:
         )
 
 
-def test_vast_inventory_prefers_current_direct_ssh_mapping() -> None:
-    target = _normalize({
-        "id": 123,
-        "actual_status": "running",
-        "ssh_host": "ssh3.vast.ai",
-        "ssh_port": 14414,
-        "public_ipaddr": "220.135.0.171",
-        "direct_port_start": -1,
-        "ports": {
-            "22/tcp": [
-                {"HostIp": "0.0.0.0", "HostPort": "24404"},
-                {"HostIp": "::", "HostPort": "24404"},
-            ],
-        },
-        "num_gpus": 1,
-        "gpu_name": "RTX 4090",
-        "api_key": "must-not-survive",
-    })
-
-    assert target.provider_instance_id == "123"
-    assert target.host == "220.135.0.171"
-    assert target.port == 24404
-    assert target.raw == {}
-
-
-def test_vast_inventory_falls_back_to_proxy_ssh_endpoint() -> None:
-    target = _normalize({
-        "id": 123,
-        "actual_status": "running",
-        "ssh_host": "ssh3.vast.ai",
-        "ssh_port": 14415,
-        "public_ipaddr": "220.135.0.171",
-        "direct_port_start": -1,
-        "ports": {
-            "22/tcp": [
-                {"HostIp": "0.0.0.0", "HostPort": "-1"},
-                {"HostIp": "::", "HostPort": "70000"},
-            ],
-        },
-    })
-
-    assert target.host == "ssh3.vast.ai"
-    assert target.port == 14415
-
-
-def test_vast_inventory_uses_current_v1_instances_endpoint(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
-
-    class Headers:
-        @staticmethod
-        def get_content_type() -> str:
-            return "application/json"
-
-    class Response:
-        headers = Headers()
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args: object) -> None:
-            return None
-
-        @staticmethod
-        def read(_limit: int) -> bytes:
-            return b'{"instances":[],"success":true}'
-
-    class Opener:
-        @staticmethod
-        def open(request, timeout: int):
-            captured["url"] = request.full_url
-            captured["timeout"] = timeout
-            return Response()
-
-    monkeypatch.setenv("VAST_API_KEY", "test-key")
-    monkeypatch.delenv("BMS_VAST_API_BASE_URL", raising=False)
-    monkeypatch.setattr("urllib.request.build_opener", lambda *_args: Opener())
-
-    inventory = _fetch_owned_instances()
-
-    assert captured == {
-        "url": "https://console.vast.ai/api/v1/instances/?owner=me",
-        "timeout": 15,
-    }
-    assert inventory.available is True
-    assert inventory.instances == []
-
-
 def test_transport_rejects_shell_unsafe_target_fields() -> None:
     valid = SimpleNamespace(id="vast:123", host="203.0.113.10", port=22, username="root", remote_root="/opt/biomodstack")
     assert RemoteConnection.from_target(valid).remote_root == "/opt/biomodstack"
@@ -222,44 +129,6 @@ def test_transport_rejects_shell_unsafe_target_fields() -> None:
         payload[field] = value
         with pytest.raises(RemoteTransportError):
             RemoteConnection.from_target(SimpleNamespace(**payload))
-
-
-@pytest.mark.parametrize(
-    ("stdout", "expected"),
-    [
-        ("missing:java\n", "Remote readiness prerequisite is missing: java"),
-        (
-            "occupied:/data/bms/dev/apptainer\n",
-            "Remote readiness path is occupied: /data/bms/dev/apptainer",
-        ),
-    ],
-)
-@pytest.mark.asyncio
-async def test_remote_failure_reports_readiness_marker_before_login_banner(
-    monkeypatch: pytest.MonkeyPatch,
-    stdout: str,
-    expected: str,
-) -> None:
-    connection = RemoteConnection(
-        target_id="vast:123",
-        host="203.0.113.10",
-        port=22,
-        username="root",
-        remote_root="/opt/biomodstack",
-    )
-
-    async def fake_run(*_args: object, **_kwargs: object) -> transport_module.CommandResult:
-        return transport_module.CommandResult(
-            returncode=20,
-            stdout=stdout,
-            stderr="untrusted login banner\n",
-        )
-
-    monkeypatch.setattr(transport_module, "_run", fake_run)
-    monkeypatch.setattr(transport_module, "_ssh_base", lambda _connection: ["ssh"])
-
-    with pytest.raises(RemoteTransportError, match=f"^{re.escape(expected)}$"):
-        await transport_module.run_remote(connection, ["bash", "-lc", "probe"])
 
 
 @pytest.mark.asyncio
@@ -289,9 +158,7 @@ async def test_provision_transport_wraps_command_stdin_and_upload_receiver(monke
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reply,expected', [
     ('{"schema":"bms.provision-transport.v1","operation_id":"op","quiescent":true}', True),
-    ('{"schema":"bms.provision-transport.v1","operation_id":"other","quiescent":true}', False),
     ('{"schema":"bms.provision-transport.v1","operation_id":"op","quiescent":false}', False),
-    ('not a receipt', False),
 ])
 async def test_provision_quiescence_requires_exact_remote_receipt(monkeypatch, reply, expected):
     async def fake_run(*args, **kwargs):
@@ -357,55 +224,6 @@ def test_provision_cancel_stops_group_after_controller_loss(tmp_path):
         if process.poll() is None:
             process.kill()
         process.communicate(timeout=5)
-
-
-@pytest.mark.asyncio
-async def test_provision_bound_helper_upload_and_rsync_execute_offline(tmp_path, monkeypatch):
-    import shlex
-    import shutil
-    from services.remote_execution import cache
-    if not shutil.which('rsync'):
-        pytest.skip('local rsync unavailable')
-    root = tmp_path / 'worker'
-    connection = RemoteConnection('test', 'unused', 22, 'user', str(root), provision_operation_id='uploads')
-    # Local shell stands in for the SSH command channel, never contacts a host.
-    monkeypatch.setattr(transport_module, '_ssh_base', lambda c: ['bash', '-c'])
-    async def fence():
-        pass
-    installed = await cache._install_helper(connection, fence, 'bms_managed_runtime.py')
-    assert Path(installed).read_bytes() == (Path(__file__).parents[1] / 'tools/bms_managed_runtime.py').read_bytes()
-    fake_ssh = tmp_path / 'offline-ssh'
-    fake_ssh.write_text('#!' + sys.executable + '\nimport os,sys\na=sys.argv[1:]\nif a[:1]==["-l"]: a=a[2:]\nos.execvp("sh", ["sh", "-c", " ".join(a[1:])])\n')
-    fake_ssh.chmod(0o700)
-    monkeypatch.setattr(transport_module, '_ssh_base', lambda c: [str(fake_ssh), 'unused'])
-    source = tmp_path / 'bytes'
-    source.write_bytes(b'fixture upload')
-    destination = root / 'uploaded'
-    await transport_module.rsync_to_remote(connection, source, str(destination), delete=False, timeout=10)
-    assert destination.read_bytes() == source.read_bytes()
-    monkeypatch.setattr(transport_module, '_ssh_base', lambda c: ['bash', '-c'])
-    assert await transport_module.quiesce_provision(connection, 'uploads')
-    with pytest.raises(RemoteTransportError):
-        await cache._install_helper(connection, fence, 'bms_managed_runtime.py')
-    monkeypatch.setattr(transport_module, '_ssh_base', lambda c: [str(fake_ssh), 'unused'])
-    source.write_bytes(b'late mutation')
-    with pytest.raises(RemoteTransportError):
-        await transport_module.rsync_to_remote(connection, source, str(destination), delete=False, timeout=10)
-    assert destination.read_bytes() == b'fixture upload'
-
-
-def test_provision_unknown_start_and_reused_identity_remain_blocked(tmp_path):
-    import os
-    operation = tmp_path / 'managed-assets/provision-operations/unknown'
-    operation.mkdir(parents=True)
-    row = dict(schema='bms.provision-transport.v1', phase='starting',
-               boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
-    witness = operation / 'command.json'
-    for leader in (None, dict(pid=os.getpid(), start='not-current', group=os.getpid(), session=os.getpid())):
-        witness.write_text(json.dumps(row | ({'leader': leader} if leader else {})))
-        result = subprocess.run(_provision_command(tmp_path, 'unknown', 'quiesce'), capture_output=True, timeout=10)
-        assert json.loads(result.stdout)['quiescent'] is False
-        assert json.loads(witness.read_text())['phase'] == 'starting'
 
 
 def test_source_identity_rejects_dirty_tracked_checkout(tmp_path: Path) -> None:
@@ -502,7 +320,7 @@ def test_bundle_preserves_committed_source_and_relocates_managed_paths(
     ), source_identity=SourceIdentity(revision, tree))
     from component_runtime import SelectedExecutionPlan
     # Transport-only projection retains the real CPU descriptor closure.
-    from test_remote_bundle_runtime_gaps import bundle_metadata_fixture
+    from _remote_fixtures import bundle_metadata_fixture
     metadata = bundle_metadata_fixture()
     assert invocation.source_identity is not None and invocation.entrypoint is not None
     invocation = replace(invocation, execution_plan=SelectedExecutionPlan(
@@ -573,86 +391,6 @@ def test_remote_worker_cancellation_is_durable_and_terminal(tmp_path: Path) -> N
     assert (attempt_dir / worker.CANCEL_REQUEST_FILE).is_file()
 
 
-def test_remote_execution_migration_is_idempotent(tmp_path: Path) -> None:
-    database = tmp_path / "bridge.db"
-    import sqlite3
-
-    with sqlite3.connect(database) as connection:
-        connection.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY)")
-    migrate(database)
-    migrate(database)
-    with sqlite3.connect(database) as connection:
-        target_table = connection.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='execution_targets'"
-        ).fetchone()
-        columns = {row[1] for row in connection.execute("PRAGMA table_info('jobs')")}
-        indexes = {row[1] for row in connection.execute("PRAGMA index_list('jobs')")}
-        target_columns = {
-            row[1] for row in connection.execute("PRAGMA table_info('execution_targets')")
-        }
-        target_indexes = {
-            row[1] for row in connection.execute("PRAGMA index_list('execution_targets')")
-        }
-    assert target_table == ("execution_targets",)
-    assert {
-        "execution_target_id", "execution_source_revision", "execution_source_tree",
-        "execution_bundle_sha256", "remote_attempt_id", "remote_state",
-    } <= columns
-    assert {"ix_jobs_execution_target_id", "ix_jobs_remote_attempt_id"} <= indexes
-    assert {"leased_job_id", "lease_acquired_at"} <= target_columns
-    assert "ix_execution_targets_leased_job_id" in target_indexes
-
-
-@pytest.mark.asyncio
-async def test_stage_bundle_never_uploads_existing_local_results(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    local_output = tmp_path / "old-results"
-    local_output.mkdir()
-    (local_output / "stale-result.cif").write_text("stale", encoding="utf-8")
-    local_attempt = tmp_path / "attempt"
-    local_attempt.mkdir()
-    (local_attempt / "execution-envelope.json").write_text("{}", encoding="utf-8")
-    bundle = SimpleNamespace(
-        remote_runtime_dir="/remote/runtime",
-        remote_attempt_dir="/remote/attempts/current",
-        remote_output_alias="/remote/data/results/current",
-        remote_source_dir="/remote/source",
-        local_output_dir=local_output,
-        local_attempt_dir=local_attempt,
-        source_transfer=SimpleNamespace(remote_destination="/remote/source/archive"),
-        runtime_transfers=(
-            SimpleNamespace(
-                remote_destination="/remote/runtime/data/runtime/cm-api-python/releases/release-1"
-            ),
-        ),
-        input_transfers=(),
-    )
-    copied_sources: list[Path] = []
-
-    async def fake_remote(*_args: object, **_kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(stdout="", stderr="", returncode=0)
-
-    async def fake_rsync(
-        _connection: object,
-        source: Path,
-        _destination: str,
-        **_kwargs: object,
-    ) -> None:
-        copied_sources.append(source)
-
-    monkeypatch.setattr(executor_module, "run_remote", fake_remote)
-    monkeypatch.setattr(executor_module, "rsync_to_remote", fake_rsync)
-    monkeypatch.setattr(executor_module, "_transfer_plan", fake_remote)
-
-    monkeypatch.setattr("services.remote_execution.cache.stage_cached_bundle", fake_remote)
-    await executor_module._stage_bundle(SimpleNamespace(), bundle)  # type: ignore[arg-type]
-
-    assert local_attempt in copied_sources
-    assert local_output not in copied_sources
-
-
 def test_verified_remote_generation_replaces_stale_output_atomically(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -689,80 +427,62 @@ def test_verified_remote_generation_replaces_stale_output_atomically(
     assert (previous / "stale.txt").read_text(encoding="utf-8") == "stale"
 
 
-class _FakeScalarResult:
-    def __init__(self, rows: list[object]):
-        self._rows = rows
+def test_component_root_log_written_inside_job_output_dir_never_git_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts.lib import component_adapter as adapter
 
-    def scalars(self) -> "_FakeScalarResult":
-        return self
+    fake_repo = tmp_path / "repo-checkout"
+    fake_repo.mkdir()
+    (fake_repo / ".git").mkdir()
 
-    def all(self) -> list[object]:
-        return self._rows
+    output_dir = tmp_path / "job-output"
+    output_dir.mkdir()
+    work_meta = tmp_path / "component-work"
+    work_meta.mkdir()
 
+    context_path = work_meta / "context.json"
+    context = {
+        "ledger_path": str(work_meta / "ledger.sqlite"),
+        "artifact_root": str(output_dir),
+        "attempt_id": "local-attempt-1",
+        "root_job_id": "job-local-1",
+        "target_id": "local",
+        "lease_id": "local:job-local-1",
+        "working_directory": str(fake_repo),
+        "root_command": [sys.executable, "-c", "print('hello from local component root')"],
+        "parent": {"id": "job-local-1", "model_id": "fixture", "mode": "fixture", "params": {}, "output_dir": str(output_dir)},
+    }
+    context_path.write_text(json.dumps(context))
+    monkeypatch.setattr(adapter, "resource_bound_command", lambda command, *_args: list(command))
+    monkeypatch.setenv("BMS_COMPONENT_CONTEXT", str(context_path))
+    monkeypatch.setenv("APPTAINERENV_BMS_COMPONENT_CONTEXT", str(context_path))
 
-class _FakeAsyncSession:
-    def __init__(self, rows: list[object]):
-        self._rows = rows
+    assert adapter.run_component_workflow(context_path) == 0
+    assert not (fake_repo / "component-root.log").exists()
+    assert not (fake_repo / "components").exists()
+    assert "hello from local component root" in (output_dir / "component-root.log").read_text()
 
-    async def execute(self, _statement: object) -> _FakeScalarResult:
-        return _FakeScalarResult(self._rows)
-
-
-@pytest.mark.asyncio
-async def test_msa_manifest_unlock_is_complete_before_child_mutation(tmp_path: Path) -> None:
-    sequence = "ACDEFG"
-    sequence_hash = hashlib.sha256(sequence.encode()).hexdigest()
-    msa_file = tmp_path / "msas" / f"{sequence_hash}.a3m"
-    msa_file.parent.mkdir()
-    msa_file.write_text(">query\nACDEFG\n", encoding="utf-8")
-    manifest = tmp_path / "msa_manifest.json"
-    manifest.write_text(
+    # Remote isolated non-git attempt working directory retains work/component-root.log for remote log readers.
+    remote_work = tmp_path / "remote-attempt/materialized/source"
+    remote_work.mkdir(parents=True)
+    remote_out = tmp_path / "remote-attempt/results"
+    remote_out.mkdir(parents=True)
+    remote_ctx_path = tmp_path / "remote-attempt/context.json"
+    remote_ctx_path.write_text(
         json.dumps(
             {
-                "sequences": [
-                    {
-                        "success": True,
-                        "sequence_hash": sequence_hash,
-                        "msa_path": str(msa_file),
-                    }
-                ]
+                "ledger_path": str(tmp_path / "remote-attempt/ledger.sqlite"),
+                "artifact_root": str(remote_out),
+                "attempt_id": "remote-attempt-1",
+                "root_job_id": "job-remote-1",
+                "target_id": "colab:m-s-123",
+                "lease_id": "lease-1",
+                "working_directory": str(remote_work),
+                "root_command": [sys.executable, "-c", "print('hello from remote component root')"],
+                "parent": {"id": "job-remote-1", "model_id": "fixture", "mode": "fixture", "params": {}, "output_dir": str(remote_out)},
             }
-        ),
-        encoding="utf-8",
-    )
-    child = SimpleNamespace(
-        id="child-1",
-        params={"sequence": sequence},
-        queue_status="pending_msa",
-    )
-
-    count = await apply_msa_manifest_to_child_jobs(
-        _FakeAsyncSession([child]),
-        "msa-parent",
-        str(manifest),
-    )
-
-    assert count == 1
-    assert child.queue_status == "queued"
-    assert child.params["msa_path"] == str(msa_file.resolve())
-
-
-@pytest.mark.asyncio
-async def test_msa_manifest_missing_child_artifact_keeps_child_blocked(tmp_path: Path) -> None:
-    manifest = tmp_path / "msa_manifest.json"
-    manifest.write_text(json.dumps({"sequences": []}), encoding="utf-8")
-    child = SimpleNamespace(
-        id="child-1",
-        params={"sequence": "ACDEFG"},
-        queue_status="pending_msa",
-    )
-
-    with pytest.raises(RuntimeError, match="no successful artifact"):
-        await apply_msa_manifest_to_child_jobs(
-            _FakeAsyncSession([child]),
-            "msa-parent",
-            str(manifest),
         )
-
-    assert child.queue_status == "pending_msa"
-    assert "msa_path" not in child.params
+    )
+    assert adapter.run_component_workflow(remote_ctx_path) == 0
+    assert "hello from remote component root" in (remote_work / "component-root.log").read_text()

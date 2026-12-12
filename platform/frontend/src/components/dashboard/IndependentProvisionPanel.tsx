@@ -26,8 +26,12 @@ const PREPARATION_CAVEAT = 'Preparation downloads missing assets, unpacks archiv
 // Workflow templates that own a whole-workflow pack on the server.
 const WORKFLOW_PACKS: Record<string, WorkflowPackSelection['workflow_id']> = {
   structure_prediction: 'structure_prediction',
+  binder_design: 'antibody_denovo',
   antibody_denovo: 'antibody_denovo',
   protein_modification_experimental: 'de_novo_design',
+  nanopore: 'nanopore',
+  conformational_mapping: 'conformational_mapping',
+  molecular_dynamics: 'molecular_dynamics',
 };
 const SCOPE_HINTS: Record<string, string> = {
   workflow: 'Choose the components to send, or prepare the full workflow. Shared dependencies are included once.',

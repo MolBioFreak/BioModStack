@@ -12,13 +12,13 @@ from services import nextflow
 from services.remote_execution import bundle, cache, preloading
 from services.remote_execution.bundle import resolve_job_result_contract as native_result_contract
 from test_denovo_native_core import rfd4
-from test_remote_bundle_runtime_gaps import package
+from _remote_fixtures import package
 
 
 def test_pack_runtime_data_uses_data_root_not_weights(tmp_path, monkeypatch):
     refs = workflow_pack_dependencies('de_novo_design')
     selected = [r for r in refs if r.kind == 'runtime_data']
-    assert selected == [RuntimeDependencyRef(kind='runtime_data', relative_path='md-preparation/env-v1-explicit.txt')]
+    assert selected == [RuntimeDependencyRef(kind='runtime_data', relative_path='md-preparation/env-v2-explicit.txt')]
     data, weights, containers = [tmp_path / n for n in ('data', 'weights', 'containers')]
     for owner in (paths, bundle):
         monkeypatch.setattr(owner, 'get_data_root', lambda: data)
@@ -130,8 +130,8 @@ def test_md_provenance_in_actual_worker_command(package, tmp_path, monkeypatch):
     job.model_id, job.mode = 'molecular_dynamics', 'simulate'
     job.stage_family = job.stage_mode = job.selected_input_artifact_class = None
     job.params = {'md_source_provenance': provenance, 'md_job_spec': {
-        'schema': 'bms.md.job.v2', 'engine': 'gromacs',
-        'input': {'structure': str(derivative)},
+        'schema': 'bms.md.job.v3', 'engine': 'gromacs',
+        'input': {'kind': 'guided', 'structure': str(derivative)},
         'chemistry': {'profile_id': 'gmx_amber99sb_ildn_tip3p_smoke_v1'}}}
     invocation = nextflow.compile_nextflow_invocation(job.model_id, job.mode, job.params,
         job.output_dir, job_id=job.id, source_identity=SourceIdentity('a' * 40, 'b' * 40))

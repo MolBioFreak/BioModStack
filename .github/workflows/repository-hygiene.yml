@@ -2,7 +2,7 @@ name: Repository hygiene
 
 on:
   push:
-    branches: [test, test-repository-cleanup-20260921]
+    branches: [test]
   pull_request:
     branches: [test, main]
   workflow_dispatch:
@@ -22,6 +22,16 @@ jobs:
         run: python3 -m unittest discover -s tests -p 'test_repository_*.py' -v
       - name: Check tracked paths and approved exceptions
         run: python3 scripts/check_repository_hygiene.py
+
+  portability:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4; same pin as existing review lane
+        with:
+          persist-credentials: false
+      - name: Check tracked files for host-specific paths and addresses
+        run: bash scripts/check_portability_paths.sh
 
   frontend:
     runs-on: ubuntu-24.04
@@ -58,3 +68,155 @@ jobs:
           name: frontend-junit
           path: ${{ runner.temp }}/frontend-junit.xml
           if-no-files-found: warn
+
+  mobile-cordova:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '26.13.0'
+      - name: Run mobile-cordova Node unit tests
+        working-directory: platform/mobile-cordova
+        run: node --test tests/*.test.mjs
+
+  python-offline-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          version: '0.12.17'
+          python-version: '3.12'
+          enable-cache: false
+      - name: Install locked API dev environment
+        working-directory: platform/api
+        run: uv sync --frozen --group dev
+      - name: Run alignment-core, mobile-cordova Python, and root offline tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$PWD/platform/api/.venv/bin/python"
+          (cd packages/bms-alignment-core && "$PY" -m pytest -q tests --basetemp="$RUNNER_TEMP/align-basetemp")
+          (cd platform/mobile-cordova && "$PY" -m pytest -q tests/test_publish_apk_update.py --basetemp="$RUNNER_TEMP/cordova-basetemp")
+          "$PY" -m pytest -q --basetemp="$RUNNER_TEMP/root-basetemp" \
+            tests/test_plr_candidate_chemistry.py \
+            tests/test_pinned_acquisition.py \
+            tests/test_member_redirect_transport.py
+      - name: Run offline API regression suites in route-free network namespace
+        working-directory: platform/api
+        shell: bash
+        run: |
+          set -euo pipefail
+          parent_namespace="$(readlink /proc/self/ns/net)"
+          sudo env HOME="$HOME" XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}" USER="$USER" LOGNAME="$USER" PATH="$PATH" UV_PYTHON="$UV_PYTHON" UV_CACHE_DIR="$UV_CACHE_DIR" \
+            _BIOXP_PYTEST_NETNS=1 _BIOXP_PYTEST_PARENT_NETNS="$parent_namespace" \
+            unshare --net --setgid="$(id -g)" --setuid="$(id -u)" \
+            timeout --signal=TERM --kill-after=15s 600s uv run --offline --frozen --group dev python -m pytest -q --capture=no -o addopts="" -o faulthandler_timeout=90 \
+            tests/test_bioxp_network_isolation.py \
+            tests/test_bioxp_c1_receiving_contract.py \
+            tests/test_bioxp_xy_failure_boundary.py \
+            tests/test_bioxp_methods_final_close.py \
+            tests/test_bioxp_methods_native_snapshots.py \
+            tests/test_project_job_cards.py \
+            tests/test_cohort_structural_analytics.py \
+            tests/test_interface_esp_complementarity.py \
+            tests/test_structural_cross_and_surface.py \
+            tests/test_frustratometer_backend.py \
+            tests/test_confornets_scientific_methods.py \
+            tests/test_conformational_mapping_handoff.py \
+            tests/test_md_cm_candidate_handoff.py \
+            tests/test_molecular_geometry.py \
+            tests/test_runtime_warning_hygiene.py \
+            tests/test_analysis_runs.py \
+            tests/test_anarcii_runtime.py \
+            tests/test_stats_toolkit_migrations.py \
+            --junitxml="$RUNNER_TEMP/api-offline-junit.xml"
+      - name: Retain offline API test report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: api-offline-junit
+          path: ${{ runner.temp }}/api-offline-junit.xml
+          if-no-files-found: warn
+
+  desktop-tauri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      changed: ${{ steps.changes.outputs.changed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '2' }}
+          persist-credentials: false
+      - name: Check for desktop-tauri changes
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "workflow_dispatch: running desktop-tauri checks"
+            exit 0
+          fi
+
+          changed_files=""
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ -n "$PR_BASE_SHA" ]] && git rev-parse --verify "${PR_BASE_SHA}^{commit}" >/dev/null 2>&1; then
+              changed_files="$(git diff --name-only "${PR_BASE_SHA}...HEAD")"
+            else
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+              echo "PR base commit unavailable; defaulting to changed=true"
+              exit 0
+            fi
+          else
+            if [[ -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] \
+              && git rev-parse --verify "${PUSH_BEFORE_SHA}^{commit}" >/dev/null 2>&1; then
+              changed_files="$(git diff --name-only "$PUSH_BEFORE_SHA" HEAD)"
+            elif git rev-parse --verify "HEAD~1^{commit}" >/dev/null 2>&1; then
+              changed_files="$(git diff --name-only HEAD~1 HEAD)"
+            else
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+              echo "No prior commit available; defaulting to changed=true"
+              exit 0
+            fi
+          fi
+
+          if printf '%s\n' "$changed_files" | grep -Eq '^(platform/desktop-tauri/|\.github/workflows/repository-hygiene\.yml$)'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Desktop Tauri changes detected"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No desktop-tauri changes detected; skipping Rust build and tests"
+          fi
+      - name: Install Tauri v2 Linux build dependencies
+        if: steps.changes.outputs.changed == 'true'
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            pkg-config \
+            libssl-dev
+      - name: Run Tauri desktop unit tests
+        if: steps.changes.outputs.changed == 'true'
+        run: cargo test --locked --manifest-path platform/desktop-tauri/src-tauri/Cargo.toml
+      - name: Run Tauri desktop clippy lints
+        if: steps.changes.outputs.changed == 'true'
+        run: cargo clippy --locked --manifest-path platform/desktop-tauri/src-tauri/Cargo.toml --all-targets -- -D warnings

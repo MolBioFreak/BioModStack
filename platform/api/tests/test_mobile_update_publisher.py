@@ -86,6 +86,14 @@ def test_publisher_exposes_only_health_and_mobile_update_routes(monkeypatch, tmp
                 "Access-Control-Request-Private-Network": "true",
             },
         )
+        tauri_preflight = client.options(
+            "/api/mobile-ui/channels/phone/manifest",
+            headers={
+                "Origin": "https://tauri.localhost",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
 
     assert health.status_code == 200
     assert health.json() == {
@@ -105,3 +113,6 @@ def test_publisher_exposes_only_health_and_mobile_update_routes(monkeypatch, tmp
     assert preflight.status_code == 200
     assert preflight.headers["access-control-allow-origin"] == "https://localhost"
     assert preflight.headers["access-control-allow-private-network"] == "true"
+    assert tauri_preflight.status_code == 200
+    assert tauri_preflight.headers["access-control-allow-origin"] == "https://tauri.localhost"
+    assert tauri_preflight.headers["access-control-allow-private-network"] == "true"

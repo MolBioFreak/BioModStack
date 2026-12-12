@@ -244,7 +244,7 @@ export function fastaChains(document: BC2Document, requestedChain: string): Chai
     if (sequence === undefined) return [];
     return [{ id, sequence, length: sequence.length, residues: Array.from(sequence, (aa, i) => ({ chainId: id, resNum: i + 1, aa, resName: aa })) }];
 }
-export const residueKey = (residue: Residue) => `${residue.chainId}${residue.resNum}${residue.iCode || ''}`;
+export const residueKey = (residue: Residue) => `${residue.chainId}:${residue.resNum}${residue.iCode || ''}`;
 export function selectedChains(specification: string, chains: Chain[]): string[] {
     if (!specification.trim()) return chains.map(chain => chain.id);
     return specification.split(',').map(name => name.trim()).filter(Boolean).flatMap(id => chains.some(chain => chain.id === id) || id.length === 1 ? [id] : [...id]);
@@ -265,14 +265,30 @@ export function visualResidues(specification: string, chains: Chain[], firstChai
 }
 export function editVisualResidues(specification: string, before: Set<string>, after: Set<string>, chains: Chain[], firstChain: string): string {
     const residues = chains.flatMap(chain => chain.residues);
+    const compactCounts = new Map<string, number>();
+    for (const item of residues) {
+        const compact = `${item.chainId}${item.resNum}${item.iCode || ''}`;
+        compactCounts.set(compact, (compactCounts.get(compact) ?? 0) + 1);
+    }
+    const normalizeSet = (raw: Set<string>): Set<string> => {
+        const out = new Set<string>();
+        for (const item of residues) {
+            const canon = residueKey(item);
+            const compact = `${item.chainId}${item.resNum}${item.iCode || ''}`;
+            if (raw.has(canon) || (compactCounts.get(compact) === 1 && raw.has(compact))) out.add(canon);
+        }
+        return out;
+    };
+    const normBefore = normalizeSet(before);
+    const normAfter = normalizeSet(after);
     let tokens = specification ? specification.split(',') : [];
-    const changed = new Set([...before, ...after].filter(key => before.has(key) !== after.has(key)));
+    const changed = new Set([...normBefore, ...normAfter].filter(key => normBefore.has(key) !== normAfter.has(key)));
     for (const key of changed) {
         const residue = residues.find(item => residueKey(item) === key);
         if (!residue) continue;
         if (!/^[A-Za-z]+$/.test(residue.chainId) || residue.resNum < 0) throw new Error('This residue has no native chain-letter / positive-number span. Edit the native residue expression directly.');
         const native = `${residue.chainId}${residue.resNum}`;
-        if (after.has(key)) {
+        if (normAfter.has(key)) {
             if (!tokens.some(token => { const range = span(token, firstChain); return range && range.chain === residue.chainId && range.start <= residue.resNum && range.end >= residue.resNum; })) tokens.push(native);
         } else {
             tokens = tokens.flatMap(token => {

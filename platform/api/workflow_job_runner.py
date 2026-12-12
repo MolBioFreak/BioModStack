@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Mapping
 from datetime import datetime
 import logging
 import os
@@ -13,11 +14,13 @@ from typing import Any
 import sqlalchemy
 
 import database
-from services import nextflow
+from services import analysis_autorun, nextflow
 from services.execution_ownership import (
     AdapterIdentity,
     ExecutionOwnershipError,
     EXECUTION_ATTEMPT_TERMINAL_STATES,
+    SCHEDULER_GPU_ASSIGNMENT_PARAM,
+    SCHEDULER_GPU_ASSIGNMENT_SCHEMA,
     TRANSIENT_WORKFLOW_OWNER_NONCE_ENV,
     TRANSIENT_WORKFLOW_UNIT_ENV,
     TRANSIENT_WORKFLOW_UNIT_NAME_ENV,
@@ -50,6 +53,33 @@ def _positive_float_env(name: str, default: float) -> float:
         return max(0.0, float(os.getenv(name, str(default))))
     except (TypeError, ValueError):
         return default
+
+
+def _authoritative_scheduler_gpu(job: Any, params: Mapping[str, Any]) -> int | None:
+    """Read the authoritative local scheduler GPU index before terminal release."""
+    marker = params.get(SCHEDULER_GPU_ASSIGNMENT_PARAM)
+    marker_gpu: int | None = None
+    if marker is not None:
+        if (
+            not isinstance(marker, Mapping)
+            or marker.get("schema") != SCHEDULER_GPU_ASSIGNMENT_SCHEMA
+        ):
+            return None
+        raw_marker_gpu = marker.get("assigned_gpu")
+        if type(raw_marker_gpu) is not int or raw_marker_gpu < 0:
+            return None
+        marker_gpu = raw_marker_gpu
+
+    raw_assigned = getattr(job, "assigned_gpu", None)
+    assigned_gpu: int | None = None
+    if raw_assigned is not None:
+        if type(raw_assigned) is not int or raw_assigned < 0:
+            return None
+        assigned_gpu = raw_assigned
+
+    if marker_gpu is not None and assigned_gpu is not None and marker_gpu != assigned_gpu:
+        return None
+    return marker_gpu if marker_gpu is not None else assigned_gpu
 
 
 def require_transient_environment(job_id: str, lane: str) -> tuple[AdapterIdentity, str, str, str]:
@@ -117,12 +147,33 @@ async def _load_authoritative_attempt(
         properties = await asyncio.to_thread(show_unit_properties, unit_name, lane)
         if properties.invocation_id != invocation_id:
             raise ExecutionOwnershipError("systemd InvocationID does not match the transient runner")
+        scheduler_gpu = _authoritative_scheduler_gpu(job, params)
         if state == "started":
             if str(receipt.get("invocation_id", "")) != invocation_id:
                 raise ExecutionOwnershipError("Started workflow receipt has a different InvocationID")
+            if scheduler_gpu is not None and receipt.get("assigned_gpu") is None:
+                params = update_execution_attempt(
+                    params,
+                    lane=lane,
+                    generation=int(receipt["generation"]),
+                    attempt=int(receipt["attempt"]),
+                    unit=unit_name,
+                    owner_nonce=owner_nonce,
+                    changes={"assigned_gpu": scheduler_gpu},
+                )
+                job.params = params
+                await session.commit()
+                return job, params, latest_execution_attempt(params) or receipt
             return job, params, receipt
         if state != "planned":
             raise ExecutionOwnershipError(f"Transient workflow receipt has invalid startup state: {state}")
+        started_changes: dict[str, Any] = {
+            "state": "started",
+            "invocation_id": invocation_id,
+            "started_at": utc_timestamp(),
+        }
+        if scheduler_gpu is not None:
+            started_changes["assigned_gpu"] = scheduler_gpu
         params = update_execution_attempt(
             params,
             lane=lane,
@@ -130,11 +181,7 @@ async def _load_authoritative_attempt(
             attempt=int(receipt["attempt"]),
             unit=unit_name,
             owner_nonce=owner_nonce,
-            changes={
-                "state": "started",
-                "invocation_id": invocation_id,
-                "started_at": utc_timestamp(),
-            },
+            changes=started_changes,
         )
         job.params = params
         if str(getattr(job, "status", "") or "").lower() not in {"completed", "failed", "cancelled"}:
@@ -155,6 +202,7 @@ async def _finish_attempt(
     invocation_id: str,
     state: str,
     reason: str | None = None,
+    assigned_gpu: int | None = None,
 ) -> str:
     async with database.async_session() as session:
         await session.execute(sqlalchemy.text("BEGIN IMMEDIATE"))
@@ -186,6 +234,18 @@ async def _finish_attempt(
         try:
             generation = int(receipt["generation"])
             attempt = int(receipt["attempt"])
+            terminal_changes: dict[str, Any] = {
+                "state": state,
+                "terminal_at": utc_timestamp(),
+                "terminal_reason": reason or state,
+                "invocation_id": invocation_id,
+            }
+            if receipt.get("assigned_gpu") is None:
+                retained_gpu = _authoritative_scheduler_gpu(job, params)
+                if retained_gpu is None and type(assigned_gpu) is int and assigned_gpu >= 0:
+                    retained_gpu = assigned_gpu
+                if retained_gpu is not None:
+                    terminal_changes["assigned_gpu"] = retained_gpu
             params = update_execution_attempt(
                 params,
                 lane=lane,
@@ -193,12 +253,7 @@ async def _finish_attempt(
                 attempt=attempt,
                 unit=unit_name,
                 owner_nonce=owner_nonce,
-                changes={
-                    "state": state,
-                    "terminal_at": utc_timestamp(),
-                    "terminal_reason": reason or state,
-                    "invocation_id": invocation_id,
-                },
+                changes=terminal_changes,
             )
         except (KeyError, TypeError, ValueError, ExecutionOwnershipError):
             logger.exception("Could not publish terminal workflow receipt for %s", job_id)
@@ -251,12 +306,18 @@ def _terminal_state(job: Any) -> tuple[str, str | None]:
 
 async def run_workflow_job(job_id: str, lane: str) -> int:
     identity, unit_name, owner_nonce, invocation_id = require_transient_environment(job_id, lane)
-    job, params, _receipt = await _load_authoritative_attempt(
+    job, params, receipt = await _load_authoritative_attempt(
         job_id=job_id,
         lane=identity.lane,
         unit_name=unit_name,
         owner_nonce=owner_nonce,
         invocation_id=invocation_id,
+    )
+    raw_attempt_gpu = receipt.get("assigned_gpu")
+    attempt_assigned_gpu = (
+        raw_attempt_gpu
+        if type(raw_attempt_gpu) is int and raw_attempt_gpu >= 0
+        else _authoritative_scheduler_gpu(job, params)
     )
     monitor: WorkflowResourceMonitor | None = None
     terminal_resource_receipt: dict[str, Any] | None = None
@@ -323,6 +384,7 @@ async def run_workflow_job(job_id: str, lane: str) -> int:
             invocation_id=invocation_id,
             state="failed",
             reason=str(exc),
+            assigned_gpu=attempt_assigned_gpu,
         )
         return 1
 
@@ -347,6 +409,7 @@ async def run_workflow_job(job_id: str, lane: str) -> int:
             invocation_id=invocation_id,
             state="failed",
             reason=str(exc),
+            assigned_gpu=attempt_assigned_gpu,
         )
         return 1
     if final_job is None:
@@ -363,6 +426,7 @@ async def run_workflow_job(job_id: str, lane: str) -> int:
             invocation_id=invocation_id,
             state="failed",
             reason="authoritative job disappeared after workflow execution",
+            assigned_gpu=attempt_assigned_gpu,
         )
         return 1
 
@@ -399,7 +463,17 @@ async def run_workflow_job(job_id: str, lane: str) -> int:
         invocation_id=invocation_id,
         state=state,
         reason=reason,
+        assigned_gpu=attempt_assigned_gpu,
     )
+    if state == "completed":
+        try:
+            await analysis_autorun.ensure_viewer_minimum_analyses_for_job(job_id)
+        except Exception:
+            logger.warning(
+                "Could not queue viewer-minimum analyses after finalization for %s",
+                job_id,
+                exc_info=True,
+            )
     return 0 if state in {"completed", "cancelled"} else 1
 
 

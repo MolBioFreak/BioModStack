@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import logging
 import os
+from pathlib import Path
 import time
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
+import weakref
 
 from sqlalchemy import select
 
+import database
 from database import AnalysisRun, Design, Job, async_session
 from services.analysis_registry import (
     ANTIBODY_ANNOTATION_PACK_ANALYSIS,
     CHAIN_METRICS_ANALYSIS,
     FAMPNN_PSCE_PROFILE_ANALYSIS,
+    FRUSTRATOMETER_SUMMARY_ANALYSIS,
     IPSAE_INTERFACE_ANALYSIS,
     JOB_CORRELATION_MATRIX_ANALYSIS,
     JOB_METRIC_SUMMARY_ANALYSIS,
@@ -36,6 +41,37 @@ _AUTORUN_DEBOUNCE_SECONDS = 45.0
 # designs and analysis runs. Completion and ingest callers do not consult this.
 _SETTLED_ROUND_PREDICTIONS: dict[str, float] = {}
 _SETTLED_RECOVERY_SECONDS = 600.0
+_INITIAL_ASYNC_SESSION = async_session
+_JOB_AUTORUN_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, tuple[asyncio.Lock, int]]
+] = weakref.WeakKeyDictionary()
+
+
+def _session_factory():
+    if async_session is not _INITIAL_ASYNC_SESSION:
+        return async_session
+    return database.async_session
+
+
+@asynccontextmanager
+async def _job_autorun_lock(job_id: str):
+    loop = asyncio.get_running_loop()
+    locks = _JOB_AUTORUN_LOCKS.setdefault(loop, {})
+    lock, waiters = locks.get(job_id, (None, 0))
+    if lock is None:
+        lock = asyncio.Lock()
+    locks[job_id] = (lock, waiters + 1)
+    try:
+        async with lock:
+            yield
+    finally:
+        current = locks.get(job_id)
+        if current is not None:
+            cur_lock, cur_waiters = current
+            if cur_waiters <= 1:
+                locks.pop(job_id, None)
+            else:
+                locks[job_id] = (cur_lock, cur_waiters - 1)
 
 
 def recently_settled(job_id: str | None) -> bool:
@@ -93,7 +129,7 @@ def _viewer_minimum_analysis_types(job: Job, design: Design) -> list[str]:
         # Native confidence has its own immutable publication; it need not have
         # the legacy Design aligned_error_path fields. These are observations,
         # not success conditions for the prediction or its source candidate.
-        if job.model_id in {"protenix", "boltz2"}:
+        if job.model_id in {"protenix", "opendde", "boltz2"}:
             analysis_types.extend([PAE_MATRIX_ANALYSIS, IPSAE_INTERFACE_ANALYSIS])
         analysis_types.append(BINDER_POSE_COMPARISON_ANALYSIS)
     if _is_antibody_like_job(job):
@@ -118,30 +154,220 @@ _JOB_STATS_ANALYSIS_TYPES = (
 )
 
 
-async def _ensure_job_stats_analyses(session, job: Job) -> dict[str, int]:
-    """Queue job-level stats analyses once per completed design/prediction/binder job (R09)."""
-    queued = 0
-    reused = 0
-    skipped = 0
-    for analysis_type in _JOB_STATS_ANALYSIS_TYPES:
-        try:
-            _run, was_reused = await request_job_analysis(
-                session,
-                job,
-                analysis_type,
-                requested_by="system:auto",
+def _resolve_bioemu2_result_root(job: Job) -> Path | None:
+    raw_output_dir = str(job.output_dir or "").strip()
+    if not raw_output_dir:
+        return None
+    output_path = Path(raw_output_dir)
+    if not output_path.exists() or not output_path.is_dir():
+        return None
+    from services.conformational_mapping.bioemu2_contract import BIOEMU2_BACKEND_DIR
+
+    exact_roots = (
+        output_path / "final" / "conformational_mapping" / BIOEMU2_BACKEND_DIR / "canonical_result",
+        output_path / "final" / "conformational_mapping" / BIOEMU2_BACKEND_DIR,
+        output_path / BIOEMU2_BACKEND_DIR / "canonical_result",
+        output_path / BIOEMU2_BACKEND_DIR,
+        output_path,
+    )
+    for candidate in exact_roots:
+        if (
+            candidate.is_dir()
+            and not candidate.is_symlink()
+            and (candidate / "cm_native_artifacts_v1.json").is_file()
+            and (candidate / "cm_ensemble_v1.json").is_file()
+        ):
+            return candidate
+    return None
+
+
+async def _ensure_bioemu2_job_analytics(session, job: Job) -> tuple[int, int, int]:
+    queued = reused = skipped = 0
+    from database import ConformationalMappingRecord, ConformationalMappingRequest
+    from services.conformational_mapping.bioemu2_contract import BIOEMU2_BACKEND
+    from services.conformational_mapping.bioemu2_convergence import (
+        BIOEMU2_CONVERGENCE_RECORD_KEY,
+        ingest_bioemu2_convergence_for_job,
+    )
+    from services.conformational_mapping.bioemu2_mds import (
+        BIOEMU2_MDS_RECORD_KEY,
+        ingest_bioemu2_mds_for_job,
+    )
+    from services.scientific_artifacts import resolve_json_value
+
+    cm_req = (
+        await session.execute(
+            select(ConformationalMappingRequest).where(
+                ConformationalMappingRequest.job_id == str(job.id),
             )
-            if was_reused:
-                reused += 1
+        )
+    ).scalar_one_or_none()
+    if cm_req is None or cm_req.backend != BIOEMU2_BACKEND:
+        return queued, reused, skipped
+
+    result_root = _resolve_bioemu2_result_root(job)
+    if result_root is None:
+        return queued, reused, skipped
+
+    rec_rows = list(
+        (
+            await session.execute(
+                select(ConformationalMappingRecord).where(
+                    ConformationalMappingRecord.request_id == str(cm_req.request_id),
+                    ConformationalMappingRecord.record_type.in_(("bioemu2_mds", "bioemu2_convergence")),
+                )
+            )
+        ).scalars().all()
+    )
+    existing_by_key = {
+        (row.record_type, row.record_key): resolve_json_value(row.payload_json)
+        for row in rec_rows
+    }
+    dirty = False
+
+    existing_mds = existing_by_key.get(("bioemu2_mds", BIOEMU2_MDS_RECORD_KEY))
+    mds_settled = (
+        isinstance(existing_mds, Mapping)
+        and (
+            existing_mds.get("status") == "available"
+            or (
+                existing_mds.get("status") == "unavailable"
+                and existing_mds.get("reason") in {"insufficient_candidates", "exceeds_toolkit_limit"}
+            )
+            or (
+                existing_mds.get("status") == "not_computed"
+                and existing_mds.get("reason") == "empty_distance_matrix"
+            )
+        )
+    )
+    if mds_settled:
+        reused += 1
+    else:
+        try:
+            async with session.begin_nested():
+                mds_res = await ingest_bioemu2_mds_for_job(
+                    session,
+                    job,
+                    request_id=str(cm_req.request_id),
+                    result_root=result_root,
+                )
+            if mds_res is None:
+                skipped += 1
             else:
-                queued += 1
+                dirty = True
+                if mds_res.get("status") == "available":
+                    queued += 1
+                else:
+                    skipped += 1
+        except Exception as exc:
+            skipped += 1
+            logger.warning("[ANALYSIS AUTO] BioEmu2 MDS recovery failed for %s (%s): %s", job.name, job.id, exc)
+
+    req_bioemu2 = (cm_req.request_json or {}).get("bioemu2")
+    req_prop = req_bioemu2.get("propagation") if isinstance(req_bioemu2, Mapping) else None
+    is_rollout = (
+        isinstance(req_bioemu2, Mapping)
+        and req_bioemu2.get("sampling_kind") == "propagation"
+        and isinstance(req_prop, Mapping)
+        and req_prop.get("propagation_mode") == "rollout"
+    )
+    if is_rollout:
+        existing_conv = existing_by_key.get(("bioemu2_convergence", BIOEMU2_CONVERGENCE_RECORD_KEY))
+        conv_settled = (
+            isinstance(existing_conv, Mapping)
+            and (
+                existing_conv.get("status") == "available"
+                or (
+                    existing_conv.get("status") == "unavailable"
+                    and existing_conv.get("reason") == "insufficient_frames"
+                )
+            )
+        )
+        if conv_settled:
+            reused += 1
+        else:
+            try:
+                async with session.begin_nested():
+                    conv_res = await ingest_bioemu2_convergence_for_job(
+                        session,
+                        job,
+                        request_id=str(cm_req.request_id),
+                        result_root=result_root,
+                    )
+                if conv_res is None:
+                    skipped += 1
+                else:
+                    dirty = True
+                    if conv_res.get("status") == "available":
+                        queued += 1
+                    else:
+                        skipped += 1
+            except Exception as exc:
+                skipped += 1
+                logger.warning(
+                    "[ANALYSIS AUTO] BioEmu2 rollout convergence recovery failed for %s (%s): %s",
+                    job.name,
+                    job.id,
+                    exc,
+                )
+
+    if dirty:
+        await session.commit()
+    return queued, reused, skipped
+
+
+async def _ensure_job_stats_analyses(session, job: Job) -> dict[str, int]:
+    queued = reused = skipped = 0
+    if str(job.model_id or "").strip().lower() == "pytorch_frustratometer":
+        try:
+            _r, wr = await request_job_analysis(session, job, FRUSTRATOMETER_SUMMARY_ANALYSIS, requested_by="system:auto")
+            reused += int(bool(wr)); queued += int(not wr)
         except ValueError:
             skipped += 1
+        return {"queued": queued, "reused": reused, "skipped": skipped}
+    if str(job.model_id or "").strip().lower() == "conformational_mapping":
+        try:
+            bq, br, bs = await _ensure_bioemu2_job_analytics(session, job)
+            queued += bq
+            reused += br
+            skipped += bs
+        except Exception as exc:
+            skipped += 1
+            logger.warning("[ANALYSIS AUTO] BioEmu2 analytics recovery failed for %s (%s): %s", job.name, job.id, exc)
+    for analysis_type in _JOB_STATS_ANALYSIS_TYPES:
+        try:
+            _r, wr = await request_job_analysis(session, job, analysis_type, requested_by="system:auto")
+            reused += int(bool(wr)); queued += int(not wr)
+        except ValueError:
+            skipped += 1
+    try:
+        from services.frustratometer.jobs import list_published_candidates, load_frustratometer_job_output_root
+        cp = await list_published_candidates(session, str(job.id))
+        for cand in (cp.get("candidates") or []):
+            cid = str((cand or {}).get("candidate_id") or "").strip()
+            if not cid or (cand or {}).get("status") != "completed":
+                continue
+            try:
+                tj, _rt = await load_frustratometer_job_output_root(session, str(job.id), cid)
+                ec = "" if str(tj.id) != str(job.id) else cid
+                _r, wr = await request_job_analysis(session, tj, FRUSTRATOMETER_SUMMARY_ANALYSIS, raw_params={"candidate_id": ec}, requested_by="system:auto")
+                reused += int(bool(wr)); queued += int(not wr)
+            except Exception:
+                skipped += 1
+    except Exception:
+        pass
     return {"queued": queued, "reused": reused, "skipped": skipped}
 
-
 async def ensure_viewer_minimum_analyses_for_job(job_id: str) -> dict[str, int]:
-    async with async_session() as session:
+    normalized_job_id = str(job_id or "").strip()
+    if not normalized_job_id:
+        return {"designs": 0, "queued": 0, "reused": 0, "skipped": 0}
+    async with _job_autorun_lock(normalized_job_id):
+        return await _ensure_viewer_minimum_analyses_for_job_unlocked(normalized_job_id)
+
+
+async def _ensure_viewer_minimum_analyses_for_job_unlocked(job_id: str) -> dict[str, int]:
+    async with _session_factory()() as session:
         result = await session.execute(select(Job).where(Job.id == str(job_id)))
         job = result.scalar_one_or_none()
         if job is None or not _terminal_or_review_ready(job):
@@ -150,6 +376,7 @@ async def ensure_viewer_minimum_analyses_for_job(job_id: str) -> dict[str, int]:
         # Prioritize top-level/results-view jobs to avoid duplicating auto work on
         # every transient child shard that also writes structures.
         if (job.parent_job_id and not _is_binder_round_prediction(job)
+                and str(job.model_id or "").strip().lower() != "pytorch_frustratometer"
                 and str(job.status or "").strip().lower() != "awaiting_input"):
             return {"designs": 0, "queued": 0, "reused": 0, "skipped": 0}
 

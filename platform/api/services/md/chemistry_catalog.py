@@ -26,8 +26,35 @@ SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 MAX_PROFILES = 64
 MAX_PROFILE_BYTES = 128 * 1024
 MAX_PROBE_ASSETS = 128
-DEFAULT_GROMACS_IMAGE = "gromacs-md-2025.3.sif"
-DEFAULT_PREPARATION_IMAGE = "md-preparation-v1.sif"
+DEFAULT_GROMACS_IMAGE = "gromacs-md-2026.2.sif"
+DEFAULT_GROMACS_RUNTIME_ID = "gromacs-2026.2"
+DEFAULT_GROMACS_RUNTIME_VERSION = "2026.2"
+DEFAULT_PREPARATION_IMAGE = "md-preparation-v2.sif"
+DEFAULT_PREPARATION_RUNTIME_ID = "md-preparation-v2"
+DEFAULT_PREPARATION_RUNTIME_VERSION = "2"
+CPHMD_PHBUILDER_IMAGE = "gromacs-constantph-phbuilder.sif"
+CPHMD_PHBUILDER_RUNTIME_ID = "gromacs-constantph-phbuilder"
+CPHMD_PHBUILDER_RUNTIME_VERSION = "2021-cphmd-phbuilder-1.5"
+CPHMD_FMM_IMAGE = "gromacs-fmm-constantph.sif"
+CPHMD_FMM_RUNTIME_ID = "gromacs-fmm-constantph"
+CPHMD_FMM_RUNTIME_VERSION = "2024-fmm-cphmd-plumed-2.10"
+
+MD_ENGINE_RUNTIME_IMAGES: dict[str, str] = {
+    DEFAULT_GROMACS_RUNTIME_ID: DEFAULT_GROMACS_IMAGE,
+    CPHMD_PHBUILDER_RUNTIME_ID: CPHMD_PHBUILDER_IMAGE,
+    CPHMD_FMM_RUNTIME_ID: CPHMD_FMM_IMAGE,
+}
+_MD_ENGINE_ENV_OVERRIDES: dict[str, tuple[str, ...]] = {
+    DEFAULT_GROMACS_IMAGE: ("BMS_MD_GROMACS_SIF", "BMS_SELECTED_IMAGE_GROMACS_MD_2026_2_SIF"),
+    CPHMD_PHBUILDER_IMAGE: (
+        "BMS_MD_CPHMD_PHBUILDER_SIF",
+        "BMS_SELECTED_IMAGE_GROMACS_CONSTANTPH_PHBUILDER_SIF",
+    ),
+    CPHMD_FMM_IMAGE: (
+        "BMS_MD_CPHMD_FMM_SIF",
+        "BMS_SELECTED_IMAGE_GROMACS_FMM_CONSTANTPH_SIF",
+    ),
+}
 HASH_CHUNK_BYTES = 1024 * 1024
 
 
@@ -136,19 +163,126 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _runtime_image_path() -> Path | None:
-    direct = str(os.getenv("BMS_MD_GROMACS_SIF") or "").strip()
+def cphmd_backend_for_profile(profile_id: str | None) -> str | None:
+    pid = str(profile_id or "").strip()
+    if pid.startswith("cphmd_phbuilder_"):
+        return "phbuilder"
+    if pid.startswith("cphmd_fmm_"):
+        return "fmm"
+    return None
+
+
+def effective_profile_preparation_owner(profile_id: str | None) -> str:
+    pid = str(profile_id or "").strip()
+    if pid.startswith("cphmd_phbuilder_"):
+        return "cphmd_phbuilder"
+    if pid.startswith("cphmd_fmm_"):
+        return "cphmd_fmm"
+    from scripts.bms_md.chemistry.prepare import profile_preparation_owner
+
+    return profile_preparation_owner(pid)
+
+
+def effective_preparation_owner(config: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(config, Mapping):
+        return None
+    input_cfg = config.get("input")
+    has_structure = isinstance(input_cfg, Mapping) and bool(input_cfg.get("structure"))
+    chemistry = config.get("chemistry") if isinstance(config.get("chemistry"), Mapping) else {}
+    profile_id = str(chemistry.get("profile_id") or "").strip()
+    if not has_structure:
+        # Allow v1 provision projections that carry chemistry.profile_id before input binding.
+        if "input" in config or not profile_id:
+            return None
+    if config.get("schema") == "bms.md.job.v1":
+        return "gromacs"
+    return effective_profile_preparation_owner(profile_id)
+
+
+def md_preparation_needs_container(config: Mapping[str, Any] | None) -> bool:
+    if not isinstance(config, Mapping):
+        return False
+    owner = effective_preparation_owner(config)
+    if owner == "amber":
+        return True
+    if owner == "gromacs":
+        prep = config.get("preparation")
+        return isinstance(prep, Mapping) and prep.get("ph") is not None
+    return False
+
+
+def runtime_image_name_for_runtime(runtime_id_or_image: str | None = None) -> str:
+    token = str(runtime_id_or_image or "").strip()
+    if not token or token == DEFAULT_PREPARATION_RUNTIME_ID:
+        return DEFAULT_GROMACS_IMAGE
+    if token in MD_ENGINE_RUNTIME_IMAGES:
+        return MD_ENGINE_RUNTIME_IMAGES[token]
+    if token.endswith(".sif") and Path(token).name == token:
+        return token
+    return DEFAULT_GROMACS_IMAGE
+
+
+def runtime_image_name_for_config(config: Mapping[str, Any] | None) -> str:
+    if not isinstance(config, Mapping):
+        return DEFAULT_GROMACS_IMAGE
+    engine_runtime = config.get("engine_runtime")
+    if isinstance(engine_runtime, Mapping):
+        image_name = str(engine_runtime.get("image_name") or "").strip()
+        if image_name and image_name.endswith(".sif") and Path(image_name).name == image_name:
+            return image_name
+    chemistry = config.get("chemistry")
+    if isinstance(chemistry, Mapping):
+        runtime_identity = chemistry.get("runtime_identity")
+        if isinstance(runtime_identity, Mapping):
+            runtime_id = str(runtime_identity.get("runtime_id") or "").strip()
+            if runtime_id in MD_ENGINE_RUNTIME_IMAGES:
+                return MD_ENGINE_RUNTIME_IMAGES[runtime_id]
+        profile_id = str(chemistry.get("profile_id") or "").strip()
+        backend = cphmd_backend_for_profile(profile_id)
+        if backend == "phbuilder":
+            return CPHMD_PHBUILDER_IMAGE
+        if backend == "fmm":
+            return CPHMD_FMM_IMAGE
+    return DEFAULT_GROMACS_IMAGE
+
+
+def resolve_md_engine_image(runtime_id_or_image: str | None = None) -> Path | None:
+    token = str(runtime_id_or_image or "").strip()
+    if not token or token == DEFAULT_PREPARATION_RUNTIME_ID:
+        image_name = DEFAULT_GROMACS_IMAGE
+    elif token in MD_ENGINE_RUNTIME_IMAGES:
+        image_name = MD_ENGINE_RUNTIME_IMAGES[token]
+    elif token.endswith(".sif") and Path(token).name == token:
+        image_name = token
+    else:
+        return None
+
     candidates: list[Path] = []
-    if direct:
-        candidates.append(Path(direct))
+    env_keys = _MD_ENGINE_ENV_OVERRIDES.get(
+        image_name,
+        ("BMS_SELECTED_IMAGE_" + re.sub(r"[^A-Za-z0-9]", "_", image_name).upper(),),
+    )
+    for env_key in env_keys:
+        direct = str(os.getenv(env_key) or "").strip()
+        if direct:
+            candidates.append(Path(direct))
+    # Also honor BMS_MD_GROMACS_SIF if it explicitly points to the requested non-default SIF basename.
+    if image_name != DEFAULT_GROMACS_IMAGE:
+        global_override = str(os.getenv("BMS_MD_GROMACS_SIF") or "").strip()
+        if global_override and Path(global_override).name == image_name:
+            candidates.append(Path(global_override))
     container_dir = str(os.getenv("BMS_CONTAINER_DIR") or "").strip()
     if container_dir:
-        candidates.append(Path(container_dir) / DEFAULT_GROMACS_IMAGE)
+        candidates.append(Path(container_dir) / image_name)
     data_root = str(os.getenv("BMS_DATA") or "").strip()
     if data_root:
-        candidates.append(Path(data_root) / "apptainer" / DEFAULT_GROMACS_IMAGE)
-    candidates.append(_container_dir() / DEFAULT_GROMACS_IMAGE)
+        candidates.append(Path(data_root) / "apptainer" / image_name)
+    candidates.append(_container_dir() / image_name)
     return next((candidate for candidate in candidates if candidate.is_file()), None)
+
+
+def _runtime_image_path() -> Path | None:
+    return resolve_md_engine_image(DEFAULT_GROMACS_RUNTIME_ID)
 
 
 def _container_dir() -> Path:
@@ -159,6 +293,9 @@ def _container_dir() -> Path:
 def _preparation_image_path() -> Path | None:
     direct = str(os.getenv("BMS_MD_PREPARATION_SIF") or "").strip()
     candidates: list[Path] = [Path(direct)] if direct else []
+    container_dir = str(os.getenv("BMS_CONTAINER_DIR") or "").strip()
+    if container_dir:
+        candidates.append(Path(container_dir) / DEFAULT_PREPARATION_IMAGE)
     data_root = str(os.getenv("BMS_DATA") or "").strip()
     if data_root:
         candidates.append(Path(data_root) / "apptainer" / DEFAULT_PREPARATION_IMAGE)
@@ -220,7 +357,7 @@ def probe_deployed_gromacs_assets(
     image = image_path or _runtime_image_path()
     if image is None or not image.is_file():
         return RuntimeProbeResult(
-            runtime_id="gromacs-2025.3",
+            runtime_id=DEFAULT_GROMACS_RUNTIME_ID,
             runtime_version=None,
             available=False,
             asset_ids=frozenset(),
@@ -232,7 +369,7 @@ def probe_deployed_gromacs_assets(
         sif_sha256 = _memoized_sif_sha256(image)
     except OSError:
         return RuntimeProbeResult(
-            runtime_id="gromacs-2025.3",
+            runtime_id=DEFAULT_GROMACS_RUNTIME_ID,
             runtime_version=None,
             available=False,
             asset_ids=frozenset(),
@@ -267,7 +404,7 @@ exit 2
         )
     except (OSError, subprocess.SubprocessError):
         return RuntimeProbeResult(
-            runtime_id="gromacs-2025.3",
+            runtime_id=DEFAULT_GROMACS_RUNTIME_ID,
             runtime_version=None,
             available=False,
             asset_ids=frozenset(),
@@ -277,7 +414,7 @@ exit 2
 
     if completed.returncode != 0:
         return RuntimeProbeResult(
-            runtime_id="gromacs-2025.3",
+            runtime_id=DEFAULT_GROMACS_RUNTIME_ID,
             runtime_version=None,
             available=False,
             asset_ids=frozenset(),
@@ -291,8 +428,8 @@ exit 2
         if re.fullmatch(r"[A-Za-z0-9_.+-]{1,96}\.ff", asset_id):
             assets.append(asset_id)
     return RuntimeProbeResult(
-        runtime_id="gromacs-2025.3",
-        runtime_version="2025.3",
+        runtime_id=DEFAULT_GROMACS_RUNTIME_ID,
+        runtime_version=DEFAULT_GROMACS_RUNTIME_VERSION,
         available=True,
         asset_ids=frozenset(assets[:MAX_PROBE_ASSETS]),
         checked_at=_utc_now(),
@@ -308,7 +445,7 @@ def probe_deployed_preparation_assets(
 ) -> RuntimeProbeResult:
     image = Path(image_path) if image_path is not None else _preparation_image_path()
     unavailable = dict(
-        runtime_id="md-preparation-v1",
+        runtime_id=DEFAULT_PREPARATION_RUNTIME_ID,
         runtime_version=None,
         available=False,
         asset_ids=frozenset(),
@@ -329,6 +466,15 @@ root=/opt/md-preparation/dat/leap
 [ -f "$root/cmd/leaprc.DNA.bsc1" ] && echo amber/parmbsc1
 [ -f "$root/cmd/leaprc.water.opc" ] && echo water/opc
 [ -f "$root/parm/frcmod.ionslm_126_opc" ] && echo ions/opc-monovalent-pinned
+for pybin in /opt/md-preparation/bin/python /opt/conda/bin/python python3; do
+  if [ -x "$pybin" ] || command -v "$pybin" >/dev/null 2>&1; then
+    if "$pybin" -c "import propka, pdb2pqr" >/dev/null 2>&1; then
+      echo static_ph_propka
+      break
+    fi
+  fi
+done
+true
 """.strip()
     try:
         completed = runner(
@@ -347,8 +493,8 @@ root=/opt/md-preparation/dat/leap
         if re.fullmatch(r"[A-Za-z0-9_.+/-]{1,96}", line.strip())
     )
     return RuntimeProbeResult(
-        runtime_id="md-preparation-v1",
-        runtime_version="1",
+        runtime_id=DEFAULT_PREPARATION_RUNTIME_ID,
+        runtime_version=DEFAULT_PREPARATION_RUNTIME_VERSION,
         available=True,
         asset_ids=assets,
         checked_at=_utc_now(),
@@ -356,8 +502,150 @@ root=/opt/md-preparation/dat/leap
     )
 
 
+def probe_deployed_cphmd_phbuilder_assets(
+    *,
+    image_path: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> RuntimeProbeResult:
+    image = Path(image_path) if image_path is not None else resolve_md_engine_image(CPHMD_PHBUILDER_RUNTIME_ID)
+    unavailable = dict(
+        runtime_id=CPHMD_PHBUILDER_RUNTIME_ID,
+        runtime_version=None,
+        available=False,
+        asset_ids=frozenset(),
+        checked_at=_utc_now(),
+    )
+    if image is None or not image.is_file():
+        return RuntimeProbeResult(**unavailable, error_code="runtime_image_missing")
+    try:
+        sif_sha256 = _memoized_sif_sha256(image)
+    except OSError:
+        return RuntimeProbeResult(**unavailable, error_code="runtime_identity_failed")
+    probe_script = """
+set -eu
+for root in   "${GMXLIB:-}"   /usr/local/gromacs/avx2_256/share/gromacs/top   /usr/local/gromacs/share/gromacs/top   /usr/share/gromacs/top   /opt/gromacs/share/gromacs/top   /opt/cphmd/forcefields   /opt/phbuilder/forcefields
+do
+  if [ -n "$root" ] && [ -d "$root" ]; then
+    for directory in "$root"/*.ff; do
+      [ -d "$directory" ] && basename "$directory"
+    done
+  fi
+done
+if command -v phbuilder >/dev/null 2>&1 || python3 -c "import phbuilder" >/dev/null 2>&1; then
+  echo phbuilder
+  python3 -c "import pathlib, phbuilder; [print(p.name) for p in pathlib.Path(phbuilder.__file__).resolve().parent.rglob('*.ff') if p.is_dir()]" 2>/dev/null || true
+fi
+true
+""".strip()
+    try:
+        completed = runner(
+            [container_executable("apptainer"), "exec", str(image), "sh", "-c", probe_script],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return RuntimeProbeResult(**unavailable, error_code="runtime_probe_failed")
+    if completed.returncode != 0:
+        return RuntimeProbeResult(**unavailable, error_code="runtime_probe_failed")
+    assets: list[str] = []
+    seen: set[str] = set()
+    for line in completed.stdout.splitlines():
+        asset_id = line.strip()
+        if asset_id in seen:
+            continue
+        if asset_id == "phbuilder" or re.fullmatch(r"[A-Za-z0-9_.+-]{1,96}\.ff", asset_id):
+            seen.add(asset_id)
+            assets.append(asset_id)
+            if len(assets) >= MAX_PROBE_ASSETS:
+                break
+    return RuntimeProbeResult(
+        runtime_id=CPHMD_PHBUILDER_RUNTIME_ID,
+        runtime_version=CPHMD_PHBUILDER_RUNTIME_VERSION,
+        available=True,
+        asset_ids=frozenset(assets),
+        checked_at=_utc_now(),
+        error_code=None,
+        sif_sha256=sif_sha256,
+    )
+
+
+def probe_deployed_cphmd_fmm_assets(
+    *,
+    image_path: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> RuntimeProbeResult:
+    image = Path(image_path) if image_path is not None else resolve_md_engine_image(CPHMD_FMM_RUNTIME_ID)
+    unavailable = dict(
+        runtime_id=CPHMD_FMM_RUNTIME_ID,
+        runtime_version=None,
+        available=False,
+        asset_ids=frozenset(),
+        checked_at=_utc_now(),
+    )
+    if image is None or not image.is_file():
+        return RuntimeProbeResult(**unavailable, error_code="runtime_image_missing")
+    try:
+        sif_sha256 = _memoized_sif_sha256(image)
+    except OSError:
+        return RuntimeProbeResult(**unavailable, error_code="runtime_identity_failed")
+    probe_script = """
+set -eu
+for root in   "${GMXLIB:-}"   /usr/local/gromacs/avx2_256/share/gromacs/top   /usr/local/gromacs/share/gromacs/top   /usr/share/gromacs/top   /opt/gromacs/share/gromacs/top   /opt/gromacs-fmm/share/gromacs/top   /opt/cphmd/forcefields   /opt/fmm/forcefields
+do
+  if [ -n "$root" ] && [ -d "$root" ]; then
+    for directory in "$root"/*.ff; do
+      [ -d "$directory" ] && basename "$directory"
+    done
+  fi
+done
+if command -v plumed >/dev/null 2>&1; then
+  echo plumed
+fi
+true
+""".strip()
+    try:
+        completed = runner(
+            [container_executable("apptainer"), "exec", str(image), "sh", "-c", probe_script],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return RuntimeProbeResult(**unavailable, error_code="runtime_probe_failed")
+    if completed.returncode != 0:
+        return RuntimeProbeResult(**unavailable, error_code="runtime_probe_failed")
+    assets: list[str] = []
+    seen: set[str] = set()
+    for line in completed.stdout.splitlines():
+        asset_id = line.strip()
+        if asset_id in seen:
+            continue
+        if asset_id == "plumed" or re.fullmatch(r"[A-Za-z0-9_.+-]{1,96}\.ff", asset_id):
+            seen.add(asset_id)
+            assets.append(asset_id)
+            if len(assets) >= MAX_PROBE_ASSETS:
+                break
+    return RuntimeProbeResult(
+        runtime_id=CPHMD_FMM_RUNTIME_ID,
+        runtime_version=CPHMD_FMM_RUNTIME_VERSION,
+        available=True,
+        asset_ids=frozenset(assets),
+        checked_at=_utc_now(),
+        error_code=None,
+        sif_sha256=sif_sha256,
+    )
+
+
 def probe_deployed_md_assets() -> tuple[RuntimeProbeResult, ...]:
-    return (probe_deployed_gromacs_assets(), probe_deployed_preparation_assets())
+    return (
+        probe_deployed_gromacs_assets(),
+        probe_deployed_preparation_assets(),
+        probe_deployed_cphmd_phbuilder_assets(),
+        probe_deployed_cphmd_fmm_assets(),
+    )
 
 
 def _require_bool(record: Mapping[str, Any], field: str) -> bool:
@@ -392,12 +680,14 @@ def _validated_launch_constraints(record: Mapping[str, Any], profile_id: str) ->
         raise ChemistryCatalogError(f"launch_constraints must be an object or null: {profile_id}")
 
     normalized = copy.deepcopy(dict(constraints))
-    for field in ("input_mode", "structure_sha256", "engine", "force_field", "water_model"):
+    for field in ("input_mode", "engine", "force_field", "water_model"):
         _require_string(normalized, field)
     if normalized["input_mode"] != "structure":
         raise ChemistryCatalogError(f"launch_constraints.input_mode must be structure: {profile_id}")
-    if not SHA256_PATTERN.fullmatch(normalized["structure_sha256"]):
-        raise ChemistryCatalogError(f"launch_constraints.structure_sha256 must be lowercase SHA-256: {profile_id}")
+    if "structure_sha256" in normalized and normalized["structure_sha256"] is not None:
+        _require_string(normalized, "structure_sha256")
+        if not SHA256_PATTERN.fullmatch(normalized["structure_sha256"]):
+            raise ChemistryCatalogError(f"launch_constraints.structure_sha256 must be lowercase SHA-256: {profile_id}")
 
     integer_fields = (
         "replicas",
@@ -512,12 +802,14 @@ class ChemistryCatalog:
                 if not isinstance(required_identity, Mapping):
                     raise ChemistryCatalogError(f"required_runtime_identity must be an object: {profile_id}")
                 normalized_identity = copy.deepcopy(dict(required_identity))
-                for field in ("runtime_id", "runtime_version", "sif_sha256"):
+                for field in ("runtime_id", "runtime_version"):
                     _require_string(normalized_identity, field)
                 if normalized_identity["runtime_id"] != normalized_asset_probe["runtime_id"]:
                     raise ChemistryCatalogError(f"required runtime IDs do not match: {profile_id}")
-                if not SHA256_PATTERN.fullmatch(normalized_identity["sif_sha256"]):
-                    raise ChemistryCatalogError(f"required_runtime_identity.sif_sha256 must be lowercase SHA-256: {profile_id}")
+                if "sif_sha256" in normalized_identity and normalized_identity["sif_sha256"] is not None:
+                    _require_string(normalized_identity, "sif_sha256")
+                    if not SHA256_PATTERN.fullmatch(normalized_identity["sif_sha256"]):
+                        raise ChemistryCatalogError(f"required_runtime_identity.sif_sha256 must be lowercase SHA-256: {profile_id}")
                 normalized_asset_probe["required_runtime_identity"] = normalized_identity
             record["asset_probe"] = normalized_asset_probe
             validation = record.get("scientific_validation")
@@ -557,7 +849,7 @@ class ChemistryCatalog:
         probe_by_id = {item.runtime_id: item for item in probes}
         if len(probe_by_id) != len(probes):
             raise ChemistryCatalogError("runtime probe returned duplicate runtime IDs")
-        primary_probe = probe_by_id.get("gromacs-2025.3", probes[0])
+        primary_probe = probe_by_id.get(DEFAULT_GROMACS_RUNTIME_ID, probes[0])
         resolved: list[dict[str, Any]] = []
         for record in self._load_records():
             runtime_id = record["asset_probe"]["runtime_id"]
@@ -572,11 +864,17 @@ class ChemistryCatalog:
             runtime_identity = probe.runtime_identity.as_public_dict()
             required_assets = set(record["asset_probe"]["required_asset_ids"])
             required_identity = record["asset_probe"].get("required_runtime_identity")
-            correct_runtime = (
-                dict(required_identity) == runtime_identity
-                if isinstance(required_identity, Mapping)
-                else record["asset_probe"]["runtime_id"] == probe.runtime_id
-            )
+            if isinstance(required_identity, Mapping):
+                correct_runtime = (
+                    required_identity.get("runtime_id") == runtime_identity.get("runtime_id")
+                    and required_identity.get("runtime_version") == runtime_identity.get("runtime_version")
+                    and (
+                        required_identity.get("sif_sha256") is None
+                        or required_identity.get("sif_sha256") == runtime_identity.get("sif_sha256")
+                    )
+                )
+            else:
+                correct_runtime = record["asset_probe"]["runtime_id"] == probe.runtime_id
             asset_probe_success = probe.available and correct_runtime and required_assets.issubset(probe.asset_ids)
             installed = bool(record["installed"] and asset_probe_success)
             runtime_validated = bool(record["runtime_validated"] and asset_probe_success)

@@ -4,11 +4,11 @@ Database models and initialization for BioModStack Control Platform.
 Uses SQLAlchemy with async SQLite.
 """
 
-from sqlalchemy import CheckConstraint, Column, String, Text, Integer, Float, Boolean, DateTime, Index, JSON, LargeBinary, ForeignKey, ForeignKeyConstraint, UniqueConstraint, text, event, func, inspect, select
+from sqlalchemy import CheckConstraint, Column, String, Text, Integer, Float, Boolean, DateTime, Index, JSON, LargeBinary, ForeignKey, ForeignKeyConstraint, UniqueConstraint, desc, text, event, func, inspect, select
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import Session, sessionmaker, declarative_base, relationship
 from sqlalchemy.types import TypeDecorator
-from datetime import datetime
+from datetime import datetime, timezone
 from contextvars import ContextVar
 import asyncio
 import json
@@ -16,12 +16,20 @@ import os
 import sqlite3
 import uuid
 from paths import get_db_path, get_db_url
-from migrations.sqlite_sha256 import register_sqlite_sha256
+from db_dialect import (
+    apply_sqlite_pragmas,
+    create_bms_async_engine,
+    install_row_size_guard,
+    json_text,
+    resolve_database_url,
+    run_sqlite_maintenance,
+    write_transaction,
+)
 
 
-# Database path - resolved via paths helper (supports env overrides)
+# Database path - resolved via db_dialect / paths helper (honors BMS_DATABASE_URL)
 DEFAULT_DB_PATH = get_db_path()
-DATABASE_URL = get_db_url()
+DATABASE_URL = resolve_database_url()
 current_launch_context_id: ContextVar[str | None] = ContextVar("bms_launch_context_id", default=None)
 LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY = "launch_context_binding"
 LAUNCH_CONTEXT_BINDING_PROVENANCE_SCHEMA = "bms.launch-context-core-binding.v1"
@@ -58,11 +66,11 @@ def _canonical_sqlite_json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
-engine_kwargs: dict[str, object] = {"echo": False}
-if DATABASE_URL.startswith("sqlite"):
-    engine_kwargs["connect_args"] = {"timeout": 30}
-    engine_kwargs["json_serializer"] = _canonical_sqlite_json
-engine = create_async_engine(DATABASE_URL, **engine_kwargs)
+engine = create_bms_async_engine(
+    DATABASE_URL,
+    json_serializer=_canonical_sqlite_json,
+    register_sha256=False,
+)
 
 # Opt-in statement statistics. Statement work runs on aiosqlite worker threads,
 # so a Python profile shows an idle event loop and cannot name the query.
@@ -103,25 +111,12 @@ if _sql_stats_seconds > 0:
 
     threading.Thread(target=_sql_stats_report, daemon=True, name="bms-sql-stats").start()
 
-if engine.dialect.name == "sqlite":
-    @event.listens_for(engine.sync_engine, "connect")
-    def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):
-        """SQLite foreign-key constraints and deterministic manifest hashing per connection."""
-        register_sqlite_sha256(dbapi_connection)
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute("PRAGMA foreign_keys=ON")
-            cursor.execute("PRAGMA synchronous=FULL")
-            cursor.execute("PRAGMA busy_timeout=30000")
-        finally:
-            cursor.close()
-
-
 async_session = sessionmaker(
     engine,
     class_=AsyncSession,
     expire_on_commit=False,
 )
+install_row_size_guard(async_session)
 
 Base = declarative_base()
 
@@ -132,18 +127,36 @@ class LenientSQLiteDateTime(TypeDecorator):
     SQLAlchemy's SQLite ``DateTime`` processor accepts its own emitted
     ``YYYY-MM-DD HH:MM:SS.ffffff`` form but rejects rows imported as
     ``YYYY-MM-DDTHH:MM:SS.ffffffZ``. One such imported job row must not brick
-    the whole jobs list.
+    the whole jobs list. On PostgreSQL (and other non-SQLite dialects) this
+    compiles to native ``DateTime`` (``TIMESTAMP WITHOUT TIME ZONE``).
     """
 
     impl = String
     cache_ok = True
 
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "sqlite":
+            return dialect.type_descriptor(String())
+        return dialect.type_descriptor(DateTime())
+
     def process_bind_param(self, value, dialect):
         if value is None:
             return None
+        if dialect.name == "sqlite":
+            if isinstance(value, datetime):
+                return value.isoformat(sep=" ")
+            return str(value)
         if isinstance(value, datetime):
-            return value.isoformat(sep=" ")
-        return str(value)
+            dt = value
+        else:
+            raw = str(value)
+            try:
+                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
 
     def process_result_value(self, value, dialect):
         if value is None or isinstance(value, datetime):
@@ -158,6 +171,31 @@ class LenientSQLiteDateTime(TypeDecorator):
 class Job(Base):
     """Pipeline job record."""
     __tablename__ = "jobs"
+    __table_args__ = (
+        Index("ix_jobs_queue_status", "queue_status"),
+        Index("ix_jobs_model_status", "model_id", "status"),
+        Index("ix_jobs_queue_sched", "queue_status", "paused", desc("priority"), "created_at"),
+        Index("ix_jobs_status_awaiting", "status", "awaiting_input"),
+        Index(
+            "ix_jobs_awaiting_true",
+            "id",
+            sqlite_where=text("awaiting_input = 1"),
+            postgresql_where=text("awaiting_input IS TRUE"),
+        ),
+        Index(
+            "ix_jobs_remote_state_active",
+            "remote_state",
+            sqlite_where=text("remote_state IN ('results_available', 'returning')"),
+            postgresql_where=text("remote_state IN ('results_available', 'returning')"),
+        ),
+        Index(
+            "ix_jobs_target_started_at",
+            "execution_target_id",
+            "started_at",
+            sqlite_where=text("execution_target_id IS NOT NULL"),
+            postgresql_where=text("execution_target_id IS NOT NULL"),
+        ),
+    )
     
     id = Column(String(36), primary_key=True)
     name = Column(String(255), nullable=False)
@@ -205,6 +243,7 @@ class Job(Base):
     paused = Column(Boolean, default=False)  # User manually paused this job
     pinned_gpu = Column(Integer, nullable=True)  # User override: force job to specific GPU (0-3)
     assigned_gpu = Column(Integer, nullable=True)  # Actual GPU when running
+    assigned_gpus = Column(JSON, nullable=True)  # Ordered list of assigned GPU indices when running (multi-GPU sharding/CP)
     priority = Column(Integer, default=0)  # Higher = runs first
     
     # ═══════════════════════════════════════════════════════════════════════════
@@ -264,8 +303,14 @@ class ExecutionTarget(Base):
             name="uq_execution_target_provider_instance",
         ),
         CheckConstraint("length(trim(provider)) > 0", name="ck_execution_target_provider"),
-
         Index("ix_execution_targets_provider_state", "provider", "state"),
+        Index("ix_execution_targets_active", "active", "state"),
+        Index(
+            "ix_execution_targets_leased_nonnull",
+            "leased_job_id",
+            sqlite_where=text("leased_job_id IS NOT NULL"),
+            postgresql_where=text("leased_job_id IS NOT NULL"),
+        ),
     )
 
     id = Column(String(160), primary_key=True)
@@ -305,7 +350,7 @@ class OntInstrumentRun(Base):
             "(terminal_artifact_manifest IS NULL) = (terminal_artifact_manifest_sha256 IS NULL)",
             name="ck_ont_run_terminal_manifest_pair",
         ),
-        UniqueConstraint("external_registration_key", name="uq_ont_run_external_registration_key"),
+        Index("uq_ont_run_external_registration_key", "external_registration_key", unique=True),
     )
 
     id = Column(String(80), primary_key=True)
@@ -615,7 +660,7 @@ class OntSignalMappingProfile(Base):
         CheckConstraint("calibration_artifact_id IS NOT NULL", name="ck_ont_signal_profile_calibration_required"),
         CheckConstraint("primary_alignment_policy = 'primary_only'", name="ck_ont_signal_profile_primary_only"),
         CheckConstraint("minimum_mapq = 0", name="ck_ont_signal_profile_mapq_zero"),
-        CheckConstraint("include_supplementary = 0", name="ck_ont_signal_profile_no_supplementary"),
+        CheckConstraint("NOT include_supplementary", name="ck_ont_signal_profile_no_supplementary"),
         CheckConstraint("read_set_selection = 'immutable_full_set'", name="ck_ont_signal_profile_full_set"),
         UniqueConstraint(
             "basecall_model_id", "molecule_type", "kmer_length", "signal_move_offset",
@@ -833,7 +878,8 @@ class OntSignalManualReview(Base):
     __tablename__ = "ont_signal_manual_reviews"
     __table_args__ = (
         Index("uq_ont_signal_manual_review_root", "comparison_job_id", unique=True,
-              sqlite_where=text("predecessor_review_id IS NULL")),
+              sqlite_where=text("predecessor_review_id IS NULL"),
+              postgresql_where=text("predecessor_review_id IS NULL")),
     )
     id = Column(String(96), primary_key=True)
     comparison_job_id = Column(String(96), ForeignKey("ont_signal_comparison_jobs.id", ondelete="RESTRICT"), nullable=False, index=True)
@@ -1119,7 +1165,7 @@ class ViewerSnapshotRecord(Base):
     __tablename__ = "viewer_snapshots"
 
     id = Column(String(36), primary_key=True)
-    job_id = Column(String(36), ForeignKey("jobs.id"), nullable=False, index=True)
+    job_id = Column(String(36), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
     label = Column(String(120), nullable=False)
     created_by = Column(String(128), nullable=False)
     schema_version = Column(Integer, nullable=False, default=2)
@@ -1151,7 +1197,7 @@ class ExternalResultImport(Base):
     run_metadata_sha256 = Column(String(64), nullable=False)
     archive_sha256 = Column(String(64), nullable=True)
     normalized_manifest_path = Column(String(1000), nullable=True)
-    bms_job_id = Column(String(36), ForeignKey("jobs.id"), nullable=True, index=True)
+    bms_job_id = Column(String(36), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True, index=True)
     dataset_name = Column(String(255), nullable=False)
     job_name = Column(String(255), nullable=True)
     failure_code = Column(String(64), nullable=True)
@@ -1194,7 +1240,7 @@ def _bind_new_jobs_to_launch_context(session: Session, _flush_context, _instance
                 raise ValueError("Job launch-context provenance cannot change")
             existing_job_id = session.execute(
                 select(Job.id)
-                .where(func.json_extract(Job.provenance, "$.launch_context_id") == launch_context_id)
+                .where(json_text(Job.provenance, "launch_context_id") == launch_context_id)
                 .limit(1)
             ).scalar_one_or_none()
             if existing_job_id is not None and existing_job_id != record.id:
@@ -1203,46 +1249,24 @@ def _bind_new_jobs_to_launch_context(session: Session, _flush_context, _instance
             record.provenance = provenance
 
 
-class ScientificArtifactJSON(TypeDecorator):
-    """JSON column that resolves governed Parquet references on ORM reads."""
-
-    impl = JSON
-    cache_ok = True
-
-    def process_bind_param(self, value, dialect):
-        if value is None:
-            return value
-        if isinstance(value, dict) and value.get("schema") in {
-            "bms.scientific-artifact-reference.v1",
-            "bms.scientific-artifact-row-reference.v1",
-        }:
-            return value
-        encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=True).encode("utf-8")
-        if len(encoded) > _SCIENTIFIC_JSON_INLINE_LIMIT:
-            raise ValueError("oversized scientific JSON must be published as a governed artifact reference")
-        return value
-
-    def process_result_value(self, value, dialect):
-        if isinstance(value, str):
-            try:
-                value = json.loads(value)
-            except json.JSONDecodeError:
-                return value
-        if isinstance(value, dict) and value.get("schema") in {
-            "bms.scientific-artifact-reference.v1",
-            "bms.scientific-artifact-row-reference.v1",
-        }:
-            from services.scientific_artifacts import resolve_json_value
-            return resolve_json_value(value)
-        return value
+# Retired Parquet TypeDecorator fallback; retained as a plain JSON alias for import compatibility.
+ScientificArtifactJSON = JSON
 
 
 class Design(Base):
     """Individual protein design result."""
     __tablename__ = "designs"
+    __table_args__ = (
+        Index("ix_designs_job_id_ipsae", "job_id", "ipsae"),
+        Index("ix_designs_job_id_iptm", "job_id", "iptm"),
+        Index("ix_designs_job_id_plddt_overall", "job_id", "plddt_overall"),
+        Index("ix_designs_job_id_pae_interaction", "job_id", "pae_interaction"),
+        Index("ix_designs_job_id_ranking_score", "job_id", "ranking_score"),
+        Index("ix_designs_producer_model_passed_screen", "producer_model_id", "passed_screen"),
+    )
     
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    job_id = Column(String(36), ForeignKey("jobs.id"), nullable=False, index=True)
+    job_id = Column(String(36), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(255), nullable=False)
     # Native producer authority, independent of offloaded provenance and workflow stages.
     producer_model_id = Column(String(64), nullable=True)
@@ -1323,6 +1347,15 @@ class Design(Base):
     ipsae_chain_pair = Column(String(64), nullable=True)
     ipsae_pae_cutoff = Column(Float, nullable=True)
     ipsae_dist_cutoff = Column(Float, nullable=True)
+
+    # Universal cross-model interface / ranking metrics (indexed for fast screening)
+    ipsae_min = Column(Float, nullable=True)
+    pdockq = Column(Float, nullable=True)
+    pdockq2 = Column(Float, nullable=True)
+    lis = Column(Float, nullable=True)
+    ranking_score = Column(Float, nullable=True)
+    buried_sasa = Column(Float, nullable=True)
+    interface_ddg = Column(Float, nullable=True)
     
     # Binding Affinity (Boltz-2)
     affinity_score = Column(Float, nullable=True)  # log(IC50)
@@ -1425,28 +1458,13 @@ class Design(Base):
     antifold_logits_path = Column(String(500), nullable=True)  # Path to probabilities.csv for heatmap
     
     # ═══════════════════════════════════════════════════════════════════════════
-    # FRUSTRATION ANALYSIS (FrustraMPNN)
+    # FRUSTRATION ANALYSIS (Historical summary columns)
     # ═══════════════════════════════════════════════════════════════════════════
-    # Canonical summary projection used by shared Design analytics. Numerical
-    # thresholds and classifications remain owned by the persisted backend
-    # threshold policy; these columns do not reclassify scores.
     frustration_high_count = Column(Integer, nullable=True)
     frustration_min_count = Column(Integer, nullable=True)
     frustration_pct_high = Column(Float, nullable=True)        # 0..100 percentage
     frustration_residues = Column(JSON, nullable=True)         # Historical read-only per-residue projection
     frustration_csv_path = Column(String(500), nullable=True)  # Historical read-only CSV path
-    # Canonical manifest-first FrustraMPNN authority fields. The three scalar
-    # columns above are deterministic summary projections; these retain the
-    # immutable contract/artifact lineage needed to interpret them.
-    frustrampnn_contract_version = Column(String(32), nullable=True)
-    frustrampnn_status = Column(String(32), nullable=True)
-    frustrampnn_source_sha256 = Column(String(64), nullable=True)
-    frustrampnn_manifest_relpath = Column(String(1000), nullable=True)
-    frustrampnn_landscape_relpath = Column(String(1000), nullable=True)
-    frustrampnn_summary_relpath = Column(String(1000), nullable=True)
-    frustrampnn_runtime_sha256 = Column(String(64), nullable=True)
-    frustrampnn_failure_class = Column(String(64), nullable=True)
-    frustrampnn_failure_detail = Column(String(1000), nullable=True)
     
     # ═══════════════════════════════════════════════════════════════════════════
     # PPIFLOW MATURATION METRICS
@@ -1499,6 +1517,9 @@ def _refresh_inferred_design_review_contract_before_update(_mapper, _connection,
 class AnalysisRun(Base):
     """Persisted on-demand analysis run for a design or job subject."""
     __tablename__ = "analysis_runs"
+    __table_args__ = (
+        Index("ix_analysis_runs_dispatch", "status", "resource_class", "queued_at", "id"),
+    )
 
     id = Column(String(36), primary_key=True)
     subject_kind = Column(String(32), nullable=False, index=True)
@@ -1593,365 +1614,13 @@ class ScientificPayloadMigration(Base):
     updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
-class FrustraMPNNResult(Base):
-    """Immutable manifest-backed authority for one FrustraMPNN invocation."""
-
-    __tablename__ = "frustrampnn_results"
-    __table_args__ = (
-        UniqueConstraint(
-            "parent_job_id",
-            "invocation_id",
-            name="uq_frustrampnn_results_job_invocation",
-        ),
-        Index(
-            "ix_frustrampnn_results_job_candidate",
-            "parent_job_id",
-            "candidate_id",
-        ),
-    )
-
-    parent_job_id = Column(
-        String(36), ForeignKey("jobs.id"), primary_key=True, nullable=False, index=True
-    )
-    invocation_id = Column(String(128), primary_key=True)
-    parent_workflow_id = Column(String(128), nullable=False)
-    candidate_id = Column(String(128), nullable=False, index=True)
-    design_id = Column(
-        String(36), ForeignKey("designs.id"), nullable=True, index=True
-    )
-    requiredness = Column(String(16), nullable=False)
-    request_sha256 = Column(String(64), nullable=False)
-    source_artifact_id = Column(String(128), nullable=True)
-    source_artifact_sha256 = Column(String(64), nullable=False)
-    manifest_sha256 = Column(String(64), nullable=False)
-    manifest_json = Column(JSON, nullable=False)
-    summary_sha256 = Column(String(64), nullable=False)
-    summary_json = Column(JSON, nullable=False)
-    runtime_identity_json = Column(JSON, nullable=False)
-    assigned_gpu_json = Column(JSON, nullable=False)
-    terminal_result_json = Column(JSON, nullable=False)
-    parent_metadata_json = Column(JSON, nullable=True)
-    settings_sha256 = Column(String(64), nullable=True)
-    effective_settings_sha256 = Column(String(64), nullable=True)
-    effective_settings_json = Column(JSON, nullable=True)
-    capability_inventory_sha256 = Column(String(64), nullable=True)
-    statistics_sha256 = Column(String(64), nullable=True)
-    statistics_json = Column(ScientificArtifactJSON, nullable=True)
-    comparison_compatibility_id = Column(String(64), nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-
-
-class FrustraMPNNStatisticsAnalysis(Base):
-    """Independently retryable CPU statistics child bound to one core result."""
-
-    __tablename__ = "frustrampnn_statistics_analyses"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["parent_job_id", "invocation_id"],
-            ["frustrampnn_results.parent_job_id", "frustrampnn_results.invocation_id"],
-            name="fk_frustrampnn_statistics_analysis_result",
-            ondelete="CASCADE",
-        ),
-        UniqueConstraint(
-            "parent_job_id",
-            "invocation_id",
-            "core_landscape_sha256",
-            name="uq_frustrampnn_statistics_analysis_core",
-        ),
-        Index(
-            "ix_frustrampnn_statistics_analysis_state_created",
-            "state",
-            "created_at",
-        ),
-        Index(
-            "ix_frustrampnn_statistics_analysis_lease",
-            "state",
-            "lease_expires_at",
-        ),
-    )
-
-    analysis_id = Column(String(36), primary_key=True)
-    parent_job_id = Column(String(36), nullable=False, index=True)
-    invocation_id = Column(String(128), nullable=False, index=True)
-    core_artifact_id = Column(String(384), nullable=False)
-    core_bundle_relative_path = Column(Text, nullable=False)
-    core_landscape_sha256 = Column(String(64), nullable=False)
-    core_manifest_sha256 = Column(String(64), nullable=False)
-    state = Column(String(16), nullable=False, default="queued", index=True)
-    attempt_count = Column(Integer, nullable=False, default=0)
-    formula_version = Column(String(64), nullable=False)
-    policy_version = Column(String(64), nullable=False)
-    package_version = Column(String(64), nullable=False)
-    schema_version = Column(Integer, nullable=False)
-    artifact_relative_path = Column(Text, nullable=True)
-    artifact_sha256 = Column(String(64), nullable=True)
-    statistics_sha256 = Column(String(64), nullable=True)
-    diagnostic = Column(Text, nullable=True)
-    claim_token = Column(String(36), nullable=True)
-    claim_owner = Column(String(128), nullable=True)
-    lease_expires_at = Column(DateTime, nullable=True)
-    heartbeat_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = Column(
-        DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
-        nullable=False,
-    )
-
-
-class FrustraMPNNReview(Base):
-    """Durable operator interpretation bound to persisted FrustraMPNN results."""
-
-    __tablename__ = "frustrampnn_reviews"
-    __table_args__ = (
-        Index("ix_frustrampnn_reviews_parent_job_id", "parent_job_id"),
-        Index("ix_frustrampnn_reviews_owner_job", "created_by", "parent_job_id"),
-        Index("ix_frustrampnn_reviews_created_at", "created_at"),
-    )
-
-    review_id = Column(String(36), primary_key=True)
-    parent_job_id = Column(String(36), ForeignKey("jobs.id"), nullable=False)
-    invocation_id = Column(String(128), nullable=False)
-    landscape_sha256 = Column(String(64), nullable=False)
-    effective_settings_sha256 = Column(String(64), nullable=False)
-    review_sha256 = Column(String(64), nullable=False, unique=True)
-    supersedes_review_id = Column(String(36), ForeignKey("frustrampnn_reviews.review_id"), nullable=True)
-    created_by = Column(String(128), nullable=False)
-    title = Column(String(160), nullable=False)
-    notes = Column(Text, nullable=False, default="")
-    result_references_json = Column(JSON, nullable=False)
-    selected_residues_json = Column(JSON, nullable=False, default=list)
-    filters_json = Column(JSON, nullable=False, default=dict)
-    viewer_state_json = Column(JSON, nullable=False, default=dict)
-    tags_json = Column(JSON, nullable=False, default=list)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-
-
-class FrustraMPNNExport(Base):
-    """Persisted bounded export over authoritative FrustraMPNN rows."""
-
-    __tablename__ = "frustrampnn_exports"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["parent_job_id", "invocation_id"],
-            ["frustrampnn_results.parent_job_id", "frustrampnn_results.invocation_id"],
-            name="fk_frustrampnn_exports_result",
-        ),
-        Index("ix_frustrampnn_exports_owner_job", "created_by", "parent_job_id"),
-    )
-
-    export_id = Column(String(36), primary_key=True)
-    review_id = Column(String(36), ForeignKey("frustrampnn_reviews.review_id"), nullable=False)
-    parent_job_id = Column(String(36), nullable=False)
-    invocation_id = Column(String(128), nullable=False)
-    created_by = Column(String(128), nullable=False)
-    format = Column(String(8), nullable=False)
-    content_sha256 = Column(String(64), nullable=False)
-    row_count = Column(Integer, nullable=False)
-    total_matching_rows = Column(Integer, nullable=False)
-    complete = Column(Boolean, nullable=False)
-    payload_json = Column(JSON, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-
-
-class FrustraMPNNReviewArtifact(Base):
-    """Verified capture bytes bound to one saved FrustraMPNN review."""
-
-    __tablename__ = "frustrampnn_review_artifacts"
-    __table_args__ = (
-        Index("ix_frustrampnn_review_artifacts_owner_review", "created_by", "review_id"),
-    )
-
-    artifact_id = Column(String(36), primary_key=True)
-    review_id = Column(String(36), ForeignKey("frustrampnn_reviews.review_id"), nullable=False)
-    parent_job_id = Column(String(36), ForeignKey("jobs.id"), nullable=False)
-    created_by = Column(String(128), nullable=False)
-    role = Column(String(32), nullable=False)
-    media_type = Column(String(64), nullable=False)
-    content_sha256 = Column(String(64), nullable=False)
-    size_bytes = Column(Integer, nullable=False)
-    payload_blob = Column(LargeBinary, nullable=False)
-    generation_json = Column(JSON, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-
-
-class FrustraMPNNArtifact(Base):
-    """One exact manifest-governed artifact for a FrustraMPNN result."""
-
-    __tablename__ = "frustrampnn_artifacts"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["parent_job_id", "invocation_id"],
-            ["frustrampnn_results.parent_job_id", "frustrampnn_results.invocation_id"],
-            name="fk_frustrampnn_artifacts_result",
-        ),
-        UniqueConstraint(
-            "parent_job_id",
-            "invocation_id",
-            "relative_path",
-            name="uq_frustrampnn_artifacts_invocation_path",
-        ),
-    )
-
-    artifact_id = Column(String(96), primary_key=True)
-    parent_job_id = Column(String(36), nullable=False, index=True)
-    invocation_id = Column(String(128), nullable=False, index=True)
-    role = Column(String(64), nullable=False, index=True)
-    relative_path = Column(String(1000), nullable=False)
-    storage_path = Column(String(2000), nullable=False)
-    content_sha256 = Column(String(64), nullable=False, index=True)
-    size_bytes = Column(Integer, nullable=False)
-    media_type = Column(String(128), nullable=False)
-    metadata_json = Column(JSON, nullable=False, default=dict)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-
-
-class FrustraMPNNLandscapeRow(Base):
-    """Exact residue/substitution row from one canonical landscape artifact."""
-
-    __tablename__ = "frustrampnn_landscape_rows"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["parent_job_id", "invocation_id"],
-            ["frustrampnn_results.parent_job_id", "frustrampnn_results.invocation_id"],
-            name="fk_frustrampnn_landscape_result",
-        ),
-        UniqueConstraint(
-            "parent_job_id",
-            "invocation_id",
-            "target_id",
-            "entity_instance_id",
-            "auth_asym_id",
-            "auth_seq_id",
-            "insertion_code",
-            "sequence_index",
-            "wt",
-            "mutation_aa",
-            name="uq_frustrampnn_landscape_slot",
-        ),
-        Index(
-            "ix_frustrampnn_landscape_page_order",
-            "parent_job_id",
-            "invocation_id",
-            "target_id",
-            "entity_instance_id",
-            "auth_asym_id",
-            "auth_seq_id",
-            "insertion_code",
-            "sequence_index",
-            "mutation_aa",
-            "id",
-        ),
-    )
-
-    id = Column(String(96), primary_key=True)
-    parent_job_id = Column(String(36), nullable=False, index=True)
-    invocation_id = Column(String(128), nullable=False)
-    target_id = Column(String(128), nullable=False)
-    entity_instance_id = Column(String(128), nullable=False)
-    auth_asym_id = Column(String(128), nullable=False)
-    auth_seq_id = Column(String(64), nullable=False)
-    insertion_code = Column(String(16), nullable=False, default="")
-    sequence_index = Column(Integer, nullable=False)
-    wt = Column(String(1), nullable=False)
-    mutation_aa = Column(String(1), nullable=False)
-    score = Column(Float, nullable=True)
-    score_class = Column(String(32), nullable=False)
-    scoreable = Column(Boolean, nullable=False)
-    status = Column(String(32), nullable=False, index=True)
-    reason = Column(Text, nullable=True)
-    row_json = Column(ScientificArtifactJSON, nullable=False)
-    provenance_json = Column(ScientificArtifactJSON, nullable=False)
-
-
-class FrustraMPNNComparison(Base):
-    """Immutable residue-aligned comparison derived from two persisted landscapes."""
-
-    __tablename__ = "frustrampnn_comparisons"
-    __table_args__ = (
-        UniqueConstraint("comparison_sha256", name="uq_frustrampnn_comparison_sha256"),
-        Index("ix_frustrampnn_comparison_sources", "reference_parent_job_id", "target_parent_job_id"),
-    )
-
-    comparison_id = Column(String(96), primary_key=True)
-    reference_parent_job_id = Column(String(36), nullable=False, index=True)
-    reference_invocation_id = Column(String(128), nullable=False)
-    target_parent_job_id = Column(String(36), nullable=False, index=True)
-    target_invocation_id = Column(String(128), nullable=False)
-    reference_landscape_sha256 = Column(String(64), nullable=False, index=True)
-    target_landscape_sha256 = Column(String(64), nullable=False, index=True)
-    configuration_id = Column(String(128), nullable=True)
-    configuration_sha256 = Column(String(64), nullable=True)
-    status = Column(String(32), nullable=False, index=True)
-    comparison_sha256 = Column(String(64), nullable=False)
-    payload_json = Column(JSON, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-
-
-class FrustraMPNNComparisonRow(Base):
-    """Immutable row-level evidence for one comparison."""
-
-    __tablename__ = "frustrampnn_comparison_rows"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["comparison_id"], ["frustrampnn_comparisons.comparison_id"],
-            name="fk_frustrampnn_comparison_rows_comparison",
-        ),
-        UniqueConstraint("comparison_id", "row_index", name="uq_frustrampnn_comparison_row_index"),
-        Index("ix_frustrampnn_comparison_row_identity", "comparison_id", "auth_asym_id", "auth_seq_id", "mutation_aa"),
-    )
-
-    id = Column(String(96), primary_key=True)
-    comparison_id = Column(String(96), nullable=False, index=True)
-    row_index = Column(Integer, nullable=False)
-    entity_instance_id = Column(String(128), nullable=False)
-    auth_asym_id = Column(String(128), nullable=False)
-    auth_seq_id = Column(String(64), nullable=False)
-    insertion_code = Column(String(16), nullable=False, default="")
-    sequence_index = Column(Integer, nullable=True)
-    mutation_aa = Column(String(1), nullable=False)
-    mapping_state = Column(String(32), nullable=False, index=True)
-    missingness_state = Column(String(32), nullable=False, index=True)
-    biological_status = Column(String(32), nullable=False, index=True)
-    reference_score = Column(Float, nullable=True)
-    target_score = Column(Float, nullable=True)
-    raw_score_delta = Column(Float, nullable=True)
-    reference_class = Column(String(32), nullable=True)
-    target_class = Column(String(32), nullable=True)
-    classification_transition = Column(String(64), nullable=True)
-    row_json = Column(JSON, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-
-
-class FrustraMPNNGuidancePlan(Base):
-    """Immutable decision-support guidance derived from a landscape/comparison."""
-
-    __tablename__ = "frustrampnn_guidance_plans"
-    __table_args__ = (
-        UniqueConstraint("guidance_sha256", name="uq_frustrampnn_guidance_sha256"),
-        Index("ix_frustrampnn_guidance_source", "source_landscape_sha256"),
-    )
-
-    guidance_id = Column(String(96), primary_key=True)
-    source_landscape_sha256 = Column(String(64), nullable=False, index=True)
-    source_comparison_id = Column(String(96), nullable=True, index=True)
-    source_parent_job_id = Column(String(36), nullable=True, index=True)
-    source_invocation_id = Column(String(128), nullable=True)
-    configuration_id = Column(String(128), nullable=True)
-    configuration_sha256 = Column(String(64), nullable=True)
-    guidance_sha256 = Column(String(64), nullable=False)
-    payload_json = Column(JSON, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-
-
 class ConformationalMappingRequest(Base):
     """Durable canonical request and lifecycle authority."""
 
     __tablename__ = "conformational_mapping_requests"
 
     request_id = Column(String(36), primary_key=True)
-    job_id = Column(String(36), ForeignKey("jobs.id"), nullable=False, unique=True, index=True)
+    job_id = Column(String(36), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
     principal_id = Column(String(255), nullable=False, index=True)
     backend = Column(String(64), nullable=False, index=True)
     status = Column(String(32), nullable=False, default="prepared", index=True)
@@ -1997,7 +1666,7 @@ class ConformationalMappingRecord(Base):
     id = Column(String(36), primary_key=True)
     request_id = Column(
         String(36),
-        ForeignKey("conformational_mapping_requests.request_id"),
+        ForeignKey("conformational_mapping_requests.request_id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -2019,7 +1688,7 @@ class ConformationalMappingArtifact(Base):
     artifact_id = Column(String(96), primary_key=True)
     request_id = Column(
         String(36),
-        ForeignKey("conformational_mapping_requests.request_id"),
+        ForeignKey("conformational_mapping_requests.request_id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -2049,7 +1718,7 @@ class ConformationalMappingLandscapeRow(Base):
     id = Column(String(36), primary_key=True)
     request_id = Column(
         String(36),
-        ForeignKey("conformational_mapping_requests.request_id"),
+        ForeignKey("conformational_mapping_requests.request_id", ondelete="CASCADE"),
         nullable=False,
         index=True,
     )
@@ -2076,7 +1745,7 @@ class ConformationalMappingStateLandscapeAnalysisHeader(Base):
 
     request_id = Column(
         String(36),
-        ForeignKey("conformational_mapping_requests.request_id"),
+        ForeignKey("conformational_mapping_requests.request_id", ondelete="CASCADE"),
         primary_key=True,
     )
     analysis_id = Column(String(80), primary_key=True)
@@ -2114,6 +1783,7 @@ class ConformationalMappingStateLandscapeAnalysisPair(Base):
                 "conformational_mapping_state_landscape_analysis_headers.request_id",
                 "conformational_mapping_state_landscape_analysis_headers.analysis_id",
             ),
+            ondelete="CASCADE",
         ),
     )
 
@@ -2145,6 +1815,7 @@ class ConformationalMappingStateLandscapeAnalysisRow(Base):
                 "conformational_mapping_state_landscape_analysis_headers.request_id",
                 "conformational_mapping_state_landscape_analysis_headers.analysis_id",
             ),
+            ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
             ("request_id", "analysis_id", "pair_id"),
@@ -2153,6 +1824,7 @@ class ConformationalMappingStateLandscapeAnalysisRow(Base):
                 "conformational_mapping_state_landscape_analysis_pairs.analysis_id",
                 "conformational_mapping_state_landscape_analysis_pairs.pair_id",
             ),
+            ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
             ("request_id", "analysis_id", "pair_id", "candidate_a_id", "candidate_b_id"),
@@ -2163,6 +1835,7 @@ class ConformationalMappingStateLandscapeAnalysisRow(Base):
                 "conformational_mapping_state_landscape_analysis_pairs.candidate_a_id",
                 "conformational_mapping_state_landscape_analysis_pairs.candidate_b_id",
             ),
+            ondelete="CASCADE",
         ),
     )
 
@@ -2259,7 +1932,14 @@ class MdReplicaRun(Base):
     __tablename__ = "md_replica_runs"
     __table_args__ = (
         UniqueConstraint("md_job_id", "replica_index", "attempt", name="uq_md_replica_attempt"),
-        Index("uq_md_replica_active", "md_job_id", "replica_index", unique=True, sqlite_where=text("active = 1")),
+        Index(
+            "uq_md_replica_active",
+            "md_job_id",
+            "replica_index",
+            unique=True,
+            sqlite_where=text("active = 1"),
+            postgresql_where=text("active IS TRUE"),
+        ),
     )
     id = Column(String(36), primary_key=True)
     child_job_id = Column(String(36), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=True, unique=True)
@@ -2347,6 +2027,77 @@ class MdReconcilerLease(Base):
     updated_at = Column(LenientSQLiteDateTime, nullable=False, default=datetime.utcnow)
 
 
+class ProjectJobCard(Base):
+    """Unified Project Job Card, Template, and On-Command Queue item."""
+
+    __tablename__ = "project_job_cards"
+    __table_args__ = (
+        CheckConstraint(
+            "card_state IN ('draft', 'staged', 'template')",
+            name="ck_project_job_cards_card_state",
+        ),
+        CheckConstraint(
+            "payload_kind IN ('core_job', 'md_intent', 'cm_request')",
+            name="ck_project_job_cards_payload_kind",
+        ),
+        CheckConstraint(
+            "project_id IS NOT NULL OR card_state = 'template'",
+            name="ck_project_job_cards_global_template_only",
+        ),
+        Index(
+            "ix_project_job_cards_project_state_pos",
+            "project_id",
+            "card_state",
+            "queue_position",
+        ),
+        Index("ix_project_job_cards_active_job", "active_job_id"),
+        Index(
+            "ux_project_job_cards_setup_context",
+            "source_setup_context_id",
+            unique=True,
+            sqlite_where=text("source_setup_context_id IS NOT NULL"),
+            postgresql_where=text("source_setup_context_id IS NOT NULL"),
+        ),
+    )
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    project_id = Column(String(128), nullable=True, index=True)
+    experiment_id = Column(String(128), nullable=True, index=True)
+    name = Column(String(255), nullable=False)
+    description = Column(String(500), nullable=True)
+    card_state = Column(String(24), nullable=False, default="draft")
+    is_ready = Column(Boolean, nullable=False, default=True)
+    payload_kind = Column(String(24), nullable=False, default="core_job")
+    model_id = Column(String(64), nullable=False)
+    mode = Column(String(100), nullable=False)
+    native_route = Column(String(500), nullable=False)
+    editor_state = Column(JSON, nullable=False, default=dict)
+    submission_payload = Column(JSON, nullable=False, default=dict)
+    settings_summary = Column(JSON, nullable=False, default=list)
+    execution_target_id = Column(String(160), nullable=True)
+    execution_policy = Column(JSON, nullable=False, default=lambda: {"remote_result_policy": "manual"})
+    pinned_gpu = Column(Integer, nullable=True)
+    queue_position = Column(Integer, nullable=True)
+    source_template_id = Column(String(36), ForeignKey("project_job_cards.id", ondelete="SET NULL"), nullable=True)
+    source_job_id = Column(String(36), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
+    source_setup_context_id = Column(String(128), nullable=True)
+    active_job_id = Column(String(36), ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
+    run_history_job_ids = Column(JSON, nullable=False, default=list)
+    created_at = Column(LenientSQLiteDateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(LenientSQLiteDateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ProjectJobCardDispatchClaim(Base):
+    """Idempotency ledger for Project Job Card batch dispatches."""
+
+    __tablename__ = "project_job_card_dispatch_claims"
+
+    idempotency_key = Column(String(128), primary_key=True)
+    request_sha256 = Column(String(64), nullable=False)
+    response_json = Column(JSON, nullable=False)
+    created_at = Column(LenientSQLiteDateTime, nullable=False, default=datetime.utcnow)
+
+
 # MSACache removed - now using file-based caching (see BMS_MSA_CACHE).
 
 
@@ -2427,14 +2178,9 @@ def _attest_sqlite_migration_ledger(db_path: str, *, connection: sqlite3.Connect
 
 
 def _attest_sqlite_migration_33(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
-    """Prove migration 33 ledger and schema authority without synthesizing history."""
-    from migrations.add_ont_external_move_bam_receipts import (
-        MIGRATION_33_TRIGGER_SQL,
-        MIGRATION_33_TRIGGER_SQL_DIGESTS,
-        migration_33_trigger_sql_digest,
-    )
-    from migrations.ont_sqlite_schema_contract import assert_sqlite_table_contract, normalize_sql
+    """Verify migration 33 ledger and portable ONT receipt/source table/column schema."""
     from migrations import runner as migration_runner
+    from services.sqlite_schema_attestation import verify_portable_schema
 
     def _run(conn: sqlite3.Connection) -> None:
         ledger_exists = conn.execute(
@@ -2451,66 +2197,37 @@ def _attest_sqlite_migration_33(db_path: str, *, connection: sqlite3.Connection 
         expected_checksum = migration_runner._migration_content_sha256(
             next(migration for migration in migration_runner.MIGRATIONS if migration.version == 33)
         )
-        try:
-            assert_sqlite_table_contract(
-                conn,
-                table_name="ont_external_move_bam_registration_receipts",
-                columns=_ONT_RECEIPT_COLUMN_CONTRACT,
-                indexes=_ONT_RECEIPT_INDEX_CONTRACT,
-                foreign_keys=_ONT_RECEIPT_FOREIGN_KEY_CONTRACT,
-                sql_fragments=_ONT_RECEIPT_SQL_FRAGMENTS,
-                label="ONT external move-BAM receipt table",
-                triggers={
-                    name: normalize_sql(sql)
-                    for name, sql in MIGRATION_33_TRIGGER_SQL.items()
-                    if name.startswith("trg_ont_external_move_bam_receipt_")
-                },
-            )
-        except RuntimeError as exc:
-            raise RuntimeError("migration 33 startup attestation failed") from exc
         ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=33"
         ).fetchone()
-        tables = {
-            str(row[0])
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-        }
-        trigger_sql_digests = {
-            str(row[0]): migration_33_trigger_sql_digest(str(row[1] or ""))
-            for row in conn.execute(
-                "SELECT name, sql FROM sqlite_master WHERE type='trigger'"
-            )
-            if str(row[0]) in MIGRATION_33_TRIGGER_SQL_DIGESTS
-        }
-        receipt_columns = {
-            str(row[1])
-            for row in conn.execute(
-                "PRAGMA table_info('ont_external_move_bam_registration_receipts')"
-            )
-        }
-        source_columns = {
-            str(row[1])
-            for row in conn.execute("PRAGMA table_info('ont_move_table_sources')")
-        }
-        if (
-            ledger != ("add_ont_external_move_bam_receipts", expected_checksum)
-            or not {
-                "ont_external_move_bam_registration_receipts",
-                "ont_move_table_sources",
-            }.issubset(tables)
-            or trigger_sql_digests != MIGRATION_33_TRIGGER_SQL_DIGESTS
-            or not {
-                "candidate_id",
-                "server_relative_path",
-                "artifact_sha256",
-                "artifact_size_bytes",
-            }.issubset(receipt_columns)
-            or not {"source_job_id", "external_registration_receipt_id"}.issubset(
-                source_columns
-            )
-        ):
+        schema = verify_portable_schema(
+            conn,
+            required_tables={
+                "ont_external_move_bam_registration_receipts": {
+                    "id",
+                    "candidate_id",
+                    "run_id",
+                    "observed_generation",
+                    "raw_representation_id",
+                    "server_relative_path",
+                    "artifact_sha256",
+                    "artifact_size_bytes",
+                    "molecule_type",
+                },
+                "ont_move_table_sources": {
+                    "id",
+                    "run_id",
+                    "observed_generation",
+                    "raw_representation_id",
+                    "source_job_id",
+                    "external_registration_receipt_id",
+                    "artifact_sha256",
+                    "artifact_size_bytes",
+                },
+            },
+            required_indexes={"ix_ont_external_move_bam_registration_generation"},
+        )
+        if ledger != ("add_ont_external_move_bam_receipts", expected_checksum) or not schema["ok"]:
             raise RuntimeError("migration 33 startup attestation failed")
 
     if connection is not None:
@@ -2521,29 +2238,38 @@ def _attest_sqlite_migration_33(db_path: str, *, connection: sqlite3.Connection 
 
 
 def _attest_sqlite_migration_34(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
-    """Prove move-source attempt lineage (as amended by migration 49) and its ledger."""
-    from migrations.allow_ont_job_move_source_fresh_attempts import attest
-    from migrations.ont_sqlite_schema_contract import assert_ont_move_source_table_contract
+    """Verify migration 34 ledger and portable move-source attempt-lineage columns."""
     from migrations import runner as migration_runner
+    from services.sqlite_schema_attestation import verify_portable_schema
 
     expected_checksum = migration_runner._migration_content_sha256(
         next(migration for migration in migration_runner.MIGRATIONS if migration.version == 34)
     )
+
     def _run(conn: sqlite3.Connection) -> None:
-        conn.execute("PRAGMA foreign_keys=ON")
         ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=34"
         ).fetchone()
-        if ledger != ("add_ont_move_source_attempt_lineage", expected_checksum):
+        schema = verify_portable_schema(
+            conn,
+            required_tables={
+                "ont_move_table_sources": {
+                    "id",
+                    "attempt_number",
+                    "predecessor_move_source_id",
+                    "source_job_id",
+                    "external_registration_receipt_id",
+                    "validation_state",
+                },
+            },
+            required_indexes={
+                "ix_ont_move_sources_generation",
+                "ix_ont_move_sources_state",
+                "ix_ont_move_sources_predecessor",
+            },
+        )
+        if ledger != ("add_ont_move_source_attempt_lineage", expected_checksum) or not schema["ok"]:
             raise RuntimeError("migration 34 startup attestation failed")
-        try:
-            assert_ont_move_source_table_contract(
-                conn,
-                include_external_receipt_binding=True,
-            )
-            attest(conn)
-        except RuntimeError as exc:
-            raise RuntimeError("migration 34 startup attestation failed") from exc
 
     if connection is not None:
         _run(connection)
@@ -2553,12 +2279,13 @@ def _attest_sqlite_migration_34(db_path: str, *, connection: sqlite3.Connection 
 
 
 def _attest_sqlite_migration_38(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
-    """Prove migration 38 ledger identity (move-source contract attested in migration 34)."""
+    """Verify migration 38 ledger identity."""
     from migrations import runner as migration_runner
 
     expected_checksum = migration_runner._migration_content_sha256(
         next(migration for migration in migration_runner.MIGRATIONS if migration.version == 38)
     )
+
     def _run(conn: sqlite3.Connection) -> None:
         ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=38"
@@ -2574,23 +2301,27 @@ def _attest_sqlite_migration_38(db_path: str, *, connection: sqlite3.Connection 
 
 
 def _attest_sqlite_migration_39(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
-    """Prove migration 39 ledger identity and receipt tuple triggers."""
+    """Verify migration 39 ledger identity and portable external receipt columns."""
     from migrations import runner as migration_runner
-    from migrations.seal_ont_external_move_bam_receipt_binding import assert_attested
+    from services.sqlite_schema_attestation import verify_portable_schema
 
     expected_checksum = migration_runner._migration_content_sha256(
         next(migration for migration in migration_runner.MIGRATIONS if migration.version == 39)
     )
+
     def _run(conn: sqlite3.Connection) -> None:
         ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=39"
         ).fetchone()
-        if ledger != ("seal_ont_external_move_bam_receipt_binding", expected_checksum):
+        schema = verify_portable_schema(
+            conn,
+            required_tables={
+                "ont_move_table_sources": {"id", "external_registration_receipt_id"},
+                "ont_external_move_bam_registration_receipts": {"id", "artifact_sha256"},
+            },
+        )
+        if ledger != ("seal_ont_external_move_bam_receipt_binding", expected_checksum) or not schema["ok"]:
             raise RuntimeError("migration 39 startup attestation failed")
-        try:
-            assert_attested(conn)
-        except RuntimeError as exc:
-            raise RuntimeError("migration 39 startup attestation failed") from exc
 
     if connection is not None:
         _run(connection)
@@ -2600,28 +2331,29 @@ def _attest_sqlite_migration_39(db_path: str, *, connection: sqlite3.Connection 
 
 
 def _attest_sqlite_migration_40(db_path: str, *, connection: sqlite3.Connection | None = None) -> None:
-    """Prove migration 40 ledger identity and terminal lookup triggers."""
+    """Verify migration 40 ledger identity and portable ONT raw-signal lookup table."""
     from migrations import runner as migration_runner
-    from migrations.seal_ont_raw_signal_lookup_terminal_immutability import (
-        assert_attested,
-    )
+    from services.sqlite_schema_attestation import verify_portable_schema
 
     expected_checksum = migration_runner._migration_content_sha256(
         next(migration for migration in migration_runner.MIGRATIONS if migration.version == 40)
     )
+
     def _run(conn: sqlite3.Connection) -> None:
         ledger = conn.execute(
             "SELECT name, content_sha256 FROM schema_migrations WHERE version=40"
         ).fetchone()
-        if ledger != (
-            "seal_ont_raw_signal_lookup_terminal_immutability",
-            expected_checksum,
+        schema = verify_portable_schema(
+            conn,
+            required_tables={
+                "ont_raw_signal_lookups": {"id", "state"},
+            },
+        )
+        if (
+            ledger != ("seal_ont_raw_signal_lookup_terminal_immutability", expected_checksum)
+            or not schema["ok"]
         ):
             raise RuntimeError("migration 40 startup attestation failed")
-        try:
-            assert_attested(conn)
-        except RuntimeError as exc:
-            raise RuntimeError("migration 40 startup attestation failed") from exc
 
     if connection is not None:
         _run(connection)
@@ -2631,7 +2363,9 @@ def _attest_sqlite_migration_40(db_path: str, *, connection: sqlite3.Connection 
 
 
 def _attest_sqlite_startup(db_path: str) -> None:
-    """Run all core SQLite startup attestations over a single connection."""
+    """Run portable core SQLite startup attestations over a single connection."""
+    from services.sqlite_schema_attestation import verify_portable_schema
+
     with sqlite3.connect(db_path) as connection:
         _attest_sqlite_migration_ledger(db_path, connection=connection)
         _attest_sqlite_migration_33(db_path, connection=connection)
@@ -2639,6 +2373,21 @@ def _attest_sqlite_startup(db_path: str) -> None:
         _attest_sqlite_migration_38(db_path, connection=connection)
         _attest_sqlite_migration_39(db_path, connection=connection)
         _attest_sqlite_migration_40(db_path, connection=connection)
+        metrics_schema = verify_portable_schema(
+            connection,
+            required_tables={
+                "design_metrics": {"id", "design_id", "namespace", "metric_key", "value_num", "value_text"},
+                "job_metrics": {"id", "job_id", "namespace", "metric_key", "value_num", "value_text"},
+            },
+        )
+        if not metrics_schema["ok"]:
+            raise RuntimeError(f"migration 57 metric tables attestation failed: {metrics_schema!r}")
+
+
+try:
+    import metric_models as _metric_models  # noqa: F401 - register DesignMetric/JobMetric on Base.metadata
+except Exception:
+    _metric_models = None
 
 
 async def init_db():
@@ -2659,6 +2408,109 @@ async def init_db():
 
     if db_path is not None:
         await asyncio.to_thread(_attest_sqlite_startup, str(db_path))
+
+    async with engine.begin() as conn:
+        await ensure_project_job_cards_tables(conn)
+        await _ensure_design_universal_metric_indexes(conn)
+        if engine.dialect.name == "sqlite":
+            await _ensure_remote_hotpath_indexes(conn)
+
+
+async def _ensure_design_universal_metric_indexes(conn):
+    """Install portable composite indexes on designs for both SQLite and PostgreSQL."""
+    for stmt in (
+        "CREATE INDEX IF NOT EXISTS ix_designs_job_id_ipsae ON designs (job_id, ipsae)",
+        "CREATE INDEX IF NOT EXISTS ix_designs_job_id_iptm ON designs (job_id, iptm)",
+        "CREATE INDEX IF NOT EXISTS ix_designs_job_id_plddt_overall ON designs (job_id, plddt_overall)",
+        "CREATE INDEX IF NOT EXISTS ix_designs_job_id_pae_interaction ON designs (job_id, pae_interaction)",
+        "CREATE INDEX IF NOT EXISTS ix_designs_job_id_ranking_score ON designs (job_id, ranking_score)",
+        "CREATE INDEX IF NOT EXISTS ix_designs_producer_model_passed_screen ON designs (producer_model_id, passed_screen)",
+    ):
+        await conn.execute(text(stmt))
+
+
+async def _ensure_remote_hotpath_indexes(conn):
+    """Install SQLite partial expression indexes for 3s worker remote-claim/prestage polls."""
+    statements = (
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_active_remote_claim "
+         "ON jobs (execution_target_id) "
+         "WHERE execution_target_id IS NOT NULL "
+         "AND json_extract(provenance, '$.remote_execution_assignment.policy') = 'vram_packing' "
+         "AND json_extract(provenance, '$.remote_execution_assignment.lease_id') IS NOT NULL "
+         "AND json_extract(provenance, '$.remote_execution_assignment.released_at') IS NULL"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_prestaged_target_id "
+         "ON jobs (json_extract(provenance, '$.remote_prestaged_attempt.execution_target_id')) "
+         "WHERE json_extract(provenance, '$.remote_prestaged_attempt.execution_target_id') IS NOT NULL"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_permanent_delete_cleanup "
+         "ON jobs (execution_target_id) "
+         "WHERE execution_target_id IS NOT NULL "
+         "AND json_extract(params, '$.permanent_delete_cleanup') = 1"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_remote_state_active "
+         "ON jobs (remote_state) "
+         "WHERE remote_state IN ('results_available', 'returning')"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_remote_diag_returning "
+         "ON jobs (status) "
+         "WHERE execution_target_id IS NOT NULL "
+         "AND status IN ('failed', 'cancelled') "
+         "AND json_extract(provenance, '$.remote_diagnostics.state') = 'returning'"),
+        ("CREATE INDEX IF NOT EXISTS ix_execution_targets_active "
+         "ON execution_targets (active, state)"),
+        ("CREATE INDEX IF NOT EXISTS ix_execution_targets_leased_nonnull "
+         "ON execution_targets (leased_job_id) "
+         "WHERE leased_job_id IS NOT NULL"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_model_status "
+         "ON jobs (model_id, status)"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_queue_sched "
+         "ON jobs (queue_status, paused, priority DESC, created_at)"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_status_awaiting "
+         "ON jobs (status, awaiting_input)"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_awaiting_true "
+         "ON jobs (id) WHERE awaiting_input = 1"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_mutation_seed_pending "
+         "ON jobs (batch_id) "
+         "WHERE batch_id IS NOT NULL "
+         "AND json_extract(params, '$.mutation_seed_refinement_trigger') IS NOT NULL"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_target_started_at "
+         "ON jobs (execution_target_id, started_at) "
+         "WHERE execution_target_id IS NOT NULL"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_target_claimed_at "
+         "ON jobs (execution_target_id, json_extract(provenance, '$.remote_execution_assignment.claimed_at')) "
+         "WHERE execution_target_id IS NOT NULL "
+         "AND json_extract(provenance, '$.remote_execution_assignment.claimed_at') IS NOT NULL"),
+        ("CREATE INDEX IF NOT EXISTS ix_analysis_runs_dispatch "
+         "ON analysis_runs (status, resource_class, queued_at, id)"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_binder_recovery_roots "
+         "ON jobs (status) "
+         "WHERE status = 'completed' "
+         "AND (json_extract(provenance, '$.binder_round_request.enabled') = 1 "
+         "OR json_extract(provenance, '$.sequence_design_request.enabled') = 1)"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_binder_recovery_predictions "
+         "ON jobs (status) "
+         "WHERE status = 'completed' "
+         "AND json_extract(provenance, '$.binder_round_step.stage') = 'prediction'"),
+        ("CREATE INDEX IF NOT EXISTS ix_jobs_binder_recovery_selected "
+         "ON jobs (id) "
+         "WHERE json_extract(provenance, '$.binder_round_progress.selected_rounds') IS NOT NULL"),
+    )
+    for stmt in statements:
+        await conn.execute(text(stmt))
+    # Populate sqlite_stat1 so SQLite picks tiny partial indexes (e.g.
+    # ix_jobs_active_remote_claim) over broader indexes on the same leading column.
+    stat_tbl = (await conn.execute(text(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1'"
+    ))).scalar_one_or_none()
+    needs_analyze = stat_tbl is None
+    if not needs_analyze:
+        has_claim_stat = (await conn.execute(text(
+            "SELECT 1 FROM sqlite_stat1 WHERE idx='ix_jobs_active_remote_claim' LIMIT 1"
+        ))).scalar_one_or_none()
+        has_started_stat = (await conn.execute(text(
+            "SELECT 1 FROM sqlite_stat1 WHERE idx='ix_jobs_target_started_at' LIMIT 1"
+        ))).scalar_one_or_none()
+        needs_analyze = (has_claim_stat is None or has_started_stat is None)
+    if needs_analyze:
+        await conn.execute(text("PRAGMA analysis_limit=400"))
+        await conn.execute(text("ANALYZE"))
 
 
 async def _ensure_sqlite_indexes(conn):
@@ -2723,39 +2575,49 @@ async def _ensure_sqlite_indexes(conn):
             "ON ngs_pooled_assignment_release_targets (assignment_job_id)"
         )
     )
+    await _ensure_project_job_cards_indexes(conn)
+
+
+async def _ensure_project_job_cards_indexes(conn):
+    """Install idempotent indexes for project_job_cards on legacy and fresh DBs."""
+    await conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_project_job_cards_project_state_pos "
+            "ON project_job_cards (project_id, card_state, queue_position)"
+        )
+    )
+    await conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_project_job_cards_active_job "
+            "ON project_job_cards (active_job_id)"
+        )
+    )
+    await conn.execute(
+        text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_project_job_cards_setup_context "
+            "ON project_job_cards (source_setup_context_id) "
+            "WHERE source_setup_context_id IS NOT NULL"
+        )
+    )
+
+
+async def ensure_project_job_cards_tables(conn):
+    """Idempotently create project_job_cards tables and indexes on migrated core DBs."""
+    await conn.run_sync(
+        lambda sync_conn: Base.metadata.create_all(
+            sync_conn,
+            tables=[ProjectJobCard.__table__, ProjectJobCardDispatchClaim.__table__],
+            checkfirst=True,
+        )
+    )
+    if conn.dialect.name == "sqlite":
+        await _ensure_project_job_cards_indexes(conn)
 
 
 async def _ensure_ngs_reference_set_immutability(conn):
-    """Install append-only guards for the server-owned NGS reference-set rows."""
-    for table_name, label in (
-        ("ngs_reference_set_manifests", "NGS reference-set manifests"),
-        ("ngs_reference_set_mappings", "NGS reference-set mappings"),
-        ("ngs_pooled_reference_targets", "NGS pooled reference targets"),
-        ("ngs_pooled_assignment_releases", "NGS pooled assignment releases"),
-        ("ngs_pooled_assignment_release_targets", "NGS pooled assignment release targets"),
-    ):
-        await conn.execute(
-            text(
-                f"""
-                CREATE TRIGGER IF NOT EXISTS "trg_{table_name}_no_update"
-                BEFORE UPDATE ON "{table_name}"
-                BEGIN
-                    SELECT RAISE(ABORT, '{label} are immutable');
-                END
-                """
-            )
-        )
-        await conn.execute(
-            text(
-                f"""
-                CREATE TRIGGER IF NOT EXISTS "trg_{table_name}_no_delete"
-                BEFORE DELETE ON "{table_name}"
-                BEGIN
-                    SELECT RAISE(ABORT, '{label} are immutable');
-                END
-                """
-            )
-        )
+    """No-op compatibility stub: legacy SQLite triggers were retired in Migration 57."""
+    del conn
+    return None
 
 
 async def get_session() -> AsyncSession:

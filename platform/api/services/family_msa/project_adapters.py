@@ -3,7 +3,7 @@ import json
 
 from sqlalchemy import select
 from database import Job, JobArtifact
-from services.job_result_roots import resolve_persisted_job_result_root
+from services.global_experiments.adapters import _resolve_persisted_job_result_root_compat
 
 
 class FamilyMsaResultAdapter:
@@ -39,7 +39,7 @@ class FamilyMsaResultAdapter:
         if not manifests:
             raise AdapterError('source_contract_unavailable', 'Family alignment manifest unavailable')
         seal = manifests[0]
-        root = resolve_persisted_job_result_root(job)
+        root = _resolve_persisted_job_result_root_compat(job)
         _, data = _read_verified_file(seal.storage_path, seal.sha256, seal.bytes, canonical_root=root)
         try:
             manifest = json.loads(data)

@@ -143,7 +143,11 @@ def test_full_holder_moves_are_separate_reported_actions():
 
 def test_catalog_offers_every_holder_target():
     entry = next(a for a in method_catalog()['actions'] if a['action'] == 'move')
-    assert len(entry['inputs']['properties']['target']['enum']) == 20
+    targets = entry['inputs']['properties']['target']['enum']
+    explicit = {f'LOC_TROUGH_MICRO_ROW_{row}_SLOT_{slot}_P{gun}'
+                for row in (1, 2) for slot in range(1, 5) for gun in range(1, 5)}
+    assert len(targets) == len(set(targets)) == 52
+    assert {t for t in targets if '_SLOT_' in t} == explicit
 
 
 @pytest.mark.parametrize('step', [holder_move('a', 'LOC_TROUGH_PCR_ROW_3', 'fast'),

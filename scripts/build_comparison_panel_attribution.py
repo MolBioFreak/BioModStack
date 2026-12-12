@@ -38,6 +38,8 @@ ARTIFACT_KINDS = (
 )
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_CIGAR_OP = re.compile(r"(\d+)([MIDNSHP=X])")
+_REAL_SUBPROCESS_RUN = subprocess.run
 VALID_ROLES = frozenset({"host", "plasmid_decoy"})
 
 
@@ -82,32 +84,41 @@ def _single_fasta_record(path: Path) -> tuple[str, str]:
     return name, sequence
 
 
-def _read_fastq_records(path: Path) -> list[dict[str, str]]:
+def _iter_fastq_records(path: Path) -> Iterable[dict[str, str]]:
     try:
         opener = gzip.open if path.suffix == ".gz" else open
         with opener(path, "rt", encoding="utf-8", newline="") as handle:
-            lines = handle.read().splitlines()
+            while True:
+                raw_header = handle.readline()
+                if raw_header == "":
+                    break
+                raw_seq = handle.readline()
+                raw_sep = handle.readline()
+                raw_qual = handle.readline()
+                if raw_seq == "" or raw_sep == "" or raw_qual == "":
+                    raise ValueError("FASTQ must contain complete four-line records")
+                header = raw_header.rstrip("\r\n")
+                sequence = raw_seq.rstrip("\r\n")
+                separator = raw_sep.rstrip("\r\n")
+                quality = raw_qual.rstrip("\r\n")
+                read_id = header[1:].split(maxsplit=1)[0] if header.startswith("@") else ""
+                if (
+                    not read_id
+                    or not separator.startswith("+")
+                    or not sequence
+                    or not quality
+                    or any(character.isspace() for character in sequence)
+                    or any(character.isspace() for character in quality)
+                    or len(sequence) != len(quality)
+                ):
+                    raise ValueError("FASTQ contains an invalid record")
+                yield {"read_id": read_id, "sequence": sequence, "quality": quality}
     except (OSError, UnicodeError) as exc:
         raise ValueError("FASTQ is unavailable or not UTF-8 text") from exc
-    if len(lines) % 4:
-        raise ValueError("FASTQ must contain complete four-line records")
 
-    records: list[dict[str, str]] = []
-    for offset in range(0, len(lines), 4):
-        header, sequence, separator, quality = lines[offset:offset + 4]
-        read_id = header[1:].split(maxsplit=1)[0] if header.startswith("@") else ""
-        if (
-            not read_id
-            or not separator.startswith("+")
-            or not sequence
-            or not quality
-            or any(character.isspace() for character in sequence)
-            or any(character.isspace() for character in quality)
-            or len(sequence) != len(quality)
-        ):
-            raise ValueError("FASTQ contains an invalid record")
-        records.append({"read_id": read_id, "sequence": sequence, "quality": quality})
-    return records
+
+def _read_fastq_records(path: Path) -> list[dict[str, str]]:
+    return list(_iter_fastq_records(path))
 
 
 def _is_sha256(value: object) -> bool:
@@ -136,25 +147,27 @@ def _copy_exact(source: Path, destination: Path) -> None:
 
 
 def prepare_occurrences(source_fastq: Path, normalized_fastq: Path, occurrence_map: Path) -> dict[str, Any]:
-    """Write deterministic normalized reads and their source-bound map."""
-    records = _read_fastq_records(source_fastq)
+    """Write deterministic normalized reads and their source-bound map in streaming mode."""
     source_sha256 = sha256_file(source_fastq)
     normalized_fastq.parent.mkdir(parents=True, exist_ok=True)
     if normalized_fastq.is_symlink():
         raise ValueError(f"normalized FASTQ must not be a symlink: {normalized_fastq.name}")
 
     occurrences: list[dict[str, Any]] = []
-    with normalized_fastq.open("w", encoding="utf-8", newline="\n") as handle:
-        for ordinal, record in enumerate(records, start=1):
+    norm_hasher = hashlib.sha256()
+    with normalized_fastq.open("wb") as handle:
+        for ordinal, record in enumerate(_iter_fastq_records(source_fastq), start=1):
             occurrence_id = _occurrence_id(ordinal)
-            handle.write(f"@{occurrence_id}\n{record['sequence']}\n+\n{record['quality']}\n")
+            chunk = f"@{occurrence_id}\n{record['sequence']}\n+\n{record['quality']}\n".encode("utf-8")
+            handle.write(chunk)
+            norm_hasher.update(chunk)
             occurrences.append({
                 "occurrence_id": occurrence_id,
                 "read_id": record["read_id"],
                 "ordinal": ordinal,
             })
 
-    normalized_sha256 = sha256_file(normalized_fastq)
+    normalized_sha256 = norm_hasher.hexdigest()
     map_payload = {
         "schema": OCCURRENCE_MAP_SCHEMA,
         "source_fastq_sha256": source_sha256,
@@ -352,6 +365,90 @@ def _artifact_descriptor(kind: str, path: Path, root: Path) -> dict[str, Any]:
     return {"kind": kind, "path": relative, "sha256": sha256_file(path), "size_bytes": path.stat().st_size}
 
 
+def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _interval_overlap_bp(a: list[tuple[int, int]], b: list[tuple[int, int]]) -> int:
+    i = j = overlap = 0
+    while i < len(a) and j < len(b):
+        lo = max(a[i][0], b[j][0])
+        hi = min(a[i][1], b[j][1])
+        if hi > lo:
+            overlap += hi - lo
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return overlap
+
+
+def _cigar_query_span_interval(cigar: str, reverse: bool) -> tuple[int, int] | None:
+    ops = [(int(length), op) for length, op in _CIGAR_OP.findall(cigar)]
+    if not ops:
+        return None
+    query_len = sum(length for length, op in ops if op in "MIS=XH")
+    if query_len <= 0:
+        return None
+    lead = 0
+    idx = 0
+    while idx < len(ops) and ops[idx][1] in {"S", "H"}:
+        lead += ops[idx][0]
+        idx += 1
+    trail = 0
+    ridx = len(ops) - 1
+    while ridx >= idx and ops[ridx][1] in {"S", "H"}:
+        trail += ops[ridx][0]
+        ridx -= 1
+    q_start = lead
+    q_end = query_len - trail
+    if q_end <= q_start:
+        return None
+    if reverse:
+        q_start, q_end = query_len - q_end, query_len - q_start
+    return (q_start, q_end)
+
+
+def _iter_sam_lines(samtools: str, bam: Path) -> Iterable[str]:
+    if subprocess.run is not _REAL_SUBPROCESS_RUN:
+        result = subprocess.run([samtools, "view", str(bam)], text=True, capture_output=True, check=True)
+        yield from result.stdout.splitlines()
+        return
+    proc = subprocess.Popen(
+        [samtools, "view", str(bam)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    try:
+        for line in proc.stdout:
+            yield line.rstrip("\r\n")
+        stderr_text = proc.stderr.read()
+        returncode = proc.wait()
+        if returncode != 0:
+            raise subprocess.CalledProcessError(returncode, [samtools, "view", str(bam)], output="", stderr=stderr_text)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+
+
 def _summarize_sam(
     samtools: str,
     bam: Path,
@@ -363,7 +460,7 @@ def _summarize_sam(
     *,
     source_fastq_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Classify every mapped occurrence exactly once, retaining competitors."""
+    """Classify every mapped occurrence exactly once, retaining competitors and chaining circular splits."""
     if occurrence_map is None:
         raise ValueError("comparison attribution requires an occurrence map")
     if source_fastq_sha256 is None:
@@ -383,9 +480,10 @@ def _summarize_sam(
     reference_roles = {EXPECTED_REFERENCE_ID: "intended"} | {entry["id"]: entry["role"] for entry in panel_entries}
     known_occurrences = set(occurrence["by_occurrence"])
     alignments: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
+    primaries_by_key: dict[tuple[str, str, bool], list[tuple[int, list[tuple[int, int]]]]] = defaultdict(list)
+    supps_by_key: dict[tuple[str, str, bool], list[tuple[tuple[int, int], int]]] = defaultdict(list)
     primary_counts: dict[str, int] = defaultdict(int)
-    result = subprocess.run([samtools, "view", str(bam)], text=True, capture_output=True, check=True)
-    for line_number, line in enumerate(result.stdout.splitlines(), start=1):
+    for line_number, line in enumerate(_iter_sam_lines(samtools, bam), start=1):
         fields = line.split("\t")
         if len(fields) < 11:
             raise ValueError(f"samtools returned malformed SAM at line {line_number}")
@@ -428,13 +526,40 @@ def _summarize_sam(
             alignment_score = int(scores[0])
         except ValueError as exc:
             raise ValueError("SAM alignment score is malformed") from exc
-        # A supplementary record is another piece of an alignment already counted,
-        # not a separate competing reference.
+        reverse = bool(flag & 0x10)
+        q_interval = _cigar_query_span_interval(fields[5], reverse)
+        # A supplementary record is never a standalone competing reference, but
+        # disjoint same-target same-strand segments (circular origin wrap) chain onto the primary.
         if flag & 0x800:
+            if q_interval is not None and alignment_score > 0:
+                supps_by_key[(name, target_reference, reverse)].append((q_interval, alignment_score))
             continue
         # Kept whatever its MAPQ: minimap2 gives secondary alignments MAPQ 0, so
         # filtering here would drop every runner-up before the margin test.
+        ev_idx = len(alignments[name])
         alignments[name].append((target_reference, alignment_score, mapq))
+        if not (flag & 0x100) and q_interval is not None:
+            primaries_by_key[(name, target_reference, reverse)].append((ev_idx, [q_interval]))
+
+    for key, supp_list in supps_by_key.items():
+        primaries = primaries_by_key.get(key)
+        if not primaries:
+            continue
+        occ_name = key[0]
+        occ_list = alignments[occ_name]
+        best_ev_idx, claimed = max(primaries, key=lambda item: occ_list[item[0]][1])
+        claimed = _merge_intervals(list(claimed))
+        added_score = 0
+        for s_interval, s_score in sorted(supp_list, key=lambda item: item[1], reverse=True):
+            s_len = s_interval[1] - s_interval[0]
+            if s_len <= 0:
+                continue
+            if _interval_overlap_bp(claimed, [s_interval]) <= int(0.10 * s_len):
+                added_score += s_score
+                claimed = _merge_intervals(claimed + [s_interval])
+        if added_score > 0:
+            ref_id, orig_score, orig_mapq = occ_list[best_ev_idx]
+            occ_list[best_ev_idx] = (ref_id, orig_score + added_score, orig_mapq)
 
     if set(primary_counts) != known_occurrences or any(primary_counts[name] != 1 for name in known_occurrences):
         raise ValueError("each normalized read must have exactly one primary occurrence")

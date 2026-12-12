@@ -797,7 +797,7 @@ async def test_cm_source_lookup_rejects_cross_principal_source() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cm_frustrampnn_source_inspection_reads_registered_sequence_bytes_and_uses_generated_chain_identity(
+async def test_cm_frustratometer_source_inspection_reads_registered_sequence_bytes_and_uses_generated_chain_identity(
     tmp_path: Path,
 ) -> None:
     payload = b"MKT\n"
@@ -821,12 +821,12 @@ async def test_cm_frustrampnn_source_inspection_reads_registered_sequence_bytes_
             assert source_id == source.source_id
             return source
 
-    inspection = await cm_router.source_frustrampnn_inspection(
+    inspection = await cm_router.source_frustratometer_inspection(
         source.source_id,
         _http_request(client_host="127.0.0.1"),
         SourceSession(),  # type: ignore[arg-type]
     )
-    cm_router.CmFrustraMPNNSourceInspectionResponse.model_validate(
+    cm_router.CmFrustratometerSourceInspectionResponse.model_validate(
         inspection, strict=True
     )
     assert inspection["protein_entities"] == [{
@@ -842,7 +842,7 @@ async def test_cm_frustrampnn_source_inspection_reads_registered_sequence_bytes_
 
 
 @pytest.mark.asyncio
-async def test_cm_frustrampnn_source_inspection_projects_one_registered_snapshot_bundle(
+async def test_cm_frustratometer_source_inspection_projects_one_registered_snapshot_bundle(
     tmp_path: Path,
 ) -> None:
     snapshot = cm_router._confornets_snapshot(
@@ -875,12 +875,12 @@ async def test_cm_frustrampnn_source_inspection_projects_one_registered_snapshot
         async def get(self, _model, _source_id):
             return source
 
-    inspection = await cm_router.source_frustrampnn_inspection(
+    inspection = await cm_router.source_frustratometer_inspection(
         source.source_id,
         _http_request(client_host="127.0.0.1"),
         SourceSession(),  # type: ignore[arg-type]
     )
-    cm_router.CmFrustraMPNNSourceInspectionResponse.model_validate(
+    cm_router.CmFrustratometerSourceInspectionResponse.model_validate(
         inspection, strict=True
     )
     assert inspection["protein_sequence_spans"][0]["sequence_end"] == 3
@@ -888,7 +888,7 @@ async def test_cm_frustrampnn_source_inspection_projects_one_registered_snapshot
 
 
 @pytest.mark.asyncio
-async def test_cm_frustrampnn_source_inspection_accepts_registered_external_import_mmcif(
+async def test_cm_frustratometer_source_inspection_accepts_registered_external_import_mmcif(
     tmp_path: Path,
 ) -> None:
     from tests.test_conformational_mapping_import_snapshot import MMCIF
@@ -911,7 +911,7 @@ async def test_cm_frustrampnn_source_inspection_accepts_registered_external_impo
         async def get(self, _model, _source_id):
             return source
 
-    inspection = await cm_router.source_frustrampnn_inspection(
+    inspection = await cm_router.source_frustratometer_inspection(
         source.source_id,
         _http_request(client_host="127.0.0.1"),
         SourceSession(),  # type: ignore[arg-type]

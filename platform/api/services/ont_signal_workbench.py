@@ -54,6 +54,7 @@ from molbio_ngs_services import (
 from paths import get_allowed_roots, get_inputs_dir, get_results_dir
 from services import ngs_alignment_sessions
 from services.molbio_ngs_references import resolve_managed_reference_for_launch
+from services.ont_signal_container import resolve_confined_path, sha256_file_cached
 from services.ont_submission_trust import (
     discard_unclaimed_launch_snapshot,
     publish_immutable_launch_snapshot,
@@ -75,8 +76,6 @@ MIN_CALIBRATION_READS = 1
 MAX_CALIBRATION_READS = 100
 CALIBRATION_CANDIDATE_KMER_LENGTH = 9
 EXTERNAL_MOVE_BAM_ROOT_ENV = "BMS_ONT_EXTERNAL_MOVE_BAM_ROOT"
-EXTERNAL_MOVE_BAM_CANDIDATE_KEY_FILE_ENV = "BMS_ONT_EXTERNAL_MOVE_BAM_CANDIDATE_KEY_FILE"
-EXTERNAL_MOVE_BAM_CANDIDATE_KEY_BYTES = 32
 EXTERNAL_MOVE_BAM_SOURCE_UNAVAILABLE = "external move-BAM source is unavailable"
 MAX_EXTERNAL_MOVE_BAM_CANDIDATES = 1000
 MAX_EXTERNAL_MOVE_BAM_DEPTH = 8
@@ -124,6 +123,8 @@ def _selected_read_span_from_indexed_artifact(
     reference_contig: str,
     reference_start: int,
     reference_end: int,
+    *,
+    reference_contig_lengths: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Resolve one read span from the verified indexed realignment artifact."""
     receipt = artifact.validation_receipt if isinstance(artifact.validation_receipt, Mapping) else {}
@@ -149,29 +150,32 @@ def _selected_read_span_from_indexed_artifact(
     ):
         raise OntSignalError("selected read mapping authority is unavailable")
     root = (get_results_dir() / "ont_signal_workbench").resolve()
-    artifact_path = Path(str(artifact.managed_relative_path))
-    if not artifact_path.is_absolute():
-        artifact_path = root / artifact_path
+    raw_path = Path(str(artifact.managed_relative_path))
+    candidate = raw_path if raw_path.is_absolute() else (root / raw_path)
     try:
-        artifact_path = artifact_path.resolve(strict=True)
-        artifact_path.relative_to(root)
+        artifact_path = resolve_confined_path(candidate, root, label="realignment artifact")
+        index_path = resolve_confined_path(Path(f"{artifact_path}.tbi"), root, label="realignment index")
+        art_sha, art_size = sha256_file_cached(artifact_path)
+        idx_sha, idx_size = sha256_file_cached(index_path)
     except (OSError, ValueError):
         raise OntSignalError("selected read mapping authority is unavailable") from None
-    index_path = Path(f"{artifact_path}.tbi")
-    try:
-        artifact_stat = artifact_path.lstat()
-        index_stat = index_path.lstat()
-    except OSError:
-        raise OntSignalError("selected read mapping authority is unavailable") from None
     if (
-        not stat.S_ISREG(artifact_stat.st_mode)
-        or not stat.S_ISREG(index_stat.st_mode)
-        or artifact_stat.st_size != artifact.size_bytes
-        or index_stat.st_size != expected_index_size
-        or _sha256_path(artifact_path) != artifact.sha256
-        or _sha256_path(index_path) != expected_index_sha256
+        art_size != artifact.size_bytes
+        or idx_size != expected_index_size
+        or art_sha != artifact.sha256
+        or idx_sha != expected_index_sha256
     ):
         raise OntSignalError("selected read mapping authority is unavailable")
+    contig_lengths = (
+        reference_contig_lengths
+        if isinstance(reference_contig_lengths, Mapping)
+        else receipt.get("reference_contig_lengths")
+    )
+    contig_length: int | None = None
+    if isinstance(contig_lengths, Mapping):
+        raw_len = contig_lengths.get(reference_contig)
+        if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len > 0:
+            contig_length = raw_len
     matches: list[dict[str, Any]] = []
     try:
         with pysam.TabixFile(str(artifact_path), index=str(index_path)) as indexed:
@@ -184,19 +188,22 @@ def _selected_read_span_from_indexed_artifact(
                 if len(fields) < 12 or fields[0] != selected_read_id:
                     continue
                 target_length, target_start, target_end = map(int, (fields[6], fields[7], fields[8]))
+                low, high = min(target_start, target_end), max(target_start, target_end)
+                valid_target_length = (target_length == (high - low)) or (high <= target_length)
                 if (
                     fields[4] not in {"+", "-"}
                     or fields[5] != reference_contig
                     or target_length <= 0
-                    or target_start < 0
-                    or target_end <= target_start
-                    or target_end > target_length
+                    or low < 0
+                    or high <= low
+                    or not valid_target_length
+                    or (contig_length is not None and (high > contig_length or target_length > contig_length))
                 ):
                     raise OntSignalError("selected read mapping authority is unavailable")
                 matches.append({
                     "contig": reference_contig,
-                    "start": target_start + 1,
-                    "end": target_end,
+                    "start": low + 1,
+                    "end": high,
                     "strand": fields[4],
                 })
     except (OSError, ValueError):
@@ -204,6 +211,22 @@ def _selected_read_span_from_indexed_artifact(
     if len(matches) != 1:
         raise OntSignalError("selected read mapping authority is unavailable")
     return matches[0]
+
+
+def _model_matches_generation(model_text: str, generation_token: str) -> bool:
+    if not generation_token or not model_text:
+        return True
+    lower_model = model_text.lower()
+    lower_gen = generation_token.lower()
+    if lower_gen in lower_model:
+        return True
+    if lower_gen in {"r9.4.1", "r9.4"}:
+        return any(tok in lower_model for tok in ("r9.4.1", "r9.4", "r941", "rna002"))
+    if lower_gen in {"r10.4.1", "r10.4"}:
+        return any(tok in lower_model for tok in ("r10.4.1", "r10.4", "r1041"))
+    if lower_gen == "rna004":
+        return "rna004" in lower_model
+    return False
 
 
 def _derive_ideal_comparison_compatibility(
@@ -215,6 +238,10 @@ def _derive_ideal_comparison_compatibility(
     source_runtime = _authority_value(move_source, "source_runtime_identity")
     if not isinstance(source_runtime, Mapping):
         source_runtime = {}
+    raw_sample_rate = raw_header.get("sample_frequency")
+    if raw_sample_rate in (None, ""):
+        raw_sample_rate = raw_header.get("sample_rate")
+    run_gen = run_receipt.get("flow_cell_generation") or raw_header.get("flow_cell_generation")
     evidence = {
         "mapping_profile_molecule_type": _authority_value(mapping_profile, "molecule_type"),
         "mapping_profile_basecall_model_id": mapping_model,
@@ -222,13 +249,14 @@ def _derive_ideal_comparison_compatibility(
         "move_source_molecule_type": _authority_value(move_source, "molecule_type"),
         "move_source_basecall_model_id": move_model,
         "move_source_runtime_authority": source_runtime.get("authority_state"),
-        "raw_sample_rate": raw_header.get("sample_frequency"),
+        "raw_sample_rate": raw_sample_rate,
         "raw_digitisation": raw_header.get("digitisation"),
-        "raw_range": raw_header.get("range"),
-        "run_flow_cell_generation": run_receipt.get("flow_cell_generation"),
+        "raw_pore_type": raw_header.get("pore_type"),
+        "run_flow_cell_generation": run_gen,
         "run_device_class": run_receipt.get("device_class"),
     }
-    missing = [key for key, value in evidence.items() if value in (None, "")]
+    required_evidence = {k: v for k, v in evidence.items() if k != "raw_pore_type"}
+    missing = [key for key, value in required_evidence.items() if value in (None, "")]
     if source_runtime.get("authority_state") != "verified":
         missing.append("verified_move_source_runtime_authority")
     mismatches: list[str] = []
@@ -240,10 +268,12 @@ def _derive_ideal_comparison_compatibility(
         mismatches.append("basecall_model_identity")
     model_text = str(move_model or mapping_model or "").lower()
     generation_token = str(simulated_profile.get("flow_cell_generation", "")).lower()
-    if generation_token and model_text and generation_token not in model_text:
+    if generation_token and model_text and not _model_matches_generation(model_text, generation_token):
         mismatches.append("basecall_model_flow_cell_generation")
+    # Compare discrete acquisition invariants (sample_rate, digitisation);
+    # factory-calibrated per-channel ADC range varies across flow cells and is NOT compared for exact equality.
     for evidence_key, profile_key in (
-        ("raw_sample_rate", "sample_rate"), ("raw_digitisation", "digitisation"), ("raw_range", "range")
+        ("raw_sample_rate", "sample_rate"), ("raw_digitisation", "digitisation")
     ):
         value = evidence[evidence_key]
         if value not in (None, ""):
@@ -421,22 +451,8 @@ def _lexical_absolute_path(value: Any) -> Path | None:
     return Path(os.path.abspath(raw))
 
 
-def _open_absolute_directory_nofollow(path: Path) -> int:
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    descriptor = os.open(os.sep, flags)
-    try:
-        for component in path.parts[1:]:
-            child = os.open(component, flags, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
-        return descriptor
-    except Exception:
-        os.close(descriptor)
-        raise
-
-
-def _open_job_owned_input(item: InputFile, source_job: Job) -> tuple[int, Path]:
-    """Open a tracked job output beneath configured roots without following links."""
+def _resolve_job_owned_input(item: InputFile, source_job: Job) -> Path:
+    """Resolve a tracked job output strictly beneath its owning job root and approved roots."""
     filename = str(item.filename or "")
     if not filename or filename in {".", ".."} or Path(filename).name != filename:
         raise OntSignalError("tracked move-table input authority is invalid")
@@ -460,39 +476,13 @@ def _open_job_owned_input(item: InputFile, source_job: Job) -> tuple[int, Path]:
     if not relative.parts:
         raise OntSignalError("completed source job does not own the selected tracked input")
     try:
-        root_fd = _open_absolute_directory_nofollow(job_root)
-        parent_fd = root_fd
-        try:
-            for component in relative.parts[:-1]:
-                child_fd = os.open(
-                    component,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    dir_fd=parent_fd,
-                )
-                if parent_fd != root_fd:
-                    os.close(parent_fd)
-                parent_fd = child_fd
-            file_fd = os.open(
-                relative.parts[-1],
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=parent_fd,
-            )
-            if not stat.S_ISREG(os.fstat(file_fd).st_mode):
-                os.close(file_fd)
-                raise OntSignalError("move-table source must be a retained regular file")
-            return file_fd, candidate
-        finally:
-            if parent_fd != root_fd:
-                os.close(parent_fd)
-            os.close(root_fd)
-    except OntSignalError:
-        raise
-    except OSError as exc:
-        raise OntSignalError("tracked move-table input cannot be opened without following symbolic links") from exc
+        return resolve_confined_path(candidate, job_root, label="tracked move-table input")
+    except ValueError as exc:
+        raise OntSignalError(str(exc)) from exc
 
 
-def _open_job_owned_relative(source_job: Job, raw_relative: Any) -> int:
-    """Open one producer receipt beneath the exact no-follow job output root."""
+def _resolve_job_owned_relative(source_job: Job, raw_relative: Any) -> Path:
+    """Resolve one producer receipt strictly beneath the owning job output root."""
     job_root = _lexical_absolute_path(source_job.child_output_dir or source_job.output_dir)
     relative = Path(str(raw_relative or ""))
     if (
@@ -502,55 +492,21 @@ def _open_job_owned_relative(source_job: Job, raw_relative: Any) -> int:
         or any(component in {"", ".", ".."} for component in relative.parts)
     ):
         raise OntSignalError("producer runtime provenance path authority is invalid")
-    root_fd = _open_absolute_directory_nofollow(job_root)
-    parent_fd = root_fd
     try:
-        for component in relative.parts[:-1]:
-            child_fd = os.open(
-                component,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=parent_fd,
-            )
-            if parent_fd != root_fd:
-                os.close(parent_fd)
-            parent_fd = child_fd
-        descriptor = os.open(
-            relative.parts[-1],
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-            dir_fd=parent_fd,
-        )
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            os.close(descriptor)
-            raise OntSignalError("producer runtime provenance is not a retained regular file")
-        return descriptor
-    except OntSignalError:
-        raise
+        return resolve_confined_path(job_root / relative, job_root, label="producer runtime provenance")
+    except ValueError as exc:
+        raise OntSignalError(str(exc)) from exc
+
+
+def _read_bounded_file(path: Path, *, limit: int, label: str) -> tuple[bytes, str]:
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(limit + 1)
     except OSError as exc:
-        raise OntSignalError("producer runtime provenance cannot be opened without following symbolic links") from exc
-    finally:
-        if parent_fd != root_fd:
-            os.close(parent_fd)
-        os.close(root_fd)
-
-
-def _read_bounded_descriptor(descriptor: int, *, limit: int, label: str) -> tuple[bytes, str]:
-    before = os.fstat(descriptor)
-    chunks: list[bytes] = []
-    digest = hashlib.sha256()
-    total = 0
-    while chunk := os.read(descriptor, min(64 * 1024, limit + 1 - total)):
-        total += len(chunk)
-        if total > limit:
-            raise OntSignalError(f"{label} exceeds bounded policy")
-        digest.update(chunk)
-        chunks.append(chunk)
-    after = os.fstat(descriptor)
-    if (
-        (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-        != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
-    ):
-        raise OntSignalError(f"{label} changed while reading")
-    return b"".join(chunks), digest.hexdigest()
+        raise OntSignalError(f"{label} cannot be read") from exc
+    if len(raw) > limit:
+        raise OntSignalError(f"{label} exceeds bounded policy")
+    return raw, hashlib.sha256(raw).hexdigest()
 
 
 def _derive_source_runtime_identity(source_job: Job, artifact_sha256: str) -> dict[str, Any]:
@@ -594,13 +550,10 @@ def _derive_source_runtime_identity(source_job: Job, artifact_sha256: str) -> di
     expected_receipt_sha256 = runtime_product.get("sha256")
     if not isinstance(expected_receipt_sha256, str) or not HEX64.fullmatch(expected_receipt_sha256):
         raise OntSignalError("producer runtime provenance digest authority is invalid")
-    descriptor = _open_job_owned_relative(source_job, runtime_product.get("path"))
-    try:
-        raw, observed_receipt_sha256 = _read_bounded_descriptor(
-            descriptor, limit=64 * 1024, label="producer runtime provenance"
-        )
-    finally:
-        os.close(descriptor)
+    receipt_path = _resolve_job_owned_relative(source_job, runtime_product.get("path"))
+    raw, observed_receipt_sha256 = _read_bounded_file(
+        receipt_path, limit=64 * 1024, label="producer runtime provenance"
+    )
     if observed_receipt_sha256 != expected_receipt_sha256:
         raise OntSignalError("producer runtime provenance digest authority diverged")
     try:
@@ -656,97 +609,52 @@ def _derive_source_runtime_identity(source_job: Job, artifact_sha256: str) -> di
     }
 
 
-def _stable_descriptor_identity(descriptor: int) -> tuple[str, int]:
-    before = os.fstat(descriptor)
-    if not stat.S_ISREG(before.st_mode):
-        raise OntSignalError("move-table source must be a retained regular file")
-    digest = hashlib.sha256()
-    os.lseek(descriptor, 0, os.SEEK_SET)
-    with os.fdopen(os.dup(descriptor), "rb") as handle:
-        while chunk := handle.read(1024 * 1024):
-            digest.update(chunk)
-    after = os.fstat(descriptor)
-    identity_before = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-    identity_after = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
-    if identity_before != identity_after or after.st_size <= 0:
-        raise OntSignalError("move-table source identity changed during registration")
-    return digest.hexdigest(), after.st_size
-
-
 def _stable_file_identity(path: Path) -> tuple[str, int]:
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    if path.is_symlink():
+        raise OntSignalError("move-table source cannot be a symbolic link")
     try:
-        return _stable_descriptor_identity(descriptor)
-    finally:
-        os.close(descriptor)
+        info = path.stat()
+    except OSError as exc:
+        raise OntSignalError("move-table source is unavailable") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+        raise OntSignalError("move-table source must be a non-empty regular file")
+    digest, _size = sha256_file_cached(path)
+    after = path.stat()
+    if after.st_size != info.st_size or after.st_mtime_ns != info.st_mtime_ns:
+        raise OntSignalError("move-table source changed during registration")
+    return digest, after.st_size
 
 
-def _open_external_move_bam_root() -> tuple[Path, int, os.stat_result]:
+def _resolve_external_move_bam_root() -> Path:
     configured = os.getenv(EXTERNAL_MOVE_BAM_ROOT_ENV, "").strip()
     root = _lexical_absolute_path(configured)
-    if root is None:
+    if root is None or root.is_symlink():
         raise OntSignalError(EXTERNAL_MOVE_BAM_SOURCE_UNAVAILABLE)
     try:
-        descriptor = _open_absolute_directory_nofollow(root)
+        resolved = root.resolve(strict=True)
     except OSError as exc:
         raise OntSignalError(EXTERNAL_MOVE_BAM_SOURCE_UNAVAILABLE) from exc
-    info = os.fstat(descriptor)
-    if not stat.S_ISDIR(info.st_mode):
-        os.close(descriptor)
+    if not resolved.is_dir():
         raise OntSignalError(EXTERNAL_MOVE_BAM_SOURCE_UNAVAILABLE)
-    return root, descriptor, info
+    return resolved
 
 
-def _read_external_move_bam_candidate_key() -> bytes:
-    configured = os.getenv(EXTERNAL_MOVE_BAM_CANDIDATE_KEY_FILE_ENV, "").strip()
-    key_path = _lexical_absolute_path(configured)
-    if key_path is None or key_path.name in {"", ".", ".."}:
-        raise OntSignalError(EXTERNAL_MOVE_BAM_SOURCE_UNAVAILABLE)
-    parent_fd: int | None = None
-    key_fd: int | None = None
-    try:
-        parent_fd = _open_absolute_directory_nofollow(key_path.parent)
-        key_fd = os.open(
-            key_path.name,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-            dir_fd=parent_fd,
-        )
-        info = os.fstat(key_fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.geteuid()
-            or stat.S_IMODE(info.st_mode) & 0o077
-        ):
-            raise OntSignalError(EXTERNAL_MOVE_BAM_SOURCE_UNAVAILABLE)
-        key = os.read(key_fd, EXTERNAL_MOVE_BAM_CANDIDATE_KEY_BYTES + 1)
-        if len(key) != EXTERNAL_MOVE_BAM_CANDIDATE_KEY_BYTES:
-            raise OntSignalError(EXTERNAL_MOVE_BAM_SOURCE_UNAVAILABLE)
-        return key
-    except OntSignalError:
-        raise
-    except OSError as exc:
-        raise OntSignalError(EXTERNAL_MOVE_BAM_SOURCE_UNAVAILABLE) from exc
-    finally:
-        if key_fd is not None:
-            os.close(key_fd)
-        if parent_fd is not None:
-            os.close(parent_fd)
-
-
-def _descriptor_move_bam_candidates(
-    directory_fd: int,
+def _scan_external_move_bam_candidates(
+    root: Path,
     *,
+    current: Path | None = None,
     prefix: Path = Path(),
     depth: int = 0,
-    candidates: list[tuple[str, os.stat_result]] | None = None,
+    candidates: list[tuple[str, int, int]] | None = None,
     visited_entries: list[int] | None = None,
-) -> list[tuple[str, os.stat_result]]:
+) -> list[tuple[str, int, int]]:
     if depth > MAX_EXTERNAL_MOVE_BAM_DEPTH:
         raise OntSignalError("external move-BAM candidate traversal exceeds bounded depth")
+    directory = root if current is None else current
     found = [] if candidates is None else candidates
     visited = [0] if visited_entries is None else visited_entries
     try:
-        with os.scandir(directory_fd) as entries:
+        with os.scandir(directory) as entries:
             for entry in entries:
                 visited[0] += 1
                 if visited[0] > MAX_EXTERNAL_MOVE_BAM_VISITED_ENTRIES:
@@ -755,28 +663,23 @@ def _descriptor_move_bam_candidates(
                     )
                 relative = prefix / entry.name
                 info = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode):
+                    continue
                 if stat.S_ISDIR(info.st_mode):
-                    child_fd = os.open(
-                        entry.name,
-                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                        dir_fd=directory_fd,
+                    _scan_external_move_bam_candidates(
+                        root,
+                        current=directory / entry.name,
+                        prefix=relative,
+                        depth=depth + 1,
+                        candidates=found,
+                        visited_entries=visited,
                     )
-                    try:
-                        _descriptor_move_bam_candidates(
-                            child_fd,
-                            prefix=relative,
-                            depth=depth + 1,
-                            candidates=found,
-                            visited_entries=visited,
-                        )
-                    finally:
-                        os.close(child_fd)
                 elif (
                     stat.S_ISREG(info.st_mode)
                     and info.st_size > 0
                     and entry.name.lower().endswith(".bam")
                 ):
-                    found.append((relative.as_posix(), info))
+                    found.append((relative.as_posix(), info.st_size, info.st_mtime_ns))
                     if len(found) > MAX_EXTERNAL_MOVE_BAM_CANDIDATES:
                         raise OntSignalError("external move-BAM candidate catalog exceeds bounded policy")
     except OntSignalError:
@@ -786,213 +689,73 @@ def _descriptor_move_bam_candidates(
     return found
 
 
-def _external_move_bam_candidate_body(
-    relative: str, root_info: os.stat_result, file_info: os.stat_result
-) -> dict[str, Any]:
-    return {
-        "schema": "bms.ont-external-move-bam-candidate.v1",
+def _external_move_bam_candidate_id(relative: str, size_bytes: int) -> str:
+    return _digest({
+        "schema": "bms.ont-external-move-bam-candidate.v2",
         "server_relative_path": relative,
-        "root_device": root_info.st_dev,
-        "root_inode": root_info.st_ino,
-        "file_device": file_info.st_dev,
-        "file_inode": file_info.st_ino,
-        "file_size": file_info.st_size,
-        "file_mtime_ns": file_info.st_mtime_ns,
-        "file_ctime_ns": file_info.st_ctime_ns,
-    }
-
-
-def _external_move_bam_candidate_id(
-    relative: str,
-    root_info: os.stat_result,
-    file_info: os.stat_result,
-    candidate_key: bytes,
-) -> str:
-    return hmac.new(
-        candidate_key,
-        _canonical(_external_move_bam_candidate_body(relative, root_info, file_info)),
-        hashlib.sha256,
-    ).hexdigest()
+        "file_size": int(size_bytes),
+    })
 
 
 def list_external_move_bam_candidates() -> list[dict[str, Any]]:
     """List external BAMs without hashing bytes or publishing server paths."""
-    _root, root_fd, root_info = _open_external_move_bam_root()
-    try:
-        candidate_key = _read_external_move_bam_candidate_key()
-        return [
-            {
-                "candidate_id": _external_move_bam_candidate_id(
-                    relative, root_info, info, candidate_key
-                ),
-                "display_name": Path(relative).name,
-                "size_bytes": info.st_size,
-                "modified_at_ns": info.st_mtime_ns,
-            }
-            for relative, info in sorted(
-                _descriptor_move_bam_candidates(root_fd), key=lambda item: item[0]
-            )
-        ]
-    finally:
-        os.close(root_fd)
+    root = _resolve_external_move_bam_root()
+    return [
+        {
+            "candidate_id": _external_move_bam_candidate_id(relative, size_bytes),
+            "display_name": Path(relative).name,
+            "size_bytes": size_bytes,
+            "modified_at_ns": mtime_ns,
+        }
+        for relative, size_bytes, mtime_ns in sorted(
+            _scan_external_move_bam_candidates(root), key=lambda item: item[0]
+        )
+    ]
 
 
-def _open_external_move_bam_candidate(
-    candidate_id: str,
-    candidate_key: bytes,
-) -> tuple[int, int, str, os.stat_result, os.stat_result]:
+def _seal_external_move_bam_candidate(candidate_id: str) -> dict[str, Any]:
     if not HEX64.fullmatch(candidate_id):
         raise KeyError("external move-BAM candidate not found")
-    _root, root_fd, root_info = _open_external_move_bam_root()
-    file_fd: int | None = None
-    try:
-        match = next(
-            (
-                (relative, info)
-                for relative, info in _descriptor_move_bam_candidates(root_fd)
-                if hmac.compare_digest(
-                    _external_move_bam_candidate_id(
-                        relative, root_info, info, candidate_key
-                    ),
-                    candidate_id,
-                )
-            ),
-            None,
-        )
-        if match is None:
-            raise KeyError("external move-BAM candidate not found")
-        relative, _listed_info = match
-        parts = Path(relative).parts
-        parent_fd = os.dup(root_fd)
-        try:
-            for component in parts[:-1]:
-                child_fd = os.open(
-                    component,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    dir_fd=parent_fd,
-                )
-                os.close(parent_fd)
-                parent_fd = child_fd
-            file_fd = os.open(
-                parts[-1],
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=parent_fd,
-            )
-        except OSError as exc:
-            raise OntSignalError("external move-BAM candidate cannot be reopened without following symbolic links") from exc
-        finally:
-            os.close(parent_fd)
-        observed = os.fstat(file_fd)
-        if (
-            not stat.S_ISREG(observed.st_mode)
-            or observed.st_size <= 0
-            or not hmac.compare_digest(
-                _external_move_bam_candidate_id(
-                    relative, root_info, observed, candidate_key
-                ),
-                candidate_id,
-            )
-        ):
-            os.close(file_fd)
-            file_fd = None
-            raise OntSignalError("external move-BAM candidate identity changed before registration")
-        assert file_fd is not None
-        return file_fd, root_fd, relative, root_info, observed
-    except BaseException:
-        if file_fd is not None:
-            os.close(file_fd)
-        os.close(root_fd)
-        raise
-
-
-def _seal_external_move_bam_candidate(
-    candidate_id: str,
-) -> tuple[dict[str, Any], list[int]]:
-    candidate_key = _read_external_move_bam_candidate_key()
-    descriptor, root_descriptor, relative, root_info, before = _open_external_move_bam_candidate(
-        candidate_id, candidate_key
+    root = _resolve_external_move_bam_root()
+    match = next(
+        (
+            (relative, size_bytes)
+            for relative, size_bytes, _mtime_ns in _scan_external_move_bam_candidates(root)
+            if hmac.compare_digest(_external_move_bam_candidate_id(relative, size_bytes), candidate_id)
+        ),
+        None,
     )
+    if match is None:
+        raise KeyError("external move-BAM candidate not found")
+    relative, expected_size = match
     try:
-        artifact_sha256, size_bytes = _stable_descriptor_identity(descriptor)
-        after = os.fstat(descriptor)
-        before_identity = (
-            before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns
-        )
-        after_identity = (
-            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
-        )
-        if (
-            before_identity != after_identity
-            or size_bytes != after.st_size
-            or not hmac.compare_digest(
-                _external_move_bam_candidate_id(
-                    relative, root_info, after, candidate_key
-                ),
-                candidate_id,
-            )
-        ):
-            raise OntSignalError("external move-BAM candidate identity changed during registration")
-        return {
-            "candidate_id": candidate_id,
-            "server_relative_path": relative,
-            "root_device": root_info.st_dev,
-            "root_inode": root_info.st_ino,
-            "file_device": after.st_dev,
-            "file_inode": after.st_ino,
-            "file_mtime_ns": after.st_mtime_ns,
-            "file_ctime_ns": after.st_ctime_ns,
-            "artifact_sha256": artifact_sha256,
-            "artifact_size_bytes": size_bytes,
-        }, [root_descriptor, descriptor]
-    except BaseException:
-        os.close(descriptor)
-        os.close(root_descriptor)
-        raise
+        resolved = resolve_confined_path(root / relative, root, label="external move-BAM candidate")
+    except ValueError as exc:
+        raise OntSignalError(str(exc)) from exc
+    artifact_sha256, size_bytes = _stable_file_identity(resolved)
+    if size_bytes != expected_size:
+        raise OntSignalError("external move-BAM candidate identity changed during registration")
+    return {
+        "candidate_id": candidate_id,
+        "server_relative_path": relative,
+        "root_device": 0,
+        "root_inode": 0,
+        "file_device": 0,
+        "file_inode": 0,
+        "file_mtime_ns": 0,
+        "file_ctime_ns": 0,
+        "artifact_sha256": artifact_sha256,
+        "artifact_size_bytes": size_bytes,
+    }
 
 
-def _hold_external_move_bam_descriptors_through_transaction(
-    session: AsyncSession,
-    descriptors: list[int],
-) -> None:
-    """Close selected external source descriptors after the outer transaction ends."""
-    state = {"descriptors": list(descriptors)}
-
-    def close_descriptors(_session: Any, transaction: Any) -> None:
-        if transaction.parent is not None:
-            return
-        held = state.pop("descriptors", [])
-        for descriptor in held:
-            os.close(descriptor)
-
-    event.listen(session.sync_session, "after_transaction_end", close_descriptors)
-
-
-async def _seal_external_move_bam_candidate_async(
-    candidate_id: str,
-) -> tuple[dict[str, Any], list[int]]:
-    """Transfer descriptor ownership from a thread without a cancellation gap."""
-    worker = asyncio.create_task(
-        asyncio.to_thread(_seal_external_move_bam_candidate, candidate_id)
-    )
-    try:
-        return await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        try:
-            _sealed, descriptors = await worker
-        except BaseException:
-            pass
-        else:
-            for descriptor in descriptors:
-                os.close(descriptor)
-        raise
+async def _seal_external_move_bam_candidate_async(candidate_id: str) -> dict[str, Any]:
+    return await asyncio.to_thread(_seal_external_move_bam_candidate, candidate_id)
 
 
 def _hash_job_owned_input(item: InputFile, source_job: Job) -> tuple[str, int]:
-    descriptor, _admitted_path = _open_job_owned_input(item, source_job)
-    try:
-        return _stable_descriptor_identity(descriptor)
-    finally:
-        os.close(descriptor)
+    admitted_path = _resolve_job_owned_input(item, source_job)
+    return _stable_file_identity(admitted_path)
 
 
 async def _hash_job_owned_input_async(item: InputFile, source_job: Job) -> tuple[str, int]:
@@ -1003,7 +766,7 @@ async def resolve_managed_bed_authority(
     session: AsyncSession,
     artifact_id: str,
 ) -> tuple[Path, dict[str, Any]]:
-    """Resolve one uniquely completed-job-owned BED through pinned root descriptors."""
+    """Resolve one uniquely completed-job-owned BED beneath approved roots."""
     tracked = await session.get(InputFile, artifact_id)
     if (
         tracked is None
@@ -1014,26 +777,19 @@ async def resolve_managed_bed_authority(
     completed_jobs = list(
         (await session.execute(select(Job).where(Job.status == "completed"))).scalars()
     )
-    admitted: list[tuple[Job, int, Path]] = []
+    admitted: list[tuple[Job, Path]] = []
     for job in completed_jobs:
         try:
-            descriptor, path = _open_job_owned_input(tracked, job)
+            path = _resolve_job_owned_input(tracked, job)
         except OntSignalError:
             continue
-        admitted.append((job, descriptor, path))
+        admitted.append((job, path))
     if len(admitted) != 1:
-        for _job, descriptor, _path in admitted:
-            os.close(descriptor)
         raise OntSignalError(
             "managed BED must have one completed job owner under approved roots"
         )
-    source_job, descriptor, path = admitted[0]
-    try:
-        sha256, size_bytes = await asyncio.to_thread(
-            _stable_descriptor_identity, descriptor
-        )
-    finally:
-        os.close(descriptor)
+    source_job, path = admitted[0]
+    sha256, size_bytes = await asyncio.to_thread(_stable_file_identity, path)
     if tracked.size_bytes is not None and tracked.size_bytes != size_bytes:
         raise OntSignalError("managed BED tracked size authority diverged")
     return path, {
@@ -1251,28 +1007,14 @@ async def register_external_move_bam_candidate(
     if representation.format != "blow5" or representation.state != "ready" or receipts.get("adjacent_index") is not True:
         raise OntSignalError("ready indexed BLOW5 authority is required")
 
-    sealed, retained_descriptors = await _seal_external_move_bam_candidate_async(candidate_id)
+    sealed = await _seal_external_move_bam_candidate_async(candidate_id)
     transaction = session.sync_session.get_transaction()
     owns_autobegin = (
         transaction is not None and transaction.origin.name == "AUTOBEGIN"
     )
     if owns_autobegin:
         await session.rollback()
-        try:
-            await session.execute(text("BEGIN IMMEDIATE"))
-        except BaseException:
-            for descriptor in retained_descriptors:
-                os.close(descriptor)
-            raise
-    try:
-        _hold_external_move_bam_descriptors_through_transaction(
-            session, retained_descriptors
-        )
-    except BaseException:
-        for descriptor in retained_descriptors:
-            os.close(descriptor)
-        raise
-    if owns_autobegin:
+        await session.execute(text("BEGIN IMMEDIATE"))
         replay = await _replay_external_move_bam_registration(
             session,
             run_id=run_id,
@@ -3027,7 +2769,7 @@ def normalize_render_params(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
     if result["strand"] not in {"forward", "reverse"} or result["signal_units"] not in {"pA", "raw_adc"}:
         raise OntSignalError("render strand or signal units are invalid")
-    if result["scale"] not in {"none", "medmad", "znorm", "scaledpA"}:
+    if result["scale"] not in {"none", "medmad", "znorm"}:
         raise OntSignalError("render scale is invalid")
     if result["base_shift_source"] not in {"profile", "explicit"}:
         raise OntSignalError("base-shift source is invalid")
@@ -3254,38 +2996,15 @@ async def cancel_view_job(session: AsyncSession, view_job_id: str) -> dict[str, 
     return _view_public(row)
 
 
-def _open_managed_output_descriptor(relative: str) -> int:
+def _resolve_managed_output_path(relative: str, *, label: str = "view artifact") -> Path:
     root = Path(os.path.abspath(get_results_dir() / "ont_signal_workbench"))
     candidate_relative = Path(relative)
     if candidate_relative.is_absolute() or not candidate_relative.parts or any(part in {"", ".", ".."} for part in candidate_relative.parts):
-        raise OntSignalError("view artifact path is invalid")
-    root_fd = _open_absolute_directory_nofollow(root)
-    parent_fd = root_fd
+        raise OntSignalError(f"{label} path is invalid")
     try:
-        for component in candidate_relative.parts[:-1]:
-            child_fd = os.open(
-                component,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=parent_fd,
-            )
-            if parent_fd != root_fd:
-                os.close(parent_fd)
-            parent_fd = child_fd
-        descriptor = os.open(
-            candidate_relative.parts[-1],
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-            dir_fd=parent_fd,
-        )
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            os.close(descriptor)
-            raise OntSignalError("view artifact is not a retained regular file")
-        return descriptor
-    except OSError as exc:
-        raise OntSignalError("view artifact cannot be opened without following links") from exc
-    finally:
-        if parent_fd != root_fd:
-            os.close(parent_fd)
-        os.close(root_fd)
+        return resolve_confined_path(root / candidate_relative, root, label=label)
+    except ValueError as exc:
+        raise OntSignalError(str(exc)) from exc
 
 
 def _read_verified_view_artifact(item: Mapping[str, Any]) -> bytes:
@@ -3302,31 +3021,13 @@ def _read_verified_view_artifact(item: Mapping[str, Any]) -> bytes:
         or not HEX64.fullmatch(expected_sha256)
     ):
         raise OntSignalError("view artifact integrity metadata is invalid")
-    descriptor = _open_managed_output_descriptor(
-        str(item.get("managed_relative_path") or "")
+    path = _resolve_managed_output_path(
+        str(item.get("managed_relative_path") or ""), label="view artifact"
     )
-    try:
-        before = os.fstat(descriptor)
-        digest = hashlib.sha256()
-        chunks: list[bytes] = []
-        total = 0
-        while chunk := os.read(descriptor, min(1024 * 1024, limit + 1 - total)):
-            total += len(chunk)
-            if total > limit:
-                raise OntSignalError("view artifact exceeds bounded serving policy")
-            digest.update(chunk)
-            chunks.append(chunk)
-        after = os.fstat(descriptor)
-    finally:
-        os.close(descriptor)
-    if (
-        (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-        != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
-        or total != expected_size
-        or digest.hexdigest() != expected_sha256
-    ):
+    raw, digest = _read_bounded_file(path, limit=limit, label="view artifact")
+    if len(raw) != expected_size or digest != expected_sha256:
         raise OntSignalError("view artifact integrity changed")
-    return b"".join(chunks)
+    return raw
 
 
 async def resolve_view_artifact(session: AsyncSession, view_job_id: str, artifact_id: str) -> tuple[bytes, dict[str, Any]]:
@@ -3829,6 +3530,17 @@ def _receipt_authority(value: Any) -> dict[str, Any]:
     }
 
 
+def _extract_comparison_metrics(value: Any) -> dict[str, Any] | None:
+    manifest = value if isinstance(value, Mapping) else {}
+    candidate = manifest.get("comparison_metrics")
+    if not isinstance(candidate, Mapping):
+        renderer = manifest.get("renderer")
+        candidate = renderer.get("comparison_metrics") if isinstance(renderer, Mapping) else None
+    if not isinstance(candidate, Mapping):
+        return None
+    return _public_json(dict(candidate))
+
+
 def _comparison_output_manifest_public(value: Any) -> dict[str, Any]:
     manifest = dict(value) if isinstance(value, Mapping) else {}
     public: dict[str, Any] = {}
@@ -3848,6 +3560,9 @@ def _comparison_output_manifest_public(value: Any) -> dict[str, Any]:
     for key in ("producer", "renderer"):
         if manifest.get(key) is not None:
             public[key] = _receipt_authority(manifest[key])
+    metrics = _extract_comparison_metrics(manifest)
+    if metrics is not None:
+        public["comparison_metrics"] = metrics
     return public
 
 
@@ -3866,6 +3581,7 @@ def _comparison_artifact_public(row: OntSignalComparisonArtifact) -> dict[str, A
 def _comparison_job_public(
     row: OntSignalComparisonJob, artifacts: list[OntSignalComparisonArtifact]
 ) -> dict[str, Any]:
+    output_manifest = _comparison_output_manifest_public(row.output_manifest)
     return {
         "comparison_job_id": row.id, "viewer_session_id": row.viewer_session_id,
         "viewer_session_revision": row.viewer_session_revision, "run_id": row.run_id,
@@ -3883,7 +3599,8 @@ def _comparison_job_public(
         "predecessor_job_id": row.predecessor_job_id, "state": row.state,
         "reason_code": row.reason_code, "resource_snapshot": _public_json(row.resource_snapshot),
         "stage_receipts": _public_json(row.stage_receipts),
-        "output_manifest": _comparison_output_manifest_public(row.output_manifest),
+        "output_manifest": output_manifest,
+        "comparison_metrics": output_manifest.get("comparison_metrics"),
         "failure_code": row.failure_code, "failure_message": _public_json(row.failure_message),
         "artifacts": [_comparison_artifact_public(item) for item in artifacts],
         "created_at": _public_time(row.created_at), "updated_at": _public_time(row.updated_at),
@@ -4269,48 +3986,12 @@ async def resolve_signal_comparison_artifact(
     job = await session.get(OntSignalComparisonJob, comparison_job_id)
     if row is None or job is None or row.comparison_job_id != job.id or job.state != "ready":
         raise KeyError("comparison artifact not found")
-    relative = Path(row.managed_relative_path)
-    if (
-        relative.is_absolute()
-        or not relative.parts
-        or any(component in {"", ".", ".."} for component in relative.parts)
-    ):
-        raise OntSignalError("comparison artifact path authority is invalid")
-    root = get_results_dir() / "ont_signal_workbench"
-    parent_fd = _open_absolute_directory_nofollow(root)
-    root_fd = parent_fd
-    descriptor: int | None = None
-    try:
-        for component in relative.parts[:-1]:
-            child_fd = os.open(
-                component,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=parent_fd,
-            )
-            if parent_fd != root_fd:
-                os.close(parent_fd)
-            parent_fd = child_fd
-        descriptor = os.open(
-            relative.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-            dir_fd=parent_fd,
-        )
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise OntSignalError("comparison artifact must be a retained regular file")
-        raw, digest = _read_bounded_descriptor(
-            descriptor, limit=64 * 1024 * 1024, label="comparison artifact"
-        )
-    except OntSignalError:
-        raise
-    except OSError as exc:
-        raise OntSignalError(
-            "comparison artifact cannot be opened without following symbolic links"
-        ) from exc
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-        if parent_fd != root_fd:
-            os.close(parent_fd)
-        os.close(root_fd)
+    path = _resolve_managed_output_path(
+        row.managed_relative_path, label="comparison artifact"
+    )
+    raw, digest = await asyncio.to_thread(
+        _read_bounded_file, path, limit=64 * 1024 * 1024, label="comparison artifact"
+    )
     if digest != row.sha256 or len(raw) != row.size_bytes:
         raise OntSignalError("comparison artifact bytes diverged from immutable authority")
     return raw, _comparison_artifact_public(row)

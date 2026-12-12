@@ -17,6 +17,7 @@ from services.analysis_registry import (
     ANTIBODY_ANNOTATION_PACK_ANALYSIS,
     CHAIN_METRICS_ANALYSIS,
     CONFORNETS_MDS_ANALYSIS,
+    FRUSTRATOMETER_SUMMARY_ANALYSIS,
     CONTACT_MAP_ANALYSIS,
     MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS,
     FAMPNN_PSCE_PROFILE_ANALYSIS,
@@ -27,13 +28,18 @@ from services.analysis_registry import (
     JOB_CORRELATION_MATRIX_ANALYSIS,
     JOB_METRIC_SUMMARY_ANALYSIS,
     PAE_MATRIX_ANALYSIS,
+    COHORT_STRUCTURAL_COMPARE_ANALYSIS,
+    STRUCTURAL_CROSS_ANALYSIS_V1,
+    STRUCTURAL_SURFACE_V1,
     SELECTION_BATCH_SUMMARY_ANALYSIS,
     SELECTION_METRIC_SUMMARY_ANALYSIS,
     STRUCTURE_SUMMARY_ANALYSIS,
     _design_supports_job_analysis,
+    analysis_persists_result_json,
     build_analysis_input_signature,
     get_analysis_definition,
 )
+import services.analysis_runs as _analysis_runs_mod
 from services.analysis_runs import build_artifact_manifest_for_run, validate_job_analysis_request, validate_owned_design_analysis_request
 from services.aligned_error_utils import load_aligned_error_artifact
 from services.ipsae import compute_ipsae_interface
@@ -1149,6 +1155,22 @@ async def _compute_selection_batch_summary(
     return None, summary, None, stats_run
 
 
+async def _compute_job_frustratometer_summary(session, job, params, *, bms_run_id):
+    from services.frustratometer.jobs import load_frustratometer_job_output_root
+    from services.frustratometer.reader import extract_summary_columns
+    from services.stats_toolkit_client import get_stats_toolkit_client
+    cid = str((params or {}).get("candidate_id") or "").strip()
+    bins = max(2, min(200, int((params or {}).get("histogram_bins") or 20)))
+    shared = bool((params or {}).get("shared_bins", False))
+    _j, root = await load_frustratometer_job_output_root(session, str(job.id), cid or None)
+    cols, _sig, meta = await asyncio.to_thread(extract_summary_columns, root)
+    if not cols:
+        return None, {"job_id": str(job.id), "candidate_id": cid, "mode_count": 0, "modes": [], "column_count": 0, "mutation_aa_column_count": 0, "mutation_res_alt_column_count": 0, "per_residue_alternatives_truncated": False, "histogram_bins": bins, "shared_bins": shared, "stats_backend": "stats_toolkit", "empty": True}, None, None
+    cl = get_stats_toolkit_client(); ws = cl.resolve_workspace_id()
+    sr, _o = cl.run_tool(ws, "descriptive.summary", {"columns": cols, "histogram_bins": bins, "shared_bins": shared}, idempotency_key=f"bms-analysis-{bms_run_id}")
+    mode_keys = list(meta.get("modes") or [])
+    return None, {"job_id": str(job.id), "candidate_id": cid, "mode_count": len(mode_keys), "modes": mode_keys, "column_count": len(cols), "mutation_aa_column_count": sum(1 for k in cols if k.startswith("aa:")), "mutation_res_alt_column_count": sum(1 for k in cols if k.startswith("res_alt:")), "per_residue_alternatives_truncated": bool(meta.get("per_residue_alternatives_truncated", False)), "histogram_bins": bins, "shared_bins": shared, "stats_backend": "stats_toolkit", "stats_tool_id": "descriptive.summary"}, None, sr
+
 async def _mark_failed(
     run_id: str,
     message: str,
@@ -1187,13 +1209,13 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
             return 0
 
         if not isinstance(run.artifact_manifest, dict):
-            run.artifact_manifest = build_artifact_manifest_for_run(run)
+            run.artifact_manifest = _analysis_runs_mod.build_artifact_manifest_for_run(run)
         manifest = dict(run.artifact_manifest or {})
-        cache_dir_rel = manifest.get("cache_dir")
+        cache_dir_rel = manifest.get("cache_dir") or manifest.get("root")
         if not cache_dir_rel:
-            manifest = build_artifact_manifest_for_run(run)
+            manifest = _analysis_runs_mod.build_artifact_manifest_for_run(run)
             run.artifact_manifest = manifest
-            cache_dir_rel = manifest["cache_dir"]
+            cache_dir_rel = manifest.get("cache_dir") or manifest["root"]
         cache_dir = resolve_allowed_path(str(cache_dir_rel))
         cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1207,6 +1229,7 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
         design_updates: dict[str, Any] | None = None
         inline_payload = None
         stats_run: dict[str, Any] | None = None
+        is_contract_v1_spatial = False
         if run.subject_kind == "design":
             design_result = await session.execute(select(Design).where(Design.id == run.subject_id))
             design = design_result.scalar_one_or_none()
@@ -1222,6 +1245,7 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
             if run.analysis_type in {CHAIN_METRICS_ANALYSIS, PAE_MATRIX_ANALYSIS, IPSAE_INTERFACE_ANALYSIS}:
                 from services.analysis_registry import scientific_contract_revision
                 if await scientific_contract_revision(design, session) == 1:
+                    is_contract_v1_spatial = True
                     from services.core_protein_scientific_contract import verified_native_spatial_design
                     try:
                         native_selection = await verified_native_spatial_design(design, session)
@@ -1303,6 +1327,10 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
                 result_payload, summary_payload, inline_payload, stats_run = await _compute_job_md_convergence_diagnostics(
                     session, job, params, bms_run_id=str(run.id)
                 )
+            elif run.analysis_type == FRUSTRATOMETER_SUMMARY_ANALYSIS:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_job_frustratometer_summary(
+                    session, job, params, bms_run_id=str(run.id)
+                )
             else:
                 raise ValueError(f"Unsupported job analysis type: {run.analysis_type}")
         elif run.subject_kind == "selection":
@@ -1313,6 +1341,30 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
             elif run.analysis_type == SELECTION_BATCH_SUMMARY_ANALYSIS:
                 result_payload, summary_payload, inline_payload, stats_run = await _compute_selection_batch_summary(
                     session, str(run.subject_id), params, bms_run_id=str(run.id)
+                )
+            elif run.analysis_type == COHORT_STRUCTURAL_COMPARE_ANALYSIS:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_cohort_structural_compare(
+                    session,
+                    str(run.subject_id),
+                    params,
+                    cache_key=str(run.cache_key),
+                    bms_run_id=str(run.id),
+                )
+            elif run.analysis_type == STRUCTURAL_CROSS_ANALYSIS_V1:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_structural_cross_analysis(
+                    session,
+                    str(run.subject_id),
+                    params,
+                    cache_key=str(run.cache_key),
+                    bms_run_id=str(run.id),
+                )
+            elif run.analysis_type == STRUCTURAL_SURFACE_V1:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_structural_surface(
+                    session,
+                    str(run.subject_id),
+                    params,
+                    cache_key=str(run.cache_key),
+                    bms_run_id=str(run.id),
                 )
             else:
                 raise ValueError(f"Unsupported selection analysis type: {run.analysis_type}")
@@ -1338,25 +1390,82 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
 
         summary_path = resolve_allowed_path(str(manifest["summary_json"]))
         _write_json(summary_path, summary_record)
-        if stats_run is None and result_payload is not None:
+        if result_payload is not None and (
+            stats_run is None or analysis_persists_result_json(run.analysis_type)
+        ):
             result_path = resolve_allowed_path(str(manifest["result_json"]))
             _write_json(result_path, result_payload)
 
-        if run.subject_kind == "design" and design_updates:
-            design_result = await session.execute(select(Design).where(Design.id == run.subject_id))
-            design = design_result.scalar_one_or_none()
-            if design is not None:
-                for field, value in design_updates.items():
-                    setattr(design, field, value)
-
-        run.summary_json = summary_record
-        run.result_inline_json = inline_payload
-        run.status = "completed"
-        run.completed_at = completed_at
-        run.last_accessed_at = completed_at
-        run.artifact_manifest = manifest
-        await session.commit()
+        await _analysis_runs_mod.complete_analysis_run(
+            session,
+            run,
+            summary_record=summary_record,
+            result_payload=result_payload,
+            inline_payload=inline_payload,
+            artifact_manifest=manifest,
+            design_updates=design_updates,
+            update_design_columns=not is_contract_v1_spatial,
+            completed_at=completed_at,
+            commit=True,
+        )
     return 0
+
+
+async def _compute_cohort_structural_compare(
+    session,
+    selection_signature: str,
+    params: dict[str, Any],
+    *,
+    cache_key: str,
+    bms_run_id: str,
+) -> tuple[dict[str, Any], dict[str, Any], None, dict[str, Any] | None]:
+    from services.cohort_structural_analytics import compute_cohort_structural_compare
+
+    return await compute_cohort_structural_compare(
+        session,
+        selection_signature=selection_signature,
+        params=params,
+        cache_key=cache_key,
+        bms_run_id=bms_run_id,
+    )
+
+
+async def _compute_structural_cross_analysis(
+    session,
+    selection_signature: str,
+    params: dict[str, Any],
+    *,
+    cache_key: str,
+    bms_run_id: str,
+) -> tuple[dict[str, Any], dict[str, Any], None, dict[str, Any] | None]:
+    from services.structural_cross_analysis import compute_structural_cross_analysis
+
+    return await compute_structural_cross_analysis(
+        session,
+        selection_signature=selection_signature,
+        params=params,
+        cache_key=cache_key,
+        bms_run_id=bms_run_id,
+    )
+
+
+async def _compute_structural_surface(
+    session,
+    selection_signature: str,
+    params: dict[str, Any],
+    *,
+    cache_key: str,
+    bms_run_id: str,
+) -> tuple[dict[str, Any], dict[str, Any], None, dict[str, Any] | None]:
+    from services.structural_surface_analytics import compute_structural_surface
+
+    return await compute_structural_surface(
+        session,
+        selection_signature=selection_signature,
+        params=params,
+        cache_key=cache_key,
+        bms_run_id=bms_run_id,
+    )
 
 
 async def _compute_job_confornets_mds(
@@ -1377,7 +1486,7 @@ async def _compute_job_confornets_mds(
     from services.stats_toolkit_client import get_stats_toolkit_client
     if not job.output_dir:
         raise ValueError("ConforNets job has no output directory")
-    out = Path(job.output_dir)
+    out = resolve_runtime_data_path(job.output_dir)
     csv_path = find_confornets_pairwise_rmsd_csv(out, output_path=out)
     if csv_path is None or not csv_path.is_file():
         raise ValueError("ConforNets pairwise RMSD matrix is absent")
@@ -1442,21 +1551,19 @@ async def _compute_job_md_convergence_diagnostics(
     from services.md.results import (
         _compute_replica_convergence_diagnostics,
         analysis_report,
+        completed_rmsd_reports,
+        resolve_md_analysis_dir,
         result_record,
     )
     from services.stats_toolkit_client import STATS_TOOLKIT_UNAVAILABLE_REASON, StatsToolkitUnavailableError
-    report = await run_in_threadpool(analysis_report, result_record(job))
-    completed_reports = [
-        item for item in (report.get("reports") or [])
-        if isinstance(item, dict)
-        and item.get("status") == "completed"
-        and item.get("method") == "md_backbone_rmsd_v1"
-        and isinstance(item.get("summary"), dict)
-    ]
+    record = result_record(job)
+    report = await run_in_threadpool(analysis_report, record)
+    completed_reports = completed_rmsd_reports(report.get("reports") or [])
     conv = await run_in_threadpool(
         lambda: _compute_replica_convergence_diagnostics(
             completed_reports,
             idempotency_prefix=f"bms:md-conv:{job.id}:{bms_run_id}",
+            analysis_dir=resolve_md_analysis_dir(record),
         )
     )
     if conv is None:

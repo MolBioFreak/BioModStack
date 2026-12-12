@@ -2,11 +2,51 @@ import axios from 'axios';
 import type { HostedMsaSettings } from '../../lib/msaPolicy';
 
 import { api, prepareExecutionPlacement, type ExecutionPlacement, type JobLogs } from '../../lib/api';
-import { parseFrustraMpnnSourceInspection } from '../../lib/frustraMpnnApi';
-import type { FrustraMpnnRequestedSettings } from '../frustrampnn/frustraMpnnSettingsState';
-import type { FrustraMpnnSourceInspection } from '../frustrampnn/frustraMpnnSettingsState';
+import type { CmBioEmu2RmsfResponse } from './BioEmu2RmsfPanel';
+export type { CmBioEmu2RmsfResponse };
+import type { FrustratometerSettings } from '../../lib/frustratometerApi';
 
-export type CmBackend = 'protenix_v2_ensemble' | 'confornets' | 'external_import';
+export interface CmFrustratometerInspectableEntity {
+    entity_instance_id: string;
+    source_entity_id: string | null;
+    label_asym_id: string | null;
+    auth_asym_id: string | null;
+    pdb_chain_id: string | null;
+}
+
+export interface CmFrustratometerSequenceSpan {
+    entity_instance_id: string;
+    source_entity_id: string | null;
+    label_asym_id: string | null;
+    auth_asym_id: string | null;
+    sequence_start: number;
+    sequence_end: number;
+}
+
+export interface CmFrustratometerInspectableResidue {
+    entity_instance_id: string;
+    source_entity_id: string | null;
+    label_asym_id: string | null;
+    auth_asym_id: string | null;
+    label_seq_id: number | null;
+    auth_seq_id: number;
+    insertion_code: string;
+    sequence_index: number;
+    residue_name: string;
+    wt: string;
+}
+
+export interface CmFrustratometerSourceInspection {
+    source_models: number[];
+    selected_source_model: number;
+    observed_altlocs: string[];
+    selected_altloc: string;
+    protein_entities: CmFrustratometerInspectableEntity[];
+    protein_sequence_spans: CmFrustratometerSequenceSpan[];
+    mapped_residues: CmFrustratometerInspectableResidue[];
+}
+
+export type CmBackend = 'protenix_v2_ensemble' | 'opendde_v2_ensemble' | 'bioemu2_ensemble' | 'confornets' | 'external_import';
 export type CmSourceKind =
     | 'complex_snapshot'
     | 'structure_upload'
@@ -63,7 +103,7 @@ export const compileCmRuntimePolicy = (
     useDefaults: boolean,
     nCycle: number,
     nStep: number,
-): CmRuntimePolicy => backend !== 'protenix_v2_ensemble' || useDefaults
+): CmRuntimePolicy => (backend !== 'protenix_v2_ensemble' && backend !== 'opendde_v2_ensemble') || useDefaults
     ? { use_default_params: true }
     : { use_default_params: false, n_cycle: nCycle, n_step: nStep };
 
@@ -97,10 +137,256 @@ export interface CmConfornetsControls {
     compute_evaluation: boolean;
 }
 
+export interface CmOpenDDEControls {
+    checkpoint: 'opendde_v2';
+    dtype: 'bf16' | 'fp32';
+    kernel_mode: 'auto' | '1' | '0';
+    low_memory: boolean;
+    numeric_mode: 'default' | 'compat';
+    enable_tf32: boolean;
+    enable_cache: boolean;
+    enable_fusion: boolean;
+    deterministic: boolean;
+    triatt_kernel: 'auto' | 'cuequivariance' | 'torch';
+    trimul_kernel: 'auto' | 'cuequivariance' | 'torch';
+    cp_size: number;
+}
+
+export type CmBioEmu2Mode = 'equilibrium' | 'structure';
+export type CmBioEmu2SamplerPreset = 'default' | 'physicality';
+export type CmBioEmu2Precision = 'bf16-mixed' | '32-true';
+export type CmBioEmu2MatmulPrecision = 'high' | 'highest' | 'medium';
+export type CmBioEmu2PhysicalityMode = 'high_quality' | 'high_quality_per_residue' | 'no_violations' | 'no_filter';
+export type CmBioEmu2SamplingKind = 'equilibrium' | 'propagation';
+export type CmBioEmu2PropagationMode = 'endpoints' | 'rollout';
+
+export interface CmBioEmu2PropagationX0Source {
+    x0_index: number;
+    source_id: string;
+    staged_path?: string;
+    content_sha256: string;
+    x0_candidate_id: string | null;
+    x0_source_request_id: string | null;
+    label: string | null;
+}
+
+export interface CmBioEmu2PropagationSettings {
+    propagation_mode: CmBioEmu2PropagationMode;
+    lag_time_ns: number;
+    rollout_steps: number;
+    x0_sources?: CmBioEmu2PropagationX0Source[];
+}
+
+export interface CmBioEmu2Contact {
+    chain_a: string;
+    residue_a: number;
+    chain_b: string;
+    residue_b: number;
+    max_distance_angstrom: number;
+    min_distance_angstrom?: number;
+}
+
+export interface CmBioEmu2Settings {
+    mode: CmBioEmu2Mode;
+    sampler_preset: CmBioEmu2SamplerPreset;
+    num_steps: number;
+    batch_size: number;
+    precision: CmBioEmu2Precision;
+    matmul_precision: CmBioEmu2MatmulPrecision;
+    physicality_filter_mode: CmBioEmu2PhysicalityMode;
+    contacts: CmBioEmu2Contact[];
+    compute_pairwise_rmsd: boolean;
+    sampling_kind?: CmBioEmu2SamplingKind;
+    propagation?: CmBioEmu2PropagationSettings;
+}
+
+export const DEFAULT_CM_BIOEMU2_SETTINGS: CmBioEmu2Settings = Object.freeze({
+    mode: 'equilibrium',
+    sampler_preset: 'default',
+    num_steps: 200,
+    batch_size: 4,
+    precision: 'bf16-mixed',
+    matmul_precision: 'high',
+    physicality_filter_mode: 'high_quality',
+    contacts: [],
+    compute_pairwise_rmsd: true,
+});
+
+export type CmCandidatePhysicalityStatus = 'passed' | 'rejected' | 'not_checked';
+
+export interface CmCandidatePhysicality {
+    status: CmCandidatePhysicalityStatus;
+    reason: string | null;
+    mode: CmBioEmu2PhysicalityMode;
+    checked: boolean;
+}
+
+export interface CmBioEmu2MdsCoordinate {
+    candidate_id: string;
+    x: number;
+    y: number;
+    cluster_id?: number | string | null;
+}
+
+export interface CmBioEmu2MdsStatsRunRef {
+    run_id: string;
+    workspace_id?: string | null;
+    tool_id?: string | null;
+    tool_version?: string | null;
+    method_version?: string | null;
+    role?: string | null;
+}
+
+export interface CmBioEmu2MdsClusterSummary {
+    cluster_count?: number;
+    n_clusters?: number;
+    silhouette?: number | null;
+    silhouette_score?: number | null;
+    silhouette_mean?: number | null;
+    medoids?: Array<string | number>;
+    medoid_indices?: number[];
+    medoid_candidate_ids?: string[];
+    cluster_sizes?: Record<string, number> | number[];
+    method?: string | null;
+    linkage?: string | null;
+    noise_count?: number | null;
+    clusters?: Array<Record<string, unknown>>;
+    [key: string]: unknown;
+}
+
+export type CmBioEmu2MdsStatus = 'available' | 'unavailable' | 'not_computed' | 'failed';
+
+export interface CmBioEmu2MdsSummary {
+    schema_name?: string;
+    schema_version?: number;
+    status: CmBioEmu2MdsStatus;
+    reason?: string | null;
+    error?: string | null;
+    minimum_candidates?: number | null;
+    maximum_candidates?: number | null;
+    stats_backend?: string | null;
+    stats_tool_id?: string | null;
+    stats_run?: CmBioEmu2MdsStatsRunRef | null;
+    candidate_ids: string[];
+    coordinates: CmBioEmu2MdsCoordinate[];
+    medoid_indices?: number[];
+    medoid_candidate_ids?: string[];
+    silhouette_score?: number | null;
+    cluster_summary?: CmBioEmu2MdsClusterSummary | null;
+    analysis_run_id?: string | null;
+    method?: string | null;
+    stale?: boolean;
+}
+
+export type CmBioEmu2ConvergenceStatus =
+    | 'available'
+    | 'unavailable'
+    | 'insufficient_frames'
+    | 'not_computed'
+    | 'failed';
+
+export type CmBioEmu2ConvergenceRolloutStatus =
+    | 'available'
+    | 'insufficient_frames'
+    | 'failed';
+
+export interface CmBioEmu2ConvergenceRollout {
+    rollout_id: string;
+    target_id: string;
+    x0_index: number;
+    x0_source_sha256: string;
+    x0_candidate_id: string | null;
+    ordered_seed: number;
+    sample_index: number;
+    n_frames: number;
+    status: CmBioEmu2ConvergenceRolloutStatus;
+    reason: string | null;
+    stats_run: CmBioEmu2MdsStatsRunRef | null;
+    autocorrelation_time: number | null;
+    effective_sample_size: number | null;
+    block_sem: number | null;
+    converged: boolean | null;
+    diagnostics: Record<string, unknown> | null;
+}
+
+export interface CmBioEmu2ConvergenceSummary {
+    schema_name: 'cm_bioemu2_convergence';
+    schema_version: 1;
+    status: CmBioEmu2ConvergenceStatus;
+    reason: string | null;
+    minimum_frames: number;
+    lag_time_ns: number | null;
+    stats_backend: string | null;
+    stats_tool_id: string | null;
+    stats_method_version?: string | null;
+    stats_run: CmBioEmu2MdsStatsRunRef | null;
+    stats_runs: CmBioEmu2MdsStatsRunRef[];
+    analysis_run_id: string | null;
+    source_rollout_rmsd_path?: string | null;
+    rollouts: CmBioEmu2ConvergenceRollout[];
+    errors: string[];
+}
+
+export interface CmBioEmu2PropagationCoordinates {
+    backend: 'bioemu2_ensemble';
+    target_id: string;
+    ordered_seed: number;
+    sample_index: number;
+    sampling_kind: 'propagation';
+    propagation_mode: CmBioEmu2PropagationMode;
+    x0_index: number;
+    x0_source_sha256: string;
+    x0_candidate_id: string | null;
+    lag_time_ns: number;
+    step_index: number;
+    time_ns: number;
+}
+
 export type CmBackendCoordinates =
     | { backend: 'protenix_v2_ensemble'; target_id: string; ordered_seed: number; sample_index: number }
+    | { backend: 'opendde_v2_ensemble'; target_id: string; ordered_seed: number; sample_index: number }
+    | {
+        backend: 'bioemu2_ensemble';
+        target_id: string;
+        ordered_seed: number;
+        sample_index: number;
+        sampling_kind?: CmBioEmu2SamplingKind;
+        propagation_mode?: CmBioEmu2PropagationMode;
+        x0_index?: number;
+        x0_source_sha256?: string;
+        x0_candidate_id?: string | null;
+        lag_time_ns?: number;
+        step_index?: number;
+        time_ns?: number;
+    }
     | { backend: 'confornets'; target_id: string; task: string; test_case_id: string; reference_id: string | null; run_index: number; saved_step: number; confornet_index: number; sample_index: number }
     | { backend: 'external_import'; target_id: string; staged_index: number; source_content_sha256: string; staged_receipt_sha256: string };
+
+export type CmFrustratometerRequiredness = 'required' | 'optional' | 'disabled';
+
+export type CmFrustratometerSelectionMode = 'all' | 'evenly_spaced' | 'first_n';
+
+export interface CmFrustratometerSelection {
+    max_candidates: number | null;
+    selection_mode: CmFrustratometerSelectionMode;
+    exclude_physicality_rejected: boolean;
+}
+
+export type CmFrustratometerSummaryStatus = 'complete' | 'partial' | 'skipped';
+
+export interface CmFrustratometerSummary {
+    schema_name: 'cm_frustratometer_summary';
+    schema_version: 1;
+    requiredness: CmFrustratometerRequiredness;
+    status: CmFrustratometerSummaryStatus;
+    total_candidates: number;
+    selected_candidate_ids: string[];
+    scored_candidate_ids: string[];
+    skipped_candidate_ids: string[];
+    max_candidates: number | null;
+    selection_mode: CmFrustratometerSelectionMode;
+    exclude_physicality_rejected: boolean;
+}
 
 export type CmStateLandscapeComparison =
     | { mode: 'pairwise'; target_id: string; scope: 'all_within_target' }
@@ -116,17 +402,23 @@ export interface CmSubmitRequest extends ExecutionPlacement {
     feature_policy: CmFeaturePolicy;
     runtime_policy: CmRuntimePolicy;
     analysis_policy: CmAnalysisPolicy;
-    frustrampnn_settings: FrustraMpnnRequestedSettings;
+    frustratometer_requiredness?: CmFrustratometerRequiredness;
+    frustratometer_selection?: CmFrustratometerSelection;
+    frustratometer_settings?: FrustratometerSettings;
     state_landscape_comparison?: CmStateLandscapeComparison;
     registered_snapshot_id?: string;
     /** Bounded wire collection containing exactly one completed-run or uploaded mmCIF source. */
     registered_artifact_ids?: [string];
+    /** Registered mmCIF starting conformations (x0) for BioEmu2 time-lagged propagation. */
+    registered_x0_artifact_ids?: string[];
     registered_sequence_id?: string;
     registered_reference_ids?: string[];
     registered_checkpoint_id?: string;
     registered_config_id?: string;
     registered_transfer_id?: string;
     confornets?: CmConfornetsControls;
+    opendde?: CmOpenDDEControls;
+    bioemu2?: CmBioEmu2Settings;
 }
 
 export interface CmSubmitReceipt extends ExecutionPlacement {
@@ -205,6 +497,9 @@ export interface CmStatus extends ExecutionPlacement {
     retry_eligible: boolean;
     result_contract_id: string;
     run_record: CmRunRecord | null;
+    request?: Record<string, unknown> | null;
+    submitted_request?: Record<string, unknown> | null;
+    request_json?: Record<string, unknown> | null;
 }
 
 export interface CmProgress {
@@ -545,11 +840,130 @@ export const listCmSourcePage = async (query: CmSourcePageQuery): Promise<CmSour
 export const getCmSource = async (sourceId: string): Promise<CmSource> =>
     (await api.get<CmSource>(`/api/conformational-mapping/sources/${encodeURIComponent(sourceId)}`)).data;
 
-export const inspectCmFrustrampnnSource = async (
+const cmInspectionRecord = (value: unknown, label: string): Record<string, unknown> => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error(`${label} must be an object`);
+    }
+    return value as Record<string, unknown>;
+};
+
+const cmInspectionInteger = (value: unknown, label: string, min?: number): number => {
+    if (typeof value !== 'number' || !Number.isInteger(value) || (min !== undefined && value < min)) {
+        throw new Error(`${label} must be a valid integer`);
+    }
+    return value;
+};
+
+const cmInspectionNullableString = (value: unknown, label: string): string | null => {
+    if (value === null) return null;
+    if (typeof value !== 'string') throw new Error(`${label} must be a string or null`);
+    return value;
+};
+
+const cmInspectionAltloc = (value: unknown, label: string): string => {
+    if (typeof value !== 'string' || !/^(?:|[A-Za-z0-9])$/.test(value)) {
+        throw new Error(`${label} must be an empty string or single altloc identifier`);
+    }
+    return value;
+};
+
+export const parseCmFrustratometerSourceInspection = (value: unknown): CmFrustratometerSourceInspection => {
+    const payload = cmInspectionRecord(value, 'PyTorch Frustratometer source inspection');
+    const sourceModels = Array.isArray(payload.source_models)
+        ? payload.source_models.map((item, index) => cmInspectionInteger(item, `source_models[${index}]`, 1))
+        : (() => { throw new Error('source_models must be an array'); })();
+    if (sourceModels.length === 0 || new Set(sourceModels).size !== sourceModels.length) {
+        throw new Error('source_models must contain unique available model numbers');
+    }
+    const selectedSourceModel = cmInspectionInteger(payload.selected_source_model, 'selected_source_model', 1);
+    if (!sourceModels.includes(selectedSourceModel)) {
+        throw new Error('selected_source_model must be one of source_models');
+    }
+    if (!Array.isArray(payload.observed_altlocs)) throw new Error('observed_altlocs must be an array');
+    const observedAltlocs = payload.observed_altlocs.map((item, index) => cmInspectionAltloc(item, `observed_altlocs[${index}]`));
+    if (new Set(observedAltlocs).size !== observedAltlocs.length) {
+        throw new Error('observed_altlocs must contain unique choices');
+    }
+    const selectedAltloc = cmInspectionAltloc(payload.selected_altloc, 'selected_altloc');
+    if (!observedAltlocs.includes(selectedAltloc)) {
+        throw new Error('selected_altloc must be one of observed_altlocs');
+    }
+    if (!Array.isArray(payload.protein_entities) || !Array.isArray(payload.mapped_residues)) {
+        throw new Error('source inspection selectors must be arrays');
+    }
+    const hasSequenceSpans = Object.prototype.hasOwnProperty.call(payload, 'protein_sequence_spans');
+    if (hasSequenceSpans && !Array.isArray(payload.protein_sequence_spans)) {
+        throw new Error('protein_sequence_spans must be an array');
+    }
+    const proteinEntities = payload.protein_entities.map((item, index): CmFrustratometerInspectableEntity => {
+        const rec = cmInspectionRecord(item, `protein_entities[${index}]`);
+        if (typeof rec.entity_instance_id !== 'string' || !rec.entity_instance_id) {
+            throw new Error(`protein_entities[${index}].entity_instance_id must be a non-empty string`);
+        }
+        return {
+            entity_instance_id: rec.entity_instance_id,
+            source_entity_id: cmInspectionNullableString(rec.source_entity_id, `protein_entities[${index}].source_entity_id`),
+            label_asym_id: cmInspectionNullableString(rec.label_asym_id, `protein_entities[${index}].label_asym_id`),
+            auth_asym_id: cmInspectionNullableString(rec.auth_asym_id, `protein_entities[${index}].auth_asym_id`),
+            pdb_chain_id: cmInspectionNullableString(rec.pdb_chain_id, `protein_entities[${index}].pdb_chain_id`),
+        };
+    });
+    const proteinSequenceSpans = hasSequenceSpans
+        ? (payload.protein_sequence_spans as unknown[]).map((item, index): CmFrustratometerSequenceSpan => {
+            const rec = cmInspectionRecord(item, `protein_sequence_spans[${index}]`);
+            if (typeof rec.entity_instance_id !== 'string' || !rec.entity_instance_id) {
+                throw new Error(`protein_sequence_spans[${index}].entity_instance_id must be a non-empty string`);
+            }
+            return {
+                entity_instance_id: rec.entity_instance_id,
+                source_entity_id: cmInspectionNullableString(rec.source_entity_id, `protein_sequence_spans[${index}].source_entity_id`),
+                label_asym_id: cmInspectionNullableString(rec.label_asym_id, `protein_sequence_spans[${index}].label_asym_id`),
+                auth_asym_id: cmInspectionNullableString(rec.auth_asym_id, `protein_sequence_spans[${index}].auth_asym_id`),
+                sequence_start: cmInspectionInteger(rec.sequence_start, `protein_sequence_spans[${index}].sequence_start`, 1),
+                sequence_end: cmInspectionInteger(rec.sequence_end, `protein_sequence_spans[${index}].sequence_end`, 1),
+            };
+        })
+        : [];
+    const mappedResidues = payload.mapped_residues.map((item, index): CmFrustratometerInspectableResidue => {
+        const rec = cmInspectionRecord(item, `mapped_residues[${index}]`);
+        if (typeof rec.entity_instance_id !== 'string' || !rec.entity_instance_id
+            || typeof rec.insertion_code !== 'string'
+            || typeof rec.residue_name !== 'string'
+            || typeof rec.wt !== 'string') {
+            throw new Error(`mapped_residues[${index}] fields are invalid`);
+        }
+        const labelSeqId = rec.label_seq_id === null
+            ? null
+            : cmInspectionInteger(rec.label_seq_id, `mapped_residues[${index}].label_seq_id`, 1);
+        return {
+            entity_instance_id: rec.entity_instance_id,
+            source_entity_id: cmInspectionNullableString(rec.source_entity_id, `mapped_residues[${index}].source_entity_id`),
+            label_asym_id: cmInspectionNullableString(rec.label_asym_id, `mapped_residues[${index}].label_asym_id`),
+            auth_asym_id: cmInspectionNullableString(rec.auth_asym_id, `mapped_residues[${index}].auth_asym_id`),
+            label_seq_id: labelSeqId,
+            auth_seq_id: cmInspectionInteger(rec.auth_seq_id, `mapped_residues[${index}].auth_seq_id`),
+            insertion_code: rec.insertion_code,
+            sequence_index: cmInspectionInteger(rec.sequence_index, `mapped_residues[${index}].sequence_index`, 1),
+            residue_name: rec.residue_name,
+            wt: rec.wt,
+        };
+    });
+    return {
+        source_models: sourceModels,
+        selected_source_model: selectedSourceModel,
+        observed_altlocs: observedAltlocs,
+        selected_altloc: selectedAltloc,
+        protein_entities: proteinEntities,
+        protein_sequence_spans: proteinSequenceSpans,
+        mapped_residues: mappedResidues,
+    };
+};
+
+export const inspectCmFrustratometerSource = async (
     sourceId: string,
-): Promise<FrustraMpnnSourceInspection> => parseFrustraMpnnSourceInspection(
+): Promise<CmFrustratometerSourceInspection> => parseCmFrustratometerSourceInspection(
     (await api.get<unknown>(
-        `/api/conformational-mapping/sources/${encodeURIComponent(sourceId)}/frustrampnn-inspection`,
+        `/api/conformational-mapping/sources/${encodeURIComponent(sourceId)}/frustratometer-inspection`,
     )).data,
 );
 
@@ -811,3 +1225,22 @@ export const recomputeCmAnalysis = async (requestId: string): Promise<{ request_
 
 export const cmArtifactUrl = (requestId: string, artifactId: string): string =>
     `/api/conformational-mapping/requests/${encodeURIComponent(requestId)}/artifacts/${encodeURIComponent(artifactId)}`;
+
+export const cmBioEmu2RmsfUrl = (
+    requestId: string,
+    format: 'json' | 'csv' = 'json',
+    recompute = false,
+): string => {
+    const params = new URLSearchParams({ format });
+    if (recompute) params.set('recompute', 'true');
+    return `/api/conformational-mapping/requests/${encodeURIComponent(requestId)}/bioemu2/rmsf?${params.toString()}`;
+};
+
+export const getCmBioEmu2Rmsf = async (
+    requestId: string,
+    options?: { recompute?: boolean },
+): Promise<CmBioEmu2RmsfResponse> =>
+    (await api.get<CmBioEmu2RmsfResponse>(
+        `/api/conformational-mapping/requests/${encodeURIComponent(requestId)}/bioemu2/rmsf`,
+        { params: { format: 'json', ...(options?.recompute ? { recompute: true } : {}) } },
+    )).data;

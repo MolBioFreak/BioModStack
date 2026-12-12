@@ -1,18 +1,26 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { CatalogProvisionPanel, WorkflowProvisionPanel } from './dashboard/IndependentProvisionPanel';
+import { useExecutionPlacement } from '../contexts/ExecutionPlacementContext';
 
 import {
+    EXECUTION_TARGET_POOL_ANY_REMOTE,
+    EXECUTION_TARGET_POOL_ANY_WORKER,
     EXECUTION_TARGET_STORAGE_KEY,
     fetchExecutionTargets,
+    formatExecutionTargetPoolLabel,
     formatProviderLabel,
     inferExecutionTargetProvider,
+    isExecutionTargetPool,
     prepareJobSubmission, prepareExecutionPlacement, type WorkflowProvisionRequest, type CatalogProvisionSelection, type WorkflowPackSelection,
 } from '../lib/api';
 
 interface ExecutionTargetPickerProps {
     value?: string | null;
     onChange?: (targetId: string | null) => void;
+    pinnedGpu?: number | null;
+    onPinnedGpuChange?: (gpu: number | null) => void;
+    requiredGpus?: number;
     disabled?: boolean;
     compact?: boolean;
     workflowRequest?: WorkflowProvisionRequest | null;
@@ -20,7 +28,8 @@ interface ExecutionTargetPickerProps {
     submissionOptions?: { launchContext?: boolean };
 }
 
-export function ExecutionTargetPicker({ value, onChange, disabled = false, compact = false, workflowRequest, preloadSelection, submissionOptions }: ExecutionTargetPickerProps = {}) {
+export function ExecutionTargetPicker({ value, onChange, pinnedGpu, onPinnedGpuChange, requiredGpus = 1, disabled = false, compact = false, workflowRequest, preloadSelection, submissionOptions }: ExecutionTargetPickerProps = {}) {
+    const placementContext = useExecutionPlacement();
     const [, policyChanged] = useState(0);
     useEffect(() => {
         const changed = () => policyChanged(version => version + 1);
@@ -29,24 +38,28 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
     }, []);
     const controlled = value !== undefined;
     const [storedTargetId, setSelectedTargetId] = useState(() => (
-        controlled || typeof window === 'undefined'
+        controlled || placementContext !== null || typeof window === 'undefined'
             ? ''
             : window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) || ''
     ));
     useEffect(() => {
-        if (controlled) return;
+        if (controlled || placementContext !== null) return;
         const changed = () => setSelectedTargetId(window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) || '');
         window.addEventListener('bms:execution-target-change', changed);
         return () => window.removeEventListener('bms:execution-target-change', changed);
-    }, [controlled]);
-    const selectedTargetId = controlled ? value ?? '' : storedTargetId;
-    const targetsQuery = useQuery({
+    }, [controlled, placementContext]);
+    const selectedTargetId = controlled
+        ? value ?? ''
+        : (placementContext ? placementContext.executionTargetId : storedTargetId);
+    const localTargetsQuery = useQuery({
         queryKey: ['execution-targets'],
         queryFn: fetchExecutionTargets,
         refetchInterval: 15_000,
+        enabled: placementContext === null,
     });
+    const targetsQuery = placementContext ? placementContext.targetsQuery : localTargetsQuery;
 
-    const targets = targetsQuery.isError ? [] : (targetsQuery.data?.data ?? []);
+    const targets = useMemo(() => (targetsQuery.isError ? [] : (targetsQuery.data?.data ?? [])), [targetsQuery.isError, targetsQuery.data?.data]);
     const activeTargets = useMemo(() => targets.filter(target => target.active), [targets]);
     const readyTargets = useMemo(
         () => activeTargets.filter((target) => target.state === 'ready'),
@@ -54,7 +67,11 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
     );
 
     const selectTarget = (targetId: string) => {
+        if (targetId !== selectedTargetId) {
+            onPinnedGpuChange?.(null);
+        }
         if (controlled) { onChange?.(targetId || null); return; }
+        if (placementContext) { placementContext.setExecutionTargetId(targetId); return; }
         setSelectedTargetId(targetId);
         if (targetId) {
             window.sessionStorage.setItem(EXECUTION_TARGET_STORAGE_KEY, targetId);
@@ -64,9 +81,35 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
         window.dispatchEvent(new Event('bms:execution-target-change'));
     };
 
+    const effectiveRequiredGpus = Number.isInteger(requiredGpus) && requiredGpus > 1 ? requiredGpus : 1;
+    const selectedPoolLabel = formatExecutionTargetPoolLabel(selectedTargetId);
+    const selectedPool = isExecutionTargetPool(selectedTargetId);
+    const targetGpuCount = (target: typeof activeTargets[number] | undefined): number | null => {
+        const count = Number(target?.capabilities?.gpu_count);
+        return Number.isFinite(count) && count > 0 ? count : null;
+    };
+    const isUnderCapacity = (target: typeof activeTargets[number] | undefined): boolean => {
+        if (effectiveRequiredGpus <= 1 || !target) return false;
+        const count = targetGpuCount(target);
+        return count !== null && count < effectiveRequiredGpus;
+    };
+    const matchingReadyTargets = useMemo(
+        () => readyTargets.filter((target) => {
+            if (effectiveRequiredGpus <= 1) return true;
+            const count = Number(target?.capabilities?.gpu_count);
+            return Number.isFinite(count) && count >= effectiveRequiredGpus;
+        }),
+        [readyTargets, effectiveRequiredGpus],
+    );
+    const remoteGpuOptions = (target: typeof readyTargets[number] | undefined): number[] => {
+        const count = Number(target?.capabilities?.gpu_count ?? 0);
+        return Number.isFinite(count) && count > 1 ? Array.from({ length: count }, (_, idx) => idx) : [];
+    };
+
     if (compact) {
-        const selectedReady = selectedTargetId ? readyTargets.find(target => target.id === selectedTargetId) : undefined;
-        const selectedAny = selectedTargetId ? targets.find(item => item.id === selectedTargetId) : undefined;
+        const selectedReady = selectedTargetId && !selectedPool ? readyTargets.find(target => target.id === selectedTargetId) : undefined;
+        const selectedAny = selectedTargetId && !selectedPool ? targets.find(item => item.id === selectedTargetId) : undefined;
+        const compactRemoteGpus = remoteGpuOptions(selectedReady);
         return (
             <section className="flex min-w-0 flex-wrap items-center gap-2.5" aria-label="Execution target">
                 <span className="whitespace-nowrap text-[11px] font-bold uppercase tracking-[0.05em] text-[var(--text-muted)]">
@@ -88,31 +131,103 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
                         />
                         Local
                     </button>
-                    {activeTargets.map((target) => (
-                        <button
-                            key={target.id}
-                            type="button"
-                            onClick={() => selectTarget(target.id)}
-                            aria-pressed={selectedTargetId === target.id}
-                            disabled={disabled || target.state !== 'ready'}
-                            title={target.state !== 'ready' ? target.last_error || target.setup?.message || 'Runtime not ready' : undefined}
-                            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${selectedTargetId === target.id
-                                ? 'border-[var(--accent-primary)]/60 bg-[var(--accent-primary)]/16 text-[var(--text-primary)]'
-                                : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)] hover:border-[var(--border-secondary)]'}`}
-                        >
-                            {formatProviderLabel(inferExecutionTargetProvider(target))} · {target.name ?? target.provider_instance_id}
-                            {target.state !== 'ready' && (
-                                <span className="text-[11px] font-normal text-[var(--text-muted)]">
-                                    (not ready)
-                                </span>
-                            )}
-                        </button>
-                    ))}
+                    <button
+                        type="button"
+                        onClick={() => selectTarget(EXECUTION_TARGET_POOL_ANY_REMOTE)}
+                        aria-pressed={selectedTargetId === EXECUTION_TARGET_POOL_ANY_REMOTE}
+                        disabled={disabled}
+                        title="Dispatch to any ready remote worker; never falls back to Local"
+                        className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${selectedTargetId === EXECUTION_TARGET_POOL_ANY_REMOTE
+                            ? 'border-[var(--accent-primary)]/60 bg-[var(--accent-primary)]/16 text-[var(--text-primary)]'
+                            : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)] hover:border-[var(--border-secondary)]'}`}
+                    >
+                        Any Ready Remote
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => selectTarget(EXECUTION_TARGET_POOL_ANY_WORKER)}
+                        aria-pressed={selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER}
+                        disabled={disabled}
+                        title="Dispatch to any ready remote worker or overflow to Local"
+                        className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER
+                            ? 'border-[var(--accent-primary)]/60 bg-[var(--accent-primary)]/16 text-[var(--text-primary)]'
+                            : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)] hover:border-[var(--border-secondary)]'}`}
+                    >
+                        Any Worker
+                    </button>
+                    {activeTargets.map((target) => {
+                        const underCap = isUnderCapacity(target);
+                        const gpuCount = targetGpuCount(target);
+                        return (
+                            <button
+                                key={target.id}
+                                type="button"
+                                onClick={() => selectTarget(target.id)}
+                                aria-pressed={selectedTargetId === target.id}
+                                disabled={disabled || target.state !== 'ready'}
+                                title={target.state !== 'ready'
+                                    ? target.last_error || target.setup?.message || 'Runtime not ready'
+                                    : underCap
+                                        ? `Has ${gpuCount} GPU${gpuCount === 1 ? '' : 's'}; job requests ${effectiveRequiredGpus} GPUs`
+                                        : undefined}
+                                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${selectedTargetId === target.id
+                                    ? 'border-[var(--accent-primary)]/60 bg-[var(--accent-primary)]/16 text-[var(--text-primary)]'
+                                    : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)] hover:border-[var(--border-secondary)]'}`}
+                            >
+                                {formatProviderLabel(inferExecutionTargetProvider(target))} · {target.name ?? target.provider_instance_id}
+                                {target.state !== 'ready' && (
+                                    <span className="text-[11px] font-normal text-[var(--text-muted)]">
+                                        (not ready)
+                                    </span>
+                                )}
+                                {underCap && (
+                                    <span className="text-[11px] font-normal text-warning">
+                                        ({gpuCount} GPU{gpuCount === 1 ? '' : 's'} · needs {effectiveRequiredGpus})
+                                    </span>
+                                )}
+                            </button>
+                        );
+                    })}
                 </div>
-                {selectedReady ? (
+                {selectedReady && effectiveRequiredGpus <= 1 && onPinnedGpuChange && compactRemoteGpus.length > 1 && (
+                    <select
+                        aria-label="Remote GPU pin"
+                        value={pinnedGpu ?? ''}
+                        disabled={disabled}
+                        onChange={(e) => onPinnedGpuChange(e.target.value === '' ? null : Number(e.target.value))}
+                        className="rounded-lg border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                    >
+                        <option value="">Auto GPU</option>
+                        {compactRemoteGpus.map((idx) => (
+                            <option key={idx} value={idx}>GPU {idx}</option>
+                        ))}
+                    </select>
+                )}
+                {selectedPool ? (
                     <span className="whitespace-nowrap text-xs text-[var(--text-secondary)]">
-                        {String(selectedReady.capabilities.gpu_count ?? '?')} × {String(selectedReady.capabilities.gpu_name ?? 'GPU')}
+                        {selectedPoolLabel} · {effectiveRequiredGpus > 1
+                            ? (selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER
+                                ? `${matchingReadyTargets.length} of ${readyTargets.length} remote ready with ≥${effectiveRequiredGpus} GPUs + Local`
+                                : matchingReadyTargets.length === 0
+                                    ? `0 of ${readyTargets.length} remote ready with ≥${effectiveRequiredGpus} GPUs · queued jobs wait for a worker`
+                                    : `${matchingReadyTargets.length} of ${readyTargets.length} remote ready with ≥${effectiveRequiredGpus} GPUs`)
+                            : (selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER
+                                ? `${readyTargets.length} remote ready + Local`
+                                : readyTargets.length === 0
+                                    ? '0 remote ready · queued jobs wait for a worker'
+                                    : `${readyTargets.length} remote ${readyTargets.length === 1 ? 'worker' : 'workers'} ready`)}
                     </span>
+                ) : selectedReady ? (
+                    <>
+                        <span className="whitespace-nowrap text-xs text-[var(--text-secondary)]">
+                            {String(selectedReady.capabilities.gpu_count ?? '?')} × {String(selectedReady.capabilities.gpu_name ?? 'GPU')}
+                        </span>
+                        {isUnderCapacity(selectedReady) && (
+                            <span role="alert" className="text-xs text-warning">
+                                Selected worker has {targetGpuCount(selectedReady)} GPU{targetGpuCount(selectedReady) === 1 ? '' : 's'}, fewer than the requested {effectiveRequiredGpus} GPUs.
+                            </span>
+                        )}
+                    </>
                 ) : selectedTargetId ? (
                     <span role="alert" className="text-xs text-[var(--text-error)]">
                         Selected worker {selectedTargetId} is unavailable. Choose Local or a ready worker.
@@ -177,29 +292,118 @@ export function ExecutionTargetPicker({ value, onChange, disabled = false, compa
                 >
                     Local
                 </button>
-                {activeTargets.map((target) => (
-                    <button
-                        key={target.id}
-                        type="button"
-                        onClick={() => selectTarget(target.id)}
-                        aria-pressed={selectedTargetId === target.id}
-                        disabled={disabled || target.state !== 'ready'}
-                        title={target.state !== 'ready' ? target.last_error || target.setup?.message || 'Runtime not ready' : undefined}
-                        className={`rounded-lg border px-3 py-2 text-sm ${selectedTargetId === target.id
-                            ? 'border-[var(--accent-primary)] bg-[color-mix(in_srgb,var(--accent-primary)_12%,var(--bg-secondary))] text-[var(--text-primary)]'
-                            : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)]'}`}
-                    >
-                        {formatProviderLabel(inferExecutionTargetProvider(target))} · {target.name ?? target.provider_instance_id}
-                        {target.state !== 'ready' && <span className="block text-xs">Runtime not ready: {target.last_error || target.setup?.message || 'Setup required'}</span>}
-                    </button>
-                ))}
+                <button
+                    type="button"
+                    onClick={() => selectTarget(EXECUTION_TARGET_POOL_ANY_REMOTE)}
+                    aria-pressed={selectedTargetId === EXECUTION_TARGET_POOL_ANY_REMOTE}
+                    disabled={disabled}
+                    title="Dispatch to any ready remote worker; never falls back to Local"
+                    className={`rounded-lg border px-3 py-2 text-sm ${selectedTargetId === EXECUTION_TARGET_POOL_ANY_REMOTE
+                        ? 'border-[var(--accent-primary)] bg-[color-mix(in_srgb,var(--accent-primary)_12%,var(--bg-secondary))] text-[var(--text-primary)]'
+                        : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)]'}`}
+                >
+                    Any Ready Remote
+                </button>
+                <button
+                    type="button"
+                    onClick={() => selectTarget(EXECUTION_TARGET_POOL_ANY_WORKER)}
+                    aria-pressed={selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER}
+                    disabled={disabled}
+                    title="Dispatch to any ready remote worker or overflow to Local"
+                    className={`rounded-lg border px-3 py-2 text-sm ${selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER
+                        ? 'border-[var(--accent-primary)] bg-[color-mix(in_srgb,var(--accent-primary)_12%,var(--bg-secondary))] text-[var(--text-primary)]'
+                        : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)]'}`}
+                >
+                    Any Worker (Local + Remote)
+                </button>
+                {activeTargets.map((target) => {
+                    const underCap = isUnderCapacity(target);
+                    const gpuCount = targetGpuCount(target);
+                    return (
+                        <button
+                            key={target.id}
+                            type="button"
+                            onClick={() => selectTarget(target.id)}
+                            aria-pressed={selectedTargetId === target.id}
+                            disabled={disabled || target.state !== 'ready'}
+                            title={target.state !== 'ready'
+                                ? target.last_error || target.setup?.message || 'Runtime not ready'
+                                : underCap
+                                    ? `Has ${gpuCount} GPU${gpuCount === 1 ? '' : 's'}; job requests ${effectiveRequiredGpus} GPUs`
+                                    : undefined}
+                            className={`rounded-lg border px-3 py-2 text-sm ${selectedTargetId === target.id
+                                ? 'border-[var(--accent-primary)] bg-[color-mix(in_srgb,var(--accent-primary)_12%,var(--bg-secondary))] text-[var(--text-primary)]'
+                                : 'border-[var(--border-primary)] bg-[var(--bg-primary)] text-[var(--text-secondary)]'}`}
+                        >
+                            {formatProviderLabel(inferExecutionTargetProvider(target))} · {target.name ?? target.provider_instance_id}
+                            {target.state !== 'ready' && <span className="block text-xs">Runtime not ready: {target.last_error || target.setup?.message || 'Setup required'}</span>}
+                            {underCap && (
+                                <span className="block text-xs text-warning">
+                                    {gpuCount} GPU{gpuCount === 1 ? '' : 's'} available · requires {effectiveRequiredGpus} GPUs
+                                </span>
+                            )}
+                        </button>
+                    );
+                })}
             </div>
 
             {selectedTargetId && (() => {
+                if (selectedPool) {
+                    return (
+                        <p className="mt-3 text-xs text-[var(--text-secondary)]">
+                            {selectedPoolLabel} · {effectiveRequiredGpus > 1
+                                ? (selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER
+                                    ? `${matchingReadyTargets.length} of ${readyTargets.length} remote ${readyTargets.length === 1 ? 'worker' : 'workers'} ready with ≥${effectiveRequiredGpus} GPUs + Local`
+                                    : matchingReadyTargets.length === 0
+                                        ? `0 of ${readyTargets.length} remote workers ready with ≥${effectiveRequiredGpus} GPUs · queued jobs wait until a worker connects (never falls back to Local)`
+                                        : `${matchingReadyTargets.length} of ${readyTargets.length} remote ${readyTargets.length === 1 ? 'worker' : 'workers'} ready with ≥${effectiveRequiredGpus} GPUs · never falls back to Local`)
+                                : (selectedTargetId === EXECUTION_TARGET_POOL_ANY_WORKER
+                                    ? `${readyTargets.length} remote ${readyTargets.length === 1 ? 'worker' : 'workers'} ready + Local`
+                                    : readyTargets.length === 0
+                                        ? '0 remote workers ready · queued jobs wait until a worker connects (never falls back to Local)'
+                                        : `${readyTargets.length} remote ${readyTargets.length === 1 ? 'worker' : 'workers'} ready · never falls back to Local`)}
+                        </p>
+                    );
+                }
                 const selected = readyTargets.find((target) => target.id === selectedTargetId);
-                return selected ? (
-                    <p className="mt-3 text-xs text-[var(--text-secondary)]">{String(selected.capabilities.gpu_count ?? '?')} × {String(selected.capabilities.gpu_name ?? 'GPU')}</p>
-                ) : (
+                if (selected) {
+                    const fullRemoteGpus = remoteGpuOptions(selected);
+                    const selectedUnderCap = isUnderCapacity(selected);
+                    const selectedGpuCount = targetGpuCount(selected);
+                    return (
+                        <div className="mt-3 space-y-1.5 text-xs text-[var(--text-secondary)]">
+                            <div className="flex flex-wrap items-center gap-3">
+                                <span>{String(selected.capabilities.gpu_count ?? '?')} × {String(selected.capabilities.gpu_name ?? 'GPU')}</span>
+                                {effectiveRequiredGpus <= 1 && onPinnedGpuChange && fullRemoteGpus.length > 1 && (
+                                    <label className="inline-flex items-center gap-1.5">
+                                        <span>GPU</span>
+                                        <select
+                                            aria-label="Remote GPU pin"
+                                            value={pinnedGpu ?? ''}
+                                            disabled={disabled}
+                                            onChange={(e) => onPinnedGpuChange(e.target.value === '' ? null : Number(e.target.value))}
+                                            className="rounded border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-1 text-xs text-[var(--text-primary)]"
+                                        >
+                                            <option value="">Auto GPU</option>
+                                            {fullRemoteGpus.map((idx) => (
+                                                <option key={idx} value={idx}>GPU {idx}</option>
+                                            ))}
+                                        </select>
+                                    </label>
+                                )}
+                            </div>
+                            {selectedUnderCap && (
+                                <p role="alert" className="text-xs text-warning">
+                                    Selected worker has {selectedGpuCount} GPU{selectedGpuCount === 1 ? '' : 's'}, fewer than the requested {effectiveRequiredGpus} GPUs.
+                                </p>
+                            )}
+                        </div>
+                    );
+                }
+                if (targetsQuery.isLoading) {
+                    return <p role="status" className="mt-3 text-xs text-[var(--text-secondary)]">Checking execution target {selectedTargetId}…</p>;
+                }
+                return (
                     <p role="alert" className="mt-3 text-xs text-[var(--text-error)]">Selected worker {selectedTargetId} is unavailable. Choose Local or a ready worker, or wait for inventory recovery.</p>
                 );
             })()}

@@ -3,8 +3,8 @@ import { useQueries } from '@tanstack/react-query';
 import { fetchJobAnalysis, fetchJobById, triggerJobAnalysis } from '../lib/api';
 import { useThemeColors } from './useThemeColors';
 import type { NativeCandidateSource } from '../lib/binderContinuation';
-import { hasNativeComparison, nativeComparisonKey, nativeComparisonLabel, nativeComparisonMetric, nativeComparisonOutcome, nativeComparisonSelection, nativeComparisonValues, readNativeComparison, type NativeComparisonSet } from '../lib/nativeBinderComparison';
-import { formatMetric, storedMetricSummary, type CohortRow, type StoredToolkitColumn } from '../lib/cohortAnalytics';
+import { hasNativeComparison, nativeComparisonKey, nativeComparisonLabel, nativeComparisonMetric, nativeComparisonOutcome, nativeComparisonSelection, nativeComparisonValues, nativeOutcomePopulation, readNativeComparison, type NativeComparisonSet } from '../lib/nativeBinderComparison';
+import { countMetricObservations, formatMetric, storedMetricSummary, type CohortRow, type StoredToolkitColumn } from '../lib/cohortAnalytics';
 import { StatsPanelControls, type SummaryRecomputeOptions } from './StatsPanelControls';
 import type { NativeGenerationRecord } from '../lib/nativeBinderResults';
 const CohortPlot = lazy(() => import('./CohortAnalytics').then(module => ({ default: module.CohortPlot })));
@@ -30,7 +30,7 @@ export function NativeBinderComparison({ jobIds, selectedDesignIds, selectedNati
     const [activeId, setActiveId] = useState('');
     const sets = queries.flatMap(query => query.data ? [query.data] : []);
     const sourceRows = useMemo(() => sets.map(set => ({ set, records: nativeComparisonSelection(set, selectedDesignIds, selectedNativeSources)
-        .filter(row => population === 'all' || nativeComparisonOutcome(row) === population) })), [sets, selectedDesignIds, selectedNativeSources, population]);
+        .filter(row => population === 'all' || nativeOutcomePopulation(nativeComparisonOutcome(row)) === population) })), [sets, selectedDesignIds, selectedNativeSources, population]);
     const metrics = new Map<string, { metric: string; label: string; unit: string; model: string; jobs: Set<string> }>();
     for (const { set, records } of sourceRows) for (const row of records) for (const [key, value] of Object.entries(nativeComparisonValues(row))) {
         if (!finite(value) || ['rank', 'duration_seconds'].includes(key)) continue;
@@ -43,8 +43,8 @@ export function NativeBinderComparison({ jobIds, selectedDesignIds, selectedNati
     const definition = metrics.get(metricId);
     const summaryQueries = useQueries({
         queries: nativeJobs.map(job => ({
-            queryKey: ['job-analysis', job.id, 'job_metric_summary'],
-            queryFn: () => fetchJobAnalysis<{ columns?: Record<string, StoredToolkitColumn>; metrics?: Record<string, StoredToolkitColumn> }>(job.id, 'job_metric_summary', { include_children: true }).then(res => res.data),
+            queryKey: ['job-analysis', job.id, 'job_metric_summary', 'exact'],
+            queryFn: () => fetchJobAnalysis<{ columns?: Record<string, StoredToolkitColumn>; metrics?: Record<string, StoredToolkitColumn> }>(job.id, 'job_metric_summary', { include_children: false }).then(res => res.data),
             retry: false,
             staleTime: 30_000,
         })),
@@ -54,12 +54,14 @@ export function NativeBinderComparison({ jobIds, selectedDesignIds, selectedNati
     const recomputeAll = async (options: SummaryRecomputeOptions) => {
         setRecomputing(true);
         try {
-            await Promise.all(nativeJobs.map(job => triggerJobAnalysis(job.id, 'job_metric_summary', { include_children: true, ...options }, true)));
+            await Promise.all(nativeJobs.map(job => triggerJobAnalysis(job.id, 'job_metric_summary', { include_children: false, ...options }, true)));
             await Promise.all(summaryQueries.map(q => q.refetch()));
         } finally {
             setRecomputing(false);
         }
     };
+    const selected = selectedDesignIds !== undefined || selectedNativeSources !== undefined;
+    const isSubsetView = selected || population !== 'all';
     const firstRun = summaryQueries.map(q => q.data).find(Boolean);
     const anyStale = summaryQueries.some(q => q.data?.stale);
     const anyUnavailable = summaryQueries.some(q => q.isError || q.data?.status === 'unavailable' || q.data?.reason === 'stats_toolkit_unavailable');
@@ -70,10 +72,10 @@ export function NativeBinderComparison({ jobIds, selectedDesignIds, selectedNati
         const runData = summaryByJobId.get(set.job.id)?.data;
         const cols = runData?.result?.columns;
         const metricKey = definition!.metric;
-        const stored = cols?.[metricKey] ?? runData?.result?.metrics?.[metricKey] ?? (cols ? Object.entries(cols).find(([colKey]) => colKey.endsWith(`::${metricKey}`))?.[1] : undefined);
-        return [{ set, records: matching, cohort, stats: storedMetricSummary(stored, cohort, metricKey) }];
+        const isGroupSubset = isSubsetView || matching.length !== set.records.length || !set.complete;
+        const stored = isGroupSubset ? null : (cols?.[metricKey] ?? runData?.result?.metrics?.[metricKey] ?? (cols ? Object.entries(cols).find(([colKey]) => colKey.endsWith(`::${metricKey}`))?.[1] : undefined));
+        return [{ set, records: matching, cohort, isSubset: isGroupSubset, inViewCounts: countMetricObservations(cohort, metricKey), stats: storedMetricSummary(stored, cohort, metricKey) }];
     });
-    const selected = selectedDesignIds !== undefined || selectedNativeSources !== undefined;
     const allLoaded = sets.reduce((count, set) => count + set.records.length, 0);
     const total = sets.reduce((count, set) => count + set.total, 0);
     const active = groups.flatMap(group => group.records.map((record, index) => ({ ...group, record, id: group.cohort[index].id, label: group.cohort[index].label }))).find(row => row.id === activeId);
@@ -108,6 +110,7 @@ export function NativeBinderComparison({ jobIds, selectedDesignIds, selectedNati
     return <section aria-label="Native candidate comparison" className="space-y-3 text-[var(--text-primary)]">
         <div className="flex flex-wrap items-center justify-between gap-3"><h3 className="font-semibold">{selected ? 'Selected candidates' : 'Candidate populations'}</h3>
             <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs text-[var(--text-secondary)]">Whole-job summary (Stats Toolkit)</span>
                 <StatsPanelControls kind="summary" statsRunId={firstRun?.stats_run?.run_id} stale={anyStale} status={anyUnavailable ? 'unavailable' : firstRun?.status} reason={anyUnavailable ? 'stats_toolkit_unavailable' : firstRun?.reason} onRecompute={nativeJobs.length ? (opts) => void recomputeAll(opts) : undefined} isRecomputing={recomputing} />
                 <button type="button" className={control} onClick={() => queries.forEach(query => void query.refetch())}>Refresh</button><button type="button" className={control} onClick={download}>Export native data</button></div></div>
         {queries.some(query => query.isPending) && <p role="status">Loading native records…</p>}
@@ -117,7 +120,8 @@ export function NativeBinderComparison({ jobIds, selectedDesignIds, selectedNati
             <label className="text-sm">Population<select aria-label="Comparison population" className={`${control} ml-2`} value={population} onChange={event => setPopulation(event.target.value)}><option value="all">All outcomes</option><option value="passed">Passed</option><option value="rejected">Rejected</option></select></label>
             {!!choices.length && <label className="min-w-0 text-sm">Measurement<select aria-label="Native comparison measurement" className={`${control} ml-2 max-w-full`} value={metricId} onChange={event => setChosenMetric(event.target.value)}>{choices.map(([key, item]) => <option key={key} value={key}>{item.label} · {item.model}{choices.filter(([, other]) => other.label === item.label).length > 1 ? ` · ${sets.filter(set => item.jobs.has(set.job.id)).map(set => set.job.name).join(' / ')}` : ''}</option>)}</select></label>}
         </div>
-        <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr><th className="p-2">Source</th><th>Compared</th><th>Median</th><th>Range</th><th>Not reported</th></tr></thead><tbody>{groups.map(group => <tr key={group.set.job.id} className="border-t border-[var(--border-primary)]"><td className="p-2">{group.set.job.name}<span className="block text-xs text-[var(--text-secondary)]">{group.set.job.model_id} · {group.set.records.length} native records</span></td><td>{group.records.length}</td><td>{group.stats.median === null ? '—' : formatMetric(group.stats.median)}</td><td>{group.stats.min === null || group.stats.max === null ? '—' : `${formatMetric(group.stats.min)} – ${formatMetric(group.stats.max)}`}</td><td title={`Missing ${group.stats.missing}; null ${group.stats.nulls}; nonnumeric ${group.stats.nonNumeric}`}>{group.stats.missing + group.stats.nulls + group.stats.nonNumeric}</td></tr>)}</tbody></table></div>
+        {isSubsetView && <p role="status" className="text-xs text-[var(--text-secondary)]">Subset view: whole-job Stats Toolkit medians and ranges are hidden to prevent scope mismatch; in-view observation counts remain exact.</p>}
+        <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr><th className="p-2">Source</th><th>Compared (in view)</th><th>Whole-job median</th><th>Whole-job range</th><th>Not reported</th></tr></thead><tbody>{groups.map(group => <tr key={group.set.job.id} className="border-t border-[var(--border-primary)]"><td className="p-2">{group.set.job.name}<span className="block text-xs text-[var(--text-secondary)]">{group.set.job.model_id} · {group.set.records.length} native records</span></td><td title={`${group.inViewCounts.observed} observed in view`}>{group.records.length} ({group.inViewCounts.observed} observed)</td><td>{group.stats.median === null ? '—' : formatMetric(group.stats.median)}</td><td>{group.stats.min === null || group.stats.max === null ? '—' : `${formatMetric(group.stats.min)} – ${formatMetric(group.stats.max)}`}</td><td title={`Missing ${group.stats.missing}; null ${group.stats.nulls}; nonnumeric ${group.stats.nonNumeric}`}>{group.stats.missing + group.stats.nulls + group.stats.nonNumeric}</td></tr>)}</tbody></table></div>
         {!!groups.length && definition ? <Suspense fallback={<p>Loading comparison chart…</p>}><CohortPlot label="Native candidate measurement comparison" height={320}
             data={groups.map(group => ({ type: 'scatter', mode: 'markers', name: group.set.job.name,
                 x: group.cohort.map(row => row.label), y: group.cohort.map(row => finite(row.values[definition.metric]) ? row.values[definition.metric] as number : null),

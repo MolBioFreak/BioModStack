@@ -55,7 +55,7 @@ def gpu_processes(root):
         if not owners:
             return []
         proc = subprocess.run(['nvidia-smi', '--query-compute-apps=gpu_uuid,pid,used_gpu_memory',
-            '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=3, check=True)
+            '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=6, check=True)
         rows, seen = [], set()
         for line in proc.stdout.splitlines():
             cells = [cell.strip() for cell in line.split(',')]
@@ -88,11 +88,11 @@ def gpu_processes(root):
 
 
 def snapshot(root):
-    result = {'worker_time': time.monotonic(), 'gpus': [], 'cpu': {}, 'ram': {}, 'disk': {}, 'network': {}}
+    result = {'worker_time': time.monotonic(), 'gpus': [], 'cpu': {}, 'ram': {}, 'disk': {}, 'network': {}, 'pids': {}}
     query = 'index,uuid,name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,power.limit'
     try:
         proc = subprocess.run(['nvidia-smi', '--query-gpu=' + query, '--format=csv,noheader,nounits'],
-                              capture_output=True, text=True, timeout=3, check=True)
+                              capture_output=True, text=True, timeout=6, check=True)
         for line in proc.stdout.splitlines()[:64]:
             cells = [s.strip() for s in line.split(',')]
             if len(cells) == 9 and cells[0].isdigit():
@@ -112,13 +112,13 @@ def snapshot(root):
     allocation = len(os.sched_getaffinity(0))
     quota = read(cg / 'cpu.max') if v2 else None
     if quota:
-        q, period = quota.split()
-        if number(q) is not None and number(period):
-            allocation = min(allocation, float(q) / float(period))
+        parts = quota.split()
+        if len(parts) == 2 and number(parts[0]) is not None and number(parts[1]):
+            allocation = min(allocation, float(parts[0]) / float(parts[1]))
     cpu = {'allocated_cores': allocation, 'scope': 'cgroup' if v2 else 'host', 'usage_seconds': None}
     stats = read(cg / 'cpu.stat') if v2 else None
     if stats:
-        entries = dict(line.split() for line in stats.splitlines())
+        entries = {parts[0]: parts[1] for line in stats.splitlines() if len(parts := line.split()) == 2}
         usage = number(entries.get('usage_usec'))
         cpu['usage_seconds'] = usage / 1e6 if usage is not None else None
     else:
@@ -129,29 +129,86 @@ def snapshot(root):
             cpu['host_idle_ticks'] = ticks[3] + ticks[4]
     result['cpu'] = cpu
     mem = read('/proc/meminfo') or ''
-    mem = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in mem.splitlines()}
+    mem = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in mem.splitlines() if ':' in line and len(line.split()) >= 2}
     limit = number(read(cg / 'memory.max')) if v2 else None
     used = number(read(cg / 'memory.current')) if v2 else None
+    ram_scope = 'cgroup' if v2 and used is not None else 'host'
     if v2 and used is not None:
-        mem_stat = read(cg / 'memory.stat')
-        if mem_stat:
-            inactive_file = None
-            for line in mem_stat.splitlines():
-                parts = line.split()
-                if len(parts) == 2 and parts[0] == 'inactive_file':
-                    inactive_file = number(parts[1])
-                    break
-            if inactive_file is not None:
-                used = max(0, used - inactive_file)
-    result['ram'] = {'scope': 'cgroup' if v2 and used is not None else 'host',
-                     'limit_bytes': (min(limit, mem['MemTotal']) if 'MemTotal' in mem else limit) if limit is not None else mem.get('MemTotal'),
+        # Subtract reclaimable file page cache (active_file + inactive_file) so staging
+        # or verifying SIFs/weights does not trigger false cgroup RAM exhaustion.
+        mem_stat_raw = read(cg / 'memory.stat') or ''
+        mem_stat = {parts[0]: number(parts[1]) for line in mem_stat_raw.splitlines() if len(parts := line.split()) == 2}
+        reclaimable = (mem_stat.get('active_file') or 0.0) + (mem_stat.get('inactive_file') or 0.0)
+        used = max(0.0, used - reclaimable)
+    elif not v2:
+        cg1_mem = cg / 'memory'
+        cg1_limit = number(read(cg1_mem / 'memory.limit_in_bytes'))
+        cg1_used = number(read(cg1_mem / 'memory.usage_in_bytes'))
+        host_total = mem.get('MemTotal')
+        if cg1_limit is not None and cg1_used is not None and (host_total is None or cg1_limit < host_total):
+            cg1_stat_raw = read(cg1_mem / 'memory.stat') or ''
+            cg1_stat = {parts[0]: number(parts[1]) for line in cg1_stat_raw.splitlines() if len(parts := line.split()) == 2}
+            reclaimable = cg1_stat.get('total_inactive_file') or cg1_stat.get('inactive_file') or 0.0
+            limit = cg1_limit
+            used = max(0.0, cg1_used - reclaimable)
+            ram_scope = 'cgroup'
+    result['ram'] = {'scope': ram_scope,
+                     'limit_bytes': min(limit, mem['MemTotal']) if limit is not None and 'MemTotal' in mem else (limit if limit is not None else mem.get('MemTotal')),
                      'used_bytes': used if used is not None else
                          mem.get('MemTotal', 0) - mem.get('MemAvailable', 0) if 'MemAvailable' in mem else None}
+    def read_pids():
+        def parse_int(raw):
+            if raw is None or raw == 'max':
+                return None
+            val = number(raw)
+            return int(val) if val is not None else None
+        def parse_events_max(raw):
+            if not raw:
+                return None
+            for line in raw.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == 'max':
+                    return parse_int(parts[1])
+            return None
+        cur_raw = read(cg / 'pids.current')
+        max_raw = read(cg / 'pids.max')
+        if cur_raw is not None or max_raw is not None:
+            return {
+                'scope': 'cgroup',
+                'current': parse_int(cur_raw),
+                'limit': parse_int(max_raw),
+                'events_max': parse_events_max(read(cg / 'pids.events')),
+            }
+        cg1_pids = cg / 'pids'
+        cur_raw = read(cg1_pids / 'pids.current')
+        max_raw = read(cg1_pids / 'pids.max')
+        if cur_raw is not None or max_raw is not None:
+            return {
+                'scope': 'cgroup',
+                'current': parse_int(cur_raw),
+                'limit': parse_int(max_raw),
+                'events_max': parse_events_max(read(cg1_pids / 'pids.events')),
+            }
+        return {'scope': 'unavailable', 'current': None, 'limit': None, 'events_max': None}
+    result['pids'] = read_pids()
     try:
         disk = shutil.disk_usage(root)
         result['disk'] = {'path': root, 'total_bytes': disk.total, 'free_bytes': disk.free}
     except OSError:
         pass
+    try:
+        if os.path.isdir('/dev/shm'):
+            shm = shutil.disk_usage('/dev/shm')
+            result['shm'] = {'path': '/dev/shm', 'total_bytes': shm.total, 'free_bytes': shm.free}
+    except OSError:
+        pass
+    if len(result.get('gpus') or []) > 1:
+        try:
+            topo = subprocess.run(['nvidia-smi', 'topo', '-p2p', 'r'], capture_output=True, text=True, timeout=3, check=False)
+            if topo.returncode == 0 and topo.stdout.strip():
+                result['gpu_p2p_read_matrix'] = topo.stdout.strip()[:2048]
+        except Exception:
+            pass
     net = read('/proc/net/dev') or ''
     for line in net.splitlines()[2:66]:
         name, counters = line.split(':', 1)

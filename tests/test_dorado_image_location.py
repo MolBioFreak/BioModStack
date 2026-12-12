@@ -148,7 +148,7 @@ def native_preflight(images, tmp_path, monkeypatch):
     pod5 = tmp_path / "pod5"
     pod5.mkdir()
     (pod5 / "reads.pod5").write_bytes(b"inventory test input")
-    monkeypatch.setattr(preflight, "_read_pod5_inventory", lambda *_: ({}, set()))
+    monkeypatch.setattr(preflight, "_read_pod5_inventory", lambda *_, **__: ({}, set()))
     monkeypatch.setattr(preflight, "_validate_chemistry", lambda *_: None)
     calls = []
     def run(command, **kwargs):
@@ -175,7 +175,8 @@ def test_native_preflight_retains_history_and_executes_canonical(native_prefligh
     assert result["runtime"]["sif_sha256"] == digest
     assert result["runtime"]["version"] == "historical-version"
     assert result["runtime"]["assets"]["runtime_sif"]["path"] == str(canonical)
-    assert calls == [["apptainer", "exec", str(canonical), "dorado", "--version"]]
+    assert ["apptainer", "exec", str(canonical), "dorado", "--version"] in calls
+    assert all(cmd[:3] == ["apptainer", "exec", str(canonical)] for cmd in calls)
     assert before == (receipt.read_bytes(), args["lock_path"].read_bytes())
 
 

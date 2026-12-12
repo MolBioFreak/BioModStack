@@ -381,11 +381,11 @@ def test_latest_started_execution_attempt_requires_complete_canonical_receipt(
 
 
 def test_scheduler_gpu_assignment_round_trip() -> None:
-    assigned = ownership.attach_scheduler_gpu_assignment({"gpu_id": 7, "run_frustrampnn": True}, 2)
+    assigned = ownership.attach_scheduler_gpu_assignment({"gpu_id": 7, "run_frustratometer": True}, 2)
     assert assigned["gpu_id"] == 2
     assert ownership.release_scheduler_gpu_assignment(assigned) == {
         "gpu_id": 7,
-        "run_frustrampnn": True,
+        "run_frustratometer": True,
     }
 
 

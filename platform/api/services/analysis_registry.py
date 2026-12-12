@@ -66,14 +66,22 @@ JOB_AA_COMPOSITION_ANALYSIS = "job_aa_composition"
 JOB_CDR_LOGO_PACK_ANALYSIS = "job_cdr_logo_pack"
 MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS = "md_convergence_diagnostics"
 CONFORNETS_MDS_ANALYSIS = "confornets_mds"
+FRUSTRATOMETER_SUMMARY_ANALYSIS = "frustratometer_summary"
 SELECTION_METRIC_SUMMARY_ANALYSIS = "selection_metric_summary"
 SELECTION_BATCH_SUMMARY_ANALYSIS = "selection_batch_summary"
+COHORT_STRUCTURAL_COMPARE_ANALYSIS = "cohort_structural_compare_v1"
+STRUCTURAL_CROSS_ANALYSIS_V1 = "structural_cross_analysis_v1"
+STRUCTURAL_SURFACE_V1 = "structural_surface_v1"
 
 TOOLKIT_BACKED_ANALYSIS_TYPES = frozenset({
     JOB_METRIC_SUMMARY_ANALYSIS,
     JOB_CORRELATION_MATRIX_ANALYSIS,
     SELECTION_METRIC_SUMMARY_ANALYSIS,
     SELECTION_BATCH_SUMMARY_ANALYSIS,
+    COHORT_STRUCTURAL_COMPARE_ANALYSIS,
+    STRUCTURAL_CROSS_ANALYSIS_V1,
+    STRUCTURAL_SURFACE_V1,
+    FRUSTRATOMETER_SUMMARY_ANALYSIS,
 })
 
 _VALID_CORRELATION_METHODS = frozenset({"pearson", "spearman", "kendall"})
@@ -92,6 +100,7 @@ class AnalysisDefinition:
     normalize_params: AnalysisParamsBuilder
     build_input_signature: InputSignatureBuilder
     toolkit_backed: bool = False
+    persists_result_json: bool = False
 
 
 def _json_hash(payload: dict[str, Any]) -> str:
@@ -101,7 +110,7 @@ def _json_hash(payload: dict[str, Any]) -> str:
 
 def _structure_fingerprint(path_str: str | None) -> dict[str, Any]:
     path = Path(path_str or "").expanduser()
-    resolved = resolve_runtime_data_path(path) if path.is_absolute() else path.resolve()
+    resolved = resolve_runtime_data_path(path)
     if not resolved.exists():
         raise ValueError(f"Structure file not found: {resolved}")
     stat = resolved.stat()
@@ -532,6 +541,30 @@ async def build_job_metric_summary_signature(job: Job, params: dict[str, Any], s
     return _json_hash(payload)
 
 
+def normalize_cohort_structural_compare_params(raw: dict[str, Any] | None) -> dict[str, Any]:
+    from services.cohort_structural_analytics import (
+        normalize_cohort_structural_compare_params as _normalize,
+    )
+
+    return _normalize(raw)
+
+
+def normalize_structural_cross_analysis_params(raw: dict[str, Any] | None) -> dict[str, Any]:
+    from services.structural_cross_analysis import (
+        normalize_structural_cross_analysis_params as _normalize,
+    )
+
+    return _normalize(raw)
+
+
+def normalize_structural_surface_params(raw: dict[str, Any] | None) -> dict[str, Any]:
+    from services.structural_surface_analytics import (
+        normalize_structural_surface_params as _normalize,
+    )
+
+    return _normalize(raw)
+
+
 def build_selection_input_signature(selection: Any, params: dict[str, Any], _session: AsyncSession) -> str:
     if isinstance(selection, dict):
         sig = str(selection.get("selection_signature") or selection.get("signature") or "").strip()
@@ -760,6 +793,36 @@ ANALYSIS_DEFINITIONS: Dict[str, AnalysisDefinition] = {
         build_input_signature=build_selection_input_signature,
         toolkit_backed=True,
     ),
+    COHORT_STRUCTURAL_COMPARE_ANALYSIS: AnalysisDefinition(
+        analysis_type=COHORT_STRUCTURAL_COMPARE_ANALYSIS,
+        subject_kind="selection",
+        version="2026-12-05-v1",
+        resource_class="cpu_heavy",
+        normalize_params=normalize_cohort_structural_compare_params,
+        build_input_signature=build_selection_input_signature,
+        toolkit_backed=True,
+        persists_result_json=True,
+    ),
+    STRUCTURAL_CROSS_ANALYSIS_V1: AnalysisDefinition(
+        analysis_type=STRUCTURAL_CROSS_ANALYSIS_V1,
+        subject_kind="selection",
+        version="2026-12-06-v1",
+        resource_class="cpu_heavy",
+        normalize_params=normalize_structural_cross_analysis_params,
+        build_input_signature=build_selection_input_signature,
+        toolkit_backed=True,
+        persists_result_json=True,
+    ),
+    STRUCTURAL_SURFACE_V1: AnalysisDefinition(
+        analysis_type=STRUCTURAL_SURFACE_V1,
+        subject_kind="selection",
+        version="2026-12-06-v1",
+        resource_class="cpu_heavy",
+        normalize_params=normalize_structural_surface_params,
+        build_input_signature=build_selection_input_signature,
+        toolkit_backed=True,
+        persists_result_json=True,
+    ),
     JOB_AA_COMPOSITION_ANALYSIS: AnalysisDefinition(
         analysis_type=JOB_AA_COMPOSITION_ANALYSIS,
         subject_kind="job",
@@ -775,6 +838,12 @@ ANALYSIS_DEFINITIONS: Dict[str, AnalysisDefinition] = {
         resource_class="cpu_light",
         normalize_params=normalize_job_scope_params,
         build_input_signature=lambda job, params, session: build_md_convergence_job_signature(job, params, session),
+        toolkit_backed=True,
+    ),
+    FRUSTRATOMETER_SUMMARY_ANALYSIS: AnalysisDefinition(
+        analysis_type=FRUSTRATOMETER_SUMMARY_ANALYSIS, subject_kind="job", version="2026-11-30-v2", resource_class="cpu_light",
+        normalize_params=lambda raw: normalize_frustratometer_summary_params(raw),
+        build_input_signature=lambda job, params, session: build_frustratometer_summary_job_signature(job, params, session),
         toolkit_backed=True,
     ),
     CONFORNETS_MDS_ANALYSIS: AnalysisDefinition(
@@ -801,6 +870,11 @@ def get_analysis_definition(analysis_type: str) -> AnalysisDefinition | None:
     return ANALYSIS_DEFINITIONS.get(str(analysis_type or "").strip().lower())
 
 
+def analysis_persists_result_json(analysis_type: str) -> bool:
+    definition = get_analysis_definition(analysis_type)
+    return bool(definition and definition.persists_result_json)
+
+
 def is_toolkit_backed_analysis(analysis_type: str) -> bool:
     definition = get_analysis_definition(analysis_type)
     return bool(definition and definition.toolkit_backed)
@@ -811,7 +885,7 @@ async def build_confornets_mds_job_signature(job: Job, params: dict[str, Any], s
     from database import AnalysisRun
     from services.conformational_mapping.confornets_mds import find_confornets_pairwise_rmsd_csv
     if job.output_dir:
-        out = Path(job.output_dir)
+        out = resolve_runtime_data_path(job.output_dir)
         csv_path = find_confornets_pairwise_rmsd_csv(out, output_path=out)
         if csv_path is not None and csv_path.is_file():
             return hashlib.sha256(csv_path.read_bytes()).hexdigest()
@@ -836,18 +910,17 @@ async def build_confornets_mds_job_signature(job: Job, params: dict[str, Any], s
 async def build_md_convergence_job_signature(job: Job, params: dict[str, Any], session: AsyncSession) -> str:
     del params
     from database import AnalysisRun
-    if job.output_dir:
+    if job.child_output_dir or job.output_dir:
         try:
-            from services.md.results import analysis_report, md_convergence_input_signature, result_record
+            from services.md.results import (
+                analysis_report,
+                completed_rmsd_reports,
+                md_convergence_input_signature,
+                result_record,
+            )
             from starlette.concurrency import run_in_threadpool
             report = await run_in_threadpool(analysis_report, result_record(job))
-            completed_reports = [
-                item for item in (report.get("reports") or [])
-                if isinstance(item, dict)
-                and item.get("status") == "completed"
-                and item.get("method") == "md_backbone_rmsd_v1"
-                and isinstance(item.get("summary"), dict)
-            ]
+            completed_reports = completed_rmsd_reports(report.get("reports") or [])
             if completed_reports:
                 return md_convergence_input_signature(completed_reports)
         except Exception:
@@ -868,3 +941,25 @@ async def build_md_convergence_job_signature(job: Job, params: dict[str, Any], s
     if existing:
         return str(existing)
     return _json_hash({"job_id": str(job.id), "analysis_type": MD_CONVERGENCE_DIAGNOSTICS_ANALYSIS, "missing": True})
+
+def normalize_frustratometer_summary_params(raw):
+    p = dict(raw or {}); cid = str(p.get("candidate_id") or "").strip()
+    try: b = int(p.get("histogram_bins", 20))
+    except (TypeError, ValueError): b = 20
+    return {"candidate_id": cid, "histogram_bins": max(2, min(200, b)), "shared_bins": _normalize_bool(p.get("shared_bins"), False)}
+
+async def build_frustratometer_summary_job_signature(job, params, session):
+    import asyncio
+    from database import AnalysisRun
+    from services.frustratometer.jobs import load_frustratometer_job_output_root
+    from services.frustratometer.reader import extract_mode_scores
+    cid = str((params or {}).get("candidate_id") or "").strip() or None
+    try:
+        _j, root = await load_frustratometer_job_output_root(session, str(job.id), cid)
+        _c, sig = await asyncio.to_thread(extract_mode_scores, root)
+        return sig
+    except Exception: pass
+    rows = (await session.execute(select(AnalysisRun).where(AnalysisRun.subject_kind == "job", AnalysisRun.subject_id == str(job.id), AnalysisRun.analysis_type == FRUSTRATOMETER_SUMMARY_ANALYSIS, AnalysisRun.status == "completed").order_by(AnalysisRun.queued_at.desc()))).scalars().all()
+    for r in rows:
+        if str((r.params_json or {}).get("candidate_id") or "").strip() == (cid or ""): return str(r.input_signature)
+    return _json_hash({"job_id": str(job.id), "candidate_id": cid or "", "analysis_type": FRUSTRATOMETER_SUMMARY_ANALYSIS, "missing": True})

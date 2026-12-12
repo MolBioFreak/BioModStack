@@ -522,13 +522,14 @@ async def serve_pdb(
     if not full_path.exists():
         raise HTTPException(status_code=404, detail="File not found")
     
-    if not full_path.suffix.lower() in ['.pdb', '.cif', '.mmcif']:
+    suffix = full_path.suffix.lower()
+    if suffix not in ['.pdb', '.ent', '.cif', '.mmcif']:
         raise HTTPException(status_code=400, detail="Not a structure file")
     _reject_governed_ngs_artifact(full_path)
     
     return FileResponse(
         path=full_path,
-        media_type="chemical/x-pdb" if full_path.suffix.lower() == '.pdb' else "chemical/x-mmcif"
+        media_type="chemical/x-pdb" if suffix in {'.pdb', '.ent'} else "chemical/x-mmcif"
     )
 
 
@@ -574,8 +575,9 @@ async def extract_chain(
         raise HTTPException(status_code=404, detail="Input file not found")
     _reject_governed_ngs_artifact(full_input)
     
-    # Create output filename with chain suffix
-    output_name = f"{full_input.stem}_chain{chain_id}{full_input.suffix}"
+    # Create output filename with optional model and chain suffix
+    model_suffix = f"_model{model_number}" if model_number is not None else ""
+    output_name = f"{full_input.stem}{model_suffix}_chain{chain_id}{full_input.suffix}"
     output_path = full_input.parent / output_name
     if (
         _under_persisted_ngs_root(_lexical_absolute(lexical_input.parent / output_name), governed_roots)
@@ -602,5 +604,7 @@ async def extract_chain(
             "atom_count": result["atom_count"],
             "renamed_to": rename_to
         }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Chain extraction failed: {str(e)}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Chain extraction failed: {str(e)}")

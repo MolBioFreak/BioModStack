@@ -122,8 +122,15 @@ def acquire_model(model_id: str, store_root: Path, *, expected_plan_digest: str,
         if item.kind == 'weights' and item.license_id not in licenses:
             raise AcquisitionError(f'license acceptance required: {item.license_id}')
     from services.remote_execution.hf_assets import resolve_acquisition_source
+    from concurrent.futures import ThreadPoolExecutor
+
     def resolve_source(artifact):
-        return asyncio.run(resolve_acquisition_source(artifact))
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(resolve_acquisition_source(artifact))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, resolve_acquisition_source(artifact)).result()
 
     receipts = []
     for entry in plan['artifacts']:

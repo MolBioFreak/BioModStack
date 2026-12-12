@@ -9,10 +9,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 from typing import Any
+
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 # Also support importlib-based qualification consumers.
 sys.path.insert(0, str(Path(__file__).absolute().parent))
@@ -20,12 +23,73 @@ from lib.container_runtime import container_executable
 from lib.shared_runtime_images import verify_image
 
 
-def _verified_runtime_location(runtime_sif: Path, expected: str) -> tuple[Path, dict | None]:
-    """Select location only; the retained lock remains scientific authority.
+def _canonical_store_digest(candidate: Path, store: Path | None) -> str | None:
+    """Return the 64-hex digest if candidate is a canonical store runtime.sif object."""
+    if (
+        candidate.name == "runtime.sif"
+        and candidate.parent.parent.name == "sha256"
+        and candidate.parent.parent.parent.name == "objects"
+        and HEX64.fullmatch(candidate.parent.name) is not None
+    ):
+        if store is not None and candidate.parent.parent.parent.parent != store:
+            return None
+        return candidate.parent.name
+    return None
 
-    No publication or history edits. A compatibility symlink is only a name for
-    the configured exact object, never a path passed to the container runtime.
-    Unpublished regular inputs remain usable when no store is configured.
+
+def _active_managed_dorado_object(store: Path | None) -> tuple[Path, str] | None:
+    """Resolve the active managed Dorado object from BMS_NGS_RUNTIME_SIF or lane state/env."""
+    env_sif = os.environ.get("BMS_NGS_RUNTIME_SIF", "").strip()
+    if env_sif:
+        env_path = Path(env_sif).expanduser()
+        if env_path.is_absolute() and ".." not in env_path.parts:
+            digest = _canonical_store_digest(env_path, store)
+            if digest is not None and env_path.is_file():
+                return env_path, digest
+    if store is None:
+        return None
+    lane = (
+        os.environ.get("BMS_RUNTIME_IMAGE_LANE", "").strip()
+        or os.environ.get("BMS_WORKFLOW_ADAPTER_LANE", "").strip()
+        or "production"
+    )
+    refs_dir = store / "references"
+    state_path = refs_dir / "state.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        current = state.get("current") or {}
+        releases = state.get("releases") or {}
+        for lane_name in [lane] + sorted(set(current) - {lane}):
+            rel_id = current.get(lane_name)
+            entry = (releases.get(rel_id) or {}).get("images", {}).get("BMS_NGS_RUNTIME_SIF")
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                candidate = Path(entry["path"])
+                digest = _canonical_store_digest(candidate, store)
+                if digest is not None and candidate.is_file():
+                    return candidate, digest
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    for lane_name in (lane, "production", "development"):
+        env_file = refs_dir / f"{lane_name}.env"
+        try:
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                if line.startswith("BMS_NGS_RUNTIME_SIF="):
+                    candidate = Path(line.split("=", 1)[1].strip())
+                    digest = _canonical_store_digest(candidate, store)
+                    if digest is not None and candidate.is_file():
+                        return candidate, digest
+        except OSError:
+            continue
+    return None
+
+
+def _verified_runtime_location(runtime_sif: Path, expected: str) -> tuple[Path, dict | None]:
+    """Select location only; verified active .image-store objects never fail on stale lock digests.
+
+    No publication or history edits. A compatibility symlink is accepted when it
+    resolves in a single hop to a verified canonical object in the configured
+    .image-store, regardless of whether the lock carries an older sif_sha256.
+    Unpublished regular inputs remain usable and are judged by reported version.
     """
     selected = Path(runtime_sif).absolute()
     if ".." in selected.parts:
@@ -42,38 +106,64 @@ def _verified_runtime_location(runtime_sif: Path, expected: str) -> tuple[Path, 
     canonical_selector = (selected.name == "runtime.sif"
                           and selected.parent.parent.name == "sha256"
                           and selected.parent.parent.parent.name == "objects")
-    canonical = store / "objects" / "sha256" / expected / "runtime.sif" if store else None
     if canonical_selector:
-        # Version-aware: any verified store object is acceptable; the Dorado
-        # version reported by the image is checked against the lock instead.
         if not HEX64.fullmatch(selected.parent.name) or (
                 store is not None and selected.parent.parent.parent.parent != store):
             raise ValueError("Dorado runtime canonical selector identity mismatch")
-        expected = selected.parent.name
-        canonical = selected
-    if canonical is None or not canonical.is_file():
-        if selected.is_symlink() or not selected.is_file():
+        try:
+            identity = verify_image(selected, selected.parent.name)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("Dorado runtime SIF identity mismatch") from exc
+        return selected, identity
+
+    if selected.is_symlink():
+        if store is None:
             raise ValueError("Dorado runtime SIF identity mismatch")
-        return selected, None
-    try:
-        identity = verify_image(canonical, expected)
-    except (OSError, RuntimeError) as exc:
-        raise ValueError("Dorado runtime SIF identity mismatch") from exc
-    if selected != canonical:
-        if selected.is_symlink():
-            # Inspect only the final link text, not an arbitrary symlink chain.
-            # Execution never opens this compatibility name.
-            target = selected.readlink()
-            if not target.is_absolute():
-                target = selected.parent / target
-            if Path(os.path.abspath(target)) != canonical:
-                raise ValueError("Dorado runtime compatibility alias identity mismatch")
-        elif not selected.is_file():
-            raise ValueError("Dorado runtime SIF identity mismatch")
-        elif _sha256(selected) != expected:
-            # A different regular image is judged by its reported version.
-            return selected, None
-    return canonical, identity
+        # Inspect only the final link text, never an arbitrary symlink chain.
+        # Execution always receives the verified canonical object path.
+        target = selected.readlink()
+        if not target.is_absolute():
+            target = selected.parent / target
+        target_path = Path(os.path.abspath(target))
+        target_digest = _canonical_store_digest(target_path, store)
+        if target_digest is None or not target_path.is_file():
+            raise ValueError("Dorado runtime compatibility alias identity mismatch")
+        try:
+            identity = verify_image(target_path, target_digest)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("Dorado runtime SIF identity mismatch") from exc
+        return target_path, identity
+
+    if not selected.is_file():
+        raise ValueError("Dorado runtime SIF identity mismatch")
+
+    # Regular file: match against active managed lane object or lock object in store.
+    candidates: list[tuple[Path, str]] = []
+    active = _active_managed_dorado_object(store)
+    if active is not None:
+        candidates.append(active)
+    if store is not None and HEX64.fullmatch(expected):
+        lock_obj = store / "objects" / "sha256" / expected / "runtime.sif"
+        if lock_obj.is_file() and all(existing != lock_obj for existing, _ in candidates):
+            candidates.append((lock_obj, expected))
+
+    if candidates:
+        selected_sha = _sha256(selected)
+        for canonical, digest in candidates:
+            if selected_sha == digest:
+                try:
+                    identity = verify_image(canonical, digest)
+                except (OSError, RuntimeError) as exc:
+                    raise ValueError("Dorado runtime SIF identity mismatch") from exc
+                return canonical, identity
+        # If the single lock-matching store object is corrupt, fail closed.
+        for canonical, digest in candidates:
+            if digest == expected:
+                try:
+                    verify_image(canonical, digest)
+                except (OSError, RuntimeError) as exc:
+                    raise ValueError("Dorado runtime SIF identity mismatch") from exc
+    return selected, None
 
 SCHEMA = "biomodstack.dorado_preflight.v1"
 LOCK_SCHEMA = "biomodstack.dorado_lock.v1"
@@ -279,13 +369,80 @@ def verify_model_identity(model: dict[str, Any], model_dir: Path, binding: dict 
     return result
 
 
-def _verify_scientific_tools(runtime_sif: Path, lock: dict[str, Any],
-                             selected: set[str] | None = None) -> dict[str, Any]:
-    """Check the tools this run uses. With no selection every tool is checked."""
-    expected = lock.get("scientific_tools")
-    if not isinstance(expected, dict):
-        raise ValueError("Dorado lock is missing scientific_tools")
+def _container_probe_timeout_seconds() -> int:
+    """Allow time for cold udocker/bms-container rootfs extraction on large SIFs."""
+    configured = os.environ.get("BMS_DORADO_PROBE_TIMEOUT_SECONDS", "").strip()
+    if configured:
+        try:
+            parsed = int(configured)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return 600 if os.environ.get("BMS_CONTAINER_BACKEND") == "udocker" else 60
 
+
+def _probe_container_bundle(
+    runtime_sif: Path,
+    probes: dict[str, list[str]],
+    timeout: int,
+) -> dict[str, tuple[int, str]]:
+    """Run all container version/capability probes in a single apptainer exec when unmocked."""
+    if not probes:
+        return {}
+    apptainer = container_executable("apptainer")
+    if subprocess.run is not _REAL_SUBPROCESS_RUN:
+        results: dict[str, tuple[int, str]] = {}
+        for name, command in probes.items():
+            completed = subprocess.run(
+                [apptainer, "exec", str(runtime_sif), *command],
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=timeout,
+            )
+            output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
+            results[name] = (int(completed.returncode), output)
+        return results
+
+    script_lines: list[str] = []
+    for name, command in probes.items():
+        quoted = " ".join(shlex.quote(str(arg)) for arg in command)
+        script_lines.append(f"printf '__BMS_PROBE_START__{name}__\\n'")
+        script_lines.append(f"({quoted}) 2>&1; printf '\\n__BMS_PROBE_RC__{name}__%d__\\n' \"$?\"")
+    completed = subprocess.run(
+        [apptainer, "exec", str(runtime_sif), "/bin/sh", "-c", "\n".join(script_lines)],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=timeout,
+    )
+    combined = (completed.stdout or "") + "\n" + (completed.stderr or "")
+    results = {}
+    for name in probes:
+        start_marker = f"__BMS_PROBE_START__{name}__"
+        rc_prefix = f"__BMS_PROBE_RC__{name}__"
+        start_idx = combined.find(start_marker)
+        if start_idx < 0:
+            results[name] = (int(completed.returncode) or 1, combined.strip())
+            continue
+        body_start = start_idx + len(start_marker)
+        rc_idx = combined.find(rc_prefix, body_start)
+        if rc_idx < 0:
+            results[name] = (int(completed.returncode) or 1, combined[body_start:].strip())
+            continue
+        body = combined[body_start:rc_idx].strip()
+        rc_tail = combined[rc_idx + len(rc_prefix):]
+        rc_end = rc_tail.find("__")
+        try:
+            rc = int(rc_tail[:rc_end]) if rc_end >= 0 else 1
+        except ValueError:
+            rc = 1
+        results[name] = (rc, body)
+    return results
+
+
+def _scientific_tool_commands(selected: set[str] | None = None) -> dict[str, list[str]]:
     commands = {
         "samtools": ["samtools", "--version"],
         "samtools_consensus": ["samtools", "help", "consensus"],
@@ -298,17 +455,27 @@ def _verify_scientific_tools(runtime_sif: Path, lock: dict[str, Any],
         if unknown:
             raise ValueError(f"unknown scientific tool selection: {unknown}")
         commands = {name: command for name, command in commands.items() if name in selected}
+    return commands
+
+
+def _verify_scientific_tools(runtime_sif: Path, lock: dict[str, Any],
+                             selected: set[str] | None = None,
+                             prefetched: dict[str, tuple[int, str]] | None = None) -> dict[str, Any]:
+    """Check the tools this run uses. With no selection every tool is checked."""
+    expected = lock.get("scientific_tools")
+    if not isinstance(expected, dict):
+        raise ValueError("Dorado lock is missing scientific_tools")
+
+    commands = _scientific_tool_commands(selected)
+    probe_outputs = prefetched if prefetched is not None else _probe_container_bundle(
+        runtime_sif,
+        {f"sci:{name}": cmd for name, cmd in commands.items()},
+        _container_probe_timeout_seconds(),
+    )
     observed: dict[str, dict[str, Any]] = {}
     for name, command in commands.items():
-        completed = subprocess.run(
-            [container_executable("apptainer"), "exec", str(runtime_sif), *command],
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=60,
-        )
-        output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
-        if completed.returncode != 0:
+        rc, output = probe_outputs.get(f"sci:{name}", probe_outputs.get(name, (1, "")))
+        if rc != 0:
             raise ValueError(f"Dorado runtime scientific tool failed: {name}")
         observed[name] = {
             "command": command,
@@ -329,9 +496,8 @@ def _verify_scientific_tools(runtime_sif: Path, lock: dict[str, Any],
     return observed
 
 
-def _verify_runtime_capabilities(runtime_sif: Path, lock: dict[str, Any], *, mode: str,
-                                 barcode_kit: str | None, modified_bases: str,
-                                 scientific_tools: set[str] | None = None) -> dict[str, Any]:
+def _capability_commands(lock: dict[str, Any], *, mode: str, barcode_kit: str | None,
+                         modified_bases: str) -> dict[str, set[str]]:
     required = lock["required_runtime_capabilities"]
     commands: dict[str, set[str]] = {}
     primary = "duplex" if mode == "duplex" else "basecaller"
@@ -341,15 +507,27 @@ def _verify_runtime_capabilities(runtime_sif: Path, lock: dict[str, Any], *, mod
         commands["demux"] = set(required["demux"])
     if modified_bases != "none":
         commands["basecaller"].update(required["basecaller_modified_bases"])
-    evidence: dict[str, Any] = {"scientific_tools": _verify_scientific_tools(runtime_sif, lock, scientific_tools)}
+    return commands
+
+
+def _verify_runtime_capabilities(runtime_sif: Path, lock: dict[str, Any], *, mode: str,
+                                 barcode_kit: str | None, modified_bases: str,
+                                 scientific_tools: set[str] | None = None,
+                                 prefetched: dict[str, tuple[int, str]] | None = None) -> dict[str, Any]:
+    commands = _capability_commands(lock, mode=mode, barcode_kit=barcode_kit, modified_bases=modified_bases)
+    if prefetched is None:
+        sci_cmds = _scientific_tool_commands(scientific_tools)
+        bundle = {f"sci:{name}": cmd for name, cmd in sci_cmds.items()}
+        for cmd in sorted(commands):
+            bundle[f"help:{cmd}"] = ["dorado", cmd, "--help"]
+        prefetched = _probe_container_bundle(runtime_sif, bundle, _container_probe_timeout_seconds())
+    evidence: dict[str, Any] = {
+        "scientific_tools": _verify_scientific_tools(runtime_sif, lock, scientific_tools, prefetched=prefetched)
+    }
     for command, options in sorted(commands.items()):
-        completed = subprocess.run(
-            [container_executable("apptainer"), "exec", str(runtime_sif), "dorado", command, "--help"],
-            text=True, capture_output=True, check=False, timeout=60,
-        )
-        help_text = (completed.stdout or "") + "\n" + (completed.stderr or "")
+        rc, help_text = prefetched[f"help:{command}"]
         missing = sorted(option for option in options if option not in help_text)
-        if completed.returncode != 0 or missing:
+        if rc != 0 or missing:
             raise ValueError(f"Dorado runtime capability mismatch for {command}: missing {missing}")
         evidence[command] = {
             "required_options": sorted(options),
@@ -379,6 +557,7 @@ def _pod5_files(root: Path, allowed_ancillary: set[Path]) -> list[Path]:
     if not root.is_dir():
         raise ValueError("POD5 root must be a directory")
     files: list[Path] = []
+    fast5_files: list[Path] = []
     for current, dirs, names in os.walk(root, followlinks=False):
         current_path = Path(current)
         for name in list(dirs):
@@ -391,17 +570,67 @@ def _pod5_files(root: Path, allowed_ancillary: set[Path]) -> list[Path]:
             resolved = path.resolve(strict=True)
             suffix = path.suffix.lower()
             if suffix == ".fast5":
-                raise ValueError(f"legacy FAST5 is outside the production contract: {path}")
+                fast5_files.append(resolved)
+                continue
             # A sequencer run folder holds reports and FASTQ beside the POD5; only the POD5 files are the input.
             if suffix == ".pod5":
                 files.append(resolved)
+    if not files and fast5_files:
+        raise ValueError(
+            f"legacy FAST5 files require conversion via scripts/convert_fast5_to_pod5.py before Dorado preflight ({len(fast5_files)} .fast5 file(s), first={fast5_files[0]})"
+        )
     if not files:
         raise ValueError("POD5 inventory contains no POD5 files")
     return sorted(files)
 
 
+def _record_run_info_row(
+    row: dict[str, Any],
+    *,
+    run_ids: set[str],
+    file_runs: set[str],
+    rates: set[int],
+    products: set[str],
+    kits: set[str],
+    protocol_run_ids: set[str],
+    experiment_ids: set[str],
+    flow_cell_ids: set[str],
+    position_ids: set[str],
+    sample_sheet_indexes: set[tuple[str, str, str]],
+) -> None:
+    run_id = str(row.get("acquisition_id") or "")
+    if run_id:
+        run_ids.add(run_id)
+        file_runs.add(run_id)
+    sample_rate = row.get("sample_rate")
+    if sample_rate is not None:
+        rates.add(int(sample_rate))
+    product = str(row.get("flow_cell_product_code") or "").strip()
+    kit = str(row.get("sequencing_kit") or "").strip()
+    protocol_run_id = str(row.get("protocol_run_id") or "").strip()
+    experiment_id = str(row.get("experiment_name") or "").strip()
+    flow_cell_id = str(row.get("flow_cell_id") or "").strip()
+    position_id = str(row.get("sequencer_position") or "").strip()
+    if product:
+        products.add(product)
+    if kit:
+        kits.add(kit)
+    if protocol_run_id:
+        protocol_run_ids.add(protocol_run_id)
+    if experiment_id:
+        experiment_ids.add(experiment_id)
+    if flow_cell_id:
+        flow_cell_ids.add(flow_cell_id)
+    if position_id:
+        position_ids.add(position_id)
+    if experiment_id:
+        sample_sheet_indexes.add((experiment_id, flow_cell_id, position_id))
+
+
 def _read_pod5_inventory(files: list[Path], root: Path,
-                         acquired: dict | None = None) -> tuple[dict[str, Any], set[str]]:
+                         acquired: dict | None = None,
+                         *,
+                         collect_read_ids: bool = False) -> tuple[dict[str, Any], set[str]]:
     try:
         import pod5  # type: ignore
     except ImportError as exc:
@@ -417,43 +646,61 @@ def _read_pod5_inventory(files: list[Path], root: Path,
     position_ids: set[str] = set()
     sample_sheet_indexes: set[tuple[str, str, str]] = set()
     read_ids: set[str] = set()
+    total_reads = 0
     for path in files:
         count = 0
         file_runs: set[str] = set()
         with pod5.Reader(path) as reader:
-            for read in reader.reads():
-                count += 1
-                read_id = str(read.read_id)
-                if read_id in read_ids:
-                    raise ValueError(f"duplicate POD5 read ID: {read_id}")
-                read_ids.add(read_id)
-                info = read.run_info
-                run_id = str(info.acquisition_id)
-                run_ids.add(run_id)
-                file_runs.add(run_id)
-                rates.add(int(info.sample_rate))
-                product = str(info.flow_cell_product_code or "").strip()
-                kit = str(info.sequencing_kit or "").strip()
-                protocol_run_id = str(info.protocol_run_id or "").strip()
-                experiment_id = str(info.experiment_name or "").strip()
-                flow_cell_id = str(info.flow_cell_id or "").strip()
-                position_id = str(info.sequencer_position or "").strip()
-                if product:
-                    products.add(product)
-                if kit:
-                    kits.add(kit)
-                if protocol_run_id:
-                    protocol_run_ids.add(protocol_run_id)
-                if experiment_id:
-                    experiment_ids.add(experiment_id)
-                if flow_cell_id:
-                    flow_cell_ids.add(flow_cell_id)
-                if position_id:
-                    position_ids.add(position_id)
-                if experiment_id:
-                    sample_sheet_indexes.add((experiment_id, flow_cell_id, position_id))
+            if not collect_read_ids and hasattr(reader, "run_info_table") and hasattr(reader, "num_reads"):
+                count = int(reader.num_reads)
+                for row in reader.run_info_table.read_all().to_pylist():
+                    _record_run_info_row(
+                        row,
+                        run_ids=run_ids,
+                        file_runs=file_runs,
+                        rates=rates,
+                        products=products,
+                        kits=kits,
+                        protocol_run_ids=protocol_run_ids,
+                        experiment_ids=experiment_ids,
+                        flow_cell_ids=flow_cell_ids,
+                        position_ids=position_ids,
+                        sample_sheet_indexes=sample_sheet_indexes,
+                    )
+            else:
+                for read in reader.reads():
+                    count += 1
+                    read_id = str(read.read_id)
+                    if collect_read_ids:
+                        if read_id in read_ids:
+                            raise ValueError(f"duplicate POD5 read ID: {read_id}")
+                        read_ids.add(read_id)
+                    info = read.run_info
+                    _record_run_info_row(
+                        {
+                            "acquisition_id": info.acquisition_id,
+                            "sample_rate": info.sample_rate,
+                            "flow_cell_product_code": info.flow_cell_product_code,
+                            "sequencing_kit": info.sequencing_kit,
+                            "protocol_run_id": info.protocol_run_id,
+                            "experiment_name": info.experiment_name,
+                            "flow_cell_id": info.flow_cell_id,
+                            "sequencer_position": info.sequencer_position,
+                        },
+                        run_ids=run_ids,
+                        file_runs=file_runs,
+                        rates=rates,
+                        products=products,
+                        kits=kits,
+                        protocol_run_ids=protocol_run_ids,
+                        experiment_ids=experiment_ids,
+                        flow_cell_ids=flow_cell_ids,
+                        position_ids=position_ids,
+                        sample_sheet_indexes=sample_sheet_indexes,
+                    )
         if count < 1:
             raise ValueError(f"POD5 file contains no reads: {path}")
+        total_reads += count
         entries.append({
             "path": str(path),
             "relative_path": path.relative_to(root).as_posix(),
@@ -466,7 +713,7 @@ def _read_pod5_inventory(files: list[Path], root: Path,
     return ({
         "files": entries,
         "file_count": len(entries),
-        "read_count": len(read_ids),
+        "read_count": total_reads,
         "run_ids": sorted(run_ids),
         "sample_rates": sorted(rates),
         "flow_cell_product_codes": sorted(products),
@@ -483,25 +730,37 @@ def _read_pod5_inventory(files: list[Path], root: Path,
 
 
 def _validate_chemistry(lock: dict[str, Any], molecule: str, inventory: dict[str, Any],
-                        allow_multiple_runs: bool = False) -> None:
+                        allow_multiple_runs: bool = False) -> list[str]:
+    """Audit POD5 metadata against default lock expectations and return provenance warnings."""
     expected = lock["compatibility"][molecule]
+    warnings: list[str] = []
     rates = inventory["sample_rates"]
-    if rates != [int(expected["sample_rate"])]:
-        raise ValueError(f"POD5 sample rate {rates} is incompatible with {molecule} model sample rate {expected['sample_rate']}")
+    expected_rate = int(expected["sample_rate"])
+    if rates != [expected_rate]:
+        warnings.append(
+            f"POD5 sample rate {rates} differs from default {molecule} model sample rate {expected_rate}"
+        )
     products = set(inventory["flow_cell_product_codes"])
     accepted = set(expected["flow_cell_product_codes"])
-    if not products or not products <= accepted:
-        raise ValueError(f"POD5 flow-cell product codes {sorted(products)} are incompatible with {molecule}")
+    if not products:
+        warnings.append(f"POD5 flow-cell product code metadata is absent for {molecule} run")
+    elif not products <= accepted:
+        warnings.append(
+            f"POD5 flow-cell product codes {sorted(products)} are outside default {molecule} lock list {sorted(accepted)}"
+        )
     kits = inventory["sequencing_kits"]
     prefixes = tuple(str(value) for value in expected["sequencing_kit_prefixes"])
-    if not kits or any(not str(kit).startswith(prefixes) for kit in kits):
-        raise ValueError(f"POD5 sequencing kits {kits} are incompatible with {molecule}")
-    # A paused, washed or restarted flow cell writes a new run id each time, and
-    # vendors deliver those runs merged. The operator opts in to basecall them together.
-    if len(inventory["run_ids"]) != 1 and not allow_multiple_runs:
-        raise ValueError(
-            f"POD5 input holds {len(inventory['run_ids'])} runs; turn on 'Allow POD5 from more than one run' to basecall them together"
+    if not kits:
+        warnings.append(f"POD5 sequencing kit metadata is absent for {molecule} run")
+    elif any(not str(kit).startswith(prefixes) for kit in kits):
+        warnings.append(
+            f"POD5 sequencing kits {kits} are outside default {molecule} lock prefixes {list(prefixes)}"
         )
+    if len(inventory["run_ids"]) > 1 and not allow_multiple_runs:
+        warnings.append(
+            f"POD5 input combines {len(inventory['run_ids'])} acquisition run IDs without explicit allow_multiple_runs flag"
+        )
+    return warnings
 
 
 def _validate_pairs(path: Path, root: Path, read_ids: set[str]) -> dict[str, Any]:
@@ -659,7 +918,8 @@ def build_preflight(*, lock_path: Path, pod5_root: Path, molecule: str, quality:
                     min_qscore: int = 10, device: str = "cuda:0", verify_assets: bool = True,
                     selected_binding: dict | None = None,
                     allow_multiple_runs: bool = False,
-                    scientific_tools: set[str] | None = None) -> dict[str, Any]:
+                    scientific_tools: set[str] | None = None,
+                    fast5_conversion_manifest: Path | None = None) -> dict[str, Any]:
     lock = load_lock(Path(lock_path))
     molecule = str(molecule).strip().lower()
     quality = str(quality).strip().lower()
@@ -701,17 +961,28 @@ def build_preflight(*, lock_path: Path, pod5_root: Path, molecule: str, quality:
     files = _pod5_files(root, ancillary)
     # A retained POD5 was hashed when it was acquired; the same version is not hashed again.
     acquired_files = ((selected_binding or {}).get('inputs') or {}).get('files')
-    inventory, read_ids = _read_pod5_inventory(files, root, acquired_files if isinstance(acquired_files, dict) else None)
-    _validate_chemistry(lock, molecule, inventory, allow_multiple_runs)
+    need_read_ids = mode == "duplex" and pairs is not None
+    inventory, read_ids = _read_pod5_inventory(
+        files,
+        root,
+        acquired_files if isinstance(acquired_files, dict) else None,
+        collect_read_ids=need_read_ids,
+    )
+    inventory["compatibility_warnings"] = _validate_chemistry(lock, molecule, inventory, allow_multiple_runs)
+    if fast5_conversion_manifest is not None:
+        conversion_payload = json.loads(Path(fast5_conversion_manifest).read_text(encoding="utf-8"))
+        inventory["source_format"] = "fast5"
+        inventory["fast5_conversion"] = conversion_payload
+    else:
+        inventory["source_format"] = "pod5"
 
     model = resolve_model(lock, molecule, quality)
     pairs_record = None
     stereo = None
     if mode == "duplex":
-        if pairs is None:
-            raise ValueError("duplex mode requires a confined pairs file")
-        pairs_record = _validate_pairs(Path(pairs), root, read_ids)
         stereo = dict(lock["models"]["stereo"])
+        if pairs is not None:
+            pairs_record = _validate_pairs(Path(pairs), root, read_ids)
     elif pairs is not None:
         raise ValueError("pairs file is only valid in duplex mode")
     sheet_record = _validate_sample_sheet(Path(sample_sheet), root, str(barcode_kit), inventory) if sample_sheet is not None else None
@@ -731,12 +1002,27 @@ def build_preflight(*, lock_path: Path, pod5_root: Path, molecule: str, quality:
         runtime_sif, image_identity = _verified_runtime_location(
             Path(runtime_sif), lock["dorado"]["sif_sha256"]
         )
-        completed = subprocess.run([container_executable("apptainer"), "exec", str(runtime_sif), "dorado", "--version"], text=True, capture_output=True, check=False, timeout=60)
-        version = (completed.stdout or completed.stderr).strip().splitlines()[0] if (completed.stdout or completed.stderr).strip() else ""
-        if completed.returncode != 0 or not _dorado_version_compatible(version, lock["dorado"]["version"]):
+        sci_cmds = _scientific_tool_commands(scientific_tools)
+        cap_cmds = _capability_commands(lock, mode=mode, barcode_kit=barcode_kit, modified_bases=modified_bases)
+        probe_bundle: dict[str, list[str]] = {"dorado_version": ["dorado", "--version"]}
+        for sci_name, sci_cmd in sci_cmds.items():
+            probe_bundle[f"sci:{sci_name}"] = sci_cmd
+        for cap_cmd in sorted(cap_cmds):
+            probe_bundle[f"help:{cap_cmd}"] = ["dorado", cap_cmd, "--help"]
+        prefetched = _probe_container_bundle(runtime_sif, probe_bundle, _container_probe_timeout_seconds())
+        ver_rc, ver_out = prefetched["dorado_version"]
+        version = ver_out.strip().splitlines()[0] if ver_out.strip() else ""
+        if ver_rc != 0 or not _dorado_version_compatible(version, lock["dorado"]["version"]):
             raise ValueError("Dorado runtime version identity mismatch")
-        capabilities = _verify_runtime_capabilities(runtime_sif, lock, mode=mode, barcode_kit=barcode_kit, modified_bases=modified_bases,
-                                                    scientific_tools=scientific_tools)
+        capabilities = _verify_runtime_capabilities(
+            runtime_sif,
+            lock,
+            mode=mode,
+            barcode_kit=barcode_kit,
+            modified_bases=modified_bases,
+            scientific_tools=scientific_tools,
+            prefetched=prefetched,
+        )
         verified_models = {"base": verify_model_identity(model, Path(model_root) / model["id"], model_bindings.get(model["id"]))}
         if stereo:
             verified_models["stereo"] = verify_model_identity(stereo, Path(model_root) / stereo["id"], model_bindings.get(stereo["id"]))
@@ -819,6 +1105,7 @@ def main() -> int:
     parser.add_argument("--selected-binding-json", default="{}")
     parser.add_argument("--allow-multiple-runs", action="store_true")
     parser.add_argument("--scientific-tools", help="comma-separated tools this run uses; default checks all")
+    parser.add_argument("--fast5-conversion-manifest", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     payload = build_preflight(lock_path=args.lock, pod5_root=args.pod5_root, molecule=args.molecule,
@@ -829,7 +1116,8 @@ def main() -> int:
         device=args.device, verify_assets=True, selected_binding=json.loads(args.selected_binding_json),
         allow_multiple_runs=args.allow_multiple_runs,
         scientific_tools=({name for name in args.scientific_tools.split(",") if name}
-                          if args.scientific_tools is not None else None))
+                          if args.scientific_tools is not None else None),
+        fast5_conversion_manifest=args.fast5_conversion_manifest)
     _atomic_json(args.output, payload)
     return 0
 

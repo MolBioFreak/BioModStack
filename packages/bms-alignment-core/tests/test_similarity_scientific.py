@@ -10,7 +10,7 @@ from random import Random
 import pytest
 
 import bms_alignment.similarity as similarity
-from bms_alignment.similarity import MAP_BIN_LIMIT, alignment_similarity
+from bms_alignment.similarity import MAP_BIN_LIMIT, alignment_similarity, reference_similarity
 
 
 def pair(left, right):
@@ -150,3 +150,71 @@ def test_optional_pair_omission_is_explicit_and_does_not_sample(monkeypatch):
 def test_invalid_rows_fail_before_producing_scientific_numbers(rows):
     with pytest.raises(ValueError):
         alignment_similarity(rows)
+    with pytest.raises(ValueError):
+        reference_similarity(rows, 'a')
+
+
+@pytest.mark.parametrize('width', [1, 2, 159, 160, 161, 319, 320, 321, 997])
+def test_reference_similarity_matches_all_pairs_and_independent_oracle(width):
+    rng = Random(204729 + width)
+    rows = [(f'r{i}', ''.join(rng.choice('AaCGTrYUN-.') for _ in range(width))) for i in range(4)]
+    all_pairs = alignment_similarity(rows)['pairs']
+    for ref_id, ref_seq in rows:
+        got = reference_similarity(rows, ref_id)
+        assert got['pairs_complete'] is True
+        assert got['reference_row_id'] == ref_id
+        assert got['pair_count'] == len(rows) - 1
+        assert [p['right_row_id'] for p in got['pairs']] == [rid for rid, _ in rows if rid != ref_id]
+        for entry in got['pairs']:
+            other_id = entry['right_row_id']
+            other_seq = dict(rows)[other_id]
+            lpos, rpos, paired, matching = independent_counts(ref_seq, other_seq)
+            assert (entry['identical'], entry['compared']) == (len(matching), len(paired))
+            assert entry['identity_percent'] == (100 * len(matching) / len(paired) if paired else None)
+            assert entry['left_length'] == len(lpos)
+            assert entry['right_length'] == len(rpos)
+            assert entry['left_aligned_percent'] == (100 * len(paired) / len(lpos) if lpos else None)
+            assert entry['right_aligned_percent'] == (100 * len(paired) / len(rpos) if rpos else None)
+            assert_map(entry['left_map'], lpos, paired, matching)
+            pair_match = next(p for p in all_pairs if {p['left_row_id'], p['right_row_id']} == {ref_id, other_id})
+            if pair_match['left_row_id'] == ref_id:
+                assert entry['left_map'] == pair_match['left_map']
+                assert entry['left_aligned_percent'] == pair_match['left_aligned_percent']
+                assert entry['right_aligned_percent'] == pair_match['right_aligned_percent']
+            else:
+                assert entry['left_map'] == pair_match['right_map']
+                assert entry['left_aligned_percent'] == pair_match['right_aligned_percent']
+                assert entry['right_aligned_percent'] == pair_match['left_aligned_percent']
+
+
+def test_reference_similarity_works_above_all_pairs_limit_and_honors_own_bounds(monkeypatch):
+    rows = [(f'row_{i}', 'AC-GT' if i % 2 == 0 else 'At-GC') for i in range(25)]
+    all_stats = alignment_similarity(rows)
+    assert all_stats['pairs_complete'] is False and all_stats['pairs'] == []
+    ref_stats = reference_similarity(rows, 'row_3')
+    assert ref_stats['pairs_complete'] is True
+    assert ref_stats['pair_count'] == 24
+    assert len(ref_stats['pairs']) == 24
+    assert all(p['left_row_id'] == 'row_3' for p in ref_stats['pairs'])
+
+    monkeypatch.setattr(similarity, 'REFERENCE_PAIR_LIMIT', 3)
+    over_pairs = reference_similarity(rows[:5], 'row_0')
+    assert over_pairs['pairs_complete'] is False and over_pairs['pairs'] == []
+    monkeypatch.setattr(similarity, 'REFERENCE_PAIR_LIMIT', 100)
+    monkeypatch.setattr(similarity, 'REFERENCE_CELL_LIMIT', 10)
+    over_cells = reference_similarity(rows[:5], 'row_0')
+    assert over_cells['pairs_complete'] is False and over_cells['pairs'] == []
+
+
+def test_reference_similarity_edge_cases():
+    single = reference_similarity([('only', 'ACGT')], 'only')
+    assert single['pairs_complete'] is True and single['pair_count'] == 0 and single['pairs'] == []
+    gap_ref = reference_similarity([('empty', '-.'), ('other', 'AC')], 'empty')['pairs'][0]
+    assert gap_ref['left_length'] == 0 and gap_ref['left_aligned_percent'] is None
+    assert gap_ref['right_length'] == 2 and gap_ref['right_aligned_percent'] == 0
+    assert gap_ref['identity_percent'] is None and gap_ref['left_map'] == []
+    gap_other = reference_similarity([('ref', 'AC'), ('empty', '-.')], 'ref')['pairs'][0]
+    assert gap_other['left_aligned_percent'] == 0 and gap_other['right_aligned_percent'] is None
+    assert gap_other['left_map'] == [[0, 0, 1], [0, 0, 1]]
+    with pytest.raises(KeyError):
+        reference_similarity([('a', 'AC'), ('b', 'AT')], 'missing')

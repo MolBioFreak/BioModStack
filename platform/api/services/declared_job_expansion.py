@@ -30,11 +30,11 @@ def job_binding(job):
 
 
 def input_binding(job):
-    from paths import get_data_root, get_inputs_dir, get_results_dir
+    from paths import get_data_root, get_inputs_dir, get_results_dir, resolve_runtime_data_path
     from scripts.lib.portable_inputs import discover_native_input_references
     import yaml
     return discover_native_input_references(job.model_id, job.mode, job.params, (),
-        output_dir=Path(job.output_dir),
+        output_dir=resolve_runtime_data_path(job.output_dir),
         allowed_roots=(get_data_root(), get_inputs_dir(), get_results_dir()), yaml_loader=yaml.safe_load)
 
 
@@ -106,8 +106,9 @@ async def declarations(request, session, *, lock=False):
         seed_plans.append(planned)
     from services.binder_continuation import _build_antibody_iteration_job
     from types import SimpleNamespace
+    from paths import resolve_runtime_data_path
     static = _build_antibody_iteration_job(root_job=root, source_job=source,
-        action='ui_refinement', selection_dir=Path(source.output_dir), design_ids=[],
+        action='ui_refinement', selection_dir=resolve_runtime_data_path(source.output_dir), design_ids=[],
         name_suffix=trigger.get('name_suffix') or 'mutation_seeded_refinement',
         param_overrides={**trigger.get('param_overrides', {}),
             'manual_mutation_mode': 'seeded_refinement',

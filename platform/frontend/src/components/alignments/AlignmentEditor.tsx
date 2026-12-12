@@ -1,9 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
+import { QueryClientContext } from '@tanstack/react-query';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { fastaRoster, type Molecule } from '../../lib/fastaRoster';
 export { fastaRoster } from '../../lib/fastaRoster';
 import { api, submitJob } from '../../lib/api';
+import { ExecutionTargetPicker } from '../ExecutionTargetPicker';
+import { ModelDocumentationLinks } from '../ModelDocumentationLinks';
 import { getLaunchContext } from '../../lib/projectManager';
+import { consumeAlignmentsFastaHandoff } from '../../lib/ngsResultRouting';
 import { errorText } from './alignmentText';
 import type { JsonObject } from '../../lib/projectManager';
 import { useProjectWorkflowSetup } from '../project-manager/ProjectWorkflowSetup';
@@ -87,9 +91,11 @@ function requestIdentityWarning(rows: DatasetRow[]) {
     });
 }
 export default function AlignmentEditor({ model, initialMolecule, onModelChange }: { model: string; initialMolecule?: Molecule; onModelChange?: (model: string, molecule: Molecule) => void }) {
+    const hasQueryClient = Boolean(useContext(QueryClientContext));
     const setup = useProjectWorkflowSetup();
     const navigate = useNavigate();
     const [searchParams, setSearchParams] = useSearchParams();
+    const [executionTargetId, setExecutionTargetId] = useState<string | null>(null);
     const urlContext = searchParams.get('launch_context_id');
     const urlJob = searchParams.get('alignment_job_id');
     const [molecule,setMolecule] = useState<Molecule>(initialMolecule ?? (model === 'family_msa_nucleic' ? 'dna' : 'protein'));
@@ -110,7 +116,23 @@ export default function AlignmentEditor({ model, initialMolecule, onModelChange 
         }).catch(() => { if (!cancelled) console.warn('Could not compare the editor settings schema with the server.'); });
         return () => { cancelled = true; };
     }, []);
-    const [fasta,setFasta] = useState(''); const [busy,setBusy] = useState(false); const [error,setError] = useState(''); const [job,setJob] = useState(urlJob ?? '');
+    const [ngsPrefill] = useState(() => consumeAlignmentsFastaHandoff());
+    const [fasta,setFasta] = useState(() => ngsPrefill?.fasta ?? ''); const [busy,setBusy] = useState(false); const [error,setError] = useState(''); const [job,setJob] = useState(urlJob ?? '');
+    const [ngsPrefillNotice, setNgsPrefillNotice] = useState(() => ngsPrefill ? (ngsPrefill.sourceLabel || (ngsPrefill.jobId ? `NGS run ${ngsPrefill.jobId}` : 'NGS sequencing result')) : '');
+    useEffect(() => {
+        if (!ngsPrefill) return;
+        if (ngsPrefill.molecule && ngsPrefill.molecule !== molecule) {
+            setMolecule(ngsPrefill.molecule);
+        }
+        if (ngsPrefill.plasmidPreset) {
+            setPlasmidPresetOn(true);
+            setDrafts((previous) => ({
+                ...previous,
+                mafft: { ...previous.mafft, strategy: plasmidPreset.strategy, reorder: plasmidPreset.reorder },
+            }));
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
     const [datasetRows,setDatasetRows] = useState<DatasetRow[]>([]);
     const [molecularSources, setMolecularSources] = useState<string[]>(() => searchParams.getAll(MOLECULAR_ALIGNMENT_PARAM));
     const molecularQuery = useMolecularAlignmentSources(molecularSources);
@@ -224,7 +246,11 @@ export default function AlignmentEditor({ model, initialMolecule, onModelChange 
                     const context = await getLaunchContext(contextId);
                     const scheduler = context.pinned_scheduler;
                     if (!scheduler) throw new Error('The Project workflow did not return a pinned scheduler.');
-                    const response = await submitJob({...scheduler, launch_context_id:contextId}, {launchContext:true});
+                    const response = await submitJob({
+                        ...scheduler,
+                        launch_context_id: contextId,
+                        ...(hasQueryClient || executionTargetId != null ? { execution_target_id: executionTargetId } : {}),
+                    }, { launchContext: true });
                     const id = response.data?.id;
                     if (typeof id !== 'string') throw new Error('Job API returned no Job ID');
                     remember(contextId, id);
@@ -232,7 +258,11 @@ export default function AlignmentEditor({ model, initialMolecule, onModelChange 
                 }
             }
             else if (action === 'launch') {
-                const response = await submitJob({...request(), ...(urlContext ? {launch_context_id:urlContext} : {})}); const id = response.data?.id;
+                const response = await submitJob({
+                    ...request(),
+                    ...(urlContext ? { launch_context_id: urlContext } : {}),
+                    execution_target_id: executionTargetId,
+                }); const id = response.data?.id;
                 if (typeof id !== 'string') throw new Error('Job API returned no Job ID');
                 if (urlContext) { remember(urlContext, id); await bind(urlContext, id); }
                 else setJob(id);
@@ -266,6 +296,12 @@ export default function AlignmentEditor({ model, initialMolecule, onModelChange 
     };
     return <section aria-label="New family alignment" className="alignment-editor">
         {schemaWarning && <p role="status">{schemaWarning}</p>}
+        {ngsPrefillNotice && (
+            <p role="status" className="alignment-preset">
+                Loaded sequences from {ngsPrefillNotice}. Add additional sequences below or start alignment.{' '}
+                <button type="button" className={inputClass} onClick={() => setNgsPrefillNotice('')}>Dismiss</button>
+            </p>
+        )}
         {setup.active && !setup.setup && <p role="status">Project setup must load before editing.</p>}
         <details className="alignment-guide" open={!shelfDna}>
             <summary>How alignment works</summary>
@@ -276,11 +312,17 @@ export default function AlignmentEditor({ model, initialMolecule, onModelChange 
                 <li>Start run. The result opens in a viewer where you can scroll, inspect columns, and see percent identity.</li>
             </ul>
         </details>
+        <ModelDocumentationLinks
+            topics={molecule === 'protein' ? ['mafft', 'muscle', 'famsa'] : ['mafft', 'muscle', 'twilight']}
+            title="Alignment engine documentation"
+            compact
+        />
         {plasmidPresetOn && engine === 'mafft' && <div role="status" className="alignment-preset">
             <p><strong>Plasmid settings applied:</strong> MAFFT, Auto strategy (MAFFT picks the most accurate method your set size allows), output in the order you picked.</p>
             <p>Plasmids are circular, so make sure they all start at the same position and point the same way before aligning, or matching regions will appear split.</p>
             <button type="button" className={inputClass} onClick={() => { setDrafts(previous => ({...previous, mafft: structuredClone(defaults.mafft)})); setPlasmidPresetOn(false); }}>Use plain MAFFT defaults instead</button>
         </div>}
+        {hasQueryClient && <ExecutionTargetPicker value={executionTargetId} onChange={setExecutionTargetId} disabled={busy || (setup.active && !setup.setup)} />}
         <fieldset disabled={busy || (setup.active && !setup.setup)}>
             <legend>Input</legend>
             <div className="alignment-settings-grid">

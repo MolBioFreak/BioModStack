@@ -17,227 +17,6 @@ import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import java.util.Arrays
 
-params.frustrampnn_settings_value_origin = params.frustrampnn_settings_value_origin ?: null
-
-def FRUSTRAMPNN_SETTINGS_MAX_BYTES = 64 * 1024
-
-def requireExactSettingsObject(value, Set<String> expectedKeys, String location) {
-    if (!(value instanceof Map)) throw new IllegalArgumentException("${location} must be an object")
-    def keys = value.keySet().collect { key ->
-        if (!(key instanceof CharSequence)) throw new IllegalArgumentException("${location} keys must be strings")
-        key.toString()
-    } as Set
-    if (keys != expectedKeys) {
-        throw new IllegalArgumentException(
-            "${location} fields are not exact; missing=${(expectedKeys - keys).sort()}, unknown=${(keys - expectedKeys).sort()}"
-        )
-    }
-}
-
-def requireCompleteFrustraMPNNSettings(value) {
-    requireExactSettingsObject(value, ['schema_name', 'schema_version', 'batching_enabled', 'structures_per_job', 'protein_selection', 'source_structure', 'classification_policy'] as Set, 'frustrampnn_settings')
-    if (value.schema_name != 'frustrampnn_settings' || value.schema_version != 2 || !(value.batching_enabled instanceof Boolean) || !(value.structures_per_job instanceof Integer) || value.structures_per_job < 1 || value.structures_per_job > 250) {
-        throw new IllegalArgumentException('frustrampnn_settings v2 batching authority is invalid')
-    }
-    requireExactSettingsObject(value.protein_selection, ['mode', 'entities', 'regions', 'residues'] as Set, 'frustrampnn_settings.protein_selection')
-    requireExactSettingsObject(value.source_structure, ['selected_model_number', 'preferred_altloc'] as Set, 'frustrampnn_settings.source_structure')
-    requireExactSettingsObject(value.classification_policy, ['mode', 'high_max', 'minimal_min'] as Set, 'frustrampnn_settings.classification_policy')
-    if (!(value.protein_selection.entities instanceof Collection) || !(value.protein_selection.regions instanceof Collection) || !(value.protein_selection.residues instanceof Collection)) {
-        throw new IllegalArgumentException('frustrampnn_settings protein selectors must be arrays')
-    }
-    value.protein_selection.entities.eachWithIndex { selector, index ->
-        requireExactSettingsObject(selector, ['entity_instance_id', 'source_entity_id', 'label_asym_id', 'auth_asym_id'] as Set, "frustrampnn_settings.protein_selection.entities[${index}]")
-    }
-    value.protein_selection.regions.eachWithIndex { selector, index ->
-        requireExactSettingsObject(selector, ['entity_instance_id', 'source_entity_id', 'label_asym_id', 'auth_asym_id', 'sequence_start', 'sequence_end'] as Set, "frustrampnn_settings.protein_selection.regions[${index}]")
-    }
-    value.protein_selection.residues.eachWithIndex { selector, index ->
-        requireExactSettingsObject(selector, ['entity_instance_id', 'source_entity_id', 'label_asym_id', 'auth_asym_id', 'auth_seq_id', 'insertion_code', 'sequence_index'] as Set, "frustrampnn_settings.protein_selection.residues[${index}]")
-    }
-    return value
-}
-
-def canonicalJsonValue(value) {
-    if (value instanceof Map) {
-        def ordered = new TreeMap<String, Object>()
-        value.each { key, item ->
-            if (!(key instanceof CharSequence)) throw new IllegalArgumentException('FrustraMPNN settings keys must be strings')
-            ordered[key.toString()] = canonicalJsonValue(item)
-        }
-        return ordered
-    }
-    if (value instanceof Collection) return value.collect { item -> canonicalJsonValue(item) }
-    if (value == null || value instanceof CharSequence || value instanceof Boolean) return value
-    if (value instanceof Number) {
-        if ((value instanceof Double || value instanceof Float) && !Double.isFinite(value.doubleValue())) {
-            throw new IllegalArgumentException('FrustraMPNN settings numbers must be finite')
-        }
-        return value
-    }
-    throw new IllegalArgumentException("FrustraMPNN settings contain unsupported value type ${value.getClass().getName()}")
-}
-
-def canonicalJsonBytes(value) { JsonOutput.toJson(canonicalJsonValue(value)).getBytes('UTF-8') }
-
-def sha256Hex(byte[] payload) {
-    def digest = java.security.MessageDigest.getInstance('SHA-256')
-    digest.update(payload)
-    digest.digest().encodeHex().toString()
-}
-
-def requestedFrustraMPNNSettingsHashPayload(value, String settingsValueOrigin) {
-    def payload = canonicalJsonValue(value) as Map
-    payload['settings_value_origin'] = settingsValueOrigin
-    def selection = payload['protein_selection']
-    if (selection instanceof Map && selection['regions'] instanceof Collection && selection['regions'].isEmpty()) {
-        def compatibleSelection = new TreeMap<String, Object>()
-        compatibleSelection.putAll(selection)
-        compatibleSelection.remove('regions')
-        payload['protein_selection'] = compatibleSelection
-    }
-    return payload
-}
-
-
-def extractSequenceFromPDB(pdb_file) {
-    def command = ['python3', "${params.code_root}/scripts/extract_antibody_pdb_sequence.py", pdb_file.toString()]
-    def process = new ProcessBuilder(command).redirectErrorStream(true).start()
-    def output = process.inputStream.getText('UTF-8')
-    if (process.waitFor() != 0) {
-        throw new IllegalArgumentException("Invalid validation structure ${pdb_file}: ${output.trim()}")
-    }
-    def chains = new JsonSlurper().parseText(output).chains
-    if (!chains || chains.any { !it.chain || !it.sequence }) {
-        throw new IllegalArgumentException("Invalid validation structure ${pdb_file}: no chain sequence")
-    }
-    return chains.collect { it.sequence }.join(':')
-}
-
-def parseFastaRecords(fasta_file) {
-    def records = []
-    def currentId = null
-    def sequence = new StringBuilder()
-
-    fasta_file.eachLine { line ->
-        def trimmed = line?.trim()
-        if (!trimmed) {
-            return
-        }
-        if (trimmed.startsWith('>')) {
-            if (currentId != null) {
-                records << [id: currentId, sequence: sequence.toString()]
-            }
-            currentId = trimmed.substring(1).trim()
-            sequence = new StringBuilder()
-        } else {
-            sequence.append(trimmed)
-        }
-    }
-
-    if (currentId != null) {
-        records << [id: currentId, sequence: sequence.toString()]
-    }
-
-    return records
-}
-
-def normalizeGpuCsvValue(raw) {
-    if (raw == null) {
-        return ''
-    }
-    if (raw instanceof Collection) {
-        return raw.collect { value -> value?.toString()?.trim() }.findAll { value -> value }.join(',')
-    }
-    def text = raw.toString().trim()
-    if (text.startsWith('[') && text.endsWith(']') && text.length() >= 2) {
-        text = text.substring(1, text.length() - 1)
-    }
-    return text
-}
-
-def normalizeLoopSelectionValue(raw) {
-    if (raw == null) {
-        return null
-    }
-    def values = raw instanceof Collection ? raw : raw.toString().replace('[', '').replace(']', '').split(',')
-    def normalized = values.collect { value -> value.toString().trim().toUpperCase() }.findAll { value -> value }
-    return normalized ? normalized.join(',') : null
-}
-
-def normalizePpiFlowRegionModeValue(raw) {
-    def value = (raw ?: 'selected_cdrs').toString().trim().toLowerCase()
-    if (value in ['all_cdrs']) {
-        return 'all_cdrs'
-    }
-    if (value in ['framework', 'framework_only']) {
-        return 'framework_only'
-    }
-    if (value in ['all_antibody', 'whole_antibody', 'full_antibody']) {
-        return 'all_antibody'
-    }
-    return 'selected_cdrs'
-}
-
-def normalizeProtenixMsaBackendValue(raw) {
-    def value = (raw ?: 'auto').toString().trim().toLowerCase()
-    if (value in ['local', 'colabfold_api']) {
-        return value
-    }
-    return 'auto'
-}
-
-def resolveValidationBatchPlanValue(params, validatorRaw, useMsaRaw) {
-    def requested = params.seqs_per_validation_job ?: params.seqs_per_boltz_job ?: 10
-    int requestedSize
-    try {
-        requestedSize = requested.toString().toInteger()
-    } catch (Exception ignored) {
-        requestedSize = 10
-    }
-    requestedSize = Math.max(1, requestedSize)
-
-    def validator = (validatorRaw ?: 'boltz2').toString().trim().toLowerCase()
-    def useMsa = (useMsaRaw == true || useMsaRaw == 'true')
-    def effectiveSize = requestedSize
-    def reason = null
-
-    if (validator == 'protenix' && useMsa) {
-        def backend = normalizeProtenixMsaBackendValue(params.protenix_msa_backend)
-        def rawCap = backend == 'local'
-            ? (params.protenix_local_msa_max_seqs_per_validation_job ?: 1)
-            : (params.protenix_msa_max_seqs_per_validation_job ?: 1)
-        int cap
-        try {
-            cap = rawCap.toString().toInteger()
-        } catch (Exception ignored) {
-            cap = 1
-        }
-        cap = Math.max(1, cap)
-        effectiveSize = Math.min(requestedSize, cap)
-        if (effectiveSize < requestedSize) {
-            reason = "Protenix MSA batching override: ${requestedSize} -> ${effectiveSize} seqs/job (${backend} backend)"
-        }
-    }
-
-    return [requestedSize, effectiveSize, reason]
-}
-
-def normalizeArtifactPathsList(raw) {
-    if (raw == null) {
-        return []
-    }
-    def values = raw instanceof Collection ? raw : [raw]
-    return values.findAll { value -> value != null }.collect { value -> value.toString() }
-}
-
-def buildValidationArtifactManifestJson(Map<String, ?> artifacts) {
-    return groovy.json.JsonOutput.toJson(
-        artifacts.collectEntries { key, value ->
-            [(key): normalizeArtifactPathsList(value)]
-        }
-    )
-}
-
 def antibodySha256(rawPath) {
     def digest = java.security.MessageDigest.getInstance('SHA-256')
     rawPath.toFile().withInputStream { stream ->
@@ -258,7 +37,7 @@ def antibodyStableProducerKey(rawValue, String field) {
 
 def antibodyCandidateId(parentJobId, producerStage, producerCandidateKey) {
     def domain = [
-        'bms.frustrampnn.parent-candidate.v1',
+        'bms.frustratometer.parent-candidate.v1',
         parentJobId?.toString()?.trim(),
         'antibody_denovo',
         producerStage?.toString()?.trim(),
@@ -311,7 +90,7 @@ def antibodyTerminalCandidate(rawMeta, rawPath, String terminalStage, String ter
         .digest(JsonOutput.toJson(identityDomain).getBytes('UTF-8')).encodeHex().toString()
     def artifactDigest = antibodySha256(rawPath)
     def producerStage = "antibody_denovo:${terminalStage}"
-    def producerKey = "frustrampnn/sources/antibody_denovo/${identityDigest}/${artifactDigest}.normalized.pdb"
+    def producerKey = "frustratometer/sources/antibody_denovo/${identityDigest}/${artifactDigest}.normalized.pdb"
     def parentJobId = params.job_id?.toString()?.trim()
     if (!parentJobId) throw new IllegalArgumentException('antibody_denovo:missing_parent_job_id')
     def transformationLineage = producer.transformation_lineage instanceof Collection
@@ -476,9 +255,9 @@ include { PrepBoltz ; PrepBoltzWithMSA ; RunBoltz } from '../modules/boltz'
 include { BoltzFromSequence } from '../modules/structure_prediction'
 include { ANARCII } from '../modules/utils/anarci'
 include { PredictTargetComplex } from '../modules/predict_target_complex'
-include { SchedulerFrustraMPNNParentFanout } from '../modules/frustrampnn_parent_fanout'
-include { BatchBoltzValidation ; BatchProtenixValidation ; BatchESMFold2Validation } from '../modules/antibody_batch'
-include { PrepareAntibodyFrustraMPNNCandidate ; PublishAntibodyFrustraMPNNCandidate ; AggregateAndReportAntibodyFrustraMPNN ; ReportAntibodyFrustraMPNNNotRequested } from '../modules/antibody_frustrampnn_parent'
+include { FrustratometerParentFanout } from '../modules/frustratometer_parent.nf'
+include { BatchBoltzValidation ; AlignBoltzValidation ; BatchProtenixValidation ; BatchESMFold2Validation ; BatchOpenDDEValidation } from '../modules/antibody_batch'
+
 include { FinalizeSequentialValidationOutputs ; FinalizeTerminalAntibodyOutputs } from '../modules/antibody_output_finalization'
 
 
@@ -669,7 +448,7 @@ process CheckZeroYield {
 
     script:
     def structureValidator = (params.structure_validator ?: 'boltz2').toString().toLowerCase()
-    def validationLabel = structureValidator == 'protenix' ? 'Protenix' : 'Boltz2'
+    def validationLabel = structureValidator in ['protenix', 'protenix_v2'] ? 'Protenix' : (structureValidator in ['opendde', 'opendde_v2', 'opendde_v2_co'] ? 'OpenDDE v2' : (structureValidator == 'esmfold2' ? 'ESMFold2' : 'Boltz2'))
     def reportJson = groovy.json.JsonOutput.prettyPrint(
         groovy.json.JsonOutput.toJson([
             status: "completed_zero_yield",
@@ -701,28 +480,28 @@ process CheckFrustraYield {
     val candidate_count
 
     output:
-    path "frustrampnn_yield_guard.ok", emit: ok
+    path "frustratometer_yield_guard.ok", emit: ok
 
     script:
     def reportJson = groovy.json.JsonOutput.prettyPrint(
         groovy.json.JsonOutput.toJson([
             status: "completed_zero_yield",
-            stage: "frustrampnn",
-            reason: "No final antibody candidates reached required FrustraMPNN analysis after upstream workflow completion",
-            recommendation: "Inspect the terminal validation/maturation child outputs and resolve any upstream failure before retrying required FrustraMPNN analysis"
+            stage: "pytorch_frustratometer",
+            reason: "No final antibody candidates reached required PyTorch Frustratometer analysis after upstream workflow completion",
+            recommendation: "Inspect the terminal validation/maturation child outputs and resolve any upstream failure before retrying required PyTorch Frustratometer analysis"
         ])
     )
     """
     set -euo pipefail
     if [ "${candidate_count}" -le 0 ]; then
         mkdir -p "${params.out_dir}"
-        cat > "${params.out_dir}/frustrampnn_zero_yield_report.json" <<'JSON'
+        cat > "${params.out_dir}/frustratometer_zero_yield_report.json" <<'JSON'
 ${reportJson}
 JSON
-        echo "ZERO-YIELD: no final candidates reached required FrustraMPNN" >&2
+        echo "ZERO-YIELD: no final candidates reached required PyTorch Frustratometer" >&2
         exit 1
     fi
-    touch frustrampnn_yield_guard.ok
+    touch frustratometer_yield_guard.ok
     """
 }
 
@@ -1856,7 +1635,7 @@ with open('wait_result.json') as f:
             child_idx="\$TOTAL_CHILDREN"
             
             # Search multiple possible locations where validator outputs may be published
-            for subdir in "pdb_files/predictions" "pdb_files/aligned_error" "pdb_files" "run/boltz/predictions" "run/boltz" "run/protenix/predictions/aligned_error" "run/protenix/predictions" "run/protenix" ""; do
+            for subdir in "pdb_files/predictions" "pdb_files/predictions/aligned_error" "pdb_files/aligned_error" "pdb_files" "run/boltz/predictions" "run/boltz" "run/protenix/predictions/aligned_error" "run/protenix/predictions" "run/protenix" "run/opendde/predictions/aligned_error" "run/opendde/predictions" "run/opendde" ""; do
                 search_path="\$child_dir/\$subdir"
                 if [ -d "\$search_path" ]; then
                     while IFS= read -r -d '' artifact_path; do
@@ -2595,14 +2374,18 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
 
         pdb_designs_for_boltz = pdb_designs
 
-        def structure_validator = (params.structure_validator ?: 'boltz2').toString().toLowerCase()
+        def structure_validator = (params.structure_validator ?: 'boltz2').toString().trim().toLowerCase()
+        if (structure_validator in ['opendde_v1', 'opendde_abag'] || (structure_validator.contains('opendde') && structure_validator.contains('v1'))) {
+            error("OpenDDE v1 ('${params.structure_validator}') is forbidden in BioModStack (v2-only); use opendde or opendde_v2")
+        }
         if (structure_validator == 'protenix_v2') structure_validator = 'protenix'
-        if (!(structure_validator in ['boltz2', 'protenix', 'esmfold2'])) {
+        if (structure_validator in ['opendde_v2', 'opendde_v2_co']) structure_validator = 'opendde'
+        if (!(structure_validator in ['boltz2', 'protenix', 'esmfold2', 'opendde'])) {
             log.warn("Unknown structure_validator '${structure_validator}', defaulting to boltz2")
             structure_validator = 'boltz2'
         }
         def validation_stage_name = "structure_validation"
-        def validation_label = structure_validator == 'protenix' ? 'Protenix' : (structure_validator == 'esmfold2' ? 'ESMFold2' : 'Boltz2')
+        def validation_label = structure_validator == 'protenix' ? 'Protenix' : (structure_validator == 'opendde' ? 'OpenDDE v2' : (structure_validator == 'esmfold2' ? 'ESMFold2' : 'Boltz2'))
 
         log.info("Step 3: Validating structures with ${validation_label}...")
 
@@ -2636,6 +2419,8 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
             def msa_file_ch = Channel.value(file("${params.code_root}/lib/NO_MSA"))
             if (structure_validator == 'protenix') {
                 log.info("Protenix validation uses its built-in MSA/update pipeline; skipping parent GenerateLocalMSA step.")
+            } else if (structure_validator == 'opendde') {
+                log.info("OpenDDE v2 validation uses controller-prepared Neurosnap/ColabFold API MSAs; skipping parent GenerateLocalMSA step.")
             } else if (structure_validator == 'esmfold2') {
                 log.info("ESMFold2 validation is MSA-free; skipping parent GenerateLocalMSA step.")
             } else {
@@ -2704,9 +2489,23 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
 
                 // Preserve effective predictor settings instead of maintaining
                 // divergent child-only whitelists or replacing falsey values.
+                // Forward explicit runtime_backend / use_colabfold_cuda_* overrides cleanly
+                // without turning nextflow.config's default use_colabfold_cuda=false into an opt-out.
+                def cf_override_params = [:]
+                if (params.containsKey('runtime_backend') && params.runtime_backend) {
+                    cf_override_params['runtime_backend'] = params.runtime_backend.toString().trim().toLowerCase()
+                }
+                ['use_colabfold_cuda_boltz2', 'use_colabfold_cuda_protenix', 'use_colabfold_cuda_opendde', 'use_colabfold_cuda_esmfold2'].each { cfKey ->
+                    if (params.containsKey(cfKey) && params[cfKey] != null) {
+                        cf_override_params[cfKey] = params[cfKey]
+                    }
+                }
+                if (params.containsKey('use_colabfold_cuda') && (params.use_colabfold_cuda == true || params.use_colabfold_cuda?.toString()?.trim()?.equalsIgnoreCase('true'))) {
+                    cf_override_params['use_colabfold_cuda'] = true
+                }
                 def child_params = groovy.json.JsonOutput.toJson(params.findAll { key, value ->
-                    ['protenix_', 'boltz_', 'esmfold2_', 'esmf_'].any { prefix -> key.toString().startsWith(prefix) }
-                } + [
+                    ['protenix_', 'opendde_', 'boltz_', 'esmfold2_', 'esmf_'].any { prefix -> key.toString().startsWith(prefix) }
+                } + cf_override_params + [
                     epitope_residues: params.epitope_residues,
                     structure_validator: structure_validator,
                     target_pdb: params.target_pdb,
@@ -2715,6 +2514,7 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
                     antigen_chains: params.antigen_chains,
                     target_chains: params.antigen_chains,
                     protenix_binder_source_chains: params.protenix_binder_source_chains ?: params.antibody_chains,
+                    opendde_binder_source_chains: params.opendde_binder_source_chains ?: params.antibody_chains,
                     msa_preset: params.msa_preset,
                     msa_use_gpu: params.msa_use_gpu,
                     msa_local_db: params.msa_local_db,
@@ -2804,6 +2604,37 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
                         .combine(BatchProtenixValidation.out.cifs.collect().ifEmpty([]))
                         .combine(BatchProtenixValidation.out.scores.collect().ifEmpty([]))
                         .combine(BatchProtenixValidation.out.aligned_error.collect().ifEmpty([]))
+                        .map { pdbs, cifs, scores, aligned_error ->
+                            buildValidationArtifactManifestJson([
+                                pdbs: pdbs,
+                                cifs: cifs,
+                                scores: scores,
+                                aligned_error: aligned_error,
+                            ])
+                        }
+                        .filter { manifest_json ->
+                            def data = new groovy.json.JsonSlurper().parseText(manifest_json)
+                            (data.pdbs ?: []).size() > 0
+                        }
+
+                    sequential_validation_manifest_file = sequential_validation_manifest
+                        .collectFile(name: 'validation_artifacts.json', newLine: false) { manifest_json -> manifest_json }
+
+                    FinalizeSequentialValidationOutputs(sequential_validation_manifest_file)
+                } else if (structure_validator == 'opendde') {
+                    opendde_validation_pdbs = pdb_design_sequences
+                        .map { sequence, name, pdb -> pdb }
+                        .buffer(size: effectiveValidationBatchSize, remainder: true)
+
+                    BatchOpenDDEValidation(
+                        opendde_validation_pdbs,
+                        msa_file_ch
+                    )
+
+                    sequential_validation_manifest = BatchOpenDDEValidation.out.pdbs.collect()
+                        .combine(BatchOpenDDEValidation.out.cifs.collect().ifEmpty([]))
+                        .combine(BatchOpenDDEValidation.out.scores.collect().ifEmpty([]))
+                        .combine(BatchOpenDDEValidation.out.aligned_error.collect().ifEmpty([]))
                         .map { pdbs, cifs, scores, aligned_error ->
                             buildValidationArtifactManifestJson([
                                 pdbs: pdbs,
@@ -3075,54 +2906,29 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
 
     final_designs = stable_designs
 
+    def normalizedTerminalValidator = (params.structure_validator ?: 'boltz2').toString().trim().toLowerCase()
+    if (normalizedTerminalValidator == 'protenix_v2') normalizedTerminalValidator = 'protenix'
+    if (normalizedTerminalValidator in ['opendde_v2', 'opendde_v2_co']) normalizedTerminalValidator = 'opendde'
     def terminalStage = params.run_post_validation_maturation == true
             ? 'maturation_post_validation'
             : params.run_structure_validation != false
-                ? "structure_validation_${(params.structure_validator ?: 'boltz2').toString().toLowerCase()}"
+                ? "structure_validation_${normalizedTerminalValidator}"
                 : params.run_ppiflow_maturation == true || params.run_maturation == true
                     ? 'ppiflow_maturation'
                     : 'sequence_design_terminal'
     def terminalMethod = params.run_post_validation_maturation == true || params.run_ppiflow_maturation == true || params.run_maturation == true
             ? 'ppiflow'
             : params.run_structure_validation != false
-                ? (params.structure_validator ?: 'boltz2').toString().toLowerCase()
+                ? normalizedTerminalValidator
                 : params.seq_design_caliby == true
                     ? 'caliby'
                     : 'fampnn'
 
-    if (params.run_frustrampnn == true) {
-        def requiredness = params.frustrampnn_requiredness ?: 'required'
-        if (requiredness != 'required') {
-            error('antibody_denovo:frustrampnn_requiredness_must_be_required')
-        }
-        if (!(params.frustrampnn_settings instanceof CharSequence)) {
-            error('Enabled FrustraMPNN requires complete typed --frustrampnn_settings')
-        }
-        if (!(params.frustrampnn_settings_value_origin instanceof CharSequence) ||
-            !(params.frustrampnn_settings_value_origin.toString() in ['bms_default', 'operator_request'])) {
-            error('Enabled FrustraMPNN requires canonical --frustrampnn_settings_value_origin')
-        }
-        def settingsValueOrigin = params.frustrampnn_settings_value_origin.toString()
-        def settingsBytes = params.frustrampnn_settings.toString().getBytes('UTF-8')
-        if (settingsBytes.length > FRUSTRAMPNN_SETTINGS_MAX_BYTES) {
-            error("frustrampnn_settings exceeds ${FRUSTRAMPNN_SETTINGS_MAX_BYTES} byte limit")
-        }
-        def rawSettings
-        try {
-            rawSettings = new JsonSlurper().parseText(params.frustrampnn_settings.toString())
-            requireCompleteFrustraMPNNSettings(rawSettings)
-        } catch (Exception exc) {
-            error("Enabled FrustraMPNN requires complete typed --frustrampnn_settings: ${exc.message}")
-        }
-        def canonicalSettingsBytes = canonicalJsonBytes(rawSettings)
-        if (!Arrays.equals(settingsBytes, canonicalSettingsBytes)) {
-            error('frustrampnn_settings must be exact compact canonical JSON')
-        }
-        def settingsBase64 = settingsBytes.encodeBase64().toString()
-        def settingsSha256 = sha256Hex(canonicalJsonBytes(
-            requestedFrustraMPNNSettingsHashPayload(rawSettings, settingsValueOrigin)
-        ))
-        log.info("Step 4.x: Running canonical FrustraMPNN on final antibody candidates...")
+    if (params.get('run_frustratometer', false) == true) {
+        if (!params.job_id) error('PyTorch Frustratometer parent execution requires --job_id')
+        def settingsText = (params.get('frustratometer_settings', null) ?: '{}').toString()
+        def settingsBase64 = settingsText.getBytes('UTF-8').encodeBase64().toString()
+        log.info("Step 4.x: Running PyTorch Frustratometer on final antibody candidates...")
         typed_terminal_candidates = final_designs.flatMap { candidate_meta, structure_or_structures ->
             def structures = structure_or_structures instanceof Collection
                 ? new ArrayList(structure_or_structures as Collection)
@@ -3133,27 +2939,24 @@ if (shouldPauseAfterFampnn || shouldPauseAfterCaliby) {
             def preparedCandidate = antibodyTerminalCandidate(candidate_meta, structures[0], terminalStage, terminalMethod)
             [tuple(preparedCandidate[0], preparedCandidate[1])]
         }
-        def frustrampnn_candidate_count = typed_terminal_candidates.map { _candidate -> 1 }.count()
-        CheckFrustraYield(frustrampnn_candidate_count)
+        def frustratometer_candidate_count = typed_terminal_candidates.map { _candidate -> 1 }.count()
+        CheckFrustraYield(frustratometer_candidate_count)
 
-        SchedulerFrustraMPNNParentFanout(
+        FrustratometerParentFanout(
             typed_terminal_candidates,
             Channel.value(params.job_id.toString()),
             Channel.value('antibody_denovo'),
-            Channel.value(params.frustrampnn_settings.toString()),
-            Channel.value(settingsValueOrigin),
+            Channel.value(settingsBase64),
         )
-        frustrampnn_results = SchedulerFrustraMPNNParentFanout.out.receipt
+        frustratometer_results = FrustratometerParentFanout.out.receipt
     } else {
-        ReportAntibodyFrustraMPNNNotRequested(Channel.value('not_requested'))
-        frustrampnn_results = ReportAntibodyFrustraMPNNNotRequested.out.result
+        frustratometer_results = Channel.empty()
     }
-
     }
 
     emit:
     designs = final_designs // Final antibody designs
-    frustrampnn_results = frustrampnn_results // Typed canonical component result/status stream
+    frustratometer_results = frustratometer_results // Typed canonical component result/status stream
     immunogenicity = immunogenicity_scores // AntiBERTy PLL scores
     backbones = backbone_designs // RFantibody backbones after optional coarse screening/review staging
 }

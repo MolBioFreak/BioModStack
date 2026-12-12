@@ -12,6 +12,7 @@ under `docs/plans/` and should not be mistaken for the product truth.
 - [Nonproduction Installation](Nonproduction_Installation.md)
 - [Desktop Runtime and Shell Architecture](Desktop_Runtime_and_Shell_Architecture.md)
 - [Structure Design and Refinement](Structure_Design_and_Refinement.md)
+- [Molecular Dynamics Suite](Molecular_Dynamics_Suite.md)
 - [Lab Automation, Mol Bio, and Sequencing](Lab_Automation_MolBio_and_Sequencing.md)
 - [Results and Analysis](Results_and_Analysis.md)
 - [Model Configuration, Operator Control, and Agent Parity](Model_Configuration_Operator_Control_and_Agent_Parity.md)
@@ -20,16 +21,14 @@ under `docs/plans/` and should not be mistaken for the product truth.
 
 - [API README](../platform/api/README.md)
 - [Frontend README](../platform/frontend/README.md)
-- [Electron shell README](../platform/desktop-electron/README.md)
+- [Tool Installer](Tool_Installer.md)
 - [Model Integrations](ai_guidance/Model_Integrations.md)
-- [FrustraMPNN global configuration and analysis workbench specification](specs/frustrampnn-global-configuration-analysis-workbench.md)
 - [Remote worker execution, cache, and explicit result retrieval](Remote_Worker_Execution_and_Cache.md) — revision contract; see its explicit software/live acceptance boundaries.
 
 ## Active plans
 
 - [Remote Bridge 1.0 specification](specs/remote-bridge-1.0.md) — approved design baseline, not a claim of deployed capability; Neurosnap integration deferred.
 
-- [Global FrustraMPNN 100% implementation plan](plans/2026-08-08-frustrampnn-global-100-implementation.md)
 
 ## Canonical doc roles
 
@@ -54,7 +53,7 @@ under `docs/plans/` and should not be mistaken for the product truth.
 The canonical docs set now covers:
 
 - containerized core runtime plus the host-native workflow-adapter boundary
-- browser, Electron, GTK, and optional Android thin-shell/update surfaces
+- browser, lightweight GTK4/Libadwaita desktop launcher (`scripts/bms_launcher`), and optional Android thin-shell/update surfaces
 - structure design, validation, refinement, and experimental workflow families
 - mol bio construct editing and sequence operations
 - nanopore/NGS launch and review surfaces

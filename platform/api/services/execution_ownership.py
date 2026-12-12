@@ -317,25 +317,46 @@ def cancellation_intent_requested(job: object) -> bool:
     )
 
 
-def attach_scheduler_gpu_assignment(params: object, gpu_id: int) -> dict[str, Any]:
-    """Add a scheduler GPU and retain the user value for terminal cleanup."""
+def attach_scheduler_gpu_assignment(
+    params: object,
+    gpu_id: int | list[int] | tuple[int, ...],
+) -> dict[str, Any]:
+    """Add scheduler GPU(s) and retain user values for terminal cleanup.
+
+    Preserves the exact byte-identical single-GPU schema when one GPU is assigned
+    so deterministic Boltz/Core scientific persistence digests remain unchanged.
+    """
     original = params_mapping(params)
     if SCHEDULER_GPU_ASSIGNMENT_PARAM in original:
         raise ExecutionOwnershipError("scheduler GPU assignment metadata already exists")
+    if isinstance(gpu_id, (list, tuple)):
+        gpu_ids = [int(g) for g in gpu_id]
+        if not gpu_ids:
+            raise ExecutionOwnershipError("scheduler GPU assignment requires at least one GPU")
+    else:
+        gpu_ids = [int(gpu_id)]
+    primary_gpu = gpu_ids[0]
     had_user_value = "gpu_id" in original
     assigned = dict(original)
-    assigned["gpu_id"] = int(gpu_id)
-    assigned[SCHEDULER_GPU_ASSIGNMENT_PARAM] = {
+    assigned["gpu_id"] = primary_gpu
+    marker: dict[str, Any] = {
         "schema": SCHEDULER_GPU_ASSIGNMENT_SCHEMA,
-        "assigned_gpu": int(gpu_id),
+        "assigned_gpu": primary_gpu,
         "original_gpu_id_present": had_user_value,
         "original_gpu_id": original.get("gpu_id") if had_user_value else None,
     }
+    if len(gpu_ids) > 1:
+        had_user_gpu_ids = "gpu_ids" in original
+        assigned["gpu_ids"] = ",".join(str(g) for g in gpu_ids)
+        marker["assigned_gpus"] = gpu_ids
+        marker["original_gpu_ids_present"] = had_user_gpu_ids
+        marker["original_gpu_ids"] = original.get("gpu_ids") if had_user_gpu_ids else None
+    assigned[SCHEDULER_GPU_ASSIGNMENT_PARAM] = marker
     return assigned
 
 
 def release_scheduler_gpu_assignment(params: object) -> dict[str, Any]:
-    """Remove scheduler ownership and restore any user-supplied GPU value."""
+    """Remove scheduler ownership and restore any user-supplied GPU value(s)."""
     normalized = params_mapping(params)
     marker = normalized.pop(SCHEDULER_GPU_ASSIGNMENT_PARAM, None)
     if marker is None:
@@ -348,6 +369,11 @@ def release_scheduler_gpu_assignment(params: object) -> dict[str, Any]:
         normalized["gpu_id"] = marker["original_gpu_id"]
     else:
         normalized.pop("gpu_id", None)
+    if "assigned_gpus" in marker:
+        if bool(marker.get("original_gpu_ids_present")):
+            normalized["gpu_ids"] = marker.get("original_gpu_ids")
+        else:
+            normalized.pop("gpu_ids", None)
     return normalized
 
 

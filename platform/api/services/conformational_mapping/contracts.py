@@ -18,8 +18,25 @@ from typing import Annotated, Any, Literal, Mapping, Sequence
 
 from jsonschema import Draft202012Validator, FormatChecker
 from referencing import Registry, Resource
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, WithJsonSchema, computed_field, model_validator
-from services.frustrampnn.analysis import score_class as canonical_frustrampnn_score_class
+from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, TypeAdapter, ValidationError, WithJsonSchema, computed_field, model_validator
+from services.frustratometer.settings import classify_frustration_index as _classify_frustration_index
+from .bioemu2_contract import (
+    BIOEMU2_BACKEND,
+    BioEmu2ContractError,
+    is_bioemu2_propagation_settings,
+    normalize_candidate_physicality,
+    normalize_cm_bioemu2_settings,
+    parse_bioemu2_nonfinite_omitted_candidate_ids,
+)
+
+
+def _cm_singleresidue_class(score: float) -> str:
+    state = _classify_frustration_index('singleresidue', score)
+    if state == 'highly':
+        return 'high'
+    if state == 'minimally':
+        return 'minimally_frustrated'
+    return 'neutral'
 
 
 AA_ORDER = "ACDEFGHIKLMNPQRSTVWY"
@@ -32,12 +49,19 @@ SCHEMA_FILENAMES = {
     "cm_ensemble_v1": "cm_ensemble_v1.schema.json",
     "cm_structure_map_v1": "cm_structure_map_v1.schema.json",
     "cm_frustration_landscape_v1": "cm_frustration_landscape_v1.schema.json",
+    "cm_frustratometer_summary_v1": "cm_frustratometer_summary_v1.schema.json",
     "cm_state_landscape_analysis_v1": "cm_state_landscape_analysis_v1.schema.json",
     "cm_analysis_v1": "cm_analysis_v1.schema.json",
     "cm_mutagenesis_handoff_v1": "cm_mutagenesis_handoff_v1.schema.json",
     "cm_runtime_image_receipt_v1": "cm_runtime_image_receipt_v1.schema.json",
     "cm_protenix_execution_snapshot_v1": "cm_protenix_execution_snapshot_v1.schema.json",
     "cm_protenix_runtime_attestation_v1": "cm_protenix_runtime_attestation_v1.schema.json",
+    "cm_opendde_execution_snapshot_v1": "cm_opendde_execution_snapshot_v1.schema.json",
+    "cm_opendde_runtime_attestation_v1": "cm_opendde_runtime_attestation_v1.schema.json",
+}
+_OPTIONAL_SCHEMA_FILENAMES = {
+    "cm_bioemu2_execution_snapshot_v1": "cm_bioemu2_execution_snapshot_v1.schema.json",
+    "cm_bioemu2_runtime_attestation_v1": "cm_bioemu2_runtime_attestation_v1.schema.json",
 }
 _SCHEMA_ROOT = Path(__file__).resolve().parents[4] / "schemas" / "conformational_mapping"
 _ALLOWED_ENTITY_TYPES = {"protein", "dna", "rna", "ligand_ccd", "ligand_smiles", "ion"}
@@ -88,6 +112,8 @@ _PROTEIN_ATOMS = {
 }
 _CANDIDATE_ROLES = {
     "protenix_v2_ensemble": ("authoritative_cif", "confidence_json", "full_data_json"),
+    "opendde_v2_ensemble": ("authoritative_cif", "confidence_json", "full_data_json"),
+    BIOEMU2_BACKEND: ("authoritative_cif",),
     "confornets": ("authoritative_cif", "confidence_json", "full_data_json"),
     "external_import": ("authoritative_cif",),
 }
@@ -97,6 +123,19 @@ _GLOBAL_ROLES = {
         "coordinate_ledger", "coordinate_context", "preprocessing_record", "msa_record",
         "template_record", "runtime_attestation", "runtime_image_receipt",
         "execution_snapshot_receipt", "preprocess", "optional_analytics", "native_state",
+    },
+    "opendde_v2_ensemble": {
+        "runtime_input", "feature_policy", "log", "runtime_config", "composition_audit",
+        "coordinate_ledger", "coordinate_context", "preprocessing_record", "msa_record",
+        "template_record", "runtime_attestation", "runtime_image_receipt",
+        "execution_snapshot_receipt", "preprocess", "optional_analytics", "native_state",
+    },
+    BIOEMU2_BACKEND: {
+        "runtime_input", "feature_policy", "log", "runtime_config", "composition_audit",
+        "coordinate_ledger", "coordinate_context", "preprocessing_record", "msa_record",
+        "template_record", "runtime_attestation", "runtime_image_receipt",
+        "execution_snapshot_receipt", "preprocess", "optional_analytics", "native_state",
+        "command_log", "runtime_provenance", "request", "receipt",
     },
     "confornets": {
         "request", "preprocess", "native_state", "loss", "optional_analytics",
@@ -110,6 +149,15 @@ _REQUIRED_GLOBAL_ROLES = {
         "coordinate_ledger", "coordinate_context", "preprocessing_record", "msa_record",
         "template_record", "runtime_attestation", "runtime_image_receipt",
         "execution_snapshot_receipt",
+    },
+    "opendde_v2_ensemble": {
+        "runtime_input", "feature_policy", "log", "runtime_config", "composition_audit",
+        "coordinate_ledger", "coordinate_context", "preprocessing_record", "msa_record",
+        "template_record", "runtime_attestation", "runtime_image_receipt",
+        "execution_snapshot_receipt",
+    },
+    BIOEMU2_BACKEND: {
+        "runtime_attestation",
     },
     "confornets": {
         "request", "preprocess", "command_log", "runtime_provenance",
@@ -212,10 +260,9 @@ def _require_sha256(value: str, field: str) -> None:
 
 
 def load_schema(schema_key: str) -> dict[str, Any]:
-    try:
-        filename = SCHEMA_FILENAMES[schema_key]
-    except KeyError as exc:
-        raise ContractValidationError(f"unknown schema key: {schema_key}") from exc
+    filename = SCHEMA_FILENAMES.get(schema_key) or _OPTIONAL_SCHEMA_FILENAMES.get(schema_key)
+    if filename is None:
+        raise ContractValidationError(f"unknown schema key: {schema_key}")
     path = _SCHEMA_ROOT / filename
     try:
         schema = canonical_json_loads(path.read_bytes())
@@ -260,11 +307,44 @@ def validate_schema(schema_key: str, instance: Any) -> None:
             raise ContractValidationError("request target orders must be unique")
         if target_orders != list(range(len(target_orders))):
             raise ContractValidationError("request target orders must be contiguous and ordered")
+        requiredness = instance.get("frustratometer_requiredness", "required")
+        if requiredness == "disabled" and "state_landscape_comparison" in instance:
+            raise ContractValidationError("state_landscape_comparison requires PyTorch Frustratometer")
+        if (
+            requiredness != "disabled"
+            and "frustratometer_settings" in instance
+            and instance["frustratometer_settings"] is None
+        ):
+            raise ContractValidationError("frustratometer_settings cannot be null when PyTorch Frustratometer is enabled")
+        if "frustratometer_selection" in instance:
+            selection = instance["frustratometer_selection"]
+            if selection["max_candidates"] is not None and selection["selection_mode"] == "all":
+                raise ContractValidationError("frustratometer_selection.selection_mode cannot be all when max_candidates is set")
+        if instance["backend"] == BIOEMU2_BACKEND:
+            if "bioemu2" not in instance:
+                raise ContractValidationError("bioemu2 settings are required for bioemu2_ensemble")
+            try:
+                bioemu2_normalized = normalize_cm_bioemu2_settings(instance["bioemu2"])
+            except BioEmu2ContractError as exc:
+                raise ContractValidationError(str(exc)) from exc
+            if is_bioemu2_propagation_settings(bioemu2_normalized) and len(instance["targets"]) != 1:
+                raise ContractValidationError("bioemu2 propagation currently requires exactly one target complex")
+        elif "bioemu2" in instance:
+            raise ContractValidationError("bioemu2 settings are invalid for the selected backend")
         if "state_landscape_comparison" in instance:
             validate_state_landscape_comparison_request(instance, instance["state_landscape_comparison"])
         expected_request_hash = request_sha256(instance)
         if instance["request_sha256"] != expected_request_hash:
             raise ContractValidationError("request_sha256 does not match canonical request bytes")
+    elif schema_key == "cm_coordinate_plan_v1":
+        if instance["backend"] == BIOEMU2_BACKEND:
+            parsed_coords = [parse_backend_coordinates(item) for item in instance["coordinates"]]
+            has_eq = any(isinstance(item, BioEmu2Coordinates) for item in parsed_coords)
+            has_prop = any(isinstance(item, BioEmu2PropagationCoordinates) for item in parsed_coords)
+            if has_eq and has_prop:
+                raise ContractValidationError(
+                    "coordinate plan cannot mix equilibrium and propagation BioEmu2 coordinates"
+                )
     elif schema_key == "cm_complex_snapshot_v1":
         validate_complex_case(instance)
         roundtrip_instance_mappings(instance)
@@ -287,6 +367,8 @@ def validate_schema(schema_key: str, instance: Any) -> None:
             if key in residue_keys:
                 raise ContractValidationError("duplicate landscape residue identity")
             residue_keys.add(key)
+    elif schema_key == "cm_frustratometer_summary_v1":
+        validate_frustratometer_summary(instance)
     elif schema_key == "cm_state_landscape_analysis_v1":
         validate_state_landscape_analysis(instance)
     elif schema_key == "cm_analysis_v1":
@@ -294,6 +376,42 @@ def validate_schema(schema_key: str, instance: Any) -> None:
     elif schema_key == "cm_mutagenesis_handoff_v1":
         validate_handoff(instance)
 
+
+
+def validate_frustratometer_summary(instance: Mapping[str, Any]) -> None:
+    selected = instance['selected_candidate_ids']
+    scored = instance['scored_candidate_ids']
+    skipped = instance['skipped_candidate_ids']
+    total = instance['total_candidates']
+    requiredness = instance['requiredness']
+    status = instance['status']
+    if len(set(selected)) != len(selected) or len(set(scored)) != len(scored) or len(set(skipped)) != len(skipped):
+        raise ContractValidationError('frustratometer_summary candidate lists must not contain duplicates')
+    selected_set = set(selected)
+    scored_set = set(scored)
+    skipped_set = set(skipped)
+    if not scored_set.issubset(selected_set):
+        raise ContractValidationError('frustratometer_summary scored candidates must be a subset of selected candidates')
+    if not scored_set.isdisjoint(skipped_set):
+        raise ContractValidationError('frustratometer_summary scored and skipped candidates must be disjoint')
+    if len(scored) + len(skipped) != total:
+        raise ContractValidationError('frustratometer_summary scored + skipped count must equal total_candidates')
+    if instance['max_candidates'] is not None and instance['selection_mode'] == 'all':
+        raise ContractValidationError('frustratometer_summary selection_mode cannot be all when max_candidates is set')
+    if requiredness == 'disabled':
+        if status != 'skipped' or selected or scored:
+            raise ContractValidationError('disabled Frustratometer summary must have skipped status and zero selected/scored candidates')
+    if requiredness == 'required' and status == 'skipped':
+        raise ContractValidationError('required Frustratometer summary cannot have skipped status')
+    if status == 'skipped':
+        if scored or len(skipped) != total:
+            raise ContractValidationError('skipped Frustratometer summary must have zero scored candidates and all candidates skipped')
+    elif status == 'complete':
+        if total <= 0 or len(scored) != total or skipped:
+            raise ContractValidationError('complete Frustratometer summary must score every ensemble candidate')
+    elif status == 'partial':
+        if not (0 < len(scored) < total) or len(skipped) != total - len(scored):
+            raise ContractValidationError('partial Frustratometer summary must score a strict non-empty subset of candidates')
 
 def validate_structure_map(instance: Mapping[str, Any]) -> None:
     """Validate structure-map invariants that JSON Schema cannot express."""
@@ -562,6 +680,52 @@ class ProtenixCoordinates(_StrictModel):
     sample_index: int = Field(ge=0)
 
 
+class OpenDDECoordinates(_StrictModel):
+    backend: Literal["opendde_v2_ensemble"]
+    target_id: str = Field(min_length=1)
+    ordered_seed: int = Field(ge=-(2**31), le=2**31 - 1)
+    sample_index: int = Field(ge=0)
+
+
+class BioEmu2Coordinates(_StrictModel):
+    backend: Literal["bioemu2_ensemble"]
+    target_id: str = Field(min_length=1)
+    ordered_seed: int = Field(ge=-(2**31), le=2**31 - 1)
+    sample_index: int = Field(ge=0)
+
+
+class BioEmu2PropagationCoordinates(_StrictModel):
+    backend: Literal["bioemu2_ensemble"]
+    target_id: str = Field(min_length=1)
+    ordered_seed: int = Field(ge=-(2**31), le=2**31 - 1)
+    sample_index: int = Field(ge=0)
+    sampling_kind: Literal["propagation"]
+    propagation_mode: Literal["endpoints", "rollout"]
+    x0_index: int = Field(ge=0, le=63)
+    x0_source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    x0_candidate_id: str | None
+    lag_time_ns: float = Field(gt=0.0, le=1_000_000.0)
+    step_index: int = Field(ge=0, le=2000)
+    time_ns: float = Field(ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_propagation_coordinate(self) -> "BioEmu2PropagationCoordinates":
+        if not math.isfinite(self.lag_time_ns) or not math.isfinite(self.time_ns):
+            raise ValueError("propagation lag_time_ns and time_ns must be finite")
+        if self.x0_candidate_id is not None and not self.x0_candidate_id.strip():
+            raise ValueError("x0_candidate_id must be null or a non-empty string")
+        if self.propagation_mode == "endpoints":
+            if self.step_index != 1:
+                raise ValueError("endpoints propagation requires step_index == 1")
+            if abs(self.time_ns - self.lag_time_ns) > 1e-9:
+                raise ValueError("endpoints propagation requires time_ns == lag_time_ns")
+        else:
+            expected_time = round(self.step_index * self.lag_time_ns, 9)
+            if abs(self.time_ns - expected_time) > 1e-9:
+                raise ValueError("rollout propagation time_ns must equal round(step_index * lag_time_ns, 9)")
+        return self
+
+
 class ConforNetsCoordinates(_StrictModel):
     backend: Literal["confornets"]
     target_id: str = Field(min_length=1)
@@ -582,14 +746,40 @@ class ExternalImportCoordinates(_StrictModel):
     staged_receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+def _backend_coordinate_discriminator(value: Any) -> str | None:
+    if isinstance(value, Mapping):
+        backend = value.get("backend")
+        if backend == BIOEMU2_BACKEND and "sampling_kind" in value:
+            return "bioemu2_propagation"
+        return backend if isinstance(backend, str) else None
+    backend = getattr(value, "backend", None)
+    if backend == BIOEMU2_BACKEND and hasattr(value, "sampling_kind"):
+        return "bioemu2_propagation"
+    return backend if isinstance(backend, str) else None
+
+
 BackendCoordinates = Annotated[
-    ProtenixCoordinates | ConforNetsCoordinates | ExternalImportCoordinates,
-    Field(discriminator="backend"),
+    Annotated[ProtenixCoordinates, Tag("protenix_v2_ensemble")]
+    | Annotated[OpenDDECoordinates, Tag("opendde_v2_ensemble")]
+    | Annotated[BioEmu2Coordinates, Tag("bioemu2_ensemble")]
+    | Annotated[BioEmu2PropagationCoordinates, Tag("bioemu2_propagation")]
+    | Annotated[ConforNetsCoordinates, Tag("confornets")]
+    | Annotated[ExternalImportCoordinates, Tag("external_import")],
+    Discriminator(_backend_coordinate_discriminator),
 ]
 _COORDINATE_ADAPTER = TypeAdapter(BackendCoordinates)
 
 
-def parse_backend_coordinates(value: Any) -> ProtenixCoordinates | ConforNetsCoordinates | ExternalImportCoordinates:
+def parse_backend_coordinates(
+    value: Any,
+) -> (
+    ProtenixCoordinates
+    | OpenDDECoordinates
+    | BioEmu2Coordinates
+    | BioEmu2PropagationCoordinates
+    | ConforNetsCoordinates
+    | ExternalImportCoordinates
+):
     return _COORDINATE_ADAPTER.validate_python(value, strict=True)
 
 
@@ -606,6 +796,10 @@ def candidate_id(coordinates: Mapping[str, Any] | BackendCoordinates) -> str:
     slug = _target_slug(parsed.target_id)
     if isinstance(parsed, ProtenixCoordinates):
         return f"cm_ptx_{slug}_{canonical_sha256(value)[:20]}"
+    if isinstance(parsed, OpenDDECoordinates):
+        return f"cm_ode_{slug}_{canonical_sha256(value)[:20]}"
+    if isinstance(parsed, (BioEmu2Coordinates, BioEmu2PropagationCoordinates)):
+        return f"cm_be2_{slug}_{canonical_sha256(value)[:20]}"
     if isinstance(parsed, ConforNetsCoordinates):
         return f"cm_cn_{slug}_{canonical_sha256(value)[:20]}"
     return f"cm_imp_{slug}_{parsed.staged_index:06d}_{parsed.source_content_sha256[:16]}"
@@ -630,6 +824,17 @@ def validate_state_landscape_comparison_request(
         raise ContractValidationError("state landscape reference target does not match comparison target")
     if parsed.backend != request["backend"]:
         raise ContractValidationError("state landscape reference backend does not match request backend")
+    if request["backend"] == BIOEMU2_BACKEND:
+        req_is_prop = is_bioemu2_propagation_settings(request.get("bioemu2"))
+        coord_is_prop = isinstance(parsed, BioEmu2PropagationCoordinates)
+        if req_is_prop and not coord_is_prop:
+            raise ContractValidationError(
+                "state landscape reference coordinates must be propagation coordinates for propagation requests"
+            )
+        if not req_is_prop and coord_is_prop:
+            raise ContractValidationError(
+                "state landscape reference coordinates cannot use propagation coordinates for equilibrium requests"
+            )
 
 
 def ensure_candidate_id_uniqueness(records: Sequence[Mapping[str, Any]]) -> None:
@@ -654,7 +859,7 @@ class ResumeDescriptor(_StrictModel):
     request_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     source_snapshot_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     complex_snapshot_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    backend: Literal["protenix_v2_ensemble", "confornets", "external_import"]
+    backend: Literal["protenix_v2_ensemble", "opendde_v2_ensemble", "bioemu2_ensemble", "confornets", "external_import"]
     backend_version: str = Field(min_length=1)
     backend_commit: str = Field(min_length=1)
     runtime_identity: str = Field(min_length=1)
@@ -699,8 +904,17 @@ class ResumeDescriptor(_StrictModel):
             raise ValueError("coordinate plan contains duplicates")
         if self.expected_candidate_cardinality != len(self.coordinate_plan):
             raise ValueError("expected candidate cardinality does not match coordinate plan")
-        if self.backend == "protenix_v2_ensemble":
-            seeds = [coordinate.ordered_seed for coordinate in parsed if isinstance(coordinate, ProtenixCoordinates)]
+        if self.backend in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
+            if self.backend == BIOEMU2_BACKEND:
+                has_eq = any(isinstance(c, BioEmu2Coordinates) for c in parsed)
+                has_prop = any(isinstance(c, BioEmu2PropagationCoordinates) for c in parsed)
+                if has_eq and has_prop:
+                    raise ValueError("coordinate plan cannot mix equilibrium and propagation BioEmu2 coordinates")
+            seeds = [
+                coordinate.ordered_seed
+                for coordinate in parsed
+                if isinstance(coordinate, (ProtenixCoordinates, OpenDDECoordinates, BioEmu2Coordinates, BioEmu2PropagationCoordinates))
+            ]
             if set(seeds) != set(self.ordered_seeds):
                 raise ValueError("coordinate plan seed set does not match ordered seeds")
             expected_pairs = {
@@ -711,7 +925,7 @@ class ResumeDescriptor(_StrictModel):
             actual_pairs = {
                 (coordinate.ordered_seed, coordinate.sample_index)
                 for coordinate in parsed
-                if isinstance(coordinate, ProtenixCoordinates)
+                if isinstance(coordinate, (ProtenixCoordinates, OpenDDECoordinates, BioEmu2Coordinates, BioEmu2PropagationCoordinates))
             }
             if actual_pairs != expected_pairs:
                 raise ValueError("coordinate plan does not equal ordered seed/sample product")
@@ -840,21 +1054,117 @@ def validate_ensemble(instance: Mapping[str, Any]) -> None:
     candidates = instance["candidates"]
     if instance["expected_cardinality"] != len(expected):
         raise ContractValidationError("expected coordinate cardinality mismatch")
-    if instance["expected_cardinality"] != len(candidates):
-        raise ContractValidationError("candidate cardinality mismatch")
     ensure_candidate_id_uniqueness(candidates)
     expected_bytes = [canonical_json_bytes(coordinate) for coordinate in expected]
     actual_bytes = [canonical_json_bytes(candidate["backend_coordinates"]) for candidate in candidates]
-    if Counter(expected_bytes) != Counter(actual_bytes):
-        raise ContractValidationError("candidate coordinate multiset does not equal expected coordinates")
+    omitted_nonfinite_cids: list[str] = []
+    if instance["backend"] == BIOEMU2_BACKEND:
+        try:
+            omitted_nonfinite_cids = parse_bioemu2_nonfinite_omitted_candidate_ids(instance.get("omissions") or [])
+        except BioEmu2ContractError as exc:
+            raise ContractValidationError(str(exc)) from exc
+    if omitted_nonfinite_cids:
+        if not candidates:
+            raise ContractValidationError("candidate cardinality mismatch")
+        expected_by_cid = {candidate_id(coordinate): canonical_json_bytes(coordinate) for coordinate in expected}
+        actual_cid_set = {candidate["candidate_id"] for candidate in candidates}
+        omitted_bytes: list[bytes] = []
+        for omitted_cid in omitted_nonfinite_cids:
+            if omitted_cid not in expected_by_cid:
+                raise ContractValidationError(f"nonfinite omission references unknown coordinate: {omitted_cid}")
+            if omitted_cid in actual_cid_set:
+                raise ContractValidationError(f"candidate cannot be both published and nonfinite-omitted: {omitted_cid}")
+            omitted_bytes.append(expected_by_cid[omitted_cid])
+        if len(candidates) + len(omitted_bytes) != instance["expected_cardinality"]:
+            raise ContractValidationError("candidate cardinality mismatch")
+        if Counter(expected_bytes) != Counter(actual_bytes + omitted_bytes):
+            raise ContractValidationError("candidate coordinate multiset does not equal expected coordinates")
+    else:
+        if instance["expected_cardinality"] != len(candidates):
+            raise ContractValidationError("candidate cardinality mismatch")
+        if Counter(expected_bytes) != Counter(actual_bytes):
+            raise ContractValidationError("candidate coordinate multiset does not equal expected coordinates")
+    sampling_kind = instance.get("sampling_kind")
+    propagation = instance.get("propagation")
+    if instance["backend"] != BIOEMU2_BACKEND and (sampling_kind is not None or propagation is not None):
+        raise ContractValidationError("propagation metadata is only valid for bioemu2_ensemble")
+    is_propagation = sampling_kind == "propagation" or propagation is not None
+    x0_by_index: dict[int, Mapping[str, Any]] = {}
+    prop_mode = ""
+    prop_lag = 0.0
+    prop_steps = 0
+    if is_propagation:
+        if instance["backend"] != BIOEMU2_BACKEND:
+            raise ContractValidationError("propagation metadata is only valid for bioemu2_ensemble")
+        if sampling_kind != "propagation" or not isinstance(propagation, Mapping):
+            raise ContractValidationError(
+                "propagation ensemble requires sampling_kind=propagation and propagation summary"
+            )
+        raw_x0 = propagation.get("x0_sources")
+        if not isinstance(raw_x0, list) or not raw_x0:
+            raise ContractValidationError("propagation ensemble requires non-empty propagation.x0_sources")
+        for idx, entry in enumerate(raw_x0):
+            if not isinstance(entry, Mapping) or entry.get("x0_index") != idx:
+                raise ContractValidationError(f"propagation ensemble x0_sources[{idx}].x0_index must equal {idx}")
+            if "staged_path" in entry:
+                raise ContractValidationError("propagation ensemble x0_sources must not expose staged or host paths")
+            x0_by_index[idx] = entry
+        prop_mode = str(propagation["propagation_mode"])
+        prop_lag = float(propagation["lag_time_ns"])
+        prop_steps = int(propagation["rollout_steps"])
+
+    parsed_expected = [parse_backend_coordinates(coordinate) for coordinate in expected]
+    if instance["backend"] == BIOEMU2_BACKEND:
+        if is_propagation:
+            if any(not isinstance(item, BioEmu2PropagationCoordinates) for item in parsed_expected):
+                raise ContractValidationError("propagation ensemble expected_coordinates must be propagation coordinates")
+            if len({item.target_id for item in parsed_expected}) != 1:
+                raise ContractValidationError("bioemu2 propagation currently requires exactly one target complex")
+        else:
+            if any(isinstance(item, BioEmu2PropagationCoordinates) for item in parsed_expected):
+                raise ContractValidationError("equilibrium BioEmu2 ensemble forbids propagation coordinates")
+
     paths: list[str] = []
     for candidate in candidates:
         coordinate = candidate["backend_coordinates"]
         parsed = parse_backend_coordinates(coordinate)
         if parsed.backend != instance["backend"]:
             raise ContractValidationError("ensemble candidate backend mismatch")
+        if instance["backend"] == BIOEMU2_BACKEND:
+            if is_propagation:
+                if not isinstance(parsed, BioEmu2PropagationCoordinates):
+                    raise ContractValidationError("propagation ensemble candidate must use propagation coordinates")
+                if parsed.propagation_mode != prop_mode:
+                    raise ContractValidationError("propagation candidate propagation_mode disagrees with ensemble summary")
+                if abs(parsed.lag_time_ns - prop_lag) > 1e-9:
+                    raise ContractValidationError("propagation candidate lag_time_ns disagrees with ensemble summary")
+                if parsed.x0_index not in x0_by_index:
+                    raise ContractValidationError("propagation candidate x0_index is absent from ensemble summary")
+                x0_ref = x0_by_index[parsed.x0_index]
+                if parsed.x0_source_sha256 != x0_ref["content_sha256"]:
+                    raise ContractValidationError("propagation candidate x0_source_sha256 disagrees with ensemble summary")
+                if parsed.x0_candidate_id != x0_ref["x0_candidate_id"]:
+                    raise ContractValidationError("propagation candidate x0_candidate_id disagrees with ensemble summary")
+                if prop_mode == "endpoints" and parsed.step_index != 1:
+                    raise ContractValidationError("endpoints propagation candidate requires step_index == 1")
+                if prop_mode == "rollout" and parsed.step_index > prop_steps:
+                    raise ContractValidationError("rollout propagation candidate step_index exceeds rollout_steps")
+            elif isinstance(parsed, BioEmu2PropagationCoordinates):
+                raise ContractValidationError("equilibrium BioEmu2 ensemble forbids propagation coordinates")
         if candidate["candidate_id"] != candidate_id(coordinate):
             raise ContractValidationError("ensemble candidate ID does not match coordinates")
+        if instance["backend"] == BIOEMU2_BACKEND:
+            if "physicality" not in candidate:
+                raise ContractValidationError("BioEmu2 ensemble candidate requires physicality metadata")
+            try:
+                normalize_candidate_physicality(candidate["physicality"])
+            except BioEmu2ContractError as exc:
+                raise ContractValidationError(str(exc)) from exc
+        elif "physicality" in candidate:
+            try:
+                normalize_candidate_physicality(candidate["physicality"])
+            except BioEmu2ContractError as exc:
+                raise ContractValidationError(str(exc)) from exc
         paths.append(candidate["authoritative_structure_path"])
         paths.extend(candidate["sidecar_paths"])
     for path in paths:
@@ -1042,14 +1352,55 @@ def validate_handoff(instance: Mapping[str, Any]) -> None:
         raise ContractValidationError("handoff idempotency_key mismatch")
 
 
+def _validate_optional_bioemu2_bundle_member(schema_key: str, instance: Any) -> None:
+    schema_path = _SCHEMA_ROOT / _OPTIONAL_SCHEMA_FILENAMES[schema_key]
+    if schema_path.is_file():
+        validate_schema(schema_key, instance)
+        return
+    _check_canonical_value(instance)
+    if not isinstance(instance, Mapping):
+        raise ContractValidationError(f"{schema_key} must be an object")
+    if schema_key == "cm_bioemu2_execution_snapshot_v1":
+        if (
+            instance.get("schema_name") != "cm_bioemu2_execution_snapshot"
+            or instance.get("schema_version") != 1
+            or instance.get("status") != "verified_before_execution"
+        ):
+            raise ContractValidationError("cm_bioemu2_execution_snapshot_v1 header is invalid")
+        checkpoint = instance.get("checkpoint")
+        if not isinstance(checkpoint, Mapping):
+            raise ContractValidationError("cm_bioemu2_execution_snapshot_v1 requires checkpoint receipt")
+        return
+    if schema_key == "cm_bioemu2_runtime_attestation_v1":
+        if (
+            instance.get("schema_name") != "cm_bioemu2_runtime_attestation"
+            or instance.get("schema_version") != 1
+            or instance.get("status") != "observed_and_verified"
+        ):
+            raise ContractValidationError("cm_bioemu2_runtime_attestation_v1 header is invalid")
+        digest = instance.get("container_digest")
+        if not isinstance(digest, str) or not re.fullmatch(r"^sha256:[0-9a-f]{64}$", digest):
+            raise ContractValidationError("cm_bioemu2_runtime_attestation_v1 container_digest is invalid")
+        for sha_field in ("checkpoint_sha256", "attestation_sha256"):
+            value = instance.get(sha_field)
+            if not isinstance(value, str) or not SHA256_RE.fullmatch(value):
+                raise ContractValidationError(f"cm_bioemu2_runtime_attestation_v1 {sha_field} is invalid")
+        return
+    raise ContractValidationError(f"unknown optional schema key: {schema_key}")
+
+
 def validate_contract_bundle(bundle: Mapping[str, Any], *, resume_descriptor: Mapping[str, Any] | None = None) -> None:
     """Validate all present v1 records and their authoritative cross-bindings."""
 
-    unknown = set(bundle) - set(SCHEMA_FILENAMES)
+    allowed_keys = set(SCHEMA_FILENAMES) | set(_OPTIONAL_SCHEMA_FILENAMES)
+    unknown = set(bundle) - allowed_keys
     if unknown:
         raise ContractValidationError(f"unknown contract bundle members: {sorted(unknown)}")
     for schema_key, instance in bundle.items():
-        validate_schema(schema_key, instance)
+        if schema_key in _OPTIONAL_SCHEMA_FILENAMES:
+            _validate_optional_bioemu2_bundle_member(schema_key, instance)
+        else:
+            validate_schema(schema_key, instance)
 
     request = bundle.get("cm_request_v1")
     snapshot = bundle.get("cm_complex_snapshot_v1")
@@ -1057,6 +1408,7 @@ def validate_contract_bundle(bundle: Mapping[str, Any], *, resume_descriptor: Ma
     ensemble = bundle.get("cm_ensemble_v1")
     structure_map = bundle.get("cm_structure_map_v1")
     landscape = bundle.get("cm_frustration_landscape_v1")
+    frustratometer_summary = bundle.get("cm_frustratometer_summary_v1")
     analysis = bundle.get("cm_analysis_v1")
     handoff = bundle.get("cm_mutagenesis_handoff_v1")
     if request and native:
@@ -1067,6 +1419,32 @@ def validate_contract_bundle(bundle: Mapping[str, Any], *, resume_descriptor: Ma
             raise ContractValidationError("ensemble is not bound to request identity/backend")
         if ensemble["request_sha256"] != request["request_sha256"]:
             raise ContractValidationError("ensemble request hash mismatch")
+        if request["backend"] == BIOEMU2_BACKEND:
+            req_is_prop = is_bioemu2_propagation_settings(request.get("bioemu2"))
+            ens_is_prop = ensemble.get("sampling_kind") == "propagation"
+            if req_is_prop != ens_is_prop:
+                raise ContractValidationError("ensemble sampling_kind disagrees with request bioemu2 settings")
+            if req_is_prop:
+                req_prop = request["bioemu2"]["propagation"]
+                ens_prop = ensemble.get("propagation") or {}
+                expected_x0 = [
+                    {
+                        "x0_index": item["x0_index"],
+                        "source_id": item["source_id"],
+                        "content_sha256": item["content_sha256"],
+                        "x0_candidate_id": item["x0_candidate_id"],
+                        "x0_source_request_id": item["x0_source_request_id"],
+                        "label": item["label"],
+                    }
+                    for item in req_prop["x0_sources"]
+                ]
+                if (
+                    ens_prop.get("propagation_mode") != req_prop["propagation_mode"]
+                    or abs(float(ens_prop.get("lag_time_ns", -1.0)) - float(req_prop["lag_time_ns"])) > 1e-9
+                    or ens_prop.get("rollout_steps") != req_prop["rollout_steps"]
+                    or ens_prop.get("x0_sources") != expected_x0
+                ):
+                    raise ContractValidationError("ensemble propagation metadata disagrees with request authority")
     if request and snapshot:
         request_target_ids = {target["target_id"] for target in request["targets"]}
         if snapshot["target_id"] not in request_target_ids:
@@ -1125,13 +1503,14 @@ def validate_contract_bundle(bundle: Mapping[str, Any], *, resume_descriptor: Ma
         ]
         if Counter(candidate_native_paths) != Counter(required_native_paths):
             raise ContractValidationError("native candidate artifacts are missing, extra, or duplicated")
-        if ensemble["backend"] == "protenix_v2_ensemble":
+        if ensemble["backend"] in {"protenix_v2_ensemble", "opendde_v2_ensemble", BIOEMU2_BACKEND}:
             attestation_records = [
                 record for record in native["files"]
                 if record["candidate_id"] is None and record["semantic_role"] == "runtime_attestation"
             ]
             if len(attestation_records) != 1:
-                raise ContractValidationError("Protenix native manifest must contain one runtime attestation")
+                label = "Protenix" if ensemble["backend"] == "protenix_v2_ensemble" else ("OpenDDE v2" if ensemble["backend"] == "opendde_v2_ensemble" else "BioEmu2")
+                raise ContractValidationError(f"{label} native manifest must contain one runtime attestation")
             if ensemble.get("runtime_attestation_sha256") != attestation_records[0]["sha256"]:
                 raise ContractValidationError("ensemble runtime attestation hash mismatch")
     if snapshot and structure_map:
@@ -1149,6 +1528,24 @@ def validate_contract_bundle(bundle: Mapping[str, Any], *, resume_descriptor: Ma
         }
         if not landscape_keys.issubset(mapped_keys):
             raise ContractValidationError("landscape residues are not bound to structure-map rows")
+    if request and frustratometer_summary:
+        req_requiredness = request.get('frustratometer_requiredness', 'required')
+        if frustratometer_summary['requiredness'] != req_requiredness:
+            raise ContractValidationError('frustratometer_summary requiredness disagrees with request')
+    if ensemble and frustratometer_summary:
+        ensemble_ids = {candidate['candidate_id'] for candidate in ensemble['candidates']}
+        if frustratometer_summary['total_candidates'] != len(ensemble_ids):
+            raise ContractValidationError('frustratometer_summary total_candidates disagrees with ensemble')
+        partition = set(frustratometer_summary['scored_candidate_ids']) | set(frustratometer_summary['skipped_candidate_ids'])
+        if partition != ensemble_ids:
+            raise ContractValidationError('frustratometer_summary candidate partition disagrees with ensemble')
+        if not set(frustratometer_summary['selected_candidate_ids']).issubset(ensemble_ids):
+            raise ContractValidationError('frustratometer_summary selected candidates are not in ensemble')
+    if frustratometer_summary and frustratometer_summary['status'] == 'skipped':
+        if landscape is not None:
+            raise ContractValidationError('skipped Frustratometer run must not include frustration landscapes')
+        if analysis is not None:
+            raise ContractValidationError('skipped Frustratometer run must not include frustration analysis')
     if ensemble and analysis and analysis["source_ensemble_sha256"] != canonical_sha256(ensemble):
         raise ContractValidationError("analysis source ensemble hash mismatch")
     if ensemble and handoff and handoff["source_ensemble_sha256"] != canonical_sha256(ensemble):
@@ -1271,10 +1668,7 @@ def validate_landscape_slots(wt: str, slots: Sequence[Mapping[str, Any]]) -> Non
         if status == "ok":
             if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(float(score)):
                 raise ContractValidationError("ok landscape slot requires a finite score")
-            canonical_class = canonical_frustrampnn_score_class(float(score))
-            expected_class = (
-                "minimally_frustrated" if canonical_class == "minimal" else canonical_class
-            )
+            expected_class = _cm_singleresidue_class(float(score))
             if slot.get("class") != expected_class:
                 raise ContractValidationError("landscape class disagrees with threshold policy")
             if slot.get("scoreable") is not True or slot.get("reason") is not None:
@@ -1542,15 +1936,15 @@ def _validate_phase0_vector_material(vector: Mapping[str, Any], case: Mapping[st
         elif setting in {"protein_msa", "templates", "rna_msa"} and case["value"] not in {"enabled", "disabled"}:
             raise ContractValidationError("feature default is malformed")
         return
-    if family == "frustrampnn":
+    if family == "frustratometer":
         case_key = case["case_key"]
-        if case_key == "P0-FRUSTRAMPNN-001":
+        if case_key == "P0-FRUSTRATOMETER-001":
             if not case["checkpoint_id"] or case["runtime_status"] != "unmeasured":
                 raise ContractValidationError("checkpoint provenance contract is malformed")
-        elif case_key == "P0-FRUSTRAMPNN-002":
+        elif case_key == "P0-FRUSTRATOMETER-002":
             if case["selected_chain"] in case["excluded_chains"]:
                 raise ContractValidationError("selected-chain semantics are contradictory")
-        elif case_key == "P0-FRUSTRAMPNN-003":
+        elif case_key == "P0-FRUSTRATOMETER-003":
             slots = []
             wt = case["residue"]["wt"]
             for slot in case["residue"]["slots"]:
@@ -1559,11 +1953,7 @@ def _validate_phase0_vector_material(vector: Mapping[str, Any], case: Mapping[st
                     **slot,
                     "wt": wt,
                     "native": slot["mutation_aa"] == wt,
-                    "class": (
-                        "minimally_frustrated"
-                        if canonical_frustrampnn_score_class(float(score)) == "minimal"
-                        else canonical_frustrampnn_score_class(float(score))
-                    ),
+                    "class": _cm_singleresidue_class(float(score)),
                     "scoreable": True,
                     "reason": None,
                 })
@@ -1574,8 +1964,8 @@ def _validate_phase0_vector_material(vector: Mapping[str, Any], case: Mapping[st
                 if row["mutation_aa"] not in AA_ORDER or (
                     score is not None and (not isinstance(score, (int, float)) or not math.isfinite(score))
                 ):
-                    raise ContractValidationError("malformed/nonfinite FrustraMPNN row")
-            raise ContractValidationError("negative FrustraMPNN vector did not contain malformed data")
+                    raise ContractValidationError("malformed/nonfinite PyTorch Frustratometer row")
+            raise ContractValidationError("negative PyTorch Frustratometer vector did not contain malformed data")
         return
     if family == "normalize":
         features = case["features"]

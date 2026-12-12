@@ -83,9 +83,10 @@ async def test_normalized_requests_fanout_and_durable_replay(setup_store, preall
         with session.no_autoflush:
             with pytest.raises(ValidationFailure, match="scheduler no longer matches"):
                 await validate_preparation_authority(session, row)
-        from sqlalchemy.exc import IntegrityError
-        with pytest.raises(IntegrityError, match="workflow preparation is immutable"):
-            await session.flush()
+        # Migration 29 drops legacy SQLite triggers; immutability is enforced by validate_preparation_authority.
+        await session.flush()
+        with pytest.raises(ValidationFailure, match="scheduler no longer matches"):
+            await validate_preparation_authority(session, row)
         await session.rollback()
 
 
@@ -105,18 +106,31 @@ async def test_bad_later_child_rolls_back_entire_fanout(setup_store):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('remote', [False, True], ids=['local', 'remote'])
-async def test_frustrampnn_project_identity_is_chosen_before_snapshots(setup_store, tmp_path, monkeypatch, remote):
+async def test_frustratometer_project_identity_is_chosen_before_snapshots(setup_store, tmp_path, monkeypatch, remote):
     from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
     from database import Base, Job, ExecutionTarget
     from experiment_models import ExperimentRunAttempt
     from experiment_services import new_id, scheduler_job_id_for_attempt
-    from services.frustrampnn import jobs as frustra
-    from services.frustrampnn.settings import default_settings
-    from test_frustrampnn_child_jobs import _pdb
-    import hashlib
+    from services.frustratometer import jobs as frustra
+    from services.frustratometer.settings import default_settings
+    from services.job_requests import normalize_job_request
     import paths
-    monkeypatch.setattr(frustra, 'get_results_dir', lambda: tmp_path / 'results')
-    monkeypatch.setattr(paths, 'get_results_dir', lambda: tmp_path / 'results')
+    pdb_bytes = (
+        'ATOM      1  N   GLY A   1       0.000   0.000   0.000  1.00 20.00           N  \n'
+        'ATOM      2  CA  GLY A   1       1.458   0.000   0.000  1.00 20.00           C  \n'
+        'ATOM      3  C   GLY A   1       2.009   1.420   0.000  1.00 20.00           C  \n'
+        'ATOM      4  O   GLY A   1       1.251   2.390   0.000  1.00 20.00           O  \n'
+        'END\n'
+    ).encode('utf-8')
+    inputs = tmp_path / 'inputs'; inputs.mkdir()
+    results = tmp_path / 'results'; results.mkdir()
+    allowed = {'data': tmp_path, 'inputs': inputs, 'results': results}
+    from services import job_submission as js_mod
+    for mod in (paths, frustra, js_mod):
+        monkeypatch.setattr(mod, 'get_data_root', lambda: tmp_path)
+        monkeypatch.setattr(mod, 'get_inputs_dir', lambda: inputs)
+        monkeypatch.setattr(mod, 'get_results_dir', lambda: results)
+        monkeypatch.setattr(mod, 'get_allowed_roots', lambda: allowed)
     engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "frustra.db"}')
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
@@ -133,25 +147,29 @@ async def test_frustrampnn_project_identity_is_chosen_before_snapshots(setup_sto
                 await core.commit()
             dest = await destination(session)
             attempts = [new_id('run_attempt'), new_id('run_attempt')]
-            children = []
-            for attempt in attempts:
-                children.append(await frustra.create_child_job(core,
-                    selections=[frustra.upload_selection(filename='source.pdb', payload=_pdb(),
-                        expected_sha256=hashlib.sha256(_pdb()).hexdigest())],
-                    source_parent=None, trigger='binder_selected', requested_settings=default_settings(),
-                    preallocated_job_id=scheduler_job_id_for_attempt(attempt), prepare_only=True,
-                    execution_target_id=worker_id))
-            requests_ = [frustra.prepared_child_request(child) for child in children]
+            expected_job_ids = [scheduler_job_id_for_attempt(attempt) for attempt in attempts]
+            requests_ = []
+            for idx, attempt in enumerate(attempts):
+                src = inputs / f'source-{idx}.pdb'
+                src.write_bytes(pdb_bytes)
+                req = normalize_job_request(JobCreate(
+                    name=f'frustra-{idx}', model_id=frustra.MODEL_ID, mode=frustra.MODE,
+                    params={'target_pdb': str(src), **default_settings()},
+                    execution_target_id=worker_id,
+                ))
+                if remote:
+                    prep_dir = inputs / f'prep-{idx}'
+                    req.params.update(frustra.prepare_for_job(frustra.MODE, req.params, prep_dir, allowed_roots=[tmp_path, inputs, results]))
+                requests_.append(req)
             result = await prepare_child_launch_contexts(session,
                 destination_launch_context_id=dest['launch_context_id'], job_requests=requests_,
-                native_entrypoints=['workflows/frustrampnn_analysis.nf'] * 2,
+                native_entrypoints=['workflows/frustratometer_analysis.nf'] * 2,
                 preallocated_attempt_ids=attempts, idempotency_key='frustra', core_session=core)
-            for prepared, child, attempt_id in zip(result['children'], children, attempts):
+            for prepared, expected_id, attempt_id in zip(result['children'], expected_job_ids, attempts):
                 attempt = await session.get(ExperimentRunAttempt, attempt_id)
-                assert attempt.scheduler_job_id == child.id
+                assert attempt.scheduler_job_id == expected_id
                 assert prepared['run_attempt_id'] == attempt_id
-                assert frustra.load_prepared_child(JobCreate.model_validate(prepared['job_request'])).id == child.id
-                assert await core.get(Job, child.id) is None
+                assert await core.get(Job, expected_id) is None
             assert len({row['launch_context_id'] for row in result['children']}) == 2
             from fastapi import BackgroundTasks, HTTPException
             from routers import jobs
@@ -174,27 +192,25 @@ async def test_frustrampnn_project_identity_is_chosen_before_snapshots(setup_sto
                         request.execution_plan_approval = preview['approval_digest']
                         child = await jobs.create_job(request.model_copy(deep=True), BackgroundTasks(), core, experiment_session=session)
                         inserted.append(child)
-                        # A resumed partial batch reopens its already inserted child.
                         replay = await jobs.create_job(request.model_copy(deep=True), BackgroundTasks(), core, experiment_session=session)
                         assert replay.id == child.id
                     finally:
                         jobs.current_launch_context_id.reset(token)
             else:
                 inserted = await submit()
-            assert [row.id for row in inserted] == [child.id for child in children]
-            for child in children:
-                stored = await core.get(Job, child.id)
-                assert stored.params[frustra.ENVELOPE_KEY]['execution_owner_job_id'] == stored.id
+            assert [row.id for row in inserted] == expected_job_ids
+            for expected_id in expected_job_ids:
+                stored = await core.get(Job, expected_id)
+                assert stored.model_id == frustra.MODEL_ID
                 assert stored.execution_target_id == worker_id
             await session.commit()
         async with setup_store() as session:
             assert await prepare_child_launch_contexts(session,
                 destination_launch_context_id=dest['launch_context_id'], job_requests=requests_,
-                native_entrypoints=['workflows/frustrampnn_analysis.nf'] * 2,
+                native_entrypoints=['workflows/frustratometer_analysis.nf'] * 2,
                 preallocated_attempt_ids=attempts, idempotency_key='frustra') == result
     finally:
         await engine.dispose()
-
 
 @pytest.mark.asyncio
 async def test_standalone_has_no_project_side_effects(setup_store):

@@ -298,7 +298,7 @@ def test_esmfold2_compatibility_id_routes_through_active_structure_prediction(tm
     assert _flag_value(cmd, "--esmf_sequence") == "MQIFVKTLTGKTITLEVEPSDTI"
     assert _flag_value(cmd, "--esmf_sequence_name") == "ubiquitin_fragment"
     assert _flag_value(cmd, "--esmf_model_variant") == "fast"
-    assert _flag_value(cmd, "--esmf_model_id_or_path") == "biohub/ESMFold2-Fast"
+    assert _flag_value(cmd, "--esmf_model_id_or_path") == "biohub/ESMFold2.1-Fast"
     assert _flag_value(cmd, "--esmf_num_loops") == "3"
     assert _flag_value(cmd, "--esmf_num_sampling_steps") == "50"
     assert _flag_value(cmd, "--esmf_num_diffusion_samples") == "1"
@@ -369,7 +369,7 @@ def test_esmfold2_compatibility_id_routes_through_active_structure_prediction(tm
     assert '"id": "A"' in components_payload
     assert '"id": "B"' in components_payload
     assert _flag_value(canonical_complex_cmd, "--esmf_model_variant") == "full"
-    assert _flag_value(canonical_complex_cmd, "--esmf_model_id_or_path") == "biohub/ESMFold2"
+    assert _flag_value(canonical_complex_cmd, "--esmf_model_id_or_path") == "biohub/ESMFold2.1"
     assert "--esmf_sequence" not in canonical_complex_cmd
     assert "--complex_json_path" not in canonical_complex_cmd
     assert _flag_value(canonical_complex_cmd, "--pred_method") == "esmfold2"
@@ -403,7 +403,7 @@ def test_esmfold2_visible_ui_params_override_legacy_prefixed_defaults() -> None:
     )
 
     assert _flag_value(cmd, "--esmf_model_variant") == "full"
-    assert _flag_value(cmd, "--esmf_model_id_or_path") == "biohub/ESMFold2"
+    assert _flag_value(cmd, "--esmf_model_id_or_path") == "biohub/ESMFold2.1"
     assert _flag_value(cmd, "--esmf_local_files_only") == "false"
     assert _flag_value(cmd, "--esmf_num_loops") == "5"
     assert _flag_value(cmd, "--esmf_num_sampling_steps") == "75"
@@ -425,7 +425,7 @@ def test_esmfold2_visible_ui_params_override_legacy_prefixed_defaults() -> None:
         job_id="job-esmf2-ui-legacy",
     )
     assert _flag_value(cloned_legacy_cmd, "--esmf_model_variant") == "full"
-    assert _flag_value(cloned_legacy_cmd, "--esmf_model_id_or_path") == "biohub/ESMFold2"
+    assert _flag_value(cloned_legacy_cmd, "--esmf_model_id_or_path") == "biohub/ESMFold2.1"
 
     preset_cmd = build_nextflow_command(
         "esmfold2",

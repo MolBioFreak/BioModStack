@@ -1,6 +1,6 @@
 # ESMFold2 native input and execution semantics
 
-Authority: installed Biohub `esm` commit `c94ed8d763bbd7088b296949e5b401e8ea12073a`, Biohub `transformers` commit `3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf`. These are the runtime-definition pins, not a claim that an arbitrary deployed image was attested.
+Authority: installed Biohub `esm` v3.5.1 commit `0e49787c701f63416d39b0007a2ee4269e740620` (native `esm.models.esmfold2.EsmFold2Model`, default checkpoints `biohub/ESMFold2.1-Fast` and `biohub/ESMFold2.1`, CUDA defaults `esmc_precision="fp8"`, `set_kernel_backend("fast")`, and `ESMFOLD2_BF16_DIT_GEMM=1`). Historical v1 outputs (`c94ed8d763bbd7088b296949e5b401e8ea12073a` / `3a8956fb4d4ea16b0ec8e71deef2c2909b6a5cbf`) remain accepted for persisted readback. These are the runtime-definition pins, not a claim that an arbitrary deployed image was attested.
 
 ## Input dialect
 

@@ -12,13 +12,17 @@ from pathlib import Path
 
 STATE_HOME = Path(os.getenv("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))).expanduser().resolve()
 LOG_DIR = STATE_HOME / "biomodstack" / "logs"
-LOG_PATHS = [
-    LOG_DIR / "api.log",
-    LOG_DIR / "worker.log",
-    LOG_DIR / "frontend.log",
-    LOG_DIR / "workflow-adapter.log",
-    LOG_DIR / "core-runtime.log",
-]
+CANONICAL_LOG_FILENAMES = (
+    "api.log",
+    "worker.log",
+    "frontend.log",
+    "development-workflow-adapter.log",
+    "production-workflow-adapter.log",
+    "telemetry.log",
+    "mobile-update-publisher.log",
+    "core-runtime.log",
+)
+LOG_PATHS = [LOG_DIR / name for name in CANONICAL_LOG_FILENAMES]
 DEFAULT_MAX_BYTES = 10 * 1024 * 1024
 DEFAULT_BACKUP_COUNT = 5
 

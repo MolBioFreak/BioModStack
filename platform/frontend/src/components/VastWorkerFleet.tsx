@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import {
     activateExecutionTarget,
@@ -10,6 +10,11 @@ import {
     type ExecutionTarget,
 } from '../lib/api';
 import { formatDuration } from './telemetryCards';
+import {
+    ExecutionTargetPartitionEditor,
+    formatPartitionSummary,
+    readPartitionPolicy,
+} from './ExecutionTargetPartitionEditor';
 
 type ExecutionTargetsQuery = Pick<UseQueryResult<Awaited<ReturnType<typeof fetchExecutionTargets>>>,
     'data' | 'error' | 'isError' | 'isSuccess'>;
@@ -34,6 +39,8 @@ export function VastWorkerFleet({ executionTargetsQuery, compact = false }: {
     compact?: boolean;
 }) {
     const queryClient = useQueryClient();
+    const [forceDetachTargetId, setForceDetachTargetId] = useState<string | null>(null);
+    const [openPartitionTargetId, setOpenPartitionTargetId] = useState<string | null>(null);
     const vastDiscoverMutation = useMutation({
         mutationFn: refreshVastExecutionTargets,
         onSuccess: () => queryClient.invalidateQueries({ queryKey: ['execution-targets'] }),
@@ -41,7 +48,8 @@ export function VastWorkerFleet({ executionTargetsQuery, compact = false }: {
     const attachVastMutation = useMutation({
         mutationFn: (providerInstanceId: string) => {
             const target = executionTargetsQuery.data?.data.find(item => item.provider_instance_id === providerInstanceId);
-            return activateExecutionTarget(providerInstanceId, target?.active
+            const preserveEndpoint = Boolean(target && (target.active || target.state !== 'discovered') && target.remote_root);
+            return activateExecutionTarget(providerInstanceId, preserveEndpoint && target
                 ? { username: target.username ?? undefined, remote_root: target.remote_root } : undefined);
         },
         onSettled: () => queryClient.invalidateQueries({ queryKey: ['execution-targets'] }),
@@ -61,12 +69,21 @@ export function VastWorkerFleet({ executionTargetsQuery, compact = false }: {
         onSuccess: () => queryClient.invalidateQueries({ queryKey: ['execution-targets'] }),
     });
     const detachVastMutation = useMutation({
-        mutationFn: deactivateExecutionTarget,
+        mutationFn: ({ targetId, force = false }: { targetId: string; force?: boolean }) =>
+            deactivateExecutionTarget(targetId, force ? { force: true } : undefined),
         onSuccess: (response) => {
+            setForceDetachTargetId(null);
             if (window.sessionStorage.getItem(EXECUTION_TARGET_STORAGE_KEY) === response.data.id) {
                 window.sessionStorage.removeItem(EXECUTION_TARGET_STORAGE_KEY);
+                window.dispatchEvent(new Event('bms:execution-target-change'));
             }
             return queryClient.invalidateQueries({ queryKey: ['execution-targets'] });
+        },
+        onError: (error, variables) => {
+            const message = vastOperationErrorMessage(error);
+            if (!variables.force && /unpulled|force=true/i.test(message)) {
+                setForceDetachTargetId(variables.targetId);
+            }
         },
     });
     // Inventory refresh never changes placement. The picker blocks an unavailable selection.
@@ -90,7 +107,7 @@ export function VastWorkerFleet({ executionTargetsQuery, compact = false }: {
             </div>
             {vastDiscoverMutation.isError && (
                 <div className="rounded-2xl border border-red-500/20 bg-red-500/10 p-3 text-sm text-red-200">
-                    Vast discovery failed: {vastDiscoverMutation.error instanceof Error ? vastDiscoverMutation.error.message : 'unknown error'}
+                    Vast discovery failed: {vastOperationErrorMessage(vastDiscoverMutation.error)}
                 </div>
             )}
             {vastDiscoverMutation.isSuccess && (
@@ -125,69 +142,107 @@ export function VastWorkerFleet({ executionTargetsQuery, compact = false }: {
                         const canAttach = !target.can_remove_from_list && !isReady && !isAttaching && Boolean(target.host && target.port);
                         const session = target.active ? sessionCost(target) : null;
                         const activeJobs = target.active_job_ids?.length ?? 0;
+                        const partitionSummary = formatPartitionSummary(readPartitionPolicy(target));
+                        const isPartitionOpen = openPartitionTargetId === target.id && !target.can_remove_from_list;
                         return (
                             <div
                                 key={target.id}
-                                className="flex flex-col items-stretch gap-3 rounded-2xl border border-[var(--border-primary)] bg-[var(--surface-control,var(--bg-secondary))] p-3 sm:flex-row sm:items-center"
+                                className="flex flex-col gap-2 rounded-2xl border border-[var(--border-primary)] bg-[var(--surface-control,var(--bg-secondary))] p-3"
                             >
-                                <div className="min-w-0 flex-1 [overflow-wrap:anywhere] text-sm text-[var(--text-secondary)]">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                        <span className={`h-2 w-2 shrink-0 rounded-full ${isReady ? 'bg-emerald-400' : target.active ? 'bg-amber-400' : 'bg-slate-500'}`} aria-hidden="true" />
-                                        <span className="font-semibold text-[var(--text-primary)]">
-                                            {target.name ?? `Vast ${target.provider_instance_id}`}
-                                        </span>
-                                        <span className={isReady ? 'font-semibold text-emerald-300' : 'text-[var(--text-muted)]'}>
-                                            {stateLabel}
-                                        </span>
-                                        {isReady && <span className="text-xs text-[var(--text-muted)]">{activeJobs === 0 ? 'idle' : `${activeJobs} active job${activeJobs === 1 ? '' : 's'}`}</span>}
-                                    </div>
-                                    <div className="mt-1 text-xs">
-                                        {String(target.capabilities.gpu_count ?? '?')} × {String(target.capabilities.gpu_name ?? 'GPU')}
-                                        {target.pricing.hourly_rate != null ? ` · $${target.pricing.hourly_rate.toFixed(3)}/hr` : ''}
-                                        {session ? ` · up ${session.uptime} · ${session.cost} so far` : ''}
-                                    </div>
-                                    {target.setup && (target.active || target.setup.phase !== 'ready') && (
-                                        <div role="status" className={`mt-1 text-xs ${target.setup.phase === 'failed' ? 'text-red-300' : 'text-[var(--text-muted)]'}`}>
-                                            Setup · {target.setup.phase}: {target.setup.message}
+                                <div className="flex flex-col items-stretch gap-3 sm:flex-row sm:items-center">
+                                    <div className="min-w-0 flex-1 [overflow-wrap:anywhere] text-sm text-[var(--text-secondary)]">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <span className={`h-2 w-2 shrink-0 rounded-full ${isReady ? 'bg-emerald-400' : target.active ? 'bg-amber-400' : 'bg-slate-500'}`} aria-hidden="true" />
+                                            <span className="font-semibold text-[var(--text-primary)]">
+                                                {target.name ?? `Vast ${target.provider_instance_id}`}
+                                            </span>
+                                            <span className={isReady ? 'font-semibold text-emerald-300' : 'text-[var(--text-muted)]'}>
+                                                {stateLabel}
+                                            </span>
+                                            {isReady && <span className="text-xs text-[var(--text-muted)]">{activeJobs === 0 ? 'idle' : `${activeJobs} active job${activeJobs === 1 ? '' : 's'}`}</span>}
                                         </div>
-                                    )}
-                                    {target.last_error && target.last_error !== target.setup?.message && (
-                                        <div className="mt-1 text-xs text-red-300">{target.last_error}</div>
-                                    )}
+                                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                                            <span>
+                                                {String(target.capabilities.gpu_count ?? '?')} × {String(target.capabilities.gpu_name ?? 'GPU')}
+                                                {target.pricing.hourly_rate != null ? ` · $${target.pricing.hourly_rate.toFixed(3)}/hr` : ''}
+                                                {session ? ` · up ${session.uptime} · ${session.cost} so far` : ''}
+                                            </span>
+                                            {partitionSummary && (
+                                                <span className="text-[var(--text-muted)]">· {partitionSummary}</span>
+                                            )}
+                                        </div>
+                                        {target.setup && (target.active || target.setup.phase !== 'ready') && (
+                                            <div role="status" className={`mt-1 text-xs ${target.setup.phase === 'failed' ? 'text-red-300' : 'text-[var(--text-muted)]'}`}>
+                                                Setup · {target.setup.phase}: {target.setup.message}
+                                            </div>
+                                        )}
+                                        {target.last_error && target.last_error !== target.setup?.message && (
+                                            <div className="mt-1 text-xs text-red-300">{target.last_error}</div>
+                                        )}
+                                    </div>
+                                    <div role="group" aria-label="Worker actions" className="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2 sm:ml-auto">
+                                        {target.active && (
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => detachVastMutation.mutate({ targetId: target.id })}
+                                                    disabled={(detachVastMutation.isPending && detachVastMutation.variables?.targetId === target.id) || isAttaching}
+                                                    className="shrink-0 whitespace-nowrap rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-200 disabled:opacity-50"
+                                                >
+                                                    {detachVastMutation.isPending && detachVastMutation.variables?.targetId === target.id ? 'Detaching…' : 'Detach'}
+                                                </button>
+                                                {forceDetachTargetId === target.id && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => detachVastMutation.mutate({ targetId: target.id, force: true })}
+                                                        disabled={detachVastMutation.isPending && detachVastMutation.variables?.targetId === target.id}
+                                                        className="shrink-0 whitespace-nowrap rounded-xl border border-red-500/50 bg-red-500/15 px-3 py-2 text-xs font-semibold text-red-200 disabled:opacity-50"
+                                                    >
+                                                        Force detach
+                                                    </button>
+                                                )}
+                                            </>
+                                        )}
+                                        {target.can_remove_from_list && (
+                                            <button
+                                                type="button"
+                                                onClick={() => dismissVastMutation.mutate(target.id)}
+                                                disabled={dismissVastMutation.isPending}
+                                                title="Hide this absent worker. Job history is retained; no rental is terminated."
+                                                className="shrink-0 whitespace-nowrap rounded-xl border border-[var(--border-primary)] bg-[var(--surface-control,var(--bg-primary))] px-3 py-2 text-xs font-semibold text-[var(--text-secondary)] disabled:opacity-50"
+                                            >
+                                                {dismissVastMutation.isPending && dismissVastMutation.variables === target.id ? 'Removing…' : 'Remove from list'}
+                                            </button>
+                                        )}
+                                        {!isReady && !target.can_remove_from_list && (
+                                            <button
+                                                type="button"
+                                                onClick={() => attachVastMutation.mutate(target.provider_instance_id)}
+                                                disabled={!canAttach || attachVastMutation.isPending}
+                                                className="shrink-0 whitespace-nowrap rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-200 disabled:opacity-40"
+                                            >
+                                                {isAttaching ? 'Attaching…' : target.active ? 'Retry setup' : 'Attach worker'}
+                                            </button>
+                                        )}
+                                        {!target.can_remove_from_list && (
+                                            <button
+                                                type="button"
+                                                aria-expanded={isPartitionOpen}
+                                                onClick={() => setOpenPartitionTargetId((current) => (current === target.id ? null : target.id))}
+                                                className="shrink-0 whitespace-nowrap rounded-xl border border-[var(--border-primary)] bg-[var(--surface-control,var(--bg-primary))] px-3 py-2 text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                            >
+                                                GPU Partition
+                                            </button>
+                                        )}
+                                    </div>
                                 </div>
-                                <div role="group" aria-label="Worker actions" className="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2 sm:ml-auto">
-                                    {target.active && (
-                                        <button
-                                            type="button"
-                                            onClick={() => detachVastMutation.mutate(target.id)}
-                                            disabled={detachVastMutation.isPending || isAttaching}
-                                            className="shrink-0 whitespace-nowrap rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-200 disabled:opacity-50"
-                                        >
-                                            {detachVastMutation.isPending ? 'Detaching…' : 'Detach'}
-                                        </button>
-                                    )}
-                                    {target.can_remove_from_list && (
-                                        <button
-                                            type="button"
-                                            onClick={() => dismissVastMutation.mutate(target.id)}
-                                            disabled={dismissVastMutation.isPending}
-                                            title="Hide this absent worker. Job history is retained; no rental is terminated."
-                                            className="shrink-0 whitespace-nowrap rounded-xl border border-[var(--border-primary)] bg-[var(--surface-control,var(--bg-primary))] px-3 py-2 text-xs font-semibold text-[var(--text-secondary)] disabled:opacity-50"
-                                        >
-                                            {dismissVastMutation.isPending && dismissVastMutation.variables === target.id ? 'Removing…' : 'Remove from list'}
-                                        </button>
-                                    )}
-                                    {!isReady && !target.can_remove_from_list && (
-                                        <button
-                                            type="button"
-                                            onClick={() => attachVastMutation.mutate(target.provider_instance_id)}
-                                            disabled={!canAttach || attachVastMutation.isPending}
-                                            className="shrink-0 whitespace-nowrap rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-200 disabled:opacity-40"
-                                        >
-                                            {isAttaching ? 'Attaching…' : target.active ? 'Retry setup' : 'Attach worker'}
-                                        </button>
-                                    )}
-                                </div>
+                                {isPartitionOpen && (
+                                    <ExecutionTargetPartitionEditor
+                                        key={target.id}
+                                        target={target}
+                                        formatError={vastOperationErrorMessage}
+                                    />
+                                )}
                             </div>
                         );
                     })}

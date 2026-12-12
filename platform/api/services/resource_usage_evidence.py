@@ -73,6 +73,17 @@ def _device_allow_paths(value: str) -> tuple[str, ...]:
 
 
 def _expected_device_allow_paths(handoff: Mapping[str, Any]) -> tuple[str, ...]:
+    gpu_indices = handoff.get("gpu_indices")
+    if isinstance(gpu_indices, (list, tuple)) and len(gpu_indices) > 1:
+        merged: set[str] = set()
+        try:
+            for idx in gpu_indices:
+                merged.update(workflow_nvidia_device_allow_paths(int(idx)))
+            return tuple(sorted(merged))
+        except (ExecutionOwnershipError, TypeError, ValueError) as exc:
+            raise ResourceUsageEvidenceError(
+                "authoritative NVIDIA device allowlist is unavailable"
+            ) from exc
     gpu_index = handoff.get("gpu_index")
     if gpu_index is None:
         return ()
@@ -735,7 +746,11 @@ class WorkflowResourceMonitor:
         environment_invocation_id = str(os.getenv("INVOCATION_ID") or "")
         expected_cpu_usec = int(self.handoff["cpu_threads"]) * 1_000_000
         expected_memory = int(self.handoff["dram_bytes"])
-        expected_gpu_visibility = "" if self.gpu_index is None else str(self.gpu_index)
+        raw_gpu_indices = getattr(self, "gpu_indices", None) or self.handoff.get("gpu_indices")
+        if isinstance(raw_gpu_indices, (list, tuple)) and len(raw_gpu_indices) > 1:
+            expected_gpu_visibility = ",".join(str(int(g)) for g in raw_gpu_indices)
+        else:
+            expected_gpu_visibility = "" if self.gpu_index is None else str(self.gpu_index)
         actual_gpu_visibility = os.environ.get("CUDA_VISIBLE_DEVICES")
         try:
             actual_cpu_usec = _systemd_duration_usec(properties.cpu_quota_per_sec_usec)
@@ -752,7 +767,9 @@ class WorkflowResourceMonitor:
         main_pid_matches = properties.main_pid.isdigit() and int(properties.main_pid) == os.getpid()
         runner_in_cgroup = os.getpid() in cgroup_pids
         actual_device_allow_paths = _device_allow_paths(properties.device_allow)
-        expected_device_allow_paths = _expected_device_allow_paths({"gpu_index": self.gpu_index})
+        expected_device_allow_paths = _expected_device_allow_paths(
+            {"gpu_index": self.gpu_index, "gpu_indices": raw_gpu_indices}
+        )
         device_allow_exact = (
             properties.device_policy == "closed"
             and actual_device_allow_paths == tuple(sorted(expected_device_allow_paths))

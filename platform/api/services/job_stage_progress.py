@@ -21,10 +21,13 @@ _LIFECYCLE = frozenset({
     'pending', 'running', 'starting', 'initializing', 'preparing', 'waiting',
     'awaiting_input', 'submitted', 'waiting for gpu', 'waiting for resources',
     'md completion blocked', 'md result validation failed', 'result ingestion failed',
-    'no candidates', 'frustrampnn result ingestion failed', 'result integrity failed',
+    'no candidates', 'result integrity failed',
     'md analysis failed', 'component failed', 'native validation pending',
 })
 _TERMINAL = frozenset({'completed', 'failed', 'cancelled', 'canceled'})
+# Retired pre-cutover FrustraMPNN stages that never executed must not surface stale badges.
+_RETIRED_STAGE_TOKENS = ('frustrampnn',)
+_RETIRED_UNEXECUTED_STATES = frozenset({'not_requested', 'skipped', 'planned', 'unknown'})
 
 
 def _mapping(value):
@@ -44,8 +47,16 @@ def _name(value):
 
 def stage_evidence(job):
     """The same narrow JSON fields are selected in the summary SQL query."""
+    from services.storage_blobs import hydrate_if_blob_ref, is_blob_ref
+
     provenance = _mapping(_get(job, 'provenance'))
-    plan = _mapping(_mapping(provenance.get('execution_plan_approval')).get('plan'))
+    raw_approval = provenance.get('execution_plan_approval')
+    if is_blob_ref(raw_approval):
+        try:
+            raw_approval = hydrate_if_blob_ref(raw_approval)
+        except (OSError, ValueError):
+            raw_approval = None
+    plan = _mapping(_mapping(raw_approval).get('plan'))
     metadata = _mapping(plan.get('metadata'))
     components = _get(job, 'stage_plan_components', metadata.get('static_components'))
     assignment = _mapping(provenance.get('remote_execution_assignment'))
@@ -106,7 +117,14 @@ def project_execution_stages(job) -> list[ExecutionStage]:
             # Review is not failure, including a review after producing outputs.
             stages[wait_stage]['state'] = 'awaiting_input'
 
-    if not stages:
+    visible = [
+        stage for stage in stages.values()
+        if not (
+            any(token in stage['id'].casefold() for token in _RETIRED_STAGE_TOKENS)
+            and stage['state'] in _RETIRED_UNEXECUTED_STATES
+        )
+    ]
+    if not visible:
         model_id = str(_get(job, 'model_id') or 'unknown')
         return [{'id': model_id, 'label': model_id, 'state': 'unknown', 'source': 'model'}]
-    return list(stages.values())
+    return visible

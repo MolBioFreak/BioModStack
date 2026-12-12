@@ -36,7 +36,7 @@ def test_supported_callers_receive_current_revision_by_default():
     assert CALLER in c.SUPPORTED_CALLERS
     for caller in c.SUPPORTED_CALLERS:
         assert c.admission_revision(*caller) == c.REVISION
-    for caller in [("rf3", "predict"), ("nanopore", "basecall"), ("frustrampnn", "analyze"),
+    for caller in [("rf3", "predict"), ("nanopore", "basecall"), ("pytorch_frustratometer", "analyze"),
                    ("unknown", "predict")]:
         assert c.admission_revision(*caller) is None
 
@@ -192,3 +192,33 @@ def test_duplicate_metric_ids_and_descriptor_conflicts_reject():
                                   ([{**payload, "unit": "fraction"}], [descriptor])]:
         with pytest.raises(ValueError):
             c.validate_metrics(metrics, descriptors, expected_source=payload["source"])
+
+
+def test_boltz2_complex_non_protein_skips_protein_only_contract(tmp_path):
+    c = contract()
+    # Protein-only complexes (and callers without params) keep revision 1.
+    assert c.admission_revision("boltz2", "complex") == c.REVISION
+    assert c.admission_revision("boltz2", "complex", params={
+        "complex_components": [
+            {"id": "A", "type": "protein", "sequence": "MKTAY"},
+            {"id": "B", "type": "protein", "sequence": "GVVVV"},
+        ],
+    }) == c.REVISION
+    # Non-protein components (ligand/dna/rna) cannot enter protein-only native identity.
+    for non_protein_type in ("ligand", "dna", "rna"):
+        assert c.admission_revision("boltz2", "complex", params={
+            "complex_components": [
+                {"id": "A", "type": "protein", "sequence": "MKTAY"},
+                {"id": "B", "type": non_protein_type, "smiles": "CC(=O)O"},
+            ],
+        }) is None
+    # Also handle file-backed complex_json_path inputs.
+    cj = tmp_path / "complex.json"
+    cj.write_text(json.dumps({
+        "components": [
+            {"id": "A", "type": "protein", "sequence": "MKTAY"},
+            {"id": "B", "type": "ligand", "smiles": "CC(=O)O"},
+        ]
+    }))
+    assert c.admission_revision("boltz2", "complex", params={"complex_json_path": str(cj)}) is None
+

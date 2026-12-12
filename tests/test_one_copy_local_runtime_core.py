@@ -112,6 +112,10 @@ def _controller_to_worker(base, monkeypatch, payload):
     monkeypatch.setenv('NXF_HOME', str(base / 'nxf'))
     monkeypatch.setattr(nextflow, 'resolve_nextflow_executable', lambda: str(launcher))
     monkeypatch.setattr(nextflow, 'resolve_nextflow_version', lambda: '25.10.1')
+    proot_fixture = base / 'proot-x86_64-4_8_0'
+    proot_fixture.write_bytes(b'inert proot fixture, never executed')
+    proot_fixture.chmod(0o755)
+    monkeypatch.setattr(critical_runtime, 'resolve_proot_binary', lambda *_a, **_kw: proot_fixture)
     monkeypatch.setattr(bundle, 'get_code_root', lambda: ROOT)
     monkeypatch.setattr(bundle, 'current_source_identity', lambda _: ('a'*40, 'b'*40))
     worker = base / 'worker'

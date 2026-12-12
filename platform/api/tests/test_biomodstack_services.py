@@ -135,7 +135,7 @@ def test_runtime_descriptor_for_dev_mode(tmp_path: Path, monkeypatch) -> None:
     assert descriptor["frontend_url"] == "http://127.0.0.1:18082/"
     assert descriptor["browser_url"] == "http://127.0.0.1:18082/"
     assert descriptor["router_basename"] == "/"
-    assert descriptor["supported_launch_surfaces"] == ["browser", "electron", "none"]
+    assert descriptor["supported_launch_surfaces"] == ["browser", "desktop", "panel", "none"]
     assert descriptor["services"] == [
         {"name": services.DEVELOPMENT_WORKFLOW_ADAPTER_SERVICE, "active": True},
         {"name": services.API_SERVICE, "active": True},
@@ -146,6 +146,7 @@ def test_runtime_descriptor_for_dev_mode(tmp_path: Path, monkeypatch) -> None:
 
 def test_runtime_descriptor_for_container_mode(tmp_path: Path, monkeypatch) -> None:
     project_root = tmp_path / "repo"
+    monkeypatch.setattr(services, "docker_compose_service_is_running", lambda *args, **kwargs: False)
     monkeypatch.setattr(
         services,
         "service_is_active",
@@ -175,7 +176,7 @@ def test_runtime_descriptor_for_container_mode(tmp_path: Path, monkeypatch) -> N
         },
         raising=False,
     )
-    monkeypatch.setattr(services, "electron_shell_available", lambda project_root=None: True, raising=False)
+    monkeypatch.setattr(services, "launcher_panel_available", lambda project_root=None: True, raising=False)
     monkeypatch.setattr(
         services,
         "runtime_listener_preflight",
@@ -238,7 +239,7 @@ def test_runtime_descriptor_for_container_mode(tmp_path: Path, monkeypatch) -> N
     assert descriptor["install_profile"]["profile"]["data_root"] == "/srv/biomodstack"
     assert descriptor["paths"]["data_root"] == "/srv/biomodstack"
     assert descriptor["paths"]["db_path"] == "/srv/biomodstack/biomodstack.db"
-    assert descriptor["electron_shell_available"] is True
+    assert descriptor["launcher_panel_available"] is True
 
 
 def test_runtime_descriptor_container_rejects_legacy_api_listener(tmp_path: Path, monkeypatch) -> None:
@@ -276,6 +277,7 @@ def test_runtime_descriptor_does_not_report_ready_without_verified_listener_owne
     monkeypatch,
 ) -> None:
     project_root = tmp_path / "repo"
+    monkeypatch.setattr(services, "docker_compose_service_is_running", lambda *args, **kwargs: False)
     monkeypatch.setattr(
         services,
         "service_is_active",
@@ -523,7 +525,7 @@ def test_runtime_descriptor_requires_all_expected_runtime_services_for_runtime_a
         },
     )
     monkeypatch.setattr(services, "install_profile_snapshot", lambda profile=None, project_root=None: {}, raising=False)
-    monkeypatch.setattr(services, "electron_shell_available", lambda project_root=None: False, raising=False)
+    monkeypatch.setattr(services, "launcher_panel_available", lambda project_root=None: False, raising=False)
 
     descriptor = services.runtime_descriptor(project_root=project_root, runtime_mode="container")
 
@@ -536,6 +538,7 @@ def test_runtime_descriptor_requires_all_expected_runtime_services_for_runtime_a
 
 def test_runtime_descriptor_requires_http_readiness_for_runtime_active(tmp_path: Path, monkeypatch) -> None:
     project_root = tmp_path / "repo"
+    monkeypatch.setattr(services, "docker_compose_service_is_running", lambda *args, **kwargs: False)
     monkeypatch.setattr(
         services,
         "service_is_active",
@@ -555,7 +558,7 @@ def test_runtime_descriptor_requires_http_readiness_for_runtime_active(tmp_path:
         },
     )
     monkeypatch.setattr(services, "install_profile_snapshot", lambda profile=None, project_root=None: {}, raising=False)
-    monkeypatch.setattr(services, "electron_shell_available", lambda project_root=None: False, raising=False)
+    monkeypatch.setattr(services, "launcher_panel_available", lambda project_root=None: False, raising=False)
     monkeypatch.setattr(
         services,
         "runtime_listener_preflight",
@@ -976,6 +979,23 @@ def test_render_dev_units_load_shared_project_proxy_identity(tmp_path: Path, mon
     assert expected in units[services.API_SERVICE]
     assert expected in units[services.FRONTEND_SERVICE]
     assert expected not in units[services.DEVELOPMENT_WORKFLOW_ADAPTER_SERVICE]
+
+
+def test_render_dev_units_load_optional_controller_hf_and_vast_env(tmp_path: Path, monkeypatch) -> None:
+    config_dir = tmp_path / "config"
+    monkeypatch.setattr(services, "runtime_profile_config_dir", lambda: config_dir)
+
+    assert services.controller_gcp_env_path() == config_dir / "gcp.env"
+    units = services.render_user_units(tmp_path / "repo", runtime_mode="dev")
+    expected_hf = f"EnvironmentFile=-{config_dir / 'hf-assets.env'}"
+    expected_vast = f"EnvironmentFile=-{config_dir / 'vast-ai.env'}"
+    expected_gcp = f"EnvironmentFile=-{config_dir / 'gcp.env'}"
+
+    for expected in (expected_hf, expected_vast, expected_gcp):
+        assert expected in units[services.API_SERVICE]
+        assert expected in units[services.WORKER_SERVICE]
+        assert expected not in units[services.DEVELOPMENT_WORKFLOW_ADAPTER_SERVICE]
+        assert expected not in units[services.FRONTEND_SERVICE]
 
 
 def test_install_dev_units_creates_and_preserves_project_proxy_identity(tmp_path: Path, monkeypatch) -> None:
@@ -2031,6 +2051,355 @@ def test_ensure_user_units_skips_reload_when_systemd_is_current(monkeypatch, tmp
     monkeypatch.setattr(services, "units_need_daemon_reload", lambda names, project_root=None: True)
     services.ensure_user_units(tmp_path)
     assert reloads == [tmp_path]
+
+
+def _make_fake_executable(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_launch_preferences_accept_desktop_and_normalize_tauri_alias(tmp_path: Path, monkeypatch) -> None:
+    config_home = tmp_path / "config"
+    prefs_path = config_home / "biomodstack" / "launch_preferences.json"
+    prefs_path.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+
+    prefs_path.write_text('{"default_surface": " TAURI ", "auto_open_hosted_web_on_start": false}', encoding="utf-8")
+    assert services.load_launch_preferences() == {
+        "default_surface": services.DESKTOP_LAUNCH_SURFACE,
+        "auto_open_hosted_web_on_start": False,
+    }
+
+    prefs_path.write_text('{"default_surface": "desktop", "auto_open_hosted_web_on_start": true}', encoding="utf-8")
+    assert services.load_launch_preferences() == {
+        "default_surface": services.DESKTOP_LAUNCH_SURFACE,
+        "auto_open_hosted_web_on_start": True,
+    }
+
+
+def test_find_desktop_tauri_binary_resolution_precedence(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.delenv("BMS_DESKTOP_BIN", raising=False)
+    monkeypatch.setattr(services.shutil, "which", lambda name: None)
+
+    assert services.find_desktop_tauri_binary(repo) is None
+    assert services.desktop_app_status(repo) == {
+        "available": False,
+        "binary_path": None,
+        "build_command": "./start_ui.sh desktop-build",
+        "shell": "tauri-v2",
+        "stale": False,
+        "binary_mtime": None,
+        "newest_source_mtime": None,
+    }
+
+    # PATH fallback when no in-tree binary exists
+    path_bin = _make_fake_executable(tmp_path / "bin" / "biomodstack-desktop")
+    monkeypatch.setattr(services.shutil, "which", lambda name: str(path_bin) if name == "biomodstack-desktop" else None)
+    assert services.find_desktop_tauri_binary(repo) == path_bin.resolve()
+
+    # In-tree debug binary beats PATH
+    debug_bin = _make_fake_executable(
+        repo / "platform" / "desktop-tauri" / "src-tauri" / "target" / "debug" / "biomodstack-desktop"
+    )
+    assert services.find_desktop_tauri_binary(repo) == debug_bin.resolve()
+
+    # In-tree release binary beats debug
+    release_bin = _make_fake_executable(
+        repo / "platform" / "desktop-tauri" / "src-tauri" / "target" / "release" / "biomodstack-desktop"
+    )
+    assert services.find_desktop_tauri_binary(repo) == release_bin.resolve()
+
+    # Explicit BMS_DESKTOP_BIN overrides release
+    override_bin = _make_fake_executable(tmp_path / "custom" / "biomodstack-desktop")
+    monkeypatch.setenv("BMS_DESKTOP_BIN", str(override_bin))
+    assert services.find_desktop_tauri_binary(repo) == override_bin.resolve()
+    assert services.desktop_app_status(repo) == {
+        "available": True,
+        "binary_path": str(override_bin.resolve()),
+        "build_command": "./start_ui.sh desktop-build",
+        "shell": "tauri-v2",
+        "stale": False,
+        "binary_mtime": override_bin.stat().st_mtime,
+        "newest_source_mtime": None,
+    }
+
+    # Non-executable file in BMS_DESKTOP_BIN is skipped in favor of release binary
+    non_exec = tmp_path / "custom" / "not-executable"
+    non_exec.write_text("not executable", encoding="utf-8")
+    non_exec.chmod(0o644)
+    monkeypatch.setenv("BMS_DESKTOP_BIN", str(non_exec))
+    assert services.find_desktop_tauri_binary(repo) == release_bin.resolve()
+
+
+def test_launch_desktop_app_raises_with_build_hint_when_missing(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.delenv("BMS_DESKTOP_BIN", raising=False)
+    monkeypatch.setattr(services.shutil, "which", lambda name: None)
+
+    with pytest.raises(FileNotFoundError, match=r"\./start_ui\.sh desktop-build"):
+        services.launch_desktop_app(repo, runtime_mode="dev", url="http://127.0.0.1:18082/")
+
+
+def test_launch_desktop_app_spawns_detached_process_with_expected_args(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    binary = _make_fake_executable(
+        repo / "platform" / "desktop-tauri" / "src-tauri" / "target" / "release" / "biomodstack-desktop"
+    )
+    monkeypatch.delenv("BMS_DESKTOP_BIN", raising=False)
+    spawned: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_popen(argv, **kwargs):
+        spawned.append((list(argv), kwargs))
+        return SimpleNamespace(pid=42424)
+
+    monkeypatch.setattr(services.subprocess, "Popen", fake_popen)
+
+    result = services.launch_desktop_app(
+        repo,
+        runtime_mode="dev",
+        url="http://127.0.0.1:18082/",
+    )
+
+    assert result == {
+        "launched": True,
+        "pid": 42424,
+        "binary_path": str(binary.resolve()),
+        "runtime_mode": "dev",
+        "shell": "tauri-v2",
+    }
+    assert len(spawned) == 1
+    argv, kwargs = spawned[0]
+    assert argv == [
+        str(binary.resolve()),
+        "--bms-home",
+        str(repo.resolve()),
+        "--runtime",
+        "dev",
+        "--url",
+        "http://127.0.0.1:18082/",
+    ]
+    assert kwargs["start_new_session"] is True
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["stdout"] is subprocess.DEVNULL
+    assert kwargs["stderr"] is subprocess.DEVNULL
+    assert kwargs["env"]["BMS_HOME"] == str(repo.resolve())
+    assert kwargs["env"]["BMS_RUNTIME_MODE"] == "dev"
+
+    # Optional flags omitted when runtime_mode and url are None
+    spawned.clear()
+    minimal = services.launch_desktop_app(repo)
+    assert minimal["runtime_mode"] is None
+    assert spawned[0][0] == [str(binary.resolve()), "--bms-home", str(repo.resolve())]
+
+
+def test_system_router_desktop_app_status_and_launch_routes(monkeypatch) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    api_root = REPO_ROOT / "platform" / "api"
+    if str(api_root) not in sys.path:
+        sys.path.insert(0, str(api_root))
+    from routers import system  # noqa: E402
+
+    def _client(host: str = "127.0.0.1") -> TestClient:
+        app = FastAPI()
+        app.include_router(system.router, prefix="/api")
+        return TestClient(app, client=(host, 50000))
+
+    monkeypatch.delenv("BMS_CORE_RUNTIME_MODE", raising=False)
+    expected_status = {
+        "available": True,
+        "binary_path": "/opt/bms/biomodstack-desktop",
+        "build_command": "./start_ui.sh desktop-build",
+        "shell": "tauri-v2",
+    }
+    monkeypatch.setattr(system, "desktop_app_status", lambda: expected_status)
+
+    # Local admin guard enforced on GET and POST
+    with _client("100.64.0.9") as remote_client:
+        assert remote_client.get("/api/system/desktop-app/status").status_code == 403
+        assert remote_client.post("/api/system/launch-desktop-app", json={"runtime": "dev"}).status_code == 403
+
+    with _client() as client:
+        status_resp = client.get("/api/system/desktop-app/status")
+        assert status_resp.status_code == 200
+        assert status_resp.json() == expected_status
+
+        launch_calls: list[tuple[str | None, str | None]] = []
+
+        def fake_launch(*, runtime_mode=None, url=None):
+            launch_calls.append((runtime_mode, url))
+            return {
+                "launched": True,
+                "pid": 5150,
+                "binary_path": "/opt/bms/biomodstack-desktop",
+                "runtime_mode": runtime_mode,
+                "shell": "tauri-v2",
+            }
+
+        monkeypatch.setattr(system, "launch_desktop_app", fake_launch)
+
+        # Valid launch with loopback URL + runtime
+        ok_resp = client.post(
+            "/api/system/launch-desktop-app",
+            json={"runtime": "dev", "url": "http://127.0.0.1:18082/projects"},
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json() == {
+            "launched": True,
+            "pid": 5150,
+            "binary_path": "/opt/bms/biomodstack-desktop",
+            "runtime_mode": "dev",
+            "shell": "tauri-v2",
+        }
+
+        # Valid launch with no JSON body and with IPv6 / localhost loopback URLs
+        assert client.post("/api/system/launch-desktop-app").status_code == 200
+        assert client.post(
+            "/api/system/launch-desktop-app",
+            json={"runtime": "container", "url": "http://localhost:18080/bms/"},
+        ).status_code == 200
+        assert client.post(
+            "/api/system/launch-desktop-app",
+            json={"url": "http://[::1]:18082/"},
+        ).status_code == 200
+        assert launch_calls == [
+            ("dev", "http://127.0.0.1:18082/projects"),
+            (None, None),
+            ("container", "http://localhost:18080/bms/"),
+            (None, "http://[::1]:18082/"),
+        ]
+
+        # Reject non-loopback or unsafe URLs and invalid runtime mode
+        for bad_url in (
+            "https://evil.example.com/",
+            "http://127.0.0.1.evil.com/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://user:pass@127.0.0.1:18082/",
+        ):
+            bad_resp = client.post("/api/system/launch-desktop-app", json={"url": bad_url})
+            assert bad_resp.status_code == 400, f"expected 400 for {bad_url}"
+
+        bad_rt = client.post("/api/system/launch-desktop-app", json={"runtime": "invalid"})
+        assert bad_rt.status_code == 400
+
+        # Missing binary -> HTTP 409 with build hint
+        monkeypatch.setattr(
+            system,
+            "launch_desktop_app",
+            lambda **kwargs: (_ for _ in ()).throw(
+                FileNotFoundError("binary missing; run ./start_ui.sh desktop-build")
+            ),
+        )
+        missing_resp = client.post("/api/system/launch-desktop-app", json={"runtime": "dev"})
+        assert missing_resp.status_code == 409
+        assert "./start_ui.sh desktop-build" in missing_resp.json()["detail"]
+
+        # Running inside containerized API (BMS_CORE_RUNTIME_MODE=1) -> HTTP 409 with host launch hint
+        monkeypatch.setenv("BMS_CORE_RUNTIME_MODE", "1")
+        container_resp = client.post("/api/system/launch-desktop-app", json={"runtime": "container"})
+        assert container_resp.status_code == 409
+        detail = container_resp.json()["detail"]
+        assert "GTK4" in detail
+        assert "./start_ui.sh desktop" in detail
+
+
+def _touch_with_mtime(path: Path, mtime: float, content: str = "x") -> Path:
+    import os
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def test_desktop_tauri_source_mtime_scans_expected_sources_and_skips_target_and_gen(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert services.desktop_tauri_source_mtime(repo) is None
+
+    tauri_root = repo / "platform" / "desktop-tauri"
+    src_tauri = tauri_root / "src-tauri"
+    _touch_with_mtime(tauri_root / "fallback-dist" / "index.html", 1_700_000_010.0)
+    _touch_with_mtime(src_tauri / "Cargo.toml", 1_700_000_020.0)
+    _touch_with_mtime(src_tauri / "Cargo.lock", 1_700_000_025.0)
+    _touch_with_mtime(src_tauri / "tauri.conf.json", 1_700_000_030.0)
+    _touch_with_mtime(src_tauri / "build.rs", 1_700_000_035.0)
+    _touch_with_mtime(src_tauri / "src" / "main.rs", 1_700_000_040.0)
+    _touch_with_mtime(src_tauri / "capabilities" / "default.json", 1_700_000_045.0)
+    _touch_with_mtime(src_tauri / "icons" / "icon.png", 1_700_000_050.0)
+
+    # Ignored directories and non-source docs with much newer mtimes must NOT affect the result
+    _touch_with_mtime(src_tauri / "target" / "release" / "artifact.o", 1_900_000_000.0)
+    _touch_with_mtime(src_tauri / "gen" / "schemas" / "schema.json", 1_900_000_100.0)
+    _touch_with_mtime(src_tauri / "src" / "target" / "scratch.rs", 1_900_000_200.0)
+    _touch_with_mtime(src_tauri / "src" / "gen" / "generated.rs", 1_900_000_300.0)
+    _touch_with_mtime(tauri_root / "README.md", 1_900_000_400.0)
+
+    assert services.desktop_tauri_source_mtime(repo) == pytest.approx(1_700_000_050.0)
+
+    # Updating fallback-dist advances newest mtime
+    _touch_with_mtime(tauri_root / "fallback-dist" / "nested" / "app.js", 1_700_000_099.0)
+    assert services.desktop_tauri_source_mtime(repo) == pytest.approx(1_700_000_099.0)
+
+
+def test_desktop_app_status_stale_detection(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    repo = tmp_path / "repo"
+    src_file = _touch_with_mtime(
+        repo / "platform" / "desktop-tauri" / "src-tauri" / "src" / "lib.rs",
+        1_700_001_000.0,
+    )
+    monkeypatch.delenv("BMS_DESKTOP_BIN", raising=False)
+    monkeypatch.setattr(services.shutil, "which", lambda name: None)
+
+    # Missing binary -> available=False, stale=False, newest_source_mtime still reported
+    missing_status = services.desktop_app_status(repo)
+    assert missing_status["available"] is False
+    assert missing_status["stale"] is False
+    assert missing_status["binary_mtime"] is None
+    assert missing_status["newest_source_mtime"] == pytest.approx(1_700_001_000.0)
+
+    # Binary newer than source -> stale=False
+    binary = _make_fake_executable(
+        repo / "platform" / "desktop-tauri" / "src-tauri" / "target" / "release" / "biomodstack-desktop"
+    )
+    os.utime(binary, (1_700_001_050.0, 1_700_001_050.0))
+    # Newer files inside target/ must NOT mark binary stale
+    _touch_with_mtime(
+        repo / "platform" / "desktop-tauri" / "src-tauri" / "target" / "release" / "deps" / "foo.d",
+        1_700_009_000.0,
+    )
+    fresh_status = services.desktop_app_status(repo)
+    assert fresh_status["available"] is True
+    assert fresh_status["binary_path"] == str(binary.resolve())
+    assert fresh_status["build_command"] == "./start_ui.sh desktop-build"
+    assert fresh_status["shell"] == "tauri-v2"
+    assert fresh_status["stale"] is False
+    assert fresh_status["binary_mtime"] == pytest.approx(1_700_001_050.0)
+    assert fresh_status["newest_source_mtime"] == pytest.approx(1_700_001_000.0)
+
+    # Source within +1.0s tolerance of binary -> still not stale
+    os.utime(src_file, (1_700_001_050.8, 1_700_001_050.8))
+    tolerance_status = services.desktop_app_status(repo)
+    assert tolerance_status["stale"] is False
+
+    # Source strictly newer than binary + 1.0s -> stale=True
+    os.utime(src_file, (1_700_001_055.0, 1_700_001_055.0))
+    stale_status = services.desktop_app_status(repo)
+    assert stale_status["available"] is True
+    assert stale_status["stale"] is True
+    assert stale_status["binary_mtime"] == pytest.approx(1_700_001_050.0)
+    assert stale_status["newest_source_mtime"] == pytest.approx(1_700_001_055.0)
+
+
 
 
 

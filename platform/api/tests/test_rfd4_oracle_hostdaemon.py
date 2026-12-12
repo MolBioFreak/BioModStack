@@ -1,4 +1,4 @@
-"""Host-side AF2/AF3/OF3 oracle launcher daemons in modules/rfd4_proteina.nf.
+"""Host-side PROTENIX/AF2/AF3 oracle launcher daemons in modules/rfd4_proteina.nf.
 
 Real offline Nextflow rendering with an apptainer shim and a FIXTURE daemon (no container, GPU, model or
 refold). Set BMS_TEST_NEXTFLOW_JAR to an already cached 25.10.1 one-JAR; Java 17 must be on PATH.
@@ -125,12 +125,39 @@ def test_module_source_adds_nothing_unconditionally():
 
 
 @pytest.mark.parametrize('exit_code', [None, 7])
-def test_of3_runtime_starts_host_daemon_and_stops_it(tmp_path, exit_code):
+def test_protenix_runtime_starts_host_daemon_and_stops_it(tmp_path, exit_code):
     runtime = selected_resources(tmp_path / 'res')
-    of3 = {'of3': {'AF3_IMAGE': runtime['af3']['AF3_IMAGE'], 'AF3_MODEL_DIR': runtime['af3']['AF3_MODEL_DIR'],
+    protenix = {'protenix': runtime['protenix']}
+    (tmp_path / 'run').mkdir()
+    result, task = render(tmp_path / 'run', protenix, gpu_id='1', exit_code=exit_code)
+    assert (result.returncode != 0) == bool(exit_code), result.stdout + result.stderr
+    assert (task / '.exitcode').read_text().strip() == str(exit_code or 0)
+    script = (task / '.command.sh').read_text()
+    assert 'oracle_daemons.sh' in script and 'bms_oracle_start PROTENIX' in script and '--lazy-warmup' in script
+    assert 'bms_oracle_start AF3' not in script and 'bms_oracle_start AF2' not in script
+    capture = json.loads((task / 'launch-argv.json').read_text())
+    argv = capture['argv']
+    template = next(a for a in argv if a.startswith('PROTENIX_LAUNCHER_SOCKET_TEMPLATE='))
+    assert argv[argv.index(template) - 1] == '--env'
+    path = template.split('=', 1)[1]
+    assert re.fullmatch(r'/tmp/bms-oracle\.[A-Za-z0-9]+/protenix_daemon_rank\{rank\}\.sock', path)
+    assert len(path.format(rank=0)) < 107 and len(path.format(rank=0)) < len(str(task))
+    binds = [argv[i + 1] for i, a in enumerate(argv) if a == '--bind']
+    assert '/tmp:/tmp' in binds
+    assert argv.index('/tmp:/tmp') < argv.index('python')
+    assert protenix['protenix']['PROTENIX_MODEL_DIR'] + ':' + protenix['protenix']['PROTENIX_MODEL_DIR'] + ':ro' in binds
+    # Real host protenix_daemon.py started cleanly with --lazy-warmup and exited on task end.
+    time.sleep(0.5)
+    assert not Path(path.format(rank=0)).exists() and not Path(path).parent.exists()
+
+
+@pytest.mark.parametrize('exit_code', [None, 7])
+def test_af3_runtime_starts_host_daemon_and_stops_it(tmp_path, exit_code):
+    runtime = selected_resources(tmp_path / 'res')
+    af3 = {'af3': {'AF3_IMAGE': runtime['af3']['AF3_IMAGE'], 'AF3_MODEL_DIR': runtime['af3']['AF3_MODEL_DIR'],
                    'AF3_JAX_CACHE_DIR': runtime['af3']['AF3_JAX_CACHE_DIR']}}
     (tmp_path / 'run').mkdir()
-    result, task = render(tmp_path / 'run', of3, gpu_id='1', exit_code=exit_code)
+    result, task = render(tmp_path / 'run', af3, gpu_id='1', exit_code=exit_code)
     assert (result.returncode != 0) == bool(exit_code), result.stdout + result.stderr
     assert (task / '.exitcode').read_text().strip() == str(exit_code or 0)
     script = (task / '.command.sh').read_text()
@@ -146,12 +173,11 @@ def test_of3_runtime_starts_host_daemon_and_stops_it(tmp_path, exit_code):
     binds = [argv[i + 1] for i, a in enumerate(argv) if a == '--bind']
     assert '/tmp:/tmp' in binds
     assert argv.index('/tmp:/tmp') < argv.index('python')
-    # Daemon was started on the host with the family's env, GPU and binds, and is gone with the task.
     record = json.loads((task / 'daemon-record.af3_daemon.py.json').read_text())
     assert record['argv'][:2] == ['serve', '--skip-if-no-env'] and '--lazy-warmup' in record['argv']
     assert record['argv'][record['argv'].index('--gpu-device') + 1] == '1'
-    assert record['env']['AF3_IMAGE'] == of3['of3']['AF3_IMAGE']
-    assert record['env']['AF3_MODEL_DIR'] == of3['of3']['AF3_MODEL_DIR']
+    assert record['env']['AF3_IMAGE'] == af3['af3']['AF3_IMAGE']
+    assert record['env']['AF3_MODEL_DIR'] == af3['af3']['AF3_MODEL_DIR']
     assert record['env']['AF3_JAX_CACHE_DIR'] == str(task / 'oracle_daemon/cache/af3/jax')
     assert str(task) in record['env']['APPTAINER_BIND_PATHS'].split(';')[0]
     assert record['env']['CUDA_DEVICE_ORDER'] == 'PCI_BUS_ID'

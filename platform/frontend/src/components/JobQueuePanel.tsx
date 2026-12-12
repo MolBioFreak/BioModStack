@@ -16,6 +16,7 @@ import {
     fetchCancelledJobs,
     killActiveNextflowJobs,
     forceLaunchQueueJob,
+    formatExecutionTargetPoolLabel,
     formatProviderLabel,
     inferExecutionTargetProvider,
     type ExecutionTarget,
@@ -23,6 +24,15 @@ import {
     type QueuedJob,
 } from '../lib/api';
 import { useSystemStatus } from '../lib/useSystemStatus';
+import {
+    cancelMsaPrefetchOperation,
+    computePrefetchProgressPercent,
+    formatPrefetchEta,
+    listMsaPrefetchOperations,
+    MSA_PREFETCH_POLL_INTERVAL_MS,
+    startMsaPrefetch,
+    type MsaPrefetchOperation,
+} from '../lib/msaPrefetchApi';
 import { jobPollingInterval } from '../lib/queryPolling';
 import { isCategoryVisible } from '../lib/jobCategories';
 import { useJobCategoryVisibility } from '../lib/useJobCategoryVisibility';
@@ -103,7 +113,6 @@ function getModelBadge(modelId: string): string {
     if (key.includes('nanopore')) return 'NGS';
     if (key.includes('boltzgen')) return 'BG';
     if (key.includes('boltz')) return 'B2';
-    if (key.includes('rf3')) return 'RF';
     if (key.includes('fampnn') || key.includes('mpnn')) return 'PN';
     if (key.includes('diff')) return 'RD';
     if (key.includes('dock')) return 'DD';
@@ -184,6 +193,7 @@ function fallbackGpuEntriesForJob(job: QueuedJob, gpuCatalog: GpuCatalogLike): G
     const ids = uniqueGpuIds([
         ...(job.scheduler_candidate_gpus ?? []),
         ...(job.display_gpu_ids ?? []),
+        ...(job.assigned_gpus ?? []),
         job.pinned_gpu,
         job.assigned_gpu,
     ]);
@@ -198,24 +208,33 @@ function fallbackGpuEntriesForJob(job: QueuedJob, gpuCatalog: GpuCatalogLike): G
 function GPUBadge({
     displayGpuIds,
     assignedGpu,
+    assignedGpus,
+    requestedGpuCount,
     pinnedGpu,
     gpuCatalog,
 }: {
     displayGpuIds: number[] | null | undefined;
     assignedGpu: number | null;
+    assignedGpus?: number[] | null;
+    requestedGpuCount?: number | null;
     pinnedGpu: number | null;
     gpuCatalog: GpuCatalogLike;
 }) {
     const display = resolveQueueGpuDisplay({
         displayGpuIds,
         assignedGpu,
+        assignedGpus,
+        requestedGpuCount,
         pinnedGpu,
         gpuCatalog,
     });
     if (display.gpuIds.length === 0) {
         return (
-            <span className="px-2 py-0.5 rounded text-xs font-medium bg-slate-500/20 text-slate-400">
-                Auto
+            <span
+                className="px-2 py-0.5 rounded text-xs font-medium bg-slate-500/20 text-slate-400"
+                title={display.title || undefined}
+            >
+                {display.badgeText}
             </span>
         );
     }
@@ -325,6 +344,8 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
     const queryClient = useQueryClient();
     const [expanded, setExpanded] = useState(true);
     const [showCancelled, setShowCancelled] = useState(false);
+    const [prefetchNotice, setPrefetchNotice] = useState<string | null>(null);
+    const [prefetchError, setPrefetchError] = useState<string | null>(null);
     const [categoryVisibility, setCategoryVisibility] = useJobCategoryVisibility('queue', { ngs: true, alignments: true });
     // Keep elapsed badges roughly fresh without repainting the whole panel every second.
     const [elapsedNowMs, setElapsedNowMs] = useState(() => Date.now());
@@ -350,6 +371,59 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
         refetchIntervalInBackground: false,
         refetchOnWindowFocus: false,
         enabled: showCancelled,
+    });
+
+    const { data: prefetchOperations = [] } = useQuery({
+        queryKey: ['msaPrefetchOperations'],
+        queryFn: async ({ signal }) => {
+            try {
+                return await listMsaPrefetchOperations(signal);
+            } catch {
+                return [];
+            }
+        },
+        refetchInterval: (query) => {
+            const ops = query.state.data ?? [];
+            const hasRunning = ops.some((op) => op.status === 'running');
+            return hasRunning ? MSA_PREFETCH_POLL_INTERVAL_MS : jobPollingInterval(10000, query);
+        },
+        refetchIntervalInBackground: false,
+        refetchOnWindowFocus: false,
+        retry: false,
+    });
+
+    const startQueuePrefetchMutation = useMutation({
+        mutationFn: () => startMsaPrefetch({ queued_all: true }),
+        onSuccess: (operation) => {
+            setPrefetchError(null);
+            if (operation.status === 'completed') {
+                setPrefetchNotice(`MSAs cached: ${operation.cached}/${operation.total_unique}`);
+            } else {
+                setPrefetchNotice(null);
+            }
+            queryClient.setQueryData<MsaPrefetchOperation[]>(['msaPrefetchOperations'], (previous = []) => [
+                operation,
+                ...previous.filter((item) => item.operation_id !== operation.operation_id),
+            ]);
+            void queryClient.invalidateQueries({ queryKey: ['msaPrefetchOperations'] });
+        },
+        onError: (error: unknown) => {
+            setPrefetchError(error instanceof Error ? error.message : 'Failed to start queued MSA prefetch.');
+        },
+    });
+
+    const cancelQueuePrefetchMutation = useMutation({
+        mutationFn: (operationId: string) => cancelMsaPrefetchOperation(operationId),
+        onSuccess: (result) => {
+            setPrefetchError(null);
+            queryClient.setQueryData<MsaPrefetchOperation[]>(['msaPrefetchOperations'], (previous = []) =>
+                previous.map((item) => (item.operation_id === result.operation.operation_id ? result.operation : item)),
+            );
+            void queryClient.invalidateQueries({ queryKey: ['msaPrefetchOperations'] });
+        },
+        onError: (error: unknown) => {
+            setPrefetchError(error instanceof Error ? error.message : 'Failed to cancel MSA prefetch.');
+        },
     });
 
     const { data: systemData } = useSystemStatus();
@@ -480,6 +554,9 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
     const pausedJobs = visibleQueue.filter(j => j.queue_status === 'paused' || j.paused);
     const queuedJobs = visibleQueue.filter(j => j.queue_status === 'queued' && !j.paused);
     const pendingMsaJobs = visibleQueue.filter(j => j.queue_status === 'pending_msa');
+    const runningPrefetchOps = prefetchOperations.filter((op) => op.status === 'running');
+    const hasQueuedForPrefetch = queuedJobs.length > 0 || pendingMsaJobs.length > 0 || stats.queued > 0;
+    const showPrefetchStrip = runningPrefetchOps.length > 0 || hasQueuedForPrefetch;
     const awaitingJobs = visibleQueue.filter(j => remoteResultsState(j));
     const hiddenClearableCount = queue.filter(j =>
         !isMolecularDynamicsJob(j.model_id, j.mode)
@@ -576,6 +653,62 @@ export function JobQueuePanel({ className = '' }: { className?: string }) {
 
             {expanded && (
                 <div id="bms-gpu-queue-content" className="p-3">
+                    {!showCancelled && showPrefetchStrip && (
+                        <div
+                            data-testid="queue-msa-prefetch-strip"
+                            className="mb-2.5 rounded-lg border border-[var(--border-primary)] bg-[var(--bg-secondary)] px-3 py-2 space-y-1.5 text-xs"
+                        >
+                            {runningPrefetchOps.length > 0 ? (
+                                runningPrefetchOps.map((op) => {
+                                    const eta = formatPrefetchEta(op.eta_seconds);
+                                    const pct = computePrefetchProgressPercent(op);
+                                    return (
+                                        <div key={op.operation_id} className="space-y-1">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                                <span className="text-[var(--text-primary)]">
+                                                    Prefetching MSAs: {op.completed}/{op.missing} ({op.cached}/{op.total_unique})
+                                                    {eta ? `, ETA ${eta}` : ''}
+                                                </span>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => cancelQueuePrefetchMutation.mutate(op.operation_id)}
+                                                    disabled={cancelQueuePrefetchMutation.isPending}
+                                                    className="px-2 py-0.5 rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)] hover:bg-[var(--bg-primary)] text-[var(--text-primary)] disabled:opacity-50"
+                                                >
+                                                    Cancel
+                                                </button>
+                                            </div>
+                                            <div className="h-1.5 w-full rounded bg-[var(--bg-primary)] overflow-hidden">
+                                                <div
+                                                    className="h-full bg-sky-500/80 transition-all"
+                                                    style={{ width: `${pct}%` }}
+                                                />
+                                            </div>
+                                        </div>
+                                    );
+                                })
+                            ) : (
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-[var(--text-secondary)]">
+                                        {prefetchNotice || 'Pre-warm MSAs for queued jobs before GPU launch.'}
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={() => startQueuePrefetchMutation.mutate()}
+                                        disabled={startQueuePrefetchMutation.isPending}
+                                        className="px-2.5 py-1 rounded border border-[var(--border-primary)] bg-[var(--bg-tertiary)] hover:bg-[var(--bg-primary)] text-[var(--text-primary)] disabled:opacity-50"
+                                    >
+                                        {startQueuePrefetchMutation.isPending ? 'Starting...' : 'Prefetch queued MSAs'}
+                                    </button>
+                                </div>
+                            )}
+                            {prefetchError && (
+                                <p role="alert" className="text-[var(--error)]">
+                                    {prefetchError}
+                                </p>
+                            )}
+                        </div>
+                    )}
                     {showCancelled ? (
                         /* Cancelled Jobs Tab */
                         <div>
@@ -800,14 +933,38 @@ function JobRow({
     const displayBatchName = getDisplayBatchName(job.batch_name);
     const gpuOptions = liveGpuOptions.length > 0 ? liveGpuOptions : fallbackGpuEntriesForJob(job, gpuCatalog);
     const candidateGpuLabel = formatGpuList(job.scheduler_candidate_gpus, gpuCatalog);
-    const launchGpuLabel = formatGpuList(job.display_gpu_ids, gpuCatalog);
+    const activeMultiGpuIds = (job.display_gpu_ids && job.display_gpu_ids.length > 0) ? job.display_gpu_ids : job.assigned_gpus;
+    const launchGpuLabel = formatGpuList(activeMultiGpuIds, gpuCatalog);
     const isMd = isMolecularDynamicsJob(job.model_id, job.mode);
     const isRemoteJob = Boolean(job.execution_target_id);
-    const remoteProviderLabel = formatProviderLabel(
-        inferExecutionTargetProvider(
-            job.execution_target_id ? { id: job.execution_target_id, provider: targetProvider } : null,
-        ),
-    );
+    const remoteGpuDisplay = isRemoteJob
+        ? resolveQueueGpuDisplay({
+            displayGpuIds: job.display_gpu_ids,
+            assignedGpus: job.assigned_gpus,
+            assignedGpu: job.assigned_gpu,
+            pinnedGpu: job.pinned_gpu,
+            requestedGpuCount: job.requested_gpu_count,
+        })
+        : null;
+    const remoteGpuSuffix = remoteGpuDisplay
+        ? remoteGpuDisplay.gpuIds.length > 1
+            ? ` · ${remoteGpuDisplay.badgeText}`
+            : remoteGpuDisplay.gpuIds.length === 1
+                ? (remoteGpuDisplay.pinned && job.assigned_gpu == null && !(job.assigned_gpus && job.assigned_gpus.length > 0)
+                    ? ` · Pin GPU ${remoteGpuDisplay.gpuIds[0]}`
+                    : ` · GPU ${remoteGpuDisplay.gpuIds[0]}`)
+                : (job.requested_gpu_count && job.requested_gpu_count > 1)
+                    ? ` · ${job.requested_gpu_count} GPUs`
+                    : ''
+        : '';
+    const remoteGpuTitle = [job.execution_target_id, remoteGpuDisplay?.title].filter(Boolean).join(' · ') || undefined;
+    const remoteProviderLabel =
+        formatExecutionTargetPoolLabel(job.execution_target_id) ??
+        formatProviderLabel(
+            inferExecutionTargetProvider(
+                job.execution_target_id ? { id: job.execution_target_id, provider: targetProvider } : null,
+            ),
+        );
 
     return (
         <div className="bg-slate-700/30 rounded-lg p-3 hover:bg-slate-700/50 transition-colors">
@@ -840,14 +997,19 @@ function JobRow({
                             {isRemoteJob ? (
                                 <span
                                     className="px-2 py-0.5 rounded text-xs font-medium bg-emerald-500/20 text-emerald-300"
-                                    title={job.execution_target_id ?? undefined}
+                                    title={remoteGpuTitle}
                                 >
-                                    {remoteProviderLabel} · {job.remote_state || 'queued'}
+                                    {remoteProviderLabel}
+                                    {remoteGpuSuffix}
+                                    {' · '}
+                                    {job.remote_state || 'queued'}
                                 </span>
                             ) : (
                                 <GPUBadge
                                     displayGpuIds={job.display_gpu_ids}
                                     assignedGpu={job.assigned_gpu}
+                                    assignedGpus={job.assigned_gpus}
+                                    requestedGpuCount={job.requested_gpu_count}
                                     pinnedGpu={job.pinned_gpu}
                                     gpuCatalog={gpuCatalog}
                                 />
@@ -883,9 +1045,9 @@ function JobRow({
                                 Remote: {job.remote_waiting_reason}
                             </div>
                         )}
-                        {!isRemoteJob && (job.queue_status === 'queued' || (job.display_gpu_ids?.length ?? 0) > 1) && (
+                        {!isRemoteJob && (job.queue_status === 'queued' || (activeMultiGpuIds?.length ?? 0) > 1) && (
                             <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
-                                {launchGpuLabel && (job.display_gpu_ids?.length ?? 0) > 1 && (
+                                {launchGpuLabel && (activeMultiGpuIds?.length ?? 0) > 1 && (
                                     <span className="text-slate-400">
                                         Launch GPUs: <span className="text-cyan-300">{launchGpuLabel}</span>
                                     </span>
@@ -920,7 +1082,7 @@ function JobRow({
                     {/* Priority controls removed - was redundant */}
 
                     {/* Pin to GPU */}
-                    {!isRemoteJob && job.queue_status !== 'running' && onPin && (
+                    {!isRemoteJob && job.queue_status !== 'running' && (job.requested_gpu_count ?? 1) <= 1 && onPin && (
                         <div className="relative">
                             <button
                                 onClick={() => setShowPinMenu(!showPinMenu)}

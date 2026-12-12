@@ -6,18 +6,23 @@
   "modules": ["molecular_dynamics"],
   "upstream": {
     "homepage": "https://www.gromacs.org",
-    "also": ["https://catalog.ngc.nvidia.com/orgs/hpc/containers/gromacs"]
+    "also": ["https://ftp.gromacs.org/gromacs/gromacs-2026.2.tar.gz"]
   },
   "license": {"id": "LGPL-2.1-or-later", "url": "https://manual.gromacs.org/current/index.html#license"},
-  "notes": "Stock NVIDIA-published GROMACS 2025.3 image, pinned by digest, with nothing added. No weights. The preparation and analysis images for the MD workflow are separate tools.",
+  "notes": "Multi-stage source build of GROMACS 2026.2 on pinned CUDA 12.8.1 (nvidia/cuda:12.8.1-base-ubuntu24.04 + libcufft-12-8) targeting sm_75;80;86;89;90;100;120 (Turing through Blackwell RTX 50-series) with AVX2_256 SIMD, native AMBER19SB/AMBER14SB + OPC/OPC3 force-field support, and Python 3. No weights.",
   "images": [
     {
-      "filename": "gromacs-md-2025.3.sif",
-      "def": "containers/gromacs-md/gromacs-md-2025.3.def",
-      "approx_size_gb": 1,
-      "sources": ["nvcr.io/nvidia/gromacs@sha256:8ee1822b8a34ace738e000a6c9cf8bc9a8abdbbf49e84506238a427b89ee6daf"],
+      "filename": "gromacs-md-2026.2.sif",
+      "def": "containers/gromacs-md/gromacs-md-2026.2.def",
+      "approx_size_gb": 0.4,
+      "sources": [
+        "nvidia/cuda@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66",
+        "nvidia/cuda@sha256:133c78a0575303be34164d0b90137a042172bdf60696af01a3c424ab402d86e2",
+        "https://ftp.gromacs.org/gromacs/gromacs-2026.2.tar.gz"
+      ],
       "smoke": [
-        {"name": "gmx-version", "argv": ["gmx", "--version"]}
+        {"name": "gmx-version", "argv": ["gmx", "--version"]},
+        {"name": "amber19sb-present", "argv": ["test", "-d", "/usr/local/gromacs/share/gromacs/top/amber19sb.ff"]}
       ]
     }
   ],

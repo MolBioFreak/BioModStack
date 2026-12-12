@@ -63,6 +63,9 @@ dogfood-output/
 # Large local container images
 apptainer/*.sif
 apptainer/*.sif.*
+containers/**/*.sif
+containers/**/*.sif.*
+containers/md-preparation/*.tar.gz
 ngs_runtime_fixtures/
 
 # Private environment/configuration; retain intentionally sanitized examples.
@@ -94,6 +97,15 @@ htmlcov/
 *.db-journal
 *.sqlite-journal
 *.sqlite3-journal
+*.duckdb
+*.duckdb.wal
+
+# Local analytical / sequencing outputs that belong in runtime storage, not git.
+*.parquet
+*.pod5
+*.blow5
+*.bam
+*.bai
 
 # Local literature collection and editor metadata.
 /.ngs_latest_papers/
@@ -103,3 +115,18 @@ htmlcov/
 # A virtualenv is a host artifact, never a tracked path (a committed symlink
 # here once made the canonical checkout link to itself).
 platform/api/.venv
+
+# Locally built GPL PRoot transport binary (reproducible via containers/transport/proot/build.py)
+containers/transport/proot/proot-x86_64-4_8_0
+
+# Tauri v2 desktop build artifacts and generated schemas
+platform/desktop-tauri/src-tauri/target/
+platform/desktop-tauri/src-tauri/gen/
+
+# Tauri v2 Android mobile build artifacts, staged assets, and private local runtime configs
+platform/mobile-tauri/src-tauri/target/
+platform/mobile-tauri/src-tauri/gen/
+platform/mobile-tauri/www/
+platform/mobile-tauri/.cache/
+platform/mobile-tauri/dist-apk/
+platform/mobile-tauri/mobile.runtime.*.local.json

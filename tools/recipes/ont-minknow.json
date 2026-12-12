@@ -1,0 +1,55 @@
+{
+  "schema": "bms.tool-recipe.v2",
+  "id": "ont-minknow",
+  "name": "ONT MinKNOW instrument stack (containerized Tier 4 + loopback host agent)",
+  "label": "starting-point",
+  "modules": [
+    "ont"
+  ],
+  "remove_guard": "minknow_active_run",
+  "upstream": {
+    "homepage": "https://nanoporetech.com/software/other/minknow",
+    "also": [
+      "https://github.com/nanoporetech/minknow_api"
+    ]
+  },
+  "license": {
+    "id": "ONT-PL-1.0",
+    "url": "https://nanoporetech.com/terms-and-conditions"
+  },
+  "notes": "Opt-in Tier 4 instrument container (Ubuntu 22.04 userspace with minknow-core-standalone, ont-dorado-server, certs-gend, and loopback bms_host_agent.py) launched via compose.ont-instrument.yml. Only required on hosts with a physical USB MinION/Mk1B/Mk1D/Flongle instrument; native Ubuntu MinKNOW hosts can alternatively use the native-host-agent compose profile. Removal is guarded against active MinKNOW sequencing runs and preserves data volumes.",
+  "host_integrations": [
+    "docker/ont-minknow/60-minknow-core-standalone.rules"
+  ],
+  "images": [
+    {
+      "docker": {
+        "file": "docker/ont-minknow/Dockerfile",
+        "tag": "biomodstack/bms-ont-minknow:local",
+        "context": ".",
+        "env": "BMS_ONT_MINKNOW_IMAGE",
+        "compose_file": "compose.ont-instrument.yml"
+      },
+      "approx_size_gb": 5,
+      "smoke": [
+        {
+          "name": "host-agent-cli",
+          "argv": [
+            "python3",
+            "/opt/biomodstack/bms_host_agent.py",
+            "--help"
+          ]
+        },
+        {
+          "name": "minknow-binaries",
+          "argv": [
+            "sh",
+            "-c",
+            "command -v mk_manager_svc >/dev/null && python3 -c 'import minknow_api'"
+          ]
+        }
+      ]
+    }
+  ],
+  "weights": []
+}

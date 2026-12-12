@@ -1,4 +1,5 @@
 import type { Data } from 'plotly.js';
+import { formatBmsBlobRefSummary, isBmsBlobRef } from './blobRefs';
 
 export interface CohortRow {
     id: string;
@@ -170,7 +171,9 @@ export interface CorrelationSummary {
 
 const LABELS: Record<string, string> = {
     seq_length: 'Sequence length', dsasa: 'dSASA', num_ca_ca_clashes: 'CA–CA clashes',
-    plddt: 'pLDDT', iptm: 'iPTM', ptm: 'pTM', pae: 'PAE', gpde: 'gPDE', ranking_score: 'Native ranking score',
+    plddt: 'pLDDT', iptm: 'iPTM', ptm: 'pTM', pae: 'PAE', gpde: 'gPDE', ranking_score: 'Ranking score',
+    ipsae: 'ipSAE', ipsae_min: 'ipSAE (min)', ipsae_binder_to_target: 'ipSAE (binder→target)', ipsae_target_to_binder: 'ipSAE (target→binder)',
+    pdockq: 'pDockQ', pdockq2: 'pDockQ2', lis: 'LIS', buried_sasa: 'Buried SASA (Å²)', interface_ddg: 'Interface ΔΔG',
     plddt_overall: 'Overall pLDDT', plddt_binder: 'Binder pLDDT', plddt_mean: 'Mean pLDDT',
     complex_plddt: 'Complex pLDDT', design_ptm: 'Design pTM', filter_rmsd: 'Filter RMSD',
     pae_overall: 'Overall PAE', pae_interaction: 'Interaction PAE',
@@ -199,6 +202,7 @@ export function formatMetric(value: unknown): string {
     if (value === undefined) return 'Not reported';
     if (value === null) return 'Explicit null';
     if (isFiniteMetric(value)) return value.toLocaleString(undefined, { maximumFractionDigits: 4 });
+    if (isBmsBlobRef(value)) return formatBmsBlobRefSummary(value);
     if (typeof value === 'object') {
         try { return JSON.stringify(value) ?? String(value); } catch { return String(value); }
     }

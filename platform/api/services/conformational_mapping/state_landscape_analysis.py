@@ -1,13 +1,13 @@
-"""Immutable, explicit state-conditioned comparisons of canonical FrustraMPNN landscapes."""
+"""Immutable, explicit state-conditioned comparisons of canonical PyTorch Frustratometer landscapes."""
 
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from services.frustrampnn.contracts import validate_schema as validate_frustrampnn_schema
-
 from .contracts import AA_ORDER, canonical_json_bytes, canonical_sha256, parse_backend_coordinates, validate_schema
+from .frustratometer_adapter import build_cm_landscape_from_frustratometer_output
 
 
 class StateLandscapeAnalysisError(ValueError):
@@ -165,18 +165,7 @@ def _source_by_candidate(
 ) -> dict[str, Mapping[str, Any]]:
     indexed: dict[str, Mapping[str, Any]] = {}
     for value in values:
-        schema_name = value.get("schema_name") if isinstance(value, Mapping) else None
-        schema_version = value.get("schema_version") if isinstance(value, Mapping) else None
-        if schema_key == "cm_frustration_landscape_v1" and (
-            schema_name, schema_version
-        ) in {("frustrampnn_landscape", 2), ("frustrampnn_landscape", 3)}:
-            validate_frustrampnn_schema(f"frustrampnn_landscape_v{schema_version}", value)
-        elif schema_key == "cm_structure_map_v1" and (
-            schema_name, schema_version
-        ) == ("frustrampnn_structure_map", 1):
-            validate_frustrampnn_schema("frustrampnn_structure_map_v1", value)
-        else:
-            validate_schema(schema_key, value)
+        validate_schema(schema_key, value)
         candidate_id = str(value["candidate_id"])
         if candidate_id in indexed:
             raise StateLandscapeAnalysisError(f"duplicate {label} candidate: {candidate_id}")
@@ -185,16 +174,6 @@ def _source_by_candidate(
 
 
 def _provenance_identity(landscape: Mapping[str, Any]) -> tuple[Any, ...]:
-    if (
-        landscape.get("schema_name") == "frustrampnn_landscape"
-        and landscape.get("schema_version") in {2, 3}
-    ):
-        return (
-            landscape["requested_settings_sha256"],
-            landscape["runtime_identity_sha256"],
-            landscape["threshold_policy_id"],
-            landscape["threshold_policy_sha256"],
-        )
     return tuple(
         landscape[field]
         for field in (
@@ -575,3 +554,43 @@ def derive_state_landscape_analysis(
     }
     validate_schema("cm_state_landscape_analysis_v1", artifact)
     return artifact
+
+
+def derive_state_landscape_analysis_from_frustratometer_outputs(
+    ensemble: Mapping[str, Any],
+    output_roots_by_candidate: Mapping[str, Path | str],
+    structure_maps: Sequence[Mapping[str, Any]],
+    *,
+    comparison: Mapping[str, Any],
+    settings: Mapping[str, Any] | None = None,
+    package_version: str | None = None,
+    image_digest: str | None = None,
+) -> dict[str, Any]:
+    """Compute C8 state-comparison metrics directly from native _singleresidue_mutations via reader.py."""
+
+    maps_by_candidate = _source_by_candidate(
+        structure_maps, schema_key="cm_structure_map_v1", label="structure_map"
+    )
+    landscapes: list[dict[str, Any]] = []
+    for candidate_id in sorted(maps_by_candidate):
+        output_root = output_roots_by_candidate.get(candidate_id)
+        if output_root is None:
+            continue
+        smap = maps_by_candidate[candidate_id]
+        landscapes.append(
+            build_cm_landscape_from_frustratometer_output(
+                output_root,
+                smap,
+                target_id=str(smap["target_id"]),
+                candidate_id=candidate_id,
+                settings=settings,
+                package_version=package_version,
+                image_digest=image_digest,
+            )
+        )
+    return derive_state_landscape_analysis(
+        ensemble,
+        landscapes,
+        structure_maps,
+        comparison=comparison,
+    )

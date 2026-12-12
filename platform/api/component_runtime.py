@@ -304,6 +304,7 @@ class SelectedExecutionMetadata:
 # are not scientific reselection and are intentionally outside the plan digest.
 _LAUNCH_BINDING_KEYS = frozenset({
     'protenix_prepared_msa_dir', 'protenix_prepared_msa_sha256',
+    'opendde_prepared_msa_dir', 'opendde_prepared_msa_sha256',
     'boltz_prepared_msa_dir', 'boltz_prepared_msa_sha256', 'bcp_input_path',
     'boltz_launch_authority_base64', 'boltz_launch_authority_path',
     'boltz_launch_authority_sha256', 'protein_science_contract_revision',
@@ -504,8 +505,12 @@ class NativeInvocation:
         return json.loads(self.native_parameters_json)
 
     def materialize_inputs(self, root: Path) -> None:
+        target_root = Path(root)
+        if not target_root.is_absolute() and '..' not in target_root.parts:
+            from paths import resolve_runtime_data_path
+            target_root = resolve_runtime_data_path(target_root)
         for item in self.generated_inputs:
-            item.materialize(root)
+            item.materialize(target_root)
 
 
 
@@ -573,7 +578,7 @@ class GroupingPlan:
         # the full adapter-native input closure through candidate_authority_sha256.
         logical = dict(self.payload)
         logical.pop("candidate_authority_sha256")
-        return f"frustrampnn:{digest(logical)}:{ordinal}"
+        return f"component:{digest(logical)}:{ordinal}"
 
     def require_groups(self, observed: Sequence[Sequence[str]]) -> None:
         expected = [[member.candidate_id for member in group] for group in self.groups]
@@ -581,7 +586,7 @@ class GroupingPlan:
             raise ValueError("component grouping/order does not match required exact join")
 
 
-def plan_frustrampnn(records: Sequence[Mapping[str, Any]], settings: Mapping[str, Any]) -> GroupingPlan:
+def plan_component_groups(records: Sequence[Mapping[str, Any]], settings: Mapping[str, Any]) -> GroupingPlan:
     ordered = ordered_candidates(records, lambda record: record)
     if not ordered:
         raise ValueError("terminal structure dataset is empty")
@@ -590,7 +595,7 @@ def plan_frustrampnn(records: Sequence[Mapping[str, Any]], settings: Mapping[str
         if any(record.get(key) != first.get(key) for key in ("parent_job_id", "parent_workflow_id")):
             raise ValueError("candidates mix parent authority")
         if record.get("requiredness") != "required":
-            raise ValueError("FrustraMPNN grouping requires explicit required candidates")
+            raise ValueError("Component grouping requires explicit required candidates")
         if "requested_settings" in record and record["requested_settings"] != settings:
             raise ValueError("candidates mix requested settings authority")
     if not first.get("parent_job_id") or not first.get("parent_workflow_id"):

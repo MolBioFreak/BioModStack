@@ -14,6 +14,14 @@ import sys
 
 import pytest
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -24,7 +32,7 @@ def test_native_full_root_publication_and_readback(tmp_path, monkeypatch, valida
     source = output / 'collected/rfantibody' if not validation else tmp_path / 'prediction'
     source.mkdir(parents=True)
     pdb = source / ('candidate_boltzpred.pdb' if validation else 'candidate.pdb')
-    pdb.write_bytes((ROOT / 'platform/api/tests/fixtures/md/1AKI.pdb').read_bytes())
+    pdb.write_bytes((ROOT / 'platform/api/assets/md/admitted_structures/1AKI.pdb').read_bytes())
     expected = hashlib.sha256(pdb.read_bytes()).hexdigest()
     scores = source / pdb.with_suffix('.json').name
     scores.write_text(json.dumps({'plddt': 85.0, 'ptm': 0.8}))
@@ -48,7 +56,7 @@ def test_native_full_root_publication_and_readback(tmp_path, monkeypatch, valida
     # the same returned bytes are ingested below using the actual API service.
     shim.write_text(f'#!/bin/bash\ncase "$1" in\n"{ROOT}/scripts/result_ingester.py"|"{ROOT}/scripts/stage_reporter.py") exit 0;;\nesac\nexec "{sys.executable}" "$@"\n')
     shim.chmod(0o755)
-    run = subprocess.run(['java', '-jar', os.environ['BMS_TEST_NEXTFLOW_JAR'], 'run', str(harness),
+    run = subprocess.run(['java', '-jar', _require_nextflow_jar(), 'run', str(harness),
         '-c', str(config), '-params-file', str(params), '-work-dir', str(tmp_path / 'work'), '-ansi-log', 'false'],
         cwd=tmp_path, env=dict(os.environ, NXF_OFFLINE='true', NXF_DISABLE_CHECK_LATEST='true',
             PATH=str(shim_dir) + os.pathsep + os.environ['PATH']), capture_output=True, text=True, timeout=150)
@@ -78,7 +86,7 @@ def test_native_full_root_publication_and_readback(tmp_path, monkeypatch, valida
         try:
             async with factory() as db:
                 job = Job(id='root', name='root', model_id=model, mode='antibody_refinement_pipeline',
-                    params={'run_structure_validation': validation, 'run_frustrampnn': False},
+                    params={'run_structure_validation': validation, 'run_frustratometer': False},
                     status='running', queue_status='running', output_dir=str(output), provenance={})
                 db.add(job); await db.commit()
                 from services.result_state_integrity import finalize_successful_job
@@ -157,7 +165,8 @@ def test_native_full_root_publication_and_readback(tmp_path, monkeypatch, valida
                     job = await db.get(Job, 'root')
                     assert job.status == 'failed'
                     for p, content in saved_pdbs.items():
-                        p.write_bytes(content)
+                        if not p.exists():
+                            p.write_bytes(content)
         finally:
             await engine.dispose()
     asyncio.run(verify())

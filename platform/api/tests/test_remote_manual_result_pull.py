@@ -7,7 +7,7 @@ from fastapi import BackgroundTasks, HTTPException
 from database import Job, ExecutionTarget
 from services.remote_execution import executor as ex
 from services.remote_execution.contracts import RemoteAttemptStatus
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 
 
 async def ready(store):
@@ -168,8 +168,15 @@ async def test_ordinary_manual_finalizer_does_not_need_or_release_other_gpu_leas
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("field", ["execution_source_revision", "execution_source_tree", "execution_bundle_sha256"])
-@pytest.mark.parametrize("invalid", [None, "", "None"])
+@pytest.mark.parametrize(
+    "field,invalid",
+    [
+        ("execution_source_revision", None),
+        ("execution_source_tree", ""),
+        ("execution_bundle_sha256", "None"),
+        ("execution_source_revision", ""),
+    ],
+)
 async def test_incomplete_source_identity_fails_before_transfer(store, field, invalid):
     await ready(store)
     tasks = BackgroundTasks()

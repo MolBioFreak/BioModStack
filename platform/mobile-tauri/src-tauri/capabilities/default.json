@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "default",
+  "description": "Allow BioModStack mobile shell local origin to access allowlisted Tauri commands",
+  "windows": ["main"],
+  "local": true,
+  "permissions": [
+    "core:default"
+  ]
+}
+

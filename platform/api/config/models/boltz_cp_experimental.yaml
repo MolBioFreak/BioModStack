@@ -92,7 +92,7 @@ params:
   - name: msa_neurosnap_identity_percent
     type: number
     description: "Neurosnap API only — Identity threshold: Provider minimum identity to query (%); not local redundancy filtering."
-    default: 50
+    default: 25
     minimum: 25
     maximum: 100
 
@@ -121,7 +121,7 @@ params:
   - name: gpu_ids
     type: string
     description: Comma-separated host GPU IDs to expose to the CP run
-    required: true
+    required: false
     default: "0,1,2,3"
 
   - name: size_cp

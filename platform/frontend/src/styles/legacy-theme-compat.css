@@ -1,0 +1,364 @@
+/*
+ * Legacy Tailwind palette compatibility layer.
+ * Remaps hardcoded bg-slate-*/text-slate-*/border-slate-* classes onto theme variables.
+ * New code must use semantic @theme tokens and src/components/ui/ primitives instead.
+ */
+
+/* ============================================
+   THEME-AWARE TAILWIND OVERRIDES
+   Remap Tailwind slate classes to theme variables
+   ============================================ */
+
+/* Background color overrides */
+.bg-slate-950 {
+  background-color: var(--bg-primary) !important;
+}
+
+.bg-slate-900 {
+  background-color: var(--bg-secondary) !important;
+}
+
+.bg-slate-800 {
+  background-color: var(--bg-tertiary) !important;
+}
+
+.bg-slate-700 {
+  background-color: var(--card-hover) !important;
+}
+
+.bg-slate-600 {
+  background-color: var(--border-secondary) !important;
+}
+
+/* Background with opacity - use color-mix for transparency */
+[class~="bg-slate-950/30"] { background-color: color-mix(in srgb, var(--bg-primary) 30%, transparent) !important; }
+[class~="bg-slate-950/40"] { background-color: color-mix(in srgb, var(--bg-primary) 40%, transparent) !important; }
+[class~="bg-slate-950/50"] { background-color: color-mix(in srgb, var(--bg-primary) 50%, transparent) !important; }
+[class~="bg-slate-950/60"] { background-color: color-mix(in srgb, var(--bg-primary) 60%, transparent) !important; }
+[class~="bg-slate-950/70"] { background-color: color-mix(in srgb, var(--bg-primary) 70%, transparent) !important; }
+[class~="bg-slate-950/80"] { background-color: color-mix(in srgb, var(--bg-primary) 80%, transparent) !important; }
+[class~="bg-slate-950/90"] { background-color: color-mix(in srgb, var(--bg-primary) 90%, transparent) !important; }
+
+[class*="bg-slate-900/"] {
+  background-color: color-mix(in srgb, var(--bg-secondary) 50%, transparent) !important;
+}
+
+[class*="bg-slate-800/"] {
+  background-color: color-mix(in srgb, var(--bg-tertiary) 40%, transparent) !important;
+}
+
+[class*="bg-slate-700/"] {
+  background-color: color-mix(in srgb, var(--card-hover) 50%, transparent) !important;
+}
+
+/* Lighten translucent slate remaps for the light desert theme */
+[data-theme="desert"] [class*="bg-slate-900/"] {
+  background-color: color-mix(in srgb, var(--bg-secondary) 82%, white 18%) !important;
+}
+
+[data-theme="desert"] [class*="bg-slate-800/"] {
+  background-color: color-mix(in srgb, var(--card-bg) 88%, white 12%) !important;
+}
+
+[data-theme="desert"] [class*="bg-slate-700/"] {
+  background-color: color-mix(in srgb, var(--card-hover) 84%, white 16%) !important;
+}
+
+/* Text color overrides */
+.text-slate-50,
+.text-slate-100 {
+  color: var(--text-primary) !important;
+}
+
+.text-slate-200,
+.text-slate-300 {
+  color: var(--text-primary) !important;
+}
+
+.text-slate-400,
+.text-slate-500 {
+  color: var(--text-secondary) !important;
+}
+
+.text-slate-600 {
+  color: var(--text-muted) !important;
+}
+
+.text-white {
+  color: var(--text-primary) !important;
+}
+
+/* Preserve actual white text on colored backgrounds for contrast */
+.bg-emerald-600 .text-white,
+.bg-emerald-500 .text-white,
+.bg-green-600 .text-white,
+.bg-green-500 .text-white,
+.bg-purple-600 .text-white,
+.bg-purple-500 .text-white,
+.bg-blue-600 .text-white,
+.bg-blue-500 .text-white,
+.bg-red-600 .text-white,
+.bg-red-500 .text-white,
+.bg-amber-600 .text-white,
+.bg-amber-500 .text-white,
+[class*="bg-emerald"].text-white,
+[class*="bg-green"].text-white,
+[class*="bg-purple"].text-white,
+[class*="bg-blue"].text-white,
+[class*="bg-red"].text-white,
+[class*="bg-amber"].text-white,
+[class*="bg-emerald"]>.text-white,
+[class*="bg-green"]>.text-white,
+[class*="bg-purple"]>.text-white,
+[class*="bg-blue"]>.text-white {
+  color: var(--text-on-accent, #ffffff) !important;
+}
+
+/* Border color overrides */
+.border-slate-700,
+.border-slate-600 {
+  border-color: var(--border-primary) !important;
+}
+
+.border-slate-800 {
+  border-color: var(--border-primary) !important;
+}
+
+[class*="border-slate-700/"] {
+  border-color: color-mix(in srgb, var(--border-primary) 50%, transparent) !important;
+}
+
+/* Accent color overrides - purple mapped to theme accent */
+.bg-purple-500,
+.bg-purple-600 {
+  background-color: var(--accent-primary) !important;
+}
+
+[class*="bg-purple-500/"] {
+  background-color: color-mix(in srgb, var(--accent-primary) 20%, transparent) !important;
+}
+
+.text-purple-300,
+.text-purple-400 {
+  color: var(--accent-primary) !important;
+}
+
+.border-purple-500 {
+  border-color: var(--accent-primary) !important;
+}
+
+/* Gradient overrides for common patterns */
+.from-purple-500 {
+  --tw-gradient-from: var(--accent-gradient-from) !important;
+}
+
+.to-pink-500 {
+  --tw-gradient-to: var(--accent-gradient-to) !important;
+}
+
+.from-purple-400 {
+  --tw-gradient-from: var(--accent-gradient-from) !important;
+}
+
+.to-pink-400 {
+  --tw-gradient-to: var(--accent-gradient-to) !important;
+}
+
+/* Ring colors */
+.ring-purple-500 {
+  --tw-ring-color: var(--accent-primary) !important;
+}
+
+.focus\:ring-purple-500:focus {
+  --tw-ring-color: var(--accent-primary) !important;
+}
+
+.focus\:ring-blue-500:focus {
+  --tw-ring-color: var(--link) !important;
+}
+
+/* Status colors - mapped to theme */
+.bg-green-500,
+.bg-emerald-500,
+.bg-emerald-600 {
+  background-color: var(--success) !important;
+}
+
+.text-green-400,
+.text-emerald-400,
+.text-emerald-300 {
+  color: var(--success) !important;
+}
+
+[class*="bg-emerald-500/"] {
+  background-color: color-mix(in srgb, var(--success) 20%, transparent) !important;
+}
+
+/* Links */
+.text-blue-400 {
+  color: var(--link) !important;
+}
+
+.text-blue-300 {
+  color: var(--link-hover) !important;
+}
+
+/* Headings - use theme text */
+h1,
+h2,
+h3 {
+  color: var(--text-primary) !important;
+}
+
+h4,
+h5,
+h6 {
+  color: var(--text-secondary) !important;
+}
+
+
+/* Ensure links are visible */
+a {
+  color: var(--link);
+}
+
+a:hover {
+  color: var(--link-hover);
+}
+
+/* Smooth transitions for theme changes */
+*,
+*::before,
+*::after {
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.15s ease;
+}
+
+/* Disable transitions during initial load to prevent flash */
+.no-transitions,
+.no-transitions * {
+  transition: none !important;
+}
+
+/* ============================================
+   ADDITIONAL TAILWIND CLASS OVERRIDES
+   ============================================ */
+
+/* Amber/yellow (warning) colors */
+.bg-amber-500,
+.bg-amber-600,
+.bg-yellow-500 {
+  background-color: var(--warning) !important;
+}
+
+[class*="bg-amber-500/"] {
+  background-color: color-mix(in srgb, var(--warning) 20%, transparent) !important;
+}
+
+.text-amber-400,
+.text-amber-500,
+.text-yellow-400 {
+  color: var(--warning) !important;
+}
+
+.border-amber-500 {
+  border-color: var(--warning) !important;
+}
+
+/* Red (error) colors */
+.bg-red-500,
+.bg-red-600 {
+  background-color: var(--error) !important;
+}
+
+[class*="bg-red-500/"] {
+  background-color: color-mix(in srgb, var(--error) 20%, transparent) !important;
+}
+
+.text-red-400,
+.text-red-500 {
+  color: var(--error) !important;
+}
+
+.border-red-500 {
+  border-color: var(--error) !important;
+}
+
+/* Cyan/teal colors */
+.bg-cyan-500,
+.bg-teal-500 {
+  background-color: var(--accent-secondary) !important;
+}
+
+.text-cyan-400,
+.text-teal-400 {
+  color: var(--accent-secondary) !important;
+}
+
+/* Pink colors (secondary accent) */
+.bg-pink-500 {
+  background-color: var(--accent-secondary) !important;
+}
+
+.text-pink-400 {
+  color: var(--accent-secondary) !important;
+}
+
+/* Indigo/violet colors */
+.bg-indigo-500,
+.bg-violet-500 {
+  background-color: var(--accent-primary) !important;
+}
+
+.text-indigo-400,
+.text-violet-400 {
+  color: var(--accent-primary) !important;
+}
+
+/* Gray fallbacks for neutral elements */
+.bg-gray-900 {
+  background-color: var(--bg-secondary) !important;
+}
+
+.bg-gray-800 {
+  background-color: var(--bg-tertiary) !important;
+}
+
+.bg-gray-700 {
+  background-color: var(--card-hover) !important;
+}
+
+.text-gray-400,
+.text-gray-500 {
+  color: var(--text-secondary) !important;
+}
+
+.text-gray-300 {
+  color: var(--text-primary) !important;
+}
+
+.border-gray-700,
+.border-gray-600 {
+  border-color: var(--border-primary) !important;
+}
+
+/* Complete the shared Mol* chrome palette; never recolor molecular encodings. */
+[data-bms-molstar-adapter] .msp-plugin :is(.msp-section-header, .msp-log li, .msp-log-entry, .msp-log-timestamp) {
+  background-color: var(--bg-secondary) !important;
+  color: var(--text-primary) !important;
+}
+[data-bms-molstar-adapter] .msp-plugin .msp-section-header .msp-icon {
+  color: inherit;
+}
+/* Native log timestamps reserve 110px, leaving only fragments in the narrow
+   reactive region. Let complete messages wrap below their timestamps instead. */
+[data-bms-molstar-adapter] .msp-plugin .msp-log li {
+  display: flex;
+  flex-wrap: wrap;
+}
+[data-bms-molstar-adapter] .msp-plugin .msp-log-entry {
+  flex: 1 1 14rem;
+  min-width: 0;
+  margin-left: 0 !important;
+  padding-left: 8px !important;
+  overflow-wrap: anywhere;
+}

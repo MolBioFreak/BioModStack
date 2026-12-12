@@ -186,14 +186,14 @@ def confornets(obs: Path) -> None:
 
 
 def frustration(repo: Path, obs: Path) -> None:
-    root = obs / "runtime_inventory/frustrampnn_fresh"
-    image = container_dir() / "frustrampnn.sif"
-    command = "frustrampnn predict --pdb /evidence/input.pdb --checkpoint /opt/frustrampnn_weights/megascale.ckpt --output /evidence/frustration.csv --device cuda"
+    root = obs / "runtime_inventory/frustratometer_fresh"
+    image = container_dir() / "pytorch_frustratometer.sif"
+    command = "/opt/venv/bin/pytorch_frustratometer --pdb /evidence/input.pdb --mode singleresidue --singleresidue_scan --out /evidence"
     (root / "run.meta").write_text(
         f"predict_rc=0\ncommand={command}\ncontainer_sha256={sha(image)}\n", encoding="utf-8"
     )
     if not (root / "predict.log").is_file():
-        raise RuntimeError("FrustraMPNN runtime log is missing")
+        raise RuntimeError("PyTorch Frustratometer runtime log is missing")
 
 
 def normalization(repo: Path, obs: Path) -> None:

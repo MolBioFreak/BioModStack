@@ -1,5 +1,5 @@
 import type { MethodCompile, MethodValue } from './bioxpMethods';
-import { deckRegions, deckResources, deckStations } from './bioxpWorkflowDeck';
+import { deckRegions, deckResources, deckStations, microSlot } from './bioxpWorkflowDeck';
 
 export type ManipulatedWell = { station: string; well: string; channel: number };
 export type WellManipulation = { actionId: string; path: string; operation: string; wells: ManipulatedWell[]; notes: string[]; liquid?: 'aspirate' | 'dispense'; hazard?: string };
@@ -30,9 +30,14 @@ export function nativeWellAddress(value: unknown): { row: number; column: number
  * named well, later channels two wells further each (catalog channel_wells 1,3,5,7). Display only. */
 export function holderChannelFootprint(target: string, selected: number[]) {
     const found: ManipulatedWell[] = [], notes: string[] = [];
+    const explicit = microSlot(target);
     const pcr = /^(LOC_TROUGH_PCR_ROW_\d)(?:_WELL_(\d))?$/.exec(target);
     for (const channel of selected) {
-        if (/^LOC_TROUGH_MICRO_ROW_\d$/.test(target)) found.push({ channel, station: target, well: String(channel + 1) });
+        if (explicit) {
+            const slot = explicit.slot + channel - explicit.channel;
+            if (slot >= 1 && slot <= 4) found.push({ channel, station: explicit.row, well: String(slot) });
+            else notes.push(`P${channel + 1}: outside the micro row.`);
+        } else if (/^LOC_TROUGH_MICRO_ROW_\d$/.test(target)) found.push({ channel, station: target, well: String(channel + 1) });
         else if (pcr) {
             const well = Number(pcr[2] ?? 1) + 2 * channel;
             if (well <= 8) found.push({ channel, station: `${pcr[1]}_WELL_${well}`, well: '1' });

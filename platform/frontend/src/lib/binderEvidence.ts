@@ -1,4 +1,5 @@
 import { api, type PersistedAnalysisRun } from './api';
+import { formatBmsBlobRefSummary, isBmsBlobRef, sanitizeDisplayValue } from './blobRefs';
 
 export interface BinderPrediction {
     job_id: string; design_id: string | null; name: string | null;
@@ -27,5 +28,5 @@ export async function fetchBinderEvidence(jobId: string, offset: number, signal?
         || (sourceDesignId !== undefined && (data.records.length !== 1 || data.records[0].source_design_id !== sourceDesignId))) throw Error('Binder evidence readback unavailable');
     return data;
 }
-export const evidenceText = (value: unknown): string => value == null ? 'Unmeasured' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+export const evidenceText = (value: unknown): string => value == null ? 'Unmeasured' : isBmsBlobRef(value) ? formatBmsBlobRefSummary(value) : typeof value === 'object' ? JSON.stringify(sanitizeDisplayValue(value)) : String(value);
 export const predictionKey = (prediction: BinderPrediction) => JSON.stringify([prediction.job_id, prediction.design_id, prediction.target_state]);

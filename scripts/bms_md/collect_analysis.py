@@ -3,36 +3,22 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
 
+from ._io import open_contained_regular_file, sha256_file as _sha256
 from .aggregate_children import publish_file_immutable, publish_json_immutable, validate_collection_receipt
 
 
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _contained_regular_file(root: Path, raw: str) -> Path:
-    candidate = root / raw
-    if candidate.is_symlink():
-        raise ValueError("analysis artifact must not be a symbolic link")
-    resolved = candidate.resolve(strict=True)
-    try:
-        resolved.relative_to(root.resolve())
-    except ValueError as exc:
-        raise ValueError("analysis artifact escapes its child output root") from exc
-    if not resolved.is_file():
-        raise ValueError("analysis artifact is not a regular file")
-    return resolved
+    fd, _ = open_contained_regular_file(root, raw)
+    os.close(fd)
+    return (root.resolve() / raw).resolve(strict=True)
 
 
 def _find_sidecar(child_dir: Path) -> Path:
@@ -92,7 +78,7 @@ def run_native_wham(manifests, request, output_dir, *, gmx="gmx", gromacs_contai
                 (work / name).write_text("\n".join(rows) + "\n")
             command = [gmx]
             if gromacs_container:
-                from lib.container_runtime import container_executable
+                from scripts.lib.container_runtime import container_executable
                 command = [container_executable() or "apptainer", "exec", "--bind",
                            f"{work.resolve()}:{work.resolve()}", str(gromacs_container), gmx]
             command += ["wham", "-it", str(work / "tpr.dat"), "-ix", str(work / "pullx.dat"),
@@ -101,8 +87,13 @@ def run_native_wham(manifests, request, output_dir, *, gmx="gmx", gromacs_contai
                        "-bins", str(request.get("bins", 200)), "-b", str(request.get("begin_ps", 0))]
             if request.get("end_ps") is not None:
                 command += ["-e", str(request["end_ps"])]
-            process = subprocess.run(command, cwd=work, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            (output_dir / "wham.log").write_text(process.stdout)
+            process = subprocess.run(
+                command, cwd=work, text=True, encoding="utf-8", errors="replace",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            log_tmp = work / "wham.log"
+            log_tmp.write_text(process.stdout, encoding="utf-8")
+            publish_file_immutable(log_tmp, output_dir / "wham.log")
             result["returncode"] = process.returncode
             for name in ("pmf.xvg", "histogram.xvg"):
                 if (work / name).is_file():
@@ -117,6 +108,39 @@ def run_native_wham(manifests, request, output_dir, *, gmx="gmx", gromacs_contai
         result["status"] = "failed"
         result["error"] = {"code": "MD_WHAM_FAILED", "message": str(exc)}
     return result
+
+
+def _load_cphmd_replica_reports(
+    analysis_root: Path,
+    completed_records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    reports: list[dict[str, Any]] = []
+    for item in completed_records:
+        if item.get("status") == "failed":
+            continue
+        artifacts = item.get("artifacts") or []
+        report_record = next(
+            (
+                art
+                for art in artifacts
+                if art.get("semantic_role") in {"md_analysis_report", "analysis_summary"}
+                or art.get("name") in {"analysis_report", "summary"}
+            ),
+            None,
+        )
+        if report_record is None:
+            continue
+        relative = report_record.get("path")
+        if not isinstance(relative, str) or not relative.endswith(".json"):
+            continue
+        report_path = _contained_regular_file(analysis_root, relative)
+        try:
+            payload = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("constant_ph"), dict):
+            reports.append(payload)
+    return reports
 
 
 def collect_analysis(
@@ -285,6 +309,20 @@ def collect_analysis(
         result_path = analysis_root / "wham" / "result.json"
         publish_json_immutable(result, result_path)
         collection["wham"] = {"path": "wham/result.json", "bytes": result_path.stat().st_size, "sha256": _sha256(result_path)}
+    cphmd_reports = _load_cphmd_replica_reports(analysis_root, completed_records)
+    if cphmd_reports and (is_complete or optional):
+        from .cphmd_analysis import aggregate_cphmd_titration
+
+        titration = aggregate_cphmd_titration(cphmd_reports)
+        if titration is not None:
+            titration_path = analysis_root / "cphmd_titration.json"
+            publish_json_immutable(titration, titration_path)
+            collection["cphmd_titration"] = {
+                "path": "cphmd_titration.json",
+                "bytes": titration_path.stat().st_size,
+                "sha256": _sha256(titration_path),
+                "status": titration["status"],
+            }
     if is_complete or optional:
         publish_json_immutable(collection, analysis_root / "manifest.json")
     else:

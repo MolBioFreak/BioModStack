@@ -12,10 +12,12 @@ This module is standard-library-only and does not import the API or launchers.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import fcntl
 import hashlib
 import os
 import stat
+import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -47,8 +49,41 @@ def _absolute(path: Path) -> Path:
     return Path(os.path.abspath(path))
 
 
+_OVERLAYFS_DEV_CACHE: dict[int, bool] = {}
+
+
+def _is_overlayfs_dev(dev: int) -> bool:
+    cached = _OVERLAYFS_DEV_CACHE.get(dev)
+    if cached is not None:
+        return cached
+    is_overlay = False
+    target = f"{os.major(dev)}:{os.minor(dev)}"
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.split(" - ", 1)
+                if len(parts) != 2:
+                    continue
+                left = parts[0].split()
+                right = parts[1].split()
+                if len(left) >= 3 and right and left[2] == target and right[0] == "overlay":
+                    is_overlay = True
+                    break
+    except OSError:
+        pass
+    _OVERLAYFS_DEV_CACHE[dev] = is_overlay
+    return is_overlay
+
+
 def _identity(info: os.stat_result) -> tuple:
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+    # On Linux non-samefs overlayfs without xino, ovl_getattr() exposes
+    # non-persistent get_next_ino() directory st_ino values that change when
+    # the kernel evicts directory inodes from VFS cache under memory pressure,
+    # whereas regular upper files retain persistent inodes. Keep all persistent
+    # directory metadata (dev, mode, nlink, size, mtime_ns, ctime_ns) strictly
+    # pinned while normalizing only ephemeral overlayfs directory st_ino.
+    ino = None if (stat.S_ISDIR(info.st_mode) and _is_overlayfs_dev(info.st_dev)) else info.st_ino
+    return (info.st_dev, ino, info.st_mode, info.st_nlink,
             info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
@@ -176,6 +211,69 @@ def verify_image(path: Path, expected_sha256: str, *, _read_body=True) -> dict:
             "mtime_ns": before.st_mtime_ns,
             "ctime_ns": before.st_ctime_ns,
         }
+
+
+_VERIFIED_IMAGE_STAMPS_LOCK = threading.Lock()
+_VERIFIED_IMAGE_STAMPS: OrderedDict[tuple[str, str], tuple[int, int, int, int, int]] = OrderedDict()
+_VERIFIED_IMAGE_STAMPS_MAX = 256
+
+
+def clear_verified_image_stamps() -> None:
+    """Clear the process-level verified runtime image stamp cache."""
+    with _VERIFIED_IMAGE_STAMPS_LOCK:
+        _VERIFIED_IMAGE_STAMPS.clear()
+
+
+def _image_stamp(receipt: dict) -> tuple[int, int, int, int, int]:
+    return (
+        receipt["device"],
+        receipt["inode"],
+        receipt["size"],
+        receipt["mtime_ns"],
+        receipt["ctime_ns"],
+    )
+
+
+def verify_image_cached(path: Path, expected_sha256: str, *, _verify_fn=None) -> dict:
+    """Verify an immutable 0400/0500 runtime image using a process-level stat stamp cache.
+
+    First verification hashes all bytes with _read_body=True and records
+    (device, inode, size, mtime_ns, ctime_ns). Subsequent calls still run
+    verify_image(..., _read_body=False) to enforce no-follow traversal, single-link
+    0400 file / 0500 dir modes, and mutation checks; any stat change or miss
+    immediately falls back to full _read_body=True SHA-256 verification.
+    """
+    expected = _digest(expected_sha256)
+    abs_path = _absolute(path)
+    key = (str(abs_path), expected)
+    verifier = verify_image if _verify_fn is None else _verify_fn
+    with _VERIFIED_IMAGE_STAMPS_LOCK:
+        cached_stamp = _VERIFIED_IMAGE_STAMPS.get(key)
+    if cached_stamp is not None:
+        try:
+            receipt = verifier(abs_path, expected, _read_body=False)
+        except BaseException:
+            with _VERIFIED_IMAGE_STAMPS_LOCK:
+                _VERIFIED_IMAGE_STAMPS.pop(key, None)
+            raise
+        if _image_stamp(receipt) == cached_stamp:
+            with _VERIFIED_IMAGE_STAMPS_LOCK:
+                if _VERIFIED_IMAGE_STAMPS.get(key) == cached_stamp:
+                    _VERIFIED_IMAGE_STAMPS.move_to_end(key)
+            return receipt
+    try:
+        receipt = verifier(abs_path, expected, _read_body=True)
+    except BaseException:
+        with _VERIFIED_IMAGE_STAMPS_LOCK:
+            _VERIFIED_IMAGE_STAMPS.pop(key, None)
+        raise
+    stamp = _image_stamp(receipt)
+    with _VERIFIED_IMAGE_STAMPS_LOCK:
+        _VERIFIED_IMAGE_STAMPS[key] = stamp
+        _VERIFIED_IMAGE_STAMPS.move_to_end(key)
+        while len(_VERIFIED_IMAGE_STAMPS) > _VERIFIED_IMAGE_STAMPS_MAX:
+            _VERIFIED_IMAGE_STAMPS.popitem(last=False)
+    return receipt
 
 
 def _copy(source_fd: int, destination_fd: int) -> tuple[str, int]:

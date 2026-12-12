@@ -7,6 +7,7 @@ import mimetypes
 import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
+from paths import resolve_runtime_data_path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -20,6 +21,7 @@ _STAGE_DEFINITIONS: tuple[tuple[str, str, str, str], ...] = (
     ("fampnn", "FA-MPNN", "sequence_design", "pdb_files/"),
     ("esmfold2", "ESMFold2", "structure_validation", "validation/esmfold2/"),
     ("protenix_v2", "Protenix V2", "structure_validation", "validation/protenix_v2/"),
+    ("opendde_v2", "OpenDDE V2", "structure_validation", "validation/opendde_v2/"),
 )
 
 _DIRECT_METRIC_FIELDS = (
@@ -60,7 +62,11 @@ def _root_for_job(job: Any) -> Path:
     raw_root = getattr(job, "output_dir", None)
     if not isinstance(raw_root, str) or not raw_root.strip():
         raise ValueError("PLR result root is unavailable")
-    lexical_root = Path(raw_root).expanduser()
+    from services.storage_paths import resolve_lexical_storage_path
+    try:
+        lexical_root = resolve_lexical_storage_path(raw_root)
+    except ValueError as exc:
+        raise ValueError("PLR result root is unavailable") from exc
     if lexical_root.is_symlink():
         raise ValueError("PLR result root must not be a symlink")
     root = lexical_root.resolve()
@@ -70,8 +76,13 @@ def _root_for_job(job: Any) -> Path:
 
 
 def _contained_file(root: Path, raw_path: str | Path) -> Path:
+    from paths import resolve_runtime_data_path
     path = Path(raw_path).expanduser()
-    candidate = path if path.is_absolute() else root / path
+    if path.is_absolute():
+        candidate = path
+    else:
+        data_candidate = resolve_runtime_data_path(raw_path)
+        candidate = data_candidate if data_candidate.resolve().is_relative_to(root) else (root / path)
     resolved = candidate.resolve()
     try:
         relative = resolved.relative_to(root)
@@ -189,7 +200,7 @@ def _design_metrics(design: Any) -> dict[str, Any]:
         metrics[field] = value
     confidence = getattr(design, "confidence_metrics", None)
     if isinstance(confidence, Mapping):
-        for key in ("fampnn", "esmfold2", "protenix_v2", "protenix"):
+        for key in ("fampnn", "esmfold2", "protenix_v2", "protenix", "opendde_v2", "opendde"):
             nested = confidence.get(key)
             if isinstance(nested, Mapping):
                 metrics[key] = _compact_metrics(nested)
@@ -284,34 +295,34 @@ def _companion_artifacts(
     artifacts: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
-    if stage_id in {"esmfold2", "protenix_v2"}:
+    if stage_id in {"esmfold2", "protenix_v2", "opendde_v2"}:
         pair = _native_metrics_pair(root, stage_id, structure_path)
         # Override potentially historical, sibling-derived Design metrics even
         # when optional metadata is absent. The structure stays in the surface.
         result.update(metrics={}, confidence_status="unavailable",
                       confidence_reason="missing_or_ambiguous_sample_metadata")
         result["producer_sample_id"] = structure_path.stem
-        if stage_id == "protenix_v2":
+        if stage_id in {"protenix_v2", "opendde_v2"}:
             result["sample_index"] = _sample_index(structure_path.name)
         result["sample_index_semantics"] = (
-            "producer_suffix_not_generation_index" if stage_id == "protenix_v2"
+            "producer_suffix_not_generation_index" if stage_id in {"protenix_v2", "opendde_v2"}
             else "producer_sample_id")
         if pair is not None:
             metrics_path, payload = pair
             artifact = _register_artifact(
                 job_id=job_id, root=root, raw_path=metrics_path, kind="metrics",
-                label="ESMFold2 metrics" if stage_id == "esmfold2" else "Protenix V2 confidence",
+                label="ESMFold2 metrics" if stage_id == "esmfold2" else ("OpenDDE V2 confidence" if stage_id == "opendde_v2" else "Protenix V2 confidence"),
                 artifacts=artifacts,
             )
             key = "metrics_artifact" if stage_id == "esmfold2" else "confidence_artifact"
             result[key] = artifact["artifact_id"]
             result.update(metrics=_compact_metrics(payload), confidence_status="available",
                           confidence_reason=None)
-            if stage_id == "protenix_v2" and "disorder" in payload:
+            if stage_id in {"protenix_v2", "opendde_v2"} and "disorder" in payload:
                 # Raw zero stays in metrics and the downloadable summary; it is
                 # not an estimated disorder fraction in this pinned producer.
                 result["metric_interpretations"] = {"disorder": "producer_placeholder_not_estimated"}
-    if stage_id == "protenix_v2":
+    if stage_id in {"protenix_v2", "opendde_v2"}:
         msa_path = structure_path.parent / "msa_report.json"
         if msa_path.is_file():
             msa_artifact = _register_artifact(
@@ -319,7 +330,7 @@ def _companion_artifacts(
                 root=root,
                 raw_path=msa_path,
                 kind="msa_receipt",
-                label="Protenix V2 MSA receipt",
+                label="OpenDDE V2 MSA receipt" if stage_id == "opendde_v2" else "Protenix V2 MSA receipt",
                 artifacts=artifacts,
             )
             result["msa_artifact"] = msa_artifact["artifact_id"]
@@ -404,13 +415,13 @@ def build_protein_local_redesign_result_surface(job: Any, designs: Iterable[Any]
         stage_items[stage_id].append(item)
 
         json_path = getattr(design, "json_path", None)
-        if stage_id in {"esmfold2", "protenix_v2"}:
+        if stage_id in {"esmfold2", "protenix_v2", "opendde_v2"}:
             # Do not reintroduce an unpaired historical json_path as this
             # sample's native metadata after resolving the exact companion.
             paired = companion.get("metrics_artifact") or companion.get("confidence_artifact")
             if paired is not None:
                 item["native_metadata_artifact"] = paired
-        elif isinstance(json_path, str) and json_path.strip() and Path(json_path).is_file():
+        elif isinstance(json_path, str) and json_path.strip() and resolve_runtime_data_path(json_path).is_file():
             item["native_metadata_artifact"] = _register_artifact(
                 job_id=job_id,
                 root=root,
@@ -434,8 +445,8 @@ def build_protein_local_redesign_result_surface(job: Any, designs: Iterable[Any]
             continue
         candidate_count = len({item["candidate_id"] for item in items})
         validator_complete = True
-        if isinstance(receipt, Mapping) and stage_id in {"esmfold2", "protenix_v2"}:
-            validator_name = "protenix_v2" if stage_id == "protenix_v2" else stage_id
+        if isinstance(receipt, Mapping) and stage_id in {"esmfold2", "protenix_v2", "opendde_v2"}:
+            validator_name = stage_id
             summary = next((entry for entry in receipt.get("validator_summaries", []) if isinstance(entry, Mapping) and entry.get("validator") == validator_name), None)
             validator_complete = bool(summary and summary.get("state") == "complete" and summary.get("completed_candidates") == expected_candidates)
         tabs.append(

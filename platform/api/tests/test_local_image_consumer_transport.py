@@ -10,6 +10,14 @@ import sys
 
 import pytest
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
@@ -180,8 +188,7 @@ def test_component_resource_native_nextflow_stub(monkeypatch, tmp_path):
     import native_components
     from scripts.lib.component_adapter import resource_bound_command
 
-    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR')
-    assert jar and Path(jar).is_file(), 'Parent must stage the real Nextflow JAR'
+    jar = _require_nextflow_jar()
     assert os.environ.get('NXF_OFFLINE') == 'true'
     monkeypatch.setenv('NXF_HOME', str(tmp_path / 'nextflow'))
     name = 'ResourceSetupProbe'

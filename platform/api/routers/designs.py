@@ -30,6 +30,9 @@ from services.cdr_annotator import extract_sequence_from_pdb
 from services.stage_review import REVIEWABLE_STAGES, load_review_gate_snapshot
 from services.result_contracts import REVIEW_CONTRACT_VERSION, build_review_artifact_manifest, resolve_result_contract
 from services.design_metrics import build_design_metric_completeness, build_design_metric_provenance
+from metric_models import query_design_metrics, query_design_metrics_grouped, query_job_metrics
+from services.metric_extractors.heavy_arrays import load_residue_plddt
+from services.metric_extractors.registry import CORE_DESIGN_SCALAR_COLUMNS, EXTENDED_DESIGN_SCALAR_COLUMNS
 from antibody_pipeline_contract import infer_antibody_artifact_class_from_stage, normalize_antibody_artifact_class
 
 
@@ -111,6 +114,7 @@ async def _hydrate_review_job(_session: AsyncSession, job: Optional[Job]) -> Opt
     gate_stage, _gate_payload = load_review_gate_snapshot(
         job.child_output_dir or job.output_dir,
         job.awaiting_stage,
+        job_id=str(job.id),
     )
     review_stage = str(job.awaiting_stage or gate_stage or "").strip().lower()
     return review_stage if job.awaiting_input and review_stage in REVIEWABLE_STAGES else None
@@ -154,31 +158,6 @@ class ChainMetric(BaseModel):
 class ChainMetricsResponse(BaseModel):
     design_id: str
     chains: Dict[str, ChainMetric]
-
-
-class FrustraMPNNCanonicalDesignProjection(BaseModel):
-    contract_version: Optional[str] = None
-    status: Optional[str] = None
-    source_sha256: Optional[str] = None
-    manifest_relpath: Optional[str] = None
-    landscape_relpath: Optional[str] = None
-    summary_relpath: Optional[str] = None
-    runtime_sha256: Optional[str] = None
-    failure_class: Optional[str] = None
-    failure_detail: Optional[str] = None
-
-
-class FrustraMPNNLegacySummaryProjection(BaseModel):
-    high_count: Optional[int] = None
-    min_count: Optional[int] = None
-    pct_high: Optional[float] = None
-    csv_relpath: Optional[str] = None
-
-
-class DesignFrustraMPNNProjection(BaseModel):
-    authority: Literal["canonical", "legacy_summary"]
-    canonical: Optional[FrustraMPNNCanonicalDesignProjection] = None
-    legacy_summary: Optional[FrustraMPNNLegacySummaryProjection] = None
 
 
 class DesignResponse(BaseModel):
@@ -227,17 +206,25 @@ class DesignResponse(BaseModel):
     disorder: Optional[float] = None
     num_recycles: Optional[int] = None
     has_clash: Optional[bool] = None
-    chains_ptm: Optional[Union[Dict[str, float], List[float]]] = None  # {"0":0.76} or [0.76, ...]
-    pair_chains_iptm: Optional[Union[Dict[str, Dict[str, float]], List[List[float]]]] = None  # matrix
+    chains_ptm: Optional[Union[Dict[str, Optional[float]], List[Optional[float]]]] = None  # {"0":0.76} or [0.76, None, ...]
+    pair_chains_iptm: Optional[Union[Dict[str, Dict[str, Optional[float]]], List[List[Optional[float]]]]] = None  # matrix
     confidence_metrics: Optional[Dict[str, Any]] = None
     metric_provenance: Optional[Dict[str, Any]] = None
     metric_completeness: Optional[Dict[str, Any]] = None
     ipsae: Optional[float] = None
+    ipsae_min: Optional[float] = None
     ipsae_binder_to_target: Optional[float] = None
     ipsae_target_to_binder: Optional[float] = None
     ipsae_d0chn: Optional[float] = None
     ipsae_d0dom: Optional[float] = None
     ipsae_chain_pair: Optional[str] = None
+    pdockq: Optional[float] = None
+    pdockq2: Optional[float] = None
+    lis: Optional[float] = None
+    ranking_score: Optional[float] = None
+    buried_sasa: Optional[float] = None
+    interface_ddg: Optional[float] = None
+    normalized_metrics: Optional[Dict[str, Dict[str, Any]]] = None
     
     # Per-residue metrics (for charts)
     residue_plddt: Optional[List[float]] = None
@@ -357,14 +344,13 @@ class DesignResponse(BaseModel):
     rfa_design_loops: Optional[List[str]] = None
     rfa_hotspots: Optional[List[str]] = None
     
-    # Frustration analysis (FrustraMPNN)
+    # Frustration analysis (Historical summary columns)
     frustration_high_count: Optional[int] = None
     frustration_min_count: Optional[int] = None
     frustration_pct_high: Optional[float] = None
     frustration_residues: Optional[List[dict]] = None  # [{pos, chain, frust, frustClass}]
     frustration_csv_path: Optional[str] = None
     frustration_csv_relpath: Optional[str] = None
-    frustrampnn: Optional[DesignFrustraMPNNProjection] = None
     
     # PPIFlow Maturation
     maturation_delta_interface: Optional[float] = None
@@ -592,6 +578,13 @@ ANALYTICS_LOAD_ONLY_COLUMNS = (
     Design.ipsae_target_to_binder,
     Design.ipsae_d0chn,
     Design.ipsae_d0dom,
+    Design.ipsae_min,
+    Design.pdockq,
+    Design.pdockq2,
+    Design.lis,
+    Design.ranking_score,
+    Design.buried_sasa,
+    Design.interface_ddg,
     Design.disorder,
     Design.num_recycles,
     Design.affinity_score,
@@ -623,15 +616,6 @@ ANALYTICS_LOAD_ONLY_COLUMNS = (
     Design.frustration_high_count,
     Design.frustration_min_count,
     Design.frustration_pct_high,
-    Design.frustrampnn_contract_version,
-    Design.frustrampnn_status,
-    Design.frustrampnn_source_sha256,
-    Design.frustrampnn_manifest_relpath,
-    Design.frustrampnn_landscape_relpath,
-    Design.frustrampnn_summary_relpath,
-    Design.frustrampnn_runtime_sha256,
-    Design.frustrampnn_failure_class,
-    Design.frustrampnn_failure_detail,
     Design.maturation_delta_interface,
     Design.maturation_interface_score,
     Design.maturation_rmsd,
@@ -792,15 +776,6 @@ DESIGN_LIST_LOAD_ONLY_COLUMNS = (
     Design.frustration_high_count,
     Design.frustration_min_count,
     Design.frustration_pct_high,
-    Design.frustrampnn_contract_version,
-    Design.frustrampnn_status,
-    Design.frustrampnn_source_sha256,
-    Design.frustrampnn_manifest_relpath,
-    Design.frustrampnn_landscape_relpath,
-    Design.frustrampnn_summary_relpath,
-    Design.frustrampnn_runtime_sha256,
-    Design.frustrampnn_failure_class,
-    Design.frustrampnn_failure_detail,
     Design.maturation_delta_interface,
     Design.maturation_interface_score,
     Design.maturation_rmsd,
@@ -834,6 +809,7 @@ DESIGN_LIST_LOAD_ONLY_COLUMNS = (
     Design.selected_loop_scope,
     Design.provenance,
     Design.created_at,
+    *(getattr(Design, _ext_col) for _ext_col in EXTENDED_DESIGN_SCALAR_COLUMNS if hasattr(Design, _ext_col)),
 )
 
 BACKBONE_SUMMARY_LOAD_ONLY_COLUMNS = (
@@ -919,10 +895,17 @@ def _review_metric_allowed(design: Design, key: str) -> bool:
         return True
     if normalized in {
         "ipsae",
+        "ipsae_min",
         "ipsae_binder_to_target",
         "ipsae_target_to_binder",
         "ipsae_d0chn",
         "ipsae_d0dom",
+        "pdockq",
+        "pdockq2",
+        "lis",
+        "ranking_score",
+        "buried_sasa",
+        "interface_ddg",
     }:
         return True
     capabilities = resolve_result_contract(
@@ -970,6 +953,13 @@ def _build_plotly_metrics(design: Design, *, job: Job | None = None) -> Dict[str
         "ipsae_target_to_binder": design.ipsae_target_to_binder,
         "ipsae_d0chn": design.ipsae_d0chn,
         "ipsae_d0dom": design.ipsae_d0dom,
+        "ipsae_min": design.ipsae_min,
+        "pdockq": design.pdockq,
+        "pdockq2": design.pdockq2,
+        "lis": design.lis,
+        "ranking_score": design.ranking_score,
+        "buried_sasa": design.buried_sasa,
+        "interface_ddg": design.interface_ddg,
         "disorder": design.disorder,
         "num_recycles": design.num_recycles,
         "affinity_score": design.affinity_score,
@@ -1301,6 +1291,14 @@ _BASE_PLOTLY_METADATA: Dict[str, Dict[str, Any]] = {
     "conf_score": {"label": "Confidence score", "description": "Model-native confidence score when available.", "higher_is_better": True},
     "rmsd_overall": {"label": "RMSD", "description": "Overall root-mean-square deviation.", "unit": "Å", "higher_is_better": False},
     "rog": {"label": "Radius of gyration", "description": "Structure radius of gyration.", "unit": "Å"},
+    "ipsae": {"label": "ipSAE", "description": "Interface predicted aligned error score.", "higher_is_better": True},
+    "ipsae_min": {"label": "ipSAE (min)", "description": "Minimum directional interface predicted aligned error score.", "higher_is_better": True},
+    "pdockq": {"label": "pDockQ", "description": "Predicted DockQ interface quality score.", "higher_is_better": True},
+    "pdockq2": {"label": "pDockQ2", "description": "PAE-calibrated predicted DockQ v2 interface quality score.", "higher_is_better": True},
+    "lis": {"label": "LIS", "description": "Local Interaction Score across predicted interface contacts.", "higher_is_better": True},
+    "ranking_score": {"label": "Ranking score", "description": "Model-native composite ranking score.", "higher_is_better": True},
+    "buried_sasa": {"label": "Buried SASA", "description": "Interface buried solvent-accessible surface area.", "unit": "Å²", "higher_is_better": True},
+    "interface_ddg": {"label": "Interface ΔΔG", "description": "Predicted interface binding free-energy change.", "unit": "REU", "higher_is_better": False},
 }
 
 
@@ -1516,7 +1514,7 @@ def _infer_design_result_set(
     if family == "boltzgen":
         return normalized_artifact, "de_novo_backbones", "De-novo backbones"
 
-    if family in {"fampnn", "proteinmpnn", "antifold", "frustrampnn", "caliby"}:
+    if family in {"fampnn", "proteinmpnn", "antifold", "caliby"}:
         return normalized_artifact, "sequence_designs", "Sequence designs"
 
     if family == "ppiflow" or (mode and ("ppiflow" in mode or "maturation" in mode)):
@@ -1643,8 +1641,9 @@ def _iter_import_metric_names(design: Design) -> List[str]:
         if key_text:
             metric_names.append(key_text)
 
+    from services.storage_blobs import hydrate_if_blob_ref
     for record in _import_payload_records(design):
-        raw_evaluations = record.get("raw_evaluations")
+        raw_evaluations = hydrate_if_blob_ref(record.get("raw_evaluations"))
         if isinstance(raw_evaluations, list):
             for evaluation in raw_evaluations:
                 if not isinstance(evaluation, dict):
@@ -1893,6 +1892,7 @@ def _design_to_response(
     include_fampnn_structure_fallback: bool = False,
     job: Optional[Job] = None,
     scalar_only: bool = False,
+    normalized_metrics: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> DesignResponse:
     state = sa_inspect(design)
     unloaded = set(state.unloaded)
@@ -1901,7 +1901,7 @@ def _design_to_response(
         if field_name in {"core_protein_scientific_contract", "scientific_structure_document"}:
             data[field_name] = None  # Only the Job/registered-producer adapter may publish authority.
             continue
-        if field_name in {"frustration_csv_relpath", "frustrampnn"}:
+        if field_name == "frustration_csv_relpath":
             continue
         if field_name in unloaded:
             data[field_name] = None
@@ -1914,61 +1914,6 @@ def _design_to_response(
     for field_name in ("aligned_error_path", "aligned_error_format", "aligned_error_key"):
         data[field_name] = None if field_name in unloaded else getattr(design, field_name, None)
     data["frustration_csv_relpath"] = None if "frustration_csv_path" in unloaded else _safe_allowed_relative(design.frustration_csv_path)
-    canonical_raw = {
-        field_name: None if field_name in unloaded else getattr(design, field_name, None)
-        for field_name in (
-            "frustrampnn_contract_version",
-            "frustrampnn_status",
-            "frustrampnn_source_sha256",
-            "frustrampnn_manifest_relpath",
-            "frustrampnn_landscape_relpath",
-            "frustrampnn_summary_relpath",
-            "frustrampnn_runtime_sha256",
-            "frustrampnn_failure_class",
-            "frustrampnn_failure_detail",
-        )
-    }
-    canonical_fields = {
-        "contract_version": canonical_raw["frustrampnn_contract_version"],
-        "status": canonical_raw["frustrampnn_status"],
-        "source_sha256": canonical_raw["frustrampnn_source_sha256"],
-        "manifest_relpath": _canonical_artifact_relpath(canonical_raw["frustrampnn_manifest_relpath"]),
-        "landscape_relpath": _canonical_artifact_relpath(canonical_raw["frustrampnn_landscape_relpath"]),
-        "summary_relpath": _canonical_artifact_relpath(canonical_raw["frustrampnn_summary_relpath"]),
-        "runtime_sha256": canonical_raw["frustrampnn_runtime_sha256"],
-        "failure_class": canonical_raw["frustrampnn_failure_class"],
-        "failure_detail": canonical_raw["frustrampnn_failure_detail"],
-    }
-    canonical_present = any(value is not None for value in canonical_raw.values())
-    legacy_present = any(
-        data.get(field_name) is not None
-        for field_name in (
-            "frustration_high_count",
-            "frustration_min_count",
-            "frustration_pct_high",
-            "frustration_residues",
-            "frustration_csv_path",
-        )
-    )
-    if canonical_present:
-        data["frustrampnn"] = {
-            "authority": "canonical",
-            "canonical": canonical_fields,
-            "legacy_summary": None,
-        }
-    elif legacy_present:
-        data["frustrampnn"] = {
-            "authority": "legacy_summary",
-            "canonical": None,
-            "legacy_summary": {
-                "high_count": data.get("frustration_high_count"),
-                "min_count": data.get("frustration_min_count"),
-                "pct_high": data.get("frustration_pct_high"),
-                "csv_relpath": data.get("frustration_csv_relpath"),
-            },
-        }
-    else:
-        data["frustrampnn"] = None
     fampnn_metrics = _compute_fampnn_response_metrics(
         design,
         include_structure_fallback=(include_fampnn_structure_fallback and
@@ -2080,7 +2025,7 @@ def _design_to_response(
 
     capabilities = set(contract.viewer_capabilities)
     if job is not None and job.model_id in ('boltz', 'boltz2', 'boltz_cp_experimental',
-                                            'protenix', 'esmfold2', 'biohub_esmfold2'):
+                                            'protenix', 'opendde', 'esmfold2', 'biohub_esmfold2'):
         # A prediction is not a FAMPNN coordinate product. Preserve persisted
         # upstream sequence/mutation evidence; a missing sidecar says nothing
         # about its validity. Filename matches cannot establish producer identity.
@@ -2114,8 +2059,10 @@ def _design_to_response(
                 data[field_name] = None
 
     if "complex_interface_metrics" not in capabilities:
+        # Native interchain confidence (iptm*, ipsae*) has no binder/target-role
+        # prerequisite and matches _review_metric_allowed().
         clear_review_fields(
-            prefixes=("binder_", "epitope_", "target_", "ipsae"),
+            prefixes=("binder_", "epitope_", "target_"),
             names=(
                 "plddt_binder", "plddt_target", "pae_interaction", "rmsd_binder", "rmsd_target",
                 "affinity_score",
@@ -2145,6 +2092,52 @@ def _design_to_response(
     if design.producer_model_id:
         provenance["producer_model_id"] = design.producer_model_id
     data["provenance"] = provenance or None
+    if normalized_metrics:
+        data["normalized_metrics"] = normalized_metrics
+        for _ext_col in EXTENDED_DESIGN_SCALAR_COLUMNS:
+            if data.get(_ext_col) is not None:
+                continue
+            for _ns_vals in normalized_metrics.values():
+                if not isinstance(_ns_vals, dict):
+                    continue
+                _cand = _ns_vals.get(_ext_col)
+                if isinstance(_cand, (int, float)) and not isinstance(_cand, bool) and math.isfinite(float(_cand)):
+                    data[_ext_col] = float(_cand)
+                    break
+    else:
+        data["normalized_metrics"] = None
+    from services.storage_blobs import is_blob_ref
+
+    def _strip_blob_refs(value: Any) -> Any:
+        if is_blob_ref(value):
+            return None
+        if isinstance(value, dict):
+            return {k: _strip_blob_refs(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_strip_blob_refs(item) for item in value]
+        return value
+
+    if isinstance(data.get("residue_plddt"), dict):
+        # Externalized Tier-2 blob ref is served lazily via /{design_id}/residue-metrics
+        data["residue_plddt"] = None
+    for _json_field in (
+        "confidence_metrics",
+        "provenance",
+        "review_artifact_manifest",
+        "review_role_map",
+        "chain_metrics",
+        "stability_data",
+        "pae_matrix",
+        "metric_provenance",
+        "metric_completeness",
+        "developability_flags",
+        "frustration_residues",
+        "rfa_loop_metrics",
+        "rfa_hotspot_metrics",
+        "ppiflow_loop_metrics",
+    ):
+        if data.get(_json_field) is not None:
+            data[_json_field] = _strip_blob_refs(data[_json_field])
     return DesignResponse.model_validate(data)
 
 
@@ -2810,6 +2803,7 @@ async def list_designs(
                 else_=0.0,
             ),
         ),
+        **{_ext_col: getattr(Design, _ext_col) for _ext_col in EXTENDED_DESIGN_SCALAR_COLUMNS if hasattr(Design, _ext_col)},
     }
     
     order_col = sort_field_map.get(sort_by, Design.created_at)
@@ -2978,8 +2972,13 @@ async def list_designs(
     query = query.limit(limit).offset(offset)
     designs = list((await session.execute(query)).scalars())
     owners = await owning_jobs(session, designs)
+    normalized_map = await query_design_metrics_grouped(
+        session,
+        [d.id for d in designs],
+        tolerate_missing_table=True,
+    )
     responses = await run_in_threadpool(
-        lambda: [_design_to_response(d, job=owners.get(d.job_id)) for d in designs])
+        lambda: [_design_to_response(d, job=owners.get(d.job_id), normalized_metrics=normalized_map.get(d.id)) for d in designs])
     bc2_documents = {}
     for owner in owners.values():
         if owner.model_id == 'bindcraft2':
@@ -3217,8 +3216,18 @@ async def get_design(
         if design.job_id not in lineage_job_ids:
             raise HTTPException(status_code=404, detail="Design not found in requested Job lineage")
     owners = await owning_jobs(session, [design])
-    response = await run_in_threadpool(_design_to_response, design, include_fampnn_structure_fallback=True,
-                                   job=owners.get(design.job_id))
+    normalized_map = await query_design_metrics_grouped(
+        session,
+        [design.id],
+        tolerate_missing_table=True,
+    )
+    response = await run_in_threadpool(
+        _design_to_response,
+        design,
+        include_fampnn_structure_fallback=True,
+        job=owners.get(design.job_id),
+        normalized_metrics=normalized_map.get(design.id),
+    )
     if owners.get(design.job_id) and owners[design.job_id].model_id == 'bindcraft2':
         from services.bindcraft2_scientific_consumer import scientific_document
         response.scientific_structure_document = await scientific_document(
@@ -3372,10 +3381,39 @@ async def get_residue_metrics(
         from services.boltz_scientific_consumer import retained_cp_metric
         return retained_cp_metric(design, owner, 'residue_plddt')
 
-    if not design.residue_plddt:
+    design_unloaded = set(sa_inspect(design).unloaded)
+    from services.storage_blobs import hydrate_if_blob_ref
+    raw_plddt = None if "residue_plddt" in design_unloaded else design.residue_plddt
+    plddt_values = hydrate_if_blob_ref(raw_plddt) if raw_plddt is not None else None
+    if not plddt_values:
+        design_snapshot = {
+            "id": design.id,
+            "job_id": design.job_id,
+            "residue_plddt": plddt_values,
+            "pdb_path": None if "pdb_path" in design_unloaded else design.pdb_path,
+            "json_path": None if "json_path" in design_unloaded else design.json_path,
+            "confidence_metrics": None if "confidence_metrics" in design_unloaded else design.confidence_metrics,
+        }
+        owner_output_dir = None
+        if owner is not None:
+            owner_unloaded = set(sa_inspect(owner).unloaded)
+            if "output_dir" in owner_unloaded:
+                owner_output_dir = await session.scalar(select(Job.output_dir).where(Job.id == owner.id))
+            else:
+                owner_output_dir = owner.output_dir
+        job_snapshot = (
+            {"id": owner.id, "output_dir": owner_output_dir}
+            if owner is not None
+            else None
+        )
+        plddt_values = await run_in_threadpool(
+            load_residue_plddt,
+            design_snapshot,
+            job=job_snapshot,
+        )
+    if not plddt_values:
         raise HTTPException(status_code=404, detail="No per-residue data available for this design")
     
-    plddt_values = design.residue_plddt
     residue_numbers = list(range(1, len(plddt_values) + 1))
     
     return ResidueMetrics(
@@ -3385,6 +3423,76 @@ async def get_residue_metrics(
         plddt=plddt_values,
         length=len(plddt_values)
     )
+
+
+@router.get("/{design_id}/metrics")
+async def get_design_normalized_metrics(
+    design_id: str,
+    namespace: Optional[str] = Query(None, description="Optional metric namespace filter"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Return core scalar metrics and normalized design_metrics rows for a design."""
+    result = await session.execute(select(Design).where(Design.id == design_id))
+    design = result.scalar_one_or_none()
+    if not design:
+        raise HTTPException(status_code=404, detail="Design not found")
+    rows = await query_design_metrics(
+        session,
+        design_id=design.id,
+        namespace=namespace,
+        tolerate_missing_table=True,
+    )
+    namespaces: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        bucket = namespaces.setdefault(row.namespace, {})
+        bucket[row.metric_key] = row.value_num if row.value_num is not None else row.value_text
+    core_scalars: Dict[str, Any] = {}
+    for col in CORE_DESIGN_SCALAR_COLUMNS:
+        if hasattr(design, col):
+            val = getattr(design, col, None)
+            if val is not None:
+                core_scalars[col] = val
+    return {
+        "design_id": design.id,
+        "job_id": design.job_id,
+        "core_scalars": core_scalars,
+        "namespaces": namespaces,
+        "metrics": [row.to_dict() for row in rows],
+    }
+
+
+@router.get("/by-job/{job_id}/metrics")
+async def get_job_normalized_metrics(
+    job_id: str,
+    namespace: Optional[str] = Query(None, description="Optional metric namespace filter"),
+    session: AsyncSession = Depends(get_session),
+):
+    """Return normalized job_metrics rows for a job."""
+    job_result = await session.execute(select(Job).where(Job.id == job_id))
+    job = job_result.scalar_one_or_none()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    rows = await query_job_metrics(
+        session,
+        job_id=job.id,
+        namespace=namespace,
+        tolerate_missing_table=True,
+    )
+    namespaces: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        bucket = namespaces.setdefault(row.namespace, {})
+        bucket[row.metric_key] = {
+            "value_num": row.value_num,
+            "value_text": row.value_text,
+            "summary_json": row.summary_json,
+            "analysis_run_id": row.analysis_run_id,
+        }
+    return {
+        "job_id": job.id,
+        "model_id": job.model_id,
+        "namespaces": namespaces,
+        "metrics": [row.to_dict() for row in rows],
+    }
 
 
 @router.get("/{design_id}/chain-metrics", response_model=Union[ScientificViewerMetric, ScientificChainMetric, Dict[str, Any]])
@@ -3528,8 +3636,13 @@ async def get_designs_for_job(
     # Count total
     total = (await session.execute(count_query)).scalar()
     owners = await owning_jobs(session, designs)
+    normalized_map = await query_design_metrics_grouped(
+        session,
+        [d.id for d in designs],
+        tolerate_missing_table=True,
+    )
     responses = await run_in_threadpool(
-        lambda: [_design_to_response(d, job=owners.get(d.job_id)) for d in designs])
+        lambda: [_design_to_response(d, job=owners.get(d.job_id), normalized_metrics=normalized_map.get(d.id)) for d in designs])
     bc2_documents = {}
     for owner in owners.values():
         if owner.model_id == 'bindcraft2':
@@ -3716,16 +3829,18 @@ async def get_confidence_artifacts(design_id: str, session: AsyncSession = Depen
             # for PAE and never inferred from a launch/save flag.
             structure_key = Path(keys['structure'])
             keys['pde'] = (structure_key.parent / f'pde_{structure_key.stem}.npz').as_posix()
-        elif job and revision_for_job(job) == 1 and job.model_id in ('protenix', 'esmfold2'):
+        elif job and revision_for_job(job) == 1 and job.model_id in ('protenix', 'opendde', 'esmfold2'):
             if job.model_id == 'protenix':
                 from services.protenix_scientific_consumer import verified_native_design
+            elif job.model_id == 'opendde':
+                from services.opendde_scientific_consumer import verified_native_design
             else:
                 from services.esmfold2_scientific_consumer import verified_native_design
             selected = await verified_native_design(design, session)
             native_snapshots = {role: (artifact, selected['snapshots'][role])
                                 for role, artifact in selected['artifacts'].items()
                                 if role in selected['snapshots']}
-            producer = 'protenix' if job.model_id == 'protenix' else 'esmfold2'
+            producer = job.model_id
             root = selected['publication_root']
             keys = {role: Path(artifact['path']).relative_to(root).as_posix()
                     for role, (artifact, _) in native_snapshots.items()}
@@ -3770,6 +3885,8 @@ async def download_confidence_artifact(design_id: str, role: str, session: Async
         raise HTTPException(status_code=404, detail='Native artifact not found')
     if job.model_id == 'protenix':
         from services.protenix_scientific_consumer import verified_native_design
+    elif job.model_id == 'opendde':
+        from services.opendde_scientific_consumer import verified_native_design
     elif job.model_id == 'esmfold2':
         from services.esmfold2_scientific_consumer import verified_native_design
     else:

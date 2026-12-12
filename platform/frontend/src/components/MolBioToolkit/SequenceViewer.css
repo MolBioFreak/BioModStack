@@ -18,3 +18,13 @@
 .sequence-viewer svg.la-vz-viewer-circular > g > g > text[font-weight="500"] {
   font-size: 13px;
 }
+
+/* Circular map: SeqViz draws every base on the ring, which overlaps into noise. Hidden unless the
+   "Show base letters on ring" setting is on. The linear pane is unaffected. */
+.sequence-viewer:not([data-ring-bases]) svg.la-vz-viewer-circular .la-vz-circular-bps {
+  display: none;
+}
+
+.sequence-viewer[data-hide-linear-break] [data-linear-break-marker] {
+  display: none;
+}

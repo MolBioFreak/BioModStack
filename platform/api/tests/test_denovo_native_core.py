@@ -104,8 +104,16 @@ def test_named_pack_separate_from_exact_request():
     refs = workflow_pack_dependencies('de_novo_design')
     assert len(refs) == len(set(refs))
     paths = {ref.relative_path for ref in refs}
-    assert {'rfd4_proteina.sif', 'complexa.sif', 'rfd4-proteina', 'gromacs-md-2025.3.sif',
+    assert {'rfd4_proteina.sif', 'complexa.sif', 'rfd4-proteina', 'gromacs-md-2026.2.sif',
+            'gromacs-constantph-phbuilder.sif', 'gromacs-fmm-constantph.sif',
+            'md-preparation-v2.sif', 'md-analysis-1.0.0.sif',
             'disco.sif', 'laproteina.sif', 'foundry.sif'} <= paths
+    md_paths = {ref.relative_path for ref in workflow_pack_dependencies('molecular_dynamics') if ref.kind == 'image'}
+    assert md_paths == {
+        'md-preparation-v2.sif', 'gromacs-md-2026.2.sif',
+        'gromacs-constantph-phbuilder.sif', 'gromacs-fmm-constantph.sif',
+        'md-analysis-1.0.0.sif',
+    }
     assert 'protenix/mmcif' not in paths
 
 

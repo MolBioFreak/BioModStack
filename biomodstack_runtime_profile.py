@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import urlparse
@@ -20,6 +21,7 @@ BMS_PORT_REGISTRY: dict[str, int] = {
     "production_web": 18080,
     "production_tailnet_proxy": 18081,
     "development_web": 18082,
+    "atomworks_studio": 18092,
     "stats_web": 18180,
     "stats_api": 18181,
     "cpu_collector": 18797,
@@ -36,6 +38,7 @@ DEFAULT_MOBILE_UPDATE_PUBLISHER_PORT = BMS_PORT_REGISTRY["mobile_update_publishe
 DEFAULT_WEB_HOST_PORT = BMS_PORT_REGISTRY["production_web"]
 DEFAULT_TAILNET_PROXY_PORT = BMS_PORT_REGISTRY["production_tailnet_proxy"]
 DEFAULT_DEV_WEB_HOST_PORT = BMS_PORT_REGISTRY["development_web"]
+DEFAULT_ATOMWORKS_STUDIO_PORT = BMS_PORT_REGISTRY["atomworks_studio"]
 DEFAULT_STATS_WEB_PORT = BMS_PORT_REGISTRY["stats_web"]
 DEFAULT_STATS_API_PORT = BMS_PORT_REGISTRY["stats_api"]
 DEFAULT_CPU_POWER_PORT = BMS_PORT_REGISTRY["cpu_collector"]
@@ -46,6 +49,7 @@ DEFAULT_CORS_ORIGINS = [
     "http://127.0.0.1:18080",
     "http://localhost",
     "https://localhost",
+    "https://tauri.localhost",
     f"http://localhost:{DEFAULT_DEV_WEB_HOST_PORT}",
     "http://localhost:18080",
     f"https://localhost:{DEFAULT_DEV_WEB_HOST_PORT}",
@@ -117,6 +121,7 @@ RESERVED_AUXILIARY_PORTS: dict[int, str] = {
     DEFAULT_PRODUCTION_WORKFLOW_ADAPTER_PORT: "Production workflow adapter",
     DEFAULT_MOBILE_UPDATE_PUBLISHER_PORT: "Mobile update publisher",
     DEFAULT_TAILNET_PROXY_PORT: "Production Tailnet proxy",
+    DEFAULT_ATOMWORKS_STUDIO_PORT: "AtomWorks Studio",
     DEFAULT_STATS_WEB_PORT: "Stats web",
     DEFAULT_STATS_API_PORT: "Stats API",
     DEFAULT_CPU_POWER_PORT: "CPU telemetry",
@@ -129,12 +134,20 @@ _FEATURE_DEFAULTS = {
     "stats": True,
     "protein_compute": True,
 }
+_FEATURE_ALIASES = {
+    "ont": "ngs_ont",
+    "sequencing": "ngs_ont",
+    "bms_sequencing": "ngs_ont",
+}
 _FEATURE_ENV_NAMES = {
     "bioxp": "BMS_FEATURE_BIOXP",
     "molecular_dynamics": "BMS_FEATURE_MOLECULAR_DYNAMICS",
     "ngs_ont": "BMS_FEATURE_NGS_ONT",
     "stats": "BMS_FEATURE_STATS",
     "protein_compute": "BMS_FEATURE_PROTEIN_COMPUTE",
+}
+_FEATURE_ENV_ALIASES: dict[str, tuple[str, ...]] = {
+    "ngs_ont": ("BMS_FEATURE_NGS_ONT", "BMS_FEATURE_SEQUENCING"),
 }
 
 
@@ -180,7 +193,8 @@ def _normalize_optional_bool(value: object) -> bool | None:
 
 
 def _normalize_feature_key(value: object) -> str:
-    return str(value).strip().lower().replace("-", "_")
+    key = str(value).strip().lower().replace("-", "_")
+    return _FEATURE_ALIASES.get(key, key)
 
 
 def _normalize_optional_features(value: object) -> dict[str, bool] | None:
@@ -200,9 +214,96 @@ def _normalize_optional_features(value: object) -> dict[str, bool] | None:
     return normalized or None
 
 
-def _resolve_features(profile: Mapping[str, object], environ: Mapping[str, str] | None = None) -> dict[str, bool]:
+def _read_tools_sequencing_selection() -> bool | None:
+    """Backward-compatible read fallback from tools-v2/tools-v1 selection.json."""
+    config_dir = get_biomodstack_config_dir()
+    for rel in ("tools-v2/selection.json", "tools-v1/selection.json"):
+        path = config_dir / rel
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        modules = payload.get("modules")
+        if isinstance(modules, list):
+            normalized = {_normalize_feature_key(m) for m in modules if isinstance(m, str)}
+            return "ngs_ont" in normalized
+    return None
+
+
+def explicit_feature_env(feature_name: str, environ: Mapping[str, str] | None = None) -> bool | None:
+    """Return explicit environment override for a feature, or None if unset."""
+    key = _normalize_feature_key(feature_name)
+    if key not in _FEATURE_DEFAULTS:
+        raise ValueError(f"unknown BioModStack install feature: {feature_name}")
+    env = os.environ if environ is None else environ
+    env_names = _FEATURE_ENV_ALIASES.get(key, (_FEATURE_ENV_NAMES[key],))
+    for env_name in env_names:
+        raw = env.get(env_name)
+        if raw is None or str(raw).strip() == "":
+            continue
+        parsed = _normalize_optional_bool(raw)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def explicit_profile_feature(feature_name: str, profile: Mapping[str, object] | None = None) -> bool | None:
+    """Return the explicit feature boolean recorded in install_profile.json, or None."""
+    key = _normalize_feature_key(feature_name)
+    if key not in _FEATURE_DEFAULTS:
+        raise ValueError(f"unknown BioModStack install feature: {feature_name}")
+    source = _read_install_profile() if profile is None else normalize_install_profile(profile)
+    features = source.get("features")
+    if isinstance(features, Mapping) and key in features:
+        return _normalize_optional_bool(features[key])
+    return None
+
+
+def sync_module_feature_toggle(feature_name: str, enabled: bool) -> bool:
+    """Mirror a module toggle into install_profile.json when unmanaged."""
+    key = _normalize_feature_key(feature_name)
+    if key not in _FEATURE_DEFAULTS:
+        raise ValueError(f"unknown BioModStack install feature: {feature_name}")
+    config_dir = get_biomodstack_config_dir()
+    profile_path = get_install_profile_path()
+    if (config_dir / "configuration-v1").exists() or profile_path.is_symlink():
+        return False
+    existing: dict[str, object] = {}
+    if profile_path.exists():
+        try:
+            raw = json.loads(profile_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                existing = dict(raw)
+            else:
+                return False
+        except (OSError, ValueError):
+            return False
+    raw_features = existing.get("features")
+    merged_features: dict[str, object] = dict(raw_features) if isinstance(raw_features, Mapping) else {}
+    # Collapse legacy aliases if present.
+    for alias, target in _FEATURE_ALIASES.items():
+        if target == key:
+            merged_features.pop(alias, None)
+    merged_features[key] = bool(enabled)
+    existing["features"] = merged_features
+    try:
+        _atomic_write_text(profile_path, json.dumps(existing, indent=2, sort_keys=True) + "\n")
+    except OSError:
+        return False
+    return True
+
+
+def _resolve_features(
+    profile: Mapping[str, object],
+    environ: Mapping[str, str] | None = None,
+    *,
+    fallback_to_tools_selection: bool = False,
+) -> dict[str, bool]:
     env = os.environ if environ is None else environ
     resolved = dict(_FEATURE_DEFAULTS)
+    explicit_keys: set[str] = set()
     profile_features = profile.get("features")
     if isinstance(profile_features, Mapping):
         for raw_key, raw_value in profile_features.items():
@@ -212,13 +313,17 @@ def _resolve_features(profile: Mapping[str, object], environ: Mapping[str, str] 
             parsed = _normalize_optional_bool(raw_value)
             if parsed is not None:
                 resolved[key] = parsed
+                explicit_keys.add(key)
 
-    for key, env_name in _FEATURE_ENV_NAMES.items():
-        if env.get(env_name) is None:
-            continue
-        parsed = _normalize_optional_bool(env.get(env_name))
-        if parsed is not None:
-            resolved[key] = parsed
+    if fallback_to_tools_selection and "ngs_ont" not in explicit_keys:
+        tools_ont = _read_tools_sequencing_selection()
+        if tools_ont is not None:
+            resolved["ngs_ont"] = tools_ont
+
+    for key in _FEATURE_DEFAULTS:
+        env_val = explicit_feature_env(key, environ=env)
+        if env_val is not None:
+            resolved[key] = env_val
     return resolved
 
 
@@ -642,7 +747,8 @@ def resolve_runtime_paths(
 
     normalized_profile = normalize_install_profile(profile if profile is not None else load_install_profile())
 
-    data_root = _resolve_path(env["BMS_DATA"]) if env.get("BMS_DATA") else None
+    raw_data_root = env.get("BMS_DATA") or env.get("BMS_DATA_DIR") or env.get("BMS_DATA_ROOT")
+    data_root = _resolve_path(raw_data_root) if raw_data_root else None
     if data_root is None:
         profile_data_root = normalized_profile.get("data_root")
         if isinstance(profile_data_root, str) and profile_data_root.strip():
@@ -761,7 +867,11 @@ def resolve_runtime_paths(
     compose_project_name = env.get("COMPOSE_PROJECT_NAME") or str(
         normalized_profile.get("compose_project_name") or DEFAULT_COMPOSE_PROJECT_NAME
     )
-    features = _resolve_features(normalized_profile, environ=env)
+    features = _resolve_features(
+        normalized_profile,
+        environ=env,
+        fallback_to_tools_selection=(profile is None),
+    )
     image_selectors = {
         field: env.get(env_name) or normalized_profile.get(field)
         for field, env_name in _IMAGE_ENV_FIELDS.items()
@@ -855,45 +965,72 @@ def validate_runtime_port_contract(resolved: Mapping[str, object]) -> None:
         raise ValueError(f"BioModStack runtime ports must be distinct; duplicate port(s): {', '.join(map(str, duplicates))}")
 
 
+def _escape_compat_shell_default(value: object) -> str:
+    text = str(value)
+    return (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
+
+
+def _atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def _compat_env_lines(resolved: Mapping[str, object]) -> list[str]:
+    esc = _escape_compat_shell_default
     cors_origins = ",".join(str(item) for item in resolved["cors_origins"])
     core_runtime_mode = "1" if bool(resolved["core_runtime_mode"]) else "0"
     return [
         "#!/bin/bash",
         "# Generated by BioModStack install-profile management. Explicit environment variables still win.",
-        f'export BMS_LOCAL_CPU_THREADS="${{BMS_LOCAL_CPU_THREADS:-{resolved["local_cpu_threads"]}}}"',
-        f'export BMS_LOCAL_MEMORY_BYTES="${{BMS_LOCAL_MEMORY_BYTES:-{resolved["local_memory_bytes"]}}}"',
-        f'export BMS_DATA="${{BMS_DATA:-{resolved["data_root"]}}}"',
-        f'export BMS_INPUTS="${{BMS_INPUTS:-{resolved["inputs_dir"]}}}"',
-        f'export BMS_DB_PATH="${{BMS_DB_PATH:-{resolved["db_path"]}}}"',
-        f'export BMS_RESULTS_DIR="${{BMS_RESULTS_DIR:-{resolved["results_dir"]}}}"',
-        f'export BMS_DEV_RESULTS_DIR="${{BMS_DEV_RESULTS_DIR:-{resolved["dev_results_dir"]}}}"',
-        f'export BMS_CONTAINER_DIR="${{BMS_CONTAINER_DIR:-{resolved["container_dir"]}}}"',
-        f'export BMS_WEIGHTS="${{BMS_WEIGHTS:-{resolved["weights_root"]}}}"',
-        f'export BMS_COLABFOLD_DB="${{BMS_COLABFOLD_DB:-{resolved["colabfold_db"]}}}"',
-        f'export BMS_MSA_CACHE="${{BMS_MSA_CACHE:-{resolved["msa_cache_dir"]}}}"',
-        f'export BMS_SABDAB_CACHE="${{BMS_SABDAB_CACHE:-{resolved["sabdab_cache_dir"]}}}"',
-        f'export BMS_WORK="${{BMS_WORK:-{resolved["work_dir"]}}}"',
-        f'export BMS_STATE_DIR="${{BMS_STATE_DIR:-{resolved["data_root"]}}}"',
-        f'export BMS_CONTAINER_STATE_PATH="${{BMS_CONTAINER_STATE_PATH:-{resolved["container_state_path"]}}}"',
-        f'export BMS_INPUTS_CONTAINER_PATH="${{BMS_INPUTS_CONTAINER_PATH:-{resolved["inputs_container_path"]}}}"',
-        f'export BMS_DB_CONTAINER_PATH="${{BMS_DB_CONTAINER_PATH:-{resolved["db_container_path"]}}}"',
-        f'export BMS_API_HOST_PORT="${{BMS_API_HOST_PORT:-{resolved["api_host_port"]}}}"',
-        f'export BMS_DEV_API_HOST_PORT="${{BMS_DEV_API_HOST_PORT:-{resolved["dev_api_host_port"]}}}"',
-        f'export BMS_DEV_WEB_HOST_PORT="${{BMS_DEV_WEB_HOST_PORT:-{resolved["dev_web_host_port"]}}}"',
-        f'export BMS_WEB_HOST_PORT="${{BMS_WEB_HOST_PORT:-{resolved["web_host_port"]}}}"',
-        f'export CORS_ORIGINS="${{CORS_ORIGINS:-{cors_origins}}}"',
-        f'export BMS_CORE_RUNTIME_MODE="${{BMS_CORE_RUNTIME_MODE:-{core_runtime_mode}}}"',
+        f'export BMS_LOCAL_CPU_THREADS="${{BMS_LOCAL_CPU_THREADS:-{esc(resolved["local_cpu_threads"])}}}"',
+        f'export BMS_LOCAL_MEMORY_BYTES="${{BMS_LOCAL_MEMORY_BYTES:-{esc(resolved["local_memory_bytes"])}}}"',
+        f'export BMS_DATA="${{BMS_DATA:-{esc(resolved["data_root"])}}}"',
+        f'export BMS_INPUTS="${{BMS_INPUTS:-{esc(resolved["inputs_dir"])}}}"',
+        f'export BMS_DB_PATH="${{BMS_DB_PATH:-{esc(resolved["db_path"])}}}"',
+        f'export BMS_RESULTS_DIR="${{BMS_RESULTS_DIR:-{esc(resolved["results_dir"])}}}"',
+        f'export BMS_DEV_RESULTS_DIR="${{BMS_DEV_RESULTS_DIR:-{esc(resolved["dev_results_dir"])}}}"',
+        f'export BMS_CONTAINER_DIR="${{BMS_CONTAINER_DIR:-{esc(resolved["container_dir"])}}}"',
+        f'export BMS_WEIGHTS="${{BMS_WEIGHTS:-{esc(resolved["weights_root"])}}}"',
+        f'export BMS_COLABFOLD_DB="${{BMS_COLABFOLD_DB:-{esc(resolved["colabfold_db"])}}}"',
+        f'export BMS_MSA_CACHE="${{BMS_MSA_CACHE:-{esc(resolved["msa_cache_dir"])}}}"',
+        f'export BMS_SABDAB_CACHE="${{BMS_SABDAB_CACHE:-{esc(resolved["sabdab_cache_dir"])}}}"',
+        f'export BMS_WORK="${{BMS_WORK:-{esc(resolved["work_dir"])}}}"',
+        f'export BMS_STATE_DIR="${{BMS_STATE_DIR:-{esc(resolved["data_root"])}}}"',
+        f'export BMS_CONTAINER_STATE_PATH="${{BMS_CONTAINER_STATE_PATH:-{esc(resolved["container_state_path"])}}}"',
+        f'export BMS_INPUTS_CONTAINER_PATH="${{BMS_INPUTS_CONTAINER_PATH:-{esc(resolved["inputs_container_path"])}}}"',
+        f'export BMS_DB_CONTAINER_PATH="${{BMS_DB_CONTAINER_PATH:-{esc(resolved["db_container_path"])}}}"',
+        f'export BMS_API_HOST_PORT="${{BMS_API_HOST_PORT:-{esc(resolved["api_host_port"])}}}"',
+        f'export BMS_DEV_API_HOST_PORT="${{BMS_DEV_API_HOST_PORT:-{esc(resolved["dev_api_host_port"])}}}"',
+        f'export BMS_DEV_WEB_HOST_PORT="${{BMS_DEV_WEB_HOST_PORT:-{esc(resolved["dev_web_host_port"])}}}"',
+        f'export BMS_WEB_HOST_PORT="${{BMS_WEB_HOST_PORT:-{esc(resolved["web_host_port"])}}}"',
+        f'export CORS_ORIGINS="${{CORS_ORIGINS:-{esc(cors_origins)}}}"',
+        f'export BMS_CORE_RUNTIME_MODE="${{BMS_CORE_RUNTIME_MODE:-{esc(core_runtime_mode)}}}"',
         'export BMS_WORKFLOW_ADAPTER_LANE="${BMS_WORKFLOW_ADAPTER_LANE:-production}"',
         f'export BMS_FEATURE_BIOXP="${{BMS_FEATURE_BIOXP:-{1 if resolved["features"]["bioxp"] else 0}}}"',
         f'export BMS_FEATURE_MOLECULAR_DYNAMICS="${{BMS_FEATURE_MOLECULAR_DYNAMICS:-{1 if resolved["features"]["molecular_dynamics"] else 0}}}"',
         f'export BMS_FEATURE_NGS_ONT="${{BMS_FEATURE_NGS_ONT:-{1 if resolved["features"]["ngs_ont"] else 0}}}"',
         f'export BMS_FEATURE_STATS="${{BMS_FEATURE_STATS:-{1 if resolved["features"]["stats"] else 0}}}"',
         f'export BMS_FEATURE_PROTEIN_COMPUTE="${{BMS_FEATURE_PROTEIN_COMPUTE:-{1 if resolved["features"]["protein_compute"] else 0}}}"',
-        f'export BMS_WORKFLOW_ADAPTER_URL="${{BMS_WORKFLOW_ADAPTER_URL:-{resolved["workflow_adapter_url"]}}}"',
-        f'export BMS_DEVELOPMENT_WORKFLOW_ADAPTER_URL="${{BMS_DEVELOPMENT_WORKFLOW_ADAPTER_URL:-{resolved["development_workflow_adapter_url"]}}}"',
-        f'export BMS_PRODUCTION_WORKFLOW_ADAPTER_URL="${{BMS_PRODUCTION_WORKFLOW_ADAPTER_URL:-{resolved["production_workflow_adapter_url"]}}}"',
-        f'export COMPOSE_PROJECT_NAME="${{COMPOSE_PROJECT_NAME:-{resolved["compose_project_name"]}}}"',
+        f'export BMS_WORKFLOW_ADAPTER_URL="${{BMS_WORKFLOW_ADAPTER_URL:-{esc(resolved["workflow_adapter_url"])}}}"',
+        f'export BMS_DEVELOPMENT_WORKFLOW_ADAPTER_URL="${{BMS_DEVELOPMENT_WORKFLOW_ADAPTER_URL:-{esc(resolved["development_workflow_adapter_url"])}}}"',
+        f'export BMS_PRODUCTION_WORKFLOW_ADAPTER_URL="${{BMS_PRODUCTION_WORKFLOW_ADAPTER_URL:-{esc(resolved["production_workflow_adapter_url"])}}}"',
+        f'export COMPOSE_PROJECT_NAME="${{COMPOSE_PROJECT_NAME:-{esc(resolved["compose_project_name"])}}}"',
         "",
     ]
 
@@ -1034,11 +1171,9 @@ def _export_install_profile(profile: Mapping[str, object] | None = None, project
     validate_runtime_port_contract(resolved)
 
     compat_env_path = get_compat_env_path()
-    compat_env_path.parent.mkdir(parents=True, exist_ok=True)
-    compat_env_path.write_text("\n".join(_compat_env_lines(resolved)), encoding="utf-8")
+    _atomic_write_text(compat_env_path, "\n".join(_compat_env_lines(resolved)))
 
     core_runtime_env_path = get_core_runtime_env_path()
-    core_runtime_env_path.parent.mkdir(parents=True, exist_ok=True)
     generated_lines = _core_runtime_env_lines(resolved)
     generated_keys = {
         line.split("=", 1)[0]
@@ -1055,8 +1190,7 @@ def _export_install_profile(profile: Mapping[str, object] | None = None, project
             if key not in generated_keys and key.replace("_", "").isalnum():
                 preserved_lines.append(line)
     merged_lines = [generated_lines[0], *preserved_lines, *generated_lines[1:]]
-    core_runtime_env_path.write_text("\n".join(merged_lines), encoding="utf-8")
-    core_runtime_env_path.chmod(0o600)
+    _atomic_write_text(core_runtime_env_path, "\n".join(merged_lines), mode=0o600)
 
     return {
         "compat_env_path": str(compat_env_path),
@@ -1089,8 +1223,7 @@ def save_install_profile(raw: Mapping[str, object], project_root: Path | None = 
     resolved = resolve_runtime_paths(project_root=project_root, profile=normalized, environ={})
     validate_runtime_port_contract(resolved)
     profile_path = get_install_profile_path()
-    profile_path.parent.mkdir(parents=True, exist_ok=True)
-    profile_path.write_text(json.dumps(normalized, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _atomic_write_text(profile_path, json.dumps(normalized, indent=2, sort_keys=True) + "\n")
     _export_install_profile(normalized, project_root=project_root)
     return normalized
 
@@ -1113,7 +1246,7 @@ def install_profile_snapshot(
 
 def resolve_install_features(profile: Mapping[str, object] | None = None) -> dict[str, bool]:
     normalized_profile = normalize_install_profile(profile if profile is not None else load_install_profile())
-    return _resolve_features(normalized_profile)
+    return _resolve_features(normalized_profile, fallback_to_tools_selection=(profile is None))
 
 
 def install_feature_enabled(feature_name: str, profile: Mapping[str, object] | None = None) -> bool:

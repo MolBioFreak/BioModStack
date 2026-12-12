@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import array
 import asyncio
 import json
 import math
@@ -94,8 +95,10 @@ def test_read_report_summarises_yield_quality_mapping_and_modifications(tmp_path
     assert report["alignment"]["mapped_reads"] == (2 if aligned else 0)
     (sixma,) = report["modifications"]["by_code"]
     assert sixma["code"] == "A+6mA"
-    assert (sixma["called_sites"], sixma["modified_sites"], sixma["reads"]) == (6, 2, 2)
-    assert sixma["modified_fraction"] == round(2 / 6, 6)
+    # Read 0 has 40 As (4 emitted, 2 modified); read 1 has 50 As (2 emitted, 0 modified).
+    assert (sixma["called_sites"], sixma["canonical_base_sites"], sixma["threshold_emitted_sites"], sixma["modified_sites"], sixma["reads"]) == (90, 90, 6, 2, 2)
+    assert sixma["modified_fraction"] == round(2 / 90, 6)
+    assert sixma["emitted_modified_fraction"] == round(2 / 6, 6)
     # read 0 "AAAACCCCGG"*10 has no GATC; read 1 "ACGT"*50 neither -> no Dam sites.
     assert report["modifications"]["by_motif"] == []
     assert report["programs"][0]["program"] == "dorado"
@@ -135,7 +138,7 @@ def test_read_report_scores_dam_at_gatc_separately_from_other_adenines(tmp_path:
     (overall,) = report["modifications"]["by_code"]
     assert (overall["called_sites"], overall["modified_sites"]) == (4, 2)
     assert report["modifications"]["by_motif"] == [
-        {"code": "A+6mA", "motif": "GATC", "called_sites": 2, "modified_sites": 2, "modified_fraction": 1.0},
+        {"code": "A+6mA", "motif": "GATC", "called_sites": 2, "canonical_base_sites": 2, "threshold_emitted_sites": 2, "modified_sites": 2, "modified_fraction": 1.0, "emitted_modified_fraction": 1.0},
     ]
 
 
@@ -152,9 +155,9 @@ def test_implicit_mm_mode_counts_unlisted_bases_as_unmodified_calls(tmp_path: Pa
         handle.write(read)
     report = build_read_report(bam, artifact={})
     (overall,) = report["modifications"]["by_code"]
-    assert (overall["called_sites"], overall["modified_sites"]) == (4, 1)
+    assert (overall["called_sites"], overall["threshold_emitted_sites"], overall["modified_sites"]) == (4, 1, 1)
     assert report["modifications"]["by_motif"] == [
-        {"code": "A+6mA", "motif": "GATC", "called_sites": 2, "modified_sites": 1, "modified_fraction": 0.5},
+        {"code": "A+6mA", "motif": "GATC", "called_sites": 2, "canonical_base_sites": 2, "threshold_emitted_sites": 1, "modified_sites": 1, "modified_fraction": 0.5, "emitted_modified_fraction": 1.0},
     ]
 
 
@@ -201,10 +204,16 @@ def test_dcm_implicit_mode_counts_an_unlisted_target_c_as_unmethylated(tmp_path:
     assert _motifs(build_read_report(bam, artifact={})) == {"C+5mC@CCWGG": (2, 1)}
 
 
-def test_dcm_explicit_mode_leaves_an_unlisted_target_c_uncalled(tmp_path: Path) -> None:
+def test_dcm_explicit_mode_uses_canonical_motif_denominator_and_tracks_emitted(tmp_path: Path) -> None:
     bam = tmp_path / "calls.bam"
     _one_read_bam(bam, "TTCCAGGTCCTGGT", "C+m?,1;", [250])
-    assert _motifs(build_read_report(bam, artifact={})) == {"C+5mC@CCWGG": (1, 1)}
+    report = build_read_report(bam, artifact={})
+    assert _motifs(report) == {"C+5mC@CCWGG": (2, 1)}
+    (row,) = report["modifications"]["by_motif"]
+    assert row["canonical_base_sites"] == 2
+    assert row["threshold_emitted_sites"] == 1
+    assert row["modified_fraction"] == 0.5
+    assert row["emitted_modified_fraction"] == 1.0
 
 
 def test_5hmc_is_kept_apart_from_dcm(tmp_path: Path) -> None:
@@ -268,7 +277,7 @@ def test_modification_block_states_its_own_method(tmp_path: Path) -> None:
     assert modifications["probability_threshold"] == 0.5
     assert modifications["method"] == {
         "source": "read MM/ML tags", "population": "primary reads",
-        "denominator": "called bases of the modified base type", "filter": "none",
+        "denominator": "canonical bases of the modified base type on MM-tagged reads (threshold_emitted_sites reported separately)", "filter": "none",
     }
 
 
@@ -413,24 +422,31 @@ def test_opposite_strand_dam_and_dcm_motifs_preserve_strand_sign(tmp_path: Path)
 def test_mixed_implicit_and_explicit_strands_do_not_bleed_across_strand(tmp_path: Path) -> None:
     bam = tmp_path / "mixed.bam"
     # Four Cs at indices 2, 3, 7, 8 (2 Dcm target Cs at 3 and 8).
-    # C+m. is implicit (all 4 Cs called), C-m? is explicit (only 1st C listed).
+    # Both strands evaluate all 4 canonical Cs while recording implicit vs explicit read counts.
     _one_read_bam(bam, "TTCCAGGCCAGGT", "C+m.,1;C-m?,0;", [250, 250])
     report = build_read_report(bam, artifact={})
+    by_code = {row["code"]: row for row in report["modifications"]["by_code"]}
     assert _codes(report) == {
         "C+5mC": (4, 1),
-        "C-5mC": (1, 1),
+        "C-5mC": (4, 1),
     }
+    assert (by_code["C+5mC"]["implicit_reads"], by_code["C+5mC"]["explicit_reads"]) == (1, 0)
+    assert (by_code["C-5mC"]["implicit_reads"], by_code["C-5mC"]["explicit_reads"]) == (0, 1)
+    assert by_code["C-5mC"]["threshold_emitted_sites"] == 1
     assert _motifs(report) == {"C+5mC@CCWGG": (2, 1)}
 
-    # Reverse combination: C+m? explicit (only 1 C), C-m. implicit (all 4 Cs).
+    # Reverse combination: C+m? explicit, C-m. implicit.
     bam2 = tmp_path / "mixed2.bam"
     _one_read_bam(bam2, "TTCCAGGCCAGGT", "C+m?,1;C-m.,0;", [250, 250])
     report2 = build_read_report(bam2, artifact={})
+    by_code2 = {row["code"]: row for row in report2["modifications"]["by_code"]}
     assert _codes(report2) == {
-        "C+5mC": (1, 1),
+        "C+5mC": (4, 1),
         "C-5mC": (4, 1),
     }
-    assert _motifs(report2) == {"C+5mC@CCWGG": (1, 1)}
+    assert (by_code2["C+5mC"]["implicit_reads"], by_code2["C+5mC"]["explicit_reads"]) == (0, 1)
+    assert (by_code2["C-5mC"]["implicit_reads"], by_code2["C-5mC"]["explicit_reads"]) == (1, 0)
+    assert _motifs(report2) == {"C+5mC@CCWGG": (2, 1)}
 
 
 # --- NGS-01: Standalone script pysam vs samtools streaming parity & cache reuse/invalidation ---
@@ -722,3 +738,138 @@ def test_router_get_ngs_read_report_reuses_precomputed_and_caches_historical(tmp
         third = asyncio.run(router_mod.get_ngs_read_report(fake_job.id, authorized_job=fake_job, poly_a_tsv=False))
     assert third["reads"] == 3
     assert third["source_artifact"]["url"] == bam_artifact["url"]
+
+
+# --- F-01 / F-17 / F-27: Modification denominator fidelity, absent ML, reverse-strand parity, RNA U labels, dimer filename ---
+
+
+def test_explicit_question_mode_avoids_denominator_inflation(tmp_path: Path) -> None:
+    # 100 Cs total: 1 modified (P=0.95 -> ML=243), 1 sub-threshold emitted (P=0.10 -> ML=25),
+    # and 98 omitted below Dorado's 0.05 threshold. True fraction is 1/100 = 0.01, NOT 1/2 = 0.50.
+    bam = tmp_path / "qmode.bam"
+    seq = "C" * 100
+    _one_read_bam(bam, seq, "C+m?,0,0;", [243, 25])
+    report = build_read_report(bam, artifact={})
+    (row,) = report["modifications"]["by_code"]
+    assert row["code"] == "C+5mC"
+    assert row["called_sites"] == 100
+    assert row["canonical_base_sites"] == 100
+    assert row["threshold_emitted_sites"] == 2
+    assert row["modified_sites"] == 1
+    assert row["modified_fraction"] == 0.01
+    assert row["emitted_modified_fraction"] == 0.5
+
+
+def test_zero_delta_unmethylated_reads_contribute_to_implicit_and_explicit_denominators(tmp_path: Path) -> None:
+    bam = tmp_path / "unmeth.bam"
+    with pysam.AlignmentFile(str(bam), "wb", header={"HD": {"VN": "1.6"}}) as handle:
+        # Read 1: 1 methylated Dcm site out of 2 (4 Cs total), implicit '.' mode
+        r1 = pysam.AlignedSegment(handle.header)
+        r1.query_name = "r1"
+        r1.query_sequence = "TTCCAGGTCCTGGT"
+        r1.is_unmapped = True
+        r1.query_qualities = pysam.qualitystring_to_array("5" * 14)
+        r1.set_tag("MM", "C+m.,1;C+h?;")
+        r1.set_tag("ML", [250])
+        handle.write(r1)
+        # Read 2: completely unmethylated (0 deltas in BOTH '.' and '?' modes)
+        r2 = pysam.AlignedSegment(handle.header)
+        r2.query_name = "r2"
+        r2.query_sequence = "TTCCAGGTCCTGGT"
+        r2.is_unmapped = True
+        r2.query_qualities = pysam.qualitystring_to_array("5" * 14)
+        r2.set_tag("MM", "C+m.;C+h?;")
+        r2.set_tag("ML", array.array("B", []))
+        handle.write(r2)
+
+    report = build_read_report(bam, artifact={})
+    by_code = {r["code"]: r for r in report["modifications"]["by_code"]}
+    assert by_code["C+5mC"]["reads"] == 2
+    assert by_code["C+5mC"]["called_sites"] == 8
+    assert by_code["C+5mC"]["modified_sites"] == 1
+    assert by_code["C+5mC"]["modified_fraction"] == 0.125
+    assert by_code["C+5hmC"]["reads"] == 2
+    assert by_code["C+5hmC"]["called_sites"] == 8
+    assert by_code["C+5hmC"]["modified_sites"] == 0
+    # Both reads contribute 2 CCWGG sites -> 4 total, 1 modified -> 0.25
+    (dcm,) = report["modifications"]["by_motif"]
+    assert dcm["called_sites"] == 4
+    assert dcm["modified_sites"] == 1
+    assert dcm["modified_fraction"] == 0.25
+
+    # Samtools backend matches pysam identically.
+    shim = tmp_path / "samtools_shim.py"
+    _write_pysam_samtools_shim(shim)
+    out_sam = tmp_path / "sam.json"
+    subprocess.run([sys.executable, str(BUILD_REPORT_SCRIPT), "--bam", str(bam), "--output", str(out_sam), "--backend", "samtools", "--samtools-cmd", str(shim)], check=True)
+    sam_doc = json.loads(out_sam.read_text(encoding="utf-8"))
+    assert sam_doc["modifications"] == report["modifications"]
+
+
+def test_absent_ml_tag_defaults_to_probability_one_and_non_finite_qs_is_ignored(tmp_path: Path) -> None:
+    bam = tmp_path / "absent_ml.bam"
+    with pysam.AlignmentFile(str(bam), "wb", header={"HD": {"VN": "1.6"}}) as handle:
+        r = pysam.AlignedSegment(handle.header)
+        r.query_name = "r0"
+        r.query_sequence = "TTGATCTT"
+        r.is_unmapped = True
+        r.query_qualities = pysam.qualitystring_to_array("5" * 8)  # Q20
+        r.set_tag("qs", float("inf"))
+        r.set_tag("MM", "A+a.,0;")  # No ML tag -> SAMtags 1.7 implies P=1.0 (255)
+        handle.write(r)
+    report = build_read_report(bam, artifact={})
+    assert math.isfinite(report["mean_qscore"])
+    assert report["mean_qscore"] == pytest.approx(20.0, abs=0.05)
+    assert _codes(report) == {"A+6mA": (1, 1)}
+    assert _motifs(report) == {"A+6mA@GATC": (1, 1)}
+
+
+def test_rna_uridine_modifications_use_u_labels_while_indexing_t_in_seq(tmp_path: Path) -> None:
+    bam = tmp_path / "rna_mod.bam"
+    _one_read_bam(bam, "ATGCTATG", "T+17802?,0;U+19227?,1;", [240, 245], model="rna004_130bps_sup@v5.2.0")
+    report = build_read_report(bam, artifact={})
+    assert report["molecule_type"] == "rna"
+    assert report["modifications"]["by_motif"] == []
+    by_code = {row["code"]: row for row in report["modifications"]["by_code"]}
+    assert set(by_code) == {"U+pseU", "U+2OmeU"}
+    assert by_code["U+pseU"]["called_sites"] == 3
+    assert by_code["U+pseU"]["modified_sites"] == 1
+    assert by_code["U+2OmeU"]["called_sites"] == 3
+    assert by_code["U+2OmeU"]["modified_sites"] == 1
+
+
+def test_non_palindromic_reverse_mapped_read_modifications_match_between_pysam_and_samtools(tmp_path: Path) -> None:
+    # Non-palindromic forward sequence with Dcm CCAGG at index 2..6 (target C at 3, paired G at 5)
+    # Forward seq: AACCAGGAAC (3 Cs at 2,3,9; 1 CCWGG at 2..6). Revcomp stored in BAM: GTTCCTGGTT.
+    bam = tmp_path / "rev_nonpal.bam"
+    header = {"HD": {"VN": "1.6"}, "SQ": [{"SN": "ref", "LN": 100}]}
+    with pysam.AlignmentFile(str(bam), "wb", header=header) as handle:
+        r = pysam.AlignedSegment(handle.header)
+        r.query_name = "rev1"
+        r.flag = 16
+        r.reference_id = 0
+        r.reference_start = 5
+        r.cigarstring = "10M"
+        r.query_sequence = "GTTCCTGGTT"
+        r.query_qualities = pysam.qualitystring_to_array("5" * 10)
+        r.set_tag("MM", "C+m?,1;")  # 2nd C in forward seq (index 3, inside CCAGG)
+        r.set_tag("ML", [250])
+        handle.write(r)
+    report = build_read_report(bam, artifact={})
+    assert _codes(report) == {"C+5mC": (3, 1)}
+    assert _motifs(report) == {"C+5mC@CCWGG": (1, 1)}
+    shim = tmp_path / "samtools_shim.py"
+    _write_pysam_samtools_shim(shim)
+    out_sam = tmp_path / "rev_sam.json"
+    subprocess.run([sys.executable, str(BUILD_REPORT_SCRIPT), "--bam", str(bam), "--output", str(out_sam), "--backend", "samtools", "--samtools-cmd", str(shim)], check=True)
+    assert json.loads(out_sam.read_text(encoding="utf-8"))["modifications"] == report["modifications"]
+
+
+def test_select_reads_bam_keeps_user_bam_named_with_dimer_while_skipping_internal_dimer_artifacts() -> None:
+    artifacts = [
+        {"state": "present", "kind": "alignment_bam", "relative_path": "multimer_qc/dimer_candidates.aligned.bam", "artifact_id": "internal1"},
+        {"state": "present", "kind": "dimer_alignment_bam", "relative_path": "align/something.bam", "artifact_id": "internal2"},
+        {"state": "present", "kind": "alignment_bam", "relative_path": "align/plasmid_dimer_clone1.bam", "filename": "plasmid_dimer_clone1.bam", "artifact_id": "user_dimer"},
+    ]
+    selected = select_reads_bam(artifacts)
+    assert selected is not None and selected["artifact_id"] == "user_dimer"

@@ -1,0 +1,74 @@
+{
+  "schema": "bms.tool-recipe.v2",
+  "id": "epi2me-transcriptomes",
+  "name": "EPI2ME Transcriptomes runtime (wf-transcriptomes v2.0.3)",
+  "label": "starting-point",
+  "modules": [
+    "ont"
+  ],
+  "upstream": {
+    "homepage": "https://github.com/epi2me-labs/wf-transcriptomes",
+    "also": [
+      "https://github.com/nanoporetech/modkit"
+    ]
+  },
+  "notes": "Provisions pinned EPI2ME wf-transcriptomes v2.0.3 source, required containers (wf-common, wf-transcriptomes-core, modkit, wf-transcriptomes-sqanti), and Nextflow 25.10.0 offline runtime via scripts/provision_epi2me_runtime.py. Reference genomes and GTF/GFF annotations are NOT bundled; supply reference_fasta and epi2me_ref_annotation at launch.",
+  "images": [
+    {
+      "filename": "epi2me-transcriptomes-v2.0.3",
+      "approx_size_gb": 5,
+      "script": {
+        "argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_transcriptomes.lock.json"
+        ],
+        "check_argv": [
+          "python3",
+          "scripts/validate_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_transcriptomes.lock.json",
+          "--check-installed"
+        ],
+        "update_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_transcriptomes.lock.json",
+          "--replace"
+        ],
+        "uninstall_argv": [
+          "python3",
+          "scripts/provision_epi2me_runtime.py",
+          "--lock",
+          "config/ngs/epi2me/wf_transcriptomes.lock.json",
+          "--uninstall"
+        ],
+        "owned_dirs": [
+          "ngs/epi2me/wf-transcriptomes/v2.0.3"
+        ]
+      },
+      "sources": [
+        "docker://ontresearch/wf-common:shaf98a224e07799dc5df2e5a364d51333f52fc0f4e",
+        "docker://ontresearch/wf-transcriptomes-core:sha02e44f706d88fa29d8344b78479f187db7eec4ec",
+        "docker://ontresearch/modkit:sha077c7ca8d7bf1cc9e3a4f3400d6e882c495156e4",
+        "docker://ontresearch/wf-transcriptomes-sqanti:sha5bd775836492699e2537ebf846098eb117191d87",
+        "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+        "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar"
+      ],
+      "smoke": [
+        {
+          "name": "epi2me-transcriptomes-runtime-smoke",
+          "argv": [
+            "python3",
+            "scripts/provision_epi2me_runtime.py",
+            "--lock",
+            "config/ngs/epi2me/wf_transcriptomes.lock.json",
+            "--smoke"
+          ]
+        }
+      ]
+    }
+  ]
+}

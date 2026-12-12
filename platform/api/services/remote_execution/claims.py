@@ -3,22 +3,22 @@
 No status is evidence of release. Only the existing quiescent release owners
 mark an assignment released, including terminal and preparing Jobs.
 """
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, literal_column, or_, select
 from database import ExecutionTarget, Job
+from db_dialect import json_text
 
 POLICY = "vram_packing"
 IDENTITY_FIELDS = ("host", "port", "username", "remote_root", "host_key_sha256")
 
 
 def shared_claim_clause():
-    assignment = Job.provenance["remote_execution_assignment"]
     return and_(
         Job.execution_target_id.is_not(None),
-        assignment["policy"].as_string() == POLICY,
-        assignment["lease_id"].as_string().is_not(None),
-        assignment["execution_target_id"].as_string() == Job.execution_target_id,
-        assignment["root_job_id"].as_string() == Job.id,
-        assignment["released_at"].as_string().is_(None),
+        json_text(Job.provenance, "remote_execution_assignment", "policy") == literal_column("'vram_packing'"),
+        json_text(Job.provenance, "remote_execution_assignment", "lease_id").is_not(None),
+        json_text(Job.provenance, "remote_execution_assignment", "execution_target_id") == Job.execution_target_id,
+        json_text(Job.provenance, "remote_execution_assignment", "root_job_id") == Job.id,
+        json_text(Job.provenance, "remote_execution_assignment", "released_at").is_(None),
     )
 
 
@@ -72,7 +72,7 @@ def target_claim_authority(job):
             select(Job.id).where(Job.id == str(job.id),
                 Job.execution_target_id == job.execution_target_id,
                 shared_claim_clause(),
-                Job.provenance["remote_execution_assignment"]["lease_id"].as_string()
+                json_text(Job.provenance, "remote_execution_assignment", "lease_id")
                     == assignment.get("lease_id"),
             ).correlate(ExecutionTarget).exists())
     from datetime import datetime

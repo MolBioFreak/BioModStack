@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
     fetchOntPod5Restore,
     fetchOntRawSignalCapabilities,
+    fetchOntRawSignalSources,
     importOntRawSignalUpload,
     requestOntBlow5Preparation,
     requestOntPod5Restore,
@@ -65,14 +66,35 @@ export function RawSignalPod5Input({ domainExperimentId, onPod5Directory, onBusy
             setStep('indexing');
             let blow5Id: string | null = null;
             let requested = false;
+            let conversionJobId: string | null = null;
             for (let attempt = 0; attempt < 720 && active.current; attempt++) {
                 const capabilities = await fetchOntRawSignalCapabilities(runId, generation, 'blow5');
                 const ready = capabilities.representations.find(rep => rep.format === 'blow5' && rep.state === 'ready');
                 if (ready) { blow5Id = ready.representation_id; break; }
                 if (!requested) {
                     const source = capabilities.representations.find(rep => rep.role === 'source') ?? registration.representation;
-                    await requestOntBlow5Preparation(runId, generation, source.representation_id, 'blow5');
+                    const prep = await requestOntBlow5Preparation(runId, generation, source.representation_id, 'blow5');
+                    conversionJobId = prep.job_id;
+                    if (prep.state === 'failed' || prep.state === 'cancelled') {
+                        throw new Error(`BLOW5 preparation ${prep.state}: ${prep.reason_code.replace(/_/g, ' ')}.`);
+                    }
                     requested = true;
+                } else {
+                    const sourceList = await fetchOntRawSignalSources(domainExperimentId).catch(() => null);
+                    const matchedSource = sourceList?.sources.find(
+                        item => item.run_id === runId && item.observed_generation === generation,
+                    );
+                    const conv = matchedSource?.conversion;
+                    if (
+                        conv
+                        && (!conversionJobId || conv.job_id === conversionJobId)
+                        && (conv.state === 'failed' || conv.state === 'cancelled')
+                    ) {
+                        throw new Error(`BLOW5 preparation ${conv.state}: ${conv.reason_code.replace(/_/g, ' ')}.`);
+                    }
+                    if (!conv && capabilities.modes.blow5_indexed.state === 'unavailable') {
+                        throw new Error(`Indexed BLOW5 unavailable: ${capabilities.modes.blow5_indexed.reason_code.replace(/_/g, ' ')}.`);
+                    }
                 }
                 await sleep(5000);
             }

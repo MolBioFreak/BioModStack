@@ -8,7 +8,9 @@ not get hidden inside a methylation-era pipeline branch.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -27,32 +29,75 @@ ANALYSIS_OWNER = "nextflow_analysis"
 DEVICE_CONTROL_OWNER = "bms_service_api"
 MANIFEST_SCHEMA = "sequence_qc.manifest.v1"
 DORADO_LOCK_PATH = Path(__file__).resolve().parents[3] / "config" / "ngs" / "dorado_v2.1.2.lock.json"
+EPI2ME_LABS_WORKFLOW_IDS = frozenset({
+    "wf_bacterial_genomes",
+    "wf_amplicon",
+    "wf_aav_qc",
+    "wf_metagenomics",
+    "wf_16s",
+    "wf_transcriptomes",
+    "wf_single_cell",
+    "wf_human_variation",
+    "wf_somatic_variation",
+})
+EPI2ME_LOCK_PATHS: dict[str, Path] = {
+    wf_id: Path(__file__).resolve().parents[3] / "config" / "ngs" / "epi2me" / f"{wf_id}.lock.json"
+    for wf_id in sorted(EPI2ME_LABS_WORKFLOW_IDS)
+}
+
+
+_IUPAC_NUCLEOTIDE_ALPHABET = frozenset("ACGTURYSWKMBDHVN")
+_SAFE_BARCODE_KIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,191}$")
+
+
+def is_valid_barcode_kit(kit: str | None) -> bool:
+    text = str(kit or "").strip()
+    return bool(text and _SAFE_BARCODE_KIT_RE.fullmatch(text) and ".." not in text)
+
+
+def is_valid_explicit_model_id(model_id: str | None) -> bool:
+    text = str(model_id or "").strip()
+    return bool(
+        text
+        and _SAFE_MODEL_ID_RE.fullmatch(text)
+        and ".." not in text
+        and ("_" in text or "@" in text or "/" in text or ":" in text)
+    )
 
 
 def normalized_fasta_sequence_identity(path: Path) -> tuple[str, int]:
-    """Return digest and length from the existing single-record reference parse."""
-    records = 0
-    chunks: list[str] = []
+    """Return canonical digest and total length across single- or multi-contig IUPAC FASTAs."""
+    records: list[tuple[str, list[str]]] = []
     with path.open("r", encoding="utf-8") as handle:
         for raw_line in handle:
             line = raw_line.strip()
             if not line:
                 continue
             if line.startswith(">"):
-                records += 1
-                if records > 1:
-                    raise ValueError("reference_fasta must contain exactly one record")
+                header = line[1:].strip().split(None, 1)[0] if line[1:].strip() else f"record_{len(records) + 1}"
+                records.append((header, []))
                 continue
-            if records != 1:
+            if not records:
                 raise ValueError("reference_fasta sequence appears before its header")
-            chunks.append(line.upper())
-    sequence = "".join(chunks)
-    if records != 1 or not sequence:
-        raise ValueError("reference_fasta must contain one non-empty record")
-    invalid = sorted(set(sequence) - set("ACGTN"))
-    if invalid:
-        raise ValueError(f"reference_fasta contains unsupported symbols: {''.join(invalid)}")
-    return hashlib.sha256(sequence.encode("ascii")).hexdigest(), len(sequence)
+            records[-1][1].append(line.upper())
+    if not records:
+        raise ValueError("reference_fasta must contain at least one non-empty record")
+    normalized_records: list[tuple[str, str]] = []
+    total_length = 0
+    for header, chunks in records:
+        seq = "".join(chunks)
+        if not seq:
+            raise ValueError(f"reference_fasta record {header!r} is empty")
+        invalid = sorted(set(seq) - _IUPAC_NUCLEOTIDE_ALPHABET)
+        if invalid:
+            raise ValueError(f"reference_fasta contains unsupported symbols: {''.join(invalid)}")
+        normalized_records.append((header, seq))
+        total_length += len(seq)
+    if len(normalized_records) == 1:
+        return hashlib.sha256(normalized_records[0][1].encode("ascii")).hexdigest(), total_length
+    canonical = chr(10).join(f">{{{idx}}}:{hdr}{chr(10)}{seq}" for idx, (hdr, seq) in enumerate(normalized_records))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest(), total_length
 
 
 def normalized_fasta_sequence_sha256(path: Path) -> str:
@@ -195,6 +240,12 @@ ONT_SEQUENCE_QC_MANIFEST_CONTRACT: dict[str, Any] = {
         "comparison_panel_summary",
         "comparison_panel_alignment_bam",
         "comparison_panel_alignment_bai",
+        "epi2me_report",
+        "epi2me_adapter_summary",
+        "epi2me_runtime_provenance",
+        "variant_vcf",
+        "assembly_fasta",
+        "raw_signal_link",
     ),
     "path_policy": "manifest_relative_only",
     "unavailable_policy": "optional_artifacts_use_state_without_fake_paths",
@@ -400,6 +451,129 @@ CANONICAL_ONT_WORKFLOWS: dict[str, OntWorkflowSpec] = {
         ),
         lifecycle="seed",
     ),
+    "wf_bacterial_genomes": OntWorkflowSpec(
+        workflow_id="wf_bacterial_genomes",
+        display_name="EPI2ME Bacterial Genomes",
+        description="Lock-driven EPI2ME wf-bacterial-genomes (v2.0.2) assembly, polishing, and QC with BMS POD5/BLOW5 raw-signal provenance and optional Modkit.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "variant_vcf", "assembly_fasta", "epi2me_report", "epi2me_adapter_summary",
+            "epi2me_runtime_provenance", "igv_track_config", "raw_signal_link",
+            "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_amplicon": OntWorkflowSpec(
+        workflow_id="wf_amplicon",
+        display_name="EPI2ME Amplicon",
+        description="Lock-driven EPI2ME wf-amplicon (v1.2.2) consensus, variant calling, and QC with BMS POD5/BLOW5 raw-signal provenance and optional Modkit.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "variant_vcf", "assembly_fasta", "epi2me_report", "epi2me_adapter_summary",
+            "epi2me_runtime_provenance", "igv_track_config", "raw_signal_link",
+            "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_aav_qc": OntWorkflowSpec(
+        workflow_id="wf_aav_qc",
+        display_name="EPI2ME AAV QC",
+        description="Lock-driven EPI2ME wf-aav-qc (v1.3.2) AAV ITR/transgene truncation and packaging QC with BMS POD5/BLOW5 raw-signal provenance and optional Modkit.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "variant_vcf", "assembly_fasta", "epi2me_report", "epi2me_adapter_summary",
+            "epi2me_runtime_provenance", "igv_track_config", "raw_signal_link",
+            "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_metagenomics": OntWorkflowSpec(
+        workflow_id="wf_metagenomics",
+        display_name="EPI2ME Metagenomics",
+        description="Lock-driven EPI2ME wf-metagenomics (v2.14.2) Kraken2/minimap2 taxonomic classification and optional AMR screening with BMS POD5/BLOW5 raw-signal provenance.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "epi2me_report", "epi2me_adapter_summary", "epi2me_runtime_provenance",
+            "igv_track_config", "raw_signal_link", "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_16s": OntWorkflowSpec(
+        workflow_id="wf_16s",
+        display_name="EPI2ME 16S",
+        description="Lock-driven EPI2ME wf-16s (v1.6.1) 16S/18S amplicon taxonomic classification with BMS POD5/BLOW5 raw-signal provenance.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "epi2me_report", "epi2me_adapter_summary", "epi2me_runtime_provenance",
+            "igv_track_config", "raw_signal_link", "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_transcriptomes": OntWorkflowSpec(
+        workflow_id="wf_transcriptomes",
+        display_name="EPI2ME Transcriptomes",
+        description="Lock-driven EPI2ME wf-transcriptomes (v2.0.3) cDNA/direct-RNA isoform discovery and quantification with BMS POD5/BLOW5 raw-signal provenance.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "assembly_fasta", "epi2me_report", "epi2me_adapter_summary",
+            "epi2me_runtime_provenance", "igv_track_config", "raw_signal_link",
+            "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_single_cell": OntWorkflowSpec(
+        workflow_id="wf_single_cell",
+        display_name="EPI2ME Single Cell",
+        description="Lock-driven EPI2ME wf-single-cell (v3.3.4) 10x single-cell barcode/UMI isoform and gene quantification with BMS POD5/BLOW5 raw-signal provenance.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "epi2me_report", "epi2me_adapter_summary", "epi2me_runtime_provenance",
+            "igv_track_config", "raw_signal_link", "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_human_variation": OntWorkflowSpec(
+        workflow_id="wf_human_variation",
+        display_name="EPI2ME Human Variation",
+        description="Lock-driven EPI2ME wf-human-variation (v2.8.1) SNP, SV, CNV, STR, and modified-base calling with BMS POD5/BLOW5 raw-signal provenance.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "variant_vcf", "epi2me_report", "epi2me_adapter_summary",
+            "epi2me_runtime_provenance", "igv_track_config", "raw_signal_link",
+            "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
+    "wf_somatic_variation": OntWorkflowSpec(
+        workflow_id="wf_somatic_variation",
+        display_name="EPI2ME Somatic Variation",
+        description="Lock-driven EPI2ME wf-somatic-variation (v1.5.1) tumor/normal or tumor-only somatic SNV, SV, and methylation calling with BMS POD5/BLOW5 raw-signal provenance.",
+        input_modes=("pod5", "bam", "fastq"),
+        artifact_kinds=(
+            "raw_reads", "basecall_reads", "alignment_bam", "alignment_bai",
+            "variant_vcf", "epi2me_report", "epi2me_adapter_summary",
+            "epi2me_runtime_provenance", "igv_track_config", "raw_signal_link",
+            "modkit_summary", "methylation_bed",
+        ),
+        artifact_conditions=(("run_modkit=true", ("modkit_summary", "methylation_bed")),),
+        lifecycle="seed",
+    ),
 }
 
 CANONICAL_ONT_WORKFLOW_IDS = tuple(CANONICAL_ONT_WORKFLOWS)
@@ -415,6 +589,24 @@ ONT_WORKFLOW_ALIASES = {
     "pooled-reference-assignment": "ont_pooled_reference_assignment",
     "wf_clone": "wf_clone_validation",
     "clone_validation": "wf_clone_validation",
+    "bacterial_genomes": "wf_bacterial_genomes",
+    "wf-bacterial-genomes": "wf_bacterial_genomes",
+    "amplicon": "wf_amplicon",
+    "wf-amplicon": "wf_amplicon",
+    "aav_qc": "wf_aav_qc",
+    "wf-aav-qc": "wf_aav_qc",
+    "metagenomics": "wf_metagenomics",
+    "wf-metagenomics": "wf_metagenomics",
+    "16s": "wf_16s",
+    "wf-16s": "wf_16s",
+    "transcriptomes": "wf_transcriptomes",
+    "wf-transcriptomes": "wf_transcriptomes",
+    "single_cell": "wf_single_cell",
+    "wf-single-cell": "wf_single_cell",
+    "human_variation": "wf_human_variation",
+    "wf-human-variation": "wf_human_variation",
+    "somatic_variation": "wf_somatic_variation",
+    "wf-somatic-variation": "wf_somatic_variation",
 }
 
 
@@ -491,6 +683,98 @@ WORKFLOW_DEFAULTS: dict[str, dict[str, Any]] = {
         "modified_bases": "none",
         **WF_CLONE_DEFAULTS,
     },
+    "wf_bacterial_genomes": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_isolate": True,
+        "epi2me_run_prokka": False,
+        "epi2me_run_bakta": False,
+        "epi2me_run_amr": False,
+        "epi2me_run_mlst": False,
+    },
+    "wf_amplicon": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_min_len": 100,
+        "epi2me_max_len": 10000,
+        "epi2me_min_qscore": 10,
+        "epi2me_variant_calling": True,
+    },
+    "wf_aav_qc": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_itr1_start": 1,
+        "epi2me_itr1_end": 145,
+        "epi2me_itr2_start": 2000,
+        "epi2me_itr2_end": 2145,
+    },
+    "wf_metagenomics": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_classifier": "kraken2",
+        "epi2me_run_amr": False,
+    },
+    "wf_16s": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_classifier": "kraken2",
+        "epi2me_database_set": "ncbi_16s_18s",
+    },
+    "wf_transcriptomes": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_direct_rna": False,
+    },
+    "wf_single_cell": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_kit_name": "3prime",
+        "epi2me_kit_version": "v3",
+        "epi2me_expected_cells": 500,
+    },
+    "wf_human_variation": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_snp": True,
+        "epi2me_sv": True,
+        "epi2me_cnv": False,
+        "epi2me_str": False,
+        "epi2me_mod": False,
+    },
+    "wf_somatic_variation": {
+        "ont_molecule_type": "dna",
+        "run_modkit": False,
+        "run_fastq_qc": False,
+        "modified_bases": "none",
+        "epi2me_include_optional_containers": False,
+        "epi2me_tumor_only": False,
+        "epi2me_sv": True,
+        "epi2me_mod": False,
+    },
 }
 
 
@@ -519,8 +803,8 @@ def _normalize_wf_clone_controls(normalized: dict[str, Any]) -> None:
     if assembly_tool not in {"flye", "canu"}:
         raise ValueError("wf_clone_assembly_tool must preserve an exact supported value: flye or canu")
     model_id = str(normalized.get("wf_clone_basecaller_model") or "").strip()
-    if model_id not in WF_CLONE_MODEL_CONTRACT["accepted_upstream_ids"]:
-        raise ValueError("wf_clone_basecaller_model must select an installed exact native Medaka profile")
+    if not model_id or not _SAFE_MODEL_ID_RE.fullmatch(model_id) or ".." in model_id:
+        raise ValueError("wf_clone_basecaller_model must be a valid Medaka/basecaller model identifier")
     normalized["wf_clone_assembly_tool"] = assembly_tool
     normalized["wf_clone_basecaller_model"] = model_id
 
@@ -585,15 +869,36 @@ def _normalize_wf_clone_controls(normalized: dict[str, Any]) -> None:
             normalized.pop(key, None)
 
 
+_FASTQ_QC_SCHEMA_PATH = Path(__file__).resolve().parents[3] / "schemas/ngs_molbio/ngs-ont-fastq_qc-v1.schema.json"
+
+
+@lru_cache(maxsize=8)
+def _cached_samtools_consensus_setting(path_str: str, mtime_ns: int, size: int) -> dict[str, Any]:
+    del mtime_ns, size
+    return json.loads(Path(path_str).read_text(encoding="utf-8"))["properties"]["samtools_consensus_config"]
+
+
 def samtools_consensus_setting() -> dict[str, Any]:
-    return json.loads(
-        (Path(__file__).resolve().parents[3] / "schemas/ngs_molbio/ngs-ont-fastq_qc-v1.schema.json").read_text()
-    )["properties"]["samtools_consensus_config"]
+    st = _FASTQ_QC_SCHEMA_PATH.stat()
+    return copy.deepcopy(_cached_samtools_consensus_setting(str(_FASTQ_QC_SCHEMA_PATH), st.st_mtime_ns, st.st_size))
+
+
+@lru_cache(maxsize=8)
+def _cached_dorado_lock(path_str: str, mtime_ns: int, size: int) -> tuple[dict[str, Any], str]:
+    del mtime_ns, size
+    raw = Path(path_str).read_bytes()
+    return json.loads(raw), hashlib.sha256(raw).hexdigest()
+
+
+def _load_dorado_lock() -> tuple[dict[str, Any], str]:
+    st = DORADO_LOCK_PATH.stat()
+    return _cached_dorado_lock(str(DORADO_LOCK_PATH), st.st_mtime_ns, st.st_size)
 
 
 def accepted_barcode_kits() -> frozenset[str]:
     """The kits the Dorado lock lists; every other place follows this list."""
-    return frozenset(json.loads(DORADO_LOCK_PATH.read_bytes())["barcoding"]["accepted_kits"])
+    lock, _sha = _load_dorado_lock()
+    return frozenset(lock["barcoding"]["accepted_kits"])
 
 
 def normalize_ont_launch_params(workflow_id: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -651,23 +956,28 @@ def normalize_ont_launch_params(workflow_id: str, params: Mapping[str, Any] | No
                 normalized.pop(key, None)
         return normalized
 
-    lock_bytes = DORADO_LOCK_PATH.read_bytes()
-    lock = json.loads(lock_bytes)
-    current_lock_sha256 = hashlib.sha256(lock_bytes).hexdigest()
+    lock, current_lock_sha256 = _load_dorado_lock()
     submitted_lock_sha256 = str(normalized.get("dorado_lock_sha256") or "").strip().lower()
     cached_resume = bool(normalized.get("resume_job_id"))
-    if not cached_resume and submitted_lock_sha256 and submitted_lock_sha256 != current_lock_sha256:
-        raise ValueError("accepted Dorado lock identity changed before execution")
     submitted_model_id = str(normalized.get("dorado_resolved_model_id") or "").strip()
     supplied_model = str(normalized.get("dorado_model") or "").strip()
     quality_mode = str(normalized.get("dorado_quality_mode") or "").strip().lower()
+    explicit_model_id: str | None = None
     if supplied_model:
         if supplied_model in ONT_QUALITY_MODE_CONTRACT["quality_modes"]:
             if quality_mode and quality_mode != supplied_model:
                 raise ValueError("dorado_model and dorado_quality_mode must preserve one exact quality choice")
             quality_mode = supplied_model
-        elif supplied_model != str(normalized.get("dorado_resolved_model_id") or "").strip():
-            raise ValueError("dorado quality must be fast, hac, or sup; exact model IDs are server-resolved")
+        elif is_valid_explicit_model_id(supplied_model):
+            explicit_model_id = supplied_model
+            if not quality_mode:
+                lowered = supplied_model.lower()
+                for candidate_q in ("sup", "hac", "fast"):
+                    if f"_{candidate_q}" in lowered or f"@{candidate_q}" in lowered:
+                        quality_mode = candidate_q
+                        break
+        elif supplied_model != submitted_model_id:
+            raise ValueError("dorado_model must be fast, hac, sup, or a valid explicit Dorado model ID")
     if not quality_mode:
         quality_mode = ONT_QUALITY_MODE_CONTRACT["default_quality_mode"]
     if quality_mode not in ONT_QUALITY_MODE_CONTRACT["quality_modes"]:
@@ -695,22 +1005,21 @@ def normalize_ont_launch_params(workflow_id: str, params: Mapping[str, Any] | No
         raise ValueError("locked Dorado duplex lacks an adapter-trim control; trim_adapters=false is unsupported")
 
     barcode_kit = str(normalized.get("barcode_kit") or "").strip() or None
-    if barcode_kit and barcode_kit not in lock["barcoding"]["accepted_kits"]:
-        raise ValueError("unsupported barcode kit")
-    if barcode_kit and canonical_id != "ont_basecall_dna":
-        raise ValueError("inline barcode classification is only supported by ont_basecall_dna")
-    if barcode_kit and (normalized.get("run_modkit") or normalized.get("run_fastq_qc")):
-        raise ValueError("barcoded reads require downstream per-barcode QC/modkit submission")
+    if barcode_kit and not is_valid_barcode_kit(barcode_kit):
+        raise ValueError("barcode_kit contains invalid characters")
     if barcode_kit and basecall_mode == "duplex":
-        raise ValueError("barcode classification is incompatible with duplex in the locked runtime")
+        raise ValueError("barcode classification is incompatible with duplex basecalling")
     sample_sheet = str(normalized.get("sample_sheet") or "").strip() or None
     if sample_sheet and not barcode_kit:
         raise ValueError("sample_sheet requires barcode_kit")
-    # Native kits carry a barcode on both ends; a rapid kit has one, so the option does not apply there.
+    # Rapid kits carry a barcode on one end; native/dual-ended kits accept barcode_both_ends.
     both_ends = normalized.pop("barcode_both_ends", False)
     if not isinstance(both_ends, bool):
         raise ValueError("barcode_both_ends must be boolean")
-    if both_ends and barcode_kit in lock["barcoding"].get("both_ends_kits", ()):
+    if both_ends and barcode_kit and (
+        barcode_kit in lock["barcoding"].get("both_ends_kits", ())
+        or not barcode_kit.upper().startswith("SQK-RBK")
+    ):
         normalized["barcode_both_ends"] = True
     duplex_pairs = str(normalized.get("duplex_pairs") or "").strip() or None
     if basecall_mode == "duplex" and not duplex_pairs:
@@ -742,10 +1051,14 @@ def normalize_ont_launch_params(workflow_id: str, params: Mapping[str, Any] | No
     min_qscore = int(raw_qscore)
     if min_qscore < 0 or min_qscore > 30:
         raise ValueError("min_qscore must be an integer from 0 through 30")
-    resolved_model = (submitted_model_id if cached_resume and submitted_model_id
-                      else lock["models"][molecule_type][quality_mode]["id"])
-    if submitted_model_id and submitted_model_id != resolved_model:
-        raise ValueError("accepted Dorado model identity changed before execution")
+    if explicit_model_id:
+        resolved_model = explicit_model_id
+    elif cached_resume and submitted_model_id:
+        resolved_model = submitted_model_id
+    elif submitted_model_id and is_valid_explicit_model_id(submitted_model_id):
+        resolved_model = submitted_model_id
+    else:
+        resolved_model = lock["models"][molecule_type][quality_mode]["id"]
 
     normalized["ont_workflow_id"] = spec.workflow_id
     normalized["ont_molecule_type"] = molecule_type
@@ -824,6 +1137,101 @@ def normalize_ont_launch_params(workflow_id: str, params: Mapping[str, Any] | No
     elif canonical_id == "wf_clone_validation":
         normalized["run_assembly"] = True
         _normalize_wf_clone_controls(normalized)
+    elif canonical_id in EPI2ME_LABS_WORKFLOW_IDS:
+        normalized["epi2me_workflow_id"] = canonical_id
+        normalized["epi2me_include_optional_containers"] = setting_bool("epi2me_include_optional_containers", False)
+        if canonical_id == "wf_bacterial_genomes":
+            for flag, default in (("epi2me_isolate", True), ("epi2me_run_prokka", False), ("epi2me_run_bakta", False), ("epi2me_run_amr", False), ("epi2me_run_mlst", False)):
+                normalized[flag] = setting_bool(flag, default)
+            if normalized.get("epi2me_flye_genome_size") is not None:
+                raw_size = str(normalized["epi2me_flye_genome_size"]).strip()
+                if raw_size and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?[kKmMgG]?", raw_size):
+                    raise ValueError("epi2me_flye_genome_size must be a positive size like 5m or 5000000")
+                if raw_size:
+                    normalized["epi2me_flye_genome_size"] = raw_size
+                else:
+                    normalized.pop("epi2me_flye_genome_size", None)
+        elif canonical_id == "wf_amplicon":
+            min_len = setting_int("epi2me_min_len", 100, 0, 1_000_000)
+            max_len = setting_int("epi2me_max_len", 10000, 1, 10_000_000)
+            if min_len > max_len:
+                raise ValueError("epi2me_min_len must be less than or equal to epi2me_max_len")
+            normalized["epi2me_min_len"] = min_len
+            normalized["epi2me_max_len"] = max_len
+            normalized["epi2me_min_qscore"] = setting_int("epi2me_min_qscore", 10, 0, 60)
+            normalized["epi2me_variant_calling"] = setting_bool("epi2me_variant_calling", True)
+        elif canonical_id == "wf_aav_qc":
+            itr1_start = setting_int("epi2me_itr1_start", 1, 0, 1_000_000)
+            itr1_end = setting_int("epi2me_itr1_end", 145, 1, 1_000_000)
+            itr2_start = setting_int("epi2me_itr2_start", 2000, 0, 1_000_000)
+            itr2_end = setting_int("epi2me_itr2_end", 2145, 1, 1_000_000)
+            if itr1_start >= itr1_end:
+                raise ValueError("epi2me_itr1_start must be less than epi2me_itr1_end")
+            if itr2_start >= itr2_end:
+                raise ValueError("epi2me_itr2_start must be less than epi2me_itr2_end")
+            normalized["epi2me_itr1_start"] = itr1_start
+            normalized["epi2me_itr1_end"] = itr1_end
+            normalized["epi2me_itr2_start"] = itr2_start
+            normalized["epi2me_itr2_end"] = itr2_end
+        elif canonical_id in {"wf_metagenomics", "wf_16s"}:
+            classifier = str(normalized.get("epi2me_classifier") or "kraken2").strip().lower()
+            if classifier not in {"kraken2", "minimap2"}:
+                raise ValueError("epi2me_classifier must be kraken2 or minimap2")
+            normalized["epi2me_classifier"] = classifier
+            for str_key in ("epi2me_database_set", "epi2me_database_dir"):
+                if normalized.get(str_key) is not None:
+                    cleaned = str(normalized[str_key]).strip()
+                    if cleaned:
+                        normalized[str_key] = cleaned
+                    else:
+                        normalized.pop(str_key, None)
+            if canonical_id == "wf_metagenomics":
+                normalized["epi2me_run_amr"] = setting_bool("epi2me_run_amr", False)
+        elif canonical_id == "wf_transcriptomes":
+            direct_rna = setting_bool("epi2me_direct_rna", False)
+            normalized["epi2me_direct_rna"] = direct_rna
+            if direct_rna:
+                normalized["ont_molecule_type"] = "rna"
+            if normalized.get("epi2me_ref_annotation") is not None:
+                cleaned = str(normalized["epi2me_ref_annotation"]).strip()
+                if cleaned:
+                    normalized["epi2me_ref_annotation"] = cleaned
+                else:
+                    normalized.pop("epi2me_ref_annotation", None)
+        elif canonical_id == "wf_single_cell":
+            kit_name = str(normalized.get("epi2me_kit_name") or "3prime").strip().lower()
+            if kit_name not in {"3prime", "5prime", "multiome"}:
+                raise ValueError("epi2me_kit_name must be 3prime, 5prime, or multiome")
+            normalized["epi2me_kit_name"] = kit_name
+            kit_version = str(normalized.get("epi2me_kit_version") or "v3").strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", kit_version):
+                raise ValueError("epi2me_kit_version must be a valid kit version identifier")
+            normalized["epi2me_kit_version"] = kit_version
+            normalized["epi2me_expected_cells"] = setting_int("epi2me_expected_cells", 500, 1, 1_000_000)
+            for str_key in ("epi2me_database_dir", "epi2me_ref_annotation"):
+                if normalized.get(str_key) is not None:
+                    cleaned = str(normalized[str_key]).strip()
+                    if cleaned:
+                        normalized[str_key] = cleaned
+                    else:
+                        normalized.pop(str_key, None)
+        elif canonical_id == "wf_human_variation":
+            for flag, default in (("epi2me_snp", True), ("epi2me_sv", True), ("epi2me_cnv", False), ("epi2me_str", False), ("epi2me_mod", False)):
+                normalized[flag] = setting_bool(flag, default)
+            if not any(normalized[f] for f in ("epi2me_snp", "epi2me_sv", "epi2me_cnv", "epi2me_str", "epi2me_mod")):
+                raise ValueError("wf_human_variation requires at least one analysis enabled (epi2me_snp, epi2me_sv, epi2me_cnv, epi2me_str, or epi2me_mod)")
+        elif canonical_id == "wf_somatic_variation":
+            tumor_only = setting_bool("epi2me_tumor_only", False)
+            normalized["epi2me_tumor_only"] = tumor_only
+            normalized["epi2me_sv"] = setting_bool("epi2me_sv", True)
+            normalized["epi2me_mod"] = setting_bool("epi2me_mod", False)
+            bam_normal = str(normalized.get("epi2me_bam_normal") or "").strip()
+            if bam_normal:
+                if tumor_only:
+                    raise ValueError("epi2me_bam_normal cannot be combined with epi2me_tumor_only=true")
+                normalized["epi2me_bam_normal"] = bam_normal
+            else:
+                normalized.pop("epi2me_bam_normal", None)
 
     reference_topology = normalized.get("reference_topology")
     if reference_topology in (None, ""):

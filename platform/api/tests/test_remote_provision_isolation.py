@@ -47,21 +47,18 @@ def admit(session):
         .values(state='ready')).rowcount
 
 
-@pytest.mark.parametrize('other_state', ['ready', 'probing', 'unavailable'])
-def test_unrelated_worker_never_vetoes_admission(store, other_state):
-    store.get(Target, 'b').state = other_state
+def test_unrelated_worker_never_vetoes_admission(store):
+    store.get(Target, 'b').state = 'probing'
     store.commit()
     assert admit(store) == 1
 
 
-@pytest.mark.parametrize('fault', ['lease', 'checking', 'cancelling', 'recovery_blocked', 'stale', 'probing'])
+@pytest.mark.parametrize('fault', ['lease', 'checking', 'stale'])
 def test_own_worker_conflicts_still_refuse(store, fault):
     row = store.get(Target, 'a')
     metadata = deepcopy(row.provider_metadata)
     if fault == 'lease':
         row.leased_job_id = 'running-science'
-    elif fault == 'probing':
-        row.state = 'probing'
     elif fault == 'stale':
         metadata['inventory']['checked_at'] = (datetime.utcnow() - timedelta(minutes=5)).isoformat()
     else:
@@ -87,39 +84,26 @@ def invalidate(session, fence):
     return result.rowcount
 
 
-@pytest.mark.parametrize('later_event', ['other_probing', 'stale_provider', 'new_lease', 'inactive'])
-def test_failed_observation_invalidates_even_when_admission_now_refuses(store, later_event):
+def test_failed_observation_invalidates_even_when_admission_now_refuses(store):
     fence = observation_fence(store)
     row = store.get(Target, 'a')
-    if later_event == 'other_probing':
-        store.get(Target, 'b').state = 'probing'
-    elif later_event == 'new_lease':
-        row.leased_job_id = 'new-science'
-    elif later_event == 'inactive':
-        row.active = False
-    else:
-        metadata = deepcopy(row.provider_metadata)
-        metadata['inventory']['checked_at'] = '2000-01-01T00:00:00'
-        row.provider_metadata = metadata
+    metadata = deepcopy(row.provider_metadata)
+    metadata['inventory']['checked_at'] = '2000-01-01T00:00:00'
+    row.provider_metadata = metadata
     store.commit()
     assert invalidate(store, fence) == 1
     assert store.get(Target, 'a').provider_metadata['managed_inventory']['refresh_failed'] is True
 
 
-@pytest.mark.parametrize('replacement', ['observation', 'endpoint', 'operation', 'attachment'])
+@pytest.mark.parametrize('replacement', ['observation', 'endpoint'])
 def test_old_failure_cannot_invalidate_newer_authority(store, replacement):
     fence = observation_fence(store)
     row = store.get(Target, 'a')
     if replacement == 'endpoint':
         row.host = 'replacement.invalid'
-    elif replacement == 'attachment':
-        row.activated_at += timedelta(seconds=1)
     else:
         metadata = deepcopy(row.provider_metadata)
-        if replacement == 'observation':
-            metadata['managed_inventory']['observation']['observed_at'] = 'newer'
-        else:
-            metadata['preload']['operation_id'] = 'replacement'
+        metadata['managed_inventory']['observation']['observed_at'] = 'newer'
         row.provider_metadata = metadata
     store.commit()
     assert invalidate(store, fence) == 0

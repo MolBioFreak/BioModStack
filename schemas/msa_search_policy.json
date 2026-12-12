@@ -80,7 +80,7 @@
     "msa_neurosnap_identity_percent": {
       "native_name": "Identity threshold",
       "type": "number",
-      "default": 50,
+      "default": 25,
       "description": "Provider minimum identity to query (%); not local redundancy filtering",
       "provider": "neurosnap_api",
       "affects_reproducibility": true,

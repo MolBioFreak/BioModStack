@@ -15,7 +15,7 @@ import gemmi
 
 def boltzgen_source_positions(path: Path) -> dict:
     content = path.read_bytes()
-    pdb = path.suffix.lower() == '.pdb'
+    pdb = path.suffix.lower() in {'.pdb', '.ent'}
     text = content.decode('utf-8')
     structure = gemmi.read_pdb_string(text) if pdb else gemmi.make_structure_from_block(gemmi.cif.read_string(text).sole_block())
     if len(structure) != 1:

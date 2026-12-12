@@ -21,7 +21,7 @@ REVISION = 1
 # routes. No inference from the generic protein_design.nf fallback. ESMFold2
 # complex is deliberately absent: its registry admits only predict today.
 SUPPORTED_CALLERS = MappingProxyType({
-    **{(model, mode): "structure_prediction" for model in ("boltz2", "protenix") for mode in ("predict", "complex")},
+    **{(model, mode): "structure_prediction" for model in ("boltz2", "protenix", "opendde") for mode in ("predict", "complex")},
     ("esmfold2", "predict"): "structure_prediction",
     **{("boltzgen", mode): "boltzgen" for mode in (
         "ligand_binder", "ntp_binder", "scaffold_around_ligand", "backbone_docking", "nanobody_binder", "peptide_binder", "protein_binder", "antibody_binder")},
@@ -73,8 +73,37 @@ def revision_for_job(job: Any) -> int | None:
     return _revision(provenance[REVISION_KEY]) if REVISION_KEY in provenance else None
 
 
+def _boltz_complex_has_non_protein(params: Mapping[str, Any] | None) -> bool:
+    if not isinstance(params, Mapping):
+        return False
+    components = params.get("complex_components")
+    if isinstance(components, (list, tuple)) and components:
+        for comp in components:
+            if isinstance(comp, Mapping):
+                ctype = str(comp.get("type") or "").strip().lower()
+                if ctype and ctype != "protein":
+                    return True
+    complex_json_path = params.get("complex_json_path")
+    if isinstance(complex_json_path, str) and complex_json_path.strip():
+        try:
+            from pathlib import Path
+            raw = Path(complex_json_path).read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+            file_components = parsed.get("components") if isinstance(parsed, dict) else None
+            if isinstance(file_components, list):
+                for comp in file_components:
+                    if isinstance(comp, Mapping):
+                        ctype = str(comp.get("type") or "").strip().lower()
+                        if ctype and ctype != "protein":
+                            return True
+        except (OSError, ValueError, TypeError):
+            pass
+    return False
+
+
 def admission_revision(model_id: str, mode: str, *, parent: Any = None,
-                       scientific_child: bool = False) -> int | None:
+                       scientific_child: bool = False,
+                       params: Mapping[str, Any] | None = None) -> int | None:
     """Assign the current contract to every new supported core-protein job.
 
     Parent/child metadata is not revision authority. Existing persisted rows and
@@ -82,6 +111,8 @@ def admission_revision(model_id: str, mode: str, *, parent: Any = None,
     """
     caller = (model_id, mode)
     if caller not in SUPPORTED_CALLERS:
+        return None
+    if caller == ("boltz2", "complex") and _boltz_complex_has_non_protein(params):
         return None
     return REVISION
 
@@ -109,7 +140,7 @@ def workflow_params(job: Any, params: Mapping) -> dict:
         result[REVISION_KEY] = revision
         if getattr(job, 'model_id', None) in {'boltzgen', 'boltzgen_child'}:
             from services.boltzgen_request_compatibility import compile_boltzgen_settings
-            result = compile_boltzgen_settings(result)
+            result = compile_boltzgen_settings(result, mode=getattr(job, 'mode', None))
         declaration = (getattr(job, 'provenance', None) or {}).get('fampnn_analysis_declaration')
         if declaration is not None:
             result['fampnn_analysis_declaration'] = deepcopy(declaration)
@@ -227,6 +258,9 @@ async def native_spatial_consumer(design, session):
         if job.model_id == 'protenix':
             from services import protenix_scientific_consumer
             return protenix_scientific_consumer
+        if job.model_id == 'opendde':
+            from services import opendde_scientific_consumer
+            return opendde_scientific_consumer
         if job.model_id == 'esmfold2':
             from services import esmfold2_scientific_consumer
             return esmfold2_scientific_consumer

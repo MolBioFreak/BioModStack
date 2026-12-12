@@ -21,7 +21,7 @@ TYPED_CORE_JOB_MODELS = {
     "protein_local_redesign",
     "protein_modification_experimental",
     "protenix",
-    "rf3",
+    "opendde",
     "sequence_qc",
     "template_antibody_denovo",
     "antibody_denovo",
@@ -32,7 +32,7 @@ TYPED_CORE_JOB_MODELS = {
     "proteinmpnn",
     "protonpottsmpnn",
     "fampnn",
-    "frustrampnn",
+    "pytorch_frustratometer",
     "ligandmpnn",
     "laproteina",
     "rfd4_proteina",
@@ -49,12 +49,19 @@ WORKFLOW_ADAPTER_REGISTRY: dict[str, set[str]] = {
     "typed_core_job": set(TYPED_CORE_JOB_ADAPTERS),
     "conformational_mapping": {
         "bms.cm.protenix_v2.adapter.v1",
+        "bms.cm.opendde_v2.adapter.v1",
         "bms.cm.confornets.adapter.v1",
+        "bms.cm.bioemu2.adapter.v1",
     },
 }
 
 PROJECT_NATIVE_OWNER_REGISTRY: dict[str, dict[str, Any]] = {
     "structure_prediction": {
+        "setup_path": "/submit",
+        "supports_initial_values": True,
+        "supports_draft_reporting": True,
+    },
+    "binder_design": {
         "setup_path": "/submit",
         "supports_initial_values": True,
         "supports_draft_reporting": True,
@@ -81,6 +88,7 @@ PROJECT_NATIVE_OWNER_REGISTRY: dict[str, dict[str, Any]] = {
 for _model, _modes in {
     "boltzgen": ("protein_binder", "nanobody_binder", "peptide_binder", "antibody_binder", "ligand_binder", "ntp_binder", "scaffold_around_ligand", "backbone_docking"),
     "ppiflow": ("protein_binder", "antibody_binder", "nanobody_binder"),
+    "opendde": ("design_backbone",),
     "laproteina": ("evaluate",),
     "rfd4_proteina": ("generate", "evaluate"),
     "complexa": ("generate", "evaluate"),

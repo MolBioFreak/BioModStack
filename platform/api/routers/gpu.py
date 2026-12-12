@@ -2906,7 +2906,7 @@ async def get_workflow_pins():
     return {
         "workflow_pins": config.get("workflow_pins", {}),
         "available_workflows": [
-            "boltz", "fampnn", "rfantibody", "rf3",
+            "boltz", "fampnn", "rfantibody",
             "mpnn", "boltzgen",
             "antibody_child"
         ]
@@ -3202,6 +3202,99 @@ async def force_run_job(
         "message": f"Pinned {job.name} to GPU {gpu_id} and returned it to the scheduler queue",
         "job_id": job_id,
         "gpu_id": gpu_id
+    }
+
+
+class VramOverrideRequest(BaseModel):
+    """Explicit operator VRAM reservation override (MiB) for a queued job."""
+    vram_mb: Optional[int] = Field(
+        None,
+        ge=1,
+        le=2_000_000,
+        description="Explicit scheduler VRAM reservation in MiB (null clears override).",
+    )
+    reason: Optional[str] = Field(None, max_length=255)
+
+
+@router.post("/vram-override/{job_id}")
+async def set_job_vram_override(
+    job_id: str,
+    request: VramOverrideRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    """
+    Set or clear an explicit scheduler VRAM reservation override (MiB) on a queued job.
+
+    Stores the override in job.provenance (leaving scientific params and execution-plan
+    approvals untouched) so the GPU orchestrator and remote capacity packer honor the
+    explicit reservation instead of heuristic card-adjusted estimates while still enforcing
+    physical GPU limits, concurrency caps, and active claims.
+    """
+    await reject_generic_md_lifecycle_control(job_id, session)
+    from sqlalchemy import select
+    from sqlalchemy.orm.attributes import flag_modified
+    from database import Job
+    from services.gpu_orchestrator import estimate_vram
+
+    logger = logging.getLogger("api.gpu")
+    result = await session.execute(select(Job).where(Job.id == job_id))
+    job = result.scalar_one_or_none()
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
+
+    if job.awaiting_stage == "remote_results" or job.remote_state in {
+        "results_available", "returning", "result_pull_failed"
+    }:
+        raise HTTPException(status_code=409, detail="Remote execution is finished; use Pull results")
+
+    if job.queue_status != "queued":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Job must be queued to set VRAM override (current: {job.queue_status})",
+        )
+
+    prov = dict(job.provenance) if isinstance(job.provenance, dict) else {}
+    if request.vram_mb is not None:
+        if "operator_vram_original_estimate_mb" not in prov and job.vram_estimate_mb is not None:
+            prov["operator_vram_original_estimate_mb"] = int(job.vram_estimate_mb)
+        prov["operator_vram_override_mb"] = int(request.vram_mb)
+        if request.reason:
+            prov["operator_vram_override_reason"] = request.reason
+        else:
+            prov.pop("operator_vram_override_reason", None)
+        prov["operator_vram_override_at"] = datetime.now(timezone.utc).isoformat()
+        job.vram_estimate_mb = int(request.vram_mb)
+        if job.remote_state in {"waiting_remote_capacity", "waiting_remote_gpu"}:
+            job.remote_state = "queued"
+            job.error_message = None
+        msg = f"Set VRAM override on {job.name} to {request.vram_mb} MiB"
+    else:
+        orig = prov.pop("operator_vram_original_estimate_mb", None)
+        prov.pop("operator_vram_override_mb", None)
+        prov.pop("operator_vram_override_reason", None)
+        prov.pop("operator_vram_override_at", None)
+        if isinstance(orig, int) and orig > 0:
+            job.vram_estimate_mb = orig
+        else:
+            params = json.loads(job.params) if isinstance(job.params, str) else (job.params or {})
+            job.vram_estimate_mb = estimate_vram(
+                job.model_id or "default",
+                job.sequence_length or 300,
+                params,
+                mode=getattr(job, "mode", None),
+            )
+        msg = f"Cleared VRAM override on {job.name} (restored {job.vram_estimate_mb} MiB)"
+
+    job.provenance = prov
+    flag_modified(job, "provenance")
+    await session.commit()
+    logger.warning("[VRAM OVERRIDE] %s (job_id=%s)", msg, job_id)
+    return {
+        "success": True,
+        "message": msg,
+        "job_id": job_id,
+        "vram_estimate_mb": job.vram_estimate_mb,
+        "operator_vram_override_mb": prov.get("operator_vram_override_mb"),
     }
 
 

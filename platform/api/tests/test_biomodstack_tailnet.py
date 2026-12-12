@@ -3,6 +3,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
@@ -125,7 +126,7 @@ def test_host_listener_owner_helper_uses_stable_pinned_python_image(monkeypatch)
     assert command[-1] == "77"
 
 
-def test_git_revision_rejects_dirty_or_nested_selector_source(tmp_path: Path) -> None:
+def test_git_revision_rejects_nested_and_allows_dirty_selector_source(tmp_path: Path) -> None:
     tailnet._run(["git", "-C", str(tmp_path), "init", "--quiet"])
     tracked = tmp_path / "selector.py"
     tracked.write_text("sealed = True\n", encoding="utf-8")
@@ -134,13 +135,15 @@ def test_git_revision_rejects_dirty_or_nested_selector_source(tmp_path: Path) ->
         "git", "-C", str(tmp_path), "-c", "user.name=Test", "-c",
         "user.email=test@example.invalid", "commit", "--quiet", "-m", "seal"
     ])
-    assert len(tailnet._git_revision(tmp_path)) == 40
+    head = tailnet._git_revision(tmp_path)
+    assert len(head) == 40
     (tmp_path / "nested").mkdir()
     with pytest.raises(tailnet.TailnetEnvironmentError, match="canonical Git root"):
         tailnet._git_revision(tmp_path / "nested")
+    # Uncommitted edits and stray untracked files must not block Tailnet selection.
     tracked.write_text("sealed = False\n", encoding="utf-8")
-    with pytest.raises(tailnet.TailnetEnvironmentError, match="uncommitted changes"):
-        tailnet._git_revision(tmp_path)
+    (tmp_path / "alignment.log").write_text("", encoding="utf-8")
+    assert tailnet._git_revision(tmp_path) == head
 
 
 def test_adapter_policy_pins_and_verifies_loopback_binding(monkeypatch, tmp_path: Path) -> None:
@@ -428,7 +431,7 @@ def test_environment_spec_accepts_only_explicit_development_or_production(tmp_pa
             tailnet.environment_spec(rejected, project_root=tmp_path)
 
 
-def test_canonical_environment_root_requires_exact_clean_durable_branch(tmp_path: Path) -> None:
+def test_canonical_environment_root_allows_dirty_and_unpushed_commits(tmp_path: Path) -> None:
     root = tmp_path / "canonical"
     root.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "test", str(root)], check=True)
@@ -444,25 +447,27 @@ def test_canonical_environment_root_requires_exact_clean_durable_branch(tmp_path
 
     assert tailnet._validate_canonical_environment_root(root, "development") == head
 
+    # Dirty working tree or untracked files do not block environment selection.
     (root / "tracked.txt").write_text("dirty\n", encoding="utf-8")
-    with pytest.raises(tailnet.TailnetEnvironmentError, match="not clean"):
-        tailnet._validate_canonical_environment_root(root, "development")
+    (root / "alignment.log").write_text("", encoding="utf-8")
+    assert tailnet._validate_canonical_environment_root(root, "development") == head
 
     subprocess.run(["git", "-C", str(root), "restore", "tracked.txt"], check=True)
+    (root / "alignment.log").unlink()
 
-    # Managed Development sync keeps the canonical checkout detached at origin/test.
+    # Detached checkout ahead of origin/test is also permitted.
     subprocess.run(["git", "-C", str(root), "checkout", "-q", "--detach", head], check=True)
     assert tailnet._validate_canonical_environment_root(root, "development") == head
 
     (root / "tracked.txt").write_text("ahead\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(root), "commit", "-q", "-am", "ahead"], check=True)
-    with pytest.raises(tailnet.TailnetEnvironmentError, match="does not exactly match origin/test"):
-        tailnet._validate_canonical_environment_root(root, "development")
+    ahead_head = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], check=True, text=True, capture_output=True
+    ).stdout.strip()
+    assert tailnet._validate_canonical_environment_root(root, "development") == ahead_head
 
-    subprocess.run(["git", "-C", str(root), "checkout", "-q", "test"], check=True)
-    subprocess.run(["git", "-C", str(root), "branch", "-m", "main"], check=True)
-    with pytest.raises(tailnet.TailnetEnvironmentError, match="must be branch test"):
-        tailnet._validate_canonical_environment_root(root, "development")
+    with pytest.raises(tailnet.TailnetEnvironmentError, match="development or production"):
+        tailnet._validate_canonical_environment_root(root, "staging")
 
 
 
@@ -854,8 +859,11 @@ def test_container_cgroup_identity_requires_the_complete_container_id() -> None:
 
 
 def test_trusted_node_executables_ignore_ambient_path(monkeypatch, tmp_path: Path) -> None:
+    node_path = Path(shutil.which("node") or "/usr/bin/node")
+    if not node_path.is_file():
+        pytest.skip("node executable not installed on host")
     attacker = tmp_path / "node"
-    attacker.write_bytes(Path("/usr/bin/node").read_bytes())
+    attacker.write_bytes(node_path.read_bytes())
     attacker.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ.get('PATH', '')}")
     assert attacker.resolve() not in tailnet._trusted_node_executables()
@@ -967,7 +975,6 @@ def test_start_selected_environment_probes_only_selected_runtime_and_never_start
 ) -> None:
     probes: list[tuple[str, bool]] = []
     waits: list[str] = []
-    policies: list[tuple[Path, str]] = []
     health_payload = {
         "status": "healthy",
         "liveness": {"alive": True},
@@ -988,13 +995,7 @@ def test_start_selected_environment_probes_only_selected_runtime_and_never_start
     )
     monkeypatch.setattr(tailnet, "wait_for_http", waits.append)
     monkeypatch.setattr(tailnet, "_validated_production_tailnet_proxy", lambda root: {"validated": True})
-    monkeypatch.setattr(
-        tailnet,
-        "_install_adapter_control_policy",
-        lambda root, runtime_revision, ledger=None: (
-            policies.append((root, runtime_revision)) or "owner@example.com"
-        ),
-    )
+    monkeypatch.setattr(tailnet, "_tailnet_owner_login", lambda: "owner@example.com")
     monkeypatch.setattr(
         tailnet,
         "_adapter_identity_policy_matches",
@@ -1014,7 +1015,6 @@ def test_start_selected_environment_probes_only_selected_runtime_and_never_start
         (development.api_health_url, True),
     ]
     assert waits == [development.frontend_url, development.api_health_url]
-    assert policies == [(development_control_root.resolve(), "c" * 40)]
 
     probes.clear()
     waits.clear()
@@ -1029,7 +1029,6 @@ def test_start_selected_environment_probes_only_selected_runtime_and_never_start
         (production.api_health_url, True),
     ]
     assert waits == [production.frontend_url, production.api_health_url]
-    assert policies[-1] == (development_control_root.resolve(), "c" * 40)
 
 
 def test_production_tailnet_proxy_requires_exact_read_only_config(monkeypatch, tmp_path: Path) -> None:
@@ -1050,7 +1049,7 @@ def test_production_tailnet_proxy_requires_exact_read_only_config(monkeypatch, t
             "Memory": 256 * 1024 * 1024, "PidsLimit": 128,
             "Ulimits": [{"Name": "nofile", "Hard": 4096, "Soft": 4096}],
             "LogConfig": {"Type": "json-file", "Config": {"max-file": "5", "max-size": "10m"}},
-            "Binds": [f"{config.resolve()}:/etc/nginx/templates/default.conf.template:ro"],
+            "Binds": [f"{config.resolve()}:/etc/nginx/conf.d/default.conf:ro"],
             "Tmpfs": {"/var/cache/nginx": "", "/var/run": ""},
         },
         "Config": {
@@ -1067,7 +1066,7 @@ def test_production_tailnet_proxy_requires_exact_read_only_config(monkeypatch, t
         "Mounts": [{
             "Type": "bind",
             "Source": str(config.resolve()),
-            "Destination": "/etc/nginx/templates/default.conf.template",
+            "Destination": "/etc/nginx/conf.d/default.conf",
             "RW": False,
         }],
     }]
@@ -1174,14 +1173,14 @@ def test_production_tailnet_proxy_requires_container_owned_listener(monkeypatch,
             "Memory": 256 * 1024 * 1024, "PidsLimit": 128,
             "Ulimits": [{"Name": "nofile", "Hard": 4096, "Soft": 4096}],
             "LogConfig": {"Type": "json-file", "Config": {"max-file": "5", "max-size": "10m"}},
-            "Binds": [f"{config.resolve()}:/etc/nginx/templates/default.conf.template:ro"], "Tmpfs": {"/var/cache/nginx": "", "/var/run": ""}},
+            "Binds": [f"{config.resolve()}:/etc/nginx/conf.d/default.conf:ro"], "Tmpfs": {"/var/cache/nginx": "", "/var/run": ""}},
         "Config": {"Image": tailnet.PRODUCTION_TAILNET_PROXY_IMAGE, "Entrypoint": ["/docker-entrypoint.sh"],
             "Cmd": ["nginx", "-g", "daemon off;"], "Labels": {
                 tailnet.PRODUCTION_TAILNET_PROXY_SHA_LABEL: config_sha,
                 "com.biomodstack.tailnet-proxy-owner": "compose.core-runtime",
                 "com.docker.compose.project": "biomodstack-tailnet-control",
                 "com.docker.compose.service": "tailnet-production-proxy"}},
-        "Mounts": [{"Type": "bind", "Source": str(config.resolve()), "Destination": "/etc/nginx/templates/default.conf.template", "RW": False}],
+        "Mounts": [{"Type": "bind", "Source": str(config.resolve()), "Destination": "/etc/nginx/conf.d/default.conf", "RW": False}],
     }]
     monkeypatch.setattr(tailnet, "_run", lambda command, **kwargs: tailnet.subprocess.CompletedProcess(command, 0, tailnet.json.dumps(inspected), ""))
     monkeypatch.setattr(tailnet, "_process_cgroup", lambda pid: "0::/system.slice/docker-" + ("b" * 64) + ".scope\n")
@@ -1203,14 +1202,14 @@ def test_production_tailnet_proxy_rejects_unrelated_host_listener(monkeypatch, t
             "Memory": 256 * 1024 * 1024, "PidsLimit": 128,
             "Ulimits": [{"Name": "nofile", "Hard": 4096, "Soft": 4096}],
             "LogConfig": {"Type": "json-file", "Config": {"max-file": "5", "max-size": "10m"}},
-            "Binds": [f"{config.resolve()}:/etc/nginx/templates/default.conf.template:ro"], "Tmpfs": {"/var/cache/nginx": "", "/var/run": ""}},
+            "Binds": [f"{config.resolve()}:/etc/nginx/conf.d/default.conf:ro"], "Tmpfs": {"/var/cache/nginx": "", "/var/run": ""}},
         "Config": {"Image": tailnet.PRODUCTION_TAILNET_PROXY_IMAGE, "Entrypoint": ["/docker-entrypoint.sh"],
             "Cmd": ["nginx", "-g", "daemon off;"], "Labels": {
                 tailnet.PRODUCTION_TAILNET_PROXY_SHA_LABEL: config_sha,
                 "com.biomodstack.tailnet-proxy-owner": "compose.core-runtime",
                 "com.docker.compose.project": "biomodstack-tailnet-control",
                 "com.docker.compose.service": "tailnet-production-proxy"}},
-        "Mounts": [{"Type": "bind", "Source": str(config.resolve()), "Destination": "/etc/nginx/templates/default.conf.template", "RW": False}],
+        "Mounts": [{"Type": "bind", "Source": str(config.resolve()), "Destination": "/etc/nginx/conf.d/default.conf", "RW": False}],
     }]
     monkeypatch.setattr(tailnet, "_run", lambda command, **kwargs: tailnet.subprocess.CompletedProcess(command, 0, tailnet.json.dumps(inspected), ""))
     monkeypatch.setattr(tailnet, "_container_listener_pids", lambda name, port: [1])
@@ -2104,3 +2103,24 @@ def test_install_operator_development_frontend_honors_configured_node_and_trusts
     ).read_text(encoding="utf-8")
     assert f"ExecStart={custom_node.resolve()} " in dropin
     assert custom_node.resolve() in tailnet._trusted_node_executables(tmp_path)
+
+
+def test_http_selector_does_not_restart_its_own_stale_adapter(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(tailnet, "CANONICAL_DEVELOPMENT_ROOT", tmp_path)
+    monkeypatch.setattr(tailnet, "_wait_for_healthy_api", lambda url: None)
+    monkeypatch.setattr(tailnet, "_git_revision", lambda root: "a" * 40)
+    monkeypatch.setattr(tailnet, "_tailnet_owner_login", lambda: "operator@example.com")
+    monkeypatch.setattr(tailnet, "_adapter_identity_policy_matches", lambda *args, **kwargs: False)
+    monkeypatch.setattr(tailnet, "_host_user_systemd_dir", lambda: tmp_path)
+    (tmp_path / tailnet.WORKFLOW_ADAPTER_SERVICE).touch()
+    monkeypatch.setattr(tailnet, "daemon_reload", lambda **kwargs: None)
+
+    def unexpected_restart(*args, **kwargs):
+        pytest.fail("HTTP launch tried to restart the adapter serving its request")
+
+    monkeypatch.setattr(tailnet, "run_systemctl", unexpected_restart)
+    spec = tailnet.environment_spec("development", project_root=tmp_path)
+    with pytest.raises(tailnet.TailnetEnvironmentError, match="outside the launch request") as exc:
+        tailnet._start_selected_environment(spec, tmp_path)
+    assert not exc.value.service_ownership_mutations
+    assert not (tmp_path / f"{tailnet.WORKFLOW_ADAPTER_SERVICE}.d").exists()

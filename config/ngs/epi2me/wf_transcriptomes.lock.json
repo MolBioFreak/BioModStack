@@ -1,0 +1,67 @@
+{
+  "schema": "biomodstack.epi2me_workflow_lock.v1",
+  "lock_version": 1,
+  "workflow_id": "wf_transcriptomes",
+  "slug": "wf-transcriptomes",
+  "display_name": "EPI2ME Transcriptomes (wf-transcriptomes)",
+  "runtime_policy": {
+    "network": "forbidden",
+    "nxf_offline": true
+  },
+  "upstream": {
+    "repository": "https://github.com/epi2me-labs/wf-transcriptomes.git",
+    "tag": "v2.0.3",
+    "commit": "a6ec72c0592da4e0c2df4814c2c77d073fd38747"
+  },
+  "source": {
+    "path": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-transcriptomes/v2.0.3/source",
+    "commit": "a6ec72c0592da4e0c2df4814c2c77d073fd38747"
+  },
+  "defaults": {
+    "direct_rna": false,
+    "reference_policy": "external_user_supplied_not_bundled",
+    "ref_annotation_param": "epi2me_ref_annotation"
+  },
+  "nextflow": {
+    "version": "25.10.0",
+    "build": "10289",
+    "executable": "${BMS_RUNTIME_HOME}/nextflow-25.10.0/nextflow",
+    "launcher": {
+      "url": "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+      "sha256": "2a398d1dbf3a7258218ae8991429369ac4fdd86cb99b8c6c8f6c922202d9d524"
+    },
+    "framework": {
+      "url": "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar",
+      "sha256": "2189a0147496fa2ce32230cfbe4972c2017c0e1795d4bc9fe8ffbceb2a0ee3f2"
+    }
+  },
+  "containers": {
+    "cache_dir": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-transcriptomes/v2.0.3/images",
+    "images": [
+      {
+        "label": "wf_common",
+        "uri": "docker://ontresearch/wf-common:shaf98a224e07799dc5df2e5a364d51333f52fc0f4e",
+        "cache_file": "ontresearch-wf-common-shaf98a224e07799dc5df2e5a364d51333f52fc0f4e.img",
+        "optional": false
+      },
+      {
+        "label": "wf_transcriptomes",
+        "uri": "docker://ontresearch/wf-transcriptomes-core:sha02e44f706d88fa29d8344b78479f187db7eec4ec",
+        "cache_file": "ontresearch-wf-transcriptomes-core-sha02e44f706d88fa29d8344b78479f187db7eec4ec.img",
+        "optional": false
+      },
+      {
+        "label": "modkit",
+        "uri": "docker://ontresearch/modkit:sha077c7ca8d7bf1cc9e3a4f3400d6e882c495156e4",
+        "cache_file": "ontresearch-modkit-sha077c7ca8d7bf1cc9e3a4f3400d6e882c495156e4.img",
+        "optional": false
+      },
+      {
+        "label": "sqanti",
+        "uri": "docker://ontresearch/wf-transcriptomes-sqanti:sha5bd775836492699e2537ebf846098eb117191d87",
+        "cache_file": "ontresearch-wf-transcriptomes-sqanti-sha5bd775836492699e2537ebf846098eb117191d87.img",
+        "optional": false
+      }
+    ]
+  }
+}

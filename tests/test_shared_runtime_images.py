@@ -395,3 +395,31 @@ def test_atomic_visibility_and_fsync_before_and_after_rename(image, monkeypatch)
     assert ("fsync", True) in events[:index]
     assert events[index - 1] == ("fsync", False)
     assert events[index + 1] == ("fsync", False)
+
+
+def test_overlayfs_directory_identity_ignores_ephemeral_inode_only(monkeypatch):
+    from types import SimpleNamespace
+
+    def fake_stat(*, mode, dev=128, ino=100, nlink=2, size=4096, mtime_ns=10, ctime_ns=20):
+        return SimpleNamespace(
+            st_mode=mode, st_ino=ino, st_dev=dev, st_nlink=nlink,
+            st_size=size, st_mtime_ns=mtime_ns, st_ctime_ns=ctime_ns,
+        )
+
+    monkeypatch.setattr(images, "_is_overlayfs_dev", lambda dev: dev == 128)
+    dir_a = fake_stat(mode=stat.S_IFDIR | 0o555, dev=128, ino=100)
+    dir_b = fake_stat(mode=stat.S_IFDIR | 0o555, dev=128, ino=999)
+    dir_ctime = fake_stat(mode=stat.S_IFDIR | 0o555, dev=128, ino=100, ctime_ns=21)
+    dir_mode = fake_stat(mode=stat.S_IFDIR | 0o755, dev=128, ino=100)
+    # Overlayfs directory with evicted/reassigned st_ino still matches when all persistent metadata matches.
+    assert images._identity(dir_a) == images._identity(dir_b)
+    # Any real metadata mutation (ctime or mode) still fails closed on overlayfs directories.
+    assert images._identity(dir_a) != images._identity(dir_ctime)
+    assert images._identity(dir_a) != images._identity(dir_mode)
+    # Regular files NEVER ignore st_ino even on overlayfs, and non-overlayfs dirs NEVER ignore st_ino.
+    file_a = fake_stat(mode=stat.S_IFREG | 0o444, dev=128, ino=100)
+    file_b = fake_stat(mode=stat.S_IFREG | 0o444, dev=128, ino=999)
+    assert images._identity(file_a) != images._identity(file_b)
+    ext4_dir_a = fake_stat(mode=stat.S_IFDIR | 0o555, dev=2049, ino=100)
+    ext4_dir_b = fake_stat(mode=stat.S_IFDIR | 0o555, dev=2049, ino=999)
+    assert images._identity(ext4_dir_a) != images._identity(ext4_dir_b)

@@ -136,11 +136,24 @@ def coverage_svg(points: list[dict], length: int, sample: str) -> str:
     top = max((p["maximum_depth"] for p in points), default=0) or 1
     sx = lambda position: x0 + (position - 1) / max(1, length - 1) * (x1 - x0)
     sy = lambda value: y1 - value / top * (y1 - y0)
-    line = " ".join(f"{sx(p['position_1based']):.1f},{sy(p['minimum_depth']):.1f}" for p in points)
-    area = f"{x0},{y1} {line} {x1},{y1}"
-    body = (_axes(x0, y0, x1, y1, [(sx(v + 1), f"{int(v):,}") for v in _nice_ticks(length) if v < length],
-                  [(sy(v), f"{int(v):,}") for v in _nice_ticks(top)], "Position (bp)", "Depth")
-            + f'<polygon points="{area}" fill="#9cc3ee"/><polyline points="{line}" fill="none" stroke="#1f6fbf"/>')
+    min_line = " ".join(f"{sx(p['position_1based']):.1f},{sy(p['minimum_depth']):.1f}" for p in points)
+    max_line = " ".join(f"{sx(p['position_1based']):.1f},{sy(p['maximum_depth']):.1f}" for p in points)
+    max_rev = " ".join(f"{sx(p['position_1based']):.1f},{sy(p['maximum_depth']):.1f}" for p in reversed(points))
+    base_area = f"{x0},{y1} {min_line} {x1},{y1}" if points else ""
+    band_area = f"{min_line} {max_rev}" if points else ""
+    body = (
+        _axes(
+            x0, y0, x1, y1,
+            [(sx(v + 1), f"{int(v):,}") for v in _nice_ticks(length) if v < length],
+            [(sy(v), f"{int(v):,}") for v in _nice_ticks(top)],
+            "Position (bp)",
+            "Depth",
+        )
+        + (f'<polygon points="{base_area}" fill="#dcebfb"/>' if base_area else "")
+        + (f'<polygon points="{band_area}" fill="#9cc3ee" fill-opacity="0.75"/>' if band_area else "")
+        + (f'<polyline points="{max_line}" fill="none" stroke="#6ba3dc" stroke-width="1"/>' if max_line else "")
+        + (f'<polyline points="{min_line}" fill="none" stroke="#1f6fbf" stroke-width="1.2"/>' if min_line else "")
+    )
     return _svg(720, 260, body, f"Coverage across the consensus, {sample}")
 
 
@@ -166,20 +179,67 @@ def gel_position(bp: float, top: float = 30.0, bottom: float = 250.0) -> float:
 
 
 def gel_svg(bins: list[dict], sample: str) -> str:
-    """One lane. Band brightness is the bases in each length bin, scaled to the lane's brightest bin."""
-    brightest = max((b["base_count"] for b in bins), default=0) or 1
+    """One lane. Base mass resampled in uniform log10(L) space with gentle Gaussian diffusion."""
+    top, bottom = 30.0, 250.0
+    log_min = math.log10(GEL_KB[-1] * 500.0)   # 0.5 kb in bp
+    log_max = math.log10(GEL_KB[0] * 1000.0)   # 40 kb in bp
+    n_log_bins = 110
+    dlog = (log_max - log_min) / n_log_bins
+    raw_density = [0.0] * n_log_bins
+    for b in bins:
+        mass = float(b.get("base_count", 0))
+        if mass <= 0.0:
+            continue
+        b_start = max(1.0, float(b["start_bp"]))
+        b_end = max(b_start + 1.0, float(b["end_bp_exclusive"]))
+        l0 = min(log_max, max(log_min, math.log10(b_start)))
+        l1 = min(log_max, max(log_min, math.log10(b_end)))
+        if l1 <= l0:
+            idx = min(n_log_bins - 1, max(0, int((l0 - log_min) / dlog)))
+            raw_density[idx] += mass
+        else:
+            span = l1 - l0
+            i0 = min(n_log_bins - 1, max(0, int((l0 - log_min) / dlog)))
+            i1 = min(n_log_bins - 1, max(0, int((l1 - log_min) / dlog)))
+            for idx in range(i0, i1 + 1):
+                seg_lo = max(l0, log_min + idx * dlog)
+                seg_hi = min(l1, log_min + (idx + 1) * dlog)
+                if seg_hi > seg_lo:
+                    raw_density[idx] += mass * ((seg_hi - seg_lo) / span)
+
+    # Gentle 1D Gaussian diffusion in log-migration space (sigma = 1.1 log-bins).
+    sigma = 1.1
+    radius = 4
+    kernel = [math.exp(-0.5 * (d / sigma) ** 2) for d in range(-radius, radius + 1)]
+    k_norm = sum(kernel)
+    kernel = [w / k_norm for w in kernel]
+    smoothed = [0.0] * n_log_bins
+    for idx in range(n_log_bins):
+        total = 0.0
+        for offset, weight in enumerate(kernel, start=-radius):
+            j = idx + offset
+            if 0 <= j < n_log_bins:
+                total += raw_density[j] * weight
+        smoothed[idx] = total
+
+    brightest = max(smoothed, default=0.0) or 1.0
     parts = ['<rect x="0" y="0" width="200" height="280" fill="#111"/>']
     for kb in GEL_KB:
         y = gel_position(kb * 1000)
         parts.append(f'<text x="34" y="{y + 4:.1f}" text-anchor="end" fill="#ccc">{kb}</text>'
                      f'<line x1="38" y1="{y:.1f}" x2="46" y2="{y:.1f}" stroke="#ccc"/>')
     parts.append('<text x="34" y="18" text-anchor="end" fill="#ccc">kb</text>')
-    for b in bins:
-        intensity = b["base_count"] / brightest
+    slice_h = (bottom - top) / n_log_bins
+    for idx, val in enumerate(smoothed):
+        intensity = val / brightest
         if intensity < 0.01:
             continue
-        y = gel_position((b["start_bp"] + b["end_bp_exclusive"]) / 2)
-        parts.append(f'<rect x="70" y="{y - 1.5:.1f}" width="90" height="3" fill="#d8ffd0" opacity="{intensity:.3f}"/>')
+        # Higher log10(L) migrates slower (closer to top).
+        y_top = bottom - (idx + 1) * slice_h
+        parts.append(
+            f'<rect x="70" y="{y_top:.2f}" width="90" height="{slice_h + 0.3:.2f}" '
+            f'fill="#d8ffd0" opacity="{intensity:.3f}"/>'
+        )
     parts.append(f'<text x="115" y="272" text-anchor="middle" fill="#ccc">{escape(sample[:24])}</text>')
     return _svg(200, 280, "".join(parts), f"Virtual gel, {sample}")
 

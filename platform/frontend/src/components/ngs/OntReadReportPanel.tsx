@@ -1,4 +1,4 @@
-import Plot from 'react-plotly.js';
+import { InspectablePlot } from '../InspectablePlot';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../lib/api';
 import { describeNgsError, withAlignmentAccessRecovery } from '../../lib/ngsAlignmentSession';
@@ -191,7 +191,8 @@ export function OntReadReportPanel({ jobId, onOpenSignal }: { jobId: string; onO
                         ))}
                     </div>
                     {report.poly_a.histogram.bins.length > 0 && (
-                        <Plot
+                        <InspectablePlot
+                            figureLabel="Poly(A) tail length distribution"
                             data={[{ type: 'bar', name: 'Reads', x: report.poly_a.histogram.bins.map(bin => (bin.start_nt + bin.end_nt_exclusive) / 2), y: report.poly_a.histogram.bins.map(bin => bin.read_count), width: report.poly_a.histogram.bin_width_nt, marker: { color: '#55a7ff' } }]}
                             layout={{
                                 xaxis: { title: { text: 'Tail length (nt)' } }, yaxis: { title: { text: 'Reads' } },
@@ -207,7 +208,8 @@ export function OntReadReportPanel({ jobId, onOpenSignal }: { jobId: string; onO
             )}
             <section className="rounded border border-[var(--border-primary)] bg-[var(--bg-secondary)] p-3">
                 <h4 className="text-sm font-semibold text-[var(--text-primary)]">Read-length distribution</h4>
-                <Plot
+                <InspectablePlot
+                    figureLabel="Read-length distribution"
                     data={[
                         { type: 'bar', name: 'Reads', x: bins.map(bin => (bin.start_bp + bin.end_bp_exclusive) / 2), y: bins.map(bin => bin.read_count), marker: { color: '#55a7ff' } },
                         { type: 'scatter', mode: 'lines', name: 'Bases', yaxis: 'y2', x: bins.map(bin => (bin.start_bp + bin.end_bp_exclusive) / 2), y: bins.map(bin => bin.base_count), line: { color: '#fbbf24' } },

@@ -320,7 +320,7 @@ def test_cm007_manifest_rejects_missing_extra_partial() -> None:
 
 
 def test_cm008_exact_twenty_slots() -> None:
-    vector = _json(PHASE_0 / "frustrampnn.json")
+    vector = _json(PHASE_0 / "frustratometer.json")
     assert vector["aa_order"] == AA_ORDER
     residue = vector["cases"][2]["residue"]
     slots = [
@@ -328,7 +328,7 @@ def test_cm008_exact_twenty_slots() -> None:
             **slot,
             "wt": residue["wt"],
             "native": slot["mutation_aa"] == residue["wt"],
-            "class": "high" if slot["score"] <= -1.0 else "minimally_frustrated" if slot["score"] >= 0.58 else "neutral",
+            "class": "high" if slot["score"] <= -1.0 else "minimally_frustrated" if slot["score"] > 0.55 else "neutral",
             "scoreable": True,
             "reason": None,
         }
@@ -399,6 +399,7 @@ def test_cm012_unknown_fields_fail_closed() -> None:
     assert set(fixtures) == set(SCHEMA_FILENAMES) - {
         "cm_coordinate_plan_v1",
         "cm_state_landscape_analysis_v1",
+        "cm_frustratometer_summary_v1",
     }
     for schema_key, instance in fixtures.items():
         schema = load_schema(schema_key)

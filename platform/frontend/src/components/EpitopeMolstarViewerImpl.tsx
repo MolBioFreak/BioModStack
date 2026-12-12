@@ -28,29 +28,29 @@ export interface EpitopeMolstarViewerProps {
 const EMPTY_RESIDUE_REFS: readonly ResidueRef[] = [];
 const EMPTY_SELECTED_RESIDUES: ReadonlySet<string> = new Set();
 
-const parseCompatibilityKey = (key: string): ResidueRef | null => {
+export const parseCompatibilityKey = (key: string): ResidueRef | null => {
     const normalized = key.trim();
-    const explicit = /^([^:]+):(-?\d+)([A-Za-z]?)$/.exec(normalized);
-    const compact = /^([A-Za-z])(-?\d+)([A-Za-z]?)$/.exec(normalized);
+    const explicit = /^([^:]+):(-?[0-9]+)([A-Za-z]?)$/.exec(normalized);
+    const compact = /^([A-Za-z]+)(-?[0-9]+)([A-Za-z]?)$/.exec(normalized);
     const match = explicit ?? compact;
     if (!match) return null;
+    const authAsymId = match[1].trim();
+    if (!authAsymId) return null;
     const authSeqId = Number(match[2]);
     if (!Number.isSafeInteger(authSeqId)) return null;
     return {
         documentId: 'primary',
-        authAsymId: match[1],
+        authAsymId,
         authSeqId,
-        insertionCode: match[3] || undefined,
+        insertionCode: match[3] || '',
     };
 };
 
-const compatibilityKey = (residue: ResidueRef): string | null => {
+export const compatibilityKey = (residue: ResidueRef): string | null => {
     const chain = residue.authAsymId ?? residue.labelAsymId;
     const number = residue.authSeqId ?? residue.labelSeqId;
     if (!chain || number === undefined) return null;
-    return chain.length === 1
-        ? `${chain}${number}${residue.insertionCode ?? ''}`
-        : `${chain}:${number}${residue.insertionCode ?? ''}`;
+    return `${chain}:${number}${residue.insertionCode ?? ''}`;
 };
 
 export default function EpitopeMolstarViewer({

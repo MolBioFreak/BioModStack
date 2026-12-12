@@ -136,11 +136,21 @@ except ImportError:  # inside a task container another `scripts` package can sha
     from container_runtime import nextflow_container_config as task_container_config
 
 
-def wf_clone_container_config(lock_path: str | Path, assembly_tool: str = "flye") -> str:
+def wf_clone_container_config(
+    lock_path: str | Path,
+    assembly_tool: str = "flye",
+    *,
+    max_cpus: int | None = None,
+    max_memory: str | None = None,
+) -> str:
     """Bind the selected native labels to their actual locked local images.
 
     In particular the current Medaka pack is a reproducible BMS build, not the
     older image named by upstream base.config. Both backends use these paths.
+    When max_cpus / max_memory are given (e.g. a 2-CPU Colab T4 task slot),
+    emit Nextflow process.resourceLimits so nested processes requesting more
+    CPUs or RAM (such as ingress fastcat's cpus 4) clamp cleanly to the outer
+    allocation instead of failing admission.
     """
     lock_path = Path(lock_path).resolve()
     lock = json.loads(lock_path.read_text())
@@ -149,9 +159,44 @@ def wf_clone_container_config(lock_path: str | Path, assembly_tool: str = "flye"
     def groovy(value):
         return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
     lines = [task_container_config(shell_options=('-euo', 'pipefail')), 'process {']
+    limits = []
+    if max_cpus is not None and int(max_cpus) > 0:
+        limits.append(f"cpus: {int(max_cpus)}")
+    if max_memory is not None and str(max_memory).strip():
+        limits.append(f"memory: {groovy(str(max_memory).strip())}")
+    if limits:
+        lines.append(f"    resourceLimits = [ {', '.join(limits)} ]")
     for image in selected_images(lock, assembly_tool):
         lines.append(f"    withLabel: {groovy(image['label'])} {{ container = {groovy(cache / image['cache_file'])} }}")
     return '\n'.join([*lines, '}', ''])
+
+
+def _parse_memory_bytes(raw: Any) -> int | None:
+    import re
+    from decimal import Decimal
+    match = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)\s*(B|KB|MB|GB|TB)', str(raw).strip(), re.IGNORECASE)
+    if match is None:
+        return None
+    gib = 1024 ** 3
+    scale = {'B': 1, 'KB': 1024, 'MB': 1024 ** 2, 'GB': gib, 'TB': gib * 1024}[match[2].upper()]
+    size = Decimal(match[1]) * scale
+    if size <= 0 or size != int(size):
+        return None
+    return int(size)
+
+
+def _admitted_budget_ceiling(resources: Mapping[str, Any], budget: str) -> Mapping[str, Any]:
+    """Return the pre-adaptation root ceiling when clamped to a smaller remote VM."""
+    adapted = resources.get('target_adapted')
+    if isinstance(adapted, Mapping):
+        unclamped = adapted.get(f'unclamped_{budget}')
+        if (isinstance(unclamped, Mapping)
+                and all(type(unclamped.get(k)) is int and unclamped[k] >= 0 for k in ('cpus', 'memory_bytes'))):
+            return {
+                'cpus': max(int(resources[budget]['cpus']), unclamped['cpus']),
+                'memory_bytes': max(int(resources[budget]['memory_bytes']), unclamped['memory_bytes']),
+            }
+    return resources[budget]
 
 
 def native_resource_config(plan: dict, resources: dict, lock_path: str, source_root: Path,
@@ -169,6 +214,21 @@ def native_resource_config(plan: dict, resources: dict, lock_path: str, source_r
         raise ValueError('explicit admitted CPU/RAM budget required')
     if not Path(lock_path).is_absolute():
         raise ValueError('shared compute lock must be absolute')
+    compute_budget = resources.get('compute') or {}
+    compute_cpus = (compute_budget['cpus']
+                    if type(compute_budget.get('cpus')) is int and compute_budget['cpus'] > 0
+                    else required['cpus'])
+    compute_mem = (compute_budget['memory_bytes']
+                   if type(compute_budget.get('memory_bytes')) is int and compute_budget['memory_bytes'] > 0
+                   else required['memory_bytes'])
+    overlap_budget = resources.get('coordinator_overlap') or {}
+    overlap_cpus = (overlap_budget['cpus']
+                    if type(overlap_budget.get('cpus')) is int and overlap_budget['cpus'] > 0
+                    else required['cpus'])
+    overlap_mem = (overlap_budget['memory_bytes']
+                   if type(overlap_budget.get('memory_bytes')) is int and overlap_budget['memory_bytes'] > 0
+                   else required['memory_bytes'])
+    target_adapted = isinstance(resources.get('target_adapted'), Mapping)
     def groovy(value):
         return "'" + value.replace('\\', '\\\\').replace("'", "\\'").replace('\n', '\\n') + "'"
     # The descriptor stays open in .command.run and its descendants until exit;
@@ -186,6 +246,7 @@ def native_resource_config(plan: dict, resources: dict, lock_path: str, source_r
         if role not in {'compute', 'coordinator'}:
             raise ValueError('unknown selected component execution resource role')
         selection = component['selection_json']
+        comp_labels = set(selection.get('labels') or ())
         name = component['authority'].rsplit(':', 1)[1]
         if selection.get('native_process', name) != name or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
             raise ValueError('invalid compiled native process authority')
@@ -197,7 +258,16 @@ def native_resource_config(plan: dict, resources: dict, lock_path: str, source_r
             if (component['authority'] not in NATIVE_COORDINATORS or policy.get('gpu')
                     or policy.get('max_forks') != 1):
                 raise ValueError('compute slot exemption requires a bounded native waiter')
-            lines += [f'  withName: {groovy(name)} {{', '    maxForks = 1', '  }']
+            coord_lines = [f'  withName: {groovy(name)} {{', '    maxForks = 1']
+            if target_adapted:
+                coord_cpu = (policy.get('cpus') or {}).get('value')
+                if type(coord_cpu) is int and coord_cpu > overlap_cpus:
+                    coord_lines.append(f'    cpus = {overlap_cpus}')
+                coord_mem = _parse_memory_bytes((policy.get('memory') or {}).get('value', ''))
+                if coord_mem is not None and coord_mem > overlap_mem:
+                    coord_lines.append(f'    memory = {groovy(str(overlap_mem) + " B")}')
+            coord_lines.append('  }')
+            lines += coord_lines
             continue
         directives = PROCESS_CONTRACTS[component['authority']][-1]
         setup = [directive[len('beforeScript '):] for directive in directives
@@ -220,9 +290,44 @@ def native_resource_config(plan: dict, resources: dict, lock_path: str, source_r
         placement = ("printf '%s\\n' " + shlex.quote(json.dumps(selection)) + " > .bms-task-weights\n"
                      if 'dependencies' in plan['metadata'] else '')
         cpu = component['resources_json'].get('cpus', {})
+        mem_val = _parse_memory_bytes((component['resources_json'].get('memory') or {}).get('value', ''))
+        comp_gpu = component['resources_json'].get('gpu')
+        assigned_gpu_ids = resources.get('gpu_ids') or []
+        is_opendde = 'OpenDDE' in comp_labels or 'opendde' in component['authority'].lower()
+        declared_gpu_count = (
+            int(comp_gpu['count'])
+            if isinstance(comp_gpu, Mapping) and type(comp_gpu.get('count')) is int
+            else 0
+        )
+        projected_gpu_count = max(
+            (
+                int(row['gpu_count'])
+                for row in (resources.get('components') or ())
+                if isinstance(row, Mapping)
+                and row.get('component_key') == component.get('component_key')
+                and type(row.get('gpu_count')) is int
+            ),
+            default=0,
+        )
+        effective_gpu_count = max(declared_gpu_count, projected_gpu_count)
         lines += [f'  withName: {groovy(name)} {{']
         if name == 'MD_GROMACS_REPLICA' and cpu.get('parameter') == 'md_config.execution.ntmpi * md_config.execution.ntomp':
-            lines += [f'    cpus = {int(cpu["value"])}']
+            replica_cpus = min(int(cpu["value"]), compute_cpus) if target_adapted else int(cpu["value"])
+            lines += [f'    cpus = {replica_cpus}']
+        elif target_adapted and type(cpu.get('value')) is int and cpu['value'] > compute_cpus:
+            lines += [f'    cpus = {compute_cpus}']
+        if target_adapted and mem_val is not None and mem_val > compute_mem:
+            lines += [f'    memory = {groovy(str(compute_mem) + " B")}']
+        if comp_gpu is not None and (effective_gpu_count > 1 or len(assigned_gpu_ids) > 1):
+            if any(type(g) is not int or g < 0 for g in assigned_gpu_ids):
+                raise ValueError('multi-GPU resource binding requires nonnegative integer gpu_ids')
+            if effective_gpu_count > 1 and assigned_gpu_ids and len(assigned_gpu_ids) < effective_gpu_count:
+                raise ValueError('multi-GPU resource binding has fewer gpu_ids than required gpu_count')
+            lines += ['    maxForks = 1']
+            if assigned_gpu_ids:
+                selected_ids = assigned_gpu_ids[:effective_gpu_count] if effective_gpu_count > 1 else assigned_gpu_ids
+                gpu_csv = ','.join(str(g) for g in selected_ids)
+                lines += [f'    ext.gpu_ids = {groovy(gpu_csv)}']
         lines += ['    beforeScript = {',
                   f'      def nativeSetup = {expression}',
                   f'      return {groovy(acquire + placement)} + (nativeSetup instanceof Closure ? nativeSetup.call() : nativeSetup)',
@@ -230,7 +335,7 @@ def native_resource_config(plan: dict, resources: dict, lock_path: str, source_r
     # Nextflow launches apptainer tasks with `env -`; without an explicit
     # whitelist the attempt context never reaches native scripts, so they cannot
     # reach the attempt journal (generated-MSA requests, stage reports).
-    whitelist = "apptainer.envWhitelist = 'BMS_COMPONENT_CONTEXT,BMS_COMPONENT_JOB_ID,BMS_COMPONENT_OUTPUT_DIR'"
+    whitelist = "apptainer.envWhitelist = 'BMS_COMPONENT_CONTEXT,BMS_COMPONENT_JOB_ID,BMS_COMPONENT_OUTPUT_DIR,BMS_ASSIGNED_GPU_IDS,NCCL_ASYNC_ERROR_HANDLING,TORCH_NCCL_ASYNC_ERROR_HANDLING,NCCL_SHM_DISABLE'"
     # Tasks also need the attempt's artifact root at the same path (the journal
     # resolves it). The env-based bind list is wiped by the same `env -`, so bind
     # through the generated config; the value is shell-quoted for Nextflow's script.
@@ -258,11 +363,14 @@ def resource_bound_command(command, invocation, context, run_dir) -> list[str]:
         from services.remote_execution.targets import selected_plan_target_resources
         child = selected_plan_target_resources(SimpleNamespace(id=context['target_id']),
             invocation.execution_plan, gpu_ids=resources['gpu_ids'], scratch_bytes=0)
-        if any(child['required'][key] > resources['required'][key] for key in ('cpus', 'memory_bytes')):
+        required_ceiling = _admitted_budget_ceiling(resources, 'required')
+        if any(child['required'][key] > required_ceiling[key] for key in ('cpus', 'memory_bytes')):
             raise ValueError('compiled child exceeds the shared root resource reservation')
         for budget in ('compute', 'coordinator_overlap'):
-            if budget not in resources or any(child[budget][key] > resources[budget][key]
-                    for key in ('cpus', 'memory_bytes')):
+            if budget not in resources:
+                raise ValueError('compiled child exceeds the admitted compute/coordinator subdivision')
+            budget_ceiling = _admitted_budget_ceiling(resources, budget)
+            if any(child[budget][key] > budget_ceiling[key] for key in ('cpus', 'memory_bytes')):
                 raise ValueError('compiled child exceeds the admitted compute/coordinator subdivision')
     plan = invocation.execution_plan.to_dict() if invocation is not None else context['execution_plan']
     config = Path(run_dir) / 'component-resources.config'
@@ -363,8 +471,10 @@ def retry_component_workflow(context_path: Path, *, component_id: str,
     selected = selected_plan_target_resources(SimpleNamespace(id=runtime.target_id),
         invocation.execution_plan, gpu_ids=renewed_resources['gpu_ids'], scratch_bytes=0)
     for budget in ('required', 'compute', 'coordinator_overlap'):
-        if budget not in renewed_resources or any(selected[budget][key] > renewed_resources[budget][key]
-                for key in ('cpus', 'memory_bytes')):
+        if budget not in renewed_resources:
+            raise ValueError('retry compilation exceeds the renewed admitted resource subdivision')
+        budget_ceiling = _admitted_budget_ceiling(renewed_resources, budget)
+        if any(selected[budget][key] > budget_ceiling[key] for key in ('cpus', 'memory_bytes')):
             raise ValueError('retry compilation exceeds the renewed admitted resource subdivision')
     if selected['minimum_gpu_memory_mb'] > renewed_resources.get('minimum_gpu_memory_mb', 0):
         raise ValueError('retry compilation exceeds the admitted physical GPU floor')
@@ -445,7 +555,8 @@ def resume_md_workflow(context_path: Path, *, operation_id: str, pause_operation
     selected = selected_plan_target_resources(SimpleNamespace(id=runtime.target_id),
         invocation.execution_plan, gpu_ids=resources['gpu_ids'], scratch_bytes=0)
     for budget in ('required', 'compute', 'coordinator_overlap'):
-        if any(selected[budget][key] > resources[budget][key] for key in ('cpus', 'memory_bytes')):
+        budget_ceiling = _admitted_budget_ceiling(resources, budget)
+        if any(selected[budget][key] > budget_ceiling[key] for key in ('cpus', 'memory_bytes')):
             raise ValueError('MD continuation exceeds renewed root resources')
     if native_invocations is not None:
         native_invocations.append(invocation)
@@ -530,6 +641,27 @@ class LocalExternalServiceResponder:
             shutil.rmtree(staging, ignore_errors=True)
 
 
+def _is_source_checkout(directory: Path) -> bool:
+    return directory == _ROOT or (directory / ".git").exists()
+
+
+def _resolve_root_log_path(context: Mapping[str, Any], runtime: ComponentRuntime, work: Path) -> Path:
+    """Keep component-root.log out of local source checkouts while preserving remote attempt paths."""
+    explicit = context.get("root_log_path")
+    if isinstance(explicit, str) and explicit.strip():
+        candidate = Path(explicit)
+        if candidate.is_absolute():
+            return candidate
+    if runtime.target_id == "local" or _is_source_checkout(work):
+        parent_output = (context.get("parent") or {}).get("output_dir")
+        if isinstance(parent_output, str) and parent_output.strip():
+            candidate = Path(parent_output).resolve()
+            if candidate == runtime.artifact_root or candidate.is_relative_to(runtime.artifact_root):
+                return candidate / "component-root.log"
+        return runtime.artifact_root / "component-root.log"
+    return work / "component-root.log"
+
+
 def run_component_workflow(context_path: Path) -> int:
     """Pump native root and serialized children on the same selected worker.
 
@@ -587,7 +719,10 @@ def run_component_workflow(context_path: Path) -> int:
         return 75 if previous["state"] == "paused" else 1
 
     output_root = Path(context.get("child_output_root", runtime.artifact_root / "components")).resolve()
-    child_work_root = Path(context.get("child_work_root", work / "components")).resolve()
+    default_child_work = (state_path.parent / "components"
+                          if runtime.target_id == "local" or _is_source_checkout(work)
+                          else work / "components")
+    child_work_root = Path(context.get("child_work_root", default_child_work)).resolve()
     if not output_root.is_relative_to(runtime.artifact_root):
         raise ValueError("child output root must remain in attempt artifacts")
     output_root.mkdir(parents=True, exist_ok=True)
@@ -626,6 +761,7 @@ def run_component_workflow(context_path: Path) -> int:
         binds = ','.join(f'{path}:{path}' for path in directories)
         for key in ('APPTAINER_BINDPATH', 'SINGULARITY_BINDPATH'):
             environment[key] = ','.join(value for value in (environment.get(key), binds) if value)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("ab") as log:
             try:
                 process = subprocess.Popen(list(argv), cwd=cwd, env=environment,
@@ -647,7 +783,8 @@ def run_component_workflow(context_path: Path) -> int:
 
     try:
         publish("starting", quiescent=False, owned_writers=[])
-        root = start_native(resource_bound_command(command, None, context, state_path.parent), work, work / "component-root.log")
+        root_log_path = _resolve_root_log_path(context, runtime, work)
+        root = start_native(resource_bound_command(command, None, context, state_path.parent), work, root_log_path)
         publish("running", quiescent=False, owned_writers=[dict(_process_identity(root.pid), boot_id=boot)])
         while True:
             if stopping:

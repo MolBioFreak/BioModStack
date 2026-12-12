@@ -13,17 +13,17 @@ from fastapi import HTTPException
 
 from routers import conformational_mapping as cm_router
 from services.conformational_mapping import submission
+from services.conformational_mapping.request_builder import canonical_launch_params
 from routers.conformational_mapping import (
     _artifact_byte_range,
     _cm_job_admission,
     _open_verified_artifact_descriptor,
 )
 from scripts.run_conformational_mapping_analysis_plane import (
-    _frustrampnn_command,
+    _frustratometer_command,
     _open_verified_container,
     _sha256_fd,
 )
-from services.nextflow import build_nextflow_command
 from scripts.probes.conformational_mapping.phase_review_common import PhaseReviewError, adjudicate
 
 
@@ -39,7 +39,7 @@ def test_artifact_download_resolves_host_storage_path_before_descriptor_pinning(
     artifact.parent.mkdir(parents=True)
     artifact.write_bytes(b"data_authoritative_structure\n")
     persisted_host_root = Path("/data/bms")
-    monkeypatch.setenv("BMS_DATA", str(persisted_host_root))  # alias root recognised by the product
+    monkeypatch.setenv("BMS_DATA", str(persisted_host_root))
 
     monkeypatch.setattr(cm_router, "get_data_root", lambda: runtime_root)
     monkeypatch.setattr(submission, "get_data_root", lambda: runtime_root)
@@ -97,47 +97,38 @@ def test_artifact_download_resolves_custom_state_root_and_http_ranges(
     assert raised.value.headers == {"Content-Range": "bytes */10"}
 
 
-def test_cm_analysis_runs_contracts_on_host_and_only_scores_in_global_component() -> None:
-    cm_module = (REPO_ROOT / "modules/conformational_mapping_frustrampnn.nf").read_text()
-    global_module = (REPO_ROOT / "modules/frustrampnn.nf").read_text()
+def test_cm_analysis_runs_contracts_on_host_and_scores_via_frustratometer_fanout() -> None:
+    cm_module = (REPO_ROOT / "modules/conformational_mapping_frustratometer.nf").read_text()
+    parent_module = (REPO_ROOT / "modules/frustratometer_parent.nf").read_text()
+    frustra_module = (REPO_ROOT / "modules/frustratometer.nf").read_text()
     config = (REPO_ROOT / "nextflow.config").read_text()
 
     assert "label 'CPU'" in cm_module
-    assert "postprocess_conformational_mapping_frustrampnn_v2.py" in cm_module
+    assert "prepare_conformational_mapping_frustratometer.py" in cm_module
+    assert "postprocess_conformational_mapping_frustratometer.py" in cm_module
     assert "run_conformational_mapping_analysis_plane.py" not in cm_module
     assert "--container" not in cm_module
     assert "--gpu-id" not in cm_module
-    assert "label 'frustrampnn_gpu'" in global_module
-    assert "run_frustrampnn_component.py" in global_module
-    assert "--physical-gpu-id '${assigned_gpu}'" in global_module
-    assert "export CUDA_VISIBLE_DEVICES='${assigned_gpu}'" in global_module
+    assert "FrustratometerParentFanout" in parent_module
+    assert "run_frustratometer_parent_fanout.py" in parent_module
+    assert "run_frustratometer.py" in frustra_module
+    assert "CUDA_VISIBLE_DEVICES=${gpuId}" in frustra_module
     assert "api_python = System.getenv('BMS_API_PYTHON')" in config
 
 
-def _managed_cm_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
-    results = tmp_path / "results"
-    results.mkdir()
-    monkeypatch.setenv("BMS_RESULTS_DIR", str(results))
-    request = results / "cm_request_v1.json"
-    request.write_text(json.dumps({"backend": "external_import"}), encoding="utf-8")
-    return str(request)
-
-
-def test_cm_scheduler_admission_and_nonzero_gpu_reach_contained_frustrampnn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def test_cm_scheduler_admission_and_nonzero_gpu_reach_contained_frustratometer(
+    tmp_path: Path,
 ) -> None:
     admission = _cm_job_admission(
         "external_import", {"targets": [{"target_id": "imported"}]}
     )
-    assert admission == {"vram_estimate_mb": 12_000, "sequence_length": 300}
+    assert admission == {"vram_estimate_mb": 2_048, "sequence_length": 300}
 
-    monkeypatch.setenv("BMS_NEXTFLOW_BIN", "/usr/local/bin/nextflow")
-    command = build_nextflow_command(
-        "conformational_mapping", "map",
-        {"cm_request_path": _managed_cm_request(tmp_path, monkeypatch), "gpu_id": 3, "run_frustrampnn": True},
-        "/srv/results", job_id="cm-job",
-    )
-    assert command[command.index("--gpu_id") + 1] == "3"
+    launch = canonical_launch_params(tmp_path / "cm_request_v1.json")
+    assert launch == {
+        "cm_request_path": str(tmp_path / "cm_request_v1.json"),
+        "run_frustratometer": True,
+    }
 
     input_root = tmp_path / "input"
     output_root = tmp_path / "output"
@@ -145,91 +136,51 @@ def test_cm_scheduler_admission_and_nonzero_gpu_reach_contained_frustrampnn(
     output_root.mkdir()
     normalized = input_root / "normalized.pdb"
     normalized.write_text("ATOM\n", encoding="utf-8")
-    argv = _frustrampnn_command(
-        apptainer="apptainer", container=tmp_path / "frustrampnn.sif",
-        tool="/opt/venv/bin/frustrampnn", normalized=normalized,
-        checkpoint=Path("/opt/frustrampnn_weights/megascale.ckpt"),
-        raw=output_root / "raw.csv", output_root=output_root, gpu_id=3,
+    req_json = input_root / "prepared_request.json"
+    req_json.write_text("{}", encoding="utf-8")
+    argv = _frustratometer_command(
+        apptainer="apptainer",
+        container=tmp_path / "pytorch_frustratometer.sif",
+        runner_script=REPO_ROOT / "scripts/run_frustratometer.py",
+        lib_dir=REPO_ROOT / "scripts/lib",
+        request_json=req_json,
+        normalized=normalized,
+        output_root=output_root,
+        gpu_id=3,
     )
     assert argv[argv.index("CUDA_VISIBLE_DEVICES=3") - 1] == "--env"
     assert f"{normalized.resolve()}:/bms/input/normalized.pdb:ro" in argv
     assert f"{output_root.resolve()}:/bms/output:rw" in argv
-    assert argv[-2:] == ["--device", "cuda"]
+    assert "--accelerator" in argv and argv[argv.index("--accelerator") + 1] == "gpu"
     assert "--gpu_id" not in argv
     assert "--gpu-id" not in argv
 
 
-def test_cm_canonical_component_requires_scheduler_assigned_gpu(
-    tmp_path: Path,
+@pytest.mark.parametrize("gpu_id", [True, -1, 3.0, "3"])
+def test_cm_frustratometer_command_rejects_noncanonical_gpu_ids(
+    tmp_path: Path, gpu_id: object,
 ) -> None:
-    jar = os.environ.get("BMS_TEST_NEXTFLOW_JAR")
-    if not jar:
-        pytest.skip("BMS_TEST_NEXTFLOW_JAR (offline Nextflow jar) is not set")
-
-    request = tmp_path / "workflow_component_request_v2.json"
-    source = tmp_path / "canonical_source.pdb"
-    structure_map = tmp_path / "frustrampnn_structure_map_v1.json"
-    request.write_text(json.dumps({
-        "candidate_id": "candidate-a",
-        "invocation_id": "frustrampnn:cm-job:candidate-a",
-    }), encoding="utf-8")
-    source.write_text("ATOM\n", encoding="utf-8")
-    structure_map.write_text("{}", encoding="utf-8")
-    harness = tmp_path / "harness.nf"
-    module = (REPO_ROOT / "modules/frustrampnn.nf").as_posix()
-    harness.write_text(
-        "nextflow.enable.dsl=2\n"
-        f"include {{ CanonicalFrustraMPNNV2 }} from '{module}'\n"
-        "workflow {\n"
-        "  inputs = Channel.of(tuple(file(params.request), file(params.source), file(params.structure_map)))\n"
-        "  CanonicalFrustraMPNNV2(inputs)\n"
-        "}\n",
-        encoding="utf-8",
-    )
-    env = os.environ.copy()
-    env["NXF_HOME"] = str(tmp_path / "nxf-home")
-    env["NXF_OFFLINE"] = "true"
-    env["NXF_DISABLE_CHECK_LATEST"] = "true"
-    env.pop("SSL_CERT_FILE", None)
-    env.pop("CURL_CA_BUNDLE", None)
-    base = [
-        "java", "-jar", jar, "run", str(harness), "-offline", "-stub-run",
-        "--request", str(request), "--source", str(source),
-        "--structure_map", str(structure_map), "--api_python", sys.executable,
-        "-work-dir", str(tmp_path / "work"),
-    ]
-    accepted = subprocess.run(
-        [*base, "--frustrampnn_physical_gpu_id", "3"],
-        check=False, cwd=tmp_path, env=env, text=True, capture_output=True,
-    )
-    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
-
-    injection_marker = tmp_path / "gpu-injection-proof"
-    malicious_gpu = f"3'; touch {injection_marker}; #"
-    rejected = subprocess.run(
-        [*base[:-2], "-work-dir", str(tmp_path / "rejected-work"),
-         "--frustrampnn_physical_gpu_id", malicious_gpu],
-        check=False, cwd=tmp_path, env=env, text=True, capture_output=True,
-    )
-    assert rejected.returncode != 0
-    assert "explicit scheduler-assigned" in (rejected.stdout + rejected.stderr)
-    assert not injection_marker.exists()
-
-
-@pytest.mark.parametrize("gpu_id", [True, -1, 3.0, 3.7, "3.7", "-1", " 3"])
-def test_cm_scheduler_gpu_id_rejects_noncanonical_values(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gpu_id: object
-) -> None:
-    monkeypatch.setenv("BMS_NEXTFLOW_BIN", "/usr/local/bin/nextflow")
+    norm = tmp_path / "normalized.pdb"
+    norm.write_text("ATOM\n", encoding="utf-8")
+    req = tmp_path / "req.json"
+    req.write_text("{}", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
     with pytest.raises(ValueError, match="non-negative integer"):
-        build_nextflow_command(
-            "conformational_mapping", "map",
-            {"cm_request_path": _managed_cm_request(tmp_path, monkeypatch), "gpu_id": gpu_id, "run_frustrampnn": True},
-            "/tmp/cm-output", "cm-job",
+        _frustratometer_command(
+            apptainer="apptainer",
+            container=tmp_path / "pytorch_frustratometer.sif",
+            runner_script=REPO_ROOT / "scripts/run_frustratometer.py",
+            lib_dir=REPO_ROOT / "scripts/lib",
+            request_json=req,
+            normalized=norm,
+            output_root=out_dir,
+            gpu_id=gpu_id,  # type: ignore[arg-type]
         )
 
-def test_cm_frustrampnn_image_digest_is_verified_before_execution(tmp_path: Path) -> None:
-    image = tmp_path / "frustrampnn.sif"
+
+def test_cm_frustratometer_image_digest_is_verified_before_execution(tmp_path: Path) -> None:
+    image = tmp_path / "pytorch_frustratometer.sif"
     image.write_bytes(b"qualified-image")
     digest = hashlib.sha256(image.read_bytes()).hexdigest()
     fd, actual = _open_verified_container(image, digest)
@@ -241,12 +192,12 @@ def test_cm_frustrampnn_image_digest_is_verified_before_execution(tmp_path: Path
         _open_verified_container(image, "not-a-digest")
 
 
-def test_cm_frustrampnn_image_rejects_all_symlinks_and_pins_open_generation(
+def test_cm_frustratometer_image_rejects_all_symlinks_and_pins_open_generation(
     tmp_path: Path,
 ) -> None:
     real_parent = tmp_path / "real"
     real_parent.mkdir()
-    image = real_parent / "frustrampnn.sif"
+    image = real_parent / "pytorch_frustratometer.sif"
     image.write_bytes(b"qualified-image")
     digest = hashlib.sha256(image.read_bytes()).hexdigest()
     leaf_link = real_parent / "linked.sif"
@@ -270,24 +221,30 @@ def test_cm_frustrampnn_image_rejects_all_symlinks_and_pins_open_generation(
         output_root.mkdir()
         normalized = input_root / "normalized.pdb"
         normalized.write_text("ATOM\n", encoding="utf-8")
-        argv = _frustrampnn_command(
-            apptainer="apptainer", container=Path(f"/proc/self/fd/{fd}"),
-            tool="/opt/venv/bin/frustrampnn", normalized=normalized,
-            checkpoint=Path("/opt/frustrampnn_weights/megascale.ckpt"),
-            raw=output_root / "raw.csv", output_root=output_root, gpu_id=3,
+        req_json = input_root / "req.json"
+        req_json.write_text("{}", encoding="utf-8")
+        argv = _frustratometer_command(
+            apptainer="apptainer",
+            container=Path(f"/proc/self/fd/{fd}"),
+            runner_script=REPO_ROOT / "scripts/run_frustratometer.py",
+            lib_dir=REPO_ROOT / "scripts/lib",
+            request_json=req_json,
+            normalized=normalized,
+            output_root=output_root,
+            gpu_id=3,
         )
         assert f"/proc/self/fd/{fd}" in argv
-        assert argv[-2:] == ["--device", "cuda"]
+        assert "CUDA_VISIBLE_DEVICES=3" in argv
     finally:
         os.close(fd)
 
 
-def test_cm_frustrampnn_image_openat_walk_survives_interposed_ancestor_swap(
+def test_cm_frustratometer_image_openat_walk_survives_interposed_ancestor_swap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     trusted = tmp_path / "trusted"
     trusted.mkdir()
-    image = trusted / "frustrampnn.sif"
+    image = trusted / "pytorch_frustratometer.sif"
     image.write_bytes(b"qualified-image")
     digest = hashlib.sha256(image.read_bytes()).hexdigest()
     attacker = tmp_path / "attacker"
@@ -371,3 +328,184 @@ def test_cm12_release_manifest_records_stop_for_factual_failure(tmp_path: Path, 
     review = adjudicate(12, tmp_path, _manifest(tmp_path, "run-1", records), tmp_path / "review.json")
     assert review["decision"] == "STOP"
     assert {item["check"] for item in review["checks"] if not item["passed"]} == {"workflow_report"}
+
+
+@pytest.mark.asyncio
+async def test_cm_protenix_v2_ensemble_vram_estimate_admits_on_nvidia_l4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+    from fastapi import HTTPException
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from database import Base, ExecutionTarget, Job
+    from routers.conformational_mapping import _cm_target_fields
+    from services import gpu_orchestrator as scheduler
+    from services.gpu_config import get_default_config
+    from services.remote_execution import bundle as remote_bundle
+
+    request_payload = {
+        "backend": "protenix_v2_ensemble",
+        "targets": [{"target_id": "ubq", "entities": [{"entity_type": "protein", "sequence": "M" * 76}]}],
+    }
+    admission = _cm_job_admission("protenix_v2_ensemble", request_payload)
+    assert admission["vram_estimate_mb"] == 16_000
+    assert admission["vram_estimate_mb"] < 23_034
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cm-l4.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    monkeypatch.setattr(remote_bundle, "current_source_identity", lambda: ("a" * 40, "b" * 40))
+    monkeypatch.setattr(scheduler, "read_scheduler_config", lambda: get_default_config())
+
+    def _ready_target(
+        target_id: str,
+        *,
+        capabilities: dict,
+        provider_metadata: dict | None = None,
+    ) -> ExecutionTarget:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        metadata = {
+            "inventory": {"status": "complete", "present": True, "running": True, "checked_at": now.isoformat()},
+            **(provider_metadata or {}),
+        }
+        return ExecutionTarget(
+            id=target_id,
+            provider="colab",
+            provider_instance_id=target_id.split(":", 1)[-1],
+            name=target_id,
+            state="ready",
+            active=True,
+            host="127.0.0.1",
+            port=8443,
+            username="root",
+            remote_root="/opt/bms",
+            host_key_sha256="c" * 64,
+            capabilities=capabilities,
+            pricing={},
+            provider_metadata=metadata,
+            last_seen_at=now,
+        )
+
+    try:
+        async with factory() as session:
+            session.add_all([
+                _ready_target(
+                    "colab:l4",
+                    capabilities={"accelerator": "L4", "gpu_count": 1, "gpu_vram_mb": 23_034},
+                    provider_metadata={
+                        "managed_boot_id": "colab-boot-l4",
+                        "telemetry": {
+                            "available": True,
+                            "observed_at": datetime.now(timezone.utc).isoformat(),
+                            "gpus": [{
+                                "index": 0,
+                                "uuid": "GPU-L4-0",
+                                "name": "NVIDIA L4",
+                                "memory_total_mb": 23_034,
+                                "memory_used_mb": 256,
+                                "utilization": 0,
+                            }],
+                            "processes": [],
+                        },
+                    },
+                ),
+                _ready_target(
+                    "colab:t4",
+                    capabilities={"accelerator": "T4", "gpu_count": 1, "gpu_vram_mb": 15_360},
+                ),
+                _ready_target(
+                    "colab:l4-capped",
+                    capabilities={"accelerator": "L4", "gpu_count": 1, "gpu_vram_mb": 23_034},
+                    provider_metadata={"partition": {"max_vram_mb": 12_000}},
+                ),
+                _ready_target(
+                    "colab:l4-reserved",
+                    capabilities={"accelerator": "L4", "gpu_count": 1, "gpu_vram_mb": 23_034},
+                    provider_metadata={"partition": {"reserved_vram_mb": 8_000}},
+                ),
+                _ready_target("colab:unprobed", capabilities={}),
+            ])
+            await session.commit()
+
+        async with factory() as session:
+            # 1. NVIDIA L4 (23,034 MiB) admits submission and reserves remote capacity cleanly.
+            fields = await _cm_target_fields(
+                session,
+                "colab:l4",
+                backend="protenix_v2_ensemble",
+                admission=admission,
+                request_payload=request_payload,
+            )
+            assert fields["execution_target_id"] == "colab:l4"
+
+            job = Job(
+                id="cm-l4-job",
+                name="CM Protenix L4",
+                status="queued",
+                queue_status="queued",
+                model_id="conformational_mapping",
+                mode="map",
+                execution_target_id="colab:l4",
+                output_dir=str(tmp_path / "cm-l4-out"),
+                params=request_payload,
+                **admission,
+            )
+            session.add(job)
+            await session.flush()
+            l4_target = await session.get(ExecutionTarget, "colab:l4")
+            assignment = await scheduler._reserve_remote_capacity(
+                session,
+                job,
+                l4_target,
+                vram_estimate_mb=admission["vram_estimate_mb"],
+                gpu_ids=[],
+                admission_snapshot={"telemetry": dict(l4_target.provider_metadata["telemetry"])},
+            )
+            assert assignment is not None
+            assert assignment["gpu_index"] == 0
+            assert assignment["gpu_indices"] == [0]
+            await session.rollback()
+
+            # 2. Undersized T4 (15,360 MiB), capped partition, reserved VRAM, and 5-model ConforNets on L4 reject with 422.
+            for bad_target in ("colab:t4", "colab:l4-capped", "colab:l4-reserved"):
+                with pytest.raises(HTTPException) as exc:
+                    await _cm_target_fields(
+                        session,
+                        bad_target,
+                        backend="protenix_v2_ensemble",
+                        admission=admission,
+                        request_payload=request_payload,
+                    )
+                assert exc.value.status_code == 422
+
+            heavy_confornets = {
+                "backend": "confornets",
+                "confornets": {"confornet_count": 5},
+                "targets": [{"target_id": "t1", "sequence": "A" * 100}],
+            }
+            heavy_admission = _cm_job_admission("confornets", heavy_confornets)
+            assert heavy_admission["vram_estimate_mb"] == 24_000
+            with pytest.raises(HTTPException) as exc:
+                await _cm_target_fields(
+                    session,
+                    "colab:l4",
+                    backend="confornets",
+                    admission=heavy_admission,
+                    request_payload=heavy_confornets,
+                )
+            assert exc.value.status_code == 422
+
+            # 3. Targets whose gpu_vram_mb has not been populated yet are still admitted cleanly.
+            unprobed = await _cm_target_fields(
+                session,
+                "colab:unprobed",
+                backend="protenix_v2_ensemble",
+                admission=admission,
+                request_payload=request_payload,
+            )
+            assert unprobed["execution_target_id"] == "colab:unprobed"
+    finally:
+        await engine.dispose()

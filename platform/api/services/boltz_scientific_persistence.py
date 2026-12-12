@@ -14,7 +14,7 @@ from services.core_protein_result_contract import (
     CandidateIntegrityError, validate_candidate_accounting, validate_persisted_publication,
 )
 from services.core_protein_scientific_contract import validate_metric
-from services.frustrampnn.contracts import canonical_json_bytes
+from services.canonical_json import canonical_json_bytes
 
 
 def _snapshot(root, key):
@@ -47,32 +47,101 @@ def _json(content):
     return json.loads(content, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_json_constant)
 
 
+def _local_retained_gpu_index(job, params):
+    """Return the retained local scheduler GPU index if still bound to this Job."""
+    from services.execution_ownership import (
+        EXECUTION_ATTEMPTS_PARAM,
+        EXECUTION_ATTEMPT_SCHEMA,
+        VALID_LANES,
+        deterministic_unit_name,
+    )
+
+    assigned = getattr(job, 'assigned_gpu', None)
+    if assigned is not None:
+        return assigned if type(assigned) is int and assigned >= 0 else None
+    job_id = str(getattr(job, 'id', ''))
+    receipts = params.get('resource_usage_receipts')
+    if isinstance(receipts, list):
+        for entry in reversed(receipts):
+            if not isinstance(entry, dict) or entry.get('job_id') != job_id:
+                continue
+            dispatch = entry.get('dispatch')
+            if isinstance(dispatch, dict):
+                gpu = dispatch.get('gpu_index')
+                if type(gpu) is int and gpu >= 0:
+                    return gpu
+    for key in ('_global_dispatch_authority', '_global_resource_admission'):
+        record = params.get(key)
+        if isinstance(record, dict) and record.get('canonical_job_id') == job_id:
+            gpu = record.get('gpu_index')
+            if type(gpu) is int and gpu >= 0:
+                return gpu
+    attempts = params.get(EXECUTION_ATTEMPTS_PARAM)
+    if isinstance(attempts, list) and attempts:
+        latest = attempts[-1]
+        if isinstance(latest, dict) and 'assigned_gpu' in latest and latest['assigned_gpu'] is not None:
+            gpu = latest['assigned_gpu']
+            lane = latest.get('lane')
+            attempt = latest.get('attempt')
+            unit = latest.get('unit')
+            invocation_id = latest.get('invocation_id')
+            run_id = getattr(job, 'nextflow_run_id', None)
+            if (
+                type(gpu) is int and gpu >= 0
+                and latest.get('schema') == EXECUTION_ATTEMPT_SCHEMA
+                and latest.get('state') in {'started', 'completed'}
+                and lane in VALID_LANES
+                and type(attempt) is int and attempt >= 1
+                and bool(job_id.strip())
+                and isinstance(unit, str)
+                and unit == deterministic_unit_name(lane, job_id, attempt)
+                and isinstance(invocation_id, str) and bool(invocation_id.strip())
+                and isinstance(run_id, str) and run_id == unit
+            ):
+                return gpu
+            return None
+    pinned = getattr(job, 'pinned_gpu', None)
+    if type(pinned) is int and pinned >= 0:
+        return pinned
+    return None
+
+
 def _request_matches_launch(job, expected):
-    from services.boltz_launch_authority import digest
+    from services.boltz_launch_authority import request_digest
     from services.execution_ownership import (
         SCHEDULER_GPU_ASSIGNMENT_PARAM, attach_scheduler_gpu_assignment,
     )
 
     params = job.params or {}
-    if digest(canonical_json_bytes(params)) == expected:
+    if request_digest(params) == expected:
         return True
-    # Remote terminal observation releases the scheduler's temporary GPU
-    # assignment before collection. Reconstruct only that exact owner transform,
-    # using the retained assignment, and still compare the entire sealed request.
-    # Never rewrite authority, drop scientific fields, or restore Job.params.
+    if SCHEDULER_GPU_ASSIGNMENT_PARAM in params:
+        return False
+    # Terminal cleanup releases the scheduler's temporary GPU assignment before
+    # remote collection or local post-completion readback. Reconstruct only that
+    # exact owner transform from retained assignment state, and still compare
+    # the entire sealed request. Never rewrite authority, drop scientific fields,
+    # or restore Job.params.
     provenance = job.provenance or {}
     assignment = provenance.get('remote_execution_assignment') or {}
     receipt = provenance.get('remote_execution_receipt') or {}
     target = getattr(job, 'execution_target_id', None)
     attempt = getattr(job, 'remote_attempt_id', None)
+    if not target and not attempt:
+        if assignment or receipt:
+            return False
+        local_gpu = _local_retained_gpu_index(job, params)
+        if local_gpu is None:
+            return False
+        return request_digest(attach_scheduler_gpu_assignment(params, local_gpu)) == expected
     gpu = assignment.get('gpu_index')
-    if (SCHEDULER_GPU_ASSIGNMENT_PARAM in params or not target or not attempt
+    if (not target or not attempt
         or assignment.get('execution_target_id') != target
         or receipt.get('execution_target_id') != target
         or receipt.get('attempt_id') != attempt
         or type(gpu) is not int or gpu < 0):
         return False
-    return digest(canonical_json_bytes(attach_scheduler_gpu_assignment(params, gpu))) == expected
+    return request_digest(attach_scheduler_gpu_assignment(params, gpu)) == expected
 
 
 def _verified_publication(job, root, *, document=None):
@@ -86,15 +155,20 @@ def _verified_publication(job, root, *, document=None):
     # preserve the API's legacy import path and behavior.
     from services import aligned_error_utils  # registers the shared scripts root
     from paths import get_data_root, resolve_runtime_data_path
-    from lib.boltz_native_identity import verify_boltz_native_identity
+    from lib.boltz_native_identity import (
+        COLABFOLD_CUDA_BOLTZ2_DIALECT,
+        map_cf_boltz2_summary_scalars,
+        verify_boltz_native_identity,
+        verify_cf_boltz2_native_identity,
+    )
     from write_sequence_producer_manifest import _SEQUENCE_FIELDS, _load_metadata
     import base64
 
     if not isinstance(job.output_dir, str) or not job.output_dir:
         raise ValueError('missing trusted job result root')
-    owned_root = Path(job.output_dir)
-    owned_root = resolve_runtime_data_path(owned_root) if owned_root.is_absolute() else get_data_root() / owned_root
-    if root != owned_root:
+    from services.storage_paths import same_storage_path
+    owned_root = resolve_runtime_data_path(job.output_dir)
+    if not same_storage_path(root, owned_root):
         raise ValueError('foreign job result root')
     from services.boltz_launch_authority import KEY, digest, MAX_BYTES
     authority = (job.provenance or {}).get(KEY)
@@ -106,7 +180,7 @@ def _verified_publication(job, root, *, document=None):
         or authority['schema_version'] != 1 or type(authority['attempt']) is not int
         or authority['attempt'] != job.retry_count or authority['job_id'] != str(job.id)
         or authority['model_id'] != job.model_id or authority['mode'] != job.mode
-        or authority['result_root'] != str(root)
+        or not same_storage_path(authority['result_root'], root)
         or not _request_matches_launch(job, authority['request_sha256'])):
         raise ValueError('Boltz launch authority job/input binding changed')
     authority_bytes = canonical_json_bytes(authority)
@@ -185,7 +259,10 @@ def _verified_publication(job, root, *, document=None):
                 fields |= _SEQUENCE_FIELDS
             if not isinstance(entry, dict) or set(entry) != fields:
                 raise ValueError('producer candidate requires exact fields')
-            if entry['producer_method'] != 'boltz' or entry['source_format'] != 'pdb' or type(entry['protein_science_contract_revision']) is not int or entry['protein_science_contract_revision'] != 1:
+            claimed_preview = entry.get('boltz_native_identity')
+            is_cf_boltz2 = isinstance(claimed_preview, dict) and claimed_preview.get('dialect') == COLABFOLD_CUDA_BOLTZ2_DIALECT
+            allowed_formats = ('pdb', 'mmcif') if is_cf_boltz2 else ('pdb',)
+            if entry['producer_method'] != 'boltz' or entry['source_format'] not in allowed_formats or type(entry['protein_science_contract_revision']) is not int or entry['protein_science_contract_revision'] != 1:
                 raise ValueError('unsupported native Boltz producer candidate')
             rank = entry['producer_rank']
             if rank is not None and (type(rank) is not int or rank < 0):
@@ -219,38 +296,79 @@ def _verified_publication(job, root, *, document=None):
             if structure['sha256'] != entry['producer_artifact_sha256']:
                 raise ValueError('producer structure hash mismatch')
             claimed = entry['boltz_native_identity']
-            descriptors = {'ledger':claimed['processed_structure'], 'pae':claimed['aligned_error'],
-                           'plddt':claimed['vectors'][0], 'metrics':claimed['confidence']}
             artifacts = {'structure':structure, 'manifest':manifest_artifact}
             snapshots = {'structure': source}
-            for role, descriptor in descriptors.items():
-                key = descriptor['artifact_key']
-                if not isinstance(key, str) or PurePosixPath(key).name != key:
-                    raise ValueError('invalid native artifact key')
-                artifact, data = _snapshot(root, (base / key).as_posix())
-                if artifact['sha256'] != descriptor['artifact_sha256']:
-                    raise ValueError('native artifact hash mismatch')
-                artifacts[role], snapshots[role] = artifact, data
-            native = verify_boltz_native_identity(claimed=claimed, source=source, structure_name=structure_key,
-                ledger_bytes=snapshots['ledger'], pae_bytes=snapshots['pae'], plddt_bytes=snapshots['plddt'],
-                confidence_bytes=snapshots['metrics'], candidate_id=candidate, document_id=document)
-            confidence = _json(snapshots['metrics'])
-            trusted_source = {'artifact_sha256':artifacts['metrics']['sha256'], 'candidate_id':candidate, 'document_id':document}
-            records = []
-            for key, unit, scope in [('ptm', 'dimensionless', 'overall'), ('complex_plddt', 'fraction', 'complex')]:
-                value = confidence[key]
-                if type(value) not in (int, float) or not 0 <= value <= 1:
-                    raise ValueError('native scalar outside supported domain')
-                records.append(validate_metric(dict(metric_key=key, state='ok', value=value, reason_code=None,
-                    unit=unit, direction='higher_is_better', scope=scope, producer_version=native['provider_revision'],
-                    derivation_version='boltz-native-scalar-v1', source=trusted_source), expected_source=trusted_source))
-            block = dict(schema_name='boltz_scientific_design', schema_version=1,
-                candidate_id=candidate, document_id=document,
-                producer={k:entry[k] for k in ('producer_method','producer_sample','producer_rank','producer_output_key')},
-                artifacts=artifacts, metrics=records,
-                identity={'provider_revision':native['provider_revision'], 'source_axis':native['source_axis'],
-                    'chain_key_namespace':native['confidence']['chain_key_namespace'],
-                    'matrix_key':native['aligned_error']['matrix_key'], 'vector_key':'plddt', 'vector_unit':'fraction'})
+            if is_cf_boltz2:
+                vectors = claimed.get('vectors')
+                if not isinstance(vectors, list) or len(vectors) != 1 or not isinstance(vectors[0], dict):
+                    raise ValueError('invalid colabfold-cuda Boltz-2 vectors descriptor')
+                if (vectors[0].get('artifact_key') != claimed['aligned_error'].get('artifact_key')
+                        or vectors[0].get('artifact_sha256') != claimed['aligned_error'].get('artifact_sha256')):
+                    raise ValueError('colabfold-cuda Boltz-2 vector artifact disagrees with confidences artifact')
+                descriptors = {'pae': claimed['aligned_error'], 'metrics': claimed['confidence']}
+                for role, descriptor in descriptors.items():
+                    key = descriptor['artifact_key']
+                    if not isinstance(key, str) or PurePosixPath(key).name != key:
+                        raise ValueError('invalid native artifact key')
+                    artifact, data = _snapshot(root, (base / key).as_posix())
+                    if artifact['sha256'] != descriptor['artifact_sha256']:
+                        raise ValueError('native artifact hash mismatch')
+                    artifacts[role], snapshots[role] = artifact, data
+                native = verify_cf_boltz2_native_identity(
+                    claimed=claimed, source=source, structure_name=structure_key,
+                    confidences_bytes=snapshots['pae'], summary_bytes=snapshots['metrics'],
+                    candidate_id=candidate, document_id=document,
+                )
+                confidence = map_cf_boltz2_summary_scalars(_json(snapshots['metrics']), native['chain_index_map'])
+                trusted_source = {'artifact_sha256':artifacts['metrics']['sha256'], 'candidate_id':candidate, 'document_id':document}
+                records = []
+                for key, unit, scope in [('ptm', 'dimensionless', 'overall'), ('complex_plddt', 'fraction', 'complex')]:
+                    value = confidence[key]
+                    if type(value) not in (int, float) or not 0 <= value <= 1:
+                        raise ValueError('native scalar outside supported domain')
+                    records.append(validate_metric(dict(metric_key=key, state='ok', value=value, reason_code=None,
+                        unit=unit, direction='higher_is_better', scope=scope, producer_version=native['provider_revision'],
+                        derivation_version='colabfold-cuda-boltz2-scalar-v1', source=trusted_source), expected_source=trusted_source))
+                block = dict(schema_name='boltz_scientific_design', schema_version=1,
+                    candidate_id=candidate, document_id=document,
+                    producer={k:entry[k] for k in ('producer_method','producer_sample','producer_rank','producer_output_key')},
+                    artifacts=artifacts, metrics=records,
+                    identity={'dialect': COLABFOLD_CUDA_BOLTZ2_DIALECT,
+                        'provider_revision':native['provider_revision'], 'source_axis':native['source_axis'],
+                        'chain_key_namespace':native['confidence']['chain_key_namespace'],
+                        'matrix_key':native['aligned_error']['matrix_key'],
+                        'vector_key':native['vectors'][0]['vector_key'], 'vector_unit':'fraction'})
+            else:
+                descriptors = {'ledger':claimed['processed_structure'], 'pae':claimed['aligned_error'],
+                               'plddt':claimed['vectors'][0], 'metrics':claimed['confidence']}
+                for role, descriptor in descriptors.items():
+                    key = descriptor['artifact_key']
+                    if not isinstance(key, str) or PurePosixPath(key).name != key:
+                        raise ValueError('invalid native artifact key')
+                    artifact, data = _snapshot(root, (base / key).as_posix())
+                    if artifact['sha256'] != descriptor['artifact_sha256']:
+                        raise ValueError('native artifact hash mismatch')
+                    artifacts[role], snapshots[role] = artifact, data
+                native = verify_boltz_native_identity(claimed=claimed, source=source, structure_name=structure_key,
+                    ledger_bytes=snapshots['ledger'], pae_bytes=snapshots['pae'], plddt_bytes=snapshots['plddt'],
+                    confidence_bytes=snapshots['metrics'], candidate_id=candidate, document_id=document)
+                confidence = _json(snapshots['metrics'])
+                trusted_source = {'artifact_sha256':artifacts['metrics']['sha256'], 'candidate_id':candidate, 'document_id':document}
+                records = []
+                for key, unit, scope in [('ptm', 'dimensionless', 'overall'), ('complex_plddt', 'fraction', 'complex')]:
+                    value = confidence[key]
+                    if type(value) not in (int, float) or not 0 <= value <= 1:
+                        raise ValueError('native scalar outside supported domain')
+                    records.append(validate_metric(dict(metric_key=key, state='ok', value=value, reason_code=None,
+                        unit=unit, direction='higher_is_better', scope=scope, producer_version=native['provider_revision'],
+                        derivation_version='boltz-native-scalar-v1', source=trusted_source), expected_source=trusted_source))
+                block = dict(schema_name='boltz_scientific_design', schema_version=1,
+                    candidate_id=candidate, document_id=document,
+                    producer={k:entry[k] for k in ('producer_method','producer_sample','producer_rank','producer_output_key')},
+                    artifacts=artifacts, metrics=records,
+                    identity={'provider_revision':native['provider_revision'], 'source_axis':native['source_axis'],
+                        'chain_key_namespace':native['confidence']['chain_key_namespace'],
+                        'matrix_key':native['aligned_error']['matrix_key'], 'vector_key':'plddt', 'vector_unit':'fraction'})
             prepared[document] = dict(artifacts=artifacts, block=block, native=native, snapshots=snapshots)
     if selected_document is not None and set(prepared) != {selected_document}:
         raise ValueError('missing selected producer document')
@@ -322,7 +440,7 @@ async def ingest_verified_boltz(job, root, session, *, commit):
             # ownership through the Job before using these legacy descriptors.
             review_profile_id='structure_prediction_v1', review_contract_version=1,
             review_contract_source='boltz_native_publication',
-            aligned_error_path=artifacts['pae']['path'], aligned_error_format='boltz_pae_npz',
+            aligned_error_path=artifacts['pae']['path'], aligned_error_format=candidate['native']['aligned_error']['format'],
             aligned_error_key=candidate['native']['aligned_error']['matrix_key'],
             stage_family='boltz', stage_mode=job.mode, artifact_group='boltz', artifact_class='structure_prediction',
             confidence_metrics={'core_protein_scientific_contract':1, 'core_protein_candidate_artifacts':artifacts,

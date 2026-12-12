@@ -8,11 +8,12 @@ import { NativeSourceInput } from './DeNovoNativeSources';
 import validatorNames from '../lib/resequenceValidatorNames.json';
 import { DesignerSettingsForm, type DesignerSettingsDraft, LOOP_SETTINGS } from './DesignerSettingsForm';
 import { ExecutionTargetPicker } from './ExecutionTargetPicker';
+import { ModelDocumentationLinks, type ModelDocumentationTopic } from './ModelDocumentationLinks';
 import { DE_NOVO_PRELOAD_SELECTION } from './dashboard/IndependentProvisionPanel';
 
 const ENGINES = [['mpnn', 'ProteinMPNN'], ['fampnn', 'FAMPNN'], ['ligandmpnn', 'LigandMPNN'], ['caliby', 'Caliby'], ['protonpottsmpnn', 'ProtonPottsMPNN (pH-specific redesign)']] as const;
 const LIGAND_MODES = [['ligand_aware', 'Ligand-aware'], ['ntp_aware', 'NTP-aware'], ['metal_aware', 'Metal-aware'], ['dna_aware', 'DNA-aware']] as const;
-const VALIDATORS = [['protenix_v2', 'Protenix v2'], ['esmfold2', 'ESMFold2 (optional)'], ['boltz2', 'Boltz-2']] as const;
+const VALIDATORS = [['protenix_v2', 'Protenix v2'], ['opendde_v2', 'OpenDDE v2'], ['esmfold2', 'ESMFold2 (optional)'], ['boltz2', 'Boltz-2']] as const;
 
 /** Resequence existing designs from any generator, then validate. Positions are caller-selected. */
 export function ResequencePanel({ initialValues = {}, onDraftChange, runDetails }: { initialValues?: Record<string, unknown>; onDraftChange?: (draft: Record<string, unknown>) => void; runDetails?: ReactNode }) {
@@ -51,7 +52,7 @@ export function ResequencePanel({ initialValues = {}, onDraftChange, runDetails 
     const [targetId, setTargetId] = useState<string | null>(saved.execution_target_id ?? null);
     const [policy, setPolicy] = useState<ExecutionPolicy>(() => saved.execution_policy ?? submissionExecutionPolicy());
     useEffect(() => { const receive = () => setPolicy(submissionExecutionPolicy()); window.addEventListener('bms:execution-policy-change', receive); return () => window.removeEventListener('bms:execution-policy-change', receive); }, []);
-    const [msaProvider, setMsaProvider] = useState<string>(saved.msa_provider ?? saved.protenix_msa_backend ?? '');
+    const [msaProvider, setMsaProvider] = useState<string>(saved.msa_provider ?? saved.protenix_msa_backend ?? saved.opendde_msa_backend ?? '');
     const [error, setError] = useState<string | null>(null);
     const binding = bindings?.input;
     const source: StructureSourceSelection | null = binding && !('kind' in binding) ? binding : null;
@@ -182,8 +183,26 @@ export function ResequencePanel({ initialValues = {}, onDraftChange, runDetails 
         preparation.current = prepare;
         return () => { if (preparation.current === prepare) preparation.current = null; };
     }, [preparation]);
+    const resequenceDocTopics: ModelDocumentationTopic[] = [
+        ...(engine === 'mpnn' ? ['proteinmpnn' as const]
+            : engine === 'fampnn' ? ['fampnn' as const]
+            : engine === 'ligandmpnn' ? ['ligandmpnn' as const, 'foundry' as const]
+            : engine === 'caliby' ? ['caliby' as const]
+            : engine === 'protonpottsmpnn' ? ['protonpottsmpnn' as const] : []),
+        ...validators.flatMap((id): ModelDocumentationTopic[] =>
+            id === 'protenix_v2' ? ['protenix']
+                : id === 'opendde_v2' ? ['opendde']
+                : id === 'esmfold2' ? ['esmfold2']
+                : id === 'boltz2' ? ['boltz2'] : []),
+        ...(msaProvider === 'neurosnap_api' ? ['neurosnap' as const] : ['colabfold' as const]),
+    ];
     return <section className="space-y-3" aria-label="Resequence and validate" data-resequence-panel>
         <p className="text-xs text-[var(--text-secondary)]">Resequence a design from any generator, then validate it. The loop pauses for review when it finishes. ProtonPottsMPNN picks its own sites, so keep/change positions are not applied to it.</p>
+        <ModelDocumentationLinks
+            topics={resequenceDocTopics}
+            title="Resequence & validator docs"
+            compact
+        />
         <NativeSourceInput integrated label="Structure to resequence" value={source ? 'input' : ''} bindings={bindings}
             onChange={slot => { if (slot === '') setBindings(undefined); }}
             onAcquire={(next: NativeGenerationSourceBinding) => { setBindings({ input: next }); return 'input'; }} />

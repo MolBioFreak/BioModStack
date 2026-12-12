@@ -94,8 +94,8 @@ def test_normalize_structure_prediction_pred_method_rejects_complex_rf3_only_run
         assert exc.status_code == 422
         detail = exc.detail
         assert isinstance(detail, dict)
-        assert "RF3" in detail["validation_errors"][0]
-        assert "predict-only" in detail["validation_errors"][0]
+        assert "rf3" in detail["validation_errors"][0].lower()
+        assert "unsupported structure predictor" in detail["validation_errors"][0].lower()
     else:
         raise AssertionError("Expected complex RF3 normalization to raise HTTPException")
 
@@ -321,17 +321,17 @@ def test_protenix_rejects_non_v2_checkpoint_selection(tmp_path: Path) -> None:
         raise AssertionError("Expected non-V2 Protenix selection to be rejected")
 
 
-def test_frustrampnn_normalizes_protenix_mmcif_before_prediction() -> None:
+def test_frustratometer_preserves_protenix_mmcif_residue_map_contract() -> None:
     repo_root = Path(__file__).resolve().parents[3]
-    module_text = (repo_root / "modules" / "frustrampnn.nf").read_text(encoding="utf-8")
-    runner_text = (repo_root / "scripts" / "run_frustrampnn_component.py").read_text(
+    module_text = (repo_root / "modules" / "frustratometer.nf").read_text(encoding="utf-8")
+    runner_text = (repo_root / "scripts" / "run_frustratometer.py").read_text(
         encoding="utf-8"
     )
 
-    assert "tuple val(component_request_meta), path(source_structure)" in module_text
-    assert "input_path=source_structure" in runner_text
-    assert "output_pdb_path=normalized" in runner_text
-    assert "build_frustrampnn_command(" in runner_text
+    assert "process RunPyTorchFrustratometerCandidate" in module_text
+    assert "tuple val(candidate_meta), path(request, stageAs: 'prepared_request.json'), path(source, stageAs: 'source/*')" in module_text
+    assert "_write_mmcif_source_residue_map" in runner_text
+    assert "build_cli_commands(" in runner_text
 
 
 def test_protenix_v2_requires_shared_checkpoint(tmp_path: Path) -> None:

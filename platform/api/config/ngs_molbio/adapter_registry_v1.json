@@ -7,7 +7,7 @@
     "binding_receipt_schema_id": "bms.ngs-molbio.global-binding-receipt.v1",
     "implementation_owner": null
   },
-  "content_sha256": "de2e3cc1aaba0db71ec619ce1c46f28823d45d1eea7d847b553c28e950cf1e8b",
+  "content_sha256": "688150524ef03e5d76fa1e80b37f7ef7d1501998447e68346900e0e7766413ba",
   "entries": [
     {
       "adapter_id": "bms.cm.confornets.adapter.v1",
@@ -110,6 +110,106 @@
       ]
     },
     {
+      "adapter_id": "bms.cm.opendde_v2.adapter.v1",
+      "adapter_version": 1,
+      "allowed_dataset_roles": [
+        "protein_cm_ensemble"
+      ],
+      "allowed_local_roles": [
+        "protein_cm_ensemble"
+      ],
+      "baseline_state": "present",
+      "contract_class": "direct_native_adapter",
+      "digest_contract": {
+        "algorithm": "sha256",
+        "scope": "exact OpenDDE v2 request, coordinate plan, bounded ensemble records, and artifact digest set",
+        "serialization": "rfc8785_canonical_json",
+        "source_fields": [
+          "request_sha256",
+          "coordinate_plan_sha256",
+          "digest_set_sha256"
+        ]
+      },
+      "entity_kind": "conformational_mapping_request",
+      "identity_contract": {
+        "binding_fields": [],
+        "fixed_revision_marker": null,
+        "generation_fields": [],
+        "key_fields": [
+          "request_id"
+        ],
+        "revision_fields": [
+          "request_sha256"
+        ]
+      },
+      "implementation_owner": "services.global_experiments.adapters.ConformationalMappingOpenDDEAdapter",
+      "reopen_contract": {
+        "head_resolution_forbidden": true,
+        "parameter_fields": [
+          "request_id"
+        ],
+        "path": "/designs/{request_id}"
+      },
+      "source_contracts": [
+        {
+          "artifact_schema_version": null,
+          "normalized_schema_id": null,
+          "schema_presence": "absent",
+          "source_schema": "conformational_mapping_request"
+        }
+      ]
+    },
+    {
+      "adapter_id": "bms.cm.bioemu2.adapter.v1",
+      "adapter_version": 1,
+      "allowed_dataset_roles": [
+        "protein_cm_ensemble"
+      ],
+      "allowed_local_roles": [
+        "protein_cm_ensemble"
+      ],
+      "baseline_state": "present",
+      "contract_class": "direct_native_adapter",
+      "digest_contract": {
+        "algorithm": "sha256",
+        "scope": "exact BioEmu2 request, coordinate plan, bounded ensemble records, and artifact digest set",
+        "serialization": "rfc8785_canonical_json",
+        "source_fields": [
+          "request_sha256",
+          "coordinate_plan_sha256",
+          "digest_set_sha256"
+        ]
+      },
+      "entity_kind": "conformational_mapping_request",
+      "identity_contract": {
+        "binding_fields": [],
+        "fixed_revision_marker": null,
+        "generation_fields": [],
+        "key_fields": [
+          "request_id"
+        ],
+        "revision_fields": [
+          "request_sha256"
+        ]
+      },
+      "implementation_owner": "services.global_experiments.adapters.ConformationalMappingBioEmu2Adapter",
+      "reopen_contract": {
+        "head_resolution_forbidden": true,
+        "parameter_fields": [
+          "request_id"
+        ],
+        "path": "/designs/{request_id}"
+      },
+      "source_contracts": [
+        {
+          "artifact_schema_version": null,
+          "normalized_schema_id": null,
+          "schema_presence": "absent",
+          "source_schema": "conformational_mapping_request"
+        }
+      ]
+    },
+    {
       "adapter_id": "bms.core.protein-result-reference.adapter.v1",
       "adapter_version": 1,
       "allowed_dataset_roles": [
@@ -161,171 +261,6 @@
           "normalized_schema_id": null,
           "schema_presence": "absent",
           "source_schema": "design"
-        }
-      ]
-    },
-    {
-      "adapter_id": "bms.frustrampnn.comparison-reference.adapter.v1",
-      "adapter_version": 1,
-      "allowed_dataset_roles": [
-        "protein_compatible_comparison"
-      ],
-      "allowed_local_roles": [
-        "protein_compatible_comparison"
-      ],
-      "baseline_state": "present",
-      "contract_class": "direct_native_adapter",
-      "digest_contract": {
-        "algorithm": "sha256",
-        "scope": "immutable comparable-only comparison with reference and target direction plus complete source digests",
-        "serialization": "rfc8785_canonical_json",
-        "source_fields": [
-          "comparison_sha256",
-          "configuration_sha256",
-          "reference_landscape_sha256",
-          "target_landscape_sha256"
-        ]
-      },
-      "entity_kind": "frustrampnn_comparison",
-      "identity_contract": {
-        "binding_fields": [],
-        "fixed_revision_marker": "immutable_event",
-        "generation_fields": [],
-        "key_fields": [
-          "comparison_id",
-          "reference_parent_job_id",
-          "reference_invocation_id"
-        ],
-        "revision_fields": [
-          "configuration_sha256"
-        ]
-      },
-      "implementation_owner": "services.global_experiments.adapters.FrustraMpnnComparisonAdapter",
-      "reopen_contract": {
-        "head_resolution_forbidden": true,
-        "parameter_fields": [
-          "comparison_id",
-          "reference_parent_job_id",
-          "reference_invocation_id"
-        ],
-        "path": "/designs/{reference_parent_job_id}"
-      },
-      "source_contracts": [
-        {
-          "artifact_schema_version": null,
-          "normalized_schema_id": null,
-          "schema_presence": "absent",
-          "source_schema": "frustrampnn_comparison"
-        }
-      ]
-    },
-    {
-      "adapter_id": "bms.frustrampnn.guidance-reference.adapter.v1",
-      "adapter_version": 1,
-      "allowed_dataset_roles": [
-        "protein_frustrampnn_guidance"
-      ],
-      "allowed_local_roles": [
-        "protein_frustrampnn_guidance"
-      ],
-      "baseline_state": "present",
-      "contract_class": "direct_native_adapter",
-      "digest_contract": {
-        "algorithm": "sha256",
-        "scope": "immutable source-bound guidance with exact source invocation or comparison lineage",
-        "serialization": "rfc8785_canonical_json",
-        "source_fields": [
-          "guidance_sha256",
-          "configuration_sha256",
-          "source_landscape_sha256"
-        ]
-      },
-      "entity_kind": "frustrampnn_guidance",
-      "identity_contract": {
-        "binding_fields": [],
-        "fixed_revision_marker": "immutable_event",
-        "generation_fields": [],
-        "key_fields": [
-          "guidance_id",
-          "source_parent_job_id",
-          "source_invocation_id"
-        ],
-        "revision_fields": [
-          "configuration_sha256"
-        ]
-      },
-      "implementation_owner": "services.global_experiments.adapters.FrustraMpnnGuidanceAdapter",
-      "reopen_contract": {
-        "head_resolution_forbidden": true,
-        "parameter_fields": [
-          "guidance_id",
-          "source_parent_job_id",
-          "source_invocation_id",
-          "source_comparison_id"
-        ],
-        "path": "/designs/{source_parent_job_id}"
-      },
-      "source_contracts": [
-        {
-          "artifact_schema_version": null,
-          "normalized_schema_id": null,
-          "schema_presence": "absent",
-          "source_schema": "frustrampnn_guidance"
-        }
-      ]
-    },
-    {
-      "adapter_id": "bms.frustrampnn.result-reference.adapter.v1",
-      "adapter_version": 1,
-      "allowed_dataset_roles": [
-        "protein_frustrampnn_landscape"
-      ],
-      "allowed_local_roles": [
-        "protein_frustrampnn_landscape"
-      ],
-      "baseline_state": "present",
-      "contract_class": "direct_native_adapter",
-      "digest_contract": {
-        "algorithm": "sha256",
-        "scope": "immutable FrustraMPNN landscape bound to exact parent Job, invocation, request, source artifact, and manifest",
-        "serialization": "rfc8785_canonical_json",
-        "source_fields": [
-          "manifest_sha256",
-          "summary_sha256",
-          "source_artifact_sha256",
-          "request_sha256"
-        ]
-      },
-      "entity_kind": "frustrampnn_result",
-      "identity_contract": {
-        "binding_fields": [],
-        "fixed_revision_marker": null,
-        "generation_fields": [
-          "invocation_id"
-        ],
-        "key_fields": [
-          "parent_job_id",
-          "invocation_id"
-        ],
-        "revision_fields": [
-          "request_sha256"
-        ]
-      },
-      "implementation_owner": "services.global_experiments.adapters.FrustraMpnnResultAdapter",
-      "reopen_contract": {
-        "head_resolution_forbidden": true,
-        "parameter_fields": [
-          "parent_job_id",
-          "invocation_id"
-        ],
-        "path": "/designs/{parent_job_id}"
-      },
-      "source_contracts": [
-        {
-          "artifact_schema_version": null,
-          "normalized_schema_id": null,
-          "schema_presence": "absent",
-          "source_schema": "frustrampnn_result"
         }
       ]
     },

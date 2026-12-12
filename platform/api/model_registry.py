@@ -20,6 +20,7 @@ from services.md.feature_gate import MD_MODEL_ID, molecular_dynamics_feature_ena
 
 KNOWN_INTEGRATION_WORKFLOW_IDS = frozenset({
     "antibody_design",
+    "boltz_cp_experimental",
     "complex_prediction",
     "conformational_mapping",
     "protein_design",
@@ -27,7 +28,7 @@ KNOWN_INTEGRATION_WORKFLOW_IDS = frozenset({
 })
 
 INTEGRATION_STAGE_PARAMETER_ALLOWLIST = {
-    "frustrampnn": frozenset({"run_frustrampnn"}),
+    "pytorch_frustratometer": frozenset({"run_frustratometer"}),
 }
 
 
@@ -105,7 +106,7 @@ class RuntimeDependencyRef(BaseModel):
     kind: str = Field(pattern=r"^(image|weights|runtime_data)$")
     # Nested managed members are resolved by the existing contained-root owner.
     # Reject empty/dot/traversal segments rather than normalizing their spelling.
-    relative_path: str = Field(pattern=r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
+    relative_path: str = Field(pattern=r"^[A-Za-z0-9_@.-]+(?:/[A-Za-z0-9_@.-]+)*$")
 
     @field_validator('relative_path')
     @classmethod
@@ -119,18 +120,19 @@ class RuntimeDependencyRef(BaseModel):
 # native workflows. These are logical bindings; the existing image/runtime
 # owners bind immutable bytes. A model's composed workflow may select more.
 INDEPENDENT_RUNTIME_MODELS = frozenset({
-    "protenix", "esmfold2", "fampnn", "frustrampnn",
+    "protenix", "opendde", "esmfold2", "fampnn",
     "boltz2", "proteinmpnn", "protein_modification_experimental",
     "caliby_binder", "caliby_experimental", "ligandmpnn", "bindcraft2", "protonpottsmpnn",
     # Fold-CP uses its own image with the native BoltzCP shared Boltz tree.
     "boltz_cp_experimental", "rfd4_proteina", "complexa", "laproteina",
-    "family_msa_protein", "family_msa_nucleic",
+    "family_msa_protein", "family_msa_nucleic", "pytorch_frustratometer",
+    "conformational_mapping",
 })
 
 
 # Image-only selection does not promise the model's selected weights/stages.
 # These public launcher entries already bind the named image in native plans.
-INDEPENDENT_RUNTIME_IMAGES = INDEPENDENT_RUNTIME_MODELS | frozenset({
+INDEPENDENT_RUNTIME_IMAGES = (INDEPENDENT_RUNTIME_MODELS - {"conformational_mapping"}) | frozenset({
     'boltzgen', 'molecular_dynamics',
 })
 
@@ -157,6 +159,8 @@ def model_runtime_dependencies(model_id: str, *, internal: bool = False) -> tupl
         raise ValueError("Independent runtime closure is not available for this model")
     if model_id == 'protein_modification_experimental':
         return _denovo_runtime_dependencies()
+    if model_id == 'conformational_mapping':
+        return workflow_pack_dependencies('conformational_mapping')
     refs = [RuntimeDependencyRef(kind="image", relative_path=model.container)]
     if model_id == 'rfd4_proteina':
         refs.append(RuntimeDependencyRef(kind='weights', relative_path='rfd4-proteina'))
@@ -186,13 +190,13 @@ def model_runtime_dependencies(model_id: str, *, internal: bool = False) -> tupl
         selected, _ = native_checkpoint_dependencies('RunCalibyBinder', defaults)
         refs.extend(RuntimeDependencyRef(kind=item.kind, relative_path=item.relative_path)
                     for item in selected)
-    weights = {"protenix": "protenix", "esmfold2": "esmfold2",
+    weights = {"protenix": "protenix", "opendde": "opendde", "esmfold2": "esmfold2",
                "boltz2": "boltz", "boltz_cp_experimental": "boltz"}
     if model_id in weights:
         refs.append(RuntimeDependencyRef(kind="weights", relative_path=weights[model_id]))
     # Native preparation/filter stages are part of these models, not optional
-    # remote additions (modules/{fampnn,proteinmpnn,boltzgen}.nf).
-    if model_id in {"fampnn", "proteinmpnn", "boltzgen"}:
+    # remote additions (modules/{fampnn,proteinmpnn}.nf).
+    if model_id in {"fampnn", "proteinmpnn"}:
         refs.append(RuntimeDependencyRef(kind="image", relative_path="pyrosetta_tools.sif"))
     return tuple(refs)
 
@@ -206,23 +210,39 @@ def _denovo_runtime_dependencies() -> tuple[RuntimeDependencyRef, ...]:
     from native_components import LABEL_ASSETS
 
     refs = []
-    for label in ('Foundry', 'DISCO', 'LaProteina'):
+    for label in ('Foundry', 'DISCO', 'LaProteina', 'RFD4Proteina'):
         image, _, weights, _ = LABEL_ASSETS[label]
         refs.append(RuntimeDependencyRef(kind='image', relative_path=image))
         if weights:
             refs.append(RuntimeDependencyRef(kind='weights', relative_path=weights))
-    # Family preload retains the complete managed DISCO tree.
+    # Family preload retains the complete managed DISCO, RFD4, and Complexa trees.
     refs.append(RuntimeDependencyRef(kind='weights', relative_path='disco'))
+    refs.append(RuntimeDependencyRef(kind='weights', relative_path='rfd4-proteina'))
+    refs.extend(model_runtime_dependencies('complexa'))
     for peer in ('fampnn', 'proteinmpnn', 'esmfold2'):
         refs.extend(model_runtime_dependencies(peer))
     refs.extend(model_image_dependencies('caliby_experimental'))
     refs.extend(model_image_dependencies('protenix'))
+    refs.extend(model_image_dependencies('opendde'))
     refs.extend(model_image_dependencies('boltz2'))
     for process in ('RunLaProteina', 'RunCalibyResequence', 'RunBoltz', 'ProtenixPredict'):
         dependencies, _ = native_checkpoint_dependencies(process, {})
         refs.extend(RuntimeDependencyRef(kind=dep.kind, relative_path=dep.relative_path)
                     for dep in dependencies)
+    dependencies, _ = native_checkpoint_dependencies('OpenDDEPredict', {'opendde_checkpoint': 'both'})
+    refs.extend(RuntimeDependencyRef(kind=dep.kind, relative_path=dep.relative_path)
+                for dep in dependencies)
     return tuple(dict.fromkeys(refs))
+
+
+WORKFLOW_PACK_IDS = (
+    "structure_prediction",
+    "antibody_denovo",
+    "de_novo_design",
+    "nanopore",
+    "conformational_mapping",
+    "molecular_dynamics",
+)
 
 
 def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
@@ -231,13 +251,16 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
     ESMFold fast/full share the managed tree (including its HF assets). Binder
     validation uses Protenix without generic template search; its target-anchored
     mode constructs a task-local CIF, not a bulk mmCIF corpus.
-    FrustraMPNN checkpoints are image-owned and add no shared weight members.
+    PyTorch Frustratometer checkpoints are image-owned and add no shared weight members.
     """
     if workflow_id == 'de_novo_design':
         from scripts.lib.complexa_contract import PROFILES
         groups = {'generators': tuple(ref.relative_path for ref in _denovo_runtime_dependencies()
                                       if ref.kind == 'weights'),
                   'rfd4_proteina': ('rfd4-proteina',),
+                  'disco': ('disco',),
+                  'laproteina': tuple(ref.relative_path for ref in
+                                      native_checkpoint_dependencies('RunLaProteina', {})[0]),
                   'complexa': tuple(ref.relative_path for ref in model_runtime_dependencies('complexa')
                                     if ref.kind == 'weights')}
         for model_id in ('boltz2', 'esmfold2', 'caliby_experimental'):
@@ -245,6 +268,8 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
                                      if ref.kind == 'weights')
         groups['protenix'] = tuple(ref.relative_path for ref in
             native_checkpoint_dependencies('ProtenixPredict', {})[0])
+        groups['opendde'] = tuple(ref.relative_path for ref in
+            native_checkpoint_dependencies('OpenDDEPredict', {'opendde_checkpoint': 'both'})[0])
         return groups
     if workflow_id == 'antibody_denovo':
         from services.ppiflow_generation import MODES
@@ -257,6 +282,7 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
             'boltzgen': tuple(dep.relative_path for dep in boltzgen),
             'caliby_binder': tuple(dep.relative_path for dep in
                 native_checkpoint_dependencies('RunCalibyBinder', {})[0]),
+            'antifold': ('antifold',),
             'boltz2': ('boltz',),
             'esmfold2': ('esmfold2',),
         }
@@ -264,14 +290,31 @@ def workflow_pack_weight_groups(workflow_id: str) -> dict[str, tuple[str, ...]]:
                        for mode, fields in MODES.items()})
         groups['protenix'] = tuple(dep.relative_path for dep in
             native_checkpoint_dependencies('ProtenixPredict', {})[0])
+        groups['opendde'] = tuple(dep.relative_path for dep in
+            native_checkpoint_dependencies('OpenDDEPredict', {'opendde_checkpoint': 'both'})[0])
         return groups
+    if workflow_id == 'nanopore':
+        from native_components import ngs_dorado_model_dependencies
+
+        dorado = tuple(dep.relative_path for dep in ngs_dorado_model_dependencies({}, 'ont_basecall_dna') if dep.relative_path)
+        return {'dorado': dorado} if dorado else {}
+    if workflow_id == 'conformational_mapping':
+        return {
+            'openfold3': ('openfold3/of3-p2-155k.pt',),
+            'protenix': tuple(dep.relative_path for dep in native_checkpoint_dependencies('ProtenixPredict', {})[0]),
+            'opendde': tuple(dep.relative_path for dep in native_checkpoint_dependencies('OpenDDEPredict', {})[0]),
+            'bioemu2': tuple(dep.relative_path for dep in native_checkpoint_dependencies('CanonicalBioEmu2Ensemble', {})[0]),
+        }
+    if workflow_id == 'molecular_dynamics':
+        return {}
     if workflow_id != 'structure_prediction':
         raise ValueError('Workflow pack binding is not available')
     boltz, _ = native_checkpoint_dependencies('RunBoltz', {})
     native_boltz = tuple(d.relative_path for d in boltz)
     groups = {'boltz': ('boltz',), 'fold_cp': ('boltz',),
               'boltz_native': native_boltz,
-              'esmfold2_fast': ('esmfold2',), 'esmfold2_full': ('esmfold2',)}
+              'esmfold2_fast': ('esmfold2',), 'esmfold2_full': ('esmfold2',),
+              'opendde': tuple(d.relative_path for d in native_checkpoint_dependencies('OpenDDEPredict', {'opendde_checkpoint': 'both'})[0])}
     for name, process, settings in (
         ('protenix', 'ProtenixPredict', {'protenix_use_template': False}),
         ('protenix_anchored', 'ProtenixFromComplex', {
@@ -292,22 +335,25 @@ def workflow_pack_weight_owners(workflow_id: str) -> dict[str, str]:
     not acquisition owners). Use the native leaf groups, including optional
     Protenix members, without changing the pack's dependency selection.
     """
-    if workflow_id == 'de_novo_design':
-        # This pack includes a heterogeneous generator union, not model-ID groups.
-        # Preserve its existing declared-layout acquisition-owner resolution.
+    if workflow_id in {'de_novo_design', 'nanopore', 'conformational_mapping', 'molecular_dynamics'}:
+        # Heterogeneous/domain packs preserve declared-layout acquisition-owner resolution.
         return {}
     groups = workflow_pack_weight_groups(workflow_id)
-    owners = ({group: group for group in groups} if workflow_id == 'antibody_denovo' else {
-        'boltz': 'boltz2', 'esmfold2_fast': 'esmfold2',
-        'protenix_anchored': 'protenix',
-    })
+    owners = (
+        {group: ('ppiflow' if group.startswith('ppiflow_') else group) for group in groups}
+        if workflow_id == 'antibody_denovo'
+        else {
+            'boltz': 'boltz2', 'esmfold2_fast': 'esmfold2',
+            'protenix_anchored': 'protenix', 'opendde': 'opendde',
+        }
+    )
     return {member: owner for group, owner in owners.items()
             for member in groups[group]}
 
 
 # De novo design preparation leaves: (component id, label, prepared by default). The ids select what is sent to a
 # worker; they do not change inference settings. The default is the usual loop (RFD4 generation, the common
-# sequence models, FrustraMPNN, Protenix); the rest are added when a run needs them.
+# sequence models, PyTorch Frustratometer, Protenix); the rest are added when a run needs them.
 DENOVO_PACK_COMPONENTS = (
     ('rfd4_proteina', 'RFD4 (Proteina)', True),
     ('disco', 'DISCO', False),
@@ -318,8 +364,9 @@ DENOVO_PACK_COMPONENTS = (
     ('ligandmpnn', 'LigandMPNN', False),
     ('protonpottsmpnn', 'ProtonPottsMPNN', False),
     ('caliby_experimental', 'Caliby', False),
-    ('frustrampnn', 'FrustraMPNN', True),
+    ('pytorch_frustratometer', 'PyTorch Frustratometer', True),
     ('protenix', 'Protenix v2', True),
+    ('opendde', 'OpenDDE v2', False),
     ('boltz2', 'Boltz-2', False),
     ('esmfold2', 'ESMFold2', False),
     ('molecular_dynamics', 'Molecular dynamics', False),
@@ -345,18 +392,21 @@ def _denovo_component_dependencies(component_id: str) -> tuple[RuntimeDependency
         refs = [image('LaProteina'), *native('RunLaProteina')]
     elif component_id == 'complexa':
         refs = list(model_runtime_dependencies('complexa'))
-    elif component_id in {'proteinmpnn', 'fampnn', 'boltz2', 'esmfold2', 'caliby_experimental'}:
+    elif component_id in {'proteinmpnn', 'fampnn', 'boltz2', 'esmfold2', 'caliby_experimental', 'pytorch_frustratometer'}:
         refs = list(model_runtime_dependencies(component_id))
         if component_id == 'boltz2':
             refs.extend(native('RunBoltz'))
-    elif component_id in {'ligandmpnn', 'protonpottsmpnn', 'frustrampnn'}:
+    elif component_id in {'ligandmpnn', 'protonpottsmpnn'}:
         refs = list(model_runtime_dependencies(component_id, internal=True))
     elif component_id == 'protenix':
         refs = [*model_image_dependencies('protenix'), *native('ProtenixPredict')]
+    elif component_id == 'opendde':
+        refs = [*model_image_dependencies('opendde'), *native('OpenDDEPredict', {'opendde_checkpoint': 'both'})]
     elif component_id == 'molecular_dynamics':
         refs = [image('MolecularDynamicsPreparation'), image('MolecularDynamicsGromacs'),
+                image('MolecularDynamicsConstantPhPhbuilder'), image('MolecularDynamicsConstantPhFmm'),
                 image('MolecularDynamicsAnalysis'),
-                RuntimeDependencyRef(kind='runtime_data', relative_path='md-preparation/env-v1-explicit.txt')]
+                RuntimeDependencyRef(kind='runtime_data', relative_path='md-preparation/env-v2-explicit.txt')]
     else:
         raise ValueError('Unknown workflow preparation component')
     return tuple(refs)
@@ -371,8 +421,8 @@ def workflow_pack_components(workflow_id: str):
         return ()
     registry = get_registry()
     return tuple({'model_id': model_id, 'label': registry.get_internal_model_definition(model_id).name,
-                  'selected_by_default': model_id in {'protenix', 'frustrampnn'}}
-                 for model_id in ('protenix', 'frustrampnn', 'esmfold2', 'boltz2', 'boltz_cp_experimental'))
+                  'selected_by_default': model_id in {'protenix', 'pytorch_frustratometer'}}
+                 for model_id in ('protenix', 'opendde', 'pytorch_frustratometer', 'esmfold2', 'boltz2', 'boltz_cp_experimental'))
 
 
 def workflow_pack_dependencies(workflow_id: str, component_ids=None):
@@ -390,20 +440,26 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
                 refs.extend(model_image_dependencies(model_id))
                 refs.extend(native_checkpoint_dependencies('ProtenixFromComplex', {
                     'protenix_anchor_target': True, 'protenix_use_template': False})[0])
+            elif model_id == 'opendde':
+                refs.extend(model_image_dependencies(model_id))
+                refs.extend(RuntimeDependencyRef(kind=item.kind, relative_path=item.relative_path)
+                            for item in native_checkpoint_dependencies('OpenDDEPredict', {'opendde_checkpoint': 'both'})[0])
             else:
-                refs.extend(model_runtime_dependencies(model_id, internal=model_id == 'frustrampnn'))
+                refs.extend(model_runtime_dependencies(model_id))
         return tuple({(ref.kind, ref.relative_path): ref for ref in refs}.values())
     groups = workflow_pack_weight_groups(workflow_id)  # closed supported identity
     if workflow_id == 'de_novo_design':
         from native_components import LABEL_ASSETS
         refs = list(_denovo_runtime_dependencies())
         for label in ('RFD4Proteina', 'Complexa', 'MolecularDynamicsPreparation',
-                      'MolecularDynamicsGromacs', 'MolecularDynamicsAnalysis'):
+                      'MolecularDynamicsGromacs', 'MolecularDynamicsConstantPhPhbuilder',
+                      'MolecularDynamicsConstantPhFmm', 'MolecularDynamicsAnalysis'):
             refs.append(RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS[label][0]))
-        for model_id in ('ligandmpnn', 'protonpottsmpnn', 'frustrampnn'):
+        for model_id in ('ligandmpnn', 'protonpottsmpnn'):
             refs.extend(model_runtime_dependencies(model_id, internal=True))
+        refs.extend(model_runtime_dependencies('pytorch_frustratometer'))
         refs.append(RuntimeDependencyRef(kind='runtime_data',
-            relative_path='md-preparation/env-v1-explicit.txt'))
+            relative_path='md-preparation/env-v2-explicit.txt'))
         refs.extend(RuntimeDependencyRef(kind='weights', relative_path=member)
                     for members in groups.values() for member in members)
         return tuple(dict.fromkeys(refs))
@@ -416,17 +472,42 @@ def workflow_pack_dependencies(workflow_id: str, component_ids=None):
         # All other labels are the native nextflow.config process bindings.
         images = {bindcraft2.container}
         images.update(LABEL_ASSETS[label][0] for label in (
-            'BoltzGen', 'PPIFlow', 'MPNN', 'FAMPNN', 'Caliby',
+            'BoltzGen', 'PPIFlow', 'MPNN', 'FAMPNN', 'Caliby', 'Antiberty',
             'pyrosetta_tools', 'Foundry', 'MolecularDynamicsPreparation',
-            'MolecularDynamicsGromacs', 'MolecularDynamicsAnalysis'))
-        images.update(ref.relative_path for model_id in ('protenix', 'boltz2', 'esmfold2')
+            'MolecularDynamicsGromacs', 'MolecularDynamicsConstantPhPhbuilder',
+            'MolecularDynamicsConstantPhFmm', 'MolecularDynamicsAnalysis'))
+        images.update(ref.relative_path for model_id in ('protenix', 'opendde', 'boltz2', 'esmfold2')
                       for ref in model_image_dependencies(model_id))
-        images.update(ref.relative_path for ref in model_runtime_dependencies('frustrampnn', internal=True)
+        images.update(ref.relative_path for ref in model_runtime_dependencies('pytorch_frustratometer')
                       if ref.kind == 'image')
         refs = [RuntimeDependencyRef(kind='image', relative_path=path) for path in sorted(images)]
+        refs.append(RuntimeDependencyRef(kind='runtime_data',
+            relative_path='md-preparation/env-v2-explicit.txt'))
         refs.extend(RuntimeDependencyRef(kind='weights', relative_path=member)
                     for members in groups.values() for member in members)
         return tuple(dict.fromkeys(refs))
+    if workflow_id == 'nanopore':
+        from native_components import LABEL_ASSETS
+
+        refs = [RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['dorado_gpu'][0])]
+        refs.extend(RuntimeDependencyRef(kind='weights', relative_path=member)
+                    for members in groups.values() for member in members)
+        return tuple(dict.fromkeys(refs))
+    if workflow_id == 'conformational_mapping':
+        from native_components import LABEL_ASSETS
+
+        refs = [
+            RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['ConforNetsCanonical'][0]),
+            RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['Protenix'][0]),
+            RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['OpenDDE'][0]),
+            RuntimeDependencyRef(kind='image', relative_path=LABEL_ASSETS['BioEmu2'][0]),
+            *(ref for ref in model_runtime_dependencies('pytorch_frustratometer', internal=True) if ref.kind == 'image'),
+        ]
+        refs.extend(RuntimeDependencyRef(kind='weights', relative_path=member)
+                    for members in groups.values() for member in members)
+        return tuple(dict.fromkeys(refs))
+    if workflow_id == 'molecular_dynamics':
+        return _denovo_component_dependencies('molecular_dynamics')
     return workflow_pack_dependencies(workflow_id, [item['model_id']
         for item in workflow_pack_components(workflow_id)])
 
@@ -478,6 +559,101 @@ def native_checkpoint_dependencies(process: str, params: dict):
             semantic_release=release,
             compatibility_authority='model_acquisition_plan; scripts/lib/pinned_weight_layout.py'))
         blockers.append(UnresolvedField(key, 'dependency_closure', authority, reason))
+
+    from services.colabfold_cuda_policy import is_colabfold_cuda_enabled_for
+    _cf_owner = 'services.colabfold_cuda_policy:native_checkpoint_dependencies'
+
+    if (
+        process in {'ProtenixPredict', 'ProtenixFromComplex', 'BatchProtenixValidation',
+                    'CanonicalProtenixEnsemble', 'PrepareProtenixExecution'}
+        and is_colabfold_cuda_enabled_for('protenix', params)
+    ):
+        dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-protenix2', 'weights',
+            'colabfold_cuda/af3am-protenix2', _cf_owner, selector='colabfold_cuda_weights',
+            selector_subpath='af3am-protenix2'))
+        dependencies.append(SelectedDependency('weights:protenix:common/components.cif', 'weights',
+            'protenix/common/components.cif', _cf_owner, selector='protenix_weights',
+            selector_subpath='common/components.cif'))
+        return tuple(dependencies), tuple(blockers)
+
+    if (
+        process in {'OpenDDEPredict', 'OpenDDEFromComplex', 'BatchOpenDDEValidation',
+                    'CanonicalOpenDDEEnsemble', 'PrepareOpenDDEExecution'}
+        and is_colabfold_cuda_enabled_for('opendde', params)
+    ):
+        _opendde_cp = int(params.get('opendde_cp_size') or 1)
+        if _opendde_cp <= 1 and isinstance(params.get('cm_request'), dict):
+            _cm_od = params['cm_request'].get('opendde')
+            if isinstance(_cm_od, dict) and _cm_od.get('cp_size') is not None:
+                try:
+                    _opendde_cp = max(_opendde_cp, int(_cm_od['cp_size']))
+                except (TypeError, ValueError):
+                    pass
+        if _opendde_cp <= 1:
+            dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-opendde_v2', 'weights',
+                'colabfold_cuda/af3am-opendde_v2', _cf_owner, selector='colabfold_cuda_weights',
+                selector_subpath='af3am-opendde_v2'))
+            dependencies.append(SelectedDependency('weights:opendde:common/components.cif', 'weights',
+                'opendde/common/components.cif', _cf_owner, selector='opendde_weights',
+                selector_subpath='common/components.cif'))
+            return tuple(dependencies), tuple(blockers)
+
+    if (
+        process in {'RunBoltz', 'BoltzFromSequenceTask', 'BoltzFromSequenceWithMSATask',
+                    'BoltzFromComplex', 'BatchBoltzValidation', 'PredictTargetComplex'}
+        and is_colabfold_cuda_enabled_for('boltz2', params)
+    ):
+        dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-boltz2', 'weights',
+            'colabfold_cuda/af3am-boltz2', _cf_owner, selector='colabfold_cuda_weights',
+            selector_subpath='af3am-boltz2'))
+        dependencies.append(SelectedDependency('weights:protenix:common/components.cif', 'weights',
+            'protenix/common/components.cif', _cf_owner, selector='protenix_weights',
+            selector_subpath='common/components.cif'))
+        return tuple(dependencies), tuple(blockers)
+
+    if (
+        process in {'ESMFold2Predict', 'ESMFold2MSAPredict', 'BatchESMFold2Validation',
+                    'ESMFold2FromPdb', 'BinderBlindPoseESMFold2'}
+        and is_colabfold_cuda_enabled_for('esmfold2', params)
+    ):
+        _ef2_variant = str(
+            params.get('esmfold2_validation_variant')
+            or params.get('esmf_model_variant')
+            or params.get('model_variant')
+            or 'fast'
+        ).strip().lower()
+        _ef2_bundle = (
+            'af3am-esmfold2_1'
+            if _ef2_variant in {'full', 'ef2.1', 'biohub/esmfold2.1'}
+            else 'af3am-esmfold2_1_fast'
+        )
+        dependencies.append(SelectedDependency(f'weights:colabfold_cuda:{_ef2_bundle}', 'weights',
+            f'colabfold_cuda/{_ef2_bundle}', _cf_owner, selector='colabfold_cuda_weights',
+            selector_subpath=_ef2_bundle))
+        dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-esmc', 'weights',
+            'colabfold_cuda/af3am-esmc', _cf_owner, selector='colabfold_cuda_weights',
+            selector_subpath='af3am-esmc'))
+        dependencies.append(SelectedDependency('weights:protenix:common/components.cif', 'weights',
+            'protenix/common/components.cif', _cf_owner, selector='protenix_weights',
+            selector_subpath='common/components.cif'))
+        return tuple(dependencies), tuple(blockers)
+
+    if (
+        process in {'CanonicalBioEmu2Ensemble', 'PrepareBioEmu2Execution'}
+        and is_colabfold_cuda_enabled_for('bioemu2', params)
+    ):
+        dependencies.append(SelectedDependency('weights:colabfold_cuda:af3am-bioemu2', 'weights',
+            'colabfold_cuda/af3am-bioemu2', _cf_owner, selector='colabfold_cuda_weights',
+            selector_subpath='af3am-bioemu2'))
+        return tuple(dependencies), tuple(blockers)
+
+    if process == 'RunRFD4Proteina' and is_colabfold_cuda_enabled_for('rfd4_proteina', params):
+        dependencies.append(SelectedDependency('image:colabfold_cuda.sif', 'image',
+            'colabfold_cuda.sif', _cf_owner, selector='colabfold_cuda_container_path'))
+        dependencies.append(SelectedDependency('weights:colabfold_cuda:model-rfd4p-int8', 'weights',
+            'colabfold_cuda/model-rfd4p-int8', _cf_owner, selector='colabfold_cuda_weights',
+            selector_subpath='model-rfd4p-int8'))
+        return tuple(dependencies), tuple(blockers)
 
     if process == 'RunRFD4Proteina':
         dependencies.append(SelectedDependency('weights:rfd4-proteina', 'weights', 'rfd4-proteina',
@@ -558,7 +734,7 @@ def native_checkpoint_dependencies(process: str, params: dict):
             'services.caliby_native:selected_assets; MODEL_PARAMS_DIR'))
     elif process in {'ProtenixPredict', 'ProtenixFromComplex', 'BatchProtenixValidation',
                    'CanonicalProtenixEnsemble', 'PrepareProtenixExecution'}:
-        # Installed Protenix bd54a05d047b8925a241056f36d619700604068a:
+        # Installed Protenix 85767b811c40ed46e73a9b39519cf6bfca8701ba:
         # runner/inference.py:download_inference_cache,load_checkpoint and
         # configs/configs_data.py,configs_inference.py. These are native input
         # members, not an acquisition allowlist or generated kernel/font caches.
@@ -588,6 +764,56 @@ def native_checkpoint_dependencies(process: str, params: dict):
         for member in members:
             dependencies.append(SelectedDependency('weights:protenix:' + member, 'weights',
                 'protenix/' + member, owner, selector='protenix_weights', selector_subpath=member))
+    elif process in {'OpenDDEPredict', 'OpenDDEFromComplex', 'BatchOpenDDEValidation',
+                     'CanonicalOpenDDEEnsemble', 'PrepareOpenDDEExecution',
+                     'OpenDDEDesignBackbone'}:
+        # Pinned OpenDDE v2.0.0 + OpenDDE-Kernel 1.0.0 (v2-only; v1 is excluded).
+        owner = ('OpenDDE:runner/batch_inference.py; opendde/config/model_registry.py; '
+                 'scripts/run_opendde_inference.py')
+        requested = str(params.get('opendde_checkpoint') or '').strip().lower()
+        if requested and ('v1' in requested or requested in {'opendde', 'opendde_abag', 'opendde.pt', 'opendde_abag.pt'}):
+            blockers.append(f'OpenDDE v1 checkpoint {requested!r} is disabled (v2-only policy)')
+            return tuple(dependencies), tuple(blockers)
+        if process in {'CanonicalOpenDDEEnsemble', 'PrepareOpenDDEExecution'}:
+            checkpoint_member = (params.get('cm_runtime_registry') or {}).get(
+                'checkpoint_relative_path', 'checkpoint/opendde_v2.pt')
+            if (not isinstance(checkpoint_member, str) or Path(checkpoint_member).is_absolute()
+                    or any(part in {'', '.', '..'} for part in checkpoint_member.split('/'))
+                    or 'v1' in checkpoint_member.lower()):
+                raise ValueError('CM OpenDDE registry checkpoint member is invalid')
+            checkpoint_members = [checkpoint_member]
+        elif requested == 'both':
+            checkpoint_members = ['checkpoint/opendde_v2.pt', 'checkpoint/opendde_v2_co.pt']
+        elif requested == 'opendde_v2_co' or (process == 'OpenDDEDesignBackbone' and not requested):
+            checkpoint_members = ['checkpoint/opendde_v2_co.pt']
+        elif requested in {'', 'opendde_v2'}:
+            checkpoint_members = ['checkpoint/opendde_v2.pt']
+        else:
+            blockers.append(f'Unsupported OpenDDE v2 checkpoint: {requested!r}')
+            return tuple(dependencies), tuple(blockers)
+        members = [
+            *checkpoint_members,
+            'common/components.cif',
+            'common/components.cif.rdkit_mol.pkl',
+            'common/obsolete_to_successor.json',
+            'common/release_date_cache.json',
+        ]
+        for member in members:
+            dependencies.append(SelectedDependency('weights:opendde:' + member, 'weights',
+                'opendde/' + member, owner, selector='opendde_weights', selector_subpath=member))
+    elif process in {'CanonicalBioEmu2Ensemble', 'PrepareBioEmu2Execution'}:
+        from services.conformational_mapping.bioemu2_contract import BIOEMU2_MODEL_ID
+        owner = 'modules/conformational_mapping_bioemu2.nf:CanonicalBioEmu2Ensemble'
+        cm_registry = params.get('cm_runtime_registry') or {}
+        checkpoint_member = cm_registry.get('checkpoint_relative_path', f'{BIOEMU2_MODEL_ID}/checkpoint.ckpt')
+        config_member = cm_registry.get('config_relative_path', f'{BIOEMU2_MODEL_ID}/config.yaml')
+        for label, member in (('checkpoint', checkpoint_member), ('config', config_member)):
+            if (not isinstance(member, str) or Path(member).is_absolute()
+                    or any(part in {'', '.', '..'} for part in member.split('/'))):
+                raise ValueError(f'CM BioEmu2 registry {label} member is invalid')
+        for member in (checkpoint_member, config_member):
+            dependencies.append(SelectedDependency('weights:bioemu2:' + member, 'weights',
+                'bioemu2/' + member, owner, selector='bioemu2_weights', selector_subpath=member))
     elif process == 'RunBoltz':
         owner = 'boltz/main.py:download_boltz2'
         # RunBoltz accepts opaque native CLI overrides (including --model).
@@ -665,14 +891,6 @@ def native_checkpoint_dependencies(process: str, params: dict):
             dependencies.append(SelectedDependency('weights:laproteina:' + name, 'weights',
                 None if selected else 'laproteina', owner,
                 selector=selector if selected else None))
-    elif process == 'RunRF3':
-        owner = 'scripts/run_rf3.py:main overrides; modules/rf3.nf:RunRF3'
-        if params.get('rf3_extra_config'):
-            require('weights:rf3:selected-checkpoint', owner,
-                'Native RF3 Hydra overrides require resolved ckpt_path metadata; do not substitute the default checkpoint')
-        else:
-            dependencies.append(SelectedDependency('weights:rf3:checkpoint', 'weights',
-                'foundry/checkpoints/rf3_foundry_01_24_latest_remapped.ckpt', owner))
     elif process == 'RunBoltzGen':
         owner = 'boltzgen/cli/boltzgen.py:ARTIFACTS,BinderDesignPipeline; modules/boltzgen.nf:RunBoltzGen'
         mode = str(params.get('boltzgen_checkpoint_mode') or 'both')
@@ -771,7 +989,6 @@ OPTIONAL_SELECTED_RUNTIME_DEPENDENCIES: dict[str, tuple[RuntimeDependencyRef, ..
     'rfd4_proteina': (
         RuntimeDependencyRef(kind='image', relative_path='af3-open.sif'),
         RuntimeDependencyRef(kind='image', relative_path='af2-open.sif'),
-        RuntimeDependencyRef(kind='weights', relative_path='rfd4-oracles/of3'),
     ),
 }
 
@@ -1070,9 +1287,6 @@ class ModelRegistry:
                 # it is not the generic launcher's unmaterialized parameter DTO.
                 model = raw
                 native_required = ('cm_request_path',)
-            elif (model_id, mode_id) == ('frustrampnn', 'analyze'):
-                model = raw
-                native_required = ('frustrampnn_batch_manifest_path', '_frustrampnn_child_v1')
             elif raw is not None:
                 model = raw
         if not model:
@@ -1111,6 +1325,13 @@ class ModelRegistry:
             from services.protonpottsmpnn_design import normalize_design_params
             try:
                 normalize_design_params(mode_id, params)
+            except (TypeError, ValueError) as exc:
+                errors.append(str(exc))
+            return errors
+        if model_id == 'pytorch_frustratometer':
+            from services.frustratometer.jobs import normalize_frustratometer_params
+            try:
+                normalize_frustratometer_params(mode_id, params)
             except (TypeError, ValueError) as exc:
                 errors.append(str(exc))
             return errors
@@ -1347,20 +1568,37 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             return ()
         definition = registry.get_internal_model_definition(selected_model)
         assert definition is not None  # Managed resolution checked this definition.
+        from services.colabfold_cuda_policy import is_colabfold_cuda_enabled_for
+        _cf_model_active = (
+            (selected_model in {'protenix', 'boltz2', 'esmfold2'} and is_colabfold_cuda_enabled_for(selected_model, p))
+            or (
+                selected_model == 'opendde'
+                and is_colabfold_cuda_enabled_for('opendde', p)
+                and int(p.get('opendde_cp_size') or 1) <= 1
+            )
+        )
         ids = []
         for ref in refs:
-            if selected_model == 'protenix' and ref.kind == 'weights':
+            if selected_model in {'protenix', 'opendde'} and ref.kind == 'weights':
                 continue  # The selected native process below owns member selection.
-            key = f'{ref.kind}:{ref.relative_path}'
+            if _cf_model_active and ref.kind == 'weights':
+                continue  # Compact colabfold_cuda weights are declared by native_checkpoint_dependencies.
+            rel_path = 'colabfold_cuda.sif' if (_cf_model_active and ref.kind == 'image' and ref.relative_path == definition.container) else ref.relative_path
+            key = f'{ref.kind}:{rel_path}'
             ids.append(key)
             selector = {'protenix.sif': 'protenix_container_path',
-                        'frustrampnn.sif': 'frustrampnn_container_path',
+                        'opendde.sif': 'opendde_container_path',
+                        'colabfold_cuda.sif': 'colabfold_cuda_container_path',
+                        'pytorch_frustratometer.sif': 'pytorch_frustratometer_container_path',
                         'esmfold2.sif': 'esmf_container_path',
-                        'protenix': 'protenix_weights', 'boltz': 'boltz_models'}.get(ref.relative_path)
-            dependencies[key] = SelectedDependency(key, ref.kind, ref.relative_path,
+                        'protenix': 'protenix_weights', 'opendde': 'opendde_weights',
+                        'boltz': 'boltz_models'}.get(rel_path)
+            dependencies[key] = SelectedDependency(key, ref.kind, rel_path,
                 definition.execution_authority + '; nextflow.config:process labels',
-                definition.version if ref.kind == 'image' and ref.relative_path == definition.container else
-                'protenix-v2' if selected_model == 'protenix' else None,
+                'colabfold-cuda' if (_cf_model_active and rel_path == 'colabfold_cuda.sif') else
+                definition.version if ref.kind == 'image' and rel_path == definition.container else
+                'protenix-v2' if selected_model == 'protenix' else
+                'opendde_v2' if selected_model == 'opendde' else None,
                 selector, 'docs/Shared_Scientific_Runtime_Images.md')
         return tuple(ids)
 
@@ -1387,9 +1625,10 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
     if prediction:
         if workflow == 'complex_prediction':
             selected = (['protenix'] if method == 'protenix' else
+                        ['opendde'] if method == 'opendde' else
                         ['boltz2', 'protenix'] if method == 'boltz_protenix' else ['boltz2'])
         else:
-            selected = {'boltz': ['boltz2'], 'protenix': ['protenix'],
+            selected = {'boltz': ['boltz2'], 'protenix': ['protenix'], 'opendde': ['opendde'],
                         'boltz_protenix': ['boltz2', 'protenix'], 'esmfold2': ['esmfold2']}.get(method, [])
         if not selected:
             unresolved(workflow, 'dependency_closure', 'modules/structure_prediction.nf:structure_prediction_wf',
@@ -1421,6 +1660,9 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
         if predictor == 'protenix':
             module = 'modules/protenix.nf'
             process = 'ProtenixFromComplex' if complex_input else 'ProtenixPredict'
+        elif predictor == 'opendde':
+            module = 'modules/opendde.nf'
+            process = 'OpenDDEFromComplex' if complex_input else 'OpenDDEPredict'
         elif predictor == 'boltz2':
             module = 'modules/structure_prediction.nf'
             process = ('BoltzFromComplex' if complex_input else
@@ -1438,20 +1680,31 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
         blockers.extend(weight_blockers)
         input_role, output_role = predictor + ':input', predictor + ':canonical_structures'
         source = module + ':' + process
+        from services.colabfold_cuda_policy import is_colabfold_cuda_enabled_for
         helpers = []
         if predictor == 'protenix':
             helpers.extend(('run_protenix_inference.py', 'prepare_protenix_msa.py', 'protenix_chemistry.py'))
+            if is_colabfold_cuda_enabled_for('protenix', p):
+                helpers.extend(('run_cf_protenix_adapter.py', 'lib/cf_af3_common.py'))
             if complex_input:
                 helpers.extend(('prepare_protenix_constraints.py', 'protenix_constraint_utils.py', 'write_structure_producer_manifest.py',
                     'extract_target_templates.py', 'prepare_protenix_exact_templates.py', 'finalize_target_geometry.py'))
+        elif predictor == 'opendde':
+            helpers.extend(('run_opendde_inference.py', 'prepare_opendde_msa.py', 'opendde_chemistry.py', 'write_structure_producer_manifest.py'))
+            if is_colabfold_cuda_enabled_for('opendde', p) and int(p.get('opendde_cp_size') or 1) <= 1:
+                helpers.extend(('run_cf_opendde_adapter.py', 'lib/cf_af3_common.py'))
         elif predictor == 'boltz2':
             helpers.extend(('run_boltz_wrapper.py', 'lib/boltz_fidelity.py'))
+            if is_colabfold_cuda_enabled_for('boltz2', p):
+                helpers.extend(('run_cf_boltz2_adapter.py', 'lib/cf_af3_common.py'))
             helpers.append('write_structure_producer_manifest.py' if complex_input else
                            'write_sequence_producer_manifest.py')
             if complex_input:
                 helpers.extend(('extract_target_templates.py', 'finalize_target_geometry.py', 'run_local_msa.py'))
         else:
             helpers.extend(('run_esmfold2_inference.py', 'bms_gpu_run_telemetry.py'))
+            if is_colabfold_cuda_enabled_for('esmfold2', p):
+                helpers.extend(('run_cf_esmfold2_adapter.py', 'lib/cf_af3_common.py'))
         for helper in helpers:
             key = 'source:scripts/' + helper
             dependencies[key] = SelectedDependency(key, 'support_tool', 'scripts/' + helper, source)
@@ -1488,10 +1741,13 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             unresolved('GenerateLocalMSA', 'external_service_roles', 'scripts/run_local_msa.py',
                        'Hosted handoff must bind native first-sequence fanout before launch; no local search authorized')
         if complex_input:
-            prep = 'PrepProtenixComplex' if predictor == 'protenix' else 'PrepareComplexWithMSA'
+            prep = ('PrepProtenixComplex' if predictor == 'protenix' else
+                    'PrepOpenDDEComplex' if predictor == 'opendde' else
+                    'PrepareComplexWithMSA')
             prediction_input_role = predictor + ':prepared_input'
             roles.append(NativeArtifactRole(prediction_input_role, prep, 'output',
-                'protenix_json_and_prepared_msa' if predictor == 'protenix' else 'boltz_yaml_and_msa',
+                'protenix_json_and_prepared_msa' if predictor == 'protenix' else
+                'opendde_json_and_prepared_msa' if predictor == 'opendde' else 'boltz_yaml_and_msa',
                 module + ':' + prep, identity_authority=module + ':' + prep,
                 cardinality_authority=module + ':' + prep + ':output'))
             components.append(NativeComponent(prep, module + ':' + prep,
@@ -1510,7 +1766,7 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
         # Keep optional native outputs distinct from the canonical structure
         # join. Optional output channels do not make inference optional.
         native_outputs = ({'confidence': ('json', True), 'full_confidence': ('json', True),
-                           'msa_report': ('json', True), 'logs': ('text', True)} if predictor == 'protenix' else
+                           'msa_report': ('json', True), 'logs': ('text', True)} if predictor in {'protenix', 'opendde'} else
                           {'jsons': ('json', True), 'native_identity_artifacts': ('npz', True)} if predictor == 'boltz2' else
                           {'metrics': ('json', False), 'telemetry': ('json', False),
                            'manifest': ('json', False), 'summary': ('tsv', False)})
@@ -1518,7 +1774,7 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             native_outputs['cifs'] = ('mmcif', True)
         elif predictor == 'boltz2' and not native_bool('boltz_use_msa'):
             native_outputs['msa'] = ('a3m', True)
-        elif predictor not in {'boltz2', 'protenix'} and process == 'ESMFold2MSAPredict':
+        elif predictor not in {'boltz2', 'protenix', 'opendde'} and process == 'ESMFold2MSAPredict':
             native_outputs['effective_settings'] = ('json', False)
         extra_role_ids = []
         for name, (fmt, optional) in native_outputs.items():
@@ -1528,17 +1784,22 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
                 requiredness='optional' if optional else 'required', identity_authority=source,
                 publication_authority=entrypoint, format=fmt, cardinality_authority=source + ':output'))
         components[-1] = replace(components[-1], output_role_ids=(output_role, *extra_role_ids))
-        if predictor in {'boltz2', 'protenix'}:
-            use_key = 'protenix_use_msa' if predictor == 'protenix' else 'boltz_use_msa'
-            enabled = native_bool(use_key, predictor == 'protenix')
+        if predictor in {'boltz2', 'protenix', 'opendde'}:
+            use_key = ('protenix_use_msa' if predictor == 'protenix' else
+                       'opendde_use_msa' if predictor == 'opendde' else 'boltz_use_msa')
+            enabled = native_bool(use_key, predictor in {'protenix', 'opendde'})
             supplied = bool(p.get('msa_path'))
             state = 'disabled' if not enabled else 'supplied_or_prepared' if supplied else 'planned'
             # Complex manifests can contain chain-specific supplied alignments.
             # Determining that roster belongs to the native adapter, not IO here.
             if complex_input and enabled:
                 state = 'unresolved'
-            msa_settings = {key: value for key, value in p.items()
-                            if key.startswith(('msa_', 'colabfold_', 'protenix_', 'boltz_'))}
+            msa_settings = {
+                key: value for key, value in p.items()
+                if key.startswith(('msa_', 'colabfold_', 'protenix_', 'opendde_', 'boltz_'))
+                and not key.startswith('colabfold_cuda_')
+                and key not in {'protenix_gpu_count', 'boltz_gpu_count', 'esmfold2_gpu_count'}
+            }
             services.append(ExternalServiceIntent(predictor + ':msa', p.get('msa_provider'),
                 'platform/api/services/msa_preparation.py; platform/api/services/model_msa_handoff.py',
                 canonical_bytes(msa_settings), (input_role,), (predictor + ':msa_artifacts',), state))
@@ -1552,51 +1813,33 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
                     'platform/api/services/model_msa_handoff.py; biomodstack_msa_handoff.py',
                     'Native task/chain roster and supplied/cache/search admission must be bound by adapter')
 
-    # Native predicates deliberately differ. Missing structure flag selects
-    # FrustraMPNN; missing complex/design flag does not. Do not alter params or
-    # manufacture missing typed Frustra settings to make the plan appear ready.
-    frustra = (p.get('run_frustrampnn') is not False if workflow == 'structure_prediction' else
-               p.get('run_frustrampnn') is True if workflow in {'complex_prediction', 'protein_design'} else False)
-    if frustra:
-        from native_components import append_native_frustra_coordinator
-        append_native_frustra_coordinator(
+    if p.get('run_frustratometer') is True and workflow in {'structure_prediction', 'complex_prediction', 'protein_design', 'boltz_cp_experimental'}:
+        from native_components import append_native_frustratometer_coordinator
+        append_native_frustratometer_coordinator(
             p, entrypoint, components, dynamic, dependencies, roles, services, unresolved)
-        deps = managed('frustrampnn')
+        deps = managed('pytorch_frustratometer')
         upstream = tuple(role.role_id for role in roles if role.direction == 'output'
                          and role.category in {'canonical_candidates', 'canonical_structures'})
-        dynamic.append(NativeComponent('frustrampnn', entrypoint + ':FrustraMPNN',
-            canonical_bytes({'run_frustrampnn': p.get('run_frustrampnn'),
-                'predicate': '!= false' if workflow == 'structure_prediction' else '== true',
-                'settings': p.get('frustrampnn_settings'), 'cardinality': None}),
+        dynamic.append(NativeComponent('pytorch_frustratometer', entrypoint + ':PyTorchFrustratometer',
+            canonical_bytes({'run_frustratometer': True,
+                'settings': p.get('frustratometer_settings'), 'cardinality': None}),
             depends_on=tuple(component.component_key for component in components),
             dependency_ids=deps + ('support-python', 'bms-source', 'apptainer'), input_role_ids=upstream,
-            output_role_ids=('frustrampnn:analysis',),
-            grouping_authority='platform/api/component_runtime.py:plan_frustrampnn',
-            resources_json=resource_policy('frustrampnn_gpu'),
-            lifecycle_authority='modules/frustrampnn_remote.nf; modules/frustrampnn_parent_fanout.nf',
-            lifecycle_json=canonical_bytes({'error_strategy': 'terminate', 'max_retries': 0,
-                'join_authority': 'platform/api/component_runtime.py:GroupingPlan',
-                'cancellation_authority': 'platform/api/component_runtime.py:ComponentLedger'}),
-            condition='run_frustrampnn != false' if workflow == 'structure_prediction' else 'run_frustrampnn == true',
-            expansion_authority='platform/api/component_runtime.py:plan_frustrampnn',
-            expansion_json=canonical_bytes({'authority': 'scripts/run_frustrampnn_parent_fanout.py',
-                'child_model': 'frustrampnn', 'child_mode': 'analyze', 'child_stage': 'frustrampnn'})))
-        roles.append(NativeArtifactRole('frustrampnn:analysis', 'frustrampnn', 'output',
-            'frustration_analysis', 'platform/api/services/result_contracts.py:frustration_analysis_v1',
-            identity_authority='platform/api/component_runtime.py:GroupingPlan', publication_authority=entrypoint))
+            output_role_ids=('pytorch_frustratometer:analysis',),
+            grouping_authority='scripts/run_frustratometer_parent_fanout.py',
+            resources_json=resource_policy('gpu'),
+            lifecycle_authority='modules/frustratometer_parent.nf; modules/frustratometer.nf',
+            lifecycle_json=canonical_bytes({'error_strategy': 'terminate', 'max_retries': 0}),
+            condition='run_frustratometer == true',
+            expansion_authority='scripts/run_frustratometer_parent_fanout.py',
+            expansion_json=canonical_bytes({'authority': 'scripts/run_frustratometer_parent_fanout.py',
+                'child_model': 'pytorch_frustratometer', 'child_mode': 'analyze', 'child_stage': 'pytorch_frustratometer'})))
+        roles.append(NativeArtifactRole('pytorch_frustratometer:analysis', 'pytorch_frustratometer', 'output',
+            'frustration_analysis', 'platform/api/services/frustratometer/jobs.py:result_contract',
+            identity_authority='scripts/run_frustratometer_parent_fanout.py', publication_authority=entrypoint))
         dependencies['support_tool:scripts/lib/component_adapter.py'] = SelectedDependency(
             'support_tool:scripts/lib/component_adapter.py', 'support_tool',
             'scripts/lib/component_adapter.py', 'platform/api/component_runtime.py')
-        frustra_settings = p.get('frustrampnn_settings')
-        if isinstance(frustra_settings, str):
-            try:
-                frustra_settings = json.loads(frustra_settings)
-            except (ValueError, TypeError):
-                frustra_settings = None
-        if not isinstance(frustra_settings, dict):
-            unresolved('frustrampnn', 'effective_settings', entrypoint + ':requireCompleteFrustraMPNNSettings',
-                       'Selected stage requires complete typed native settings; none fabricated')
-
     # Parent identity does not replace the selected native generator's result
     # contract. Resolve through the existing family contract, not RFantibody.
     generator_family = ({'nanobody_binder': 'boltzgen',
@@ -1631,6 +1874,10 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             'analysis_contract_id': RESULT_CONTRACT, 'generator_model_id': workflow}
     elif reviewed and model_id == 'protonpottsmpnn' and workflow == 'protonpottsmpnn_design':
         from services.protonpottsmpnn_design import result_contract
+        result_payload = result_contract(mode)
+        retrieval_authority = result_payload['native_contract_authority']
+    elif reviewed and model_id == 'pytorch_frustratometer' and workflow == 'frustratometer_analysis':
+        from services.frustratometer.jobs import result_contract
         result_payload = result_contract(mode)
         retrieval_authority = result_payload['native_contract_authority']
     elif reviewed and model_id == 'ligandmpnn' and workflow == 'ligandmpnn_design':
@@ -1674,21 +1921,18 @@ def selected_execution_metadata(model_id: str, mode: str, effective_params: Dict
             'publication_authority': 'platform/api/services/bindcraft2_publication.py:publish_native_results',
             'publication_schema': 'bindcraft2.native-publication.v1',
         }
+    elif reviewed and workflow == 'family_msa' and model_id in {'family_msa_protein', 'family_msa_nucleic'}:
+        from services.family_msa.remote import family_msa_result_contract
+        result_payload = family_msa_result_contract(model_id)
+        retrieval_authority = 'platform/api/services/family_msa/remote.py:ingest_remote_family_msa_results'
     elif result.analysis_contract_id is None:
         unresolved(model_id, 'result_contract', retrieval_authority,
                    'Native result resolver does not establish a contract for selected identity')
-    # Selected Frustra analysis is admitted by its retained model-owned request,
-    # not the generic public launcher. Its compiler verifies that immutable batch.
-    selected_analysis = (reviewed and availability == 'internal'
-        and (model_id, mode, entrypoint) == ('frustrampnn', 'analyze', 'workflows/frustrampnn_analysis.nf')
-        and bool(p.get('_frustrampnn_child_v1')) and bool(p.get('frustrampnn_batch_manifest_path')))
-    if selected_analysis:
-        admission_authority = 'platform/api/services/frustrampnn/jobs.py:load_prepared_child'
-    if availability != 'public' and not selected_analysis:
+    if availability != 'public':
         unresolved(model_id, 'availability', authority, f'Declaration availability is {availability}; not public admission',
             blocks=('preview_acceptance', 'launch') if availability == 'internal' else
                    ('preview_acceptance', 'provision', 'launch'))
-    if model is not None and mode not in {item.id for item in model.modes} and not selected_analysis:
+    if model is not None and mode not in {item.id for item in model.modes}:
         unresolved(f'{model_id}/{mode}', 'mode_descriptor', entrypoint,
                    'Compiler/internal mode is not a declared public mode; native descriptor needs review')
     # Every selected process carries lifecycle and configured resource semantics;

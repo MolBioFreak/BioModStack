@@ -13,9 +13,9 @@
       "def": "apptainer/protenix.def",
       "approx_size_gb": 10,
       "sources": [
-        "nvcr.io/nvidia/cuda:12.8.0-cudnn-devel-ubuntu22.04",
-        "https://github.com/bytedance/Protenix @ bd54a05d047b8925a241056f36d619700604068a",
-        "https://download.pytorch.org/whl/cu128 (torch 2.7.1)",
+        "nvcr.io/nvidia/cuda:13.5.0-cudnn-devel-ubuntu24.04",
+        "https://github.com/bytedance/Protenix @ 85767b811c40ed46e73a9b39519cf6bfca8701ba",
+        "https://download.pytorch.org/whl/cu134 (torch 2.15.0+cu134)",
         "https://github.com/NVIDIA/cutlass @ v3.5.1"
       ],
       "smoke": [

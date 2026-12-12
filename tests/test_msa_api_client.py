@@ -217,7 +217,7 @@ def test_neurosnap_multipart_native_artifact_and_durable_id(tmp_path, setup):
     assert kwargs["data"] is None
     fields = {key: value for key, (filename, value) in kwargs["files"].items() if filename is None}
     assert fields == {"Query Sequence": json.dumps({"aa": {"query": SEQ}, "dna": {}, "rna": {}}),
-                      "Coverage": "35", "Identity threshold": "50", "Max Sequences": "1000000",
+                      "Coverage": "35", "Identity threshold": "25", "Max Sequences": "1000000",
                       "Force Uppercase": "false", "Pad Sequences": "false"}
     assert transport.calls[-1][1].endswith("/out/provider%20chosen%20MSA.a3m")
     assert Path(result["artifacts"][0]["path"]).read_bytes() == a3m(identifier="query")
@@ -296,6 +296,9 @@ def test_neurosnap_alias_defaults_and_bounds():
         "msa_neurosnap_force_uppercase": False, "msa_neurosnap_pad_sequences": False}) == {
             "coverage": 90, "identity_threshold": 25, "max_sequences": 10,
             "force_uppercase": False, "pad_sequences": False, "pairing_mode": "unpaired"}
+    assert api.validate_settings("neurosnap_api", {}) == {
+        "coverage": 35, "identity_threshold": 25, "max_sequences": 1000000,
+        "force_uppercase": False, "pad_sequences": False, "pairing_mode": "unpaired"}
     assert api.validate_settings("colabfold_api", {})["use_env"] is True
 
 
@@ -360,9 +363,17 @@ def test_restart_same_id_and_other_cache_root_blocked(tmp_path, setup):
     first = FixtureHTTP(response("fixture-job"), response("running"))
     with pytest.raises(api.PendingMSA):
         client(tmp_path, first, max_polls=1).prepare_msa(**setup)
+    # Same digest in a different cache root is always blocked regardless of concurrency cap.
+    same_digest_other_root = FixtureHTTP()
+    with pytest.raises(api.ReconciliationRequired):
+        client(tmp_path, same_digest_other_root).prepare_msa(**{**setup, "cache_root": tmp_path / "other"})
+    assert not same_digest_other_root.calls
+    # Different digest in another cache root is blocked when cap=1 is saturated.
     blocked = FixtureHTTP()
     with pytest.raises(api.ReconciliationRequired):
-        client(tmp_path, blocked).prepare_msa(**{**setup, "cache_root": tmp_path / "other", "settings": {"coverage": 40}})
+        client(tmp_path, blocked, neurosnap_max_concurrent=1).prepare_msa(
+            **{**setup, "cache_root": tmp_path / "other", "settings": {"coverage": 40}}
+        )
     assert not blocked.calls
     second = FixtureHTTP(*ns_success()[1:])
     result = client(tmp_path, second).prepare_msa(**setup)
@@ -917,3 +928,243 @@ def test_local_stop_records_submitted_id_without_poll_or_resubmit(tmp_path, setu
     second = FixtureHTTP(*ns_success()[1:])
     assert client(tmp_path, second).prepare_msa(**setup)['artifacts']
     assert all(method == 'GET' for method, _, _ in second.calls)
+
+
+def test_neurosnap_max_concurrent_env_default_and_min_clamp(monkeypatch):
+    monkeypatch.delenv("BMS_NEUROSNAP_MAX_CONCURRENT", raising=False)
+    assert api.neurosnap_max_concurrent() == 2
+    monkeypatch.setenv("BMS_NEUROSNAP_MAX_CONCURRENT", "4")
+    assert api.neurosnap_max_concurrent() == 4
+    monkeypatch.setenv("BMS_NEUROSNAP_MAX_CONCURRENT", "0")
+    assert api.neurosnap_max_concurrent() == 1
+    monkeypatch.setenv("BMS_NEUROSNAP_MAX_CONCURRENT", "-3")
+    assert api.neurosnap_max_concurrent() == 1
+    monkeypatch.setenv("BMS_NEUROSNAP_MAX_CONCURRENT", "not-an-int")
+    assert api.neurosnap_max_concurrent() == 2
+
+
+def test_neurosnap_parallel_digests_overlap_up_to_cap_and_block_beyond_cap(tmp_path, setup):
+    import threading
+
+    barrier = threading.Barrier(2, timeout=5.0)
+    release = threading.Event()
+    in_flight = 0
+    max_in_flight = 0
+    lock = threading.Lock()
+    seq_a = "ACDEFGHIKLMNPQRSTVWYA"
+    seq_b = "CDEFGHIKLMNPQRSTVWYAC"
+    seq_c = "DEFGHIKLMNPQRSTVWYACD"
+    a3ms = {
+        "job-a": f">query\n{seq_a}\n".encode(),
+        "job-b": f">query\n{seq_b}\n".encode(),
+        "job-c": f">query\n{seq_c}\n".encode(),
+    }
+
+    class ConcurrentNeurosnapTransport:
+        def __init__(self, job_id, sync_barrier):
+            self.job_id = job_id
+            self.sync_barrier = sync_barrier
+            self.calls = []
+
+        def request(self, method, url, **kwargs):
+            nonlocal in_flight, max_in_flight
+            self.calls.append((method, url))
+            if method == "POST" and "/job/submit/" in url:
+                return response(self.job_id)
+            if "/job/status/" in url:
+                if self.sync_barrier is not None:
+                    with lock:
+                        in_flight += 1
+                        max_in_flight = max(max_in_flight, in_flight)
+                    try:
+                        self.sync_barrier.wait()
+                        assert release.wait(timeout=5.0)
+                    finally:
+                        with lock:
+                            in_flight -= 1
+                return response("completed")
+            if "/job/data/" in url:
+                return response({"out": [["msa.a3m", "10"]]})
+            if "/job/file/" in url:
+                return response(a3ms[self.job_id])
+            raise AssertionError(f"unexpected {method} {url}")
+
+    results = {}
+    errors = []
+    both_at_status = threading.Event()
+
+    class SignalingBarrier:
+        def wait(self):
+            idx = barrier.wait()
+            if idx == 0:
+                both_at_status.set()
+
+    sig = SignalingBarrier()
+
+    def run_worker(key, seq, job_id):
+        try:
+            t = ConcurrentNeurosnapTransport(job_id, sig)
+            results[key] = client(tmp_path, t, neurosnap_max_concurrent=2).prepare_msa(**{**setup, "sequences": [seq]})
+        except Exception as exc:
+            errors.append((key, exc))
+
+    t1 = threading.Thread(target=run_worker, args=("a", seq_a, "job-a"))
+    t2 = threading.Thread(target=run_worker, args=("b", seq_b, "job-b"))
+    t1.start()
+    t2.start()
+    assert both_at_status.wait(timeout=5.0), f"Two Neurosnap workers did not overlap concurrently; errors={errors}"
+
+    # While 2 of 2 slots are live-locked, a 3rd distinct digest gets PendingMSA with zero HTTP calls.
+    third_transport = FixtureHTTP()
+    with pytest.raises(api.PendingMSA, match="concurrency limit reached") as exc_info:
+        client(tmp_path, third_transport, neurosnap_max_concurrent=2).prepare_msa(**{**setup, "sequences": [seq_c]})
+    assert not third_transport.calls
+    assert (exc_info.value.operation or {}).get("retry_after_seconds") == 3
+
+    # Same digest while live-locked gets PendingMSA without duplicate POST.
+    dup_transport = FixtureHTTP()
+    with pytest.raises(api.PendingMSA, match="serialized"):
+        client(tmp_path, dup_transport, neurosnap_max_concurrent=2).prepare_msa(**{**setup, "sequences": [seq_a]})
+    assert not dup_transport.calls
+
+    release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not errors, f"Worker errors: {errors}"
+    assert max_in_flight == 2
+    assert set(results) == {"a", "b"}
+
+    # After slots drain, seq_c runs cleanly and seq_a hits cache.
+    t3 = ConcurrentNeurosnapTransport("job-c", None)
+    res_c = client(tmp_path, t3, neurosnap_max_concurrent=2).prepare_msa(**{**setup, "sequences": [seq_c]})
+    assert not res_c["cache_hit"]
+    res_a_cached = client(tmp_path, FixtureHTTP(), neurosnap_max_concurrent=2).prepare_msa(**{**setup, "sequences": [seq_a]})
+    assert res_a_cached["cache_hit"]
+
+
+def test_colabfold_stays_strictly_single_slot_with_high_neurosnap_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv("BMS_NEUROSNAP_MAX_CONCURRENT", "6")
+    cache_root = tmp_path / "cache"
+    first = FixtureHTTP(response({"id": "cf-1"}), response({"status": "RUNNING"}))
+    with pytest.raises(api.PendingMSA):
+        client(tmp_path, first, max_polls=1).prepare_msa(
+            sequences=[SEQ], provider="colabfold_api", settings={}, cache_root=cache_root
+        )
+    second = FixtureHTTP()
+    with pytest.raises(api.ReconciliationRequired, match="reconcil|another provider operation"):
+        client(tmp_path, second).prepare_msa(
+            sequences=[SEQ2], provider="colabfold_api", settings={}, cache_root=cache_root
+        )
+    assert not second.calls
+
+
+def test_neurosnap_get_429_retry_after_honored_under_multislot(tmp_path, setup):
+    sleeps = []
+    transport = FixtureHTTP(
+        response("ns-rl-job"),
+        response("", 429, retry_after="12"),
+        response("completed"),
+        response({"out": [["msa.a3m", "10"]]}),
+        response(f">query\n{SEQ}\n".encode()),
+    )
+    cfg = api.ClientConfig(controller_root=tmp_path / "authority", poll_seconds=1, max_polls=3, safe_attempts=3, neurosnap_max_concurrent=6)
+    c = api.MSAClient(config=cfg, transport=transport, sleep=sleeps.append)
+    result = c.prepare_msa(**setup)
+    assert not result["cache_hit"]
+    assert sleeps == [12.0]
+
+
+def test_neurosnap_http_400_max_active_jobs_rolls_back_and_raises_pending_msa(tmp_path, setup):
+    limit_body = (
+        b"You've already reached the maximum number of active jobs that you are allowed to run at once. "
+        b"Please wait for some of your jobs to finish running before submitting a new job."
+    )
+    first = FixtureHTTP(response(limit_body, 400))
+    c = client(tmp_path, first)
+    with pytest.raises(api.PendingMSA, match="neurosnap active job limit reached") as exc_info:
+        c.prepare_msa(**setup)
+    assert (exc_info.value.operation or {}).get("retry_after_seconds") == 5
+    assert (exc_info.value.operation or {}).get("provider") == "neurosnap_api"
+
+    # Pre-submit state.json and active.json binding must be cleanly rolled back (no poisoning).
+    _, digest = c._identity(setup["sequences"], setup["provider"], setup["settings"])
+    entry = setup["cache_root"] / "neurosnap_api" / digest
+    assert not (entry / "state.json").exists()
+    active_path = tmp_path / "authority" / "neurosnap_api-active.json"
+    assert api.load_active_bindings(active_path) == {}
+
+    # Subsequent retry submits cleanly and succeeds without ReconciliationRequired.
+    retry = FixtureHTTP(*ns_success())
+    result = client(tmp_path, retry).prepare_msa(**setup)
+    assert not result["cache_hit"]
+    assert retry.calls[0][0] == "POST"
+
+    # Unrelated HTTP 400 errors MUST still fail closed with ReconciliationRequired.
+    other_setup = {**setup, "sequences": [SEQ2]}
+    other_400 = FixtureHTTP(response(b"Invalid query sequence format", 400))
+    with pytest.raises(api.ReconciliationRequired, match="never automatically resubmit"):
+        client(tmp_path, other_400).prepare_msa(**other_setup)
+    _, digest2 = c._identity(other_setup["sequences"], other_setup["provider"], other_setup["settings"])
+    assert (setup["cache_root"] / "neurosnap_api" / digest2 / "state.json").exists()
+
+
+def test_import_local_paired_a3m_entries_roundtrip_and_tamper_detection(tmp_path: Path):
+    seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALEHHHHHH"
+    seq_b = "MSVGELYSQCTRVWIPDPDEVWRSAELTKDYKEGDKSLQLRLEDETILEYPIDVQRNQLPFLRNPDILVGENDLTALSYLHEPAVLHNLKVR"
+    a3m_a = f">101\n{seq_a}\n>UniRef100_A1\n{seq_a}\n"
+    a3m_b = f">102\n{seq_b}\n>UniRef100_B1\n{seq_b}\n"
+
+    res = api.import_local_paired_a3m_entries(
+        entries=[
+            {
+                "sequences": [seq_a, seq_b],
+                "a3m_texts": [a3m_a, a3m_b],
+                "source_name": "test_pair_1",
+            }
+        ],
+        provider="colabfold_api",
+        settings={"use_env": True, "use_filter": True, "use_templates": False, "pairing_mode": "paired", "pairing_strategy": "greedy"},
+        cache_root=tmp_path,
+    )
+    assert res == {"imported": 1, "already_cached": 0, "errors": []}
+
+    # Idempotent re-import hits already_cached
+    res2 = api.import_local_paired_a3m_entries(
+        entries=[{"sequences": [seq_a, seq_b], "a3m_texts": [a3m_a, a3m_b], "source_name": "test_pair_1"}],
+        provider="colabfold_api",
+        settings={"use_env": True, "use_filter": True, "use_templates": False, "pairing_mode": "paired", "pairing_strategy": "greedy"},
+        cache_root=tmp_path,
+    )
+    assert res2 == {"imported": 0, "already_cached": 1, "errors": []}
+
+    # Canonical prepare_msa(..., cache_only=True) returns cache hit!
+    hit = api.prepare_msa(
+        sequences=[seq_a, seq_b],
+        provider="colabfold_api",
+        settings={"use_env": True, "use_filter": True, "use_templates": False, "pairing_mode": "paired", "pairing_strategy": "greedy"},
+        cache_root=tmp_path,
+        cache_only=True,
+    )
+    assert hit["cache_hit"] is True
+    assert len(hit["artifacts"]) == 2
+    assert [a["role"] for a in hit["artifacts"]] == ["paired", "paired"]
+
+    # Row-count mismatch is rejected
+    bad = api.import_local_paired_a3m_entries(
+        entries=[{"sequences": [seq_a, seq_b], "a3m_texts": [a3m_a, f">102\n{seq_b}\n"], "source_name": "mismatch"}],
+        provider="colabfold_api",
+        cache_root=tmp_path,
+    )
+    assert bad["imported"] == 0 and len(bad["errors"]) == 1 and "row count mismatch" in bad["errors"][0]
+
+    # Tampered chain-1-paired.a3m fails replay
+    entry_dir = Path(hit["artifacts"][1]["path"]).parent
+    (entry_dir / "chain-1-paired.a3m").write_text(f">102\n{seq_b}\n>UniRef100_TAMPER\n{seq_b}\n")
+    with pytest.raises(api.MSAAPIError, match="hash mismatch"):
+        api.prepare_msa(
+            sequences=[seq_a, seq_b],
+            provider="colabfold_api",
+            settings={"use_env": True, "use_filter": True, "use_templates": False, "pairing_mode": "paired", "pairing_strategy": "greedy"},
+            cache_root=tmp_path,
+            cache_only=True,
+        )

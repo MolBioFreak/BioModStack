@@ -28,6 +28,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--window-bp", required=False, type=int, default=100)
     parser.add_argument("--hotspot-max", required=False, type=int, default=40)
+    parser.add_argument("--min-clip-bp", required=False, type=int, default=15)
     parser.add_argument("--out-coverage-depth", required=True, type=Path)
     parser.add_argument("--out-position-gradient", required=True, type=Path)
     parser.add_argument("--out-gc-content", required=True, type=Path)
@@ -59,26 +60,41 @@ def read_first_fasta_record(path: Path) -> Tuple[str, str]:
 
 
 def parse_cigar(cigar: str) -> Tuple[int, int, int, bool]:
+    ref_span, lead_clip, trail_clip, n_offsets = parse_cigar_details(cigar)
+    return (ref_span, lead_clip, trail_clip, bool(n_offsets))
+
+
+def parse_cigar_details(cigar: str) -> Tuple[int, int, int, List[Tuple[int, int]]]:
+    """Return (ref_span, leading_clip_bp, trailing_clip_bp, n_splice_offsets).
+
+    Sums consecutive leading/trailing soft and hard clips (e.g. 50H10S -> 60 bp)
+    and records each internal N skip as (ref_offset_before_n, n_length).
+    """
     ref_span = 0
-    lead_soft = 0
-    trail_soft = 0
-    has_split_n = False
+    lead_clip = 0
+    trail_clip = 0
+    n_offsets: List[Tuple[int, int]] = []
     ops = [(int(length), op) for length, op in CIGAR_RE.findall(cigar)]
     if not ops:
-        return (0, 0, 0, False)
+        return (0, 0, 0, [])
 
-    if ops[0][1] == "S":
-        lead_soft = ops[0][0]
-    if ops[-1][1] == "S":
-        trail_soft = ops[-1][0]
+    lead_idx = 0
+    while lead_idx < len(ops) and ops[lead_idx][1] in {"S", "H"}:
+        lead_clip += ops[lead_idx][0]
+        lead_idx += 1
+
+    trail_idx = len(ops) - 1
+    while trail_idx >= lead_idx and ops[trail_idx][1] in {"S", "H"}:
+        trail_clip += ops[trail_idx][0]
+        trail_idx -= 1
 
     for length, op in ops:
+        if op == "N":
+            n_offsets.append((ref_span, length))
         if op in {"M", "D", "N", "=", "X"}:
             ref_span += length
-        if op == "N":
-            has_split_n = True
 
-    return (ref_span, lead_soft, trail_soft, has_split_n)
+    return (ref_span, lead_clip, trail_clip, n_offsets)
 
 
 def build_alignment_evidence(
@@ -86,10 +102,13 @@ def build_alignment_evidence(
     ref_name: str,
     ref_len: int,
     samtools_cmd: Sequence[str],
+    *,
+    min_clip_bp: int = 1,
 ) -> Tuple[List[int], List[int], int]:
     split_counts = [0] * (ref_len + 1)
     softclip_counts = [0] * (ref_len + 1)
     mapped_records = 0
+    clip_threshold = max(1, int(min_clip_bp))
 
     samtools_view_cmd = [*samtools_cmd, "view", "-F", "260", str(bam)]
     proc = subprocess.Popen(
@@ -116,7 +135,7 @@ def build_alignment_evidence(
         except ValueError:
             continue
 
-        if (flag & 0x104) != 0:
+        if (flag & 0x704) != 0:
             continue
 
         if pos <= 0 or pos > ref_len:
@@ -126,7 +145,7 @@ def build_alignment_evidence(
         if cigar == "*":
             continue
 
-        ref_span, lead_soft, trail_soft, has_split_n = parse_cigar(cigar)
+        ref_span, lead_clip, trail_clip, n_offsets = parse_cigar_details(cigar)
         if ref_span <= 0:
             continue
 
@@ -140,13 +159,27 @@ def build_alignment_evidence(
         tags = cols[11:]
         has_sa = any(tag.startswith("SA:Z:") for tag in tags)
         is_supplementary = (flag & 0x800) != 0
+        has_split_n = bool(n_offsets)
         split_evidence = is_supplementary or has_sa or has_split_n
         if split_evidence:
-            split_counts[pos] += 1
+            breakpoint_positions = set()
+            if lead_clip >= clip_threshold:
+                breakpoint_positions.add(pos)
+            if trail_clip >= clip_threshold:
+                breakpoint_positions.add(end)
+            for n_off, n_len in n_offsets:
+                donor = min(ref_len, max(1, pos + n_off - 1))
+                acceptor = min(ref_len, max(1, pos + n_off + n_len))
+                breakpoint_positions.add(donor)
+                breakpoint_positions.add(acceptor)
+            if not breakpoint_positions:
+                breakpoint_positions.add(pos)
+            for bp in breakpoint_positions:
+                split_counts[bp] += 1
 
-        if lead_soft > 0:
+        if lead_clip >= clip_threshold:
             softclip_counts[pos] += 1
-        if trail_soft > 0:
+        if trail_clip >= clip_threshold:
             softclip_counts[end] += 1
 
     stderr_text = ""
@@ -317,7 +350,7 @@ def write_hotspots_bed(path: Path, rows: Sequence[Dict[str, object]]) -> None:
             split_v = float(row["split"])
             soft_v = float(row["softclip"])
             combined = float(row["combined"])
-            name = f"junction_hotspot_{idx};split={split_v:.0f};soft={soft_v:.0f}"
+            name = f"junction_hotspot_{idx};split={split_v:.4f};soft={soft_v:.4f}"
             if max_score > 0:
                 score = int(round((combined / max_score) * 1000.0))
             else:
@@ -368,7 +401,7 @@ def write_report_sites(
                 score = 0
             score = max(0, min(1000, score))
 
-            bed_name = f"{site_id};split={split_v:.0f};soft={soft_v:.0f}"
+            bed_name = f"{site_id};split={split_v:.4f};soft={soft_v:.4f}"
             bed_handle.write(f"{chrom}\t{start1 - 1}\t{end1}\t{bed_name}\t{score}\t.\n")
 
             writer.writerow(
@@ -400,6 +433,7 @@ def main() -> None:
         ref_name,
         ref_len,
         args.samtools_cmd,
+        min_clip_bp=args.min_clip_bp,
     )
     depth_by_pos = read_coverage_depth(args.coverage_tsv, ref_len)
 
@@ -409,6 +443,7 @@ def main() -> None:
     windows = build_windows(ref_len, window_bp)
     split_prefix = build_prefix_sums(split_counts)
     soft_prefix = build_prefix_sums(softclip_counts)
+    depth_prefix = build_prefix_sums(depth_by_pos)
 
     gradient_entries: List[Tuple[int, int, float]] = []
     gc_entries: List[Tuple[int, int, float]] = []
@@ -416,31 +451,43 @@ def main() -> None:
     soft_entries: List[Tuple[int, int, float]] = []
 
     gc_window_values: List[float] = []
+    window_weights: List[float] = []
     gradient_values: List[float] = []
     split_values: List[float] = []
     soft_values: List[float] = []
 
     for start1, end1 in windows:
+        win_len = float(max(1, end1 - start1 + 1))
         mid = (start1 + end1) / 2.0
         gradient = ((mid - 1.0) / (ref_len - 1.0)) if ref_len > 1 else 0.0
         gc_pct = gc_percent_for_window(ref_seq, start1, end1)
         split_sum = float(range_sum(split_prefix, start1, end1))
         soft_sum = float(range_sum(soft_prefix, start1, end1))
+        depth_sum = float(range_sum(depth_prefix, start1, end1))
+        denom = depth_sum if depth_sum > 0.0 else win_len
+        split_density = split_sum / denom
+        soft_density = soft_sum / denom
 
         gradient_entries.append((start1, end1, gradient))
         gc_entries.append((start1, end1, gc_pct))
-        split_entries.append((start1, end1, split_sum))
-        soft_entries.append((start1, end1, soft_sum))
+        split_entries.append((start1, end1, split_density))
+        soft_entries.append((start1, end1, soft_density))
 
         gc_window_values.append(gc_pct)
+        window_weights.append(win_len)
         gradient_values.append(gradient)
-        split_values.append(split_sum)
-        soft_values.append(soft_sum)
+        split_values.append(split_density)
+        soft_values.append(soft_density)
 
-    mean_gc = sum(gc_window_values) / len(gc_window_values) if gc_window_values else 0.0
+    total_weight = sum(window_weights)
+    mean_gc = (
+        sum(value * weight for value, weight in zip(gc_window_values, window_weights)) / total_weight
+        if total_weight > 0.0
+        else 0.0
+    )
     variance_gc = (
-        sum((value - mean_gc) ** 2 for value in gc_window_values) / len(gc_window_values)
-        if gc_window_values
+        sum(((value - mean_gc) ** 2) * weight for value, weight in zip(gc_window_values, window_weights)) / total_weight
+        if total_weight > 0.0
         else 0.0
     )
     std_gc = math.sqrt(variance_gc)

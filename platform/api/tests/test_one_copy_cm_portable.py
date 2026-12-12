@@ -27,7 +27,7 @@ def test_real_compiler_portable_placement_and_canonical_reprep(roots, tmp_path, 
     monkeypatch.setattr(nextflow,'resolve_nextflow_executable',lambda:'nextflow')
     invocations = []
     nextflow.build_nextflow_command('conformational_mapping','map',
-        dict(materialized.launch_params,gpu_id=0,run_frustrampnn=True),str(roots['results']/'job'),
+        dict(materialized.launch_params,gpu_id=0,run_frustratometer=True),str(roots['results']/'job'),
         job_id='fixture',materialize_inputs=False,native_invocations=invocations)
     invocations[0].materialize_inputs(roots['results']/'job')
     worker_checkpoint = tmp_path/'worker-attempt/materialized/runtime/weights/selected.pt'

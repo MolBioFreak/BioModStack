@@ -7,8 +7,10 @@ No result is a binding verdict; sampled patch recovery is not sequence likelihoo
 import argparse
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 
 CHECKPOINT = Path('/foundry/checkpoints/ligandmpnn_v_32_010_25.pt')
@@ -213,7 +215,35 @@ def execute(request, out):
     return result
 
 
+def _load_jit_cache_module():
+    here = Path(__file__).resolve().parent
+    for candidate in (here / 'jit_cache.py', here / 'lib' / 'jit_cache.py'):
+        if candidate.is_file():
+            spec = importlib.util.spec_from_file_location('bms_jit_cache', candidate)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    return None
+
+
+def _configure_jit_cache(private_root: Path | None = None):
+    jit_mod = _load_jit_cache_module()
+    if jit_mod is None:
+        return None
+    ignore = ('/tmp/triton', '/cache/triton') if os.environ.get('BMS_JIT_CACHE_ROOT', '').strip() else None
+    try:
+        return jit_mod.apply_jit_cache_env(
+            private_root=private_root or (Path.cwd() / '.foundry_jit_cache'),
+            keys=('TORCH_EXTENSIONS_DIR', 'TRITON_CACHE_DIR', 'TORCHINDUCTOR_CACHE_DIR', 'CUEQ_TRITON_CACHE_DIR'),
+            ignore_existing_values=ignore,
+        )
+    except Exception:
+        return None
+
+
 def main():
+    _configure_jit_cache()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('request_json')
     parser.add_argument('output_directory')

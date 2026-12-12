@@ -11,7 +11,7 @@ from routers import files
 from services import binder_source_materialization
 import paths
 from scripts.lib import portable_inputs as portable
-from test_denovo_remote_inputs import roots, compile_cad, place
+from _remote_fixtures import cad_roots as roots, compile_cad, place_cad as place
 
 
 def test_managed_import_uses_existing_read_authority(tmp_path, monkeypatch):

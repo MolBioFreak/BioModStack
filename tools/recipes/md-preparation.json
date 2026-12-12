@@ -1,25 +1,76 @@
 {
   "schema": "bms.tool-recipe.v1",
   "id": "md-preparation",
-  "name": "MD preparation (AmberTools, ParmEd)",
-  "label": "starting-point",
+  "name": "MD preparation (AmberTools 26.0, ParmEd 4.3.1, PROPKA 3.5.1, PDB2PQR 3.8.0)",
+  "label": "builds-from-clean",
   "modules": [
     "molecular_dynamics"
   ],
   "upstream": {
-    "homepage": "https://ambermd.org/AmberTools.php"
+    "homepage": "https://ambermd.org/AmberTools.php",
+    "also": [
+      "https://github.com/jensengroup/propka",
+      "https://github.com/Electrostatics/pdb2pqr"
+    ]
   },
-  "notes": "The definition unpacks a conda-pack archive that is not shipped here, because it is a build product, not source. Not yet built from clean by us: expect to fix things.",
+  "notes": "Reproducible conda-forge lockfile image holding AmberTools 26.0 (tleap, pdb4amber, sander), ParmEd 4.3.1, and Biopython 1.88, plus pinned propka==3.5.1 and pdb2pqr==3.8.0 for static-pH protonation assignment, protein-DNA (ff19SB+OL15+OPC), and non-standard system preparation. No OpenMM or duplicate GROMACS; default-pH protein-only AMBER19SB+OPC runs prepare natively in GROMACS 2026.2.",
   "images": [
     {
-      "filename": "md-preparation-v1.sif",
+      "filename": "md-preparation-v2.sif",
       "def": "containers/md-preparation/Apptainer.def",
-      "approx_size_gb": 6,
+      "approx_size_gb": 0.8,
       "build_dir": "containers/md-preparation",
-      "requires_files": [
-        "containers/md-preparation/md-preparation-v1.tar.gz"
+      "sources": [
+        "mambaorg/micromamba@sha256:e3797091302382ea841498bc93a7b0a50f7c1448333d5e946d2d1608d0c5f43d",
+        "https://pypi.org/project/propka/3.5.1/",
+        "https://pypi.org/project/pdb2pqr/3.8.0/"
       ],
-      "requires_note": "It is a conda-pack archive of a conda-forge environment holding AmberTools 24.8, OpenMM 8.3.1, ParmEd 4.3.0 and GROMACS 2025.3: create that environment, run conda-pack on it, and save the archive under that name."
+      "smoke": [
+        {
+          "name": "parmed-version",
+          "argv": [
+            "python",
+            "-c",
+            "import parmed, Bio; print(parmed.__version__, Bio.__version__)"
+          ]
+        },
+        {
+          "name": "propka-pdb2pqr-import",
+          "argv": [
+            "python",
+            "-c",
+            "import propka, pdb2pqr; assert propka.__version__ == \"3.5.1\"; assert pdb2pqr.__version__ == \"3.8.0\"; print(propka.__version__, pdb2pqr.__version__)"
+          ]
+        },
+        {
+          "name": "pdb4amber-present",
+          "argv": [
+            "which",
+            "pdb4amber"
+          ]
+        },
+        {
+          "name": "sander-present",
+          "argv": [
+            "which",
+            "sander"
+          ]
+        },
+        {
+          "name": "propka3-version",
+          "argv": [
+            "propka3",
+            "--version"
+          ]
+        },
+        {
+          "name": "pdb2pqr-version",
+          "argv": [
+            "pdb2pqr",
+            "--version"
+          ]
+        }
+      ]
     }
   ],
   "weights": []

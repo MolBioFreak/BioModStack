@@ -251,7 +251,7 @@ def test_protein_local_redesign_uses_peer_validator_suite_contract() -> None:
     assert "process ESMFold2FromPdb" in esmfold_text
     assert "validation/esmfold2" in esmfold_text
     assert "plr_run_boltz_validation" not in workflow_text
-    assert "enum: [boltz2, esmfold2, protenix_v2]" in model_text
+    assert "enum: [boltz2, esmfold2, protenix_v2, opendde_v2]" in model_text
 
 
 def test_protein_local_validator_failure_policy_is_scoped_to_plr() -> None:

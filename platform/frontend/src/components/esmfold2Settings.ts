@@ -15,6 +15,7 @@ export interface Esmfold2Settings {
     seed: number | null;
     msa_max_sequences: number | null;
     msa_remove_insertions: boolean;
+    esmfold2_gpu_count: number;
 }
 export function hydrateEsmfold2Settings(saved?: Record<string, unknown>): Esmfold2Settings {
     const read = (key: string, fallback: unknown) => saved && Object.prototype.hasOwnProperty.call(saved, key)
@@ -34,6 +35,7 @@ export function hydrateEsmfold2Settings(saved?: Record<string, unknown>): Esmfol
         seed: optional('seed'),
         msa_max_sequences: optional('msa_max_sequences'),
         msa_remove_insertions: bool(read('msa_remove_insertions', true)),
+        esmfold2_gpu_count: (() => { const raw = read('esmfold2_gpu_count', 1); return raw === null || raw === '' ? 1 : Number(raw); })(),
     };
 }
 export function esmfold2SettingsError(settings: Esmfold2Settings): string | null {
@@ -42,7 +44,7 @@ export function esmfold2SettingsError(settings: Esmfold2Settings): string | null
     if (!['smoke', 'standard', 'thorough', 'custom'].includes(settings.quality_preset)) return 'Unsupported ESMFold2 quality preset.';
     for (const [key, min, max] of [
         ['num_loops', 1, 12], ['num_sampling_steps', 1, 1000], ['num_diffusion_samples', 1, 8],
-        ['seed', 0, 2147483647], ['msa_max_sequences', 1, 10000],
+        ['seed', 0, 2147483647], ['msa_max_sequences', 1, 10000], ['esmfold2_gpu_count', 1, 16],
     ] as const) {
         const value = settings[key];
         if (value === null && (key === 'seed' || key === 'msa_max_sequences')) continue;

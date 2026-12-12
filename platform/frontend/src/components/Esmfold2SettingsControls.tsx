@@ -36,6 +36,15 @@ export function Esmfold2SettingsControls({ value, onChange }: {
         </div>
         <label className="flex gap-2 text-sm"><input type="checkbox" checked={value.use_msa} onChange={e => onChange({ ...value, use_msa: e.target.checked })} />Use ESMFold2 MSA</label>
         <label className="flex gap-2 text-sm"><input type="checkbox" checked={value.msa_remove_insertions} onChange={e => onChange({ ...value, msa_remove_insertions: e.target.checked })} />Remove lowercase A3M insertions</label>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <label className="text-xs text-content-muted">GPUs (Sharded)
+                <input type="number" aria-label="ESMFold2 GPUs (Sharded)" min={1} max={16} step={1}
+                    className="w-full bg-surface border border-border-primary rounded px-2 py-1.5 text-content-primary text-sm"
+                    value={Number.isFinite(value.esmfold2_gpu_count) ? value.esmfold2_gpu_count : ''}
+                    onChange={e => onChange({ ...value, esmfold2_gpu_count: Math.max(1, Math.min(16, Number.parseInt(e.target.value, 10) || 1)) })} />
+                <span className="text-content-muted">1–16 · single-host colabfold-cuda sharding</span>
+            </label>
+        </div>
         <p className="text-xs text-slate-400">Full supports MSA conditioning; Fast does not. Full selects the full checkpoint, not a quality guarantee. The preset sets the displayed native inference controls; custom values use the supported BMS ranges. Structure samples is the number of output structures per input, separate from parallel jobs. MSA is optional; choose its hosted provider in MSA Quality Options below.</p>
         {error && <p role="alert" className="text-sm text-red-400">{error}</p>}
     </div>;

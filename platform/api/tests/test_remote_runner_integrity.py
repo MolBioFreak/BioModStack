@@ -11,7 +11,7 @@ from database import ExecutionTarget, Job
 from services.remote_execution import targets, executor as ex
 from services.remote_execution.contracts import ExecutionTargetActivateRequest
 from test_vast_inventory_reconciliation import store as attachment_store, inventory
-from test_remote_lifecycle_gaps import store, preparing, lifecycle_invocation
+from _remote_fixtures import store, preparing, lifecycle_invocation
 from test_managed_runtime_safety import critical_package
 
 
@@ -145,8 +145,13 @@ async def test_pinned_generation_drives_launch_and_retained_attempt_control(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('race', [None, 'attachment', 'lease', 'claim'])
-@pytest.mark.parametrize('resume', [False, True])
+@pytest.mark.parametrize('race,resume', [
+    (None, False),
+    (None, True),
+    ('attachment', False),
+    ('lease', True),
+    ('claim', False),
+])
 async def test_launch_mismatch_invalidates_only_observed_ready_generation(store, monkeypatch, race, resume):
     await preparing(store)
     async with store() as s:
@@ -162,7 +167,7 @@ async def test_launch_mismatch_invalidates_only_observed_ready_generation(store,
             j.nextflow_run_id, j.remote_attempt_id, j.remote_state = 'remote:attempt', 'attempt', 'staging'
         await s.commit()
     if resume:
-        from test_remote_lifecycle_gaps import receipt
+        from _remote_fixtures import receipt
         async def status(*_): return receipt('prepared')
         monkeypatch.setattr(ex, 'remote_status', status)
     calls = []

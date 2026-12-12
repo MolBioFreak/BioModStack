@@ -1,0 +1,56 @@
+{
+  "schema": "biomodstack.epi2me_workflow_lock.v1",
+  "lock_version": 1,
+  "workflow_id": "wf_aav_qc",
+  "slug": "wf-aav-qc",
+  "display_name": "EPI2ME AAV QC (wf-aav-qc)",
+  "runtime_policy": {
+    "network": "forbidden",
+    "nxf_offline": true
+  },
+  "upstream": {
+    "repository": "https://github.com/epi2me-labs/wf-aav-qc.git",
+    "tag": "v1.3.2",
+    "commit": "86cf1cd059439903b95f86a36a465000ab53e1b7"
+  },
+  "source": {
+    "path": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-aav-qc/v1.3.2/source",
+    "commit": "86cf1cd059439903b95f86a36a465000ab53e1b7"
+  },
+  "nextflow": {
+    "version": "25.10.0",
+    "build": "10289",
+    "executable": "${BMS_RUNTIME_HOME}/nextflow-25.10.0/nextflow",
+    "launcher": {
+      "url": "https://github.com/nextflow-io/nextflow/releases/download/v25.10.0/nextflow",
+      "sha256": "2a398d1dbf3a7258218ae8991429369ac4fdd86cb99b8c6c8f6c922202d9d524"
+    },
+    "framework": {
+      "url": "https://www.nextflow.io/releases/v25.10.0/nextflow-25.10.0-one.jar",
+      "sha256": "2189a0147496fa2ce32230cfbe4972c2017c0e1795d4bc9fe8ffbceb2a0ee3f2"
+    }
+  },
+  "containers": {
+    "cache_dir": "${BMS_CONTAINER_DIR}/ngs/epi2me/wf-aav-qc/v1.3.2/images",
+    "images": [
+      {
+        "label": "wf_common",
+        "uri": "docker://ontresearch/wf-common:shaf98a224e07799dc5df2e5a364d51333f52fc0f4e",
+        "cache_file": "ontresearch-wf-common-shaf98a224e07799dc5df2e5a364d51333f52fc0f4e.img",
+        "optional": false
+      },
+      {
+        "label": "wf_aav_qc",
+        "uri": "docker://ontresearch/wf-aav-qc:shacb89a8b188048347596ad46a23455f035fc67752",
+        "cache_file": "ontresearch-wf-aav-qc-shacb89a8b188048347596ad46a23455f035fc67752.img",
+        "optional": false
+      },
+      {
+        "label": "medaka",
+        "uri": "docker://ontresearch/medaka:shacf8338462607b17b1d68dbce212cb93daea50bad",
+        "cache_file": "ontresearch-medaka-shacf8338462607b17b1d68dbce212cb93daea50bad.img",
+        "optional": false
+      }
+    ]
+  }
+}

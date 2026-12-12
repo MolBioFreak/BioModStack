@@ -1,0 +1,249 @@
+From 2afe61dbe37c8bfac09511696e5e1653f5f7c40d Mon Sep 17 00:00:00 2001
+From: BioModStack Patch Builder <bms-builder@local>
+Date: Wed, 9 Dec 2026 18:57:56 -0600
+Subject: [PATCH 3/5] ESMFold 2.1: GPU FP8 quant, towerLent/ef2Pair16 on
+ Ada/Blackwell, f/ compaction, vectorized int8 expand
+
+---
+ ef2/src/ef2.cu    |  14 +++++-
+ ef2/src/trunk.cuh | 118 ++++++++++++++++++++++++++++++++++++++++++++--
+ plm/esmc.cuh      |  28 +++++++++--
+ 3 files changed, 151 insertions(+), 9 deletions(-)
+
+diff --git a/ef2/src/ef2.cu b/ef2/src/ef2.cu
+index 0ee6e51f3dd5f55652ddd28cd9a5d166a9fb1a98..248d692aeaaeb32003136267af3020bb15cbaafd 100644
+--- a/ef2/src/ef2.cu
++++ b/ef2/src/ef2.cu
+@@ -143,7 +143,7 @@ static int foldInput(const Opts& o, bool warm) {
+   bool towerLent = false;
+   size_t towerBytes = 0;
+   for (auto& sg : M.segs) towerBytes += sg.residentBytes;
+-  if (mg::WORLD == 1 && !warm && !check && !SHORT_PAIR_ROOM && towerBytes && FAST && e.pair == 256 && hopperKernels()) {
++  if (mg::WORLD == 1 && !warm && !check && !SHORT_PAIR_ROOM && towerBytes && FAST && e.pair == 256 && (hopperKernels() || fp8Tensor())) {
+     // (a tower the last fold parked comes back before the language model: the room as it will be with it on the card,
+     //  so a served job judges its paths as the same fold run alone does)
+     size_t own = shortPairRoomHere();
+@@ -635,9 +635,19 @@ static int foldMain(int argc, char** argv) {
+   size_t dropped = 0;
+   if (FAST) {
+     Wh("f/blocks/0/pairTransition/transition1");
++    auto foldHalf = [](const std::string& k) {
++      if (!WH_AT.count(k) || M.len(k) < 16384) return false;
++      if (k.rfind("f/blocks/", 0) && k.rfind("f/confidence/blocks/", 0) &&
++          k.rfind("f/diffusion/tokenBlocks/", 0) && k.rfind("f/diffusion/sTransitions/", 0) &&
++          k.rfind("f/diffusionAtomEncoder/blocks/", 0) && k.rfind("f/diffusionAtomDecoder/blocks/", 0)) return false;
++      static const char* const keepSub[] = { "Norm", "norm", "Scale", "scale", "Offset", "offset", "Bias", "bias", "pairBiasWeights" };
++      for (const char* s : keepSub) if (k.find(s) != std::string::npos) return false;
++      return true;
++    };
++    dropped += compactWeights(M.at("f/blocks/0/pairTransition/transition1").seg, foldHalf);
+     if (M.has("c/blocks/0/qkv/weights")) {           // (a resident tower has no float32 copy to drop)
+       Wh("c/blocks/0/qkv/weights");
+-      dropped = compactWeights(M.at("c/blocks/0/qkv/weights").seg, towerHalf);
++      dropped += compactWeights(M.at("c/blocks/0/qkv/weights").seg, towerHalf);
+     }
+   }
+   if (profile) {          // (--profile: the start-up's times too)
+diff --git a/ef2/src/trunk.cuh b/ef2/src/trunk.cuh
+index 857572588ea932c6aadc3fb391d8f245078cd888..1a4581c9c7abd9674753524f9b89376a4ca91f26 100644
+--- a/ef2/src/trunk.cuh
++++ b/ef2/src/trunk.cuh
+@@ -221,7 +221,8 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
+   }
+   // (the Hopper path on a bf16 pair computes the output gate in its output kernel: no t2)
+   const bool hopGated = std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16> && C == tri90::CZ && tri90::use(L) && PAIR16 && !fp8Tensor();
+-  half* t2 = hopGated ? nullptr : scratch<half>("ftri.t2", plane * C);
++  const bool fp8Tri = std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16> && fp8Tensor();
++  half* t2 = (hopGated || fp8Tri) ? nullptr : scratch<half>("ftri.t2", plane * C);
+   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
+     // FP8 operands where the card has FP8 tensor instructions (fp8Tensor): both directions in the outgoing layout - the
+     // incoming one's input kernel reading the pair transposed (RectMap's T) - through an e4m3 GEMM into the bf16 product
+@@ -321,6 +322,53 @@ __global__ void addIntoBf16K(const float4* __restrict__ x, uint2* __restrict__ p
+   *h1 = __floats2bfloat162_rn(b.x + v.z, b.y + v.w);
+   pair[i] = u;
+ }
++// GPU FP8 quantization helpers for transition256 (zero CPU memcpy stall, reads Fh() directly)
++__global__ void ef2HalfAmaxK(const half* __restrict__ in, size_t n, uint32_t* __restrict__ outBits) {
++  float m = 0.f;
++  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
++    m = fmaxf(m, fabsf(__half2float(in[i])));
++  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
++  __shared__ float sm[8];
++  if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = m;
++  __syncthreads();
++  if (threadIdx.x < 8) {
++    float v = sm[threadIdx.x];
++    for (int o = 4; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffu, v, o));
++    if (threadIdx.x == 0) atomicMax(outBits, __float_as_uint(v));
++  }
++}
++__global__ void ef2QuantW2TK(const half* __restrict__ w2, __nv_fp8_e4m3* __restrict__ out, int I, int C, float sc) {
++  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x, total = (size_t)I * C;
++  if (t >= total) return;
++  int c = (int)(t / I), i = (int)(t % I);
++  out[t] = __nv_fp8_e4m3(__half2float(w2[(size_t)i * C + c]) * sc);
++}
++__global__ void ef2QuantW1Tf8K(const half* __restrict__ w1, __nv_fp8_e4m3* __restrict__ out, int C, int I, float sc) {
++  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x, total = (size_t)C * 2 * I;
++  if (t >= total) return;
++  constexpr int NC = tf8::NC;
++  int k = (int)(t % C);
++  size_t row = t / C;
++  int n = (int)(row % NC);
++  size_t grp = row / NC;
++  int h = (int)(grp & 1), j = (int)(grp >> 1);
++  out[t] = __nv_fp8_e4m3(__half2float(w1[(size_t)k * 2 * I + (size_t)h * I + (size_t)j * NC + n]) * sc);
++}
++inline float ef2ScaleOf(const half* h, size_t n, float& inv) {
++  static uint32_t* dAmax = nullptr;
++  if (!dAmax) CK(devMalloc(&dAmax, sizeof(uint32_t)));
++  CK(cudaMemsetAsync(dAmax, 0, sizeof(uint32_t), STREAM));
++  unsigned g = (unsigned)std::min<size_t>((n + 255) / 256, 256);
++  ef2HalfAmaxK<<<g, 256, 0, STREAM>>>(h, n, dAmax);
++  uint32_t bits = 0;
++  CK(cudaMemcpyAsync(&bits, dAmax, sizeof(uint32_t), cudaMemcpyDeviceToHost, STREAM));
++  CK(cudaStreamSynchronize(STREAM));
++  float amax = 0.f; memcpy(&amax, &bits, sizeof(float));
++  const float sc = amax > 0.f ? 448.f / amax : 1.f;
++  inv = 1.f / sc;
++  return sc;
++}
++
+ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
+   int I = (int)dimOf("f/" + Tn + "transition2", 0);
+   // an H100/H200 from 256 x 256 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
+@@ -328,7 +376,69 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
+   // whole waves of transitionUpK within ~64 MB of widened rows (see transitionUpWaveRows) - or 1 GB where the card
+   // has the room: fewer, larger down-projection GEMMs, which cuBLAS runs on a faster kernel past ~100k rows. The
+   // trunk at 988 tokens 2556 -> 2485 ms (-2.8%), at 494 601 -> 598, at 261 194 -> 193, byte-identical on all three
+-  const size_t budget = roomFor((size_t)1 << 30, {"ftr.g", "ftr.gbf"}) ? (size_t)1 << 30 : (size_t)64 << 20;
++  const size_t budget = roomFor((size_t)1 << 30, {"ftr.g", "ftr.gbf", "ftr.g8"}) ? (size_t)1 << 30 : (size_t)64 << 20;
++  static const bool midCard = [] {
++    int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
++    CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
++    return (size_t)perSm < 2 * (transitionUpSmem<256, 8>() + 1024);
++  }();
++  // Fast FP8 path on Ada/Blackwell (and any fp8Tensor card where tf8 applies): works on BOTH bf16 (PAIR16) and float (!PAIR16, e.g. BioEmu2)
++  // without allocating/caching dead f16 w1t tiles or stalling the CPU on host weight copies.
++  if (fused256Big() && fp8Tensor() && tf8::BUILT && C == tf8::C && (I % tf8::NC) == 0 && (midCard || !PAIR16) && fitsSmem(tf8::smem())) {
++    using F8 = __nv_fp8_e4m3;
++    struct W8 { const F8* w; float alpha; };
++    static std::map<std::string, W8> w8Cache;
++    static const bool w8Hook = (FORGET_HOOKS.push_back([] { w8Cache.clear(); }), true);
++    (void)w8Hook;
++    auto wit = w8Cache.find(Tn);
++    if (wit == w8Cache.end()) {
++      const half* w2h = Fh(Tn + "transition2");
++      float inv = 1.f;
++      const float sc = ef2ScaleOf(w2h, (size_t)I * C, inv);
++      F8* d = wpool<F8>((size_t)C * I);
++      ef2QuantW2TK<<<blocks((size_t)C * I), 256, 0, STREAM>>>(w2h, d, I, C, sc);
++      wit = w8Cache.emplace(Tn, W8{d, inv}).first;
++    }
++    struct W1q { const F8* w; float invS; };
++    static std::map<std::string, W1q> w1qCache;
++    static const bool w1qHook = (FORGET_HOOKS.push_back([] { w1qCache.clear(); }), true);
++    (void)w1qHook;
++    auto qit = w1qCache.find(Tn);
++    if (qit == w1qCache.end()) {
++      const half* w1h = Fh(Tn + "transition1");
++      float inv = 1.f;
++      const float sc = ef2ScaleOf(w1h, (size_t)C * 2 * I, inv);
++      F8* d = wpool<F8>((size_t)C * 2 * I);
++      ef2QuantW1Tf8K<<<blocks((size_t)C * 2 * I), 256, 0, STREAM>>>(w1h, d, C, I, sc);
++      qit = w1qCache.emplace(Tn, W1q{d, inv}).first;
++    }
++    const W1q w1q = qit->second;
++    const size_t chunkM = std::max<size_t>(tf8::R, (budget / (size_t)I) / tf8::R * tf8::R);
++    F8* gm = scratch<F8>("ftr.g8", std::min(P, chunkM) * I);
++    if (PAIR16) {
++      using B16 = __nv_bfloat16;
++      static bool attrTf8B = false;
++      if (!attrTf8B) { smemAttr((tf8::transitionUpF8K<B16>), (int)tf8::smem()); attrTf8B = true; }
++      for (size_t r0 = 0; r0 < P; r0 += chunkM) {
++        size_t r = std::min(chunkM, P - r0);
++        B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
++        tf8::transitionUpF8K<B16><<<(unsigned)((r + tf8::R - 1) / tf8::R), 32 * tf8::WARPS, tf8::smem(), STREAM>>>(
++          reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1q.w, w1q.invS, gm, r, I);
++        fp8GemmTN(C, (int)r, I, wit->second.alpha, wit->second.w, I, 0, gm, I, 0, rows, C, 0, 1, CUDA_R_16BF, 1.f);
++      }
++    } else {
++      static bool attrTf8F = false;
++      if (!attrTf8F) { smemAttr((tf8::transitionUpF8K<float>), (int)tf8::smem()); attrTf8F = true; }
++      for (size_t r0 = 0; r0 < P; r0 += chunkM) {
++        size_t r = std::min(chunkM, P - r0);
++        float* rows = pair + r0 * C;
++        tf8::transitionUpF8K<float><<<(unsigned)((r + tf8::R - 1) / tf8::R), 32 * tf8::WARPS, tf8::smem(), STREAM>>>(
++          rows, F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1q.w, w1q.invS, gm, r, I);
++        fp8GemmTN(C, (int)r, I, wit->second.alpha, wit->second.w, I, 0, gm, I, 0, rows, C, 0, 1, CUDA_R_32F, 1.f);
++      }
++    }
++    return;
++  }
+   static std::map<std::string, half*> w1tCache;
+   static const bool w1tHook = (FORGET_HOOKS.push_back([] { w1tCache.clear(); }), true);
+   (void)w1tHook;
+@@ -838,8 +948,8 @@ inline bool pairFitsTimes(size_t pairs, int C, double times) {
+ // those kernels: the trunk 9.54 -> 8.24 s at 2,500, 14.43 -> 12.48 s at 3,000, pLDDT 24.75 / 24.74, 25.54 / 25.52 (2026-12-06)
+ inline bool ef2Pair16(int L, int C) {
+   if (!(FAST && C == 256 && L >= fused256MinTokens() && fused256Big() && bf16Mma())) return false;
+-  static const bool hopper = hopperKernels();
+-  return hopper ? pairFitsTimes((size_t)L * L, C, 6) : !shortPair((size_t)L * L, C);
++  static const bool fast16 = hopperKernels() || fp8Tensor();
++  return fast16 ? pairFitsTimes((size_t)L * L, C, 6) : !shortPair((size_t)L * L, C);
+ }
+ inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,
+                         bool p16In = false, bool p16Out = true, const char* buf = "ef2.p16") {
+diff --git a/plm/esmc.cuh b/plm/esmc.cuh
+index 93b3f55f7c93c41e352cd99a389b77da51bfa8ca..ab4d0fa8774bde71e8e74d90d006f6b30cc1770c 100644
+--- a/plm/esmc.cuh
++++ b/plm/esmc.cuh
+@@ -215,7 +215,25 @@ __global__ void expandRowsInt8K(const signed char* __restrict__ q, const __half*
+ // (and a block of rows), expanded the same way into [in, out]
+ __global__ void expandColumnsInt8K(const signed char* __restrict__ q, const float* __restrict__ scale, __half* __restrict__ w,
+                                    int out, int g) {
+-  int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
++  int row = blockIdx.y;
++  if ((out & 3) == 0 && (((uintptr_t)q & 3) == 0) && (((uintptr_t)scale & 15) == 0) && (((uintptr_t)w & 7) == 0)) {
++    int col4 = blockIdx.x * blockDim.x + threadIdx.x;
++    int out4 = out >> 2;
++    if (col4 < out4) {
++      size_t sIdx4 = (size_t)(row / g) * out4 + col4;
++      size_t qIdx4 = (size_t)row * out4 + col4;
++      float4 sc = __ldg(reinterpret_cast<const float4*>(scale) + sIdx4);
++      char4 qv = __ldg(reinterpret_cast<const char4*>(q) + qIdx4);
++      __half2 h0 = __floats2half2_rn(sc.x * (float)qv.x, sc.y * (float)qv.y);
++      __half2 h1 = __floats2half2_rn(sc.z * (float)qv.z, sc.w * (float)qv.w);
++      uint2 packed;
++      packed.x = *reinterpret_cast<const uint32_t*>(&h0);
++      packed.y = *reinterpret_cast<const uint32_t*>(&h1);
++      reinterpret_cast<uint2*>(w)[qIdx4] = packed;
++    }
++    return;
++  }
++  int col = blockIdx.x * blockDim.x + threadIdx.x;
+   if (col < out) {
+     size_t idx = (size_t)row * out + col;
+     w[idx] = __float2half(__ldg(scale + (size_t)(row / g) * out + col) * (float)__ldg(q + idx));
+@@ -348,7 +366,9 @@ inline TowerW8 towerW8(const std::string& w, int in, int out) {
+       }
+       __half* e = scratch<__half>("tower.w16", r.elements);
+       const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
+-      expandColumnsInt8K<<<dim3((unsigned)((out + 255) / 256), (unsigned)in), 256, 0, STREAM>>>(r.codes, r.scales32, e, out, g);
++      bool v4 = (out & 3) == 0 && (((uintptr_t)r.codes & 3) == 0) && (((uintptr_t)r.scales32 & 15) == 0) && (((uintptr_t)e & 7) == 0);
++      int bx = v4 ? ((out >> 2) + 255) / 256 : (out + 255) / 256;
++      expandColumnsInt8K<<<dim3((unsigned)bx, (unsigned)in), 256, 0, STREAM>>>(r.codes, r.scales32, e, out, g);
+       w16 = e;
+     } else w16 = Wh(towerKey(w));                        // the f16 mirror, [in, out]
+     towerColAmaxK<<<(unsigned)((out + 255) / 256), 256, 0, STREAM>>>(w16, sw, in, out);
+@@ -430,7 +450,9 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t
+     }
+     __half* w16 = scratch<__half>("tower.w16", r.elements);
+     const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
+-    expandColumnsInt8K<<<dim3((unsigned)((out + 255) / 256), (unsigned)in), 256, 0, STREAM>>>(r.codes, r.scales32, w16, out, g);
++    bool v4 = (out & 3) == 0 && (((uintptr_t)r.codes & 3) == 0) && (((uintptr_t)r.scales32 & 15) == 0) && (((uintptr_t)w16 & 7) == 0);
++    int bx = v4 ? ((out >> 2) + 255) / 256 : (out + 255) / 256;
++    expandColumnsInt8K<<<dim3((unsigned)bx, (unsigned)in), 256, 0, STREAM>>>(r.codes, r.scales32, w16, out, g);
+     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &alpha, w16, CUDA_R_16F, out, xh, CUDA_R_16F, in, &beta,
+                     Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+     return;

@@ -350,7 +350,9 @@ async def test_valid_toy_structures_use_only_hashed_snapshots(tmp_path, monkeypa
             rows = list((await session.execute(select(Design).order_by(Design.name))).scalars())
             assert [r.name for r in rows] == ['a', 'b']
             # Unversioned metrics/CIF cannot establish native token-mean authority.
-            assert rows[1].plddt_overall is None and rows[1].residue_plddt == [80.0]
+            from services.metric_extractors.heavy_arrays import load_residue_plddt
+            assert rows[1].plddt_overall is None and rows[1].residue_plddt is None
+            assert load_residue_plddt(rows[1], job=current) == [80.0]
             assert rows[1].iptm is None
             receipt = current.provenance['core_protein_candidate_publication']
             assert set(receipt['candidates']) == {r.name for r in rows}

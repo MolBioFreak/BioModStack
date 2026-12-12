@@ -2,8 +2,14 @@ import { useInputOwnership } from './useInputOwnership';
 import { useEffect, useMemo, useState } from 'react';
 import {
     alignMolBioSequences,
+    api,
+    fetchJobs,
     type SequenceAlignmentResult,
 } from '../../../lib/api';
+import {
+    consumeMolBioAlignmentHandoff,
+    isNgsJob,
+} from '../../../lib/ngsResultRouting';
 import type { Feature, HighlightedRegion, SelectionInfo, SequenceData } from '../types';
 import {
     getAlignmentDisplayName,
@@ -140,9 +146,84 @@ export function AlignmentPanel({
     const [mode, setMode] = useState<AlignmentMode>('placement');
     const [strand, setStrand] = useState<StrandMode>('auto');
     const [circularReference, setCircularReference] = useState(sequenceData.circular);
+    const [ngsHandoff] = useState(() => consumeMolBioAlignmentHandoff());
     const [comparisonTargetId, setComparisonTargetId] = useState('');
-    const [queryName, setQueryName] = useState('');
-    const [queryRaw, setQueryRaw] = useState('');
+    const [queryName, setQueryName] = useState(() => ngsHandoff?.queryName ?? '');
+    const [queryRaw, setQueryRaw] = useState(() => ngsHandoff?.querySequence ?? '');
+    const [ngsLoadNotice, setNgsLoadNotice] = useState<string | null>(() => (
+        ngsHandoff
+            ? `Loaded ${ngsHandoff.queryName}${ngsHandoff.sourceJobId ? ` from NGS run ${ngsHandoff.sourceJobId}` : ''}.`
+            : null
+    ));
+    const [ngsJobs, setNgsJobs] = useState<Array<{ id: string; name: string }>>([]);
+    const [ngsJobsLoaded, setNgsJobsLoaded] = useState(false);
+    const [ngsJobsLoading, setNgsJobsLoading] = useState(false);
+    const [selectedNgsJobId, setSelectedNgsJobId] = useState('');
+    const [ngsJobLoading, setNgsJobLoading] = useState(false);
+
+    const loadCompletedNgsJobs = async () => {
+        if (ngsJobsLoaded || ngsJobsLoading) return;
+        setNgsJobsLoading(true);
+        try {
+            const res = await fetchJobs({ status: 'completed', limit: 50 });
+            const items = (res.data?.jobs ?? [])
+                .filter((job) => isNgsJob(job))
+                .map((job) => ({ id: job.id, name: job.name || job.id }));
+            setNgsJobs(items);
+            setNgsJobsLoaded(true);
+        } catch {
+            setNgsJobsLoaded(true);
+        } finally {
+            setNgsJobsLoading(false);
+        }
+    };
+
+    const loadConsensusFromNgsJob = async (jobId: string) => {
+        setSelectedNgsJobId(jobId);
+        if (!jobId) return;
+        setNgsJobLoading(true);
+        setError(null);
+        try {
+            const summaryResp = await api.get<{
+                summary?: { sample?: string; consensus?: { name?: string; sequence?: string } };
+            }>(`/api/jobs/${encodeURIComponent(jobId)}/ngs-plasmid-summary`);
+            const consensusSeq = summaryResp.data?.summary?.consensus?.sequence;
+            if (typeof consensusSeq === 'string' && consensusSeq.trim()) {
+                const label = summaryResp.data?.summary?.sample || summaryResp.data?.summary?.consensus?.name || `NGS consensus (${jobId})`;
+                setQueryName(label);
+                setQueryRaw(consensusSeq);
+                setNgsLoadNotice(`Loaded consensus from NGS run ${label}.`);
+                return;
+            }
+            throw new Error('No consensus sequence published in plasmid summary.');
+        } catch {
+            try {
+                const artifactsResp = await api.get<{
+                    artifacts?: Array<{ kind?: string; relative_path?: string; state?: string; url?: string | null }>;
+                }>(`/api/jobs/${encodeURIComponent(jobId)}/ngs-artifacts`);
+                const consensusArt = (artifactsResp.data?.artifacts ?? []).find(
+                    (a) => a.state === 'present' && a.url && (
+                        a.kind === 'consensus'
+                        || (a.relative_path ?? '').endsWith('.final.fasta')
+                        || (a.relative_path ?? '').endsWith('fastq_consensus.fasta')
+                    ),
+                );
+                if (!consensusArt?.url) {
+                    setError('Selected NGS run has no published consensus FASTA artifact.');
+                    return;
+                }
+                const fastaResp = await api.get<string>(consensusArt.url, { responseType: 'text' });
+                const jobLabel = ngsJobs.find((j) => j.id === jobId)?.name || jobId;
+                setQueryName(jobLabel);
+                setQueryRaw(typeof fastaResp.data === 'string' ? fastaResp.data : String(fastaResp.data ?? ''));
+                setNgsLoadNotice(`Loaded consensus FASTA from NGS run ${jobLabel}.`);
+            } catch {
+                setError('Could not load consensus sequence from the selected NGS run.');
+            }
+        } finally {
+            setNgsJobLoading(false);
+        }
+    };
     const [matchScore, setMatchScore] = useState(2);
     const [mismatchScore, setMismatchScore] = useState(-1);
     const [gapOpenScore, setGapOpenScore] = useState(-6);
@@ -422,6 +503,12 @@ export function AlignmentPanel({
                         </select>
                     </label>
                 </div>
+                {ngsLoadNotice && (
+                    <div role="status" className="flex items-center justify-between gap-2 rounded border border-cyan-700/40 bg-cyan-500/10 px-2 py-1.5 text-xs text-cyan-200">
+                        <span>{ngsLoadNotice}</span>
+                        <button type="button" onClick={() => setNgsLoadNotice(null)} className="text-[11px] underline">Dismiss</button>
+                    </div>
+                )}
                 {wrappingSelection && (
                     <p className="rounded border border-amber-700/40 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-200">
                         This selection crosses the origin. Use the whole construct or move the origin first.
@@ -440,6 +527,27 @@ export function AlignmentPanel({
                             {comparisonTargets.map((target) => (
                                 <option key={target.id} value={target.id}>
                                     {target.label} • {target.sequence.length.toLocaleString()} nt
+                                </option>
+                            ))}
+                        </select>
+                    </label>
+                    <label className="space-y-1">
+                        <span className="text-[11px] uppercase tracking-[0.12em] text-slate-500">Load NGS run consensus</span>
+                        <select
+                            aria-label="Load NGS run consensus"
+                            value={selectedNgsJobId}
+                            onFocus={() => void loadCompletedNgsJobs()}
+                            onClick={() => void loadCompletedNgsJobs()}
+                            disabled={ngsJobLoading}
+                            onChange={(event) => void loadConsensusFromNgsJob(event.target.value)}
+                            className="w-full rounded border border-slate-600 bg-slate-800 px-2 py-1.5 disabled:opacity-50"
+                        >
+                            <option value="">
+                                {ngsJobsLoading ? 'Loading completed NGS runs…' : ngsJobLoading ? 'Loading consensus…' : 'Select completed NGS run…'}
+                            </option>
+                            {ngsJobs.map((job) => (
+                                <option key={job.id} value={job.id}>
+                                    {job.name}
                                 </option>
                             ))}
                         </select>

@@ -3,9 +3,10 @@
 Select JSON fragments rather than materializing ORM Jobs. Presence/type columns
 preserve absent, null and malformed legacy evidence for the existing receiver.
 """
-from sqlalchemy import case, func
+from sqlalchemy import case
 
 from database import Job
+from db_dialect import json_type
 from schemas import BinderNavigationJob
 
 TOP_KEYS = (
@@ -33,11 +34,11 @@ def navigation_columns():
     columns = [getattr(Job, key) for key in TOP_KEYS]
     for name, keys in (("params", PARAM_KEYS), ("provenance", ("binder_round_step",))):
         column = getattr(Job, name)
-        columns.extend((func.json_type(column).label(name + "_type"),
-                        case((func.json_type(column) != "object", column), else_=None).label(name + "_raw")))
+        columns.extend((json_type(column).label(name + "_type"),
+                        case((json_type(column) != "object", column), else_=None).label(name + "_raw")))
         for key in keys:
             columns.extend((column[key].label(name + "_" + key),
-                            func.json_type(column, "$." + key).label(name + "_" + key + "_type")))
+                            json_type(column, key).label(name + "_" + key + "_type")))
     return columns
 
 

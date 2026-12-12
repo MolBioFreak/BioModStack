@@ -1,23 +1,15 @@
 export const launcherWorkflowTemplates = [
         {
-            id: 'mutagenesis',
-            name: 'Mutagenesis Library',
-            description: 'Build variant libraries and predict structures.',
-            icon: 'dna',
-            color: '#8B5CF6',
-            stages: [{ tool: 'Library Gen' }, { tool: 'Structure Prediction' }],
-        },
-        {
             id: 'structure_prediction',
             name: 'Structure Prediction',
             description: 'Predict proteins, nucleic acids, and complexes.',
             icon: 'microscope',
             color: '#F59E0B',
-            stages: [{ tool: 'Boltz-2 / Fold-CP / Boltz API / Protenix / ESMFold2' }],
+            stages: [{ tool: 'Boltz-2 / Fold-CP / Boltz API / Protenix / OpenDDE v2 / ESMFold2' }],
         },
 
         {
-            id: 'antibody_denovo',
+            id: 'binder_design',
             name: 'De Novo Binder Design',
             description: 'Choose BC2, BoltzGen, or PPIFlow with model-native inputs and settings, then review candidates for optional selected refinement or GROMACS MD.',
             icon: 'flask',
@@ -47,7 +39,7 @@ export const launcherExperimentalTemplates: Array<{ id: string; name: string; de
 
 export function visibleLauncherTemplates<T extends { id: string }>(templates: T[], debug = false): T[] {
   return templates.filter(t => ![
-    'structure_validation', 'structure_prediction', 'boltz_cp_experimental',
+    'mutagenesis', 'structure_validation', 'structure_prediction', 'boltz_cp_experimental',
     'protein_cad_experimental', 'protein_local_redesign',
   ].includes(t.id) && (t.id !== 'dna_polymerase' || debug));
 }

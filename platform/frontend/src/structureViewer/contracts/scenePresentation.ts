@@ -3,7 +3,7 @@ import type { ResidueRef } from './structureIdentity.js';
 
 export type StructureComponentType = 'protein' | 'dna' | 'rna' | 'ligand' | 'glycan' | 'ion' | 'water' | 'unknown';
 
-export type StructureRepresentationKind = 'cartoon' | 'surface' | 'ball-and-stick' | 'spacefill' | 'line' | 'gaussian-surface';
+export type StructureRepresentationKind = 'cartoon' | 'surface' | 'ball-and-stick' | 'spacefill' | 'line' | 'gaussian-surface' | 'carbohydrate';
 
 export interface StructureRepresentationState {
     readonly representationId: string;
@@ -79,6 +79,14 @@ export interface StructureCameraState {
     readonly radius?: number;
 }
 
+export interface StructureResidueColorTrack {
+    readonly trackId: string;
+    readonly colorByResidueKey: Readonly<Record<string, string>>;
+    readonly fallbackColor?: string;
+    readonly polymerOnly?: boolean;
+    readonly documentIds?: readonly string[];
+}
+
 export interface StructureScenePresentation {
     readonly representations?: readonly StructureRepresentationState[];
     readonly layers?: readonly StructureLayerState[];
@@ -92,4 +100,13 @@ export interface StructureScenePresentation {
     /** Exact structure components that remain loaded but are hidden from presentation. */
     readonly hiddenQueries?: readonly StructurePresentationQuery[];
     readonly nonSelectedColor?: StructureRgbColor | string | number;
+    /** Incrementally hidden document IDs toggled via subtree visibility without reloading Mol*. */
+    readonly hiddenDocumentIds?: readonly string[];
+    /** Programmatic polymer molecular/gaussian surface representation toggle. */
+    readonly showMolecularSurface?: boolean;
+    readonly surfaceOpacity?: number;
+    /** O(1) per-residue scalar theme track (ESP, RMSF, C-alpha shift, MSA conservation). */
+    readonly residueColorTrack?: StructureResidueColorTrack | null;
+    /** Uniform per-document colors (e.g. multi-structure overlay palette swatches). */
+    readonly documentUniformColors?: Readonly<Record<string, string>>;
 }

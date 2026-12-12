@@ -65,7 +65,6 @@ from database import (
     Job,
     ExecutionTarget,
     Design,
-    FrustraMPNNResult,
     ConformationalMappingRequest,
 )
 from experiment_database import get_experiment_session
@@ -96,11 +95,6 @@ from services.global_experiments.launch_contexts import (
     resolve_launch_context,
     validate_bound_job_request,
     workflow_pinned_gpu,
-)
-from services.frustrampnn.settings import (
-    FrustraMPNNRequestedSettings,
-    default_settings as default_frustrampnn_settings,
-    validate_complete_requested_settings,
 )
 
 from model_registry import get_registry
@@ -280,17 +274,6 @@ class AntibodyIterationLaunchRequest(BaseModel):
     param_overrides: Dict[str, Any] = Field(default_factory=dict)
     cdr_indel_config: Optional[AntibodyCdrIndelConfig] = None
     manual_mutagenesis_config: Optional[ManualMutagenesisConfig] = None
-    frustrampnn_settings: Optional[FrustraMPNNRequestedSettings] = None
-
-    @field_validator("frustrampnn_settings", mode="before")
-    @classmethod
-    def _complete_frustrampnn_settings(
-        cls,
-        value: Any,
-    ) -> Optional[FrustraMPNNRequestedSettings]:
-        if value is None:
-            return None
-        return validate_complete_requested_settings(value)
 
 
 class AntibodyIterationLaunchResponse(BaseModel):
@@ -838,7 +821,7 @@ def _materialize_substitution_seed_selection(
     fixed_positions_by_pdb: Dict[str, str] = {}
 
     for idx, variant in enumerate(variants, start=1):
-        source_path = Path(str(variant["source_pdb_path"]))
+        source_path = resolve_runtime_data_path(str(variant["source_pdb_path"]))
         safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(variant["name"]))[:120]
         dest_path = selection_dir / f"{idx:03d}_{safe_name}.pdb"
         _write_mutated_seed_pdb(
@@ -890,23 +873,36 @@ def _build_manual_mutagenesis_iteration_job(
     predictor = str(config.predictor or "protenix").strip().lower()
     if predictor == "boltz":
         predictor = "boltz2"
-    if predictor not in {"protenix", "boltz2"}:
-        raise HTTPException(status_code=422, detail="Manual mutagenesis currently supports predictor='protenix' or 'boltz2'.")
+    if predictor not in {"protenix", "boltz2", "opendde", "esmfold2"}:
+        raise HTTPException(
+            status_code=422,
+            detail="Manual mutagenesis supports predictor='protenix', 'opendde', 'boltz2', or 'esmfold2'.",
+        )
 
     variants = _generate_manual_mutagenesis_variants(source_job, designs, config)
 
     base_params = _prune_iteration_params(source_job.params if isinstance(source_job.params, dict) else {})
-    requested_msa_provider = str(config.msa_provider or "local").strip().lower()
-    if requested_msa_provider not in {"local", "colabfold_api"}:
-        raise HTTPException(status_code=422, detail="msa_provider must be 'local' or 'colabfold_api'.")
+    raw_msa_provider = str(config.msa_provider).strip().lower() if config.msa_provider is not None else ""
+    requested_msa_provider = raw_msa_provider or "colabfold_api"
+    if requested_msa_provider not in {"auto", "colabfold_api", "neurosnap_api"}:
+        raise HTTPException(
+            status_code=422,
+            detail="msa_provider must be 'auto', 'colabfold_api', or 'neurosnap_api'; local MSA search is disabled.",
+        )
 
     from services.msa_policy import resolve_search_backend
     try:
         effective_msa_provider = resolve_search_backend(requested_msa_provider)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    pred_method_map = {
+        "protenix": "protenix",
+        "boltz2": "boltz",
+        "opendde": "opendde",
+        "esmfold2": "esmfold2",
+    }
     launch_params: Dict[str, Any] = {
-        "pred_method": "protenix" if predictor == "protenix" else "boltz",
+        "pred_method": pred_method_map[predictor],
         "mutagenesis_variants": variants,
         "msa_force_refresh": True,
         "msa_provider": effective_msa_provider,
@@ -921,7 +917,7 @@ def _build_manual_mutagenesis_iteration_job(
         "iteration_source_design_ids": [design.id for design in designs],
         "iteration_action": "manual_mutagenesis_round",
         "manual_mutagenesis_config": config.model_dump(),
-        "run_frustrampnn": False,
+        "run_frustratometer": False,
     }
 
     if predictor == "protenix":
@@ -957,6 +953,14 @@ def _build_manual_mutagenesis_iteration_job(
         ):
             if key in base_params:
                 launch_params[key] = base_params[key]
+    elif predictor == "opendde":
+        for key, value in base_params.items():
+            if key.startswith("opendde_") or key in {"distance_constraint", "constraint"}:
+                launch_params[key] = value
+    elif predictor == "esmfold2":
+        for key, value in base_params.items():
+            if key.startswith("esmf_") or key.startswith("esmfold2_"):
+                launch_params[key] = value
     else:
         _copy_present_params(base_params, launch_params, BOLTZ_ITERATION_FORWARD_KEYS)
 
@@ -964,11 +968,12 @@ def _build_manual_mutagenesis_iteration_job(
         launch_params.update(dict(param_overrides))
 
     suffix = name_suffix.strip() if isinstance(name_suffix, str) and name_suffix.strip() else "manual_mutagenesis"
-    model_id = "protenix" if predictor == "protenix" else "boltz2"
+    model_id = predictor
+    launch_mode = "predict" if predictor == "esmfold2" else "complex"
     launch_request = JobCreate(
         name=f"{source_job.name}_{suffix}",
         model_id=model_id,
-        mode="complex",
+        mode=launch_mode,
         params=launch_params,
         execution_target_id=source_job.execution_target_id,
         execution_policy=ExecutionPolicy.from_params(source_job.params),
@@ -1126,12 +1131,20 @@ def _build_cdr_indel_iteration_job(
         raise HTTPException(status_code=422, detail="Select at least one CDR loop for the indel round.")
 
     predictor = str(config.predictor or "protenix").strip().lower()
-    if predictor not in {"protenix", "boltz2"}:
-        raise HTTPException(status_code=422, detail="CDR indel rounds currently support predictor='protenix' or 'boltz2'.")
+    if predictor == "boltz":
+        predictor = "boltz2"
+    if predictor not in {"protenix", "boltz2", "opendde", "esmfold2"}:
+        raise HTTPException(
+            status_code=422,
+            detail="CDR indel rounds support predictor='protenix', 'opendde', 'boltz2', or 'esmfold2'.",
+        )
 
-    msa_provider = str(config.msa_provider or "local").strip().lower()
-    if msa_provider not in {"local", "colabfold_api"}:
-        raise HTTPException(status_code=422, detail="msa_provider must be 'local' or 'colabfold_api'.")
+    msa_provider = str(config.msa_provider or "colabfold_api").strip().lower()
+    if msa_provider not in {"auto", "colabfold_api", "neurosnap_api", "local"}:
+        raise HTTPException(
+            status_code=422,
+            detail="msa_provider must be 'auto', 'colabfold_api', or 'neurosnap_api'.",
+        )
 
     region_map = _resolve_loop_region_map(root_job)
     variants: List[Dict[str, Any]] = []
@@ -1201,8 +1214,14 @@ def _build_cdr_indel_iteration_job(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     base_params = _prune_iteration_params(root_job.params if isinstance(root_job.params, dict) else {})
+    cdr_pred_method_map = {
+        "protenix": "protenix",
+        "boltz2": "boltz",
+        "opendde": "opendde",
+        "esmfold2": "esmfold2",
+    }
     launch_params: Dict[str, Any] = {
-        "pred_method": "protenix" if predictor == "protenix" else "boltz",
+        "pred_method": cdr_pred_method_map[predictor],
         "mutagenesis_variants": variants,
         "msa_force_refresh": True,
         "msa_provider": effective_msa_provider,
@@ -1213,7 +1232,7 @@ def _build_cdr_indel_iteration_job(
         "iteration_source_design_ids": [design.id for design in designs],
         "iteration_action": iteration_action,
         "cdr_indel_config": config.model_dump(),
-        "run_frustrampnn": False,
+        "run_frustratometer": False,
     }
     if seed_refinement_trigger:
         launch_params["mutation_seed_refinement_trigger"] = seed_refinement_trigger
@@ -1251,6 +1270,14 @@ def _build_cdr_indel_iteration_job(
         ):
             if key in base_params:
                 launch_params[key] = base_params[key]
+    elif predictor == "opendde":
+        for key, value in base_params.items():
+            if key.startswith("opendde_") or key in {"distance_constraint", "constraint"}:
+                launch_params[key] = value
+    elif predictor == "esmfold2":
+        for key, value in base_params.items():
+            if key.startswith("esmf_") or key.startswith("esmfold2_"):
+                launch_params[key] = value
     else:
         _copy_present_params(base_params, launch_params, BOLTZ_ITERATION_FORWARD_KEYS)
 
@@ -1265,11 +1292,12 @@ def _build_cdr_indel_iteration_job(
         launch_params.update(cleaned_overrides)
 
     suffix = name_suffix.strip() if isinstance(name_suffix, str) and name_suffix.strip() else "cdr_indel_round"
-    model_id = "protenix" if predictor == "protenix" else "boltz2"
+    model_id = predictor
+    launch_mode = "predict" if predictor == "esmfold2" else "complex"
     launch_request = JobCreate(
         name=f"{root_job.name}_{suffix}",
         model_id=model_id,
-        mode="complex",
+        mode=launch_mode,
         params=launch_params,
         execution_target_id=root_job.execution_target_id,
         execution_policy=ExecutionPolicy.from_params(root_job.params),
@@ -1477,60 +1505,6 @@ async def launch_antibody_iteration_from_designs(
     action = request.action.strip().lower()
     ordered_designs = [design_by_id[design_id] for design_id in design_ids]
     await _validate_selected_design_owners(session, source_job, root_job, ordered_designs)
-    if action == "frustrampnn":
-        if (
-            request.param_overrides
-            or request.cdr_indel_config is not None
-            or request.manual_mutagenesis_config is not None
-            or request.name_suffix is not None
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail="FrustraMPNN runtime, path, GPU, and naming overrides are server-owned.",
-            )
-        from services.frustrampnn.jobs import (
-            FrustraMPNNChildError,
-            design_selections as resolve_frustrampnn_selections,
-        )
-        from services.structure_dataset_fanout import StructureDatasetFanoutError
-        from routers.frustrampnn import _fanout_design_selections
-
-        try:
-            selections = await resolve_frustrampnn_selections(
-                session,
-                source_parent=source_job,
-                design_ids=design_ids,
-            )
-            requested_settings = (
-                request.frustrampnn_settings or default_frustrampnn_settings()
-            )
-            fanout = await _fanout_design_selections(
-                session,
-                parent=source_job,
-                selections=selections,
-                trigger="antibody_iteration",
-                requested_settings=requested_settings,
-            )
-        except (FrustraMPNNChildError, StructureDatasetFanoutError) as exc:
-            await session.rollback()
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        launched_jobs = [await get_job(str(child.id), session) for child in fanout.child_jobs]
-        launched_job = launched_jobs[0]
-        return AntibodyIterationLaunchResponse(
-            message=(
-                f"Queued {len(launched_jobs)} FrustraMPNN scheduler jobs for "
-                f"{len(ordered_designs)} selected designs."
-            ),
-            action=action,
-            source_job_id=source_job.id,
-            root_job_id=root_job.id,
-            selection_dir=str(fanout.child_jobs[0].output_dir),
-            selected_design_count=len(ordered_designs),
-            launched_job=launched_job,
-            launched_jobs=launched_jobs,
-            fanout_id=fanout.fanout_id,
-        )
-
     selection_dir = _materialize_antibody_selection(root_job, source_job, ordered_designs, request.action)
     variant_note = ""
     variant_count = len(ordered_designs)
@@ -1600,6 +1574,17 @@ async def launch_antibody_iteration_from_designs(
         'selection_dir': launch_selection_dir, 'selected_design_count': len(ordered_designs),
     })
     launched_job = await submit_job(launch_request, background_tasks, session)
+    if source_job.awaiting_input and source_job.awaiting_stage != "remote_results" and not (source_job.awaiting_payload or {}).get("component_checkpoint"):
+        from services.stage_review import close_review_gate
+        source_job.decision_history = [*(source_job.decision_history or []), {
+            "stage": source_job.awaiting_stage,
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "new_job_id": launched_job.id,
+            "action": action,
+            "resume_mode": "antibody_iteration",
+        }]
+        close_review_gate(source_job)
+        await session.commit()
     selection_source_note = (
         f" using saved dataset '{saved_filter_set.name}'"
         if saved_filter_set is not None and not _normalize_design_ids(request.design_ids)
@@ -1733,6 +1718,8 @@ async def _prepare_resequence_job(request: ResequenceLaunchRequest, session: Asy
             params: Dict[str, Any] = dict(backbone_input_pdbs=str(selection_dir), resequence_sources=roster,
                 design_chains=request.design_chains, seq_method=request.seq_method,
                 structure_validators=request.structure_validators, protenix_msa_backend=request.msa_provider)
+            if "opendde_v2" in (request.structure_validators or []) and request.msa_provider:
+                params["opendde_msa_backend"] = request.msa_provider
             if request.fixed_positions.strip():
                 params["fixed_positions"] = request.fixed_positions.strip()
             if request.designable_positions.strip():
@@ -1745,7 +1732,7 @@ async def _prepare_resequence_job(request: ResequenceLaunchRequest, session: Asy
                 retained_mode = retained.get("designer_mode")
                 if "designer_settings" not in request.model_fields_set and retained_template and same_designer:
                     retained_bytes = resolve_allowed_path(
-                        to_allowed_relative(Path(retained_template)) if Path(retained_template).is_absolute()
+                        to_allowed_relative(resolve_runtime_data_path(retained_template)) if Path(retained_template).is_absolute()
                         else retained_template).read_bytes()
                     native_template = json.loads(retained_bytes)
                     retained_mode = retained_mode or native_template.get("mode") or (
@@ -1868,14 +1855,39 @@ async def delete_job_permanently(
     job_name = job.name
     output_dir = job.output_dir
     
-    # Delete designs associated with this job
-    from database import Design
-    await session.execute(
-        Design.__table__.delete().where(Design.job_id == job_id)
+    # Collect lineage jobs and retain any active stop/claim cleanup owners.
+    from sqlalchemy import delete as sa_delete, update as sa_update
+    from sqlalchemy.exc import OperationalError
+    from database import (
+        ConformationalMappingArtifact,
+        ConformationalMappingLandscapeRow,
+        ConformationalMappingRecord,
+        ConformationalMappingRequest,
+        ConformationalMappingStateLandscapeAnalysisHeader,
+        ConformationalMappingStateLandscapeAnalysisPair,
+        ConformationalMappingStateLandscapeAnalysisRow,
+        Design,
+        ExternalResultImport,
+        JobArtifact,
+        ProjectJobCard,
+        ViewerSnapshotRecord,
     )
-    
-    # Delete child jobs first
+    from metric_models import (
+        delete_design_metrics_for_job_ids,
+        delete_job_metrics_for_job_ids,
+    )
+
+    async def _exec_optional_table(stmt, table_name: str) -> None:
+        try:
+            await session.execute(stmt)
+        except OperationalError as exc:
+            msg = str(exc).lower()
+            if ("no such table" in msg or "does not exist" in msg) and table_name in msg:
+                return
+            raise
+
     child_jobs = [member for member in deletion_lineage if member.id != job_id]
+    lineage_job_ids = [job.id, *(str(child.id) for child in child_jobs)]
     from services.job_control import retain_permanent_delete_cleanup
     retained_ids = set()
     for member in deletion_lineage:
@@ -1904,11 +1916,70 @@ async def delete_job_permanently(
             ) or "unknown jobs",
         )
 
-    for child in child_jobs:
-        # Delete child's designs
-        await session.execute(
-            Design.__table__.delete().where(Design.job_id == child.id)
+    # Explicitly purge design_metrics before deleting Design rows so zero orphans
+    # remain regardless of whether SQLite PRAGMA foreign_keys is enabled.
+    await delete_design_metrics_for_job_ids(session, lineage_job_ids)
+    await session.execute(
+        Design.__table__.delete().where(Design.job_id.in_(lineage_job_ids))
+    )
+
+    if delete_job_ids:
+        del_id_list = sorted(delete_job_ids)
+        await delete_job_metrics_for_job_ids(session, del_id_list)
+        await _exec_optional_table(
+            sa_delete(ViewerSnapshotRecord).where(ViewerSnapshotRecord.job_id.in_(del_id_list)),
+            "viewer_snapshots",
         )
+        await _exec_optional_table(
+            sa_update(ExternalResultImport)
+            .where(ExternalResultImport.bms_job_id.in_(del_id_list))
+            .values(bms_job_id=None),
+            "external_result_imports",
+        )
+        await _exec_optional_table(
+            sa_delete(JobArtifact).where(JobArtifact.owner_job_id.in_(del_id_list)),
+            "job_artifacts",
+        )
+        await _exec_optional_table(
+            sa_update(ProjectJobCard)
+            .where(ProjectJobCard.active_job_id.in_(del_id_list))
+            .values(active_job_id=None),
+            "project_job_cards",
+        )
+        await _exec_optional_table(
+            sa_update(ProjectJobCard)
+            .where(ProjectJobCard.source_job_id.in_(del_id_list))
+            .values(source_job_id=None),
+            "project_job_cards",
+        )
+        cm_request_ids: list[str] = []
+        try:
+            cm_res = await session.execute(
+                select(ConformationalMappingRequest.request_id).where(
+                    ConformationalMappingRequest.job_id.in_(del_id_list)
+                )
+            )
+            cm_request_ids = [str(r) for r in cm_res.scalars().all() if r]
+        except OperationalError as exc:
+            msg = str(exc).lower()
+            if not (("no such table" in msg or "does not exist" in msg) and "conformational_mapping_requests" in msg):
+                raise
+        if cm_request_ids:
+            for model_cls, tbl_name in (
+                (ConformationalMappingStateLandscapeAnalysisRow, "conformational_mapping_state_landscape_analysis_rows"),
+                (ConformationalMappingStateLandscapeAnalysisPair, "conformational_mapping_state_landscape_analysis_pairs"),
+                (ConformationalMappingStateLandscapeAnalysisHeader, "conformational_mapping_state_landscape_analysis_headers"),
+                (ConformationalMappingLandscapeRow, "conformational_mapping_landscape_rows"),
+                (ConformationalMappingArtifact, "conformational_mapping_artifacts"),
+                (ConformationalMappingRecord, "conformational_mapping_records"),
+                (ConformationalMappingRequest, "conformational_mapping_requests"),
+            ):
+                await _exec_optional_table(
+                    sa_delete(model_cls).where(model_cls.request_id.in_(cm_request_ids)),
+                    tbl_name,
+                )
+
+    for child in child_jobs:
         if child.id not in retained_ids:
             await session.delete(child)
 
@@ -2042,9 +2113,7 @@ async def continue_protein_local_review(
 
     selection_dir = _materialize_protein_local_selection(job, job, selected_designs, "continue_review")
     source_stage_payload = _derive_source_stage_payload(job, selected_designs, selection_dir)
-    output_path = Path(job.output_dir)
-    if not output_path.is_absolute():
-        output_path = get_data_root() / output_path
+    output_path = resolve_output_dir(job.output_dir) or (get_data_root() / Path(job.output_dir))
     region_manifest_path = output_path / "inputs" / "protein_local_redesign" / "region_manifest.json"
     param_overrides: Dict[str, Any] = {
         **source_stage_payload,
@@ -2082,6 +2151,66 @@ async def continue_protein_local_review(
             name_suffix=request.name_suffix or "_continued",
         ),
         session=session,
+    )
+
+
+@router.get("/structure-sources")
+async def list_structure_source_jobs_endpoint(
+    model_id: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = Query(20, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    session: AsyncSession = Depends(get_session),
+):
+    """Read-only index of structure-bearing jobs across Design, JobArtifact, and CM artifacts."""
+    from services.job_structure_sources import list_structure_source_jobs
+
+    return await list_structure_source_jobs(
+        session,
+        model_id=model_id,
+        search=search,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/{job_id}/structure-sources")
+async def list_job_structure_sources_endpoint(
+    job_id: str,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    sort_by: Optional[str] = None,
+    sort_desc: bool = True,
+    session: AsyncSession = Depends(get_session),
+):
+    """Read-only list of deduplicated structure sources for a job and its descendant lineage."""
+    from services.job_structure_sources import list_job_structure_sources
+
+    return await list_job_structure_sources(
+        session,
+        job_id,
+        limit=limit,
+        offset=offset,
+        sort_by=sort_by,
+        sort_desc=sort_desc,
+    )
+
+
+@router.get("/{job_id}/structure-sources/file")
+async def get_job_structure_source_file_endpoint(
+    job_id: str,
+    source_kind: str = Query(...),
+    source_id: str = Query(...),
+    session: AsyncSession = Depends(get_session),
+):
+    """Read-only download of a verified job structure source file."""
+    from services.job_structure_sources import serve_job_structure_source_file
+
+    return await serve_job_structure_source_file(
+        session,
+        job_id,
+        source_kind=source_kind,
+        source_id=source_id,
     )
 
 

@@ -10,9 +10,26 @@ import json
 import re
 from typing import Any, Dict, List, Literal, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
-from schemas import BC2NavigationResponse, BinderNavigationJob, BinderNavigationJobList, ExecutionPolicy, JobList, JobResponse, JobStatus, JobSummaryList, JobSummaryResponse
+from schemas import (
+    BC2NavigationResponse,
+    BatchPullErrorItem,
+    BatchPullResultsRequest,
+    BatchPullResultsResponse,
+    BatchPullSkippedItem,
+    BinderNavigationJob,
+    BinderNavigationJobList,
+    ExecutionPolicy,
+    JobChainLabelsResponse,
+    JobChainLabelsUpdateRequest,
+    JobList,
+    JobResponse,
+    JobStatus,
+    JobSummaryList,
+    JobSummaryResponse,
+)
+from services.chain_labels import build_display_mmcif, persist_job_chain_labels, resolve_chain_labels
 from fastapi import BackgroundTasks, Depends, HTTPException, Query, Request, Response
-from database import ConformationalMappingRequest, Design, FrustraMPNNResult, Job, get_session
+from database import ConformationalMappingRequest, Design, Job, get_session
 from services.core_protein_execution_settings import ExecutionSettings
 from fastapi.responses import FileResponse
 from pathlib import Path
@@ -177,6 +194,9 @@ async def list_jobs(
     q: Optional[str] = None,
     model_id: Optional[str] = None,
     mode: Optional[str] = None,
+    remote_state: Optional[str] = None,
+    batch_id: Optional[str] = None,
+    job_ids: Optional[list[str]] = Query(None),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     model_ids: Optional[list[str]] = Query(None),
@@ -266,19 +286,58 @@ async def list_jobs(
         filters.append(Job.model_id.in_(model_ids))
     if mode:
         filters.append(Job.mode == mode)
+    if remote_state:
+        remote_states = [part.strip() for part in remote_state.split(",") if part.strip()]
+        if len(remote_states) == 1:
+            filters.append(Job.remote_state == remote_states[0])
+        elif remote_states:
+            filters.append(Job.remote_state.in_(remote_states))
+    if batch_id:
+        batch_id_value = batch_id.strip()
+        if batch_id_value:
+            filters.append(
+                or_(
+                    Job.batch_id == batch_id_value,
+                    Job.params["batch_id"].as_string() == batch_id_value,
+                )
+            )
+    if job_ids:
+        parsed_job_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for raw_entry in job_ids:
+            for part in str(raw_entry or "").split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned not in seen_ids:
+                    seen_ids.add(cleaned)
+                    parsed_job_ids.append(cleaned)
+                    if len(parsed_job_ids) >= 500:
+                        break
+            if len(parsed_job_ids) >= 500:
+                break
+        if parsed_job_ids:
+            filters.append(Job.id.in_(parsed_job_ids))
     if q:
+        from db_dialect import is_sqlite_dialect
+
         # Dashboard search was a literal substring, not a SQL wildcard pattern.
         escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        if q_ignore_case_id:
-            # SQLite lower/NOCASE only handles ASCII. Preserve the NGS browser's
-            # Unicode lowercase literal search without materializing history.
-            connection = await session.connection()
-            await connection.run_sync(lambda conn: conn.connection.dbapi_connection.create_function(
-                "ngs_lower", 1, lambda value: str(value or "").lower(), deterministic=True))
-            filters.append(or_(func.instr(func.ngs_lower(Job.name), q.lower()) > 0,
-                               func.instr(func.ngs_lower(Job.id), q.lower()) > 0))
+        if is_sqlite_dialect(session):
+            if q_ignore_case_id:
+                # SQLite lower/NOCASE only handles ASCII. Preserve the NGS browser's
+                # Unicode lowercase literal search without materializing history.
+                connection = await session.connection()
+                await connection.run_sync(lambda conn: conn.connection.dbapi_connection.create_function(
+                    "ngs_lower", 1, lambda value: str(value or "").lower(), deterministic=True))
+                filters.append(or_(func.instr(func.ngs_lower(Job.name), q.lower()) > 0,
+                                   func.instr(func.ngs_lower(Job.id), q.lower()) > 0))
+            else:
+                filters.append(or_(Job.name.ilike(f"%{escaped}%", escape="\\"), func.instr(Job.id, q) > 0))
         else:
-            filters.append(or_(Job.name.ilike(f"%{escaped}%", escape="\\"), func.instr(Job.id, q) > 0))
+            if q_ignore_case_id:
+                filters.append(or_(Job.name.ilike(f"%{escaped}%", escape="\\"),
+                                   Job.id.ilike(f"%{escaped}%", escape="\\")))
+            else:
+                filters.append(or_(Job.name.ilike(f"%{escaped}%", escape="\\"), func.strpos(Job.id, q) > 0))
     if exclude_ngs:
         # Match ngsResultRouting.isNgsJob, including legacy missing-model rows.
         ngs_models = ("nanopore", "ont_basecall_dna", "ont_basecall_rna", "ont_plasmid_qc",
@@ -348,17 +407,6 @@ async def list_jobs(
         rows = result.all()
 
     listed_job_ids = [job.id for job, _design_count in rows]
-    frustrampnn_count_by_job: dict[str, int] = {}
-    if listed_job_ids:
-        frustrampnn_counts = await session.execute(
-            select(FrustraMPNNResult.parent_job_id, func.count(FrustraMPNNResult.invocation_id))
-            .where(FrustraMPNNResult.parent_job_id.in_(listed_job_ids))
-            .group_by(FrustraMPNNResult.parent_job_id)
-        )
-        frustrampnn_count_by_job = {
-            str(parent_job_id): int(result_count)
-            for parent_job_id, result_count in frustrampnn_counts.all()
-        }
     from services.rfd4_proteina_results import native_result_counts
     native_count_by_job = await native_result_counts(session, [
         job.id for job, count in rows
@@ -391,6 +439,32 @@ async def list_jobs(
             if parent_job_id is not None
         }
     
+    chain_labels_by_job: dict[str, dict[str, str]] = {}
+    if summary and listed_job_ids:
+        from db_dialect import json_text, json_type
+
+        chain_label_rows = await session.execute(
+            select(
+                Job.id,
+                json_text(Job.params, "chain_labels").label("chain_labels"),
+                json_text(Job.params, "complex_components").label("complex_components"),
+            ).where(
+                Job.id.in_(listed_job_ids),
+                or_(
+                    json_type(Job.params, "chain_labels") == "object",
+                    json_type(Job.params, "complex_components") == "array",
+                ),
+            )
+        )
+        for row in chain_label_rows.mappings().all():
+            resolved_labels = resolve_chain_labels(
+                None,
+                complex_components=row["complex_components"],
+                raw_chain_labels=row["chain_labels"],
+            )
+            if resolved_labels:
+                chain_labels_by_job[str(row["id"])] = resolved_labels
+
     # Count the same filtered scope, not just the current page.
     count_query = select(func.count(Job.id)).where(*filters)
     total = (await session.execute(count_query)).scalar()
@@ -398,7 +472,6 @@ async def list_jobs(
     
     job_responses = []
     for job, design_count in rows:
-        frustrampnn_result_count = frustrampnn_count_by_job.get(job.id, 0)
         completed_stages = _dedupe_preserve_order(list(job.completed_stages or []))
         if not summary and job.status in {JobStatus.COMPLETED.value, JobStatus.AWAITING_INPUT.value}:
             review_count = _review_candidate_count_cached(job)
@@ -452,13 +525,13 @@ async def list_jobs(
             completed_stages=completed_stages,
             awaiting_input=job.awaiting_input,
             awaiting_stage=job.awaiting_stage,
-            frustrampnn_result_count=frustrampnn_result_count,
             native_result_count=native_count_by_job.get(job.id, 0),
-            frustrampnn_reopen_destination=(
-                {"surface": "frustrampnn-workbench", "params": {"job_id": job.id}}
-                if frustrampnn_result_count else None
-            ),
             conformational_mapping_request_id=conformational_mapping_request_id_by_job.get(str(job.id)),
+            chain_labels=(
+                chain_labels_by_job.get(str(job.id), {})
+                if summary
+                else resolve_chain_labels(job.params)
+            ),
         )
         if summary:
             received_digest = job.remote_received_manifest_sha256
@@ -495,6 +568,257 @@ async def list_jobs(
     return result
 
 
+async def _run_batch_pull_coordinator(
+    scheduled_batches: List[tuple[str, BackgroundTasks]],
+    max_concurrency: int,
+) -> None:
+    """Execute accepted remote result pulls under a single bounded semaphore.
+
+    Each pull runs inside its own fresh AsyncSession opened only after acquiring
+    a semaphore slot, preventing SQLAlchemy QueuePool exhaustion.
+    """
+    bounded = max(1, min(int(max_concurrency), 4))
+    semaphore = asyncio.Semaphore(bounded)
+
+    def _release_unstarted_guards(staged: BackgroundTasks) -> None:
+        for task in getattr(staged, "tasks", ()):
+            for arg in getattr(task, "args", ()):
+                exit_fn = getattr(arg, "__exit__", None)
+                if callable(exit_fn):
+                    try:
+                        exit_fn(None, None, None)
+                    except Exception:
+                        pass
+
+    async def _run_one(job_id: str, staged_tasks: BackgroundTasks) -> None:
+        started = False
+        try:
+            async with semaphore:
+                started = True
+                await staged_tasks()
+        except Exception:
+            logger.exception("[BATCH PULL] Unexpected error pulling remote results for job %s", job_id)
+        finally:
+            if not started:
+                _release_unstarted_guards(staged_tasks)
+
+    await asyncio.gather(
+        *(_run_one(job_id, staged_tasks) for job_id, staged_tasks in scheduled_batches),
+        return_exceptions=True,
+    )
+
+
+@router.post("/batch-pull-results", response_model=BatchPullResultsResponse, status_code=202)
+async def batch_pull_remote_job_results(
+    body: BatchPullResultsRequest,
+    background_tasks: BackgroundTasks,
+    session: AsyncSession = Depends(get_session),
+) -> BatchPullResultsResponse:
+    """Trigger bounded-concurrency remote result pulls for multiple jobs."""
+    from services.remote_execution.executor import RemoteExecutionError, request_remote_result_pull
+
+    accepted: List[str] = []
+    skipped: List[BatchPullSkippedItem] = []
+    errors: List[BatchPullErrorItem] = []
+    scheduled_batches: List[tuple[str, BackgroundTasks]] = []
+
+    seen_ids: set[str] = set()
+    for raw_job_id in body.job_ids:
+        job_id = raw_job_id.strip() if isinstance(raw_job_id, str) else ""
+        if not job_id:
+            errors.append(BatchPullErrorItem(job_id=str(raw_job_id or ""), reason="Job ID cannot be empty"))
+            continue
+        if job_id in seen_ids:
+            continue
+        seen_ids.add(job_id)
+
+        job = await session.get(Job, job_id)
+        if job is None:
+            errors.append(BatchPullErrorItem(job_id=job_id, reason="Job not found"))
+            continue
+
+        if not job.execution_target_id or not job.remote_attempt_id:
+            skipped.append(
+                BatchPullSkippedItem(
+                    job_id=job_id,
+                    reason="Job is not a remote execution job",
+                    remote_state=job.remote_state,
+                )
+            )
+            continue
+
+        if job.remote_state == "ingested":
+            skipped.append(
+                BatchPullSkippedItem(
+                    job_id=job_id,
+                    reason="Results already pulled and ingested",
+                    remote_state=job.remote_state,
+                )
+            )
+            continue
+
+        if job.remote_state in {"returning", "validating_return"}:
+            skipped.append(
+                BatchPullSkippedItem(
+                    job_id=job_id,
+                    reason="Result pull already in progress",
+                    remote_state=job.remote_state,
+                )
+            )
+            continue
+
+        if job.remote_state not in {"results_available", "result_pull_failed", "result_import_failed"}:
+            skipped.append(
+                BatchPullSkippedItem(
+                    job_id=job_id,
+                    reason=f"Job is not ready for result pull (remote_state={job.remote_state or 'none'})",
+                    remote_state=job.remote_state,
+                )
+            )
+            continue
+
+        staged_tasks = BackgroundTasks()
+        try:
+            admitted = await request_remote_result_pull(session, job, staged_tasks)
+        except RemoteExecutionError as exc:
+            errors.append(BatchPullErrorItem(job_id=job_id, reason=str(exc)))
+            continue
+
+        if not admitted:
+            skipped.append(
+                BatchPullSkippedItem(
+                    job_id=job_id,
+                    reason="Result pull already in progress",
+                    remote_state=job.remote_state,
+                )
+            )
+            continue
+
+        accepted.append(job_id)
+        if staged_tasks.tasks:
+            scheduled_batches.append((job_id, staged_tasks))
+
+    if scheduled_batches:
+        background_tasks.add_task(_run_batch_pull_coordinator, scheduled_batches, body.max_concurrency)
+
+    return BatchPullResultsResponse(
+        accepted=accepted,
+        skipped=skipped,
+        errors=errors,
+        max_concurrency=body.max_concurrency,
+    )
+
+
+@router.patch("/{job_id}/chain-labels", response_model=JobChainLabelsResponse, status_code=200)
+async def update_job_chain_labels(
+    job_id: str,
+    body: JobChainLabelsUpdateRequest,
+    session: AsyncSession = Depends(get_session),
+) -> JobChainLabelsResponse:
+    """Persist presentation-only chain display labels onto job.params['chain_labels']."""
+    job = await session.get(Job, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    try:
+        effective = await persist_job_chain_labels(session, job, body.chain_labels)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return JobChainLabelsResponse(job_id=str(job.id), chain_labels=effective)
+
+
+@router.get("/{job_id}/designs/{design_id}/display-cif")
+async def get_design_display_cif(
+    job_id: str,
+    design_id: str,
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    """Return an in-memory display mmCIF with _entity.pdbx_description populated from chain labels."""
+    job = await session.get(Job, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    design = await session.get(Design, design_id)
+    if design is None:
+        raise HTTPException(status_code=404, detail="Design not found")
+
+    if str(design.job_id) == str(job_id):
+        structure_owner = job
+        effective_labels = resolve_chain_labels(job.params)
+    else:
+        child_owner = await session.get(Job, design.job_id)
+        if child_owner is None or str(child_owner.parent_job_id or "") != str(job_id):
+            raise HTTPException(status_code=404, detail="Design not found for this job")
+        structure_owner = child_owner
+        effective_labels = {
+            **resolve_chain_labels(child_owner.params),
+            **resolve_chain_labels(job.params),
+        }
+
+    from services.core_protein_scientific_contract import (
+        native_spatial_consumer,
+        revision_for_job,
+        verified_native_spatial_design,
+    )
+
+    raw_bytes: Optional[bytes] = None
+    source_format: Optional[str] = None
+    native_consumer = (
+        await native_spatial_consumer(design, session)
+        if revision_for_job(structure_owner) == 1
+        else None
+    )
+    if native_consumer is not None:
+        try:
+            selected = await verified_native_spatial_design(design, session, structure_only=True)
+        except (ValueError, TypeError, KeyError, IndexError, OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail="invalid_scientific_structure_binding") from exc
+        raw_bytes = selected["snapshots"]["structure"]
+        source_format = "mmcif" if selected.get("source_kind") == "mmcif" else "pdb"
+    else:
+        if not design.pdb_path:
+            raise HTTPException(status_code=404, detail="No structure file for this design")
+        structure_path = resolve_runtime_data_path(design.pdb_path)
+        if not structure_path.is_file() and structure_owner.output_dir:
+            output_root = resolve_output_dir(structure_owner.output_dir)
+            if output_root is not None:
+                candidate = (output_root / design.pdb_path).resolve()
+                try:
+                    candidate.relative_to(output_root.resolve())
+                    if candidate.is_file():
+                        structure_path = candidate
+                except ValueError:
+                    pass
+        if not structure_path.is_file():
+            raise HTTPException(status_code=404, detail="Structure file not found")
+        raw_bytes = await asyncio.to_thread(structure_path.read_bytes)
+        lower_name = structure_path.name.lower()
+        if lower_name.endswith((".cif", ".mmcif", ".cif.gz", ".mmcif.gz")):
+            source_format = "mmcif"
+        elif lower_name.endswith((".pdb", ".ent", ".pdb.gz", ".ent.gz")):
+            source_format = "pdb"
+
+    try:
+        cif_bytes = await asyncio.to_thread(
+            build_display_mmcif,
+            raw_bytes,
+            effective_labels,
+            source_format=source_format,
+            block_name=design.name,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=422, detail=f"Unable to build display mmCIF: {exc}") from exc
+
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", (design.name or design.id or "structure")).strip("._") or "structure"
+    return Response(
+        content=cif_bytes,
+        media_type="chemical/x-mmcif",
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_stem}_display.cif"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @router.post("/{job_id}/remote-diagnostics/pull", response_model=JobResponse, status_code=202)
 async def pull_remote_job_diagnostics(
     job_id: str,
@@ -511,7 +835,7 @@ async def pull_remote_job_diagnostics(
     except RemoteExecutionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.refresh(job)
-    return JobResponse.model_validate(job)
+    return await read_job(session, job_id) or JobResponse.model_validate(job)
 
 
 @router.post("/{job_id}/remote-results/pull", response_model=JobResponse, status_code=202)
@@ -530,7 +854,7 @@ async def pull_remote_job_results(
     except RemoteExecutionError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await session.refresh(job)
-    return JobResponse.model_validate(job)
+    return await read_job(session, job_id) or JobResponse.model_validate(job)
 
 
 @router.get("/{job_id}", response_model=JobResponse | BinderNavigationJob)
@@ -682,9 +1006,12 @@ async def reingest_job_results(
     from services.result_ingester import ingest_job_results
     
     async def delete_for_reingest(job_id_to_delete: str) -> int:
+        from metric_models import delete_design_metrics_for_job_ids
+
         existing_count = (await session.execute(
             select(func.count(Design.id)).where(Design.job_id == job_id_to_delete)
         )).scalar()
+        await delete_design_metrics_for_job_ids(session, [job_id_to_delete])
         await session.execute(delete(Design).where(Design.job_id == job_id_to_delete))
         return existing_count or 0
 
@@ -844,8 +1171,9 @@ async def list_structure_files(
                 from services.remote_execution.executor import retrieve_remote_checkpoint_review
                 root = await retrieve_remote_checkpoint_review(session, job, checkpoint)
             else:
-                context = json.loads(Path((job.provenance or {})['component_context_path']).read_text())
-                root = Path(context['artifact_root'])
+                context_path = resolve_runtime_data_path((job.provenance or {})['component_context_path'])
+                context = json.loads(context_path.read_text())
+                root = resolve_runtime_data_path(context['artifact_root'])
             artifacts = []
             for item in checkpoint['artifacts']:
                 path = ResultReference(**item).resolve(root)
@@ -867,7 +1195,10 @@ async def list_structure_files(
     
     # Find all PDB files
     for pdb_file in output_path.glob("**/*.pdb"):
-        rel_path = to_allowed_relative(pdb_file)
+        try:
+            rel_path = to_allowed_relative(pdb_file)
+        except ValueError:
+            continue
         structures.append({
             "name": pdb_file.stem,
             "filename": pdb_file.name,
@@ -878,7 +1209,10 @@ async def list_structure_files(
     
     # Find all CIF files
     for cif_file in output_path.glob("**/*.cif"):
-        rel_path = to_allowed_relative(cif_file)
+        try:
+            rel_path = to_allowed_relative(cif_file)
+        except ValueError:
+            continue
         structures.append({
             "name": cif_file.stem,
             "filename": cif_file.name,
@@ -1016,11 +1350,40 @@ async def get_job_logs(
                     'result_manifest_sha256': status.result_manifest_sha256,
                     'kind': 'diagnostics' if diagnostics else 'current',
                 }
-                for field, name in [('nextflow_log', 'nextflow.log'), ('command_log', 'supervisor.log')]:
-                    member = (relative / '_remote' / name).as_posix()
-                    if any(a.relative_path == member for a in manifest.artifacts):
+                artifact_paths = {a.relative_path for a in manifest.artifacts}
+
+                async def _read_first_nonempty_log(candidates: list[str]) -> tuple[str | None, str | None]:
+                    fallback: tuple[str | None, str | None] = (None, None)
+                    for member in candidates:
+                        if member not in artifact_paths:
+                            continue
                         path = await asyncio.to_thread(retained_result_file, root, manifest, member)
-                        logs_data[field] = await asyncio.to_thread(_bounded_remote_log, path)
+                        content = await asyncio.to_thread(_bounded_remote_log, path)
+                        if fallback[1] is None and content is not None:
+                            fallback = (content, member)
+                        if content and content.strip():
+                            return content, member
+                    return fallback
+
+                nextflow_candidates = [
+                    (relative / '_remote' / 'nextflow.log').as_posix(),
+                    (relative / 'component-root.log').as_posix(),
+                    (relative / '_remote' / 'component-root.log').as_posix(),
+                    (relative / '_remote' / 'nextflow-internal.log').as_posix(),
+                ]
+                nextflow_content, nextflow_member = await _read_first_nonempty_log(nextflow_candidates)
+                if nextflow_content is not None:
+                    logs_data['nextflow_log'] = nextflow_content
+
+                command_candidates = [(relative / '_remote' / 'supervisor.log').as_posix()]
+                if nextflow_member == (relative / '_remote' / 'nextflow.log').as_posix():
+                    command_candidates.extend([
+                        (relative / 'component-root.log').as_posix(),
+                        (relative / '_remote' / 'component-root.log').as_posix(),
+                    ])
+                command_content, _ = await _read_first_nonempty_log(command_candidates)
+                if command_content is not None:
+                    logs_data['command_log'] = command_content
                 logs_data['nextflow_log_source'] = 'remote_diagnostics' if diagnostics else 'remote_returned'
         except (RemoteExecutionError, RemoteTransportError, OSError, ValueError, KeyError) as exc:
             logs_data['remote_read_error'] = str(exc)[:1000]

@@ -2,13 +2,29 @@
 import hashlib
 import os
 from pathlib import Path
+import platform
+import shutil
 import subprocess
 import sys
 
 import pytest
 
+import importlib.util
+
 ROOT = Path(__file__).resolve().parents[1]
-ENGINE = ROOT / 'containers/transport/proot/proot-x86_64-4_8_0'
+pytestmark = pytest.mark.skipif(sys.platform != 'linux' or platform.machine() != 'x86_64',
+                              reason='the pinned worker transport is Linux x86_64')
+
+
+def _engine() -> Path:
+    spec = importlib.util.spec_from_file_location('bms_proot_build', ROOT / 'containers/transport/proot/build.py')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        return module.resolve_proot_binary()
+    except FileNotFoundError as exc:
+        pytest.skip(f'PRoot binary not pre-built in local runtime cache: {exc}')
 
 CASES = {
     'read': "f=os.open(p,0);assert os.read(f,8)==b'original';assert os.stat(p).st_blocks>0;assert os.fstat(f).st_ino==os.stat(p).st_ino",
@@ -38,7 +54,7 @@ def project(tmp_path, members):
 
 
 def run(mapping, command, *options):
-    return subprocess.run([str(ENGINE),'-0','-r','/',*options,*command],env=dict(os.environ,BMS_PROOT_COW_MAP=str(mapping)),capture_output=True,text=True,timeout=30)
+    return subprocess.run([str(_engine()),'-0','-r','/',*options,*command],env=dict(os.environ,BMS_PROOT_COW_MAP=str(mapping)),capture_output=True,text=True,timeout=30)
 
 @pytest.mark.parametrize('case', CASES)
 def test_descriptor_semantics(tmp_path,case):
@@ -78,7 +94,12 @@ def test_concurrent_private_views(tmp_path):
 
 def test_exec_elf_script_loader(tmp_path):
     # Bind sparse private ELF, its interpreter and a script to guest paths.
-    binary=Path('/bin/dash').resolve()
+    if not shutil.which('readelf'):
+        pytest.skip('readelf executable is unavailable')
+    shell_path = shutil.which('dash') or shutil.which('sh') or '/bin/sh'
+    binary = Path(shell_path).resolve()
+    if not binary.is_file():
+        pytest.skip(f'POSIX shell ELF unavailable: {shell_path}')
     output=subprocess.check_output(['readelf','-l',str(binary)],text=True)
     loader=Path(output.split('Requesting program interpreter: ')[1].split(']')[0])
     upper,mapping,pairs=project(tmp_path,[('shell',binary.read_bytes(),0o755),('loader',loader.read_bytes(),0o755),('script',b'#!/lazy-shell\nprintf lazy-exec-ok\n',0o755),('untouched',b'x'*1048576,0o644)])

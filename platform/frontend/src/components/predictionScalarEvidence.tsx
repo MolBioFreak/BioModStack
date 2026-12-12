@@ -4,7 +4,7 @@ import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/rea
 import { fetchAnalysisRunById, fetchJobDesignMetrics, requestSelectionMetricSummary, type Design, type PersistedAnalysisRun } from '../lib/api';
 import { StatsPanelControls, type SummaryRecomputeOptions } from './StatsPanelControls';
 const asRecord = (value: unknown): Record<string, unknown> | null => value != null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
-const nativeSummaryKeys: Record<string, string> = { plddt_mean: 'Mean pLDDT (fraction)', plddt: 'Mean pLDDT (0–100)', complex_plddt: 'Complex pLDDT (fraction)', complex_iplddt: 'Interface pLDDT (fraction)', ptm: 'pTM', iptm: 'iPTM', structure_confidence: 'Provider structure confidence', ranking_score: 'Producer ranking score', confidence_score: 'Producer confidence score', gpde: 'gPDE (Å)', complex_pde: 'Complex PDE (Å)', complex_ipde: 'Interface PDE (Å)', ligand_iptm: 'Ligand iPTM', protein_iptm: 'Protein iPTM'  };
+const nativeSummaryKeys: Record<string, string> = { plddt_mean: 'Mean pLDDT (fraction)', plddt: 'Mean pLDDT (0–100)', complex_plddt: 'Complex pLDDT (fraction)', complex_iplddt: 'Interface pLDDT (fraction)', ptm: 'pTM', iptm: 'iPTM', ipsae: 'ipSAE', ipsae_min: 'ipSAE (min)', pdockq: 'pDockQ', pdockq2: 'pDockQ2', lis: 'LIS', buried_sasa: 'Buried SASA (Å²)', interface_ddg: 'Interface ΔΔG', structure_confidence: 'Provider structure confidence', ranking_score: 'Producer ranking score', confidence_score: 'Producer confidence score', gpde: 'gPDE (Å)', complex_pde: 'Complex PDE (Å)', complex_ipde: 'Interface PDE (Å)', ligand_iptm: 'Ligand iPTM', protein_iptm: 'Protein iPTM' };
 type ScalarDisplay = { key: string; label: string; display: string; title: string; raw?: number; unit?: string };
 export type ScalarEvidence = { entries: ScalarDisplay[]; reason?: string };
 export const canonicalScalars = (design: Design) => design.core_protein_scientific_contract === 1 || design.confidence_metrics?.core_protein_scientific_contract === 1 || !!design.scientific_structure_document || !!design.confidence_metrics?.core_protein_scientific || asRecord(design.provenance?.external_import)?.provider === 'boltz_api';
@@ -16,6 +16,14 @@ export function scalarEvidence(design: Design, point?: ScientificPoint, reason?:
         values.plddt_overall ??= design.plddt_overall;
         values.ptm ??= design.ptm;
         values.iptm ??= design.iptm;
+        values.ipsae ??= design.ipsae;
+        values.ipsae_min ??= design.ipsae_min;
+        values.pdockq ??= design.pdockq;
+        values.pdockq2 ??= design.pdockq2;
+        values.lis ??= design.lis;
+        values.ranking_score ??= design.ranking_score;
+        values.buried_sasa ??= design.buried_sasa;
+        values.interface_ddg ??= design.interface_ddg;
         return { entries: Object.entries(values).flatMap(([key, value]) => {
             if (!finiteScalar(value) || !(key in nativeSummaryKeys || key === 'plddt_overall')) return [];
             const fractionPlddt = ['plddt_mean', 'complex_plddt', 'complex_iplddt'].includes(key);

@@ -13,6 +13,13 @@ from sqlalchemy import case, exists, func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from experiment_services import (
+    dump_compact_experiment_json,
+    experiment_json_equal,
+    hydrate_experiment_payload,
+    is_canonical_json_text,
+    load_experiment_json,
+)
 from experiment_models import (
     ExperimentAggregateHead,
     ExperimentAuditEvent,
@@ -36,9 +43,9 @@ ACTIVE_CANCELLATION_COMMAND_STATES = {"pending", "leased", "retryable", "applied
 DOMAIN_JOB_MODELS = {
     "protein_in_silico": {
         "boltz2", "boltz_cp_experimental", "boltzgen", "esmfold2", "molecular_dynamics",
-        "ppiflow", "protein_local_redesign", "protein_modification_experimental", "protenix", "rf3",
+        "ppiflow", "protein_local_redesign", "protein_modification_experimental", "protenix", "opendde",
         "template_antibody_denovo", "antibody_denovo", "bindcraft2", "binder_refinement",
-        "caliby_binder", "caliby_experimental", "proteinmpnn", "fampnn", "frustrampnn", "ligandmpnn", "protonpottsmpnn",
+        "caliby_binder", "caliby_experimental", "proteinmpnn", "fampnn", "pytorch_frustratometer", "ligandmpnn", "protonpottsmpnn",
         "laproteina", "rfd4_proteina", "complexa", "family_msa_protein",
     },
     "ngs_molbio": {"nanopore", "ngs_alignment", "ont_fastq_qc", "sequence_qc", "oligo_builder", "family_msa_nucleic"},
@@ -464,7 +471,7 @@ async def workflow_pinned_gpu(
             "Workflow Revision does not belong to the Workflow.",
             status_code=409,
         )
-    decoded_payload = json.loads(revision.canonical_payload)
+    decoded_payload = load_experiment_json(revision.canonical_payload)
     payload = decoded_payload if isinstance(decoded_payload, dict) else {}
     raw_scheduler = payload.get("scheduler")
     scheduler: dict[str, Any] = raw_scheduler if isinstance(raw_scheduler, dict) else {}
@@ -618,13 +625,13 @@ async def _normalized_setup_scheduler(
     session: AsyncSession, context: ExperimentLaunchContext, scheduler: dict[str, Any],
 ) -> dict[str, Any]:
     preparation = await session.get(ExperimentWorkflowPreparation, context.preparation_id)
-    if preparation is not None and json.loads(preparation.normalized_request_json).get("native_job_normalization") is True:
+    if preparation is not None and load_experiment_json(preparation.normalized_request_json).get("native_job_normalization") is True:
         from experiment_services import validate_preparation_authority
         await validate_preparation_authority(session, preparation)
         if (preparation.workflow_revision_id != context.workflow_revision_id
                 or preparation.normalized_request_sha256 != context.normalized_request_sha256):
             raise LaunchContextError("launch_context_binding_invalid", "Normalized preparation identity changed.", status_code=409)
-        return json.loads(preparation.scheduler_payload_json)
+        return load_experiment_json(preparation.scheduler_payload_json)
     return scheduler
 
 
@@ -649,7 +656,7 @@ async def validate_bound_job_request(
             status_code=409,
         )
     domain_revision = await session.get(ExperimentRevision, domain.current_revision_id)
-    decoded_domain_payload = json.loads(domain_revision.canonical_payload) if domain_revision is not None else {}
+    decoded_domain_payload = load_experiment_json(domain_revision.canonical_payload) if domain_revision is not None else {}
     domain_payload = decoded_domain_payload if isinstance(decoded_domain_payload, dict) else {}
     domain_kind = str(domain_payload.get("domain_kind") or "")
     if model_id not in DOMAIN_JOB_MODELS.get(domain_kind, set()):
@@ -669,7 +676,7 @@ async def validate_bound_job_request(
         )
 
     revision = await session.get(ExperimentRevision, context.workflow_revision_id)
-    decoded_payload = json.loads(revision.canonical_payload) if revision is not None else {}
+    decoded_payload = load_experiment_json(revision.canonical_payload) if revision is not None else {}
     payload = decoded_payload if isinstance(decoded_payload, dict) else {}
     raw_scheduler = payload.get("scheduler")
     scheduler: dict[str, Any] = raw_scheduler if isinstance(raw_scheduler, dict) else {}
@@ -740,7 +747,7 @@ def context_document(context: ExperimentLaunchContext) -> dict[str, Any]:
         "source_receipt_id": context.source_receipt_id,
         "state": context.state,
         "canonical_job_id": context.canonical_job_id,
-        "binding_receipt": json.loads(context.binding_receipt_json) if context.binding_receipt_json else None,
+        "binding_receipt": load_experiment_json(context.binding_receipt_json) if context.binding_receipt_json else None,
         "issued_at": context.issued_at,
         "expires_at": context.expires_at,
     }
@@ -785,7 +792,7 @@ async def create_prepared_launch_context(
         validation is None
         or validation.subject_resource_id != preparation_id
         or validation.outcome != "valid"
-        or validation.receipt_json != preparation.validation_receipt_json
+        or not experiment_json_equal(validation.receipt_json, preparation.validation_receipt_json)
     ):
         raise LaunchContextError("launch_context_preparation_invalid", "Preparation validation authority is unavailable.", status_code=409)
     await _validate_hierarchy(
@@ -973,7 +980,7 @@ async def _prepare_child_job_requests(
             native_request = contract["capability"]["normalized_job_request"]
             draft = await session.scalar(select(ExperimentWorkflowDraft).where(
                 ExperimentWorkflowDraft.workflow_id == workflow.aggregate_id))
-            payload = json.loads(draft.canonical_payload)
+            payload = load_experiment_json(draft.canonical_payload)
             # Destination membership is not scientific source ancestry.
             payload["source_receipt_ids"] = []
             payload["scheduler"]["resources"] = {"pinned_gpu": native_request["pinned_gpu"]}
@@ -982,14 +989,14 @@ async def _prepare_child_job_requests(
             revision = await save_workflow_revision(session, workflow.aggregate_id,
                 expected_head_generation=workflow.head_generation, change_summary="Prepared native child Job")
             domain_revision = await session.get(ExperimentRevision, authority.expected_domain_revision_id)
-            if json.loads(domain_revision.canonical_payload).get("schema") == "bms.domain-experiment.v1":
+            if load_experiment_json(domain_revision.canonical_payload).get("schema") == "bms.domain-experiment.v1":
                 launch_authority = await protein_setup_launch_authority(session, authority)
             else:
                 # Connector-backed destinations retain their real pinned local
                 # authority; never invent MolBio binding/acknowledgement IDs.
                 destination_preparation = await session.get(ExperimentWorkflowPreparation, destination.preparation_id)
                 await validate_preparation_authority(session, destination_preparation, core_session=core_session)
-                launch_authority = dict(json.loads(destination_preparation.normalized_request_json)["launch_authority"])
+                launch_authority = dict(load_experiment_json(destination_preparation.normalized_request_json)["launch_authority"])
                 launch_authority["capability_contract_sha256"] = authority.capability_contract_sha256
             preparation = await prepare_workflow(session, revision.resource_id,
                 {"input_dataset_revision_ids": [], "launch_authority": launch_authority},
@@ -998,7 +1005,7 @@ async def _prepare_child_job_requests(
                 raise ValidationFailure(preparation.validation_receipt_json)
             await validate_preparation_authority(session, preparation, core_session=core_session)
             prepared_ids.append(preparation.resource_id)
-            native_request["params"] = json.loads(preparation.scheduler_payload_json)["params"]
+            native_request["params"] = load_experiment_json(preparation.scheduler_payload_json)["params"]
             prepared_requests.append(native_request)
         response = await prepare_child_launch_contexts(session,
             destination_launch_context_id=destination_launch_context_id,
@@ -1090,7 +1097,7 @@ async def resolve_launch_context(session: AsyncSession, launch_context_id: str) 
         or preparation.normalized_request_sha256 != context.normalized_request_sha256
         or validation.subject_resource_id != preparation.resource_id
         or validation.outcome != "valid"
-        or validation.receipt_json != preparation.validation_receipt_json
+        or not experiment_json_equal(validation.receipt_json, preparation.validation_receipt_json)
         or validation.receipt_sha256 != context.validation_receipt_sha256
     ):
         raise LaunchContextError("launch_context_binding_invalid", "Prepared launch authority is stale or inconsistent.", status_code=409)
@@ -1159,7 +1166,7 @@ async def resolve_launch_context_for_display(
     if context.state != "consumed" or not context.binding_receipt_json:
         raise _error_for_state(context)
     try:
-        receipt = json.loads(context.binding_receipt_json)
+        receipt = load_experiment_json(context.binding_receipt_json)
     except (TypeError, ValueError) as exc:
         raise LaunchContextError(
             "launch_context_binding_invalid",
@@ -1236,7 +1243,7 @@ def _native_md_materialization_matches(job, expected, actual):
     """
     from copy import deepcopy
     from services.md.launch_contract import INPUT_FILE_FIELDS, V2_SERVER_RESOLVED_CHEMISTRY_FIELDS
-    requested = (job.provenance or {}).get('core_protein_requested_params')
+    requested = hydrate_experiment_payload((job.provenance or {}).get('core_protein_requested_params'))
     if not isinstance(requested, dict) or not all(requested.get(k) == v for k, v in expected.items()):
         return False
     try:
@@ -1301,7 +1308,7 @@ async def validate_bound_job(
     if domain is None or domain.current_revision_id is None:
         raise LaunchContextError("launch_context_domain_unavailable", "Domain Experiment authority is unavailable.", status_code=409)
     domain_revision = await session.get(ExperimentRevision, domain.current_revision_id)
-    decoded_domain_payload = json.loads(domain_revision.canonical_payload) if domain_revision is not None else {}
+    decoded_domain_payload = load_experiment_json(domain_revision.canonical_payload) if domain_revision is not None else {}
     domain_payload = decoded_domain_payload if isinstance(decoded_domain_payload, dict) else {}
     domain_kind = str(domain_payload.get("domain_kind") or "")
     if str(job.model_id) not in DOMAIN_JOB_MODELS.get(domain_kind, set()):
@@ -1316,7 +1323,7 @@ async def validate_bound_job(
         validate_resource_admission_handoff,
     )
 
-    raw_job_params = job.params
+    raw_job_params = hydrate_experiment_payload(job.params) if isinstance(job.params, dict) else job.params
     job_params: dict[str, Any] = raw_job_params if isinstance(raw_job_params, dict) else {}
     base_job_params = strip_execution_metadata(strip_resource_execution_metadata(job_params))
     try:
@@ -1370,7 +1377,7 @@ async def validate_bound_job(
         )
     if context.workflow_revision_id:
         revision = await session.get(ExperimentRevision, context.workflow_revision_id)
-        decoded_payload = json.loads(revision.canonical_payload) if revision is not None else {}
+        decoded_payload = load_experiment_json(revision.canonical_payload) if revision is not None else {}
         payload = decoded_payload if isinstance(decoded_payload, dict) else {}
         raw_scheduler = payload.get("scheduler")
         scheduler: dict[str, Any] = raw_scheduler if isinstance(raw_scheduler, dict) else {}
@@ -1393,7 +1400,7 @@ async def validate_bound_job(
             # Job creation resolves MSA "auto" through the shared policy while
             # retaining the operator request. Compare requested and effective
             # values at their respective owners, without relaxing other fields.
-            requested = provenance.get("core_protein_requested_params")
+            requested = hydrate_experiment_payload(provenance.get("core_protein_requested_params"))
             if isinstance(requested, dict) and all(
                 key in requested and requested[key] == value
                 for key, value in expected_job_params.items()
@@ -1420,9 +1427,9 @@ async def validate_bound_job(
                 # materializes YAML into its owned input directory. Compare
                 # request to request and effective values to the same compiler;
                 # a generated transport path is not an operator setting change.
-                requested = (job.provenance or {}).get("core_protein_requested_params")
+                requested = hydrate_experiment_payload((job.provenance or {}).get("core_protein_requested_params"))
                 try:
-                    effective = compile_boltzgen_settings(expected_job_params)
+                    effective = compile_boltzgen_settings(expected_job_params, mode=job.mode)
                 except ValueError:
                     effective = {}
                 params_match = (
@@ -1587,7 +1594,7 @@ async def consume_launch_context(
         .values(
             state="consumed",
             canonical_job_id=canonical_job_id,
-            binding_receipt_json=_canonical_json(receipt),
+            binding_receipt_json=dump_compact_experiment_json(receipt),
             consumed_at=consumed_at,
         )
         .execution_options(synchronize_session=False)
@@ -1720,7 +1727,7 @@ async def _recover_stale_typed_claim_candidate(
             or validation.resource_id != candidate.validation_receipt_id
             or validation.subject_resource_id != preparation.resource_id
             or validation.outcome != "valid"
-            or validation.receipt_json != preparation.validation_receipt_json
+            or not experiment_json_equal(validation.receipt_json, preparation.validation_receipt_json)
             or validation.receipt_sha256 != candidate.validation_receipt_sha256
             or run.resource_id != attempt.workflow_run_id
             or run.workspace_id != candidate.project_id
@@ -1771,12 +1778,14 @@ async def _recover_stale_typed_claim_candidate(
 
         job = await core_session.get(Job, attempt.scheduler_job_id)
         if job is None:
+            from db_dialect import json_text
+
             tagged_job_ids = list(
                 (
                     await core_session.execute(
                         select(Job.id)
                         .where(
-                            func.json_extract(Job.provenance, "$.launch_context_id")
+                            json_text(Job.provenance, "launch_context_id")
                             == launch_context_id
                         )
                         .order_by(Job.id)
@@ -1885,7 +1894,7 @@ async def _recover_stale_typed_claim_candidate(
         )
         if group_update.rowcount != 1:
             raise _StaleClaimConflict("run_group_projection_conflict")
-        if consumed.binding_receipt_json != binding_json:
+        if not experiment_json_equal(consumed.binding_receipt_json, binding_json):
             raise _StaleClaimConflict("canonical_binding_receipt_changed")
         return "consumed"
 
@@ -1953,8 +1962,14 @@ async def publish_consumed_launch_context_bindings(
             continue
         try:
             raw_binding = str(context.binding_receipt_json)
-            decoded_binding = json.loads(raw_binding)
-            if type(decoded_binding) is not dict or _canonical_json(decoded_binding) != raw_binding:
+            if not is_canonical_json_text(raw_binding):
+                raise LaunchContextError(
+                    "launch_context_binding_invalid",
+                    "Consumed launch context binding receipt is not canonical.",
+                    status_code=409,
+                )
+            decoded_binding = load_experiment_json(raw_binding)
+            if type(decoded_binding) is not dict:
                 raise LaunchContextError(
                     "launch_context_binding_invalid",
                     "Consumed launch context binding receipt is not canonical.",
@@ -2227,7 +2242,7 @@ async def _project_bound_job(
         await validate_preparation_authority(
             session, preparation, core_session=core_session
         )
-        attempt.external_binding_receipt_json = json.dumps(binding, sort_keys=True, separators=(",", ":"))
+        attempt.external_binding_receipt_json = dump_compact_experiment_json(binding)
         attempt.state = "dispatched"
         run.state = "dispatched"
         group = await session.get(ExperimentRunGroup, run.run_group_id)
@@ -2246,7 +2261,7 @@ async def _project_bound_job(
     timestamp = datetime.now(timezone.utc).isoformat()
     adapter_id = f"bms.core-job.{job.model_id}.adapter.v1"
     if context.workflow_id is None:
-        projected_params = {**(job.params or {}), "workflow_adapter": adapter_id}
+        projected_params = {**(hydrate_experiment_payload(job.params) or {}), "workflow_adapter": adapter_id}
         scheduler: dict[str, object] = {
             "name": job.name,
             "model_id": job.model_id,
@@ -2256,7 +2271,7 @@ async def _project_bound_job(
         if job.model_id == "protein_local_redesign" and job.pinned_gpu is not None:
             scheduler["resources"] = {"pinned_gpu": job.pinned_gpu}
         payload = {"schema": "bms.workflow.generic.v1", "workflow_family": "typed_core_job", "contract_version": "1", "adapter_id": adapter_id, "nodes": [{"id": "bound-job", "kind": "bound_core_job", "required": True}], "edges": [], "parameters": {"canonical_job_id": job.id, "params_sha256": hashlib.sha256(json.dumps(projected_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}, "scheduler": scheduler}
-        canonical_payload = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        canonical_payload = dump_compact_experiment_json(payload)
         session.add_all([
             ExperimentResource(id=workflow_id, kind="workflow", workspace_id=context.project_id, lifecycle_owner_id=context.domain_experiment_id, created_at=timestamp),
             ExperimentResource(id=revision_id, kind="revision", workspace_id=context.project_id, lifecycle_owner_id=workflow_id, created_at=timestamp),
@@ -2290,7 +2305,7 @@ async def _project_bound_job(
             json.dumps(job.params or {}, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest(),
     }
-    request_json = json.dumps(request_payload, sort_keys=True, separators=(",", ":"))
+    request_json = dump_compact_experiment_json(request_payload)
     request_sha256 = hashlib.sha256(request_json.encode()).hexdigest()
     session.add(
         ExperimentWorkflowPreparation(resource_id=preparation_id, workspace_id=context.project_id, workflow_revision_id=revision_id, normalized_request_json=request_json, normalized_request_sha256=request_sha256, scheduler_payload_json=request_json, validation_status="valid", validation_receipt_json=json.dumps({"schema": "bms.bound-job-preparation.v1", "verified": True}), expected_cardinality=1, created_at=timestamp, prepared_at=timestamp)
@@ -2312,7 +2327,7 @@ async def _project_bound_job(
     if job.model_id == "protein_local_redesign":
         runtime_identity["pinned_gpu"] = job.pinned_gpu
     session.add_all([
-        ExperimentRunAttempt(resource_id=attempt_id, workspace_id=context.project_id, workflow_run_id=run_id, preparation_id=preparation_id, attempt_number=1, scheduler_job_id=job.id, state=run_state, external_binding_receipt_json=json.dumps(binding, sort_keys=True, separators=(",", ":")), runtime_identity_json=json.dumps(runtime_identity, sort_keys=True, separators=(",", ":")), created_at=timestamp),
+        ExperimentRunAttempt(resource_id=attempt_id, workspace_id=context.project_id, workflow_run_id=run_id, preparation_id=preparation_id, attempt_number=1, scheduler_job_id=job.id, state=run_state, external_binding_receipt_json=dump_compact_experiment_json(binding), runtime_identity_json=dump_compact_experiment_json(runtime_identity), created_at=timestamp),
         ExperimentLineageEdge(id=_bound_id("launched", context.launch_context_id), workspace_id=context.project_id, source_resource_id=workflow_id, target_resource_id=run_id, edge_mode="produces", edge_key=f"produces:{workflow_id}:{run_id}", metadata_json=json.dumps({"canonical_job_id": job.id}), created_at=timestamp),
         ExperimentAuditEvent(id=_bound_id("audit", context.launch_context_id), workspace_id=context.project_id, resource_id=run_id, event_type="launch_context_job_bound", generation=1, payload_json=json.dumps({"canonical_job_id": job.id, "launch_context_id": context.launch_context_id}), created_at=timestamp),
     ])

@@ -1,8 +1,21 @@
 diff --git a/src/extension/fake_id0/fake_id0.c b/src/extension/fake_id0/fake_id0.c
-index b21b241..e232ee0 100644
+index b21b241..5670abd 100644
 --- a/src/extension/fake_id0/fake_id0.c
 +++ b/src/extension/fake_id0/fake_id0.c
-@@ -164,8 +164,38 @@ static void override_permissions(const Tracee *tracee, const char *path, bool is
+@@ -156,16 +156,73 @@ static void override_permissions(const Tracee *tracee, const char *path, bool is
+ 	mode_t new_mode;
+ 	int status;
+ 
+-	/* Get the meta-data */
+-	status = stat(path, &perms);
+-	if (status < 0)
++	/* Get the meta-data without following symlinks: chmod() on a symlink
++	 * would follow its raw target outside PRoot's bind table and fail to
++	 * restore permissions after unlink(). */
++	status = lstat(path, &perms);
++	if (status < 0 || S_ISLNK(perms.st_mode))
+ 		return;
+ 
  	/* Copy the current permissions */
  	new_mode = perms.st_mode & (S_IRWXU | S_IRWXG | S_IRWXO);
  
@@ -14,13 +27,38 @@ index b21b241..e232ee0 100644
 +	 * and O_CREAT, which may need write permission on the parent). */
 +	mode_t needed = S_IRUSR | S_IWUSR;
 +	word_t flags = O_RDWR;
-+	switch (get_sysnum(tracee, ORIGINAL)) {
++	if (tracee->pid == 0 || tracee->pid == getpid())
++		flags = O_RDONLY;
++	else switch (get_sysnum(tracee, ORIGINAL)) {
 +	case PR_open:
 +		flags = peek_reg(tracee, ORIGINAL, SYSARG_2);
 +		break;
 +	case PR_openat:
 +		flags = peek_reg(tracee, ORIGINAL, SYSARG_3);
 +		break;
++	case PR_openat2: {
++		uint64_t how_flags = 0;
++		if (read_data(tracee, &how_flags, peek_reg(tracee, ORIGINAL, SYSARG_3), sizeof(how_flags)) == 0)
++			flags = how_flags;
++		break;
++	}
++	case PR_access:
++	case PR_faccessat:
++	case PR_faccessat2:
++	case PR_chdir:
++	case PR_fchdir:
++	case PR_getcwd:
++	case PR_inotify_add_watch:
++	case PR_name_to_handle_at:
++	case PR_uselib:
++	case PR_execve:
++	case PR_x32_execve:
++	case PR_readlink:
++	case PR_readlinkat:
++	case PR_getxattr:
++	case PR_lgetxattr:
++	case PR_listxattr:
++	case PR_llistxattr:
 +	case PR_fstatat64:
 +	case PR_lstat:
 +	case PR_lstat64:

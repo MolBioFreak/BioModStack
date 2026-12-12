@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Dict, Tuple, Optional, Any
+from typing import List, Dict, Tuple, Optional, Any, Sequence
 from dataclasses import dataclass, replace
 
 # Will be imported when integrated with FastAPI
@@ -41,6 +41,11 @@ from antibody_pipeline_contract import is_antibody_pipeline_mode
 from database import (
     LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY,
     LAUNCH_CONTEXT_BINDING_PROVENANCE_SCHEMA,
+)
+from services.sharded_gpu_policy import (
+    resolve_assigned_gpu_ids,
+    resolve_requested_gpu_count,
+    resolve_sharded_per_gpu_vram_mb,
 )
 from services.execution_ownership import (
     ExecutionOwnershipError,
@@ -123,6 +128,7 @@ def _publish_pre_spawn_launch_failure(
             exc,
         )
     job.assigned_gpu = None
+    job.assigned_gpus = None
     job.params = release_scheduler_gpu_assignment(job.params)
     return published
 
@@ -135,7 +141,7 @@ async def _persist_pre_spawn_launch_failure(
     completed_at: datetime | str,
 ) -> bool | None:
     """CAS one exact pre-spawn terminal projection against the observed Job."""
-    from sqlalchemy import update
+    from sqlalchemy import update, literal_column
     from database import Job
 
     original_params = _normalize_job_params(getattr(job, "params", None))
@@ -210,6 +216,27 @@ class GPUState:
     memory_free_mb: int
     utilization: int
     temperature: int
+    power_draw_w: Optional[float] = None
+    power_limit_w: Optional[float] = None
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _gpu_power_utilization_ratio(gpu: GPUState) -> Optional[float]:
+    """Return power_draw_w / power_limit_w when valid wattage telemetry is reported."""
+    draw = _optional_float(getattr(gpu, "power_draw_w", None))
+    limit = _optional_float(getattr(gpu, "power_limit_w", None))
+    if draw is None or limit is None or limit <= 0.0 or draw < 0.0:
+        return None
+    return draw / limit
 
 
 @dataclass
@@ -230,6 +257,32 @@ class JobInfo:
     gpu_memory_mb: int = 0  # Native minimum reservation, not physical capacity.
     cpu_threads: int = 1
     dram_bytes: int = 1024 ** 3
+    required_gpus: int = 1
+    raw_model_id: Optional[str] = None
+    params: Optional[Dict[str, Any]] = None
+    mode: Optional[str] = None
+    operator_vram_override_mb: Optional[int] = None
+
+
+def _operator_vram_override_mb(job: Any) -> Optional[int]:
+    """Return explicit operator VRAM reservation override (MiB) if set on job or JobInfo."""
+    raw = getattr(job, "operator_vram_override_mb", None)
+    if raw is None:
+        prov = getattr(job, "provenance", None)
+        if isinstance(prov, str):
+            try:
+                prov = json.loads(prov)
+            except (ValueError, TypeError):
+                prov = None
+        if isinstance(prov, dict):
+            raw = prov.get("operator_vram_override_mb")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (ValueError, TypeError):
+        return None
+    return val if val > 0 else None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -242,13 +295,15 @@ class JobInfo:
 # Boltz-2 typically uses 6-8GB even for larger proteins.
 VRAM_PROFILES = {
     'boltz': {'base': 5000, 'scale': 20},       # Boltz-2 structure prediction (~6-8GB observed)
+    'boltz2': {'base': 5000, 'scale': 20},      # Canonical Boltz-2 model_id (matches 'boltz')
     'boltz_batch': {'base': 6000, 'scale': 25}, # Boltz-2 batch mode
+    'boltz_cp_experimental': {'base': 6000, 'scale': 25},  # Boltz-2 Context-Parallel multi-GPU
     'boltzgen': {'base': 5000, 'scale': 20},    # BoltzGen design
-    'rf3': {'base': 10000, 'scale': 55},        # RosettaFold3 (high VRAM)
+    'boltzgen_child': {'base': 5000, 'scale': 20},  # BoltzGen child worker
     'rfantibody': {'base': 6000, 'scale': 25},  # RFantibody antibody generation
     'rfantibody_child': {'base': 6000, 'scale': 25},  # RFantibody child (same as parent)
     # ──────────────────────────────────────────────────────────────────────────
-    # MPNN VARIANTS - All share similar lightweight architecture (~2-4GB)
+    # MPNN & SEQUENCE DESIGN VARIANTS - Lightweight architecture (~2-5GB)
     # ──────────────────────────────────────────────────────────────────────────
     'fampnn': {'base': 3000, 'scale': 10},      # FAMPNN sequence design (CDR-focused)
     'fampnn_child': {'base': 3000, 'scale': 10},# FAMPNN child jobs
@@ -256,27 +311,112 @@ VRAM_PROFILES = {
     'mpnn': {'base': 2000, 'scale': 5},         # Alias for ProteinMPNN
     'protonpottsmpnn': {'base': 2000, 'scale': 5},  # CUDA preparation estimate, not measured VRAM.
     'ligandmpnn': {'base': 2500, 'scale': 8},   # LigandMPNN (ligand-aware sequence design)
-    'frustrampnn': {'base': 2500, 'scale': 8},  # FrustraMPNN (frustration analysis)
+    'caliby': {'base': 4500, 'scale': 18},      # Caliby ensemble sequence design
+    'caliby_binder': {'base': 4500, 'scale': 18},  # Caliby binder sequence design
+    'caliby_experimental': {'base': 4500, 'scale': 18},  # Caliby experimental ensemble/pack
+    'pytorch_frustratometer': {'base': 600, 'scale': 12},  # Measured RTX 5060 Ti: 506 MiB @ 76 res (1UBQ), 1502 MiB @ 1014 res (1HTY)
     # ──────────────────────────────────────────────────────────────────────────
-    # PROTENIX VARIANTS - measured from docs: 6GB@500tok → 78GB@4000tok
+    # FOLDING & CONFORMATIONAL MAPPING (PyTorch fallbacks)
+    # PROTENIX VARIANTS (PyTorch) - calibrated to live empirical measurements
+    # with sequential recycles/samples (default runtime multiplier = 1.0):
+    #   RTX 5060 Ti 540 tok -> 12.1 GiB (est 12.65 GiB, +4.5%)
+    #   Colab A100 1,263 tok -> 22.5-23.3 GiB (est 23.34 GiB, +0.2-3.7%)
+    #   Colab A100 1,760 tok -> 32.8 GiB (est 35.66 GiB, +8.7%)
     # ──────────────────────────────────────────────────────────────────────────
-    'protenix': {'base': 4000, 'scale': 55},          # Protenix base (MSA mode)
-    'protenix_esm': {'base': 6000, 'scale': 60},      # Protenix ESM2-3B (no-MSA, heavier)
-    'protenix_mini_esm': {'base': 5000, 'scale': 50}, # Protenix mini ESM (lighter no-MSA)
+    'protenix': {'base': 10500, 'scale': 84},          # Protenix PyTorch base (MSA mode)
+    'protenix_esm': {'base': 11800, 'scale': 88},      # Protenix PyTorch ESM2-3B (no-MSA, heavier)
+    'protenix_mini_esm': {'base': 10800, 'scale': 76}, # Protenix PyTorch mini ESM (lighter no-MSA)
+    'opendde': {'base': 11500, 'scale': 85},           # OpenDDE v2 PyTorch fallback
+    'esmfold2': {'base': 8000, 'scale': 50},           # Measured RTX 5060 Ti (ESMFold2.1 fp8+bf16): 7.8-7.9 GiB @ 76 res, 8.6 GiB @ 400 res
+    'bioemu2': {'base': 7500, 'scale': 35},            # BioEmu2 PyTorch fallback
+    'confornets': {'base': 6500, 'scale': 30},         # ConforNets canonical conformational mapping
     # ──────────────────────────────────────────────────────────────────────────
-    'antibody_child': {'base': 6000, 'scale': 25},  # Antibody validation (Boltz + scoring) ~6-8GB
+    # DE NOVO BACKBONE DESIGN (PyTorch fallbacks)
+    # ──────────────────────────────────────────────────────────────────────────
+    'rfd4_proteina': {'base': 12000, 'scale': 45},     # RFD4-Proteina PyTorch fallback (colabfold_cuda uses 3500/18)
+    'disco': {'base': 10000, 'scale': 40},             # DISCO de novo backbone generation
+    'laproteina': {'base': 10000, 'scale': 40},        # La-Proteina de novo backbone generation / evaluation
+    'complexa': {'base': 12000, 'scale': 45},          # Complexa de novo binder/backbone generation
+    # ──────────────────────────────────────────────────────────────────────────
+    # DE NOVO BINDERS, ANTIBODY & REDESIGN PIPELINES (PyTorch fallbacks)
+    # ──────────────────────────────────────────────────────────────────────────
+    'bindcraft2': {'base': 11000, 'scale': 55},        # BindCraft2 AF2/hallucination campaign
+    'ppiflow': {'base': 18500, 'scale': 25},           # PPIFlow binder generation
+    'binder_refinement': {'base': 18500, 'scale': 25}, # PPIFlow binder refinement
     'maturation_child': {'base': 18500, 'scale': 25},  # PPIFlow child jobs need one-per-24/32GB GPU, not startup VRAM
-    'esmfold2': {'base': 22000, 'scale': 35},  # Canonical ESMFold2 high-pressure profile
+    'antibody_child': {'base': 6000, 'scale': 25},     # Antibody validation (Boltz + scoring) ~6-8GB
+    'antibody_denovo': {'base': 6500, 'scale': 25},    # Antibody de novo pipeline (PyTorch fallback)
+    'protein_design': {'base': 6500, 'scale': 25},     # De novo binder design pipeline (PyTorch fallback)
+    'region_redesign': {'base': 6500, 'scale': 25},    # Local region redesign pipeline (PyTorch fallback)
+    'binder_blind_pose': {'base': 8000, 'scale': 50},  # Binder blind pose ESMFold2 PyTorch fallback
 
     'nanopore': {'base': 12288, 'scale': 0},        # Display estimate; packing books nanopore_vram_fraction of the card
     'default': {'base': 6000, 'scale': 25},     # Conservative fallback
 }
 
+# Calibrated wide-card (ordinary-path, !shortPair) VRAM profiles for untouched
+# sokrypton/colabfold-cuda fast paths.
+#
+# Ground-truth measurements across 16 GiB RTX 5060 Ti, 40 GiB A100 (dev/af3.md),
+# and 96 GiB Colab G4 (RTX PRO 6000 Blackwell):
+#   protenix (C=256):
+#     - ordinary path single-seq: 437 tok -> 7.1 GiB, 740 tok -> 9.65 GiB,
+#       1,345 tok (A100) -> 23.2 GB (22.1 GiB)
+#     - ordinary path + Neurosnap deep MSA (3,607-7,636 rows, af3/src/trunk.cuh:619,1910):
+#       1,407 tok (7,635 MSA) -> 31,078 MiB, 1,411 tok SOLO (7,635 MSA) -> 34,936 MiB,
+#       1,439 tok (7,636 MSA) -> 34,582 MiB, 1,746 tok (4,235 MSA) -> 33,218 MiB
+#     - shortPair path (16 GiB RTX 5060 Ti): 1,442 tok -> 14.8 GiB, 1,760 tok -> 14.9 GiB
+#   boltz2 (C=128):
+#     - ordinary path: 393 aa -> 5.2 GiB, 786 aa -> 6.84 GiB,
+#       1,905 tok (A100) -> 30.3 GB (28.9 GiB), 2,000 tok (A100) -> 32.7 GB (31.2 GiB)
+#     - shortPair path: 1,905 tok -> 11.3 GB, 2,000 tok -> 11.8 GB
+#   opendde (C=512, ~2x structural tokens):
+#     - ordinary path: 393 aa -> 10.83 GiB, 512 aa -> 13.3 GiB, 765 aa -> 16.3 GB
+#     - shortPair path: 702 aa (16 GiB) -> 13.58 GiB, 1,080 aa -> 23.3 GB, 1,450 aa -> 30.8 GB
+#   esmfold2 (C=256, ESM-C 6B resident):
+#     - ordinary path: 393 aa -> 9.46 GiB, 585 aa -> 10.75 GiB, 1,750 tok -> ~31-33 GB
+#     - shortPair path: 1,750 tok -> <=14.6 GiB (T4)
+#   bioemu2:
+#     - floor: 393 aa -> 11.75 GiB (16 GiB), 786 aa -> 11.0+ GiB (16 GiB);
+#       wide cards greedily precompute condBatch up to steps (sampler.cuh:386)
+#   rfd4_proteina (no shortPair):
+#     - 256 aa -> 3.80 GiB, 400 aa -> 5.49 GiB, 512 aa -> 7.29 GiB
+COLABFOLD_CUDA_VRAM_PROFILES: Dict[str, Dict[str, int]] = {
+    'protenix': {'base': 5800, 'scale': 92},
+    'boltz': {'base': 4500, 'scale': 68},
+    'boltz2': {'base': 4500, 'scale': 68},
+    'opendde': {'base': 9800, 'scale': 135},
+    'esmfold2': {'base': 8600, 'scale': 80},
+    'bioemu2': {'base': 9500, 'scale': 60},
+    'rfd4_proteina': {'base': 2850, 'scale': 178},
+}
+
+# Tight-card (shortPair == True) VRAM profiles when cf-af3 / cf-ef2 automatically
+# engages SCRATCH_DIRECT, bf16 pair storage, chunked confidence head, and host
+# parking (af3/src/common.cuh:1604-1613, ef2/src/ef2.cu:509).
+COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES: Dict[str, Dict[str, int]] = {
+    'protenix': {'base': 4300, 'scale': 16},
+    'boltz': {'base': 5000, 'scale': 20},
+    'boltz2': {'base': 5000, 'scale': 20},
+    'opendde': {'base': 9800, 'scale': 100},
+    'esmfold2': {'base': 6500, 'scale': 28},
+}
+
+# Exact shortPair trigger specs: (pair_channels, short_pair_times, min_resident_mb)
+# Matches shortPairRoomHere() in af3/src/common.cuh:1585-1613 & ef2/src/ef2.cu:509:
+#   room <= 0.95 * gpu_capacity_mb - min_resident_mb
+#   shortPair == True iff (N^2 / gpu_count) * C * 4 * SHORT_PAIR_TIMES > room
+COLABFOLD_CUDA_SHORT_PAIR_SPECS: Dict[str, tuple[int, int, int]] = {
+    'protenix': (256, 18, 2200),
+    'boltz': (128, 18, 2200),
+    'boltz2': (128, 18, 2200),
+    'opendde': (512, 18, 4500),
+    'esmfold2': (256, 18, 6800),
+}
+
 # Models that need heavy GPUs (exclude 5060 Ti)
 HEAVY_MODELS = {
-    'rf3',
     'maturation_child',
-    'esmfold2',
 }
 PROTENIX_MODELS = {'protenix', 'protenix_esm', 'protenix_mini_esm'}
 
@@ -287,9 +427,13 @@ PROTENIX_MODELS = {'protenix', 'protenix_esm', 'protenix_mini_esm'}
 # - startup_reserve_mb: provisional reservation for a just-launched or queued job
 #   before live attribution settles
 # - live_surge_mb: extra headroom to add on top of live VRAM for a running job
-# - startup_grace_seconds: time window after launch where startup_reserve_mb is used
-# - peak_reserve_fraction: formulaic floor as a fraction of peak estimate
-SCHEDULER_RESERVATION_PROFILES: Dict[str, Dict[str, int]] = {
+# - startup_grace_seconds: time window after launch before remote live packing
+#   releases static admission_floor
+# - peak_reserve_fraction: formulaic floor as a fraction of peak estimate once
+#   live VRAM is attributed (or observed for same-model local packing)
+# - pending_peak_reserve_fraction: optional fraction for cold-start / unattributed
+#   admission (1.0 keeps conservative full-estimate admission until live VRAM settles)
+SCHEDULER_RESERVATION_PROFILES: Dict[str, Dict[str, Any]] = {
     'rfantibody': {
         'startup_reserve_mb': 2200,
         'live_surge_mb': 1800,
@@ -321,6 +465,233 @@ SCHEDULER_RESERVATION_PROFILES: Dict[str, Dict[str, int]] = {
         # this keeps packing adaptive while preventing four x8 children from
         # landing on one 5090 just because their startup footprint is small.
         'peak_reserve_fraction': 0.75,
+        'startup_reserve_mb': 3200,
+        'live_surge_mb': 3500,
+        'startup_grace_seconds': 75,
+    },
+    'protenix': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2500,
+        'startup_grace_seconds': 90,
+    },
+    'protenix_esm': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2500,
+        'startup_grace_seconds': 90,
+    },
+    'protenix_mini_esm': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2500,
+        'startup_grace_seconds': 90,
+    },
+    'boltz': {
+        'peak_reserve_fraction': 0.70,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2000,
+        'startup_grace_seconds': 60,
+    },
+    'boltz2': {
+        'peak_reserve_fraction': 0.70,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2000,
+        'startup_grace_seconds': 60,
+    },
+    'boltz_batch': {
+        'peak_reserve_fraction': 0.70,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2000,
+        'startup_grace_seconds': 60,
+    },
+    'opendde': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 10500,
+        'live_surge_mb': 2500,
+        'startup_grace_seconds': 90,
+    },
+    'esmfold2': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 8500,
+        'live_surge_mb': 1500,
+        'startup_grace_seconds': 60,
+    },
+    'bioemu2': {
+        'peak_reserve_fraction': 0.70,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 9500,
+        'live_surge_mb': 1500,
+        'startup_grace_seconds': 60,
+    },
+    'pytorch_frustratometer': {
+        'peak_reserve_fraction': 0.80,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 600,
+        'live_surge_mb': 500,
+        'startup_grace_seconds': 30,
+    },
+    'boltz_cp_experimental': {
+        'peak_reserve_fraction': 0.70,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2000,
+        'startup_grace_seconds': 60,
+    },
+    # Lightweight sequence & backbone designers
+    'ligandmpnn': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1200,
+        'live_surge_mb': 900,
+        'startup_grace_seconds': 30,
+    },
+    'proteinmpnn': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1200,
+        'live_surge_mb': 900,
+        'startup_grace_seconds': 30,
+    },
+    'mpnn': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1200,
+        'live_surge_mb': 900,
+        'startup_grace_seconds': 30,
+    },
+    'protonpottsmpnn': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1200,
+        'live_surge_mb': 900,
+        'startup_grace_seconds': 30,
+    },
+    'caliby': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1800,
+        'live_surge_mb': 1200,
+        'startup_grace_seconds': 45,
+    },
+    'caliby_binder': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1800,
+        'live_surge_mb': 1200,
+        'startup_grace_seconds': 45,
+    },
+    'caliby_experimental': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 1800,
+        'live_surge_mb': 1200,
+        'startup_grace_seconds': 45,
+    },
+    'rfd4_proteina': {
+        'peak_reserve_fraction': 0.70,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 2850,
+        'live_surge_mb': 1800,
+        'startup_grace_seconds': 45,
+    },
+    # Medium generators / validators
+    'boltzgen': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3200,
+        'live_surge_mb': 2200,
+        'startup_grace_seconds': 60,
+    },
+    'boltzgen_child': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3200,
+        'live_surge_mb': 2200,
+        'startup_grace_seconds': 60,
+    },
+    'confornets': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 2800,
+        'live_surge_mb': 1800,
+        'startup_grace_seconds': 60,
+    },
+    'antibody_denovo': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2200,
+        'startup_grace_seconds': 60,
+    },
+    'protein_design': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2200,
+        'startup_grace_seconds': 60,
+    },
+    'region_redesign': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2200,
+        'startup_grace_seconds': 60,
+    },
+    'binder_blind_pose': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3500,
+        'live_surge_mb': 2200,
+        'startup_grace_seconds': 60,
+    },
+    # Heavy diffusion / AF2 / flow generators
+    'bindcraft2': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2800,
+        'startup_grace_seconds': 90,
+    },
+    'disco': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2800,
+        'startup_grace_seconds': 90,
+    },
+    'laproteina': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2800,
+        'startup_grace_seconds': 90,
+    },
+    'complexa': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 4000,
+        'live_surge_mb': 2800,
+        'startup_grace_seconds': 90,
+    },
+    'ppiflow': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
+        'startup_reserve_mb': 3200,
+        'live_surge_mb': 3500,
+        'startup_grace_seconds': 75,
+    },
+    'binder_refinement': {
+        'peak_reserve_fraction': 0.75,
+        'pending_peak_reserve_fraction': 1.0,
         'startup_reserve_mb': 3200,
         'live_surge_mb': 3500,
         'startup_grace_seconds': 75,
@@ -406,25 +777,8 @@ def _read_successful_child_wait_result(work_dir: Optional[str]) -> Optional[Dict
 
 
 def _write_recovered_gate_snapshot(job: Any) -> None:
-    if not getattr(job, "output_dir", None):
-        return
-    awaiting_stage = getattr(job, "awaiting_stage", None)
-    awaiting_payload = getattr(job, "awaiting_payload", None)
-    if not awaiting_stage or not isinstance(awaiting_payload, dict):
-        return
-
-    gate_file = Path(job.output_dir) / "gates" / f"gate_{awaiting_stage}.json"
-    gate_file.parent.mkdir(parents=True, exist_ok=True)
-    gate_file.write_text(
-        json.dumps(
-            {
-                "awaiting_stage": awaiting_stage,
-                "awaiting_payload": awaiting_payload,
-                "written_at": datetime.utcnow().isoformat() + "Z",
-            },
-            indent=2,
-        )
-    )
+    from services.stage_review import write_gate_snapshot
+    write_gate_snapshot(job)
 
 
 def _is_post_rfantibody_gate_requested(job: Any) -> bool:
@@ -461,9 +815,41 @@ def _should_screen_rfantibody_for_recovery(job: Any) -> bool:
     return False
 
 
+def _resolve_job_output_dir(raw_output_dir: Optional[str]) -> Optional[str]:
+    if not raw_output_dir:
+        return None
+    from services.storage_paths import resolve_storage_path
+    try:
+        return str(resolve_storage_path(raw_output_dir))
+    except ValueError:
+        return str(raw_output_dir)
+
+
+def _hydrate_job_requested_params(job: Any) -> Any:
+    from services.storage_blobs import hydrate_if_blob_ref
+    prov = getattr(job, "provenance", None)
+    if not isinstance(prov, dict):
+        return None
+    return hydrate_if_blob_ref(prov.get("core_protein_requested_params"))
+
+
+def _compact_child_provenance(provenance: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Ensure child provenance never copies a parent selection_manifest.designs array."""
+    if not isinstance(provenance, dict):
+        return {}
+    out = dict(provenance)
+    sel = out.get("selection_manifest")
+    if isinstance(sel, dict) and "designs" in sel:
+        compact = {k: v for k, v in sel.items() if k != "designs"}
+        if isinstance(sel.get("designs"), list):
+            compact["design_count"] = len(sel["designs"])
+        out["selection_manifest"] = compact
+    return out
+
+
 def _recover_rfantibody_screening_outputs(job: Any, raw_dir: Path) -> Optional[Path]:
     params = getattr(job, "params", None)
-    output_dir = getattr(job, "output_dir", None)
+    output_dir = _resolve_job_output_dir(getattr(job, "output_dir", None))
     if not isinstance(params, dict) or not output_dir:
         return None
     if not _should_screen_rfantibody_for_recovery(job):
@@ -563,7 +949,7 @@ def _recover_rfantibody_parent_after_child_wait(job: Any, child_wait_success: Di
     lost the launcher/API before CollectChildOutputs and the post-RF gate ran.
     """
     params = getattr(job, "params", None)
-    output_dir = getattr(job, "output_dir", None)
+    output_dir = _resolve_job_output_dir(getattr(job, "output_dir", None))
     if not isinstance(params, dict) or not output_dir:
         return None
     if not is_antibody_pipeline_mode(getattr(job, "mode", "")):
@@ -652,6 +1038,7 @@ def _recover_rfantibody_parent_after_child_wait(job: Any, child_wait_success: Di
         job.error_message = None
         job.completed_at = None
         job.assigned_gpu = None
+        job.assigned_gpus = None
         _write_recovered_gate_snapshot(job)
         opened_gate = True
 
@@ -766,11 +1153,17 @@ def _reconcile_terminal_history_without_process(
     age_seconds: float,
     stale_fail_after_seconds: float,
 ) -> bool:
-    if history_status == "OK" and not gate_present and not getattr(job, "awaiting_input", False):
+    raw_stage = str(getattr(job, "awaiting_stage", None) or "").strip() or None
+    has_checkpoint = bool((getattr(job, "awaiting_payload", None) or {}).get("component_checkpoint"))
+    valid_gate = bool(gate_present or getattr(job, "awaiting_input", False)) and bool(raw_stage or has_checkpoint)
+    if history_status == "OK" and not valid_gate:
         job.status = "completed"
         job.queue_status = "completed"
+        job.awaiting_input = False
+        job.awaiting_stage = None
         job.paused = False
         job.assigned_gpu = None
+        job.assigned_gpus = None
         job.current_stage = "Complete"
         job.stage_progress = None
         job.error_message = None
@@ -782,14 +1175,16 @@ def _reconcile_terminal_history_without_process(
         )
         return True
 
-    if history_status == "OK" or gate_present or getattr(job, "awaiting_input", False):
+    if valid_gate:
         job.status = "awaiting_input"
         job.queue_status = "completed"
+        job.awaiting_input = True
         job.paused = False
         job.assigned_gpu = None
+        job.assigned_gpus = None
         job.error_message = None
-        if getattr(job, "awaiting_stage", None):
-            job.current_stage = job.awaiting_stage
+        if raw_stage:
+            job.current_stage = raw_stage
         logger.info(
             f"[COMPLETION] {job.name} reconciled as awaiting input "
             f"(no process found, age: {age_seconds:.0f}s, "
@@ -825,7 +1220,7 @@ def _reconcile_terminal_history_without_process(
         return False
 
     bootstrap_artifacts_present = False
-    output_dir = getattr(job, "child_output_dir", None) or getattr(job, "output_dir", None)
+    output_dir = _resolve_job_output_dir(getattr(job, "child_output_dir", None) or getattr(job, "output_dir", None))
     if output_dir:
         try:
             out_dir = Path(output_dir)
@@ -852,6 +1247,7 @@ def _reconcile_terminal_history_without_process(
         job.completed_at = None
         job.started_at = None
         job.assigned_gpu = None
+        job.assigned_gpus = None
         job.current_stage = None
         job.stage_progress = None
         logger.warning(
@@ -941,6 +1337,26 @@ async def _finalize_recovered_success(
             if md_parent:
                 fail("MD Completion Blocked", f"{getattr(exc, 'code', 'md_completion_invalid')}: {exc}")
                 logger.warning("[COMPLETION] MD barrier rejected %s: %s", job.name, exc)
+                # Transition MdRun to terminal 'failed' first so _commit_reconciled_job_mutations
+                # does not expunge the parent Job's failed projection as lifecycle-owned.
+                from database import MdRun
+                from services.md.state import TERMINAL_PHASES, append_event_cas
+                with session.no_autoflush:
+                    md_run = await session.get(MdRun, str(job.id), populate_existing=True)
+                if md_run is not None and str(md_run.phase) not in TERMINAL_PHASES:
+                    try:
+                        await append_event_cas(
+                            session,
+                            job_id=str(job.id),
+                            idempotency_key=f"completion-barrier-failed:{job.id}:{md_run.state_version}",
+                            event_type="completion_barrier_failed",
+                            expected_version=md_run.state_version,
+                            next_phase="failed",
+                            block_controls=False,
+                            payload={"code": str(getattr(exc, "code", "md_completion_invalid")), "message": str(exc)[:500]},
+                        )
+                    except Exception:
+                        logger.warning("[COMPLETION] Could not transition MdRun %s to failed", job.id, exc_info=True)
             else:
                 fail("MD Result Validation Failed", f"MD history completion validation failed: {exc}")
             await _commit_reconciled_job_mutations(session)
@@ -1030,6 +1446,46 @@ def _normalize_msa_preset(value: Any) -> str:
     return "fast"
 
 
+_CCD_HEAVY_ATOM_COUNTS: Dict[str, int] = {
+    # Monoatomic ions
+    "MG": 1, "CA": 1, "ZN": 1, "FE": 1, "FE2": 1, "MN": 1, "CU": 1, "CU1": 1,
+    "NA": 1, "K": 1, "CL": 1, "CO": 1, "NI": 1, "CD": 1, "HG": 1, "BA": 1,
+    "SR": 1, "CS": 1, "BR": 1, "IOD": 1, "F": 1, "LI": 1, "RB": 1, "PB": 1,
+    "AU": 1, "AG": 1, "PT": 1, "AL": 1, "NH4": 1, "OH": 1, "HOH": 1,
+    # Common inorganic ions / buffers / small molecules
+    "SO4": 5, "PO4": 5, "NO3": 4, "CO3": 4, "ACT": 4, "GOL": 6, "EDO": 4,
+    "DMS": 4, "PEG": 7, "MES": 12, "TRS": 8, "EPE": 15, "CIT": 13, "IMD": 5,
+    # Nucleotides & analogs (each heavy atom is one token in AF3/Protenix/Boltz-2)
+    "ATP": 31, "ADP": 27, "AMP": 23, "ANP": 31, "ACP": 31, "AGS": 31, "APC": 31,
+    "GTP": 32, "GDP": 28, "GMP": 24, "GNP": 32, "GCP": 32, "GSP": 32,
+    "CTP": 29, "CDP": 25, "CMP": 21, "UTP": 29, "UDP": 25, "UMP": 21,
+    "TTP": 30, "TDP": 26, "TMP": 22, "DATP": 30, "DGTP": 31, "DCTP": 28,
+    "DTTP": 30, "CAMP": 22, "CGMP": 23,
+    # Cofactors / coenzymes / prosthetic groups
+    "NAD": 44, "NAI": 44, "NAP": 48, "NDP": 48, "FAD": 53, "FMN": 31,
+    "COA": 48, "ACO": 51, "HEM": 43, "HEC": 43, "HEA": 60, "SAM": 27,
+    "SAH": 26, "PLP": 15, "TPP": 26, "BTN": 16, "THF": 32, "FES": 4,
+    "SF4": 8, "F3S": 7, "B12": 93, "PQQ": 24,
+    # Common glycans / sugars / lipids
+    "NAG": 15, "BMA": 12, "MAN": 12, "GAL": 12, "GLC": 12, "FUC": 11,
+    "SIA": 21, "SUC": 23, "TRE": 23, "PLM": 18, "STE": 20, "OLA": 20,
+    "CLR": 28, "PC1": 52, "BOG": 20, "LMT": 35,
+}
+_DEFAULT_UNKNOWN_CCD_LIGAND_ATOMS = 25
+
+
+def _estimate_ccd_heavy_atom_count(raw_ccd: Any, comp_type: str) -> int:
+    """Return heavy-atom token count for a CCD code (AF3/Protenix/Boltz-2 tokenize ligands per heavy atom)."""
+    code = str(raw_ccd or "").strip().upper()
+    if code.startswith("CCD_"):
+        code = code[4:]
+    if code in _CCD_HEAVY_ATOM_COUNTS:
+        return _CCD_HEAVY_ATOM_COUNTS[code]
+    if comp_type == "ion":
+        return 1
+    return _DEFAULT_UNKNOWN_CCD_LIGAND_ATOMS if code else 1
+
+
 def estimate_protenix_tokens(params: Any, fallback_length: int = 300) -> int:
     """
     Estimate Protenix total-token load from input payload.
@@ -1063,14 +1519,16 @@ def estimate_protenix_tokens(params: Any, fallback_length: int = 300) -> int:
                     total_tokens += len(sequence) * count
                 continue
 
-            # Ligands/ions are much smaller; approximate using atom count if available.
+            # AF3/Protenix/Boltz-2 tokenize every heavy atom of a ligand/ion separately.
             if comp_type in {"ligand", "ion"}:
                 atom_count = _coerce_int(comp.get("atom_count"), 0)
                 if atom_count <= 0:
                     smiles = comp.get("smiles")
                     if isinstance(smiles, str) and smiles:
                         atom_count = max(1, len(re.findall(r"[A-Z][a-z]?", smiles)))
-                    elif comp.get("ccd") or comp.get("ion") or comp.get("element"):
+                    elif comp.get("ccd"):
+                        atom_count = _estimate_ccd_heavy_atom_count(comp.get("ccd"), comp_type)
+                    elif comp.get("ion") or comp.get("element"):
                         atom_count = 1
                 if atom_count > 0:
                     total_tokens += atom_count * count
@@ -1088,23 +1546,19 @@ def estimate_protenix_tokens(params: Any, fallback_length: int = 300) -> int:
 
 def _protenix_runtime_multiplier(params: Dict[str, Any]) -> float:
     """
-    Apply conservative multipliers for Protenix runtime knobs that increase memory.
+    Apply conservative multipliers for Protenix runtime knobs that genuinely
+    increase peak VRAM (MSA depth and templates).
+
+    Trunk recycles (`protenix_n_cycle`), diffusion samples (`protenix_n_sample`),
+    and denoising steps (`protenix_n_step`) execute sequentially in PyTorch
+    Protenix and do not accumulate simultaneously in VRAM.
     """
-    n_sample = max(1, _coerce_int(params.get("protenix_n_sample", 5), 5))
-    n_cycle = max(1, _coerce_int(params.get("protenix_n_cycle", 10), 10))
-    n_step = max(1, _coerce_int(params.get("protenix_n_step", 200), 200))
     use_msa = _coerce_bool(params.get("protenix_use_msa", True), default=True)
     msa_preset = _normalize_msa_preset(params.get("msa_preset", "fast"))
     msa_max_seqs = _coerce_int(params.get("msa_max_seqs"), 0)
     use_template = _coerce_bool(params.get("protenix_use_template", False), default=False)
 
     multiplier = 1.0
-    if n_sample > 1:
-        multiplier += min(0.60, 0.08 * (n_sample - 1))
-    if n_cycle > 8:
-        multiplier += min(0.35, 0.03 * (n_cycle - 8))
-    if n_step > 200:
-        multiplier += min(0.20, 0.0005 * (n_step - 200))
     if use_msa:
         if msa_preset == "balanced":
             multiplier += 0.10
@@ -1117,50 +1571,626 @@ def _protenix_runtime_multiplier(params: Dict[str, Any]) -> float:
     if use_template:
         multiplier += 0.08
 
-    return max(1.0, min(2.5, multiplier))
+    return max(1.0, min(1.45, multiplier))
 
 
-def estimate_vram(model_type: str, sequence_length: int, params: Optional[Any] = None) -> int:
+def _resolve_de_novo_design_backend(params: Dict[str, Any]) -> str:
+    """Resolve the active de novo design backend for protein_modification_experimental."""
+    raw = str(
+        params.get("generator")
+        or params.get("pcad_backend")
+        or params.get("de_novo_backend")
+        or params.get("backend")
+        or ""
+    ).strip().lower()
+    if raw in {"rfd4_proteina", "rfd4p"}:
+        return "rfd4_proteina"
+    if raw in {"laproteina", "la_proteina", "la-proteina"}:
+        return "laproteina"
+    if raw == "complexa":
+        return "complexa"
+    if raw in {"opendde", "opendde_co", "opendde_v2", "opendde_v2_co"}:
+        return "opendde"
+    if raw == "disco":
+        return "disco"
+    return "disco"
+
+
+def _resolve_conformational_mapping_model(params: Dict[str, Any]) -> str:
+    """Resolve the active conformational_mapping engine to a calibrated profile key."""
+    cm_req: Dict[str, Any] = {}
+    raw_cm = params.get("cm_request")
+    if isinstance(raw_cm, dict):
+        cm_req = raw_cm
+    else:
+        req_path = params.get("cm_request_path")
+        if isinstance(req_path, (str, Path)) and str(req_path).strip():
+            try:
+                loaded = json.loads(Path(str(req_path)).read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cm_req = loaded
+            except Exception:
+                cm_req = {}
+
+    engine = str(
+        cm_req.get("engine")
+        or cm_req.get("backend")
+        or cm_req.get("method")
+        or params.get("cm_engine")
+        or params.get("cm_backend")
+        or params.get("engine")
+        or params.get("backend")
+        or params.get("method")
+        or ""
+    ).strip().lower()
+
+    if "confornet" in engine:
+        return "confornets"
+    if "bioemu" in engine:
+        return "bioemu2"
+    if "opendde" in engine:
+        return "opendde"
+    if "protenix" in engine:
+        return "protenix"
+    for key, resolved in (
+        ("confornets", "confornets"),
+        ("bioemu2", "bioemu2"),
+        ("opendde", "opendde"),
+        ("protenix", "protenix"),
+    ):
+        if isinstance(cm_req.get(key), dict) and cm_req.get(key):
+            return resolved
+    for key, resolved in (
+        ("bioemu2", "bioemu2"),
+        ("opendde", "opendde"),
+        ("protenix", "protenix"),
+        ("confornets", "confornets"),
+    ):
+        if isinstance(cm_req.get(key), dict):
+            return resolved
+    return "confornets"
+
+
+def _resolve_structure_prediction_model(params: Dict[str, Any]) -> str:
+    """Resolve structure_prediction / complex_prediction pred_method to a calibrated profile key."""
+    raw_pm = str(params.get("pred_method") or "boltz2").strip().lower()
+    if raw_pm in {"protenix", "protenix_v2", "protenix-v2", "protenix2", "boltz_protenix"}:
+        return "protenix"
+    if raw_pm in {"opendde", "opendde_v2", "opendde-v2", "opendde_v2_co"}:
+        return "opendde"
+    if raw_pm == "esmfold2":
+        return "esmfold2"
+    if raw_pm in {"fold_cp", "boltz_cp_experimental"}:
+        return "boltz_cp_experimental"
+    return "boltz2"
+
+
+def _normalize_scheduler_model_type(
+    model_type: Optional[str],
+    params: Optional[Any] = None,
+    *,
+    mode: Optional[str] = None,
+) -> str:
+    """Normalize a BMS model_id + mode + params to its canonical scheduler/VRAM profile key."""
+    parsed_params = _normalize_job_params(params)
+    normalized_model = str(model_type or "default").strip().lower() or "default"
+    effective_mode = str(
+        mode
+        if mode is not None
+        else (
+            parsed_params.get("mode")
+            or parsed_params.get("modification_mode")
+            or ""
+        )
+    ).strip().lower()
+
+    if effective_mode == "maturation_child":
+        return "maturation_child"
+
+    if normalized_model == "template_antibody_denovo":
+        return "antibody_denovo"
+
+    if normalized_model == "protein_local_redesign":
+        return "region_redesign"
+
+    if normalized_model == "esmfold2" and effective_mode == "blind_pose":
+        return "binder_blind_pose"
+
+    if normalized_model == "conformational_mapping":
+        return _resolve_conformational_mapping_model(parsed_params)
+
+    if normalized_model in {"structure_prediction", "complex_prediction"}:
+        return _resolve_structure_prediction_model(parsed_params)
+
+    if normalized_model == "protein_modification_experimental":
+        if (
+            effective_mode == "region_redesign"
+            or str(parsed_params.get("rfd_mode") or "").strip().lower() == "protein_local_redesign"
+        ):
+            return "region_redesign"
+        if effective_mode == "de_novo_design":
+            return _resolve_de_novo_design_backend(parsed_params)
+        if any(
+            parsed_params.get(k) not in (None, "", [], {})
+            for k in (
+                "plr_structure_validators",
+                "structure_validators",
+                "validators",
+                "validation_methods",
+                "plr_backbone_input_pdbs",
+                "plr_sequence_input_pdbs",
+                "plr_validation_input_pdbs",
+                "plr_design_chains",
+            )
+        ) or _coerce_bool(parsed_params.get("run_boltz_validation"), default=False):
+            return "region_redesign"
+        if any(
+            str(parsed_params.get(k) or "").strip()
+            for k in ("pcad_backend", "de_novo_backend", "backend", "generator")
+        ):
+            return _resolve_de_novo_design_backend(parsed_params)
+        return "region_redesign"
+
+    return normalized_model
+
+
+def _normalize_model_for_vram(
+    model_type: Optional[str],
+    params: Optional[Any] = None,
+    *,
+    mode: Optional[str] = None,
+) -> str:
+    """Normalize a BMS model_id + mode + params to its PyTorch VRAM_PROFILES key."""
+    parsed_params = _normalize_job_params(params)
+    canonical = _normalize_scheduler_model_type(model_type, parsed_params, mode=mode)
+    if canonical == "protenix":
+        return _normalize_protenix_profile(parsed_params)
+    return canonical
+
+
+def _resolve_colabfold_cuda_vram_model(
+    model_type: str,
+    params: Dict[str, Any],
+    *,
+    sequence_length: int = 300,
+    mode: Optional[str] = None,
+) -> Optional[str]:
+    """Return the colabfold_cuda VRAM profile key iff all active scoped models use colabfold_cuda.
+
+    Delegates workflow scoping, fallback predicates, and installation checks to
+    colabfold_cuda_policy as the single source of truth. For multi-validator
+    workflows (e.g. region_redesign, antibody_denovo, protein_design), returns
+    the COLABFOLD_CUDA_VRAM_PROFILES key with the highest estimated VRAM when
+    every active scoped model qualifies; if any active model falls back to
+    PyTorch, conservatively returns None so estimate_vram uses the PyTorch
+    workflow profile.
+    """
+    from services.colabfold_cuda_policy import (
+        COLABFOLD_CUDA_MODEL_FLAG_KEYS,
+        colabfold_cuda_fallback_reasons,
+        resolve_workflow_cf_models,
+        resolve_workflow_colabfold_cuda_flags,
+    )
+
+    parsed_params = _normalize_job_params(params)
+    raw_model = str(model_type or "").strip().lower()
+    effective_mode = (
+        mode
+        if mode is not None
+        else (
+            parsed_params.get("mode")
+            or parsed_params.get("modification_mode")
+        )
+    )
+    mode_norm = str(effective_mode or "").strip().lower()
+
+    policy_params = parsed_params
+    if raw_model == "protein_modification_experimental" and mode_norm == "de_novo_design":
+        if not str(parsed_params.get("generator") or "").strip() and not str(parsed_params.get("pcad_backend") or "").strip():
+            explicit_dn = str(
+                parsed_params.get("de_novo_backend") or parsed_params.get("backend") or ""
+            ).strip().lower()
+            if explicit_dn:
+                policy_params = {**parsed_params, "generator": explicit_dn}
+    elif raw_model == "conformational_mapping":
+        if (
+            not isinstance(parsed_params.get("cm_request"), dict)
+            and not str(parsed_params.get("cm_request_path") or "").strip()
+            and not str(parsed_params.get("cm_backend") or "").strip()
+            and not str(parsed_params.get("backend") or "").strip()
+        ):
+            explicit_cm = str(
+                parsed_params.get("cm_engine")
+                or parsed_params.get("engine")
+                or parsed_params.get("method")
+                or ""
+            ).strip().lower()
+            if explicit_cm:
+                policy_params = {**parsed_params, "cm_backend": explicit_cm}
+
+    eligible_models = resolve_workflow_cf_models(raw_model, policy_params, mode=effective_mode)
+    if not eligible_models or any(m not in COLABFOLD_CUDA_VRAM_PROFILES for m in eligible_models):
+        return None
+
+    for scoped_model in eligible_models:
+        if colabfold_cuda_fallback_reasons(scoped_model, policy_params, mode=effective_mode):
+            return None
+
+    cm_req = policy_params.get("cm_request") if isinstance(policy_params.get("cm_request"), dict) else {}
+    explicit_backend = str(
+        policy_params.get("runtime_backend") or cm_req.get("runtime_backend") or ""
+    ).strip().lower()
+    explicit_per_model_all = all(
+        _coerce_bool(policy_params.get(COLABFOLD_CUDA_MODEL_FLAG_KEYS[m]), default=False)
+        for m in eligible_models
+        if m in COLABFOLD_CUDA_MODEL_FLAG_KEYS
+    )
+    explicit_cf = (
+        explicit_backend == "colabfold_cuda"
+        or _coerce_bool(policy_params.get("use_colabfold_cuda"), default=False)
+        or _coerce_bool(policy_params.get("colabfold_cuda_enabled"), default=False)
+        or _coerce_bool(cm_req.get("use_colabfold_cuda"), default=False)
+        or explicit_per_model_all
+    )
+
+    if not explicit_cf:
+        try:
+            from paths import get_container_dir, get_weights_root
+            flags = resolve_workflow_colabfold_cuda_flags(
+                raw_model,
+                policy_params,
+                mode=effective_mode,
+                container_root=get_container_dir(),
+                weights_root=get_weights_root(),
+                require_installed=True,
+            )
+            active_models = flags.get("active_models") or []
+            if len(active_models) != len(eligible_models):
+                return None
+        except Exception:
+            return None
+
+    eff_len = max(1, _coerce_int(sequence_length, 300))
+    return max(
+        eligible_models,
+        key=lambda m: sum(
+            _colabfold_cuda_vram_components(m, eff_len, policy_params)
+        ),
+    )
+
+
+def _is_colabfold_cuda_short_pair(
+    cf_model_key: str,
+    effective_length: int,
+    gpu_capacity_mb: Optional[int],
+    *,
+    gpu_count: int = 1,
+) -> bool:
+    """Return True when cf-af3 / cf-ef2 is guaranteed to enter shortPair on this GPU.
+
+    Matches shortPairRoomHere() in af3/src/common.cuh:1585-1613 & ef2/src/ef2.cu:509:
+      room <= 0.95 * gpu_capacity_mb - min_resident_mb
+      shortPair == True iff (N^2 / gpu_count) * C * 4 * SHORT_PAIR_TIMES > room
+    """
+    if gpu_capacity_mb is None or gpu_capacity_mb <= 0:
+        return False
+    spec = COLABFOLD_CUDA_SHORT_PAIR_SPECS.get(cf_model_key)
+    if spec is None:
+        return False
+    pair_channels, short_pair_times, min_resident_mb = spec
+    max_room_mb = max(0.0, 0.95 * float(gpu_capacity_mb) - float(min_resident_mb))
+    per_gpu_pairs = (float(effective_length) * float(effective_length)) / float(max(1, int(gpu_count)))
+    pair_budget_mb = (float(short_pair_times) * per_gpu_pairs * float(pair_channels) * 4.0) / (1024.0 * 1024.0)
+    return pair_budget_mb > max_room_mb
+
+
+def _bioemu2_sampling_steps(params: Dict[str, Any]) -> int:
+    cm_req = params.get("cm_request") if isinstance(params.get("cm_request"), dict) else {}
+    bio_cfg = cm_req.get("bioemu2") if isinstance(cm_req.get("bioemu2"), dict) else params
+    for key in ("num_steps", "n_steps", "steps", "bioemu2_num_steps"):
+        raw = bio_cfg.get(key) if isinstance(bio_cfg, dict) else None
+        if raw is None:
+            raw = params.get(key)
+        parsed = _coerce_int(raw, 0)
+        if parsed > 0:
+            return parsed
+    return 200
+
+
+def _colabfold_cuda_vram_components(
+    cf_model_key: str,
+    effective_length: int,
+    parsed_params: Dict[str, Any],
+    *,
+    gpu_capacity_mb: Optional[int] = None,
+    gpu_count: int = 1,
+) -> tuple[float, float]:
+    """Return (base_mb, activation_mb) for a colabfold_cuda model on an optional card size.
+
+    When gpu_capacity_mb is None (submission / unconstrained), returns the wide-card
+    ordinary-path footprint so large GPUs (40-96 GiB) never over-pack on 16 GiB
+    shortPair-clipped numbers. When gpu_capacity_mb is provided, adapts cleanly to:
+      - shortPair mode on tight cards (preserving 16 GiB RTX 5060 Ti compatibility),
+      - Protenix-2 native deep-MSA draws (af3/src/trunk.cuh:619,1910-1917) with
+        roomFor(wholeBytes) fallback to row-blocked MSA on mid-sized cards,
+      - BioEmu2 greedy condBatch precomputation (bioemu2/src/sampler.cuh:385-386).
+    """
+    eff_len = max(1, int(effective_length))
+    length_factor = (eff_len / 100.0) ** 2
+    n_gpus = max(1, int(gpu_count))
+
+    if _is_colabfold_cuda_short_pair(cf_model_key, eff_len, gpu_capacity_mb, gpu_count=n_gpus):
+        short_profile = COLABFOLD_CUDA_SHORT_PAIR_VRAM_PROFILES[cf_model_key]
+        short_base = float(short_profile["base"])
+        short_act = float(short_profile["scale"]) * length_factor
+        if cf_model_key == "protenix":
+            use_msa = _coerce_bool(parsed_params.get("protenix_use_msa", True), default=True)
+            if use_msa:
+                # Separate linear MSA memory (~480 B/tok/row in trunk.cuh:472, capped at
+                # ~3.45 MiB/tok for uncapped ~7,600-row Neurosnap MSAs) from the true V3
+                # shortPair quadratic floor (~16 MiB/(100 tok)^2 vs foldFits 12.2 MiB/(100 tok)^2).
+                msa_cap = _coerce_int(
+                    parsed_params.get("msa_neurosnap_max_sequences")
+                    or parsed_params.get("protenix_max_msa_seqs")
+                    or parsed_params.get("max_msa_seqs"),
+                    0,
+                )
+                comps = parsed_params.get("complex_components")
+                if isinstance(comps, list):
+                    unique_proteins = max(
+                        1,
+                        len({
+                            str(c.get("sequence") or "").strip().upper()
+                            for c in comps
+                            if isinstance(c, dict)
+                            and str(c.get("type") or "").strip().lower() == "protein"
+                            and str(c.get("sequence") or "").strip()
+                        }),
+                    )
+                else:
+                    unique_proteins = 1
+                if 0 < msa_cap < 10000:
+                    est_rows = min(7600, max(256, msa_cap * unique_proteins))
+                    msa_per_tok = min(3.45, max(0.50, float(est_rows) * 0.00055))
+                else:
+                    msa_per_tok = 3.45
+                short_base += msa_per_tok * float(eff_len)
+                if n_gpus == 1 and gpu_capacity_mb is not None and gpu_capacity_mb > 0:
+                    # On >=24-96 GiB cards in shortPair with spare headroom, roomFor optional
+                    # whole levers still claim ~4500 + 23*lf + 3.8*N until free room tightens,
+                    # whereas near the card limit roomFor declines them and stays at the floor above.
+                    short_msa_total = 4500.0 + 23.0 * length_factor + 3.8 * float(eff_len)
+                    if short_msa_total <= (0.80 * float(gpu_capacity_mb) - 1500.0) and short_msa_total > (short_base + short_act):
+                        return 4500.0, 23.0 * length_factor + 3.8 * float(eff_len)
+        return short_base, short_act
+
+    wide_profile = COLABFOLD_CUDA_VRAM_PROFILES[cf_model_key]
+    base = float(wide_profile["base"])
+    pair_act = float(wide_profile["scale"]) * length_factor
+
+    if cf_model_key == "protenix":
+        use_msa = _coerce_bool(parsed_params.get("protenix_use_msa", True), default=True)
+        if not use_msa:
+            return base, pair_act
+        # Protenix-2 sets trunk.dialect.msaNativeSample -> t.S = t.P (full Neurosnap pool,
+        # up to ~7,636 rows) drawn afresh per recycle inside a non-shrinking cudaMemPool_t:
+        #   - permanent t.msa + msaFeat (~480 B/tok/row -> ~3.8 MiB/tok at ~7,600 rows)
+        #   - unblocked msaatt.vg/ln + opm (~17.5 MiB/tok) when !shortPair && roomFor(wholeBytes)
+        #   - shares pool pages with pairformer / confidence head -> max(pair_act, msa_scratch)
+        t_msa_mb = 3.8 * float(eff_len)
+        msa_scratch_mb = 17.5 * float(eff_len)
+        unblocked_act = t_msa_mb + max(pair_act, msa_scratch_mb)
+        if (
+            gpu_capacity_mb is not None
+            and gpu_capacity_mb > 0
+            and n_gpus == 1
+            and (base + unblocked_act) > 0.85 * float(gpu_capacity_mb)
+        ):
+            # roomFor(wholeBytes) returns False -> cf-af3 switches to row-blocked MSA attention
+            # (trunk.cuh:1911), dropping unblocked msaatt.vg while retaining t.msa + pair_act.
+            blocked_total = max(base + pair_act, 4500.0 + 3.5 * float(eff_len) + pair_act)
+            return base, max(0.0, min(unblocked_act, blocked_total - base))
+        return base, unblocked_act
+
+    if cf_model_key == "bioemu2":
+        if gpu_capacity_mb is not None and gpu_capacity_mb > 0:
+            # bioemu2/src/sampler.cuh:385-386 greedily halves condBatch from steps until
+            # condBatch * perStepCondBytes + 1 GiB fits in free room. Cap at 75% of the
+            # card so a single elastic job is never refused on 16 GiB while preventing
+            # concurrent wide-card co-packing races.
+            steps = _bioemu2_sampling_steps(parsed_params)
+            per_step_mb = (16.0 * 9856.0 * float(eff_len + 1) * 4.0) / (1024.0 * 1024.0)
+            resident_mb = 6100.0
+            free_room_mb = max(0.0, 0.95 * float(gpu_capacity_mb) - resident_mb)
+            cond_batch = max(1, int(steps))
+            while cond_batch > 1 and (float(cond_batch) * per_step_mb + 1024.0) > free_room_mb:
+                cond_batch = max(1, cond_batch // 2)
+            greedy_total = min(resident_mb + float(cond_batch) * per_step_mb, 0.75 * float(gpu_capacity_mb))
+            if greedy_total > (base + pair_act):
+                return base, greedy_total - base
+        return base, pair_act
+
+    return base, pair_act
+
+
+def _colabfold_cuda_late_spike_mb(
+    job: Any,
+    model_type: Optional[str] = None,
+    *,
+    gpu_capacity_mb: Optional[int] = None,
+) -> int:
+    """Return late-stage (post-startup-grace) VRAM spike in MiB for wide-card colabfold_cuda jobs.
+
+    On wide cards (!shortPair), cf-af3 / cf-ef2 hold their non-shrinking cudaMemPool_t
+    through the trunk and allocate unchunked confidence-head tensors (conf.pair/ln/sym/logits),
+    OpenDDE structural-token tensors (~2x N), random deep-MSA recycle draws (Protenix-2), or
+    greedy condBatch sampler caches (BioEmu2) long after startup_grace_seconds.
+    """
+    raw_model = str(
+        getattr(job, "raw_model_id", None)
+        or getattr(job, "model_id", None)
+        or model_type
+        or ""
+    ).strip().lower()
+    if not raw_model:
+        return 0
+    parsed_params = _normalize_job_params(getattr(job, "params", None))
+    job_mode = getattr(job, "mode", None)
+    effective_length = max(1, _coerce_int(getattr(job, "sequence_length", None), 300))
+    canonical_model = _normalize_scheduler_model_type(raw_model, parsed_params, mode=job_mode)
+    if canonical_model == "protenix" or (
+        canonical_model in {"boltz", "boltz2", "boltz_batch", "opendde"}
+        and parsed_params.get("complex_components")
+    ):
+        effective_length = estimate_protenix_tokens(parsed_params, effective_length)
+
+    cf_model_key = _resolve_colabfold_cuda_vram_model(
+        raw_model,
+        parsed_params,
+        sequence_length=effective_length,
+        mode=job_mode,
+    )
+    if cf_model_key is None:
+        return 0
+
+    req_gpus = resolve_requested_gpu_count(raw_model, parsed_params)
+    if req_gpus <= 1 and canonical_model != raw_model:
+        req_gpus = resolve_requested_gpu_count(canonical_model, parsed_params)
+    short_pair = _is_colabfold_cuda_short_pair(
+        cf_model_key, effective_length, gpu_capacity_mb, gpu_count=req_gpus
+    )
+    n_sq = float(effective_length) * float(effective_length)
+
+    if cf_model_key == "protenix":
+        if short_pair:
+            return 0
+        # Unchunked f32 confidence head: conf.pair + conf.ln + conf.sym + conf.logits = 3.25*N^2 KiB
+        conf_spike = (3.25 * n_sq) / 1024.0
+        # Random per-recycle native MSA draw can jump sharply late in recycles when use_msa=True
+        use_msa = _coerce_bool(parsed_params.get("protenix_use_msa", True), default=True)
+        msa_draw_spike = (5.0 * float(effective_length)) if use_msa else 0.0
+        return int(max(conf_spike, msa_draw_spike))
+
+    if cf_model_key in {"boltz", "boltz2"}:
+        if short_pair:
+            return 0
+        # Unchunked f32 confidence head at C=128: 3.25 * 128 * 4 * N^2 / 1 MiB
+        return int((1.625 * n_sq) / 1024.0)
+
+    if cf_model_key == "esmfold2":
+        if short_pair:
+            return 0
+        # Unchunked confidence head at C=256 (ef2/src/confidence.cuh:352)
+        return int((2.5 * n_sq) / 1024.0)
+
+    if cf_model_key == "opendde":
+        # OpenDDE structural-token expander/refiner (~2x N, C=512) always executes AFTER trunk
+        return int((10.74 * n_sq) / 1024.0)
+
+    if cf_model_key == "bioemu2" and gpu_capacity_mb is not None and gpu_capacity_mb > 0:
+        base_mb, wide_act = _colabfold_cuda_vram_components(
+            "bioemu2", effective_length, parsed_params, gpu_capacity_mb=gpu_capacity_mb
+        )
+        floor_mb = float(COLABFOLD_CUDA_VRAM_PROFILES["bioemu2"]["base"]) + (
+            float(COLABFOLD_CUDA_VRAM_PROFILES["bioemu2"]["scale"]) * ((effective_length / 100.0) ** 2)
+        )
+        return max(0, int((base_mb + wide_act) - floor_mb))
+
+    return 0
+
+
+def estimate_vram(
+    model_type: str,
+    sequence_length: int,
+    params: Optional[Any] = None,
+    *,
+    mode: Optional[str] = None,
+    gpu_capacity_mb: Optional[int] = None,
+) -> int:
     """
     Estimate VRAM required for a job.
-    
-    Uses quadratic scaling: base + scale * (length/100)^2
+
+    Uses quadratic scaling: base + scale * (length/100)^2, plus card-regime and
+    MSA-aware estimation for adaptive colabfold_cuda models when gpu_capacity_mb
+    is supplied.
     """
-    normalized_model = (model_type or "default").strip().lower()
+    raw_model = (model_type or "default").strip().lower()
     effective_length = max(1, _coerce_int(sequence_length, 300))
-    if normalized_model in {'family_msa_protein', 'family_msa_nucleic'}:
+    if raw_model in {'family_msa_protein', 'family_msa_nucleic'}:
         return 0  # Family alignment is CPU-only, including new attempts.
-    if normalized_model == 'protonpottsmpnn':
+    parsed_params = _normalize_job_params(params)
+    effective_mode = (
+        mode
+        if mode is not None
+        else (
+            parsed_params.get("mode")
+            or parsed_params.get("modification_mode")
+        )
+    )
+    canonical_model = _normalize_scheduler_model_type(
+        raw_model, parsed_params, mode=effective_mode
+    )
+    if canonical_model == 'protonpottsmpnn':
         from services.protonpottsmpnn_design import execution_device
-        if not str(execution_device(params if isinstance(params, dict) else None)).startswith('cuda'):
+        if not str(execution_device(parsed_params if parsed_params else None)).startswith('cuda'):
             return 0  # Preserve the CPU fast path; CUDA uses the existing allocator.
+
     runtime_multiplier = 1.0
-    profile_key = normalized_model
+    profile_key = _normalize_model_for_vram(
+        raw_model, parsed_params, mode=effective_mode
+    )
 
-    if normalized_model == "protenix":
-        protenix_params: Dict[str, Any] = {}
-        if isinstance(params, dict):
-            protenix_params = params
-        elif isinstance(params, str):
-            try:
-                import json
-                loaded = json.loads(params)
-                if isinstance(loaded, dict):
-                    protenix_params = loaded
-            except Exception:
-                protenix_params = {}
-        effective_length = estimate_protenix_tokens(protenix_params, effective_length)
-        profile_key = _normalize_protenix_profile(protenix_params)
-        runtime_multiplier = _protenix_runtime_multiplier(protenix_params)
+    if canonical_model == "protenix" or (
+        canonical_model in {"boltz", "boltz2", "boltz_batch", "opendde"}
+        and parsed_params.get("complex_components")
+    ):
+        effective_length = estimate_protenix_tokens(parsed_params, effective_length)
 
+    req_gpus = resolve_requested_gpu_count(raw_model, parsed_params)
+    if req_gpus <= 1 and canonical_model != raw_model:
+        req_gpus = resolve_requested_gpu_count(canonical_model, parsed_params)
+
+    cf_model_key = _resolve_colabfold_cuda_vram_model(
+        raw_model,
+        parsed_params,
+        sequence_length=effective_length,
+        mode=effective_mode,
+    )
+    if cf_model_key is not None:
+        if cf_model_key == "protenix":
+            runtime_multiplier = _protenix_runtime_multiplier(parsed_params)
+        base, activation_mb = _colabfold_cuda_vram_components(
+            cf_model_key,
+            effective_length,
+            parsed_params,
+            gpu_capacity_mb=gpu_capacity_mb,
+            gpu_count=req_gpus,
+        )
+        if req_gpus > 1:
+            return resolve_sharded_per_gpu_vram_mb(
+                base * runtime_multiplier,
+                activation_mb * runtime_multiplier,
+                req_gpus,
+            )
+        return int((base + activation_mb) * runtime_multiplier)
+
+    if canonical_model == "protenix":
+        runtime_multiplier = _protenix_runtime_multiplier(parsed_params)
     profile = VRAM_PROFILES.get(profile_key, VRAM_PROFILES['default'])
+
     base = profile['base']
     scale = profile['scale']
-    
+
     # Quadratic scaling for attention-based models
     length_factor = (effective_length / 100) ** 2
+    if req_gpus > 1:
+        return resolve_sharded_per_gpu_vram_mb(
+            base * runtime_multiplier,
+            scale * length_factor * runtime_multiplier,
+            req_gpus,
+        )
     estimated = int((base + scale * length_factor) * runtime_multiplier)
-    
+
     return estimated
 
 
@@ -1189,15 +2219,30 @@ def md_root_vram_estimate(params, estimate, *, selected_plan=None):
     return max(1, int(estimate or 0), *(int(row.get('gpu_memory_mb', 0)) for row in gpu_policies))
 
 
-def _scheduler_profile(model_type: str) -> Dict[str, int]:
-    normalized_model = (model_type or "default").strip().lower()
+def _scheduler_profile(
+    model_type: str,
+    params: Optional[Any] = None,
+    *,
+    mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    normalized_model = _normalize_scheduler_model_type(model_type, params, mode=mode)
     return SCHEDULER_RESERVATION_PROFILES.get(normalized_model, {})
 
 
-def _profile_startup_reserve(profile: Dict[str, Any], peak_estimate: int) -> int:
+def _profile_startup_reserve(
+    profile: Dict[str, Any],
+    peak_estimate: int,
+    *,
+    for_pending: bool = False,
+) -> int:
     startup_reserve = int(profile.get("startup_reserve_mb", peak_estimate))
+    fraction_key = (
+        "pending_peak_reserve_fraction"
+        if for_pending and "pending_peak_reserve_fraction" in profile
+        else "peak_reserve_fraction"
+    )
     try:
-        peak_fraction = float(profile.get("peak_reserve_fraction", 0) or 0)
+        peak_fraction = float(profile.get(fraction_key, 0) or 0)
     except (TypeError, ValueError):
         peak_fraction = 0.0
     peak_fraction = max(0.0, min(1.0, peak_fraction))
@@ -1207,11 +2252,20 @@ def _profile_startup_reserve(profile: Dict[str, Any], peak_estimate: int) -> int
     return max(1, min(peak_estimate, startup_reserve))
 
 
+def _naive_utc(value: Any) -> datetime | None:
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
 def _effective_job_model_type(job: Any) -> str:
-    mode = str(getattr(job, "mode", "") or "").strip().lower()
-    if mode == "maturation_child":
-        return "maturation_child"
-    return str(getattr(job, "model_id", None) or "default").strip().lower()
+    return _normalize_scheduler_model_type(
+        getattr(job, "model_id", None),
+        getattr(job, "params", None),
+        mode=getattr(job, "mode", None),
+    )
 
 
 def _pending_job_reservation_mb(job: "JobInfo", observed_live_by_model: Dict[str, List[int]]) -> int:
@@ -1219,21 +2273,26 @@ def _pending_job_reservation_mb(job: "JobInfo", observed_live_by_model: Dict[str
     Return the scheduler packing reservation for a queued job.
 
     This uses live observations when available plus a model-specific surge buffer,
-    falling back to a smaller startup reserve rather than the peak estimate.
+    falling back to the profile's pending startup reserve rather than overpacking
+    cold-starting GPUs.
     """
+    override_mb = _operator_vram_override_mb(job)
+    if override_mb is not None:
+        return override_mb
     profile = _scheduler_profile(job.model_type)
     peak_estimate = max(1, int(job.vram_estimate_mb or 1))
+    pending_startup = _profile_startup_reserve(profile, peak_estimate, for_pending=True)
     if job.gpu_memory_mb:
-        return max(job.gpu_memory_mb, _profile_startup_reserve(profile, peak_estimate))
-    startup_reserve = _profile_startup_reserve(profile, peak_estimate)
+        return max(job.gpu_memory_mb, pending_startup)
     live_surge = int(profile.get("live_surge_mb", 0))
     observed = observed_live_by_model.get(job.model_type, [])
     if observed:
+        adaptive_startup = _profile_startup_reserve(profile, peak_estimate, for_pending=False)
         median_live = _median(observed) or 0
         upper_live = _upper_quantile(observed, 0.75) or median_live
         observed_live = max(median_live, upper_live)
-        return max(1, min(peak_estimate, max(startup_reserve, observed_live + live_surge)))
-    return max(1, min(peak_estimate, startup_reserve))
+        return max(1, min(peak_estimate, max(adaptive_startup, observed_live + live_surge)))
+    return max(1, min(peak_estimate, pending_startup))
 
 
 def _running_job_gpu_floor_mb(job: Any) -> int:
@@ -1246,31 +2305,107 @@ def _running_job_gpu_floor_mb(job: Any) -> int:
     return declared.get("gpu_memory_mb", 0)
 
 
-def _running_job_reservation_mb(job: Any, live_vram_mb: Optional[int], *, gpu_floor_mb: int | None = None) -> int:
+def _colabfold_cuda_card_adjusted_mb(
+    job: Any,
+    gpu_capacity_mb: Optional[int],
+    base_mb: int,
+) -> int:
+    """Adjust a colabfold_cuda job's VRAM requirement for a specific GPU's capacity.
+
+    - Tight cards (e.g. 16 GiB RTX 5060 Ti): lowers an unconstrained wide-card estimate
+      to the card's shortPair / row-blocked MSA footprint so valid jobs still fit.
+    - Wide cards (e.g. 40-96 GiB): raises an adaptive estimate (e.g. BioEmu2 greedy
+      condBatch) when the card will allocate more than the unconstrained floor.
+    - Preserves synthetic test overrides when card_est == unconstrained_est.
+    """
+    override_mb = _operator_vram_override_mb(job)
+    if override_mb is not None:
+        return override_mb
+    if gpu_capacity_mb is None or gpu_capacity_mb <= 0:
+        return base_mb
+    raw_model = getattr(job, "raw_model_id", None) or getattr(job, "model_id", None)
+    if not raw_model:
+        return base_mb
+    parsed_params = _normalize_job_params(getattr(job, "params", None))
+    job_mode = getattr(job, "mode", None)
+    seq_len = max(1, _coerce_int(getattr(job, "sequence_length", None), 300))
+    canonical = _normalize_scheduler_model_type(str(raw_model), parsed_params, mode=job_mode)
+    effective_len = seq_len
+    if canonical == "protenix" or (
+        canonical in {"boltz", "boltz2", "boltz_batch", "opendde"}
+        and parsed_params.get("complex_components")
+    ):
+        effective_len = estimate_protenix_tokens(parsed_params, effective_len)
+    cf_key = _resolve_colabfold_cuda_vram_model(
+        str(raw_model),
+        parsed_params,
+        sequence_length=effective_len,
+        mode=job_mode,
+    )
+    if cf_key is None:
+        return base_mb
+    unconstrained_est = estimate_vram(str(raw_model), seq_len, parsed_params, mode=job_mode)
+    card_est = estimate_vram(
+        str(raw_model),
+        seq_len,
+        parsed_params,
+        mode=job_mode,
+        gpu_capacity_mb=int(gpu_capacity_mb),
+    )
+    if card_est == unconstrained_est:
+        return base_mb
+    gpu_floor = max(0, _coerce_int(getattr(job, "gpu_memory_mb", 0), 0))
+    if card_est > unconstrained_est:
+        return max(base_mb, card_est, gpu_floor)
+    job_vram = max(1, _coerce_int(getattr(job, "vram_estimate_mb", base_mb), base_mb))
+    if job_vram >= unconstrained_est:
+        if base_mb < job_vram:
+            return max(1, gpu_floor, min(base_mb, card_est))
+        return max(1, gpu_floor, card_est)
+    return base_mb
+
+
+def _running_job_reservation_mb(
+    job: Any,
+    live_vram_mb: Optional[int],
+    *,
+    gpu_floor_mb: int | None = None,
+    gpu_capacity_mb: Optional[int] = None,
+) -> int:
     """
     Return the scheduler reservation to account for an already-running job.
 
-    Prefer live attribution plus a surge buffer. Only use the startup reserve
-    while the job is very new or has no live attribution yet.
+    Prefer live attribution plus a surge buffer. Only use the conservative
+    pending/startup reserve while the job has no live attribution yet.
+    When observed live VRAM already exceeds the static peak estimate, preserve
+    the full live_surge headroom above live VRAM rather than clamping shortfall
+    to zero.
     """
-    peak_estimate = max(1, int(getattr(job, "vram_estimate_mb", 0) or 1))
+    override_mb = _operator_vram_override_mb(job)
+    peak_estimate = override_mb if override_mb is not None else max(1, int(getattr(job, "vram_estimate_mb", 0) or 1))
+    if override_mb is None and gpu_capacity_mb is not None and gpu_capacity_mb > 0:
+        peak_estimate = _colabfold_cuda_card_adjusted_mb(job, gpu_capacity_mb, peak_estimate)
     profile = _scheduler_profile(_effective_job_model_type(job))
     if gpu_floor_mb is None:
         gpu_floor_mb = _running_job_gpu_floor_mb(job)
     if gpu_floor_mb:
         return max(peak_estimate, gpu_floor_mb)
-    startup_reserve = _profile_startup_reserve(profile, peak_estimate)
     live_surge = int(profile.get("live_surge_mb", 0))
     startup_grace = int(profile.get("startup_grace_seconds", 30))
 
     started_at = _to_naive_utc(getattr(job, "started_at", None))
     if live_vram_mb is not None and live_vram_mb > 0:
+        settled_floor = _profile_startup_reserve(profile, peak_estimate, for_pending=False)
         live_reserve = int(live_vram_mb) + live_surge
-        return max(1, min(peak_estimate, max(startup_reserve, live_reserve)))
+        if int(live_vram_mb) > peak_estimate:
+            return max(1, live_reserve)
+        return max(1, min(peak_estimate, max(settled_floor, live_reserve)))
 
+    startup_reserve = _profile_startup_reserve(profile, peak_estimate, for_pending=True)
     if started_at is not None:
         try:
-            age_seconds = max(0.0, (datetime.utcnow() - started_at).total_seconds())
+            naive_started = _naive_utc(started_at)
+            age_seconds = max(0.0, (datetime.utcnow() - naive_started).total_seconds()) if naive_started is not None else 0.0
         except Exception:
             age_seconds = 0.0
         if age_seconds <= startup_grace:
@@ -1304,7 +2439,11 @@ def collect_live_vram_by_job(running_jobs: List[Any], gpu_stats: List[Any]) -> D
     jobs_by_gpu: Dict[int, List[Any]] = {}
 
     for job in runnable:
-        jobs_by_gpu.setdefault(job.assigned_gpu, []).append(job)
+        gids = resolve_assigned_gpu_ids(job)
+        if not gids and job.assigned_gpu is not None:
+            gids = [int(job.assigned_gpu)]
+        for gid in gids:
+            jobs_by_gpu.setdefault(gid, []).append(job)
 
     for gpu_idx, gpu_jobs in jobs_by_gpu.items():
         gpu_processes = processes_by_gpu.get(gpu_idx, [])
@@ -1454,17 +2593,22 @@ def _scheduler_gpu_uuid(gpu_id: int) -> str | None:
 async def _claim_job_for_gpu(
     session: Any,
     job: Any,
-    gpu_id: int,
+    gpu_id: int | List[int],
     vram_estimate_mb: int,
     *,
     gpu_uuid: str | None = None,
+    gpu_uuids: List[str] | None = None,
 ) -> Dict[str, Any] | None:
     """Atomically claim a queued job before crossing into the launch boundary."""
     from services.execution_ownership import attach_scheduler_gpu_assignment
 
+    gpu_ids = [int(g) for g in gpu_id] if isinstance(gpu_id, (list, tuple)) else [int(gpu_id)]
+    primary_gpu = gpu_ids[0]
     original = _normalize_job_params(getattr(job, "params", None))
     try:
-        scheduler_params = attach_scheduler_gpu_assignment(original, int(gpu_id))
+        scheduler_params = attach_scheduler_gpu_assignment(
+            original, gpu_ids if len(gpu_ids) > 1 else primary_gpu
+        )
         handoff = original.get(GLOBAL_RESOURCE_ADMISSION_PARAM)
         raw_dispatch = original.get(GLOBAL_DISPATCH_AUTHORITY_PARAM)
         if (handoff is None) != (raw_dispatch is None):
@@ -1472,44 +2616,149 @@ async def _claim_job_for_gpu(
                 "resource admission and dispatch authority must be paired"
             )
         if handoff is not None:
-            if not isinstance(gpu_uuid, str) or not gpu_uuid:
+            resolved_uuids = [u for u in (gpu_uuids or ([] if not gpu_uuid else [gpu_uuid])) if isinstance(u, str) and u]
+            if len(resolved_uuids) < len(gpu_ids):
                 raise ResourceUsageEvidenceError(
                     "live scheduler GPU UUID is unavailable"
                 )
-            scheduler_params[GLOBAL_DISPATCH_AUTHORITY_PARAM] = materialize_scheduler_dispatch_authority(
+            dispatch_mat = materialize_scheduler_dispatch_authority(
                 raw_dispatch,
                 handoff=handoff,
-                gpu_index=int(gpu_id),
-                gpu_uuid=gpu_uuid,
+                gpu_index=primary_gpu,
+                gpu_uuid=resolved_uuids[0],
             )
+            if len(gpu_ids) > 1:
+                dispatch_mat = dict(dispatch_mat)
+                dispatch_mat["gpu_indices"] = list(gpu_ids)
+                dispatch_mat["gpu_uuids"] = list(resolved_uuids[: len(gpu_ids)])
+            scheduler_params[GLOBAL_DISPATCH_AUTHORITY_PARAM] = dispatch_mat
     except (ExecutionOwnershipError, ResourceUsageEvidenceError) as exc:
         logger.warning("[CLAIM SKIPPED] %s: %s", getattr(job, "id", ""), exc)
         return None
-    return await _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_params)
+    return await _claim_local_job(session, job, primary_gpu, vram_estimate_mb, scheduler_params, assigned_gpus=gpu_ids)
 
 
-async def _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_params):
+_UNSET_CURRENT_SOURCE = object()
+_QUEUED_SOURCE_REBIND_BLOCKED_PARAMS = frozenset({
+    "resume_work_dir",
+    "resume_source_dir",
+    "resume_from_job_id",
+    "mutation_seed_refinement_trigger",
+})
+_QUEUED_SOURCE_REBIND_BLOCKED_PROVENANCE = frozenset({
+    "component_retry",
+    "component_checkpoint_resume",
+    "component_md_resume",
+    "declared_job_expansion",
+    "remote_execution_receipt",
+    "reorchestrated_from_job_id",
+})
+
+
+def _can_rebind_queued_remote_source(job: Any) -> bool:
+    """Return True when a never-started queued standalone root remote Job may
+    advance its stamped source identity to the current clean committed checkout
+    at dispatch claim time.
+
+    Child jobs, retained/legacy resumes, component continuations, declared
+    expansions, and already-started/bundled jobs retain their pinned source.
+    """
+    if getattr(job, "status", None) != "queued" or getattr(job, "queue_status", None) != "queued":
+        return False
+    if (
+        getattr(job, "started_at", None) is not None
+        or getattr(job, "remote_attempt_id", None) is not None
+        or getattr(job, "nextflow_run_id", None) is not None
+        or getattr(job, "execution_bundle_sha256", None) is not None
+        or getattr(job, "parent_job_id", None) is not None
+    ):
+        return False
+    revision = str(getattr(job, "execution_source_revision", "") or "").strip()
+    tree = str(getattr(job, "execution_source_tree", "") or "").strip()
+    if not revision or not tree:
+        return False
+    params = _normalize_job_params(getattr(job, "params", None))
+    if any(params.get(key) for key in _QUEUED_SOURCE_REBIND_BLOCKED_PARAMS):
+        return False
+    provenance = getattr(job, "provenance", None)
+    if isinstance(provenance, dict):
+        if any(provenance.get(key) for key in _QUEUED_SOURCE_REBIND_BLOCKED_PROVENANCE):
+            return False
+        from services.storage_blobs import hydrate_if_blob_ref, is_blob_ref
+
+        approval = provenance.get("execution_plan_approval")
+        if is_blob_ref(approval):
+            try:
+                approval = hydrate_if_blob_ref(approval)
+            except (OSError, ValueError):
+                approval = None
+        if isinstance(approval, dict) and approval.get("declared_expansions"):
+            return False
+    return True
+
+
+async def _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_params, *, assigned_gpus=None):
     """Publish the exclusive Job owner before either local handoff."""
-    from sqlalchemy import update, func
+    from sqlalchemy import or_, update
     from database import Job
+    from db_dialect import json_type
+    from services.remote_execution.targets import is_any_worker_pool
 
     if cancellation_intent_requested(job):
+        return None
+    expected_target_id = getattr(job, "execution_target_id", None)
+    from_any_worker_pool = is_any_worker_pool(expected_target_id)
+    if expected_target_id is not None and not from_any_worker_pool:
         return None
     original = _normalize_job_params(job.params)
     started_at = datetime.utcnow()
     provenance = dict(getattr(job, 'provenance', None) or {})
-    pending = provenance.get('component_checkpoint_resume')
-    checkpoint_values = {}
+    next_provenance = dict(provenance)
+    provenance_changed = False
+    pending = next_provenance.get('component_checkpoint_resume')
     if pending:
         import uuid
-        checkpoint_values['provenance'] = {**provenance, 'component_checkpoint_resume': {
-            **pending, 'continuation_lease_id': uuid.uuid4().hex}}
+        next_provenance['component_checkpoint_resume'] = {
+            **pending, 'continuation_lease_id': uuid.uuid4().hex}
+        provenance_changed = True
+    extra_values: Dict[str, Any] = {}
+    extra_where: list[Any] = []
+    if from_any_worker_pool:
+        next_provenance.setdefault('requested_execution_target_id', str(expected_target_id))
+        next_provenance['resolved_execution_target'] = 'local'
+        provenance_changed = True
+        extra_values['execution_target_id'] = None
+        extra_values['remote_state'] = None
+        extra_values['error_message'] = None
+        if _can_rebind_queued_remote_source(job):
+            expected_rev = getattr(job, "execution_source_revision", None)
+            expected_tree = getattr(job, "execution_source_tree", None)
+            next_provenance.setdefault(
+                'submitted_execution_source',
+                {'revision': expected_rev, 'tree': expected_tree},
+            )
+            extra_values['execution_source_revision'] = None
+            extra_values['execution_source_tree'] = None
+            extra_where.extend([
+                Job.execution_source_revision == expected_rev,
+                Job.execution_source_tree == expected_tree,
+                Job.remote_attempt_id.is_(None),
+                Job.execution_bundle_sha256.is_(None),
+            ])
+    if provenance_changed:
+        extra_values['provenance'] = next_provenance
+    target_clause = (
+        Job.execution_target_id == str(expected_target_id)
+        if from_any_worker_pool
+        else Job.execution_target_id.is_(None)
+    )
     transition = await session.execute(
         update(Job)
         .where(
             (Job.provenance == provenance if getattr(job, "provenance", None) is not None
-             else func.json_extract(Job.provenance, '$').is_(None)),
-            Job.execution_target_id.is_(None),
+             else or_(Job.provenance.is_(None), json_type(Job.provenance) == "null")),
+            target_clause,
+            *extra_where,
             Job.model_id == getattr(job, "model_id", None),
             Job.mode == getattr(job, "mode", None),
             Job.batch_id == getattr(job, "batch_id", None),
@@ -1530,21 +2779,99 @@ async def _claim_local_job(session, job, gpu_id, vram_estimate_mb, scheduler_par
             queue_status="running",
             started_at=started_at,
             assigned_gpu=gpu_id,
+            assigned_gpus=list(assigned_gpus) if assigned_gpus else ([int(gpu_id)] if gpu_id is not None else None),
             vram_estimate_mb=int(vram_estimate_mb),
             params=scheduler_params,
-            **checkpoint_values,
+            **extra_values,
         )
         .execution_options(synchronize_session="fetch")
     )
     if int(transition.rowcount or 0) != 1:
         return None
+    if from_any_worker_pool:
+        job.execution_target_id = None
+        job.remote_state = None
+        job.error_message = None
+        if 'execution_source_revision' in extra_values:
+            job.execution_source_revision = None
+            job.execution_source_tree = None
+        job.provenance = next_provenance
     return scheduler_params
 
 
-def _reservation_shortfall_mb(job: Any, live_vram_mb: Optional[int], *, gpu_floor_mb: int | None = None) -> int:
+def _reservation_shortfall_mb(
+    job: Any,
+    live_vram_mb: Optional[int],
+    *,
+    gpu_floor_mb: int | None = None,
+    gpu_capacity_mb: Optional[int] = None,
+) -> int:
     """Measured device use already includes only *attributed* live bytes."""
-    reservation = _running_job_reservation_mb(job, live_vram_mb, gpu_floor_mb=gpu_floor_mb)
+    reservation = _running_job_reservation_mb(
+        job,
+        live_vram_mb,
+        gpu_floor_mb=gpu_floor_mb,
+        gpu_capacity_mb=gpu_capacity_mb,
+    )
     return max(0, reservation - (live_vram_mb or 0))
+
+
+def _remote_owner_settled_for_live_packing(
+    owner: Any,
+    owner_model_type: str,
+    live: Optional[int],
+    *,
+    gpu_floor_mb: int,
+    now: datetime,
+    gpu_capacity_mb: Optional[int] = None,
+) -> bool:
+    """Return True iff a running remote claim may release static admission_floor
+    and pack using settled live VRAM + surge reservation.
+
+    Preserves conservative admission_floor whenever:
+    - owner is nanopore (handled via nanopore fractional floor),
+    - owner is not in running state (e.g. preparing),
+    - live VRAM is unattributed (None) or non-positive,
+    - owner declares an explicit hardware gpu_floor_mb > 0,
+    - owner_model_type has no SCHEDULER_RESERVATION_PROFILES entry,
+    - owner.started_at is missing or still inside startup_grace_seconds,
+    - owner is a wide-card colabfold_cuda job whose late-stage spike (confidence
+      head, OpenDDE structural expansion, random deep-MSA recycle draw, or greedy
+      BioEmu2 condBatch) exceeds live_surge_mb.
+    """
+    raw_owner_model = str(owner_model_type or "").strip().lower()
+    if raw_owner_model == "nanopore":
+        return False
+    normalized_owner_model = _normalize_scheduler_model_type(
+        raw_owner_model,
+        getattr(owner, "params", None),
+        mode=getattr(owner, "mode", None),
+    )
+    if normalized_owner_model == "nanopore":
+        return False
+    if getattr(owner, "queue_status", None) != "running":
+        return False
+    if live is None or live <= 0:
+        return False
+    if gpu_floor_mb > 0:
+        return False
+    profile = _scheduler_profile(normalized_owner_model)
+    if not profile:
+        return False
+    live_surge = int(profile.get("live_surge_mb", 0))
+    late_spike = _colabfold_cuda_late_spike_mb(
+        owner,
+        owner_model_type,
+        gpu_capacity_mb=gpu_capacity_mb,
+    )
+    if late_spike > live_surge:
+        return False
+    started_at = _to_naive_utc(getattr(owner, "started_at", None))
+    if started_at is None:
+        return False
+    startup_grace = max(0, int(profile.get("startup_grace_seconds", 30)))
+    elapsed = (now - started_at).total_seconds()
+    return elapsed >= startup_grace
 
 
 def _remote_attributed_vram_mb(job, target, telemetry, index):
@@ -1665,9 +2992,80 @@ async def _begin_immediate_if_sqlite(session: Any, *, release_clean_read_tx: boo
     return False
 
 
+def _remote_job_cpu_ram_requirements(job: Any) -> tuple[int, int]:
+    """Derive a remote Job's CPU core and RAM byte reservation without I/O."""
+    prov = getattr(job, "provenance", None) or {}
+    assignment = prov.get("remote_execution_assignment") or {}
+    resources = assignment.get("resources") if isinstance(assignment, dict) else None
+    if isinstance(resources, dict):
+        req = resources.get("required") if isinstance(resources.get("required"), dict) else None
+        if isinstance(req, dict):
+            cpus = req.get("cpus")
+            mem = req.get("memory_bytes")
+            if isinstance(cpus, int) and cpus > 0 and isinstance(mem, int) and mem > 0:
+                return cpus, mem
+    snap = assignment.get("admission_snapshot") if isinstance(assignment, dict) else None
+    if isinstance(snap, dict):
+        cpus = snap.get("required_cpus")
+        mem = snap.get("required_memory_bytes")
+        if isinstance(cpus, int) and cpus > 0 and isinstance(mem, int) and mem > 0:
+            return cpus, mem
+    from services.remote_execution.targets import selected_plan_cpu_ram_requirements
+    from services.storage_blobs import hydrate_if_blob_ref
+    approval = hydrate_if_blob_ref(prov.get("execution_plan_approval")) if isinstance(prov, dict) else None
+    if isinstance(approval, dict) and isinstance(approval.get("plan"), dict):
+        parsed = selected_plan_cpu_ram_requirements(approval["plan"])
+        if parsed["cpus"] > 0 or parsed["memory_bytes"] > 0:
+            return int(parsed["cpus"]), int(parsed["memory_bytes"])
+    model_id = str(getattr(job, "model_id", "") or "").strip().lower()
+    mode = str(getattr(job, "mode", "") or "").strip()
+    try:
+        from model_registry import selected_execution_metadata
+        from services.nextflow import MODEL_MODE_WORKFLOW_ENTRYPOINTS, native_plan_metadata_settings
+        if (model_id, mode) in MODEL_MODE_WORKFLOW_ENTRYPOINTS:
+            params = _normalize_job_params(getattr(job, "params", None))
+            metadata = selected_execution_metadata(
+                model_id,
+                mode,
+                native_plan_metadata_settings(model_id, params),
+                MODEL_MODE_WORKFLOW_ENTRYPOINTS[(model_id, mode)],
+            )
+            parsed = selected_plan_cpu_ram_requirements(metadata)
+            if parsed["cpus"] > 0 or parsed["memory_bytes"] > 0:
+                return int(parsed["cpus"]), int(parsed["memory_bytes"])
+    except Exception:
+        pass
+    return 0, 0
+
+
+def _target_has_model_affinity(target: Any, model_id: str | None) -> bool:
+    normalized = str(model_id or "").strip().lower()
+    if not normalized:
+        return False
+    meta = getattr(target, "provider_metadata", None) or {}
+    if not isinstance(meta, dict):
+        return False
+    art_inv = meta.get("artifact_inventory")
+    if isinstance(art_inv, dict):
+        sel = art_inv.get("selection")
+        if isinstance(sel, dict) and str(sel.get("model_id") or "").strip().lower() == normalized:
+            return True
+    rt_inv = meta.get("runtime_inventory")
+    if isinstance(rt_inv, dict):
+        for rel in (rt_inv.get("releases") or []):
+            if not isinstance(rel, dict):
+                continue
+            sel = rel.get("selection")
+            if isinstance(sel, dict) and str(sel.get("model_id") or "").strip().lower() == normalized:
+                if rel.get("state") in {"verified", "current"}:
+                    return True
+    return False
+
+
 async def _reserve_remote_capacity(
     session: Any, job: Any, target: Any, *, vram_estimate_mb: int,
     gpu_ids: List[int], admission_snapshot: Dict[str, Any] | None = None,
+    required_gpus: int | None = None,
 ) -> Dict[str, Any] | None:
     """Revalidate the existing packer under the target-row writer lock.
 
@@ -1676,7 +3074,7 @@ async def _reserve_remote_capacity(
     this same admission owner before their existing complete Job transition.
     """
     import uuid
-    from sqlalchemy import select, update, or_
+    from sqlalchemy import func, literal_column, select, update, or_
     from database import ExecutionTarget, Job
     from services.remote_execution.claims import POLICY, IDENTITY_FIELDS, outstanding_claim_clause
     from services.remote_execution.targets import INVENTORY_MAX_AGE_SECONDS, remote_target_telemetry
@@ -1688,11 +3086,14 @@ async def _reserve_remote_capacity(
         return None
     # Obtain telemetry before the write lock, never hold SQLite across SSH.
     telemetry = snapshot.pop("telemetry", None)
-    if vram_estimate_mb and telemetry is None:
-        telemetry = await remote_target_telemetry(target)
+    if telemetry is None:
+        try:
+            telemetry = await remote_target_telemetry(target)
+        except Exception:
+            telemetry = None
     await _begin_immediate_if_sqlite(session, release_clean_read_tx=False)
     now = datetime.utcnow()
-    locked = await session.execute(update(ExecutionTarget).where(
+    target_where = (
         ExecutionTarget.id == str(target.id),
         *(getattr(ExecutionTarget, key) == value for key, value in identity.items()),
         ExecutionTarget.active.is_(True), ExecutionTarget.state == "ready",
@@ -1702,28 +3103,122 @@ async def _reserve_remote_capacity(
         ExecutionTarget.provider_metadata["inventory"]["checked_at"].as_string() >=
             (now - timedelta(seconds=INVENTORY_MAX_AGE_SECONDS)).isoformat(),
         ExecutionTarget.provider_metadata["inventory"]["checked_at"].as_string() <= now.isoformat(),
-    ).values(updated_at=now).execution_options(synchronize_session=False))
-    if locked.rowcount != 1:
-        return None
+    )
+    bind = getattr(session, "bind", None)
+    if bind is None and hasattr(session, "get_bind"):
+        try:
+            bind = session.get_bind()
+        except Exception:
+            bind = None
+    is_sqlite = getattr(getattr(bind, "dialect", None), "name", None) == "sqlite"
+    from db_dialect import json_text
 
-    fresh_metadata = (await session.execute(
-        select(ExecutionTarget.provider_metadata).where(ExecutionTarget.id == str(target.id))
-    )).scalar_one_or_none()
-    if fresh_metadata is None:
-        fresh_metadata = getattr(target, "provider_metadata", None)
+    if is_sqlite:
+        # BEGIN IMMEDIATE already holds the SQLite writer lock. Verify target
+        # eligibility and read only partition/boot keys without rewriting the
+        # multi-MB ExecutionTarget row into the WAL on rejected capacity checks.
+        meta_row = (await session.execute(
+            select(
+                json_text(ExecutionTarget.provider_metadata, "partition"),
+                json_text(ExecutionTarget.provider_metadata, "managed_boot_id"),
+            ).where(*target_where)
+        )).first()
+        if meta_row is None:
+            return None
+    else:
+        locked = await session.execute(update(ExecutionTarget).where(
+            *target_where
+        ).values(updated_at=now).execution_options(synchronize_session=False))
+        if locked.rowcount != 1:
+            return None
+        meta_row = (await session.execute(
+            select(
+                json_text(ExecutionTarget.provider_metadata, "partition"),
+                json_text(ExecutionTarget.provider_metadata, "managed_boot_id"),
+            ).where(ExecutionTarget.id == str(target.id))
+        )).first()
+    raw_partition = meta_row[0] if meta_row is not None else None
+    raw_boot_id = meta_row[1] if meta_row is not None else None
+    if isinstance(raw_partition, str):
+        try:
+            raw_partition = json.loads(raw_partition)
+        except (ValueError, TypeError):
+            raw_partition = None
+    fresh_metadata = {
+        "partition": raw_partition,
+        "managed_boot_id": raw_boot_id,
+    }
+    if raw_partition is None and raw_boot_id is None:
+        fallback_meta = getattr(target, "provider_metadata", None)
+        if isinstance(fallback_meta, dict):
+            fresh_metadata = fallback_meta
     partition = extract_partition_policy(fresh_metadata)
 
     selected = list(gpu_ids)
     if vram_estimate_mb and (not telemetry or not telemetry.get("available")):
         return None
+    has_host_telemetry = bool(
+        isinstance(telemetry, dict)
+        and telemetry.get("available")
+        and (isinstance(telemetry.get("cpu"), dict) or isinstance(telemetry.get("ram"), dict))
+    )
     claims: List[Any] = []
-    if vram_estimate_mb or partition["max_concurrent_jobs"] is not None:
-        claims = (await session.execute(select(Job).where(
-            Job.execution_target_id == str(target.id), Job.id != str(job.id),
-            outstanding_claim_clause(),
-        ).execution_options(populate_existing=True))).scalars().all()
+    if vram_estimate_mb or partition["max_concurrent_jobs"] is not None or has_host_telemetry:
+        from services.remote_execution.claims import shared_claim_clause as _shared_claim_clause
+        _shared_ids = list((await session.execute(select(Job.id).where(
+            Job.execution_target_id == str(target.id),
+            Job.id != str(job.id),
+            _shared_claim_clause(),
+        ))).scalars().all())
+        _leased_id = (await session.execute(select(ExecutionTarget.leased_job_id).where(
+            ExecutionTarget.id == str(target.id),
+            ExecutionTarget.leased_job_id.is_not(None),
+            ExecutionTarget.leased_job_id != str(job.id),
+        ))).scalar_one_or_none()
+        _claim_ids = list(dict.fromkeys(_shared_ids + ([str(_leased_id)] if _leased_id else [])))
+        if _claim_ids:
+            claims = (await session.execute(select(Job).where(
+                Job.id.in_(_claim_ids),
+                Job.execution_target_id == str(target.id),
+            ).execution_options(populate_existing=True))).scalars().all()
         if partition["max_concurrent_jobs"] is not None and len(claims) >= partition["max_concurrent_jobs"]:
             return None
+
+    # Enforce cumulative remote CPU and RAM budgets across outstanding claims
+    # whenever telemetry reports container/host capacity.
+    req_cpus, req_ram_bytes = _remote_job_cpu_ram_requirements(job)
+    if has_host_telemetry and (req_cpus > 0 or req_ram_bytes > 0):
+        cpu_info = telemetry.get("cpu") if isinstance(telemetry.get("cpu"), dict) else {}
+        ram_info = telemetry.get("ram") if isinstance(telemetry.get("ram"), dict) else {}
+        alloc_cores = cpu_info.get("allocated_cores")
+        ram_limit_bytes = ram_info.get("limit_bytes")
+        observed_ram_used = ram_info.get("used_bytes")
+        reserved_cpus = 0
+        reserved_ram_bytes = 0
+        preparing_ram_bytes = 0
+        for owner in claims:
+            o_cpus, o_ram = _remote_job_cpu_ram_requirements(owner)
+            reserved_cpus += o_cpus
+            reserved_ram_bytes += o_ram
+            if getattr(owner, "queue_status", None) == "preparing":
+                preparing_ram_bytes += o_ram
+        if req_cpus > 0 and isinstance(alloc_cores, (int, float)) and not isinstance(alloc_cores, bool) and alloc_cores > 0:
+            if reserved_cpus + req_cpus > float(alloc_cores) + 1e-6:
+                return None
+        if req_ram_bytes > 0 and isinstance(ram_limit_bytes, (int, float)) and not isinstance(ram_limit_bytes, bool) and ram_limit_bytes > 0:
+            if reserved_ram_bytes + req_ram_bytes > float(ram_limit_bytes):
+                return None
+            obs_ram = float(observed_ram_used) if isinstance(observed_ram_used, (int, float)) and not isinstance(observed_ram_used, bool) and observed_ram_used >= 0 else 0.0
+            if obs_ram + preparing_ram_bytes + req_ram_bytes > float(ram_limit_bytes):
+                return None
+        snapshot["required_cpus"] = req_cpus
+        snapshot["required_memory_bytes"] = req_ram_bytes
+        snapshot["reserved_cpus"] = reserved_cpus
+        snapshot["reserved_memory_bytes"] = reserved_ram_bytes
+        if isinstance(alloc_cores, (int, float)) and not isinstance(alloc_cores, bool):
+            snapshot["allocated_cores"] = float(alloc_cores)
+        if isinstance(ram_limit_bytes, (int, float)) and not isinstance(ram_limit_bytes, bool):
+            snapshot["ram_limit_bytes"] = int(ram_limit_bytes)
 
     if vram_estimate_mb:
         # Only target-qualified device overrides apply here; numeric keys,
@@ -1752,6 +3247,7 @@ async def _reserve_remote_capacity(
         shortfall: Dict[int, int] = {}
         counts: Dict[int, int] = {}
         bms_observed: Dict[int, int] = {}
+        unattributed_floor: Dict[int, int] = {}
         for owner in claims:
             assignment = (owner.provenance or {}).get("remote_execution_assignment") or {}
             indices = assignment.get("gpu_indices")
@@ -1773,40 +3269,101 @@ async def _reserve_remote_capacity(
                 live = _remote_attributed_vram_mb(owner, target, telemetry, index)
                 if live is not None and live > 0:
                     bms_observed[index] = bms_observed.get(index, 0) + live
+                row = rows_by_index.get(index)
+                card_total_mb = int(row.get("memory_total_mb") or 0) if row else int(
+                    (admission_devices.get(index) or {}).get("memory_total_mb") or 0
+                )
+                owner_card_cap = card_total_mb if card_total_mb > 0 else None
                 admission_floor = int((assignment.get("admission_snapshot") or {}).get("required_per_gpu_mb") or 0)
                 nanopore_floor = 0
                 if owner_model_type == "nanopore":
-                    row = rows_by_index.get(index)
-                    card_total_mb = int(row.get("memory_total_mb") or 0) if row else int(
-                        (admission_devices.get(index) or {}).get("memory_total_mb") or 0
-                    )
                     if card_total_mb > 0:
                         effective_card_mb = min(card_total_mb, max_vram_mb) if max_vram_mb is not None else card_total_mb
                         nanopore_floor = max(1, int(effective_card_mb * _nanopore_vram_fraction(config)))
                 floor = max(admission_floor, nanopore_floor)
                 if owner_model_type == "nanopore" and nanopore_floor > 0:
                     reserve = max(0, floor - (live or 0))
+                elif _remote_owner_settled_for_live_packing(
+                    owner,
+                    owner_model_type,
+                    live,
+                    gpu_floor_mb=gpu_floor_mb,
+                    now=now,
+                    gpu_capacity_mb=owner_card_cap,
+                ):
+                    reserve = _reservation_shortfall_mb(
+                        owner, live, gpu_floor_mb=0, gpu_capacity_mb=owner_card_cap
+                    )
                 else:
-                    reserve = max(_reservation_shortfall_mb(owner, live, gpu_floor_mb=gpu_floor_mb), max(0, floor - (live or 0)))
+                    reserve = max(
+                        _reservation_shortfall_mb(
+                            owner, live, gpu_floor_mb=gpu_floor_mb, gpu_capacity_mb=owner_card_cap
+                        ),
+                        max(0, floor - (live or 0)),
+                    )
                 shortfall[index] = shortfall.get(index, 0) + reserve
+                if live is None and getattr(owner, "queue_status", None) != "preparing":
+                    unattributed_floor[index] = unattributed_floor.get(index, 0) + reserve
 
-        requirements = job_gpu_capacity_requirements(job.model_id, _normalize_job_params(job.params))
+        job_params_norm = _normalize_job_params(job.params)
+        requirements = job_gpu_capacity_requirements(job.model_id, job_params_norm)
+        req_gpus = int(required_gpus) if required_gpus is not None else resolve_requested_gpu_count(
+            getattr(job, "model_id", None), job_params_norm
+        )
+        req_gpus = max(1, req_gpus)
+        override_mb = _operator_vram_override_mb(job)
+        effective_vram_mb = override_mb if override_mb is not None else int(vram_estimate_mb)
         info = JobInfo(id=str(job.id), name=job.name or str(job.id),
-            model_type=_effective_job_model_type(job), vram_estimate_mb=int(vram_estimate_mb),
+            model_type=_effective_job_model_type(job), vram_estimate_mb=effective_vram_mb,
             sequence_length=job.sequence_length or 300, priority=job.priority or 0,
             pinned_gpu=None, created_at=_to_naive_utc(job.created_at) or now,
             minimum_gpu_memory_mb=requirements["minimum_gpu_memory_mb"],
-            gpu_memory_mb=requirements.get("gpu_memory_mb", 0))
+            gpu_memory_mb=requirements.get("gpu_memory_mb", 0),
+            required_gpus=req_gpus,
+            raw_model_id=getattr(job, "model_id", None),
+            params=job_params_norm,
+            mode=getattr(job, "mode", None),
+            operator_vram_override_mb=override_mb)
         info.scheduler_reservation_mb = _pending_job_reservation_mb(info, {})
 
         # Released claims still contribute their last launch during cooldown.
         cooldown_ms = max(0, int(global_policy.get("cooldown_ms", 0) or 0))
         cutoff = now - timedelta(milliseconds=cooldown_ms)
-        recent = (await session.execute(select(Job).where(
-            Job.execution_target_id == str(target.id), Job.id != str(job.id),
-            or_(Job.started_at >= cutoff,
-                Job.provenance["remote_execution_assignment"]["claimed_at"].as_string() >= cutoff.isoformat()),
-        ).execution_options(populate_existing=True))).scalars().all() if cooldown_ms else []
+        recent: List[Any] = []
+        if cooldown_ms:
+            from types import SimpleNamespace as _CooldownNS
+            _cutoff_iso = cutoff.isoformat()
+            _recent_by_id: Dict[str, Any] = {}
+            for _stmt in (
+                select(
+                    Job.id, Job.started_at, Job.assigned_gpu,
+                    json_text(Job.provenance, "remote_execution_assignment").label("assign_json"),
+                ).where(
+                    Job.execution_target_id == str(target.id),
+                    Job.id != str(job.id),
+                    Job.started_at >= cutoff,
+                ),
+                select(
+                    Job.id, Job.started_at, Job.assigned_gpu,
+                    json_text(Job.provenance, "remote_execution_assignment").label("assign_json"),
+                ).where(
+                    Job.execution_target_id == str(target.id),
+                    Job.id != str(job.id),
+                    json_text(Job.provenance, "remote_execution_assignment", "claimed_at").is_not(None),
+                    json_text(Job.provenance, "remote_execution_assignment", "claimed_at") >= _cutoff_iso,
+                ),
+            ):
+                for _rid, _rsa, _rag, _rassign in (await session.execute(_stmt)).all():
+                    if str(_rid) in _recent_by_id:
+                        continue
+                    _parsed_assign = json.loads(_rassign) if isinstance(_rassign, str) else (_rassign if isinstance(_rassign, dict) else {})
+                    _recent_by_id[str(_rid)] = _CooldownNS(
+                        id=_rid,
+                        started_at=_rsa,
+                        assigned_gpu=_rag,
+                        provenance={"remote_execution_assignment": _parsed_assign} if _parsed_assign else {},
+                    )
+            recent = list(_recent_by_id.values())
         last_launch: Dict[int, datetime] = {}
         for owner in {str(owner.id): owner for owner in [*recent, *claims]}.values():
             assignment = (owner.provenance or {}).get("remote_execution_assignment") or {}
@@ -1823,12 +3380,22 @@ async def _reserve_remote_capacity(
 
         states: List[GPUState] = []
         eligible_states: List[GPUState] = []
+        use_unattributed_floor = (
+            reserved_vram_mb > 0
+            or max_vram_mb is not None
+            or str(getattr(target, "provider", "") or "").strip().lower() == "colab"
+        )
         for row in rows:
             idx = row["index"]
             raw_total_mb = int(row.get("memory_total_mb") or 0)
             observed_used_mb = int(row.get("memory_used_mb") or 0)
             bms_obs = bms_observed.get(idx, 0)
-            non_bms_obs = max(0, observed_used_mb - bms_obs)
+            estimated_bms_used = (
+                bms_obs + unattributed_floor.get(idx, 0)
+                if use_unattributed_floor
+                else bms_obs
+            )
+            non_bms_obs = max(0, observed_used_mb - estimated_bms_used)
             effective_non_bms = max(non_bms_obs, reserved_vram_mb)
             effective_used_mb = bms_obs + effective_non_bms + shortfall.get(idx, 0)
             bms_projected_mb = bms_obs + shortfall.get(idx, 0)
@@ -1840,15 +3407,31 @@ async def _reserve_remote_capacity(
                 memory_free_mb=max(0, raw_total_mb - effective_used_mb),
                 utilization=int(row.get("utilization") or 0),
                 temperature=0,
+                power_draw_w=_optional_float(row.get("power_draw_w")),
+                power_limit_w=_optional_float(row.get("power_limit_w")),
             )
             states.append(state)
             effective_card_mb = min(raw_total_mb, max_vram_mb) if max_vram_mb is not None else raw_total_mb
             incoming_req = (
                 max(1, int(effective_card_mb * _nanopore_vram_fraction(config)))
                 if info.model_type == "nanopore"
-                else (info.scheduler_reservation_mb if info.scheduler_reservation_mb is not None else info.vram_estimate_mb)
+                else _job_required_mb(info, raw_total_mb, config)
             )
-            if effective_used_mb + incoming_req > raw_total_mb:
+            if info.model_type == "nanopore":
+                safety_margin = _gpu_safety_margin_mb(idx, config)
+                base_req = (
+                    info.scheduler_reservation_mb
+                    if info.scheduler_reservation_mb is not None
+                    else info.vram_estimate_mb
+                )
+                physical_floor_req = max(incoming_req, base_req)
+                if effective_used_mb + physical_floor_req + safety_margin > raw_total_mb:
+                    continue
+                if non_bms_obs > 0 and max_vram_mb is not None:
+                    gpu_fill = _gpu_target_fill(idx, config)
+                    if effective_used_mb + physical_floor_req + safety_margin > int(raw_total_mb * gpu_fill):
+                        continue
+            elif effective_used_mb + incoming_req > raw_total_mb:
                 continue
             if max_vram_mb is not None and bms_projected_mb + incoming_req > max_vram_mb:
                 continue
@@ -1862,32 +3445,43 @@ async def _reserve_remote_capacity(
             if sum(_effective_job_model_type(owner) == info.model_type for owner in claims) >= limit:
                 return None
         fill = config["global"]["target_vram_fill"]
+        if len(rows) < req_gpus:
+            return None
         if selected:
+            if len(selected) < req_gpus:
+                return None
             # Remote requested sets (not local allowlists) reserve every member.
-            if any(not pack_jobs_to_gpus([replace(info, pinned_gpu=index)], eligible_states, fill,
+            if any(not pack_jobs_to_gpus([replace(info, pinned_gpu=index, required_gpus=1)], eligible_states, fill,
                                         config, running_jobs_per_gpu=counts, gpu_last_launch_at=last_launch,
                                         gpu_capabilities={}) for index in selected):
                 return None
         else:
-            packed = pack_jobs_to_gpus([info], eligible_states, fill, config,
+            packed_sets = pack_jobs_to_gpu_sets([replace(info, required_gpus=req_gpus)], eligible_states, fill, config,
                 running_jobs_per_gpu=counts, gpu_last_launch_at=last_launch, gpu_capabilities={})
-            if not packed:
+            if not packed_sets:
                 return None
-            selected = [packed[0][1]]
+            selected = list(packed_sets[0][1])
+        selected_rows = [row for row in rows if row["index"] in selected]
         required_per_gpu_mb = info.scheduler_reservation_mb
-        if info.model_type == "nanopore":
-            selected_reqs = [
-                _job_required_mb(info, int(row.get("memory_total_mb") or 0), config)
-                for row in rows if row["index"] in selected
-            ]
-            if selected_reqs:
-                required_per_gpu_mb = max(selected_reqs)
+        selected_reqs = [
+            _job_required_mb(info, int(row.get("memory_total_mb") or 0), config)
+            for row in selected_rows
+            if int(row.get("memory_total_mb") or 0) > 0
+        ]
+        if selected_reqs:
+            required_per_gpu_mb = max(selected_reqs)
         snapshot.update(schema="bms.remote-gpu-admission.v1", observed_at=telemetry.get("observed_at"),
             required_per_gpu_mb=required_per_gpu_mb,
             minimum_gpu_memory_mb=info.minimum_gpu_memory_mb,
             devices=[dict(gpu_index=row["index"], gpu_uuid=row["uuid"],
                           memory_total_mb=row.get("memory_total_mb"), memory_used_mb=row.get("memory_used_mb"))
-                     for row in rows if row["index"] in selected])
+                     for row in selected_rows])
+    if is_sqlite:
+        locked = await session.execute(update(ExecutionTarget).where(
+            *target_where
+        ).values(updated_at=now).execution_options(synchronize_session=False))
+        if locked.rowcount != 1:
+            return None
     snapshot["target_identity"] = identity
     return dict(schema="bms.remote-execution-assignment.v1", execution_target_id=str(target.id),
         root_job_id=str(job.id), lease_id=uuid.uuid4().hex, target_identity=identity,
@@ -1904,25 +3498,65 @@ async def _claim_remote_job(
     vram_estimate_mb: int,
     gpu_ids: List[int] | None = None,
     admission_snapshot: Dict[str, Any] | None = None,
+    target_id_override: str | None = None,
+    current_source: Any = _UNSET_CURRENT_SOURCE,
+    target: Any | None = None,
 ) -> Dict[str, Any] | None:
-    """Atomically claim one Job for its persisted remote execution target."""
+    """Atomically claim one Job for its persisted or pooled remote execution target."""
     from sqlalchemy import update
     from database import ExecutionTarget, Job
     from services.execution_ownership import attach_scheduler_gpu_assignment
     from services.remote_execution.claims import outstanding_claim_clause
+    from services.remote_execution import targets as targets_mod
+    from services.remote_execution.targets import (
+        ExecutionTargetError,
+        is_execution_target_pool,
+    )
 
-    target_id = str(getattr(job, "execution_target_id", "") or "").strip()
-    if not target_id:
+    expected_target_id = str(getattr(job, "execution_target_id", "") or "").strip()
+    if not expected_target_id:
         return None
-    from services.remote_execution.targets import ExecutionTargetError, get_ready_target
-    try:
-        target = await get_ready_target(session, target_id)
-    except ExecutionTargetError:
+    from_pool = is_execution_target_pool(expected_target_id)
+    resolved_target_id = str(target_id_override or ("" if from_pool else expected_target_id)).strip()
+    if not resolved_target_id or is_execution_target_pool(resolved_target_id):
         return None
+    if target is None or str(getattr(target, "id", "")) != resolved_target_id:
+        try:
+            if targets_mod.get_ready_target is targets_mod._default_get_ready_target:
+                target = await targets_mod.get_ready_target_compact(session, resolved_target_id)
+            else:
+                target = await targets_mod.get_ready_target(session, resolved_target_id)
+        except ExecutionTargetError:
+            return None
     snapshot = dict(admission_snapshot or {})
-    if vram_estimate_mb and "telemetry" not in snapshot:
+    if "telemetry" not in snapshot:
         from services.remote_execution.targets import remote_target_telemetry
-        snapshot["telemetry"] = await remote_target_telemetry(target)
+        try:
+            snapshot["telemetry"] = await remote_target_telemetry(target)
+        except Exception:
+            if vram_estimate_mb:
+                return None
+    expected_source_revision = getattr(job, "execution_source_revision", None)
+    expected_source_tree = getattr(job, "execution_source_tree", None)
+    rebound_source: tuple[str, str] | None = None
+    if _can_rebind_queued_remote_source(job):
+        if current_source is _UNSET_CURRENT_SOURCE:
+            from services.remote_execution.bundle import RemoteBundleError, current_source_identity
+            try:
+                resolved_source = await asyncio.to_thread(current_source_identity)
+            except (RemoteBundleError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                logger.warning(
+                    "[REMOTE CLAIM] Deferring queued job %s while committed source identity is unavailable: %s",
+                    getattr(job, "id", ""),
+                    exc,
+                )
+                return None
+        elif current_source is None:
+            return None
+        else:
+            resolved_source = current_source
+        if resolved_source != (expected_source_revision, expected_source_tree):
+            rebound_source = resolved_source
     started_immediate = await _begin_immediate_if_sqlite(session, release_clean_read_tx=True)
     claimed = False
     try:
@@ -1944,7 +3578,31 @@ async def _claim_remote_job(
                 else original
             )
             provenance = dict(getattr(job, "provenance", None) or {})
+            if from_pool:
+                provenance.setdefault("requested_execution_target_id", expected_target_id)
+                provenance["resolved_execution_target_id"] = resolved_target_id
             provenance["remote_execution_assignment"] = assignment
+            source_where: list[Any] = []
+            source_values: Dict[str, Any] = {}
+            if rebound_source is not None:
+                provenance.setdefault(
+                    "submitted_execution_source",
+                    {"revision": expected_source_revision, "tree": expected_source_tree},
+                )
+                provenance["queued_source_rebind"] = {
+                    "from_revision": expected_source_revision,
+                    "from_tree": expected_source_tree,
+                    "to_revision": rebound_source[0],
+                    "to_tree": rebound_source[1],
+                }
+                source_where.extend([
+                    Job.execution_source_revision == expected_source_revision,
+                    Job.execution_source_tree == expected_source_tree,
+                    Job.remote_attempt_id.is_(None),
+                    Job.execution_bundle_sha256.is_(None),
+                ])
+                source_values["execution_source_revision"] = rebound_source[0]
+                source_values["execution_source_tree"] = rebound_source[1]
             transition = await session.execute(
                 update(Job)
                 .where(
@@ -1953,22 +3611,26 @@ async def _claim_remote_job(
                     Job.queue_status == "queued",
                     Job.paused.is_(False),
                     Job.assigned_gpu.is_(None),
-                    Job.execution_target_id == target_id,
+                    Job.execution_target_id == expected_target_id,
                     ~outstanding_claim_clause(),
                     Job.params == original,
                     Job.started_at.is_(None),
                     Job.nextflow_run_id.is_(None),
+                    *source_where,
                 )
                 .values(
                     status="queued",
                     queue_status="preparing",
                     started_at=None,
+                    execution_target_id=resolved_target_id,
                     assigned_gpu=gpu_id,
+                    assigned_gpus=list(gpu_ids) if gpu_ids else None,
                     vram_estimate_mb=int(vram_estimate_mb),
                     params=scheduler_params,
                     provenance=provenance,
                     remote_state="preparing",
                     error_message=None,
+                    **source_values,
                 )
                 .execution_options(synchronize_session=False)
             )
@@ -1986,12 +3648,23 @@ async def _claim_remote_job(
     job.status = "queued"
     job.queue_status = "preparing"
     job.started_at = None
+    job.execution_target_id = resolved_target_id
     job.assigned_gpu = gpu_id
+    job.assigned_gpus = list(gpu_ids) if gpu_ids else None
     job.vram_estimate_mb = int(vram_estimate_mb)
     job.params = scheduler_params
     job.provenance = provenance
     job.remote_state = "preparing"
     job.error_message = None
+    if rebound_source is not None:
+        job.execution_source_revision = rebound_source[0]
+        job.execution_source_tree = rebound_source[1]
+        logger.info(
+            "[REMOTE CLAIM] Rebound queued job %s source %s -> %s",
+            job.id,
+            str(expected_source_revision)[:8],
+            rebound_source[0][:8],
+        )
     await session.commit()
     return scheduler_params
 
@@ -2274,7 +3947,12 @@ def _compute_auto_limit(
         if available <= 0:
             continue
 
-        slot_limit = math.floor(available / reservation_estimate)
+        card_reservations = [
+            _job_required_mb(j, gpu.memory_total_mb, config)
+            for j in job_infos if j.model_type == model_id
+        ]
+        gpu_reservation_estimate = _median([max(1, int(v)) for v in card_reservations if v is not None]) or reservation_estimate
+        slot_limit = math.floor(available / max(1, int(gpu_reservation_estimate)))
         gpu_slot_cap = _gpu_max_concurrent_jobs(gpu.index, config)
         if gpu_slot_cap is not None:
             remaining_slots = max(0, gpu_slot_cap - running_jobs_per_gpu.get(gpu.index, 0))
@@ -2326,7 +4004,13 @@ def _job_required_mb(job: Any, gpu_capacity_mb: int, config: Dict[str, Any]) -> 
         if isinstance(partition_max_vram, int) and partition_max_vram > 0:
             effective_capacity_mb = min(gpu_capacity_mb, partition_max_vram)
         return max(1, int(effective_capacity_mb * _nanopore_vram_fraction(config)))
-    return job.scheduler_reservation_mb if job.scheduler_reservation_mb is not None else job.vram_estimate_mb
+    override_mb = _operator_vram_override_mb(job)
+    if override_mb is not None:
+        return override_mb
+    base_req = job.scheduler_reservation_mb if job.scheduler_reservation_mb is not None else job.vram_estimate_mb
+    if gpu_capacity_mb > 0:
+        return _colabfold_cuda_card_adjusted_mb(job, gpu_capacity_mb, int(base_req))
+    return base_req
 
 
 def _job_fits(job: Any, gpu_index: int, capacity: Dict[int, int], projected: Dict[int, int], config: Dict[str, Any]) -> bool:
@@ -2419,7 +4103,7 @@ def get_batch_lock_gpu(batch_id: Optional[str], config: Dict[str, Any]) -> Optio
 # BIN-PACKING ALGORITHM
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def pack_jobs_to_gpus(
+def pack_jobs_to_gpu_sets(
     jobs: List[JobInfo],
     gpus: List[GPUState],
     target_fill: float,
@@ -2429,11 +4113,11 @@ def pack_jobs_to_gpus(
     *,
     gpu_capabilities: Optional[Dict[int, Dict[str, Any]]] = None,
     local_resource_used: Optional[Any] = None,
-) -> List[Tuple[JobInfo, int]]:
+) -> List[Tuple[JobInfo, List[int]]]:
     """
-    First Fit Decreasing bin-packing for GPU job assignment.
+    First Fit Decreasing bin-packing for single- or multi-GPU job assignment.
     
-    Returns list of (job, gpu_index) tuples for jobs that can launch now.
+    Returns list of (job, gpu_indices) tuples for jobs that can launch now.
     """
     if not jobs or not gpus:
         return []
@@ -2556,6 +4240,13 @@ def pack_jobs_to_gpus(
                     logger.warning(f"[PACK] {job.name}: Workflow pin targets inactive GPU {workflow_pin}")
                     continue
         
+        req_gpus = max(1, int(getattr(job, 'required_gpus', 1) or 1))
+        if req_gpus > 1 and forced_gpu is not None:
+            continue  # A single pinned/locked GPU cannot satisfy a multi-GPU request
+        if req_gpus > 1 and len(active_gpus) < req_gpus:
+            continue
+
+        scored_candidates: List[Tuple[float, int]] = []
         for gpu in active_gpus:
             if gpu.memory_total_mb < job.minimum_gpu_memory_mb:
                 continue
@@ -2587,13 +4278,15 @@ def pack_jobs_to_gpus(
             if max_jobs is not None and projected_jobs_per_gpu.get(gpu.index, 0) >= max_jobs and not availability_override:
                 continue
 
-            if busy_threshold > 0 and (gpu.utilization / 100.0) >= busy_threshold and not availability_override:
+            power_ratio = _gpu_power_utilization_ratio(gpu)
+            if busy_threshold > 0 and power_ratio is not None and power_ratio >= busy_threshold and not availability_override:
                 continue
 
             last_launch_at = gpu_last_launch_at.get(gpu.index)
             if cooldown_ms > 0 and last_launch_at is not None and not availability_override:
                 try:
-                    if datetime.utcnow() - last_launch_at < cooldown_delta:
+                    naive_launch = _naive_utc(last_launch_at)
+                    if naive_launch is not None and datetime.utcnow() - naive_launch < cooldown_delta:
                         continue
                 except Exception:
                     pass
@@ -2613,65 +4306,46 @@ def pack_jobs_to_gpus(
             if not _job_fits(job, gpu.index, capacity, projected, config):
                 continue  # Doesn't fit
             
-            # ═══════════════════════════════════════════════════════════════
-            # SCORING: Configurable weights for GPU preference
-            # ═══════════════════════════════════════════════════════════════
-            # Read weights from config
             capacity_weight = global_config.get("capacity_weight", 3.0)
             emptiness_weight = global_config.get("emptiness_weight", 5.0)
-            
-            # Check for per-GPU priority tier override
             priority_tier = gpu_override.get("priority_tier")
-            
             current_utilization = projected[gpu.index] / capacity[gpu.index]
-            
-            # Calculate score
             if priority_tier is not None:
-                # User-defined priority tier (higher = preferred)
                 base_tier = priority_tier * 10
             else:
-                # Auto-calculate from capacity
-                # 5090 (32GB) → 9.6, 3090 (24GB) → 7.2, 5060 Ti (16GB) → 4.8
                 base_tier = (capacity[gpu.index] / 10000) * capacity_weight
-            
             emptiness_bonus = (1.0 - current_utilization) * emptiness_weight
-            
             score = (
                 base_tier
                 + emptiness_bonus
                 - gpu.index * 0.001  # Tie-breaker: prefer GPU 0
             )
+            scored_candidates.append((score, gpu.index))
 
-            if score > best_score:
-                best_score = score
-                best_gpu = gpu.index
-        
-        # ═══════════════════════════════════════════════════════════════════
-        # ASSIGN IF FOUND
-        # ═══════════════════════════════════════════════════════════════════
-        if best_gpu is not None:
-            assignments.append((job, best_gpu))
-            projected[best_gpu] += _job_required_mb(job, capacity[best_gpu], config)
-            projected_jobs_per_gpu[best_gpu] = projected_jobs_per_gpu.get(best_gpu, 0) + 1
+        if len(scored_candidates) >= req_gpus:
+            scored_candidates.sort(key=lambda item: (-item[0], item[1]))
+            chosen_gpus = sorted(idx for _, idx in scored_candidates[:req_gpus])
+            assignments.append((job, chosen_gpus))
+            for chosen in chosen_gpus:
+                projected[chosen] += _job_required_mb(job, capacity[chosen], config)
+                projected_jobs_per_gpu[chosen] = projected_jobs_per_gpu.get(chosen, 0) + 1
+                if quick_enable_tokens.get(chosen, 0) > 0:
+                    quick_enable_tokens[chosen] = 0
             if current_local_used is not None:
                 current_local_used = LocalResourceRequest(
                     current_local_used.cpu_threads + job.cpu_threads,
                     current_local_used.dram_bytes + job.dram_bytes,
                 )
-            if quick_enable_tokens.get(best_gpu, 0) > 0:
-                quick_enable_tokens[best_gpu] = 0
-            
+            gpu_label = ",".join(str(g) for g in chosen_gpus)
+            primary = chosen_gpus[0]
             logger.info(
-                f"[PACK] {job.name} → GPU {best_gpu} | "
+                f"[PACK] {job.name} → GPU {gpu_label} | "
                 f"reserve={job.scheduler_reservation_mb if job.scheduler_reservation_mb is not None else job.vram_estimate_mb}MB "
                 f"(peak_est={job.vram_estimate_mb}MB) | "
-                f"Projected: {projected[best_gpu]}/{capacity[best_gpu]}MB "
-                f"({projected[best_gpu]/capacity[best_gpu]*100:.1f}%)"
+                f"Projected: {projected[primary]}/{capacity[primary]}MB "
+                f"({projected[primary]/capacity[primary]*100:.1f}%)"
             )
     
-    # ═══════════════════════════════════════════════════════════════════════
-    # SUMMARY LOGGING
-    # ═══════════════════════════════════════════════════════════════════════
     if assignments:
         logger.info(f"[PACK COMPLETE] Assigned {len(assignments)} jobs this cycle")
         for gpu in active_gpus:
@@ -2679,6 +4353,34 @@ def pack_jobs_to_gpus(
             logger.info(f"  GPU {gpu.index}: {util:.1f}% projected")
     
     return assignments
+
+
+def pack_jobs_to_gpus(
+    jobs: List[JobInfo],
+    gpus: List[GPUState],
+    target_fill: float,
+    config: Dict[str, Any],
+    running_jobs_per_gpu: Optional[Dict[int, int]] = None,
+    gpu_last_launch_at: Optional[Dict[int, datetime]] = None,
+    *,
+    gpu_capabilities: Optional[Dict[int, Dict[str, Any]]] = None,
+    local_resource_used: Optional[Any] = None,
+) -> List[Tuple[JobInfo, int]]:
+    """Backward-compatible single-GPU wrapper around pack_jobs_to_gpu_sets."""
+    return [
+        (job, gpu_ids[0])
+        for job, gpu_ids in pack_jobs_to_gpu_sets(
+            jobs,
+            gpus,
+            target_fill,
+            config,
+            running_jobs_per_gpu=running_jobs_per_gpu,
+            gpu_last_launch_at=gpu_last_launch_at,
+            gpu_capabilities=gpu_capabilities,
+            local_resource_used=local_resource_used,
+        )
+        if gpu_ids
+    ]
 
 
 def _summarize_queue_blockers(reason_buckets: Dict[str, List[int]]) -> List[str]:
@@ -2744,6 +4446,11 @@ def build_queue_scheduler_diagnostics(
                 scheduler_reservation_mb=vram,
                 minimum_gpu_memory_mb=capacity_requirements["minimum_gpu_memory_mb"],
                 gpu_memory_mb=capacity_requirements.get("gpu_memory_mb", 0),
+                required_gpus=resolve_requested_gpu_count(getattr(job, "model_id", None), job_params),
+                raw_model_id=getattr(job, "model_id", None),
+                params=job_params,
+                mode=getattr(job, "mode", None),
+                operator_vram_override_mb=_operator_vram_override_mb(job),
             )
         )
 
@@ -2755,14 +4462,15 @@ def build_queue_scheduler_diagnostics(
     for running_job in running_jobs:
         effective_model = _effective_job_model_type(running_job)
         running_by_model[effective_model] = running_by_model.get(effective_model, 0) + 1
-        assigned_gpu = getattr(running_job, "assigned_gpu", None)
-        if assigned_gpu is not None and job_uses_assigned_gpu(running_job):
-            running_jobs_per_gpu[assigned_gpu] = running_jobs_per_gpu.get(assigned_gpu, 0) + 1
+        assigned_gids = resolve_assigned_gpu_ids(running_job)
+        if assigned_gids and job_uses_assigned_gpu(running_job):
             started_at = getattr(running_job, "started_at", None)
-            if isinstance(started_at, datetime):
-                previous = gpu_last_launch_at.get(assigned_gpu)
-                if previous is None or started_at > previous:
-                    gpu_last_launch_at[assigned_gpu] = started_at
+            for assigned_gpu in assigned_gids:
+                running_jobs_per_gpu[assigned_gpu] = running_jobs_per_gpu.get(assigned_gpu, 0) + 1
+                if isinstance(started_at, datetime):
+                    previous = gpu_last_launch_at.get(assigned_gpu)
+                    if previous is None or started_at > previous:
+                        gpu_last_launch_at[assigned_gpu] = started_at
         live_vram = live_vram_by_job.get(running_job.id)
         if live_vram and live_vram > 0:
             observed_live_by_model.setdefault(effective_model, []).append(live_vram)
@@ -2776,16 +4484,20 @@ def build_queue_scheduler_diagnostics(
             "scheduler_blockers": [],
         }
 
+    gpu_totals_by_index = {gpu.index: gpu.memory_total_mb for gpu in gpu_stats}
     reservation_shortfall_by_gpu: Dict[int, int] = {}
     for running_job in running_jobs:
-        gpu_idx = getattr(running_job, "assigned_gpu", None)
-        if gpu_idx is None or not job_uses_assigned_gpu(running_job):
+        assigned_gids = resolve_assigned_gpu_ids(running_job)
+        if not assigned_gids or not job_uses_assigned_gpu(running_job):
             continue
         live_vram = live_vram_by_job.get(running_job.id)
-        reservation = _running_job_reservation_mb(running_job, live_vram)
-        shortfall = reservation if not live_vram else max(0, reservation - live_vram)
-        if shortfall > 0:
-            reservation_shortfall_by_gpu[gpu_idx] = reservation_shortfall_by_gpu.get(gpu_idx, 0) + shortfall
+        for gpu_idx in assigned_gids:
+            reservation = _running_job_reservation_mb(
+                running_job, live_vram, gpu_capacity_mb=gpu_totals_by_index.get(gpu_idx)
+            )
+            shortfall = reservation if not live_vram else max(0, reservation - live_vram)
+            if shortfall > 0:
+                reservation_shortfall_by_gpu[gpu_idx] = reservation_shortfall_by_gpu.get(gpu_idx, 0) + shortfall
 
     gpu_states = []
     for gpu in gpu_stats:
@@ -2799,6 +4511,8 @@ def build_queue_scheduler_diagnostics(
                 memory_free_mb=gpu.memory_total_mb - effective_used,
                 utilization=gpu.utilization,
                 temperature=gpu.temperature,
+                power_draw_w=_optional_float(getattr(gpu, "power_draw_w", None)),
+                power_limit_w=_optional_float(getattr(gpu, "power_limit_w", None)),
             )
         )
 
@@ -2933,7 +4647,8 @@ def build_queue_scheduler_diagnostics(
                 reason_buckets.setdefault("max concurrent jobs reached", []).append(gpu.index)
                 continue
 
-            if busy_threshold > 0 and (gpu.utilization / 100.0) >= busy_threshold and not availability_override:
+            power_ratio = _gpu_power_utilization_ratio(gpu)
+            if busy_threshold > 0 and power_ratio is not None and power_ratio >= busy_threshold and not availability_override:
                 reason_buckets.setdefault("busy threshold reached", []).append(gpu.index)
                 continue
 
@@ -3003,6 +4718,174 @@ def build_queue_scheduler_diagnostics(
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# TARGET-LEVEL RESIDENT `cf-* --serve` POOL HOOKS
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _load_cf_resident_pool():
+    import sys as _sys
+    from paths import get_code_root
+    lib_dir = str((get_code_root() / "scripts" / "lib").resolve())
+    if lib_dir not in _sys.path:
+        _sys.path.insert(0, lib_dir)
+    import cf_resident_pool  # type: ignore[import-not-found]
+    return cf_resident_pool
+
+
+def should_retain_resident_model(
+    target_id: Optional[str],
+    model_spec: Any,
+    queued_jobs: Sequence[Any],
+    *,
+    exclude_job_id: Optional[str] = None,
+) -> bool:
+    """Queue-aware retention predicate: True iff >=1 other queued job requests the same model."""
+    return _load_cf_resident_pool().should_retain_resident_model(
+        target_id,
+        model_spec,
+        queued_jobs,
+        exclude_job_id=exclude_job_id,
+    )
+
+
+def local_resident_pool_root() -> Tuple[Path, str]:
+    """Return `(host_pool_root, container_pool_root)` matching nextflow.config `/cache/jit` bind."""
+    explicit = str(os.environ.get("BMS_RESIDENT_SERVE_POOL_ROOT") or "").strip()
+    if explicit:
+        resolved = Path(explicit).expanduser().resolve()
+        return resolved, str(resolved)
+    jit_raw = str(os.environ.get("BMS_JIT_CACHE_ROOT") or "").strip()
+    if not jit_raw:
+        xdg = str(os.environ.get("XDG_CACHE_HOME") or "").strip()
+        bms_data = str(os.environ.get("BMS_DATA") or "").strip()
+        cache_root = xdg or (f"{bms_data}/cache" if bms_data else str(Path.home() / ".cache"))
+        jit_raw = f"{cache_root}/jit"
+    host_root = Path(jit_raw).expanduser().resolve() / "resident-serve"
+    return host_root, "/cache/jit/resident-serve"
+
+
+def _local_resident_autospawn_allowed() -> bool:
+    pool_mod = _load_cf_resident_pool()
+    if not pool_mod.is_resident_serve_enabled():
+        return False
+    # Never spawn real host containers during unrelated pytest unit tests unless
+    # the test explicitly opted in by configuring BMS_RESIDENT_SERVE_POOL_ROOT.
+    if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("BMS_RESIDENT_SERVE_POOL_ROOT"):
+        return False
+    return True
+
+
+def _local_cf_container_digest(sif_path: Path) -> str:
+    try:
+        st = sif_path.stat()
+        return f"local:{sif_path.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return f"local:{sif_path}"
+
+
+def _ensure_local_resident_server_sync(
+    job: Any,
+    gpu_id: int,
+    queued_jobs: Sequence[Any],
+    *,
+    pool_root: Optional[Path] = None,
+    container_pool_root: Optional[str] = None,
+    server_cmd_factory: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Best-effort local resident pool planner/launcher (never fails jobs)."""
+    pool_mod = _load_cf_resident_pool()
+    host_root, guest_root = (
+        (Path(pool_root).expanduser().resolve(), str(container_pool_root or Path(pool_root).expanduser().resolve()))
+        if pool_root is not None
+        else local_resident_pool_root()
+    )
+    active = pool_mod.list_servers(host_root, prune_dead=True) if host_root.is_dir() else []
+
+    container_digest = "colabfold_cuda"
+    sif_path: Optional[Path] = None
+    cf_weights_dir: Optional[Path] = None
+    protenix_weights_dir: Optional[Path] = None
+    if server_cmd_factory is None:
+        try:
+            from paths import get_container_dir, get_weights_root
+            from services.colabfold_cuda_policy import resolve_colabfold_cuda_container
+            sif_path = resolve_colabfold_cuda_container(get_container_dir())
+            weights_root = get_weights_root()
+            cf_weights_dir = weights_root / "colabfold_cuda"
+            protenix_weights_dir = weights_root / "protenix"
+            if sif_path is not None:
+                container_digest = _local_cf_container_digest(sif_path)
+        except Exception:
+            sif_path = None
+
+    plan = pool_mod.plan_resident_pool_action(
+        target_id="local",
+        gpu_id=gpu_id,
+        incoming_job=job,
+        queued_jobs=queued_jobs,
+        active_servers=active,
+        container_digest=container_digest,
+    )
+    for evict_key in plan.get("evict_pool_keys") or ():
+        try:
+            pool_mod.evict_server(host_root, evict_key, reason=str(plan.get("evict_reason") or "model_switch"))
+        except Exception as exc:
+            logger.warning("[RESIDENT-SERVE] Local eviction warning for %s: %s", evict_key, exc)
+
+    if not plan.get("use_resident") or plan.get("desired_spec") is None:
+        return None
+    if not _local_resident_autospawn_allowed() and server_cmd_factory is None:
+        return None
+
+    spec = plan["desired_spec"]
+    if server_cmd_factory is not None:
+        cmd_arg = server_cmd_factory
+        guest_spool = str(Path(guest_root) / spec.pool_key() / "spool")
+    else:
+        if sif_path is None or cf_weights_dir is None or not cf_weights_dir.is_dir():
+            return None
+        exe = shutil.which("apptainer") or shutil.which("singularity")
+        if not exe:
+            return None
+        guest_spool = f"{guest_root.rstrip('/')}/{spec.pool_key()}/spool"
+        jit_host = host_root.parent if guest_root.startswith("/cache/jit") else None
+
+        def _make_local_cmd(serve_dir: str) -> List[str]:
+            return pool_mod.build_container_resident_server_cmd(
+                container_executable=str(exe),
+                container_image=sif_path,
+                family=spec.family,
+                weights_bundle_id=spec.weights_bundle_id,
+                weights_root=cf_weights_dir,
+                pool_root=host_root,
+                container_pool_root=guest_root,
+                serve_dir=serve_dir,
+                gpu_id=spec.gpu_id,
+                no_fp8=spec.no_fp8,
+                jit_cache_root=jit_host,
+                protenix_weights_root=protenix_weights_dir,
+            )
+
+        cmd_arg = _make_local_cmd
+
+    try:
+        return pool_mod.ensure_resident_server(
+            host_root,
+            spec,
+            cmd_arg,
+            container_spool_dir=guest_spool,
+            evict_incompatible_on_gpu=True,
+        )
+    except Exception as exc:
+        logger.warning(
+            "[RESIDENT-SERVE] Local ensure skipped for %s on GPU %s (falling back cleanly): %s",
+            spec.family,
+            gpu_id,
+            exc,
+        )
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # MAIN ORCHESTRATOR LOOP
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -3061,6 +4944,7 @@ class GPUOrchestrator:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._remote_reconciliation_tasks.clear()
+        await self._evict_all_resident_pools(reason="orchestrator_shutdown")
         logger.info("[ORCHESTRATOR] Stopped")
     
     async def _run_loop(self):
@@ -3072,10 +4956,174 @@ class GPUOrchestrator:
                 await self.update_running_job_progress()
                 # Check for completed/failed jobs and update their status
                 await self.check_job_completions()
+                # Sweep idle or target-deactivated resident `cf-* --serve` daemons (R16)
+                await self._sweep_idle_resident_pools()
             except Exception as e:
                 logger.error(f"[ORCHESTRATOR] Error in cycle: {e}", exc_info=True)
             
             await asyncio.sleep(self.poll_interval)
+
+    async def _evict_blocking_local_resident_servers(self, session, pending_jobs: List[Any]) -> int:
+        """Before GPU packing, evict idle local resident servers that conflict with queued models."""
+        host_root, _guest_root = local_resident_pool_root()
+        if not host_root.is_dir():
+            return 0
+        pool_mod = _load_cf_resident_pool()
+        servers = await asyncio.to_thread(pool_mod.list_servers, host_root, prune_dead=True)
+        if not servers:
+            return 0
+        from sqlalchemy import select
+        from database import Job
+        running_rows = (
+            await session.execute(
+                select(Job.id, Job.assigned_gpu, Job.assigned_gpus).where(
+                    Job.execution_target_id.is_(None),
+                    Job.queue_status.in_(("running", "cancelling", "canceling")),
+                )
+            )
+        ).mappings().all()
+        running_by_gpu: Dict[str, List[Any]] = {}
+        for row in running_rows:
+            gids = list(row["assigned_gpus"]) if isinstance(row["assigned_gpus"], (list, tuple)) and row["assigned_gpus"] else (
+                [row["assigned_gpu"]] if row["assigned_gpu"] is not None else []
+            )
+            for g in gids:
+                running_by_gpu.setdefault(str(g), []).append(dict(row))
+        evicted = 0
+        for srv in servers:
+            if not srv.get("alive"):
+                continue
+            gid = str((srv.get("spec") or {}).get("gpu_id") or "")
+            plan = pool_mod.plan_resident_pool_action(
+                target_id="local",
+                gpu_id=gid,
+                incoming_job=None,
+                queued_jobs=pending_jobs,
+                active_servers=[srv],
+                active_jobs_on_gpu=running_by_gpu.get(gid, ()),
+            )
+            if plan["action"] == "evict":
+                for key in plan["evict_pool_keys"]:
+                    res = await asyncio.to_thread(
+                        pool_mod.evict_server,
+                        host_root,
+                        key,
+                        reason=str(plan.get("evict_reason") or "different_model_queued"),
+                    )
+                    if res.get("evicted"):
+                        evicted += 1
+        return evicted
+
+    async def _prepare_local_resident_for_launch(
+        self,
+        job: Any,
+        assigned_gpu_ids: List[int],
+        remaining_queued_jobs: List[Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Ensure or evict local resident `cf-* --serve` server for a freshly claimed local GPU job."""
+        host_root, guest_root = local_resident_pool_root()
+        pool_mod = _load_cf_resident_pool()
+        if len(assigned_gpu_ids) != 1:
+            if host_root.is_dir():
+                for gid in assigned_gpu_ids:
+                    await asyncio.to_thread(
+                        pool_mod.evict_all,
+                        host_root,
+                        gpu_id=str(gid),
+                        reason="multigpu_needs_gpu",
+                    )
+            return None
+        gpu_id = int(assigned_gpu_ids[0])
+        if not _local_resident_autospawn_allowed():
+            if host_root.is_dir():
+                spec = pool_mod.extract_job_resident_model_spec(job, gpu_id=gpu_id)
+                if spec is None:
+                    await asyncio.to_thread(
+                        pool_mod.evict_all,
+                        host_root,
+                        gpu_id=str(gpu_id),
+                        reason="different_model_needs_gpu",
+                    )
+            return None
+        return await asyncio.to_thread(
+            _ensure_local_resident_server_sync,
+            job,
+            gpu_id,
+            remaining_queued_jobs,
+            pool_root=host_root,
+            container_pool_root=guest_root,
+        )
+
+    async def _sweep_idle_resident_pools(self) -> None:
+        """Periodic queue-aware sweep for local and tracked remote resident servers."""
+        try:
+            host_root, _ = local_resident_pool_root()
+            has_local = host_root.is_dir()
+            from services.remote_execution.executor import (
+                get_tracked_remote_resident_pools,
+                sweep_remote_resident_pools,
+            )
+            has_remote = bool(get_tracked_remote_resident_pools())
+            if not has_local and not has_remote:
+                return
+            async with self.db_session_factory() as session:
+                from sqlalchemy import select
+                from database import Job
+                queued_rows = [
+                    dict(r)
+                    for r in (
+                        await session.execute(
+                            select(
+                                Job.id,
+                                Job.model_id,
+                                Job.mode,
+                                Job.params,
+                                Job.execution_target_id,
+                                Job.queue_status,
+                                Job.status,
+                                Job.paused,
+                                Job.assigned_gpu,
+                                Job.assigned_gpus,
+                            ).where(Job.queue_status == "queued", Job.paused.is_(False))
+                        )
+                    ).mappings().all()
+                ]
+                if has_local:
+                    await self._evict_blocking_local_resident_servers(session, queued_rows)
+                    pool_mod = _load_cf_resident_pool()
+                    await asyncio.to_thread(pool_mod.evict_idle, host_root)
+                if has_remote:
+                    await sweep_remote_resident_pools(session, queued_jobs=queued_rows)
+        except Exception as exc:
+            logger.debug("[RESIDENT-SERVE] Periodic sweep skipped: %s", exc)
+
+    async def _evict_all_resident_pools(self, *, reason: str = "orchestrator_shutdown") -> None:
+        """Cleanly evict all local and tracked remote resident servers (R16 shutdown guarantee)."""
+        try:
+            host_root, _ = local_resident_pool_root()
+            if host_root.is_dir():
+                pool_mod = _load_cf_resident_pool()
+                await asyncio.to_thread(pool_mod.evict_all, host_root, reason=reason)
+        except Exception as exc:
+            logger.debug("[RESIDENT-SERVE] Local shutdown eviction warning: %s", exc)
+        try:
+            from services.remote_execution.executor import (
+                clear_tracked_remote_resident_pools,
+                evict_target_resident_servers,
+                get_tracked_remote_resident_pools,
+            )
+            tracked = get_tracked_remote_resident_pools()
+            if tracked:
+                from database import ExecutionTarget
+                target_ids = sorted({tid for tid, _gpu in tracked})
+                async with self.db_session_factory() as session:
+                    targets = [await session.get(ExecutionTarget, tid) for tid in target_ids]
+                for target_obj in targets:
+                    if target_obj is not None:
+                        await evict_target_resident_servers(target_obj, reason=reason)
+                clear_tracked_remote_resident_pools()
+        except Exception as exc:
+            logger.debug("[RESIDENT-SERVE] Remote shutdown eviction warning: %s", exc)
     
     async def _process_cycle(self):
         """Single orchestrator cycle: check queue, pack jobs, launch."""
@@ -3095,19 +5143,19 @@ class GPUOrchestrator:
             # Build the base query for queued jobs. A typed launch-context Job
             # stays fenced until its source binding receipt is committed and
             # projected back into the canonical core record.
-            launch_context_path = "$.launch_context_id"
-            binding_path = f"$.{LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY}"
+            from db_dialect import json_text
+
             launch_context_binding_ready = or_(
-                func.json_extract(Job.provenance, launch_context_path).is_(None),
+                json_text(Job.provenance, "launch_context_id").is_(None),
                 and_(
-                    func.json_extract(Job.provenance, f"{binding_path}.schema")
+                    json_text(Job.provenance, LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY, "schema")
                     == LAUNCH_CONTEXT_BINDING_PROVENANCE_SCHEMA,
-                    func.json_extract(Job.provenance, f"{binding_path}.launch_context_id")
-                    == func.json_extract(Job.provenance, launch_context_path),
-                    func.json_extract(Job.provenance, f"{binding_path}.canonical_job_id") == Job.id,
-                    func.length(func.json_extract(Job.provenance, f"{binding_path}.run_attempt_id")) > 0,
+                    json_text(Job.provenance, LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY, "launch_context_id")
+                    == json_text(Job.provenance, "launch_context_id"),
+                    json_text(Job.provenance, LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY, "canonical_job_id") == Job.id,
+                    func.length(json_text(Job.provenance, LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY, "run_attempt_id")) > 0,
                     func.length(
-                        func.json_extract(Job.provenance, f"{binding_path}.binding_receipt_sha256")
+                        json_text(Job.provenance, LAUNCH_CONTEXT_BINDING_PROVENANCE_KEY, "binding_receipt_sha256")
                     )
                     == 64,
                 ),
@@ -3122,15 +5170,80 @@ class GPUOrchestrator:
                 or_(Job.parent_job_id.is_(None), Job.queue_status != "pending_msa")
             ]
             
-            result = await session.execute(
-                select(Job).where(
-                    and_(*base_conditions)
-                ).order_by(
-                    Job.priority.desc(),
-                    Job.created_at
-                )
+            from services.remote_execution import targets as _pending_targets_mod
+            _can_prefilter_pending = (
+                _pending_targets_mod.list_ready_targets is _pending_targets_mod._default_list_ready_targets
+                and _pending_targets_mod.get_ready_target is _pending_targets_mod._default_get_ready_target
             )
-            pending_jobs = result.scalars().all()
+            if _can_prefilter_pending:
+                _light_rows = (await session.execute(
+                    select(
+                        Job.id,
+                        Job.execution_target_id,
+                        Job.parent_job_id,
+                        Job.remote_state,
+                        Job.model_id,
+                    ).where(
+                        and_(*base_conditions)
+                    ).order_by(
+                        Job.priority.desc(),
+                        Job.created_at,
+                    )
+                )).all()
+                _has_explicit_remote = any(
+                    bool(r[1]) and not _pending_targets_mod.is_execution_target_pool(r[1])
+                    for r in _light_rows
+                )
+                _ready_target_ids: set[str] = set()
+                if _has_explicit_remote:
+                    _ready_target_ids = {
+                        str(t.id) for t in await _pending_targets_mod.list_ready_targets_compact(session)
+                    }
+                _selected_ids: list[str] = []
+                _waiting_cap_per_target: dict[str, int] = {}
+                _MAX_WAITING_HYDRATE_PER_TARGET = 32
+                for _jid, _tid, _pid, _rstate, _mid in _light_rows:
+                    if not _tid or _pid is not None or _mid == "molecular_dynamics":
+                        _selected_ids.append(str(_jid))
+                        continue
+                    _tid_str = str(_tid)
+                    if _pending_targets_mod.is_execution_target_pool(_tid_str):
+                        if _rstate in ("waiting_target", "waiting_remote_capacity"):
+                            _cnt = _waiting_cap_per_target.get(_tid_str, 0)
+                            if _cnt >= _MAX_WAITING_HYDRATE_PER_TARGET:
+                                continue
+                            _waiting_cap_per_target[_tid_str] = _cnt + 1
+                        _selected_ids.append(str(_jid))
+                        continue
+                    if _tid_str not in _ready_target_ids:
+                        if _rstate == "waiting_target":
+                            continue
+                        _selected_ids.append(str(_jid))
+                        continue
+                    if _rstate == "waiting_remote_capacity":
+                        _cnt = _waiting_cap_per_target.get(_tid_str, 0)
+                        if _cnt >= _MAX_WAITING_HYDRATE_PER_TARGET:
+                            continue
+                        _waiting_cap_per_target[_tid_str] = _cnt + 1
+                    _selected_ids.append(str(_jid))
+                if _selected_ids:
+                    _hydrated = {
+                        str(j.id): j
+                        for j in (await session.execute(select(Job).where(Job.id.in_(_selected_ids)))).scalars().all()
+                    }
+                    pending_jobs = [_hydrated[jid] for jid in _selected_ids if jid in _hydrated]
+                else:
+                    pending_jobs = []
+            else:
+                result = await session.execute(
+                    select(Job).where(
+                        and_(*base_conditions)
+                    ).order_by(
+                        Job.priority.desc(),
+                        Job.created_at
+                    )
+                )
+                pending_jobs = result.scalars().all()
 
             inherited_remote_jobs = []
             rejected_target_drift_jobs = []
@@ -3185,6 +5298,7 @@ class GPUOrchestrator:
                 job.status = "failed"
                 job.queue_status = "failed"
                 job.assigned_gpu = None
+                job.assigned_gpus = None
                 job.error_message = "MD_ANALYSIS_GPU_FORBIDDEN"
                 job.completed_at = datetime.utcnow()
                 logger.error("[LAUNCH REJECTED] %s: MD analysis is CPU-only", job.name)
@@ -3198,54 +5312,175 @@ class GPUOrchestrator:
             for job in pending_jobs:
                 if (job.model_id == 'molecular_dynamics' and job.mode == 'simulate'
                         and job.vram_estimate_mb in (None, 0)):
+                    from services.storage_blobs import hydrate_if_blob_ref
                     params = _normalize_job_params(job.params)
-                    approval = (job.provenance or {}).get('execution_plan_approval') or {}
+                    approval = hydrate_if_blob_ref((job.provenance or {}).get('execution_plan_approval')) or {}
                     estimate = job.vram_estimate_mb or estimate_vram(
                         job.model_id, job.sequence_length or 300, params)
                     job.vram_estimate_mb = md_root_vram_estimate(params, estimate,
-                        selected_plan=approval.get('plan'))
+                        selected_plan=approval.get('plan') if isinstance(approval, dict) else None)
+            if session.new or session.dirty or session.deleted:
+                await session.commit()
 
-            # Remote Jobs retain the canonical queue and launch authority, but
-            # consume only the GPU namespace of their persisted execution target.
+            # Hold jobs that explicitly opted into pre-GPU MSA prefetch until
+            # their canonical MSA cache entries exist (never blocks normal jobs).
+            from services.msa_prefetch import is_job_held_for_msa_prefetch
+            pending_jobs = [
+                job for job in pending_jobs
+                if not is_job_held_for_msa_prefetch(job)[0]
+            ]
+
+            # Remote Jobs (explicit target or worker pool) retain the canonical
+            # queue and launch authority. Pool jobs bind atomically at claim time:
+            # pool:any_remote never falls back to Local; pool:any_worker overflows
+            # to the local scheduler in this same cycle if no remote worker fits.
             remote_jobs = [job for job in pending_jobs if job.execution_target_id]
             if remote_jobs:
+                from sqlalchemy import update
+                from services.remote_execution.claims import outstanding_claim_clause
+                from services.remote_execution import targets as targets_mod
                 from services.remote_execution.targets import (
-                    get_ready_target,
+                    is_any_worker_pool,
+                    is_execution_target_pool,
                     remote_target_telemetry,
                 )
 
+                async def _load_ready_targets() -> list[Any]:
+                    if targets_mod.list_ready_targets is targets_mod._default_list_ready_targets:
+                        return await targets_mod.list_ready_targets_compact(session)
+                    return await targets_mod.list_ready_targets(session)
+
+                async def _load_ready_target(target_id: str) -> Any:
+                    if targets_mod.get_ready_target is targets_mod._default_get_ready_target:
+                        return await targets_mod.get_ready_target_compact(session, target_id)
+                    return await targets_mod.get_ready_target(session, target_id)
+
                 remote_telemetry_cache: dict[str, dict[str, Any]] = {}
+                cached_ready_targets: list[Any] | None = None
+                cached_explicit_targets: dict[str, Any] = {}
+                cached_explicit_target_errors: dict[str, Exception] = {}
+                pool_claim_counts: dict[str, int] | None = None
+                remote_active_job_counts: dict[str, int] | None = None
+                exhausted_capacity_sigs: set[tuple[Any, ...]] = set()
+                prestage_target_ids: set[str] = set()
+                prestage_target_counts: dict[str, int] = {}
+                handled_remote_ids: set[str] = set()
+                prestage_candidates: list[dict[str, Any]] = []
+
+                async def _ensure_remote_claim_counts() -> None:
+                    nonlocal pool_claim_counts, remote_active_job_counts
+                    if pool_claim_counts is not None and remote_active_job_counts is not None:
+                        return
+                    from database import ExecutionTarget as _ExecTarget
+                    from services.remote_execution.claims import shared_claim_clause as _shared_claim_clause
+                    shared_rows = (await session.execute(
+                        select(Job.id, Job.execution_target_id, Job.assigned_gpus, Job.assigned_gpu, Job.provenance).where(
+                            Job.execution_target_id.is_not(None),
+                            _shared_claim_clause(),
+                        )
+                    )).all()
+                    legacy_pairs = (await session.execute(
+                        select(_ExecTarget.id, _ExecTarget.leased_job_id).where(
+                            _ExecTarget.leased_job_id.is_not(None)
+                        )
+                    )).all()
+                    claims_by_id = {str(r[0]): r for r in shared_rows}
+                    missing_legacy_ids = [
+                        str(leased_jid)
+                        for _tid, leased_jid in legacy_pairs
+                        if leased_jid and str(leased_jid) not in claims_by_id
+                    ]
+                    if missing_legacy_ids:
+                        legacy_rows = (await session.execute(
+                            select(Job.id, Job.execution_target_id, Job.assigned_gpus, Job.assigned_gpu, Job.provenance).where(
+                                Job.id.in_(missing_legacy_ids),
+                                Job.execution_target_id.is_not(None),
+                            )
+                        )).all()
+                        legacy_tid_by_jid = {str(ljid): str(tid) for tid, ljid in legacy_pairs if ljid}
+                        for row in legacy_rows:
+                            if str(row[1]) == legacy_tid_by_jid.get(str(row[0])):
+                                claims_by_id[str(row[0])] = row
+                    pool_claim_counts = {}
+                    remote_active_job_counts = {}
+                    for _cid, claimed_tid, c_gpus, c_gpu, c_prov in claims_by_id.values():
+                        key = str(claimed_tid)
+                        used_ids = resolve_assigned_gpu_ids({"assigned_gpus": c_gpus, "assigned_gpu": c_gpu, "provenance": c_prov})
+                        pool_claim_counts[key] = pool_claim_counts.get(key, 0) + max(1, len(used_ids))
+                        remote_active_job_counts[key] = remote_active_job_counts.get(key, 0) + 1
+                current_remote_source: Any = _UNSET_CURRENT_SOURCE
+                if any(_can_rebind_queued_remote_source(rjob) for rjob in remote_jobs):
+                    from services.remote_execution.bundle import RemoteBundleError, current_source_identity
+                    try:
+                        current_remote_source = await asyncio.to_thread(current_source_identity)
+                    except (RemoteBundleError, OSError, subprocess.SubprocessError, ValueError) as exc:
+                        logger.warning(
+                            "[REMOTE CLAIM] Deferring queued remote claims while committed source identity is unavailable: %s",
+                            exc,
+                        )
+                        current_remote_source = None
+
+                async def _get_telemetry(target_obj: Any) -> dict[str, Any]:
+                    tid = str(target_obj.id)
+                    if tid not in remote_telemetry_cache:
+                        remote_telemetry_cache[tid] = await remote_target_telemetry(target_obj)
+                    return remote_telemetry_cache[tid]
+
+                async def _mark_remote_waiting(job_obj: Any, *, state: str, message: str) -> None:
+                    truncated = message[:1500]
+                    if job_obj.remote_state == state and job_obj.error_message == truncated:
+                        return
+                    with session.no_autoflush:
+                        await session.execute(update(Job).where(
+                            Job.id == str(job_obj.id),
+                            Job.execution_target_id == job_obj.execution_target_id,
+                            Job.status == "queued",
+                            Job.queue_status == "queued",
+                            Job.paused.is_(False),
+                            Job.assigned_gpu.is_(None),
+                            Job.started_at.is_(None),
+                            Job.nextflow_run_id.is_(None),
+                            Job.params == _normalize_job_params(job_obj.params),
+                            ~outstanding_claim_clause(),
+                        ).values(
+                            remote_state=state,
+                            error_message=truncated,
+                        ).execution_options(synchronize_session=False))
+                        await session.commit()
+                        await session.refresh(job_obj)
 
                 for job in remote_jobs:
-                    try:
-                        target = await get_ready_target(session, str(job.execution_target_id))
-                    except Exception as exc:
-                        job.remote_state = "waiting_target"
-                        job.error_message = str(exc)[:1500]
-                        continue
                     from native_components import job_gpu_capacity_requirements
+                    job_params = _normalize_job_params(job.params)
                     try:
-                        capacity_requirements = job_gpu_capacity_requirements(job.model_id, _normalize_job_params(job.params))
+                        capacity_requirements = job_gpu_capacity_requirements(job.model_id, job_params)
                     except (ValueError, OSError) as exc:
-                        job.remote_state = "waiting_remote_capacity"
-                        job.error_message = f"Native GPU requirements unavailable: {exc}"[:1500]
+                        await _mark_remote_waiting(
+                            job,
+                            state="waiting_remote_capacity",
+                            message=f"Native GPU requirements unavailable: {exc}",
+                        )
+                        if not is_any_worker_pool(job.execution_target_id):
+                            handled_remote_ids.add(job.id)
                         continue
-                    minimum_gpu_memory_mb = capacity_requirements["minimum_gpu_memory_mb"]
-                    vram = (max(job.vram_estimate_mb, capacity_requirements.get("gpu_memory_mb", 0))
-                            if job.vram_estimate_mb is not None else capacity_requirements.get("gpu_memory_mb") or None)
+                    vram_override = _operator_vram_override_mb(job)
+                    if vram_override is not None:
+                        vram = vram_override
+                    else:
+                        vram = (max(job.vram_estimate_mb, capacity_requirements.get("gpu_memory_mb", 0))
+                                if job.vram_estimate_mb is not None else capacity_requirements.get("gpu_memory_mb") or None)
                     if vram is None:
                         vram = estimate_vram(
                             job.model_id or "default",
                             job.sequence_length or 300,
-                            _normalize_job_params(job.params),
+                            job_params,
                         )
                     gpu_consuming = int(vram) != 0
-                    capabilities = target.capabilities if isinstance(target.capabilities, dict) else {}
-                    gpu_count = int(capabilities.get("gpu_count") or 0)
-                    job_params = _normalize_job_params(job.params)
+                    required_gpus = resolve_requested_gpu_count(job.model_id, job_params) if gpu_consuming else 1
                     requested_remote_gpus = _normalize_pinned_gpus(
                         job_params.get("pinned_gpus") or job_params.get("bcp_gpu_ids")
-                        or (job_params.get("gpu_ids") if job.model_id == "boltz_cp_experimental" else None)
+                        or (job_params.get("opendde_gpu_ids") if job.model_id == "opendde" else None)
+                        or (job_params.get("gpu_ids") if job.model_id in ("boltz_cp_experimental", "protenix", "boltz2", "esmfold2", "structure_prediction", "complex_prediction") else None)
                     )
                     if gpu_consuming and not requested_remote_gpus and isinstance(job.pinned_gpu, int):
                         requested_remote_gpus = [int(job.pinned_gpu)]
@@ -3259,76 +5494,301 @@ class GPUOrchestrator:
                                 cp_topology=job_params.get("bcp_cp_topology", job_params.get("cp_topology", "2d")),
                             )
                         except ValueError as exc:
-                            job.remote_state = "waiting_remote_gpu"
-                            job.error_message = str(exc)
+                            await _mark_remote_waiting(job, state="waiting_remote_gpu", message=str(exc))
+                            handled_remote_ids.add(job.id)
                             continue
                     remote_gpu = requested_remote_gpus[0] if requested_remote_gpus else None
-                    if any(gpu_id < 0 or gpu_id >= gpu_count for gpu_id in requested_remote_gpus):
-                        job.remote_state = "waiting_remote_gpu"
-                        job.error_message = "Pinned remote GPU is outside the active target inventory"
-                        continue
-                    admission_snapshot: Dict[str, Any] = {}
-                    if gpu_consuming:
-                        telemetry = remote_telemetry_cache.get(str(target.id))
-                        if telemetry is None:
-                            telemetry = await remote_target_telemetry(target)
-                            remote_telemetry_cache[str(target.id)] = telemetry
-                        if not telemetry.get("available"):
-                            job.remote_state = "waiting_remote_telemetry"
-                            job.error_message = str(
-                                telemetry.get("error") or "Remote GPU telemetry is unavailable"
-                            )[:1500]
+
+                    if is_execution_target_pool(job.execution_target_id):
+                        allow_local_overflow = is_any_worker_pool(job.execution_target_id)
+                        if cached_ready_targets is None:
+                            cached_ready_targets = await _load_ready_targets()
+                        await _ensure_remote_claim_counts()
+
+                        if not cached_ready_targets:
+                            if not allow_local_overflow:
+                                await _mark_remote_waiting(
+                                    job,
+                                    state="waiting_remote_target",
+                                    message="Waiting for a ready remote execution target",
+                                )
+                                handled_remote_ids.add(job.id)
                             continue
-                        admission_snapshot = {"telemetry": telemetry}
-                    admission_snapshot["target_identity"] = {
-                        key: getattr(target, key)
-                        for key in ("host", "port", "username", "remote_root", "host_key_sha256")
-                    }
-                    claimed_params = await _claim_remote_job(
-                        session,
-                        job,
-                        gpu_id=remote_gpu,
-                        gpu_ids=requested_remote_gpus,
-                        vram_estimate_mb=int(vram),
-                        admission_snapshot=admission_snapshot,
-                    )
-                    if claimed_params is None:
-                        # Losing a claim can mean another controller won or the
-                        # Job was cancelled, not only insufficient capacity.
-                        from sqlalchemy import update
-                        from services.remote_execution.claims import outstanding_claim_clause
-                        with session.no_autoflush:
-                            await session.execute(update(Job).where(
-                                Job.id == str(job.id), Job.execution_target_id == job.execution_target_id,
-                                Job.status == "queued", Job.queue_status == "queued",
-                                Job.paused.is_(False), Job.assigned_gpu.is_(None),
-                                Job.started_at.is_(None), Job.nextflow_run_id.is_(None),
-                                Job.params == _normalize_job_params(job.params), ~outstanding_claim_clause(),
-                            ).values(remote_state="waiting_remote_capacity",
-                                error_message="Waiting for available target placement and VRAM capacity"
-                            ).execution_options(synchronize_session=False))
-                            await session.refresh(job)
-                        continue
+
+                        # Rank ready targets: model-provisioned affinity, fewer active
+                        # claims (spread across fleet), more free VRAM, deterministic id.
+                        eligible_candidates: list[tuple[tuple[int, int, int, int, str], Any, dict[str, Any]]] = []
+                        telemetry_unavailable_count = 0
+                        sufficient_gpu_targets = 0
+                        for cand in cached_ready_targets:
+                            caps = cand.capabilities if isinstance(cand.capabilities, dict) else {}
+                            cand_gpu_count = int(caps.get("gpu_count") or 0)
+                            if gpu_consuming and cand_gpu_count < required_gpus:
+                                continue
+                            sufficient_gpu_targets += 1
+                            if any(gpu_id < 0 or gpu_id >= cand_gpu_count for gpu_id in requested_remote_gpus):
+                                continue
+                            cand_telemetry = await _get_telemetry(cand)
+                            if gpu_consuming and not cand_telemetry.get("available"):
+                                telemetry_unavailable_count += 1
+                                continue
+                            max_free_mb = 0
+                            for g_row in (cand_telemetry.get("gpus") or []):
+                                if not isinstance(g_row, dict):
+                                    continue
+                                tot = g_row.get("memory_total_mb") or 0
+                                used = g_row.get("memory_used_mb") or 0
+                                max_free_mb = max(max_free_mb, max(0, int(tot) - int(used)))
+                            if not max_free_mb:
+                                from services.remote_execution.contracts import effective_gpu_vram_mb
+                                max_free_mb = int(effective_gpu_vram_mb(caps) or 0)
+                            affinity = 1 if _target_has_model_affinity(cand, job.model_id) else 0
+                            active_count = pool_claim_counts.get(str(cand.id), 0)
+                            gpu_saturated = 1 if (active_count + required_gpus) > max(1, cand_gpu_count) else 0
+                            rank = (gpu_saturated, -affinity, active_count, -max_free_mb, str(cand.id))
+                            eligible_candidates.append((rank, cand, cand_telemetry))
+
+                        eligible_candidates.sort(key=lambda item: item[0])
+                        claimed_params = None
+                        for _rank, cand, cand_telemetry in eligible_candidates:
+                            admission_snapshot = {
+                                "target_identity": {
+                                    key: getattr(cand, key)
+                                    for key in ("host", "port", "username", "remote_root", "host_key_sha256")
+                                },
+                            }
+                            if cand_telemetry.get("available"):
+                                admission_snapshot["telemetry"] = cand_telemetry
+                            if session.new or session.dirty or session.deleted:
+                                await session.commit()
+                            claim_kwargs: Dict[str, Any] = {}
+                            if current_remote_source is not _UNSET_CURRENT_SOURCE:
+                                claim_kwargs["current_source"] = current_remote_source
+                            claimed_params = await _claim_remote_job(
+                                session,
+                                job,
+                                gpu_id=remote_gpu,
+                                gpu_ids=requested_remote_gpus,
+                                vram_estimate_mb=int(vram),
+                                admission_snapshot=admission_snapshot,
+                                target_id_override=str(cand.id),
+                                target=cand,
+                                **claim_kwargs,
+                            )
+                            if claimed_params is not None:
+                                pool_claim_counts[str(cand.id)] = pool_claim_counts.get(str(cand.id), 0) + required_gpus
+                                remote_active_job_counts[str(cand.id)] = remote_active_job_counts.get(str(cand.id), 0) + 1
+                                break
+
+                        if claimed_params is None:
+                            if allow_local_overflow:
+                                # Let the local CPU/GPU scheduler try this job in this cycle.
+                                continue
+                            if gpu_consuming and sufficient_gpu_targets == 0:
+                                await _mark_remote_waiting(
+                                    job,
+                                    state="waiting_remote_target",
+                                    message=f"Waiting for a ready remote worker with >= {required_gpus} GPUs",
+                                )
+                            elif not eligible_candidates and telemetry_unavailable_count > 0:
+                                await _mark_remote_waiting(
+                                    job,
+                                    state="waiting_remote_telemetry",
+                                    message="Waiting for fresh remote worker telemetry",
+                                )
+                            else:
+                                await _mark_remote_waiting(
+                                    job,
+                                    state="waiting_remote_capacity",
+                                    message="Waiting for available capacity across ready remote targets",
+                                )
+                                max_pool_prestage_per_target = max(1, len(eligible_candidates))
+                                for _rank, cand, _cand_telemetry in eligible_candidates:
+                                    cand_id = str(cand.id)
+                                    if pool_claim_counts.get(cand_id, 0) > 0 and prestage_target_counts.get(cand_id, 0) < max_pool_prestage_per_target:
+                                        prestage_target_counts[cand_id] = prestage_target_counts.get(cand_id, 0) + 1
+                                        prestage_candidates.append({
+                                            "target": cand,
+                                            "job": job,
+                                            "requested_gpu_ids": list(requested_remote_gpus),
+                                            "required_gpus": required_gpus,
+                                            "gpu_consuming": gpu_consuming,
+                                        })
+                            handled_remote_ids.add(job.id)
+                            continue
+                        handled_remote_ids.add(job.id)
+                    else:
+                        handled_remote_ids.add(job.id)
+                        explicit_tid = str(job.execution_target_id)
+                        if explicit_tid in cached_explicit_targets:
+                            target = cached_explicit_targets[explicit_tid]
+                        elif explicit_tid in cached_explicit_target_errors:
+                            exc = cached_explicit_target_errors[explicit_tid]
+                            msg = str(exc)[:1500]
+                            if job.remote_state != "waiting_target" or job.error_message != msg:
+                                job.remote_state = "waiting_target"
+                                job.error_message = msg
+                                await session.commit()
+                            continue
+                        else:
+                            try:
+                                target = await _load_ready_target(explicit_tid)
+                                cached_explicit_targets[explicit_tid] = target
+                            except Exception as exc:
+                                cached_explicit_target_errors[explicit_tid] = exc
+                                msg = str(exc)[:1500]
+                                if job.remote_state != "waiting_target" or job.error_message != msg:
+                                    job.remote_state = "waiting_target"
+                                    job.error_message = msg
+                                    await session.commit()
+                                continue
+                        capabilities = target.capabilities if isinstance(target.capabilities, dict) else {}
+                        gpu_count = int(capabilities.get("gpu_count") or 0)
+                        if gpu_consuming and gpu_count < required_gpus:
+                            msg = f"Job requires {required_gpus} GPUs, exceeding target capacity ({gpu_count})"
+                            if job.remote_state != "waiting_remote_gpu" or job.error_message != msg:
+                                job.remote_state = "waiting_remote_gpu"
+                                job.error_message = msg
+                                await session.commit()
+                            continue
+                        if any(gpu_id < 0 or gpu_id >= gpu_count for gpu_id in requested_remote_gpus):
+                            msg = "Pinned remote GPU is outside the active target inventory"
+                            if job.remote_state != "waiting_remote_gpu" or job.error_message != msg:
+                                job.remote_state = "waiting_remote_gpu"
+                                job.error_message = msg
+                                await session.commit()
+                            continue
+                        admission_snapshot: Dict[str, Any] = {}
+                        telemetry = await _get_telemetry(target)
+                        if gpu_consuming:
+                            if not telemetry.get("available"):
+                                msg = str(telemetry.get("error") or "Remote GPU telemetry is unavailable")[:1500]
+                                if job.remote_state != "waiting_remote_telemetry" or job.error_message != msg:
+                                    job.remote_state = "waiting_remote_telemetry"
+                                    job.error_message = msg
+                                    await session.commit()
+                                continue
+                            admission_snapshot = {"telemetry": telemetry}
+                        elif telemetry.get("available"):
+                            admission_snapshot = {"telemetry": telemetry}
+                        admission_snapshot["target_identity"] = {
+                            key: getattr(target, key)
+                            for key in ("host", "port", "username", "remote_root", "host_key_sha256")
+                        }
+                        await _ensure_remote_claim_counts()
+                        partition_policy = extract_partition_policy(getattr(target, "provider_metadata", None))
+                        max_conc = partition_policy.get("max_concurrent_jobs")
+                        req_cpus_hint, req_ram_hint = _remote_job_cpu_ram_requirements(job)
+                        cap_sig = (
+                            explicit_tid,
+                            str(job.model_id or ""),
+                            int(vram),
+                            int(required_gpus),
+                            tuple(requested_remote_gpus),
+                            req_cpus_hint,
+                            req_ram_hint,
+                        )
+                        if (
+                            (max_conc is not None and remote_active_job_counts.get(explicit_tid, 0) >= max_conc)
+                            or cap_sig in exhausted_capacity_sigs
+                        ):
+                            claimed_params = None
+                        else:
+                            # Ensure session is clean before _claim_remote_job so
+                            # _begin_immediate_if_sqlite always acquires BEGIN IMMEDIATE.
+                            if session.new or session.dirty or session.deleted:
+                                await session.commit()
+                            claim_kwargs_explicit: Dict[str, Any] = {}
+                            if current_remote_source is not _UNSET_CURRENT_SOURCE:
+                                claim_kwargs_explicit["current_source"] = current_remote_source
+                            claimed_params = await _claim_remote_job(
+                                session,
+                                job,
+                                gpu_id=remote_gpu,
+                                gpu_ids=requested_remote_gpus,
+                                vram_estimate_mb=int(vram),
+                                admission_snapshot=admission_snapshot,
+                                target=target,
+                                **claim_kwargs_explicit,
+                            )
+                            if claimed_params is not None:
+                                remote_active_job_counts[explicit_tid] = remote_active_job_counts.get(explicit_tid, 0) + 1
+                                pool_claim_counts[explicit_tid] = pool_claim_counts.get(explicit_tid, 0) + required_gpus
+                            else:
+                                exhausted_capacity_sigs.add(cap_sig)
+                        if claimed_params is None:
+                            await _mark_remote_waiting(
+                                job,
+                                state="waiting_remote_capacity",
+                                message="Waiting for available target placement and resource capacity",
+                            )
+                            if explicit_tid not in prestage_target_ids:
+                                prestage_target_ids.add(explicit_tid)
+                                prestage_candidates.append({
+                                    "target": target,
+                                    "job": job,
+                                    "requested_gpu_ids": list(requested_remote_gpus),
+                                    "required_gpus": required_gpus,
+                                    "gpu_consuming": gpu_consuming,
+                                })
+                            continue
                     remote_gpu = job.assigned_gpu
                     await session.commit()
-                    remote_launch = self.launch_nextflow_job(
-                        job_id=job.id,
-                        model_id=job.model_id,
-                        mode=job.mode,
-                        params=claimed_params,
-                        output_dir=job.child_output_dir or job.output_dir,
-                    )
-                    if not isinstance(remote_launch, asyncio.Task):
-                        await remote_launch
-                    logger.info(
-                        "[LAUNCH REMOTE] %s on %s GPU %s",
-                        job.name,
-                        job.execution_target_id,
-                        remote_gpu,
-                    )
+                    try:
+                        remote_launch = self.launch_nextflow_job(
+                            job_id=job.id,
+                            model_id=job.model_id,
+                            mode=job.mode,
+                            params=claimed_params,
+                            output_dir=_resolve_job_output_dir(job.child_output_dir or job.output_dir),
+                        )
+                        if not isinstance(remote_launch, asyncio.Task):
+                            await remote_launch
+                        logger.info(
+                            "[LAUNCH REMOTE] %s on %s GPU %s",
+                            job.name,
+                            job.execution_target_id,
+                            remote_gpu,
+                        )
+                    except Exception as exc:
+                        logger.error(
+                            "[LAUNCH REMOTE FAILED] %s on %s GPU %s: %s",
+                            job.name,
+                            job.execution_target_id,
+                            remote_gpu,
+                            exc,
+                            exc_info=True,
+                        )
+                        try:
+                            from services.remote_execution.executor import fail_remote_prestart
+                            await fail_remote_prestart(
+                                session,
+                                job,
+                                f"Remote launch handoff failed: {exc}",
+                            )
+                        except Exception:
+                            logger.warning(
+                                "[LAUNCH REMOTE FAILED] Could not publish prestart failure for %s",
+                                job.id,
+                                exc_info=True,
+                            )
                 await session.commit()
-                remote_ids = {job.id for job in remote_jobs}
-                pending_jobs = [job for job in pending_jobs if job.id not in remote_ids]
+                if prestage_candidates:
+                    try:
+                        from services.remote_execution.prestaging import maybe_schedule_remote_prestaging
+                        await maybe_schedule_remote_prestaging(
+                            session,
+                            prestage_candidates,
+                            session_factory=self.db_session_factory,
+                            current_source=(
+                                None
+                                if current_remote_source is _UNSET_CURRENT_SOURCE
+                                else current_remote_source
+                            ),
+                        )
+                    except Exception as exc:
+                        logger.warning("[REMOTE PRESTAGE] Scheduling hook skipped: %s", exc)
+                pending_jobs = [job for job in pending_jobs if job.id not in handled_remote_ids]
             
             
             if not pending_jobs:
@@ -3358,7 +5818,7 @@ class GPUOrchestrator:
                     job_params = _normalize_job_params(job.params)
                     try:
                         local_req = extract_job_resource_request(
-                            job_params, execution_target_id=job.execution_target_id
+                            job_params, execution_target_id=None
                         )
                     except LocalResourceBudgetExceeded:
                         local_req = LocalResourceRequest(
@@ -3378,7 +5838,7 @@ class GPUOrchestrator:
                     try:
                         await self.launch_nextflow_job(
                             job_id=job.id, model_id=job.model_id, mode=job.mode, params=dict(params),
-                            output_dir=job.child_output_dir or job.output_dir,
+                            output_dir=_resolve_job_output_dir(job.child_output_dir or job.output_dir),
                         )
                         logger.info("[LAUNCH CPU] %s", job.name)
                     except Exception as exc:
@@ -3445,12 +5905,18 @@ class GPUOrchestrator:
                     gpu_memory_mb=capacity_requirements.get("gpu_memory_mb", 0),
                     cpu_threads=local_req.cpu_threads,
                     dram_bytes=local_req.dram_bytes,
+                    required_gpus=resolve_requested_gpu_count(job.model_id, job_params),
+                    raw_model_id=job.model_id,
+                    params=job_params,
+                    mode=getattr(job, "mode", None),
+                    operator_vram_override_mb=_operator_vram_override_mb(job),
                 ))
             
             from sqlalchemy import text
             candidates = {j.id: j for j in pending_jobs}
             launch_limit = config.get("global", {}).get("max_launches_per_cycle", 3)
             launched = 0
+            await self._evict_blocking_local_resident_servers(session, pending_jobs)
             await session.commit()
             while job_infos and launched < launch_limit:
                 # The writer lock covers the reservation read, placement and Job CAS,
@@ -3458,22 +5924,33 @@ class GPUOrchestrator:
                 await session.execute(text("BEGIN IMMEDIATE"))
                 assignments = await self._pack_local_gpu_jobs(session, job_infos, config, target_fill)
                 if not assignments:
+                    await session.commit()
+                    # If VRAM headroom blocked packing while an idle resident server holds
+                    # an otherwise empty GPU, evict idle servers so VRAM is freed immediately.
+                    host_root, _ = local_resident_pool_root()
+                    if host_root.is_dir():
+                        pool_mod = _load_cf_resident_pool()
+                        await asyncio.to_thread(pool_mod.evict_idle, host_root, idle_seconds=0.0, reason="vram_headroom_reclaim")
                     break
-                job_info, gpu_id = assignments[0]
+                job_info, assigned_gpu_or_ids = assignments[0]
+                assigned_gpu_ids = [int(g) for g in assigned_gpu_or_ids] if isinstance(assigned_gpu_or_ids, (list, tuple)) else [int(assigned_gpu_or_ids)]
+                gpu_id = assigned_gpu_ids[0]
                 job = candidates[job_info.id]
                 job_infos = [info for info in job_infos if info.id != job_info.id]
                 original_params = _normalize_job_params(getattr(job, "params", None))
-                claim_gpu_uuid = (
-                    _scheduler_gpu_uuid(int(gpu_id))
+                claim_gpu_uuids = (
+                    [_scheduler_gpu_uuid(int(g)) for g in assigned_gpu_ids]
                     if GLOBAL_RESOURCE_ADMISSION_PARAM in original_params
-                    else None
+                    else []
                 )
+                claim_gpu_uuid = claim_gpu_uuids[0] if claim_gpu_uuids else None
                 scheduler_params = await _claim_job_for_gpu(
                     session,
                     job,
-                    int(gpu_id),
+                    assigned_gpu_ids if len(assigned_gpu_ids) > 1 else int(gpu_id),
                     int(job_info.vram_estimate_mb),
                     gpu_uuid=claim_gpu_uuid,
+                    gpu_uuids=[u for u in claim_gpu_uuids if u] if claim_gpu_uuids else None,
                 )
                 await session.commit()
                 if scheduler_params is None:
@@ -3482,12 +5959,17 @@ class GPUOrchestrator:
                 launched += 1
                 claim_started_at = job.started_at
                 try:
+                    await self._prepare_local_resident_for_launch(
+                        job,
+                        assigned_gpu_ids,
+                        [candidates[info.id] for info in job_infos if info.id in candidates],
+                    )
                     await self.launch_nextflow_job(
                         job_id=job.id,
                         model_id=job.model_id,
                         mode=job.mode,
                         params=scheduler_params,
-                        output_dir=job.child_output_dir or job.output_dir
+                        output_dir=_resolve_job_output_dir(job.child_output_dir or job.output_dir)
                     )
 
                     if _gpu_quick_enable(gpu_id, config):
@@ -3561,13 +6043,15 @@ class GPUOrchestrator:
         for rj in running_jobs:
             effective_model = _effective_job_model_type(rj)
             running_by_model[effective_model] = running_by_model.get(effective_model, 0) + 1
-            if rj.assigned_gpu is not None and job_uses_assigned_gpu(rj):
-                running_jobs_per_gpu[rj.assigned_gpu] = running_jobs_per_gpu.get(rj.assigned_gpu, 0) + 1
+            rj_gids = resolve_assigned_gpu_ids(rj)
+            if rj_gids and job_uses_assigned_gpu(rj):
                 started_at = getattr(rj, "started_at", None)
-                if isinstance(started_at, datetime):
-                    previous = gpu_last_launch_at.get(rj.assigned_gpu)
-                    if previous is None or started_at > previous:
-                        gpu_last_launch_at[rj.assigned_gpu] = started_at
+                for rj_gid in rj_gids:
+                    running_jobs_per_gpu[rj_gid] = running_jobs_per_gpu.get(rj_gid, 0) + 1
+                    if isinstance(started_at, datetime):
+                        previous = gpu_last_launch_at.get(rj_gid)
+                        if previous is None or started_at > previous:
+                            gpu_last_launch_at[rj_gid] = started_at
             live_vram = live_vram_by_job.get(rj.id)
             if live_vram and live_vram > 0:
                 observed_live_by_model.setdefault(effective_model, []).append(live_vram)
@@ -3575,15 +6059,19 @@ class GPUOrchestrator:
         for job_info in job_infos:
             job_info.scheduler_reservation_mb = _pending_job_reservation_mb(job_info, observed_live_by_model)
 
+        gpu_totals_by_index = {g.index: g.memory_total_mb for g in gpu_stats}
         reservation_shortfall_by_gpu: Dict[int, int] = {}
         for rj in running_jobs:
-            gpu_idx = rj.assigned_gpu
-            if gpu_idx is None or not job_uses_assigned_gpu(rj):
+            rj_gids = resolve_assigned_gpu_ids(rj)
+            if not rj_gids or not job_uses_assigned_gpu(rj):
                 continue
             live_vram = live_vram_by_job.get(rj.id)
-            shortfall = _reservation_shortfall_mb(rj, live_vram)
-            if shortfall > 0:
-                reservation_shortfall_by_gpu[gpu_idx] = reservation_shortfall_by_gpu.get(gpu_idx, 0) + shortfall
+            for gpu_idx in rj_gids:
+                shortfall = _reservation_shortfall_mb(
+                    rj, live_vram, gpu_capacity_mb=gpu_totals_by_index.get(gpu_idx)
+                )
+                if shortfall > 0:
+                    reservation_shortfall_by_gpu[gpu_idx] = reservation_shortfall_by_gpu.get(gpu_idx, 0) + shortfall
 
         if reservation_shortfall_by_gpu:
             logger.debug(f"[ORCHESTRATOR] Reservation shortfall by GPU: {reservation_shortfall_by_gpu}")
@@ -3598,7 +6086,9 @@ class GPUOrchestrator:
                 memory_total_mb=g.memory_total_mb,
                 memory_free_mb=g.memory_total_mb - effective_used,
                 utilization=g.utilization,
-                temperature=g.temperature
+                temperature=g.temperature,
+                power_draw_w=_optional_float(getattr(g, "power_draw_w", None)),
+                power_limit_w=_optional_float(getattr(g, "power_limit_w", None)),
             ))
 
         from services.local_resource_placement import (
@@ -3616,7 +6106,7 @@ class GPUOrchestrator:
                 continue
             allowed.append(info)
         # 4. Run bin-packing (charges local CPU/RAM only when a job actually fits a GPU)
-        return pack_jobs_to_gpus(
+        return pack_jobs_to_gpu_sets(
             allowed,
             gpu_states,
             target_fill,
@@ -3630,6 +6120,10 @@ class GPUOrchestrator:
         """One control task per Job; a slow sibling cannot block its target."""
         from services.remote_execution.executor import reconcile_remote_job
         from database import Job
+        backoff_map = getattr(self, "_remote_reconcile_backoff", None)
+        if backoff_map is None:
+            backoff_map = {}
+            self._remote_reconcile_backoff = backoff_map
         try:
             async with self.db_session_factory() as session:
                 job = await session.get(Job, remote_id)
@@ -3638,7 +6132,20 @@ class GPUOrchestrator:
                     if (job.params or {}).get("permanent_delete_cleanup") is True:
                         from services.job_control import finalize_permanent_delete_cleanup
                         await finalize_permanent_delete_cleanup(session, remote_id)
+            backoff_map.pop(remote_id, None)
         except Exception as exc:
+            msg = str(exc)
+            _TRANSIENT_RECONCILE_BACKOFF_TOKENS = (
+                "Remote SSH connection or authentication failed",
+                "FOREIGN KEY constraint failed",
+                "Remote attempt staging is not ready for restart recovery",
+                "Colab runtime is no longer assigned",
+                "Colab SSH ControlMaster failed to establish",
+                "absent from the owned-runtime inventory",
+                "Execution target is not active",
+            )
+            if any(tok in msg for tok in _TRANSIENT_RECONCILE_BACKOFF_TOKENS):
+                backoff_map[remote_id] = time.monotonic() + 60.0
             logger.warning("[REMOTE COMPLETION] Job %s remains pending reconciliation: %s", remote_id, exc)
 
     async def check_job_completions(self):
@@ -3653,7 +6160,7 @@ class GPUOrchestrator:
         import subprocess
         
         try:
-            from sqlalchemy import select, func
+            from sqlalchemy import and_, func, literal_column, or_, select
             from database import Job, Design
             from services.nextflow import maybe_trigger_mutation_seed_refinement
             from services.binder_round import recover_rounds
@@ -3673,12 +6180,14 @@ class GPUOrchestrator:
             async with self.db_session_factory() as recovery_session:
                 # Same predicate as before, in an order that lets the batch_id index and the cheap
                 # params test reject rows before the large provenance column is read on every cycle.
+                from db_dialect import json_bool_is_false_or_missing, json_bool_is_true, json_text
+
                 pending_batches = select(Job.batch_id).where(
                     Job.batch_id.is_not(None),
-                    Job.params["mutation_seed_refinement_trigger"].as_string().is_not(None),
-                    func.coalesce(Job.params["_mutation_seed_refinement_triggered"].as_boolean(), False).is_(False),
+                    json_text(Job.params, "mutation_seed_refinement_trigger").is_not(None),
+                    json_bool_is_false_or_missing(Job.params, "_mutation_seed_refinement_triggered"),
                     (Job.job_phase == 'msa_generation') |
-                    Job.provenance['mutation_seed_expansion'].as_string().is_not(None),
+                    json_text(Job.provenance, "mutation_seed_expansion").is_not(None),
                 )
                 representatives = await recovery_session.execute(select(func.min(Job.id)).where(
                     Job.batch_id.in_(pending_batches),
@@ -3695,36 +6204,109 @@ class GPUOrchestrator:
                 # Terminal host rows are not proof that remote writers stopped.
                 # Existing-attempt reconciliation alone may release these leases.
                 from database import ExecutionTarget
-                from services.remote_execution.claims import outstanding_claim_clause
-                leased_owner = outstanding_claim_clause()
-                # Preparing claims are durable work, not scheduler-claimable jobs.
-                # The same three conditions as one OR, as a union of two selects: the queue_status
-                # index answers the first, so the large provenance column is read only for the
-                # few jobs that have a remote execution target.
-                by_queue_status = select(Job.id).where(Job.queue_status.in_(("running", "cancelling", "preparing")))
-                by_review_gate = select(Job.id).where(
-                    Job.status == "awaiting_input", Job.awaiting_input.is_(True),
-                    Job.queue_status != "cancelling",
-                    Job.awaiting_payload["component_checkpoint"].as_string().is_not(None),
-                )
-                by_remote_owner = select(Job.id).where(
-                    Job.execution_target_id.is_not(None),
-                    leased_owner
-                    | Job.params["permanent_delete_cleanup"].as_boolean().is_(True)
-                    | (Job.remote_state == "results_available")
-                    | (
-                        Job.status.in_(("failed", "cancelled"))
-                        & (Job.provenance["remote_diagnostics"]["state"].as_string() == "returning")
-                    ),
-                )
-                result = await session.execute(
-                    select(Job).where(Job.id.in_(by_queue_status.union(by_remote_owner, by_review_gate)))
-                )
-                running_jobs = result.scalars().all()
+                from services.remote_execution.claims import shared_claim_clause
+                # Execute each narrow indexed branch independently (never SQL UNION,
+                # which causes SQLite MERGE to full-scan sqlite_autoindex_jobs_1)
+                # and skip full Job ORM hydration for remote jobs.
+                active_target_exists = select(ExecutionTarget.id).where(
+                    ExecutionTarget.id == Job.execution_target_id,
+                    ExecutionTarget.active.is_(True),
+                    ExecutionTarget.state != "inactive",
+                ).correlate(Job).exists()
+                remote_id_set: set[str] = set()
+                local_id_set: set[str] = set()
 
-                remote_ids = [str(job.id) for job in running_jobs if job.execution_target_id]
-                running_jobs = [job for job in running_jobs if not job.execution_target_id]
+                for _jid, _tid in (await session.execute(
+                    select(Job.id, Job.execution_target_id).where(
+                        Job.queue_status.in_(("running", "cancelling", "preparing"))
+                    )
+                )).all():
+                    (remote_id_set if _tid else local_id_set).add(str(_jid))
+
+                for _jid, _tid in (await session.execute(
+                    select(Job.id, Job.execution_target_id).where(
+                        Job.status == "awaiting_input",
+                        Job.awaiting_input.is_(True),
+                        Job.queue_status != "cancelling",
+                        json_text(Job.awaiting_payload, "component_checkpoint").is_not(None),
+                        or_(Job.execution_target_id.is_(None), active_target_exists),
+                    )
+                )).all():
+                    (remote_id_set if _tid else local_id_set).add(str(_jid))
+
+                for _jid in (await session.scalars(
+                    select(Job.id).where(
+                        Job.execution_target_id.is_not(None),
+                        shared_claim_clause(),
+                    )
+                )).all():
+                    remote_id_set.add(str(_jid))
+
+                # Inverted legacy-lease lookup via ix_execution_targets_leased_job_id
+                _legacy_pairs = (await session.execute(
+                    select(ExecutionTarget.id, ExecutionTarget.leased_job_id).where(
+                        ExecutionTarget.leased_job_id.is_not(None)
+                    )
+                )).all()
+                if _legacy_pairs:
+                    _legacy_jids = [str(ljid) for _tid, ljid in _legacy_pairs if ljid]
+                    _legacy_tid_by_jid = {str(ljid): str(tid) for tid, ljid in _legacy_pairs if ljid}
+                    for _jid, _tid in (await session.execute(
+                        select(Job.id, Job.execution_target_id).where(
+                            Job.id.in_(_legacy_jids),
+                            Job.execution_target_id.is_not(None),
+                        )
+                    )).all():
+                        if str(_tid) == _legacy_tid_by_jid.get(str(_jid)):
+                            remote_id_set.add(str(_jid))
+
+                for _jid in (await session.scalars(
+                    select(Job.id).where(
+                        Job.execution_target_id.is_not(None),
+                        json_bool_is_true(Job.params, "permanent_delete_cleanup"),
+                    )
+                )).all():
+                    remote_id_set.add(str(_jid))
+
+                for _jid in (await session.scalars(
+                    select(Job.id).where(
+                        Job.execution_target_id.is_not(None),
+                        Job.remote_state.in_((literal_column("'results_available'"), literal_column("'returning'"))),
+                        Job.status != "cancelled",
+                        or_(
+                            Job.remote_state == "returning",
+                            and_(
+                                Job.remote_state == "results_available",
+                                json_text(Job.params, "remote_result_policy") == "automatic",
+                                active_target_exists,
+                            ),
+                        ),
+                    )
+                )).all():
+                    remote_id_set.add(str(_jid))
+
+                for _jid in (await session.scalars(
+                    select(Job.id).where(
+                        Job.execution_target_id.is_not(None),
+                        Job.status.in_((literal_column("'failed'"), literal_column("'cancelled'"))),
+                        json_text(Job.provenance, "remote_diagnostics", "state") == literal_column("'returning'"),
+                    )
+                )).all():
+                    remote_id_set.add(str(_jid))
+
+                remote_ids = sorted(remote_id_set)
+                running_jobs = (
+                    list((await session.execute(select(Job).where(Job.id.in_(local_id_set)))).scalars().all())
+                    if local_id_set
+                    else []
+                )
+                backoff_map = getattr(self, "_remote_reconcile_backoff", None)
+                now_reconcile = time.monotonic()
                 for remote_id in remote_ids:
+                    if backoff_map is not None:
+                        retry_after = backoff_map.get(remote_id, 0.0)
+                        if retry_after > now_reconcile:
+                            continue
                     task = self._remote_reconciliation_tasks.get(remote_id)
                     if task is None or task.done():
                         self._remote_reconciliation_tasks[remote_id] = asyncio.create_task(
@@ -3765,7 +6347,7 @@ class GPUOrchestrator:
                 # spawn/wait parents cannot be stranded when the code-root history
                 # lacks a child run.
                 for job in running_jobs:
-                    run_dir = resolve_nextflow_run_dir(job.child_output_dir or job.output_dir)
+                    run_dir = resolve_nextflow_run_dir(_resolve_job_output_dir(job.child_output_dir or job.output_dir))
                     if not run_dir:
                         continue
                     status_token = nextflow_history_status_for_run_dir(run_dir, str(job.id))
@@ -3845,7 +6427,7 @@ class GPUOrchestrator:
                         and job.assigned_gpu is not None
                         and not _has_terminal_nextflow_history(terminal_history)
                     ):
-                        if job.assigned_gpu in gpu_has_activity:
+                        if any(g in gpu_has_activity for g in (resolve_assigned_gpu_ids(job) or [job.assigned_gpu])):
                             # GPU has activity - job might be running
                             # But we need to be more specific for FAMPNN
                             if 'fampnn' in job.name.lower() and 'seq_design' not in all_processes:
@@ -3893,7 +6475,7 @@ class GPUOrchestrator:
                                 if "waitfor" in current_stage_name and "children" in current_stage_name:
                                     child_wait_success = _read_successful_child_wait_result(job.stage_work_dir)
 
-                            result_output_dir = job.child_output_dir or job.output_dir
+                            result_output_dir = _resolve_job_output_dir(job.child_output_dir or job.output_dir)
                             failure_reason = history_note if history_outcome == "failed" else None
                             if failure_reason is None and job.error_message:
                                 failure_reason = str(job.error_message)
@@ -4026,7 +6608,7 @@ class GPUOrchestrator:
                                     await _finalize_recovered_success(
                                         job,
                                         session,
-                                        job.child_output_dir or job.output_dir,
+                                        _resolve_job_output_dir(job.child_output_dir or job.output_dir),
                                         snapshot_history=False,
                                         gate_present=gate_present,
                                         age_seconds=age_seconds,
@@ -4125,7 +6707,7 @@ if __name__ == "__main__":
     
     test_jobs = [
         JobInfo("1", "boltz_job_1", "boltz", 12000, 500, 0, None, datetime.now()),
-        JobInfo("2", "rf3_job_1", "rf3", 14000, 600, 0, None, datetime.now()),
+        JobInfo("2", "protenix_job_1", "protenix", 14000, 600, 0, None, datetime.now()),
         JobInfo("3", "mpnn_job_1", "mpnn", 2000, 200, 0, None, datetime.now()),
         JobInfo("4", "mpnn_job_2", "mpnn", 2000, 200, 0, None, datetime.now()),
         JobInfo("5", "mpnn_job_3", "mpnn", 2000, 200, 0, None, datetime.now()),

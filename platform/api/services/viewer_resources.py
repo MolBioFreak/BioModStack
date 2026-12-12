@@ -51,7 +51,8 @@ def _output_root(job: Any) -> Path:
     output_dir = getattr(job, "output_dir", None)
     if not isinstance(output_dir, str) or not output_dir.strip():
         raise ViewerResourceError("Job has no viewer output directory", code="VIEWER_RESOURCE_NOT_FOUND", status_code=404)
-    root = Path(output_dir).expanduser().resolve()
+    from paths import resolve_runtime_data_path
+    root = resolve_runtime_data_path(output_dir).resolve()
     if not root.is_dir():
         raise ViewerResourceError("Job viewer output directory is unavailable", code="VIEWER_RESOURCE_NOT_FOUND", status_code=404)
     return root

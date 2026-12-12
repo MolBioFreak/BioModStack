@@ -17,7 +17,7 @@ import type { MolstarResidueMetricLayer } from '../lib/molstar-metrics';
 import { createStructureSceneState } from '../structureViewer/contracts/sceneState';
 import type { MDSceneState } from '../structureViewer/contracts/mdTrajectory';
 import type { ViewerMeasurement } from '../structureViewer/contracts/measurements';
-import type { StructureScenePresentation } from '../structureViewer/contracts/scenePresentation';
+import type { StructureResidueColorTrack, StructureScenePresentation } from '../structureViewer/contracts/scenePresentation';
 import type { ViewerEvent } from '../structureViewer/contracts/viewerEvents';
 import { MolstarDirectSceneEngineAdapter } from '../structureViewer/runtime/MolstarDirectSceneEngineAdapter';
 import type { EngineResidueClick } from '../structureViewer/runtime/MolstarEngineAdapter';
@@ -40,6 +40,8 @@ interface OverlayStructure {
     structureUrl: string;
     format?: 'cif' | 'pdb' | 'sdf';
     label?: string;
+    colorHex?: string;
+    transformRowMajor4x4?: readonly number[];
 }
 
 export interface MolstarViewerProps {
@@ -65,12 +67,23 @@ export interface MolstarViewerProps {
     measurements?: readonly ViewerMeasurement[];
     /** Complete declarative presentation state owned by the shared scene controller. */
     scenePresentation?: StructureScenePresentation;
+    /** Incrementally hidden document IDs (primary or `overlay:<id>`) toggled without reloading Mol*. */
+    hiddenDocumentIds?: readonly string[];
+    /** Programmatic polymer molecular surface overlay toggle. */
+    showMolecularSurface?: boolean;
+    surfaceOpacity?: number;
+    /** Fast O(1) per-residue scalar track coloring (ESP, C-alpha shift, RMSF, MSA conservation). */
+    residueColorTrack?: StructureResidueColorTrack | null;
     /** Monotonic token; changing it resets the camera to the complete scene bounds. */
     cameraResetToken?: number;
     /** Governed, hash-bound MD metadata; playback remains capability-gated by the direct adapter. */
     molecularDynamics?: MDSceneState;
     /** Shared-controller bridge for governed M6 workbench controls; never owns lifecycle. */
     onControllerReady?: (controller: StructureSceneController | null) => void;
+    /** Notifies callers with the active StructureSceneController on ready and null on unmount/reset. */
+    readonly onSceneControllerChange?: (controller: StructureSceneController | null) => void;
+    /** Optional custom artifact URL resolver for governed trajectories (overrides artifactJobId). */
+    readonly resolveArtifactUrl?: (artifactId: string) => string;
     /** Runtime-only job scope for authorized viewer artifacts; never enters scene state. */
     artifactJobId?: string;
     /** Governed primary structure identity used for cross-artifact registration. */
@@ -103,6 +116,8 @@ const formatError = (error: unknown): string => {
     return 'Unknown Mol* viewer error';
 };
 
+const EMPTY_DIRECT_DOCUMENTS: readonly MolstarDirectDocument[] = [];
+
 export default function MolstarViewer({
     structureUrl,
     format = 'pdb',
@@ -117,9 +132,15 @@ export default function MolstarViewer({
     onViewerEvent,
     measurements,
     scenePresentation,
+    hiddenDocumentIds,
+    showMolecularSurface,
+    surfaceOpacity,
+    residueColorTrack,
     cameraResetToken,
     molecularDynamics,
     onControllerReady,
+    onSceneControllerChange,
+    resolveArtifactUrl,
     artifactJobId,
     structureDocumentId = 'primary',
     structureContentSha256,
@@ -133,22 +154,66 @@ export default function MolstarViewer({
     const controllerRef = useRef<StructureSceneController | null>(null);
     const sceneRequestGenerationRef = useRef(0);
     const latestMeasurementsRef = useRef(measurements);
-    const latestScenePresentationRef = useRef(scenePresentation);
+    const overlayUniformColors = useMemo<Readonly<Record<string, string>> | undefined>(() => {
+        if (!overlayStructures?.length) return undefined;
+        const map: Record<string, string> = {};
+        for (const overlay of overlayStructures) {
+            if (overlay.colorHex && overlay.colorHex.trim()) {
+                map[`overlay:${overlay.id}`] = overlay.colorHex.trim();
+            }
+        }
+        return Object.keys(map).length > 0 ? map : undefined;
+    }, [overlayStructures]);
+
+    const mergedScenePresentation = useMemo<StructureScenePresentation | undefined>(() => {
+        if (
+            scenePresentation === undefined
+            && hiddenDocumentIds === undefined
+            && showMolecularSurface === undefined
+            && surfaceOpacity === undefined
+            && residueColorTrack === undefined
+            && overlayUniformColors === undefined
+        ) {
+            return undefined;
+        }
+        return {
+            ...scenePresentation,
+            ...(hiddenDocumentIds !== undefined ? { hiddenDocumentIds } : {}),
+            ...(showMolecularSurface !== undefined ? { showMolecularSurface } : {}),
+            ...(surfaceOpacity !== undefined ? { surfaceOpacity } : {}),
+            ...(residueColorTrack !== undefined ? { residueColorTrack } : {}),
+            ...(overlayUniformColors !== undefined
+                ? { documentUniformColors: { ...overlayUniformColors, ...scenePresentation?.documentUniformColors } }
+                : {}),
+        };
+    }, [
+        hiddenDocumentIds,
+        overlayUniformColors,
+        residueColorTrack,
+        scenePresentation,
+        showMolecularSurface,
+        surfaceOpacity,
+    ]);
+
+    const latestScenePresentationRef = useRef(mergedScenePresentation);
     const appliedCameraResetTokenRef = useRef(cameraResetToken);
     const viewerIdRef = useRef(`molstar-viewer-${crypto.randomUUID()}`);
     const [status, setStatus] = useState<ViewerStatus>('idle');
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+    const latestOnLoadStateChangeRef = useRef(onLoadStateChange);
+    latestOnLoadStateChangeRef.current = onLoadStateChange;
+
     useEffect(() => {
-        if (status === 'loading') onLoadStateChange?.('loading');
-        else if (status === 'ready') onLoadStateChange?.('loaded', undefined);
-        else if (status === 'error') onLoadStateChange?.('failed', (errorMessage ?? 'Unable to load structure viewer').slice(0, 512));
-    }, [errorMessage, onLoadStateChange, status]);
+        if (status === 'loading') latestOnLoadStateChangeRef.current?.('loading');
+        else if (status === 'ready') latestOnLoadStateChangeRef.current?.('loaded', undefined);
+        else if (status === 'error') latestOnLoadStateChangeRef.current?.('failed', (errorMessage ?? 'Unable to load structure viewer').slice(0, 512));
+    }, [errorMessage, status]);
 
     useEffect(() => {
         latestMeasurementsRef.current = measurements;
-        latestScenePresentationRef.current = scenePresentation;
-    }, [measurements, scenePresentation]);
+        latestScenePresentationRef.current = mergedScenePresentation;
+    }, [measurements, mergedScenePresentation]);
 
 
     const absoluteUrl = useMemo(() => toAbsoluteStructureUrl(structureUrl), [structureUrl]);
@@ -166,7 +231,7 @@ export default function MolstarViewer({
     }, []);
 
     const documents = useMemo<readonly MolstarDirectDocument[]>(() => {
-        if (!absoluteUrl) return [];
+        if (!absoluteUrl) return EMPTY_DIRECT_DOCUMENTS;
         const primary: MolstarDirectDocument = {
             id: structureDocumentId,
             url: absoluteUrl,
@@ -183,10 +248,30 @@ export default function MolstarViewer({
         });
         return [primary, ...overlays];
     }, [absoluteUrl, format, overlayStructures, structureDocumentId, structureContentSha256]);
+    const latestDocumentsRef = useRef(documents);
+    latestDocumentsRef.current = documents;
+    const documentsLoadKey = useMemo(() => JSON.stringify(documents), [documents]);
+
+    const latestMolecularDynamicsRef = useRef(molecularDynamics);
+    latestMolecularDynamicsRef.current = molecularDynamics;
+
+    // Exclude playback frame/state ticks from the heavy scene-load key so scrubbing
+    // or playing frames updates the XTC modelIndex in place without reloading Mol*
+    // or flashing the loading overlay.
+    const molecularDynamicsLoadKey = useMemo(() => {
+        if (!molecularDynamics) return '';
+        return JSON.stringify({
+            activeReplica: molecularDynamics.activeReplica,
+            supported: molecularDynamics.playbackCapability.supported,
+            replicas: molecularDynamics.replicas,
+        });
+    }, [molecularDynamics?.activeReplica, molecularDynamics?.playbackCapability.supported, molecularDynamics?.replicas]);
 
     const buildRequestedScene = useCallback(() => {
-        const primaryDocument = documents[0];
-        if (!primaryDocument && molecularDynamics?.playbackCapability.supported !== true) return undefined;
+        const currentDocuments = latestDocumentsRef.current;
+        const primaryDocument = currentDocuments[0];
+        const currentMd = latestMolecularDynamicsRef.current;
+        if (!primaryDocument && currentMd?.playbackCapability.supported !== true) return undefined;
         const presentation = latestScenePresentationRef.current;
         return createStructureSceneState({
             ref: {
@@ -194,7 +279,7 @@ export default function MolstarViewer({
                 sceneId: `${viewerIdRef.current}-scene`,
                 generation: ++sceneRequestGenerationRef.current,
             },
-            documents: documents.map((document) => ({
+            documents: currentDocuments.map((document) => ({
                 documentId: document.id,
                 sourceKind: document.format === 'pdb'
                     ? 'pdb'
@@ -202,10 +287,10 @@ export default function MolstarViewer({
                 sourceUrl: document.url,
                 contentSha256: document.expectedSha256 ?? controllerRef.current?.currentScene?.documents.find(known => known.documentId === document.id && known.sourceUrl === document.url)?.contentSha256,
             })),
-            ...(documents.length > 1 ? {
+            ...(currentDocuments.length > 1 ? {
                 collection: {
                     kind: 'independent_hypotheses' as const,
-                    orderedDocumentIds: documents.map((document) => document.id),
+                    orderedDocumentIds: currentDocuments.map((document) => document.id),
                 },
             } : {}),
             activeDocumentId: primaryDocument?.id ?? 'governed-md-topology',
@@ -217,17 +302,25 @@ export default function MolstarViewer({
                 ...presentation,
                 measurements: latestMeasurementsRef.current ?? presentation?.measurements,
             },
-            molecularDynamics,
+            molecularDynamics: currentMd,
         });
-    }, [documents, molecularDynamics]);
+    }, [documentsLoadKey, molecularDynamicsLoadKey]);
+
+    const latestResolveArtifactUrlRef = useRef(resolveArtifactUrl);
+    latestResolveArtifactUrlRef.current = resolveArtifactUrl;
+    const latestOnSceneControllerChangeRef = useRef(onSceneControllerChange);
+    latestOnSceneControllerChangeRef.current = onSceneControllerChange;
+    const lastNotifiedSceneControllerRef = useRef<StructureSceneController | null>(null);
 
     const hasStructure = Boolean(absoluteUrl) || molecularDynamics?.playbackCapability.supported === true;
+    const hasCustomArtifactUrlResolver = Boolean(resolveArtifactUrl);
     const adapterSignature = useMemo(() => JSON.stringify({
         hideControls,
         effectiveAlphafoldView,
-        artifactJobId,
-        hasGovernedMDPlayback: molecularDynamics?.playbackCapability.supported === true,
-    }), [artifactJobId, effectiveAlphafoldView, hideControls, molecularDynamics?.playbackCapability.supported]);
+        artifactJobId: hasCustomArtifactUrlResolver ? undefined : artifactJobId,
+        hasCustomArtifactUrlResolver,
+        hasGovernedMDPlayback: !hasCustomArtifactUrlResolver && molecularDynamics?.playbackCapability.supported === true,
+    }), [artifactJobId, effectiveAlphafoldView, hasCustomArtifactUrlResolver, hideControls, molecularDynamics?.playbackCapability.supported]);
     const [adapterEpoch, setAdapterEpoch] = useState(0);
 
     useEffect(() => {
@@ -237,6 +330,11 @@ export default function MolstarViewer({
             else adapterRef.current?.dispose();
             controllerRef.current = null;
             adapterRef.current = null;
+            if (lastNotifiedSceneControllerRef.current !== null) {
+                lastNotifiedSceneControllerRef.current = null;
+                latestOnSceneControllerChangeRef.current?.(null);
+            }
+            setAdapterEpoch(0);
             setStatus('idle');
             setErrorMessage(null);
             return undefined;
@@ -246,6 +344,7 @@ export default function MolstarViewer({
             hideControls: boolean;
             effectiveAlphafoldView: boolean;
             artifactJobId?: string;
+            hasCustomArtifactUrlResolver: boolean;
             hasGovernedMDPlayback: boolean;
         };
         let cancelled = false;
@@ -253,9 +352,14 @@ export default function MolstarViewer({
             hideControls: options.hideControls,
             alphafoldView: options.effectiveAlphafoldView,
             backgroundColor: normalizeBackgroundColor(latestBackgroundRef.current),
-            resolveViewerArtifactUrl: options.artifactJobId
-                ? (artifactId) => `/api/jobs/${encodeURIComponent(options.artifactJobId!)}/${options.hasGovernedMDPlayback ? 'md' : 'viewer'}/artifacts/${encodeURIComponent(artifactId)}/content`
-                : undefined,
+            resolveViewerArtifactUrl: options.hasCustomArtifactUrlResolver
+                ? (artifactId) => {
+                    const resolved = latestResolveArtifactUrlRef.current?.(artifactId) ?? '';
+                    return toAbsoluteStructureUrl(resolved) ?? resolved;
+                }
+                : options.artifactJobId
+                    ? (artifactId) => toAbsoluteStructureUrl(`/api/jobs/${encodeURIComponent(options.artifactJobId!)}/${options.hasGovernedMDPlayback ? 'md' : 'viewer'}/artifacts/${encodeURIComponent(artifactId)}/content`) ?? `/api/jobs/${encodeURIComponent(options.artifactJobId!)}/${options.hasGovernedMDPlayback ? 'md' : 'viewer'}/artifacts/${encodeURIComponent(artifactId)}/content`
+                    : undefined,
         });
         const controller = new StructureSceneController(new MolstarDirectSceneEngineAdapter(adapter));
         adapterRef.current = adapter;
@@ -280,6 +384,10 @@ export default function MolstarViewer({
             cancelled = true;
             if (adapterRef.current === adapter) adapterRef.current = null;
             if (controllerRef.current === controller) controllerRef.current = null;
+            if (lastNotifiedSceneControllerRef.current === controller) {
+                lastNotifiedSceneControllerRef.current = null;
+                latestOnSceneControllerChangeRef.current?.(null);
+            }
             void controller.dispose();
         };
     }, [adapterSignature, hasStructure]);
@@ -303,6 +411,20 @@ export default function MolstarViewer({
         onControllerReady?.(controller);
         return () => onControllerReady?.(null);
     }, [adapterEpoch, onControllerReady]);
+
+    useEffect(() => {
+        const controller = adapterEpoch > 0 ? controllerRef.current : null;
+        if (controller !== lastNotifiedSceneControllerRef.current) {
+            lastNotifiedSceneControllerRef.current = controller;
+            latestOnSceneControllerChangeRef.current?.(controller);
+        }
+        return () => {
+            if (lastNotifiedSceneControllerRef.current !== null) {
+                lastNotifiedSceneControllerRef.current = null;
+                latestOnSceneControllerChangeRef.current?.(null);
+            }
+        };
+    }, [adapterEpoch]);
 
     useEffect(() => {
         const controller = controllerRef.current;
@@ -391,7 +513,31 @@ export default function MolstarViewer({
         return () => {
             cancelled = true;
         };
-    }, [adapterEpoch, buildRequestedScene, measurements, scenePresentation]);
+    }, [adapterEpoch, buildRequestedScene, measurements, mergedScenePresentation]);
+
+    const selectedMdFrame = molecularDynamics?.playback.selectedFrame;
+    useEffect(() => {
+        const controller = controllerRef.current;
+        if (!controller || adapterEpoch === 0 || status !== 'ready' || !selectedMdFrame) return undefined;
+        if (!controller.currentScene?.molecularDynamics?.playbackCapability.supported) return undefined;
+        let cancelled = false;
+        void controller.selectMDSourceFrame(selectedMdFrame).then((result) => {
+            if (cancelled || controllerRef.current !== controller || result.status === 'cancelled') return;
+            if (result.status !== 'ok') {
+                const error = result.status === 'error' ? result.error : new Error(result.reason);
+                console.warn('Unable to select MD trajectory frame:', error);
+            }
+        });
+        return () => {
+            cancelled = true;
+        };
+    }, [
+        adapterEpoch,
+        status,
+        selectedMdFrame?.replica,
+        selectedMdFrame?.displayFrame,
+        selectedMdFrame?.sourceFrame,
+    ]);
 
     useEffect(() => {
         if (status !== 'ready' || cameraResetToken === undefined || cameraResetToken === appliedCameraResetTokenRef.current) return;

@@ -15,10 +15,7 @@ and exports must use global reusable mechanisms where applicable. Workflow cards
 may add context. They do not receive permission to hide supported model settings
 or create reduced parallel result authorities.
 
-The active FrustraMPNN global tranche is specified in
-[FrustraMPNN global configuration and analysis workbench](specs/frustrampnn-global-configuration-analysis-workbench.md).
-It must reach 100% before workflow-specific Structure Prediction and CM
-consumer tranches are considered seamless integration work.
+Frustration analysis across Structure Prediction, binder/design, and Conformational Mapping workflows uses the native PyTorch Frustratometer (`pytorch_frustratometer`).
 
 ## Main workflow families
 
@@ -50,9 +47,7 @@ Important notes:
 - this is the main staged antibody/binder refinement surface in BMS
 - refinement is designed to consume upstream artifacts rather than always start
   from RFantibody
-- Boltz-2 is the registry-backed validator exposed for this path; Protenix remains a workflow-level validator module/param path, not a standalone model-registry YAML in the current tracked tree
-- RF3 exists as a generic structure predictor but should not be described here
-  as the main antibody-validator backend
+- Boltz-2 and Protenix are the registry-backed validators exposed for this path
 
 ### Generic structure prediction and validation
 
@@ -64,17 +59,13 @@ registry under [platform/api/config/models](../platform/api/config/models) and
 Current registry-backed predictor families:
 
 - [Boltz-2](../platform/api/config/models/boltz2.yaml)
-- [RF3](../platform/api/config/models/rf3.yaml)
+- [Protenix](../platform/api/config/models/protenix.yaml)
+- [ESMFold2](../platform/api/config/models/esmfold2.yaml)
 - [NVIDIA Fold-CP](../platform/api/config/models/boltz_cp_experimental.yaml)
-
-Workflow-level predictor/validator modules also include [Protenix](../modules/protenix.nf),
-but there is no tracked `platform/api/config/models/protenix.yaml` in the current
-registry. Do not describe Protenix as a standalone registry card until that YAML
-or an equivalent API registry entry exists again.
 
 Important distinction:
 
-- Boltz-2 / RF3 remain registry-backed structure predictors
+- Boltz-2, Protenix, and ESMFold2 remain registry-backed structure predictors
 - NVIDIA Fold-CP is selected inside Structure Prediction when OEM context
   parallelism is appropriate for the target and compute placement
 
@@ -150,7 +141,7 @@ Product placement:
 
 - selected as `NVIDIA Fold-CP` inside the normal Structure Prediction workflow
 - reuses Structure sequence, complex, MSA, GPU, launch, result, and template controls
-- can send its terminal structures into the same required FrustraMPNN parent fanout
+- can send its terminal structures into optional PyTorch Frustratometer frustration analysis
 - retains a dedicated workflow entrypoint only as the BioModStack adapter to the
   pinned OEM runtime
 
@@ -189,7 +180,7 @@ Surface includes:
 - FAMPNN
 - AntiFold
 - ProteinMPNN
-- FrustraMPNN
+- PyTorch Frustratometer
 - Caliby Experimental
 
 ### Prediction and validation

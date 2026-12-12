@@ -109,16 +109,18 @@ process FastqDimerAnalysis {
     def minimapPreset = ((params.fastq_minimap2_preset ?: 'map-ont') as String).trim()
     def minimapAllowSecondary = (params.fastq_minimap2_allow_secondary == true) ? 'true' : 'false'
     def codeRoot = params.code_root ?: projectDir
-    def manifestJobId = ((params.job_id ?: '') as String).trim()
+    def requestedDimerOutputMode = (params.dimer_output_mode ?: 'core').toString().trim().toLowerCase()
+    def dimerOutputMode = (requestedDimerOutputMode in ['core', 'debug']) ? requestedDimerOutputMode : 'core'
+    def emitLegacyOutputs = params.dimer_emit_legacy_outputs == true ? 'true' : 'false'
+    def manifestJobId = ((params.job_id ?: 'local') as String).trim()
     if (!(manifestJobId ==~ /[A-Za-z0-9][A-Za-z0-9._ -]{0,255}/) || manifestJobId.contains('..')) {
         error('FASTQ dimer analysis requires an exact safe job_id')
     }
     def declaredReferenceSha256 = params.reference_sequence_sha256?.toString()?.trim()?.toLowerCase() ?: ''
-    if (!(declaredReferenceSha256 ==~ /[0-9a-f]{64}/)) {
-        throw new IllegalArgumentException('reference_sequence_sha256 must be exactly 64 hexadecimal characters')
+    if (declaredReferenceSha256 && !(declaredReferenceSha256 ==~ /[0-9a-f]{64}/)) {
+        throw new IllegalArgumentException('reference_sequence_sha256 must be exactly 64 hexadecimal characters when provided')
     }
     def manifestJobIdArg = shellQuote(manifestJobId)
-    def referenceSequenceSha256Arg = shellQuote(declaredReferenceSha256)
     def workflowId = ((params.workflow_id ?: params.ont_workflow_id ?: 'ont_fastq_qc') as String).trim()
     if (!(workflowId in ['ont_fastq_qc', 'ont_plasmid_qc', 'ont_construct_screening', 'wf_clone_validation', 'ont_basecall_dna'])) {
         error('FASTQ dimer analysis requires a canonical workflow_id')
@@ -156,9 +158,13 @@ process FastqDimerAnalysis {
     samtools faidx reference_input.fasta "\${ref_name}" > ref_single.fasta
     ref_seq=\$(tail -n +2 ref_single.fasta | tr -d '\\n' | tr '[:lower:]' '[:upper:]')
     source_reference_sha256="\$(printf '%s' "\${ref_seq}" | sha256sum | awk '{print \$1}')"
-    if [[ "\${source_reference_sha256}" != "${declaredReferenceSha256}" ]]; then
+    if [[ -n "${declaredReferenceSha256}" && "\${source_reference_sha256}" != "${declaredReferenceSha256}" ]]; then
         echo "CRITICAL_FAILURE: REFERENCE_DIGEST_MISMATCH" >&2
         exit 95
+    fi
+    effective_reference_sha256="${declaredReferenceSha256}"
+    if [[ -z "\${effective_reference_sha256}" ]]; then
+        effective_reference_sha256="\${source_reference_sha256}"
     fi
     printf ">%s_dimer\\n%s%s\\n" "\${ref_name}" "\${ref_seq}" "\${ref_seq}" > dimer_reference.fasta
     samtools faidx dimer_reference.fasta
@@ -174,14 +180,14 @@ process FastqDimerAnalysis {
         reader="cat"
     fi
 
-    \${reader} "${fastq}" | awk -v minlen=${minReadLength} -v dimer="\${dimer_cutoff}" -v trimer="\${trimer_cutoff}" '
+    \${reader} "${fastq}" | awk -v minlen=${minReadLength} -v dimer="\${dimer_cutoff}" '
         NR % 4 == 1 { hdr = \$0 }
         NR % 4 == 2 { seq = \$0; len = length(\$0) }
         NR % 4 == 3 { plus = \$0 }
         NR % 4 == 0 {
             qual = \$0
             if (len < minlen) next
-            if (len >= dimer && len < trimer) {
+            if (len >= dimer) {
                 print hdr >> "dimer_candidates.fastq"
                 print seq >> "dimer_candidates.fastq"
                 print plus >> "dimer_candidates.fastq"
@@ -348,8 +354,8 @@ process FastqDimerAnalysis {
                     if (cross_idx > 0) {
                         event_type = "seam"
                         method = "seam_cross_segment"
-                        left_ref = seg_end[cross_idx]
-                        right_ref = seg_start[cross_idx]
+                        left_ref = ref_len
+                        right_ref = ref_len + 1
                         flank_l = ref_len - seg_start[cross_idx] + 1
                         flank_r = seg_end[cross_idx] - ref_len
                         if (flank_l < 0) flank_l = 0
@@ -358,11 +364,24 @@ process FastqDimerAnalysis {
                         crosses = 1
                         orientation = seg_strand[cross_idx]
                         copy_transition = "1->2"
+                        left_mod = ref_len
+                        right_mod = 1
+                        missing_bp = 0
+                        missing_left_bp = 0
+                        missing_right_bp = 0
+                        # Continuous head-to-tail seam reads have no internal breakpoint; do not emit random 5' start into clustering.
+                        pos_mod = 0
                     } else if (left_idx > 0 && right_idx > 0) {
                         event_type = "split"
                         method = "split_primary_supplementary"
-                        left_ref = seg_end[left_idx]
-                        right_ref = seg_start[right_idx]
+                        # Strand-aware breakpoint endpoints: '+' exits at end / enters at start; '-' exits at start / enters at end.
+                        if (seg_strand[left_idx] == "-" && seg_strand[right_idx] == "-") {
+                            left_ref = seg_start[right_idx]
+                            right_ref = seg_end[left_idx]
+                        } else {
+                            left_ref = (seg_strand[left_idx] == "-") ? seg_start[left_idx] : seg_end[left_idx]
+                            right_ref = (seg_strand[right_idx] == "-") ? seg_end[right_idx] : seg_start[right_idx]
+                        }
                         span_bp = seg_end[left_idx] - seg_start[left_idx] + 1
                         flank_l = seg_end[right_idx] - seg_start[right_idx] + 1
                         support_bp = span_bp < flank_l ? span_bp : flank_l
@@ -370,6 +389,19 @@ process FastqDimerAnalysis {
                         crosses = 1
                         orientation = seg_strand[left_idx] "/" seg_strand[right_idx]
                         copy_transition = seg_copy_end[left_idx] "->" seg_copy_start[right_idx]
+                        left_mod = to_mod(left_ref)
+                        right_mod = to_mod(right_ref)
+                        if (seg_strand[left_idx] == "-" && seg_strand[right_idx] == "-") {
+                            missing_bp = circular_missing(right_mod, left_mod)
+                            pos_mod = left_mod
+                        } else {
+                            missing_bp = circular_missing(left_mod, right_mod)
+                            pos_mod = right_mod
+                        }
+                        missing_left_bp = ref_len - left_mod
+                        if (missing_left_bp == ref_len) missing_left_bp = 0
+                        missing_right_bp = right_mod - 1
+                        if (missing_right_bp < 0) missing_right_bp = 0
                     } else {
                         event_type = "single"
                         method = (seg_count > 1) ? "single_disjoint_segments" : "single_primary_segment"
@@ -378,16 +410,13 @@ process FastqDimerAnalysis {
                         if (right_ref > (2 * ref_len)) right_ref = 2 * ref_len
                         orientation = seg_strand[primary_idx]
                         copy_transition = seg_copy_start[primary_idx] "->" seg_copy_end[primary_idx]
+                        left_mod = to_mod(left_ref)
+                        right_mod = to_mod(right_ref)
+                        missing_bp = 0
+                        missing_left_bp = 0
+                        missing_right_bp = 0
+                        pos_mod = 0
                     }
-
-                    left_mod = to_mod(left_ref)
-                    right_mod = to_mod(right_ref)
-                    missing_bp = circular_missing(left_mod, right_mod)
-                    missing_left_bp = ref_len - left_mod
-                    if (missing_left_bp == ref_len) missing_left_bp = 0
-                    missing_right_bp = right_mod - 1
-                    if (missing_right_bp < 0) missing_right_bp = 0
-                    pos_mod = right_mod
 
                     print curr_read, primary_start, primary_end, pos_mod, crosses, event_type, method, seg_count, left_ref, right_ref, left_mod, right_mod, missing_bp, missing_left_bp, missing_right_bp, support_bp, orientation, copy_transition
 
@@ -643,7 +672,32 @@ process FastqDimerAnalysis {
 
         single_ref_split_reads=\$(awk -F"\\t" 'NR > 1 {c++} END {print c + 0}' dimer_single_ref_split_events.tsv)
         single_ref_split_support=\$(awk -F"\\t" 'NR > 1 {s += (\$2 + 0)} END {print s + 0}' dimer_single_ref_split_profile.tsv)
-        total_split_support=\$((event_split_support + single_ref_split_support))
+        # Deduplicate split and junction support by read_id across dimer-ref and single-ref passes.
+        read total_split_support total_junction_support < <(
+            awk -F"\\t" '
+                FNR == 1 { file_idx++; next }
+                file_idx == 1 {
+                    rid = \$1
+                    if ((\$5 + 0) > 0) {
+                        junction_seen[rid] = 1
+                        if (\$6 == "split") split_seen[rid] = 1
+                    }
+                    next
+                }
+                file_idx == 2 {
+                    rid = \$1
+                    if (rid != "") {
+                        split_seen[rid] = 1
+                        junction_seen[rid] = 1
+                    }
+                }
+                END {
+                    s = 0; for (k in split_seen) s++
+                    j = 0; for (k in junction_seen) j++
+                    print s, j
+                }
+            ' dimer_junction_events.tsv dimer_single_ref_split_events.tsv
+        )
         read single_ref_dominant_split_pos single_ref_dominant_split_support < <(
             awk -F"\\t" '
                 NR == 1 { next }
@@ -797,7 +851,8 @@ process FastqDimerAnalysis {
                 pos = \$4 + 0
                 start = \$2 + 0
                 if (pos <= 0 || start <= 0) next
-                in_boundary_start = (start <= w || start > (L - w)) ? 1 : 0
+                start_mod = ((start - 1) % L) + 1
+                in_boundary_start = (start_mod <= w || start_mod > (L - w)) ? 1 : 0
                 boundary_start[pos] += in_boundary_start
                 total_events[pos]++
                 seam_or_single = (\$6 == "seam" || \$6 == "single") ? 1 : 0
@@ -833,16 +888,24 @@ process FastqDimerAnalysis {
                 if ((\$5 + 0) <= 0) next
                 pos = \$4 + 0
                 if (pos <= 0) next
-                if (\$6 == "split") split_support[pos]++
+                if (\$6 == "split") {
+                    split_support[pos]++
+                    dimer_split_read[\$1] = 1
+                }
                 if (\$6 == "seam") seam_support[pos]++
                 pos_seen[pos] = 1
                 next
             }
             file_idx == 3 {
                 if (FNR == 1) next
-                pos = \$1 + 0
+                rid = \$1
+                pos = \$5 + 0
                 if (pos <= 0) next
-                split_support[pos] += (\$2 + 0)
+                if (rid != "" && (rid in dimer_split_read)) next
+                if (rid != "" && (rid in single_only_read)) next
+                if (rid != "") single_only_read[rid] = 1
+                split_support[pos]++
+                total_support[pos]++
                 pos_seen[pos] = 1
                 next
             }
@@ -860,7 +923,7 @@ process FastqDimerAnalysis {
                 for (pos in pos_seen) {
                     total_pos = total_support[pos] + 0
                     split_pos = split_support[pos] + 0
-                    if (total_pos == 0 && split_pos > 0) total_pos = split_pos
+                    if (total_pos < split_pos) total_pos = split_pos
                     seam_pos = seam_support[pos] + 0
                     start_boundary = boundary_start_reads[pos] + 0
                     start_total = position_event_reads[pos] + 0
@@ -890,7 +953,7 @@ process FastqDimerAnalysis {
                     print pos, total_pos, seam_pos, split_pos, sprintf("%.4f", support_pct_all), sprintf("%.4f", split_pct_pos), sprintf("%.4f", split_pct_all_split), in_boundary, (start_boundary + 0), sprintf("%.4f", boundary_start_fraction), sprintf("%.4f", seam_fraction), sprintf("%.4f", split_to_seam_ratio), artifact_flag, confidence
                 }
             }
-        ' dimer_junction_clusters.tsv dimer_junction_events.tsv dimer_single_ref_split_profile.tsv dimer_breakpoint_start_counts.tsv > dimer_breakpoint_screen.unsorted.tsv
+        ' dimer_junction_clusters.tsv dimer_junction_events.tsv dimer_single_ref_split_events.tsv dimer_breakpoint_start_counts.tsv > dimer_breakpoint_screen.unsorted.tsv
         {
             head -n1 dimer_breakpoint_screen.tsv
             LC_ALL=C sort -k4,4nr -k2,2nr -k1,1n dimer_breakpoint_screen.unsorted.tsv
@@ -983,18 +1046,10 @@ process FastqDimerAnalysis {
             screened_primary_breakpoint_confidence="insufficient"
         fi
 
-        rotation_scan_step_effective=\$(awk -v req="\${rotation_scan_step_requested}" -v L="\${ref_len}" 'BEGIN {
-            step = int(req + 0)
-            if (step < 1) step = 1
-            if (L > 0 && step > L) step = L
-            max_offsets = 512
-            total_offsets = (L > 0) ? int((L + step - 1) / step) : 1
-            if (L > 0 && total_offsets > max_offsets) {
-                step = int((L + max_offsets - 1) / max_offsets)
-                if (step < 1) step = 1
-            }
-            print step
-        }')
+        # Genuine half-circle (L/2) rotated-reference realignment control, run ONLY when
+        # an origin-window split hotspot exists (replaces the misleading 256-offset integer shift).
+        rotation_scan_step_effective=0
+        rotation_selected_offset_bp=0
         rotation_selected_boundary_support_reads="\${boundary_window_support}"
         rotation_selected_boundary_support_pct="\${boundary_window_support_pct}"
         rotation_dominant_hotspot_position_rotated="\${dominant_junction_pos}"
@@ -1002,169 +1057,62 @@ process FastqDimerAnalysis {
         rotation_dominant_hotspot_support_reads="\${dominant_junction_support}"
         rotation_dominant_hotspot_support_pct="\${dominant_junction_support_pct}"
 
-        if [[ "\${rotation_enabled}" == "true" && "\${total_junction_support}" -gt 0 && "\${ref_len}" -gt 0 ]]; then
-            rotation_offsets_mode="scan"
-            awk -F"\\t" -v L="\${ref_len}" -v W="\${boundary_window_bp}" -v step="\${rotation_scan_step_effective}" -v aligned="\${aligned_reads}" '
-                BEGIN {
-                    OFS = "\\t"
-                    for (offset = 0; offset < L; offset += step) {
-                        offsets[++n_offsets] = offset
-                    }
-                    if (n_offsets == 0) offsets[++n_offsets] = 0
-                }
-                NR == 1 { next }
-                (\$5 + 0) > 0 {
-                    pos_mod = \$4 + 0
-                    if (pos_mod <= 0) next
-                    event_type = \$6
-                    for (i = 1; i <= n_offsets; i++) {
-                        offset = offsets[i]
-                        pos_rot = ((pos_mod - 1 - offset) % L + L) % L + 1
-                        key = offset SUBSEP pos_mod
-                        support[key]++
-                        if (event_type == "split") {
-                            split_support[key]++
-                            split_total[offset]++
-                        } else if (event_type == "seam") {
-                            seam_support[key]++
-                            seam_total[offset]++
-                        } else {
-                            single_total[offset]++
-                        }
-                        total_support[offset]++
-                        in_boundary = (pos_rot <= W || pos_rot > (L - W)) ? 1 : 0
-                        if (in_boundary) boundary_support[offset]++
-                        if (!(offset in top_support) || support[key] > top_support[offset] || (support[key] == top_support[offset] && pos_rot < top_rot[offset])) {
-                            top_support[offset] = support[key]
-                            top_mod[offset] = pos_mod
-                            top_rot[offset] = pos_rot
-                        }
-                    }
-                }
-                END {
-                    print "offset_bp", "mode", "aligned_reads", "total_support", "boundary_support", "boundary_pct", "split_support", "seam_support", "single_support", "dom_rot", "dom_mod", "dom_reads", "dom_pct", "seam_only" > "dimer_rotated_remap_summary.unsorted.tsv"
-                    print "offset_bp", "pos_mod", "support", "split", "seam", "pos_rot", "in_boundary" > "dimer_rotated_remap_breakpoints.unsorted.tsv"
-                    for (i = 1; i <= n_offsets; i++) {
-                        offset = offsets[i]
-                        total = total_support[offset] + 0
-                        boundary = boundary_support[offset] + 0
-                        split_sum = split_total[offset] + 0
-                        seam_sum = seam_total[offset] + 0
-                        single_sum = single_total[offset] + 0
-                        dominant_rot = (offset in top_rot) ? top_rot[offset] + 0 : 0
-                        dominant_mod = (offset in top_mod) ? top_mod[offset] + 0 : 0
-                        dominant_reads = (offset in top_support) ? top_support[offset] + 0 : 0
-                        boundary_pct = (total > 0) ? (100.0 * boundary) / total : 0
-                        dominant_pct = (total > 0) ? (100.0 * dominant_reads) / total : 0
-                        seam_only = (split_sum == 0 && seam_sum > 0) ? 1 : 0
-                        print offset, "scan", (aligned + 0), total, boundary, sprintf("%.4f", boundary_pct), split_sum, seam_sum, single_sum, dominant_rot, dominant_mod, dominant_reads, sprintf("%.4f", dominant_pct), seam_only >> "dimer_rotated_remap_summary.unsorted.tsv"
-                    }
-                    for (key in support) {
-                        split(key, parts, SUBSEP)
-                        offset = parts[1] + 0
-                        pos_mod = parts[2] + 0
-                        supp = support[key] + 0
-                        split_sum = split_support[key] + 0
-                        seam_sum = seam_support[key] + 0
-                        pos_rot = ((pos_mod - 1 - offset) % L + L) % L + 1
-                        in_boundary = (pos_rot <= W || pos_rot > (L - W)) ? 1 : 0
-                        print offset, pos_mod, supp, split_sum, seam_sum, pos_rot, in_boundary >> "dimer_rotated_remap_breakpoints.unsorted.tsv"
-                    }
-                }
-            ' dimer_junction_events.tsv
-
-            {
-                head -n1 dimer_rotated_remap_summary.unsorted.tsv
-                tail -n +2 dimer_rotated_remap_summary.unsorted.tsv | LC_ALL=C sort -k1,1n
-            } > dimer_rotated_remap_summary.tsv
-            {
-                head -n1 dimer_rotated_remap_breakpoints.unsorted.tsv
-                tail -n +2 dimer_rotated_remap_breakpoints.unsorted.tsv | LC_ALL=C sort -k1,1n -k3,3nr -k6,6n
-            } > dimer_rotated_remap_breakpoints.tsv
-            rm -f dimer_rotated_remap_summary.unsorted.tsv dimer_rotated_remap_breakpoints.unsorted.tsv
-
-            rotation_offsets_tested=\$(awk -F"\\t" 'NR > 1 {c++} END {print c + 0}' dimer_rotated_remap_summary.tsv)
-            rotation_selected_total_support=0
-            read rotation_selected_offset_bp rotation_selected_boundary_support_reads rotation_selected_total_support rotation_dominant_hotspot_position_rotated rotation_dominant_hotspot_position_mod_ref rotation_dominant_hotspot_support_reads < <(
-                awk -F"\\t" '
-                    NR == 1 { next }
+        if [[ "\${rotation_enabled}" == "true" && "\${total_split_support}" -gt 0 && "\${boundary_window_support}" -gt 0 && "\${ref_len}" -ge 2 ]]; then
+            half_shift=\$((ref_len / 2))
+            rotation_scan_step_effective="\${half_shift}"
+            rotation_offsets_mode="real_half_circle_remap"
+            rotation_offsets_tested=1
+            rot_ref_seq="\${ref_seq:half_shift}\${ref_seq:0:half_shift}"
+            printf ">%s_rot%d\\n%s\\n" "\${ref_name}" "\${half_shift}" "\${rot_ref_seq}" > rot_single_ref.fasta
+            if minimap2 "\${MM2_ARGS[@]}" rot_single_ref.fasta dimer_candidates.fastq 2>> dimer_alignment.log \\
+                | samtools view -F 260 - \\
+                | LC_ALL=C sort -k1,1 -k4,4n \\
+                | awk -v ref_len="\${ref_len}" -v min_mapq=${singleRefMinMapq} -v min_seg_bp=${singleRefMinSegBp} -v max_gap=${singleRefMaxGapBp} \\
+                    -f dimer_single_ref_split_events.awk > rot_split_events.tsv; then
+                awk -F"\\t" -v L="\${ref_len}" -v W="\${boundary_window_bp}" -v off="\${half_shift}" -v aligned="\${aligned_reads}" '
+                    BEGIN { OFS = "\\t" }
                     {
-                        offset = \$1 + 0
-                        total = \$4 + 0
-                        boundary = \$5 + 0
-                        dominant_reads = \$12 + 0
-                        dominant_rot = \$10 + 0
-                        dominant_mod = \$11 + 0
-                        if (!seen || boundary < best_boundary || (boundary == best_boundary && dominant_reads > best_dominant_reads) || (boundary == best_boundary && dominant_reads == best_dominant_reads && offset < best_offset)) {
-                            seen = 1
-                            best_offset = offset
-                            best_boundary = boundary
-                            best_total = total
-                            best_dominant_rot = dominant_rot
-                            best_dominant_mod = dominant_mod
-                            best_dominant_reads = dominant_reads
-                        }
+                        pos_rot = \$5 + 0
+                        if (pos_rot <= 0) next
+                        pos_mod = ((pos_rot - 1 + off) % L) + 1
+                        supp[pos_mod]++
+                        rot_for_mod[pos_mod] = pos_rot
+                        total++
+                        if (pos_rot <= W || pos_rot > (L - W)) bnd++
                     }
                     END {
-                        if (!seen) {
-                            print "0 0 0 0 0 0"
-                        } else {
-                            print best_offset, best_boundary, best_total, best_dominant_rot, best_dominant_mod, best_dominant_reads
+                        dom_reads = 0; dom_mod = 0; dom_rot = 0
+                        for (p in supp) {
+                            if (supp[p] > dom_reads || (supp[p] == dom_reads && p + 0 < dom_mod)) {
+                                dom_reads = supp[p]; dom_mod = p + 0; dom_rot = rot_for_mod[p] + 0
+                            }
                         }
+                        bnd_pct = (total > 0) ? (100.0 * bnd) / total : 0
+                        dom_pct = (total > 0) ? (100.0 * dom_reads) / total : 0
+                        print off, "real_half_circle_remap", (aligned + 0), (total + 0), (bnd + 0), sprintf("%.4f", bnd_pct), (total + 0), 0, 0, dom_rot, dom_mod, dom_reads, sprintf("%.4f", dom_pct), 0 >> "dimer_rotated_remap_summary.tsv"
+                        for (p in supp) {
+                            pr = rot_for_mod[p] + 0
+                            in_b = (pr <= W || pr > (L - W)) ? 1 : 0
+                            print off, (p + 0), supp[p], supp[p], 0, pr, in_b >> "dimer_rotated_remap_breakpoints.tsv"
+                        }
+                        printf "%d %d %.4f %d %d %d %.4f\\n", off, (bnd + 0), bnd_pct, dom_rot, dom_mod, dom_reads, dom_pct > "rot_selected.tmp"
                     }
-                ' dimer_rotated_remap_summary.tsv
-            )
-
-            rotation_selected_boundary_support_pct=\$(awk -v support="\${rotation_selected_boundary_support_reads}" -v total="\${rotation_selected_total_support}" 'BEGIN {
-                if (total > 0) {
-                    printf "%.4f", (100.0 * support) / total
-                } else {
-                    printf "0"
-                }
-            }')
-            rotation_dominant_hotspot_support_pct=\$(awk -v support="\${rotation_dominant_hotspot_support_reads}" -v total="\${rotation_selected_total_support}" 'BEGIN {
-                if (total > 0) {
-                    printf "%.4f", (100.0 * support) / total
-                } else {
-                    printf "0"
-                }
-            }')
-
-            awk -F"\\t" -v target="\${rotation_selected_offset_bp}" -v total="\${rotation_selected_total_support}" '
-                BEGIN {
-                    OFS = "\\t"
-                    print "position_rotated", "position_mod_ref", "support_reads", "support_pct", "in_boundary_window"
-                }
-                NR == 1 { next }
-                (\$1 + 0) == (target + 0) {
-                    pct = (total > 0) ? (100.0 * (\$3 + 0)) / total : 0
-                    print (\$6 + 0), (\$2 + 0), (\$3 + 0), sprintf("%.4f", pct), (\$7 + 0)
-                }
-            ' dimer_rotated_remap_breakpoints.tsv > dimer_junction_rotated_profile.unsorted.tsv
-            {
-                head -n1 dimer_junction_rotated_profile.unsorted.tsv
-                tail -n +2 dimer_junction_rotated_profile.unsorted.tsv | LC_ALL=C sort -k1,1n -k3,3nr
-            } > dimer_junction_rotated_profile.tsv
-            rm -f dimer_junction_rotated_profile.unsorted.tsv
+                ' rot_split_events.tsv
+                if [[ -s rot_selected.tmp ]]; then
+                    read rotation_selected_offset_bp rotation_selected_boundary_support_reads rotation_selected_boundary_support_pct rotation_dominant_hotspot_position_rotated rotation_dominant_hotspot_position_mod_ref rotation_dominant_hotspot_support_reads rotation_dominant_hotspot_support_pct < rot_selected.tmp
+                fi
+                rm -f rot_selected.tmp
+            fi
+            rm -f rot_single_ref.fasta rot_split_events.tsv
         else
-            rotation_offsets_mode="disabled_or_no_support"
-            rotation_offsets_tested=1
-            echo -e "0\t\${rotation_offsets_mode}\t\${aligned_reads}\t\${total_junction_support}\t\${boundary_window_support}\t\${boundary_window_support_pct}\t\${total_split_support}\t\${seam_event_reads}\t\${single_event_reads}\t\${dominant_junction_pos}\t\${dominant_junction_pos}\t\${dominant_junction_support}\t\${dominant_junction_support_pct}\t\${seam_only_unresolved_flag}" >> dimer_rotated_remap_summary.tsv
-            awk -F"\\t" -v total="\${total_junction_support}" -v W="\${boundary_window_bp}" -v L="\${ref_len}" '
-                BEGIN {
-                    OFS = "\\t"
-                    print "position_rotated", "position_mod_ref", "support_reads", "support_pct", "in_boundary_window"
-                }
-                NR == 1 { next }
-                {
-                    pos = \$1 + 0
-                    support = \$3 + 0
-                    if (pos <= 0 || support <= 0) next
-                    pct = (total > 0) ? (100.0 * support) / total : 0
-                    in_window = (pos <= W || pos > (L - W)) ? 1 : 0
-                    print pos, pos, support, sprintf("%.4f", pct), in_window
-                }
-            ' dimer_junction_clusters.tsv > dimer_junction_rotated_profile.tsv
+            if [[ "\${rotation_enabled}" != "true" ]]; then
+                rotation_offsets_mode="disabled"
+            else
+                rotation_offsets_mode="not_needed_no_origin_hotspot"
+            fi
+            rotation_offsets_tested=0
+            printf "0\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" \\
+                "\${rotation_offsets_mode}" "\${aligned_reads}" "\${total_junction_support}" "\${boundary_window_support}" "\${boundary_window_support_pct}" "\${total_split_support}" "\${seam_event_reads}" "\${single_event_reads}" "\${dominant_junction_pos}" "\${dominant_junction_pos}" "\${dominant_junction_support}" "\${dominant_junction_support_pct}" "\${seam_only_unresolved_flag}" >> dimer_rotated_remap_summary.tsv
         fi
 
         has_called_consensus_base() {
@@ -1180,22 +1128,26 @@ process FastqDimerAnalysis {
         }
 
         rm -f dimer_consensus.fasta dimer_consensus.fasta.fai dimer_consensus.fasta.tmp
-        if ! samtools consensus --mode bayesian ${consensusConfig} -f fasta dimer_candidates.aligned.bam > dimer_consensus.fasta 2> dimer_consensus.log; then
-            echo "CRITICAL_FAILURE: SAMTOOLS_CONSENSUS_FAILED" | tee -a dimer_consensus.log >&2
-            rm -f dimer_consensus.fasta dimer_consensus.fasta.fai
-            exit 86
+        if [[ "${dimerOutputMode}" == "debug" || "${emitLegacyOutputs}" == "true" ]]; then
+            if ! samtools consensus --mode bayesian ${consensusConfig} -f fasta dimer_candidates.aligned.bam > dimer_consensus.fasta 2> dimer_consensus.log; then
+                echo "CRITICAL_FAILURE: SAMTOOLS_CONSENSUS_FAILED" | tee -a dimer_consensus.log >&2
+                rm -f dimer_consensus.fasta dimer_consensus.fasta.fai
+                exit 86
+            fi
+            if ! has_called_consensus_base dimer_consensus.fasta; then
+                echo "CRITICAL_FAILURE: SAMTOOLS_CONSENSUS_EMPTY" | tee -a dimer_consensus.log >&2
+                rm -f dimer_consensus.fasta dimer_consensus.fasta.fai
+                exit 86
+            fi
+            if ! samtools faidx dimer_consensus.fasta >> dimer_consensus.log 2>&1; then
+                echo "CRITICAL_FAILURE: SAMTOOLS_CONSENSUS_INDEX_FAILED" | tee -a dimer_consensus.log >&2
+                rm -f dimer_consensus.fasta dimer_consensus.fasta.fai
+                exit 86
+            fi
+            consensus_status="ok"
+        else
+            consensus_status="skipped_core_mode"
         fi
-        if ! has_called_consensus_base dimer_consensus.fasta; then
-            echo "CRITICAL_FAILURE: SAMTOOLS_CONSENSUS_EMPTY" | tee -a dimer_consensus.log >&2
-            rm -f dimer_consensus.fasta dimer_consensus.fasta.fai
-            exit 86
-        fi
-        if ! samtools faidx dimer_consensus.fasta >> dimer_consensus.log 2>&1; then
-            echo "CRITICAL_FAILURE: SAMTOOLS_CONSENSUS_INDEX_FAILED" | tee -a dimer_consensus.log >&2
-            rm -f dimer_consensus.fasta dimer_consensus.fasta.fai
-            exit 86
-        fi
-        consensus_status="ok"
 
         bash "${codeRoot}/scripts/dominant_dimer_consensus.sh" \\
             --events dimer_junction_events.tsv \\
@@ -1334,7 +1286,7 @@ process FastqDimerAnalysis {
     ngs_finalize_dimer_outputs
     bash "${codeRoot}/scripts/build_alignment_session_manifest.sh" \
         ${manifestJobIdArg} \
-        ${referenceSequenceSha256Arg} \
+        "\${effective_reference_sha256}" \
         ${workflowIdArg} \
         ${inputModeArg}
         """

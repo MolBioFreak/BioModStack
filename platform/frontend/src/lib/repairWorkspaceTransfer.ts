@@ -1,6 +1,7 @@
+import { microSlot } from './bioxpWorkflowDeck';
 import type { MethodValue } from './bioxpMethods';
 const object = (v: unknown): MethodValue => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as MethodValue : {};
-const keys = { manual: ['aspirate_speed', 'dispense_speed'], class: ['liquid', 'recipe'] };
+const keys = { manual: ['aspirate_speed', 'dispense_speed'], class: ['liquid', 'recipe', 'liquid_detection'] };
 export function transferMode(node: MethodValue): 'manual' | 'class' {
     const inputs = object(node.inputs);
     return Object.hasOwn(inputs, 'liquid') || Object.hasOwn(inputs, 'recipe') || object(object(node.editor_state).repair_workspace_transfer).active === 'class' ? 'class' : 'manual';
@@ -12,7 +13,11 @@ export function switchTransferMode(node: MethodValue, mode: 'manual' | 'class'):
     const inputs = { ...object(node.inputs) }, editor = object(node.editor_state), stash = object(editor.repair_workspace_transfer);
     const retained = Object.fromEntries(keys[previous].filter(k => Object.hasOwn(inputs, k)).map(k => [k, inputs[k]]));
     keys[previous].forEach(k => delete inputs[k]);
-    return { ...node, inputs: { ...inputs, ...object(stash[mode]) }, editor_state: { ...editor, repair_workspace_transfer: { ...stash, [previous]: retained, active: mode } } };
+    const nextInputs: MethodValue = { ...inputs, ...object(stash[mode]) };
+    if (mode === 'class' && !Object.hasOwn(stash, 'class') && !Object.hasOwn(nextInputs, 'liquid_detection')) {
+        nextInputs.liquid_detection = {};
+    }
+    return { ...node, inputs: nextInputs, editor_state: { ...editor, repair_workspace_transfer: { ...stash, [previous]: retained, active: mode } } };
 }
 /** Same signed mapping as channel_wells; no geometry inference or admission rule. */
 export function transferFootprint(reference: unknown, channels: unknown[], geometry: unknown) {
@@ -30,6 +35,9 @@ export function transferFootprint(reference: unknown, channels: unknown[], geome
 
 /** Display-only configured holder addressing; pump selection never repositions the shared head. */
 export function holderTransferFootprint(target: string, selected: unknown[]) {
+    const explicit = microSlot(target);
+    if (explicit) return selected.length === 1 && selected[0] === explicit.channel
+        ? [{ channel: explicit.channel, well: `tube ${explicit.slot}` }] : null;
     const match = /^LOC_TROUGH_(MICRO|PCR)_ROW_([12])(?:_WELL_([1-8]))?$/.exec(target);
     if (!match) return null;
     const first = Number(match[3] || 1), micro = match[1] === 'MICRO';

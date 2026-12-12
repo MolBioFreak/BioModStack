@@ -552,47 +552,6 @@ class RFDMetadataConverter(MetadataConverter):
             logging.error(f"Failed to create JSONL file {output_file}: {e}")
             return False
 
-class RF3MetadataConverter(MetadataConverter):
-    def _parse_metadata(self, input_file: Path) -> Iterator[Dict[str, Any]]:
-        """
-        Parse RosettaFold3 JSON metadata file.
-        
-        Args:
-            input_file: Path to JSON file
-            
-        Yields:
-            Dictionary record
-        """
-        try:
-            with open(input_file, 'r') as f:
-                data = json.load(f)
-                
-            # Similar ID extraction logic
-            filename = input_file.stem
-            if 'fold_id' not in data:
-                fold_match = re.search(r'fold_(\d+)', filename)
-                if fold_match:
-                    data['fold_id'] = int(fold_match.group(1))
-            
-            out_record = {}
-            for k, v in data.items():
-                if k in ['fold_id', 'seq_id', 'description']:
-                    out_record[k] = v
-                elif k == 'plddt': # Common metric, map to global or specific
-                     out_record['rf3_plddt'] = v
-                elif k == 'ptm':
-                     out_record['rf3_ptm'] = v
-                elif k == 'pae':
-                     out_record['rf3_pae'] = v
-                elif not k.startswith('rf3_'):
-                    out_record[f"rf3_{k}"] = v
-                else:
-                    out_record[k] = v
-                    
-            yield out_record
-        except Exception as e:
-            logging.error(f"Error processing {input_file}: {e}")
-
 def main():
     parser = argparse.ArgumentParser(description='Extracts metadata and converts it to json line format')
     parser.add_argument('--input_files', '-i', nargs='+',
@@ -602,8 +561,8 @@ def main():
     parser.add_argument('--input_ext', '-e', 
                         help='Input filename extension. Only applies if using an input directory e.g. ".json"')
     parser.add_argument('--converter', '-c', default="rfd",
-                        choices=['af2','boltz','fampnn','mpnn','rfd', 'rf3'], 
-                        help='Converter to use. e.g. af2, fampnn, mpnn, rfd, rf3')
+                        choices=['af2','boltz','fampnn','mpnn','rfd'], 
+                        help='Converter to use. e.g. af2, fampnn, mpnn, rfd')
     parser.add_argument('--output_dir', 
                         help='Output directory path')
     parser.add_argument('--output_file', '-o', default='metadata.jsonl', 
@@ -620,7 +579,6 @@ def main():
         "fampnn": FAMPNNMetadataConverter,
         "mpnn": MPNNMetadataConverter,
         "rfd": RFDMetadataConverter,
-        "rf3": RF3MetadataConverter
     }
     
     if args.converter not in converters:

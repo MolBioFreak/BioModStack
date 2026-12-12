@@ -92,8 +92,8 @@ def _derive_job_stage_family(job: Job) -> Optional[str]:
             return "ppiflow"
         if "validation" in token or "protenix" in token or "boltz" in token:
             return "validation"
-        if "frustrampnn" in token:
-            return "frustrampnn"
+        if "frustratometer" in token:
+            return "pytorch_frustratometer"
     return None
 
 

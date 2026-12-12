@@ -92,35 +92,64 @@ const DEFAULT_PROTENIX_RUNTIME_SETTINGS: Pick<
     QualitySettings,
     | 'protenix_auto_oom_retry'
     | 'protenix_oom_retry_attempts'
+    | 'protenix_gpu_count'
+    | 'boltz_gpu_count'
     | 'colabfold_api_host'
-    | 'msa_use_gpu'
-    | 'msa_local_db'
-    | 'msa_cache_dir'
-    | 'msa_threads'
-    | 'msa_gpu_mode'
-    | 'msa_gpu_threshold'
-    | 'msa_preferred_gpus'
-    | 'msa_excluded_gpus'
-    | 'msa_gpu_server_mode'
-    | 'msa_gpu_server_wait_timeout'
-    | 'msa_gpu_server_db_load_mode'
-    | 'msa_gpu_server_startup_wait'
 > = {
     protenix_auto_oom_retry: false,
     protenix_oom_retry_attempts: 2,
+    protenix_gpu_count: 1,
+    boltz_gpu_count: 1,
     colabfold_api_host: 'https://api.colabfold.com',
-    msa_use_gpu: true,
-    msa_local_db: '',
-    msa_cache_dir: '',
-    msa_threads: null,
-    msa_gpu_mode: 'auto',
-    msa_gpu_threshold: 80,
-    msa_preferred_gpus: '',
-    msa_excluded_gpus: '',
-    msa_gpu_server_mode: 'persistent',
-    msa_gpu_server_wait_timeout: 120,
-    msa_gpu_server_db_load_mode: 0,
-    msa_gpu_server_startup_wait: 1.0,
+};
+
+const DEFAULT_OPENDDE_RUNTIME_SETTINGS: Pick<
+    QualitySettings,
+    | 'opendde_checkpoint'
+    | 'opendde_seeds'
+    | 'opendde_msa_backend'
+    | 'opendde_dtype'
+    | 'opendde_kernel_mode'
+    | 'opendde_low_memory'
+    | 'opendde_numeric_mode'
+    | 'opendde_triatt_kernel'
+    | 'opendde_trimul_kernel'
+    | 'opendde_enable_cache'
+    | 'opendde_enable_fusion'
+    | 'opendde_enable_tf32'
+    | 'opendde_deterministic'
+    | 'opendde_layernorm_type'
+    | 'opendde_enable_epitope_constraint'
+    | 'opendde_epitope_max_distance'
+    | 'opendde_use_tfg_guidance'
+    | 'opendde_tfg_rigid'
+    | 'opendde_distance_constraint'
+    | 'opendde_tfg_constraint'
+    | 'opendde_need_atom_confidence'
+    | 'opendde_cp_size'
+> = {
+    opendde_checkpoint: 'opendde_v2',
+    opendde_seeds: '101',
+    opendde_msa_backend: 'auto',
+    opendde_dtype: 'bf16',
+    opendde_kernel_mode: 'auto',
+    opendde_low_memory: false,
+    opendde_numeric_mode: 'default',
+    opendde_triatt_kernel: 'auto',
+    opendde_trimul_kernel: 'auto',
+    opendde_enable_cache: true,
+    opendde_enable_fusion: true,
+    opendde_enable_tf32: true,
+    opendde_deterministic: false,
+    opendde_layernorm_type: 'torch',
+    opendde_enable_epitope_constraint: false,
+    opendde_epitope_max_distance: 8.0,
+    opendde_use_tfg_guidance: false,
+    opendde_tfg_rigid: [],
+    opendde_distance_constraint: undefined,
+    opendde_tfg_constraint: undefined,
+    opendde_need_atom_confidence: true,
+    opendde_cp_size: 1,
 };
 
 export const PRESETS: Record<'speed' | 'balanced' | 'quality' | 'maximum', QualitySettings> = {
@@ -152,12 +181,17 @@ export const PRESETS: Record<'speed' | 'balanced' | 'quality' | 'maximum', Quali
         protenix_n_cycle: 4,
         protenix_use_msa: false,
         protenix_msa_backend: 'auto',
-        protenix_use_template: false,
         protenix_anchor_target: false,
         protenix_anchor_strict: false,
         protenix_enable_cache: true,
         protenix_enable_fusion: true,
         ...DEFAULT_PROTENIX_RUNTIME_SETTINGS,
+        // OpenDDE v2
+        opendde_n_sample: 1,
+        opendde_n_step: 100,
+        opendde_n_cycle: 4,
+        opendde_use_msa: false,
+        ...DEFAULT_OPENDDE_RUNTIME_SETTINGS,
         // FAMPNN
         fampnn_checkpoint: DEFAULT_FAMPNN_CHECKPOINT,
         fampnn_checkpoint_path: '',
@@ -252,12 +286,17 @@ export const PRESETS: Record<'speed' | 'balanced' | 'quality' | 'maximum', Quali
         protenix_n_cycle: 8,
         protenix_use_msa: true,
         protenix_msa_backend: 'auto',
-        protenix_use_template: false,
         protenix_anchor_target: false,
         protenix_anchor_strict: false,
         protenix_enable_cache: true,
         protenix_enable_fusion: true,
         ...DEFAULT_PROTENIX_RUNTIME_SETTINGS,
+        // OpenDDE v2
+        opendde_n_sample: 3,
+        opendde_n_step: 200,
+        opendde_n_cycle: 8,
+        opendde_use_msa: true,
+        ...DEFAULT_OPENDDE_RUNTIME_SETTINGS,
         // FAMPNN
         fampnn_checkpoint: DEFAULT_FAMPNN_CHECKPOINT,
         fampnn_checkpoint_path: '',
@@ -352,12 +391,17 @@ export const PRESETS: Record<'speed' | 'balanced' | 'quality' | 'maximum', Quali
         protenix_n_cycle: 10,
         protenix_use_msa: true,
         protenix_msa_backend: 'auto',
-        protenix_use_template: false,
         protenix_anchor_target: false,
         protenix_anchor_strict: false,
         protenix_enable_cache: true,
         protenix_enable_fusion: true,
         ...DEFAULT_PROTENIX_RUNTIME_SETTINGS,
+        // OpenDDE v2
+        opendde_n_sample: 5,
+        opendde_n_step: 200,
+        opendde_n_cycle: 10,
+        opendde_use_msa: true,
+        ...DEFAULT_OPENDDE_RUNTIME_SETTINGS,
         // FAMPNN
         fampnn_checkpoint: DEFAULT_FAMPNN_CHECKPOINT,
         fampnn_checkpoint_path: '',
@@ -452,12 +496,18 @@ export const PRESETS: Record<'speed' | 'balanced' | 'quality' | 'maximum', Quali
         protenix_n_cycle: 12,
         protenix_use_msa: true,
         protenix_msa_backend: 'colabfold_api',
-        protenix_use_template: false,
         protenix_anchor_target: false,
         protenix_anchor_strict: false,
         protenix_enable_cache: true,
         protenix_enable_fusion: true,
         ...DEFAULT_PROTENIX_RUNTIME_SETTINGS,
+        // OpenDDE v2
+        opendde_n_sample: 8,
+        opendde_n_step: 300,
+        opendde_n_cycle: 12,
+        opendde_use_msa: true,
+        ...DEFAULT_OPENDDE_RUNTIME_SETTINGS,
+        opendde_msa_backend: 'colabfold_api',
         // FAMPNN
         fampnn_checkpoint: DEFAULT_FAMPNN_CHECKPOINT,
         fampnn_checkpoint_path: '',

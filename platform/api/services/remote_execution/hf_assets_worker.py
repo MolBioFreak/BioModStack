@@ -1,6 +1,7 @@
 """Private owned SDK process. Only a validated read capability leaves stdout."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 from dataclasses import replace
 import fcntl
@@ -47,11 +48,17 @@ def _identity(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _private_bucket(api, config):
+def _bucket(api, config):
     info = api.bucket_info(config.bucket)
     # Exact namespace and bucket identity confirms the configured owner scope.
-    if info.id != config.bucket or info.private is not True:
-        raise HFAssetError('HF bucket is not the configured private bucket')
+    if config.visibility == 'public':
+        if info.id != config.bucket or info.private is not False:
+            raise HFAssetError('HF bucket is not the configured public bucket')
+    elif config.visibility == 'private':
+        if info.id != config.bucket or info.private is not True:
+            raise HFAssetError('HF bucket is not the configured private bucket')
+    elif info.id != config.bucket or type(info.private) is not bool:
+        raise HFAssetError('HF bucket is not the configured bucket')
     if type(info.size) is not int or not 0 <= info.size <= config.max_bytes:
         raise HFAssetError('HF bucket exceeds configured byte limit')
     return info
@@ -92,9 +99,9 @@ def _prepare(request, config, api, http, token, *, publisher_lock=None):
                 request.get('action') in {'release', 'resolve'}))):
         raise HFAssetError('HF asset identity or role is invalid')
     key = f'sha256/{digest}/' + ('image.sif' if role == 'image' else 'artifact')
-    info = _private_bucket(api, config)
+    info = _bucket(api, config)
     if not _object(api, config, key, size):
-        if not config.allow_publish:
+        if not config.allow_publish or config.visibility == 'public':
             raise HFAssetError('HF artifact is absent and publishing is not authorized')
         if publisher_lock is not None:
             # Only publishing needs serialization. Re-read presence and quota
@@ -138,8 +145,9 @@ def _prepare(request, config, api, http, token, *, publisher_lock=None):
             raise HFAssetError('HF upload metadata was not acknowledged')
     # Do not use the SDK metadata helper: it follows relative redirects. The
     # authenticated origin is fixed and this request never follows any redirect.
+    headers = {'Authorization': f'Bearer {token}'} if token else {}
     response = http.head(f'{ENDPOINT}/buckets/{config.bucket}/resolve/{quote(key, safe="")}',
-                         headers={'Authorization': f'Bearer {token}'}, follow_redirects=False)
+                         headers=headers, follow_redirects=False)
     if response.status_code not in (302, 307):
         code = _status_code(response.status_code)
         raise HFAssetError(ERROR_MESSAGES[code if code != 'failed' else 'resolve'])
@@ -159,7 +167,7 @@ def _execute(request):
     if config is None:
         raise HFAssetError('HF asset configuration is missing or unsafe')
     # Avoid global user SDK tokens, endpoint/proxy overrides, telemetry and caches.
-    token = _token(config.token_file)
+    token = _token(config.token_file) if config.token_file is not None else None
     with tempfile.TemporaryDirectory(prefix='bms-hf-sdk-', dir=os.environ.get('BMS_HF_SDK_STATE')) as cache:
         for key in tuple(os.environ):
             if key.startswith(('HF_', 'HUGGINGFACE_', 'XET_')):
@@ -171,17 +179,28 @@ def _execute(request):
         import httpx
         from huggingface_hub import HfApi, set_client_factory
         set_client_factory(lambda: httpx.Client(timeout=60, follow_redirects=False, trust_env=False))
-        api = HfApi(endpoint=ENDPOINT, token=token)
-        with os.fdopen(_open_regular(config.token_file), 'rb') as lock:
+        api = HfApi(endpoint=ENDPOINT, token=token if token is not None else False)
+        if config.token_file is not None and config.allow_publish:
+            lock_fd = None
+            try:
+                lock_path = config.token_file.with_name(config.token_file.name + '.publish.lock')
+                lock_fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            except OSError:
+                lock_fd = _open_regular(config.token_file)
+            lock_context = os.fdopen(lock_fd, 'rb')
+        else:
+            lock_context = contextlib.nullcontext(None)
+        with lock_context as lock:
             # Presence checks and signed reads do not mutate the bucket and
             # must not wait behind an unrelated upload. _prepare locks misses.
             if request.get('action') == 'check':
-                _private_bucket(api, config)
+                _bucket(api, config)
                 return {'available': True}
             if request.get('action') not in {'prepare', 'release', 'resolve'}:
                 raise HFAssetError('HF asset operation is invalid')
+            publisher_lock = lock.fileno() if lock is not None else None
             with httpx.Client(timeout=60, follow_redirects=False, trust_env=False) as http:
-                return _prepare(request, config, api, http, token, publisher_lock=lock.fileno())
+                return _prepare(request, config, api, http, token, publisher_lock=publisher_lock)
 
 
 def main():

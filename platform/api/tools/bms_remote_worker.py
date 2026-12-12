@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -22,6 +23,16 @@ STATUS_FILE = "status.json"
 ENVELOPE_FILE = "execution-envelope.json"
 RESULT_MANIFEST_FILE = "result-manifest.json"
 CANCEL_REQUEST_FILE = "cancel-request.json"
+SOURCE_VERIFIED_MARKER_FILE = ".bms-source-verified.json"
+PRUNE_TARGET_DIRS = (
+    "work",
+    "results",
+    "materialized",
+    "pycache",
+    "apptainer-cache",
+    "msa-cache",
+    "data",
+)
 
 
 def utc_now() -> str:
@@ -230,6 +241,67 @@ def status_path(attempt_dir: Path) -> Path:
     return attempt_dir / STATUS_FILE
 
 
+def _load_verified_source_marker(
+    bundle_root: Path,
+    envelope: dict[str, Any],
+) -> tuple[str | None, dict[str, dict[str, Any]] | None]:
+    """Return (verified_archive_rel, member_stamps) when bundle/source is a CAS-verified symlink.
+
+    Any missing, writable, mismatched, or corrupt marker degrades cleanly to
+    (None, None) so verify_bundle falls back to full SHA-256 hashing of every
+    source member without adding a refusal gate.
+    """
+    source_link = bundle_root / "source"
+    if not source_link.is_symlink():
+        return None, None
+    expected_archive_sha = envelope.get("source_archive_sha256")
+    if not isinstance(expected_archive_sha, str) or not expected_archive_sha:
+        return None, None
+    archive_records = [
+        record
+        for record in envelope.get("files", [])
+        if isinstance(record, dict)
+        and record.get("relative_path") in {"source/.bms-source.tar", "source/.bms-source.tar.gz"}
+    ]
+    if len(archive_records) != 1:
+        return None, None
+    archive_rec = archive_records[0]
+    if archive_rec.get("sha256") != expected_archive_sha:
+        return None, None
+    try:
+        source_dir = source_link.resolve(strict=True)
+        if not source_dir.is_dir():
+            return None, None
+        marker_path = source_dir / SOURCE_VERIFIED_MARKER_FILE
+        marker_stat = os.lstat(marker_path)
+        if not stat.S_ISREG(marker_stat.st_mode) or (marker_stat.st_mode & 0o222):
+            return None, None
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RuntimeError):
+        return None, None
+    if (
+        not isinstance(marker, dict)
+        or marker.get("schema") != "bms.source-verified.v1"
+        or marker.get("archive_sha256") != expected_archive_sha
+        or marker.get("archive_size_bytes") != archive_rec.get("size_bytes")
+        or not isinstance(marker.get("members"), dict)
+    ):
+        return None, None
+    archive_rel = safe_relative(str(archive_rec.get("relative_path") or ""))
+    archive_path = bundle_root.joinpath(*archive_rel.parts)
+    try:
+        archive_stat = os.lstat(archive_path)
+        if stat.S_ISLNK(archive_stat.st_mode) or not stat.S_ISREG(archive_stat.st_mode):
+            return None, None
+        if archive_stat.st_size != archive_rec.get("size_bytes"):
+            return None, None
+        if sha256_file(archive_path) != expected_archive_sha:
+            return None, None
+    except OSError:
+        return None, None
+    return archive_rel.as_posix(), marker["members"]
+
+
 def verify_bundle(attempt_dir: Path) -> dict[str, Any]:
     envelope = load_json(envelope_path(attempt_dir))
     if envelope.get("schema") != "bms.remote-execution.v1":
@@ -237,6 +309,7 @@ def verify_bundle(attempt_dir: Path) -> dict[str, Any]:
     if not isinstance(envelope.get("command"), list) or not envelope["command"]:
         raise RuntimeError("execution envelope has no command")
     bundle_root = attempt_dir / "bundle"
+    verified_archive_rel, verified_source_members = _load_verified_source_marker(bundle_root, envelope)
     for record in envelope.get("files", []):
         if not isinstance(record, dict):
             raise RuntimeError("invalid file record")
@@ -257,16 +330,45 @@ def verify_bundle(attempt_dir: Path) -> dict[str, Any]:
             if resolved != runtime_root and runtime_root not in resolved.parents:
                 raise RuntimeError(f"bundle symlink escapes runtime: {relative}")
             continue
-        if path.is_symlink() or not path.is_file():
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            raise RuntimeError(f"bundle file is missing: {relative}") from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             raise RuntimeError(f"bundle file is missing: {relative}")
         # New immutable directory views declare 0444/0555; retained envelopes
         # keep their original modes. Hardlink count is not file byte identity.
         mode = record.get("mode", 0o644)
-        if type(mode) is not int or not 0 <= mode <= 0o777 or path.stat().st_mode & 0o7777 != mode:
+        if type(mode) is not int or not 0 <= mode <= 0o777 or st.st_mode & 0o7777 != mode:
             raise RuntimeError(f"bundle file mode mismatch: {relative}")
         expected_size = record.get("size_bytes")
         expected_sha = str(record.get("sha256") or "")
-        if path.stat().st_size != expected_size or sha256_file(path) != expected_sha:
+        if st.st_size != expected_size:
+            raise RuntimeError(f"bundle file hash mismatch: {relative}")
+        rel_posix = relative.as_posix()
+        if verified_archive_rel is not None and rel_posix == verified_archive_rel:
+            continue
+        if (
+            verified_source_members is not None
+            and record.get("role") == "source"
+            and len(relative.parts) >= 2
+            and relative.parts[0] == "source"
+            and rel_posix not in {"source/.bms-source.tar", "source/.bms-source.tar.gz"}
+        ):
+            sub_rel = PurePosixPath(*relative.parts[1:]).as_posix()
+            stamped = verified_source_members.get(sub_rel)
+            if (
+                isinstance(stamped, dict)
+                and stamped.get("sha256") == expected_sha
+                and stamped.get("size_bytes") == expected_size
+                and stamped.get("mode") == mode
+                and stamped.get("dev") == st.st_dev
+                and stamped.get("ino") == st.st_ino
+                and stamped.get("mtime_ns") == st.st_mtime_ns
+                and stamped.get("ctime_ns") == st.st_ctime_ns
+            ):
+                continue
+        if sha256_file(path) != expected_sha:
             raise RuntimeError(f"bundle file hash mismatch: {relative}")
     source_archives = [
         record
@@ -317,10 +419,12 @@ def prepare(attempt_dir: Path) -> dict[str, Any]:
 def start(attempt_dir: Path) -> dict[str, Any]:
     with (attempt_dir / "start.lock").open("a+b") as start_lock:
         fcntl.flock(start_lock.fileno(), fcntl.LOCK_EX)
+        just_prepared = False
         if status_path(attempt_dir).is_file():
             current = status(attempt_dir)
         else:
             current = prepare(attempt_dir)
+            just_prepared = True
         if current.get("state") in {"cancelled", "succeeded", "failed", "lost"}:
             return current
         if current.get("state") == "running":
@@ -330,8 +434,10 @@ def start(attempt_dir: Path) -> dict[str, Any]:
         if (attempt_dir / "launch-claim.json").exists():
             return current  # The previous spawn may have arrived; never replay.
         # A prepared receipt can survive a controller disconnect. Revalidate the
-        # package before the idempotent start resumes it.
-        verify_bundle(attempt_dir)
+        # package before the idempotent start resumes it (skip redundant second
+        # verify only when prepare() just verified it under this same start.lock).
+        if not just_prepared:
+            verify_bundle(attempt_dir)
         atomic_json(attempt_dir / "launch-claim.json", {
             "attempt_id": current["attempt_id"], "boot_id": boot_id(),
         })
@@ -921,8 +1027,27 @@ def _supervise_owned(attempt_dir: Path) -> int:
             "BMS_REMOTE_OUTPUT_ROOT": str(publication_envelope["output_directory"]),
         })
         trusted_environment = envelope.get("environment") or {}
-        for key in ("BMS_COMPONENT_CONTEXT", "APPTAINERENV_BMS_COMPONENT_CONTEXT",
-                    "BMS_PORTABLE_INPUT_BINDINGS", "APPTAINERENV_BMS_PORTABLE_INPUT_BINDINGS"):
+        resident_env_keys = (
+            "BMS_RESIDENT_SERVE_ENABLED",
+            "BMS_RESIDENT_SERVE_DIR",
+            "BMS_RESIDENT_SERVE_CONTAINER_DIR",
+            "BMS_RESIDENT_SERVE_POOL_ROOT",
+            "BMS_RESIDENT_SERVE_FAMILY",
+            "BMS_RESIDENT_SERVE_BUNDLE",
+            "BMS_RESIDENT_SERVE_NO_FP8",
+            "BMS_RESIDENT_SERVE_POOL_KEY",
+            "BMS_RESIDENT_SERVE_IDLE_TTL_SECONDS",
+        )
+        forwarded_keys = (
+            "BMS_COMPONENT_CONTEXT",
+            "APPTAINERENV_BMS_COMPONENT_CONTEXT",
+            "BMS_PORTABLE_INPUT_BINDINGS",
+            "APPTAINERENV_BMS_PORTABLE_INPUT_BINDINGS",
+            *resident_env_keys,
+            *(f"APPTAINERENV_{k}" for k in resident_env_keys),
+            *(f"SINGULARITYENV_{k}" for k in resident_env_keys),
+        )
+        for key in forwarded_keys:
             if key in trusted_environment:
                 environment[key] = trusted_environment[key]
             else:
@@ -1388,12 +1513,590 @@ def cancel(attempt_dir: Path, timeout_seconds: float) -> dict[str, Any]:
     return status(attempt_dir)
 
 
+
+def _live_attempt_env_writers(
+    *,
+    attempt_id: str,
+    job_id: str,
+    min_start_ticks: int | None = None,
+    component_context: str | None = None,
+) -> list[int]:
+    """Scan same-UID live processes for any lingering attempt environment markers."""
+    self_pid = os.getpid()
+    uid = os.getuid()
+    required = {f"BMS_REMOTE_ATTEMPT_ID={attempt_id}".encode("utf-8")}
+    if job_id:
+        required.add(f"BMS_REMOTE_JOB_ID={job_id}".encode("utf-8"))
+    component_marker = (
+        f"BMS_COMPONENT_CONTEXT={component_context}".encode("utf-8")
+        if component_context
+        else None
+    )
+    found: list[int] = []
+    for stat_file in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            pid = int(stat_file.parent.name)
+            if pid == self_pid:
+                continue
+            fields = stat_file.read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+            if fields[0] in {"Z", "X"}:
+                continue
+            start = int(fields[19])
+            if isinstance(min_start_ticks, int) and min_start_ticks > 0 and start < min_start_ticks:
+                continue
+            proc_dir = stat_file.parent
+            if proc_dir.stat().st_uid != uid:
+                continue
+            env_entries = set((proc_dir / "environ").read_bytes().split(b"\0"))
+            matched = (required <= env_entries) or (
+                component_marker is not None and component_marker in env_entries
+            )
+            if matched and process_matches(pid, start):
+                found.append(pid)
+        except (FileNotFoundError, IndexError, OSError, ProcessLookupError, ValueError):
+            continue
+    return sorted(found)
+
+
+def _write_atomic_bytes(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        directory_fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _measure_and_remove_target(entry: Path, seen_inodes: set[tuple[int, int]]) -> int:
+    """Measure regular-file bytes and remove one direct child without following symlinks."""
+    if entry.is_symlink():
+        entry.unlink()
+        return 0
+    if not entry.is_dir():
+        st = os.lstat(entry)
+        reclaimed = 0
+        if stat.S_ISREG(st.st_mode):
+            inode_key = (st.st_dev, st.st_ino)
+            if inode_key not in seen_inodes:
+                seen_inodes.add(inode_key)
+                reclaimed = st.st_size
+        entry.unlink()
+        return reclaimed
+    with suppress(OSError):
+        os.chmod(entry, stat.S_IMODE(os.lstat(entry).st_mode) | 0o700)
+    reclaimed = 0
+    for dirpath, dirnames, filenames in os.walk(entry, topdown=True, followlinks=False):
+        if os.path.islink(dirpath):
+            continue
+        with suppress(OSError):
+            os.chmod(dirpath, stat.S_IMODE(os.lstat(dirpath).st_mode) | 0o700)
+        for dirname in dirnames:
+            sub = os.path.join(dirpath, dirname)
+            if not os.path.islink(sub):
+                with suppress(OSError):
+                    os.chmod(sub, stat.S_IMODE(os.lstat(sub).st_mode) | 0o700)
+        for filename in filenames:
+            fpath = os.path.join(dirpath, filename)
+            try:
+                st = os.lstat(fpath)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                inode_key = (st.st_dev, st.st_ino)
+                if inode_key not in seen_inodes:
+                    seen_inodes.add(inode_key)
+                    reclaimed += st.st_size
+    shutil.rmtree(entry)
+    return reclaimed
+
+
+def prune_attempt(
+    attempt_dir: Path,
+    *,
+    attempt_id: str,
+    expected_manifest_sha256: str,
+) -> dict[str, Any]:
+    """Fenced post-ingestion pruning of heavy attempt subdirectories only."""
+    if (
+        not isinstance(attempt_id, str)
+        or not attempt_id
+        or "/" in attempt_id
+        or "\x00" in attempt_id
+        or attempt_id in {".", ".."}
+    ):
+        return {"pruned": False, "reason": "invalid_attempt_id"}
+    if not isinstance(expected_manifest_sha256, str) or not expected_manifest_sha256.strip():
+        return {"pruned": False, "reason": "missing_expected_manifest_sha256"}
+    expected_sha = expected_manifest_sha256.strip()
+
+    raw_dir = Path(attempt_dir)
+    if any(part == ".." for part in raw_dir.parts):
+        return {"pruned": False, "reason": "path_traversal"}
+    if raw_dir.is_symlink():
+        return {"pruned": False, "reason": "attempt_dir_is_symlink"}
+    if raw_dir.parent.is_symlink():
+        return {"pruned": False, "reason": "attempt_parent_is_symlink"}
+    if not raw_dir.is_dir():
+        return {"pruned": False, "reason": "attempt_dir_unavailable"}
+    resolved = raw_dir.resolve()
+    if raw_dir.name != attempt_id or resolved.name != attempt_id:
+        return {"pruned": False, "reason": "attempt_id_path_mismatch"}
+    if raw_dir.parent.name != "attempts" or resolved.parent.name != "attempts":
+        return {"pruned": False, "reason": "invalid_attempt_parent"}
+
+    s_path = status_path(resolved)
+    e_path = envelope_path(resolved)
+    if s_path.is_symlink() or not s_path.is_file() or e_path.is_symlink() or not e_path.is_file():
+        return {"pruned": False, "reason": "missing_control_files"}
+
+    with (resolved / "supervisor.lock").open("a+b") as supervisor_lock:
+        try:
+            fcntl.flock(supervisor_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"pruned": False, "reason": "active_writers"}
+        with s_path.with_suffix(".json.lock").open("a+b") as status_lock:
+            fcntl.flock(status_lock.fileno(), fcntl.LOCK_EX)
+            try:
+                current = load_json(s_path)
+                envelope = load_json(e_path)
+            except (OSError, ValueError, RuntimeError):
+                return {"pruned": False, "reason": "invalid_control_files"}
+
+            if envelope.get("attempt_id") != attempt_id or current.get("attempt_id") != attempt_id:
+                return {"pruned": False, "reason": "attempt_id_mismatch"}
+            if not envelope.get("job_id") or current.get("job_id") != envelope.get("job_id"):
+                return {"pruned": False, "reason": "job_id_mismatch"}
+            if current.get("state") != "succeeded" or current.get("exit_code") != 0:
+                return {"pruned": False, "reason": "attempt_not_succeeded"}
+            if current.get("quiescent") is not True:
+                return {"pruned": False, "reason": "attempt_not_quiescent"}
+            actual_manifest_sha = current.get("result_manifest_sha256")
+            if (
+                not isinstance(actual_manifest_sha, str)
+                or not actual_manifest_sha
+                or actual_manifest_sha != expected_sha
+            ):
+                return {"pruned": False, "reason": "manifest_sha256_mismatch"}
+
+            existing_targets = [
+                name
+                for name in PRUNE_TARGET_DIRS
+                if (resolved / name).exists() or (resolved / name).is_symlink()
+            ]
+            if current.get("pruned_at") and not existing_targets:
+                return {
+                    "pruned": False,
+                    "already_pruned": True,
+                    "attempt_id": attempt_id,
+                    "reclaimed_bytes": 0,
+                    "pruned_at": current["pruned_at"],
+                }
+
+            current_boot_id = current.get("boot_id")
+            if not isinstance(current_boot_id, str) or not current_boot_id:
+                return {"pruned": False, "reason": "missing_boot_id"}
+            rebooted = current_boot_id != boot_id()
+            if not rebooted:
+                if process_matches(current.get("supervisor_pid"), current.get("supervisor_start_ticks")):
+                    return {"pruned": False, "reason": "active_writers"}
+                if process_matches(current.get("workflow_pid"), current.get("workflow_start_ticks")):
+                    return {"pruned": False, "reason": "active_writers"}
+
+            identity = {
+                "boot_id": current_boot_id,
+                "supervisor_pid": current.get("supervisor_pid"),
+                "supervisor_start_ticks": current.get("supervisor_start_ticks"),
+                "control_group": current.get("control_group"),
+                "attempt_id": attempt_id,
+            }
+            try:
+                writers = attempt_writers(identity)
+            except RuntimeError as exc:
+                if str(exc) in {
+                    "Attempt supervisor disappeared; writer quiescence is unknown",
+                    "Attempt process owner identity changed; refuse stale control",
+                }:
+                    env_map = envelope.get("environment")
+                    env_dict = env_map if isinstance(env_map, dict) else {}
+                    ticks = current.get("supervisor_start_ticks")
+                    ctx = env_dict.get("BMS_COMPONENT_CONTEXT")
+                    writers = _live_attempt_env_writers(
+                        attempt_id=attempt_id,
+                        job_id=str(envelope.get("job_id") or ""),
+                        min_start_ticks=ticks if isinstance(ticks, int) else None,
+                        component_context=ctx if isinstance(ctx, str) else None,
+                    )
+                else:
+                    return {"pruned": False, "reason": "quiescence_unknown"}
+            if writers:
+                return {"pruned": False, "reason": "active_writers"}
+
+            # Retain a verified copy of result-manifest.json at attempt root before deleting results/.
+            root_manifest = resolved / RESULT_MANIFEST_FILE
+            results_dir = resolved / "results"
+            results_manifest = results_dir / RESULT_MANIFEST_FILE
+            if (
+                not root_manifest.exists()
+                and not root_manifest.is_symlink()
+                and not results_dir.is_symlink()
+                and not results_manifest.is_symlink()
+                and results_manifest.is_file()
+            ):
+                try:
+                    raw_manifest = results_manifest.read_bytes()
+                    if (
+                        len(raw_manifest) <= 4 * 1024 * 1024
+                        and hashlib.sha256(raw_manifest).hexdigest() == expected_sha
+                    ):
+                        _write_atomic_bytes(root_manifest, raw_manifest)
+                except OSError:
+                    pass
+
+            reclaimed_bytes = 0
+            removed: list[str] = []
+            seen_inodes: set[tuple[int, int]] = set()
+            for name in PRUNE_TARGET_DIRS:
+                target_path = resolved / name
+                if not target_path.exists() and not target_path.is_symlink():
+                    continue
+                reclaimed_bytes += _measure_and_remove_target(target_path, seen_inodes)
+                removed.append(name)
+
+            pruned_at = utc_now()
+            updated = dict(current)
+            updated["pruned_at"] = pruned_at
+            prior_reclaimed = current.get("reclaimed_bytes")
+            prior_int = prior_reclaimed if isinstance(prior_reclaimed, int) and not isinstance(prior_reclaimed, bool) else 0
+            updated["reclaimed_bytes"] = prior_int + reclaimed_bytes
+            _write_atomic_json(s_path, updated)
+            return {
+                "pruned": True,
+                "attempt_id": attempt_id,
+                "reclaimed_bytes": reclaimed_bytes,
+                "pruned_at": pruned_at,
+                "removed": removed,
+            }
+
+
+def _resolve_resident_pool_root(pool_root: str | Path | None, remote_root: str | Path | None = None) -> Path:
+    if pool_root:
+        return Path(pool_root).expanduser().resolve()
+    base = remote_root or os.environ.get("BMS_REMOTE_ROOT")
+    if base:
+        return (Path(base).expanduser().resolve() / "resident-serve").resolve()
+    raise RuntimeError("Either --pool-root or --remote-root is required for resident-serve commands")
+
+
+def _load_resident_pool_module(source_root: str | Path | None = None):
+    import importlib.util
+
+    candidates: list[Path] = []
+    if source_root:
+        candidates.append(Path(source_root).expanduser().resolve() / "scripts" / "lib" / "cf_resident_pool.py")
+    env_home = os.environ.get("BMS_HOME")
+    if env_home:
+        candidates.append(Path(env_home).expanduser().resolve() / "scripts" / "lib" / "cf_resident_pool.py")
+    here = Path(__file__).resolve()
+    # Repo checkout: platform/api/tools/bms_remote_worker.py -> parents[3]
+    if len(here.parents) >= 4:
+        candidates.append(here.parents[3] / "scripts" / "lib" / "cf_resident_pool.py")
+    # Critical runtime layout: <release>/runner/bms_remote_worker.py -> <release>/lib/scripts/lib
+    if len(here.parents) >= 2:
+        candidates.append(here.parent.parent / "lib" / "scripts" / "lib" / "cf_resident_pool.py")
+
+    for cand in candidates:
+        if cand.is_file():
+            spec = importlib.util.spec_from_file_location("_bms_cf_resident_pool", str(cand))
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[spec.name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    return None
+
+
+def _fallback_list_resident_servers(pool_root: Path) -> list[dict[str, Any]]:
+    if not pool_root.is_dir():
+        return []
+    now = time.time()
+    rows: list[dict[str, Any]] = []
+    for child in sorted(pool_root.iterdir()):
+        if not child.is_dir():
+            continue
+        sp = child / "state.json"
+        if not sp.is_file():
+            continue
+        try:
+            state = load_json(sp)
+        except Exception:
+            continue
+        pid = state.get("pid")
+        ticks = state.get("start_ticks")
+        spool_dir = Path(str(state.get("spool_dir") or (child / "spool")))
+        alive = (
+            state.get("status") == "ready"
+            and spool_dir.is_dir()
+            and not (spool_dir / ".evicting").exists()
+            and process_matches(pid, ticks)
+        )
+        last_act = float(state.get("last_activity_epoch") or 0.0)
+        lease_exp = float(state.get("lease_expires_at") or 0.0)
+        idle_ttl = float(state.get("idle_ttl_seconds") or 45.0)
+        eff_exp = max(lease_exp, last_act + idle_ttl) if last_act > 0 else lease_exp
+        rec = dict(state)
+        rec["alive"] = alive
+        rec["idle_seconds"] = max(0.0, now - last_act) if last_act > 0 else 0.0
+        rec["lease_remaining_seconds"] = max(0.0, eff_exp - now)
+        rows.append(rec)
+    return rows
+
+
+def _fallback_evict_one_server(
+    pool_root: Path,
+    pool_key: str,
+    *,
+    timeout_seconds: float = 10.0,
+    reason: str = "evicted",
+) -> dict[str, Any]:
+    server_dir = pool_root / pool_key
+    if not server_dir.is_dir():
+        return {"evicted": False, "pool_key": pool_key, "was_alive": False, "graceful": True, "reason": "not_found"}
+    with (server_dir / "server.lock").open("a+b") as lock_handle:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        sp = server_dir / "state.json"
+        state = load_json(sp) if sp.is_file() else {}
+        spool_dir = Path(str(state.get("spool_dir") or (server_dir / "spool")))
+        pid = state.get("pid")
+        pgid = state.get("pgid") or pid
+        ticks = state.get("start_ticks")
+        was_alive = process_matches(pid, ticks)
+        graceful = True
+        if spool_dir.is_dir():
+            with suppress(OSError):
+                _write_atomic_bytes(spool_dir / ".evicting", f"{reason}\n".encode("utf-8"))
+        if was_alive:
+            with suppress(OSError):
+                _write_atomic_bytes(spool_dir / "quit.job", b"quit\n")
+            deadline = time.monotonic() + min(max(0.25, float(timeout_seconds)), 5.0)
+            while time.monotonic() < deadline and process_matches(pid, ticks):
+                time.sleep(0.02)
+            if process_matches(pid, ticks):
+                graceful = False
+                for sig, wait_s in ((signal.SIGTERM, max(0.5, float(timeout_seconds) / 2.0)), (signal.SIGKILL, 2.0)):
+                    if isinstance(pgid, int) and pgid > 0:
+                        with suppress(OSError):
+                            os.killpg(pgid, sig)
+                    sig_deadline = time.monotonic() + wait_s
+                    while time.monotonic() < sig_deadline and process_matches(pid, ticks):
+                        time.sleep(0.02)
+                    if not process_matches(pid, ticks):
+                        break
+        wd_pid = state.get("watchdog_pid")
+        wd_ticks = state.get("watchdog_start_ticks")
+        if isinstance(wd_pid, int) and wd_pid > 0 and process_matches(wd_pid, wd_ticks):
+            with suppress(OSError):
+                os.kill(wd_pid, signal.SIGTERM)
+        for name in ("quit.tmp", "quit.job", "quit.done", "quit.log", ".evicting", ".last_activity"):
+            with suppress(OSError):
+                (spool_dir / name).unlink(missing_ok=True)
+        shutil.rmtree(spool_dir / "jobs", ignore_errors=True)
+        with suppress(OSError):
+            sp.unlink(missing_ok=True)
+        return {
+            "evicted": True,
+            "pool_key": pool_key,
+            "pid": pid,
+            "was_alive": was_alive,
+            "graceful": graceful,
+            "reason": reason,
+        }
+
+
+def resident_serve_status(
+    pool_root: Path,
+    *,
+    source_root: str | Path | None = None,
+    prune_dead: bool = False,
+) -> dict[str, Any]:
+    root = pool_root.expanduser().resolve()
+    mod = _load_resident_pool_module(source_root)
+    if mod is not None:
+        servers = mod.list_servers(root, prune_dead=prune_dead)
+    else:
+        servers = _fallback_list_resident_servers(root)
+        if prune_dead:
+            for row in list(servers):
+                if not row.get("alive"):
+                    _fallback_evict_one_server(root, str(row.get("pool_key") or ""), timeout_seconds=2.0, reason="prune_dead")
+            servers = _fallback_list_resident_servers(root)
+    return {"pool_root": str(root), "servers": servers}
+
+
+def resident_serve_ensure(
+    pool_root: Path,
+    *,
+    family: str,
+    weights_bundle_id: str,
+    container_digest: str,
+    gpu_id: str,
+    slot_index: int = 0,
+    no_fp8: bool = False,
+    container_image: str | None = None,
+    weights_root: str | None = None,
+    protenix_weights_root: str | None = None,
+    jit_cache_root: str | None = None,
+    container_backend: str | None = None,
+    container_executable: str | None = None,
+    runtime_image_store: str | None = None,
+    container_work_root: str | None = None,
+    udocker_bin: str | None = None,
+    idle_ttl_seconds: float = 45.0,
+    startup_timeout: float = 180.0,
+    source_root: str | Path | None = None,
+    server_cmd: list[str] | None = None,
+    start_watchdog: bool = True,
+) -> dict[str, Any]:
+    root = pool_root.expanduser().resolve()
+    mod = _load_resident_pool_module(source_root)
+    if mod is None:
+        raise RuntimeError("cf_resident_pool module unavailable on worker; pass --source-root")
+    spec = mod.ResidentServerSpec(
+        family=family,
+        weights_bundle_id=weights_bundle_id,
+        container_digest=container_digest,
+        gpu_id=gpu_id,
+        slot_index=slot_index,
+        no_fp8=no_fp8,
+    )
+    proc_env = os.environ.copy()
+    if runtime_image_store:
+        proc_env["BMS_RUNTIME_IMAGE_STORE"] = str(runtime_image_store)
+    if container_work_root:
+        proc_env["BMS_CONTAINER_WORK_ROOT"] = str(container_work_root)
+    if udocker_bin:
+        proc_env["BMS_UDOCKER"] = str(udocker_bin)
+    if weights_root:
+        proc_env.setdefault("BMS_SHARED_WEIGHTS_ROOT", str(Path(weights_root).parent))
+
+    if server_cmd is not None:
+        cmd_arg: Any = list(server_cmd)
+    else:
+        if not container_image or not weights_root:
+            raise RuntimeError("resident-serve-ensure requires --container-image and --weights-root (or --server-cmd-json)")
+        exe = container_executable
+        if not exe:
+            backend = (container_backend or os.environ.get("BMS_CONTAINER_BACKEND") or "").strip().lower()
+            if backend == "udocker":
+                here_bin = Path(__file__).resolve().parent.parent / "bin" / "bms-container"
+                exe = str(here_bin) if here_bin.is_file() else (shutil.which("bms-container") or "bms-container")
+            else:
+                exe = shutil.which("apptainer") or shutil.which("singularity") or "apptainer"
+
+        def _make_cmd(serve_dir: str) -> list[str]:
+            return mod.build_container_resident_server_cmd(
+                container_executable=str(exe),
+                container_image=container_image,
+                family=spec.family,
+                weights_bundle_id=spec.weights_bundle_id,
+                weights_root=weights_root,
+                pool_root=root,
+                serve_dir=serve_dir,
+                gpu_id=spec.gpu_id,
+                no_fp8=spec.no_fp8,
+                jit_cache_root=jit_cache_root,
+                protenix_weights_root=protenix_weights_root,
+            )
+
+        cmd_arg = _make_cmd
+
+    return mod.ensure_resident_server(
+        root,
+        spec,
+        cmd_arg,
+        env=proc_env,
+        startup_timeout=float(startup_timeout),
+        idle_ttl_seconds=float(idle_ttl_seconds),
+        evict_incompatible_on_gpu=True,
+        start_watchdog=bool(start_watchdog),
+    )
+
+
+def resident_serve_evict(
+    pool_root: Path,
+    *,
+    pool_key: str | None = None,
+    gpu_id: str | None = None,
+    keep_pool_key: str | None = None,
+    idle_only: bool = False,
+    idle_seconds: float | None = None,
+    evict_all_flag: bool = False,
+    reason: str = "evicted",
+    timeout_seconds: float = 10.0,
+    source_root: str | Path | None = None,
+) -> dict[str, Any]:
+    root = pool_root.expanduser().resolve()
+    mod = _load_resident_pool_module(source_root)
+    evicted: list[dict[str, Any]]
+    if mod is not None:
+        if pool_key:
+            evicted = [mod.evict_server(root, pool_key, timeout_seconds=timeout_seconds, reason=reason)]
+        elif idle_only:
+            evicted = mod.evict_idle(root, idle_seconds=idle_seconds, timeout_seconds=timeout_seconds, reason=reason)
+        elif keep_pool_key is not None:
+            evicted = mod.evict_incompatible(
+                root,
+                keep_pool_key,
+                gpu_id=gpu_id,
+                timeout_seconds=timeout_seconds,
+                reason=reason,
+            )
+        elif evict_all_flag or gpu_id is not None:
+            evicted = mod.evict_all(root, gpu_id=gpu_id, timeout_seconds=timeout_seconds, reason=reason)
+        else:
+            evicted = mod.evict_idle(root, idle_seconds=idle_seconds, timeout_seconds=timeout_seconds, reason=reason)
+    else:
+        evicted = []
+        if pool_key:
+            evicted.append(_fallback_evict_one_server(root, pool_key, timeout_seconds=timeout_seconds, reason=reason))
+        else:
+            for row in _fallback_list_resident_servers(root):
+                key = str(row.get("pool_key") or "")
+                row_gpu = str((row.get("spec") or {}).get("gpu_id") or "")
+                if gpu_id is not None and row_gpu != str(gpu_id):
+                    continue
+                if keep_pool_key is not None and key == keep_pool_key:
+                    continue
+                if idle_only:
+                    if row.get("alive"):
+                        expired = (
+                            float(row.get("idle_seconds") or 0.0) >= float(idle_seconds)
+                            if idle_seconds is not None
+                            else float(row.get("lease_remaining_seconds") or 0.0) <= 0.0
+                        )
+                        if not expired:
+                            continue
+                evicted.append(_fallback_evict_one_server(root, key, timeout_seconds=timeout_seconds, reason=reason))
+    return {"pool_root": str(root), "evicted": evicted}
+
+
 def parser() -> argparse.ArgumentParser:
     value = argparse.ArgumentParser()
     sub = value.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "run", "status", "collect", "supervise"):
+    for name in ("prepare", "run", "prepare-and-run", "status", "collect", "supervise"):
         command = sub.add_parser(name)
         command.add_argument("--attempt-dir", required=True)
+        if name == "run":
+            command.add_argument("--prepare", action="store_true")
     cancel_command = sub.add_parser("cancel")
     cancel_command.add_argument("--attempt-dir", required=True)
     cancel_command.add_argument("--timeout-seconds", type=float, default=30.0)
@@ -1426,17 +2129,121 @@ def parser() -> argparse.ArgumentParser:
             outcome = service.add_mutually_exclusive_group(required=True)
             outcome.add_argument('--manifest-sha256')
             outcome.add_argument('--failed', action='store_true')
+    prune_command = sub.add_parser("prune-attempt")
+    prune_command.add_argument("--attempt-dir", required=True)
+    prune_command.add_argument("--attempt-id", required=True)
+    prune_command.add_argument("--expected-manifest-sha256", required=True)
+
+    rs_status = sub.add_parser("resident-serve-status")
+    rs_status.add_argument("--pool-root")
+    rs_status.add_argument("--remote-root")
+    rs_status.add_argument("--source-root")
+    rs_status.add_argument("--prune-dead", action="store_true", default=False)
+
+    rs_ensure = sub.add_parser("resident-serve-ensure")
+    rs_ensure.add_argument("--pool-root")
+    rs_ensure.add_argument("--remote-root")
+    rs_ensure.add_argument("--source-root")
+    rs_ensure.add_argument("--family", required=True)
+    rs_ensure.add_argument("--weights-bundle-id", required=True)
+    rs_ensure.add_argument("--container-digest", required=True)
+    rs_ensure.add_argument("--gpu-id", required=True)
+    rs_ensure.add_argument("--slot-index", type=int, default=0)
+    rs_ensure.add_argument("--no-fp8", action="store_true", default=False)
+    rs_ensure.add_argument("--container-image")
+    rs_ensure.add_argument("--weights-root")
+    rs_ensure.add_argument("--protenix-weights-root")
+    rs_ensure.add_argument("--jit-cache-root")
+    rs_ensure.add_argument("--container-backend")
+    rs_ensure.add_argument("--container-executable")
+    rs_ensure.add_argument("--runtime-image-store")
+    rs_ensure.add_argument("--container-work-root")
+    rs_ensure.add_argument("--udocker-bin")
+    rs_ensure.add_argument("--idle-ttl-seconds", type=float, default=45.0)
+    rs_ensure.add_argument("--startup-timeout", type=float, default=180.0)
+    rs_ensure.add_argument("--server-cmd-json")
+    rs_ensure.add_argument("--no-watchdog", action="store_true", default=False)
+
+    rs_evict = sub.add_parser("resident-serve-evict")
+    rs_evict.add_argument("--pool-root")
+    rs_evict.add_argument("--remote-root")
+    rs_evict.add_argument("--source-root")
+    rs_evict.add_argument("--pool-key")
+    rs_evict.add_argument("--gpu-id")
+    rs_evict.add_argument("--keep-pool-key")
+    rs_evict.add_argument("--idle-only", action="store_true", default=False)
+    rs_evict.add_argument("--idle-seconds", type=float, default=None)
+    rs_evict.add_argument("--all", dest="evict_all", action="store_true", default=False)
+    rs_evict.add_argument("--reason", default="evicted")
+    rs_evict.add_argument("--timeout-seconds", type=float, default=10.0)
     return value
 
 
 def main() -> int:
     args = parser().parse_args()
+    if args.command == "prune-attempt":
+        result = prune_attempt(
+            Path(args.attempt_dir),
+            attempt_id=args.attempt_id,
+            expected_manifest_sha256=args.expected_manifest_sha256,
+        )
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        return 0
+    if args.command == "resident-serve-status":
+        root = _resolve_resident_pool_root(args.pool_root, args.remote_root)
+        result = resident_serve_status(root, source_root=args.source_root, prune_dead=bool(args.prune_dead))
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        return 0
+    if args.command == "resident-serve-ensure":
+        root = _resolve_resident_pool_root(args.pool_root, args.remote_root)
+        server_cmd = json.loads(args.server_cmd_json) if args.server_cmd_json else None
+        result = resident_serve_ensure(
+            root,
+            family=args.family,
+            weights_bundle_id=args.weights_bundle_id,
+            container_digest=args.container_digest,
+            gpu_id=args.gpu_id,
+            slot_index=int(args.slot_index),
+            no_fp8=bool(args.no_fp8),
+            container_image=args.container_image,
+            weights_root=args.weights_root,
+            protenix_weights_root=args.protenix_weights_root,
+            jit_cache_root=args.jit_cache_root,
+            container_backend=args.container_backend,
+            container_executable=args.container_executable,
+            runtime_image_store=args.runtime_image_store,
+            container_work_root=args.container_work_root,
+            udocker_bin=args.udocker_bin,
+            idle_ttl_seconds=float(args.idle_ttl_seconds),
+            startup_timeout=float(args.startup_timeout),
+            source_root=args.source_root,
+            server_cmd=server_cmd,
+            start_watchdog=not bool(args.no_watchdog),
+        )
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        return 0
+    if args.command == "resident-serve-evict":
+        root = _resolve_resident_pool_root(args.pool_root, args.remote_root)
+        result = resident_serve_evict(
+            root,
+            pool_key=args.pool_key,
+            gpu_id=args.gpu_id,
+            keep_pool_key=args.keep_pool_key,
+            idle_only=bool(args.idle_only),
+            idle_seconds=args.idle_seconds,
+            evict_all_flag=bool(args.evict_all),
+            reason=str(args.reason),
+            timeout_seconds=float(args.timeout_seconds),
+            source_root=args.source_root,
+        )
+        print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+        return 0
     attempt_dir = Path(args.attempt_dir).resolve()
     if not attempt_dir.is_dir():
         raise RuntimeError("attempt directory is unavailable")
     if args.command == "prepare":
         result = prepare(attempt_dir)
-    elif args.command == "run":
+    elif args.command in {"run", "prepare-and-run"}:
         result = start(attempt_dir)
     elif args.command == "status":
         result = status(attempt_dir, include_activity="bms_no_activity" not in sys._xoptions)
@@ -1480,6 +2287,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    sys.dont_write_bytecode = True
     try:
         raise SystemExit(main())
     except Exception as exc:

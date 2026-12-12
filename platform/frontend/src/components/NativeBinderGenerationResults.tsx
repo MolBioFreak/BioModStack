@@ -5,8 +5,9 @@ import { fetchJobAnalysis, materializeExactStructure, triggerJobAnalysis, type P
 import { StatsPanelControls, type SummaryRecomputeOptions } from './StatsPanelControls';
 import { BinderPredictionEvidence } from './BinderPredictionEvidence';
 import { BindCraft2SettingsReadback } from './BindCraft2NativeResults';
-import { metricKeys, numericMetricKeys, formatMetric, storedMetricSummary, type CohortRow, type StoredToolkitColumn } from '../lib/cohortAnalytics';
+import { countMetricObservations, metricKeys, numericMetricKeys, formatMetric, storedMetricSummary, type CohortRow, type StoredToolkitColumn } from '../lib/cohortAnalytics';
 import { fetchNativeBinderGeneration, nativeCandidateRoute, nativeDocumentLabel, nativeGenerationMetrics, nativeGenerationMetricDetail, nativeGenerationMetricUnit, nativeGenerationExport, type NativeGenerationPage, type NativeGenerationRecord, type NativeGenerationDocument } from '../lib/nativeBinderResults';
+import { nativeComparisonOutcome, nativeOutcomePopulation } from '../lib/nativeBinderComparison';
 
 import { readBinderSelection, writeBinderSelection, readBinderNativeSources, writeBinderNativeSources, type NativeCandidateSource } from '../lib/binderContinuation';
 import { BinderCandidateSets } from './BinderCandidateSets';
@@ -28,17 +29,21 @@ const StructureWorkbench = lazy(() => import('../structureViewer/StructureWorkbe
 function NativeDocumentWorkbench({ jobId, document, collapsed, height = 520 }: { jobId: string; document: NativeGenerationDocument; collapsed: boolean; height?: number }) {
     const encoded = /\.(?:cif|mmcif|bcif)(?:\.(?:gz|zst))?(?:$|\?)/i.test(document.logical_path ?? document.download_url ?? '')
         && /(?:\.(?:gz|zst)|\.bcif)(?:$|\?)/i.test(document.logical_path ?? document.download_url ?? '');
+    const needsMaterialization = encoded || document.model != null;
     const acquired = useQuery({ queryKey: ['native-document-view', jobId, document.artifact_id, document.target_state, document.model, document.sha256],
-        enabled: encoded, retry: false, staleTime: Infinity,
+        enabled: needsMaterialization, retry: false, staleTime: Infinity,
         queryFn: () => materializeExactStructure({ job_id: jobId, document: { artifact_id: document.artifact_id, target_state: document.target_state ?? undefined },
             ...(document.model != null ? { model_number: document.model } : {}), expected_sha256: document.sha256, output_format: 'native' }) });
-    if (encoded && !acquired.data) return <p role="status">{acquired.isError ? 'Exact native document could not be decoded. Original download remains available.' : 'Decoding exact native document…'}</p>;
+    if (needsMaterialization && !acquired.data) return <p role="status">{acquired.isError ? 'Exact native document could not be decoded. Original download remains available.' : 'Decoding exact native document…'}</p>;
     const decoded = acquired.data;
     const path = document.model != null ? decoded?.path : decoded?.decoded_path ?? decoded?.path;
-    const url = encoded && path ? `/api/files/download/${path.split('/').map(encodeURIComponent).join('/')}` : document.download_url;
+    const url = needsMaterialization && path ? `/api/files/download/${path.split('/').map(encodeURIComponent).join('/')}` : document.download_url;
+    const format = decoded?.format === 'cif' || decoded?.format === 'pdb'
+        ? decoded.format
+        : encoded || /\.(cif|mmcif)(?:$|\?)/i.test(document.logical_path ?? document.download_url ?? '') ? 'cif' : 'pdb';
     return <StructureWorkbench mode="standard" structureUrl={url}
-        format={encoded || /\.(cif|mmcif)(?:$|\?)/i.test(document.logical_path ?? document.download_url ?? '') ? 'cif' : 'pdb'}
-        structureDocumentId={document.artifact_id} structureContentSha256={encoded ? document.model != null ? decoded?.sha256 : decoded?.decoded_sha256 ?? decoded?.sha256 : document.sha256}
+        format={format}
+        structureDocumentId={document.artifact_id} structureContentSha256={needsMaterialization ? (document.model != null ? decoded?.sha256 : decoded?.decoded_sha256 ?? decoded?.sha256) : document.sha256}
         alphafoldView={false} height={height} showSequenceTrack showMeasurements showM6Workbench hideControls={false} workbenchCollapsed={collapsed} />;
 }
 
@@ -131,7 +136,7 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
     const [local, setLocal] = useState<{ scope: string; key: string; document?: NativeGenerationDocument } | undefined>(() => {
         const saved = readRoundStorage<{ scope: string; key: string; document?: NativeGenerationDocument } | undefined>(jobId, `inspection:${adapter?.key ?? 'native'}`, undefined);
         const requested = new URLSearchParams(window.location.search).get('native_candidate');
-        if (artifactId != null || targetState != null) return undefined; // An exact return route supersedes saved inspection.
+        if (artifactId != null || targetState != null || new URLSearchParams(window.location.search).has('model_number')) return undefined; // An exact return route supersedes saved inspection.
         return requested && saved?.key !== requested ? undefined : saved;
     });
     useEffect(() => { if (local) writeRoundStorage(jobId, `inspection:${adapter?.key ?? 'native'}`, local); }, [local, jobId, adapter?.key]);
@@ -209,7 +214,16 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
     const matchesRef = (item: NativeGenerationRecord, ref: CandidateRef) => {
         // An explicit producer identity must not fall through to a same-named
         // document in another population, state, or descendant job.
-        if (item.candidate_ref) return candidateKey(item.candidate_ref) === candidateKey(ref);
+        if (item.candidate_ref) {
+            if (candidateKey(item.candidate_ref) === candidateKey(ref)) return true;
+            return item.candidate_ref.kind === 'design' && ref.kind === 'design'
+                && item.candidate_ref.job_id === ref.job_id
+                && item.candidate_ref.design_id === ref.design_id
+                && (!ref.document || !item.candidate_ref.document
+                    || (ref.document.artifact_id === item.candidate_ref.document.artifact_id
+                        && (ref.document.target_state ?? null) === (item.candidate_ref.document.target_state ?? null)
+                        && (ref.document.model ?? null) === (item.candidate_ref.document.model ?? null)));
+        }
         if (ref.job_id !== jobId) return false;
         if (ref.kind === 'design') return ref.design_id === item.design_id;
         return ref.kind === 'native_document' && !!item.structures?.some(doc => doc.artifact_id === ref.artifact_id
@@ -230,13 +244,14 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
         const needle = search.trim().toLowerCase();
         const result = cohort.filter(entry => {
             const source = byId.get(entry.id)!;
-            const outcome = String(entry.values.outcome ?? source.outcome ?? '').toLowerCase();
+            const outcome = nativeComparisonOutcome(source) || String(entry.values.outcome ?? entry.values.disposition ?? '');
+            const outcomeGroup = nativeOutcomePopulation(outcome);
             if (population.startsWith('native:') && source.population !== population.slice(7)) return false;
-            if (population === 'passed' && !['pass', 'passed', 'accepted'].includes(outcome)) return false;
-            if (population === 'rejected' && !['reject', 'rejected', 'failed', 'filtered'].includes(outcome)) return false;
+            if (population === 'passed' && outcomeGroup !== 'passed') return false;
+            if (population === 'rejected' && outcomeGroup !== 'rejected') return false;
             if (population === 'ranked' && entry.values.rank == null && source.rank == null) return false;
             if (selectedOnly && (!selectionId(source) || !selectedSet.has(selectionId(source)!))) return false;
-            if (needle && ![entry.id, entry.label, source.candidate_id, source.candidate_ref, source.design_id, source.native_input_id, source.source_row_index, ...Object.values(entry.values)].some(value => nativeText(value).toLowerCase().includes(needle))) return false;
+            if (needle && ![entry.id, entry.label, source.candidate_id, source.candidate_ref, source.design_id, source.native_output_id, source.native_input_id, source.source_row_index, ...Object.values(entry.values)].some(value => nativeText(value).toLowerCase().includes(needle))) return false;
             return filters.every(filter => {
                 if (!filter.key) return true;
                 const value = entry.values[filter.key];
@@ -265,7 +280,16 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
     const returnCandidate = new URLSearchParams(window.location.search).get('native_candidate');
     const localSelection = local && (returnCandidate == null || local.key === returnCandidate)
         && (local.scope === scope || (!selectedDesignId && artifactId == null && targetState == null)) ? local : undefined;
-    const activeId = localSelection?.key ?? (selectedDesignId ? cohort.find(entry => byId.get(entry.id)?.design_id === selectedDesignId)?.id : returnCandidate ?? (artifactId ? cohort.find(entry => byId.get(entry.id)?.structures?.some(doc => doc.artifact_id === artifactId))?.id : cohort[0]?.id));
+    const defaultColdEntry = cohort.find(entry => {
+        const item = byId.get(entry.id);
+        if (!item) return false;
+        const outcome = nativeComparisonOutcome(item) || String(entry.values.outcome ?? entry.values.disposition ?? '');
+        return nativeOutcomePopulation(outcome) === 'passed' && Boolean(item.design_id || item.structures?.length);
+    }) ?? cohort.find(entry => {
+        const item = byId.get(entry.id);
+        return Boolean(item?.design_id || item?.structures?.length);
+    }) ?? cohort[0];
+    const activeId = localSelection?.key ?? (selectedDesignId ? cohort.find(entry => byId.get(entry.id)?.design_id === selectedDesignId)?.id : returnCandidate ?? (artifactId ? cohort.find(entry => byId.get(entry.id)?.structures?.some(doc => doc.artifact_id === artifactId))?.id : defaultColdEntry?.id));
     const row = activeId ? byId.get(activeId) : undefined;
     const focusedInspection = useRef(false);
     useEffect(() => {
@@ -285,7 +309,8 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
         && (candidateDocument.target_state ?? null) === (doc.target_state ?? null);
     const matches = documents.filter(doc => (requestedArtifact == null || doc.artifact_id === requestedArtifact)
         && (localSelection?.document ? (doc.target_state ?? null) === (requestedState ?? null) : requestedState == null || doc.target_state === requestedState));
-    const requestedMember = localSelection?.document?.model ?? (routeModel ? Number(routeModel) : undefined);
+    const parsedRouteModel = routeModel != null && routeModel.trim() !== '' && Number.isInteger(Number(routeModel)) ? Number(routeModel) : undefined;
+    const requestedMember = localSelection?.document?.model ?? parsedRouteModel;
     const member = requestedMember ?? candidateDocument?.model;
     const document = explicit
         ? localSelection?.document ? matches.find(doc => doc.model === localSelection.document?.model)
@@ -313,9 +338,11 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
         onInspectDocument?.(item, exact);
         if (view !== 'candidates') setView('structure');
     };
+    const isDesignCandidate = (item: NativeGenerationRecord) => Boolean(item.design_id && (!item.candidate_ref || item.candidate_ref.kind === 'design'));
     const changeSelection = (ids: string[], checked: boolean) => {
         if (!checked) {
-            const refs = savedRefs.filter(ref => !rows.some(item => ids.includes(selectionId(item)) && matchesRef(item, ref)));
+            const currentSaved = readRoundStorage<CandidateRef[]>(jobId, 'selection', savedRefs);
+            const refs = currentSaved.filter(ref => !rows.some(item => ids.includes(selectionId(item)) && matchesRef(item, ref)));
             setSavedRefs(refs); writeRoundStorage(jobId, 'selection', refs);
             window.dispatchEvent(new CustomEvent('bms:binder-round-selection', { detail: { jobId, refs } }));
         }
@@ -323,9 +350,9 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
         onSelectedRecordIdsChange?.(next);
         const recordSelection = next.filter(id => !rows.some(item => selectionId(item) === id && item.design_id));
         setNativeSelected(recordSelection); writeBinderSelection(selectionScope, recordSelection);
-        const changedDesignIds = rows.filter(item => ids.includes(selectionId(item)) && item.design_id && (!checked || !item.candidate_ref)).map(item => item.design_id!);
+        const changedDesignIds = rows.filter(item => ids.includes(selectionId(item)) && item.design_id && (!checked || !item.candidate_ref || item.candidate_ref.kind === 'design')).map(item => item.design_id!);
         onSelectedDesignIdsChange?.(checked ? Array.from(new Set([...selectedDesignIds, ...changedDesignIds])) : selectedDesignIds.filter(id => !changedDesignIds.includes(id)));
-        const affected = rows.filter(item => ids.includes(selectionId(item)) && (!item.design_id || item.candidate_ref));
+        const affected = rows.filter(item => ids.includes(selectionId(item)) && (!isDesignCandidate(item) || !onSelectedDesignIdsChange));
         const remaining = nativeSources.filter(source => !affected.some(item => matchesSource(item, source)));
         // A sole document is unambiguous. Multiple states require an explicit document choice.
         const added = checked ? affected.flatMap(item => {
@@ -360,7 +387,9 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
     const exportRows = useMemo(() => exportScope === 'all' ? rows : exportScope === 'selected' ? rows.filter(item => selectionId(item) && selectedSet.has(selectionId(item)!)) : matched.map(entry => byId.get(entry.id)!), [rows, exportScope, selectedSet, matched, byId]);
     const csv = useMemo(() => [['candidate_key', 'design_id', ...keys].map(csvCell).join(','), ...exportRows.map(item => [item.candidate_key, item.design_id, ...keys.map(key => values(item)[key])].map(csvCell).join(','))].join('\r\n'), [exportRows, keys]);
     const selectedExportRefs: unknown[] = [
-        ...savedRefs, ...selectedDesignIds.map(design_id => ({ kind: 'design', job_id: jobId, design_id })),
+        ...savedRefs, ...selectedDesignIds
+            .filter(design_id => !savedRefs.some(ref => ref.kind === 'design' && ref.job_id === jobId && ref.design_id === design_id))
+            .map(design_id => ({ kind: 'design', job_id: jobId, design_id })),
         ...nativeSources.map(source => ({ kind: 'native_document', job_id: source.job_id, artifact_id: source.artifact_id,
             ...(source.document?.target_state != null ? { target_state: source.document.target_state } : {}),
             ...(source.document?.model != null ? { model: source.document.model } : {}) })),
@@ -384,8 +413,8 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
     const initialMetrics = adapter?.initialMetrics?.(numericKeys);
     const queryClient = useQueryClient();
     const summaryQuery = useQuery({
-        queryKey: ['job-analysis', jobId, 'job_metric_summary'],
-        queryFn: () => fetchJobAnalysis<{ columns?: Record<string, StoredToolkitColumn>; metrics?: Record<string, StoredToolkitColumn> }>(jobId, 'job_metric_summary', { include_children: true }).then((res) => res.data),
+        queryKey: ['job-analysis', jobId, 'job_metric_summary', 'exact'],
+        queryFn: () => fetchJobAnalysis<{ columns?: Record<string, StoredToolkitColumn>; metrics?: Record<string, StoredToolkitColumn> }>(jobId, 'job_metric_summary', { include_children: false }).then((res) => res.data),
         enabled: Boolean(jobId && rows.length > 0),
         retry: false,
         staleTime: 30_000,
@@ -397,20 +426,22 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
     const recomputeBinderSummary = useMutation({
         mutationFn: (opts: SummaryRecomputeOptions) =>
             triggerJobAnalysis<{ columns?: Record<string, StoredToolkitColumn>; metrics?: Record<string, StoredToolkitColumn> }>(jobId, 'job_metric_summary', {
-                include_children: true,
+                include_children: false,
                 histogram_bins: opts.histogram_bins,
                 shared_bins: opts.shared_bins,
             }, true).then((res) => res.data),
         onSuccess: (updated) => {
-            queryClient.setQueryData(['job-analysis', jobId, 'job_metric_summary'], updated);
-            void queryClient.invalidateQueries({ queryKey: ['job-analysis', jobId, 'job_metric_summary'] });
+            queryClient.setQueryData(['job-analysis', jobId, 'job_metric_summary', 'exact'], updated);
+            void queryClient.invalidateQueries({ queryKey: ['job-analysis', jobId, 'job_metric_summary', 'exact'] });
         },
     });
+    const hasActiveFilter = filters.some(filter => Boolean(filter.key) && (filter.kind !== 'range' || filter.min.trim() !== '' || filter.max.trim() !== ''));
+    const isSubsetView = Boolean(search.trim()) || population !== 'all' || selectedOnly || hasActiveFilter || matched.length !== rows.length;
     const headlineKeys = (initialMetrics?.headline?.length ? initialMetrics.headline : adapter ? ['duration_seconds', ...numericKeys] : ['seq_length', 'dsasa', ...numericKeys]).filter((key, i, all) => numericKeys.includes(key) && all.indexOf(key) === i).slice(0, 2);
     const headlineMetrics = headlineKeys.map(key => {
         const cols = summaryQuery.data?.result?.columns;
-        const stored = cols?.[key] ?? summaryQuery.data?.result?.metrics?.[key] ?? (cols ? Object.entries(cols).find(([colKey]) => colKey.endsWith(`::${key}`))?.[1] : undefined);
-        return { key, ...storedMetricSummary(stored, matched, key) };
+        const stored = isSubsetView ? null : (cols?.[key] ?? summaryQuery.data?.result?.metrics?.[key] ?? (cols ? Object.entries(cols).find(([colKey]) => colKey.endsWith(`::${key}`))?.[1] : undefined));
+        return { key, inViewObserved: countMetricObservations(matched, key).observed, ...storedMetricSummary(stored, matched, key) };
     });
     const candidateRef = (item: NativeGenerationRecord): CandidateRef | undefined => {
         if (item.candidate_ref) return candidateIdentity(item.candidate_ref);
@@ -595,7 +626,7 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
                         {(structureOpened || view === 'structure' || view === 'candidates') && <Suspense fallback={<p role="status">Loading native structure…</p>}>{!row ? <p role="status">{!complete ? 'Loading the requested candidate from the publication. ' : 'Requested candidate is unavailable in this publication. '}Another candidate is not substituted.</p> : <>
                             <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
                                 <div className="flex flex-wrap items-center gap-2">
-                                    <h4 title={String(row.native_input_id ?? row.candidate_key ?? '')} className="text-sm font-semibold">{cohort.find(entry => entry.id === activeId)?.label ?? 'Candidate'}</h4>
+                                    <h4 title={String(row.native_output_id ?? row.native_input_id ?? row.candidate_key ?? '')} className="text-sm font-semibold">{cohort.find(entry => entry.id === activeId)?.label ?? 'Candidate'}</h4>
                                     {(!adapter || documents.length > 0) && <label className="text-xs text-[var(--text-secondary)]">Structure <select className={`${control} ml-1 max-w-full py-1 text-xs`} aria-label="Published document" value={document ? String(documents.indexOf(document)) : ''} onChange={event => { const doc = documents[Number(event.target.value)]; if (doc) inspect(row, doc); }}>
                                         {!document && <option value="">{explicit ? 'Requested document unavailable' : 'Choose a saved structure'}</option>}{documents.map((doc, i) => <option key={`${doc.artifact_id}:${doc.target_state}:${i}`} value={i}>{nativeDocumentLabel(doc)}{doc.primary ? ' · primary' : ''}</option>)}
                                     </select></label>}
@@ -608,7 +639,7 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
                             <div className={adapter?.related ? 'grid min-w-0 gap-3 lg:grid-cols-[minmax(0,1fr)_18rem]' : 'min-w-0'}>
                                 <div className="min-w-0">
                                     {(!adapter || documents.length > 0) && <div className="min-w-0" aria-label="Published molecule and measurements">
-                                        {document?.download_url ? <NativeDocumentWorkbench key={`${document.artifact_id}:${document.target_state}:${document.download_url}`} jobId={jobId} document={document} collapsed={!viewerToolsOpen} height={view === 'structure' ? 680 : 520} /> : <p role="status">{explicit ? 'Requested native document is unavailable. The Design primary structure is not substituted.' : documents.some(doc => doc.download_url) ? 'Choose a saved structure above to inspect this candidate.' : 'No downloadable native structure was published for this record.'}</p>}
+                                        {document?.download_url ? <NativeDocumentWorkbench key={`${document.artifact_id}:${document.target_state}:${sourceModel ?? ''}:${document.download_url}`} jobId={jobId} document={sourceModel != null ? { ...document, model: sourceModel } : document} collapsed={!viewerToolsOpen} height={view === 'structure' ? 680 : 520} /> : <p role="status">{explicit ? 'Requested native document is unavailable. The Design primary structure is not substituted.' : documents.some(doc => doc.download_url) ? 'Choose a saved structure above to inspect this candidate.' : 'No downloadable native structure was published for this record.'}</p>}
                                     </div>}
                                 </div>
                                 {adapter?.related?.(row)}
@@ -622,7 +653,7 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
                             {adapter?.inspect?.(row)}
                             <div className="mt-2 grid gap-2 md:grid-cols-2">
                                 {(!adapter || documents.length > 0) && <details className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)]/40 px-3 py-2"><summary className="cursor-pointer text-xs font-medium">Native measurements ({Object.entries(values(row)).filter(([, value]) => value != null).length})</summary><aside className="mt-2 min-w-0"><dl aria-label="Native measurements" className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))] gap-x-4 text-xs">{Object.entries(values(row)).filter(([, value]) => value != null).map(([key, value]) => <div key={key} className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,1fr)] items-baseline gap-2 border-b border-[var(--border-color)] py-1.5" title={[key, nativeGenerationMetricDetail(row, key)].filter(Boolean).join(' · ')}><dt className="min-w-0 [overflow-wrap:anywhere] text-[var(--text-secondary)]">{label(key)}</dt><dd className="min-w-0 [overflow-wrap:anywhere] text-right tabular-nums">{formatMetric(value)}</dd></div>)}</dl>{Object.entries(values(row)).some(([, value]) => value == null) && <div className="mt-2 text-xs text-[var(--text-secondary)]"><button type="button" className="underline" aria-expanded={showUnreported} onClick={() => setShowUnreported(v => !v)}>{showUnreported ? 'Hide unreported fields' : 'Unreported fields'}</button>{showUnreported && Object.entries(values(row)).filter(([, value]) => value == null).map(([key, value]) => <p key={key}>{label(key)}: {formatMetric(value)}</p>)}</div>}</aside></details>}
-                                <details className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)]/40 px-3 py-2 text-xs"><summary className="cursor-pointer font-medium">Candidate details</summary><label className="mt-1.5 block">Exact candidate identifier<input className="mt-1 block w-full rounded bg-[var(--bg-primary)] px-2 py-1 font-mono text-xs" aria-label="Exact candidate identifier" readOnly value={String(row.candidate_key ?? row.native_input_id ?? '')} onFocus={event => event.target.select()} /></label></details>
+                                <details className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)]/40 px-3 py-2 text-xs"><summary className="cursor-pointer font-medium">Candidate details</summary>{(() => { const nativeOutputId = typeof row.native_output_id === 'string' && row.native_output_id.trim() ? row.native_output_id : undefined; return <><label className="mt-1.5 block">Exact candidate identifier<input className="mt-1 block w-full rounded bg-[var(--bg-primary)] px-2 py-1 font-mono text-xs" aria-label="Exact candidate identifier" readOnly value={String(nativeOutputId ?? row.candidate_key ?? row.native_input_id ?? '')} onFocus={event => event.target.select()} /></label>{nativeOutputId && row.candidate_key != null && String(row.candidate_key) !== nativeOutputId && <label className="mt-1.5 block">Receipt candidate key<input className="mt-1 block w-full rounded bg-[var(--bg-primary)] px-2 py-1 font-mono text-xs" aria-label="Receipt candidate key" readOnly value={String(row.candidate_key)} onFocus={event => event.target.select()} /></label>}</>; })()}</details>
                             </div>
                             {!row.design_id && <div className="mt-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-primary)]/40 px-3 py-2"><button type="button" className="flex w-full items-center justify-between text-left text-xs font-medium" aria-expanded={showSavedMolecules} onClick={() => setShowSavedMolecules(v => !v)}><span>Select saved structures for another operation</span><span className="text-[var(--text-secondary)]">{showSavedMolecules ? 'Hide' : 'Show'}</span></button>
                                 <div hidden={!showSavedMolecules}>{!documents.length ? <p className="mt-1 text-xs">No saved molecule. This record remains available for inspection and export.</p> : documents.filter(doc => doc.artifact_id).map(doc => doc === document && sourceModel != null ? { ...doc, model: sourceModel } : doc).map((doc, index) => <div key={`${doc.artifact_id}:${doc.target_state}:${doc.model}`} className="my-2 space-y-1 text-xs"><label className="flex items-start gap-2"><input type="checkbox" aria-label={`Use native document ${doc.artifact_id}`} checked={nativeSources.some(source => source.job_id === jobId && source.artifact_id === doc.artifact_id && source.document?.target_state === doc.target_state && source.document?.model === doc.model)} onChange={event => {
@@ -651,7 +682,7 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
                         <div className="mt-3 space-y-3">
                             {Boolean(jobId && rows.length > 0) && (
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <span className="text-xs font-medium text-[var(--text-secondary)]">Summary statistics</span>
+                                    <span className="text-xs font-medium text-[var(--text-secondary)]">Whole-job summary (Stats Toolkit)</span>
                                     <StatsPanelControls
                                         kind="summary"
                                         statsRunId={summaryQuery.data?.stats_run?.run_id}
@@ -665,13 +696,14 @@ function NativeGenerationWorkbench({ adapter, jobId, status, launchContextId, se
                                     />
                                 </div>
                             )}
+                            {isSubsetView && <p role="status" className="text-xs text-[var(--text-secondary)]">Subset view ({matched.length} of {rows.length} loaded): whole-job Stats Toolkit medians are hidden to prevent scope mismatch; in-view observation counts remain exact.</p>}
                             <div className="grid grid-cols-2 gap-2" aria-label="Cohort summary">
                                 {[
                                     [adapter?.recordLabel ?? 'Publication records', page.total, `${matched.length} in view · ${rows.length} loaded`],
                                     ...(page.record_counts ? [['Molecular records', page.record_counts.molecular_records, 'Not a unique candidate count'], ['Observations', page.record_counts.observations, 'Events, not generated candidates']] : []),
-                                    ...headlineMetrics.map(metric => [`Median ${label(metric.key)}`, metric.median == null ? '—' : formatMetric(metric.median), `${metric.observed} observations in this view`]),
+                                    ...headlineMetrics.map(metric => [isSubsetView ? `Median ${label(metric.key)} (subset)` : `Whole-job median ${label(metric.key)}`, metric.median == null ? '—' : formatMetric(metric.median), `${metric.inViewObserved} observations in this view`]),
                                     ['Selected', selection.length, 'Records for export; saved molecules for operations'],
-                                ].map(([metricTitle, count, detail]) => <div key={String(metricTitle)} className={`${panel} flex min-w-0 items-center justify-between gap-2 px-3 py-2`}><div title={String(metricTitle)} className="truncate text-xs text-[var(--text-secondary)]">{metricTitle}</div><div title={String(detail)} className="text-base font-semibold tabular-nums">{count}</div></div>)}
+                                ].map(([metricTitle, count, detail]) => <div key={String(metricTitle)} className={`${panel} flex min-w-0 items-center justify-between gap-2 px-3 py-2`}><div className="min-w-0"><div title={String(metricTitle)} className="truncate text-xs text-[var(--text-secondary)]">{metricTitle}</div><div className="truncate text-[11px] text-[var(--text-secondary)]">{detail}</div></div><div title={String(detail)} className="text-base font-semibold tabular-nums">{count}</div></div>)}
                             </div>
                             <nav aria-label="Native populations" className="flex flex-wrap items-center gap-2 text-xs">
                                 {(rfd4 ? [['all', 'All records'], ...Object.keys(page.record_counts?.populations ?? {}).map(key => [`native:${key}`, key.replaceAll('_', ' ')])] : [['all', 'All'], ['passed', 'Passed'], ['ranked', 'Ranked'], ['rejected', 'Rejected']]).map(([key, popTitle]) => <button type="button" className={`${control} py-1 text-xs`} aria-pressed={population === key} key={key} onClick={() => { setPopulation(key); setPageIndex(0); }}>{popTitle}</button>)}

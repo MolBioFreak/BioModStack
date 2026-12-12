@@ -104,7 +104,7 @@ def test_each_canonical_ont_workflow_has_a_typed_prelaunch_route(monkeypatch, wo
         {"run_multimer_qc": True, "run_fastq_qc": False},
     ],
 )
-def test_typed_ont_submit_rejects_legacy_multimer_qc_for_fresh_jobs(monkeypatch, legacy_params) -> None:
+def test_typed_ont_submit_ignores_legacy_multimer_qc_for_fresh_jobs(monkeypatch, legacy_params) -> None:
     captured: dict[str, Any] = {}
     client = _client_with_fake_create(monkeypatch, captured)
 
@@ -116,9 +116,8 @@ def test_typed_ont_submit_rejects_legacy_multimer_qc_for_fresh_jobs(monkeypatch,
         },
     )
 
-    assert response.status_code == 422
-    assert "run_multimer_qc is read-only legacy compatibility" in response.text
-    assert captured == {}
+    assert response.status_code == 201, response.text
+    assert "run_multimer_qc" not in captured["job_data"].params
 
 
 @pytest.mark.parametrize(
@@ -238,9 +237,8 @@ def test_ont_run_plasmid_handoff_submit_builds_and_submits_job(monkeypatch) -> N
     assert job_data.params["igv_report_max_sites"] == 12
 
 
-def test_created_ont_job_receives_opaque_alignment_capability(monkeypatch) -> None:
-    import routers.jobs as jobs_router
-    from services import alignment_access, ont_submission_trust
+def test_created_ont_job_completes_without_retired_alignment_cookie(monkeypatch) -> None:
+    from services import ont_submission_trust
 
     created = JobResponse(
         id="job-capability-1",
@@ -284,16 +282,8 @@ def test_created_ont_job_receives_opaque_alignment_capability(monkeypatch) -> No
 
     assert result.id == created.id
     assert ont_submission_trust.alignment_capability_digest() is None
-    digest = captured["digest"]
-    cookie_header = response.headers["set-cookie"]
-    token = cookie_header.split("=", 1)[1].split(";", 1)[0]
-    assert alignment_access.capability_matches(token, digest)
-    assert "HttpOnly" in cookie_header
-    assert "Secure" in cookie_header
-    assert "SameSite=strict" in cookie_header
-    assert "Max-Age=1800" in cookie_header
-    assert "Path=/" in cookie_header
-    assert cookie_header.startswith("__Host-bms-ngs-")
+    assert "digest" in captured
+    assert "set-cookie" not in response.headers
 
 
 def test_capability_issuance_failure_occurs_before_ont_job_creation(monkeypatch) -> None:

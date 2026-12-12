@@ -956,7 +956,12 @@ native_generation:
     exclusiveMinimum: 0
   - name: boltzgen_rank_affinity_probability_weight
     type: number
-    default: 1.0
+    default: null
+    default_by_mode:
+      ligand_binder: 1.0
+      ntp_binder: 1.0
+      scaffold_around_ligand: 1.0
+      backbone_docking: 1.0
     nullable: true
     description: Native affinity_probability rank weight; null disables this metric.
       Not a universal confidence score.

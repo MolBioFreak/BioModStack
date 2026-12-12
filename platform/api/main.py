@@ -13,26 +13,21 @@ import asyncio
 import os
 import logging
 import re
+import sqlite3
+import sys
+from typing import Any
 
+import database
 from database import async_session, current_launch_context_id, init_db
 from experiment_database import experiment_session_factory, get_experiment_db_path, init_experiment_db
 from molbio_database import init_molbio_db, molbio_health
-from molbio_ngs_database import (
-    get_molbio_ngs_startup_error,
-    init_molbio_ngs_db,
-    molbio_ngs_health,
-    molbio_ngs_session_factory,
-    require_molbio_ngs_available,
-    set_molbio_ngs_startup_error,
-)
 from build_identity import current_build_identity
 from readiness import collect_runtime_readiness, http_readiness
 from dev_issue_screenshot_upload_limit import DevIssueScreenshotUploadLimitMiddleware
-from frustrampnn_upload_limit import FrustraMPNNUploadLimitMiddleware
 from routers import atomworks_studio, molecular_construction, molecular_geometry
 from routers import binder_blind_pose, binder_continuation
 from routers import ligandmpnn_interface_context, sequence_native, protonpottsmpnn, protonpottsmpnn_prediction
-from routers import analyses, analytics, boltz_api_jobs, boltzgen, conformational_mapping, designs, dev_issues, execution_targets, external_imports, files, frameworks, frustrampnn, gpu, inputs, jobs, md_results, mobile_apk_updates, mobile_ui_updates, models, molecular_dynamics, molbio_end_operations, molbio_ngs_experiments, molbio_ops, molbio_restriction, msa, ngs_alignment_sessions, ngs_molbio_n5, nucleotide_sequences, ont_devices, ont_runs, ont_signal_workbench, plr_results, projects, queue, rcsb, ribocentre, rna_structure, sequence_qc, smiles_converter, system, telemetry, templates, user_sequences, user_templates, viewer_resources
+from routers import analyses, analytics, boltz_api_jobs, protein_stats, boltzgen, conformational_mapping, designs, dev_issues, execution_targets, external_imports, files, frameworks, frustratometer, gpu, inputs, jobs, md_results, mobile_apk_updates, mobile_ui_updates, models, molecular_dynamics, molbio_end_operations, molbio_ops, molbio_restriction, msa, nucleotide_sequences, opendde, plr_results, project_job_cards, projects, queue, rcsb, ribocentre, rna_structure, smiles_converter, system, telemetry, templates, user_sequences, user_templates, viewer_resources
 from runtime_policy import (
     WorkflowAdmissionBlocked,
     workflow_launch_block_detail,
@@ -40,8 +35,6 @@ from runtime_policy import (
     workflow_mutation_admission,
 )
 from biomodstack_runtime_profile import install_feature_enabled
-from services.ont_raw_signal_worker import OntRawSignalWorker
-from services.ont_signal_worker import OntSignalWorker
 from services.restriction_catalog import catalog_authority
 from worker import wait_for_workflow_adapter_admission  # noqa: F401 - compatibility re-export
 
@@ -54,10 +47,19 @@ for _noisy in ("httpx", "httpcore"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
+# Optional sequencing module binding: never imported when ngs_ont is disabled.
+molbio_ngs_health: Any = None
+
 # API-owned background controllers (remaining loops live in worker.py / biomodstack-worker).
-_ont_raw_signal_worker: OntRawSignalWorker | None = None
-_ont_signal_worker: OntSignalWorker | None = None
-_ont_run_monitor = None
+_ont_raw_signal_worker: Any = None
+_ont_signal_worker: Any = None
+_ont_run_monitor: Any = None
+
+
+def _attest_core_only_sqlite_startup(db_path: str) -> None:
+    """Run core migration ledger attestation without sequencing-only ONT attestations."""
+    with sqlite3.connect(db_path) as connection:
+        database._attest_sqlite_migration_ledger(db_path, connection=connection)
 
 
 @asynccontextmanager
@@ -74,7 +76,16 @@ async def lifespan(app: FastAPI):
     catalog_authority.require()
 
     # Initialize independently owned core, global experiment, and MolBio state stores (fatal on error).
-    await init_db()
+    # When sequencing is disabled, skip sequencing-only SQLite startup schema attestations (migrations 33-40).
+    if not ngs_ont_enabled and init_db is database.init_db:
+        orig_attest = database._attest_sqlite_startup
+        database._attest_sqlite_startup = _attest_core_only_sqlite_startup
+        try:
+            await init_db()
+        finally:
+            database._attest_sqlite_startup = orig_attest
+    else:
+        await init_db()
     from services.remote_execution.targets import AttachmentController
     from services.remote_execution.preloading import PreloadController
     app.state.preload_controller = PreloadController(async_session)
@@ -84,18 +95,20 @@ async def lifespan(app: FastAPI):
     await init_experiment_db()
     await init_molbio_db()
 
-    # Optional MolBio/NGS store: never opened when disabled; startup error degrades only NGS routes.
+    # Optional MolBio/NGS store: never imported or opened when disabled; startup error degrades only NGS routes.
+    _ngs_db_module = None
     if ngs_ont_enabled:
+        import molbio_ngs_database as _ngs_db_module
         try:
-            await init_molbio_ngs_db()
+            await _ngs_db_module.init_molbio_ngs_db()
         except Exception as exc:
-            set_molbio_ngs_startup_error(str(exc))
+            _ngs_db_module.set_molbio_ngs_startup_error(str(exc))
             logger.warning("[STARTUP] MolBio/NGS store unavailable (NGS routes will return 503): %s", exc)
-    else:
-        set_molbio_ngs_startup_error(None)
+    elif "molbio_ngs_database" in sys.modules:
+        sys.modules["molbio_ngs_database"].set_molbio_ngs_startup_error(None)
 
     # Background scheduling, MD reconciliation, remote telemetry/inventory, analysis,
-    # external imports, Boltz API, FrustraMPNN statistics, and launch-context
+    # external imports, Boltz API, and launch-context
     # recovery/publication run in biomodstack-worker (R31/R35).
     if not workflow_launches_allowed():
         _ont_raw_signal_worker = None
@@ -105,6 +118,9 @@ async def lifespan(app: FastAPI):
             configured_container_runtime as _ont_container_runtime,
             local_image_identity as _ont_local_image_identity,
         )
+        from services.ont_raw_signal_worker import OntRawSignalWorker
+        from services.ont_signal_worker import OntSignalWorker
+
         try:
             _ont_local_image_identity(
                 "BMS_ONT_SLOW5TOOLS_IMAGE", _ont_container_runtime()
@@ -129,14 +145,14 @@ async def lifespan(app: FastAPI):
             await _ont_run_monitor.start()
             logger.info("[STARTUP] ONT run status monitor started")
 
-        if get_molbio_ngs_startup_error() is None:
+        if _ngs_db_module is not None and _ngs_db_module.get_molbio_ngs_startup_error() is None:
             try:
                 OntSignalWorker._runtime_identity()
             except (OSError, RuntimeError):
                 _ont_signal_worker = None
                 logger.info("[STARTUP] ONT signal-workbench worker disabled: Squigualiser image is not built on this machine")
             else:
-                _ont_signal_worker = OntSignalWorker(async_session, molbio_ngs_session_factory, poll_interval=5.0)
+                _ont_signal_worker = OntSignalWorker(async_session, _ngs_db_module.molbio_ngs_session_factory, poll_interval=5.0)
                 if await _ont_signal_worker.start():
                     logger.info("[STARTUP] governed ONT signal-workbench worker started")
                 else:
@@ -176,6 +192,8 @@ async def lifespan(app: FastAPI):
     # Cleanup API-owned controllers on shutdown.
     await app.state.preload_controller.close()
     await app.state.attachment_controller.close()
+    from services.remote_execution.colab_proxy_bridge import colab_control_master
+    await colab_control_master.close_all()
     if bioxp_runtime is not None:
         await bioxp_runtime.close()
         logger.info("[SHUTDOWN] BioXP control plane closed")
@@ -208,12 +226,15 @@ app.state.mounted_features = {
     "protein_compute": _PROTEIN_COMPUTE_ENABLED,
 }
 if _NGS_ONT_ENABLED:
+    from molbio_ngs_database import molbio_ngs_health as _molbio_ngs_health
+    from routers import ngs_alignment_sessions as _ngs_alignment_sessions_exc
+
+    molbio_ngs_health = _molbio_ngs_health
     app.add_exception_handler(
-        ngs_alignment_sessions.OntNgsRouteError,
-        ngs_alignment_sessions.ont_ngs_route_error_handler,
+        _ngs_alignment_sessions_exc.OntNgsRouteError,
+        _ngs_alignment_sessions_exc.ont_ngs_route_error_handler,
     )
 
-app.add_middleware(FrustraMPNNUploadLimitMiddleware)
 app.add_middleware(DevIssueScreenshotUploadLimitMiddleware)
 
 
@@ -257,11 +278,12 @@ async def add_private_network_access_header(request: Request, call_next):
         response.headers["Access-Control-Allow-Private-Network"] = "true"
     return response
 
-# CORS for localhost dev + local Cordova/web shells.
+# CORS for localhost dev + local Cordova/Tauri/web shells.
 # Add remote wrapper origins explicitly via CORS_ORIGINS when needed.
 default_origins = [
     "http://localhost",
     "https://localhost",
+    "https://tauri.localhost",
     "http://127.0.0.1",
     "https://127.0.0.1",
     "http://127.0.0.1:18082",
@@ -302,6 +324,17 @@ def _read_only_router(source: APIRouter) -> APIRouter:
     return ro
 
 
+def _without_sequencing_routes(source: APIRouter) -> APIRouter:
+    """Exclude sequencing/NGS routes from mixed routers when bms-sequencing (ngs_ont) is disabled."""
+    filtered = APIRouter(tags=list(getattr(source, "tags", []) or []))
+    for route in source.routes:
+        path = str(getattr(route, "path", "") or "").lower()
+        if "/ngs-" in path or "/from-ngs-" in path:
+            continue
+        filtered.routes.append(route)
+    return filtered
+
+
 # Include routers
 app.include_router(models.router, prefix="/api/models", tags=["models"])
 app.include_router(molecular_dynamics.router)
@@ -321,14 +354,17 @@ if _PROTEIN_COMPUTE_ENABLED:
     app.include_router(frameworks.router)  # /api/frameworks/* - SAbDab integration
     app.include_router(boltzgen.router)
     app.include_router(msa.router)
-    app.include_router(frustrampnn.router)  # /api/frustrampnn/* - Energetic frustration analysis
+    app.include_router(frustratometer.router)
+    app.include_router(opendde.router)
+    app.include_router(project_job_cards.router)
 else:
     # Keep retained protein result readers mounted while blocking protein compute launches.
     app.include_router(_read_only_router(binder_blind_pose.router), prefix="/api/blind-pose", tags=["blind-pose"])
     app.include_router(_read_only_router(binder_continuation.router), prefix="/api/binder-continuation", tags=["binder-continuation"])
     app.include_router(_read_only_router(ligandmpnn_interface_context.router))
     app.include_router(_read_only_router(conformational_mapping.router))
-    app.include_router(_read_only_router(frustrampnn.router))
+    app.include_router(_read_only_router(frustratometer.router))
+    app.include_router(_read_only_router(project_job_cards.router))
 app.include_router(
     execution_targets.router,
     prefix="/api/execution-targets",
@@ -346,6 +382,7 @@ app.include_router(atomworks_studio.router)
 app.include_router(molecular_construction.router)
 app.include_router(molecular_geometry.router)
 app.include_router(analytics.router, prefix="/api/analytics", tags=["analytics"])
+app.include_router(protein_stats.router)
 app.include_router(user_sequences.router, prefix="/api/user-sequences", tags=["user-sequences"])
 app.include_router(user_templates.router, prefix="/api/user-templates", tags=["user-templates"])
 app.include_router(projects.router)
@@ -363,7 +400,7 @@ app.include_router(system.router, prefix="/api", tags=["system"])  # /api/system
 app.include_router(telemetry.router, prefix="/api", tags=["telemetry"])
 from routers import tools_installer
 app.include_router(tools_installer.router)  # /api/tools/* - tool installer
-app.include_router(molbio_ops.router)
+app.include_router(molbio_ops.router if _NGS_ONT_ENABLED else _without_sequencing_routes(molbio_ops.router))
 from routers import molbio_golden_gate_design
 app.include_router(molbio_golden_gate_design.router)
 from routers import molbio_gibson_suggest
@@ -381,6 +418,17 @@ if _BIOXP_ENABLED:
 
     app.include_router(bioxp.router, prefix="/api/bioxp", tags=["bioxp"])
 if _NGS_ONT_ENABLED:
+    from molbio_ngs_database import require_molbio_ngs_available
+    from routers import (
+        molbio_ngs_experiments,
+        ngs_alignment_sessions,
+        ngs_molbio_n5,
+        ont_devices,
+        ont_runs,
+        ont_signal_workbench,
+        sequence_qc,
+    )
+
     _ngs_deps = [Depends(require_molbio_ngs_available)]
     app.include_router(molbio_ngs_experiments.router, dependencies=_ngs_deps)
     app.include_router(ngs_molbio_n5.router, dependencies=_ngs_deps)
@@ -395,6 +443,8 @@ app.include_router(mobile_apk_updates.router, prefix="/api")
 app.include_router(mobile_ui_updates.router, prefix="/api")
 
 async def _safe_molbio_ngs_health(*, deep: bool = False) -> dict[str, object]:
+    from molbio_ngs_database import get_molbio_ngs_startup_error
+
     startup_error = get_molbio_ngs_startup_error()
     if startup_error is not None:
         return {
@@ -403,7 +453,10 @@ async def _safe_molbio_ngs_health(*, deep: bool = False) -> dict[str, object]:
             "attestation": {"ok": False},
         }
     try:
-        return await molbio_ngs_health(deep=deep)
+        health_fn = molbio_ngs_health
+        if health_fn is None:
+            from molbio_ngs_database import molbio_ngs_health as health_fn
+        return await health_fn(deep=deep)
     except Exception as exc:
         return {
             "status": "unavailable",

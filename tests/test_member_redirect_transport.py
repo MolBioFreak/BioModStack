@@ -43,20 +43,20 @@ def redirects():
             self.end_headers()
             self.wfile.write(body)
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    worker = threading.Thread(target=server.serve_forever)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
-    authority = f'127.0.0.1:{server.server_port}'
-    url = f'http://{authority}/start'
-    artifact = Artifact('redirect-fixture', 'image', url, hashlib.sha256(PAYLOAD).hexdigest(),
-                        len(PAYLOAD), authority, 'TEST-ONLY', redirect_policy={
-                            'source_url': url, 'approval_ref': 'TEST-ONLY',
-                            'allowed_authorities': [authority], 'max_hops': 2})
     try:
+        authority = f'127.0.0.1:{server.server_port}'
+        url = f'http://{authority}/start'
+        artifact = Artifact('redirect-fixture', 'image', url, hashlib.sha256(PAYLOAD).hexdigest(),
+                            len(PAYLOAD), authority, 'TEST-ONLY', redirect_policy={
+                                'source_url': url, 'approval_ref': 'TEST-ONLY',
+                                'allowed_authorities': [authority], 'max_hops': 2})
         yield artifact, Handler
     finally:
         server.shutdown()
         server.server_close()
-        worker.join()
+        worker.join(timeout=5)
 
 
 def test_redirect_chain_and_no_secret_persistence(redirects, tmp_path):

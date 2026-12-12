@@ -41,7 +41,7 @@ def test_selected_metadata_keeps_actual_native_helpers(model, mode, entry, param
 @pytest.mark.parametrize('entry', ['structure_prediction', 'complex_prediction'])
 def test_direct_boltz_selected_helpers(entry):
     metadata = selected_execution_metadata('boltz2', 'predict',
-        {'pred_method': 'boltz', 'boltz_use_msa': False, 'run_frustrampnn': False},
+        {'pred_method': 'boltz', 'boltz_use_msa': False, 'run_frustratometer': False},
         f'workflows/{entry}.nf')
     selected = {row.relative_path: row.logical_id for row in metadata.dependencies if row.kind == 'support_tool'}
     process = 'BoltzFromComplex' if entry == 'complex_prediction' else 'BoltzFromSequenceTask'
@@ -60,7 +60,7 @@ def test_direct_boltz_selected_helpers(entry):
 ])
 def test_legacy_esm_batch_selects_same_process_as_dispatcher(params, process):
     metadata = selected_execution_metadata('esmfold2', 'predict',
-        {'pred_method': 'esmfold2', 'run_frustrampnn': False, **params},
+        {'pred_method': 'esmfold2', 'run_frustratometer': False, **params},
         'workflows/structure_prediction.nf')
     assert {row.component_key for row in metadata.static_components} == {process}
 

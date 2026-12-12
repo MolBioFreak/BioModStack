@@ -1,5 +1,5 @@
 {
-  "schema": "bms.tool-recipe.v1",
+  "schema": "bms.tool-recipe.v2",
   "id": "dorado",
   "name": "Dorado (ONT basecalling, modkit, samtools)",
   "label": "builds-from-clean",
@@ -24,7 +24,7 @@
       "def": "apptainer/dorado.def",
       "approx_size_gb": 4,
       "sources": [
-        "nvcr.io/nvidia/cuda:12.8.0-cudnn-runtime-ubuntu22.04",
+        "nvidia/cuda:13.5.0-cudnn-runtime-ubuntu24.04",
         "https://cdn.oxfordnanoportal.com/software/analysis/dorado-2.1.2-linux-x64.tar.gz",
         "https://github.com/nanoporetech/modkit/releases/download/v0.6.4/modkit_v0.6.4_u16_x86_64.tar.gz",
         "https://github.com/samtools/samtools/releases/download/1.25/samtools-1.25.tar.bz2"
@@ -41,6 +41,13 @@
           "name": "modkit-version",
           "argv": [
             "modkit",
+            "--version"
+          ]
+        },
+        {
+          "name": "samtools-version",
+          "argv": [
+            "samtools",
             "--version"
           ]
         }

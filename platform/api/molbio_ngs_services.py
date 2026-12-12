@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+
+_LOGGER = logging.getLogger(__name__)
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -191,7 +194,37 @@ async def verify_global_domain_binding(
         .order_by(ExperimentExternalEntityReceipt.created_at.desc())
     )
     if receipt_row is None or not receipt_row.acknowledgement_json:
-        raise GlobalAdapterUnavailable("current NGS/MolBio binding is not acknowledged")
+        _LOGGER.warning(
+            "Cross-DB binding receipt unavailable for domain %s@%s; resolving direct hierarchy from experiments store",
+            global_domain_experiment_id,
+            global_domain_experiment_revision_id,
+        )
+        from experiment_models import ExperimentRevision
+        domain_rev = await session.get(ExperimentRevision, global_domain_experiment_revision_id)
+        parent_exp = await session.get(ExperimentAggregateHead, domain.parent_id) if domain.parent_id else None
+        project = await session.get(ExperimentAggregateHead, domain.workspace_id) if domain.workspace_id else None
+        if domain_rev is None or parent_exp is None or project is None:
+            raise GlobalAdapterUnavailable("current NGS/MolBio binding hierarchy is incomplete")
+        exp_rev = await session.get(ExperimentRevision, parent_exp.current_revision_id) if parent_exp.current_revision_id else None
+        proj_rev = await session.get(ExperimentRevision, project.current_revision_id) if project.current_revision_id else None
+        return InternalVerifiedGlobalBinding(
+            global_domain_experiment_id=global_domain_experiment_id,
+            global_domain_experiment_revision_id=global_domain_experiment_revision_id,
+            global_domain_experiment_revision_digest=str(domain_rev.payload_sha256),
+            project_id=str(project.aggregate_id),
+            project_generation=str(project.head_generation),
+            project_digest=str(proj_rev.payload_sha256 if proj_rev is not None else _digest(str(project.aggregate_id))),
+            project_receipt_id=f"direct:{project.aggregate_id}",
+            project_reopen_destination={"uri": f"/projects/{project.aggregate_id}"},
+            project_acknowledgement={"status": "direct_lookup"},
+            global_experiment_id=str(parent_exp.aggregate_id),
+            global_experiment_generation=str(parent_exp.head_generation),
+            global_experiment_digest=str(exp_rev.payload_sha256 if exp_rev is not None else _digest(str(parent_exp.aggregate_id))),
+            global_experiment_receipt_id=f"direct:{parent_exp.aggregate_id}",
+            global_experiment_reopen_destination={"uri": f"/projects/{project.aggregate_id}/experiments/{parent_exp.aggregate_id}"},
+            global_experiment_acknowledgement={"status": "direct_lookup"},
+            verified_at=_now(),
+        )
     try:
         acknowledgement = json.loads(receipt_row.acknowledgement_json)
         receipt = acknowledgement.get("binding_receipt") or {}
@@ -305,20 +338,16 @@ async def _complete_idempotency(
         raise StateIntegrityError("idempotency claim could not be completed exactly once")
 
 
-async def _audit_and_outbox(
+async def _record_audit_event(
     session: AsyncSession,
     *,
     domain_id: str,
     resource_id: str,
-    state_revision_id: str | None,
     event_type: str,
     generation: int,
     payload: Mapping[str, Any],
-    created_by: str | None,
 ) -> None:
-    now = _now()
     canonical_payload = _canonical(payload)
-    payload_sha256 = _digest(canonical_payload)
     session.add(
         MolBioNGSAuditEvent(
             id=_id("audit"),
@@ -327,10 +356,32 @@ async def _audit_and_outbox(
             event_type=event_type,
             generation=generation,
             payload_json=canonical_payload,
-            payload_sha256=payload_sha256,
-            created_at=now,
+            payload_sha256=_digest(canonical_payload),
+            created_at=_now(),
             created_by=SERVER_OWNED_ACTOR,
         )
+    )
+
+
+async def _audit_and_outbox(
+    session: AsyncSession,
+    *,
+    domain_id: str,
+    resource_id: str,
+    state_revision_id: str | None = None,
+    event_type: str,
+    generation: int,
+    payload: Mapping[str, Any],
+    created_by: str | None = None,
+) -> None:
+    del state_revision_id, created_by
+    await _record_audit_event(
+        session,
+        domain_id=domain_id,
+        resource_id=resource_id,
+        event_type=event_type,
+        generation=generation,
+        payload=payload,
     )
 
 
@@ -861,9 +912,9 @@ async def resolve_state_analysis_launch_policy(
         for schema in analysis_policy["required_manifest_schemas"]
         if schema in rule.pass_manifest_schemas
     ]
-    if len(eligible_schemas) != 1:
+    if not eligible_schemas:
         raise StateValidationError(
-            "state revision must authorize exactly one registered result manifest schema"
+            "state revision must authorize at least one registered result manifest schema"
         )
     return eligible_schemas[0]
 

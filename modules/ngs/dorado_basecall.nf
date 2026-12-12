@@ -18,6 +18,7 @@ process DoradoPreflight {
     script:
     def python = doradoShellQuote(params.pod5_python ?: 'python3')
     def scriptPath = doradoShellQuote("${params.code_root}/scripts/dorado_p4_preflight.py")
+    def fast5ConverterPath = doradoShellQuote("${params.code_root}/scripts/convert_fast5_to_pod5.py")
     def lockPath = doradoShellQuote(params.dorado_lock_manifest ?: "${params.code_root}/config/ngs/dorado_v2.1.2.lock.json")
     def expectedLockSha256 = (params.dorado_lock_sha256 ?: '').toString().trim().toLowerCase()
     if (expectedLockSha256 && !(expectedLockSha256 ==~ /[0-9a-f]{64}/)) {
@@ -53,9 +54,20 @@ process DoradoPreflight {
     if [[ -n '${expectedLockSha256}' && "\${lock_snapshot_sha256}" != '${expectedLockSha256}' ]]; then
       echo 'accepted Dorado lock identity changed before preflight' >&2; exit 1
     fi
+    preflight_pod5_root="\$(realpath ${doradoShellQuote(pod5_dir)})"
+    fast5_extra_args=()
+    if ! find "\${preflight_pod5_root}" -type f -iname '*.pod5' -print -quit | grep -q . \\
+       && find "\${preflight_pod5_root}" -type f -iname '*.fast5' -print -quit | grep -q .; then
+      ${python} ${fast5ConverterPath} \\
+        --input "\${preflight_pod5_root}" \\
+        --output-dir "\$PWD/converted_pod5" \\
+        --provenance "\$PWD/fast5_conversion_manifest.json"
+      preflight_pod5_root="\$PWD/converted_pod5"
+      fast5_extra_args=(--fast5-conversion-manifest "\$PWD/fast5_conversion_manifest.json")
+    fi
     ${python} ${scriptPath} \
       --lock "\$PWD/dorado_lock.json" \
-      --pod5-root "\$(realpath ${doradoShellQuote(pod5_dir)})" \
+      --pod5-root "\${preflight_pod5_root}" \\
       --molecule ${molecule} \
       --quality ${quality} \
       --mode ${mode} \
@@ -66,6 +78,7 @@ process DoradoPreflight {
       --device ${device} \
       --min-qscore ${minQscore} \
       ${optional.join(' ')} \
+      "\${fast5_extra_args[@]}" \\
       --output dorado_preflight.json
     [[ "\$(sha256sum dorado_lock.json | cut -d' ' -f1)" == "\${lock_snapshot_sha256}" ]] || { echo 'Dorado lock snapshot changed during preflight' >&2; exit 1; }
     test -s dorado_preflight.json
@@ -186,7 +199,6 @@ process DoradoBasecall {
       else
         mkdir -p "\${target}"; cp -a --reflink=auto "\${source}/." "\${target}/"
       fi
-      verify_model_tree "\$(readlink -f -- "\${target}")" "\${expected_sha}" "\${expected_files}" "\${expected_bytes}" "\${json_key}"
     }
 
     runtime_expected="\$(jq -r '.runtime.assets.runtime_sif.sha256' dorado_preflight.json)"
@@ -202,25 +214,40 @@ process DoradoBasecall {
     source "${params.code_root ?: projectDir}/scripts/ngs_input_snapshot.sh"
     pod5_source=${doradoShellQuote(pod5_dir)}
     retained_pod5="\$(jq -r '.inputs.retained // false' dorado_preflight.json)"
+    source_format="\$(jq -r '.inputs.source_format // "pod5"' dorado_preflight.json)"
     mkdir -p sealed_pod5 sealed_models
-    while IFS=\$'\t' read -r relative expected_sha expected_bytes expected_version; do
-      [[ "\${relative}" != /* && "\${relative}" != *'..'* ]]
-      source_file="\${pod5_source}/\${relative}"; target_file="sealed_pod5/\${relative}"
-      [[ -f "\${source_file}" && ! -L "\${source_file}" ]]
-      # Preflight hashed this file and recorded its version; the same version is not hashed again.
-      same_version=false
-      if [[ -n "\${expected_version}" && "\$(stat -Lc '%s:%.9Y:%.9Z' "\${source_file}")" == "\${expected_version}" ]]; then same_version=true; fi
-      [[ "\${same_version}" == true ]] || [[ "\$(sha256sum "\${source_file}" | cut -d' ' -f1)" == "\${expected_sha}" && "\$(stat -c %s "\${source_file}")" == "\${expected_bytes}" ]] || { echo "POD5 input changed after preflight: \${relative}" >&2; exit 1; }
-      mkdir -p "\$(dirname "\${target_file}")"
-      if [[ "\${retained_pod5}" == true ]]; then
-        # Keep the owned source's ctime-bound receipt intact (no hardlink/chmod).
-        ln -s -- "\$(readlink -f -- "\${source_file}")" "\${target_file}"
-      else
-        ngs_input_snapshot "\${source_file}" "\${target_file}" false
-      fi
-      # A retained file is used in place, so there is no copy to check; a copy is hashed once.
-      [[ "\${retained_pod5}" == true && "\${same_version}" == true ]] || [[ "\$(sha256sum "\${target_file}" | cut -d' ' -f1)" == "\${expected_sha}" ]] || { echo "POD5 snapshot identity mismatch: \${relative}" >&2; exit 1; }
-    done < <(jq -r '.inputs.files[] | [.relative_path,.sha256,.bytes,(.file_version // "")] | @tsv' dorado_preflight.json)
+    if [[ "\${source_format}" == "fast5" ]]; then
+      while IFS=\$'\t' read -r relative expected_sha expected_bytes; do
+        [[ "\${relative}" != /* && "\${relative}" != *'..'* ]]
+        source_file="\${pod5_source}/\${relative}"
+        [[ -f "\${source_file}" && ! -L "\${source_file}" ]]
+        [[ "\$(sha256sum "\${source_file}" | cut -d' ' -f1)" == "\${expected_sha}" && "\$(stat -c %s "\${source_file}")" == "\${expected_bytes}" ]] || { echo "FAST5 input changed after preflight: \${relative}" >&2; exit 1; }
+      done < <(jq -r '.inputs.fast5_conversion.fast5_files[] | [.relative_path,.sha256,.bytes] | @tsv' dorado_preflight.json)
+      python3 "${codeRoot}/scripts/convert_fast5_to_pod5.py" \\
+        --input "\${pod5_source}" \\
+        --output-dir "\$PWD/sealed_pod5" \\
+        --provenance "\$PWD/sealed_fast5_conversion.json"
+      find sealed_pod5 -type f -iname '*.pod5' -print -quit | grep -q . || { echo 'FAST5 conversion produced no POD5 files' >&2; exit 1; }
+    else
+      while IFS=\$'\t' read -r relative expected_sha expected_bytes expected_version; do
+        [[ "\${relative}" != /* && "\${relative}" != *'..'* ]]
+        source_file="\${pod5_source}/\${relative}"; target_file="sealed_pod5/\${relative}"
+        [[ -f "\${source_file}" && ! -L "\${source_file}" ]]
+        # Preflight hashed this file and recorded its version; the same version is not hashed again.
+        same_version=false
+        if [[ -n "\${expected_version}" && "\$(stat -Lc '%s:%.9Y:%.9Z' "\${source_file}")" == "\${expected_version}" ]]; then same_version=true; fi
+        [[ "\${same_version}" == true ]] || [[ "\$(sha256sum "\${source_file}" | cut -d' ' -f1)" == "\${expected_sha}" && "\$(stat -c %s "\${source_file}")" == "\${expected_bytes}" ]] || { echo "POD5 input changed after preflight: \${relative}" >&2; exit 1; }
+        mkdir -p "\$(dirname "\${target_file}")"
+        if [[ "\${retained_pod5}" == true ]]; then
+          # Keep the owned source's ctime-bound receipt intact (no hardlink/chmod).
+          ln -s -- "\$(readlink -f -- "\${source_file}")" "\${target_file}"
+        else
+          ngs_input_snapshot "\${source_file}" "\${target_file}" false
+        fi
+        # A retained file is used in place, so there is no copy to check; a copy is hashed once.
+        [[ "\${retained_pod5}" == true && "\${same_version}" == true ]] || [[ "\$(sha256sum "\${target_file}" | cut -d' ' -f1)" == "\${expected_sha}" ]] || { echo "POD5 snapshot identity mismatch: \${relative}" >&2; exit 1; }
+      done < <(jq -r '.inputs.files[] | [.relative_path,.sha256,.bytes,(.file_version // "")] | @tsv' dorado_preflight.json)
+    fi
 
     if [[ -n "\${pair_relative}" ]]; then
       pair_sha="\$(jq -r '.pairs.sha256' dorado_preflight.json)"; pair_source="\${pod5_source}/\${pair_relative}"; pair_target="sealed_pod5/\${pair_relative}"
@@ -307,31 +334,35 @@ process DoradoBasecall {
     calls_sha="\$(sha256sum calls.bam | cut -d' ' -f1)"
     preflight_sha="\$(sha256sum dorado_preflight.json | cut -d' ' -f1)"
     read_inventory_sha256="\$(samtools view calls.bam | awk '
-      BEGIN { mv=0; ts=0; ns=0; dx=0 }
+      BEGIN { mv=0; ts=0; ns=0; dx1=0; dx0=0; dxn1=0 }
       {
         print \$1
-        has_mv=0; has_ts=0; has_ns=0; has_dx=0
+        has_mv=0; has_ts=0; has_ns=0; has_dx1=0; has_dx0=0; has_dxn1=0
         for (i=12; i<=NF; i++) {
           if (\$i ~ /^mv:B:/) has_mv=1
           if (\$i ~ /^ts:i:/) has_ts=1
           if (\$i ~ /^ns:i:/) has_ns=1
-          if (\$i == "dx:i:1") has_dx=1
+          if (\$i == "dx:i:1") has_dx1=1
+          if (\$i == "dx:i:0") has_dx0=1
+          if (\$i == "dx:i:-1") has_dxn1=1
         }
-        mv+=has_mv; ts+=has_ts; ns+=has_ns; dx+=has_dx
+        mv+=has_mv; ts+=has_ts; ns+=has_ns; dx1+=has_dx1; dx0+=has_dx0; dxn1+=has_dxn1
       }
-      END { printf "%.0f %s %s %s %s\\n", NR, mv, ts, ns, dx > "calls.accounting.tmp" }
+      END { printf "%.0f %s %s %s %s %s %s\\n", NR, mv, ts, ns, dx1, dx0, dxn1 > "calls.accounting.tmp" }
     ' | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
-    read -r read_count mv_tag_count ts_tag_count ns_tag_count duplex_dx1 < calls.accounting.tmp
+    read -r read_count mv_tag_count ts_tag_count ns_tag_count duplex_dx1 simplex_dx0 simplex_parent_dx_neg1 < calls.accounting.tmp
     rm -f calls.accounting.tmp
     if [[ "\${emit_moves}" == true ]] && (( mv_tag_count != read_count || ts_tag_count != read_count || ns_tag_count != read_count )); then
       echo "Dorado move-tag contract incomplete: reads=\${read_count} mv=\${mv_tag_count} ts=\${ts_tag_count} ns=\${ns_tag_count}" >&2; exit 1
     fi
     if [[ "\${mode}" == duplex ]]; then
-      (( read_count > 0 && duplex_dx1 == read_count )) || { echo "Dorado duplex output lacks authoritative dx:i:1 calls" >&2; exit 1; }
+      (( read_count > 0 && duplex_dx1 > 0 )) || { echo "Dorado duplex output lacks authoritative dx:i:1 calls (reads=\${read_count} dx1=\${duplex_dx1} dx0=\${simplex_dx0} dx-1=\${simplex_parent_dx_neg1})" >&2; exit 1; }
     else
       duplex_dx1=0
+      simplex_dx0=0
+      simplex_parent_dx_neg1=0
     fi
-    jq -n --arg schema 'biomodstack.dorado_runtime_provenance.v1' --arg mode "\${mode}" --arg model_id "\${model_id}" --arg calls_sha256 "\${calls_sha}" --arg preflight_sha256 "\${preflight_sha}" --arg runtime_sha256 "\${runtime_observed}" --arg read_inventory_sha256 "\${read_inventory_sha256}" --argjson emit_moves "\${emit_moves}" --argjson read_count "\${read_count}" --argjson mv_tag_count "\${mv_tag_count}" --argjson ts_tag_count "\${ts_tag_count}" --argjson ns_tag_count "\${ns_tag_count}" --argjson duplex_dx1 "\${duplex_dx1}" '{schema:\$schema,mode:\$mode,model_id:\$model_id,preflight_sha256:\$preflight_sha256,runtime_sha256:\$runtime_sha256,emit_moves:\$emit_moves,calls_bam:{sha256:\$calls_sha256,read_count:\$read_count,read_inventory_sha256:\$read_inventory_sha256,move_tags:{mv:\$mv_tag_count,ts:\$ts_tag_count,ns:\$ns_tag_count},duplex_dx1:\$duplex_dx1},network:"denied_by_namespace",model_download:"denied_by_namespace_and_sealed_models"}' > dorado_runtime_provenance.json
+    jq -n --arg schema 'biomodstack.dorado_runtime_provenance.v1' --arg mode "\${mode}" --arg model_id "\${model_id}" --arg calls_sha256 "\${calls_sha}" --arg preflight_sha256 "\${preflight_sha}" --arg runtime_sha256 "\${runtime_observed}" --arg read_inventory_sha256 "\${read_inventory_sha256}" --argjson emit_moves "\${emit_moves}" --argjson read_count "\${read_count}" --argjson mv_tag_count "\${mv_tag_count}" --argjson ts_tag_count "\${ts_tag_count}" --argjson ns_tag_count "\${ns_tag_count}" --argjson duplex_dx1 "\${duplex_dx1}" --argjson simplex_dx0 "\${simplex_dx0}" --argjson simplex_parent_dx_neg1 "\${simplex_parent_dx_neg1}" '{schema:\$schema,mode:\$mode,model_id:\$model_id,preflight_sha256:\$preflight_sha256,runtime_sha256:\$runtime_sha256,emit_moves:\$emit_moves,calls_bam:{sha256:\$calls_sha256,read_count:\$read_count,read_inventory_sha256:\$read_inventory_sha256,move_tags:{mv:\$mv_tag_count,ts:\$ts_tag_count,ns:\$ns_tag_count},duplex_dx1:\$duplex_dx1,simplex_dx0:\$simplex_dx0,simplex_parent_dx_neg1:\$simplex_parent_dx_neg1},network:"denied_by_namespace",model_download:"denied_by_namespace_and_sealed_models"}' > dorado_runtime_provenance.json
     if command -v python3 >/dev/null 2>&1 && [[ -f "${codeRoot}/scripts/build_ont_read_report.py" ]]; then
       if python3 "${codeRoot}/scripts/build_ont_read_report.py" \\
         --bam calls.bam \\

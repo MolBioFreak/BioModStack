@@ -499,23 +499,20 @@ def test_cm3_004b_caller_cannot_set_server_authority(authority: str) -> None:
         validate_request_params(params)
 
 
-def test_cm_request_builder_derives_canonical_frustrampnn_structure_normalization() -> None:
-    from services.frustrampnn.settings import default_settings
-
+def test_cm_request_builder_enforces_singleresidue_scan_in_frustratometer_settings() -> None:
     params = _request_params("confornets")
-    settings = default_settings().model_dump(mode="json", exclude_none=False)
-    settings["source_structure"] = {
-        "selected_model_number": 9,
-        "preferred_altloc": "B",
+    params["frustratometer_settings"] = {
+        "modes": ["mutational"],
+        "singleresidue_scan": False,
+        "cutoff": 8.5,
     }
-    params["frustrampnn_settings"] = settings
 
     validated = validate_request_params(params)
 
-    assert validated.request_fields["frustrampnn_settings"]["source_structure"] == {
-        "selected_model_number": 1,
-        "preferred_altloc": "",
-    }
+    assert validated.request_fields["frustratometer_requiredness"] == "required"
+    assert validated.request_fields["frustratometer_settings"]["modes"] == ["singleresidue", "mutational"]
+    assert validated.request_fields["frustratometer_settings"]["singleresidue_scan"] is True
+    assert validated.request_fields["frustratometer_settings"]["cutoff"] == 8.5
 
 
 @pytest.mark.parametrize(
@@ -917,11 +914,16 @@ async def test_cm3_004dc_submit_route_persists_state_comparison_authority(
         assert persisted.request_json["feature_policy"]["rna_msa_enabled"] is False
         monkeypatch.setenv("BMS_RESULTS_DIR", str(tmp_path / "results"))
         monkeypatch.setattr(nextflow, "get_results_dir", lambda: tmp_path / "results")
-        invocation = nextflow.compile_nextflow_invocation(
-            job.model_id, job.mode, job.params, job.output_dir,
-            job_id=job.id, _preview_only=True,
+        from services.conformational_mapping.request_builder import canonical_msa_params
+        assert job.params["run_frustratometer"] is True
+        assert canonical_msa_params(persisted.request_json)["protenix_use_rna_msa"] is False
+        entrypoint = nextflow.resolve_nextflow_entrypoint(
+            effective_profile="conformational_mapping",
+            model_id=job.model_id,
+            mode=job.mode,
+            params=job.params,
         )
-        assert invocation.entrypoint == "workflows/conformational_mapping.nf"
+        assert entrypoint == "workflows/conformational_mapping.nf"
     finally:
         await session.close()
         await engine.dispose()

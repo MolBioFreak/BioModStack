@@ -6,6 +6,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { AnnotationSourceStatus } from './utils/annotationSources';
+import { ModelDocumentationLinks } from '../ModelDocumentationLinks';
 import {
     focusTrapTarget,
     restoreFocusIfConnected,
@@ -185,6 +186,8 @@ export function AutoAnnotatePanel({
                         </span>
                     </div>
                 </div>
+
+                <ModelDocumentationLinks topics={['plannotate']} title="pLannotate docs" compact className="mb-4" />
 
                 {/* Settings */}
                 <div className="space-y-4">

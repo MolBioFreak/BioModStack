@@ -6,31 +6,33 @@ icon: activity
 color: "#22C55E"
 experimental: false
 description: >
-  Run reproducible biomolecular molecular-dynamics jobs with engine-neutral
-  contracts. GROMACS is the engine.
+  CUDA molecular dynamics with GROMACS, AmberTools prep, and trajectory
+  analysis.
 goal: >
-  Validate a versioned MD job specification, prepare deterministic topology and
-  restart artifacts, execute independent replicas, and publish checksum-bound
-  trajectory, structure, and provenance artifacts.
+  Validate a canonical bms.md.job.v3 specification, prepare deterministic
+  topology and coordinate bundles, execute independent restart-safe replicas,
+  and publish checksum-bound trajectories, PBC-imaged structures, provenance,
+  and convergence diagnostics.
 status: >
-  Protein systems are supported first. Protein-DNA and
-  protein-ligand capabilities remain gated until their benchmark and force-field
-  acceptance criteria pass. Production fan-out is fail-closed; the local wrapper
-  is development-only and is never used as an automatic fallback.
+  Standard protein (native GROMACS 2026.2 AMBER19SB + OPC) and protein-DNA
+  (AmberTools 26.0 ff19SB + OL15 + OPC with ParmEd CMAP splitting and
+  single-point energy parity verification) profiles are supported. Arbitrary
+  small-molecule ligands and covalent adducts require custom native prepared
+  inputs. The MDEngine protocol is designed for clean future OpenMM extension.
 
 stages:
   - name: Validate
-    tool: BMS MD Contract
-    description: Validate the versioned job specification, input structure, engine, force field, replica count, seed policy, and convergence thresholds.
+    tool: BMS MD Contract (bms.md.job.v3)
+    description: Validate starting-structure admission, chemistry profile or native GROMACS inputs, replica count, deterministic seeds, and stage MDP bounds.
   - name: Prepare
-    tool: GROMACS Adapter
-    description: Prepare topology, coordinates, integrator inputs, force-field metadata, and deterministic replica seeds.
+    tool: GROMACS 2026.2 / AmberTools 26.0 + ParmEd 4.3.1
+    description: Prepare topologies, coordinates, and water/ion boxes natively in GROMACS 2026.2 (proteins) or via AmberTools + ParmEd with single-point GROMACS energy parity verification (protein-DNA).
   - name: Simulate
-    tool: Nextflow Replica Workers
-    description: Run independent restart-safe replicas with isolated work and publish directories.
-  - name: Publish
-    tool: BMS Result Contract
-    description: Publish normalized structures, trajectories, logs, checksums, provenance, and an artifact manifest. Analysis availability is reported separately and never implied by this launch template.
+    tool: Nextflow Replica Workers (GromacsEngine)
+    description: Run independent restart-safe CUDA replicas with post-minimization restraint references, atomic stage ledgers, and isolated work/publish directories.
+  - name: Analyze & Publish
+    tool: MDAnalysis + Stats Toolkit
+    description: Compute PBC-imaged RMSD/Rg/RMSF/specialized metrics per replica, evaluate autocorrelation-adjusted convergence diagnostics, and publish checksum-bound manifests.
 
 preset_params:
   template_model_id: molecular_dynamics
@@ -44,7 +46,7 @@ user_params:
     label: MD Job Specification
     type: file
     required: true
-    description: Versioned JSON or YAML MD job specification. Use the BMS MD schema; implicit engine or force-field defaults are rejected.
+    description: Canonical bms.md.job.v3 JSON specification compiled by the MD launcher or provided directly for native prepared/compiled GROMACS runs.
 
   - name: structure_file
     ui_group: Inputs
@@ -52,7 +54,7 @@ user_params:
     label: Starting Structure
     type: file
     required: true
-    description: Starting PDB or mmCIF structure referenced by the job specification.
+    description: Starting PDB or mmCIF structure (guided lane) or prepared GROMACS coordinate/topology inputs (native lane).
 
   - name: engine
     ui_group: Runtime
@@ -61,11 +63,11 @@ user_params:
     type: enum
     required: true
     default: gromacs
-    description: Explicit execution backend. No automatic cross-engine fallback is permitted.
+    description: Explicit execution backend. GROMACS 2026.2 is the active production engine; OpenMM support plugs into the same MDEngine seam.
     enum:
       - gromacs
     enum_labels:
-      gromacs: GROMACS (Phase 1 production)
+      gromacs: GROMACS 2026.2 (CUDA)
 
   - name: replicas
     ui_group: Runtime
@@ -76,7 +78,7 @@ user_params:
     default: 3
     min: 1
     max: 64
-    description: Independently seeded replicas. Production execution uses durable parent/child orchestration rather than in-process fan-out.
+    description: Independently seeded replicas executed as durable singleton child jobs.
 
   - name: production_ns
     ui_group: Runtime
@@ -88,35 +90,22 @@ user_params:
     min: 0.001
     description: Requested production duration for each replica.
 
-  - name: seed_policy
-    ui_group: Reproducibility
-    ui_order: 10
-    label: Seed Policy
-    type: enum
-    required: true
-    default: derived
-    description: Deterministic derivation is recommended; explicit seeds remain available for exact replay.
-    enum:
-      - derived
-      - explicit
-    enum_labels:
-      derived: Deterministic derived seeds
-      explicit: Explicit per-replica seeds
-
   - name: force_field
     ui_group: System
     ui_order: 10
-    label: Force Field
+    label: Chemistry Profile
     type: enum
     required: true
-    default: charmm36m
-    description: Explicit force-field family; acceptance remains system-class specific.
+    default: amber_ff19sb_opc_protein_v1
+    description: Curated chemistry profile governing force field, water model, and preparation owner.
     enum:
-      - charmm36m
-      - amber14sb
+      - amber_ff19sb_opc_protein_v1
+      - amber_ff19sb_ol15_opc_protein_dna_v1
+      - gmx_amber99sb_ildn_tip3p_smoke_v1
     enum_labels:
-      charmm36m: CHARMM36m
-      amber14sb: AMBER14SB
+      amber_ff19sb_opc_protein_v1: AMBER19SB + OPC (Native GROMACS 2026.2, protein)
+      amber_ff19sb_ol15_opc_protein_dna_v1: AMBER ff19SB + OL15 + OPC (AmberTools + ParmEd, protein-DNA)
+      gmx_amber99sb_ildn_tip3p_smoke_v1: AMBER99SB-ILDN + TIP3P (Native GROMACS smoke)
 
   - name: solvent_model
     ui_group: System
@@ -124,11 +113,13 @@ user_params:
     label: Solvent Model
     type: enum
     required: true
-    default: tip3p
+    default: opc
     enum:
+      - opc
       - tip3p
     enum_labels:
-      tip3p: TIP3P
+      opc: OPC (4-point, recommended for AMBER19SB)
+      tip3p: TIP3P (smoke profile)
 
   - name: notes
     ui_group: Metadata
@@ -139,9 +130,5 @@ user_params:
     description: Optional operator notes stored with the job provenance.
 
 docs:
-  - title: Molecular Dynamics Architecture
-    path: docs/Molecular_Dynamics_Architecture.md
-  - title: Molecular Dynamics User Guide
-    path: docs/Molecular_Dynamics_User_Guide.md
-  - title: Molecular Dynamics Validation
-    path: docs/Molecular_Dynamics_Validation.md
+  - title: Molecular Dynamics Suite
+    path: docs/Molecular_Dynamics_Suite.md

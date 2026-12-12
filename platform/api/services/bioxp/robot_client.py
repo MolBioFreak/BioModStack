@@ -12,6 +12,7 @@ from hashlib import sha256
 
 from typing import Any, Literal
 from urllib.parse import quote
+from uuid import uuid4
 
 import httpx
 from pydantic import (
@@ -46,6 +47,7 @@ DEFAULT_ROBOT_ROUTES: Mapping[str, tuple[str, str, float]] = {
     "save_tip_offset": ("PUT", "/liquid/pipette/tip-offsets", 10.0),
     "set_loaded_tip_type": ("POST", "/liquid/pipette/tip-type", 15.0),
     "confirm_tip_removal": ("POST", "/liquid/confirm-tip-removal", 125.0),
+    "pipette_reinitialize": ("POST", "/liquid/reinitialize", 185.0),
     "lld_profiles": ("GET", "/liquid/pipette/lld-profiles", 10.0),
     "save_lld_profile": ("PUT", "/liquid/pipette/lld-profiles", 10.0),
     "depth_offsets": ("GET", "/liquid/pipette/depth-offsets", 10.0),
@@ -96,6 +98,7 @@ DEFAULT_ROBOT_ROUTES: Mapping[str, tuple[str, str, float]] = {
     "operator_deck_state": ("GET", "/operator/deck/state", 10.0),
     "operator_tip_trays": ("GET", "/operator/tip-trays", 10.0),
     "chiller_snapshot": ("GET", "/chiller/snapshot", 5.0),
+    "thermal_snapshot": ("GET", "/thermal/snapshot", 5.0),
     "thermal_fan_services": ("GET", "/thermal/fan-services", 5.0),
     "operator_deck_record": ("POST", "/operator/deck/record", 30.0),
     "operator_command_status_v2": ("GET", "/operator/v2/commands/{command_id}", 5.0),
@@ -635,11 +638,13 @@ class BioXpRobotClient:
             raise RobotTransportError(f"Unknown BioXP robot route key: {route_name}") from exc
         path = _render_route_path(path_template, path_params)
         headers: dict[str, str] = {}
-        if route_name in {"pipette_readback", "pipette_application_plan", "pipette_request_lookup", "confirm_tip_removal"}:
+        if route_name in {"pipette_readback", "pipette_application_plan", "pipette_request_lookup", "confirm_tip_removal", "pipette_reinitialize"}:
             # The connection lease carries this request-scoped identity unchanged.
             # It is transport metadata, never part of the robot's liquid body.
             json_data = dict(json_data or {})
             key = json_data.pop("idempotency_key", None)
+            if route_name == "pipette_reinitialize" and key is None:
+                key = f"pipette-reinitialize:{uuid4().hex}"
             if not isinstance(key, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{7,199}", key) is None:
                 raise RobotTransportError("Direct-liquid requests require a valid idempotency key")
             headers["Idempotency-Key"] = key
@@ -666,10 +671,23 @@ class BioXpRobotClient:
                     except ValueError:
                         detail = response.text[:1000]
                     raise RobotResponseError(response.status_code, detail)
-                return response.json()
+                payload = response.json()
+                if route_name == "pipette_reinitialize":
+                    # The robot may return HTTP 200 with ok=False when WR or Q1 fails;
+                    # never treat that as a successful reinitialization.
+                    if not isinstance(payload, dict) or payload.get("ok") is not True:
+                        raise RobotResponseError(502, payload)
+                return payload
             except RobotResponseError:
                 raise
-            except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
+            except httpx.PoolTimeout as exc:
+                if attempt + 1 < attempts:
+                    continue
+                raise RobotTimeoutError(
+                    "BioXP robot request timed out waiting for a local connection pool slot",
+                    dispatched=False,
+                ) from exc
+            except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.WriteTimeout) as exc:
                 if attempt + 1 < attempts:
                     continue
                 raise RobotTimeoutError(

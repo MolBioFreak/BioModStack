@@ -1,0 +1,198 @@
+{
+  "schema": "bms.tool-recipe.v1",
+  "id": "colabfold-cuda",
+  "name": "ColabFold-CUDA (raw CUDA multi-GPU fast path for Protenix v2, Boltz-2, ESMFold2.1, BioEmu2, RFD4-Proteina, OpenDDE v2)",
+  "label": "builds-from-clean",
+  "modules": [
+    "structure_prediction",
+    "design"
+  ],
+  "upstream": {
+    "homepage": "https://github.com/sokrypton/colabfold-cuda",
+    "also": [
+      "https://github.com/sokrypton/colabfold-cpp"
+    ]
+  },
+  "license": {
+    "id": "MIT",
+    "url": "https://github.com/sokrypton/colabfold-cuda/blob/b3b5187eb624132aa8ab1593cad1dd4793c9d7d9/LICENSE"
+  },
+  "notes": "Compiles sokrypton/colabfold-cuda (commit b3b5187eb624132aa8ab1593cad1dd4793c9d7d9, submodule cpp f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23) + versioned BMS kernel/VRAM patch set (b0beef8af34d) for sm_75..sm_120 in a multi-stage CUDA 12.9 runtime container (no PyTorch or JAX). Model weights are kept separate by license and pre-decompressed into .raw/ shards for read-only runtime bind mounts. Reuses staged Protenix/OpenDDE components.cif via --ccd=.",
+  "images": [
+    {
+      "filename": "colabfold_cuda.sif",
+      "def": "apptainer/colabfold_cuda.def",
+      "approx_size_gb": 1.2,
+      "run_definition_test": true,
+      "sources": [
+        "docker://nvidia/cuda:12.9.1-devel-ubuntu24.04",
+        "docker://nvidia/cuda:12.9.1-runtime-ubuntu24.04",
+        "https://github.com/sokrypton/colabfold-cuda @ b3b5187eb624132aa8ab1593cad1dd4793c9d7d9",
+        "https://github.com/sokrypton/colabfold-cpp @ f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23"
+      ],
+      "smoke": [
+        {
+          "name": "colabfold-cuda-provenance",
+          "argv": [
+            "python3",
+            "-c",
+            "import json, pathlib; d = json.loads(pathlib.Path('/opt/colabfold-cuda/BUILD_PROVENANCE.json').read_text()); assert d['upstream_commit'] == 'b3b5187eb624132aa8ab1593cad1dd4793c9d7d9' and d['upstream_modified'] is True and d['bms_patch_set_sha256'] == 'b0beef8af34d9975c4a3e6e8da8036f9febaaedebb7a7103df5ded7f21fbb150'"
+          ]
+        }
+      ]
+    }
+  ],
+  "weights": [
+    {
+      "id": "boltz2-int8",
+      "required": true,
+      "approx_size_gb": 1.0,
+      "license": {
+        "id": "MIT",
+        "url": "https://github.com/jwohlwend/boltz/blob/main/LICENSE"
+      },
+      "present_if": [
+        "colabfold_cuda/af3am-boltz2/boltz2.int8.bin.zst",
+        "colabfold_cuda/af3am-boltz2/boltz2.int8.bin.zst.raw/done"
+      ],
+      "fetch": {
+        "type": "container",
+        "source": "sokrypton/af3-any-model @ ba282d31e471ec044458e8653dcbbe22150ff346",
+        "argv": [
+          "bms-cf-fetch-stage",
+          "--weights-dir=/weights/colabfold_cuda",
+          "--fetch-weights-bin=/opt/colabfold-cuda/bin/fetch-weights",
+          "--models",
+          "boltz2"
+        ]
+      }
+    },
+    {
+      "id": "bioemu2-int8",
+      "required": true,
+      "approx_size_gb": 1.0,
+      "license": {
+        "id": "MIT",
+        "url": "https://huggingface.co/microsoft/bioemu2"
+      },
+      "present_if": [
+        "colabfold_cuda/af3am-bioemu2/bioemu2.int8.bin.zst",
+        "colabfold_cuda/af3am-bioemu2/bioemu2.int8.bin.zst.raw/done"
+      ],
+      "fetch": {
+        "type": "container",
+        "source": "sokrypton/af3-any-model @ cd1c01aa9a963a5e4e45782f456680b299c63fcb",
+        "argv": [
+          "bms-cf-fetch-stage",
+          "--weights-dir=/weights/colabfold_cuda",
+          "--fetch-weights-bin=/opt/colabfold-cuda/bin/fetch-weights",
+          "--models",
+          "bioemu2"
+        ]
+      }
+    },
+    {
+      "id": "esmfold2-1-int8",
+      "required": false,
+      "approx_size_gb": 11.5,
+      "license": {
+        "id": "Cambrian-Open-License",
+        "url": "https://github.com/Biohub/esm"
+      },
+      "present_if": [
+        "colabfold_cuda/af3am-esmc/esmc.bin.zst",
+        "colabfold_cuda/af3am-esmc/esmc.bin.zst.raw/done",
+        "colabfold_cuda/af3am-esmfold2_1/esmfold2_1.int8.bin.zst",
+        "colabfold_cuda/af3am-esmfold2_1/esmfold2_1.int8.bin.zst.raw/done",
+        "colabfold_cuda/af3am-esmfold2_1/esmfold2_1.lm.npz.raw/done",
+        "colabfold_cuda/af3am-esmfold2_1_fast/esmfold2_1_fast.int8.bin.zst",
+        "colabfold_cuda/af3am-esmfold2_1_fast/esmfold2_1_fast.int8.bin.zst.raw/done",
+        "colabfold_cuda/af3am-esmfold2_1_fast/esmfold2_1_fast.lm.npz.raw/done"
+      ],
+      "fetch": {
+        "type": "container",
+        "source": "sokrypton/af3-any-model @ a6d5b4833d57d5707dd1c22653e9de9e5da186be",
+        "argv": [
+          "bms-cf-fetch-stage",
+          "--weights-dir=/weights/colabfold_cuda",
+          "--models",
+          "esmc",
+          "esmfold2_1",
+          "esmfold2_1_fast"
+        ]
+      }
+    },
+    {
+      "id": "rfd4p-int8",
+      "required": false,
+      "approx_size_gb": 0.5,
+      "license": {
+        "id": "BSD-3-Clause",
+        "url": "https://huggingface.co/nvidia/RFD4-Proteina"
+      },
+      "present_if": [
+        "colabfold_cuda/model-rfd4p-int8/manifest.json",
+        "colabfold_cuda/model-rfd4p-int8/config.json"
+      ],
+      "fetch": {
+        "type": "container",
+        "source": "sokrypton/rfd4-proteina-webgpu @ 7e93c47674eb04febff48c24e34388209f8718c3",
+        "argv": [
+          "bms-cf-fetch-stage",
+          "--weights-dir=/weights/colabfold_cuda",
+          "--fetch-weights-bin=/opt/colabfold-cuda/bin/fetch-weights",
+          "--models",
+          "rfd4p"
+        ]
+      }
+    },
+    {
+      "id": "protenix2-int8",
+      "required": false,
+      "approx_size_gb": 0.6,
+      "license": {
+        "id": "Protenix-v2-proprietary",
+        "url": "https://github.com/bytedance/Protenix#readme"
+      },
+      "present_if": [
+        "colabfold_cuda/af3am-protenix2/protenix2.int8.bin.zst",
+        "colabfold_cuda/af3am-protenix2/protenix2.int8.bin.zst.raw/done"
+      ],
+      "fetch": {
+        "type": "container",
+        "source": "sokrypton/af3-any-model @ 98f787eacd6e49cdba88e044622773a8702f03fe (subject to Protenix v2 terms)",
+        "argv": [
+          "bms-cf-fetch-stage",
+          "--weights-dir=/weights/colabfold_cuda",
+          "--fetch-weights-bin=/opt/colabfold-cuda/bin/fetch-weights",
+          "--models",
+          "protenix2"
+        ]
+      }
+    },
+    {
+      "id": "opendde-v2-int8",
+      "required": false,
+      "approx_size_gb": 1.5,
+      "license": {
+        "id": "OpenDDE-v2 Community License",
+        "url": "https://huggingface.co/aurekaresearch/OpenDDE"
+      },
+      "present_if": [
+        "colabfold_cuda/af3am-opendde_v2/opendde_v2.int8.bin.zst",
+        "colabfold_cuda/af3am-opendde_v2/opendde_v2.int8.bin.zst.raw/done"
+      ],
+      "fetch": {
+        "type": "container",
+        "source": "sokrypton/af3-any-model @ 73fab36883c193147799069fe40ce9d3b7eb0b10 (OpenDDE-v2 Community License)",
+        "argv": [
+          "bms-cf-fetch-stage",
+          "--weights-dir=/weights/colabfold_cuda",
+          "--fetch-weights-bin=/opt/colabfold-cuda/bin/fetch-weights",
+          "--models",
+          "opendde_v2"
+        ]
+      }
+    }
+  ]
+}

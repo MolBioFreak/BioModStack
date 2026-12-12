@@ -2,7 +2,6 @@
   "adapter_registry_sha256": "a69045c2c4f120076c23172bf4032c1f5fb083066911e3cc20166980d91121c1",
   "baseline_source_commit": "1d41fb50300a4e574670f6a02a0345e597ac9ed4",
   "baseline_source_tree": "af85061039a5fafdcb828336f09ea6355713d1a9",
-  "branch_closure_sha256": "0d3f37b6e5b972f33450d05591ff06d404cd13b2c75490b2b3850f2deed00647",
   "capabilities": [
     {
       "accepted_source_roles": [
@@ -27,7 +26,7 @@
       ],
       "entrypoint_owner": null,
       "exposure_state": "internal",
-      "inventory_sha256": "708630a2961ae8e447dab0a2938098b962e8a238bf1218213b685c0e538addc1",
+      "inventory_sha256": "36a1f5c669ff223db0e122baabdc75e62b967123675d6c95cda471ec9a157931",
       "label": "Gibson Assembly",
       "launch_mode": "domain_operation",
       "materializer_owner": null,
@@ -55,58 +54,6 @@
       ],
       "parameter_schema_id": "bms.operation-parameters.molbio.assembly.gibson.v1",
       "parameter_schema_sha256": "58ca18495534f4bd3bbe3c98b3999fe62d52da678154868a7fe847f6da9ffdf1",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native route consumes raw objects or sequences while the Project schema uses immutable revisions. No bound revision-resolution/materialization adapter exists.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Deterministic domain operation; scheduled reuse does not apply.",
-          "gate": "workflow_reuse",
-          "state": "not_applicable"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": null,
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -154,7 +101,7 @@
       ],
       "entrypoint_owner": null,
       "exposure_state": "internal",
-      "inventory_sha256": "e5e65c2458e7f24aaceba1ac5ef6b8fe5b822b5a18f36dc3d6f0c2e2b8db8493",
+      "inventory_sha256": "3bf22040359a94d11020196c0ca5b38726963d1e182beaa65f16bba17fc3855a",
       "label": "Golden Gate Assembly",
       "launch_mode": "domain_operation",
       "materializer_owner": null,
@@ -178,58 +125,6 @@
       ],
       "parameter_schema_id": "bms.operation-parameters.molbio.assembly.golden_gate.v1",
       "parameter_schema_sha256": "dc0c436568ddf431a87658a91b50c5d4db8abecc957f61c0b2255ea9ca5bea5c",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native route consumes raw objects or sequences while the Project schema uses immutable revisions. No bound revision-resolution/materialization adapter exists.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Deterministic domain operation; scheduled reuse does not apply.",
-          "gate": "workflow_reuse",
-          "state": "not_applicable"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": null,
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -268,7 +163,7 @@
       ],
       "entrypoint_owner": null,
       "exposure_state": "internal",
-      "inventory_sha256": "0fc5da476daded2b4f9ac711d2a74a809db31de38df745f7b2438353ca15cb62",
+      "inventory_sha256": "67385cce3306f1bb1f594d6430069a15130e5e854806040b8c591b318921f26e",
       "label": "Ligation Assembly",
       "launch_mode": "domain_operation",
       "materializer_owner": "services.assembly.ligation_contract.materialize_ligation_request",
@@ -289,58 +184,6 @@
       ],
       "parameter_schema_id": "bms.operation-parameters.molbio.assembly.ligation.v1",
       "parameter_schema_sha256": "e2d043a1b4157dbef6afe40f3059689ee3c2211094826475f1ae117ab9703077",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native route consumes raw objects or sequences while the Project schema uses immutable revisions. No bound revision-resolution/materialization adapter exists.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Deterministic domain operation; scheduled reuse does not apply.",
-          "gate": "workflow_reuse",
-          "state": "not_applicable"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": null,
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -380,7 +223,7 @@
       ],
       "entrypoint_owner": null,
       "exposure_state": "internal",
-      "inventory_sha256": "f706ef4fee3d6cb1e64f0a9f4628a5736c61178b64e30d5a0a684e29c37195db",
+      "inventory_sha256": "308691039f5123415f58356485f3cdc6c17893a08e346172d4f2d58db952ba65",
       "label": "Mutagenesis",
       "launch_mode": "domain_operation",
       "materializer_owner": null,
@@ -404,58 +247,6 @@
       ],
       "parameter_schema_id": "bms.operation-parameters.molbio.mutagenesis.v1",
       "parameter_schema_sha256": "09e95fed1dfa712f3f0d5a29e80dc4e571254d4fc4d9bf570c51bdb7ec5160cf",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native route consumes raw objects or sequences while the Project schema uses immutable revisions. No bound revision-resolution/materialization adapter exists.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Deterministic domain operation; scheduled reuse does not apply.",
-          "gate": "workflow_reuse",
-          "state": "not_applicable"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": null,
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -507,7 +298,7 @@
       ],
       "entrypoint_owner": null,
       "exposure_state": "internal",
-      "inventory_sha256": "884a29cac063f1ff3fe7eee2b8fc3145e7097fa4effdcfbbd55a3d52a6e062e8",
+      "inventory_sha256": "55f31dd0f8984267cf6322c3342343c2f4c4a39de55682b1c3f060e437973877",
       "label": "PCR",
       "launch_mode": "domain_operation",
       "materializer_owner": null,
@@ -543,58 +334,6 @@
       ],
       "parameter_schema_id": "bms.operation-parameters.molbio.pcr.v1",
       "parameter_schema_sha256": "a5eddc81b76955207bc32680a668aec9e84901dbb40d1a8d546bec9f416cc89f",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native route consumes raw objects or sequences while the Project schema uses immutable revisions. No bound revision-resolution/materialization adapter exists.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Deterministic domain operation; scheduled reuse does not apply.",
-          "gate": "workflow_reuse",
-          "state": "not_applicable"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": null,
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -659,7 +398,7 @@
       ],
       "entrypoint_owner": null,
       "exposure_state": "internal",
-      "inventory_sha256": "a3149d73e8a8f25e5f9d144af0239bdedbb740f5bcba5236bc2bbeba83c6a93d",
+      "inventory_sha256": "00e8aa6aae770154373f04e502c58164e1b0a0c144f81be00707db6711c67d26",
       "label": "Primer Design and QC",
       "launch_mode": "domain_operation",
       "materializer_owner": null,
@@ -696,58 +435,6 @@
       ],
       "parameter_schema_id": "bms.operation-parameters.molbio.primer.design_qc.v1",
       "parameter_schema_sha256": "63209d51387067d3417949fb2517e0f6269c979aa5185246d435c274bb16726e",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native route consumes raw objects or sequences while the Project schema uses immutable revisions. No bound revision-resolution/materialization adapter exists.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Deterministic domain operation; scheduled reuse does not apply.",
-          "gate": "workflow_reuse",
-          "state": "not_applicable"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": null,
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -793,7 +480,7 @@
       ],
       "entrypoint_owner": null,
       "exposure_state": "internal",
-      "inventory_sha256": "4187cb731c60c061cb75d063ca404420085d14c634299fd013353d5c4769961b",
+      "inventory_sha256": "d871adf57a7d706d5947f7c6c43e7ce359eb675e6d9b90045d5fe16abceba3b4",
       "label": "Restriction Digest",
       "launch_mode": "domain_operation",
       "materializer_owner": null,
@@ -815,58 +502,6 @@
       ],
       "parameter_schema_id": "bms.operation-parameters.molbio.restriction_digest.v2",
       "parameter_schema_sha256": "3dc9713189f91605424fdb73ea87de23b728dacd0497d1399c182554e73fd328",
-      "parity_ledger": [
-        {
-          "evidence": "The registered v2 schema is the exact strict public DigestSaveRequest accepted by the advertised POST route; v1 is legacy/inexact read compatibility only.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed v2 save-request bytes and digest are registered; legacy aliases, simulation_policy, result_binding, and caller geometry are forbidden.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Desktop and mobile restriction workflows consume backend catalog, analysis, digest, and product projections and submit stable enzyme IDs only.",
-          "gate": "browser_controls",
-          "state": "pass"
-        },
-        {
-          "evidence": "Catalog, analysis, digest simulation/save/read, and product routes publish closed OpenAPI contracts.",
-          "gate": "agent_parity",
-          "state": "pass"
-        },
-        {
-          "evidence": "Saved digests bind immutable source, catalog, request, result, and one-fragment-per-document lineage.",
-          "gate": "persistence",
-          "state": "pass"
-        },
-        {
-          "evidence": "Backend restriction catalog, analysis, and digest services own all recognition and cleavage geometry.",
-          "gate": "execution",
-          "state": "pass"
-        },
-        {
-          "evidence": "Saved digest responses and operation records carry immutable source/catalog/request/result/fragment receipts.",
-          "gate": "receipt",
-          "state": "pass"
-        },
-        {
-          "evidence": "Project Hub and MolBio read paths preserve saved exact digest results and explicitly legacy/inexact historical operations.",
-          "gate": "global_result_experience",
-          "state": "pass"
-        },
-        {
-          "evidence": "Deterministic domain operation; scheduled reuse does not apply.",
-          "gate": "workflow_reuse",
-          "state": "not_applicable"
-        },
-        {
-          "evidence": "No Development runtime acceptance is permitted for the Phase 0 contract-only slice.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": null,
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -902,7 +537,7 @@
       ],
       "entrypoint_owner": null,
       "exposure_state": "internal",
-      "inventory_sha256": "985f37024f97f78bddbe314c3cf4394277a322516a3de67ae4cef9088ac2802b",
+      "inventory_sha256": "cbdd2790a218b6c7afc133e5f50afa956fc87d0744ea465b0b5454f3f6229dcb",
       "label": "Sequence Alignment",
       "launch_mode": "domain_operation",
       "materializer_owner": null,
@@ -923,58 +558,6 @@
       ],
       "parameter_schema_id": "bms.operation-parameters.molbio.sequence.alignment.v1",
       "parameter_schema_sha256": "e6788fc379087bb8f8540df5b0f11f859d85b9af3307deb1f6d4533e335e83a3",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native route consumes raw objects or sequences while the Project schema uses immutable revisions. No bound revision-resolution/materialization adapter exists.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Deterministic domain operation; scheduled reuse does not apply.",
-          "gate": "workflow_reuse",
-          "state": "not_applicable"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": null,
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -1016,7 +599,7 @@
       ],
       "entrypoint_owner": null,
       "exposure_state": "internal",
-      "inventory_sha256": "f2c69b0c5599b87d5359f5b15c361711072f0406d7f5bebac5f1860fa471bac6",
+      "inventory_sha256": "5e162ee79edc70e28938779d0d3323733bd2a8ef78fd9cb0825f11a4b1ab345d",
       "label": "Sequence Annotation",
       "launch_mode": "domain_operation",
       "materializer_owner": null,
@@ -1047,58 +630,6 @@
       ],
       "parameter_schema_id": "bms.operation-parameters.molbio.sequence.annotation.v1",
       "parameter_schema_sha256": "b6552a306fc955dd8416450d9f713259a65589e2040ad3f4a07dc2ae06bdb2eb",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native route consumes raw objects or sequences while the Project schema uses immutable revisions. No bound revision-resolution/materialization adapter exists.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Deterministic domain operation; scheduled reuse does not apply.",
-          "gate": "workflow_reuse",
-          "state": "not_applicable"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": null,
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -1152,7 +683,7 @@
       ],
       "entrypoint_owner": null,
       "exposure_state": "internal",
-      "inventory_sha256": "f942e54fb26152d47e7e7b2f65cbaf2db2f385201e92f427cc0dbfd431265ca1",
+      "inventory_sha256": "251e8863dd2b97d610f023d360a846a2098ce94a4773bcb250ca8a2860006c94",
       "label": "Sequence Edit Revision",
       "launch_mode": "domain_operation",
       "materializer_owner": null,
@@ -1183,58 +714,6 @@
       ],
       "parameter_schema_id": "bms.operation-parameters.molbio.sequence.edit_revision.v1",
       "parameter_schema_sha256": "a1129a57139b649bf936451e70e4e0da674f63148fef9de9ce5d81e24e933548",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native route consumes raw objects or sequences while the Project schema uses immutable revisions. No bound revision-resolution/materialization adapter exists.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Deterministic domain operation; scheduled reuse does not apply.",
-          "gate": "workflow_reuse",
-          "state": "not_applicable"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": null,
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -1282,7 +761,7 @@
       ],
       "entrypoint_owner": null,
       "exposure_state": "internal",
-      "inventory_sha256": "1a08c1a56cd1c3323798ef6ea48ad742988cba0c63927132070c45bb026684c4",
+      "inventory_sha256": "36aa2d5e2a5a698526a27ec40234fa43ae81868f272780d849758f8b04f42b0a",
       "label": "Sequence Import Revision",
       "launch_mode": "domain_operation",
       "materializer_owner": null,
@@ -1303,58 +782,6 @@
       ],
       "parameter_schema_id": "bms.operation-parameters.molbio.sequence.import_revision.v1",
       "parameter_schema_sha256": "0fe1b045416666e2355dd098049618e24b20c9c6bc9f31a27e36fe8010ce0e64",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native route consumes raw objects or sequences while the Project schema uses immutable revisions. No bound revision-resolution/materialization adapter exists.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Deterministic domain operation; scheduled reuse does not apply.",
-          "gate": "workflow_reuse",
-          "state": "not_applicable"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": null,
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -1391,7 +818,7 @@
       ],
       "entrypoint_owner": null,
       "exposure_state": "internal",
-      "inventory_sha256": "80002cd44d2849039d6c0c97c4e8b1383ad270e8edcd8c99f4f967eb48bce567",
+      "inventory_sha256": "556ec3e19d8b58e3bd5bd27308c15869802706da4e4954ce56277fe993481cea",
       "label": "RNA Structure Analysis",
       "launch_mode": "domain_operation",
       "materializer_owner": null,
@@ -1412,58 +839,6 @@
       ],
       "parameter_schema_id": "bms.operation-parameters.molbio.sequence.rna_structure_analysis.v1",
       "parameter_schema_sha256": "7dff9d94b0266d0d0532377aee52b4c78c4e0464616e44a71c8b393f2d7c7dd4",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native route consumes raw objects or sequences while the Project schema uses immutable revisions. No bound revision-resolution/materialization adapter exists.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Deterministic domain operation; scheduled reuse does not apply.",
-          "gate": "workflow_reuse",
-          "state": "not_applicable"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": null,
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -1532,7 +907,7 @@
       ],
       "entrypoint_owner": "services.nextflow.resolve_nextflow_entrypoint",
       "exposure_state": "internal",
-      "inventory_sha256": "5a6036de95cd63feb7336750e39ae6fd396a722793bace10949a49692465a2d9",
+      "inventory_sha256": "8c81f3258f5c3b48ccb033d2c83d28395f7a9d8da66702f70f063c52192b4636",
       "label": "ONT DNA Analysis",
       "launch_mode": "typed_launcher_handoff",
       "materializer_owner": "services.nextflow.build_nextflow_command",
@@ -1577,58 +952,6 @@
       ],
       "parameter_schema_id": "bms.workflow-parameters.ngs.ont.basecall_dna.v1",
       "parameter_schema_sha256": "dd6524dcf28389b5943c59504bbe3934c2ec15d61d476e1c6fba98a254a7c7e2",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical ONT submission and Nextflow entrypoint exist. Catalog/compiler/UI keys still differ, and Project preparation does not yet materialize this exact schema without fallback.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical workflow exists; immutable preparation/materialization reuse remains incomplete.",
-          "gate": "workflow_reuse",
-          "state": "missing"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": "experiment_services.prepare_workflow",
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -1672,7 +995,7 @@
       ],
       "entrypoint_owner": "services.nextflow.resolve_nextflow_entrypoint",
       "exposure_state": "internal",
-      "inventory_sha256": "069bb96dae9f04d12687088d09a0f403edb85392ef90d7ec8e7ec81e77ab9e9c",
+      "inventory_sha256": "8bcb4a4cbfcdc015821bc17cb3eca86f6f331c957cacd6d49f2c6e1bb9291057",
       "label": "ONT RNA Basecalling",
       "launch_mode": "typed_launcher_handoff",
       "materializer_owner": "services.nextflow.build_nextflow_command",
@@ -1697,58 +1020,6 @@
       ],
       "parameter_schema_id": "bms.workflow-parameters.ngs.ont.basecall_rna.v1",
       "parameter_schema_sha256": "95385d73718944f72192a476443e21c547ba35dc62fd114915ffd58fe4a9d36e",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical ONT submission and Nextflow entrypoint exist. Catalog/compiler/UI keys still differ, and Project preparation does not yet materialize this exact schema without fallback.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical workflow exists; immutable preparation/materialization reuse remains incomplete.",
-          "gate": "workflow_reuse",
-          "state": "missing"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": "experiment_services.prepare_workflow",
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -1814,7 +1085,7 @@
       ],
       "entrypoint_owner": "services.nextflow.resolve_nextflow_entrypoint",
       "exposure_state": "internal",
-      "inventory_sha256": "12ee5302ed097d76d2d0c088a4ff813f8c03722c73d711f3d04fdfd7d8e4c40b",
+      "inventory_sha256": "2bb893e408e41041aeed52d657f34633db944e68d56d1b7f7688b2d6b685edeb",
       "label": "ONT Clone Validation",
       "launch_mode": "typed_launcher_handoff",
       "materializer_owner": "services.nextflow.build_nextflow_command",
@@ -1861,58 +1132,6 @@
       ],
       "parameter_schema_id": "bms.workflow-parameters.ngs.ont.clone_validation.v1",
       "parameter_schema_sha256": "a67766bd7340f0be7ff6752bfb22609cd950a84413feda2d30d291bce9d50149",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical ONT submission and Nextflow entrypoint exist. Catalog/compiler/UI keys still differ, and Project preparation does not yet materialize this exact schema without fallback.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical workflow exists; immutable preparation/materialization reuse remains incomplete.",
-          "gate": "workflow_reuse",
-          "state": "missing"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": "experiment_services.prepare_workflow",
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -1993,7 +1212,7 @@
       ],
       "entrypoint_owner": "services.nextflow.resolve_nextflow_entrypoint",
       "exposure_state": "internal",
-      "inventory_sha256": "8d539c8285700a7b0370851bd6f1f5a57a4721d837318eae94ae3e1e877517ca",
+      "inventory_sha256": "928cd836b41ea64959efccb76c06b9b428ba10e02c1d63a926808a8e562bc3d0",
       "label": "ONT Construct Screening",
       "launch_mode": "typed_launcher_handoff",
       "materializer_owner": "services.nextflow.build_nextflow_command",
@@ -2051,58 +1270,6 @@
       ],
       "parameter_schema_id": "bms.workflow-parameters.ngs.ont.construct_screening.v1",
       "parameter_schema_sha256": "eb0d85c3f8cbf27900f76844ce48aa464ccb35f93ed7bb65d7b0bbe933b400fd",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical ONT submission and Nextflow entrypoint exist. Catalog/compiler/UI keys still differ, and Project preparation does not yet materialize this exact schema without fallback.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical workflow exists; immutable preparation/materialization reuse remains incomplete.",
-          "gate": "workflow_reuse",
-          "state": "missing"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": "experiment_services.prepare_workflow",
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -2161,7 +1328,7 @@
       ],
       "entrypoint_owner": "services.nextflow.resolve_nextflow_entrypoint",
       "exposure_state": "internal",
-      "inventory_sha256": "e5babbae00b04f6990646eff44f19f509d4632ecea9fdecd7ff84f2a64beb52d",
+      "inventory_sha256": "a21bb467fd5d9a687c0d8a020068d6b001a888f5841c97cf022aafdba50e5fa5",
       "label": "ONT FASTQ QC",
       "launch_mode": "typed_launcher_handoff",
       "materializer_owner": "services.nextflow.build_nextflow_command",
@@ -2191,58 +1358,6 @@
       ],
       "parameter_schema_id": "bms.workflow-parameters.ngs.ont.fastq_qc.v1",
       "parameter_schema_sha256": "f19a7f9a4c3d30c4f656627f34db475d22a6909d85c43ab1ffe46d78f13deb64",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical ONT submission and Nextflow entrypoint exist. Catalog/compiler/UI keys still differ, and Project preparation does not yet materialize this exact schema without fallback.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical workflow exists; immutable preparation/materialization reuse remains incomplete.",
-          "gate": "workflow_reuse",
-          "state": "missing"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": "experiment_services.prepare_workflow",
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -2287,7 +1402,7 @@
       ],
       "entrypoint_owner": "services.nextflow.resolve_nextflow_entrypoint",
       "exposure_state": "internal",
-      "inventory_sha256": "29447b640a26e9b7934dd8c1c3579302cd6ed181a1d40f452774242d78e2d758",
+      "inventory_sha256": "d3c40d924f41d7da4116fbabedf768e17fcff3ea5b78900a5511946ed7ccfe69",
       "label": "ONT Methylation Analysis",
       "launch_mode": "typed_launcher_handoff",
       "materializer_owner": "services.nextflow.build_nextflow_command",
@@ -2316,58 +1431,6 @@
       ],
       "parameter_schema_id": "bms.workflow-parameters.ngs.ont.methylation_analysis.v1",
       "parameter_schema_sha256": "6450951a3ad17cc43f8ed0e926a989317a1b77bd88e24f3dc9fba2f3f17d8829",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical ONT submission and Nextflow entrypoint exist. Catalog/compiler/UI keys still differ, and Project preparation does not yet materialize this exact schema without fallback.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical workflow exists; immutable preparation/materialization reuse remains incomplete.",
-          "gate": "workflow_reuse",
-          "state": "missing"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": "experiment_services.prepare_workflow",
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -2436,7 +1499,7 @@
       ],
       "entrypoint_owner": "services.nextflow.resolve_nextflow_entrypoint",
       "exposure_state": "internal",
-      "inventory_sha256": "ba9f106331a7d951e32c50e86ee38eedbc142e5a9eee7484568f24165a0205be",
+      "inventory_sha256": "a8d4943e4c141364ff45f98b356399eb6d158f20ea95da68200a03cfa8c23f95",
       "label": "ONT Plasmid QC",
       "launch_mode": "typed_launcher_handoff",
       "materializer_owner": "services.nextflow.build_nextflow_command",
@@ -2482,58 +1545,6 @@
       ],
       "parameter_schema_id": "bms.workflow-parameters.ngs.ont.plasmid_qc.v1",
       "parameter_schema_sha256": "1dd02aa1113e8facd5dc060cafc301d7ffdcba7f06ef2b62fba7ce41bc4ff997",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical ONT submission and Nextflow entrypoint exist. Catalog/compiler/UI keys still differ, and Project preparation does not yet materialize this exact schema without fallback.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical workflow exists; immutable preparation/materialization reuse remains incomplete.",
-          "gate": "workflow_reuse",
-          "state": "missing"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": "experiment_services.prepare_workflow",
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -2577,7 +1588,7 @@
       ],
       "entrypoint_owner": "services.nextflow.resolve_nextflow_entrypoint",
       "exposure_state": "internal",
-      "inventory_sha256": "5047095d27725aa9ef6ecb773951e77320c4a4ffe4c564fa29f0ec0f29f6667f",
+      "inventory_sha256": "3ac04d290bdc7df9d5a722a4e31b458d40f7badd7a2e5deb997ade9c966e0bad",
       "label": "ONT Pooled Reference Assignment",
       "launch_mode": "typed_launcher_handoff",
       "materializer_owner": "services.nextflow.build_nextflow_command",
@@ -2595,58 +1606,6 @@
       ],
       "parameter_schema_id": "bms.workflow-parameters.ngs.ont.pooled_reference_assignment.v1",
       "parameter_schema_sha256": "89724f1e39dbd09c42f8686ae866d0bda058cdda9c1cc0b43185b6ee00daee78",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Discovery/readback/submission do not yet share this schema end to end.",
-          "gate": "agent_parity",
-          "state": "missing"
-        },
-        {
-          "evidence": "Requested and effective values do not yet round-trip through every Project lifecycle path.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical ONT submission and Nextflow entrypoint exist. Catalog/compiler/UI keys still differ, and Project preparation does not yet materialize this exact schema without fallback.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Canonical workflow exists; immutable preparation/materialization reuse remains incomplete.",
-          "gate": "workflow_reuse",
-          "state": "missing"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": "experiment_services.prepare_workflow",
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -2694,7 +1653,7 @@
       ],
       "entrypoint_owner": "services.ont_signal_worker.OntSignalWorker",
       "exposure_state": "experimental",
-      "inventory_sha256": "249acd6e7116ffad4f54f2dbb4aa896db628a579d51b04b3ca222c72116b0d0c",
+      "inventory_sha256": "466152df27cdfa71de219e8833454d5d3f0ab79156b7c74c9daef7c140adf3a5",
       "label": "Squigulator ideal trace comparison",
       "launch_mode": "domain_operation",
       "materializer_owner": "services.ont_signal_worker.OntSignalWorker",
@@ -2719,58 +1678,6 @@
       ],
       "parameter_schema_id": "bms.ont-squigulator-ideal-comparison.v1",
       "parameter_schema_sha256": "1cb581e807162434fb6b2ce267ce4d58627849dba15f19c44c1b6ab5a1f3a313",
-      "parity_ledger": [
-        {
-          "evidence": "Squigulator 0.5.0 and Squigualiser 0.7.0 source, runtime, and option identities are pinned.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "The closed versioned parameter contract classifies every upstream Squigulator option.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "The Read and Signal Workbench exposes every operator-owned field with a typed control.",
-          "gate": "browser_controls",
-          "state": "pass"
-        },
-        {
-          "evidence": "Browser and agents share the closed preview, create, read, cancellation, artifact, and review API.",
-          "gate": "agent_parity",
-          "state": "pass"
-        },
-        {
-          "evidence": "Requests, effective values, immutable jobs, artifacts, attempts, and manual reviews are persisted.",
-          "gate": "persistence",
-          "state": "pass"
-        },
-        {
-          "evidence": "Two-stage bounded execution is implemented; exact built image and live Development agreement remain open.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Both runtime identities, complete settings, parents, commands, validation, and outputs are receipt-bound.",
-          "gate": "receipt",
-          "state": "pass"
-        },
-        {
-          "evidence": "The existing viewer session and governed artifact route reopen the comparison and immutable review history.",
-          "gate": "global_result_experience",
-          "state": "pass"
-        },
-        {
-          "evidence": "The comparison reuses global ONT parent authority, mapping, worker, viewer session, and result workbench.",
-          "gate": "workflow_reuse",
-          "state": "pass"
-        },
-        {
-          "evidence": "Managed Development and Christian-visible acceptance are intentionally live-only release gates.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": "services.ont_signal_workbench.preview_signal_comparison",
       "readiness_authority": "bms.ont-signal-comparison-preview.v1",
@@ -2807,7 +1714,7 @@
       ],
       "entrypoint_owner": "services.assembly.golden_gate_workflow.run_workflow",
       "exposure_state": "internal",
-      "inventory_sha256": "b1bd12eb50bdd13668838d691d9383c56bfbf263ccf5cfabc96ab98086f7f70a",
+      "inventory_sha256": "ecde608c4518f41579b3d47386622607a4b26b92779ad0a40636e34f3e2ced3c",
       "label": "Golden Gate raw design",
       "launch_mode": "domain_operation",
       "materializer_owner": "services.assembly.golden_gate_workflow_persistence.resolve_sources",
@@ -2826,58 +1733,6 @@
       ],
       "parameter_schema_id": "bms.golden-gate-workflow-save.v1",
       "parameter_schema_sha256": "a7a0cf27345626b584368b2f4bed0a9ec2411d616ad2b14c97eb465711311bf5",
-      "parity_ledger": [
-        {
-          "evidence": "Exact source pin, schema ID, and parameter classification are frozen.",
-          "gate": "installed_inventory",
-          "state": "pass"
-        },
-        {
-          "evidence": "Closed schema bytes and digest are registered. Unknown fields reject.",
-          "gate": "global_schema",
-          "state": "pass"
-        },
-        {
-          "evidence": "Current browser surfaces do not consume this server-owned schema for every field.",
-          "gate": "browser_controls",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native immutable-revision resolution and frozen save/read exercised by test_golden_gate_workflow_receiving; Project creation/link lifecycle remains separate acceptance.",
-          "gate": "agent_parity",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native immutable-revision resolution and frozen save/read exercised by test_golden_gate_workflow_receiving; Project creation/link lifecycle remains separate acceptance.",
-          "gate": "persistence",
-          "state": "partial"
-        },
-        {
-          "evidence": "Native immutable-revision resolution and frozen save/read exercised by test_golden_gate_workflow_receiving; Project creation/link lifecycle remains separate acceptance.",
-          "gate": "execution",
-          "state": "partial"
-        },
-        {
-          "evidence": "Dedicated terminal or domain-operation receipt closure is not complete.",
-          "gate": "receipt",
-          "state": "missing"
-        },
-        {
-          "evidence": "Add to Project and exact historical reopen are incomplete.",
-          "gate": "global_result_experience",
-          "state": "partial"
-        },
-        {
-          "evidence": "Deterministic domain operation; scheduled reuse does not apply.",
-          "gate": "workflow_reuse",
-          "state": "not_applicable"
-        },
-        {
-          "evidence": "No authorized Development acceptance has been run for this frozen contract.",
-          "gate": "live_agreement",
-          "state": "missing"
-        }
-      ],
       "plannable": false,
       "preparation_owner": null,
       "readiness_authority": "bms.ngs-molbio.capability-readiness.v1",
@@ -2895,35 +1750,20 @@
       "viewer_destination": "/molbio?operation_id={operation_id}"
     }
   ],
-  "constraint_payload_registry_sha256": "92611ecfaf2f12b9ddfef7e6031efd9503cfa9efc528b809aca33ac91e2a35f9",
   "content_hash_semantics": "sha256(rfc8785(document_without_top_level_content_sha256))",
-  "content_sha256": "1d8caa1917d8f0b40140dbf8eee00bb66f1b584ceed36fa0e9fe01228dd7fc9f",
-  "contract_ids": {
-    "binding_adapter": "bms.ngs-molbio.domain-binding.adapter.v1",
-    "binding_receipt": "bms.ngs-molbio.global-binding-receipt.v1",
-    "connector_acknowledgement": "bms.ngs-molbio.connector-acknowledgement.v1",
-    "connector_command": "bms.ngs-molbio.connector-command.v1",
-    "connector_event": "bms.ngs-molbio.connector-event.v1",
-    "deep_link": "bms.ngs-molbio.deep-link.v1",
-    "pagination": "bms.opaque-keyset-page.v1",
-    "payload_ownership_audit": "bms.payload-ownership-audit.v1",
-    "payload_ownership_manifest": "bms.payload-ownership-manifest.v1"
-  },
+  "content_sha256": "dea61cd930cff70da6af76b8e81660704af9ae512ac475cfe1efab679f11caf3",
   "criterion_schema_ids": [
     "bms.scientific-criterion.artifact-presence.v1",
     "bms.scientific-criterion.manual-review.v1",
     "bms.scientific-criterion.metric-threshold.v1"
   ],
   "dataset_registry_sha256": "13fce7d75fd1c4d7dccb6cd14cac10f9703ff606425382c136344969bbb0ca07",
-  "event_registry_sha256": "695fa4a3fae621b19c8ecdf48de1104cce59891d7c06024ea53a947fa3426adc",
   "evidence_schema_ids": [
     "bms.evidence-requirement.native-receipt.v1",
     "bms.evidence-requirement.operator-observation.v1",
     "bms.evidence-requirement.result-artifact.v1"
   ],
-  "payload_ownership_manifest_sha256": "a0a8e0ae952565e5f8dacbd84567e65853c8fbd1ab6b1bb7454ceefcab4aa6cb",
   "schema": "bms.ngs-molbio.capability-inventory.v2",
-  "schema_registry_sha256": "3a24ba692e5623f27c9e686f75e3ad91fa5ba935d2f09eee60f4975dae6be297",
-  "schema_version": 2,
-  "source_pin_sha256": "c24afa91cc42054da3899c0f9a024769be96b444a444e8ab714443836856f1a4"
+  "schema_registry_sha256": "81b7ae7e92f54ae25f1ecfe095f1026cbc026b4a53fbdfa70d5157332fc9bad4",
+  "schema_version": 2
 }

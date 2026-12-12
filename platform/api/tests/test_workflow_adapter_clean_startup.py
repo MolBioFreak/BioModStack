@@ -76,7 +76,7 @@ def test_explicit_missing_selection_never_falls_back(isolated, monkeypatch):
 
 
 def test_frustra_only_legacy_install_remains_usable_for_support(isolated):
-    path = isolated / "containers/frustrampnn.sif"
+    path = isolated / "containers/pytorch_frustratometer.sif"
     path.parent.mkdir()
     path.write_bytes(b"fixture")
     assert support.support_image(ROOT) == path

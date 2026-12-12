@@ -3,19 +3,41 @@ import type { BC2Request } from '../components/BindCraft2Settings';
 import type { BC2Source } from './bindcraft2StructureInputs';
 import { portableNativeSource } from './nativeBinderAuthoring';
 import type { BinderSourceHandoff } from '../components/BinderGeneratorChooser';
+import { isOpenDDEBinderGuided } from '../features/opendde/chemistry/OpenDDEBinderConstraintEditor';
 
-const names: Record<string, string> = { fampnn: 'FA-MPNN', proteinmpnn: 'ProteinMPNN', caliby_binder: 'Caliby', protenix: 'Protenix', boltz2: 'Boltz2', esmfold2: 'ESMFold2', bindcraft2: 'BindCraft2', rfantibody: 'RFantibody', ppiflow: 'PPIFlow', boltzgen: 'BoltzGen' };
+const names: Record<string, string> = {
+    fampnn: 'FA-MPNN',
+    proteinmpnn: 'ProteinMPNN',
+    caliby_binder: 'Caliby',
+    protenix: 'Protenix',
+    opendde: 'OpenDDE v2',
+    opendde_co: 'OpenDDE v2-CO',
+    boltz2: 'Boltz2',
+    esmfold2: 'ESMFold2',
+    bindcraft2: 'BindCraft2',
+    rfantibody: 'RFantibody',
+    ppiflow: 'PPIFlow',
+    boltzgen: 'BoltzGen',
+};
+export function binderShellLabel(modelId: string | null | undefined): string {
+    return names[modelId ?? ''] ?? (modelId || 'Generator');
+}
 export function initialRoundSteps(generator: string | null, round: BinderRoundRequest) {
     const steps = [{ title: names[generator ?? ''] ?? 'Generator', detail: 'Initial candidate generation' }];
     if (round.enabled) steps.push(
         ...roundStages(round.sequence_design).map(stage => ({ title: names[stage.model_id] ?? stage.model_id, detail: 'Sequence design only for producer-declared backbone-only candidates' })),
-        ...roundStages(round.prediction).map(stage => ({ title: names[stage.model_id] ?? stage.model_id, detail: 'Blind prediction of candidate sequences' })),
+        ...roundStages(round.prediction).map(stage => ({
+            title: names[stage.model_id] ?? stage.model_id,
+            detail: stage.model_id === 'opendde' && isOpenDDEBinderGuided(stage.params)
+                ? 'Epitope-guided prediction of candidate sequences'
+                : 'Blind prediction of candidate sequences',
+        })),
     );
     return steps;
 }
 export function binderEngineSearch(search: string, engine: string): string {
     const query = new URLSearchParams(search);
-    query.set('template', 'antibody_denovo'); query.set('engine', engine);
+    query.set('template', 'binder_design'); query.set('engine', engine);
     query.delete('model'); query.delete('mode');
     return `?${query}`;
 }

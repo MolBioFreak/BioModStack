@@ -5,8 +5,8 @@ from typing import Any, Mapping
 
 from .contract import normalize_job_config
 
-
 CUDA_CONTRACT_ERROR = "MD_CUDA_CONTRACT_VIOLATION"
+VALID_GPU_OFFLOAD = frozenset({"auto", "full", "full_forces", "none"})
 
 
 class CudaContractError(RuntimeError):
@@ -20,18 +20,27 @@ def assert_single_cuda_device(
 ) -> dict[str, Any]:
     """Validate the engine-neutral one-replica/one-CUDA-device contract.
 
-    The scheduler identity may be a local index, PCI/UUID identity, or a cloud
-    provider allocation token. Inside the container the sole visible device is
-    always addressed as logical device zero.
+    CPU-only runs (`gpu_offload == "none"`) bypass CUDA device visibility checks.
+    GPU runs (`"auto"`, `"full"`, `"full_forces"`) require exactly one visible CUDA
+    device addressed as logical index `"0"` inside the container.
     """
 
     config = normalize_job_config(job_config)
     execution = config["execution"]
-    if execution["gpu_offload"] not in {"full", "full_forces"}:
+    offload = execution["gpu_offload"]
+    if offload not in VALID_GPU_OFFLOAD:
         raise CudaContractError(
-            f"{CUDA_CONTRACT_ERROR}: dynamics replicas require execution.gpu_offload=full "
-            "or full_forces"
+            f"{CUDA_CONTRACT_ERROR}: execution.gpu_offload must be one of {sorted(VALID_GPU_OFFLOAD)}"
         )
+    if offload == "none":
+        return {
+            "schema": "bms.md.cuda-allocation.v1",
+            "request": None,
+            "platform": "CPU",
+            "scheduler_device_id": None,
+            "visible_device_token": None,
+            "container_device_index": None,
+        }
     if execution["gpu_id"] != "0":
         raise CudaContractError(
             f"{CUDA_CONTRACT_ERROR}: the sole container-visible CUDA device must be logical index 0"
@@ -50,6 +59,7 @@ def assert_single_cuda_device(
     return {
         "schema": "bms.md.cuda-allocation.v1",
         "request": {"vendor": "nvidia", "api": "cuda", "count": 1},
+        "platform": "CUDA",
         "scheduler_device_id": scheduler_device,
         "visible_device_token": visible[0],
         "container_device_index": "0",

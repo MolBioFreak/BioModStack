@@ -6,7 +6,7 @@ from pathlib import Path
 def assert_cuda_enabled(version_output: str) -> None:
     normalized = " ".join(str(version_output).lower().split())
     if "gpu support: cuda" not in normalized:
-        raise RuntimeError("production MD requires a CUDA-enabled GROMACS runtime")
+        raise RuntimeError("GPU MD requires a CUDA-enabled GROMACS runtime")
 
 
 def build_mdrun_command(
@@ -20,6 +20,7 @@ def build_mdrun_command(
     pin: str,
     checkpoint: Path,
     checkpoint_interval_minutes: float | None = None,
+    pinoffset: int | None = None,
 ) -> list[str]:
     command = [
         gmx,
@@ -37,22 +38,22 @@ def build_mdrun_command(
         "-cpo",
         str(checkpoint),
     ]
+    if pinoffset is not None and pin == "on":
+        command.extend(["-pinoffset", str(pinoffset)])
     if gpu_offload == "full":
         command.extend(["-nb", "gpu", "-pme", "gpu", "-bonded", "gpu", "-update", "gpu"])
     elif gpu_offload == "full_forces":
-        # Four-site waters such as OPC require virtual sites, which GROMACS
-        # 2025.3 cannot update on GPU. Keep every supported force task on GPU
-        # while making the CPU coordinate-update boundary explicit.
+        # Keep nonbonded/PME/bonded forces on GPU while leaving update on CPU for
+        # 4-site virtual-site water models when GPU virtual-site updates are off.
         command.extend(["-nb", "gpu", "-pme", "gpu", "-bonded", "gpu", "-update", "cpu"])
-    elif gpu_offload == "partial":
-        command.extend(["-nb", "gpu"])
     elif gpu_offload == "auto":
+        # Let GROMACS 2026.2 automatically place supported tasks on the visible GPU
+        # and safely fall back unsupported tasks (such as virtual-site update) to CPU.
         pass
     elif gpu_offload == "none":
         command.extend(["-nb", "cpu", "-pme", "cpu", "-bonded", "cpu", "-update", "cpu"])
-        # CPU-only runs must not select a device that need not exist.
         gpu_option = command.index("-gpu_id")
-        del command[gpu_option:gpu_option + 2]
+        del command[gpu_option : gpu_option + 2]
     else:
         raise ValueError(f"unsupported gpu_offload mode: {gpu_offload}")
     if checkpoint_interval_minutes is not None:

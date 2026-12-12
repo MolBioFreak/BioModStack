@@ -78,7 +78,7 @@ def test_unknown_nested_settings_diagnostics_are_not_validation(model_id):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('model_id', ['boltz2', 'protenix', 'esmfold2', 'fampnn', 'proteinmpnn', 'frustrampnn'])
+@pytest.mark.parametrize('model_id', ['boltz2', 'protenix', 'esmfold2', 'fampnn', 'proteinmpnn', 'pytorch_frustratometer'])
 @pytest.mark.parametrize('remote', [False, True])
 async def test_actual_queue_retry_retains_nested_science_cold_sqlite(tmp_path, model_id, remote):
     from routers import queue

@@ -70,7 +70,18 @@ def output_path(job) -> Path:
     # store. Keep the generation journal bound to the original envelope root.
     receipt = (job.provenance or {}).get('remote_execution_receipt') or {}
     bound = receipt.get('local_result_root') if job.execution_target_id else None
-    return checked(Path(str(bound or job.child_output_dir or job.output_dir)))
+    from services.storage_paths import resolve_lexical_storage_path
+    from . import executor as _exec
+    raw_val = bound or job.child_output_dir or job.output_dir
+    if raw_val is None:
+        return checked(Path('None'))
+    if not raw_val:
+        return checked(Path(''))
+    try:
+        anchored = resolve_lexical_storage_path(str(raw_val), data_dir=_exec.get_data_root())
+    except ValueError as exc:
+        raise GenerationError("Result generation output path is invalid") from exc
+    return checked(anchored)
 
 
 def identity(job, digest: str) -> dict:

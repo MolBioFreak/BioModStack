@@ -36,7 +36,9 @@ process ComparisonPanelAttribution {
       --expected-reference-artifact comparison_panel_expected_reference.fasta \\
       --combined-fasta comparison_panel.fasta --summary comparison_panel_prepare.json \\
       --min-mapq ${minMapq} --min-score-margin ${minScoreMargin}
-    minimap2 -t ${task.cpus} -ax '${params.fastq_minimap2_preset ?: 'map-ont'}' comparison_panel.fasta comparison_panel_normalized.fastq | \\
+    num_targets=\$(grep -c '^>' comparison_panel.fasta || true)
+    mm2_n=\$(( num_targets > 20 ? num_targets : 20 ))
+    minimap2 -t ${task.cpus} -ax '${params.fastq_minimap2_preset ?: 'map-ont'}' --secondary=yes -N "\${mm2_n}" -p 0.5 comparison_panel.fasta comparison_panel_normalized.fastq | \\
       samtools sort -@ ${task.cpus} -o comparison_panel.bam
     samtools index comparison_panel.bam
     python3 '${codeRoot}/scripts/build_comparison_panel_attribution.py' \\

@@ -7,6 +7,7 @@ import codecs
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import stat
@@ -15,7 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Mapping
 from urllib.parse import quote
 
@@ -28,10 +29,14 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, StrictInt, StrictF
 from sqlalchemy import select
 
 from scripts.bms_md.chemistry.prepare import profile_preparation_owner
+from services.md.chemistry_catalog import (
+    cphmd_backend_for_profile,
+    effective_profile_preparation_owner,
+)
 
 from database import Design, Job, MdRun
 from schemas import CandidateRef
-from paths import get_allowed_roots, get_inputs_dir, to_allowed_relative
+from paths import get_allowed_roots, get_inputs_dir, resolve_runtime_data_path, to_allowed_relative
 
 MAX_STARTING_STRUCTURE_BYTES = 100 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
@@ -46,6 +51,7 @@ SOURCE_KINDS = Literal[
     "prior_md_input",
     "server_file",
     "candidate",
+    "cm_candidate",
 ]
 PUBLIC_STRUCTURE_FORMAT = Literal["pdb", "cif"]
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -68,13 +74,14 @@ class StartingStructureSourceRef(_ClosedModel):
     kind: SOURCE_KINDS
     id: str = Field(min_length=1, max_length=256)
     candidate_ref: CandidateRef | None = None
+    cm_candidate_id: str | None = Field(default=None, min_length=1, max_length=256)
     model_number: int | None = None
     snapshot_job_id: str | None = None
 
     @model_serializer(mode="wrap")
     def source_wire(self, handler):
         data = handler(self)
-        for field in ("candidate_ref", "model_number", "snapshot_job_id"):
+        for field in ("candidate_ref", "cm_candidate_id", "model_number", "snapshot_job_id"):
             if data.get(field) is None:
                 data.pop(field, None)
         return data
@@ -88,6 +95,11 @@ class StartingStructureSourceRef(_ClosedModel):
                 raise ValueError("Select a structure document, not a sequence or observation")
         elif self.candidate_ref is not None:
             raise ValueError("candidate_ref belongs to candidate sources")
+        if self.kind == "cm_candidate":
+            if self.cm_candidate_id is None or not self.cm_candidate_id.strip():
+                raise ValueError("cm_candidate source requires cm_candidate_id")
+        elif self.cm_candidate_id is not None:
+            raise ValueError("cm_candidate_id belongs to cm_candidate sources")
         return self
 
 
@@ -202,6 +214,259 @@ class PredictionSourceCandidatePage(_ClosedModel):
     next_cursor: str | None
 
 
+def _default_guided_box_type(profile_id: str | None) -> Literal["cubic", "triclinic", "dodecahedron", "octahedron"]:
+    if cphmd_backend_for_profile(profile_id) is not None:
+        return "cubic"
+    return "octahedron" if effective_profile_preparation_owner(profile_id) == "amber" else "dodecahedron"
+
+
+def _default_guided_padding_nm(profile_id: str | None) -> float:
+    return 1.5 if cphmd_backend_for_profile(profile_id) is not None else 1.0
+
+
+def _validate_ph_controls(
+    *,
+    ph: float | None,
+    ph_values: list[float] | None,
+    titratable_groups: list[str] | None,
+) -> None:
+    if ph is not None:
+        if isinstance(ph, bool) or not math.isfinite(float(ph)) or not (0.0 <= float(ph) <= 14.0):
+            raise ValueError("ph must be a finite number between 0 and 14")
+    if ph_values is not None:
+        seen_ids: set[str] = set()
+        for value in ph_values:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ValueError("ph_values entries must be finite numbers between 0 and 14")
+            fval = float(value)
+            if not (0.0 <= fval <= 14.0):
+                raise ValueError("ph_values entries must be between 0 and 14")
+            wid = f"ph_{fval:g}"
+            if wid in seen_ids:
+                raise ValueError(f"duplicate pH value in ph_values: {fval:g}")
+            seen_ids.add(wid)
+    if titratable_groups is not None:
+        for group in titratable_groups:
+            if not isinstance(group, str) or not group.strip():
+                raise ValueError("titratable_groups entries must be non-empty strings")
+
+
+def _build_cphmd_preparation(
+    *,
+    backend: str,
+    box_type: str,
+    padding_nm: float,
+    salt_molar: float,
+    neutralize: bool,
+    ph: float,
+    titratable_groups: list[str] | None = None,
+) -> dict[str, Any]:
+    constant_ph: dict[str, Any] = {
+        "backend": backend,
+        "ph": float(ph),
+    }
+    if titratable_groups:
+        cleaned = [str(item).strip() for item in titratable_groups if str(item).strip()]
+        if cleaned:
+            constant_ph["titratable_groups"] = cleaned
+    if backend == "fmm":
+        constant_ph["fmm_tree_depth"] = 3
+        constant_ph["fmm_multipole_order"] = 8
+    return {
+        "box_type": box_type,
+        "padding_nm": float(padding_nm),
+        "salt_molar": float(salt_molar),
+        "neutralize": bool(neutralize),
+        "ph": float(ph),
+        "protonation_method": "cphmd",
+        "constant_ph": constant_ph,
+    }
+
+
+def _build_cphmd_windows(
+    ph_values: list[float] | None,
+    *,
+    backend: str,
+    stage_names: list[str],
+) -> list[dict[str, Any]] | None:
+    if not ph_values or len(ph_values) < 2:
+        return None
+    mdp_key = "constantph-fixed-ph" if backend == "fmm" else "lambda-dynamics-simulation-ph"
+    dynamic_stages = [name for name in stage_names if name not in {"em", "minimization"}]
+    return [
+        {
+            "id": f"ph_{float(val):g}",
+            "ph": float(val),
+            "mdp": {stage_name: {mdp_key: float(val)} for stage_name in dynamic_stages},
+        }
+        for val in ph_values
+    ]
+
+
+def _build_cphmd_v3_stages(
+    *,
+    backend: str,
+    ph: float,
+    minimization_steps: int,
+    minimization_emtol: float,
+    nvt_steps: int,
+    npt_steps: int,
+    production_steps: int,
+    timestep_fs: float,
+    temperature_k: float,
+    pressure_bar: float,
+    trajectory_interval_steps: int,
+    energy_interval_steps: int,
+    checkpoint_interval_minutes: float,
+    random_seed: int,
+    force_field_family: str,
+) -> list[dict[str, Any]]:
+    from scripts.bms_md.native_config import (
+        _nonbonded_mdp,
+        _nstcalcenergy_for,
+        build_guided_v3_stages,
+        replica_seed,
+    )
+
+    if backend == "phbuilder":
+        stages = build_guided_v3_stages(
+            minimization_steps=minimization_steps,
+            minimization_emtol=minimization_emtol,
+            nvt_steps=nvt_steps,
+            npt_steps=npt_steps,
+            production_steps=production_steps,
+            timestep_fs=timestep_fs,
+            temperature_k=temperature_k,
+            pressure_bar=pressure_bar,
+            trajectory_interval_steps=trajectory_interval_steps,
+            energy_interval_steps=energy_interval_steps,
+            checkpoint_interval_minutes=checkpoint_interval_minutes,
+            random_seed=random_seed,
+            replica_index=0,
+            force_field_family=force_field_family,
+        )
+        for stage in stages:
+            if stage["name"] == "minimization":
+                stage["name"] = "em"
+            else:
+                stage["mdp"].update(
+                    {
+                        "lambda-dynamics": "yes",
+                        "lambda-dynamics-simulation-ph": float(ph),
+                    }
+                )
+        return stages
+
+    # FMM constant-pH stages: em, equil_lambda, equil_structure, production
+    dt_ps = round(float(timestep_fs) / 1000.0, 6)
+    nonbonded = {
+        **_nonbonded_mdp(force_field_family),
+        "coulombtype": "FMM",
+        "fmm-override-tree-depth": 3,
+        "fmm-override-multipole-order": 8,
+    }
+    cphmd_mdp: dict[str, Any] = {
+        "constantph-enable": "yes",
+        "lambda-updater-enable": "yes",
+        "constantph-mode": "dynamics",
+        "constantph-ph-mode": "fixed",
+        "constantph-fixed-ph": float(ph),
+        "constantph-output-lambda-as-protonation": "yes",
+    }
+    em_nb = {k: v for k, v in nonbonded.items() if k != "DispCorr"}
+
+    def _fmm_dynamics(steps: int, nstenergy: int, nstxout_compressed: int, *, first: bool) -> dict[str, Any]:
+        nstenergy = max(1, int(nstenergy))
+        mdp: dict[str, Any] = {
+            "integrator": "md",
+            "dt": dt_ps,
+            "nsteps": int(steps),
+            **nonbonded,
+            **cphmd_mdp,
+            "constraints": "h-bonds",
+            "constraint-algorithm": "lincs",
+            "lincs-iter": 1,
+            "lincs-order": 4,
+            "tcoupl": "V-rescale",
+            "tc-grps": "System",
+            "tau-t": 1.0,
+            "ref-t": float(temperature_k),
+            "nstxout": 0,
+            "nstvout": 0,
+            "nstfout": 0,
+            "nstxout-compressed": max(1, int(nstxout_compressed)),
+            "compressed-x-grps": "System",
+            "nstcalcenergy": _nstcalcenergy_for(nstenergy),
+            "nstenergy": nstenergy,
+            "nstlog": nstenergy,
+        }
+        if first:
+            mdp.update(
+                {
+                    "continuation": "no",
+                    "gen-vel": "yes",
+                    "gen-temp": float(temperature_k),
+                    "gen-seed": replica_seed(random_seed, 0),
+                }
+            )
+        else:
+            mdp.update({"continuation": "yes", "gen-vel": "no"})
+        return mdp
+
+    nvt_nstenergy = max(1, int(nvt_steps) // 100)
+    npt_nstenergy = max(1, int(npt_steps) // 100)
+    equil_lambda_mdp = _fmm_dynamics(nvt_steps, nvt_nstenergy, max(1, int(nvt_steps) // 10), first=True)
+    equil_lambda_mdp.update(
+        {
+            "define": "-DPOSRES",
+            "pcoupl": "no",
+            "constantph-bias-initial-barrier": 1.0,
+        }
+    )
+    equil_structure_mdp = _fmm_dynamics(npt_steps, npt_nstenergy, max(1, int(npt_steps) // 10), first=False)
+    equil_structure_mdp.update(
+        {
+            "pcoupl": "no",
+            "constantph-bias-initial-barrier": 6.0,
+        }
+    )
+    production_mdp = _fmm_dynamics(production_steps, energy_interval_steps, trajectory_interval_steps, first=False)
+    production_mdp.update(
+        {
+            "pcoupl": "no",
+            "constantph-bias-initial-barrier": 6.0,
+            "constantph-online-well-position-adjustment": "yes",
+            "constantph-online-barrier-height-adjustment": "yes",
+            "constantph-target-protonation-in-transition-fraction": 0.15,
+            "constantph-target-tautomer-in-transition-fraction": 0.15,
+            "constantph-in-transition-fraction-tolerance": 0.05,
+        }
+    )
+    return [
+        {
+            "name": "em",
+            "mdp": {
+                "integrator": "steep",
+                "nsteps": int(minimization_steps),
+                "emtol": float(minimization_emtol),
+                "emstep": 0.01,
+                **em_nb,
+                "constraints": "none",
+                "nstenergy": 100,
+                "nstcalcenergy": 100,
+                "nstlog": 100,
+            },
+        },
+        {"name": "equil_lambda", "mdp": equil_lambda_mdp, "checkpoint_interval_minutes": 15.0},
+        {"name": "equil_structure", "mdp": equil_structure_mdp, "checkpoint_interval_minutes": 15.0},
+        {
+            "name": "production",
+            "mdp": production_mdp,
+            "checkpoint_interval_minutes": float(checkpoint_interval_minutes),
+        },
+    ]
+
+
 class MdRequestedSettings(_ClosedModel):
     replicas: int = Field(ge=1, le=8)
     random_seed: int = Field(ge=1, le=2147483647)
@@ -219,6 +484,9 @@ class MdRequestedSettings(_ClosedModel):
     energy_interval_ps: float = Field(gt=0)
     checkpoint_interval_minutes: float = Field(ge=1.0, le=1440)
     ntomp: int = Field(ge=1, le=128)
+    ph: float | None = Field(default=None, ge=0.0, le=14.0)
+    ph_values: list[float] | None = None
+    titratable_groups: list[str] | None = None
 
     @model_validator(mode="after")
     def intervals_fit_production(self) -> "MdRequestedSettings":
@@ -227,7 +495,20 @@ class MdRequestedSettings(_ClosedModel):
             raise ValueError("trajectory_interval_ps cannot exceed production duration")
         if self.energy_interval_ps > production_ps:
             raise ValueError("energy_interval_ps cannot exceed production duration")
+        _validate_ph_controls(
+            ph=self.ph,
+            ph_values=self.ph_values,
+            titratable_groups=self.titratable_groups,
+        )
         return self
+
+    @model_serializer(mode="wrap")
+    def settings_wire(self, handler):
+        data = handler(self)
+        for field in ("ph", "ph_values", "titratable_groups"):
+            if field not in self.model_fields_set and data.get(field) is None:
+                data.pop(field, None)
+        return data
 
 
 from schemas import ExecutionPolicy
@@ -241,7 +522,7 @@ class MdLaunchIntent(_ClosedModel):
             data.pop("return_to", None)
         return data
 
-    return_to: str | None = Field(default=None, pattern=r"^/designs/[^\\\s?#]+(?:[?#][^\\\r\n]*)?$")
+    return_to: str | None = Field(default=None, pattern=r"^/[^/\\\s?#][^\\\s?#]*(?:[?#][^\\\r\n]*)?$")
     schema_version: Literal["bms.md.launch-intent.v1"]
     name: str = Field(min_length=1, max_length=255)
     source_ref: StartingStructureSourceRef
@@ -260,12 +541,24 @@ class MdNativeStage(_ClosedModel):
     mdp: dict[str, StrictStr | StrictInt | StrictFloat] | None = None
     mdp_file: str | None = None
     checkpoint_interval_minutes: float | None = Field(default=None, gt=0)
+    plumed: str | None = Field(default=None, min_length=1)
+    plumed_file: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def one_document(self) -> "MdNativeStage":
         if (self.mdp is None) == (self.mdp_file is None):
             raise ValueError("supply exactly one mdp document or mdp_file")
+        if self.plumed is not None and self.plumed_file is not None:
+            raise ValueError("supply at most one of plumed or plumed_file")
         return self
+
+    @model_serializer(mode="wrap")
+    def stage_wire(self, handler):
+        data = handler(self)
+        for field in ("plumed", "plumed_file"):
+            if field not in self.model_fields_set and data.get(field) is None:
+                data.pop(field, None)
+        return data
 
 
 class MdNativeExecution(_ClosedModel):
@@ -285,17 +578,35 @@ class MdGuidedNativeInput(_ClosedModel):
     chemistry_profile_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     catalog_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     box_type: Literal["cubic", "triclinic", "dodecahedron", "octahedron"] = Field(
-        default_factory=lambda data: "octahedron" if profile_preparation_owner(data["chemistry_profile_id"]) == "amber" else "dodecahedron",
+        default_factory=lambda data: _default_guided_box_type(data["chemistry_profile_id"]),
     )
-    padding_nm: float = Field(default=1.0, gt=0)
+    padding_nm: float = Field(
+        default_factory=lambda data: _default_guided_padding_nm(data.get("chemistry_profile_id")),
+        gt=0,
+    )
     salt_molar: float = Field(default=0.15, ge=0)
     neutralize: bool = True
+    ph: float | None = Field(default=None, ge=0.0, le=14.0)
+    ph_values: list[float] | None = None
+    titratable_groups: list[str] | None = None
+
+    @model_validator(mode="after")
+    def validate_guided_ph(self) -> "MdGuidedNativeInput":
+        _validate_ph_controls(
+            ph=self.ph,
+            ph_values=self.ph_values,
+            titratable_groups=self.titratable_groups,
+        )
+        return self
 
     @model_serializer(mode="wrap")
     def input_wire(self, handler):
         data = handler(self)
         if "box_type" not in self.model_fields_set:
             data.pop("box_type", None)
+        for field in ("ph", "ph_values", "titratable_groups"):
+            if field not in self.model_fields_set and data.get(field) is None:
+                data.pop(field, None)
         return data
 
 
@@ -318,10 +629,18 @@ class MdNativeWindow(_ClosedModel):
     id: str = Field(min_length=1)
     coordinates: str | None = None
     mdp: dict[str, dict[str, StrictStr | StrictInt | StrictFloat]] | None = None
+    ph: float | None = Field(default=None, ge=0.0, le=14.0)
+
+    @model_serializer(mode="wrap")
+    def window_wire(self, handler):
+        data = handler(self)
+        if "ph" not in self.model_fields_set and data.get("ph") is None:
+            data.pop("ph", None)
+        return data
 
 
 class MdNativeLaunchIntent(_ClosedModel):
-    return_to: str | None = Field(default=None, pattern=r"^/designs/[^\\\s?#]+(?:[?#][^\\\r\n]*)?$")
+    return_to: str | None = Field(default=None, pattern=r"^/[^/\\\s?#][^\\\s?#]*(?:[?#][^\\\r\n]*)?$")
     schema_version: Literal["bms.md.launch-intent.v2"]
     launch_context_id: str | None = None
     name: str = Field(min_length=1, max_length=255)
@@ -348,10 +667,21 @@ class MdLaunchRequest(_ClosedModel):
 
 
 class MdPublicPreparation(_ClosedModel):
-    box_type: Literal["dodecahedron"] = "dodecahedron"
+    box_type: Literal["cubic", "triclinic", "dodecahedron", "octahedron"] = "dodecahedron"
     padding_nm: float
     salt_molar: float
     neutralize: bool
+    ph: float | None = Field(default=None, ge=0.0, le=14.0)
+    protonation_method: Literal["default", "propka", "cphmd"] | None = None
+    constant_ph: dict[str, Any] | None = None
+
+    @model_serializer(mode="wrap")
+    def preparation_wire(self, handler):
+        data = handler(self)
+        for field in ("ph", "protonation_method", "constant_ph"):
+            if data.get(field) is None:
+                data.pop(field, None)
+        return data
 
 
 class MdPublicMinimization(_ClosedModel):
@@ -394,8 +724,8 @@ class MdPublicStages(_ClosedModel):
 class MdPublicExecution(_ClosedModel):
     ntmpi: Literal[1] = 1
     ntomp: int
-    gpu_offload: Literal["full"] = "full"
-    pin: Literal["on"] = "on"
+    gpu_offload: Literal["full", "full_forces", "auto", "none"] = "auto"
+    pin: Literal["on", "off", "auto"] = "auto"
     placement_authority: Literal["global_scheduler"] = "global_scheduler"
 
 
@@ -484,7 +814,51 @@ def compile_native_job_intent(
             "catalog_digest": source.catalog_digest,
             "requested_scope": profile["scientific_validation"]["scope"]["launch_scope"],
         }
-        config["preparation"] = {field: getattr(source, field) for field in ("box_type", "padding_nm", "salt_molar", "neutralize")}
+        cphmd_backend = cphmd_backend_for_profile(source.chemistry_profile_id)
+        if cphmd_backend is not None:
+            target_ph = (
+                float(source.ph)
+                if source.ph is not None
+                else (float(source.ph_values[0]) if source.ph_values else 7.0)
+            )
+            config["preparation"] = _build_cphmd_preparation(
+                backend=cphmd_backend,
+                box_type="cubic" if "box_type" not in source.model_fields_set else source.box_type,
+                padding_nm=max(float(source.padding_nm), 1.5),
+                salt_molar=float(source.salt_molar),
+                neutralize=bool(source.neutralize),
+                ph=target_ph,
+                titratable_groups=source.titratable_groups,
+            )
+            if source.ph_values and len(source.ph_values) >= 2 and intent.windows is None:
+                windows = _build_cphmd_windows(
+                    source.ph_values,
+                    backend=cphmd_backend,
+                    stage_names=[str(stage["name"]) for stage in config["stages"]],
+                )
+                if windows:
+                    config["windows"] = windows
+        else:
+            if source.ph_values:
+                raise _error(
+                    "MD_SETTING_UNSUPPORTED_BY_PROFILE",
+                    "Multi-pH titration windows (ph_values) require a constant-pH MD profile.",
+                    422,
+                )
+            if source.titratable_groups:
+                raise _error(
+                    "MD_SETTING_UNSUPPORTED_BY_PROFILE",
+                    "titratable_groups requires a constant-pH MD profile.",
+                    422,
+                )
+            prep: dict[str, Any] = {
+                field: getattr(source, field)
+                for field in ("box_type", "padding_nm", "salt_molar", "neutralize")
+            }
+            if source.ph is not None:
+                prep["ph"] = float(source.ph)
+                prep["protonation_method"] = "propka"
+            config["preparation"] = prep
     else:
         config["input"] = source.model_dump(mode="json", exclude={"kind"}, exclude_none=True)
     if "analysis" in intent.model_fields_set:
@@ -550,6 +924,7 @@ class ResolvedStartingStructure:
     suffix: str | None = None
     retained_handles: list[Any] | None = None
     original_runtime_path: str | None = None
+    format: PUBLIC_STRUCTURE_FORMAT | None = None
 
     def close(self) -> None:
         if self.descriptor is not None:
@@ -623,9 +998,18 @@ def _suffix_structure_format(suffix: str) -> PUBLIC_STRUCTURE_FORMAT | None:
     )
 
 
-def _read_structure_metadata_descriptor(
-    descriptor: int, *, suffix: str
-) -> _StructureMetadata:
+def _scan_structure_descriptor(
+    descriptor: int,
+    *,
+    suffix: str,
+    collect_bytes: bool = False,
+    copy_to: Any = None,
+) -> tuple[PUBLIC_STRUCTURE_FORMAT, int, str, bytes]:
+    """Single streaming PDB/mmCIF validator & hasher for descriptors.
+
+    Checks archive magics BEFORE UTF-8 decoding so compressed archives receive a
+    clear format error instead of a spurious UTF-8 decode failure.
+    """
     info = os.fstat(descriptor)
     if not stat.S_ISREG(info.st_mode):
         raise _error(
@@ -645,7 +1029,10 @@ def _read_structure_metadata_descriptor(
             "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
             "The starting structure must use .pdb, .cif, or .mmcif.",
         )
+
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    digest = hashlib.sha256()
+    chunks: list[bytes] = []
     pending_text = ""
     first_non_comment = ""
     pdb_content = False
@@ -679,6 +1066,11 @@ def _read_structure_metadata_descriptor(
             )
         if len(leading_bytes) < 8:
             leading_bytes = (leading_bytes + chunk)[:8]
+            if leading_bytes.startswith(_ARCHIVE_MAGICS):
+                raise _error(
+                    "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
+                    "Archives and compressed starting structures are not supported.",
+                )
         if b"\x00" in chunk:
             raise _error(
                 "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
@@ -703,6 +1095,11 @@ def _read_structure_metadata_descriptor(
                 )
         for line in lines:
             observe_line(line)
+        digest.update(chunk)
+        if collect_bytes:
+            chunks.append(chunk)
+        if copy_to is not None:
+            copy_to.write(chunk)
     try:
         pending_text += decoder.decode(b"", final=True)
     except UnicodeDecodeError as exc:
@@ -718,6 +1115,8 @@ def _read_structure_metadata_descriptor(
             "The starting-structure bytes changed during verification.",
             409,
         )
+    if consumed == 0:
+        raise _error("MD_STARTING_STRUCTURE_EMPTY", "The starting structure is empty.")
     if leading_bytes.startswith(_ARCHIVE_MAGICS):
         raise _error(
             "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
@@ -735,71 +1134,31 @@ def _read_structure_metadata_descriptor(
             "MD_STARTING_STRUCTURE_FORMAT_MISMATCH",
             "The starting-structure suffix does not match its actual content.",
         )
+    return detected, consumed, digest.hexdigest(), (b"".join(chunks) if collect_bytes else b"")
+
+
+def _read_structure_metadata_descriptor(
+    descriptor: int, *, suffix: str
+) -> _StructureMetadata:
+    detected, consumed, _sha, _data = _scan_structure_descriptor(descriptor, suffix=suffix)
     return _StructureMetadata(format=detected, size_bytes=consumed)
 
 
 def _read_structure_descriptor(descriptor: int, *, suffix: str) -> StructureFile:
-    digest = hashlib.sha256()
-    consumed = 0
-    chunks: list[bytes] = []
-    info = os.fstat(descriptor)
-    if not stat.S_ISREG(info.st_mode):
-        raise _error(
-            "MD_STARTING_STRUCTURE_UNSAFE",
-            "The starting structure is not a regular file.",
-            409,
-        )
-    if info.st_size > MAX_STARTING_STRUCTURE_BYTES:
-        raise _error(
-            "MD_STARTING_STRUCTURE_TOO_LARGE",
-            "The starting structure exceeds 100 MiB.",
-            413,
-        )
-    offset = 0
-    while True:
-        chunk = os.pread(descriptor, HASH_CHUNK_BYTES, offset)
-        if not chunk:
-            break
-        offset += len(chunk)
-        consumed += len(chunk)
-        if consumed > MAX_STARTING_STRUCTURE_BYTES:
-            raise _error(
-                "MD_STARTING_STRUCTURE_TOO_LARGE",
-                "The starting structure exceeds 100 MiB.",
-                413,
-            )
-        digest.update(chunk)
-        chunks.append(chunk)
-    if consumed != info.st_size:
-        raise _error(
-            "MD_STARTING_STRUCTURE_CHANGED",
-            "The starting-structure bytes changed during verification.",
-            409,
-        )
-    data = b"".join(chunks)
-    detected = _detect_structure_format(data)
-    suffix_format = _suffix_structure_format(suffix)
-    if suffix_format is None:
-        raise _error(
-            "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-            "The starting structure must use .pdb, .cif, or .mmcif.",
-        )
-    if suffix_format != detected:
-        raise _error(
-            "MD_STARTING_STRUCTURE_FORMAT_MISMATCH",
-            "The starting-structure suffix does not match its actual content.",
-        )
+    detected, consumed, actual_sha256, data = _scan_structure_descriptor(
+        descriptor, suffix=suffix, collect_bytes=True
+    )
     return StructureFile(
         data=data,
         format=detected,
         media_type="chemical/x-pdb" if detected == "pdb" else "chemical/x-mmcif",
         canonical_suffix=".pdb" if detected == "pdb" else ".cif",
-        sha256=digest.hexdigest(),
+        sha256=actual_sha256,
         size_bytes=consumed,
     )
 
 
-def read_structure_file(path: Path) -> StructureFile:
+def _open_structure_nofollow(path: Path) -> int:
     lexical = Path(path)
     if lexical.is_symlink():
         raise _error(
@@ -809,7 +1168,7 @@ def read_structure_file(path: Path) -> StructureFile:
         )
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        descriptor = os.open(lexical, flags)
+        return os.open(lexical, flags)
     except (FileNotFoundError, NotADirectoryError) as exc:
         raise _error(
             "MD_STARTING_STRUCTURE_NOT_FOUND",
@@ -822,8 +1181,12 @@ def read_structure_file(path: Path) -> StructureFile:
             "The starting structure cannot be opened safely.",
             409,
         ) from exc
+
+
+def read_structure_file(path: Path) -> StructureFile:
+    descriptor = _open_structure_nofollow(path)
     try:
-        return _read_structure_descriptor(descriptor, suffix=lexical.suffix)
+        return _read_structure_descriptor(descriptor, suffix=Path(path).suffix)
     finally:
         os.close(descriptor)
 
@@ -832,145 +1195,17 @@ def open_verified_structure_snapshot(
     path: Path, *, expected_sha256: str
 ) -> VerifiedStructureSnapshot:
     lexical = Path(path)
-    if lexical.is_symlink():
-        raise _error(
-            "MD_STARTING_STRUCTURE_UNSAFE",
-            "Symlinked starting structures are not supported.",
-            409,
-        )
-    suffix = lexical.suffix.lower()
-    suffix_format: PUBLIC_STRUCTURE_FORMAT | None = (
-        "pdb" if suffix == ".pdb" else "cif" if suffix in {".cif", ".mmcif"} else None
-    )
-    if suffix_format is None:
+    if _suffix_structure_format(lexical.suffix) is None:
         raise _error(
             "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
             "The starting structure must use .pdb, .cif, or .mmcif.",
         )
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(lexical, flags)
-    except (FileNotFoundError, NotADirectoryError) as exc:
-        raise _error(
-            "MD_STARTING_STRUCTURE_NOT_FOUND",
-            "The starting structure is unavailable.",
-            404,
-        ) from exc
-    except OSError as exc:
-        raise _error(
-            "MD_STARTING_STRUCTURE_UNSAFE",
-            "The starting structure cannot be opened safely.",
-            409,
-        ) from exc
+    descriptor = _open_structure_nofollow(lexical)
     snapshot = tempfile.TemporaryFile(mode="w+b")
-    digest = hashlib.sha256()
-    consumed = 0
-    decoder = codecs.getincrementaldecoder("utf-8")("strict")
-    pending_text = ""
-    pdb_content = False
-    cif_atom_content = False
-    first_non_comment = ""
-    leading_bytes = b""
-
-    def observe_line(line: str) -> None:
-        nonlocal pdb_content, cif_atom_content, first_non_comment
-        logical = line.rstrip("\r\n")
-        if _is_pdb_atom_record(logical):
-            pdb_content = True
-        stripped = logical.strip()
-        if not first_non_comment and stripped and not logical.lstrip().startswith("#"):
-            first_non_comment = stripped
-        if logical.lstrip().lower().startswith("_atom_site."):
-            cif_atom_content = True
-
     try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode):
-            raise _error(
-                "MD_STARTING_STRUCTURE_UNSAFE",
-                "The starting structure is not a regular file.",
-                409,
-            )
-        if info.st_size > MAX_STARTING_STRUCTURE_BYTES:
-            raise _error(
-                "MD_STARTING_STRUCTURE_TOO_LARGE",
-                "The starting structure exceeds 100 MiB.",
-                413,
-            )
-        with os.fdopen(descriptor, "rb", closefd=True) as source:
-            descriptor = -1
-            while True:
-                chunk = source.read(HASH_CHUNK_BYTES)
-                if not chunk:
-                    break
-                consumed += len(chunk)
-                if consumed > MAX_STARTING_STRUCTURE_BYTES:
-                    raise _error(
-                        "MD_STARTING_STRUCTURE_TOO_LARGE",
-                        "The starting structure exceeds 100 MiB.",
-                        413,
-                    )
-                if len(leading_bytes) < 8:
-                    leading_bytes = (leading_bytes + chunk)[:8]
-                if b"\x00" in chunk:
-                    raise _error(
-                        "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-                        "The starting structure is not supported safe text content.",
-                    )
-                try:
-                    decoded = decoder.decode(chunk)
-                except UnicodeDecodeError as exc:
-                    raise _error(
-                        "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-                        "The starting structure is not valid supported text content.",
-                    ) from exc
-                pending_text += decoded
-                lines = pending_text.splitlines(keepends=True)
-                pending_text = ""
-                if lines and not lines[-1].endswith(("\n", "\r")):
-                    pending_text = lines.pop()
-                    if len(pending_text) > MAX_STRUCTURE_LINE_CHARS:
-                        raise _error(
-                            "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-                            "The starting structure contains an overlong text record.",
-                        )
-                for line in lines:
-                    observe_line(line)
-                digest.update(chunk)
-                snapshot.write(chunk)
-            try:
-                pending_text += decoder.decode(b"", final=True)
-            except UnicodeDecodeError as exc:
-                raise _error(
-                    "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-                    "The starting structure is not valid supported text content.",
-                ) from exc
-            if pending_text:
-                observe_line(pending_text)
-        if consumed != info.st_size:
-            raise _error(
-                "MD_STARTING_STRUCTURE_CHANGED",
-                "The starting-structure bytes changed during verification.",
-                409,
-            )
-        if leading_bytes.startswith(_ARCHIVE_MAGICS):
-            raise _error(
-                "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-                "Archives and compressed starting structures are not supported.",
-            )
-        cif_content = first_non_comment.lower().startswith("data_") and cif_atom_content
-        if pdb_content == cif_content:
-            raise _error(
-                "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
-                "The starting-structure format is empty, ambiguous, or unsupported.",
-            )
-        detected: PUBLIC_STRUCTURE_FORMAT = "pdb" if pdb_content else "cif"
-        if suffix_format != detected:
-            raise _error(
-                "MD_STARTING_STRUCTURE_FORMAT_MISMATCH",
-                "The starting-structure suffix does not match its actual content.",
-            )
-        actual_sha256 = digest.hexdigest()
+        detected, consumed, actual_sha256, _data = _scan_structure_descriptor(
+            descriptor, suffix=lexical.suffix, copy_to=snapshot
+        )
         if actual_sha256 != expected_sha256:
             raise _error(
                 "MD_STARTING_STRUCTURE_CHANGED",
@@ -991,8 +1226,7 @@ def open_verified_structure_snapshot(
         snapshot.close()
         raise
     finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+        os.close(descriptor)
 
 
 def read_resolved_structure(resolved: ResolvedStartingStructure) -> StructureFile:
@@ -1549,14 +1783,396 @@ def _declared_pdb_accession(structure: StructureFile) -> str | None:
     return None
 
 
+_CM_CANONICAL_BACKEND_DIRS: dict[str, str] = {
+    "bioemu2_ensemble": "canonical_bioemu2",
+    "protenix_v2_ensemble": "canonical_protenix",
+    "confornets": "canonical_confornets",
+    "external_import": "canonical_import",
+    "opendde": "canonical_opendde",
+}
+
+
+def _resolve_safe_cm_subdir(base: Path, rel_parts: tuple[str, ...]) -> Path | None:
+    current = base
+    for part in rel_parts:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            raise _error(
+                "MD_STARTING_STRUCTURE_UNSAFE",
+                "A conformational-mapping result path component is symlinked.",
+                409,
+            )
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+    resolved = current.resolve(strict=True)
+    if not resolved.is_relative_to(base):
+        raise _error(
+            "MD_STARTING_STRUCTURE_UNSAFE",
+            "The conformational-mapping canonical result directory escapes job output_dir.",
+            409,
+        )
+    return resolved
+
+
+def _locate_cm_canonical_result_dir(job_output_root: Path, backend: str | None) -> Path:
+    candidate_parts: list[tuple[str, ...]] = []
+    backend_dir = _CM_CANONICAL_BACKEND_DIRS.get(str(backend or "").strip())
+    if backend_dir:
+        candidate_parts.extend([
+            ("final", "conformational_mapping", backend_dir, "canonical_result"),
+            ("final", "conformational_mapping", backend_dir),
+            (backend_dir, "canonical_result"),
+            (backend_dir,),
+        ])
+    candidate_parts.append(())
+    cm_parent = _resolve_safe_cm_subdir(job_output_root, ("final", "conformational_mapping"))
+    if cm_parent is not None:
+        for child in sorted(cm_parent.iterdir(), key=lambda p: p.name):
+            if not child.name.startswith("canonical_") or child.name == backend_dir:
+                continue
+            candidate_parts.append(("final", "conformational_mapping", child.name, "canonical_result"))
+            candidate_parts.append(("final", "conformational_mapping", child.name))
+    for parts in candidate_parts:
+        target = job_output_root if not parts else _resolve_safe_cm_subdir(job_output_root, parts)
+        if target is None:
+            continue
+        manifest = target / "cm_ensemble_v1.json"
+        try:
+            info = os.lstat(manifest)
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            raise _error(
+                "MD_STARTING_STRUCTURE_UNSAFE",
+                "The conformational-mapping manifest cm_ensemble_v1.json is symlinked.",
+                409,
+            )
+        if stat.S_ISREG(info.st_mode):
+            return target
+    return job_output_root
+
+
+def _load_cm_manifest_json(result_root: Path, filename: str) -> dict[str, Any]:
+    path = result_root / filename
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            f"The conformational-mapping manifest {filename} is unavailable.",
+            404,
+        ) from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise _error(
+            "MD_STARTING_STRUCTURE_UNSAFE",
+            f"The conformational-mapping manifest {filename} is symlinked.",
+            409,
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise _error(
+            "MD_STARTING_STRUCTURE_UNSAFE",
+            f"The conformational-mapping manifest {filename} is not a regular file.",
+            409,
+        )
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            f"The conformational-mapping manifest {filename} could not be parsed.",
+            422,
+        ) from exc
+    if not isinstance(payload, dict):
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            f"The conformational-mapping manifest {filename} must be a JSON object.",
+            422,
+        )
+    return payload
+
+
+async def _resolve_cm_candidate(
+    source_ref: StartingStructureSourceRef, session: Any
+) -> ResolvedStartingStructure:
+    from paths import resolve_runtime_data_path
+    from services.conformational_mapping.contracts import canonical_sha256
+    from services.conformational_mapping.persistence import get_request
+
+    request_id = source_ref.id.strip()
+    candidate_id = (source_ref.cm_candidate_id or "").strip()
+    if not request_id or not candidate_id:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "Conformational-mapping candidate source requires request_id and cm_candidate_id.",
+        )
+    record = await get_request(session, request_id)
+    if record is None:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            "The conformational-mapping request was not found.",
+            404,
+        )
+    job = await session.get(Job, record.job_id)
+    if job is None or not job.output_dir:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            "The conformational-mapping result directory is unavailable.",
+            404,
+        )
+    from services.storage_paths import resolve_lexical_storage_path
+    try:
+        raw_root = resolve_lexical_storage_path(str(job.output_dir))
+    except ValueError as exc:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            "The conformational-mapping result directory is unavailable.",
+            404,
+        ) from exc
+    if raw_root.is_symlink():
+        raise _error(
+            "MD_STARTING_STRUCTURE_UNSAFE",
+            "The conformational-mapping result directory is symlinked.",
+            409,
+        )
+    root_candidate = raw_root
+    if not root_candidate.exists():
+        remapped = resolve_runtime_data_path(raw_root)
+        if remapped.is_symlink():
+            raise _error(
+                "MD_STARTING_STRUCTURE_UNSAFE",
+                "The conformational-mapping result directory is symlinked.",
+                409,
+            )
+        root_candidate = remapped
+    try:
+        root_stat = os.lstat(root_candidate)
+    except OSError as exc:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            "The conformational-mapping result directory is unavailable.",
+            404,
+        ) from exc
+    if stat.S_ISLNK(root_stat.st_mode):
+        raise _error(
+            "MD_STARTING_STRUCTURE_UNSAFE",
+            "The conformational-mapping result directory is symlinked.",
+            409,
+        )
+    if not stat.S_ISDIR(root_stat.st_mode):
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            "The conformational-mapping result directory is unavailable.",
+            404,
+        )
+    job_output_root = root_candidate.resolve(strict=True)
+    result_root = _locate_cm_canonical_result_dir(job_output_root, getattr(record, "backend", None))
+
+    ensemble = _load_cm_manifest_json(result_root, "cm_ensemble_v1.json")
+    native = _load_cm_manifest_json(result_root, "cm_native_artifacts_v1.json")
+    if ensemble.get("schema_name") != "cm_ensemble" or ensemble.get("schema_version") != 1:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "cm_ensemble_v1.json schema header is unsupported.",
+            422,
+        )
+    if native.get("schema_name") != "cm_native_artifacts" or native.get("schema_version") != 1:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "cm_native_artifacts_v1.json schema header is unsupported.",
+            422,
+        )
+    if ensemble.get("request_id") != request_id or native.get("request_id") != request_id:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_ID_MISMATCH",
+            "Conformational-mapping manifests do not match the requested request_id.",
+            409,
+        )
+    expected_manifest_sha = ensemble.get("native_manifest_sha256")
+    if expected_manifest_sha is not None and expected_manifest_sha != canonical_sha256(native):
+        raise _error(
+            "MD_STARTING_STRUCTURE_CHANGED",
+            "cm_native_artifacts_v1.json digest does not match cm_ensemble_v1.json.",
+            409,
+        )
+
+    candidates = ensemble.get("candidates")
+    if not isinstance(candidates, list):
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "cm_ensemble_v1.json candidates list is invalid.",
+            422,
+        )
+    matches = [
+        item for item in candidates
+        if isinstance(item, Mapping) and item.get("candidate_id") == candidate_id
+    ]
+    if not matches:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            f"Conformational-mapping candidate {candidate_id!r} was not found.",
+            404,
+        )
+    if len(matches) > 1:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            f"Conformational-mapping candidate {candidate_id!r} is ambiguous in cm_ensemble_v1.json.",
+            422,
+        )
+    candidate = matches[0]
+    expected_sha256 = candidate.get("authoritative_structure_sha256")
+    if not isinstance(expected_sha256, str) or _SHA256_RE.fullmatch(expected_sha256) is None:
+        raise _error(
+            "MD_STARTING_STRUCTURE_DIGEST_INVALID",
+            "Conformational-mapping candidate has an invalid authoritative_structure_sha256.",
+            422,
+        )
+    rel_path = candidate.get("authoritative_structure_path")
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "Conformational-mapping candidate is missing authoritative_structure_path.",
+            422,
+        )
+
+    native_files = native.get("files")
+    if not isinstance(native_files, list):
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "cm_native_artifacts_v1.json files list is invalid.",
+            422,
+        )
+    cif_entries = [
+        item for item in native_files
+        if isinstance(item, Mapping)
+        and item.get("semantic_role") == "authoritative_cif"
+        and item.get("candidate_id") == candidate_id
+    ]
+    if len(cif_entries) != 1:
+        raise _error(
+            "MD_STARTING_STRUCTURE_NOT_FOUND",
+            f"Conformational-mapping candidate {candidate_id!r} has no unique authoritative_cif manifest entry.",
+            404,
+        )
+    native_entry = cif_entries[0]
+    if native_entry.get("relative_path") != rel_path:
+        raise _error(
+            "MD_STARTING_STRUCTURE_SOURCE_INVALID",
+            "Conformational-mapping candidate structure path disagrees with cm_native_artifacts_v1.json.",
+            422,
+        )
+    if native_entry.get("sha256") != expected_sha256:
+        raise _error(
+            "MD_STARTING_STRUCTURE_CHANGED",
+            "Conformational-mapping candidate SHA-256 disagrees with cm_native_artifacts_v1.json.",
+            409,
+        )
+
+    pure = PurePosixPath(rel_path)
+    if (
+        pure.is_absolute()
+        or str(pure) != rel_path
+        or chr(92) in rel_path
+        or not pure.parts
+        or any(part in {"", ".", ".."} for part in pure.parts)
+    ):
+        raise _error(
+            "MD_STARTING_STRUCTURE_FORBIDDEN",
+            "Conformational-mapping candidate structure path is unsafe.",
+            422,
+        )
+    current = result_root
+    for part in pure.parts:
+        current = current / part
+        try:
+            part_stat = os.lstat(current)
+        except OSError as exc:
+            raise _error(
+                "MD_STARTING_STRUCTURE_NOT_FOUND",
+                "Conformational-mapping candidate structure file is missing.",
+                404,
+            ) from exc
+        if stat.S_ISLNK(part_stat.st_mode):
+            raise _error(
+                "MD_STARTING_STRUCTURE_UNSAFE",
+                "Conformational-mapping candidate structure path is symlinked.",
+                409,
+            )
+    try:
+        resolved_cif = current.resolve(strict=True)
+        resolved_cif.relative_to(result_root)
+    except (OSError, ValueError) as exc:
+        raise _error(
+            "MD_STARTING_STRUCTURE_FORBIDDEN",
+            "Conformational-mapping candidate structure path escapes the request directory.",
+            422,
+        ) from exc
+    if not resolved_cif.is_file():
+        raise _error(
+            "MD_STARTING_STRUCTURE_UNSAFE",
+            "Conformational-mapping candidate structure path is not a regular file.",
+            409,
+        )
+
+    structure = read_structure_file(resolved_cif)
+    if structure.format != "cif":
+        raise _error(
+            "MD_STARTING_STRUCTURE_FORMAT_UNSUPPORTED",
+            "Conformational-mapping authoritative candidate structure must be mmCIF.",
+            422,
+        )
+    if structure.sha256 != expected_sha256:
+        raise _error(
+            "MD_STARTING_STRUCTURE_CHANGED",
+            "Conformational-mapping candidate structure SHA-256 does not match authoritative_structure_sha256.",
+            409,
+        )
+    expected_bytes = native_entry.get("bytes")
+    if isinstance(expected_bytes, int) and not isinstance(expected_bytes, bool) and structure.size_bytes != expected_bytes:
+        raise _error(
+            "MD_STARTING_STRUCTURE_CHANGED",
+            "Conformational-mapping candidate structure byte size does not match cm_native_artifacts_v1.json.",
+            409,
+        )
+
+    backend = str(ensemble.get("backend") or record.backend or "")
+    raw_label = f"{job.name} - {candidate_id}" if str(job.name or "").strip() else f"CM {candidate_id}"
+    label = _safe_label(raw_label, fallback=f"cm-{candidate_id}")
+    source_provenance: dict[str, Any] = {
+        "cm_request_id": request_id,
+        "cm_candidate_id": candidate_id,
+        "authoritative_structure_sha256": expected_sha256,
+        "backend": backend,
+        "source_job_id": str(job.id),
+        "authoritative_structure_path": rel_path,
+    }
+    if isinstance(candidate.get("backend_coordinates"), Mapping):
+        source_provenance["backend_coordinates"] = copy.deepcopy(dict(candidate["backend_coordinates"]))
+    return ResolvedStartingStructure(
+        source_ref=source_ref,
+        path=resolved_cif,
+        label=label,
+        producer_job_id=str(job.id),
+        source_provenance=source_provenance,
+        suffix=".cif",
+        format="cif",
+    )
+
+
 async def _resolve_source(
     source_ref: StartingStructureSourceRef, session: Any
 ) -> ResolvedStartingStructure:
+    if source_ref.kind == "cm_candidate":
+        return await _resolve_cm_candidate(source_ref, session)
     if source_ref.kind == "candidate":
         from services.binder_source_materialization import StructureSourceRequest, resolve_structure_source
         from services.binder_diagnostic_selection import CandidateDocument
         ref = source_ref.candidate_ref
-        assert ref is not None
+        if ref is None:
+            raise _error("MD_STARTING_STRUCTURE_SOURCE_INVALID", "Candidate source requires a candidate_ref.")
         document = ref.document
         selected = CandidateDocument(
             artifact_id=document.artifact_id if document else ref.artifact_id,
@@ -1608,7 +2224,9 @@ async def _resolve_source(
             raise _error(
                 "MD_STARTING_STRUCTURE_NOT_FOUND", "The completed Design is unavailable.", 404
             )
-        path = _require_allowed_source_path(Path(str(design.pdb_path)))
+        if not design.pdb_path:
+            raise _error("MD_STARTING_STRUCTURE_NOT_FOUND", "The completed Design structure is unavailable.", 404)
+        path = _require_allowed_source_path(resolve_runtime_data_path(str(design.pdb_path)))
         return ResolvedStartingStructure(
             source_ref=source_ref,
             path=path,
@@ -1649,9 +2267,10 @@ async def _resolve_source(
             raise _error(
                 "MD_STARTING_STRUCTURE_NOT_FOUND", "The prior MD input is unavailable.", 404
             )
-        path = Path(str(structure_path))
+        from services.storage_paths import resolve_lexical_storage_path
         try:
-            output_root = Path(str(job.output_dir)).resolve(strict=True)
+            path = resolve_lexical_storage_path(str(structure_path))
+            output_root = resolve_runtime_data_path(str(job.output_dir)).resolve(strict=True)
             resolved = path.resolve(strict=True)
             resolved.relative_to(output_root / "inputs")
         except (OSError, ValueError) as exc:
@@ -1680,8 +2299,10 @@ async def _resolve_retained_source(source_ref: StartingStructureSourceRef, sessi
     if job is None or job.model_id != "molecular_dynamics":
         raise _error("MD_STARTING_STRUCTURE_NOT_FOUND", "The retained MD source is unavailable.", 404)
     try:
-        root = Path(str(job.output_dir)).resolve(strict=True)
-    except OSError as exc:
+        if not job.output_dir:
+            raise OSError("missing output_dir")
+        root = resolve_runtime_data_path(str(job.output_dir)).resolve(strict=True)
+    except (OSError, ValueError) as exc:
         raise _error("MD_STARTING_STRUCTURE_NOT_FOUND", "The retained MD source is unavailable.", 404) from exc
     provenance = dict((job.params or {}).get("md_source_provenance") or {})
     sidecar = root / "retained_source.json"
@@ -1899,8 +2520,6 @@ _ACCEPTED_PREDICTION_PRODUCERS = frozenset(
         ("boltz_cp_experimental", "design"),
         ("boltz2", "predict"),
         ("boltz2", "complex"),
-        ("rf3", "predict"),
-        ("rf3", "complex"),
         ("protenix", "predict"),
         ("protenix", "complex"),
     }
@@ -1982,7 +2601,9 @@ async def prediction_source_candidates(
     candidates: list[PredictionSourceCandidate] = []
     for design in page_rows:
         try:
-            path = _require_allowed_source_path(Path(str(design.pdb_path)))
+            if not design.pdb_path:
+                continue
+            path = _require_allowed_source_path(resolve_runtime_data_path(str(design.pdb_path)))
             structure = read_structure_file(path)
         except StartingStructureError:
             continue
@@ -2104,39 +2725,31 @@ def normalize_typed_launch_settings(
         )
     warnings: list[MdLaunchNotice] = []
     blockers: list[MdLaunchNotice] = []
-    fixed_fields = {
-        "replicas": int(_profile_number(constraints, "replicas", requested.replicas)),
-        "padding_nm": float(_profile_number(constraints, "padding_nm", requested.padding_nm)),
-        "salt_molar": float(_profile_number(constraints, "salt_molar", requested.salt_molar)),
-        "temperature_k": float(
-            _profile_number(constraints, "temperature_k", requested.temperature_k)
-        ),
-        "pressure_bar": float(
-            _profile_number(constraints, "pressure_bar", requested.pressure_bar)
-        ),
-        "timestep_fs": float(
-            _profile_number(constraints, "timestep_fs", requested.timestep_fs)
-        ),
-    }
-    for field, effective_value in fixed_fields.items():
-        if getattr(requested, field) != effective_value:
-            raise _error(
-                "MD_SETTING_FIXED_BY_PROFILE",
-                f"{field} must equal the value fixed by the selected chemistry profile.",
-                422,
+    max_replicas = int(_profile_number(constraints, "replicas", 8))
+    if requested.replicas < 1 or requested.replicas > max_replicas:
+        blockers.append(
+            MdLaunchNotice(
+                code="MD_RESOURCE_CONTRACT_VIOLATION",
+                message=f"Replicas ({requested.replicas}) exceeds the profile maximum ({max_replicas}).",
             )
+        )
+    if not (0.5 <= requested.padding_nm <= 5.0):
+        raise _error("MD_RESOURCE_CONTRACT_VIOLATION", "padding_nm must be between 0.5 and 5.0 nm.", 422)
+    if not (0.0 <= requested.salt_molar <= 2.0):
+        raise _error("MD_RESOURCE_CONTRACT_VIOLATION", "salt_molar must be between 0.0 and 2.0 M.", 422)
+    if not (200.0 <= requested.temperature_k <= 500.0):
+        raise _error("MD_RESOURCE_CONTRACT_VIOLATION", "temperature_k must be between 200 and 500 K.", 422)
+    if not (0.1 <= requested.pressure_bar <= 1000.0):
+        raise _error("MD_RESOURCE_CONTRACT_VIOLATION", "pressure_bar must be between 0.1 and 1000 bar.", 422)
+    if not (0.5 <= requested.timestep_fs <= 2.0):
+        raise _error("MD_RESOURCE_CONTRACT_VIOLATION", "Guided timestep_fs must be between 0.5 and 2.0 fs (use native mode with HMR for >2 fs).", 422)
 
-    nvt_steps = _step_count(requested.nvt_ps, 1000.0, fixed_fields["timestep_fs"])
-    npt_steps = _step_count(requested.npt_ps, 1000.0, fixed_fields["timestep_fs"])
-    production_steps = _step_count(
-        requested.production_ns, 1_000_000.0, fixed_fields["timestep_fs"]
-    )
-    trajectory_steps = _step_count(
-        requested.trajectory_interval_ps, 1000.0, fixed_fields["timestep_fs"]
-    )
-    energy_steps = _step_count(
-        requested.energy_interval_ps, 1000.0, fixed_fields["timestep_fs"]
-    )
+    timestep_fs = float(requested.timestep_fs)
+    nvt_steps = _step_count(requested.nvt_ps, 1000.0, timestep_fs)
+    npt_steps = _step_count(requested.npt_ps, 1000.0, timestep_fs)
+    production_steps = _step_count(requested.production_ns, 1_000_000.0, timestep_fs)
+    trajectory_steps = _step_count(requested.trajectory_interval_ps, 1000.0, timestep_fs)
+    energy_steps = _step_count(requested.energy_interval_ps, 1000.0, timestep_fs)
     step_values = {
         "minimization": requested.minimization_steps,
         "nvt": nvt_steps,
@@ -2182,30 +2795,73 @@ def normalize_typed_launch_settings(
                 message="Production output intervals must be positive and cannot exceed production.",
             )
         )
-    effective = MdPublicEffectiveRequest(
-        replicas=fixed_fields["replicas"],
-        random_seed=requested.random_seed,
-        preparation=MdPublicPreparation(
-            padding_nm=fixed_fields["padding_nm"],
-            salt_molar=fixed_fields["salt_molar"],
+    profile_id = str(profile["id"])
+    cphmd_backend = cphmd_backend_for_profile(profile_id)
+    if cphmd_backend is not None:
+        target_ph = (
+            float(requested.ph)
+            if requested.ph is not None
+            else (float(requested.ph_values[0]) if requested.ph_values else 7.0)
+        )
+        effective_padding = max(float(requested.padding_nm), 1.5)
+        if float(requested.padding_nm) < 1.5:
+            warnings.append(
+                MdLaunchNotice(
+                    code="MD_CPHMD_PADDING_RAISED",
+                    message="Constant-pH MD requires at least 1.5 nm solvent padding; raised padding_nm to 1.5 nm.",
+                )
+            )
+        prep_payload = _build_cphmd_preparation(
+            backend=cphmd_backend,
+            box_type="cubic",
+            padding_nm=effective_padding,
+            salt_molar=float(requested.salt_molar),
             neutralize=requested.neutralize,
-        ),
+            ph=target_ph,
+            titratable_groups=requested.titratable_groups,
+        )
+    else:
+        if requested.ph_values:
+            raise _error(
+                "MD_SETTING_UNSUPPORTED_BY_PROFILE",
+                "Multi-pH titration windows (ph_values) require a constant-pH MD profile.",
+                422,
+            )
+        if requested.titratable_groups:
+            raise _error(
+                "MD_SETTING_UNSUPPORTED_BY_PROFILE",
+                "titratable_groups requires a constant-pH MD profile.",
+                422,
+            )
+        prep_payload = {
+            "box_type": _default_guided_box_type(profile_id),
+            "padding_nm": float(requested.padding_nm),
+            "salt_molar": float(requested.salt_molar),
+            "neutralize": requested.neutralize,
+        }
+        if requested.ph is not None:
+            prep_payload["ph"] = float(requested.ph)
+            prep_payload["protonation_method"] = "propka"
+    effective = MdPublicEffectiveRequest(
+        replicas=requested.replicas,
+        random_seed=requested.random_seed,
+        preparation=MdPublicPreparation(**prep_payload),
         stages=MdPublicStages(
             minimization=MdPublicMinimization(steps=requested.minimization_steps),
             nvt=MdPublicNvt(
                 steps=nvt_steps,
-                temperature_k=fixed_fields["temperature_k"],
+                temperature_k=float(requested.temperature_k),
             ),
             npt=MdPublicNpt(
                 steps=npt_steps,
-                temperature_k=fixed_fields["temperature_k"],
-                pressure_bar=fixed_fields["pressure_bar"],
+                temperature_k=float(requested.temperature_k),
+                pressure_bar=float(requested.pressure_bar),
             ),
             production=MdPublicProduction(
                 steps=production_steps,
-                timestep_fs=fixed_fields["timestep_fs"],
-                temperature_k=fixed_fields["temperature_k"],
-                pressure_bar=fixed_fields["pressure_bar"],
+                timestep_fs=timestep_fs,
+                temperature_k=float(requested.temperature_k),
+                pressure_bar=float(requested.pressure_bar),
                 checkpoint_interval_minutes=requested.checkpoint_interval_minutes,
                 trajectory_interval_steps=trajectory_steps,
                 energy_interval_steps=energy_steps,
@@ -2234,7 +2890,8 @@ def compile_launch_preview(
         intent=intent, profile=profile, current_catalog_digest=current_catalog_digest,
     )
     requested = intent.requested_settings
-    assert isinstance(profile, Mapping)
+    if not isinstance(profile, Mapping):
+        raise _error("MD_CHEMISTRY_PROFILE_UNAVAILABLE", "The selected chemistry profile is unavailable.", 409)
     # Profile fixture identity describes its acceptance evidence, not which
     # operator-selected coordinates GROMACS may simulate.
     admitted = True
@@ -2294,26 +2951,102 @@ def compile_launch_preview(
     )
 
 
-def compile_md_job_v2(
+def compile_guided_md_job_v3(
     *,
     preview: MdLaunchPreview,
     profile: Mapping[str, Any],
     job_id: str,
     source_token: str,
 ) -> dict[str, Any]:
+    """Compile a guided launch preview straight into canonical bms.md.job.v3."""
     if preview.blockers:
         raise _error(
             "MD_LAUNCH_BLOCKED",
             "The molecular-dynamics launch preview contains blockers.",
             409,
         )
+    from scripts.bms_md.native_config import build_guided_v3_stages
+
     scope = profile["scientific_validation"]["scope"]["launch_scope"]
     effective = preview.effective_request.model_dump(mode="json")
+    stages_cfg = effective["stages"]
+    min_cfg = stages_cfg["minimization"]
+    nvt_cfg = stages_cfg["nvt"]
+    npt_cfg = stages_cfg["npt"]
+    prod_cfg = stages_cfg["production"]
+    cphmd_backend = cphmd_backend_for_profile(preview.chemistry.profile_id)
+    preparation = dict(effective["preparation"])
+    windows: list[dict[str, Any]] | None = None
+    if cphmd_backend is not None:
+        target_ph = float(
+            preparation["ph"]
+            if preparation.get("ph") is not None
+            else (
+                preview.requested_settings.ph
+                if preview.requested_settings.ph is not None
+                else (
+                    preview.requested_settings.ph_values[0]
+                    if preview.requested_settings.ph_values
+                    else 7.0
+                )
+            )
+        )
+        preparation = _build_cphmd_preparation(
+            backend=cphmd_backend,
+            box_type="cubic",
+            padding_nm=max(float(preparation["padding_nm"]), 1.5),
+            salt_molar=float(preparation["salt_molar"]),
+            neutralize=bool(preparation["neutralize"]),
+            ph=target_ph,
+            titratable_groups=preview.requested_settings.titratable_groups,
+        )
+        v3_stages = _build_cphmd_v3_stages(
+            backend=cphmd_backend,
+            ph=target_ph,
+            minimization_steps=int(min_cfg["steps"]),
+            minimization_emtol=float(min_cfg.get("force_tolerance_kj_mol_nm", 1000.0)),
+            nvt_steps=int(nvt_cfg["steps"]),
+            npt_steps=int(npt_cfg["steps"]),
+            production_steps=int(prod_cfg["steps"]),
+            timestep_fs=float(prod_cfg["timestep_fs"]),
+            temperature_k=float(prod_cfg["temperature_k"]),
+            pressure_bar=float(prod_cfg["pressure_bar"]),
+            trajectory_interval_steps=int(prod_cfg["trajectory_interval_steps"]),
+            energy_interval_steps=int(prod_cfg["energy_interval_steps"]),
+            checkpoint_interval_minutes=float(prod_cfg["checkpoint_interval_minutes"]),
+            random_seed=int(effective["random_seed"]),
+            force_field_family=str(profile.get("family") or "amber"),
+        )
+        windows = _build_cphmd_windows(
+            preview.requested_settings.ph_values,
+            backend=cphmd_backend,
+            stage_names=[str(stage["name"]) for stage in v3_stages],
+        )
+    else:
+        if preview.requested_settings.ph is not None:
+            preparation["ph"] = float(preview.requested_settings.ph)
+            preparation["protonation_method"] = "propka"
+        v3_stages = build_guided_v3_stages(
+            minimization_steps=int(min_cfg["steps"]),
+            minimization_emtol=float(min_cfg.get("force_tolerance_kj_mol_nm", 1000.0)),
+            nvt_steps=int(nvt_cfg["steps"]),
+            npt_steps=int(npt_cfg["steps"]),
+            production_steps=int(prod_cfg["steps"]),
+            timestep_fs=float(prod_cfg["timestep_fs"]),
+            temperature_k=float(prod_cfg["temperature_k"]),
+            pressure_bar=float(prod_cfg["pressure_bar"]),
+            trajectory_interval_steps=int(prod_cfg["trajectory_interval_steps"]),
+            energy_interval_steps=int(prod_cfg["energy_interval_steps"]),
+            checkpoint_interval_minutes=float(prod_cfg["checkpoint_interval_minutes"]),
+            random_seed=int(effective["random_seed"]),
+            replica_index=0,
+            force_field_family=str(profile.get("family") or "amber"),
+        )
     execution = dict(effective["execution"])
     execution.pop("placement_authority", None)
     execution["gpu_id"] = "0"
-    return {
-        "schema": "bms.md.job.v2",
+    document: dict[str, Any] = {
+        "schema": "bms.md.job.v3",
         "job_id": job_id,
         "engine": effective["engine"],
         "replicas": effective["replicas"],
@@ -2325,10 +3058,13 @@ def compile_md_job_v2(
             "catalog_digest": preview.chemistry.catalog_digest,
             "requested_scope": scope,
         },
-        "preparation": effective["preparation"],
-        "stages": effective["stages"],
+        "preparation": preparation,
+        "stages": v3_stages,
         "execution": execution,
     }
+    if windows:
+        document["windows"] = windows
+    return document
 
 
 def _parse_mmcif_structure(data: bytes):
@@ -2437,8 +3173,8 @@ def inspect_resolved_structure(
         f"/api/molecular-dynamics/starting-structures/{encoded_kind}/{encoded_id}/content"
         f"?expected_sha256={structure_file.sha256}"
     )
-    if (resolved.source_ref.candidate_ref is not None or resolved.source_ref.model_number is not None
-            or resolved.source_ref.snapshot_job_id is not None):
+    if (resolved.source_ref.candidate_ref is not None or resolved.source_ref.cm_candidate_id is not None
+            or resolved.source_ref.model_number is not None or resolved.source_ref.snapshot_job_id is not None):
         viewer_url += "&selection=" + quote(resolved.source_ref.model_dump_json(exclude_none=True), safe="")
     return StartingStructureInspection(
         schema_version="bms.md.starting-structure-inspection.v1",

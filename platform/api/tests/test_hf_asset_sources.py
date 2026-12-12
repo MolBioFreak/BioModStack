@@ -216,13 +216,13 @@ def test_source_publish_survives_another_attempt_staging(configured, monkeypatch
     assert len(generations) == 1 and generations[0][0] == generations[0][1]
 
 
-@pytest.mark.parametrize('failure', ['missing', 'public', 'owner', 'size', 'quota', 'hash', 'symlink', 'changed', 'uncertain'])
+@pytest.mark.parametrize('failure', ['missing', 'visibility', 'owner', 'size', 'quota', 'hash', 'symlink', 'changed', 'uncertain'])
 def test_fail_closed_no_capability(configured, monkeypatch, artifact, capability, failure):
     api, http = Api(artifact), Http(capability)
     if failure in {'missing','hash','symlink','changed','uncertain','quota'}:
         api.present = False
     if failure != 'missing': monkeypatch.setenv('BMS_HF_ASSET_ALLOW_PUBLISH','1')
-    if failure == 'public': api.info.private = False
+    if failure == 'visibility': api.info.private = None
     if failure == 'owner': api.info.id = 'other/private-assets'
     if failure == 'size': api.corrupt_size = True
     if failure == 'quota': monkeypatch.setenv('BMS_HF_ASSET_MAX_BYTES',str(artifact.size_bytes - 1))
@@ -408,7 +408,19 @@ async def test_cancel_during_real_spawn_reaps(monkeypatch):
     assert children[0].returncode == -signal.SIGKILL
 
 
-def test_actual_pinned_sdk_http_contract(configured, artifact, capability, monkeypatch):
+def test_public_configured_bucket_succeeds_and_wrong_owner_still_fails(configured, monkeypatch, artifact, capability):
+    api, http = Api(artifact), Http(capability)
+    api.info.private = False
+    config = broker.configuration()
+    assert worker._bucket(api, config) is api.info
+    assert worker._prepare(request(artifact), config, api, http, 'token') == capability
+    api.info.id = 'other/private-assets'
+    with pytest.raises(broker.HFAssetError, match='not the configured bucket'):
+        worker._bucket(api, config)
+
+
+@pytest.mark.parametrize('is_private', [True, False])
+def test_actual_pinned_sdk_http_contract(configured, artifact, capability, monkeypatch, is_private):
     def forbidden_lock(*args):
         raise AssertionError('Cloud hits and connection checks must not take the publisher lock')
     monkeypatch.setattr(worker.fcntl, 'flock', forbidden_lock)
@@ -423,7 +435,7 @@ def test_actual_pinned_sdk_http_contract(configured, artifact, capability, monke
         assert req.url.host == 'huggingface.co'
         assert req.headers['authorization'] == 'Bearer hf_testcredential123456'
         if req.method == 'GET' and req.url.path == '/api/buckets/owner/private-assets':
-            return httpx.Response(200, json=dict(id='owner/private-assets', private=True,
+            return httpx.Response(200, json=dict(id='owner/private-assets', private=is_private,
                                   createdAt='2026-01-01T00:00:00Z', size=0, totalFiles=1))
         if req.method == 'POST' and req.url.path.endswith('/paths-info'):
             assert json.loads(req.content) == {'paths': [key]}
@@ -509,3 +521,232 @@ async def test_repeated_cancel_cannot_interrupt_reap_or_private_state_cleanup(mo
     with pytest.raises(asyncio.CancelledError): await task
     assert children[0].returncode == -signal.SIGKILL
     assert not roots[0].exists()
+
+
+def test_public_bucket_tokenless_configuration_and_readiness(monkeypatch):
+    assert broker._KEYS[4] == 'BMS_HF_ASSET_VISIBILITY'
+    monkeypatch.setenv('BMS_HF_ASSET_BUCKET', 'owner/public-assets')
+    monkeypatch.setenv('BMS_HF_ASSET_VISIBILITY', ' PUBLIC ')
+    monkeypatch.setenv('BMS_HF_ASSET_ALLOW_PUBLISH', '0')
+    config = broker.configuration()
+    assert config == broker.Configuration(
+        bucket='owner/public-assets',
+        token_file=None,
+        allow_publish=False,
+        max_bytes=10**12,
+        visibility='public',
+    )
+    status = broker.readiness()
+    assert status == {
+        'configured': True,
+        'available': False,
+        'bucket': 'owner/public-assets',
+        'mode': 'hf_preferred',
+        'credential_configured': False,
+        'allow_publish': False,
+        'message': 'HF configured locally; connection has not been checked',
+    }
+    monkeypatch.setenv('BMS_HF_TOKEN_FILE', '')
+    assert broker.configuration() == config
+
+
+@pytest.mark.asyncio
+async def test_public_bucket_tokenless_check_and_pinned_sdk_contract(tmp_path, artifact, capability, monkeypatch):
+    monkeypatch.setenv('BMS_HF_ASSET_BUCKET', 'owner/public-assets')
+    monkeypatch.setenv('BMS_HF_ASSET_VISIBILITY', 'public')
+    monkeypatch.setenv('BMS_HF_ASSET_ALLOW_PUBLISH', '0')
+
+    def forbidden_lock(*args):
+        raise AssertionError('Tokenless public bucket must never acquire a publisher lock')
+    monkeypatch.setattr(worker.fcntl, 'flock', forbidden_lock)
+
+    # Match worker subprocess defaults if huggingface_hub.constants initializes here
+    # before test_actual_pinned_sdk_http_contract runs under pytest-randomly.
+    monkeypatch.setenv('HF_HUB_DISABLE_TELEMETRY', '1')
+    monkeypatch.setenv('HF_HUB_DISABLE_IMPLICIT_TOKEN', '1')
+    import httpx
+    import huggingface_hub
+    from huggingface_hub import constants as hf_constants
+    monkeypatch.setattr(hf_constants, 'HF_HUB_DISABLE_TELEMETRY', True)
+    # Plant an ambient token and re-enable implicit token lookup temporarily to prove
+    # HfApi(..., token=False) prevents ambient token leakage on its own.
+    ambient_token = tmp_path / 'ambient-hf-token'
+    ambient_token.write_text('hf_ambientsecret123456')
+    monkeypatch.setattr(hf_constants, 'HF_HUB_DISABLE_IMPLICIT_TOKEN', False)
+    monkeypatch.setattr(hf_constants, 'HF_TOKEN_PATH', str(ambient_token))
+    monkeypatch.setenv('HF_TOKEN', 'hf_ambientenvsecret12345')
+    real_client = httpx.Client
+    real_hf_api = huggingface_hub.HfApi
+    api_tokens = []
+    calls = []
+    key = f'sha256/{artifact.sha256}/image.sif'
+
+    class SpyHfApi(real_hf_api):
+        def __init__(self, *args, **kwargs):
+            api_tokens.append(kwargs.get('token', 'MISSING'))
+            super().__init__(*args, **kwargs)
+
+    def respond(req):
+        calls.append((req.method, req.url.host, req.url.path, dict(req.headers)))
+        assert req.url.host == 'huggingface.co'
+        assert 'authorization' not in {k.lower() for k in req.headers}
+        if req.method == 'GET' and req.url.path == '/api/buckets/owner/public-assets':
+            return httpx.Response(200, json=dict(id='owner/public-assets', private=False,
+                                  createdAt='2026-01-01T00:00:00Z', size=0, totalFiles=1))
+        if req.method == 'POST' and req.url.path.endswith('/paths-info'):
+            assert json.loads(req.content) == {'paths': [key]}
+            return httpx.Response(200, json=[dict(type='file', path=key, size=artifact.size_bytes,
+                                                  xetHash='a' * 64)])
+        if req.method == 'HEAD' and req.url.path.startswith('/buckets/owner/public-assets/resolve/'):
+            return httpx.Response(302, headers={'location': capability['url']})
+        raise AssertionError(f'unexpected HTTP request: {req.method} {req.url}')
+
+    class MockClient(real_client):
+        def __init__(self, **kwargs):
+            assert kwargs['trust_env'] is False and kwargs['follow_redirects'] is False
+            super().__init__(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(httpx, 'Client', MockClient)
+    monkeypatch.setattr(huggingface_hub, 'HfApi', SpyHfApi)
+    saved = os.environ.copy()
+    try:
+        assert worker._execute(dict(action='prepare', **request(artifact))) == capability
+        assert worker._execute({'action': 'check'}) == {'available': True}
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+        huggingface_hub.set_client_factory(real_client)
+
+    assert api_tokens == [False, False]
+    assert [item[0] for item in calls] == ['GET', 'POST', 'HEAD', 'GET']
+    assert not list(tmp_path.rglob('*.publish.lock'))
+
+    async def invoke(req, **kw):
+        assert req == {'action': 'check'}
+        return {'available': True}
+    monkeypatch.setattr(broker, '_invoke', invoke)
+    checked = await broker.check_connection()
+    assert checked == {
+        'configured': True,
+        'available': True,
+        'bucket': 'owner/public-assets',
+        'mode': 'hf_preferred',
+        'credential_configured': False,
+        'allow_publish': False,
+        'message': 'Public HF bucket access verified; no objects were changed',
+    }
+
+
+@pytest.mark.parametrize('with_token', [False, True])
+@pytest.mark.parametrize('allow_value', ['1', 'true', 'yes'])
+def test_public_bucket_forbids_publishing(tmp_path, monkeypatch, with_token, allow_value):
+    monkeypatch.setenv('BMS_HF_ASSET_BUCKET', 'owner/public-assets')
+    monkeypatch.setenv('BMS_HF_ASSET_VISIBILITY', 'public')
+    monkeypatch.setenv('BMS_HF_ASSET_ALLOW_PUBLISH', allow_value)
+    if with_token:
+        token = tmp_path / 'token'
+        token.write_text('hf_testcredential123456')
+        token.chmod(0o600)
+        monkeypatch.setenv('BMS_HF_TOKEN_FILE', str(token))
+    with pytest.raises(broker.HFAssetError, match='HF asset configuration is missing or unsafe'):
+        broker.configuration()
+    status = broker.readiness()
+    assert status['configured'] is True
+    assert status['available'] is False
+    assert status['bucket'] is None
+    assert status['credential_configured'] is False
+    assert status['message'] == 'HF asset configuration is missing or unsafe'
+
+
+@pytest.mark.parametrize('visibility', ['invalid', 'protected', '1', 'internal'])
+def test_invalid_visibility_fails_closed(configured, monkeypatch, visibility):
+    monkeypatch.setenv('BMS_HF_ASSET_VISIBILITY', visibility)
+    with pytest.raises(broker.HFAssetError, match='HF asset configuration is missing or unsafe'):
+        broker.configuration()
+    assert broker.readiness()['bucket'] is None
+
+
+def test_public_visibility_only_partial_config_fails_closed(monkeypatch):
+    monkeypatch.setenv('BMS_HF_ASSET_VISIBILITY', 'public')
+    with pytest.raises(broker.HFAssetError, match='HF asset configuration is missing or unsafe'):
+        broker.configuration()
+
+
+@pytest.mark.parametrize('bad_kind', ['missing', 'world_readable', 'empty'])
+def test_public_bucket_explicit_bad_token_file_fails_closed(tmp_path, monkeypatch, bad_kind):
+    monkeypatch.setenv('BMS_HF_ASSET_BUCKET', 'owner/public-assets')
+    monkeypatch.setenv('BMS_HF_ASSET_VISIBILITY', 'public')
+    monkeypatch.setenv('BMS_HF_ASSET_ALLOW_PUBLISH', '0')
+    token = tmp_path / 'bad-token'
+    if bad_kind == 'world_readable':
+        token.write_text('hf_testcredential123456')
+        token.chmod(0o644)
+    elif bad_kind == 'empty':
+        token.write_text('')
+        token.chmod(0o600)
+    monkeypatch.setenv('BMS_HF_TOKEN_FILE', str(token))
+    with pytest.raises(broker.HFAssetError, match='HF asset configuration is missing or unsafe'):
+        broker.configuration()
+    assert broker.readiness()['bucket'] is None
+
+
+def test_public_bucket_explicit_valid_token_file_allowed_readonly(tmp_path, monkeypatch):
+    token = tmp_path / 'valid-token'
+    token.write_text('hf_testcredential123456')
+    token.chmod(0o600)
+    monkeypatch.setenv('BMS_HF_ASSET_BUCKET', 'owner/public-assets')
+    monkeypatch.setenv('BMS_HF_ASSET_VISIBILITY', 'public')
+    monkeypatch.setenv('BMS_HF_ASSET_ALLOW_PUBLISH', '0')
+    monkeypatch.setenv('BMS_HF_TOKEN_FILE', str(token))
+    config = broker.configuration()
+    assert config is not None and config.token_file == token and config.visibility == 'public'
+    assert broker.readiness()['credential_configured'] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mismatch', ['private_bucket', 'wrong_id'])
+async def test_public_bucket_visibility_mismatch_fails_closed_with_registered_error(monkeypatch, artifact, capability, mismatch):
+    from services.remote_execution import preloading
+    monkeypatch.setenv('BMS_HF_ASSET_BUCKET', 'owner/public-assets')
+    monkeypatch.setenv('BMS_HF_ASSET_VISIBILITY', 'public')
+    monkeypatch.setenv('BMS_HF_ASSET_ALLOW_PUBLISH', '0')
+    config = broker.configuration()
+    assert config is not None
+
+    api = Api(artifact)
+    api.info = SimpleNamespace(
+        id='other/public-assets' if mismatch == 'wrong_id' else 'owner/public-assets',
+        private=True if mismatch == 'private_bucket' else False,
+        size=0,
+    )
+    http = Http(capability)
+    with pytest.raises(broker.HFAssetError) as exc_info:
+        worker._prepare(request(artifact), config, api, http, None)
+    expected_msg = 'HF bucket is not the configured public bucket'
+    assert str(exc_info.value) == expected_msg
+    assert worker._error_code(exc_info.value) == 'public_bucket'
+    assert broker.ERROR_MESSAGES['public_bucket'] == expected_msg
+    assert expected_msg in preloading.SAFE_FAILURE_REASONS
+    assert not http.calls
+
+    async def invoke(req, **kw):
+        raise broker.HFAssetError(expected_msg)
+    monkeypatch.setattr(broker, '_invoke', invoke)
+    checked = await broker.check_connection()
+    assert checked['available'] is False
+    assert checked['message'] == expected_msg
+
+
+def test_public_bucket_missing_object_never_publishes(monkeypatch, artifact, capability):
+    monkeypatch.setenv('BMS_HF_ASSET_BUCKET', 'owner/public-assets')
+    monkeypatch.setenv('BMS_HF_ASSET_VISIBILITY', 'public')
+    monkeypatch.setenv('BMS_HF_ASSET_ALLOW_PUBLISH', '0')
+    config = broker.configuration()
+    assert config is not None
+    api = Api(artifact, present=False)
+    api.info = SimpleNamespace(id='owner/public-assets', private=False, size=0)
+    http = Http(capability)
+    with pytest.raises(broker.HFAssetError, match='publishing is not authorized'):
+        worker._prepare(request(artifact), config, api, http, None)
+    assert not api.uploads
+    assert not http.calls

@@ -4,26 +4,74 @@
   "title": "BioModStack conformational mapping request v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_name", "schema_version", "request_id", "backend", "targets", "ordered_seeds", "samples_per_seed", "feature_policy", "runtime_policy", "analysis_policy", "source", "created_by", "request_sha256"],
+  "required": [
+    "schema_name",
+    "schema_version",
+    "request_id",
+    "backend",
+    "targets",
+    "ordered_seeds",
+    "samples_per_seed",
+    "feature_policy",
+    "runtime_policy",
+    "analysis_policy",
+    "source",
+    "created_by",
+    "request_sha256"
+  ],
   "properties": {
-    "schema_name": {"const": "cm_request"},
-    "schema_version": {"const": 1},
-    "request_id": {"type": "string", "format": "uuid"},
-    "run_record": {"$ref": "#/$defs/run_record"},
-    "backend": {"enum": ["protenix_v2_ensemble", "confornets", "external_import"]},
+    "schema_name": {
+      "const": "cm_request"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "request_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "run_record": {
+      "$ref": "#/$defs/run_record"
+    },
+    "backend": {
+      "enum": [
+        "protenix_v2_ensemble",
+        "opendde_v2_ensemble",
+        "bioemu2_ensemble",
+        "confornets",
+        "external_import"
+      ]
+    },
     "targets": {
       "type": "array",
       "minItems": 1,
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["target_id", "target_order"],
+        "required": [
+          "target_id",
+          "target_order"
+        ],
         "properties": {
-          "target_id": {"type": "string", "minLength": 1},
-          "target_order": {"type": "integer", "minimum": 0},
-          "sequence": {"type": "string", "minLength": 1, "pattern": "^[ACDEFGHIKLMNPQRSTVWYX]+$"},
-          "molecule_type": {"const": "protein"},
-          "chain_count": {"const": 1}
+          "target_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target_order": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sequence": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[ACDEFGHIKLMNPQRSTVWYX]+$"
+          },
+          "molecule_type": {
+            "const": "protein"
+          },
+          "chain_count": {
+            "const": 1
+          }
         }
       }
     },
@@ -31,85 +79,232 @@
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
-      "items": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647}
+      "items": {
+        "type": "integer",
+        "minimum": -2147483648,
+        "maximum": 2147483647
+      }
     },
-    "samples_per_seed": {"type": "integer", "minimum": 1},
-    "feature_policy": {"$ref": "#/$defs/feature_policy"},
-    "runtime_policy": {"$ref": "#/$defs/runtime_policy"},
-    "analysis_policy": {"$ref": "#/$defs/analysis_policy"},
-    "frustrampnn_settings": {"type": "object"},
-    "frustrampnn_requiredness": {"const": "required"},
-    "state_landscape_comparison": {"$ref": "#/$defs/state_landscape_comparison"},
-    "confornets": {"$ref": "#/$defs/confornets"},
-    "protenix_snapshot_id": {"type": "string", "minLength": 1},
-    "import_receipt_id": {"type": "string", "minLength": 1},
-    "source_snapshot_sha256": {"$ref": "#/$defs/sha256"},
+    "samples_per_seed": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "feature_policy": {
+      "$ref": "#/$defs/feature_policy"
+    },
+    "runtime_policy": {
+      "$ref": "#/$defs/runtime_policy"
+    },
+    "analysis_policy": {
+      "$ref": "#/$defs/analysis_policy"
+    },
+    "frustratometer_settings": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "frustratometer_requiredness": {
+      "enum": [
+        "required",
+        "optional",
+        "disabled"
+      ]
+    },
+    "frustratometer_selection": {
+      "$ref": "#/$defs/frustratometer_selection"
+    },
+    "state_landscape_comparison": {
+      "$ref": "#/$defs/state_landscape_comparison"
+    },
+    "confornets": {
+      "$ref": "#/$defs/confornets"
+    },
+    "protenix_snapshot_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "import_receipt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_snapshot_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
     "source": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["kind", "sha256"],
+      "required": [
+        "kind",
+        "sha256"
+      ],
       "properties": {
-        "kind": {"type": "string", "minLength": 1},
-        "sha256": {"$ref": "#/$defs/sha256"}
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
       }
     },
     "created_by": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["principal_id"],
-      "properties": {"principal_id": {"type": "string", "minLength": 1}}
+      "required": [
+        "principal_id"
+      ],
+      "properties": {
+        "principal_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
     },
-    "request_sha256": {"$ref": "#/$defs/sha256"}
+    "request_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "bioemu2": {
+      "$ref": "#/$defs/bioemu2"
+    },
+    "opendde": {
+      "$ref": "#/$defs/opendde"
+    },
+    "opendde_snapshot_id": {
+      "type": "string",
+      "minLength": 1
+    }
   },
   "$defs": {
     "run_record": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "notes", "selected_input"],
+      "required": [
+        "name",
+        "notes",
+        "selected_input"
+      ],
       "properties": {
-        "name": {"type": "string", "minLength": 1, "maxLength": 255},
-        "notes": {"type": "string", "maxLength": 4000},
-        "selected_input": {"$ref": "#/$defs/selected_input"}
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "selected_input": {
+          "$ref": "#/$defs/selected_input"
+        }
       }
     },
     "selected_input": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["source_id", "source_kind", "source_label", "source_sha256"],
+      "required": [
+        "source_id",
+        "source_kind",
+        "source_label",
+        "source_sha256"
+      ],
       "properties": {
-        "source_id": {"type": "string", "minLength": 1, "maxLength": 128},
-        "source_kind": {"type": "string", "minLength": 1, "maxLength": 64},
-        "source_label": {"type": "string", "minLength": 1, "maxLength": 255},
-        "source_sha256": {"$ref": "#/$defs/sha256"},
-        "provider": {"type": "string", "minLength": 1, "maxLength": 128},
-        "accession": {"type": "string", "minLength": 1, "maxLength": 128},
-        "model_id": {"type": "string", "minLength": 1, "maxLength": 128},
-        "sample_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "source_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "source_kind": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "source_label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "source_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "accession": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "model_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "sample_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
         "chain_ids": {
-          "type": "array", "maxItems": 128, "uniqueItems": true,
-          "items": {"type": "string", "minLength": 1, "maxLength": 32}
+          "type": "array",
+          "maxItems": 128,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32
+          }
         },
         "entity_ids": {
-          "type": "array", "maxItems": 128, "uniqueItems": true,
-          "items": {"type": "string", "minLength": 1, "maxLength": 128}
+          "type": "array",
+          "maxItems": 128,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
         }
       }
     },
-    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
     "feature_policy": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["mode"],
+      "required": [
+        "mode"
+      ],
       "properties": {
-        "mode": {"enum": ["regenerate_mutated_protein_v1", "paired_regenerate_changed_protein_v1", "features_disabled_control_v1"]},
+        "mode": {
+          "enum": [
+            "regenerate_mutated_protein_v1",
+            "paired_regenerate_changed_protein_v1",
+            "features_disabled_control_v1"
+          ]
+        },
         "per_entity_hashes": {
           "type": "object",
-          "additionalProperties": {"$ref": "#/$defs/sha256"}
+          "additionalProperties": {
+            "$ref": "#/$defs/sha256"
+          }
         },
-        "protein_msa_enabled": {"type": "boolean"},
-        "templates_enabled": {"type": "boolean"},
-        "rna_msa_enabled": {"type": "boolean"},
-        "msa_settings": {"$ref": "urn:bms:hosted-msa-settings:v2"}
+        "protein_msa_enabled": {
+          "type": "boolean"
+        },
+        "templates_enabled": {
+          "type": "boolean"
+        },
+        "rna_msa_enabled": {
+          "type": "boolean"
+        },
+        "msa_settings": {
+          "$ref": "urn:bms:hosted-msa-settings:v2"
+        }
       }
     },
     "runtime_policy": {
@@ -117,17 +312,35 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["use_default_params"],
-          "properties": {"use_default_params": {"const": true}}
+          "required": [
+            "use_default_params"
+          ],
+          "properties": {
+            "use_default_params": {
+              "const": true
+            }
+          }
         },
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["use_default_params", "n_cycle", "n_step"],
+          "required": [
+            "use_default_params",
+            "n_cycle",
+            "n_step"
+          ],
           "properties": {
-            "use_default_params": {"const": false},
-            "n_cycle": {"type": "integer", "minimum": 1},
-            "n_step": {"type": "integer", "minimum": 1}
+            "use_default_params": {
+              "const": false
+            },
+            "n_cycle": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "n_step": {
+              "type": "integer",
+              "minimum": 1
+            }
           }
         }
       ]
@@ -135,136 +348,1116 @@
     "confornets": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["sequence", "chain_id", "task", "test_case_id", "benchmark_name", "references", "runs", "saved_steps", "confornet_count", "samples", "max_steps", "num_recycles", "num_diffusion_steps", "learning_rate", "gradient_clip", "skip_msa", "compute_confidence", "save_full_confidence", "compute_evaluation", "checkpoint", "config", "transfer_source", "backend_identity"],
+      "required": [
+        "sequence",
+        "chain_id",
+        "task",
+        "test_case_id",
+        "benchmark_name",
+        "references",
+        "runs",
+        "saved_steps",
+        "confornet_count",
+        "samples",
+        "max_steps",
+        "num_recycles",
+        "num_diffusion_steps",
+        "learning_rate",
+        "gradient_clip",
+        "skip_msa",
+        "compute_confidence",
+        "save_full_confidence",
+        "compute_evaluation",
+        "checkpoint",
+        "config",
+        "transfer_source",
+        "backend_identity"
+      ],
       "properties": {
-        "sequence": {"type": "string", "minLength": 1, "pattern": "^[ACDEFGHIKLMNPQRSTVWYX]+$"},
-        "chain_id": {"type": "string", "minLength": 1, "maxLength": 8},
-        "task": {"enum": ["diversity", "mse", "transfer"]},
-        "test_case_id": {"type": "string", "minLength": 1},
-        "benchmark_name": {"type": "string", "minLength": 1},
-        "references": {"type": "array", "maxItems": 2, "items": {"$ref": "#/$defs/confornets_reference"}},
-        "runs": {"type": "integer", "minimum": 1},
-        "saved_steps": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "integer", "minimum": 0}},
-        "confornet_count": {"type": "integer", "minimum": 1},
-        "samples": {"type": "integer", "minimum": 1},
-        "output_count": {"type": "integer", "minimum": 1},
-        "max_steps": {"type": "integer", "minimum": 1},
-        "num_recycles": {"type": "integer", "minimum": 0},
-        "num_diffusion_steps": {"type": "integer", "minimum": 1},
-        "learning_rate": {"type": "number", "exclusiveMinimum": 0},
-        "gradient_clip": {"type": "number", "exclusiveMinimum": 0},
-        "skip_msa": {"type": "boolean"},
-        "compute_confidence": {"type": "boolean"},
-        "save_full_confidence": {"type": "boolean"},
-        "compute_evaluation": {"type": "boolean"},
-        "checkpoint": {"$ref": "#/$defs/staged_identity"},
-        "config": {"oneOf": [{"$ref": "#/$defs/staged_identity"}, {"type": "null"}]},
-        "transfer_source": {"oneOf": [{"$ref": "#/$defs/transfer_source"}, {"type": "null"}]},
-        "backend_identity": {"$ref": "#/$defs/backend_identity"}
+        "sequence": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[ACDEFGHIKLMNPQRSTVWYX]+$"
+        },
+        "chain_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8
+        },
+        "task": {
+          "enum": [
+            "diversity",
+            "mse",
+            "transfer"
+          ]
+        },
+        "test_case_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "benchmark_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "references": {
+          "type": "array",
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/$defs/confornets_reference"
+          }
+        },
+        "runs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "saved_steps": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "confornet_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "samples": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "output_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_steps": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "num_recycles": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "num_diffusion_steps": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "learning_rate": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "gradient_clip": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "skip_msa": {
+          "type": "boolean"
+        },
+        "compute_confidence": {
+          "type": "boolean"
+        },
+        "save_full_confidence": {
+          "type": "boolean"
+        },
+        "compute_evaluation": {
+          "type": "boolean"
+        },
+        "checkpoint": {
+          "$ref": "#/$defs/staged_identity"
+        },
+        "config": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/staged_identity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "transfer_source": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/transfer_source"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "backend_identity": {
+          "$ref": "#/$defs/backend_identity"
+        }
       }
     },
     "staged_identity": {
-      "type": "object", "additionalProperties": false, "required": ["path", "sha256"],
-      "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"$ref": "#/$defs/sha256"}}
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
     },
     "confornets_reference": {
-      "type": "object", "additionalProperties": false,
-      "required": ["reference_id", "staged_path", "content_sha256", "state", "source"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reference_id",
+        "staged_path",
+        "content_sha256",
+        "state",
+        "source"
+      ],
       "properties": {
-        "reference_id": {"type": "string", "minLength": 1}, "staged_path": {"type": "string", "minLength": 1},
-        "content_sha256": {"$ref": "#/$defs/sha256"}, "state": {"type": "string", "minLength": 1}, "source": {"type": "string", "minLength": 1}
+        "reference_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "staged_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "state": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
     "transfer_source": {
-      "type": "object", "additionalProperties": false,
-      "required": ["kind", "staged_path", "content_sha256", "source_test_cases"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "staged_path",
+        "content_sha256",
+        "source_test_cases"
+      ],
       "properties": {
-        "kind": {"enum": ["confornet_state", "mse_state"]}, "staged_path": {"type": "string", "minLength": 1},
-        "content_sha256": {"$ref": "#/$defs/sha256"}, "source_test_cases": {"type": "string"}
+        "kind": {
+          "enum": [
+            "confornet_state",
+            "mse_state"
+          ]
+        },
+        "staged_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "source_test_cases": {
+          "type": "string"
+        }
       }
     },
     "backend_identity": {
-      "type": "object", "additionalProperties": false,
-      "required": ["backend_version", "backend_commit", "runtime_identity", "container_digest", "model_id", "feature_identity_sha256", "repo_path"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend_version",
+        "backend_commit",
+        "runtime_identity",
+        "container_digest",
+        "model_id",
+        "feature_identity_sha256",
+        "repo_path"
+      ],
       "properties": {
-        "backend_version": {"type": "string", "minLength": 1}, "backend_commit": {"type": "string", "minLength": 1},
-        "runtime_identity": {"type": "string", "minLength": 1}, "container_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-        "model_id": {"type": "string", "minLength": 1}, "feature_identity_sha256": {"$ref": "#/$defs/sha256"}, "repo_path": {"type": "string", "minLength": 1}
+        "backend_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "backend_commit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "runtime_identity": {
+          "type": "string",
+          "minLength": 1
+        },
+        "container_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "model_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "feature_identity_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "repo_path": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
     "analysis_policy": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["sign_zero_epsilon", "clash_detector_id", "clash_detector_version", "outer_support_minimum", "inner_support_minimum", "sign_consistency_minimum", "clash_free_minimum", "rank_stability_minimum", "minimum_common_ranked_universe_size"],
+      "required": [
+        "sign_zero_epsilon",
+        "clash_detector_id",
+        "clash_detector_version",
+        "outer_support_minimum",
+        "inner_support_minimum",
+        "sign_consistency_minimum",
+        "clash_free_minimum",
+        "rank_stability_minimum",
+        "minimum_common_ranked_universe_size"
+      ],
       "properties": {
-        "sign_zero_epsilon": {"type": "number", "exclusiveMinimum": 0},
-        "clash_detector_id": {"type": "string", "minLength": 1},
-        "clash_detector_version": {"type": "string", "minLength": 1},
-        "outer_support_minimum": {"type": "number", "minimum": 0, "maximum": 1},
-        "inner_support_minimum": {"type": "number", "minimum": 0, "maximum": 1},
-        "sign_consistency_minimum": {"type": "number", "minimum": 0, "maximum": 1},
-        "clash_free_minimum": {"type": "number", "minimum": 0, "maximum": 1},
-        "rank_stability_minimum": {"type": "number", "minimum": -1, "maximum": 1},
-        "minimum_common_ranked_universe_size": {"type": "integer", "minimum": 3}
+        "sign_zero_epsilon": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "clash_detector_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "clash_detector_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "outer_support_minimum": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "inner_support_minimum": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "sign_consistency_minimum": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "clash_free_minimum": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "rank_stability_minimum": {
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1
+        },
+        "minimum_common_ranked_universe_size": {
+          "type": "integer",
+          "minimum": 3
+        }
       }
     },
     "state_landscape_comparison": {
       "oneOf": [
         {
-          "type": "object", "additionalProperties": false,
-          "required": ["mode", "target_id", "scope"],
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "target_id",
+            "scope"
+          ],
           "properties": {
-            "mode": {"const": "pairwise"},
-            "target_id": {"type": "string", "minLength": 1},
-            "scope": {"const": "all_within_target"}
+            "mode": {
+              "const": "pairwise"
+            },
+            "target_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "scope": {
+              "const": "all_within_target"
+            }
           }
         },
         {
-          "type": "object", "additionalProperties": false,
-          "required": ["mode", "target_id", "scope", "reference_backend_coordinates"],
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "target_id",
+            "scope",
+            "reference_backend_coordinates"
+          ],
           "properties": {
-            "mode": {"const": "reference"},
-            "target_id": {"type": "string", "minLength": 1},
-            "scope": {"const": "all_other_within_target"},
-            "reference_backend_coordinates": {"$ref": "#/$defs/backend_coordinates"}
+            "mode": {
+              "const": "reference"
+            },
+            "target_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "scope": {
+              "const": "all_other_within_target"
+            },
+            "reference_backend_coordinates": {
+              "$ref": "#/$defs/backend_coordinates"
+            }
           }
         }
       ]
     },
     "protenix_coordinates": {
-      "type": "object", "additionalProperties": false,
-      "required": ["backend", "target_id", "ordered_seed", "sample_index"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "target_id",
+        "ordered_seed",
+        "sample_index"
+      ],
       "properties": {
-        "backend": {"const": "protenix_v2_ensemble"}, "target_id": {"type": "string", "minLength": 1},
-        "ordered_seed": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
-        "sample_index": {"type": "integer", "minimum": 0}
+        "backend": {
+          "const": "protenix_v2_ensemble"
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ordered_seed": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "sample_index": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     },
     "confornets_coordinates": {
-      "type": "object", "additionalProperties": false,
-      "required": ["backend", "target_id", "task", "test_case_id", "reference_id", "run_index", "saved_step", "confornet_index", "sample_index"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "target_id",
+        "task",
+        "test_case_id",
+        "reference_id",
+        "run_index",
+        "saved_step",
+        "confornet_index",
+        "sample_index"
+      ],
       "properties": {
-        "backend": {"const": "confornets"}, "target_id": {"type": "string", "minLength": 1},
-        "task": {"type": "string", "minLength": 1}, "test_case_id": {"type": "string", "minLength": 1},
-        "reference_id": {"type": ["string", "null"]}, "run_index": {"type": "integer", "minimum": 0},
-        "saved_step": {"type": "integer", "minimum": 0}, "confornet_index": {"type": "integer", "minimum": 0},
-        "sample_index": {"type": "integer", "minimum": 0}
+        "backend": {
+          "const": "confornets"
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1
+        },
+        "test_case_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reference_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "saved_step": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "confornet_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sample_index": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     },
     "import_coordinates": {
-      "type": "object", "additionalProperties": false,
-      "required": ["backend", "target_id", "staged_index", "source_content_sha256", "staged_receipt_sha256"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "target_id",
+        "staged_index",
+        "source_content_sha256",
+        "staged_receipt_sha256"
+      ],
       "properties": {
-        "backend": {"const": "external_import"}, "target_id": {"type": "string", "minLength": 1},
-        "staged_index": {"type": "integer", "minimum": 0}, "source_content_sha256": {"$ref": "#/$defs/sha256"},
-        "staged_receipt_sha256": {"$ref": "#/$defs/sha256"}
+        "backend": {
+          "const": "external_import"
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "staged_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source_content_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "staged_receipt_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
       }
     },
     "backend_coordinates": {
       "oneOf": [
-        {"$ref": "#/$defs/protenix_coordinates"}, {"$ref": "#/$defs/confornets_coordinates"},
-        {"$ref": "#/$defs/import_coordinates"}
+        {
+          "$ref": "#/$defs/protenix_coordinates"
+        },
+        {
+          "$ref": "#/$defs/opendde_coordinates"
+        },
+        {
+          "$ref": "#/$defs/bioemu2_coordinates"
+        },
+        {
+          "$ref": "#/$defs/bioemu2_propagation_coordinates"
+        },
+        {
+          "$ref": "#/$defs/confornets_coordinates"
+        },
+        {
+          "$ref": "#/$defs/import_coordinates"
+        }
       ]
+    },
+    "frustratometer_selection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_candidates",
+        "selection_mode",
+        "exclude_physicality_rejected"
+      ],
+      "properties": {
+        "max_candidates": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "selection_mode": {
+          "enum": [
+            "all",
+            "evenly_spaced",
+            "first_n"
+          ]
+        },
+        "exclude_physicality_rejected": {
+          "type": "boolean"
+        }
+      }
+    },
+    "bioemu2_contact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chain_a",
+        "residue_a",
+        "chain_b",
+        "residue_b",
+        "max_distance_angstrom"
+      ],
+      "properties": {
+        "chain_a": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,16}$"
+        },
+        "residue_a": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "chain_b": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,16}$"
+        },
+        "residue_b": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_distance_angstrom": {
+          "type": "number",
+          "minimum": 4.0,
+          "maximum": 20.0
+        },
+        "min_distance_angstrom": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0
+        }
+      }
+    },
+    "bioemu2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "sampler_preset",
+        "num_steps",
+        "batch_size",
+        "precision",
+        "matmul_precision",
+        "physicality_filter_mode",
+        "contacts",
+        "compute_pairwise_rmsd"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "equilibrium",
+            "structure"
+          ]
+        },
+        "sampler_preset": {
+          "enum": [
+            "default",
+            "physicality"
+          ]
+        },
+        "num_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000
+        },
+        "batch_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        },
+        "precision": {
+          "enum": [
+            "bf16-mixed",
+            "32-true"
+          ]
+        },
+        "matmul_precision": {
+          "enum": [
+            "high",
+            "highest",
+            "medium"
+          ]
+        },
+        "physicality_filter_mode": {
+          "enum": [
+            "high_quality",
+            "high_quality_per_residue",
+            "no_violations",
+            "no_filter"
+          ]
+        },
+        "contacts": {
+          "type": "array",
+          "maxItems": 512,
+          "items": {
+            "$ref": "#/$defs/bioemu2_contact"
+          }
+        },
+        "compute_pairwise_rmsd": {
+          "type": "boolean"
+        },
+        "sampling_kind": {
+          "enum": [
+            "equilibrium",
+            "propagation"
+          ]
+        },
+        "propagation": {
+          "$ref": "#/$defs/bioemu2_propagation"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "sampling_kind"
+            ],
+            "properties": {
+              "sampling_kind": {
+                "const": "propagation"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "propagation"
+            ],
+            "properties": {
+              "mode": {
+                "const": "equilibrium"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "required": [
+                "sampling_kind"
+              ],
+              "properties": {
+                "sampling_kind": {
+                  "const": "propagation"
+                }
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "propagation"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "bioemu2_coordinates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "target_id",
+        "ordered_seed",
+        "sample_index"
+      ],
+      "properties": {
+        "backend": {
+          "const": "bioemu2_ensemble"
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ordered_seed": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "sample_index": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*\\\\)(?!.*\\/$).+$"
+    },
+    "bioemu2_x0_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "x0_index",
+        "source_id",
+        "staged_path",
+        "content_sha256",
+        "x0_candidate_id",
+        "x0_source_request_id",
+        "label"
+      ],
+      "properties": {
+        "x0_index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 63
+        },
+        "source_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "staged_path": {
+          "$ref": "#/$defs/relative_path"
+        },
+        "content_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "x0_candidate_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "x0_source_request_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "bioemu2_propagation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "propagation_mode",
+        "lag_time_ns",
+        "rollout_steps",
+        "x0_sources"
+      ],
+      "properties": {
+        "propagation_mode": {
+          "enum": [
+            "endpoints",
+            "rollout"
+          ]
+        },
+        "lag_time_ns": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000
+        },
+        "rollout_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000
+        },
+        "x0_sources": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/bioemu2_x0_source"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "propagation_mode"
+            ],
+            "properties": {
+              "propagation_mode": {
+                "const": "endpoints"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "rollout_steps": {
+                "const": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "bioemu2_propagation_coordinates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "target_id",
+        "ordered_seed",
+        "sample_index",
+        "sampling_kind",
+        "propagation_mode",
+        "x0_index",
+        "x0_source_sha256",
+        "x0_candidate_id",
+        "lag_time_ns",
+        "step_index",
+        "time_ns"
+      ],
+      "properties": {
+        "backend": {
+          "const": "bioemu2_ensemble"
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ordered_seed": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "sample_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sampling_kind": {
+          "const": "propagation"
+        },
+        "propagation_mode": {
+          "enum": [
+            "endpoints",
+            "rollout"
+          ]
+        },
+        "x0_index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 63
+        },
+        "x0_source_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "x0_candidate_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lag_time_ns": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000
+        },
+        "step_index": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2000
+        },
+        "time_ns": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "propagation_mode"
+            ],
+            "properties": {
+              "propagation_mode": {
+                "const": "endpoints"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "step_index": {
+                "const": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "opendde": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "checkpoint",
+        "dtype",
+        "kernel_mode",
+        "low_memory",
+        "numeric_mode",
+        "enable_tf32",
+        "enable_cache",
+        "enable_fusion",
+        "deterministic",
+        "triatt_kernel",
+        "trimul_kernel",
+        "cp_size"
+      ],
+      "properties": {
+        "checkpoint": {
+          "const": "opendde_v2"
+        },
+        "dtype": {
+          "enum": [
+            "bf16",
+            "fp32"
+          ]
+        },
+        "kernel_mode": {
+          "enum": [
+            "auto",
+            "1",
+            "0"
+          ]
+        },
+        "low_memory": {
+          "type": "boolean"
+        },
+        "numeric_mode": {
+          "enum": [
+            "default",
+            "compat"
+          ]
+        },
+        "enable_tf32": {
+          "type": "boolean"
+        },
+        "enable_cache": {
+          "type": "boolean"
+        },
+        "enable_fusion": {
+          "type": "boolean"
+        },
+        "deterministic": {
+          "type": "boolean"
+        },
+        "triatt_kernel": {
+          "enum": [
+            "auto",
+            "cuequivariance",
+            "torch"
+          ]
+        },
+        "trimul_kernel": {
+          "enum": [
+            "auto",
+            "cuequivariance",
+            "torch"
+          ]
+        },
+        "cp_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        }
+      }
+    },
+    "opendde_coordinates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "backend",
+        "target_id",
+        "ordered_seed",
+        "sample_index"
+      ],
+      "properties": {
+        "backend": {
+          "const": "opendde_v2_ensemble"
+        },
+        "target_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ordered_seed": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        },
+        "sample_index": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "backend": {
+            "const": "bioemu2_ensemble"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "bioemu2"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "backend": {
+            "not": {
+              "const": "bioemu2_ensemble"
+            }
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "bioemu2"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "bioemu2"
+        ],
+        "properties": {
+          "bioemu2": {
+            "required": [
+              "sampling_kind"
+            ],
+            "properties": {
+              "sampling_kind": {
+                "const": "propagation"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "targets": {
+            "maxItems": 1
+          }
+        }
+      }
+    }
+  ]
 }

@@ -8,6 +8,14 @@ from types import SimpleNamespace
 
 import pytest
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / 'workflows/region_redesign.nf'
 
@@ -18,7 +26,7 @@ def pdb(domain):
 
 
 def groovy(tmp_path, body):
-    jar = os.environ['BMS_TEST_NEXTFLOW_JAR']
+    jar = _require_nextflow_jar()
     script = tmp_path / 'receive.groovy'
     script.write_text(body)
     result = subprocess.run(['java', '-cp', jar, 'groovy.ui.GroovyMain', str(script)], capture_output=True, text=True)
@@ -171,7 +179,7 @@ def nextflow(tmp_path, source):
     script = tmp_path / 'fixture.nf'; script.write_text(source)
     config = tmp_path / 'fixture.config'; config.write_text("process.executor = 'local'\n")
     env = {**os.environ, 'NXF_HOME': str(tmp_path / 'nxf-home'), 'NXF_OFFLINE': 'true', 'NXF_DISABLE_CHECK_LATEST': 'true'}
-    result = subprocess.run(['java', '-jar', os.environ['BMS_TEST_NEXTFLOW_JAR'], '-C', str(config), 'run', str(script),
+    result = subprocess.run(['java', '-jar', _require_nextflow_jar(), '-C', str(config), 'run', str(script),
                              '-work-dir', str(tmp_path / 'work'), '-ansi-log', 'false', '-offline'],
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr

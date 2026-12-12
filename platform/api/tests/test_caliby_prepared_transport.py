@@ -183,7 +183,7 @@ def test_full_bundle_inventory_contains_every_retained_member(case, roots, tmp_p
     from dataclasses import replace
     from component_runtime import SourceIdentity
     from test_remote_cache_integration import cache_only_plan_fixture
-    from test_remote_bundle_runtime_gaps import bundle_assignment_fixture
+    from _remote_fixtures import bundle_assignment_fixture
 
     mode, _, sources, output = case
     params, root = prepare(case, roots)

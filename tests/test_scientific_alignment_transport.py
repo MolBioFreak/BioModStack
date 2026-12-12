@@ -14,6 +14,14 @@ import sys
 
 import pytest
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[1]
 CALLERS = [
     ('boltz.nf', 'AlignBoltz', 'align_boltz.py'),
@@ -28,8 +36,7 @@ def render(tmp_path, caller, params):
     source = (ROOT / 'modules' / module).read_text()
     block = source.split('process ' + process + ' {', 1)[1].split('\nprocess ', 1)[0]
     script = block.split('    script:', 1)[1].rsplit('}', 1)[0]
-    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR')
-    assert jar and Path(jar).is_file(), 'Set BMS_TEST_NEXTFLOW_JAR to the existing local Groovy-capable Nextflow jar'
+    jar = _require_nextflow_jar()
     values = {'code_root': str(ROOT), **params}
     (tmp_path / 'params.json').write_text(json.dumps(values))
     runner = tmp_path / 'render.groovy'

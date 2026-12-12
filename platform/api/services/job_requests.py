@@ -25,10 +25,9 @@ from schemas import JobCreate
 from services.md.chemistry_catalog import ChemistryCatalogError, ChemistryProfileSelectionError
 from services.md.launch_contract import MDLaunchError, normalize_md_job_spec
 from services.nextflow import normalize_plr_input_pdb_path, normalize_plr_structure_validators
-from services.frustrampnn.settings import (
-    RequestedSettingsPayloadError,
-    default_settings as default_frustrampnn_settings,
-    validate_complete_requested_settings,
+from services.frustratometer.settings import (
+    default_settings as default_frustratometer_settings,
+    normalize_settings as normalize_frustratometer_settings,
 )
 from model_registry import get_registry
 from services.ligandmpnn_design import MODES as LIGANDMPNN_DESIGN_MODES
@@ -126,7 +125,7 @@ def _should_normalize_antibody_job_params(
     if normalized_model_id in {"bindcraft2", "ligandmpnn"}:
         return False
     if (
-        normalized_model_id in {"boltz2", "protenix", "esmfold2", "rf3", "template_structure_prediction"}
+        normalized_model_id in {"boltz2", "protenix", "esmfold2", "template_structure_prediction"}
         and normalized_mode in {"predict", "complex", "structure_prediction"}
         and not _is_antibody_launch(model_id, params)
     ):
@@ -164,7 +163,11 @@ def _normalize_antibody_job_params(params: Optional[Dict[str, Any]]) -> Dict[str
     ).strip().lower()
     if structure_validator == "boltz":
         structure_validator = "boltz2"
-    if structure_validator not in {"boltz2", "protenix", "esmfold2"}:
+    if structure_validator in {"opendde_v1", "opendde_abag"} or ("opendde" in structure_validator and "v1" in structure_validator):
+        raise HTTPException(status_code=422, detail=f"OpenDDE v1 ({structure_validator}) is forbidden (v2-only); use opendde")
+    if structure_validator in {"opendde_v2", "opendde_v2_co"}:
+        structure_validator = "opendde"
+    if structure_validator not in {"boltz2", "protenix", "esmfold2", "opendde"}:
         raise HTTPException(status_code=422, detail=f"Unsupported structure validator: {structure_validator}")
     normalized["structure_validator"] = structure_validator
 
@@ -354,7 +357,7 @@ def _normalize_antibody_runtime_paths(model_id: str, params: dict) -> dict:
 
 
 def _normalize_structure_runtime_paths(model_id: str, params: dict) -> dict:
-    if model_id not in {"protenix", "boltz2", "rf3", "fampnn", "proteinmpnn"} or not isinstance(params, dict):
+    if model_id not in {"protenix", "boltz2", "fampnn", "proteinmpnn"} or not isinstance(params, dict):
         return params
 
     normalized = dict(params)
@@ -379,9 +382,6 @@ MIN_BOLTZ_NO_MSA_RECYCLING_STEPS = 3
 MIN_BOLTZ_NO_MSA_SAMPLING_STEPS = 50
 
 
-STRUCTURE_PREDICTION_COMPLEX_RF3_ERROR = "RF3 is predict-only and cannot be launched in complex mode."
-
-
 BOLTZ_CP_STRUCTURE_LAUNCHER_INPUT_SENTINEL = "__boltz_cp_structure_launcher_input__"
 
 
@@ -403,8 +403,6 @@ def _largest_square_divisor(value_count: int, requested_size_cp: Optional[int] =
 
 def _default_structure_prediction_pred_method(model_id: str) -> str:
     normalized_model_id = str(model_id or "").strip().lower()
-    if normalized_model_id == "rf3":
-        return "rf3"
     if normalized_model_id == "protenix":
         return "protenix"
     if normalized_model_id == "esmfold2":
@@ -444,7 +442,7 @@ def _normalize_structure_prediction_pred_method(
     normalized_model_id = str(model_id or "").strip().lower()
 
     structure_modes = {"predict", "complex", "structure_prediction", "structure_validation"}
-    structure_models = {"boltz2", "protenix", "rf3", "template_structure_prediction"}
+    structure_models = {"boltz2", "protenix", "template_structure_prediction"}
     if normalized_mode not in structure_modes and normalized_model_id not in structure_models:
         return normalized
 
@@ -452,7 +450,7 @@ def _normalize_structure_prediction_pred_method(
     if not requested_pred_method:
         requested_pred_method = _default_structure_prediction_pred_method(normalized_model_id)
 
-    if requested_pred_method not in {"boltz", "protenix", "esmfold2", "rf3", "boltz_protenix"}:
+    if requested_pred_method not in {"boltz", "protenix", "esmfold2", "boltz_protenix"}:
         raise HTTPException(status_code=422, detail={"validation_errors": [
             f"Unsupported structure predictor: {requested_pred_method}; explicit selections are never replaced"
         ]})
@@ -460,115 +458,59 @@ def _normalize_structure_prediction_pred_method(
         raise HTTPException(status_code=422, detail={"validation_errors": [
             "ESMFold2 cannot execute boltz_protenix; use the Boltz or Protenix prediction route"
         ]})
-    if normalized_mode != "complex" and (normalized_model_id == "rf3" or requested_pred_method == "rf3"):
-        raise HTTPException(status_code=422, detail={"validation_errors": [
-            "Standalone RF3 sequence prediction is not implemented by the native structure_prediction workflow; "
-            "retained PDB-input RF3 design/validation components are not a sequence-prediction substitute."
-        ]})
-
-    if normalized_mode == "complex":
-        if requested_pred_method == "rf3" or normalized_model_id == "rf3":
-            raise HTTPException(
-                status_code=422,
-                detail={"validation_errors": [STRUCTURE_PREDICTION_COMPLEX_RF3_ERROR]},
-            )
 
     normalized["pred_method"] = requested_pred_method
     return normalized
 
 
-def _frustrampnn_param_error(
-    field: str,
-    message: str,
-    *,
-    error_type: str,
-    suffix: tuple[str | int, ...] = (),
-) -> HTTPException:
-    return HTTPException(
-        status_code=422,
-        detail=[
-            {
-                "type": error_type,
-                "loc": ["body", "params", field, *suffix],
-                "msg": message,
-            }
-        ],
-    )
-
-
-def _normalize_frustrampnn_settings(
+def _normalize_frustratometer_settings(
     model_id: str,
     mode: str,
     params: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Normalize the global typed FrustraMPNN contract before Job persistence."""
-
+    """Normalize optional parent-workflow PyTorch Frustratometer parameters."""
     normalized = {} if params is None else dict(params)
-    fields = {
-        "run_frustrampnn",
-        "frustrampnn_requiredness",
-        "frustrampnn_settings",
-        "frustrampnn_settings_value_origin",
-    }
-    if not fields.intersection(normalized):
+    if "run_frustratometer" not in normalized and "frustratometer_settings" not in normalized:
         return normalized
-    if "frustrampnn_settings_value_origin" in normalized:
-        raise _frustrampnn_param_error(
-            "frustrampnn_settings_value_origin",
-            "frustrampnn_settings_value_origin is server-authored",
-            error_type="value_error.frustrampnn_origin",
-        )
-
-    enabled = normalized.get("run_frustrampnn", False)
+    enabled = normalized.get("run_frustratometer", False)
     if type(enabled) is not bool:
-        raise _frustrampnn_param_error(
-            "run_frustrampnn",
-            "run_frustrampnn must be a boolean",
-            error_type="bool_type",
-        )
-    normalized["run_frustrampnn"] = enabled
-    requiredness = normalized.get("frustrampnn_requiredness", "required")
-    if requiredness != "required":
-        raise _frustrampnn_param_error(
-            "frustrampnn_requiredness",
-            "frustrampnn_requiredness must remain required",
-            error_type="literal_error",
-        )
-    normalized["frustrampnn_requiredness"] = "required"
-    supplied = "frustrampnn_settings" in normalized
-    if not enabled:
-        if supplied:
-            raise _frustrampnn_param_error(
-                "frustrampnn_settings",
-                "frustrampnn_settings requires run_frustrampnn=true",
-                error_type="value_error.frustrampnn_disabled",
-            )
-        return normalized
-    if not supplied:
-        settings = default_frustrampnn_settings()
-    else:
+        raise HTTPException(status_code=422, detail="run_frustratometer must be a boolean")
+    normalized["run_frustratometer"] = enabled
+    raw_settings = normalized.get("frustratometer_settings")
+    if enabled:
         try:
-            settings = validate_complete_requested_settings(
-                normalized["frustrampnn_settings"]
+            validated = (
+                default_frustratometer_settings()
+                if raw_settings is None
+                else normalize_frustratometer_settings(raw_settings)
             )
-        except RequestedSettingsPayloadError as exc:
-            raise _frustrampnn_param_error(
-                "frustrampnn_settings",
-                str(exc),
-                error_type="value_error.frustrampnn_settings",
-                suffix=exc.location,
-            ) from exc
-        except ValidationError as exc:
-            error = exc.errors(include_url=False, include_context=False)[0]
-            raise _frustrampnn_param_error(
-                "frustrampnn_settings",
-                str(error["msg"]),
-                error_type=str(error["type"]),
-                suffix=tuple(error["loc"]),
-            ) from exc
-    normalized["frustrampnn_settings"] = settings.model_dump(
-        mode="json", exclude_none=False
-    )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid frustratometer_settings: {exc}") from exc
+        normalized["frustratometer_settings"] = validated
+    elif raw_settings is not None:
+        try:
+            validated = normalize_frustratometer_settings(raw_settings)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid frustratometer_settings: {exc}") from exc
+        normalized["frustratometer_settings"] = validated
+    return normalized
+
+def _normalize_sharded_gpu_params(
+    model_id: str,
+    params: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    if not isinstance(params, dict):
+        return {}
+    from services.sharded_gpu_policy import SHARDED_CUDA_PARAM_NAMES, parse_strict_gpu_count
+    normalized = dict(params)
+    for param_name in SHARDED_CUDA_PARAM_NAMES:
+        if param_name in normalized and normalized[param_name] is not None:
+            try:
+                normalized[param_name] = parse_strict_gpu_count(
+                    normalized[param_name], param_name=param_name, minimum=1, maximum=16
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
     return normalized
 
 
@@ -1041,13 +983,6 @@ def normalize_job_request(job_data: JobCreate, *, registry=None, md_input_resolv
         return job_data
     from services.sequence_designer_settings import normalize_historical_sequence_settings
     job_data.params = normalize_historical_sequence_settings(normalized_model_id, job_data.params)
-    if normalized_model_id == 'frustrampnn':
-        from services.frustrampnn.jobs import load_prepared_child
-        try:
-            load_prepared_child(job_data)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        return job_data
     if normalized_model_id == 'protonpottsmpnn':
         from services.protonpottsmpnn_design import normalize_design_params, REQUEST_FIELD
         try:
@@ -1059,6 +994,16 @@ def normalize_job_request(job_data: JobCreate, *, registry=None, md_input_resolv
             if not values.get(REQUEST_FIELD) and values.get('target_pdb'):
                 values['target_pdb'] = _resolve_alias_path_for_runtime(values['target_pdb'])
             job_data.params = normalize_design_params(normalized_mode, values)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        return job_data
+    if normalized_model_id == 'pytorch_frustratometer':
+        from services.frustratometer.jobs import normalize_frustratometer_params, REQUEST_FIELD
+        try:
+            values = dict(job_data.params)
+            if not values.get(REQUEST_FIELD) and values.get('target_pdb'):
+                values['target_pdb'] = _resolve_alias_path_for_runtime(values['target_pdb'])
+            job_data.params = normalize_frustratometer_params(normalized_mode, values)
         except (TypeError, ValueError) as exc:
             raise HTTPException(422, detail=str(exc)) from exc
         return job_data
@@ -1187,7 +1132,7 @@ def normalize_job_request(job_data: JobCreate, *, registry=None, md_input_resolv
     if (normalized_model_id, normalized_mode) == ('antibody_denovo', 'nanobody_binder'):
         from services.boltzgen_request_compatibility import compile_boltzgen_settings
         try:
-            job_data.params = compile_boltzgen_settings(job_data.params)
+            job_data.params = compile_boltzgen_settings(job_data.params, mode=normalized_mode)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     if normalized_model_id == "protein_modification_experimental" and normalized_mode == "region_redesign":
@@ -1233,7 +1178,7 @@ def normalize_job_request(job_data: JobCreate, *, registry=None, md_input_resolv
             job_data.mode,
             job_data.params,
         )
-        job_data.params = _normalize_frustrampnn_settings(
+        job_data.params = _normalize_frustratometer_settings(
             job_data.model_id,
             job_data.mode,
             job_data.params,
@@ -1275,6 +1220,7 @@ def normalize_job_request(job_data: JobCreate, *, registry=None, md_input_resolv
 
     # Skip validation for template jobs and mutagenesis batches
     # Mutagenesis uses mutagenesis_variants array instead of top-level sequence
+    job_data.params = _normalize_sharded_gpu_params(job_data.model_id, job_data.params)
     validation_params = _normalize_boltz_cp_params_for_validation(job_data.model_id, job_data.params)
     if job_data.model_id == "boltz_cp_experimental":
         # Persist the effective public setting for saved requests, clones and retries.
@@ -1341,7 +1287,7 @@ def _execution_plan_preview(job_data: JobCreate, declared_expansions=None) -> di
     roles = {row.role_id: row for row in metadata.artifact_roles}
     resolvable = set()
     for service in metadata.external_services:
-        if (service.logical_id in {'protenix:msa', 'boltz2:msa'}
+        if (service.logical_id in {'protenix:msa', 'opendde:msa', 'boltz2:msa'}
                 and service.provider in {'colabfold_api', 'neurosnap_api'}
                 and 'platform/api/services/model_msa_handoff.py' in service.authority
                 and service.state in {'unresolved', 'planned', 'supplied_or_prepared'}

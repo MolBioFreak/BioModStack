@@ -371,7 +371,7 @@ def test_dockerfile_image_can_be_built_and_found_under_an_overriding_tag(install
 
 def test_signal_recipe_is_the_only_build_route_for_its_images():
     recipe = json.loads((ROOT / "tools/recipes/ont-signal-tools.json").read_text())
-    assert len(recipe["images"]) == 4
+    assert len(recipe["images"]) == 2
     for image in recipe["images"]:
         assert (ROOT / image["docker"]["file"]).is_file() and image["docker"]["env"].startswith("BMS_ONT_")
     assert not list((ROOT / "scripts").glob("build_ont_*_runtime.sh"))

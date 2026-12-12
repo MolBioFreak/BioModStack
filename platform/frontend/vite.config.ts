@@ -38,10 +38,6 @@ function manualChunks(id: string): string | undefined {
   // imports vendor-react/Plotly, producing a production-only circular init crash.
   if (id.includes('\0commonjsHelpers.js') || normalized.includes('commonjsHelpers.js')) return 'vendor-react'
 
-  // Keep large generated MolBio demo data out of the route/app chunk so the
-  // sequence editor can request it only when that workspace is opened.
-  if (normalized.includes('demoConstructs.generated')) return 'molbio-demo-data'
-
   if (!normalized.includes('/node_modules/')) return undefined
 
   if (
@@ -51,13 +47,6 @@ function manualChunks(id: string): string | undefined {
     normalized.includes('/node_modules/@tanstack/react-query/')
   ) {
     return 'vendor-react'
-  }
-
-  if (
-    normalized.includes('/node_modules/@blueprintjs/') ||
-    normalized.includes('/node_modules/@popperjs/')
-  ) {
-    return 'vendor-blueprint'
   }
 
   if (
@@ -178,6 +167,7 @@ export default defineConfig(({ mode }) => ({
       string_decoder: path.resolve(__dirname, 'node_modules/string_decoder/lib/string_decoder.js'),
       'string_decoder/': path.resolve(__dirname, 'node_modules/string_decoder'),
       events: path.resolve(__dirname, 'node_modules/events/events.js'),
+      'plotly.js/dist/plotly': path.resolve(__dirname, 'node_modules/plotly.js-dist-min/plotly.min.js'),
       util: utilShimPath,
       'node:util': utilShimPath,
     }
@@ -244,6 +234,9 @@ export default defineConfig(({ mode }) => ({
       '/api': {
         target: devApiTarget,
         changeOrigin: true,
+        // Keep the local dev proxy alive across slow Colab runtime assigns and setup operations.
+        timeout: 600_000,
+        proxyTimeout: 600_000,
         ...(devApiProxySecret ? { headers: { 'X-BMS-CM-Proxy-Secret': devApiProxySecret } } : {}),
       }
     }

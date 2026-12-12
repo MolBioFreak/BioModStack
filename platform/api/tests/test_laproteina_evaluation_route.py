@@ -102,9 +102,10 @@ async def test_http_normalize_prepare_portable(isolated_core, setup_store, isola
     from database import Job
     from laproteina_inert_nextflow import execute_inert_evaluation
     from services.rfd4_proteina_results import publish_native_generation, read_published_generation_page
+    from services.storage_paths import resolve_storage_path
     async with isolated_core() as session:
         job = await session.get(Job, job_id)
-        native = execute_inert_evaluation(closure, Path(job.output_dir), tmp_path, native_exit)
+        native = execute_inert_evaluation(closure, resolve_storage_path(job.output_dir), tmp_path, native_exit)
         await publish_native_generation(session, job, job.output_dir)
         await session.commit()
     async with isolated_core() as session:

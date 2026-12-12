@@ -11,6 +11,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, StrictInt, StrictFloat
@@ -22,6 +23,7 @@ for root in (REPO_ROOT, API_ROOT):
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
 
+from biomodstack_configuration import ConfigurationBlocked  # noqa: E402
 from biomodstack_runtime_profile import install_profile_snapshot, save_install_profile  # noqa: E402
 from services.workflow_adapter import (  # noqa: E402
     WorkflowAdapterRequestError,
@@ -32,6 +34,8 @@ from biomodstack_services import (  # noqa: E402
     CORE_RUNTIME_SERVICE,
     WORKFLOW_ADAPTER_SERVICE,
     ServiceManagerError,
+    desktop_app_status,
+    launch_desktop_app,
     resolve_runtime_mode,
     restart_all,
     restart_api,
@@ -129,6 +133,44 @@ DEV_INSTALL_FEATURES: dict[str, bool] = {
 
 class RuntimeStartTargetPayload(BaseModel):
     target: str | None = None
+
+
+class LaunchDesktopAppPayload(BaseModel):
+    runtime: str | None = None
+    url: str | None = None
+
+
+_LOOPBACK_URL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _validate_loopback_desktop_url(raw_url: str | None) -> str | None:
+    if raw_url is None:
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Desktop app URL must use http or https on a loopback host (127.0.0.1, localhost, or ::1)",
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Desktop app URL must not include embedded credentials",
+        )
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_URL_HOSTS:
+        raise HTTPException(
+            status_code=400,
+            detail="Desktop app URL must target a loopback host (127.0.0.1, localhost, or ::1)",
+        )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid port in desktop app URL: {exc}") from exc
+    return cleaned
 
 
 
@@ -361,6 +403,52 @@ async def restart_runtime_api(request: Request, runtime: str | None = None):
     return await asyncio.to_thread(_run_runtime_action, request, runtime, "restart-api", restart_api)
 
 
+@router.get("/desktop-app/status")
+async def get_desktop_app_status(request: Request):
+    _require_local_admin(request)
+    return await asyncio.to_thread(desktop_app_status)
+
+
+@router.post("/launch-desktop-app")
+async def post_launch_desktop_app(
+    request: Request,
+    payload: LaunchDesktopAppPayload | None = None,
+):
+    _require_local_admin(request)
+    raw_runtime = payload.runtime.strip() if payload and payload.runtime is not None else ""
+    runtime_mode = _resolve_runtime(raw_runtime) if raw_runtime else None
+    validated_url = _validate_loopback_desktop_url(payload.url if payload else None)
+
+    if _core_runtime_mode_enabled():
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Cannot launch the native desktop app from inside the containerized BioModStack API. "
+                "Launch it on the host using the BioModStack GTK4 launcher or `./start_ui.sh desktop`."
+            ),
+        )
+
+    try:
+        return await asyncio.to_thread(
+            launch_desktop_app,
+            runtime_mode=runtime_mode,
+            url=validated_url,
+        )
+    except FileNotFoundError as exc:
+        detail = str(exc).strip()
+        if "./start_ui.sh desktop-build" not in detail:
+            detail = (
+                f"{detail} — build it with `./start_ui.sh desktop-build`"
+                if detail
+                else "BioModStack desktop app is not built yet; run `./start_ui.sh desktop-build`"
+            )
+        raise HTTPException(status_code=409, detail=detail) from exc
+    except ServiceManagerError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @router.get("/install-profile")
 async def get_install_profile(request: Request):
     _require_local_admin(request)
@@ -410,6 +498,8 @@ async def put_install_features(request: Request, payload: InstallFeaturesPayload
     profile["features"] = current_features
     try:
         saved_profile = save_install_profile(profile)
+    except ConfigurationBlocked as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (TypeError, ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     updated = _install_profile_response(saved_profile)
@@ -440,6 +530,8 @@ async def put_runtime_ports(request: Request, payload: RuntimePortsPayload):
             dev_web_host_port=payload.dev_web_host_port,
             prod_web_host_port=payload.prod_web_host_port,
         )
+    except ConfigurationBlocked as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ServiceManagerError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -449,14 +541,17 @@ async def put_install_profile(request: Request, payload: InstallProfilePayload):
     _require_local_admin(request)
     try:
         saved_profile = save_install_profile(payload.model_dump(exclude_none=True))
+    except ConfigurationBlocked as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (TypeError, ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _install_profile_response(saved_profile)
 
 
 @router.get("/disk-usage", response_model=DiskUsage)
-async def get_disk_usage():
+async def get_disk_usage(request: Request):
     """Get disk usage for pipeline directories"""
+    _require_local_admin(request)
     work_dir = get_work_dir()
     results_dir = get_results_dir()
 
@@ -476,69 +571,41 @@ async def get_disk_usage():
         except Exception:
             return "?", 0
 
-    work_size, work_files = get_dir_stats(work_dir)
-    results_size, results_files = get_dir_stats(results_dir)
+    def _collect() -> DiskUsage:
+        work_size, work_files = get_dir_stats(work_dir)
+        results_size, results_files = get_dir_stats(results_dir)
+        return DiskUsage(
+            work_dir_size=work_size,
+            work_dir_files=work_files,
+            results_size=results_size,
+            results_files=results_files,
+        )
 
-    return DiskUsage(
-        work_dir_size=work_size,
-        work_dir_files=work_files,
-        results_size=results_size,
-        results_files=results_files,
-    )
+    return await asyncio.to_thread(_collect)
 
 
 @router.post("/cleanup-work", response_model=CleanupResult)
-async def cleanup_work_directory(days: int = 30):
+async def cleanup_work_directory(request: Request, days: int = 30):
     """
     Clean up Nextflow work directory.
 
     Args:
         days: Delete files older than this many days. Use 0 for full purge.
     """
+    _require_local_admin(request)
     work_dir = get_work_dir()
 
-    if not work_dir.exists():
-        return CleanupResult(
-            success=True,
-            message="Work directory does not exist",
-            files_before=0,
-            files_after=0,
-            space_freed="0B",
-        )
-
-    files_before = sum(1 for _ in work_dir.rglob("*") if _.is_file())
-
-    try:
-        result = subprocess.run(
-            ["du", "-sh", str(work_dir)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        size_before = result.stdout.split()[0] if result.returncode == 0 else "?"
-    except Exception:
-        size_before = "?"
-
-    try:
-        if days == 0:
-            for item in work_dir.iterdir():
-                if item.is_dir():
-                    shutil.rmtree(item)
-                else:
-                    item.unlink()
-            message = "Full purge completed"
-        else:
-            subprocess.run(
-                ["find", str(work_dir), "-type", "f", "-mtime", f"+{days}", "-delete"],
-                timeout=300,
+    def _run_cleanup() -> CleanupResult:
+        if not work_dir.exists():
+            return CleanupResult(
+                success=True,
+                message="Work directory does not exist",
+                files_before=0,
+                files_after=0,
+                space_freed="0B",
             )
-            subprocess.run(
-                ["find", str(work_dir), "-type", "d", "-empty", "-delete"],
-                timeout=60,
-            )
-            message = f"Deleted files older than {days} days"
 
-        files_after = sum(1 for _ in work_dir.rglob("*") if _.is_file())
+        files_before = sum(1 for _ in work_dir.rglob("*") if _.is_file())
 
         try:
             result = subprocess.run(
@@ -547,32 +614,84 @@ async def cleanup_work_directory(days: int = 30):
                 text=True,
                 timeout=60,
             )
-            size_after = result.stdout.split()[0] if result.returncode == 0 else "?"
+            size_before = result.stdout.split()[0] if result.returncode == 0 else "?"
         except Exception:
-            size_after = "?"
+            size_before = "?"
 
-        return CleanupResult(
-            success=True,
-            message=message,
-            files_before=files_before,
-            files_after=files_after,
-            space_freed=f"{size_before} → {size_after}",
-        )
+        try:
+            if days == 0:
+                for item in work_dir.iterdir():
+                    if item.is_dir():
+                        shutil.rmtree(item)
+                    else:
+                        item.unlink()
+                message = "Full purge completed"
+            else:
+                subprocess.run(
+                    ["find", str(work_dir), "-type", "f", "-mtime", f"+{days}", "-delete"],
+                    timeout=300,
+                )
+                subprocess.run(
+                    ["find", str(work_dir), "-type", "d", "-empty", "-delete"],
+                    timeout=60,
+                )
+                message = f"Deleted files older than {days} days"
 
-    except Exception as exc:
-        return CleanupResult(
-            success=False,
-            message=f"Cleanup failed: {exc}",
-            files_before=files_before,
-            files_after=files_before,
-            space_freed="0B",
-        )
+            files_after = sum(1 for _ in work_dir.rglob("*") if _.is_file())
+
+            try:
+                result = subprocess.run(
+                    ["du", "-sh", str(work_dir)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                size_after = result.stdout.split()[0] if result.returncode == 0 else "?"
+            except Exception:
+                size_after = "?"
+
+            return CleanupResult(
+                success=True,
+                message=message,
+                files_before=files_before,
+                files_after=files_after,
+                space_freed=f"{size_before} → {size_after}",
+            )
+
+        except Exception as exc:
+            return CleanupResult(
+                success=False,
+                message=f"Cleanup failed: {exc}",
+                files_before=files_before,
+                files_after=files_before,
+                space_freed="0B",
+            )
+
+    return await asyncio.to_thread(_run_cleanup)
 
 
 @router.get("/db-info", response_model=DbInfo)
-async def get_db_info():
+async def get_db_info(request: Request):
+    _require_local_admin(request)
     def _read_db_info() -> DbInfo:
-        db_path = get_db_path()
+        from db_dialect import (
+            is_sqlite_url,
+            redact_database_url,
+            resolve_database_url,
+            sqlite_path_from_url,
+        )
+
+        active_url = resolve_database_url()
+        if not is_sqlite_url(active_url):
+            return DbInfo(
+                path=redact_database_url(active_url),
+                exists=True,
+                size_bytes=0,
+                journal_mode=None,
+                busy_timeout_ms=None,
+            )
+
+        db_path = sqlite_path_from_url(active_url) or get_db_path()
         if not db_path.exists():
             return DbInfo(
                 path=str(db_path),

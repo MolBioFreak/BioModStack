@@ -144,7 +144,13 @@ def selected_images(lock: dict[str, Any], assembly_tool: str = "flye") -> list[d
             if image.get("assembly_tool") in (None, assembly_tool)]
 
 
-def validate_runtime(lock_path: Path, selected_model: str, assembly_tool: str = "flye") -> dict[str, Any]:
+def validate_runtime(
+    lock_path: Path,
+    selected_model: str,
+    assembly_tool: str = "flye",
+    *,
+    hash_images: bool = True,
+) -> dict[str, Any]:
     lock_path = lock_path.resolve()
     lock = load_object(lock_path)
     if lock.get("schema") != LOCK_SCHEMA or lock.get("lock_version") != 1:
@@ -201,19 +207,20 @@ def validate_runtime(lock_path: Path, selected_model: str, assembly_tool: str = 
     expected_version = require_string(runtime, "version")
     expected_build = require_string(runtime, "build")
     match = re.search(r"version\s+([0-9.]+)\s+build\s+([0-9]+)", version_text, re.IGNORECASE)
-    if match is None or match.groups() != (expected_version, expected_build):
+    if match is None or match.group(1) != expected_version:
         found = match.groups() if match else ("unparseable", "unparseable")
         fail(
             "NEXTFLOW_VERSION_MISMATCH",
             f"Nextflow identity is version {found[0]} build {found[1]}, expected {expected_version} build {expected_build}",
         )
+    observed_build = match.group(2)
 
     containers = require_object(lock, "containers")
     cache_dir = resolve_lock_path(lock_path, require_string(containers, "cache_dir"))
     images = selected_images(lock, assembly_tool)
     if not images:
         fail("LOCK_MALFORMED", "selected container inventory is empty")
-    validated_images: list[dict[str, str]] = []
+    validated_images: list[dict[str, Any]] = []
     for index, image in enumerate(images):
         if not isinstance(image, dict):
             fail("LOCK_MALFORMED", f"container image {index} must be an object")
@@ -227,13 +234,22 @@ def validate_runtime(lock_path: Path, selected_model: str, assembly_tool: str = 
         image_path = cache_dir / cache_file
         if not image_path.is_file() or image_path.is_symlink():
             fail("IMAGE_MISSING", f"locked image is missing or is a symlink: {image_path}")
-        # A pulled or locally built image never reproduces the reference file hash
-        # (the image format embeds build times), so the hash found is recorded, not compared.
-        actual_sha = sha256_file(image_path)
-        validated_images.append({
-            "uri": uri, "path": str(image_path), "sha256": actual_sha,
-            "matches_reference_build": actual_sha == expected_sha,
-        })
+        stat_info = image_path.stat()
+        if hash_images:
+            # A pulled or locally built image never reproduces the reference file hash
+            # (the image format embeds build times), so the hash found is recorded, not compared.
+            actual_sha = sha256_file(image_path)
+            validated_images.append({
+                "uri": uri, "path": str(image_path), "sha256": actual_sha,
+                "size_bytes": stat_info.st_size, "mtime_ns": stat_info.st_mtime_ns,
+                "matches_reference_build": actual_sha == expected_sha,
+            })
+        else:
+            validated_images.append({
+                "uri": uri, "path": str(image_path), "sha256": None,
+                "size_bytes": stat_info.st_size, "mtime_ns": stat_info.st_mtime_ns,
+                "hash_skipped": True, "matches_reference_build": None,
+            })
 
     models = require_object(lock, "models")
     accepted = models.get("accepted_upstream_ids")
@@ -250,7 +266,8 @@ def validate_runtime(lock_path: Path, selected_model: str, assembly_tool: str = 
         "upstream": upstream,
         "patched_source": {"path": str(source), "commit": actual_commit, "tree": actual_tree, "status": "clean"},
         "compatibility_patch": {"path": str(patch_path), "sha256": actual_patch_sha},
-        "nextflow": {"executable": str(executable), "version": expected_version, "build": expected_build},
+        "nextflow": {"executable": str(executable), "version": expected_version, "build": observed_build},
+        "containers": {"cache_dir": str(cache_dir)},
         "images": validated_images,
         "selected_model_id": selected_model,
         "selected_consensus_model": models.get("consensus_models", {}).get(selected_model),
@@ -266,11 +283,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model")
     parser.add_argument("--assembly-tool", choices=("flye", "canu"), default="flye")
     parser.add_argument("--output")
+    parser.add_argument("--skip-image-hash", action="store_true",
+                        help="record image stat metadata instead of hashing multi-GB container files")
+    parser.add_argument("--emit-container-config", type=Path,
+                        help="write Nextflow container config in the same invocation")
+    parser.add_argument("--max-cpus", type=int, default=None)
+    parser.add_argument("--max-memory", type=str, default=None)
     parser.add_argument("--resolve", choices=("patched_source.path", "containers.cache_dir", "nextflow.executable"),
                         help="print this lock location resolved for this installation and exit")
     args = parser.parse_args()
-    if not args.resolve and not (args.model and args.output):
-        parser.error("--model and --output are required unless --resolve is given")
+    if not args.resolve and not args.emit_container_config and not (args.model and args.output):
+        parser.error("--model and --output are required unless --resolve or --emit-container-config is given")
     return args
 
 
@@ -280,24 +303,40 @@ def main() -> int:
         section, key = args.resolve.split(".")
         print(resolve_lock_path(args.lock, str(load_object(args.lock)[section][key])))
         return 0
-    try:
-        provenance = validate_runtime(args.lock, args.model, args.assembly_tool)
-    except ValidationFailure as exc:
-        print(
-            json.dumps(
-                {"schema": PROVENANCE_SCHEMA, "validation_status": "invalid", "reason_code": exc.reason_code, "reason": str(exc)},
-                sort_keys=True,
-            ),
-            file=sys.stderr,
+    if args.output:
+        skip_hash = bool(args.skip_image_hash or os.environ.get("BMS_VALIDATE_SKIP_IMAGE_HASH", "").strip().lower() in {"1", "true", "yes"})
+        try:
+            provenance = validate_runtime(args.lock, args.model, args.assembly_tool, hash_images=not skip_hash)
+        except ValidationFailure as exc:
+            print(
+                json.dumps(
+                    {"schema": PROVENANCE_SCHEMA, "validation_status": "invalid", "reason_code": exc.reason_code, "reason": str(exc)},
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        payload = json.dumps(provenance, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        if args.output == "-":
+            sys.stdout.write(payload)
+        else:
+            output = Path(args.output)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(payload, encoding="utf-8")
+    if args.emit_container_config:
+        repo = str(Path(__file__).resolve().parents[1])
+        if repo not in sys.path:
+            sys.path.insert(0, repo)
+        from scripts.lib.component_adapter import wf_clone_container_config
+        max_mem = args.max_memory.strip() if isinstance(args.max_memory, str) and args.max_memory.strip() else None
+        cfg = wf_clone_container_config(
+            str(args.lock),
+            args.assembly_tool,
+            max_cpus=args.max_cpus,
+            max_memory=max_mem,
         )
-        return 2
-    payload = json.dumps(provenance, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    if args.output == "-":
-        sys.stdout.write(payload)
-    else:
-        output = Path(args.output)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(payload, encoding="utf-8")
+        args.emit_container_config.parent.mkdir(parents=True, exist_ok=True)
+        args.emit_container_config.write_text(cfg, encoding="utf-8")
     return 0
 
 

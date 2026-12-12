@@ -1,10 +1,12 @@
 import { sha256Hex } from '../contracts/m6Reproducibility';
+import { OrderedSet } from 'molstar/lib/mol-data/int';
 import { Loci } from 'molstar/lib/mol-model/loci';
 import {
     Queries,
     StructureElement,
     StructureProperties,
     StructureSelection,
+    Unit,
 } from 'molstar/lib/mol-model/structure';
 import type { Structure } from 'molstar/lib/mol-model/structure';
 import { to_mmCIF } from 'molstar/lib/mol-model/structure/export/mmcif';
@@ -30,15 +32,17 @@ import { radToDeg } from 'molstar/lib/mol-math/misc';
 import type { AtomRef, ResidueRef } from '../contracts/structureIdentity';
 import type { MeasurementResult } from '../contracts/measurements';
 import { Box3D } from 'molstar/lib/mol-math/geometry';
+import { setSubtreeVisibility } from 'molstar/lib/mol-plugin/behavior/static/state';
 import { PluginCommands } from 'molstar/lib/mol-plugin/commands';
 import type { PluginUIContext } from 'molstar/lib/mol-plugin-ui/context';
 
 
 import { createDirectMolstarEngineOwner } from '../runtime/createDirectMolstarEngineOwner';
+import { BMS_RESIDUE_SCALAR_COLOR_THEME_NAME, parseHexToMolstarColor } from '../runtime/BmsResidueScalarColorTheme';
 import type { MolstarEngineOwner } from '../runtime/MolstarEngineOwner';
 import type { MDPlaybackState, MDSceneState } from '../contracts/mdTrajectory';
 import { assessMeasurement, type ViewerMeasurement } from '../contracts/measurements';
-import type { StructureCameraState, StructureRepresentationKind, StructureRepresentationState, StructureScenePresentation, StructureComponentType } from '../contracts/scenePresentation';
+import type { StructureCameraState, StructureRepresentationKind, StructureRepresentationState, StructureResidueColorTrack, StructureScenePresentation, StructureComponentType } from '../contracts/scenePresentation';
 import { resolveSceneRenderingProfile, type StructureSceneState } from '../contracts/sceneState';
 import {
     absoluteContourValue,
@@ -98,6 +102,76 @@ export interface MolstarDirectPresentation {
     readonly tooltipSelections?: readonly MolstarDirectQuery[];
     readonly hiddenSelections?: readonly MolstarDirectQuery[];
     readonly representations?: readonly StructureRepresentationState[];
+    /** Presentation-only chain display labels shown in hover tooltips; never alters structure data. */
+    readonly chainLabels?: Readonly<Record<string, string>>;
+    /** Incrementally hidden document IDs toggled via subtree visibility without reloading Mol*. */
+    readonly hiddenDocumentIds?: readonly string[];
+    /** Programmatic polymer molecular/gaussian surface representation toggle. */
+    readonly showMolecularSurface?: boolean;
+    readonly surfaceOpacity?: number;
+    /** O(1) per-residue scalar theme track (ESP, RMSF, C-alpha shift, MSA conservation). */
+    readonly residueColorTrack?: StructureResidueColorTrack | null;
+    /** Uniform per-document colors (e.g. multi-structure overlay palette swatches). */
+    readonly documentUniformColors?: Readonly<Record<string, string>>;
+}
+
+export interface MolstarInterfaceResidue {
+    readonly documentId: string;
+    readonly authAsymId: string;
+    readonly labelAsymId: string;
+    readonly authSeqId: number;
+    readonly labelSeqId: number;
+    readonly insertionCode?: string;
+    readonly minDistance: number;
+    readonly partnerChains: readonly string[];
+}
+
+export function escapeMolstarTooltipHtml(value: string): string {
+    return value
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;');
+}
+
+export function normalizeChainLabelsMap(chainLabels?: Readonly<Record<string, string>> | null): Record<string, string> {
+    if (!chainLabels) return {};
+    const normalized: Record<string, string> = {};
+    for (const [rawKey, rawValue] of Object.entries(chainLabels)) {
+        const key = rawKey.trim();
+        const val = typeof rawValue === 'string' ? rawValue.trim().slice(0, 120) : '';
+        if (key && val) normalized[key] = val;
+    }
+    return normalized;
+}
+
+export function formatMolstarChainTooltip(
+    chains: ReadonlyArray<{ authAsymId?: string; labelAsymId?: string }> | readonly string[],
+    chainLabels?: Readonly<Record<string, string>> | null,
+): string | undefined {
+    const normalized = normalizeChainLabelsMap(chainLabels);
+    if (Object.keys(normalized).length === 0) return undefined;
+    const lines: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of chains) {
+        const authId = typeof entry === 'string' ? entry.trim() : (entry.authAsymId ?? '').trim();
+        const labelId = typeof entry === 'string' ? '' : (entry.labelAsymId ?? '').trim();
+        const chainId = authId || labelId;
+        if (!chainId) continue;
+        const displayName = (authId ? normalized[authId] : undefined) ?? (labelId ? normalized[labelId] : undefined);
+        if (!displayName) continue;
+        const key = `${chainId}:${displayName}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        lines.push(`${escapeMolstarTooltipHtml(displayName)} <small>(Chain ${escapeMolstarTooltipHtml(chainId)})</small>`);
+    }
+    if (lines.length === 0) return undefined;
+    const visible = lines.slice(0, 4);
+    if (lines.length > visible.length) {
+        visible.push(`${lines.length - visible.length} more named chains`);
+    }
+    return visible.join('<br/>');
 }
 
 const representationKind = (name: string): StructureRepresentationKind | undefined => ({
@@ -107,6 +181,7 @@ const representationKind = (name: string): StructureRepresentationKind | undefin
     spacefill: 'spacefill',
     line: 'line',
     'gaussian-surface': 'gaussian-surface',
+    carbohydrate: 'carbohydrate',
 }[name] as StructureRepresentationKind | undefined);
 
 export interface MolstarDirectResidueClick {
@@ -169,7 +244,7 @@ const componentTypeForLocation = (location: StructureElement.Location): Structur
     }
 };
 
-const queryLoci = (params: readonly MolstarDirectQuery[], structure: Structure): StructureElement.Loci => {
+export const queryLoci = (params: readonly MolstarDirectQuery[], structure: Structure): StructureElement.Loci => {
     const queries = params.map((param) => {
         return Queries.generators.atoms({
             ...(param.entity_id ? {
@@ -266,12 +341,35 @@ export const getMolstarDirectProbeForElement = (element: HTMLElement): MolstarDi
     return adapter ? { get diagnostics() { return adapter.diagnostics; } } : undefined;
 };
 
+export const setMolstarDirectChainLabelsForElement = (
+    element: HTMLElement | null | undefined,
+    chainLabels?: Readonly<Record<string, string>> | null,
+): boolean => {
+    if (!element) return false;
+    const adapter = adapterRegistry.get(element);
+    if (!adapter) return false;
+    adapter.setChainLabels(chainLabels);
+    return true;
+};
+
+export const getMolstarDirectInterfaceResiduesForElement = (
+    element: HTMLElement | null | undefined,
+    cutoffAngstrom = 4.5,
+): MolstarInterfaceResidue[] => {
+    if (!element) return [];
+    const adapter = adapterRegistry.get(element);
+    if (!adapter) return [];
+    return adapter.getInterfaceResidues(cutoffAngstrom);
+};
+
 export interface MolstarDirectAdapterOptions {
     readonly hideControls?: boolean;
     readonly alphafoldView?: boolean;
     readonly backgroundColor?: string;
     /** Runtime-only authorized artifact transport; never persisted in scene state. */
     readonly resolveViewerArtifactUrl?: (artifactId: string) => string;
+    /** Presentation-only chain display labels shown in hover tooltips; never alters hideControls or scene data. */
+    readonly chainLabels?: Readonly<Record<string, string>>;
 }
 
 interface DirectVolumeEntry {
@@ -315,8 +413,14 @@ export class MolstarDirectAdapter {
     private hasTransparency = false;
     private hasTooltips = false;
     private tooltipSignature: string | undefined;
+    private hiddenDocumentSignature = '[]';
+    private molecularSurfaceSignature = 'false:0.65';
+    private residueColorThemeSignature = 'none';
     private paintCache = new WeakMap<Structure, { signature: string; loci: StructureElement.Loci[]; bundles: StructureElement.Bundle[] }>();
     private tooltipProvider: LociLabelProvider | undefined;
+    private chainLabelProvider: LociLabelProvider | undefined;
+    private chainLabels: Record<string, string> = {};
+    private chainLabelsSignature = '{}';
     private residueClickHandler: ((residue: MolstarDirectResidueClick) => void) | undefined;
     private clickSubscription: { unsubscribe(): void } | undefined;
     private documentStructures = new WeakMap<Structure, string>();
@@ -333,9 +437,12 @@ export class MolstarDirectAdapter {
         alphafoldView = false,
         backgroundColor = '#0f172a',
         resolveViewerArtifactUrl,
+        chainLabels,
     }: MolstarDirectAdapterOptions = {}) {
         this.backgroundColor = backgroundColor;
         this.resolveViewerArtifactUrl = resolveViewerArtifactUrl;
+        this.chainLabels = normalizeChainLabelsMap(chainLabels);
+        this.chainLabelsSignature = JSON.stringify(this.chainLabels);
         this.owner = createDirectMolstarEngineOwner({ hideControls, alphafoldView });
     }
 
@@ -392,6 +499,7 @@ export class MolstarDirectAdapter {
                     sceneGeneration: this.completedSceneGeneration,
                 });
             });
+            this.syncChainLabelProvider();
             await this.setBackground(this.backgroundColor);
         } catch (error) {
             this.dispose();
@@ -430,6 +538,9 @@ export class MolstarDirectAdapter {
                 this.molecularDynamics = undefined;
                 this.documentStructures = new WeakMap<Structure, string>();
                 this.measurementSelectionRefs = [];
+                this.hiddenDocumentSignature = '[]';
+                this.molecularSurfaceSignature = 'false:0.65';
+                this.residueColorThemeSignature = 'none';
 
                 const documentsToLoad = scene.molecularDynamics?.playbackCapability.supported ? [] : documents;
                 for (const document of documentsToLoad) {
@@ -492,7 +603,7 @@ export class MolstarDirectAdapter {
     }
 
     /**
-     * Load the governed active replica through Mol* 4.5's public GRO/XTC state transforms.
+     * Load the governed active replica through Mol* 4.5's public GRO/mmCIF + XTC state transforms.
      * Artifact URLs are resolved at this runtime boundary and never copied into MDSceneState.
      */
     async loadMolecularDynamics(state: MDSceneState): Promise<ViewerResult<void>> {
@@ -500,26 +611,37 @@ export class MolstarDirectAdapter {
         if (!replica || replica.trajectoryFormat !== 'xtc') {
             return viewerUnsupported('Direct Mol* trajectory playback requires an active XTC replica', 'trajectories');
         }
-        if (!this.resolveViewerArtifactUrl) {
+        const resolveViewerArtifactUrl = this.resolveViewerArtifactUrl;
+        if (!resolveViewerArtifactUrl) {
             return viewerUnsupported('Direct Mol* trajectory playback requires a runtime artifact URL resolver', 'trajectories');
         }
+        const topologyFormat = replica.topologyFormat ?? 'gro';
+        const topologyFormatLabel = topologyFormat === 'mmcif' ? 'mmCIF' : 'GRO';
 
         const generation = this.sceneGeneration;
-        const plugin = this.requirePlugin();
-        try {
+        const task = this.sceneQueue.then(async (): Promise<ViewerResult<void>> => {
+            if (!this.isSceneCurrent(generation)) throw new MolstarDirectAdapterCancelledError();
+            const plugin = this.requirePlugin();
+            try {
+            // Clear any previously loaded static structure or replica trajectory
+            // so switching replicas never stacks multiple models on top of each other.
+            await plugin.clear();
+            this.documentStructures = new WeakMap<Structure, string>();
+            this.molecularDynamics = undefined;
+            this.assertSceneCurrent(generation);
             const topologyData = await plugin.builders.data.download({
-                url: Asset.Url(this.resolveViewerArtifactUrl(replica.topologyArtifactId)),
+                url: Asset.Url(resolveViewerArtifactUrl(replica.topologyArtifactId)),
                 isBinary: false,
-                label: `MD replica ${replica.replica} GRO topology`,
+                label: `MD replica ${replica.replica} ${topologyFormatLabel} topology`,
             }, { state: { isGhost: true } });
             this.assertSceneCurrent(generation);
-            const topologyTrajectory = await plugin.builders.structure.parseTrajectory(topologyData, 'gro');
+            const topologyTrajectory = await plugin.builders.structure.parseTrajectory(topologyData, topologyFormat);
             this.assertSceneCurrent(generation);
             const topologyModel = await plugin.builders.structure.createModel(topologyTrajectory, { modelIndex: 0 });
             this.assertSceneCurrent(generation);
 
             const coordinateData = await plugin.builders.data.download({
-                url: Asset.Url(this.resolveViewerArtifactUrl(replica.trajectoryArtifactId)),
+                url: Asset.Url(resolveViewerArtifactUrl(replica.trajectoryArtifactId)),
                 isBinary: true,
                 label: `MD replica ${replica.replica} XTC coordinates`,
             }, { state: { isGhost: true } });
@@ -539,7 +661,7 @@ export class MolstarDirectAdapter {
             const preset = await plugin.builders.structure.hierarchy.applyPreset(trajectory, 'default', {
                 structure: { name: 'model', params: {} },
                 showUnitcell: false,
-                representationPreset: 'atomic-detail',
+                representationPreset: topologyFormat === 'mmcif' ? 'auto' : 'atomic-detail',
             });
             this.assertSceneCurrent(generation);
 
@@ -564,6 +686,9 @@ export class MolstarDirectAdapter {
             this.molecularDynamics = undefined;
             return viewerError(error);
         }
+        });
+        this.sceneQueue = task.then(() => undefined, () => undefined);
+        return task;
     }
 
     /** Select an XTC frame strictly by the bounded Mol* model/display index. */
@@ -906,6 +1031,23 @@ export class MolstarDirectAdapter {
             const tooltips = presentation.tooltipSelections ?? [];
             const hidden = presentation.hiddenSelections ?? [];
             if (presentation.representations) await this.applyRepresentations(presentation.representations);
+            if (presentation.showMolecularSurface !== undefined) {
+                await this.applyMolecularSurface(
+                    plugin,
+                    Boolean(presentation.showMolecularSurface),
+                    presentation.surfaceOpacity ?? 0.68,
+                );
+            }
+            if (presentation.residueColorTrack !== undefined || presentation.documentUniformColors !== undefined) {
+                await this.applyPolymerColorThemes(
+                    plugin,
+                    presentation.residueColorTrack ?? null,
+                    presentation.documentUniformColors ?? null,
+                );
+            }
+            if (presentation.hiddenDocumentIds !== undefined) {
+                this.applyHiddenDocumentIds(plugin, presentation.hiddenDocumentIds);
+            }
             if (presentation.selectionSelections !== undefined) {
                 this.applySelectionSelections(plugin, presentation.selectionSelections);
             }
@@ -919,6 +1061,10 @@ export class MolstarDirectAdapter {
                 this.hasSelection = false;
             }
             if (!this.isPresentationCurrent(generation)) return;
+
+            if (presentation.chainLabels !== undefined) {
+                this.setChainLabels(presentation.chainLabels);
+            }
 
             const tooltipSignature = JSON.stringify(tooltips);
             if (tooltips.length > 0 && tooltipSignature !== this.tooltipSignature) {
@@ -1211,6 +1357,8 @@ export class MolstarDirectAdapter {
         this.clickSubscription = undefined;
         if (this.plugin && this.tooltipProvider) this.plugin.managers.lociLabels.removeProvider(this.tooltipProvider);
         this.tooltipProvider = undefined;
+        if (this.plugin && this.chainLabelProvider) this.plugin.managers.lociLabels.removeProvider(this.chainLabelProvider);
+        this.chainLabelProvider = undefined;
         this.residueClickHandler = undefined;
         this.volumes.clear();
         this.owner.dispose();
@@ -1277,6 +1425,135 @@ export class MolstarDirectAdapter {
         }
         this.hasOverpaint = false;
         this.hasTransparency = false;
+    }
+
+    private applyHiddenDocumentIds(plugin: PluginUIContext, hiddenDocumentIds: readonly string[]): void {
+        const sorted = [...new Set(hiddenDocumentIds)].sort();
+        const sig = JSON.stringify(sorted);
+        if (sig === this.hiddenDocumentSignature) return;
+        const hiddenSet = new Set(sorted);
+        for (const structureRef of plugin.managers.structure.hierarchy.current.structures) {
+            const structure = structureRef.cell.obj?.data;
+            if (!structure) continue;
+            const documentId = this.documentStructures.get(structure.root);
+            if (!documentId) continue;
+            setSubtreeVisibility(plugin.state.data, structureRef.cell.transform.ref, hiddenSet.has(documentId));
+        }
+        this.hiddenDocumentSignature = sig;
+    }
+
+    private async applyMolecularSurface(
+        plugin: PluginUIContext,
+        showSurface: boolean,
+        opacity: number,
+    ): Promise<void> {
+        const clampedOpacity = Math.max(0.15, Math.min(1, Number.isFinite(opacity) ? opacity : 0.68));
+        const sig = `${showSurface}:${clampedOpacity.toFixed(2)}`;
+        if (sig === this.molecularSurfaceSignature) return;
+        const update = plugin.state.data.build();
+        let mutated = false;
+        for (const structureRef of plugin.managers.structure.hierarchy.current.structures) {
+            for (const component of structureRef.components) {
+                const isPolymer = (component.key ?? '').includes('polymer')
+                    || component.representations.some((r) => (r.cell.transform.params as { type?: { name?: string } } | undefined)?.type?.name === 'cartoon');
+                if (!isPolymer) continue;
+                const existing = component.representations.find((r) =>
+                    Array.isArray(r.cell.transform.tags) && r.cell.transform.tags.includes('bms-molecular-surface'));
+                if (showSurface) {
+                    if (existing) {
+                        const prevParams = (existing.cell.transform.params ?? {}) as Record<string, unknown>;
+                        const prevType = (prevParams.type ?? {}) as { name?: string; params?: Record<string, unknown> };
+                        update.to(existing.cell.transform.ref).update({
+                            ...prevParams,
+                            type: {
+                                name: prevType.name ?? 'gaussian-surface',
+                                params: { ...(prevType.params ?? {}), alpha: clampedOpacity },
+                            },
+                        });
+                        mutated = true;
+                    } else {
+                        update.to(component.cell.transform.ref).apply(
+                            StateTransforms.Representation.StructureRepresentation3D,
+                            {
+                                type: { name: 'gaussian-surface', params: { alpha: clampedOpacity, smoothness: 1.2, radiusOffset: 0 } },
+                                colorTheme: { name: 'chain-id', params: {} },
+                                sizeTheme: { name: 'physical', params: {} },
+                            },
+                            { tags: ['bms-molecular-surface'] },
+                        );
+                        mutated = true;
+                    }
+                } else if (existing) {
+                    update.delete(existing.cell.transform.ref);
+                    mutated = true;
+                }
+            }
+        }
+        if (mutated) {
+            await update.commit({ doNotUpdateCurrent: true });
+            // Force theme re-sync on newly attached surfaces.
+            this.residueColorThemeSignature = 'dirty';
+        }
+        this.molecularSurfaceSignature = sig;
+    }
+
+    private async applyPolymerColorThemes(
+        plugin: PluginUIContext,
+        track: StructureResidueColorTrack | null,
+        uniformColors: Readonly<Record<string, string>> | null,
+    ): Promise<void> {
+        const sig = JSON.stringify({
+            trackId: track?.trackId ?? null,
+            mapLen: track ? Object.keys(track.colorByResidueKey).length : 0,
+            fallback: track?.fallbackColor ?? null,
+            docs: track?.documentIds ?? null,
+            uniformColors: uniformColors ?? null,
+        });
+        if (sig === this.residueColorThemeSignature) return;
+        const targetDocSet = track?.documentIds ? new Set(track.documentIds) : null;
+        const colorMapJson = track ? JSON.stringify(track.colorByResidueKey) : '{}';
+        const fallbackColor = track?.fallbackColor ?? '#64748b';
+        const update = plugin.state.data.build();
+        let mutated = false;
+        for (const structureRef of plugin.managers.structure.hierarchy.current.structures) {
+            const structure = structureRef.cell.obj?.data;
+            if (!structure) continue;
+            const documentId = this.documentStructures.get(structure.root);
+            if (!documentId) continue;
+            const useTrack = Boolean(track && (!targetDocSet || targetDocSet.has(documentId)));
+            const uniformHex = !useTrack && uniformColors ? uniformColors[documentId] : undefined;
+            for (const component of structureRef.components) {
+                const isPolymer = (component.key ?? '').includes('polymer')
+                    || component.representations.some((r) => {
+                        const tname = (r.cell.transform.params as { type?: { name?: string } } | undefined)?.type?.name;
+                        return tname === 'cartoon' || tname === 'gaussian-surface' || tname === 'molecular-surface';
+                    });
+                if ((track?.polymerOnly ?? true) && !isPolymer) continue;
+                for (const representation of component.representations) {
+                    const prevParams = (representation.cell.transform.params ?? {}) as Record<string, unknown>;
+                    const nextColorTheme = useTrack
+                        ? {
+                            name: BMS_RESIDUE_SCALAR_COLOR_THEME_NAME,
+                            params: { colorMapJson, fallbackColor },
+                        }
+                        : uniformHex
+                            ? {
+                                name: 'uniform',
+                                params: { value: parseHexToMolstarColor(uniformHex) },
+                            }
+                            : { name: 'chain-id', params: {} };
+                    update.to(representation.cell.transform.ref).update({
+                        ...prevParams,
+                        colorTheme: nextColorTheme,
+                    });
+                    mutated = true;
+                }
+            }
+        }
+        if (mutated) {
+            await update.commit({ doNotUpdateCurrent: true });
+        }
+        this.residueColorThemeSignature = sig;
     }
 
     private async applyColorSelections(
@@ -1405,6 +1682,196 @@ export class MolstarDirectAdapter {
         };
         plugin.managers.lociLabels.addProvider(provider);
         this.tooltipProvider = provider;
+    }
+
+    setChainLabels(chainLabels?: Readonly<Record<string, string>> | null): void {
+        const normalized = normalizeChainLabelsMap(chainLabels);
+        const signature = JSON.stringify(normalized);
+        if (signature === this.chainLabelsSignature) return;
+        this.chainLabels = normalized;
+        this.chainLabelsSignature = signature;
+        this.syncChainLabelProvider();
+    }
+
+    private syncChainLabelProvider(): void {
+        const plugin = this.plugin;
+        if (!plugin || this.disposed) return;
+        if (this.chainLabelProvider) {
+            plugin.managers.lociLabels.removeProvider(this.chainLabelProvider);
+            this.chainLabelProvider = undefined;
+        }
+        if (Object.keys(this.chainLabels).length === 0) return;
+        const labelsSnapshot = { ...this.chainLabels };
+        const provider: LociLabelProvider = {
+            priority: 110,
+            label: (loci: Loci) => {
+                if (!StructureElement.Loci.is(loci) || loci.elements.length === 0) return undefined;
+                const chains: Array<{ authAsymId?: string; labelAsymId?: string }> = [];
+                const seen = new Set<string>();
+                const location = StructureElement.Location.create(loci.structure);
+                for (const { unit, indices } of loci.elements) {
+                    if (!Unit.isAtomic(unit) || OrderedSet.size(indices) === 0) continue;
+                    location.unit = unit;
+                    location.element = unit.elements[OrderedSet.start(indices)];
+                    const authAsymId = StructureProperties.chain.auth_asym_id(location);
+                    const labelAsymId = StructureProperties.chain.label_asym_id(location);
+                    const key = `${authAsymId}|${labelAsymId}`;
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    chains.push({ authAsymId, labelAsymId });
+                    if (chains.length >= 8) break;
+                }
+                return formatMolstarChainTooltip(chains, labelsSnapshot);
+            },
+        };
+        plugin.managers.lociLabels.addProvider(provider);
+        this.chainLabelProvider = provider;
+    }
+
+    getInterfaceResidues(cutoffAngstrom = 4.5): MolstarInterfaceResidue[] {
+        const plugin = this.plugin;
+        if (!plugin || this.disposed) return [];
+        const cutoff = Math.max(0.5, cutoffAngstrom);
+        const cutoffSq = cutoff * cutoff;
+        const invCell = 1 / cutoff;
+
+        interface HeavyAtomPoint {
+            x: number;
+            y: number;
+            z: number;
+            chainKey: string;
+            authAsymId: string;
+            labelAsymId: string;
+            authSeqId: number;
+            labelSeqId: number;
+            insertionCode: string;
+            resKey: string;
+            documentId: string;
+        }
+
+        const results = new Map<string, {
+            documentId: string;
+            authAsymId: string;
+            labelAsymId: string;
+            authSeqId: number;
+            labelSeqId: number;
+            insertionCode?: string;
+            minDistSq: number;
+            partnerChains: Set<string>;
+        }>();
+
+        for (const structureRef of plugin.managers.structure.hierarchy.current.structures) {
+            const structure = structureRef.cell.obj?.data;
+            if (!structure) continue;
+            const documentId = this.documentStructures.get(structure.root) ?? 'primary';
+            const atoms: HeavyAtomPoint[] = [];
+            const grid = new Map<string, number[]>();
+            const location = StructureElement.Location.create(structure);
+
+            for (const unit of structure.units) {
+                if (!Unit.isAtomic(unit)) continue;
+                const elements = unit.elements;
+                location.unit = unit;
+                for (let i = 0, il = elements.length; i < il; i += 1) {
+                    const element = elements[i];
+                    location.element = element;
+                    const symbol = StructureProperties.atom.type_symbol(location);
+                    if (symbol === 'H' || symbol === 'D') continue;
+                    const entityType = StructureProperties.entity.type(location);
+                    if (entityType === 'water') continue;
+                    const authAsymId = StructureProperties.chain.auth_asym_id(location);
+                    const labelAsymId = StructureProperties.chain.label_asym_id(location);
+                    const chainKey = authAsymId || labelAsymId;
+                    if (!chainKey) continue;
+                    const authSeqId = StructureProperties.residue.auth_seq_id(location);
+                    const labelSeqId = StructureProperties.residue.label_seq_id(location);
+                    const insertionCode = StructureProperties.residue.pdbx_PDB_ins_code(location) || '';
+                    const x = StructureProperties.atom.x(location);
+                    const y = StructureProperties.atom.y(location);
+                    const z = StructureProperties.atom.z(location);
+                    const idx = atoms.length;
+                    atoms.push({
+                        x, y, z, chainKey, authAsymId, labelAsymId,
+                        authSeqId, labelSeqId, insertionCode,
+                        resKey: `${documentId}|${authAsymId}|${authSeqId}|${insertionCode}`,
+                        documentId,
+                    });
+                    const cx = Math.floor(x * invCell);
+                    const cy = Math.floor(y * invCell);
+                    const cz = Math.floor(z * invCell);
+                    const cellKey = `${cx},${cy},${cz}`;
+                    let bucket = grid.get(cellKey);
+                    if (!bucket) {
+                        bucket = [];
+                        grid.set(cellKey, bucket);
+                    }
+                    bucket.push(idx);
+                }
+            }
+
+            if (atoms.length < 2) continue;
+            const recordContact = (atom: HeavyAtomPoint, partnerChain: string, distSq: number) => {
+                let entry = results.get(atom.resKey);
+                if (!entry) {
+                    entry = {
+                        documentId: atom.documentId,
+                        authAsymId: atom.authAsymId,
+                        labelAsymId: atom.labelAsymId,
+                        authSeqId: atom.authSeqId,
+                        labelSeqId: atom.labelSeqId,
+                        ...(atom.insertionCode ? { insertionCode: atom.insertionCode } : {}),
+                        minDistSq: distSq,
+                        partnerChains: new Set([partnerChain]),
+                    };
+                    results.set(atom.resKey, entry);
+                } else {
+                    if (distSq < entry.minDistSq) entry.minDistSq = distSq;
+                    entry.partnerChains.add(partnerChain);
+                }
+            };
+
+            for (let i = 0; i < atoms.length; i += 1) {
+                const a = atoms[i];
+                const cx = Math.floor(a.x * invCell);
+                const cy = Math.floor(a.y * invCell);
+                const cz = Math.floor(a.z * invCell);
+                for (let dx = -1; dx <= 1; dx += 1) {
+                    for (let dy = -1; dy <= 1; dy += 1) {
+                        for (let dz = -1; dz <= 1; dz += 1) {
+                            const bucket = grid.get(`${cx + dx},${cy + dy},${cz + dz}`);
+                            if (!bucket) continue;
+                            for (let k = 0; k < bucket.length; k += 1) {
+                                const j = bucket[k];
+                                if (j <= i) continue;
+                                const b = atoms[j];
+                                if (a.chainKey === b.chainKey) continue;
+                                const ddx = a.x - b.x;
+                                const ddy = a.y - b.y;
+                                const ddz = a.z - b.z;
+                                const distSq = ddx * ddx + ddy * ddy + ddz * ddz;
+                                if (distSq <= cutoffSq) {
+                                    recordContact(a, b.chainKey, distSq);
+                                    recordContact(b, a.chainKey, distSq);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return Array.from(results.values(), (entry) => ({
+            documentId: entry.documentId,
+            authAsymId: entry.authAsymId,
+            labelAsymId: entry.labelAsymId,
+            authSeqId: entry.authSeqId,
+            labelSeqId: entry.labelSeqId,
+            ...(entry.insertionCode ? { insertionCode: entry.insertionCode } : {}),
+            minDistance: Math.sqrt(entry.minDistSq),
+            partnerChains: Array.from(entry.partnerChains).sort(),
+        })).sort((left, right) =>
+            left.authAsymId.localeCompare(right.authAsymId) || left.authSeqId - right.authSeqId,
+        );
     }
 
     private requirePlugin(): PluginUIContext {

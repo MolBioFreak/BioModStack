@@ -8,8 +8,11 @@ place. Copies, rather than hardlinks, isolate writable execution materialization
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import errno
 import fcntl
+import threading
 import hashlib
 import json
 import os
@@ -692,9 +695,11 @@ class Cache:
         stage = self.archive_root(item) / ('stage-' + uuid.uuid4().hex)
         with directory(stage, create=True):
             pass
-        # Member data can never exceed the declared size of the archive itself, so
-        # any subset of the tree is acceptable and a larger stream is not.
-        budget = item['size_bytes']
+        # Uncompressed payloads of compressed weight tarballs can exceed the
+        # compressed archive byte count; bound against the declared layout sum
+        # plus the bounded unmatched-member allowance.
+        expected_total = sum(int(row['size_bytes']) for row in expected.values())
+        budget = max(int(item['size_bytes']), expected_total + MAX_UNMATCHED_ARCHIVE_BYTES)
         extracted, unmatched_members, unmatched_bytes = 0, 0, 0
         matched = set()
         try:
@@ -762,9 +767,11 @@ class Cache:
 
     def _publish_archive_object(self, row, staged, stage):
         """Move hashed staging bytes to the digest that names them, atomically."""
-        with self.objects(row) as parent:
+        with self.locked(row), self.objects(row) as parent:
             if self.object_present(row):
-                # Identical content already published by an earlier pass.
+                if self.state(parent, row) != 'cache_hit':
+                    raise ValueError('corrupt_cached_object')
+                # Identical verified content already published by an earlier pass.
                 self._discard(stage, staged)
                 return False
             with directory(stage) as staging:
@@ -916,6 +923,8 @@ class Cache:
                 view = memoryview(data)
                 while view:
                     count = os.write(fd, view)
+                    if count <= 0:
+                        raise ValueError('copy_write_failed')
                     view = view[count:]
                 self.emit(item, 'transferring', transferred_bytes=done)
             if done != item['size_bytes'] or digest.hexdigest() != item['sha256']:
@@ -1151,12 +1160,18 @@ class Cache:
         path = self.incoming_batch(operation_id, batch_id)
         with directory(path) as parent:
             for name in os.listdir(parent):
-                # Only task-owned digest files, never recursively delete trees.
-                if not re.fullmatch('[0-9a-f]{64}', name):
+                # Only task-owned digest files (or interrupted rsync temp files), never recursively delete trees.
+                if not (re.fullmatch(r'[0-9a-f]{64}', name)
+                        or re.fullmatch(r'\.[0-9a-f]{64}\.[A-Za-z0-9]{6}', name)):
                     raise ValueError('unexpected_incoming_file')
                 os.unlink(name, dir_fd=parent)
         with directory(path.parent) as parent:
             os.rmdir(path.name, dir_fd=parent)
+        try:
+            with directory(path.parent.parent) as incoming_root:
+                os.rmdir(path.parent.name, dir_fd=incoming_root)
+        except OSError:
+            pass
         return {'state': 'ready'}
 
     def extract_source(self, value, destination, *, immutable=False):
@@ -1171,11 +1186,34 @@ class Cache:
         if not destination.is_absolute() or '..' in destination.parts or destination.is_relative_to(self.root):
             raise ValueError('unsafe_source_destination')
         marker = Path(self.root) / 'archives' / ('source-' + item['sha256'] + '.json')
+        max_source_bytes = 2 * 1024 * 1024 * 1024
         with self.locked(item), self.objects(item) as parent:
+            rows = None
             try:
-                rows = json.loads(read_document(marker))['members']
-            except FileNotFoundError:
+                loaded = json.loads(read_document(marker))
+                if isinstance(loaded, dict) and isinstance(loaded.get('members'), list):
+                    valid = True
+                    for entry in loaded['members']:
+                        if not isinstance(entry, dict) or not isinstance(entry.get('name'), str):
+                            valid = False
+                            break
+                        entry_path = PurePosixPath(entry['name'])
+                        if entry_path.is_absolute() or '..' in entry_path.parts or not entry_path.parts:
+                            valid = False
+                            break
+                        if not entry.get('directory'):
+                            if (not isinstance(entry.get('sha256'), str)
+                                    or not isinstance(entry.get('size_bytes'), int)
+                                    or not isinstance(entry.get('mode'), int)):
+                                valid = False
+                                break
+                    if valid:
+                        rows = loaded['members']
+            except (FileNotFoundError, ValueError, json.JSONDecodeError, KeyError, TypeError):
+                rows = None
+            if rows is None:
                 rows = []
+                extracted_total = 0
                 member_prefix = '.source-member-' + item['sha256'] + '-'
                 # The archive lock owns only this archive's interrupted stages.
                 with directory(marker.parent) as staging:
@@ -1195,6 +1233,9 @@ class Cache:
                             if member.isdir():
                                 rows.append(dict(name=member.name, directory=True))
                                 continue
+                            extracted_total += int(member.size)
+                            if member.size < 0 or extracted_total > max_source_bytes:
+                                raise ValueError('source_archive_exceeds_budget')
                             # The archive is already verified. Stream its member
                             # once into an unpublished inode, then adopt that exact
                             # hashed body under the usual content lock. Reopening a
@@ -1242,14 +1283,184 @@ class Cache:
                     finally:
                         try: os.unlink(name, dir_fd=out)
                         except FileNotFoundError: pass
+        # Release the shared source-archive lock before materializing private
+        # per-attempt files so concurrent launches never serialize on it.
+        file_tasks = []
+        dir_targets = []
         for row in rows:
-            target = destination / row['name']
+            rel = PurePosixPath(row['name'])
+            if rel.is_absolute() or '..' in rel.parts:
+                raise ValueError('unsafe_source_destination')
+            target = destination / rel
+            if not target.is_relative_to(destination):
+                raise ValueError('unsafe_source_destination')
             if row.get('directory'):
-                with directory(target, create=True):
-                    pass
+                dir_targets.append(target)
             else:
                 mode = row['mode'] & 0o555 if immutable else row['mode']
+                file_tasks.append((rel, row, target, mode))
+
+        use_fast_source_extract = (
+            '_publish_private' not in self.__dict__
+            and '_publish_copy' not in self.__dict__
+            and 'materialize' not in self.__dict__
+            and 'emit' not in self.__dict__
+        )
+        verified_members = {}
+        if not use_fast_source_extract:
+            for target in dir_targets:
+                with directory(target, create=True):
+                    pass
+            for rel, row, target, mode in file_tasks:
                 self.materialize(row, target, destination, mode)
+                st = os.lstat(target)
+                verified_members[rel.as_posix()] = {
+                    'sha256': row['sha256'],
+                    'size_bytes': row['size_bytes'],
+                    'mode': mode,
+                    'dev': st.st_dev,
+                    'ino': st.st_ino,
+                    'mtime_ns': st.st_mtime_ns,
+                    'ctime_ns': st.st_ctime_ns,
+                }
+        else:
+            needed_dirs = set(dir_targets)
+            for _, _, target, _ in file_tasks:
+                needed_dirs.add(target.parent)
+            dir_fds = {}
+            obj_dir_fds = {}
+            try:
+                for dpath in sorted(needed_dirs, key=lambda p: (len(p.parts), str(p))):
+                    with directory(dpath, create=True) as dfd:
+                        dir_fds[dpath] = os.dup(dfd)
+                needed_prefixes = {row['sha256'][:2] for _, row, _, _ in file_tasks}
+                for prefix in sorted(needed_prefixes):
+                    with directory(self.root / 'objects/sha256' / prefix, create=False) as ofd:
+                        obj_dir_fds[prefix] = os.dup(ofd)
+
+                ficlone = 0x40049409
+                is_real_ioctl = type(fcntl.ioctl).__name__ == 'builtin_function_or_method'
+                copy_only_devs = set()
+                copy_only_lock = threading.Lock()
+
+                def _extract_one(task):
+                    rel, row, target, mode = task
+                    sha = row['sha256']
+                    expected_size = row['size_bytes']
+                    obj_fd = obj_dir_fds[sha[:2]]
+                    parent_fd = dir_fds[target.parent]
+                    src_fd = os.open(sha, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=obj_fd)
+                    try:
+                        src_info = regular(src_fd)
+                        if src_info.st_size != expected_size:
+                            raise ValueError('size_mismatch')
+                        temporary = '.partial-' + sha[:16] + '-' + uuid.uuid4().hex
+                        dst_fd = os.open(
+                            temporary,
+                            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            0o600,
+                            dir_fd=parent_fd,
+                        )
+                        try:
+                            dst_info = os.fstat(dst_fd)
+                            if (dst_info.st_dev, dst_info.st_ino) == (src_info.st_dev, src_info.st_ino):
+                                raise ValueError('private_inode_collision')
+                            dev_pair = (src_info.st_dev, dst_info.st_dev)
+                            use_reflink = not (mode & 0o222) and (not is_real_ioctl or dev_pair not in copy_only_devs)
+                            reflinked = False
+                            if use_reflink:
+                                try:
+                                    fcntl.ioctl(dst_fd, ficlone, src_fd)
+                                    reflinked = True
+                                except OSError as exc:
+                                    if exc.errno not in {errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTTY, errno.EINVAL, errno.ENOSYS}:
+                                        raise
+                                    if is_real_ioctl:
+                                        with copy_only_lock:
+                                            copy_only_devs.add(dev_pair)
+                            if reflinked:
+                                if not verified(dst_fd, row):
+                                    raise ValueError('hash_mismatch')
+                            else:
+                                digest = hashlib.sha256()
+                                done = 0
+                                while chunk := os.read(src_fd, CHUNK):
+                                    done += len(chunk)
+                                    if done > expected_size:
+                                        raise ValueError('size_mismatch')
+                                    digest.update(chunk)
+                                    view = memoryview(chunk)
+                                    while view:
+                                        count = os.write(dst_fd, view)
+                                        if count <= 0:
+                                            raise ValueError('copy_write_failed')
+                                        view = view[count:]
+                                if done != expected_size or digest.hexdigest() != sha:
+                                    raise ValueError('hash_mismatch')
+                            os.fchmod(dst_fd, mode)
+                            os.replace(temporary, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                            st = os.fstat(dst_fd)
+                        finally:
+                            os.close(dst_fd)
+                            try:
+                                os.unlink(temporary, dir_fd=parent_fd)
+                            except FileNotFoundError:
+                                pass
+                    finally:
+                        os.close(src_fd)
+                    return rel.as_posix(), {
+                        'sha256': sha,
+                        'size_bytes': expected_size,
+                        'mode': mode,
+                        'dev': st.st_dev,
+                        'ino': st.st_ino,
+                        'mtime_ns': st.st_mtime_ns,
+                        'ctime_ns': st.st_ctime_ns,
+                    }
+
+                workers = min(8, max(1, os.cpu_count() or 4), max(1, len(file_tasks)))
+                if workers > 1 and len(file_tasks) >= 16:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        for rel_key, meta in pool.map(_extract_one, file_tasks):
+                            verified_members[rel_key] = meta
+                else:
+                    for task in file_tasks:
+                        rel_key, meta = _extract_one(task)
+                        verified_members[rel_key] = meta
+            finally:
+                for fd_map in (dir_fds, obj_dir_fds):
+                    for fd in fd_map.values():
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+        verified_payload = json.dumps(
+            {
+                'schema': 'bms.source-verified.v1',
+                'archive_sha256': item['sha256'],
+                'archive_size_bytes': item['size_bytes'],
+                'immutable': bool(immutable),
+                'members': verified_members,
+            },
+            sort_keys=True,
+            separators=(',', ':'),
+        ).encode('utf-8')
+        with directory(destination, create=True) as dest_fd:
+            temp_marker = '.bms-source-verified-' + uuid.uuid4().hex + '.tmp'
+            try:
+                mfd = os.open(temp_marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dest_fd)
+                with os.fdopen(mfd, 'wb') as stream:
+                    stream.write(verified_payload)
+                    stream.flush()
+                    os.fchmod(stream.fileno(), 0o444)
+                    os.fsync(stream.fileno())
+                os.replace(temp_marker, '.bms-source-verified.json', src_dir_fd=dest_fd, dst_dir_fd=dest_fd)
+                os.fsync(dest_fd)
+            finally:
+                try:
+                    os.unlink(temp_marker, dir_fd=dest_fd)
+                except FileNotFoundError:
+                    pass
         return {**item, 'state': 'ready'}
 
     def materialize_link(self, value, destination, destination_root, target):
@@ -1432,10 +1643,13 @@ if __name__ == '__main__':
     except Exception as exc:
         # Paths, request contents and transport URLs never enter diagnostic output.
         # Declared-budget failures report their closed-set code, never a bare type.
-        if __package__:
-            from .bms_hf_transfer import TransferError
-        else:
-            from bms_hf_transfer import TransferError
+        try:
+            if __package__:
+                from .bms_hf_transfer import TransferError
+            else:
+                from bms_hf_transfer import TransferError
+        except ModuleNotFoundError:
+            TransferError = ()
         error = (exc.code if isinstance(exc, (RequestBudgetError, TransferError))
                  else type(exc).__name__)
         print(json.dumps({'state': 'failed', 'error': error}), file=sys.stderr)

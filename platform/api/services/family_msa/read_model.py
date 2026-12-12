@@ -4,12 +4,38 @@ The caller must obtain and verify all bytes through the owning Job or Project
 receipt. This module does not resolve paths, authorize access or select an
 ensemble member.
 """
+import importlib.util
+from pathlib import Path
 from pydantic import BaseModel
 from typing import Literal
+import bms_alignment.similarity as _similarity_module
 from bms_alignment.formats import coordinates
 from bms_alignment.models import Row
 from bms_alignment.observations import reverse_complement_residues
 from bms_alignment.similarity import alignment_similarity
+
+_FALLBACK_SIMILARITY_MODULE = None
+
+
+def _get_reference_similarity():
+    fn = getattr(_similarity_module, 'reference_similarity', None)
+    if fn is not None:
+        return fn
+    global _FALLBACK_SIMILARITY_MODULE
+    if _FALLBACK_SIMILARITY_MODULE is None:
+        source = (
+            Path(__file__).resolve().parents[4]
+            / 'packages' / 'bms-alignment-core' / 'bms_alignment' / 'similarity.py'
+        )
+        if not source.is_file():
+            raise RuntimeError('bms_alignment.similarity.reference_similarity is unavailable')
+        spec = importlib.util.spec_from_file_location('_bms_alignment_similarity_source', source)
+        if spec is None or spec.loader is None:
+            raise RuntimeError('unable to load bms_alignment.similarity source module')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _FALLBACK_SIMILARITY_MODULE = module
+    return _FALLBACK_SIMILARITY_MODULE.reference_similarity
 
 
 class AlignmentRow(BaseModel):
@@ -29,10 +55,9 @@ class AlignmentDocument(BaseModel):
     molecule: Literal['protein', 'dna', 'rna'] | None = None
 
 
-def alignment_document(*, result_id: str, fasta: str, roster: list[dict],
-                       row_map: dict[str, str] | None = None,
-                       molecule: str | None = None, mafft_direction: str | None = None) -> AlignmentDocument:
-    """Project native row order without inferring identity from labels or sequence."""
+def _parse_aligned_rows(*, fasta: str, roster: list[dict],
+                        row_map: dict[str, str] | None = None,
+                        molecule: str | None = None, mafft_direction: str | None = None) -> tuple[dict[str, dict], list[tuple[str, str, bool]]]:
     known = {}
     for row in roster:
         ident, label = row.get('row_id'), row.get('header')
@@ -59,7 +84,7 @@ def alignment_document(*, result_id: str, fasta: str, roster: list[dict],
         records.append((header, ''.join(sequence)))
     if not records:
         raise ValueError('empty alignment')
-    rows, seen = [], set()
+    parsed, seen = [], set()
     for native_id, aligned in records:
         ident = row_map.get(native_id) if row_map is not None else native_id
         reversed_row = False
@@ -76,6 +101,20 @@ def alignment_document(*, result_id: str, fasta: str, roster: list[dict],
         if not isinstance(ident, str) or ident not in known or ident in seen or not aligned:
             raise ValueError('alignment row identity is missing or ambiguous')
         seen.add(ident)
+        parsed.append((ident, aligned, reversed_row))
+    if len({len(aligned) for _, aligned, _ in parsed}) != 1:
+        raise ValueError('alignment is not rectangular')
+    return known, parsed
+
+
+def alignment_document(*, result_id: str, fasta: str, roster: list[dict],
+                       row_map: dict[str, str] | None = None,
+                       molecule: str | None = None, mafft_direction: str | None = None) -> AlignmentDocument:
+    """Project native row order without inferring identity from labels or sequence."""
+    known, parsed = _parse_aligned_rows(fasta=fasta, roster=roster, row_map=row_map,
+                                        molecule=molecule, mafft_direction=mafft_direction)
+    rows = []
+    for ident, aligned, reversed_row in parsed:
         source = known[ident]
         original = source.get('sequence')
         positions = source.get('source_positions')
@@ -102,7 +141,18 @@ def alignment_document(*, result_id: str, fasta: str, roster: list[dict],
         rows.append(AlignmentRow(row_id=ident, label=source['header'], aligned=aligned,
                                  source_member_id=source.get('source_member_id'), occurrence_id=source.get('occurrence_id'),
                                  source_positions=mapped, source_orientation=orientation))
-    if len({len(row.aligned) for row in rows}) != 1:
-        raise ValueError('alignment is not rectangular')
     return AlignmentDocument(result_id=result_id, rows=rows, molecule=molecule,
                              similarity=alignment_similarity([(row.row_id, row.aligned) for row in rows]))
+
+
+def alignment_reference_similarity(*, result_id: str, fasta: str, roster: list[dict],
+                                   reference_row_id: str,
+                                   row_map: dict[str, str] | None = None,
+                                   molecule: str | None = None,
+                                   mafft_direction: str | None = None) -> dict:
+    """Compute linear 1-vs-(N-1) similarity against one verified alignment row."""
+    _, parsed = _parse_aligned_rows(fasta=fasta, roster=roster, row_map=row_map,
+                                    molecule=molecule, mafft_direction=mafft_direction)
+    fn = _get_reference_similarity()
+    stats = fn([(ident, aligned) for ident, aligned, _ in parsed], reference_row_id)
+    return {'result_id': result_id, **stats}

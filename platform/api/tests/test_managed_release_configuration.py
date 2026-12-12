@@ -321,8 +321,13 @@ def test_process_death_recovers_without_rebuilding(fixture, monkeypatch, point):
         release.execute_release(backend, IDENTITY)
     process = multiprocessing.get_context('fork').Process(target=child)
     process.start()
-    process.join(10)
-    assert process.exitcode == 91
+    try:
+        process.join(10)
+        assert process.exitcode == 91
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(5)
     backend.recover_managed_known_good(IDENTITY.build_id)
     backend.recover_managed_known_good(IDENTITY.build_id)
     accepted(backend)

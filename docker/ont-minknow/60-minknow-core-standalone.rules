@@ -1,0 +1,13 @@
+# BioModStack Tier 4 portable udev rules for Oxford Nanopore USB sequencers (Mk1B/Mk1D).
+# Install on the host at /etc/udev/rules.d/60-minknow-core-standalone.rules and reload udev:
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# Grants group access matching the container minknow GID without --privileged.
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04b4", ATTRS{idProduct}=="00f3", MODE="0664", GROUP="minknow"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04b4", ATTRS{idProduct}=="00f0", MODE="0664", GROUP="minknow"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04b4", ATTRS{idProduct}=="0004", MODE="0664", GROUP="minknow"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2a1d", ATTRS{idProduct}=="0000", MODE="0664", GROUP="minknow"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2a1d", ATTRS{idProduct}=="0001", MODE="0664", GROUP="minknow"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2a1d", ATTRS{idProduct}=="0051", MODE="0664", GROUP="minknow"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2a1d", ATTRS{idProduct}=="0071", MODE="0664", GROUP="minknow"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2a1d", ATTRS{idProduct}=="0090", MODE="0664", GROUP="minknow"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="2a1d", ATTRS{idProduct}=="0091", MODE="0664", GROUP="minknow"

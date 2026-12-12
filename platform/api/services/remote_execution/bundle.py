@@ -1,9 +1,11 @@
 """Compile immutable workflow-neutral packages for remote execution."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import fcntl
 
+import io
 import json
 import os
 import re
@@ -12,12 +14,13 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import threading
 import uuid
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Literal
+from typing import Any, Iterable, Literal, Mapping
 from component_runtime import NativeInvocation, SelectedExecutionPlan, SourceIdentity
 
 from paths import get_code_root, get_container_dir, get_data_root, get_weights_root, get_inputs_dir, get_results_dir
@@ -32,6 +35,40 @@ class RemoteBundleError(RuntimeError):
 
 
 _SOURCE_IDENTITY_RE = re.compile(r"^[0-9a-f]{40}$")
+
+# Process-level verified stamp caches for immutable runtime CAS images and weights.
+# Never used for writable or job-private input files (role == 'input').
+from lib import shared_runtime_images as _shared_runtime_images
+
+_VERIFIED_IMAGE_STAMPS = _shared_runtime_images._VERIFIED_IMAGE_STAMPS
+_VERIFIED_WEIGHT_STAMPS_LOCK = threading.Lock()
+_VERIFIED_WEIGHT_STAMPS: OrderedDict[tuple[str, tuple[int, ...]], str] = OrderedDict()
+_VERIFIED_WEIGHT_STAMPS_MAX = 8192
+
+
+def clear_verified_stamp_caches() -> None:
+    """Clear process-level verified image and runtime weight stamp caches."""
+    _shared_runtime_images.clear_verified_image_stamps()
+    with _VERIFIED_WEIGHT_STAMPS_LOCK:
+        _VERIFIED_WEIGHT_STAMPS.clear()
+
+
+def _get_verified_weight_sha256(concrete: Path, stamp: tuple[int, ...]) -> str | None:
+    key = (str(concrete), stamp)
+    with _VERIFIED_WEIGHT_STAMPS_LOCK:
+        digest = _VERIFIED_WEIGHT_STAMPS.get(key)
+        if digest is not None:
+            _VERIFIED_WEIGHT_STAMPS.move_to_end(key)
+        return digest
+
+
+def _put_verified_weight_sha256(concrete: Path, stamp: tuple[int, ...], digest: str) -> None:
+    key = (str(concrete), stamp)
+    with _VERIFIED_WEIGHT_STAMPS_LOCK:
+        _VERIFIED_WEIGHT_STAMPS[key] = digest
+        _VERIFIED_WEIGHT_STAMPS.move_to_end(key)
+        while len(_VERIFIED_WEIGHT_STAMPS) > _VERIFIED_WEIGHT_STAMPS_MAX:
+            _VERIFIED_WEIGHT_STAMPS.popitem(last=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +194,190 @@ def cache_transfer_artifacts(bundle: PreparedRemoteBundle) -> tuple[CacheTransfe
     return tuple(result) + tuple(getattr(bundle, "runtime_images", ()))
 
 
+def _plan_uses_opendde(plan: SelectedExecutionPlan | None) -> bool:
+    if plan is None:
+        return False
+    metadata = getattr(plan, 'metadata', None)
+    for component in (*getattr(metadata, 'static_components', ()), *getattr(metadata, 'dynamic_templates', ())):
+        authority = str(getattr(component, 'authority', '') or '').lower()
+        comp_key = str(getattr(component, 'component_key', '') or '').lower()
+        if 'opendde' in authority or 'opendde' in comp_key:
+            return True
+    for dependency in getattr(plan, 'dependencies', ()) or ():
+        rel = str(getattr(dependency, 'relative_path', '') or '').lower()
+        if rel == 'opendde.sif' or rel.startswith('opendde/'):
+            return True
+    return False
+
+
+def _plan_has_opendde_backbone_design(plan: SelectedExecutionPlan | None) -> bool:
+    if plan is None:
+        return False
+    metadata = getattr(plan, 'metadata', None)
+    for component in (*getattr(metadata, 'static_components', ()), *getattr(metadata, 'dynamic_templates', ())):
+        comp_key = str(getattr(component, 'component_key', '') or '')
+        authority = str(getattr(component, 'authority', '') or '')
+        if comp_key == 'OpenDDEDesignBackbone' or 'OpenDDEDesignBackbone' in authority:
+            return True
+    return False
+
+
+def _opendde_co_nested_settings(params: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(params, dict):
+        return {}
+    raw = params.get('pcad_opendde_co_settings_json') or params.get('opendde_co_settings')
+    if isinstance(raw, str) and raw.strip():
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return {}
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _opendde_bool_flag(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {'true', '1', 'yes', 'on'}:
+        return True
+    if text in {'false', '0', 'no', 'off'}:
+        return False
+    return default
+
+
+def _validate_remote_opendde_contract(job: Any, effective_params: dict[str, Any], plan: SelectedExecutionPlan | None) -> None:
+    model_id = str(getattr(job, 'model_id', '') or '').strip().lower()
+    mode = str(getattr(job, 'mode', '') or '').strip().lower()
+    is_opendde_model = model_id == 'opendde'
+    is_cm_model = model_id == 'conformational_mapping'
+    is_co_design = (
+        (is_opendde_model and mode == 'design_backbone')
+        or str(effective_params.get('pcad_backend') or '').strip().lower() == 'opendde_co'
+        or str(effective_params.get('generator') or '').strip().lower() == 'opendde_co'
+        or _plan_has_opendde_backbone_design(plan)
+    )
+    uses_opendde = (
+        is_opendde_model
+        or is_co_design
+        or str(effective_params.get('pred_method') or '').strip().lower() == 'opendde'
+        or _plan_uses_opendde(plan)
+    )
+    if not uses_opendde:
+        return
+    if is_opendde_model and not is_co_design and effective_params.get('pred_method', 'opendde') != 'opendde':
+        raise RemoteBundleError('A mixed model invocation requires separate model-native MSA preparation')
+    merged_params = dict(effective_params)
+    if is_co_design:
+        nested_co = _opendde_co_nested_settings(effective_params)
+        for key in (
+            'opendde_use_msa',
+            'opendde_msa_backend',
+            'opendde_checkpoint',
+            'opendde_layernorm_type',
+            'opendde_use_rna_msa',
+            'opendde_cp_size',
+            'opendde_kernel_mode',
+        ):
+            if key in nested_co and nested_co[key] is not None:
+                merged_params[key] = nested_co[key]
+    if is_co_design:
+        for candidate in (effective_params.get('opendde_checkpoint'), merged_params.get('opendde_checkpoint') or 'opendde_v2_co'):
+            if candidate is None or (isinstance(candidate, str) and not candidate.strip()):
+                continue
+            raw_ckpt = str(candidate).strip().lower()
+            if 'v1' in raw_ckpt or raw_ckpt != 'opendde_v2_co':
+                raise RemoteBundleError(
+                    f'OpenDDE masked backbone design requires opendde_v2_co before remote bundling; rejected: {raw_ckpt}'
+                )
+    elif is_opendde_model or merged_params.get('opendde_checkpoint') is not None:
+        raw_ckpt = str(merged_params.get('opendde_checkpoint') or 'opendde_v2').strip().lower()
+        if 'v1' in raw_ckpt or raw_ckpt not in {'opendde_v2', 'opendde_v2_co'}:
+            raise RemoteBundleError(f'OpenDDE v1 or unsupported checkpoint rejected before remote bundling: {raw_ckpt}')
+    for dependency in getattr(plan, 'dependencies', ()) or ():
+        rel = str(getattr(dependency, 'relative_path', '') or '')
+        if rel.lower().startswith('opendde/') and 'v1' in Path(rel).name.lower():
+            raise RemoteBundleError(f'OpenDDE v1 checkpoint dependency rejected before remote bundling: {rel}')
+        if is_co_design and rel.lower() == 'opendde/checkpoint/opendde_v2.pt':
+            raise RemoteBundleError(f'OpenDDE CO design requires opendde_v2_co.pt, not {rel}')
+    raw_backend = str(merged_params.get('opendde_msa_backend') or ('' if is_co_design else 'auto')).strip().lower()
+    if raw_backend == 'local':
+        raise RemoteBundleError('OpenDDE local MSA search is forbidden for remote execution')
+    if effective_params.get('opendde_layernorm_type') is not None:
+        top_ln = str(effective_params.get('opendde_layernorm_type') or 'torch').strip().lower()
+        if top_ln not in {'torch', 'fast_layernorm'}:
+            raise RemoteBundleError(f'Unsupported opendde_layernorm_type before remote bundling: {top_ln!r}')
+    raw_ln = str(merged_params.get('opendde_layernorm_type') or 'torch').strip().lower()
+    if raw_ln not in {'torch', 'fast_layernorm'}:
+        raise RemoteBundleError(f'Unsupported opendde_layernorm_type before remote bundling: {raw_ln!r}')
+    default_use_msa = not is_co_design
+    use_msa_flag = _opendde_bool_flag(merged_params.get('opendde_use_msa'), default=default_use_msa) and raw_backend != 'none'
+    if _opendde_bool_flag(merged_params.get('opendde_use_rna_msa'), default=False) and not use_msa_flag:
+        raise RemoteBundleError('OpenDDE v2 RNA MSA (opendde_use_rna_msa=true) requires opendde_use_msa=true')
+    if merged_params.get('opendde_cp_size') is not None:
+        raw_cp = merged_params.get('opendde_cp_size')
+        if isinstance(raw_cp, bool):
+            raise RemoteBundleError(f'Invalid opendde_cp_size before remote bundling: {raw_cp!r}')
+        if isinstance(raw_cp, str) and raw_cp.strip().isdigit():
+            cp_size = int(raw_cp.strip())
+        elif isinstance(raw_cp, int):
+            cp_size = raw_cp
+        else:
+            raise RemoteBundleError(f'Invalid opendde_cp_size before remote bundling: {raw_cp!r}')
+        if not 1 <= cp_size <= 8:
+            raise RemoteBundleError(f'opendde_cp_size must be between 1 and 8, got {cp_size}')
+        if cp_size > 1 and str(merged_params.get('opendde_kernel_mode') or 'auto').strip().lower() == '0':
+            raise RemoteBundleError('Multi-GPU OpenDDE context parallelism (opendde_cp_size > 1) requires OPENDDE_KERNEL != 0')
+    if is_cm_model and effective_params.get('cm_request_path'):
+        cm_path = Path(str(effective_params['cm_request_path']))
+        if not cm_path.is_symlink() and cm_path.is_file():
+            try:
+                cm_req = json.loads(cm_path.read_bytes())
+            except Exception as exc:
+                raise RemoteBundleError(f'Invalid CM request JSON before remote bundling: {exc}') from exc
+            if isinstance(cm_req, dict) and cm_req.get('backend') == 'opendde_v2_ensemble':
+                od_cfg = cm_req.get('opendde') or {}
+                cm_ckpt = str(od_cfg.get('checkpoint') or 'opendde_v2').strip().lower()
+                if 'v1' in cm_ckpt or cm_ckpt != 'opendde_v2':
+                    raise RemoteBundleError(f'OpenDDE v1 or unsupported CM checkpoint rejected before remote bundling: {cm_ckpt}')
+                fp = cm_req.get('feature_policy') or {}
+                if fp.get('templates_enabled'):
+                    raise RemoteBundleError('OpenDDE v2 template search is forbidden for remote execution')
+                if fp.get('rna_msa_enabled'):
+                    raise RemoteBundleError('OpenDDE v2 RNA MSA search is forbidden for remote execution')
+                if str(fp.get('msa_provider') or '').strip().lower() == 'local':
+                    raise RemoteBundleError('OpenDDE local MSA search is forbidden for remote execution')
+                cm_cp = od_cfg.get('cp_size', 1)
+                if isinstance(cm_cp, bool) or not isinstance(cm_cp, int) or not 1 <= cm_cp <= 8:
+                    raise RemoteBundleError(f'CM opendde.cp_size must be between 1 and 8, got {cm_cp!r}')
+                if cm_cp > 1 and str(od_cfg.get('kernel_mode') or 'auto').strip().lower() == '0':
+                    raise RemoteBundleError('Multi-GPU OpenDDE context parallelism (opendde_cp_size > 1) requires OPENDDE_KERNEL != 0')
+    all_generated_services = [
+        svc for svc in getattr(getattr(plan, 'metadata', None), 'external_services', ())
+        if getattr(svc, 'logical_id', None) in {'opendde:generated_msa', 'protenix:generated_msa'}
+    ]
+    active_generated_services = [
+        svc for svc in all_generated_services
+        if getattr(svc, 'state', None) == 'planned_from_generated_candidates'
+    ]
+    raw_provider = str(effective_params.get('msa_provider') or '').strip().lower()
+    if raw_provider == 'local':
+        raise RemoteBundleError('OpenDDE local MSA search is forbidden for remote execution')
+    if is_cm_model:
+        return
+    search = use_msa_flag
+    if all_generated_services:
+        if active_generated_services and any(
+            str(getattr(svc, 'provider', '') or '').strip().lower() == 'local'
+            for svc in active_generated_services
+        ):
+            raise RemoteBundleError('OpenDDE local MSA search is forbidden for remote execution')
+    elif search:
+        if not effective_params.get('opendde_prepared_msa_dir'):
+            raise RemoteBundleError('Controller-prepared OpenDDE MSA inputs are required before remote bundling')
+
+
 def _canonical_bytes(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
 
@@ -193,40 +414,26 @@ def current_source_identity(source_root: Path | None = None) -> tuple[str, str]:
     return revision, tree
 
 
+def _execution_plan_result_contract(execution_plan: Any) -> dict[str, Any] | None:
+    plan_meta = getattr(execution_plan, "metadata", None) if execution_plan is not None else None
+    raw_plan_contract = plan_meta.get("result_contract_json") if isinstance(plan_meta, dict) else None
+    if isinstance(raw_plan_contract, str) and raw_plan_contract.strip():
+        try:
+            parsed = json.loads(raw_plan_contract)
+            if isinstance(parsed, dict) and parsed:
+                return parsed
+        except ValueError:
+            pass
+    elif isinstance(raw_plan_contract, dict) and raw_plan_contract:
+        return dict(raw_plan_contract)
+    return None
+
+
 def resolve_job_result_contract(job: Any) -> dict[str, Any]:
     """Resolve the exact local ingestion contract bound into a remote attempt."""
-    if job.model_id == 'nanopore':
-        from services.ont_ngs_completion import ont_native_result_contract
-        params = job.params if isinstance(job.params, dict) else json.loads(job.params or '{}')
-        return ont_native_result_contract(job.model_id, job.mode, params)
-    if job.model_id == 'caliby_experimental':
-        from services.caliby_native import SUPPORTED_MODES, result_contract
-        if job.mode in SUPPORTED_MODES:
-            return result_contract(job.mode)
-    if (job.model_id, job.mode) == ('protonpottsmpnn', 'redesign'):
-        from services.protonpottsmpnn_design import result_contract
-        return result_contract(job.mode)
-    if job.model_id == 'ligandmpnn':
-        from services.ligandmpnn_design import MODES, result_contract
-        if job.mode in MODES:
-            return result_contract(job.mode)
-    if job.model_id == 'ppiflow':
-        from services.ppiflow_generation import generation_result_contract
-        native = generation_result_contract(job.mode)
-        if native is not None:
-            return native
-    if (job.model_id in {'antibody_denovo', 'template_antibody_denovo'}
-            and job.mode in {'antibody_denovo_pipeline', 'antibody_refinement_pipeline'}):
-        # These fields describe the selected INPUT stage, not the root result.
-        # Bind the aggregate job contract; Design rows keep their own profiles.
-        return resolve_result_contract(model_type=job.model_id, stage_mode=job.mode).model_dump(mode='json')
-    return resolve_result_contract(
-        model_type=job.model_id,
-        stage_family=job.stage_family,
-        stage_mode=job.stage_mode or job.mode,
-        artifact_class=job.selected_input_artifact_class,
-        provenance=dict(job.provenance or {}),
-    ).model_dump(mode="json")
+    from .workflow_contract import get_workflow_adapter
+
+    return get_workflow_adapter(getattr(job, "model_id", None), getattr(job, "mode", None), getattr(job, "params", None)).resolve_result_contract(job)
 
 
 def _source_archive_members(archive_path: Path) -> tuple[RemoteFileRecord, ...]:
@@ -308,7 +515,9 @@ def _record_file(
         # The resolver already established release approval; do not let a later
         # read silently turn changed bytes into a new transport identity.
         from .images import verify_image
-        digest = verify_image(path, path.parent.name)['sha256']
+        digest = _shared_runtime_images.verify_image_cached(
+            path, path.parent.name, _verify_fn=verify_image
+        )['sha256']
     else:
         digest = staged_sha256 if staged_sha256 is not None else _sha256_file(path)
     if input_inventory is not None and before is not None and before == file_stamp(path):
@@ -366,10 +575,22 @@ def _records_for_source(
             else:
                 stamp = file_stamp(concrete)
                 key = ('runtime-file', stamp)
+                cached_sha = inventory.get(key)
+                from_process_cache = False
+                if cached_sha is None:
+                    cached_sha = _get_verified_weight_sha256(concrete, stamp)
+                    from_process_cache = cached_sha is not None
                 record = _record_file(concrete, name, role,
-                                      staged_sha256=inventory.get(key))
+                                      staged_sha256=cached_sha)
+                if file_stamp(concrete) != stamp and cached_sha is not None:
+                    stamp = file_stamp(concrete)
+                    key = ('runtime-file', stamp)
+                    record = _record_file(concrete, name, role)
+                    from_process_cache = False
                 if file_stamp(concrete) == stamp:
                     inventory[key] = record.sha256
+                    if not from_process_cache:
+                        _put_verified_weight_sha256(concrete, stamp, record.sha256)
                 records.append(record)
                 if runtime_sources is not None:
                     runtime_sources[("runtime-source", name)] = concrete
@@ -648,7 +869,16 @@ def _runtime_records(source: Path, prefix: str, *, publication=None, resolved=No
                     resolved[('runtime-source', name)] = concrete
             return records
     rows = _published_runtime_records(source, prefix, publication=publication, resolved=resolved)
-    return rows if rows is not None else _records_for_source(source, prefix, 'runtime', runtime_sources=resolved)
+    records = rows if rows is not None else _records_for_source(source, prefix, 'runtime', runtime_sources=resolved)
+    if prefix.startswith(('runtime/weights/opendde', 'weights/opendde')) or model_id == 'opendde':
+        records = [
+            row for row in records
+            if not (
+                '/opendde/' in f'/{row.relative_path}'
+                and 'v1' in Path(row.relative_path).name.lower()
+            )
+        ]
+    return records
 
 
 def _runtime_assets(model_id: str, mode: str, params: dict[str, Any], *,
@@ -741,6 +971,11 @@ def _runtime_assets(model_id: str, mode: str, params: dict[str, Any], *,
             # pinned layout generation (e.g. complexa-evaluators/, huggingface/).
             from paths import resolve_weight_dependency
             path = resolve_weight_dependency(relative, root)
+        elif (dependency.logical_id == 'runtime_data:md-preparation/env-v2-explicit.txt'
+              and relative == 'md-preparation/env-v2-explicit.txt'
+              and not (root / relative).exists()
+              and (source_root / 'containers' / 'md-preparation' / 'env-v2-explicit.txt').is_file()):
+            path = source_root / 'containers' / 'md-preparation' / 'env-v2-explicit.txt'
         else:
             path = root / relative if relative else None
         if dependency.selector_subpath is not None:
@@ -772,7 +1007,12 @@ def _runtime_assets(model_id: str, mode: str, params: dict[str, Any], *,
                           'ngs/wf-clone-validation/compatibility.patch'}
              and _under(path, source_root)
              or (relative or '').startswith('ngs/wf-clone-validation/nxf-home/framework/')))
-        if not clone_source_leaf and not any(_under(path, allowed_root) for allowed_root in allowed):
+        md_prep_source_leaf = (
+            dependency.logical_id == 'runtime_data:md-preparation/env-v2-explicit.txt'
+            and relative == 'md-preparation/env-v2-explicit.txt'
+            and path == (source_root / 'containers' / 'md-preparation' / 'env-v2-explicit.txt').resolve()
+        )
+        if not clone_source_leaf and not md_prep_source_leaf and not any(_under(path, allowed_root) for allowed_root in allowed):
             raise RemoteBundleError('Selected runtime dependency escapes managed storage: ' + dependency.logical_id)
         if not path.exists():
             raise RemoteBundleError('Required runtime asset is unavailable: ' + dependency.logical_id)
@@ -798,6 +1038,13 @@ def verify_approved_native_inputs(job: Any, runtime_references: dict[str, dict[s
     approval = (getattr(job, 'provenance', None) or {}).get('execution_plan_approval')
     if approval is None:
         return  # Existing internal component/source authority is not a public preview.
+    from .manifest_store import hydrate_execution_plan_approval
+    try:
+        approval = hydrate_execution_plan_approval(approval, require_inputs=True)
+    except ValueError as exc:
+        raise RemoteBundleError('Remote input approval lacks retained byte authority; re-preview the job') from exc
+    if not isinstance(approval, dict):
+        raise RemoteBundleError('Remote input approval lacks retained byte authority; re-preview the job')
     request = approval.get('input_request')
     expected = approval.get('input_identities')
     if not isinstance(request, dict) or not isinstance(expected, list):
@@ -805,8 +1052,9 @@ def verify_approved_native_inputs(job: Any, runtime_references: dict[str, dict[s
     from scripts.lib.portable_inputs import discover_native_input_references
     import yaml
     try:
+        from services.storage_paths import resolve_storage_path
         current = discover_native_input_references(request['model_id'], request['mode'],
-            request['params'], (), output_dir=Path(request['output_dir']),
+            request['params'], (), output_dir=resolve_storage_path(request['output_dir'], data_dir=get_data_root()),
             allowed_roots=(get_data_root(), get_inputs_dir(), get_results_dir()),
             yaml_loader=yaml.safe_load, runtime_references=runtime_references,
             input_inventory=input_inventory)
@@ -821,6 +1069,89 @@ def verify_approved_native_inputs(job: Any, runtime_references: dict[str, dict[s
                 raise RemoteBundleError('Approved native input changed during bundle inventory')
 
 
+_MSA_PATH_KEYS = frozenset({'unpairedMsaPath', 'pairedMsaPath', 'msa_path'})
+_MAX_DECOMPRESSED_A3M_BYTES = 128 * 1024 * 1024
+
+
+def _iter_msa_path_values(value: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in _MSA_PATH_KEYS and isinstance(item, str):
+                stripped = item.strip()
+                if stripped and stripped.lower() != 'empty':
+                    found.append(stripped)
+            elif isinstance(item, (dict, list)):
+                found.extend(_iter_msa_path_values(item))
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, (dict, list)):
+                found.extend(_iter_msa_path_values(item))
+    return found
+
+
+def _resolve_managed_input_path(
+    raw_value: str,
+    *,
+    base_dir: Path | None,
+    input_roots: tuple[Path, ...],
+) -> Path:
+    from scripts.lib.portable_inputs import _contained
+    candidate = Path(str(raw_value).strip()).expanduser()
+    if not candidate.is_absolute():
+        if base_dir is not None:
+            rel_to_base = base_dir / candidate
+            if rel_to_base.exists():
+                return _contained(rel_to_base, input_roots)
+        for root in input_roots:
+            rel_to_root = root / candidate
+            if rel_to_root.exists():
+                return _contained(rel_to_root, input_roots)
+        if base_dir is not None:
+            candidate = base_dir / candidate
+        elif input_roots:
+            candidate = input_roots[0] / candidate
+    return _contained(candidate, input_roots)
+
+
+def _stage_decompressed_a3m(
+    source_gz: Path,
+    staging_root: Path,
+    *,
+    max_bytes: int = _MAX_DECOMPRESSED_A3M_BYTES,
+) -> tuple[Path, str, int]:
+    import gzip
+    if any(part.is_symlink() for part in (source_gz, *source_gz.parents)) or not source_gz.is_file():
+        raise RemoteBundleError(f'Gzipped MSA input is unavailable or symlinked: {source_gz}')
+    gz_bytes = source_gz.read_bytes()
+    if len(gz_bytes) < 2 or gz_bytes[:2] != bytes((0x1F, 0x8B)):
+        raise RemoteBundleError(f'Gzipped MSA input is not valid gzip data: {source_gz}')
+    gz_sha256 = hashlib.sha256(gz_bytes).hexdigest()
+    gz_size = len(gz_bytes)
+    plain_name = source_gz.name[:-3] if source_gz.name.lower().endswith('.a3m.gz') else (source_gz.stem + '.a3m')
+    out_dir = staging_root / 'decompressed-msa' / hashlib.sha256(str(source_gz).encode('utf-8')).hexdigest()[:16]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    staged = out_dir / plain_name
+    total = 0
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(gz_bytes), mode='rb') as reader, staged.open('wb') as writer:
+            while True:
+                chunk = reader.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RemoteBundleError(f'Decompressed MSA exceeds {max_bytes} byte limit: {source_gz}')
+                writer.write(chunk)
+    except RemoteBundleError:
+        staged.unlink(missing_ok=True)
+        raise
+    except (OSError, EOFError, ValueError) as exc:
+        staged.unlink(missing_ok=True)
+        raise RemoteBundleError(f'Failed to decompress gzipped MSA input {source_gz}: {exc}') from exc
+    return staged, gz_sha256, gz_size
+
+
 def _input_assets(
     params: dict[str, Any],
     *,
@@ -832,15 +1163,25 @@ def _input_assets(
     runtime_references: dict[str, dict[str, Any]] | None = None,
     selected_staging: Path | None = None,
     selected_remote_attempt: str | None = None,
+    decompressed_msa_aliases: dict[Path, tuple[Path, str, int, set[str]]] | None = None,
 ) -> list[tuple[Path, str]]:
     selected: dict[Path, str] = {}
+    msa_source_paths: set[Path] = set()
+    raw_rel_by_path: dict[Path, set[str]] = {}
     if native_invocation.model_id == 'nanopore':
         from scripts.lib.portable_inputs import NGS_OPTIONAL_INPUTS, selected_ngs_input_fields
         active = selected_ngs_input_fields(native_invocation.mode, params)
         params = {key: value for key, value in params.items()
                   if key not in NGS_OPTIONAL_INPUTS or key in active}
     input_roots = (get_data_root().resolve(), get_inputs_dir().resolve(), get_results_dir().resolve())
-    runtime_roots = [path for path in runtime_paths if path.is_dir()]
+    selected_runtime_paths = set(runtime_paths)
+    if native_invocation.execution_plan is not None:
+        for dependency in native_invocation.execution_plan.metadata.dependencies:
+            if dependency.kind == 'weights' and dependency.selector and dependency.selector_subpath:
+                selected_val = params.get(dependency.selector)
+                if selected_val:
+                    selected_runtime_paths.add(Path(str(selected_val)).expanduser().resolve())
+    runtime_roots = [path for path in selected_runtime_paths if path.is_dir()]
     system_roots = {get_weights_root().resolve(), get_container_dir().resolve()}
     # Store destinations are worker-owned output locations, not input assets.
     if params.get("runtime_image_store"):
@@ -849,10 +1190,13 @@ def _input_assets(
                     "weights_root", "container_dir", "msa_cache_dir", "cm_api_runtime_dir",
                     "runtime_image_store", "wf_clone_nxf_home", "md_source_provenance",
                     *(flag for flag, _ in IMAGE_SELECTORS.values())}
-    if native_invocation.model_id == 'bindcraft2':
-        # The prepared tree is one native input. Its campaign destination is
-        # writable output, never the read-only transported compilation folder.
-        destinations.add('bc2_campaign_dir')
+    from .workflow_contract import get_workflow_adapter
+
+    destinations.update(
+        get_workflow_adapter(native_invocation.model_id, native_invocation.mode, params).extra_destination_keys(
+            native_invocation.model_id, native_invocation.mode, params
+        )
+    )
     from scripts.lib.portable_inputs import prepared_generation_source_fields
     destinations.update(prepared_generation_source_fields(
         native_invocation.model_id, native_invocation.mode, params))
@@ -886,7 +1230,7 @@ def _input_assets(
             continue
         candidate = Path(raw).expanduser()
         path = candidate.resolve()
-        if path in system_roots or path in runtime_paths or any(_under(path, root) for root in runtime_roots):
+        if path in system_roots or path in selected_runtime_paths or any(_under(path, root) for root in runtime_roots):
             continue
         if any(part.is_symlink() for part in (candidate, *candidate.parents)):
             raise RemoteBundleError(f"Input path traverses a symlink: {candidate}")
@@ -900,6 +1244,24 @@ def _input_assets(
             )
         digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
         selected[path] = f"{digest}/{path.name}"
+    for raw_msa in _iter_msa_path_values(params):
+        raw_msa_path = Path(raw_msa).expanduser()
+        if raw_msa_path.is_absolute():
+            resolved_msa_candidate = raw_msa_path.resolve()
+            if resolved_msa_candidate in system_roots or resolved_msa_candidate in selected_runtime_paths or any(_under(resolved_msa_candidate, root) for root in runtime_roots):
+                continue
+        try:
+            resolved_msa = _resolve_managed_input_path(raw_msa, base_dir=output_dir, input_roots=input_roots)
+        except (OSError, ValueError) as exc:
+            if raw_msa.startswith('/') or raw_msa.startswith('blobs/sha256/'):
+                raise RemoteBundleError(f'Declared MSA input is unavailable or outside managed storage: {raw_msa}') from exc
+            continue
+        if resolved_msa.is_file():
+            msa_digest = hashlib.sha256(str(resolved_msa).encode('utf-8')).hexdigest()[:16]
+            selected.setdefault(resolved_msa, f'{msa_digest}/{resolved_msa.name}')
+            msa_source_paths.add(resolved_msa)
+            if not raw_msa_path.is_absolute():
+                raw_rel_by_path.setdefault(resolved_msa, set()).add(raw_msa)
     for generated in native_invocation.generated_inputs:
         candidate = output_dir / generated.relative_path
         if any(part.is_symlink() for part in (candidate, *candidate.parents)):
@@ -977,6 +1339,164 @@ def _input_assets(
         path = Path(reference["source_path"])
         digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
         selected.setdefault(path, f"{digest}/{path.name}")
+        if reference.get("role") == "msa":
+            msa_source_paths.add(path)
+        rel_src = reference.get("relative_source_path")
+        if isinstance(rel_src, str) and rel_src:
+            raw_rel_by_path.setdefault(path, set()).add(rel_src)
+    if (native_invocation.model_id == 'opendde'
+            or _plan_uses_opendde(native_invocation.execution_plan)
+            or str(params.get('pcad_backend') or params.get('generator') or '').strip().lower() == 'opendde_co'):
+        from scripts.lib.portable_inputs import _contained, native_reference_fields
+        prepared_msa = params.get('opendde_prepared_msa_dir')
+        if prepared_msa:
+            prepared_dir = Path(str(prepared_msa)).expanduser()
+            if (not prepared_dir.is_absolute()
+                    or any(part.is_symlink() for part in (prepared_dir, *prepared_dir.parents))):
+                raise RemoteBundleError('Prepared OpenDDE MSA directory must be an absolute symlink-free path')
+            resolved_msa = prepared_dir.resolve()
+            if not resolved_msa.is_dir() or not any(_under(resolved_msa, root) for root in input_roots):
+                raise RemoteBundleError('Prepared OpenDDE MSA directory is unavailable or outside managed inputs')
+            manifest_file = resolved_msa / 'msa-inputs.json'
+            if manifest_file.is_symlink() or not manifest_file.is_file():
+                raise RemoteBundleError('Prepared OpenDDE MSA directory lacks a regular msa-inputs.json')
+            expected_sha = params.get('opendde_prepared_msa_sha256')
+            if expected_sha and _sha256_file(manifest_file) != str(expected_sha):
+                raise RemoteBundleError('Prepared OpenDDE MSA manifest digest mismatch')
+            msa_digest = hashlib.sha256(str(resolved_msa).encode('utf-8')).hexdigest()[:16]
+            selected.setdefault(resolved_msa, f'{msa_digest}/{resolved_msa.name}')
+        for file_key in (
+            'opendde_distance_constraint_file',
+            'opendde_tfg_constraint_file',
+            'opendde_complex_components_file',
+            'opendde_motif_structure_path',
+            'opendde_target_structure_path',
+            'opendde_target_ligand_sdf',
+        ):
+            raw_file = params.get(file_key)
+            if not raw_file:
+                continue
+            target_path = _contained(raw_file, input_roots)
+            if not target_path.is_file():
+                raise RemoteBundleError(f'Declared OpenDDE input is not a regular file: {file_key}')
+            f_digest = hashlib.sha256(str(target_path).encode('utf-8')).hexdigest()[:16]
+            selected.setdefault(target_path, f'{f_digest}/{target_path.name}')
+        nested_co = _opendde_co_nested_settings(params)
+        for nested_file_key in (
+            'opendde_motif_structure_path',
+            'opendde_target_structure_path',
+            'opendde_target_ligand_sdf',
+            'motif_structure_path',
+            'target_structure_path',
+            'target_ligand_sdf',
+        ):
+            raw_nested_file = nested_co.get(nested_file_key)
+            if not raw_nested_file:
+                continue
+            nested_path = _contained(raw_nested_file, input_roots)
+            if not nested_path.is_file():
+                raise RemoteBundleError(f'Declared nested OpenDDE CO input is not a regular file: {nested_file_key}')
+            nf_digest = hashlib.sha256(str(nested_path).encode('utf-8')).hexdigest()[:16]
+            selected.setdefault(nested_path, f'{nf_digest}/{nested_path.name}')
+        for inline_components in (nested_co.get('complex_components'), params.get('complex_components')):
+            if not isinstance(inline_components, list):
+                continue
+            for comp in inline_components:
+                if not isinstance(comp, dict):
+                    continue
+                for ref_key in ('ligand_file', 'templatesPath', 'unpairedMsaPath', 'pairedMsaPath'):
+                    raw_comp_file = comp.get(ref_key)
+                    if not isinstance(raw_comp_file, str) or not raw_comp_file.strip():
+                        continue
+                    comp_text = raw_comp_file.strip()
+                    comp_path = _resolve_managed_input_path(comp_text, base_dir=output_dir, input_roots=input_roots)
+                    if comp_path.is_file():
+                        cf_digest = hashlib.sha256(str(comp_path).encode('utf-8')).hexdigest()[:16]
+                        selected.setdefault(comp_path, f'{cf_digest}/{comp_path.name}')
+                        if ref_key in ('unpairedMsaPath', 'pairedMsaPath'):
+                            msa_source_paths.add(comp_path)
+                            if not Path(comp_text).is_absolute():
+                                raw_rel_by_path.setdefault(comp_path, set()).add(comp_text)
+        # Discover nested ligand_file / MSA paths inside OpenDDE complex JSONs
+        complex_docs = []
+        for doc_key in ('complex_json_path', 'opendde_complex_components_file'):
+            if params.get(doc_key):
+                complex_docs.append(_contained(params[doc_key], input_roots))
+        if params.get('complex_batch_dir'):
+            batch_root = _contained(params['complex_batch_dir'], input_roots)
+            if batch_root.is_dir():
+                complex_docs.extend(sorted(item for item in batch_root.glob('*.json') if item.is_file()))
+        existing_ref_paths = {ref['source_path'] for ref in (references or [])}
+        for doc_path in complex_docs:
+            if not doc_path.is_file():
+                continue
+            try:
+                doc = json.loads(doc_path.read_bytes())
+            except Exception as exc:
+                raise RemoteBundleError(f'Invalid OpenDDE complex JSON {doc_path}: {exc}') from exc
+            nested_refs = []
+            if isinstance(doc, dict):
+                nested_refs.extend(native_reference_fields(doc, 'protenix-complex'))
+            elif isinstance(doc, list):
+                for item_idx, item in enumerate(doc):
+                    if not isinstance(item, dict):
+                        continue
+                    if 'type' in item:
+                        nested_refs.extend(
+                            ((item_idx, *sel), raw_ref, role)
+                            for sel, raw_ref, role in native_reference_fields({'components': [item]}, 'protenix-complex')
+                        )
+                    for seq_key, seq_list in (('sequences', item.get('sequences')), ('root', [item])):
+                        if not isinstance(seq_list, list):
+                            continue
+                        for s_idx, entry in enumerate(seq_list):
+                            if not isinstance(entry, dict):
+                                continue
+                            lig = entry.get('ligand')
+                            if isinstance(lig, dict) and lig.get('ligand_file'):
+                                nested_refs.append(((item_idx, seq_key, s_idx, 'ligand', 'ligand_file'), lig['ligand_file'], 'ligand'))
+                            pc = entry.get('proteinChain')
+                            if isinstance(pc, dict):
+                                for msa_k in ('unpairedMsaPath', 'pairedMsaPath'):
+                                    if pc.get(msa_k):
+                                        nested_refs.append(((item_idx, seq_key, s_idx, 'proteinChain', msa_k), pc[msa_k], 'msa'))
+                                if pc.get('templatesPath'):
+                                    nested_refs.append(((item_idx, seq_key, s_idx, 'proteinChain', 'templatesPath'), pc['templatesPath'], 'template'))
+                            rc = entry.get('rnaSequence')
+                            if isinstance(rc, dict) and rc.get('unpairedMsaPath'):
+                                nested_refs.append(((item_idx, seq_key, s_idx, 'rnaSequence', 'unpairedMsaPath'), rc['unpairedMsaPath'], 'msa'))
+            for child_selector, child_raw, child_role in nested_refs:
+                raw_text = str(child_raw).strip()
+                orig_child_path = Path(raw_text)
+                child_path = orig_child_path if orig_child_path.is_absolute() else (doc_path.parent / orig_child_path)
+                resolved_child = _resolve_managed_input_path(raw_text, base_dir=doc_path.parent, input_roots=input_roots)
+                c_digest = hashlib.sha256(str(resolved_child).encode('utf-8')).hexdigest()[:16]
+                selected.setdefault(resolved_child, f'{c_digest}/{resolved_child.name}')
+                if child_role == 'msa':
+                    msa_source_paths.add(resolved_child)
+                if not orig_child_path.is_absolute():
+                    raw_rel_by_path.setdefault(resolved_child, set()).add(raw_text)
+                if references is not None and str(resolved_child) not in existing_ref_paths and resolved_child.is_file():
+                    file_sha = _sha256_file(resolved_child)
+                    file_size = resolved_child.stat().st_size
+                    identity_blob = json.dumps(['opendde', native_invocation.mode, str(doc_path), list(child_selector), file_sha], separators=(',', ':'))
+                    ref_record = {
+                        'logical_id': 'native-input:' + hashlib.sha256(identity_blob.encode('utf-8')).hexdigest(),
+                        'role': child_role,
+                        'format': resolved_child.suffix.lstrip('.') or 'binary',
+                        'source_path': str(resolved_child),
+                        'sha256': file_sha,
+                        'size_bytes': file_size,
+                        'owner': str(doc_path),
+                        'lineage': [],
+                        'selector': list(child_selector),
+                    }
+                    if os.path.abspath(str(child_path)) != str(resolved_child):
+                        ref_record['reference_path'] = os.path.abspath(str(child_path))
+                    if not orig_child_path.is_absolute():
+                        ref_record['relative_source_path'] = raw_text
+                    references.append(ref_record)
+                    existing_ref_paths.add(str(resolved_child))
     if native_invocation.model_id == 'nanopore':
         # Both native reference readers resolve declared FASTAs beside their
         # manifest. Preserve that layout, not unrelated retained revisions.
@@ -1051,6 +1571,36 @@ def _input_assets(
     # Do not transfer/hash the same bytes again as standalone child inputs.
     selected = {path: relative for path, relative in selected.items()
                 if not any(parent in selected for parent in path.parents)}
+    if selected_staging is not None:
+        for path in list(selected):
+            if (
+                path.is_file()
+                and path.name.lower().endswith('.a3m.gz')
+                and (path in msa_source_paths or 'blobs/sha256/' in path.as_posix())
+            ):
+                staged_a3m, gz_sha, gz_size = _stage_decompressed_a3m(path, selected_staging)
+                staged_sha = _sha256_file(staged_a3m)
+                staged_size = staged_a3m.stat().st_size
+                plain_name = staged_a3m.name
+                digest = hashlib.sha256(str(path).encode('utf-8')).hexdigest()[:16]
+                selected.pop(path)
+                selected[staged_a3m] = f'{digest}/{plain_name}'
+                if decompressed_msa_aliases is not None:
+                    decompressed_msa_aliases[staged_a3m] = (
+                        path,
+                        gz_sha,
+                        gz_size,
+                        set(raw_rel_by_path.get(path, set())),
+                    )
+                if references is not None:
+                    resolved_src = path.resolve()
+                    for ref in references:
+                        if ref.get('role') == 'runtime':
+                            continue
+                        if Path(ref['source_path']).resolve() == resolved_src:
+                            ref['sha256'] = staged_sha
+                            ref['size_bytes'] = staged_size
+                            ref['format'] = 'a3m'
     return [(path, relative) for path, relative in sorted(selected.items(), key=lambda item: str(item[0]))]
 
 def _stage_ligandmpnn_selection(binding: dict, staging: Path, remote_dir: str) -> Path:
@@ -1090,7 +1640,11 @@ def _stage_ligandmpnn_selection(binding: dict, staging: Path, remote_dir: str) -
 
 def _rewrite(value: str, path_map: dict[str, str]) -> str:
     candidate = PurePosixPath(value)
-    if not candidate.is_absolute() or ".." in candidate.parts:
+    if ".." in candidate.parts:
+        return value
+    if value in path_map:
+        return path_map[value]
+    if not candidate.is_absolute():
         return value
     for local, remote in sorted(path_map.items(), key=lambda item: len(item[0]), reverse=True):
         try:
@@ -1113,6 +1667,49 @@ def _rewrite_md_source_provenance(value: str, path_map: dict[str, str]) -> str:
         snapshot = document.get(section)
         if isinstance(snapshot, dict) and isinstance(snapshot.get(field), str):
             snapshot[field] = _rewrite(snapshot[field], path_map)
+    return json.dumps(document, separators=(',', ':'))
+
+
+def _rewrite_opendde_co_settings_json(value: str, path_map: dict[str, str]) -> str:
+    """Relocate controller-side file paths nested inside --pcad_opendde_co_settings_json."""
+    document = json.loads(value)
+    if not isinstance(document, dict):
+        return value
+    for field in (
+        'opendde_motif_structure_path',
+        'opendde_target_structure_path',
+        'opendde_target_ligand_sdf',
+        'motif_structure_path',
+        'target_structure_path',
+        'target_ligand_sdf',
+    ):
+        raw = document.get(field)
+        if isinstance(raw, str) and raw:
+            document[field] = _rewrite(raw, path_map)
+    components = document.get('complex_components')
+    if isinstance(components, list):
+        for comp in components:
+            if not isinstance(comp, dict):
+                continue
+            for field in ('ligand_file', 'templatesPath', 'unpairedMsaPath', 'pairedMsaPath'):
+                raw = comp.get(field)
+                if isinstance(raw, str) and raw:
+                    comp[field] = _rewrite(raw, path_map)
+    return json.dumps(document, separators=(',', ':'))
+
+
+def _rewrite_opendde_complex_components_json(value: str, path_map: dict[str, str]) -> str:
+    """Relocate controller-side file paths inside inline --complex_components JSON."""
+    document = json.loads(value)
+    if not isinstance(document, list):
+        return value
+    for comp in document:
+        if not isinstance(comp, dict):
+            continue
+        for field in ('ligand_file', 'templatesPath', 'unpairedMsaPath', 'pairedMsaPath'):
+            raw = comp.get(field)
+            if isinstance(raw, str) and raw:
+                comp[field] = _rewrite(raw, path_map)
     return json.dumps(document, separators=(',', ':'))
 
 
@@ -1196,6 +1793,7 @@ def compile_remote_dependencies(
     defaults = {"rfd_models": ("weights", "rfantibody"),
                 "alphafold_params": ("weights", "alphafold"),
                 "boltz_models": ("weights", "boltz"),
+                "rfd4_proteina_bundle": ("weights", "rfd4-proteina"),
                 "msa_local_db": ("reference_database", None)}
     dependencies = plan.metadata.dependencies
     omitted = {key for key, (kind, relative) in defaults.items()
@@ -1224,9 +1822,6 @@ def compile_remote_dependencies(
              if row.kind == 'image' and row.relative_path in IMAGE_SELECTORS}
     for name in sorted(names):
         flag, selector = IMAGE_SELECTORS[name]
-        if name == 'frustrampnn.sif' and flag not in params and not os.environ.get(selector):
-            # The default is inventoried/verified below; no override to compile.
-            continue
         try:
             selected = str(image_reference(name, get_container_dir().resolve(), params)[0])
         except (OSError, RuntimeError, ValueError, KeyError) as exc:
@@ -1318,6 +1913,9 @@ def _write_portable_bindings(*, staging_root: Path, remote_attempt: str,
             source = transfer.source / suffix if suffix else transfer.source
             destination = transfer.remote_destination + ("/" + suffix if suffix else "")
             files[str(source)] = (destination, record)
+            if not suffix and transfer.origin is not None and not directory:
+                files[str(transfer.origin)] = (destination, record)
+                files[str(transfer.origin.resolve())] = (destination, record)
     bindings = []
     covered = set()
     for reference in references:
@@ -1488,7 +2086,20 @@ def _relocate_python_runtime(source: Path, destination: Path, remote_destination
 # Keep the policy at this single archive owner; historical envelopes retain
 # their bound archive records and need not adopt a newer projection.
 SOURCE_MEMBERSHIP_POLICY = 'bms.execution-source.v1'
-_SOURCE_ARCHIVE_PATHS = ('.', ':(exclude,glob)artifacts/android/*.apk')
+_SOURCE_ARCHIVE_PATHS = (
+    '.',
+    ':(exclude,glob)artifacts/android/*.apk',
+    ':(exclude)platform/api/tests',
+    ':(exclude)platform/frontend',
+    ':(exclude)platform/mobile-cordova',
+    ':(exclude)platform/mobile-tauri',
+    ':(exclude)platform/desktop-tauri',
+    ':(exclude)platform/desktop-electron',
+    ':(exclude)docs',
+    ':(exclude)tests',
+    ':(exclude)docker',
+    ':(exclude)packages',
+)
 
 # Digest and member inventory have one process-owned, revision-keyed lifetime.
 _SOURCE_ARCHIVE_DIGESTS: dict[str, tuple[str, tuple[RemoteFileRecord, ...]]] = {}
@@ -1636,6 +2247,251 @@ def _private_weight_copy_upper_bound(metadata, weight_entries):
     return max(peaks, default=0)
 
 
+_GIB = 1024 ** 3
+_MIB = 1024 ** 2
+_COLAB_TIER_CEILINGS: dict[tuple[str, str], tuple[int, int]] = {
+    ("T4", "standard"): (2, 10 * _GIB),
+    ("T4", "hm"): (8, 44 * _GIB),
+    ("L4", "hm"): (12, 46 * _GIB),
+    ("L4", "standard"): (12, 46 * _GIB),
+    ("G4", "hm"): (48, 160 * _GIB),
+    ("G4", "standard"): (48, 160 * _GIB),
+    ("A100", "hm"): (12, 74 * _GIB),
+    ("A100", "standard"): (12, 74 * _GIB),
+    ("H100", "hm"): (26, 150 * _GIB),
+    ("H100", "standard"): (26, 150 * _GIB),
+}
+
+
+def _positive_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if 0 < val < float("inf") else None
+
+
+def _safe_ram_budget(available_bytes: int) -> int:
+    if available_bytes >= 3 * _GIB:
+        return max(_GIB, ((available_bytes - _GIB) // _GIB) * _GIB)
+    if available_bytes >= _GIB:
+        return min(available_bytes, max(_GIB, (available_bytes // (256 * _MIB)) * (256 * _MIB)))
+    return max(0, int(available_bytes))
+
+
+def _target_resource_ceiling(target: Any) -> tuple[int | None, int | None]:
+    """Observe remote CPU/RAM ceiling from fresh cached telemetry or target capabilities."""
+    obs_cpus: int | None = None
+    obs_mem: int | None = None
+    try:
+        from .telemetry import remote_telemetry
+        sample = remote_telemetry.read(target, include_history=False)
+    except Exception:
+        sample = None
+    if isinstance(sample, dict) and sample.get("available"):
+        cores = _positive_number((sample.get("cpu") or {}).get("allocated_cores"))
+        if cores is not None:
+            obs_cpus = max(1, int(cores))
+        ram = sample.get("ram") or {}
+        limit = _positive_number(ram.get("limit_bytes"))
+        used = ram.get("used_bytes")
+        used_val = float(used) if not isinstance(used, bool) and isinstance(used, (int, float)) and used >= 0 else None
+        if limit is not None:
+            if used_val is not None:
+                avail = max(0, int(limit - used_val))
+            else:
+                avail = max(0, int(limit * 0.85))
+            if avail > 0:
+                obs_mem = _safe_ram_budget(avail)
+        if obs_cpus is not None or obs_mem is not None:
+            return obs_cpus, obs_mem
+
+    caps = getattr(target, "capabilities", None)
+    caps = caps if isinstance(caps, dict) else {}
+    readiness = caps.get("readiness") if isinstance(caps.get("readiness"), dict) else {}
+    for source in (readiness, caps):
+        if obs_cpus is None:
+            for key in ("allocated_cores", "cpu_count", "cpus", "vcpus"):
+                cores = _positive_number(source.get(key))
+                if cores is not None:
+                    obs_cpus = max(1, int(cores))
+                    break
+        if obs_mem is None:
+            for key in ("ram_available_bytes", "memory_available_bytes"):
+                avail = _positive_number(source.get(key))
+                if avail is not None:
+                    obs_mem = _safe_ram_budget(int(avail))
+                    break
+        if obs_mem is None:
+            for key, unit in (
+                ("ram_limit_bytes", 1),
+                ("ram_bytes", 1),
+                ("memory_total_bytes", 1),
+                ("memory_bytes", 1),
+                ("ram_mb", _MIB),
+                ("memory_mb", _MIB),
+                ("ram_gb", _GIB),
+                ("memory_gb", _GIB),
+            ):
+                total = _positive_number(source.get(key))
+                if total is not None:
+                    obs_mem = _safe_ram_budget(int(total * unit * 0.85))
+                    break
+
+    if (obs_cpus is None or obs_mem is None) and str(getattr(target, "provider", "") or "").strip().lower() == "colab":
+        meta = getattr(target, "provider_metadata", None)
+        colab_meta = meta.get("colab") if isinstance(meta, dict) and isinstance(meta.get("colab"), dict) else {}
+        accel = str(caps.get("accelerator") or colab_meta.get("accelerator") or "").strip().upper()
+        shape = str(caps.get("machine_shape") or colab_meta.get("machine_shape") or "standard").strip().lower() or "standard"
+        tier = _COLAB_TIER_CEILINGS.get((accel, shape)) or _COLAB_TIER_CEILINGS.get((accel, "standard"))
+        if tier is not None:
+            if obs_cpus is None:
+                obs_cpus = tier[0]
+            if obs_mem is None:
+                obs_mem = tier[1]
+    return obs_cpus, obs_mem
+
+
+def _format_nextflow_memory(memory_bytes: int) -> str:
+    if memory_bytes >= _GIB and memory_bytes % _GIB == 0:
+        return f"{memory_bytes // _GIB}GB"
+    if memory_bytes >= _MIB:
+        return f"{max(1, memory_bytes // _MIB)}MB"
+    return f"{max(1, memory_bytes)}B"
+
+
+def _set_nextflow_cli_flag(command: list[str], flag: str, value: str) -> list[str]:
+    offset = 0
+    if "--" in command and any("bms_artifact_cache.py" in str(arg) for arg in command[:command.index("--")]):
+        offset = command.index("--") + 1
+    prefix = list(command[:offset])
+    nf = list(command[offset:])
+    for index, token in enumerate(nf[:-1]):
+        if token == flag:
+            nf[index + 1] = value
+            return prefix + nf
+    nf.extend([flag, value])
+    return prefix + nf
+
+
+def _adapt_remote_target_resources(
+    target: Any,
+    resources: dict[str, Any],
+    plan_dict: dict[str, Any],
+    translated_command: list[str],
+    *,
+    is_nextflow_command: bool,
+    original_command: list[str],
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """Adapt Nextflow CPU/RAM requests and executor caps to the remote target tier."""
+    target_cpus, target_mem_bytes = _target_resource_ceiling(target)
+    if target_cpus is None and target_mem_bytes is None:
+        return resources, plan_dict, translated_command
+
+    import copy
+
+    resources = copy.deepcopy(resources)
+    plan_dict = copy.deepcopy(plan_dict)
+    original_required = copy.deepcopy(resources["required"])
+    original_compute = copy.deepcopy(resources["compute"])
+    original_overlap = copy.deepcopy(resources["coordinator_overlap"])
+    is_colab = str(getattr(target, "provider", "") or "").strip().lower() == "colab"
+
+    changed = False
+    clamped = False
+    if target_cpus is not None:
+        req_cpus = resources["required"]["cpus"]
+        overlap_cpus = resources["coordinator_overlap"]["cpus"]
+        if req_cpus > target_cpus:
+            overlap = min(overlap_cpus, max(0, target_cpus - 1))
+            compute = max(1, target_cpus - overlap)
+            resources["coordinator_overlap"]["cpus"] = overlap
+            resources["compute"]["cpus"] = compute
+            resources["required"]["cpus"] = compute + overlap
+            changed = True
+            clamped = True
+
+    if target_mem_bytes is not None and target_mem_bytes > 0:
+        req_mem = resources["required"]["memory_bytes"]
+        overlap_mem = resources["coordinator_overlap"]["memory_bytes"]
+        if req_mem > target_mem_bytes:
+            overlap = min(overlap_mem, target_mem_bytes // 4) if overlap_mem > 0 else 0
+            compute = max(1, target_mem_bytes - overlap)
+            resources["coordinator_overlap"]["memory_bytes"] = overlap
+            resources["compute"]["memory_bytes"] = compute
+            resources["required"]["memory_bytes"] = compute + overlap
+            changed = True
+            clamped = True
+
+    if clamped:
+        resources["target_adapted"] = {
+            "cpus": target_cpus,
+            "memory_bytes": target_mem_bytes,
+            "unclamped_required": {
+                "cpus": original_required["cpus"],
+                "memory_bytes": original_required["memory_bytes"],
+            },
+            "unclamped_compute": {
+                "cpus": original_compute["cpus"],
+                "memory_bytes": original_compute["memory_bytes"],
+            },
+            "unclamped_coordinator_overlap": {
+                "cpus": original_overlap["cpus"],
+                "memory_bytes": original_overlap["memory_bytes"],
+            },
+        }
+
+    compute_cpus = resources["compute"]["cpus"]
+    compute_mem = resources["compute"]["memory_bytes"]
+    for component in plan_dict.get("metadata", {}).get("static_components", ()):
+        res = component.get("resources_json")
+        if isinstance(res, dict):
+            cpu_info = res.get("cpus")
+            if isinstance(cpu_info, dict) and isinstance(cpu_info.get("value"), int) and cpu_info["value"] > compute_cpus:
+                cpu_info["value"] = compute_cpus
+
+    should_emit_cli = is_nextflow_command and (
+        changed
+        or is_colab
+        or (target_cpus is not None and target_cpus < 8)
+        or (target_mem_bytes is not None and target_mem_bytes < 16 * _GIB)
+    )
+    if should_emit_cli:
+        mem_gpu_str = _format_nextflow_memory(compute_mem)
+        mem_cpu_bytes = min(compute_mem, 24 * _GIB if is_colab and compute_mem > 12 * _GIB else compute_mem)
+        mem_cpu_str = _format_nextflow_memory(mem_cpu_bytes)
+        for flag, value in (
+            ("--cpus", str(compute_cpus)),
+            ("--cpus_per_gpu", str(compute_cpus)),
+            ("--memory_cpu", mem_cpu_str),
+            ("--memory_gpu", mem_gpu_str),
+        ):
+            translated_command = _set_nextflow_cli_flag(translated_command, flag, value)
+
+    return resources, plan_dict, translated_command
+
+
+def _augment_resident_serve_resource_config(config_text: str) -> str:
+    extra_vars = (
+        "BMS_RESIDENT_SERVE_ENABLED,"
+        "BMS_RESIDENT_SERVE_DIR,"
+        "BMS_RESIDENT_SERVE_CONTAINER_DIR,"
+        "BMS_RESIDENT_SERVE_FAMILY,"
+        "BMS_RESIDENT_SERVE_BUNDLE,"
+        "BMS_RESIDENT_SERVE_NO_FP8,"
+        "BMS_RESIDENT_SERVE_POOL_KEY"
+    )
+    marker = "apptainer.envWhitelist = '"
+    idx = config_text.find(marker)
+    if idx != -1:
+        end = config_text.find("'", idx + len(marker))
+        if end != -1:
+            current = config_text[idx + len(marker):end]
+            if "BMS_RESIDENT_SERVE_DIR" not in current:
+                updated = f"{current},{extra_vars}" if current else extra_vars
+                return config_text[: idx + len(marker)] + updated + config_text[end:]
+    return config_text
+
+
 def prepare_remote_bundle(
     *,
     job: Any,
@@ -1645,6 +2501,7 @@ def prepare_remote_bundle(
     environment: dict[str, str] | None = None,
     attempt_id: str | None = None,
     cached_work_attempt_id: str | None = None,
+    resident_serve_info: Mapping[str, Any] | None = None,
 ) -> PreparedRemoteBundle:
     if not isinstance(native_invocation, NativeInvocation):
         raise RemoteBundleError("Remote bundling requires a NativeInvocation")
@@ -1652,7 +2509,21 @@ def prepare_remote_bundle(
     data_root = get_data_root().resolve()
     container_root = get_container_dir().resolve()
     weights_root = get_weights_root().resolve()
-    raw_output = Path(str(job.child_output_dir or job.output_dir)).expanduser()
+    from services.storage_paths import resolve_lexical_storage_path, to_relative_storage_path
+    raw_output_str = str(job.child_output_dir or job.output_dir or "").strip()
+    if not raw_output_str:
+        raise RemoteBundleError("Remote Job output path is missing")
+    try:
+        raw_output = resolve_lexical_storage_path(raw_output_str, data_dir=data_root)
+    except ValueError as exc:
+        raise RemoteBundleError("Remote Job output must remain under BMS-managed storage") from exc
+    if not Path(raw_output_str).expanduser().is_absolute() and not raw_output.exists():
+        results_root = get_results_dir().resolve()
+        rel_parts = Path(raw_output_str).parts
+        if rel_parts and rel_parts[0] == results_root.name:
+            alt_output = resolve_lexical_storage_path(raw_output_str, data_dir=results_root.parent)
+            if alt_output.exists():
+                raw_output = alt_output
     local_output = raw_output.resolve()
     if raw_output.is_symlink() or Path(os.path.abspath(str(raw_output))) != local_output:
         raise RemoteBundleError("Remote Job output path cannot traverse symlinks")
@@ -1754,6 +2625,7 @@ def prepare_remote_bundle(
                   and effective_params.get('protenix_msa_backend') not in {'none', 'esm'})
         if search and not effective_params.get('protenix_prepared_msa_dir'):
             raise RemoteBundleError('Controller-prepared Protenix MSA inputs are required before remote bundling')
+    _validate_remote_opendde_contract(job, effective_params, native_invocation.execution_plan)
     binding = (getattr(target, "capabilities", None) or {}).get("critical_runtime_binding")
     if binding and binding.get('environment', {}).get('BMS_CONTAINER_BACKEND') == 'udocker':
         bound_paths, bound_environment = binding.get('paths', {}), binding.get('environment', {})
@@ -1922,22 +2794,18 @@ def prepare_remote_bundle(
          "weights": weight_entries}
     )).hexdigest()
 
-    if job.model_id == "nanopore":
-        from services.ont_submission_trust import verify_launch_input_snapshots
-        verify_launch_input_snapshots(dict(job.params or {}))
+    from .workflow_contract import get_workflow_adapter
+
+    workflow_adapter = get_workflow_adapter(str(job.model_id), str(job.mode), effective_params)
+    workflow_adapter.verify_bundle_inputs(job)
     native_references: list[dict[str, Any]] = []
-    input_discovery_params = effective_params
-    custody = effective_params.get('ont_input_provenance') or {}
-    if job.model_id == 'nanopore' and custody.get('source') == 'managed_fastq_launch_snapshot':
-        # The immutable launch snapshot is the input. Historical import location
-        # is provenance, not a second live acquisition/transfer of the FASTQ.
-        input_discovery_params = dict(effective_params, ont_input_provenance={
-            key: value for key, value in custody.items() if key != 'submitted_path'})
+    input_discovery_params = workflow_adapter.prepare_input_discovery_params(job, effective_params)
     if native_work_attempt != remote_attempt:
         # These locate retained worker state, not controller-side input trees.
         input_discovery_params = {key: value for key, value in input_discovery_params.items()
                                   if key not in {'resume_work_dir', 'resume_source_dir'}}
     verify_approved_native_inputs(job, runtime_references)
+    decompressed_msa_aliases: dict[Path, tuple[Path, str, int, set[str]]] = {}
     input_assets = _input_assets(
         input_discovery_params,
         native_invocation=native_invocation,
@@ -1946,6 +2814,7 @@ def prepare_remote_bundle(
         output_dir=local_output,
         references=native_references, runtime_references=runtime_references,
         selected_staging=staging_root, selected_remote_attempt=remote_attempt,
+        decompressed_msa_aliases=decompressed_msa_aliases,
     )
     input_records: list[RemoteFileRecord] = []
     input_transfers: list[TransferPlan] = []
@@ -1974,7 +2843,23 @@ def prepare_remote_bundle(
             if record.link_target is None:
                 input_hashes[str(original.resolve())] = (record.sha256, record.size_bytes)
         remote_destination = f"{remote_attempt}/bundle/{prefix}"
-        input_transfers.append(TransferPlan(path, remote_destination))
+        msa_alias = decompressed_msa_aliases.get(path)
+        if msa_alias is not None:
+            orig_gz, gz_sha, gz_size, rel_keys = msa_alias
+            input_hashes[str(orig_gz.resolve())] = (gz_sha, gz_size)
+            input_transfers.append(TransferPlan(path, remote_destination, origin=orig_gz))
+            input_path_map[str(orig_gz.resolve())] = remote_destination
+            input_path_map[str(orig_gz)] = remote_destination
+            for rel_key in rel_keys:
+                input_path_map[rel_key] = remote_destination
+            try:
+                portable_rel = to_relative_storage_path(orig_gz, data_dir=data_root)
+                if not Path(portable_rel).is_absolute():
+                    input_path_map[portable_rel] = remote_destination
+            except ValueError:
+                pass
+        else:
+            input_transfers.append(TransferPlan(path, remote_destination))
         input_path_map[str(path.resolve())] = remote_destination
         if (job.model_id, job.mode) == ('ligandmpnn', 'interface_context') and path.name == 'ligandmpnn-selection':
             original_root = Path(effective_params['interface_context_manifest']).parent
@@ -1984,14 +2869,12 @@ def prepare_remote_bundle(
     verify_selected_preparation_inputs(native_invocation.execution_plan, input_hashes)
     source_records = _source_archive_records(archive_copy, source_archive_sha256)
     remote_results = f"{remote_attempt}/results"
-    from scripts.lib.portable_inputs import selected_ngs_input_fields
     bindings_transfer, bindings_record = _write_portable_bindings(
         staging_root=staging_root, remote_attempt=remote_attempt,
         references=native_references, input_transfers=input_transfers,
         input_records=input_records, remote_runtime=remote_runtime,
         remote_results=remote_results, shared_weights=shared_weights if weight_entries else None,
-        selected_inputs=selected_ngs_input_fields(job.mode, input_discovery_params)
-        if job.model_id == 'nanopore' else None)
+        selected_inputs=workflow_adapter.selected_portable_inputs(job, input_discovery_params))
     input_transfers.append(bindings_transfer)
     input_records.append(bindings_record)
     path_map: dict[str, str] = {
@@ -2011,21 +2894,13 @@ def prepare_remote_bundle(
             path_map[command[command.index(flag) + 1]] = destination
     nextflow_executable = str(command[0]) if command else ""
     translated_command = [_rewrite(str(value), path_map) for value in command]
-    if job.model_id == 'molecular_dynamics':
-        for flag in ('--md_source_provenance_json',):
-            if flag in command:
-                position = command.index(flag) + 1
-                translated_command[position] = _rewrite_md_source_provenance(
-                    str(command[position]), path_map)
-    if job.model_id == 'bindcraft2' and '--bc2_campaign_dir' in command:
-        # The same local prefix names both prepared inputs and native output.
-        # Only the compilation argument follows the transported input mapping.
-        position = command.index('--bc2_campaign_dir') + 1
-        translated_command[position] = f'{remote_results}/bindcraft2'
-    if (job.mode == 'maturation_child' or job.model_id in {'binder_refinement', 'caliby_binder'}) and '--pdb_paths' in command:
-        position = command.index('--pdb_paths') + 1
-        translated_command[position] = _rewrite_maturation_pdb_paths(
-            str(command[position]), path_map)
+    translated_command = workflow_adapter.rewrite_remote_command(
+        job, list(command), translated_command, path_map
+    )
+    if workflow_adapter.name != 'opendde' and '--pcad_opendde_co_settings_json' in command:
+        position = command.index('--pcad_opendde_co_settings_json') + 1
+        if position < len(translated_command):
+            translated_command[position] = _rewrite_opendde_co_settings_json(str(command[position]), path_map)
     if job.mode == 'blind_pose' and job.model_id == 'esmfold2' and '--blind_pose_candidate_pdbs' in command:
         position = command.index('--blind_pose_candidate_pdbs') + 1
         translated_command[position] = _rewrite_maturation_pdb_paths(str(command[position]), path_map)
@@ -2059,7 +2934,11 @@ def prepare_remote_bundle(
                               "--execute-runtime", manifest_destination,
                               "--manifest-sha256", manifest_sha256, "--", *translated_command]
 
-    result_contract = resolve_job_result_contract(job)
+    is_nextflow_command = bool(
+        translated_command
+        and Path(nextflow_executable).name == "nextflow"
+    )
+    result_contract = _execution_plan_result_contract(native_invocation.execution_plan) or resolve_job_result_contract(job)
     assignment = (
         dict(job.provenance.get("remote_execution_assignment") or {})
         if isinstance(job.provenance, dict)
@@ -2077,6 +2956,11 @@ def prepare_remote_bundle(
         # Cached source/runtime/images are installation capacity, not new
         # per-job scratch. Their lifecycle/provisioning owner handles misses.
         scratch_bytes=sum(row.size_bytes for row in input_records if row.link_target is None))
+    plan_dict = native_invocation.execution_plan.to_dict()
+    resources, plan_dict, translated_command = _adapt_remote_target_resources(
+        target, resources, plan_dict, translated_command,
+        is_nextflow_command=is_nextflow_command, original_command=command,
+    )
     # Diagnostic upper bound, not a new capacity/admission gate: FICLONE support
     # is known only at task allocation. The task launcher reports actual copy
     # bytes separately. Persistent CAS accounting intentionally excludes these.
@@ -2092,23 +2976,85 @@ def prepare_remote_bundle(
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
     from scripts.lib.component_adapter import native_resource_config
+
+    resolved_resident_info: dict[str, Any] | None = None
+    if isinstance(resident_serve_info, Mapping) and len(assigned_gpu_indices) == 1:
+        cf_alias = f"{remote_runtime}/containers/colabfold_cuda.sif"
+        cf_image = next((img for img in images.values() if cf_alias in img.aliases), None)
+        explicit_digest = str(resident_serve_info.get("container_digest") or "").strip()
+        cf_digest = explicit_digest or (cf_image.sha256 if cf_image is not None else "")
+        if cf_digest:
+            from scripts.lib.cf_resident_pool import ResidentServerSpec
+            try:
+                res_spec = ResidentServerSpec(
+                    family=str(resident_serve_info["family"]),
+                    weights_bundle_id=str(resident_serve_info["weights_bundle_id"]),
+                    container_digest=cf_digest,
+                    gpu_id=str(resident_serve_info.get("gpu_id", assigned_gpu_indices[0])),
+                    slot_index=int(resident_serve_info.get("slot_index", 0)),
+                    no_fp8=bool(resident_serve_info.get("no_fp8", False)),
+                )
+                pool_root_str = str(resident_serve_info.get("pool_root") or f"{remote_root}/resident-serve").rstrip("/")
+                res_key = str(resident_serve_info.get("pool_key") or res_spec.pool_key())
+                spool_dir_str = str(resident_serve_info.get("spool_dir") or f"{pool_root_str}/{res_key}/spool")
+                container_spool_str = str(resident_serve_info.get("container_spool_dir") or spool_dir_str)
+                resolved_resident_info = {
+                    "pool_root": pool_root_str,
+                    "pool_key": res_key,
+                    "spool_dir": spool_dir_str,
+                    "container_spool_dir": container_spool_str,
+                    "spec": res_spec.to_dict(),
+                    "container_digest": cf_digest,
+                }
+            except (KeyError, ValueError):
+                resolved_resident_info = None
+
     resource_file = staging_root / 'component-resources.config'
     resource_destination = f'{remote_attempt}/bundle/inputs/{resource_file.name}'
     resource_lock = f'{remote_attempt}/compute.lock'
-    resource_file.write_text(native_resource_config(native_invocation.execution_plan.to_dict(),
-        resources, resource_lock, repo_root, container_runtime={
+    resource_config_text = native_resource_config(
+        plan_dict,
+        resources,
+        resource_lock,
+        repo_root,
+        container_runtime={
             'backend': (binding or {}).get('environment', {}).get('BMS_CONTAINER_BACKEND', 'apptainer'),
-            'executable': (binding or {}).get('environment', {}).get('BMS_CONTAINER_EXECUTABLE', 'apptainer')}))
+            'executable': (binding or {}).get('environment', {}).get('BMS_CONTAINER_EXECUTABLE', 'apptainer'),
+        },
+        bind_paths=((resolved_resident_info["pool_root"],) if resolved_resident_info is not None else ()),
+    )
+    if resolved_resident_info is not None:
+        resource_config_text = _augment_resident_serve_resource_config(resource_config_text)
+    resource_file.write_text(resource_config_text)
     input_records.append(_record_file(resource_file, f'inputs/{resource_file.name}', 'input'))
     input_transfers.append(TransferPlan(resource_file, resource_destination))
-    translated_command = [*translated_command, '-c', resource_destination]
+    if is_nextflow_command:
+        if "-c" not in translated_command or resource_destination not in translated_command:
+            translated_command = [*translated_command, '-c', resource_destination]
+    assigned_gpu_csv = ",".join(str(value) for value in assigned_gpu_indices) if assigned_gpu_indices else None
+    opendde_gpu_csv = (
+        assigned_gpu_csv
+        if _plan_uses_opendde(native_invocation.execution_plan) and len(assigned_gpu_indices) > 1
+        else None
+    )
+    if opendde_gpu_csv and is_nextflow_command:
+        translated_command = _set_nextflow_cli_flag(translated_command, "--opendde_gpu_ids", opendde_gpu_csv)
+    if assigned_gpu_csv and len(assigned_gpu_indices) > 1 and is_nextflow_command:
+        translated_command = _set_nextflow_cli_flag(translated_command, "--gpu_ids", assigned_gpu_csv)
     effective_environment = {
         "BMS_TARGET_RESOURCES": json.dumps(resources, sort_keys=True),
+        "BMS_REMOTE_ROOT": remote_root,
         "BMS_HOME": remote_source,
         "BMS_DATA": f"{remote_attempt}/data",
+        "XDG_CACHE_HOME": f"{remote_root}/cache",
+        "BMS_JIT_CACHE_ROOT": f"{remote_root}/cache/jit",
+        "CUDA_CACHE_PATH": f"{remote_root}/cache/jit/nv_compute_cache",
+        "CUDA_CACHE_MAXSIZE": "2147483648",
+        "CUDA_MODULE_LOADING": "LAZY",
         "BMS_WEIGHTS": shared_weights if weight_entries else f"{remote_runtime}/weights",
         **({"BMS_SHARED_WEIGHTS_ROOT": shared_weights} if weight_entries else {}),
         "BMS_CONTAINER_DIR": f"{remote_runtime}/containers",
+        "BMS_COLABFOLD_CUDA_WEIGHTS_DIR": f"{shared_weights if weight_entries else remote_runtime + '/weights'}/colabfold_cuda",
         "BMS_RUNTIME_IMAGE_STORE": f"{remote_root}/cache/runtime-images",
         "BMS_CM_API_RUNTIME_DIR": support_root,
         "BMS_API_PYTHON": f"{support_root}/venv/bin/python",
@@ -2127,23 +3073,38 @@ def prepare_remote_bundle(
         "NXF_APPTAINER_CACHEDIR": f"{remote_attempt}/apptainer-cache",
         "NXF_ANSI_LOG": "false",
         "CUDA_VISIBLE_DEVICES": ",".join(str(value) for value in assigned_gpu_indices),
+        **({"BMS_ASSIGNED_GPU_IDS": assigned_gpu_csv} if assigned_gpu_csv else {}),
+        **({"BMS_OPENDDE_GPU_IDS": opendde_gpu_csv} if opendde_gpu_csv else {}),
+        **({"NCCL_ASYNC_ERROR_HANDLING": "1", "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1"} if len(assigned_gpu_indices) > 1 else {}),
     }
+
+    if resolved_resident_info is not None:
+        res_spec_dict = resolved_resident_info["spec"]
+        resident_env = {
+            "BMS_RESIDENT_SERVE_ENABLED": "1",
+            "BMS_RESIDENT_SERVE_DIR": resolved_resident_info["spool_dir"],
+            "BMS_RESIDENT_SERVE_CONTAINER_DIR": resolved_resident_info["container_spool_dir"],
+            "BMS_RESIDENT_SERVE_POOL_ROOT": resolved_resident_info["pool_root"],
+            "BMS_RESIDENT_SERVE_FAMILY": str(res_spec_dict["family"]),
+            "BMS_RESIDENT_SERVE_BUNDLE": str(res_spec_dict["weights_bundle_id"]),
+            "BMS_RESIDENT_SERVE_NO_FP8": "1" if res_spec_dict.get("no_fp8") else "0",
+            "BMS_RESIDENT_SERVE_POOL_KEY": resolved_resident_info["pool_key"],
+        }
+        for rk, rv in resident_env.items():
+            effective_environment[rk] = rv
+            effective_environment[f"APPTAINERENV_{rk}"] = rv
+            effective_environment[f"SINGULARITYENV_{rk}"] = rv
 
     if binding:
         effective_environment.update(binding["environment"])
-    from services.native_generation_sources import selected_model
-    if selected_model(job) == 'rfd4_proteina':
-        # The ordinary cache_root owner reads XDG_CACHE_HOME. Keep mutable JIT
-        # files worker-local across attempts, after selected binding overrides.
-        effective_environment.setdefault('XDG_CACHE_HOME', f'{remote_root}/cache')
-        from services.rfd4_proteina import resolve_oracle_runtime
-        # Inventory/worker CAS owners have already resolved the selected bytes.
-        # Do not recursively rewrite retained request provenance/controller state.
-        oracle_assets = {relative: runtime_path_map[str(path)] for path, relative in runtime_assets
-                         if str(path) in runtime_path_map}
-        native_mode = job.mode if job.model_id == 'rfd4_proteina' else 'generate'
-        effective_environment['BMS_RFD4_ORACLE_RUNTIME'] = json.dumps(
-            resolve_oracle_runtime(native_mode, effective_params, resolved_assets=oracle_assets), sort_keys=True)
+    workflow_adapter.prepare_remote_environment(
+        job,
+        effective_params,
+        runtime_assets,
+        runtime_path_map,
+        remote_root,
+        effective_environment,
+    )
     # Envelope-bound execution membership, not an assertion of a full Git tree.
     effective_environment['BMS_SOURCE_MEMBERSHIP_POLICY'] = SOURCE_MEMBERSHIP_POLICY
 
@@ -2172,6 +3133,17 @@ def prepare_remote_bundle(
     ):
         if key in os.environ:
             effective_environment[key] = os.environ[key]
+    if str(job.model_id) == "molecular_dynamics":
+        if "BMS_MD_ANALYSIS_IMPLEMENTATION_SHA256" not in effective_environment:
+            from services.md.results import expected_analysis_implementation_sha256
+            effective_environment["BMS_MD_ANALYSIS_IMPLEMENTATION_SHA256"] = (
+                expected_analysis_implementation_sha256()
+            )
+        if "BMS_MD_ANALYSIS_SIF_SHA256" not in effective_environment:
+            from scripts.bms_md.spawn_analysis import QUALIFIED_RUNTIME_SHA256
+            effective_environment["BMS_MD_ANALYSIS_SIF_SHA256"] = (
+                QUALIFIED_RUNTIME_SHA256
+            )
 
     for key, value in dict(environment or {}).items():
         if key in {
@@ -2192,20 +3164,7 @@ def prepare_remote_bundle(
             attempt_id=attempt_id, target_id=target.id,
             lease_id=assignment['lease_id'],
             resources={**resources, 'gpu_id': job.assigned_gpu})
-        if job.model_id == 'molecular_dynamics':
-            # The callback owner consumes typed parent params, independently of
-            # root argv. Keep the immutable selected plan unchanged while binding
-            # only executable MD snapshot leaves in this worker placement copy.
-            from copy import deepcopy
-            placed = deepcopy(context['parent']['params'])
-            if isinstance(placed.get('md_source_provenance'), dict):
-                placed['md_source_provenance'] = json.loads(_rewrite_md_source_provenance(
-                    json.dumps(placed['md_source_provenance']), path_map))
-            spec = placed.get('md_job_spec')
-            if isinstance(spec, dict) and isinstance(spec.get('input'), dict):
-                if isinstance(spec['input'].get('structure'), str):
-                    spec['input']['structure'] = _rewrite(spec['input']['structure'], path_map)
-            context['parent']['params'] = placed
+        workflow_adapter.rewrite_component_context(job, context, path_map)
         context['resource_lock_path'] = resource_lock
         context.update(ledger_path=f'{remote_attempt}/component-runtime.sqlite',
                        root_state_path=f'{remote_attempt}/component-state.json',

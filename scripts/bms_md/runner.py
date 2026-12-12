@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -8,136 +7,52 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from ._io import sha256_file
 from .contract import normalize_job_config
+from .native_config import build_guided_v3_stages, render_mdp as render_native_mdp, replica_seed
 
 STAGE_LEDGER_SCHEMA = "bms.md.stage-ledger.v1"
-_GROMACS_MAX_SEED = 2_147_483_647
-
-
-def replica_seed(base_seed: int, replica_index: int) -> int:
-    if replica_index < 0:
-        raise ValueError("replica_index must be >= 0")
-    return ((int(base_seed) + replica_index - 1) % _GROMACS_MAX_SEED) + 1
-
-
-def _mdp_lines(values: Sequence[tuple[str, Any]]) -> str:
-    return "\n".join(f"{key} = {value}" for key, value in values) + "\n"
 
 
 def render_mdp(stage_name: str, job_config: Mapping[str, Any], replica_index: int) -> str:
+    """Render an MDP block for a stage in bms.md.job.v3 (or legacy v1/v2) configs."""
     config = normalize_job_config(job_config)
     if replica_index < 0 or replica_index >= config["replicas"]:
         raise ValueError("replica_index is outside configured replica range")
     if config.get("schema") == "bms.md.job.v3":
-        from .native_config import render_mdp as render_native_mdp
-        return render_native_mdp(next(stage["mdp"] for stage in config["stages"] if stage["name"] == stage_name))
+        stage = next((s for s in config["stages"] if s["name"] == stage_name), None)
+        if stage is None:
+            raise ValueError(f"unsupported MD stage: {stage_name}")
+        return render_native_mdp(stage["mdp"])
     if stage_name not in config["stages"]:
         raise ValueError(f"unsupported MD stage: {stage_name}")
-    stage = config["stages"][stage_name]
-
-    shared: list[tuple[str, Any]] = [
-        ("nsteps", stage["steps"]),
-        ("cutoff-scheme", "Verlet"),
-        ("nstlist", 20),
-        ("rlist", 1.0),
-        ("coulombtype", "PME"),
-        ("rcoulomb", 1.0),
-        ("vdwtype", "Cut-off"),
-        ("rvdw", 1.0),
-        ("pbc", "xyz"),
-    ]
-    if stage_name == "minimization":
-        return _mdp_lines(
-            [
-                ("integrator", "steep"),
-                *shared,
-                ("emtol", stage["force_tolerance_kj_mol_nm"]),
-                ("emstep", 0.01),
-                ("constraints", "none"),
-                ("nstenergy", 100),
-                ("nstlog", 100),
-            ]
-        )
-
-    temperature = stage["temperature_k"]
-    values: list[tuple[str, Any]] = [
-        ("integrator", "md"),
-        ("dt", float(config["stages"]["production"]["timestep_fs"]) / 1000.0),
-        *shared,
-        ("constraints", "h-bonds"),
-        ("constraint_algorithm", "lincs"),
-        ("lincs_iter", 1),
-        ("lincs_order", 4),
-        ("DispCorr", "EnerPres"),
-        ("tcoupl", "V-rescale"),
-        ("tc-grps", "System"),
-        ("tau_t", 1.0),
-        ("ref_t", temperature),
-    ]
-    if stage_name == "nvt":
-        values.extend(
-            [
-                ("define", "-DPOSRES"),
-                ("continuation", "no"),
-                ("gen_vel", "yes"),
-                ("gen_temp", temperature),
-                ("gen_seed", replica_seed(config["random_seed"], replica_index)),
-                ("pcoupl", "no"),
-                ("nstxout-compressed", max(1, stage["steps"] // 10)),
-                ("nstenergy", max(1, stage["steps"] // 100)),
-                ("nstlog", max(1, stage["steps"] // 100)),
-            ]
-        )
-    elif stage_name == "npt":
-        values.extend(
-            [
-                ("define", "-DPOSRES"),
-                # Pressure coupling with absolute restraints is a scientific
-                # warning in GROMACS and must not be bypassed with -maxwarn.
-                # Scale the restraint reference with the box center of mass.
-                ("refcoord_scaling", "com"),
-                ("continuation", "yes"),
-                ("gen_vel", "no"),
-                ("pcoupl", "C-rescale"),
-                ("pcoupltype", "isotropic"),
-                ("tau_p", 5.0),
-                ("ref_p", stage["pressure_bar"]),
-                ("compressibility", "4.5e-5"),
-                ("nstxout-compressed", max(1, stage["steps"] // 10)),
-                ("nstenergy", max(1, stage["steps"] // 100)),
-                ("nstlog", max(1, stage["steps"] // 100)),
-            ]
-        )
-    elif stage_name == "production":
-        values.extend(
-            [
-                ("continuation", "yes"),
-                ("gen_vel", "no"),
-                ("pcoupl", "Parrinello-Rahman"),
-                ("pcoupltype", "isotropic"),
-                ("tau_p", 5.0),
-                ("ref_p", stage["pressure_bar"]),
-                ("compressibility", "4.5e-5"),
-                ("nstxout", 0),
-                ("nstvout", 0),
-                ("nstfout", 0),
-                ("nstxout-compressed", stage["trajectory_interval_steps"]),
-                ("compressed-x-grps", "System"),
-                ("nstenergy", stage["energy_interval_steps"]),
-                ("nstlog", stage["energy_interval_steps"]),
-            ]
-        )
-    else:
-        raise ValueError(f"unsupported MD stage: {stage_name}")
-    return _mdp_lines(values)
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    stages = config["stages"]
+    prod = stages["production"]
+    family = str((config.get("chemistry") or {}).get("family") or "amber")
+    compiled = build_guided_v3_stages(
+        minimization_steps=int(stages["minimization"].get("steps", 50000)),
+        minimization_emtol=float(stages["minimization"].get("force_tolerance_kj_mol_nm", 1000.0)),
+        nvt_steps=int(stages["nvt"].get("steps", 50000)),
+        npt_steps=int(stages["npt"].get("steps", 50000)),
+        production_steps=int(prod.get("steps", 500000)),
+        timestep_fs=float(prod.get("timestep_fs", 2.0)),
+        temperature_k=float(stages[stage_name].get("temperature_k", prod.get("temperature_k", 300.0))),
+        pressure_bar=float(stages[stage_name].get("pressure_bar", prod.get("pressure_bar", 1.0))),
+        trajectory_interval_steps=int(prod.get("trajectory_interval_steps", 5000)),
+        energy_interval_steps=int(prod.get("energy_interval_steps", 1000)),
+        checkpoint_interval_minutes=float(prod.get("checkpoint_interval_minutes", 15.0)),
+        random_seed=int(config["random_seed"]),
+        replica_index=replica_index,
+        force_field_family=family,
+        enable_minimization=bool(stages["minimization"].get("enabled", True)),
+        enable_nvt=bool(stages["nvt"].get("enabled", True)),
+        enable_npt=bool(stages["npt"].get("enabled", True)),
+        enable_production=bool(prod.get("enabled", True)),
+    )
+    match = next((s for s in compiled if s["name"] == stage_name), None)
+    if match is None:
+        raise ValueError(f"MD stage is disabled: {stage_name}")
+    return render_native_mdp(match["mdp"])
 
 
 def _utc_now() -> str:
@@ -163,16 +78,14 @@ class StageLedger:
         os.replace(temp, self.path)
 
     def preparation_key(self, config: Mapping[str, Any]) -> str:
-        if config.get('schema') != 'bms.md.job.v3':
-            return 'preparation'
-        # A colon cannot occur in an authored stage name. Identify old prep
-        # by its writer, not by its status or the user-visible stage name.
-        key = 'internal:preparation'
+        if config.get("schema") != "bms.md.job.v3":
+            return "preparation"
+        key = "internal:preparation"
         data = self._read()
-        stages = data['stages']
-        command = stages.get('preparation', {}).get('command', [])
-        if key not in stages and (command[:1] == ['consume-immutable-bundle'] or command[1:2] == ['pdb2gmx']):
-            stages[key] = stages.pop('preparation')
+        stages = data["stages"]
+        command = stages.get("preparation", {}).get("command", [])
+        if key not in stages and (command[:1] == ["consume-immutable-bundle"] or command[1:2] == ["pdb2gmx"]):
+            stages[key] = stages.pop("preparation")
             self._write(data)
         return key
 
@@ -197,7 +110,13 @@ class StageLedger:
             path = Path(artifact)
             if not path.is_file():
                 raise RuntimeError(f"cannot complete {stage_name}; artifact is missing: {path}")
-            records.append({"path": str(path.resolve()), "bytes": path.stat().st_size, "sha256": _sha256(path)})
+            records.append(
+                {
+                    "path": str(path.resolve()),
+                    "bytes": path.stat().st_size,
+                    "sha256": sha256_file(path, reject_symlink=False),
+                }
+            )
         data = self._read()
         previous = data["stages"].get(stage_name, {})
         data["stages"][stage_name] = {
@@ -230,7 +149,7 @@ class StageLedger:
             entry = recorded.get(str(path.resolve()))
             if not path.is_file() or not entry:
                 return False
-            if path.stat().st_size != entry.get("bytes") or _sha256(path) != entry.get("sha256"):
+            if path.stat().st_size != entry.get("bytes") or sha256_file(path, reject_symlink=False) != entry.get("sha256"):
                 return False
         return True
 
@@ -256,3 +175,13 @@ def parse_gromacs_performance(log_text: str) -> dict[str, float]:
     if wall:
         result["wall_seconds"] = float(wall.group(1))
     return result
+
+
+__all__ = [
+    "STAGE_LEDGER_SCHEMA",
+    "StageLedger",
+    "assert_minimization_converged",
+    "parse_gromacs_performance",
+    "render_mdp",
+    "replica_seed",
+]

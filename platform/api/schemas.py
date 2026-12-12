@@ -3,7 +3,7 @@ Pydantic schemas for API request/response validation.
 """
 
 from pydantic import BaseModel, Field, ConfigDict, model_validator, model_serializer
-from typing import Optional, List, Any, Literal
+from typing import Optional, List, Dict, Any, Literal
 from datetime import datetime
 from enum import Enum
 from services.fampnn_policy_admission import FampnnAnalysisOverrides
@@ -83,6 +83,7 @@ class JobStatus(str, Enum):
     """Job status enum."""
     QUEUED = "queued"
     RUNNING = "running"
+    PAUSED = "paused"
     COMPLETED = "completed"
     AWAITING_INPUT = "awaiting_input"
     FAILED = "failed"
@@ -95,7 +96,7 @@ class JobStatus(str, Enum):
 class ExecutionPolicy(BaseModel):
     """Execution-only successful result return; never authorizes diagnostics."""
     model_config = ConfigDict(extra="forbid")
-    remote_result_policy: Literal["manual", "automatic"] = "manual"
+    remote_result_policy: Literal["manual", "automatic"] = "automatic"
 
     @classmethod
     def from_params(cls, params):
@@ -140,7 +141,7 @@ class BinderRoundDesign(BaseModel):
 
 class BinderRoundPrediction(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    model_id: Literal['protenix', 'boltz2', 'esmfold2']
+    model_id: Literal['protenix', 'boltz2', 'esmfold2', 'opendde']
     params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -287,7 +288,7 @@ class SelectedRoundStage(BaseModel):
                 raise ValueError('Maturation uses binder_refinement/refine')
         else:
             allowed = ({'proteinmpnn', 'fampnn', 'caliby_binder', 'protonpottsmpnn', 'caliby_experimental', 'ligandmpnn'}
-                       if self.kind == 'sequence_design' else ({'molecular_dynamics'} if self.kind == 'md' else {'protenix', 'boltz2', 'esmfold2', 'boltz_cp_experimental'}))
+                       if self.kind == 'sequence_design' else ({'molecular_dynamics'} if self.kind == 'md' else {'protenix', 'boltz2', 'esmfold2', 'boltz_cp_experimental', 'opendde'}))
             if not self.models or self.model_id or self.mode or self.params:
                 raise ValueError('Design/prediction stages use models')
             if any(m.model_id not in allowed for m in self.models):
@@ -504,7 +505,7 @@ class JobSummaryResponse(BaseModel):
     """Bounded list projection. Scientific/detail DTO remains JobResponse."""
 
     execution_stages: List[ExecutionStageResponse] = Field(default_factory=list)
-    execution_policy: ExecutionPolicy = Field(default_factory=ExecutionPolicy)
+    execution_policy: ExecutionPolicy = Field(default_factory=lambda: ExecutionPolicy(remote_result_policy="manual"))
     id: str
     name: str
     status: JobStatus
@@ -546,10 +547,9 @@ class JobSummaryResponse(BaseModel):
     completed_stages: Optional[List[str]] = None
     awaiting_input: Optional[bool] = None
     awaiting_stage: Optional[str] = None
-    frustrampnn_result_count: int = 0
     native_result_count: int = 0
-    frustrampnn_reopen_destination: Optional[dict] = None
     conformational_mapping_request_id: Optional[str] = None
+    chain_labels: Dict[str, str] = Field(default_factory=dict)
 
     from pydantic import field_serializer
 
@@ -597,6 +597,9 @@ class JobResponse(JobSummaryResponse):
             self.binder_round = BinderRoundRequest.model_validate(saved_round)
         if "execution_policy" not in self.model_fields_set:
             self.execution_policy = ExecutionPolicy.from_params(self.params)
+        if "chain_labels" not in self.model_fields_set:
+            from services.chain_labels import resolve_chain_labels
+            self.chain_labels = resolve_chain_labels(self.params)
         self.params = {key: value for key, value in self.params.items() if key != "remote_result_policy"}
         return self
 
@@ -655,6 +658,48 @@ class JobList(BaseModel):
 class JobSummaryList(BaseModel):
     jobs: List[JobSummaryResponse]
     total: int
+
+
+class BatchPullResultsRequest(BaseModel):
+    """Request schema for bounded-concurrency bulk remote result pulls."""
+    model_config = ConfigDict(extra="forbid")
+    job_ids: List[str] = Field(default_factory=list, max_length=500)
+    max_concurrency: int = Field(default=3, ge=1, le=4)
+
+
+class BatchPullSkippedItem(BaseModel):
+    job_id: str
+    reason: str
+    remote_state: Optional[str] = None
+
+
+class BatchPullErrorItem(BaseModel):
+    job_id: str
+    reason: str
+
+
+class BatchPullResultsResponse(BaseModel):
+    accepted: List[str] = Field(default_factory=list)
+    skipped: List[BatchPullSkippedItem] = Field(default_factory=list)
+    errors: List[BatchPullErrorItem] = Field(default_factory=list)
+    max_concurrency: int
+
+
+class JobChainLabelsUpdateRequest(BaseModel):
+    """Request schema for updating presentation-only chain display labels."""
+    model_config = ConfigDict(extra="forbid")
+    chain_labels: Dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_labels(self):
+        from services.chain_labels import validate_chain_labels_patch
+        self.chain_labels = validate_chain_labels_patch(self.chain_labels)
+        return self
+
+
+class JobChainLabelsResponse(BaseModel):
+    job_id: str
+    chain_labels: Dict[str, str] = Field(default_factory=dict)
 
 
 class LaunchContextCreateRequest(BaseModel):

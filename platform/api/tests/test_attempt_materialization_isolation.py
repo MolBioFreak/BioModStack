@@ -163,3 +163,71 @@ def test_private_publication_failure_preserves_destination(tmp_path, monkeypatch
     assert target.read_bytes() == b'old destination'
     assert driver.snapshot(donor) == before
     assert not list(target.parent.glob('.partial-*'))
+
+
+@pytest.mark.parametrize('scenario', ['nextflow_runtime_logs', 'real_source_mutation', 'private_view_mutation'])
+def test_readonly_bms_home_tolerates_nextflow_runtime_logs_but_guards_source(tmp_path, monkeypatch, scenario):
+    code_root = tmp_path / 'materialized' / 'source'
+    scripts = code_root / 'scripts'
+    scripts.mkdir(parents=True)
+    script = scripts / 'run_bindcraft2.py'
+    script.write_text('print("ok")\n')
+    nf_log = code_root / '.nextflow.log'
+    nf_log.write_text('Nextflow startup\n')
+
+    udocker = tmp_path / 'udocker'
+    udocker.write_text('#!/bin/sh\nexit 0\n')
+    udocker.chmod(0o700)
+    monkeypatch.setenv('BMS_HOME', str(code_root))
+    monkeypatch.setenv('BMS_RUNTIME_IMAGE_STORE', str(tmp_path / 'images'))
+    monkeypatch.setenv('BMS_CONTAINER_WORK_ROOT', str(tmp_path / 'work'))
+    monkeypatch.setenv('BMS_UDOCKER', str(udocker))
+    monkeypatch.delenv('BMS_SHARED_WEIGHTS_ROOT', raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(driver, 'canonical_image', lambda image, store: (tmp_path / 'image.sif', '0' * 64))
+    monkeypatch.setattr(driver.lifecycle, 'acquire_lease', lambda store, digests, owner: ('tok', {}))
+    monkeypatch.setattr(driver.lifecycle, 'release_lease', lambda store, token, owner: None)
+
+    @contextmanager
+    def private(store, digest, workspace, extract, *, shared_files=None):
+        rootfs = workspace / 'rootfs'
+        rootfs.mkdir(parents=True, exist_ok=True)
+        yield dict(rootfs=rootfs, image_fd=0)
+
+    monkeypatch.setattr(driver.views, 'private_image_view', private)
+    monkeypatch.setattr(driver, 'host_system_bindings', lambda _: [])
+
+    seen_projected = {}
+
+    def run(command, env, fds, identity):
+        vol = next(arg.split('=', 1)[1] for arg in command if arg.startswith('--volume=') and arg.endswith(':' + str(code_root)))
+        projected = Path(vol.split(':', 1)[0])
+        seen_projected['root'] = projected
+        assert (projected / 'scripts' / 'run_bindcraft2.py').is_file()
+        assert not (projected / '.nextflow.log').exists()
+        # Host Nextflow appends to .nextflow.log and rotates/creates runtime logs inside BMS_HOME.
+        with nf_log.open('a') as handle:
+            handle.write('Task completed\n')
+        (code_root / '.nextflow.log.1').write_text('rotated\n')
+        (code_root / 'component-root.log').write_text('component log\n')
+        (code_root / 'component-retries').mkdir(exist_ok=True)
+        if scenario == 'real_source_mutation':
+            script.write_text('print("tampered")\n')
+        elif scenario == 'private_view_mutation':
+            (projected / 'scripts' / 'run_bindcraft2.py').write_text('print("container wrote ro bind")\n')
+        return 0
+
+    monkeypatch.setattr(driver, 'run_owned', run)
+    invocation = driver.Invocation('/image', ['true'], binds=[(str(code_root), str(code_root), 'ro')])
+    if scenario == 'nextflow_runtime_logs':
+        assert driver.execute(invocation, {}) == 0
+        assert seen_projected['root'] is not None
+    else:
+        with pytest.raises(ValueError, match='declared scientific input changed during execution') as exc_info:
+            driver.execute(invocation, {})
+        message = str(exc_info.value)
+        assert 'scripts/run_bindcraft2.py' in message
+        if scenario == 'real_source_mutation':
+            assert f'source={code_root}' in message
+        else:
+            assert 'projected=' in message

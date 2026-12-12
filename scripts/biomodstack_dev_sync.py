@@ -210,7 +210,12 @@ def _development_database(root: Path) -> Path:
     import biomodstack_services as services  # pylint: disable=import-outside-toplevel
 
     profile = services.install_profile_snapshot(project_root=root)
-    configured = profile.get("dev_db_path") if isinstance(profile, dict) else None
+    resolved = profile.get("resolved") if isinstance(profile, dict) else None
+    configured = (
+        resolved.get("dev_db_path")
+        if isinstance(resolved, dict) and resolved.get("dev_db_path")
+        else (profile.get("dev_db_path") if isinstance(profile, dict) else None)
+    )
     return Path(str(configured or (Path.home() / ".biomodstack-dev" / "biomodstack.db"))).expanduser().resolve()
 
 
@@ -700,7 +705,6 @@ _FRONTEND_IDENTITY_PATHSPECS = (
     ".pnpmfile.cjs",
     "docker/web.Dockerfile",
     "platform/frontend/package.json",
-    "platform/desktop-electron/package.json",
     "packages",
     "platform/frontend/alignment-viewers",
     "patches",

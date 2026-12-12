@@ -223,7 +223,8 @@ async def test_replay_sql_preserves_science_ancestry_without_active_old_approval
             assert replay.execution_source_tree == "c" * 40
             assert replay.params["dorado_runtime_sif"] == "/old/runtime.sif"
             assert replay.params["dorado_resolved_model_id"] == "old-model"
-            assert replay.output_dir == source.output_dir
+            from services.storage_paths import resolve_storage_path
+            assert resolve_storage_path(replay.output_dir) == resolve_storage_path(source.output_dir)
         else:
             assert "dorado_runtime_sif" not in replay.params
             assert "dorado_resolved_model_id" not in replay.params
@@ -321,7 +322,7 @@ async def test_pooled_real_return_fresh_review_and_explicit_release(domain, tmp_
     import sys
     from database import Design, NgsPooledAssignmentRelease
     from services.remote_execution import executor as ex, transport
-    from tests.test_ngs_native_remote_return import stage, seal, bind_contract, transfer
+    from tests.test_remote_ont_return import stage, seal, bind_contract, transfer
     from tests.test_ont_pooled_reference_assignment import _write_assignment_summary
     ctx = domain
     submitted = await ctx.client.post("/api/ont/ngs/pooled-reference-assignment/submit", json=pooled_request(ctx))

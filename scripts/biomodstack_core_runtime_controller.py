@@ -517,17 +517,21 @@ def normalize_generated_ownership(*, check_only: bool) -> subprocess.CompletedPr
     return result
 
 
-def perform_once(action: str, services: Sequence[str]) -> int:
+def perform_once(action: str, services: Sequence[str], *, no_deps: bool = False) -> int:
     try:
         if action in {"up", "rebuild"}:
             run_preflight()
         args: list[str]
         if action == "up":
             args = ["up", "-d"]
+            if no_deps:
+                args.append("--no-deps")
             if services:
                 args.extend(services)
         elif action == "rebuild":
             args = ["up", "-d", "--build"]
+            if no_deps:
+                args.append("--no-deps")
             if services:
                 args.extend(services)
         elif action == "stop":
@@ -577,6 +581,11 @@ def build_parser() -> argparse.ArgumentParser:
             "ownership-repair",
         ),
     )
+    parser.add_argument(
+        "--no-deps",
+        action="store_true",
+        help="Do not start linked services (supported for up and rebuild actions)",
+    )
     parser.add_argument("services", nargs="*")
     return parser
 
@@ -584,10 +593,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.action == "supervise":
-        if args.services:
-            raise SystemExit("supervise does not accept service names")
+        if args.services or args.no_deps:
+            raise SystemExit("supervise does not accept service names or --no-deps")
         return supervise()
-    return perform_once(args.action, args.services)
+    if args.no_deps and args.action not in {"up", "rebuild"}:
+        raise SystemExit("--no-deps is only supported with up or rebuild")
+    return perform_once(args.action, args.services, no_deps=bool(args.no_deps))
 
 
 if __name__ == "__main__":

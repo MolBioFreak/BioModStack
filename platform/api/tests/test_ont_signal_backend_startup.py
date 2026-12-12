@@ -184,10 +184,13 @@ async def test_api_lifespan_yields_with_absent_backend(store, monkeypatch, caplo
         workers, "local_image_identity", lambda env_name, runtime: ("sha256:" + "a" * 64, "a" * 64)
     )
     monkeypatch.setattr(workers.asyncio, "create_subprocess_exec", AsyncMock(side_effect=FileNotFoundError(2, "missing", "docker")))
-    for name in ("init_db", "init_experiment_db", "init_molbio_db", "init_molbio_ngs_db"):
+    import molbio_ngs_database
+    for name in ("init_db", "init_experiment_db", "init_molbio_db"):
         monkeypatch.setattr(main, name, AsyncMock())
-    for name in ("async_session", "experiment_session_factory", "molbio_ngs_session_factory"):
+    monkeypatch.setattr(molbio_ngs_database, "init_molbio_ngs_db", AsyncMock())
+    for name in ("async_session", "experiment_session_factory"):
         monkeypatch.setattr(main, name, store)
+    monkeypatch.setattr(molbio_ngs_database, "molbio_ngs_session_factory", store)
 
     class IdleWorker:
         def __init__(self, *args, **kwargs):
@@ -214,3 +217,65 @@ async def test_api_lifespan_yields_with_absent_backend(store, monkeypatch, caplo
     assert await snapshot(store) == before
     assert "backend unavailable: worker blocked" in caplog.text
     assert "governed ONT signal-workbench worker started" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_remove_active_container_ignores_missing_container_but_fails_closed_on_daemon_error(
+    monkeypatch,
+):
+    worker = workers.OntSignalWorker(None, None)
+    worker._active_container = ("docker", "bms-ont-signal-view-abc")
+    missing = AsyncMock()
+    missing.returncode = 1
+    missing.communicate.return_value = (b"", b"Error response from daemon: No such container: bms-ont-signal-view-abc")
+    monkeypatch.setattr(workers.asyncio, "create_subprocess_exec", AsyncMock(return_value=missing))
+    await worker._remove_active_container()
+    assert worker._active_container is None
+    assert not worker._stop.is_set()
+
+    worker._active_container = ("docker", "bms-ont-signal-view-def")
+    denied = AsyncMock()
+    denied.returncode = 1
+    denied.communicate.return_value = (b"", b"permission denied while connecting to docker daemon")
+    monkeypatch.setattr(workers.asyncio, "create_subprocess_exec", AsyncMock(return_value=denied))
+    with pytest.raises(workers.ContainerCleanupError, match="permission denied"):
+        await worker._remove_active_container()
+    assert worker._stop.is_set()
+
+
+@pytest.mark.asyncio
+async def test_execute_launch_error_does_not_halt_worker_or_remove_uncreated_container(
+    store, tmp_path, monkeypatch
+):
+    async with store() as session:
+        session.add(OntSignalCalibrationJob(
+            id="cal-launch-err", run_id="run", observed_generation=1,
+            raw_representation_id="raw", move_source_id="moves", sample_count=1,
+            request_fingerprint="fp-launch-err", state="running", attempt=1,
+            claim_token="claim-1", lease_expires_at=datetime.utcnow() + timedelta(minutes=5),
+            stage_receipts={},
+        ))
+        await session.commit()
+    calls = []
+
+    async def failing_spawn(*args, **kwargs):
+        calls.append(args)
+        raise OSError("simulated spawn failure")
+
+    monkeypatch.setattr(workers.asyncio, "create_subprocess_exec", failing_spawn)
+    worker = workers.OntSignalWorker(store, store)
+    with workers.MountedParentSet() as parents:
+        with pytest.raises(OSError, match="simulated spawn failure"):
+            await worker._execute(
+                ["docker", "run", "--network", "none", "img", "python3", "/opt/bms/ont_signal_runtime.py"],
+                "calibration",
+                "cal-launch-err",
+                "claim-1",
+                tmp_path,
+                parents=parents,
+            )
+    # Only the failed `docker run` was attempted; no bogus `docker rm -f` was spawned and worker stays alive.
+    assert len(calls) == 1
+    assert calls[0][:2] == ("docker", "run")
+    assert worker._active_container is None
+    assert not worker._stop.is_set()

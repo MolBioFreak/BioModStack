@@ -1,0 +1,10 @@
+{
+  "frontendCheckout": "../..",
+  "apiBaseUrl": "https://node.example.ts.net",
+  "remoteUiUrl": "https://node.example.ts.net/",
+  "routerBasename": "/",
+  "mobileInitialScale": 0.55,
+  "mobileMinimumScale": 0.25,
+  "mobileMaximumScale": 3,
+  "mobileCompactMode": true
+}

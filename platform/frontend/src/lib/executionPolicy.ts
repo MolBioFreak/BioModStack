@@ -4,7 +4,10 @@ export const RESULT_POLICY_DEFAULT_KEY = 'bms.remoteResultPolicy.default.v1';
 let draft: ExecutionPolicy | undefined;
 export const normalizeResultPolicy = (value: unknown): RemoteResultPolicy => value === 'automatic' ? 'automatic' : 'manual';
 export function newJobExecutionPolicy(): ExecutionPolicy {
-    return { remote_result_policy: normalizeResultPolicy(typeof window === 'undefined' ? null : window.localStorage.getItem(RESULT_POLICY_DEFAULT_KEY)) };
+    if (typeof window === 'undefined') return { remote_result_policy: 'automatic' };
+    const stored = window.localStorage.getItem(RESULT_POLICY_DEFAULT_KEY);
+    if (stored === null) return { remote_result_policy: 'automatic' };
+    return { remote_result_policy: normalizeResultPolicy(stored) };
 }
 export function setDraftExecutionPolicy(value: ExecutionPolicy | undefined) {
     const previous = submissionExecutionPolicy().remote_result_policy;
@@ -19,9 +22,15 @@ export function saveNewJobExecutionPolicy(value: ExecutionPolicy) {
 }
 export function initialExecutionPolicy(): ExecutionPolicy {
     // A clone is saved job authority, never the current new-job preference.
-    try {
-        const source = JSON.parse(window.localStorage.getItem('clonedJobData') || 'null');
-        if (source) return { remote_result_policy: normalizeResultPolicy(source.execution_policy?.remote_result_policy ?? source.params?.remote_result_policy) };
-    } catch { /* malformed clone data cannot authorize automatic return */ }
+    const rawClone = typeof window === 'undefined' ? null : window.localStorage.getItem('clonedJobData');
+    if (rawClone) {
+        try {
+            const source = JSON.parse(rawClone);
+            if (source) return { remote_result_policy: normalizeResultPolicy(source.execution_policy?.remote_result_policy ?? source.params?.remote_result_policy) };
+        } catch {
+            // Malformed clone data cannot authorize automatic return.
+            return { remote_result_policy: 'manual' };
+        }
+    }
     return newJobExecutionPolicy();
 }

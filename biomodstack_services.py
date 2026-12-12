@@ -21,6 +21,7 @@ from textwrap import dedent
 
 from biomodstack_runtime_profile import (
     DEFAULT_API_HOST_PORT,
+    DEFAULT_ATOMWORKS_STUDIO_PORT,
     DEFAULT_CPU_POWER_PORT,
     DEFAULT_DEV_API_HOST_PORT,
     DEFAULT_DEV_WEB_HOST_PORT,
@@ -28,6 +29,8 @@ from biomodstack_runtime_profile import (
     DEFAULT_MOBILE_UPDATE_PUBLISHER_PORT,
     DEFAULT_DEVELOPMENT_WORKFLOW_ADAPTER_PORT,
     DEFAULT_PRODUCTION_WORKFLOW_ADAPTER_PORT,
+    DEFAULT_STATS_API_PORT,
+    DEFAULT_STATS_WEB_PORT,
     DEFAULT_WEB_HOST_PORT,
     apply_host_selectors,
     get_biomodstack_config_dir as runtime_profile_config_dir,
@@ -57,6 +60,9 @@ DEVELOPMENT_WORKFLOW_SLICE = "biomodstack-workflows-development.slice"
 PRODUCTION_WORKFLOW_SLICE = "biomodstack-workflows-production.slice"
 TAILNET_GLOBAL_SERVICE = "biomodstack-tailnet-global.service"
 MOBILE_UPDATE_PUBLISHER_SERVICE = "biomodstack-mobile-update-publisher.service"
+ATOMWORKS_STUDIO_SERVICE = "biomodstack-atomworks-studio.service"
+DEV_SYNC_TIMER = "biomodstack-dev-sync.timer"
+MINKNOW_HOST_AGENT_SYSTEM_SERVICE = "bms-minknow-host-agent.service"
 CORE_RUNTIME_SERVICE = "biomodstack-core-runtime.service"
 TARGET_UNIT = "biomodstack.target"
 DEV_TARGET_UNIT = "biomodstack-dev.target"
@@ -118,6 +124,9 @@ DEVELOPMENT_WORKFLOW_ADAPTER_PORT = DEFAULT_DEVELOPMENT_WORKFLOW_ADAPTER_PORT
 PRODUCTION_WORKFLOW_ADAPTER_PORT = DEFAULT_PRODUCTION_WORKFLOW_ADAPTER_PORT
 CPU_POWER_PORT = DEFAULT_CPU_POWER_PORT
 HOST_AGENT_PORT = DEFAULT_HOST_AGENT_PORT
+ATOMWORKS_STUDIO_PORT = DEFAULT_ATOMWORKS_STUDIO_PORT
+STATS_WEB_PORT = DEFAULT_STATS_WEB_PORT
+STATS_API_PORT = DEFAULT_STATS_API_PORT
 MOBILE_UPDATE_PUBLISHER_HEALTH_URL = f"http://127.0.0.1:{MOBILE_UPDATE_PUBLISHER_PORT}/health"
 API_HEALTH_URL = f"http://127.0.0.1:{API_PORT}/api/health"
 FRONTEND_URL = f"http://127.0.0.1:{STABLE_FRONTEND_PORT}/bms/"
@@ -129,13 +138,18 @@ DEV_HTTP_WAIT_TIMEOUT_SECONDS = 120.0
 CONTAINER_HTTP_WAIT_TIMEOUT_SECONDS = 180.0
 
 BROWSER_LAUNCH_SURFACE = "browser"
-ELECTRON_LAUNCH_SURFACE = "electron"
+DESKTOP_LAUNCH_SURFACE = "desktop"
+PANEL_LAUNCH_SURFACE = "panel"
 NONE_LAUNCH_SURFACE = "none"
 SUPPORTED_LAUNCH_SURFACES = (
     BROWSER_LAUNCH_SURFACE,
-    ELECTRON_LAUNCH_SURFACE,
+    DESKTOP_LAUNCH_SURFACE,
+    PANEL_LAUNCH_SURFACE,
     NONE_LAUNCH_SURFACE,
 )
+DESKTOP_TAURI_BINARY_NAME = "biomodstack-desktop"
+DESKTOP_TAURI_BUILD_COMMAND = "./start_ui.sh desktop-build"
+DESKTOP_TAURI_SHELL = "tauri-v2"
 DEFAULT_LAUNCH_PREFERENCES = {
     "default_surface": BROWSER_LAUNCH_SURFACE,
     "auto_open_hosted_web_on_start": True,
@@ -280,12 +294,13 @@ def rotate_log_file(path: Path, *, max_bytes: int | None = None, backup_count: i
 def rotate_runtime_logs() -> None:
     for path in (
         API_LOG,
+        WORKER_LOG,
         FRONTEND_LOG,
-        WORKFLOW_ADAPTER_LOG,
         DEVELOPMENT_WORKFLOW_ADAPTER_LOG,
         PRODUCTION_WORKFLOW_ADAPTER_LOG,
-        CORE_RUNTIME_LOG,
         TELEMETRY_LOG,
+        MOBILE_UPDATE_PUBLISHER_LOG,
+        CORE_RUNTIME_LOG,
     ):
         rotate_log_file(path)
 
@@ -301,6 +316,8 @@ def get_launch_preferences_path() -> Path:
 def normalize_launch_preferences(raw: Mapping[str, object] | None) -> dict[str, object]:
     raw = raw or {}
     surface = str(raw.get("default_surface") or BROWSER_LAUNCH_SURFACE).strip().lower()
+    if surface == "tauri":
+        surface = DESKTOP_LAUNCH_SURFACE
     if surface not in SUPPORTED_LAUNCH_SURFACES:
         surface = BROWSER_LAUNCH_SURFACE
     return {
@@ -326,16 +343,160 @@ def install_profile_snapshot(profile: Mapping[str, object] | None = None, projec
     return runtime_profile_snapshot(profile=profile, project_root=project_root)
 
 
-def electron_shell_available(project_root: Path | None = None) -> bool:
+def launcher_panel_available(project_root: Path | None = None) -> bool:
     root = (project_root or get_project_root()).resolve()
-    shell_dir = root / "platform" / "desktop-electron"
-    if not (shell_dir / "package.json").exists():
-        return False
-    electron_dist = shell_dir / "node_modules" / "electron" / "dist"
-    if sys.platform == "darwin":
-        return (electron_dist / "Electron.app" / "Contents" / "MacOS" / "Electron").exists()
-    binary_name = "electron.exe" if sys.platform == "win32" else "electron"
-    return (electron_dist / binary_name).exists()
+    return (root / "scripts" / "bms_launcher" / "window.py").is_file()
+
+
+def find_desktop_tauri_binary(project_root: Path | None = None) -> Path | None:
+    """Locate the native Tauri v2 desktop binary without hardcoded host paths."""
+    root = (project_root or get_project_root()).resolve()
+    candidates: list[Path] = []
+    env_bin = os.getenv("BMS_DESKTOP_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin).expanduser())
+    tauri_target = root / "platform" / "desktop-tauri" / "src-tauri" / "target"
+    candidates.extend(
+        (
+            tauri_target / "release" / DESKTOP_TAURI_BINARY_NAME,
+            tauri_target / "debug" / DESKTOP_TAURI_BINARY_NAME,
+        )
+    )
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved.is_file() and os.access(resolved, os.X_OK):
+            return resolved
+    which_bin = shutil.which(DESKTOP_TAURI_BINARY_NAME)
+    if which_bin:
+        try:
+            resolved = Path(which_bin).expanduser().resolve()
+        except OSError:
+            return None
+        if resolved.is_file() and os.access(resolved, os.X_OK):
+            return resolved
+    return None
+
+
+_DESKTOP_TAURI_SKIP_DIRS = frozenset({"target", "gen"})
+_DESKTOP_TAURI_SOURCE_FILES = ("Cargo.toml", "Cargo.lock", "tauri.conf.json", "build.rs")
+_DESKTOP_TAURI_SOURCE_DIRS = (
+    ("fallback-dist",),
+    ("src-tauri", "src"),
+    ("src-tauri", "capabilities"),
+    ("src-tauri", "icons"),
+)
+
+
+def desktop_tauri_source_mtime(project_root: Path) -> float | None:
+    """Return newest mtime across Tauri desktop source files, skipping target/ and gen/."""
+    tauri_root = Path(project_root).resolve() / "platform" / "desktop-tauri"
+    src_tauri = tauri_root / "src-tauri"
+    newest: float | None = None
+
+    def _record(path: Path) -> None:
+        nonlocal newest
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return
+        if newest is None or mtime > newest:
+            newest = mtime
+
+    for filename in _DESKTOP_TAURI_SOURCE_FILES:
+        candidate = src_tauri / filename
+        if candidate.is_file():
+            _record(candidate)
+
+    for rel_parts in _DESKTOP_TAURI_SOURCE_DIRS:
+        base_dir = tauri_root.joinpath(*rel_parts)
+        if not base_dir.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base_dir):
+            dirnames[:] = [name for name in dirnames if name not in _DESKTOP_TAURI_SKIP_DIRS]
+            current_dir = Path(dirpath)
+            for filename in filenames:
+                _record(current_dir / filename)
+
+    return newest
+
+
+def desktop_app_status(project_root: Path | None = None) -> dict[str, object]:
+    """Return availability, staleness, and build metadata for the native Tauri v2 desktop app."""
+    root = (project_root or get_project_root()).resolve()
+    binary = find_desktop_tauri_binary(project_root=root)
+    binary_mtime: float | None = None
+    if binary is not None:
+        try:
+            binary_mtime = binary.stat().st_mtime
+        except OSError:
+            binary_mtime = None
+    newest_source_mtime = desktop_tauri_source_mtime(root)
+    stale = bool(
+        binary is not None
+        and binary_mtime is not None
+        and newest_source_mtime is not None
+        and newest_source_mtime > binary_mtime + 1.0
+    )
+    return {
+        "available": binary is not None,
+        "binary_path": str(binary) if binary is not None else None,
+        "build_command": DESKTOP_TAURI_BUILD_COMMAND,
+        "shell": DESKTOP_TAURI_SHELL,
+        "stale": stale,
+        "binary_mtime": binary_mtime,
+        "newest_source_mtime": newest_source_mtime,
+    }
+
+
+def launch_desktop_app(
+    project_root: Path | None = None,
+    *,
+    runtime_mode: str | None = None,
+    url: str | None = None,
+) -> dict[str, object]:
+    """Spawn the native Tauri v2 desktop app detached from the caller process."""
+    root = (project_root or get_project_root()).resolve()
+    binary = find_desktop_tauri_binary(project_root=root)
+    if binary is None:
+        raise FileNotFoundError(
+            f"BioModStack desktop app binary ({DESKTOP_TAURI_BINARY_NAME}) is not built yet. "
+            f"Build it with: {DESKTOP_TAURI_BUILD_COMMAND}"
+        )
+
+    raw_mode = str(runtime_mode).strip() if runtime_mode is not None else ""
+    mode = resolve_runtime_mode(raw_mode) if raw_mode else None
+
+    argv = [str(binary), "--bms-home", str(root)]
+    if mode is not None:
+        argv.extend(["--runtime", mode])
+    clean_url = str(url).strip() if url else ""
+    if clean_url:
+        argv.extend(["--url", clean_url])
+
+    env = os.environ.copy()
+    env["BMS_HOME"] = str(root)
+    if mode is not None:
+        env["BMS_RUNTIME_MODE"] = mode
+
+    proc = subprocess.Popen(
+        argv,
+        cwd=str(root),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return {
+        "launched": True,
+        "pid": proc.pid,
+        "binary_path": str(binary),
+        "runtime_mode": mode,
+        "shell": DESKTOP_TAURI_SHELL,
+    }
 
 
 class ServiceManagerError(RuntimeError):
@@ -344,6 +505,30 @@ class ServiceManagerError(RuntimeError):
 
 def development_proxy_identity_env_path() -> Path:
     return runtime_profile_config_dir() / DEV_PROXY_IDENTITY_ENV_NAME
+
+
+def controller_hf_assets_env_path() -> Path:
+    """Controller-only optional HF bulk asset delivery env file.
+
+    Never attach this file to workflow adapter or worker-runner units.
+    """
+    return runtime_profile_config_dir() / "hf-assets.env"
+
+
+def controller_vast_ai_env_path() -> Path:
+    """Controller-only optional Vast.ai API credentials env file.
+
+    Never attach this file to workflow adapter or worker-runner units.
+    """
+    return runtime_profile_config_dir() / "vast-ai.env"
+
+
+def controller_gcp_env_path() -> Path:
+    """Controller-only optional GCP Compute Engine credentials env file.
+
+    Never attach this file to workflow adapter or worker-runner units.
+    """
+    return runtime_profile_config_dir() / "gcp.env"
 
 
 def ensure_development_proxy_identity() -> Path:
@@ -627,6 +812,32 @@ def runtime_log_descriptors(runtime_mode: str | None = None) -> list[dict[str, s
     ]
 
 
+def all_runtime_log_descriptors() -> list[dict[str, str]]:
+    """Return all eight canonical service wrapper log descriptors."""
+    return [
+        {"id": "api", "label": "API Backend (api.log)", "path": str(API_LOG)},
+        {"id": "worker", "label": "Background Worker (worker.log)", "path": str(WORKER_LOG)},
+        {"id": "frontend", "label": "Frontend / Vite (frontend.log)", "path": str(FRONTEND_LOG)},
+        {
+            "id": "dev-workflow-adapter",
+            "label": "Dev Workflow Adapter (development-workflow-adapter.log)",
+            "path": str(DEVELOPMENT_WORKFLOW_ADAPTER_LOG),
+        },
+        {
+            "id": "prod-workflow-adapter",
+            "label": "Prod Workflow Adapter (production-workflow-adapter.log)",
+            "path": str(PRODUCTION_WORKFLOW_ADAPTER_LOG),
+        },
+        {"id": "telemetry", "label": "Telemetry Collector (telemetry.log)", "path": str(TELEMETRY_LOG)},
+        {
+            "id": "mobile-publisher",
+            "label": "Mobile Update Publisher (mobile-update-publisher.log)",
+            "path": str(MOBILE_UPDATE_PUBLISHER_LOG),
+        },
+        {"id": "core-runtime", "label": "Production Core Runtime (core-runtime.log)", "path": str(CORE_RUNTIME_LOG)},
+    ]
+
+
 def runtime_service_descriptors(project_root: Path | None = None, runtime_mode: str | None = None) -> list[dict[str, object]]:
     root = (project_root or get_project_root()).resolve()
     return [
@@ -664,6 +875,16 @@ def _runtime_listener_specs(
     )
 
 
+def pid_is_host_minknow_agent(pid: int) -> bool:
+    """Return True when pid is the host systemd MinKNOW bridge on port 18798."""
+    try:
+        cgroup = read_pid_cgroup(pid)
+        cmdline = read_pid_cmdline(pid)
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+        return False
+    return MINKNOW_HOST_AGENT_SYSTEM_SERVICE in cgroup and "bms_host_agent.py" in cmdline
+
+
 def _listener_matches_expected_owner(
     pid: int,
     owner_kind: str,
@@ -672,6 +893,8 @@ def _listener_matches_expected_owner(
     if owner_kind in {"api", "frontend", "cpu-power", "host-agent"}:
         if pid_is_biomodstack_runtime_container(pid, owner_kind, project_root):
             return True, f"managed-container-{owner_kind}", []
+        if owner_kind == "host-agent" and pid_is_host_minknow_agent(pid):
+            return True, "host-systemd-minknow-agent", []
         return False, "foreign", []
     if owner_kind in {"development-workflow-adapter", "production-workflow-adapter"}:
         lane = (
@@ -873,6 +1096,142 @@ def runtime_api_listener_ownership(project_root: Path | None = None, runtime_mod
     return result
 
 
+def _system_service_is_active(service_name: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", "--quiet", service_name],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def _user_unit_is_enabled(unit_name: str, project_root: Path | None = None) -> bool:
+    try:
+        result = run_systemctl("is-enabled", unit_name, check=False, project_root=project_root)
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def _companion_services_status(project_root: Path) -> dict[str, dict[str, object]]:
+    stats_api_ready = url_is_ready(f"http://127.0.0.1:{STATS_API_PORT}/health/live", timeout_seconds=0.35)
+    stats_web_ready = url_is_ready(f"http://127.0.0.1:{STATS_WEB_PORT}/stats/", timeout_seconds=0.35)
+    studio_active = service_is_active(ATOMWORKS_STUDIO_SERVICE, project_root=project_root)
+    mobile_active = service_is_active(MOBILE_UPDATE_PUBLISHER_SERVICE, project_root=project_root)
+    minknow_active = _system_service_is_active(MINKNOW_HOST_AGENT_SYSTEM_SERVICE)
+    return {
+        "stats-toolkit": {
+            "id": "stats-toolkit",
+            "label": "Stats Toolkit",
+            "active": bool(stats_api_ready or stats_web_ready),
+            "ready": bool(stats_api_ready and stats_web_ready),
+            "port": f":{STATS_WEB_PORT} / :{STATS_API_PORT}",
+            "url": f"http://127.0.0.1:{STATS_WEB_PORT}/stats/",
+            "optional": True,
+        },
+        "atomworks-studio": {
+            "id": "atomworks-studio",
+            "label": "AtomWorks Studio",
+            "active": bool(studio_active),
+            "ready": bool(studio_active),
+            "port": f":{ATOMWORKS_STUDIO_PORT}",
+            "unit": ATOMWORKS_STUDIO_SERVICE,
+            "optional": True,
+        },
+        "mobile-publisher": {
+            "id": "mobile-publisher",
+            "label": "Mobile Publisher",
+            "active": bool(mobile_active),
+            "ready": bool(mobile_active),
+            "port": f":{MOBILE_UPDATE_PUBLISHER_PORT}",
+            "unit": MOBILE_UPDATE_PUBLISHER_SERVICE,
+            "log_id": "mobile-publisher",
+            "optional": True,
+        },
+        "minknow-host-agent": {
+            "id": "minknow-host-agent",
+            "label": "MinKNOW Host Agent",
+            "active": bool(minknow_active),
+            "ready": bool(minknow_active),
+            "port": f":{HOST_AGENT_PORT}",
+            "unit": MINKNOW_HOST_AGENT_SYSTEM_SERVICE,
+            "optional": True,
+        },
+    }
+
+
+def _dev_auto_deploy_status(project_root: Path) -> dict[str, object]:
+    timer_active = service_is_active(DEV_SYNC_TIMER, project_root=project_root)
+    enabled = _user_unit_is_enabled(DEV_SYNC_TIMER, project_root=project_root)
+    state_home = Path(os.getenv("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))).expanduser().resolve()
+    control_path = state_home / "biomodstack" / "dev-sync-control.json"
+    paused = False
+    if control_path.is_file():
+        try:
+            payload = json.loads(control_path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("deployment_paused"), bool):
+                paused = payload["deployment_paused"]
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {
+        "timer": DEV_SYNC_TIMER,
+        "timer_active": bool(timer_active),
+        "paused": bool(paused),
+        "active": bool(timer_active and not paused),
+        "enabled": bool(enabled),
+    }
+
+
+def _fast_tailnet_summary(project_root: Path) -> dict[str, object]:
+    try:
+        import biomodstack_tailnet
+
+        return biomodstack_tailnet.fast_tailnet_route_summary(project_root=project_root)
+    except Exception:
+        return {
+            "available": False,
+            "selected_environment": "local",
+            "tailnet_origin": None,
+            "serve_root_proxy": None,
+        }
+
+
+def _worker_component_status(
+    mode: str,
+    services: list[dict[str, object]],
+    project_root: Path,
+) -> dict[str, object]:
+    if mode == CONTAINER_RUNTIME_MODE:
+        active = docker_compose_service_is_running("bms-worker", project_root)
+        return {
+            "id": "worker",
+            "unit": "bms-worker",
+            "active": bool(active),
+            "ready": bool(active),
+            "state": "ready" if active else "inactive",
+            "log_ref": "docker:biomodstack-worker",
+            "log_id": "worker",
+        }
+    active = any(
+        item.get("name") == WORKER_SERVICE and bool(item.get("active"))
+        for item in services
+    )
+    return {
+        "id": "worker",
+        "unit": WORKER_SERVICE,
+        "active": bool(active),
+        "ready": bool(active),
+        "state": "ready" if active else "inactive",
+        "log_ref": str(WORKER_LOG),
+        "log_id": "worker",
+    }
+
+
 def runtime_descriptor(project_root: Path | None = None, runtime_mode: str | None = None) -> dict[str, object]:
     root = (project_root or get_project_root()).resolve()
     mode = resolve_runtime_mode(runtime_mode)
@@ -941,7 +1300,6 @@ def runtime_descriptor(project_root: Path | None = None, runtime_mode: str | Non
             ),
             "cpu-power": str(CORE_RUNTIME_LOG),
             "host-agent": str(CORE_RUNTIME_LOG),
-            "analytical-db": str(CORE_RUNTIME_LOG),
         }
         return {
             "id": component,
@@ -980,7 +1338,6 @@ def runtime_descriptor(project_root: Path | None = None, runtime_mode: str | Non
             **readiness,
             "cpu-power": component_readiness("cpu-power", required=False),
             "host-agent": component_readiness("host-agent", required=False),
-            "analytical-db": component_readiness("analytical-db", required=False),
         }
     health = {
         "api_ready": readiness["api"]["ready"],
@@ -1031,10 +1388,16 @@ def runtime_descriptor(project_root: Path | None = None, runtime_mode: str | Non
         "runtime_ownership": dict(listener_components),
         "listener_preflight": listener_preflight,
         "services": services,
+        "worker_status": _worker_component_status(mode, services, root),
+        "companion_services": _companion_services_status(root),
+        "tailnet_summary": _fast_tailnet_summary(root),
+        "dev_auto_deploy": _dev_auto_deploy_status(root),
         "logs": runtime_log_descriptors(mode),
+        "all_logs": all_runtime_log_descriptors(),
         "install_profile": dict(install_profile),
         "paths": dict(resolved_paths),
-        "electron_shell_available": bool(electron_shell_available(project_root=root)),
+        "launcher_panel_available": bool(launcher_panel_available(project_root=root)),
+        "desktop_app": desktop_app_status(project_root=root),
         "capabilities": {
             "open_in_browser": True,
             "restart_all": True,
@@ -1576,7 +1939,7 @@ def render_user_units(project_root: Path | None = None, runtime_mode: str | None
     if ont_retention_policy not in {"pod5_and_blow5", "blow5_only"}:
         raise ValueError("BMS_ONT_RAW_SIGNAL_RETENTION_POLICY must be pod5_and_blow5 or blow5_only")
     dev_adapter_limits = render_systemd_resource_boundaries(DEVELOPMENT_WORKFLOW_ADAPTER_SERVICE).replace(
-        "\n", "\n            "
+        "\n", "\n        "
     )
     api_limits = render_systemd_resource_boundaries(API_SERVICE).replace("\n", "\n        ")
     worker_limits = render_systemd_resource_boundaries(WORKER_SERVICE).replace("\n", "\n        ")
@@ -1585,6 +1948,9 @@ def render_user_units(project_root: Path | None = None, runtime_mode: str | None
         "\n", "\n        "
     )
     proxy_identity_env = development_proxy_identity_env_path()
+    hf_assets_env = controller_hf_assets_env_path()
+    vast_ai_env = controller_vast_ai_env_path()
+    gcp_env = controller_gcp_env_path()
     from biomodstack_frontend_prerequisites import location as frontend_prerequisite_location
     frontend_root_directive = "Environment=" + systemd_value(
         f"BMS_FRONTEND_ROOT={frontend_prerequisite_location(root)}"
@@ -1731,6 +2097,10 @@ def render_user_units(project_root: Path | None = None, runtime_mode: str | None
         [Service]
         Type=simple
         EnvironmentFile={systemd_value(proxy_identity_env)}
+        EnvironmentFile=-{systemd_value(MOBILE_UPDATE_PUBLISHER_ENV)}
+        EnvironmentFile=-{systemd_value(hf_assets_env)}
+        EnvironmentFile=-{systemd_value(vast_ai_env)}
+        EnvironmentFile=-{systemd_value(gcp_env)}
         Environment={systemd_value(f"BMS_HOME={root}")}
         Environment={systemd_value(f"BMS_RUNTIME_MODE={DEV_RUNTIME_MODE}")}
         Environment={systemd_value(f"BMS_WORKFLOW_ADAPTER_LANE={DEVELOPMENT_LANE}")}
@@ -1803,6 +2173,9 @@ def render_user_units(project_root: Path | None = None, runtime_mode: str | None
 
         [Service]
         Type=simple
+        EnvironmentFile=-{systemd_value(hf_assets_env)}
+        EnvironmentFile=-{systemd_value(vast_ai_env)}
+        EnvironmentFile=-{systemd_value(gcp_env)}
         Environment={systemd_value(f"BMS_HOME={root}")}
         Environment={systemd_value(f"BMS_RUNTIME_MODE={DEV_RUNTIME_MODE}")}
         Environment={systemd_value(f"BMS_WORKFLOW_ADAPTER_LANE={DEVELOPMENT_LANE}")}
@@ -2000,13 +2373,17 @@ def daemon_reload(project_root: Path | None = None) -> None:
 def ensure_user_units(project_root: Path | None = None, runtime_mode: str | None = None) -> None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     rotate_runtime_logs()
-    API_LOG.touch(exist_ok=True)
-    FRONTEND_LOG.touch(exist_ok=True)
-    MOBILE_UPDATE_PUBLISHER_LOG.touch(exist_ok=True)
-    WORKFLOW_ADAPTER_LOG.touch(exist_ok=True)
-    DEVELOPMENT_WORKFLOW_ADAPTER_LOG.touch(exist_ok=True)
-    PRODUCTION_WORKFLOW_ADAPTER_LOG.touch(exist_ok=True)
-    CORE_RUNTIME_LOG.touch(exist_ok=True)
+    for log_path in (
+        API_LOG,
+        WORKER_LOG,
+        FRONTEND_LOG,
+        TELEMETRY_LOG,
+        MOBILE_UPDATE_PUBLISHER_LOG,
+        DEVELOPMENT_WORKFLOW_ADAPTER_LOG,
+        PRODUCTION_WORKFLOW_ADAPTER_LOG,
+        CORE_RUNTIME_LOG,
+    ):
+        log_path.touch(exist_ok=True)
     written = install_user_units(project_root=project_root, runtime_mode=runtime_mode)
     names = [path.name for path in written if path.suffix in {".service", ".target", ".slice", ".timer"}]
     if DEVELOPMENT_WORKFLOW_ADAPTER_SERVICE not in names:
@@ -2623,7 +3000,11 @@ def start_runtime_target(
 def stop_all(project_root: Path | None = None, runtime_mode: str | None = None) -> None:
     root = (project_root or get_project_root()).resolve()
     mode = resolve_runtime_mode(runtime_mode)
-    ensure_user_units(root, runtime_mode=mode)
+    try:
+        ensure_user_units(root, runtime_mode=mode)
+    except (ServiceManagerError, OSError, RuntimeError, ValueError):
+        # Stopping must remain possible even when configuration or prerequisites are damaged.
+        pass
 
     if mode == CONTAINER_RUNTIME_MODE:
         run_systemctl("stop", TARGET_UNIT, check=False, project_root=root)
@@ -2641,6 +3022,10 @@ def stop_all(project_root: Path | None = None, runtime_mode: str | None = None) 
     if service_is_active(API_SERVICE, project_root=root):
         run_systemctl("stop", API_SERVICE, check=False, project_root=root)
         cleanup_legacy_listener("api", root, runtime_mode=mode)
+    else:
+        dev_api_pids = listener_pids(runtime_api_port(mode, project_root=root))
+        if any(matching_process_chain(pid, is_biomodstack_api_process, root) for pid in dev_api_pids):
+            cleanup_legacy_listener("api", root, runtime_mode=mode)
 
 
 @serialized_lifecycle_operation
@@ -2763,6 +3148,8 @@ def stop_api(project_root: Path | None = None, runtime_mode: str | None = None) 
 def restart_api(project_root: Path | None = None, runtime_mode: str | None = None) -> None:
     root = (project_root or get_project_root()).resolve()
     mode = resolve_runtime_mode(runtime_mode)
+    wait_timeout_seconds = runtime_http_wait_timeout_seconds(mode)
+    assert_runtime_listener_preflight(root, mode)
     ensure_user_units(root, runtime_mode=mode)
     if mode == CONTAINER_RUNTIME_MODE:
         run_core_runtime_script("restart", "bms-api", project_root=root)
@@ -2770,12 +3157,10 @@ def restart_api(project_root: Path | None = None, runtime_mode: str | None = Non
         run_systemctl("stop", API_SERVICE, check=False, project_root=root)
         cleanup_legacy_listener("api", root, runtime_mode=mode)
         run_systemctl("start", API_SERVICE, project_root=root)
-    elif service_is_active(CORE_RUNTIME_SERVICE, project_root=root):
-        run_core_runtime_script("restart", "bms-api", project_root=root)
     else:
         cleanup_legacy_listener("api", root, runtime_mode=mode)
         run_systemctl("start", API_SERVICE, project_root=root)
-    wait_for_http(runtime_api_health_url(mode, project_root=root))
+    wait_for_http(runtime_api_health_url(mode, project_root=root), timeout_seconds=wait_timeout_seconds)
 
 
 def status_lines(project_root: Path | None = None, runtime_mode: str | None = None) -> list[str]:

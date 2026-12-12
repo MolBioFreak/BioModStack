@@ -7,6 +7,7 @@ from services.conformational_mapping import submission as cm_submission
 
 from services.scientific_artifacts.query import artifact_query
 
+import asyncio
 import hashlib
 import httpx
 import json
@@ -62,9 +63,10 @@ from services.conformational_mapping.import_snapshot import (
     build_import_snapshot_from_mmcif,
     build_staged_import_snapshots,
 )
-from services.conformational_mapping.frustrampnn_adapter import (
-    FrustraMPNNAdapterError,
-    build_cm_frustrampnn_source_inspection,
+from services.conformational_mapping import frustratometer_adapter as _frustratometer_runtime
+from services.conformational_mapping.frustratometer_adapter import (
+    FrustratometerAdapterError,
+    build_cm_frustratometer_source_inspection,
 )
 from services.conformational_mapping.persistence import (
     ConformationalPersistenceError,
@@ -78,6 +80,7 @@ from services.conformational_mapping.persistence import (
     paged_state_landscape_analysis_rows,
     persist_derived_record,
     register_prepared_request,
+    resolve_json_value,
     resolve_state_landscape_analysis_projection,
     state_landscape_analysis_artifact,
     state_landscape_analysis_pair_summaries,
@@ -105,14 +108,21 @@ from services.scientific_artifacts import (
     query_json_envelope_page,
     require_artifact_reference,
     resolve_json_envelope_fields,
-    resolve_json_value,
 )
+from services.storage_blobs import hydrate_if_blob_ref, is_blob_ref
 from schemas import ExecutionPolicy
 from services.remote_execution.targets import ExecutionTargetError, submission_target_fields
 from services.job_control import cancel_job_lineage
-from services.frustrampnn import runtime as _frustrampnn_runtime
-# Preserve SubmitRequest imports for existing native callers.
-from services.workflow_request_types import NativeWorkflowDependencyRequest, SubmitRequest
+from services.conformational_mapping.submission import SubmitRequest
+from services.conformational_mapping.bioemu2_contract import BIOEMU2_BACKEND
+from services.conformational_mapping.bioemu2_rmsf import (
+    BIOEMU2_MDS_ARTIFACT_FILENAME,
+    build_bioemu2_rmsf_status_payload,
+    get_or_compute_bioemu2_rmsf,
+    resolve_bioemu2_canonical_result_dir,
+    serialize_bioemu2_rmsf_csv,
+)
+from services.workflow_request_types import NativeWorkflowDependencyRequest
 
 
 router = APIRouter(prefix="/api/conformational-mapping", tags=["conformational-mapping"])
@@ -126,6 +136,8 @@ _CM_RESULT_COLLECTIONS: dict[str, tuple[str, ...]] = {
     "support": ("records", "pair_ledger", "clash_records"),
     "missingness": ("result_records", "coordinate_exclusions"),
     "structure_map": ("rows",),
+    "bioemu2_mds": ("coordinates",),
+    "bioemu2_convergence": ("rollouts",),
 }
 _CM_RESULT_SUMMARY_FIELDS: dict[str, tuple[str, ...]] = {
     "analysis": (
@@ -146,10 +158,20 @@ _CM_RESULT_SUMMARY_FIELDS: dict[str, tuple[str, ...]] = {
         "source_format", "source_sha256", "source_bytes", "normalized_pdb_sha256",
         "selected_source_model", "altloc_policy", "normalizer_version",
     ),
+    "bioemu2_mds": (
+        "schema_name", "schema_version", "status", "stats_backend", "stats_tool_id",
+        "stats_run", "candidate_ids", "cluster_labels", "medoid_indices",
+        "silhouette_score", "cluster_summary", "reason", "analysis_run_id",
+    ),
+    "bioemu2_convergence": (
+        "schema_name", "schema_version", "status", "reason", "minimum_frames",
+        "lag_time_ns", "stats_backend", "stats_tool_id", "stats_method_version",
+        "stats_run", "stats_runs", "analysis_run_id", "errors",
+    ),
 }
 
 
-class CmFrustraMPNNInspectableEntity(BaseModel):
+class CmFrustratometerInspectableEntity(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     entity_instance_id: str = Field(min_length=1)
@@ -159,7 +181,7 @@ class CmFrustraMPNNInspectableEntity(BaseModel):
     pdb_chain_id: str | None
 
 
-class CmFrustraMPNNSequenceSpan(BaseModel):
+class CmFrustratometerSequenceSpan(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     entity_instance_id: str = Field(min_length=1)
@@ -170,13 +192,13 @@ class CmFrustraMPNNSequenceSpan(BaseModel):
     sequence_end: int = Field(ge=1)
 
     @model_validator(mode="after")
-    def _ordered(self) -> "CmFrustraMPNNSequenceSpan":
+    def _ordered(self) -> "CmFrustratometerSequenceSpan":
         if self.sequence_start > self.sequence_end:
             raise ValueError("sequence span start must not exceed end")
         return self
 
 
-class CmFrustraMPNNInspectableResidue(BaseModel):
+class CmFrustratometerInspectableResidue(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     entity_instance_id: str = Field(min_length=1)
@@ -189,16 +211,16 @@ class CmFrustraMPNNInspectableResidue(BaseModel):
     wt: str = Field(pattern=r"^[ACDEFGHIKLMNPQRSTVWY]$")
 
 
-class CmFrustraMPNNSourceInspectionResponse(BaseModel):
+class CmFrustratometerSourceInspectionResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     source_models: list[int]
     selected_source_model: int = Field(ge=1)
     observed_altlocs: list[str]
     selected_altloc: str = Field(pattern=r"^(?:|[A-Za-z0-9])$")
-    protein_entities: list[CmFrustraMPNNInspectableEntity]
-    protein_sequence_spans: list[CmFrustraMPNNSequenceSpan]
-    mapped_residues: list[CmFrustraMPNNInspectableResidue]
+    protein_entities: list[CmFrustratometerInspectableEntity]
+    protein_sequence_spans: list[CmFrustratometerSequenceSpan]
+    mapped_residues: list[CmFrustratometerInspectableResidue]
 
 
 class HandoffRequest(BaseModel):
@@ -238,6 +260,7 @@ from services.conformational_mapping.submission import (
     retry_authority_paths as _retry_authority_paths,
     runtime_registry as _runtime_registry,
     stable_file_identity as _stable_file_identity,
+    validate_cm_submission_target_capacity as _validate_cm_submission_target_capacity,
 )
 
 
@@ -248,9 +271,26 @@ def _cm_placement_projection(job: Job | None) -> dict[str, Any]:
     }
 
 
-async def _cm_target_fields(session: AsyncSession, target_id: str | None, *, parent_job: Job | None = None) -> dict[str, Any]:
+async def _cm_target_fields(
+    session: AsyncSession,
+    target_id: str | None,
+    *,
+    parent_job: Job | None = None,
+    backend: str | None = None,
+    admission: Mapping[str, Any] | None = None,
+    request_payload: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     try:
-        return await submission_target_fields(session, target_id, parent_job=parent_job)
+        fields = await submission_target_fields(session, target_id, parent_job=parent_job)
+        if target_id and admission is not None:
+            await _validate_cm_submission_target_capacity(
+                session,
+                target_id,
+                backend=str(backend or "conformational_mapping"),
+                admission=admission,
+                request_payload=request_payload,
+            )
+        return fields
     except ExecutionTargetError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -591,8 +631,9 @@ async def register_reusable_run_artifact(
                 "format": _registered_source_format(existing.relative_path),
                 "metadata": existing.metadata_json, "authority_receipt": authority}
     try:
-        root = Path(job.output_dir).resolve(strict=True)
-        path = Path(artifact.storage_path).resolve(strict=True)
+        from paths import resolve_runtime_data_path
+        root = resolve_runtime_data_path(job.output_dir).resolve(strict=True)
+        path = resolve_runtime_data_path(artifact.storage_path).resolve(strict=True)
         relative = path.relative_to(root).as_posix()
     except (OSError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=409, detail="selected completed-run artifact is outside its job authority") from exc
@@ -1262,10 +1303,10 @@ async def _authorized_state_analysis_summary_record(
 
 
 @router.get(
-    "/sources/{source_id}/frustrampnn-inspection",
-    response_model=CmFrustraMPNNSourceInspectionResponse,
+    "/sources/{source_id}/frustratometer-inspection",
+    response_model=CmFrustratometerSourceInspectionResponse,
 )
-async def source_frustrampnn_inspection(
+async def source_frustratometer_inspection(
     source_id: str,
     request: Request,
     session: AsyncSession = Depends(get_session),
@@ -1295,10 +1336,10 @@ async def source_frustrampnn_inspection(
         if source.source_kind == "protein_sequence":
             sequence = "".join(payload.decode("utf-8").split()).upper()
             if not sequence or any(residue not in "ACDEFGHIKLMNPQRSTVWY" for residue in sequence):
-                raise FrustraMPNNAdapterError("registered protein sequence is invalid")
+                raise FrustratometerAdapterError("registered protein sequence is invalid")
             recorded_sequence = str(source.metadata_json.get("sequence") or "")
             if recorded_sequence != sequence:
-                raise FrustraMPNNAdapterError(
+                raise FrustratometerAdapterError(
                     "registered protein sequence bytes disagree with source metadata"
                 )
             target_id = str(source.metadata_json.get("target_id") or source.source_id)
@@ -1323,8 +1364,8 @@ async def source_frustrampnn_inspection(
             decoded = json.loads(payload.decode("utf-8"))
             snapshots = decoded if isinstance(decoded, list) else [decoded]
             if len(snapshots) != 1 or not isinstance(snapshots[0], Mapping):
-                raise FrustraMPNNAdapterError(
-                    "FrustraMPNN region inspection requires exactly one snapshot target"
+                raise FrustratometerAdapterError(
+                    "PyTorch Frustratometer region inspection requires exactly one snapshot target"
                 )
             snapshot = snapshots[0]
         else:
@@ -1336,15 +1377,15 @@ async def source_frustrampnn_inspection(
                 candidate_id="source-inspection",
                 original_source_path=source.relative_path,
             )
-        inspection = build_cm_frustrampnn_source_inspection(snapshot)
-        return CmFrustraMPNNSourceInspectionResponse.model_validate(
+        inspection = build_cm_frustratometer_source_inspection(snapshot)
+        return CmFrustratometerSourceInspectionResponse.model_validate(
             inspection,
             strict=True,
         ).model_dump(mode="json")
     except (
         UnicodeDecodeError,
         json.JSONDecodeError,
-        FrustraMPNNAdapterError,
+        FrustratometerAdapterError,
         ImportSnapshotError,
     ) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1459,14 +1500,16 @@ def _confornets_snapshot(
     return snapshot
 
 
-@router.post("/requests", status_code=201)
-async def submit_request(
+async def submit_cm_request_internal(
     body: SubmitRequest,
-    request: Request,
-    response: Response,
-    session: AsyncSession = Depends(get_session),
-):
-    principal_id = cm_submission._mutation_principal(request)
+    session: AsyncSession,
+    *,
+    principal_id: str,
+    batch_id: str | None = None,
+    batch_name: str | None = None,
+    created_at: datetime | None = None,
+    pinned_gpu: int | None = None,
+) -> tuple[dict[str, Any], str | None]:
     normalized = await cm_submission._normalize_cm_submission(body, principal_id, session)
     if normalized.checkpoint_source is not None:
         session.add(normalized.checkpoint_source)
@@ -1480,6 +1523,7 @@ async def submit_request(
     references = normalized.references
     config_source = normalized.config_source
     transfer_source = normalized.transfer_source
+    x0_sources = normalized.x0_sources
 
     request_id = (
         str(uuid.uuid5(uuid.NAMESPACE_URL, f"bms:cm:submit:{principal_id}:{body.idempotency_key}"))
@@ -1501,15 +1545,17 @@ async def submit_request(
             "coordinate_plan_sha256": existing_request.coordinate_plan_sha256,
             "expected_cardinality": existing_request.coordinate_plan_json["expected_cardinality"],
             "idempotent_retry": True,
-        }
+        }, None
     root = get_results_dir() / f"conformational_mapping_{request_id}"
     staged_import = None
     try:
         if snapshot_source is not None:
-            staged_snapshot = stage_registered_assets(
-                [cm_submission._registered(snapshot_source)], principal_id=principal_id,
+            snapshot_artifact = cm_submission._registered(snapshot_source)
+            staged_snapshot = (await asyncio.to_thread(
+                stage_registered_assets,
+                [snapshot_artifact], principal_id=principal_id,
                 destination_root=root / "registered_snapshot",
-            )[snapshot_source.source_id]
+            ))[snapshot_artifact.artifact_id]
             snapshot_payload = snapshots if isinstance(snapshots, list) else [snapshots]
             (root / "cm_complex_snapshots_v1.json").write_text(
                 json.dumps(snapshot_payload, sort_keys=True, separators=(",", ":")),
@@ -1517,8 +1563,13 @@ async def submit_request(
             )
         if confor_sources:
             assert checkpoint_source is not None
-            staged_assets = stage_registered_assets(
-                [cm_submission._registered(source) for source in confor_sources if source is not checkpoint_source],
+            confor_artifacts = [
+                cm_submission._registered(source)
+                for source in confor_sources if source is not checkpoint_source
+            ]
+            staged_assets = await asyncio.to_thread(
+                stage_registered_assets,
+                confor_artifacts,
                 principal_id=principal_id, destination_root=root / "registered",
             )
             settings = params["confornets"]
@@ -1529,9 +1580,28 @@ async def submit_request(
                 item["staged_path"] = staged_assets[source.source_id].relative_to(root).as_posix()
             if transfer_source is not None:
                 settings["transfer_source"]["staged_path"] = staged_assets[transfer_source.source_id].relative_to(root).as_posix()
+        if x0_sources:
+            x0_artifacts = [cm_submission._registered(source) for source in x0_sources]
+            staged_x0 = await asyncio.to_thread(
+                stage_registered_assets,
+                x0_artifacts,
+                principal_id=principal_id,
+                destination_root=root / "registered",
+                maximum_bytes=MAX_IMPORT_MMCIF_BYTES,
+            )
+            params["bioemu2"]["propagation"]["x0_sources"] = [
+                cm_submission.build_bioemu2_x0_source_entry(
+                    source,
+                    x0_index=idx,
+                    staged_path=staged_x0[source.source_id].relative_to(root).as_posix(),
+                )
+                for idx, source in enumerate(x0_sources)
+            ]
         if import_sources:
-            staged_import = stage_registered_artifacts(
-                [cm_submission._registered(source) for source in import_sources], principal_id=principal_id,
+            import_artifacts = [cm_submission._registered(source) for source in import_sources]
+            staged_import = await asyncio.to_thread(
+                stage_registered_artifacts,
+                import_artifacts, principal_id=principal_id,
                 request_id=request_id, destination_root=root / "registered_import",
                 maximum_bytes=MAX_IMPORT_MMCIF_BYTES,
             )
@@ -1543,7 +1613,7 @@ async def submit_request(
         )
         request_payload = json.loads(materialized.request_path.read_text(encoding="utf-8"))
         coordinate_plan = json.loads(materialized.coordinate_plan_path.read_text(encoding="utf-8"))
-        analysis_targets = request_payload["targets"]
+        analysis_targets = snapshots if body.backend == "bioemu2_ensemble" and snapshots else request_payload["targets"]
         if body.backend == "external_import":
             if staged_import is None:
                 raise ImportSnapshotError("external import staging did not produce an immutable receipt")
@@ -1600,21 +1670,51 @@ async def submit_request(
                 json.dumps([confor_snapshot], sort_keys=True, separators=(",", ":")),
                 encoding="utf-8",
             )
-        (root / "cm_runtime_registry_v1.json").write_bytes(
-            json.dumps(_runtime_registry(body.backend), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        run_frustratometer = request_payload.get('frustratometer_requiredness', 'required') != 'disabled'
+        _, retry_authority = await asyncio.to_thread(
+            cm_submission.seal_cm_submission_runtime_and_retry_authority,
+            root=root,
+            backend=body.backend,
+            run_frustratometer=run_frustratometer,
+            runtime_registry_fn=_runtime_registry,
+            build_retry_authority_fn=_build_retry_authority,
         )
-        retry_authority = _build_retry_authority(root)
         # The producer binds installed runtime/container/checkpoint bytes into the
         # full descriptor. Persistence locks that descriptor atomically at first
         # successful ingestion; no partial output is resumable before then.
         resume_key = "0" * 64
         token, token_digest = issue_request_capability()
+        admission_request = {**request_payload, "targets": analysis_targets}
+        admission = _cm_job_admission(body.backend, admission_request)
+        target_fields = await _cm_target_fields(
+            session,
+            body.execution_target_id,
+            backend=body.backend,
+            admission=admission,
+            request_payload=admission_request,
+        )
+        extra_job_fields: dict[str, Any] = {}
+        if batch_id is not None:
+            extra_job_fields["batch_id"] = batch_id
+        if batch_name is not None:
+            extra_job_fields["batch_name"] = batch_name
+        if created_at is not None:
+            extra_job_fields["created_at"] = created_at
+        from services.remote_execution.targets import is_execution_target_pool
+        if pinned_gpu is not None and not is_execution_target_pool(body.execution_target_id):
+            if body.execution_target_id:
+                cm_target = await session.get(ExecutionTarget, str(body.execution_target_id), populate_existing=True)
+                cm_gpu_count = int((cm_target.capabilities or {}).get("gpu_count") or 0) if cm_target is not None else 0
+                if pinned_gpu < 0 or pinned_gpu >= cm_gpu_count:
+                    raise HTTPException(status_code=422, detail=f"pinned_gpu {pinned_gpu} is outside target GPU inventory (gpu_count={cm_gpu_count})")
+            extra_job_fields["pinned_gpu"] = pinned_gpu
         job = Job(
             id=request_id, name=body.name.strip(), status="queued", model_id="conformational_mapping",
             mode="map", params={**materialized.launch_params, "remote_result_policy": body.execution_policy.remote_result_policy},
             output_dir=str(root), queue_status="queued",
-            **await _cm_target_fields(session, body.execution_target_id),
-            **_cm_job_admission(body.backend, {**request_payload, "targets": analysis_targets}),
+            **target_fields,
+            **admission,
+            **extra_job_fields,
             lineage_root_job_id=request_id, stage_family="conformational_mapping", stage_mode=body.backend,
             provenance={
                 "cm_request_sha256": request_payload["request_sha256"],
@@ -1622,6 +1722,10 @@ async def submit_request(
                 "cm_principal_id": principal_id,
                 "cm_submission_sha256": submission_sha256,
                 "cm_retry_authority_v1": retry_authority,
+                **({
+                    "model_version": "opendde_v2",
+                    "weights_license": "OpenDDE-v2 Community License",
+                } if body.backend == "opendde_v2_ensemble" else {}),
             },
         )
         cm_record = await register_prepared_request(
@@ -1632,18 +1736,13 @@ async def submit_request(
         if cm_record.status == "prepared":
             await transition_request(session, cm_record, status="queued", progress={"phase": "queued"})
         await session.commit()
-        response.set_cookie(
-            key=_capability_cookie_name(request_id), value=token,
-            httponly=True, secure=request.url.scheme == "https", samesite="strict",
-            path=f"/api/conformational-mapping/requests/{request_id}",
-        )
         return {
             "request_id": request_id, "job_id": request_id, "status": "queued",
             **_cm_placement_projection(job),
             "backend": body.backend, "request_sha256": request_payload["request_sha256"],
             "coordinate_plan_sha256": coordinate_plan["coordinate_plan_sha256"],
             "expected_cardinality": coordinate_plan["expected_cardinality"],
-        }
+        }, token
     except HTTPException:
         await session.rollback()
         _remove_request_root(root)
@@ -1667,6 +1766,24 @@ async def submit_request(
         _remove_request_root(root)
         logging.getLogger(__name__).exception("CM request materialization failed")
         raise HTTPException(status_code=500, detail="conformational-mapping request could not be materialized") from exc
+
+
+@router.post("/requests", status_code=201)
+async def submit_request(
+    body: SubmitRequest,
+    request: Request,
+    response: Response,
+    session: AsyncSession = Depends(get_session),
+):
+    principal_id = cm_submission._mutation_principal(request)
+    result, token = await submit_cm_request_internal(body, session, principal_id=principal_id)
+    if token is not None:
+        response.set_cookie(
+            key=_capability_cookie_name(result["request_id"]), value=token,
+            httponly=True, secure=request.url.scheme == "https", samesite="strict",
+            path=f"/api/conformational-mapping/requests/{result['request_id']}",
+        )
+    return result
 
 
 def _project_request_state(
@@ -1719,6 +1836,8 @@ async def request_status(
     record = await _authorized_record(request_id, request, session)
     job = await session.get(Job, record.job_id)
     status, progress, failure_receipt = _project_request_state(record, job)
+    raw_request_json = getattr(record, "request_json", None)
+    admitted_request = dict(raw_request_json) if isinstance(raw_request_json, dict) and raw_request_json else None
     return {
         "request_id": record.request_id, "job_id": record.job_id, "backend": record.backend,
         "status": status, "job_status": job.status if job else None,
@@ -1726,7 +1845,8 @@ async def request_status(
         "progress": progress, "failure_receipt": failure_receipt,
         "retry_eligible": status in {"failed", "cancelled"},
         "result_contract_id": record.result_contract_id,
-        "run_record": (getattr(record, "request_json", {}) or {}).get("run_record"),
+        "run_record": (admitted_request or {}).get("run_record"),
+        "request": admitted_request,
     }
 
 
@@ -1788,39 +1908,38 @@ async def compute_analysis(
     session: AsyncSession = Depends(get_session),
 ):
     source_record = await _authorized_record(request_id, request, session, mutation=bool(_body.recompute))
-    analysis = resolve_json_value((await _canonical_record(session, request_id, "analysis")).payload_json)
-    if _body.recompute and not (analysis.get("pair_ledger") or []):
-        from starlette.concurrency import run_in_threadpool
-        from database import FrustraMPNNResult
-        from services.conformational_mapping.analysis import refresh_cm_analysis_on_controller
-        from services.conformational_mapping.persistence import supersede_cm_analysis_bundle
-        from services.frustrampnn.derived import load_persisted_landscape
-
-        ensemble = resolve_json_value((await _canonical_record(session, request_id, "ensemble", "primary")).payload_json)
-        landscapes_map: dict[str, dict[str, Any]] = {}
-        legacy_rows = list((
-            await session.execute(
-                select(ConformationalMappingRecord).where(
-                    ConformationalMappingRecord.request_id == request_id,
-                    ConformationalMappingRecord.record_type == "landscape",
-                )
+    summary_row = (
+        await session.execute(
+            select(ConformationalMappingRecord).where(
+                ConformationalMappingRecord.request_id == request_id,
+                ConformationalMappingRecord.record_type == 'frustratometer_summary',
+                ConformationalMappingRecord.record_key == 'cm_frustratometer_summary_v1',
             )
-        ).scalars().all())
-        for lrow in legacy_rows:
-            lval = resolve_json_value(lrow.payload_json)
-            if isinstance(lval, dict) and lval.get("candidate_id"):
-                landscapes_map[str(lval["candidate_id"])] = lval
-        if not landscapes_map and source_record.job_id:
-            f_rows = list((
-                await session.execute(
-                    select(FrustraMPNNResult).where(FrustraMPNNResult.parent_job_id == str(source_record.job_id))
-                )
-            ).scalars().all())
-            for frow in f_rows:
-                lval = await load_persisted_landscape(session, frow)
-                if isinstance(lval, dict) and lval.get("candidate_id"):
-                    landscapes_map[str(lval["candidate_id"])] = lval
-        cm_policy = (source_record.request_json or {}).get("analysis_policy") or analysis.get("ranking_policy")
+        )
+    ).scalar_one_or_none()
+    summary_payload = resolve_json_value(summary_row.payload_json) if summary_row is not None else None
+    if (
+        (source_record.request_json or {}).get('frustratometer_requiredness') == 'disabled'
+        or (isinstance(summary_payload, Mapping) and summary_payload.get('status') == 'skipped')
+    ):
+        raise HTTPException(status_code=409, detail='PyTorch Frustratometer was skipped for this run')
+    analysis = resolve_json_value((await _canonical_record(session, request_id, 'analysis')).payload_json)
+    if _body.recompute and not (analysis.get('pair_ledger') or []):
+        from starlette.concurrency import run_in_threadpool
+        from services.conformational_mapping.analysis import refresh_cm_analysis_on_controller
+        from services.conformational_mapping.persistence import (
+            load_cm_landscapes_from_job_artifacts,
+            supersede_cm_analysis_bundle,
+        )
+
+        ensemble = resolve_json_value((await _canonical_record(session, request_id, 'ensemble', 'primary')).payload_json)
+        landscapes_map = await load_cm_landscapes_from_job_artifacts(session, source_record)
+        cm_policy = (source_record.request_json or {}).get('analysis_policy') or analysis.get('ranking_policy')
+        scored_ids = (
+            list(summary_payload['scored_candidate_ids'])
+            if isinstance(summary_payload, Mapping) and summary_payload.get('status') == 'partial'
+            else None
+        )
         if landscapes_map and isinstance(cm_policy, dict):
             analysis, support, missingness = await run_in_threadpool(
                 lambda: refresh_cm_analysis_on_controller(
@@ -1829,6 +1948,7 @@ async def compute_analysis(
                     landscapes_by_candidate=landscapes_map,
                     policy=cm_policy,
                     existing_analysis=analysis,
+                    scored_candidate_ids=scored_ids,
                 )
             )
             await supersede_cm_analysis_bundle(
@@ -1865,7 +1985,8 @@ async def prepare_mutagenesis_handoff(
     job = await session.get(Job, source_record.job_id if source_record else "")
     if job is None:
         raise HTTPException(status_code=409, detail="canonical source job is missing")
-    snapshot_path = Path(job.output_dir) / "cm_complex_snapshots_v1.json"
+    from paths import resolve_runtime_data_path
+    snapshot_path = resolve_runtime_data_path(job.output_dir) / "cm_complex_snapshots_v1.json"
     try:
         snapshots = json.loads(snapshot_path.read_text(encoding="utf-8"))
         selected_result = next(
@@ -1927,7 +2048,8 @@ async def launch_resampling(
     source_job = await session.get(Job, source_record.job_id)
     if source_job is None or not source_job.output_dir:
         raise HTTPException(status_code=409, detail="canonical source job is missing")
-    snapshot_path = Path(source_job.output_dir) / "cm_complex_snapshots_v1.json"
+    from paths import resolve_runtime_data_path
+    snapshot_path = resolve_runtime_data_path(source_job.output_dir) / "cm_complex_snapshots_v1.json"
     root: Path | None = None
     root_created = False
     try:
@@ -1956,8 +2078,13 @@ async def launch_resampling(
             _resampling_snapshot(pair["mutant_snapshot"], target_id=mutant_target_id),
         ]
         settings = handoff["resampling_settings"]
+        resampling_backend = (
+            "opendde_v2_ensemble"
+            if source_record.backend == "opendde_v2_ensemble"
+            else "protenix_v2_ensemble"
+        )
         params = {
-            "backend": "protenix_v2_ensemble",
+            "backend": resampling_backend,
             "targets": [
                 {"target_id": wt_target_id, "target_order": 0},
                 {"target_id": mutant_target_id, "target_order": 1},
@@ -1967,7 +2094,12 @@ async def launch_resampling(
             "feature_policy": handoff["feature_policy"],
             "runtime_policy": settings["runtime_policy"],
             "analysis_policy": source_record.request_json["analysis_policy"],
-            "protenix_snapshot_id": f"cm_resampling_pair:{pair['pair_id']}",
+            **((
+                {"opendde_snapshot_id": f"cm_resampling_pair:{pair['pair_id']}"}
+                | ({"opendde": source_record.request_json["opendde"]} if isinstance(source_record.request_json.get("opendde"), Mapping) else {})
+            ) if resampling_backend == "opendde_v2_ensemble" else {
+                "protenix_snapshot_id": f"cm_resampling_pair:{pair['pair_id']}",
+            }),
         }
         root = get_results_dir() / f"conformational_mapping_{child_request_id}"
         if root.exists():
@@ -1983,21 +2115,33 @@ async def launch_resampling(
         (root / "cm_resampling_pair_request_v1.json").write_text(
             json.dumps(pair, sort_keys=True, separators=(",", ":")), encoding="utf-8"
         )
-        (root / "cm_runtime_registry_v1.json").write_text(
-            json.dumps(_runtime_registry("protenix_v2_ensemble"), sort_keys=True, separators=(",", ":")),
-            encoding="utf-8",
+        _, retry_authority = await asyncio.to_thread(
+            cm_submission.seal_cm_submission_runtime_and_retry_authority,
+            root=root,
+            backend=resampling_backend,
+            run_frustratometer=True,
+            runtime_registry_fn=_runtime_registry,
+            build_retry_authority_fn=_build_retry_authority,
         )
-        retry_authority = _build_retry_authority(root)
         request_payload = json.loads(materialized.request_path.read_text(encoding="utf-8"))
         plan = json.loads(materialized.coordinate_plan_path.read_text(encoding="utf-8"))
         token, token_digest = issue_request_capability()
+        admission = _cm_job_admission(resampling_backend, request_payload)
+        target_fields = await _cm_target_fields(
+            session,
+            source_job.execution_target_id,
+            parent_job=source_job,
+            backend=resampling_backend,
+            admission=admission,
+            request_payload=request_payload,
+        )
         job = Job(
             id=child_request_id, name=f"CM resampling {handoff['mutation_set_string']}",
             status="queued", model_id="conformational_mapping", mode="map",
             params={**materialized.launch_params, "remote_result_policy": ExecutionPolicy.from_params(source_job.params).remote_result_policy},
             output_dir=str(root), queue_status="queued",
-            **await _cm_target_fields(session, source_job.execution_target_id, parent_job=source_job),
-            **_cm_job_admission("protenix_v2_ensemble", request_payload),
+            **target_fields,
+            **admission,
             parent_job_id=source_job.id, lineage_root_job_id=source_job.lineage_root_job_id or source_job.id,
             stage_family="conformational_mapping", stage_mode="resampling",
             provenance={
@@ -2044,11 +2188,12 @@ async def launch_resampling(
         raise HTTPException(status_code=500, detail="conformational-mapping resampling could not be materialized") from exc
 
 
-@router.post("/requests/{request_id}/cancel")
-async def cancel_request(
-    request_id: str, request: Request, session: AsyncSession = Depends(get_session)
-):
-    record = await _authorized_record(request_id, request, session, mutation=True)
+async def cancel_cm_request_internal(
+    record: ConformationalMappingRequest,
+    session: AsyncSession,
+    *,
+    error_message: str = "Cancelled through typed CM API",
+) -> dict[str, Any]:
     if record.status not in {"prepared", "queued", "running"}:
         raise HTTPException(status_code=409, detail="request is not cancellable")
     try:
@@ -2071,7 +2216,7 @@ async def cancel_request(
         await cancel_job_lineage(
             record.job_id,
             session,
-            error_message="Cancelled through typed CM API",
+            error_message=error_message,
             commit=True,
             before_intent_commit=persist_cancellation_intent,
             before_terminal_commit=persist_terminal_cancellation,
@@ -2079,7 +2224,15 @@ async def cancel_request(
     except Exception:
         await session.rollback()
         raise
-    return {"request_id": request_id, "status": "cancelled"}
+    return {"request_id": record.request_id, "status": "cancelled"}
+
+
+@router.post("/requests/{request_id}/cancel")
+async def cancel_request(
+    request_id: str, request: Request, session: AsyncSession = Depends(get_session)
+):
+    record = await _authorized_record(request_id, request, session, mutation=True)
+    return await cancel_cm_request_internal(record, session)
 
 
 def _clean_retry_launch_params(
@@ -2337,7 +2490,8 @@ async def retry_request(
     attempt_root_created = False
     try:
         source_root = _resolve_artifact_runtime_alias(str(job.output_dir))
-        _copy_clean_retry_authority(
+        await asyncio.to_thread(
+            _copy_clean_retry_authority,
             source_root=source_root,
             attempt_root=attempt_root,
             request_payload=request_payload,
@@ -2484,6 +2638,19 @@ def _bounded_cm_record_payload(
                 "payload_omitted": True,
                 "reason": "legacy inline scientific payload exceeds the bounded response limit",
             }, {}, None
+        parsed = _cm_record_mapping(raw)
+        if parsed is not None and is_blob_ref(parsed):
+            if int(parsed.get("size_bytes") or 0) > _CM_RESULT_INLINE_MAX_BYTES:
+                return {
+                    "schema_name": "bms.scientific-artifact-reference",
+                    "schema_version": 1,
+                    "payload_omitted": True,
+                    "content_sha256": parsed.get("sha256"),
+                    "reason": "externalized scientific payload exceeds the bounded response limit",
+                }, {}, None
+            return hydrate_if_blob_ref(parsed), {}, None
+        if parsed is not None:
+            return parsed, {}, None
         return resolve_json_value(raw), {}, None
 
     artifact = _cm_record_artifact_descriptor(reference)
@@ -3007,3 +3174,79 @@ async def download_artifact(
     if status_code == 206:
         headers["Content-Range"] = f"bytes {start}-{end}/{artifact.size_bytes}"
     return StreamingResponse(content(), status_code=status_code, media_type=artifact.media_type, headers=headers)
+
+
+@router.get("/requests/{request_id}/bioemu2/rmsf")
+async def request_bioemu2_rmsf(
+    request_id: str,
+    request: Request,
+    format: Literal["json", "csv"] = Query(default="json"),
+    recompute: bool = Query(default=False),
+    session: AsyncSession = Depends(get_session),
+):
+    record = await _authorized_record(request_id, request, session)
+    if record.backend != BIOEMU2_BACKEND:
+        payload = build_bioemu2_rmsf_status_payload(
+            request_id=request_id,
+            status="unavailable",
+            reason="not_bioemu2_ensemble",
+        )
+    else:
+        job = await session.get(Job, record.job_id)
+        status, _progress, _failure = _project_request_state(record, job)
+        if status != "completed":
+            payload = build_bioemu2_rmsf_status_payload(
+                request_id=request_id,
+                status="unavailable",
+                reason="request_not_completed",
+            )
+        else:
+            canonical_dir = resolve_bioemu2_canonical_result_dir(
+                job.output_dir if job is not None else None
+            )
+            if canonical_dir is None:
+                payload = build_bioemu2_rmsf_status_payload(
+                    request_id=request_id,
+                    status="unavailable",
+                    reason="result_directory_unavailable",
+                )
+            else:
+                db_mds_payload: Mapping[str, Any] | None = None
+                if not (canonical_dir / BIOEMU2_MDS_ARTIFACT_FILENAME).is_file():
+                    mds_row = (
+                        await session.execute(
+                            select(
+                                sql_cast(ConformationalMappingRecord.payload_json, Text).label("payload_json"),
+                            ).where(
+                                ConformationalMappingRecord.request_id == request_id,
+                                ConformationalMappingRecord.record_type == "bioemu2_mds",
+                                ConformationalMappingRecord.record_key == "cm_bioemu2_mds_v1",
+                            )
+                        )
+                    ).one_or_none()
+                    if mds_row is not None:
+                        try:
+                            resolved_mds = resolve_json_value(mds_row.payload_json)
+                            if isinstance(resolved_mds, Mapping):
+                                db_mds_payload = resolved_mds
+                        except (OSError, ScientificArtifactError, TypeError, ValueError):
+                            db_mds_payload = None
+                payload = await asyncio.to_thread(
+                    get_or_compute_bioemu2_rmsf,
+                    canonical_dir,
+                    request_id=request_id,
+                    recompute=recompute,
+                    mds_payload=db_mds_payload,
+                )
+
+    if format == "csv":
+        safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", str(request_id)).strip("_") or "request"
+        return Response(
+            content=serialize_bioemu2_rmsf_csv(payload),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": f'attachment; filename="bioemu2_rmsf_{safe_id}.csv"',
+            },
+        )
+    return payload

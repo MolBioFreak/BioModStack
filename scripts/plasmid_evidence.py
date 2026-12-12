@@ -101,12 +101,97 @@ def validate_structural_rows(
     }
 
 
-_RAPID_KIT = re.compile(r"SQK-(RAD|RBK|RPB|ULK)")
-_LIGATION_KIT = re.compile(r"SQK-(LSK|NBD|MLK)")
+_RAPID_KIT = re.compile(r"SQK-(RAD|RBK|RPB|RLB|ULK)")
+_LIGATION_KIT = re.compile(r"SQK-(LSK|NBD|MLK|PCB|DCS|RNA|CS)")
+_CIGAR_OP = re.compile(r"(\d+)([MIDNSHP=X])")
+MIN_SPLIT_MAPQ = 20
+DEFAULT_ORIGIN_WRAP_MAX_END_CLIP_BP = 100
+DEFAULT_ORIGIN_WRAP_MAX_JUNCTION_GAP_BP = 100
+
+
+def sum_edge_clips(tokens: list[tuple[int, str]]) -> tuple[int, int]:
+    """Sum consecutive leading and trailing S/H CIGAR clip operations."""
+    lead = 0
+    lead_idx = 0
+    while lead_idx < len(tokens) and tokens[lead_idx][1] in {"S", "H"}:
+        lead += tokens[lead_idx][0]
+        lead_idx += 1
+    trail = 0
+    trail_idx = len(tokens) - 1
+    while trail_idx >= lead_idx and tokens[trail_idx][1] in {"S", "H"}:
+        trail += tokens[trail_idx][0]
+        trail_idx -= 1
+    return lead, trail
+
+
+def valid_origin_wrap_pair(
+    first: dict[str, Any],
+    second: dict[str, Any],
+    *,
+    reference_length: int,
+    edge: int,
+    min_split_mapq: int = MIN_SPLIT_MAPQ,
+    max_end_clip_bp: int = DEFAULT_ORIGIN_WRAP_MAX_END_CLIP_BP,
+    max_junction_gap_bp: int = DEFAULT_ORIGIN_WRAP_MAX_JUNCTION_GAP_BP,
+) -> bool:
+    if first["supplementary"] == second["supplementary"]:
+        return False
+    if first["reverse"] != second["reverse"] or min(first["mapq"], second["mapq"]) < min_split_mapq:
+        return False
+    if not first["clipped"] or not second["clipped"] or first["query_length"] != second["query_length"]:
+        return False
+    left, right = sorted((first, second), key=lambda segment: (segment["query_start"], segment["query_end"]))
+    if not (
+        left["query_end"] > left["query_start"]
+        and right["query_end"] > right["query_start"]
+        and left["query_start"] < right["query_start"]
+        and left["query_end"] < right["query_end"]
+        and left["query_start"] <= max_end_clip_bp
+        and (left["query_length"] - right["query_end"]) <= max_end_clip_bp
+        and abs(right["query_start"] - left["query_end"]) <= max_junction_gap_bp
+    ):
+        return False
+    start_segments = [segment for segment in (first, second) if segment["reference_start"] <= edge + 1]
+    end_segments = [segment for segment in (first, second) if segment["reference_end"] >= reference_length - edge]
+    if len(start_segments) != 1 or len(end_segments) != 1 or start_segments[0] is end_segments[0]:
+        return False
+    start_segment = start_segments[0]
+    end_segment = end_segments[0]
+    if first["reverse"]:
+        return start_segment["query_start"] < end_segment["query_start"]
+    return end_segment["query_start"] < start_segment["query_start"]
+
+
+def valid_origin_wrap_read_count(
+    segments_by_read: dict[str, list[dict[str, Any]]],
+    *,
+    reference_length: int,
+    edge: int,
+    min_split_mapq: int = MIN_SPLIT_MAPQ,
+    max_end_clip_bp: int = DEFAULT_ORIGIN_WRAP_MAX_END_CLIP_BP,
+    max_junction_gap_bp: int = DEFAULT_ORIGIN_WRAP_MAX_JUNCTION_GAP_BP,
+) -> int:
+    return sum(
+        1
+        for segments in segments_by_read.values()
+        if any(
+            valid_origin_wrap_pair(
+                segments[first_index],
+                segments[second_index],
+                reference_length=reference_length,
+                edge=edge,
+                min_split_mapq=min_split_mapq,
+                max_end_clip_bp=max_end_clip_bp,
+                max_junction_gap_bp=max_junction_gap_bp,
+            )
+            for first_index in range(len(segments))
+            for second_index in range(first_index + 1, len(segments))
+        )
+    )
 
 
 def library_prep_from_kits(kits) -> str:
-    """Rapid kits cut every molecule; ligation kits attach to the ends and keep it whole."""
+    """Rapid/transposase kits fragment circular DNA; ligation/cDNA/RNA kits attach adapters without transposase cleavage."""
     names = {str(kit).strip().upper() for kit in (kits or ()) if str(kit).strip()}
     found = {
         prep for prep, pattern in (("rapid", _RAPID_KIT), ("ligation", _LIGATION_KIT))
@@ -116,7 +201,7 @@ def library_prep_from_kits(kits) -> str:
 
 
 def linear_end_measurements(segments_by_read, reference_length: int, edge: int) -> dict[str, Any]:
-    """Where reads start and stop along a linear construct. Measurements only, no threshold."""
+    """Where primary alignments start and stop along a linear construct. Measurements only, no threshold."""
     window = max(1, min(50, reference_length // 2))
     width = max(1, -(-reference_length // 100))
     starts: dict[int, int] = {}
@@ -125,14 +210,30 @@ def linear_end_measurements(segments_by_read, reference_length: int, edge: int) 
     aligned = spanning = 0
     for segments in segments_by_read.values():
         for segment in segments:
-            first = max(1, int(segment["reference_start"]))
+            if segment.get("supplementary"):
+                continue
+            raw_start = int(segment["reference_start"])
+            first = max(1, raw_start)
             last = min(reference_length, int(segment["reference_end"]))
             if last < first:
                 continue
-            change[first] += 1
-            change[last + 1] -= 1
-            if segment.get("supplementary"):
-                continue
+            cigar = segment.get("cigar")
+            if cigar:
+                cursor = raw_start
+                for length_str, op in _CIGAR_OP.findall(str(cigar)):
+                    length = int(length_str)
+                    if op in {"M", "=", "X"}:
+                        b_first = max(1, cursor)
+                        b_last = min(reference_length, cursor + length - 1)
+                        if b_last >= b_first:
+                            change[b_first] += 1
+                            change[b_last + 1] -= 1
+                        cursor += length
+                    elif op in {"D", "N"}:
+                        cursor += length
+            else:
+                change[first] += 1
+                change[last + 1] -= 1
             aligned += 1
             starts[(first - 1) // width] = starts.get((first - 1) // width, 0) + 1
             ends[(last - 1) // width] = ends.get((last - 1) // width, 0) + 1

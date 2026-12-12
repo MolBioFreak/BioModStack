@@ -32,7 +32,7 @@ def context(tmp_path):
     params = dict(structure_validator='protenix_v2', protenix_use_msa=True,
                   msa_provider='colabfold_api', protenix_msa_backend='colabfold_api',
                   colabfold_pairing_mode='unpaired', colabfold_use_env=False,
-                  protenix_seeds='7,9', run_frustrampnn=False)
+                  protenix_seeds='7,9', run_frustratometer=False)
     identity = SourceIdentity('a' * 40, 'b' * 40)
     plan = nextflow.build_selected_execution_plan(model_id='antibody_child', mode='validation_batch',
         entrypoint='workflows/antibody_child.nf', requested=canonical_bytes(params),

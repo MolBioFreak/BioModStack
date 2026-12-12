@@ -6,9 +6,13 @@ from services import ont_local_images
 @pytest.mark.parametrize("env,installed,expected", [
     ({}, {"docker", "podman"}, "docker"),
     ({}, {"podman"}, "podman"),
+    ({}, {"apptainer"}, "apptainer"),
+    ({}, {"singularity"}, "singularity"),
     ({}, set(), "docker"),
     ({"BMS_CONTAINER_RUNTIME": "podman"}, {"docker", "podman"}, "podman"),
+    ({"BMS_CONTAINER_RUNTIME": "apptainer"}, {"docker", "apptainer"}, "apptainer"),
     ({"BMS_ONT_CONTAINER_RUNTIME": "docker", "BMS_CONTAINER_RUNTIME": "podman"}, {"docker", "podman"}, "docker"),
+    ({"BMS_ONT_CONTAINER_RUNTIME": "apptainer", "BMS_CONTAINER_RUNTIME": "docker"}, {"docker", "apptainer"}, "apptainer"),
 ])
 def test_one_runtime_choice_for_every_ont_signal_tool(monkeypatch, env, installed, expected):
     for name in ("BMS_ONT_CONTAINER_RUNTIME", "BMS_CONTAINER_RUNTIME"):

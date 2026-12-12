@@ -5829,7 +5829,7 @@
         "source": "configs/metrics/refolding_oracles/af3.yaml",
         "default_scope": "selected Hydra group composition"
       },
-      "of3": {
+      "protenix": {
         "schema": {
           "type": "object",
           "additionalProperties": false,
@@ -5840,14 +5840,14 @@
               "properties": {
                 "_target_": {
                   "type": "string",
-                  "default": "rfproteina.metrics.oracles.af3_oracle.AF3Oracle",
-                  "const": "rfproteina.metrics.oracles.af3_oracle.AF3Oracle",
+                  "default": "bms_rfd4.protenix_oracle.ProtenixOracle",
+                  "const": "bms_rfd4.protenix_oracle.ProtenixOracle",
                   "x-authority": "profile",
                   "readOnly": true
                 },
                 "oracle_name": {
                   "type": "string",
-                  "default": "of3"
+                  "default": "protenix"
                 },
                 "aggregation": {
                   "type": "array",
@@ -5880,6 +5880,7 @@
                 "required_tags_any": {
                   "type": "array",
                   "default": [
+                    "protenix_refolding",
                     "af3_refolding",
                     "unconditional_refolding",
                     "motif_scaffold_refolding",
@@ -5894,6 +5895,36 @@
                     "type": "string",
                     "default": "af3_refolding"
                   }
+                },
+                "num_recycles": {
+                  "type": "integer",
+                  "default": 5,
+                  "x-ui-control": "number"
+                },
+                "num_diffusion_samples": {
+                  "type": "integer",
+                  "default": 1,
+                  "x-ui-control": "number"
+                },
+                "num_steps": {
+                  "type": "integer",
+                  "default": 200,
+                  "x-ui-control": "number"
+                },
+                "update": {
+                  "type": "string",
+                  "default": "exponential",
+                  "x-ui-control": "text"
+                },
+                "schedule": {
+                  "type": "string",
+                  "default": "geometric",
+                  "x-ui-control": "text"
+                },
+                "no_fp8": {
+                  "type": "boolean",
+                  "default": false,
+                  "x-ui-control": "checkbox"
                 }
               }
             },
@@ -5903,14 +5934,14 @@
               "properties": {
                 "_target_": {
                   "type": "string",
-                  "default": "rfproteina.metrics.oracles.af3_oracle.AF3Oracle",
-                  "const": "rfproteina.metrics.oracles.af3_oracle.AF3Oracle",
+                  "default": "bms_rfd4.protenix_oracle.ProtenixOracle",
+                  "const": "bms_rfd4.protenix_oracle.ProtenixOracle",
                   "x-authority": "profile",
                   "readOnly": true
                 },
                 "oracle_name": {
                   "type": "string",
-                  "default": "of3_ppi"
+                  "default": "protenix_ppi"
                 },
                 "template_query": {
                   "type": "string",
@@ -5954,6 +5985,36 @@
                     "type": "string",
                     "default": "ppi_refolding"
                   }
+                },
+                "num_recycles": {
+                  "type": "integer",
+                  "default": 5,
+                  "x-ui-control": "number"
+                },
+                "num_diffusion_samples": {
+                  "type": "integer",
+                  "default": 1,
+                  "x-ui-control": "number"
+                },
+                "num_steps": {
+                  "type": "integer",
+                  "default": 200,
+                  "x-ui-control": "number"
+                },
+                "update": {
+                  "type": "string",
+                  "default": "exponential",
+                  "x-ui-control": "text"
+                },
+                "schedule": {
+                  "type": "string",
+                  "default": "geometric",
+                  "x-ui-control": "text"
+                },
+                "no_fp8": {
+                  "type": "boolean",
+                  "default": false,
+                  "x-ui-control": "checkbox"
                 }
               }
             },
@@ -5963,14 +6024,14 @@
               "properties": {
                 "_target_": {
                   "type": "string",
-                  "default": "rfproteina.metrics.oracles.af3_oracle.AF3Oracle",
-                  "const": "rfproteina.metrics.oracles.af3_oracle.AF3Oracle",
+                  "default": "bms_rfd4.protenix_oracle.ProtenixOracle",
+                  "const": "bms_rfd4.protenix_oracle.ProtenixOracle",
                   "x-authority": "profile",
                   "readOnly": true
                 },
                 "oracle_name": {
                   "type": "string",
-                  "default": "of3_dna"
+                  "default": "protenix_dna"
                 },
                 "template_query": {
                   "type": "string",
@@ -6013,6 +6074,36 @@
                     "type": "string",
                     "default": "dna_refolding"
                   }
+                },
+                "num_recycles": {
+                  "type": "integer",
+                  "default": 5,
+                  "x-ui-control": "number"
+                },
+                "num_diffusion_samples": {
+                  "type": "integer",
+                  "default": 1,
+                  "x-ui-control": "number"
+                },
+                "num_steps": {
+                  "type": "integer",
+                  "default": 200,
+                  "x-ui-control": "number"
+                },
+                "update": {
+                  "type": "string",
+                  "default": "exponential",
+                  "x-ui-control": "text"
+                },
+                "schedule": {
+                  "type": "string",
+                  "default": "geometric",
+                  "x-ui-control": "text"
+                },
+                "no_fp8": {
+                  "type": "boolean",
+                  "default": false,
+                  "x-ui-control": "checkbox"
                 }
               }
             },
@@ -6022,14 +6113,14 @@
               "properties": {
                 "_target_": {
                   "type": "string",
-                  "default": "rfproteina.metrics.oracles.af3_oracle.AF3Oracle",
-                  "const": "rfproteina.metrics.oracles.af3_oracle.AF3Oracle",
+                  "default": "bms_rfd4.protenix_oracle.ProtenixOracle",
+                  "const": "bms_rfd4.protenix_oracle.ProtenixOracle",
                   "x-authority": "profile",
                   "readOnly": true
                 },
                 "oracle_name": {
                   "type": "string",
-                  "default": "af3_apo"
+                  "default": "protenix_apo"
                 },
                 "aggregation": {
                   "type": "array",
@@ -6063,13 +6154,43 @@
                     "type": "string",
                     "default": "apo_refolding"
                   }
+                },
+                "num_recycles": {
+                  "type": "integer",
+                  "default": 5,
+                  "x-ui-control": "number"
+                },
+                "num_diffusion_samples": {
+                  "type": "integer",
+                  "default": 1,
+                  "x-ui-control": "number"
+                },
+                "num_steps": {
+                  "type": "integer",
+                  "default": 200,
+                  "x-ui-control": "number"
+                },
+                "update": {
+                  "type": "string",
+                  "default": "exponential",
+                  "x-ui-control": "text"
+                },
+                "schedule": {
+                  "type": "string",
+                  "default": "geometric",
+                  "x-ui-control": "text"
+                },
+                "no_fp8": {
+                  "type": "boolean",
+                  "default": false,
+                  "x-ui-control": "checkbox"
                 }
               }
             }
           }
         },
         "package": "metrics.refolding_oracles",
-        "source": "configs/metrics/refolding_oracles/of3.yaml",
+        "source": "scripts/bms_rfd4/configs/metrics/refolding_oracles/protenix.yaml",
         "default_scope": "selected Hydra group composition"
       }
     },
@@ -9001,8 +9122,17 @@
       "properties": {
         "resolve_symmetry": {
           "type": "array",
-          "items": {"type": "string", "enum": ["atom", "subunit"]},
-          "default": ["subunit", "atom"],
+          "items": {
+            "type": "string",
+            "enum": [
+              "atom",
+              "subunit"
+            ]
+          },
+          "default": [
+            "subunit",
+            "atom"
+          ],
           "x-ui-control": "table"
         },
         "required_tags_all": {
@@ -9513,8 +9643,17 @@
       "properties": {
         "resolve_symmetry": {
           "type": "array",
-          "items": {"type": "string", "enum": ["atom", "subunit"]},
-          "default": ["subunit", "atom"],
+          "items": {
+            "type": "string",
+            "enum": [
+              "atom",
+              "subunit"
+            ]
+          },
+          "default": [
+            "subunit",
+            "atom"
+          ],
           "x-ui-control": "table"
         },
         "required_tags_all": {
@@ -12374,6 +12513,211 @@
           "default": "auto",
           "type": "string",
           "x-ui-control": "text"
+        }
+      }
+    },
+    "bms_rfd4.protenix_oracle.ProtenixOracle": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required_tags_all": {
+          "default": null,
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-ui-control": "table"
+        },
+        "required_tags_any": {
+          "default": null,
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-ui-control": "table"
+        },
+        "prohibited_tags": {
+          "default": null,
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-ui-control": "table"
+        },
+        "aggregation": {
+          "default": null,
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-ui-control": "table"
+        },
+        "oracle_name": {
+          "default": "af3",
+          "type": "string",
+          "x-ui-control": "text"
+        },
+        "pre_oracle_transform": {
+          "type": "null",
+          "default": null,
+          "x-ui-control": "text"
+        },
+        "template_query": {
+          "default": null,
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-ui-control": "text"
+        },
+        "frac_under_thresholds": {
+          "default": null,
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-ui-control": "table"
+        },
+        "extra_af3_flags": {
+          "default": null,
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-ui-control": "table"
+        },
+        "seed": {
+          "default": null,
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-ui-control": "number"
+        },
+        "preserve_res_id": {
+          "default": true,
+          "type": "boolean",
+          "x-ui-control": "checkbox"
+        },
+        "num_recycles": {
+          "type": "integer",
+          "default": 5,
+          "x-ui-control": "number"
+        },
+        "num_diffusion_samples": {
+          "type": "integer",
+          "default": 1,
+          "x-ui-control": "number"
+        },
+        "num_steps": {
+          "type": "integer",
+          "default": 200,
+          "x-ui-control": "number"
+        },
+        "update": {
+          "type": "string",
+          "default": "exponential",
+          "x-ui-control": "text"
+        },
+        "schedule": {
+          "type": "string",
+          "default": "geometric",
+          "x-ui-control": "text"
+        },
+        "no_fp8": {
+          "type": "boolean",
+          "default": false,
+          "x-ui-control": "checkbox"
         }
       }
     }

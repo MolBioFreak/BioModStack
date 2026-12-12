@@ -1,0 +1,156 @@
+Bootstrap: docker
+From: nvidia/cuda@sha256:520292dbb4f755fd360766059e62956e9379485d9e073bbd2f6e3c20c270ed66
+Stage: builder
+
+%files
+    patches/fmm-gcc13-allocator.patch /opt/fmm-gcc13-allocator.patch
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        pkg-config \
+        libfftw3-dev \
+        libhwloc-dev \
+        libblas-dev \
+        liblapack-dev \
+        zlib1g-dev \
+        gawk \
+        patch \
+        xxd \
+        python3 \
+        git \
+        curl \
+        ca-certificates
+    rm -rf /var/lib/apt/lists/*
+
+    # 1. Download and verify pinned official FMM Constant-pH + PLUMED assets
+    mkdir -p /opt/cphmd-assets
+    cd /opt/cphmd-assets
+    BASE_URL="https://grubmueller.pages.mpcdf.de/docs-gromacs-fmm-constantph/files"
+    curl -fsSL "${BASE_URL}/plumed-2.10.0.tar.gz" -o plumed-2.10.0.tar.gz
+    curl -fsSL "${BASE_URL}/gromacs-2024.3-fmmcph.tar.gz" -o gromacs-2024.3-fmmcph.tar.gz
+    curl -fsSL "${BASE_URL}/charmm36m-lambdadyn.ff.tar.gz" -o charmm36m-lambdadyn.ff.tar.gz
+    curl -fsSL "${BASE_URL}/amber99sb-star-ildn-lambdadyn.ff.tar.gz" -o amber99sb-star-ildn-lambdadyn.ff.tar.gz
+    echo "5aaf718ac530a1c8df6e0644c22acc84ad4202778106a1d584477057775f2995  plumed-2.10.0.tar.gz" | sha256sum -c -
+    echo "2f7d19729f184ee08639cd7060234060d5f35ac6decb77c33374861e509cb182  gromacs-2024.3-fmmcph.tar.gz" | sha256sum -c -
+    echo "3c7f481aa39fbc86212e40f3504c713f45545a7158477ca00830206b09e6740e  charmm36m-lambdadyn.ff.tar.gz" | sha256sum -c -
+    echo "4c7d67c002148d8e7e61e18a8a49c474ad10a010d56e7580a446926e0c43d386  amber99sb-star-ildn-lambdadyn.ff.tar.gz" | sha256sum -c -
+
+    # 2. Build PLUMED 2.10.0 (no MPI) with the official gromacs-2024.3-fmmcph patch set
+    tar -xzf /opt/cphmd-assets/plumed-2.10.0.tar.gz -C /opt
+    tar -xzf /opt/cphmd-assets/gromacs-2024.3-fmmcph.tar.gz -C /opt/plumed-2.10.0/patches/
+    cd /opt/plumed-2.10.0
+    ./configure --prefix=/usr/local/plumed --disable-mpi
+    PLUMED_JOBS="$(nproc)"
+    if [ "${PLUMED_JOBS}" -gt 12 ]; then
+        PLUMED_JOBS=12
+    fi
+    make -j"${PLUMED_JOBS}"
+    make install
+    export PATH="/usr/local/plumed/bin:${PATH}"
+    export LD_LIBRARY_PATH="/usr/local/plumed/lib:${LD_LIBRARY_PATH:-}"
+    export PKG_CONFIG_PATH="/usr/local/plumed/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+    cd /opt
+    rm -rf /opt/plumed-2.10.0
+
+    # 3. Clone pinned grubmueller/fmm constant_ph_stable, apply GCC 13 allocator fix, and patch with PLUMED
+    git clone --branch constant_ph_stable --single-branch --depth 1 https://gitlab.mpcdf.mpg.de/grubmueller/fmm.git /opt/fmm-src
+    if [ "$(git -C /opt/fmm-src rev-parse HEAD)" != "dcadbf2f0f8353bf3cb690f0664870039a1363be" ]; then
+        git -C /opt/fmm-src fetch --depth 1 origin dcadbf2f0f8353bf3cb690f0664870039a1363be
+        git -C /opt/fmm-src checkout --detach FETCH_HEAD
+    fi
+    test "$(git -C /opt/fmm-src rev-parse HEAD)" = "dcadbf2f0f8353bf3cb690f0664870039a1363be"
+    cd /opt/fmm-src
+    patch -p0 < /opt/fmm-gcc13-allocator.patch
+    plumed patch -p -e gromacs-2024.3-fmmcph --shared
+
+    # 4. Build GROMACS FMM + Constant-pH with CUDA 12.8 (Turing through Blackwell)
+    mkdir -p /opt/fmm-src/build
+    cd /opt/fmm-src/build
+    cmake .. \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr/local/gromacs \
+        -DCMAKE_POLICY_DEFAULT_CMP0146=OLD \
+        -DGMX_GPU=CUDA \
+        -DCUDA_TOOLKIT_ROOT_DIR=/usr/local/cuda \
+        -DGMX_CUDA_TARGET_SM="75;80;86;89;90;100;120" \
+        -DGMX_CUDA_TARGET_COMPUTE="120" \
+        -DGMX_SIMD=AVX2_256 \
+        -DGMX_FFT_LIBRARY=fftw3 \
+        -DGMX_MPI=OFF \
+        -DGMX_THREAD_MPI=ON \
+        -DGMX_OPENMP=ON \
+        -DGMX_DOUBLE=OFF \
+        -DGMX_WITH_FMM=ON \
+        -DGMX_CONSTANTPH=ON \
+        -DGMX_HWLOC=ON \
+        -DREGRESSIONTEST_DOWNLOAD=OFF \
+        -DBUILD_TESTING=OFF
+
+    BUILD_JOBS="$(nproc)"
+    if [ "${BUILD_JOBS}" -gt 8 ]; then
+        BUILD_JOBS=8
+    fi
+    make -j"${BUILD_JOBS}"
+    make install
+    tar -xzf /opt/cphmd-assets/charmm36m-lambdadyn.ff.tar.gz -C /usr/local/gromacs/share/gromacs/top/
+    tar -xzf /opt/cphmd-assets/amber99sb-star-ildn-lambdadyn.ff.tar.gz -C /usr/local/gromacs/share/gromacs/top/
+    cd /opt
+    rm -rf /opt/fmm-src /opt/fmm-gcc13-allocator.patch /opt/cphmd-assets
+
+Bootstrap: docker
+From: nvidia/cuda@sha256:133c78a0575303be34164d0b90137a042172bdf60696af01a3c424ab402d86e2
+Stage: final
+
+%files from builder
+    /usr/local/gromacs /usr/local/gromacs
+    /usr/local/plumed /usr/local/plumed
+
+%labels
+    org.opencontainers.image.title "BioModStack GROMACS FMM Constant-pH + PLUMED runtime"
+    org.opencontainers.image.version "2024-fmm-cphmd-plumed-2.10"
+    org.opencontainers.image.base.name "nvidia/cuda@sha256:133c78a0575303be34164d0b90137a042172bdf60696af01a3c424ab402d86e2"
+    org.biomodstack.runtime.id "gromacs-fmm-constantph"
+    org.biomodstack.gromacs_fmm.commit "dcadbf2f0f8353bf3cb690f0664870039a1363be"
+    org.biomodstack.plumed.version "2.10.0"
+    org.biomodstack.plumed.source.sha256 "5aaf718ac530a1c8df6e0644c22acc84ad4202778106a1d584477057775f2995"
+    org.biomodstack.gromacs.variant "avx2_256"
+    org.biomodstack.gromacs.cuda_architectures "75;80;86;89;90;100;120"
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        python3 \
+        python3-numpy \
+        python3-scipy \
+        libcufft-12-8 \
+        libgomp1 \
+        libfftw3-single3 \
+        libhwloc15 \
+        libblas3 \
+        liblapack3 \
+        zlib1g \
+        ca-certificates
+    rm -rf /var/lib/apt/lists/*
+    ldconfig
+
+%environment
+    export PATH="/usr/local/gromacs/bin:/usr/local/plumed/bin:${PATH}"
+    export LD_LIBRARY_PATH="/usr/local/gromacs/lib:/usr/local/plumed/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+    export PLUMED_KERNEL="/usr/local/plumed/lib/libplumedKernel.so"
+
+%test
+    set -eu
+    command -v gmx
+    command -v plumed
+    gmx --version
+    plumed info --version
+    test -f /usr/local/plumed/lib/libplumedKernel.so
+    test -d /usr/local/gromacs/share/gromacs/top/charmm36m-lambdadyn.ff
+    test -d /usr/local/gromacs/share/gromacs/top/amber99sb-star-ildn-lambdadyn.ff

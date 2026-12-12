@@ -24,7 +24,7 @@ async def seed_request(admission, monkeypatch, target_kind=None):
     inputs = get_inputs_dir()
     inputs.mkdir(parents=True, exist_ok=True)
     pdb = inputs / 'seed-source.pdb'
-    pdb.write_bytes((Path(__file__).parent / 'fixtures/md/1AKI.pdb').read_bytes())
+    pdb.write_bytes((Path(__file__).resolve().parents[1] / 'assets/md/admitted_structures/1AKI.pdb').read_bytes())
     target = inputs / 'target-reference.pdb'
     target.write_bytes(pdb.read_bytes())
     monkeypatch.setattr(jobs, '_resolve_design_structure_path', lambda value: Path(value))
@@ -39,7 +39,7 @@ async def seed_request(admission, monkeypatch, target_kind=None):
                 'workflow_type': 'antibody', 'boltz_use_msa': False,
                 'seq_design_fampnn': False, 'seq_design_antifold': False,
                 'seq_design_proteinmpnn': False, 'run_structure_validation': False,
-                'run_frustrampnn': False, 'run_maturation': False},
+                'run_frustratometer': False, 'run_maturation': False},
             execution_source_revision='1' * 40, execution_source_tree='2' * 40,
             output_dir=str(inputs), stage_family='boltzgen', stage_mode='antibody')
         design = Design(id='source-design', name='source', job_id=root.id, pdb_path=str(pdb),

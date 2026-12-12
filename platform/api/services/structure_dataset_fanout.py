@@ -312,7 +312,14 @@ async def fan_out_structure_dataset(
 ) -> StructureDatasetFanoutResult:
     """Serialize deterministic filesystem publication through rollback cleanup."""
 
-    owner_root = Path(str(parent_job.child_output_dir or parent_job.output_dir or ""))
+    from services.storage_paths import resolve_lexical_storage_path
+    raw_owner_root = str(parent_job.child_output_dir or parent_job.output_dir or "").strip()
+    if not raw_owner_root:
+        raise StructureDatasetFanoutError("fan-out parent output root is unavailable")
+    try:
+        owner_root = resolve_lexical_storage_path(raw_owner_root)
+    except ValueError as exc:
+        raise StructureDatasetFanoutError("fan-out parent output root is unavailable") from exc
     if not owner_root.is_absolute() or not owner_root.is_dir() or owner_root.is_symlink():
         raise StructureDatasetFanoutError("fan-out parent output root is unavailable")
     lock_path = owner_root / ".structure_dataset_fanout.lock"

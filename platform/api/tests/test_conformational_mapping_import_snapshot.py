@@ -25,7 +25,7 @@ from services.conformational_mapping.import_snapshot import (
     build_import_snapshot_from_mmcif,
     build_staged_import_snapshots,
 )
-from services.frustrampnn.settings import default_settings
+from services.conformational_mapping.frustratometer_adapter import default_cm_frustratometer_settings
 
 
 MMCIF = b"""data_minimal
@@ -497,7 +497,8 @@ async def test_local_application_upload_and_submit_materializes_snapshot_and_job
     # not execute a container or claim scientific runtime qualification.
     containers = tmp_path / "containers"
     containers.mkdir()
-    (containers / "frustrampnn.sif").write_bytes(b"isolated runtime presence fixture")
+    sif_bytes = b"isolated runtime presence fixture"
+    (containers / "pytorch_frustratometer.sif").write_bytes(sif_bytes)
     monkeypatch.setattr(cm_router, "get_container_dir", lambda: containers)
     monkeypatch.setattr(submission, "get_container_dir", lambda: containers)
     request = Request({
@@ -514,13 +515,9 @@ async def test_local_application_upload_and_submit_materializes_snapshot_and_job
             file=UploadFile(filename="minimal.cif", file=io.BytesIO(MMCIF)),
             session=session,
         )
-        operator_settings = default_settings().model_dump(mode="json", exclude_none=False)
-        operator_settings.pop("settings_value_origin")
-        operator_settings["classification_policy"] = {
-            "mode": "custom",
-            "high_max": -0.75,
-            "minimal_min": 0.7,
-        }
+        operator_settings = default_cm_frustratometer_settings()
+        operator_settings["electrostatics"] = False
+        operator_settings["cutoff"] = 8.5
         body = SubmitRequest.model_validate({
             "name": "minimal imported mmCIF",
             "idempotency_key": "minimal-import-v1",
@@ -531,21 +528,21 @@ async def test_local_application_upload_and_submit_materializes_snapshot_and_job
             "feature_policy": {"mode": "features_disabled_control_v1"},
             "runtime_policy": {"use_default_params": True},
             "analysis_policy": submission._canonical_analysis_policy(),
-            "frustrampnn_settings": operator_settings,
+            "frustratometer_settings": operator_settings,
         })
         from services.nextflow import compile_native_workflow_provision_request
-        from services.remote_execution.contracts import WorkflowProvisionSelection
+        from services.remote_execution.contracts import ConformationalMappingProvisionWorkflow
         from services.remote_execution import bundle
         monkeypatch.setattr(bundle, "current_source_identity", lambda: ("a" * 40, "b" * 40))
-        selection = WorkflowProvisionSelection(kind="workflow", workflow_request={
-            "workflow_type": "conformational_mapping", "request": body})
+        workflow_req = ConformationalMappingProvisionWorkflow.model_construct(
+            workflow_type="conformational_mapping", request=body
+        )
         before = {str(path): path.read_bytes() for path in (tmp_path / "data").rglob("*") if path.is_file()}
-        plan = await compile_native_workflow_provision_request(selection.workflow_request, request, session)
+        plan = await compile_native_workflow_provision_request(workflow_req, request, session)
         assert plan.model_id == "conformational_mapping"
         assert not hasattr(plan, "command")
         assert json.loads(plan.requested_json) == body.model_dump(mode="json")
-        assert json.loads(plan.effective_json)["cm_request"]["frustrampnn_settings"] == {
-            **operator_settings, "settings_value_origin": "operator_request"}
+        assert json.loads(plan.effective_json)["cm_request"]["frustratometer_settings"] == operator_settings
         assert json.loads(plan.native_parameters_json)["input_bindings"][0]["sha256"] == hashlib.sha256(MMCIF).hexdigest()
         assert await session.scalar(select(func.count()).select_from(Job)) == 0
         assert not (tmp_path / "results").exists()
@@ -555,13 +552,11 @@ async def test_local_application_upload_and_submit_materializes_snapshot_and_job
         with monkeypatch.context() as auth:
             auth.setattr(submission, "_authorization_enabled", lambda: True)
             with pytest.raises(HTTPException) as denied:
-                await compile_native_workflow_provision_request(selection.workflow_request, request, session)
+                await compile_native_workflow_provision_request(workflow_req, request, session)
             assert denied.value.status_code == 403
             request.state.authenticated_principal = {"subject": submission._PERSONAL_WORKFLOW_PRINCIPAL, "roles": ["operator"]}
-            authorized = await compile_native_workflow_provision_request(selection.workflow_request, request, session)
+            authorized = await compile_native_workflow_provision_request(workflow_req, request, session)
             assert authorized.plan_sha256 == plan.plan_sha256
-        replay = WorkflowProvisionSelection.model_validate_json(selection.model_dump_json())
-        assert replay.model_dump() == selection.model_dump()
         request.state.authenticated_principal = {"subject": "test-operator", "roles": ["operator"]}
         response = Response()
         receipt = await cm_router.submit_request(body, request, response, session)
@@ -570,16 +565,13 @@ async def test_local_application_upload_and_submit_materializes_snapshot_and_job
         assert await session.scalar(select(func.count()).select_from(Job)) == 1
         job = await session.get(Job, receipt["job_id"])
         assert job is not None
-        assert job.vram_estimate_mb == 12_000
+        assert job.vram_estimate_mb == 2_048
         assert job.sequence_length == 2
         assert await session.scalar(select(func.count()).select_from(ConformationalMappingRequest)) == 1
         persisted_request = await session.scalar(select(ConformationalMappingRequest))
         assert persisted_request is not None
-        assert persisted_request.request_json["frustrampnn_settings"] == {
-            **operator_settings,
-            "settings_value_origin": "operator_request",
-        }
-        assert persisted_request.request_json["frustrampnn_requiredness"] == "required"
+        assert persisted_request.request_json["frustratometer_settings"] == operator_settings
+        assert persisted_request.request_json["frustratometer_requiredness"] == "required"
         selected_input = persisted_request.request_json["run_record"]["selected_input"]
         assert selected_input["model_id"] == "1"
         assert selected_input["chain_ids"] == ["A"]
@@ -608,8 +600,8 @@ async def test_local_application_upload_and_submit_materializes_snapshot_and_job
     assert (root / "registered_import" / "cm_import_receipt_v1.json").is_file()
     runtime_registry = json.loads((root / "cm_runtime_registry_v1.json").read_text())
     assert runtime_registry["analysis_runtime"] == {
-        "container_name": "frustrampnn.sif",
-        "container_sha256": "c4bd2ad605d49eee37d836f718d3d826d52c8b237a37e6081be2952ac3be72da",
+        "container_name": "pytorch_frustratometer.sif",
+        "container_sha256": hashlib.sha256(sif_bytes).hexdigest(),
     }
     await engine.dispose()
 

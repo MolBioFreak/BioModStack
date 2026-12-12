@@ -15,9 +15,10 @@ if not Path('/mnt/seed/source-sha').is_file() or not ROOT.is_dir():
 OUT = Path('/home/ubuntu/evidence')
 OUT.mkdir(exist_ok=True)
 rows = []
+_runtime_dir = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
 env = dict(os.environ, BMS_HOME=str(ROOT), BMS_PYTHON_ROOT='/home/ubuntu/python-runtime',
            BMS_FRONTEND_ROOT='/home/ubuntu/frontend-runtime', PYTHONDONTWRITEBYTECODE='1',
-           XDG_RUNTIME_DIR='/run/user/1000', DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/1000/bus',
+           XDG_RUNTIME_DIR=_runtime_dir, DBUS_SESSION_BUS_ADDRESS=f'unix:path={_runtime_dir}/bus',
            PATH='/opt/bms-node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin')
 
 

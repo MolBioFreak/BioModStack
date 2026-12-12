@@ -10,7 +10,7 @@ from database import Design, Job, JobArtifact
 from services.result_state_integrity import finalize_successful_job
 from services.rfd4_proteina_results import read_published_generation_page
 from test_denovo_canonical_return import native_tree
-from test_remote_lifecycle_gaps import store  # noqa: F401  (fixture)
+from _remote_fixtures import store  # noqa: F401  (fixture)
 
 
 def _success(tree_root):

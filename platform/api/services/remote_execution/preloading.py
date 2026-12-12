@@ -16,12 +16,75 @@ import uuid
 from sqlalchemy import func, select, update
 from database import ExecutionTarget, Job
 from .bundle import current_source_identity
-from .contracts import (PreloadProgress, ProvisionRequest, ProvisionSelection, CachedArtifactReceipt,
+from .contracts import (REGISTERED_PROVIDERS, PreloadProgress, ProvisionRequest, ProvisionSelection, CachedArtifactReceipt,
     WorkflowProvisionRequest, WorkflowProvisionSelection, WorkflowPackRequest, WorkflowPackSelection)
 from .progress import PRELOAD_ACTIVE_PHASES, preload_idle_clause
+from . import manifest_store
+
+_PRELOAD_COMPACT_KEYS = (
+    'artifacts_sha256', 'artifact_progress_sha256',
+    'artifacts_count', 'artifact_progress_count',
+)
+
+
+def compact_preload_dict(progress: PreloadProgress | dict) -> dict:
+    """Keep preload JSON compact in SQLite by externalizing large artifact rosters."""
+    raw = progress.model_dump(mode='json') if hasattr(progress, 'model_dump') else dict(progress)
+    limit = manifest_store.COMPACT_ARTIFACT_INLINE_LIMIT
+    artifacts = raw.get('artifacts')
+    if isinstance(artifacts, list) and len(artifacts) > limit:
+        sha, _ = manifest_store.put_json(artifacts)
+        raw.pop('artifacts', None)
+        raw['artifacts_sha256'] = sha
+        raw['artifacts_count'] = len(artifacts)
+    artifact_progress = raw.get('artifact_progress')
+    if isinstance(artifact_progress, list) and len(artifact_progress) > limit:
+        sha, _ = manifest_store.put_json(artifact_progress)
+        raw.pop('artifact_progress', None)
+        raw['artifact_progress_sha256'] = sha
+        raw['artifact_progress_count'] = len(artifact_progress)
+    return raw
+
+
+def compact_preload_json(progress: PreloadProgress) -> str:
+    """Serialize preload JSON, keeping small inline rosters on model_dump_json()."""
+    limit = manifest_store.COMPACT_ARTIFACT_INLINE_LIMIT
+    if len(progress.artifacts) <= limit and len(progress.artifact_progress) <= limit:
+        return progress.model_dump_json()
+    return json.dumps(compact_preload_dict(progress))
+
+
+def hydrate_preload_dict(raw: dict) -> dict:
+    """Hydrate a compact or legacy preload dict into the strict PreloadProgress wire shape."""
+    data = dict(raw)
+    artifacts_sha = data.pop('artifacts_sha256', None)
+    data.pop('artifacts_count', None)
+    if 'artifacts' not in data:
+        loaded = manifest_store.get_json(artifacts_sha) if isinstance(artifacts_sha, str) else None
+        data['artifacts'] = loaded if isinstance(loaded, list) else []
+    progress_sha = data.pop('artifact_progress_sha256', None)
+    data.pop('artifact_progress_count', None)
+    if 'artifact_progress' not in data:
+        loaded = manifest_store.get_json(progress_sha) if isinstance(progress_sha, str) else None
+        data['artifact_progress'] = loaded if isinstance(loaded, list) else []
+    return data
+
+
+def compact_artifact_inventory_dict(observed: dict) -> dict:
+    """Keep artifact_inventory compact in SQLite by externalizing large artifact rosters."""
+    data = dict(observed)
+    artifacts = data.get('artifacts')
+    if isinstance(artifacts, list):
+        data['artifact_count'] = len(artifacts)
+        if len(artifacts) > manifest_store.COMPACT_ARTIFACT_INLINE_LIMIT:
+            sha, _ = manifest_store.put_json(artifacts)
+            data.pop('artifacts', None)
+            data['artifacts_sha256'] = sha
+    return data
 from .claims import has_target_claims, target_idle_clause
 from .targets import (ExecutionTargetError, INVENTORY_MAX_AGE_SECONDS, get_target,
     inventory_fresh, _target_response, target_status, artifact_summary, _has_preparation_conflicts)
+from . import hf_assets
 from .transport import RemoteConnection, RemoteHelperError
 
 
@@ -33,6 +96,7 @@ SAFE_FAILURE_REASONS = frozenset({
     "Remote transport timed out",
     "Remote SSH host key changed",
     "Prewarm source identity does not match current committed source",
+    *hf_assets.ERROR_MESSAGES.values(),
 })
 
 
@@ -78,6 +142,32 @@ def endpoint(target):
     return (target.host, target.port, target.username, target.remote_root, target.host_key_sha256)
 
 
+def _resolve_target_provider(
+    target_id,
+    provider=None,
+    provider_instance_id=None,
+    *,
+    fallback_provider: str | None = None,
+) -> tuple[str, str | None]:
+    raw_provider = str(provider or "").strip().lower()
+    raw_id = str(target_id or "").strip()
+    raw_instance = str(provider_instance_id or "").strip() or None
+    if not raw_provider and ":" in raw_id:
+        prefix, _, suffix = raw_id.partition(":")
+        candidate = prefix.strip().lower()
+        if candidate in REGISTERED_PROVIDERS:
+            raw_provider = candidate
+            if raw_instance is None and suffix:
+                raw_instance = suffix
+    if not raw_provider:
+        raw_provider = str(fallback_provider or "").strip().lower() or "vast"
+    if raw_instance is None and raw_id.startswith(f"{raw_provider}:"):
+        suffix = raw_id.removeprefix(f"{raw_provider}:")
+        if suffix:
+            raw_instance = suffix
+    return raw_provider, raw_instance
+
+
 @dataclass(frozen=True)
 class TargetSnapshot:
     """Only immutable authority needed by planning, transport and admission."""
@@ -89,12 +179,36 @@ class TargetSnapshot:
     host_key_sha256: str
     capabilities: dict = field(default_factory=dict)
     managed_inventory: object | None = None
+    provider: str = ""
+    provider_instance_id: str | None = None
+
+    def __post_init__(self):
+        resolved_provider, resolved_instance = _resolve_target_provider(
+            self.id,
+            self.provider,
+            self.provider_instance_id,
+        )
+        if self.provider != resolved_provider:
+            object.__setattr__(self, "provider", resolved_provider)
+        if self.provider_instance_id is None and resolved_instance is not None:
+            object.__setattr__(self, "provider_instance_id", resolved_instance)
 
     @classmethod
     def capture(cls, target):
         from .managed_inventory import project_inventory
-        return cls(target.id, *endpoint(target), deepcopy(target.capabilities or {}),
-                   deepcopy(project_inventory(target)))
+        resolved_provider, resolved_instance = _resolve_target_provider(
+            target.id,
+            getattr(target, "provider", None),
+            getattr(target, "provider_instance_id", None),
+        )
+        return cls(
+            target.id,
+            *endpoint(target),
+            deepcopy(target.capabilities or {}),
+            deepcopy(project_inventory(target)),
+            provider=resolved_provider,
+            provider_instance_id=resolved_instance,
+        )
 
 
 def admission_clause(target):
@@ -264,7 +378,7 @@ class PreloadController:
                            if retry_operation_id is not None else [])
             admitted = await session.execute(update(ExecutionTarget).where(admission_clause(target), *retry_fence).values(
                 provider_metadata=func.json_set(ExecutionTarget.provider_metadata, "$.preload",
-                    func.json(progress.model_dump_json()),
+                    func.json(compact_preload_json(progress)),
                     "$.preload_artifact_summary", func.json(json.dumps(artifact_summary(progress))),
                     "$.preload_cached_artifact_count", len(progress.artifacts))).execution_options(synchronize_session=False))
             if admitted.rowcount != 1:
@@ -283,27 +397,48 @@ class PreloadController:
 
     async def _publish(self, session, target_id, progress, expected_endpoint=None, *, delta=None,
                        summary=None, reset=False):
+        fence = []
+        if expected_endpoint is not None:
+            host, port, username, root, key = expected_endpoint
+            fence = [ExecutionTarget.host == host, ExecutionTarget.port == port,
+                ExecutionTarget.username == username, ExecutionTarget.remote_root == root,
+                ExecutionTarget.host_key_sha256 == key, ExecutionTarget.active.is_(True),
+                ExecutionTarget.state == "ready"]
+        if not progress.cancel_requested:
+            fence.append(func.coalesce(ExecutionTarget.provider_metadata["preload"]["cancel_requested"].as_boolean(), False).is_(False))
         if delta is None:
-            metadata = func.json_set(ExecutionTarget.provider_metadata, "$.preload", func.json(progress.model_dump_json()))
+            metadata = func.json_set(ExecutionTarget.provider_metadata, "$.preload", func.json(compact_preload_json(progress)))
         else:
             metadata = ExecutionTarget.provider_metadata
-            if reset:
-                metadata = func.json_set(metadata, '$.preload.artifact_progress',
-                    func.json(json.dumps([row.model_dump() for row in progress.artifact_progress])))
-            # Bounded JSON row writes; no full-array bind/read/validation on events.
-            for offset in range(0, len(delta), 40):
-                args = []
-                for index, row in delta[offset:offset + 40]:
-                    args.extend((f'$.preload.artifact_progress[{index}]', func.json(row.model_dump_json())))
-                metadata = func.json_set(metadata, *args)
-                changed = await session.execute(update(ExecutionTarget).where(
-                    ExecutionTarget.id == target_id,
-                    ExecutionTarget.provider_metadata['preload']['operation_id'].as_string() == progress.operation_id,
-                ).values(provider_metadata=metadata).execution_options(synchronize_session=False))
-                if changed.rowcount != 1:
-                    await session.rollback()
-                    raise ExecutionTargetError('Preload operation was superseded')
-                metadata = ExecutionTarget.provider_metadata
+            if len(progress.artifact_progress) > manifest_store.COMPACT_ARTIFACT_INLINE_LIMIT:
+                prog_sha, _ = manifest_store.put_json([row.model_dump(mode='json') for row in progress.artifact_progress])
+                metadata = func.json_set(
+                    func.json_remove(metadata, '$.preload.artifact_progress'),
+                    '$.preload.artifact_progress_sha256', prog_sha,
+                    '$.preload.artifact_progress_count', len(progress.artifact_progress),
+                )
+            else:
+                if reset:
+                    metadata = func.json_set(
+                        func.json_remove(metadata, '$.preload.artifact_progress_sha256', '$.preload.artifact_progress_count'),
+                        '$.preload.artifact_progress',
+                        func.json(json.dumps([row.model_dump() for row in progress.artifact_progress])),
+                    )
+                # Bounded JSON row writes; no full-array bind/read/validation on events.
+                for offset in range(0, len(delta), 40):
+                    args = []
+                    for index, row in delta[offset:offset + 40]:
+                        args.extend((f'$.preload.artifact_progress[{index}]', func.json(row.model_dump_json())))
+                    metadata = func.json_set(metadata, *args)
+                    changed = await session.execute(update(ExecutionTarget).where(
+                        ExecutionTarget.id == target_id,
+                        ExecutionTarget.provider_metadata['preload']['operation_id'].as_string() == progress.operation_id,
+                        *fence,
+                    ).values(provider_metadata=metadata).execution_options(synchronize_session=False))
+                    if changed.rowcount != 1:
+                        await session.rollback()
+                        raise ExecutionTargetError('Preload operation was superseded')
+                    metadata = ExecutionTarget.provider_metadata
             metadata = func.json_set(metadata, '$.preload.phase', progress.phase,
                 '$.preload.artifact', progress.artifact, '$.preload.message', progress.message,
                 '$.preload.updated_at', progress.updated_at.isoformat())
@@ -314,20 +449,11 @@ class PreloadController:
         if progress.selection is not None and progress.phase == "source_download_ready":
             if expected_endpoint is None:
                 raise ExecutionTargetError("Worker identity or activity changed during preload")
-            observed = dict(operation_id=progress.operation_id,
+            observed = compact_artifact_inventory_dict(dict(operation_id=progress.operation_id,
                 selection=progress.selection.model_dump(mode="json"), observed_at=progress.updated_at.isoformat(),
                 artifacts=[r.model_dump() for r in progress.artifacts],
-                endpoint_sha256=hashlib.sha256(json.dumps(expected_endpoint).encode()).hexdigest())
+                endpoint_sha256=hashlib.sha256(json.dumps(expected_endpoint).encode()).hexdigest()))
             metadata = func.json_set(metadata, "$.artifact_inventory", func.json(json.dumps(observed)))
-        fence = []
-        if expected_endpoint is not None:
-            host, port, username, root, key = expected_endpoint
-            fence = [ExecutionTarget.host == host, ExecutionTarget.port == port,
-                ExecutionTarget.username == username, ExecutionTarget.remote_root == root,
-                ExecutionTarget.host_key_sha256 == key, ExecutionTarget.active.is_(True),
-                ExecutionTarget.state == "ready"]
-        if not progress.cancel_requested:
-            fence.append(func.coalesce(ExecutionTarget.provider_metadata["preload"]["cancel_requested"].as_boolean(), False).is_(False))
         changed = await session.execute(update(ExecutionTarget).where(
             *fence, ExecutionTarget.id == target_id,
             ExecutionTarget.provider_metadata["preload"]["operation_id"].as_string() == progress.operation_id,
@@ -353,19 +479,23 @@ class PreloadController:
                     # at the repeated transport fence.
                     columns = ('id', 'host', 'port', 'username', 'remote_root',
                                'host_key_sha256', 'active', 'state')
+                    from db_dialect import json_text
+
                     row = (await session.execute(select(
                         *(getattr(ExecutionTarget, key) for key in columns),
-                        func.json_extract(ExecutionTarget.provider_metadata, '$.inventory'),
-                        func.json_extract(ExecutionTarget.provider_metadata, '$.preload.operation_id'),
-                        func.json_extract(ExecutionTarget.provider_metadata, '$.preload.phase'),
-                        func.json_extract(ExecutionTarget.provider_metadata, '$.preload.cancel_requested'),
+                        json_text(ExecutionTarget.provider_metadata, 'inventory'),
+                        json_text(ExecutionTarget.provider_metadata, 'preload', 'operation_id'),
+                        json_text(ExecutionTarget.provider_metadata, 'preload', 'phase'),
+                        json_text(ExecutionTarget.provider_metadata, 'preload', 'cancel_requested'),
                     ).where(ExecutionTarget.id == target_id))).one_or_none()
                     if row is None:
                         raise ExecutionTargetError("Worker identity or activity changed during preload")
                     target = SimpleNamespace(**dict(zip(columns, row[:len(columns)])),
                         provider_metadata={'inventory': json.loads(row[len(columns)] or '{}')})
                     inventory = target.provider_metadata['inventory']
-                    current = dict(operation_id=row[-3], phase=row[-2], cancel_requested=row[-1])
+                    raw_cancel = row[-1]
+                    cancel_requested = raw_cancel not in (None, False, 0, "", "0", "false", "False")
+                    current = dict(operation_id=row[-3], phase=row[-2], cancel_requested=cancel_requested)
                     if current.get("cancel_requested"):
                         raise asyncio.CancelledError()
                     if (not target.active or target.state != "ready" or not inventory_fresh(target)
@@ -447,11 +577,27 @@ class PreloadController:
                     if admitted_plan is None:
                         target = TargetSnapshot.capture(await get_target(session, target_id))
                     else:
-                        binding = await session.scalar(select(func.json_extract(
-                            ExecutionTarget.capabilities, '$.critical_runtime_binding'
-                        )).where(ExecutionTarget.id == target_id))
-                        target = TargetSnapshot(target_id, *expected_endpoint,
-                            capabilities={'critical_runtime_binding': json.loads(binding or '{}')})
+                        from db_dialect import json_text
+
+                        row = (await session.execute(select(
+                            ExecutionTarget.provider,
+                            ExecutionTarget.provider_instance_id,
+                            json_text(ExecutionTarget.capabilities, 'critical_runtime_binding'),
+                        ).where(ExecutionTarget.id == target_id))).one_or_none()
+                        provider_name, instance_id = _resolve_target_provider(
+                            target_id,
+                            row[0] if row else None,
+                            row[1] if row else (connection.colab_endpoint if connection.provider == "colab" else None),
+                            fallback_provider=connection.provider,
+                        )
+                        binding = row[2] if row else None
+                        target = TargetSnapshot(
+                            target_id,
+                            *expected_endpoint,
+                            capabilities={'critical_runtime_binding': json.loads(binding or '{}')},
+                            provider=provider_name,
+                            provider_instance_id=instance_id,
+                        )
                 if admitted_plan is None:
                     preview, entries = await self._preview(progress.selection, target, compiled_plan=compiled_plan)
                     digest = preview.preview_sha256
@@ -469,8 +615,11 @@ class PreloadController:
                     **download_options)
                 receipt = dict(source_revision=progress.source_revision, source_tree=progress.source_tree,
                     artifacts=prepared['artifacts'] if isinstance(prepared, dict) else prepared)
-                if isinstance(prepared, dict) and 'preparation' in prepared:
-                    receipt['preparation'] = prepared['preparation']
+                if isinstance(prepared, dict):
+                    if 'preparation' in prepared:
+                        receipt['preparation'] = prepared['preparation']
+                    if 'source_artifact' in prepared:
+                        receipt['source_artifact'] = prepared['source_artifact']
             else:
                 prewarm = self.prewarm
                 if prewarm is None:
@@ -541,7 +690,7 @@ class PreloadController:
             raw = (target.provider_metadata or {}).get("preload", {})
             if raw.get("operation_id") != operation_id:
                 raise ExecutionTargetError("Provision operation was superseded")
-            progress = PreloadProgress.model_validate(raw)
+            progress = PreloadProgress.model_validate(hydrate_preload_dict(raw))
             if progress.phase not in PRELOAD_ACTIVE_PHASES:
                 return _target_response(target)
             connection = RemoteConnection.from_target(target)
@@ -563,7 +712,7 @@ class PreloadController:
             latest = (target.provider_metadata or {}).get("preload", {})
             if latest.get("operation_id") != operation_id:
                 raise ExecutionTargetError("Provision operation was superseded")
-            progress = PreloadProgress.model_validate(latest)
+            progress = PreloadProgress.model_validate(hydrate_preload_dict(latest))
             await session.rollback()
             if progress.phase in PRELOAD_ACTIVE_PHASES:
                 quiet = (original_endpoint is not None and original_endpoint == current_endpoint
@@ -583,7 +732,10 @@ class PreloadController:
             return response
 
     async def refresh_inventory(self, session, target_id, *, summary=False):
-        from .managed_inventory import observe_releases, endpoint_digest, project_inventory, saved_manifests
+        from .managed_inventory import (
+            observe_releases, endpoint_digest, project_inventory, saved_manifests,
+            compact_managed_inventory_payload,
+        )
         async with self.lock:
             if self.closed:
                 raise ExecutionTargetError('Preload service is stopping')
@@ -617,8 +769,7 @@ class PreloadController:
                         raise ExecutionTargetError('Worker identity or activity changed during inventory observation')
             try:
                 observed = await observe_releases(RemoteConnection.from_target(target), manifests, fence)
-                payload = dict(manifests=manifests, observation=observed.model_dump(mode='json'),
-                               endpoint_sha256=endpoint_digest(target))
+                payload = compact_managed_inventory_payload(manifests, observed, endpoint_digest(target))
                 value = func.json_set(ExecutionTarget.provider_metadata,
                     '$.managed_inventory', func.json(json.dumps(payload)), '$.managed_boot_id', str(observed.boot_id))
                 changed = await session.execute(update(ExecutionTarget).where(
@@ -655,7 +806,7 @@ class PreloadController:
             rows = (await session.scalars(select(ExecutionTarget).where(
                 ExecutionTarget.provider_metadata["preload"]["phase"].as_string().in_(PRELOAD_ACTIVE_PHASES)))).all()
             for row in rows:
-                progress = PreloadProgress.model_validate(row.provider_metadata["preload"])
+                progress = PreloadProgress.model_validate(hydrate_preload_dict(row.provider_metadata["preload"]))
                 # No remote process observation is inferred from API restart.
                 progress.phase = "recovery_blocked"
                 progress.recovery_required = True

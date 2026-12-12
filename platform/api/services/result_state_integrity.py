@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 import hashlib
 import json
+import os
 import math
 from pathlib import Path
 import re
@@ -102,6 +103,9 @@ def _sequence_native_publication_owner(job: Job):
     if (job.model_id, job.mode) == ("protonpottsmpnn", "redesign"):
         from services import protonpottsmpnn_publication
         return protonpottsmpnn_publication
+    if (job.model_id, job.mode) == ("pytorch_frustratometer", "analyze"):
+        from services.frustratometer import jobs as frustratometer_publication
+        return frustratometer_publication
     if job.model_id == "ligandmpnn":
         from services.ligandmpnn_design import MODES
         if job.mode in MODES:
@@ -172,7 +176,6 @@ def job_expects_design_results(job: Job) -> bool:
         "protein_modification_experimental",
         "proteinmpnn",
         "protenix",
-        "rf3",
         "rfantibody",
         "rfdesign",
     }
@@ -215,8 +218,10 @@ def _in_reviewed_final_dir(owner: Job, resolved: Path) -> bool:
     raw = str(parse_job_params(owner.params).get("plr_final_candidate_dir") or "").strip()
     if not raw or not owner.output_dir:
         return False
-    final_dir = Path(raw).expanduser().resolve()
-    return final_dir.is_relative_to(Path(owner.output_dir).expanduser().resolve()) and resolved.is_relative_to(final_dir)
+    from paths import resolve_runtime_data_path
+    final_dir = resolve_runtime_data_path(raw).resolve()
+    owner_root = resolve_runtime_data_path(owner.output_dir).resolve()
+    return final_dir.is_relative_to(owner_root) and resolved.is_relative_to(final_dir)
 
 
 async def _existing_designs_are_usable(
@@ -238,9 +243,14 @@ async def _existing_designs_are_usable(
         artifact_root = owner.child_output_dir or owner.output_dir or output_dir
         if not artifact_root or not str(design.name or "").strip() or not str(design.pdb_path or "").strip():
             return False
-        output_root = Path(artifact_root).expanduser().resolve()
-        pdb_path = Path(str(design.pdb_path).strip()).expanduser()
-        resolved = pdb_path.resolve() if pdb_path.is_absolute() else (output_root / pdb_path).resolve()
+        from paths import resolve_runtime_data_path
+        output_root = resolve_runtime_data_path(artifact_root).resolve()
+        raw_pdb = str(design.pdb_path).strip()
+        resolved = resolve_runtime_data_path(raw_pdb).resolve()
+        if not resolved.is_file() and not os.path.isabs(raw_pdb):
+            candidate = (output_root / raw_pdb).resolve()
+            if candidate.is_file():
+                resolved = candidate
         if not resolved.is_file() or not (
             resolved.is_relative_to(output_root) or _in_reviewed_final_dir(owner, resolved)
         ):
@@ -276,9 +286,14 @@ async def _binder_design_rows_are_authoritative(
         artifact_root = owner.child_output_dir or owner.output_dir or output_dir
         if not artifact_root:
             return False
-        output_root = Path(artifact_root).expanduser().resolve()
-        pae_path = Path(str(design.aligned_error_path)).expanduser()
-        resolved_pae = pae_path.resolve() if pae_path.is_absolute() else (output_root / pae_path).resolve()
+        from paths import resolve_runtime_data_path
+        output_root = resolve_runtime_data_path(artifact_root).resolve()
+        raw_pae = str(design.aligned_error_path).strip()
+        resolved_pae = resolve_runtime_data_path(raw_pae).resolve()
+        if not resolved_pae.is_file() and not os.path.isabs(raw_pae):
+            candidate = (output_root / raw_pae).resolve()
+            if candidate.is_file():
+                resolved_pae = candidate
         if not resolved_pae.is_relative_to(output_root) or not resolved_pae.is_file():
             return False
     return True
@@ -302,7 +317,8 @@ def _component_publication_is_usable(job: Job) -> bool:
             or not job.aggregated_by_parent):
         return False
     try:
-        root = Path(projection['artifact_root']).resolve(strict=True)
+        from paths import resolve_runtime_data_path
+        root = resolve_runtime_data_path(projection['artifact_root']).resolve(strict=True)
         references = projection['result']['references']
         if not references:
             return False
@@ -428,22 +444,13 @@ async def finalize_successful_job(
     if generation_key == 'boltzgen_generation_publication':
         generation_prior_publication = generation_prior_publication or bool(
             (job.provenance or {}).get('core_protein_candidate_publication'))
-    optional_attachment = (
-        default_ingester
-        and str(job.model_id or '').strip().lower() not in {'frustrampnn', 'conformational_mapping'}
-        and isinstance(job.stage_outputs, dict)
-        and any(str(stage).strip().lower() in {'frustrampnn', 'canonical_frustrampnn'}
-                for stage in job.stage_outputs)
-    )
     try:
         strict_revision = revision_for_job(job)
         # Interactive gates returned above. A terminal full antibody root must
         # carry its own native aggregate, never merely an arbitrary child PDB.
         from services.result_contracts import antibody_pipeline_closeout
-        from paths import resolve_runtime_data_path, get_data_root
-        native_root = Path(output_dir)
-        native_root = (resolve_runtime_data_path(native_root) if native_root.is_absolute()
-                       else get_data_root() / output_dir)
+        from paths import resolve_runtime_data_path
+        native_root = resolve_runtime_data_path(output_dir)
         antibody_closeout = antibody_pipeline_closeout(job, native_root, required=True)
         if (not job.execution_target_id
                 and job_id not in session.info.get('component_projection_verified', {})):
@@ -453,20 +460,10 @@ async def finalize_successful_job(
             from services.result_ingester import ingest_component_projection
             await ingest_component_projection(job, output_dir, session)
         session.info.setdefault("protein_design_primary_prevalidated", set()).discard(job_id)
-        if optional_attachment:
-            # The public ingester's commit=False contract includes the optional
-            # attachment in the caller's transaction. Run its same primary owner
-            # first, so no optional failure can decide primary publication.
-            from services.result_ingester import publish_primary_results
-
-            ingested_count = await publish_primary_results(
-                job_id, job, output_dir, session, epitope_residues, antibody_closeout,
-            )
-        else:
-            ingested_count = await ingest_fn(
-                job_id, output_dir, session,
-                epitope_residues=epitope_residues, commit=False,
-            )
+        ingested_count = await ingest_fn(
+            job_id, output_dir, session,
+            epitope_residues=epitope_residues, commit=False,
+        )
         if antibody_closeout is not None:
             expected_count = antibody_closeout['candidate_count']
             direct_count = int(await session.scalar(select(func.count(Design.id)).where(
@@ -516,13 +513,21 @@ async def finalize_successful_job(
             # Native/canonical owners prevalidate their own stronger contracts.
             native_owner = False
             if strict_revision == 1:
-                native_owner = str(job.model_id or "").strip().lower() in {
+                from scripts.sequence_design_results import MODES as public_sequence_modes
+                model_key = str(job.model_id or "").strip().lower()
+                mode_key = str(job.mode or "").strip().lower()
+                native_owner = model_key in {
                     "protein_local_redesign", "conformational_mapping",
                 } or (
-                    str(job.model_id or "").strip().lower() == "protein_modification_experimental"
+                    model_key == "protein_modification_experimental"
                     # Resequence (region_redesign) is the protein_local_redesign workflow under its current
                     # model id; it publishes no generic candidate record, so it is its own native owner.
-                    and str(job.mode or "").strip().lower() == "region_redesign"
+                    and mode_key == "region_redesign"
+                ) or (
+                    # Public sequence-design callers (fampnn design/fixed_backbone/binder_design)
+                    # validate and publish their own byte-bound sequence_design_results.json index
+                    # via _ingest_public_sequence_results rather than core_protein_candidate_publication.
+                    default_ingester and mode_key in public_sequence_modes.get(model_key, set())
                 )
             primary_prevalidated = job_id in session.info.get("protein_design_primary_prevalidated", set())
             if strict_revision == 1 and not native_owner and not primary_prevalidated:
@@ -577,16 +582,6 @@ async def finalize_successful_job(
             details["reason"] = getattr(exc, "reason")
         if no_candidates:
             details["reason"] = getattr(exc, "reason", {"code": "no_candidates", "message": message})
-        # A terminal result failure must not erase separately verified upstream
-        # filter dispositions. Re-read after rollback; never retain failed reads.
-        from services.rf_filter_stage_accounting import prepare_filter_stages, retain_filter_stages
-        try:
-            from paths import get_data_root, resolve_runtime_data_path
-            filter_root = Path(output_dir)
-            filter_root = resolve_runtime_data_path(filter_root) if filter_root.is_absolute() else get_data_root() / filter_root
-            retain_filter_stages(job, prepare_filter_stages(job, filter_root))
-        except (ValueError, RuntimeError, OSError, KeyError, TypeError):
-            pass
         failure_provenance = _integrity_provenance(
             job,
             details,
@@ -630,57 +625,6 @@ async def finalize_successful_job(
         await session.commit()
         await session.refresh(job)
         return FinalizationResult(False, count, "no_candidates" if no_candidates else "ingestion_failed")
-
-    if optional_attachment:
-        from services.result_ingester import ingest_explicit_frustrampnn_results
-        from paths import resolve_runtime_data_path, get_data_root
-
-        root = Path(output_dir)
-        root = resolve_runtime_data_path(root) if root.is_absolute() else get_data_root() / root
-        try:
-            # A savepoint contains partial component writes. Primary rows remain
-            # pending until the terminal failure CAS succeeds in the same commit.
-            async with session.begin_nested():
-                await ingest_explicit_frustrampnn_results(job, root, session, commit=False)
-        except Exception as exc:
-            session.info.setdefault('component_projection_verified', {}).pop(job_id, None)
-            session.info.setdefault('protein_design_primary_prevalidated', set()).discard(job_id)
-            # Manual return has the same primary publication boundary as local
-            # completion. The savepoint already removed the invalid attachment;
-            # retain verified primary rows with the explicit partial failure.
-            await session.refresh(job)
-            message = str(exc) or exc.__class__.__name__
-            count = await _authoritative_result_count(session, job)
-            provenance = _integrity_provenance(job, {
-                'state': 'ingestion_failed', 'partial': True,
-                'design_count': count, 'result_count': count,
-                'result_kind': result_kind, 'error': message,
-                'primary_validated': True, 'failed_stage': 'frustrampnn',
-                'idempotent_prior_results': idempotent_prior_results,
-            })
-            failure = await session.execute(update(Job).where(
-                Job.id == job_id, *remote_authority,
-                Job.status == 'running', Job.queue_status == 'running',
-                Job.awaiting_input.is_(False),
-            ).values(
-                status='failed', queue_status='failed', paused=False,
-                assigned_gpu=None, current_stage='FrustraMPNN Result Ingestion Failed',
-                stage_progress=None, completed_at=datetime.utcnow(),
-                error_message=f'FrustraMPNN result ingestion failed: {message}',
-                provenance=provenance,
-                **({'remote_state': 'returned_ingestion_failed'} if remote_authority else {}),
-            ))
-            if failure.rowcount != 1:
-                await session.rollback()
-                job = await session.get(Job, job_id)
-                state = 'cancelled' if job is not None and job.status == 'cancelled' else 'awaiting_input'
-                return FinalizationResult(False, await _authoritative_result_count(session, job), state)
-            if job.execution_target_id:
-                from services.remote_execution.executor import _release_remote_target_lease
-                await _release_remote_target_lease(session, job)
-            await session.commit()
-            await session.refresh(job)
-            return FinalizationResult(False, count, 'ingestion_failed')
 
     # Ingesters may commit internally.  Publish completion with a conditional DB
     # update: a cancellation or review gate committed after ingestion wins.
@@ -929,12 +873,34 @@ async def repair_result_state(session: AsyncSession, *, apply: bool = False) -> 
                 clear_completed_at=True,
                 clear_assigned_gpu=True,
             )
+        elif job.status == "awaiting_input" and not job.awaiting_input:
+            code = "split_brain_awaiting_input"
+            if job.queue_status == "completed" and (not job_expects_design_results(job) or design_counts.get(str(job.id), 0) > 0):
+                detail = "cleared stale awaiting_input status on completed job with awaiting_input=False"
+                after.update(
+                    status="completed",
+                    queue_status="completed",
+                    awaiting_input=False,
+                    awaiting_stage=None,
+                    awaiting_payload={},
+                    current_stage="Complete",
+                )
+            else:
+                _set_integrity_failure(
+                    after,
+                    job,
+                    error="State repair: split-brain awaiting_input status with awaiting_input=False",
+                    partial=design_counts.get(str(job.id), 0) > 0,
+                    design_count=design_counts.get(str(job.id), 0),
+                )
+                detail = "split-brain awaiting_input row had no usable completed results; marked explicit integrity failure"
         elif job.awaiting_input and not (job.awaiting_payload or {}):
             from services.stage_review import load_review_gate_snapshot
 
             stage, payload = load_review_gate_snapshot(
                 job.child_output_dir or job.output_dir,
                 job.awaiting_stage,
+                job_id=str(job.id),
             )
             code = "missing_awaiting_payload"
             detail = "restored awaiting review payload from the persisted gate snapshot"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import inspect
 import json
 import os
@@ -277,14 +278,41 @@ def main() -> None:
     env["HF_HOME"] = str(hf_cache)
     env["HF_HUB_CACHE"] = str(hf_cache / "hub")
     env["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    if not os.access(hf_cache / "hub", os.W_OK):
+    if (hf_cache / "hub").is_dir() and (
+        not os.access(hf_cache / "hub", os.W_OK)
+        or os.geteuid() == 0
+        or bool(env.get("BMS_PROOT_COW_MAP"))
+    ):
         # A read-only pinned cache is read in place. Without this, hf_hub_download
-        # tries to create its blobs directory even for files already present.
+        # tries to create its blobs/.locks/.no_exist files even for files already
+        # present; under root or PRoot fake-root, os.access(..., os.W_OK) returns
+        # True on projected immutable weight mounts unless checked explicitly.
         env.setdefault("HF_HUB_OFFLINE", "1")
+        env.setdefault("TRANSFORMERS_OFFLINE", "1")
     cache_root = Path(env.get("XDG_CACHE_HOME") or work_dir / "cache")
-    for key, name in (("XDG_CACHE_HOME", "general"), ("TRITON_CACHE_DIR", "triton"),
-                      ("TORCH_EXTENSIONS_DIR", "torch_extensions")):
-        cache = Path(env.get(key) or (cache_root if key == "XDG_CACHE_HOME" else cache_root / name))
+    cache_root.mkdir(parents=True, exist_ok=True)
+    env["XDG_CACHE_HOME"] = str(cache_root)
+    jit_mod = None
+    try:
+        from lib import jit_cache as jit_mod
+    except Exception:
+        jit_candidate = Path(__file__).resolve().parent / "lib" / "jit_cache.py"
+        if jit_candidate.is_file():
+            spec = importlib.util.spec_from_file_location("bms_jit_cache", jit_candidate)
+            if spec is not None and spec.loader is not None:
+                jit_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(jit_mod)
+    if jit_mod is not None:
+        try:
+            jit_mod.apply_jit_cache_env(
+                env,
+                private_root=cache_root,
+                keys=("TRITON_CACHE_DIR", "TORCH_EXTENSIONS_DIR"),
+            )
+        except Exception:
+            pass
+    for key, name in (("TRITON_CACHE_DIR", "triton"), ("TORCH_EXTENSIONS_DIR", "torch_extensions")):
+        cache = Path(env.get(key) or cache_root / name)
         cache.mkdir(parents=True, exist_ok=True)
         env[key] = str(cache)
     if disco.get("cutlass_path"):

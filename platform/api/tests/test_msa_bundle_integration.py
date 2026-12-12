@@ -15,6 +15,14 @@ from services.remote_execution import bundle
 from services import msa_preparation, nextflow
 from tools import bms_remote_worker as worker
 
+
+def _require_nextflow_jar() -> str:
+    jar = os.environ.get('BMS_TEST_NEXTFLOW_JAR', '').strip()
+    if not jar or not Path(jar).is_file():
+        pytest.skip('BMS_TEST_NEXTFLOW_JAR not configured to an offline Nextflow JAR')
+    return jar
+
+
 ROOT = Path(__file__).resolve().parents[3]
 SEQUENCE = 'MKTLLILAVVAAALA'
 A3M = f'>query\n{SEQUENCE}\n>UniRef_fixture TaxID=9606\nMKTLL-LAVVAAALA\n>environment_fixture\nMKTLLILAVVAA-LA\n'.encode()
@@ -97,7 +105,7 @@ def offline_bundle(tmp_path, monkeypatch):
                           provenance={'remote_execution_assignment': {'lease_id': 'fixture-lease', 'gpu_indices': [0]}},
                           assigned_gpu=0,
                           # This transport fixture selects MSA, not optional Frustra science.
-                          params=dict(run_frustrampnn=False, sequence=SEQUENCE, sequence_name='fixture', pred_method='protenix',
+                          params=dict(run_frustratometer=False, sequence=SEQUENCE, sequence_name='fixture', pred_method='protenix',
                               protenix_msa_backend='colabfold_api', protenix_use_msa=True,
                               msa_cache_dir=str(cache), protenix_seeds='42,71', protenix_n_sample=3))
     target = SimpleNamespace(id='target', remote_root=str(tmp_path/'remote'))
@@ -371,7 +379,7 @@ def test_real_nextflow_stages_handoff_with_science_stub(offline_bundle, tmp_path
     prepared = controller_bundle(job=job, target=target)
     msa = prepared.input_transfers[0].source
     sha = hashlib.sha256((msa/'msa-inputs.json').read_bytes()).hexdigest()
-    jar = Path(os.environ['BMS_TEST_NEXTFLOW_JAR'])
+    jar = Path(_require_nextflow_jar())
     if not jar.is_file() or not shutil.which('java'):
         pytest.fail('BMS_TEST_NEXTFLOW_JAR and Java are required for offline DSL staging proof')
     # Only replace the science execution with a declared Nextflow stub. The

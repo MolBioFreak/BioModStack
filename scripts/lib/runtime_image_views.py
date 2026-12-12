@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .shared_runtime_images import (
     SharedRuntimeImageError as Error, _absolute, _digest, _directory, _file,
-    _check_file, _check_directory, _hash, _same, _identity, _member,
+    _check_file, _check_directory, _hash, _same, _identity, _is_overlayfs_dev, _member,
     _DIRECTORY_FLAGS, _lock,
 )
 from . import runtime_image_lifecycle as lifecycle
@@ -116,7 +116,7 @@ def _inventory(path, *, freeze=False, identities=None):
 
     def readable(parent, name, bits):
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        key = (info.st_dev, info.st_ino)
+        key = (info.st_dev, info.st_ino) if stat.S_ISREG(info.st_mode) else ("dir", parent, name)
         original_modes.setdefault(key, stat.S_IMODE(info.st_mode))
         if freeze and stat.S_IMODE(info.st_mode) & bits != bits:
             if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
@@ -133,7 +133,7 @@ def _inventory(path, *, freeze=False, identities=None):
         fd = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent)
         try:
             before = os.fstat(fd)
-            if (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino):
+            if info.st_dev != before.st_dev or (not _is_overlayfs_dev(before.st_dev) and info.st_ino != before.st_ino):
                 raise Error('derived rootfs directory changed')
             record(prefix, before)
             names = sorted(os.listdir(fd))
@@ -205,10 +205,14 @@ def _inventory(path, *, freeze=False, identities=None):
                   _directory(target)) as opened:
                 fd = opened[0] if row["kind"] == "file" else opened
                 before = os.fstat(fd)
-                key = (before.st_dev, before.st_ino)
+                key = (before.st_dev, before.st_ino) if row["kind"] == "file" else ("dir", rel)
                 expected = frozen_inodes.get(key, expected)
-                if _identity(before) != expected:
-                    raise Error('derived rootfs integrity changed before freezing')
+                actual = _identity(before)
+                if actual != expected:
+                    raise Error(
+                        f'derived rootfs integrity changed before freezing '
+                        f'(member={rel}, kind={row["kind"]}, expected={expected}, actual={actual})'
+                    )
                 mode = (row["mode"] & ~0o222) | (
                     0o400 if row["kind"] == "file" else 0o500)
                 if key not in frozen_inodes:
@@ -333,11 +337,17 @@ def _sync_filesystem(fd):
         raise OSError(error, os.strerror(error))
 
 
+def _listdir(fd: int) -> list[str]:
+    """Rewind a held directory FD before listing; Python os.listdir(fd) leaves EOF on Linux/btrfs."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    return os.listdir(fd)
+
+
 def _derive(root, digest, image_fd, identity, extract, *, verification=None):
     path = derived_path(root, digest)
     _recover_stages(root, digest)
     with _directory(path.parent) as parent:
-        if path.name in os.listdir(parent):
+        if path.name in _listdir(parent):
             return path, verify_derivation(path, identity, verification=verification, full=False)[1]
         name = ".derive-" + digest + "-" + uuid.uuid4().hex
         os.mkdir(name, 0o700, dir_fd=parent)
@@ -374,7 +384,7 @@ def _derive(root, digest, image_fd, identity, extract, *, verification=None):
             if snapshot_tree(stage / 'rootfs') != tree:
                 raise Error('derived rootfs integrity changed before publication')
             _check_directory(path.parent, parent)
-            if path.name in os.listdir(parent):
+            if path.name in _listdir(parent):
                 raise Error("derivation appeared during publication")
             os.rename(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
             os.fsync(parent)
@@ -393,7 +403,7 @@ def _derive(root, digest, image_fd, identity, extract, *, verification=None):
             if snapshot_tree(path / 'rootfs') != tree:
                 raise Error('derived rootfs integrity changed during publication')
         finally:
-            if name in os.listdir(parent):
+            if name in _listdir(parent):
                 _remove(parent, name)
         if verification is not None:
             verification.update(stage_verification)
@@ -536,8 +546,74 @@ def _clone(source, destination, manifest, *, shared_files=None):
             os.chmod(destination if rel == "." else destination / rel, row["mode"], follow_symlinks=False)
 
 
+_SIF_HEADER_STRUCT = '<32s10s3s3s16sqqqqqqqq'
+_SIF_HEADER_SIZE = 128
+_SIF_MAGIC = b'SIF_MAGIC\x00'
+_SIF_DESCRIPTOR_STRUCT = '<i?IIIqqqqqqq128s384s'
+_SIF_DESCRIPTOR_SIZE = 585
+_SIF_PARTITION_EXTRA_STRUCT = '<ii3s'
+_SIF_DATA_PARTITION = 0x4004
+_SIF_FS_SQUASH = 1
+_SIF_PART_PRIM_SYS = 2
+_SIF_ARCH_AMD64 = b'02\x00'
+_SQUASHFS_MAGIC_LE = b'hsqs'
+
+
+def _parse_sif_partition_offset_fd(fd):
+    """Parse Sylabs SIF v1/v2 header directly via pread (no apptainer binary needed).
+
+    Returns the decimal byte offset string for the unique amd64 Squashfs primary
+    system partition when ``fd`` starts with ``SIF_MAGIC``, or ``None`` if ``fd``
+    is not a binary SIF file (allowing explicit test/legacy readers to handle
+    synthetic fixtures). Raises ``ValueError`` for malformed/ambiguous real SIFs.
+    """
+    import struct
+
+    try:
+        header = os.pread(fd, _SIF_HEADER_SIZE, 0)
+    except OSError:
+        return None
+    if len(header) < _SIF_HEADER_SIZE or header[32:42] != _SIF_MAGIC:
+        return None
+    _, magic, _, _, _, _, _, _, dtotal, descroff, descrlen, _, _ = struct.unpack(
+        _SIF_HEADER_STRUCT, header
+    )
+    if (
+        magic != _SIF_MAGIC
+        or dtotal <= 0
+        or dtotal > 4096
+        or descroff < _SIF_HEADER_SIZE
+        or descrlen != dtotal * _SIF_DESCRIPTOR_SIZE
+    ):
+        raise ValueError('invalid SIF descriptor table header')
+    table = os.pread(fd, descrlen, descroff)
+    if len(table) != descrlen:
+        raise ValueError('truncated SIF descriptor table')
+    offsets = []
+    for index in range(dtotal):
+        dt, used, _, _, _, fileoff, filelen, _, _, _, _, _, _, extra = struct.unpack_from(
+            _SIF_DESCRIPTOR_STRUCT, table, index * _SIF_DESCRIPTOR_SIZE
+        )
+        if not used or dt != _SIF_DATA_PARTITION:
+            continue
+        fstype, parttype, arch = struct.unpack_from(_SIF_PARTITION_EXTRA_STRUCT, extra, 0)
+        if fstype == _SIF_FS_SQUASH and parttype == _SIF_PART_PRIM_SYS and arch == _SIF_ARCH_AMD64:
+            if fileoff <= 0 or filelen <= 0:
+                raise ValueError('invalid SIF system partition offset')
+            offsets.append(fileoff)
+    if len(offsets) != 1:
+        raise ValueError('image has no unique x86_64 Squashfs system partition')
+    offset = offsets[0]
+    if os.pread(fd, 4, offset) != _SQUASHFS_MAGIC_LE:
+        raise ValueError('SIF system partition does not start with Squashfs superblock')
+    return str(offset)
+
+
 def sif_partition_offset(fd, read=None):
     """Shared SIF metadata reader for preparation, execution and inspection."""
+    parsed = _parse_sif_partition_offset_fd(fd)
+    if parsed is not None:
+        return parsed
     import subprocess
     command = ['apptainer', 'sif', 'list', f'/proc/self/fd/{fd}']
     listing = (read(command) if read is not None else

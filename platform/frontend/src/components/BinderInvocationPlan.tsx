@@ -8,17 +8,44 @@ import { ExecutionTargetPicker } from './ExecutionTargetPicker';
 import { invocationSettingsFields, type InvocationCatalog as BinderRoundCatalog } from '../lib/invocationSettingsFields';
 import { invocationNames, invocationCandidateLabel, changeInvocationMode, invocationLabel, invocationPlacementLabel, invocationDrafts, invocationModes, newInvocation, type InvocationDraftStage } from '../lib/binderInvocationPlan';
 import { candidateKey, type CandidateRef, type SelectedRoundModel, type SelectedRoundStage } from '../lib/binderSelectedRound';
+import { OpenDDEBinderConstraintEditor, type ChainResidueIndexEntry, type OpenDDEBinderConstraintValue } from '../features/opendde/chemistry/OpenDDEBinderConstraintEditor';
+
+const OPENDDE_CONSTRAINT_KEYS = new Set(['distance_constraint', 'constraint', 'opendde_use_tfg_guidance', 'opendde_tfg_rigid']);
+
+function mergeOpenDDEConstraintPatch(params: Record<string, UntypedApiValue>, patch: Partial<OpenDDEBinderConstraintValue>): Record<string, UntypedApiValue> {
+    const next: Record<string, UntypedApiValue> = { ...params };
+    for (const [key, value] of Object.entries(patch)) {
+        if (value === undefined) delete next[key];
+        else next[key] = value;
+    }
+    return next;
+}
+
+function splitOpenDDEConstraintParams(params: Record<string, UntypedApiValue>) {
+    const constraints: Record<string, UntypedApiValue> = {};
+    const rest: Record<string, UntypedApiValue> = {};
+    for (const [key, value] of Object.entries(params)) {
+        if (OPENDDE_CONSTRAINT_KEYS.has(key)) constraints[key] = value;
+        else rest[key] = value;
+    }
+    return { constraints, rest };
+}
 
 const control = 'rounded-lg border border-slate-700/80 px-3 py-1.5 text-xs font-medium text-slate-100 bg-[#151d2e] hover:border-slate-500 max-w-full transition-colors focus-visible:outline-2 focus-visible:outline-sky-500';
 const selectControl = 'mt-1 block w-full rounded-lg border border-slate-700/80 bg-[#0d1321] px-2.5 py-2 text-xs text-slate-100 max-w-full focus:border-blue-500 focus:outline-none';
 const kinds = { sequence_design: 'Sequence design', prediction: 'Blind prediction', maturation: 'Maturation', md: 'Molecular dynamics' };
-const models = { sequence_design: ['proteinmpnn', 'fampnn', 'caliby_binder', 'caliby_experimental', 'ligandmpnn', 'protonpottsmpnn'], prediction: ['protenix', 'boltz2', 'esmfold2', 'boltz_cp_experimental'], md: ['molecular_dynamics'] };
+const models = { sequence_design: ['proteinmpnn', 'fampnn', 'caliby_binder', 'caliby_experimental', 'ligandmpnn', 'protonpottsmpnn'], prediction: ['protenix', 'opendde', 'boltz2', 'esmfold2', 'boltz_cp_experimental'], md: ['molecular_dynamics'] };
 
 /** One intent editor for initial and selected operations. No lifecycle lives here. */
-export function BinderInvocationPlan({ stages: original, onChange, candidates, candidateLabels, showAdd = true, renderSettings }: {
+export function BinderInvocationPlan({ stages: original, onChange, candidates, candidateLabels, showAdd = true, renderSettings, selectedHotspots, binderEntityIndices, targetEntityIndex, targetChains, targetChainResidues }: {
     stages: InvocationDraftStage[]; onChange: (value: InvocationDraftStage[]) => void; candidates?: CandidateRef[]; showAdd?: boolean;
     candidateLabels?: Record<string, string>;
     renderSettings?: (call: SelectedRoundModel, refs: CandidateRef[], change: (params: SelectedRoundModel['params']) => void) => ReactNode;
+    selectedHotspots?: string[];
+    binderEntityIndices?: number[];
+    targetEntityIndex?: number;
+    targetChains?: string[];
+    targetChainResidues?: ChainResidueIndexEntry[];
 }) {
     const selectedBinding = candidates !== undefined;
     const exactCandidates = candidates ?? [];
@@ -70,7 +97,17 @@ export function BinderInvocationPlan({ stages: original, onChange, candidates, c
                 <label className="block text-xs font-medium text-slate-300">Input source
                     <select aria-label={`Stage ${index + 1} input`} className={selectControl} value={'stage_id' in item.stage.input ? `${item.stage.input.stage_id}:${item.stage.input.invocation_id ?? ''}` : ''} onChange={event => {
                         const [stage_id, invocation_id] = event.target.value.split(':');
-                        patch(index, value => ({ ...value, stage: { ...value.stage, input: { ...('scope' in value.stage.input ? { scope: value.stage.input.scope, chains: value.stage.input.chains } : {}), ...(stage_id ? { stage_id, ...(invocation_id ? { invocation_id } : {}) } : { selected: true as const }) } } }));
+                        patch(index, value => ({
+                            ...value,
+                            stage: {
+                                ...value.stage,
+                                input: {
+                                    ...(value.stage.input.scope !== undefined ? { scope: value.stage.input.scope } : {}),
+                                    ...(value.stage.input.chains !== undefined ? { chains: value.stage.input.chains } : {}),
+                                    ...(stage_id ? { stage_id, ...(invocation_id ? { invocation_id } : {}) } : { selected: true as const }),
+                                },
+                            },
+                        }));
                     }}><option value="">{selectedBinding ? 'Selected results' : 'Original generated outputs'}</option>{stages.slice(0, index).flatMap((previous, pi) => [<option key={previous.stage.id} value={`${previous.stage.id}:`}>Stage {pi + 1} · {kinds[previous.stage.kind]} · all outputs{previous.enabled ? '' : ' (OFF)'}</option>, ...(previous.stage.kind === 'maturation' ? [] : previous.stage.models.map((call, ci) => <option key={`${previous.stage.id}:${call.invocation_id}`} value={`${previous.stage.id}:${call.invocation_id}`}>Stage {pi + 1} · {invocationLabel(call, ci)}</option>))])}</select>
                 </label>
                 {item.stage.kind === 'prediction' && (
@@ -109,7 +146,13 @@ export function BinderInvocationPlan({ stages: original, onChange, candidates, c
                         onModeChange={(previous, next) => patch(index, value => value.stage.kind === 'maturation' ? value : ({ ...value,
                             drafts: { ...value.drafts, [`${id}:md:${previous.input.kind}`]: previous, [`${id}:md-active`]: next },
                             stage: { ...value.stage, models: value.stage.models.map(other => other.invocation_id === id ? { ...other, params: { ...other.params, intent: serializeMolecularDynamicsNativeDraft(next) } } : other) } }))} /> : undefined);
-                    const fields = catalog ? invocationSettingsFields(catalog, call.mode) : [];
+                    const isOpenDDEPrediction = item.stage.kind === 'prediction' && call.model_id === 'opendde';
+                    const fields = catalog
+                        ? invocationSettingsFields(catalog, call.mode).filter(field => !(isOpenDDEPrediction && OPENDDE_CONSTRAINT_KEYS.has(field.name)))
+                        : [];
+                    const { constraints: openddeConstraints, rest: nonConstraintParams } = isOpenDDEPrediction
+                        ? splitOpenDDEConstraintParams(call.params)
+                        : { constraints: {}, rest: call.params };
                     const disabled = Boolean(item.disabledInvocationIds?.includes(id));
                     return <section key={id} aria-label={`Invocation ${id}`} className="min-w-0 space-y-3 rounded-xl border border-slate-700/70 bg-[#0d1321] p-4">
                         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
@@ -136,11 +179,42 @@ export function BinderInvocationPlan({ stages: original, onChange, candidates, c
                                 <select aria-label={`Route ${id}`} className={selectControl} value={call.route ?? 'job'} onChange={event => callPatch(index, id, { route: event.target.value as 'job' | 'boltz_api' })}><option value="job">Ordinary Job</option><option value="boltz_api">Paid Boltz API (explicit estimate approval)</option></select>
                             </label>}
                         </div>
-                        {specialized && <button type="button" className={control} onClick={() => setEditingCall(id)}>{invocationNames[call.model_id] ?? call.model_id} settings</button>}
-                        <details open={editingCall === id || undefined} className="rounded-lg border border-slate-800 bg-[#111726] px-3 py-2">
+                        {specialized && <button type="button" className={control} onClick={() => setEditingCall(editingCall === id ? undefined : id)}>{editingCall === id ? 'Hide' : 'Configure'} {invocationNames[call.model_id] ?? call.model_id} settings</button>}
+                        <details
+                            open={specialized ? editingCall === id : undefined}
+                            onToggle={specialized ? (event) => {
+                                const isOpen = (event.currentTarget as HTMLDetailsElement).open;
+                                setEditingCall((current) => (isOpen ? id : current === id ? undefined : current));
+                            } : undefined}
+                            className="rounded-lg border border-slate-800 bg-[#111726] px-3 py-2"
+                        >
                             <summary className="cursor-pointer text-xs font-medium text-slate-200">Settings</summary>
                             <div className="mt-3">
-                                {specialized ? (editingCall === id ? <><button type="button" className={control} onClick={() => setEditingCall(undefined)}>Back to round</button>{specialized}</> : null) : <InvocationNativeSettings call={call} fields={fields} prediction={item.stage.kind === 'prediction'} onChange={params => callPatch(index, id, { params })} />}
+                                {specialized ? (editingCall === id ? <><button type="button" className={control} onClick={() => setEditingCall(undefined)}>Back to round</button>{specialized}</> : null) : isOpenDDEPrediction ? (
+                                    <div className="space-y-4">
+                                        <OpenDDEBinderConstraintEditor
+                                            value={{
+                                                distance_constraint: call.params.distance_constraint,
+                                                constraint: call.params.constraint,
+                                                opendde_use_tfg_guidance: call.params.opendde_use_tfg_guidance,
+                                                opendde_tfg_rigid: call.params.opendde_tfg_rigid,
+                                            }}
+                                            onChange={constraintPatch => callPatch(index, id, { params: mergeOpenDDEConstraintPatch(call.params, constraintPatch) })}
+                                            enableTf32={call.params.opendde_enable_tf32 !== false}
+                                            selectedHotspots={selectedHotspots}
+                                            binderEntityIndices={binderEntityIndices}
+                                            targetEntityIndex={targetEntityIndex}
+                                            targetChains={targetChains}
+                                            targetChainResidues={targetChainResidues}
+                                        />
+                                        <InvocationNativeSettings
+                                            call={{ ...call, params: nonConstraintParams }}
+                                            fields={fields}
+                                            prediction={true}
+                                            onChange={nextParams => callPatch(index, id, { params: { ...openddeConstraints, ...nextParams } })}
+                                        />
+                                    </div>
+                                ) : <InvocationNativeSettings call={call} fields={fields} prediction={item.stage.kind === 'prediction'} onChange={params => callPatch(index, id, { params })} />}
                             </div>
                         </details>
                         {queries[ids.indexOf(call.model_id)]?.isPending && <p role="status" className="text-xs text-slate-400">Loading model-owned settings…</p>}
@@ -179,22 +253,6 @@ export function BinderInvocationPlan({ stages: original, onChange, candidates, c
                         </details>
                     </section>;
                 })}
-                {item.stage.kind === 'prediction' && (
-                    <div
-                        data-post-refold-slot="pytorch-frustratometer"
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-purple-500/30 bg-[#151d2e] px-3.5 py-2.5"
-                    >
-                        <div>
-                            <div className="flex items-center gap-2 text-xs font-semibold text-slate-100">
-                                <span>PyTorch Frustratometer</span>
-                                <span className="rounded-full border border-purple-500/40 bg-purple-500/15 px-2 py-0.5 text-[10px] font-semibold text-purple-200">Slot ready</span>
-                            </div>
-                            <div className="mt-0.5 text-[11px] text-slate-400">
-                                Local configurational &amp; mutational frustration on refolded complexes (ready for PyTorch Frustratometer backend).
-                            </div>
-                        </div>
-                    </div>
-                )}
             </>}
         </fieldset>)}
     </div>;

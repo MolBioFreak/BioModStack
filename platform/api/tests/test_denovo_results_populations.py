@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import pytest
 from database import Job
-from test_remote_lifecycle_gaps import store
+from _remote_fixtures import store
 from test_denovo_canonical_return import cif_ensemble
 from scripts.bms_rfd4.publication import NativeObserver, publish
 from scripts.lib.rfd4_proteina_contract import normalize_request

@@ -1,11 +1,13 @@
 id: esmfold2
 name: ESMFold2
-version: "0.2.0"
+version: "0.3.0"
 category: structure_prediction
 description: >
-  First-class ESMFold2 path for active local all-atom folding of proteins,
-  protein complexes, optional DNA/RNA chains, ligands, and PDB-derived sequence
-  sources. The UI reuses the production Structure Prediction launcher.
+  First-class ESMFold2.1 (Biohub esm v3.5.1) path for active local all-atom
+  folding of proteins, protein complexes, optional DNA/RNA chains, ligands, and
+  PDB-derived sequence sources. Uses retrained 2.1 confidence heads, fp8 ESMC,
+  and fast Triton/bf16 diffusion kernels. The UI reuses the production Structure
+  Prediction launcher.
 container: esmfold2.sif
 
 ui_icon: sparkles
@@ -34,6 +36,7 @@ modes:
       - num_sampling_steps
       - num_diffusion_samples
       - seed
+      - esmfold2_gpu_count
   - id: predict
     name: Standalone ESMFold2 Fold
     description: Run the Biohub ESMFold2 local model path with protein, complex, nucleic-acid, ligand, PDB-sequence, and MSA inputs.
@@ -76,6 +79,7 @@ modes:
       - num_diffusion_samples
       - seed
       - device
+      - esmfold2_gpu_count
 
 params:
   - name: esmf_use_msa
@@ -126,7 +130,7 @@ params:
   - name: msa_neurosnap_identity_percent
     type: number
     description: "Neurosnap API only — Identity threshold: Provider minimum identity to query (%); not local redundancy filtering."
-    default: 50
+    default: 25
     minimum: 25
     maximum: 100
 
@@ -267,13 +271,13 @@ params:
 
   - name: model_id_or_path
     type: string
-    description: Optional Hugging Face repo ID or local model directory override. When blank, BMS chooses biohub/ESMFold2-Fast for fast or biohub/ESMFold2 for full.
+    description: Optional Hugging Face repo ID or local model directory override. When blank, BMS chooses biohub/ESMFold2.1-Fast for fast or biohub/ESMFold2.1 for full.
     required: false
     default: ""
 
   - name: local_files_only
     type: boolean
-    description: Keep inference offline and fail closed when Biohub ESMFold2/ESMC-6B assets are missing locally.
+    description: Keep inference offline and fail closed when Biohub ESMFold2.1 weights or CCD assets are missing locally.
     required: false
     default: true
 
@@ -329,3 +333,11 @@ params:
       - cuda
       - cpu
     hidden: true
+
+  - name: esmfold2_gpu_count
+    type: integer
+    description: Number of GPUs for single-host sharded ESMFold2/2.1 trunk folding via colabfold-cuda (1 = single GPU, 2-16 = sharded multi-GPU)
+    required: false
+    default: 1
+    minimum: 1
+    maximum: 16

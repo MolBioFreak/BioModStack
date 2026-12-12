@@ -116,9 +116,13 @@
                 "pred_method": {
                     "type": "string",
                     "default": "boltz",
-                    "description": "Structure prediction method. Choose from 'boltz' (Boltz-2), 'rf3' (RosettaFold3) or 'protenix'.",
+                    "description": "Structure prediction method. Choose from boltz (Boltz-2), protenix, opendde (OpenDDE v2), esmfold2, or boltz_protenix.",
                     "enum": [
-                        "boltz"
+                        "boltz",
+                        "protenix",
+                        "opendde",
+                        "esmfold2",
+                        "boltz_protenix"
                     ]
                 },
                 "zip_pdbs": {
@@ -351,7 +355,7 @@
                 "mpnn_checkpoint_model": {
                     "type": "string",
                     "default": "v_48_020",
-                    "description": "Checkpoint model to use for ProteinMPNN. Indicates noise level used during training for backbone atoms.  Choose from 'v_48_002','v_48_010,'v_48_020','v_48_030'. (default = 'v_48_020', noised with 0.20Å Gaussian noise)",
+                    "description": "Checkpoint model to use for ProteinMPNN. Indicates noise level used during training for backbone atoms.  Choose from 'v_48_002','v_48_010,'v_48_020','v_48_030'. (default = 'v_48_020', noised with 0.20\u00c5 Gaussian noise)",
                     "enum": [
                         "v_48_002",
                         "v_48_010",
@@ -386,7 +390,7 @@
                 "mpnn_relax_convergence_rmsd": {
                     "type": "number",
                     "default": 0.2,
-                    "description": "Design is considered converged if the C-alpha RMSD (Å) between cycles is <= this threshold.",
+                    "description": "Design is considered converged if the C-alpha RMSD (\u00c5) between cycles is <= this threshold.",
                     "hidden": true
                 },
                 "mpnn_relax_convergence_score": {
@@ -542,22 +546,22 @@
                 },
                 "rfd_min_ss": {
                     "type": "integer",
-                    "description": "Minimum number of secondary structure elements (α-helices + β-strands). e.g. 4",
+                    "description": "Minimum number of secondary structure elements (\u03b1-helices + \u03b2-strands). e.g. 4",
                     "hidden": true
                 },
                 "rfd_max_ss": {
                     "type": "integer",
-                    "description": "Maximum number of secondary structure elements (α-helices + β-strands). e.g. 8",
+                    "description": "Maximum number of secondary structure elements (\u03b1-helices + \u03b2-strands). e.g. 8",
                     "hidden": true
                 },
                 "rfd_min_rog": {
                     "type": "number",
-                    "description": "Minimum radius of gyration (Å). e.g. 10",
+                    "description": "Minimum radius of gyration (\u00c5). e.g. 10",
                     "hidden": true
                 },
                 "rfd_max_rog": {
                     "type": "number",
-                    "description": "Maximum radius of gyration (Å). e.g. 20",
+                    "description": "Maximum radius of gyration (\u00c5). e.g. 20",
                     "hidden": true
                 },
                 "mpnn_max_score": {
@@ -716,7 +720,13 @@
                 "protenix_msa_backend": {
                     "type": "string",
                     "default": "auto",
-                    "enum": ["auto", "local", "colabfold_api", "neurosnap_api", "neurosnap"],
+                    "enum": [
+                        "auto",
+                        "local",
+                        "colabfold_api",
+                        "neurosnap_api",
+                        "neurosnap"
+                    ],
                     "description": "MSA backend Protenix uses when it consumes an MSA.",
                     "hidden": true
                 },
@@ -728,53 +738,385 @@
                 }
             }
         },
+        "opendde_parameters": {
+            "title": "OpenDDE v2 Parameters",
+            "type": "object",
+            "description": "OpenDDE v2 all-atom co-folding, trunk distance constraint, Training-Free Guidance (TFG), and controller MSA handoff parameters. Strictly v2-only (opendde_v1 rejected).",
+            "default": "",
+            "properties": {
+                "opendde_container_path": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Reviewed OpenDDE v2 container image used for remote execution.",
+                    "hidden": true
+                },
+                "opendde_weights": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Read-only directory holding OpenDDE v2 checkpoints and CCD cache.",
+                    "hidden": true
+                },
+                "opendde_checkpoint": {
+                    "type": "string",
+                    "default": "opendde_v2",
+                    "enum": [
+                        "opendde_v2",
+                        "opendde_v2_co"
+                    ],
+                    "description": "OpenDDE v2 checkpoint variant (strictly v2-only)."
+                },
+                "opendde_seeds": {
+                    "type": "string",
+                    "default": "101",
+                    "description": "Comma-separated random seeds for OpenDDE v2 diffusion sampling."
+                },
+                "opendde_n_sample": {
+                    "type": "integer",
+                    "default": 5,
+                    "minimum": 1,
+                    "description": "Number of diffusion samples per seed."
+                },
+                "opendde_n_step": {
+                    "type": "integer",
+                    "default": 200,
+                    "minimum": 1,
+                    "description": "Number of diffusion denoising steps."
+                },
+                "opendde_n_cycle": {
+                    "type": "integer",
+                    "default": 10,
+                    "minimum": 1,
+                    "description": "Number of Pairformer recycling cycles."
+                },
+                "opendde_dtype": {
+                    "type": "string",
+                    "default": "bf16",
+                    "enum": [
+                        "bf16",
+                        "fp32"
+                    ],
+                    "description": "Numeric precision for OpenDDE v2 inference."
+                },
+                "opendde_enable_cache": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable OpenDDE v2 pair/feature caching."
+                },
+                "opendde_enable_fusion": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable OpenDDE v2 fused kernels."
+                },
+                "opendde_enable_tf32": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable TF32 matrix math where supported."
+                },
+                "opendde_deterministic": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Enable deterministic execution mode."
+                },
+                "opendde_kernel_mode": {
+                    "type": "string",
+                    "default": "auto",
+                    "enum": [
+                        "auto",
+                        "torch",
+                        "triton",
+                        "cuEquivariance",
+                        "layernorm",
+                        "all"
+                    ],
+                    "description": "OPENDDE_KERNEL backend selection."
+                },
+                "opendde_low_memory": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Enable OPENDDE_KERNEL_MEMORY_MODE=low_memory."
+                },
+                "opendde_numeric_mode": {
+                    "type": "string",
+                    "default": "default",
+                    "enum": [
+                        "default",
+                        "compat"
+                    ],
+                    "description": "Kernel numeric mode (default or compat)."
+                },
+                "opendde_triatt_kernel": {
+                    "type": "string",
+                    "default": "auto",
+                    "enum": [
+                        "auto",
+                        "torch",
+                        "triattention",
+                        "cuequivariance",
+                        "deepspeed"
+                    ],
+                    "description": "Triangle attention kernel implementation."
+                },
+                "opendde_trimul_kernel": {
+                    "type": "string",
+                    "default": "auto",
+                    "enum": [
+                        "auto",
+                        "torch",
+                        "cuequivariance"
+                    ],
+                    "description": "Triangle multiplication kernel implementation."
+                },
+                "opendde_use_msa": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Whether OpenDDE v2 consumes controller-prepared protein MSAs."
+                },
+                "opendde_msa_backend": {
+                    "type": "string",
+                    "default": "auto",
+                    "enum": [
+                        "auto",
+                        "colabfold_api",
+                        "neurosnap_api",
+                        "neurosnap",
+                        "none"
+                    ],
+                    "description": "Controller MSA provider for OpenDDE v2 (local search disabled)."
+                },
+                "opendde_use_tfg_guidance": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Enable Training-Free Guidance (TFG) for contact or epitope steering."
+                },
+                "opendde_tfg_rigid": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Comma-separated KEY=VALUE overrides forwarded as repeated --tfg_rigid flags.",
+                    "hidden": true
+                },
+                "opendde_need_atom_confidence": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Write per-atom confidence and full_data JSON outputs."
+                },
+                "opendde_cp_size": {
+                    "type": "integer",
+                    "default": 1,
+                    "minimum": 1,
+                    "maximum": 8,
+                    "description": "Context-parallel GPU count (cp_size > 1 invokes torchrun)."
+                },
+                "opendde_prepared_msa_dir": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Controller-prepared MSA directory supplied for OpenDDE v2 execution.",
+                    "hidden": true
+                },
+                "opendde_prepared_msa_sha256": {
+                    "type": "string",
+                    "default": null,
+                    "description": "SHA-256 digest of controller-prepared OpenDDE msa-inputs.json.",
+                    "hidden": true
+                },
+                "opendde_complex_components_file": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Staged OpenDDE v2 all-atom complex components JSON.",
+                    "hidden": true
+                },
+                "opendde_distance_constraint_file": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Staged native trunk distance_constraint JSON (max 32 A).",
+                    "hidden": true
+                },
+                "opendde_tfg_constraint_file": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Staged Training-Free Guidance (TFG) constraint JSON.",
+                    "hidden": true
+                },
+                "opendde_use_template": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Enable OpenDDE v2 template featurization using user-supplied templatesPath (.a3m/.hhr); local DB search remains disabled."
+                },
+                "opendde_use_rna_msa": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Enable OpenDDE v2 RNA MSA featurization using user-supplied rnaSequence unpairedMsa/unpairedMsaPath (requires opendde_use_msa=true); local RNA DB search remains disabled."
+                },
+                "opendde_layernorm_type": {
+                    "type": "string",
+                    "default": "torch",
+                    "enum": [
+                        "torch",
+                        "fast_layernorm"
+                    ],
+                    "description": "OpenDDE LayerNorm backend (LAYERNORM_TYPE: torch default or fast_layernorm)."
+                },
+                "opendde_masked_chains": {
+                    "type": [
+                        "array",
+                        "string",
+                        "null"
+                    ],
+                    "default": null,
+                    "description": "Optional multi-chain masked design list for OpenDDE v2-CO (e.g. paired VH/VL CDR design)."
+                }
+            }
+        },
         "bindcraft2_campaign_parameters": {
             "title": "BindCraft2 Native Campaign Handoff",
             "type": "object",
             "properties": {
-                "bc2_compilation": {"type": "string", "description": "Job-owned pinned native compilation receipt", "hidden": true},
-                "bc2_campaign_dir": {"type": "string", "description": "Job-owned campaign directory", "hidden": true},
-                "bc2_gpu_ids": {"type": "string", "description": "Scheduler-assigned devices", "hidden": true}
+                "bc2_compilation": {
+                    "type": "string",
+                    "description": "Job-owned pinned native compilation receipt",
+                    "hidden": true
+                },
+                "bc2_campaign_dir": {
+                    "type": "string",
+                    "description": "Job-owned campaign directory",
+                    "hidden": true
+                },
+                "bc2_gpu_ids": {
+                    "type": "string",
+                    "description": "Scheduler-assigned devices",
+                    "hidden": true
+                }
             }
         },
         "ligandmpnn_interface_context_parameters": {
             "title": "Selected LigandMPNN Interface Context Inputs",
             "type": "object",
             "properties": {
-                "interface_context_manifest": {"type": "string", "description": "Selected, materialized invocation manifest", "hidden": true}
+                "interface_context_manifest": {
+                    "type": "string",
+                    "description": "Selected, materialized invocation manifest",
+                    "hidden": true
+                }
             }
         },
         "blind_pose_parameters": {
             "title": "Selected Blind Pose Inputs",
             "type": "object",
             "properties": {
-                "blind_pose_selection_manifest": {"type": "string"},
-                "blind_pose_candidate_pdbs": {"type": "string"},
-                "esmfold2_validation_variant": {"type": "string"},
-                "esmfold2_validation_num_loops": {"type": "integer"},
-                "esmfold2_validation_num_sampling_steps": {"type": "integer"},
-                "esmfold2_validation_num_diffusion_samples": {"type": "integer"}
+                "blind_pose_selection_manifest": {
+                    "type": "string"
+                },
+                "blind_pose_candidate_pdbs": {
+                    "type": "string"
+                },
+                "esmfold2_validation_variant": {
+                    "type": "string"
+                },
+                "esmfold2_validation_num_loops": {
+                    "type": "integer"
+                },
+                "esmfold2_validation_num_sampling_steps": {
+                    "type": "integer"
+                },
+                "esmfold2_validation_num_diffusion_samples": {
+                    "type": "integer"
+                }
             }
         },
         "binder_generation_parameters": {
             "title": "Model-owned Initial Binder Generation",
             "type": "object",
             "properties": {
-                "ppiflow_generation_request": {"type": "string", "format": "directory-path", "hidden": true, "description": "Owned PPIFlow request directory; preserves the model-native settings and source snapshots."},
-                "caliby_request_dir": {"type": "string", "format": "directory-path", "hidden": true, "description": "Owned Caliby request directory with typed settings and retained structure snapshots."},
-                "protonpottsmpnn_design_request": {"type": "string", "format": "file-path", "hidden": true, "description": "Owned ProtonPottsMPNN native request."},
-                "protonpottsmpnn_design_input": {"type": "string", "format": "file-path", "hidden": true, "description": "Owned ProtonPottsMPNN source snapshot."},
-                "protonpottsmpnn_device": {"type": "string", "hidden": true, "description": "System-owned native device: local CPU or allocated remote CUDA."},
-                "protonpottsmpnn_container_path": {"type": "string", "format": "file-path", "hidden": true, "description": "Selected immutable ProtonPottsMPNN image, transported with the workflow."},
-                "ligandmpnn_design_request": {"type": "string", "format": "file-path", "hidden": true, "description": "Owned ordinary LigandMPNN native request document."},
-                "ligandmpnn_design_input": {"type": "string", "format": "file-path", "hidden": true, "description": "Owned LigandMPNN input complex snapshot."},
-                "boltzgen_generation_mode": {"type": "string", "enum": ["protein_binder", "peptide_binder", "nanobody_binder"]},
-                "boltzgen_target_chains": {"type": ["string", "null"]},
-                "boltzgen_target_binding_positions": {"type": ["string", "null"]},
-                "boltzgen_binder_sequence": {"type": ["string", "null"]},
-                "boltzgen_scaffold_path": {"type": ["string", "null"]},
-                "boltzgen_scaffold_chain": {"type": ["string", "null"]},
-                "boltzgen_scaffold_design_ranges": {"type": ["string", "null"]}
+                "ppiflow_generation_request": {
+                    "type": "string",
+                    "format": "directory-path",
+                    "hidden": true,
+                    "description": "Owned PPIFlow request directory; preserves the model-native settings and source snapshots."
+                },
+                "caliby_request_dir": {
+                    "type": "string",
+                    "format": "directory-path",
+                    "hidden": true,
+                    "description": "Owned Caliby request directory with typed settings and retained structure snapshots."
+                },
+                "protonpottsmpnn_design_request": {
+                    "type": "string",
+                    "format": "file-path",
+                    "hidden": true,
+                    "description": "Owned ProtonPottsMPNN native request."
+                },
+                "protonpottsmpnn_design_input": {
+                    "type": "string",
+                    "format": "file-path",
+                    "hidden": true,
+                    "description": "Owned ProtonPottsMPNN source snapshot."
+                },
+                "protonpottsmpnn_device": {
+                    "type": "string",
+                    "hidden": true,
+                    "description": "System-owned native device: local CPU or allocated remote CUDA."
+                },
+                "protonpottsmpnn_container_path": {
+                    "type": "string",
+                    "format": "file-path",
+                    "hidden": true,
+                    "description": "Selected immutable ProtonPottsMPNN image, transported with the workflow."
+                },
+                "ligandmpnn_design_request": {
+                    "type": "string",
+                    "format": "file-path",
+                    "hidden": true,
+                    "description": "Owned ordinary LigandMPNN native request document."
+                },
+                "ligandmpnn_design_input": {
+                    "type": "string",
+                    "format": "file-path",
+                    "hidden": true,
+                    "description": "Owned LigandMPNN input complex snapshot."
+                },
+                "boltzgen_generation_mode": {
+                    "type": "string",
+                    "enum": [
+                        "protein_binder",
+                        "peptide_binder",
+                        "nanobody_binder"
+                    ]
+                },
+                "boltzgen_target_chains": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "boltzgen_target_binding_positions": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "boltzgen_binder_sequence": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "boltzgen_scaffold_path": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "boltzgen_scaffold_chain": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                },
+                "boltzgen_scaffold_design_ranges": {
+                    "type": [
+                        "string",
+                        "null"
+                    ]
+                }
             }
         },
         "scheduler_assignment_parameters": {
@@ -782,11 +1124,23 @@
             "type": "object",
             "description": "Physical device identities the external scheduler assigns and the pipeline reads at config time. These are system-owned values, never operator scientific settings.",
             "default": "",
+            "properties": {}
+        },
+        "bioemu2_parameters": {
+            "title": "BioEmu2 Parameters",
+            "type": "object",
+            "description": "BioEmu2 conformational mapping container and read-only weights paths.",
             "properties": {
-                "frustrampnn_physical_gpu_id": {
+                "bioemu2_container_path": {
                     "type": "string",
                     "default": null,
-                    "description": "Scheduler-assigned physical GPU id for CanonicalFrustraMPNN. Required when the frustrampnn GPU lane is active.",
+                    "description": "Reviewed BioEmu2 container image used for local or remote execution.",
+                    "hidden": true
+                },
+                "bioemu2_weights": {
+                    "type": "string",
+                    "default": null,
+                    "description": "Root directory holding sealed BioEmu2 checkpoint weights (mounted read-only).",
                     "hidden": true
                 }
             }
@@ -821,6 +1175,9 @@
             "$ref": "#/definitions/protenix_parameters"
         },
         {
+            "$ref": "#/definitions/opendde_parameters"
+        },
+        {
             "$ref": "#/definitions/bindcraft2_campaign_parameters"
         },
         {
@@ -834,6 +1191,9 @@
         },
         {
             "$ref": "#/definitions/scheduler_assignment_parameters"
+        },
+        {
+            "$ref": "#/definitions/bioemu2_parameters"
         }
     ]
 }

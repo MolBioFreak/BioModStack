@@ -318,7 +318,7 @@ def test_real_bundle_nested_md_v1_native_copy_and_identity(roots, tmp_path, monk
         entrypoint='main.nf', generated_inputs=(generated,)),
         source_identity=SourceIdentity('a'*40, 'b'*40))
     from test_remote_cache_integration import cache_only_plan_fixture
-    from test_remote_bundle_runtime_gaps import bundle_assignment_fixture
+    from _remote_fixtures import bundle_assignment_fixture
     invocation = cache_only_plan_fixture(invocation)
     invocation.materialize_inputs(output)
     monkeypatch.setattr(bundle, 'get_code_root', lambda: roots['repo'])
@@ -348,6 +348,8 @@ def test_real_bundle_nested_md_v1_native_copy_and_identity(roots, tmp_path, monk
         else:
             shutil.copy2(transfer.source, destination)
     env = prepared.envelope.environment
+    from services.md.results import expected_analysis_implementation_sha256
+    assert env['BMS_MD_ANALYSIS_IMPLEMENTATION_SHA256'] == expected_analysis_implementation_sha256()
     assert env['BMS_PORTABLE_INPUT_BINDINGS'] == env['APPTAINERENV_BMS_PORTABLE_INPUT_BINDINGS']
     metadata = Path(env['BMS_PORTABLE_INPUT_BINDINGS'])
     assert any(r.relative_path == 'inputs/.bms/portable-input-bindings.json'
@@ -394,7 +396,7 @@ def test_cm_real_compiler_preserves_request_siblings_and_trusted_owner(roots, tm
     monkeypatch.setattr(nextflow, 'resolve_nextflow_executable', lambda: 'nextflow')
     invocations = []
     nextflow.build_nextflow_command('conformational_mapping', 'map',
-        {'cm_request_path': str(request), 'gpu_id': 0, 'run_frustrampnn': True},
+        {'cm_request_path': str(request), 'gpu_id': 0, 'run_frustratometer': True},
         str(roots['results']/'job'), job_id='job', materialize_inputs=False,
         native_invocations=invocations)
     assert len(invocations) == 1
@@ -610,3 +612,51 @@ def test_declared_cp_source_cannot_fall_back_to_generated_owner(roots, tmp_path,
         path.symlink_to(target)
     with pytest.raises(bundle.RemoteBundleError):
         discover({'bcp_input_path': str(path)})
+
+
+def test_md_remote_config_binds_portable_inputs_and_selected_images():
+    config_text = (Path(__file__).resolve().parents[3] / 'nextflow.config').read_text(encoding='utf-8')
+    assert "BMS_SELECTED_IMAGE_MD_ANALYSIS_1_0_0_SIF" in config_text
+    assert "BMS_SELECTED_IMAGE_MD_PREPARATION_V2_SIF" in config_text
+    assert "BMS_SELECTED_IMAGE_GROMACS_MD_2026_2_SIF" in config_text
+    for label in (
+        "withLabel: MolecularDynamicsPreparation",
+        "withLabel: MolecularDynamicsAnalysis",
+        "withLabel: MolecularDynamicsGromacs",
+    ):
+        start = config_text.rindex(label)
+        next_label = config_text.find("withLabel:", start + len(label))
+        block = config_text[start:next_label if next_label != -1 else len(config_text)]
+        assert "BMS_PORTABLE_INPUT_BINDINGS" in block, f"{label} must bind BMS_PORTABLE_INPUT_BINDINGS"
+
+
+def test_portable_input_bindings_bound_ro_across_boltz_and_cad_labels():
+    repo_root = Path(__file__).resolve().parents[3]
+    config_text = (repo_root / 'nextflow.config').read_text(encoding='utf-8')
+    for label in (
+        'withLabel: Boltz ',
+        'withLabel: BoltzCP ',
+        'withLabel: LaProteina ',
+        'withLabel: DISCO ',
+    ):
+        start = config_text.rindex(label)
+        next_label = config_text.find('withLabel:', start + len(label))
+        block = config_text[start:next_label if next_label != -1 else len(config_text)]
+        assert "BMS_PORTABLE_INPUT_BINDINGS" in block, f"{label.strip()} must bind BMS_PORTABLE_INPUT_BINDINGS"
+        assert ":ro" in block, f"{label.strip()} must bind BMS_PORTABLE_INPUT_BINDINGS read-only"
+
+
+def test_laproteina_evaluation_uses_evaluator_proteinmpnn_weights_path():
+    repo_root = Path(__file__).resolve().parents[3]
+    module_text = (repo_root / 'modules/laproteina_evaluation.nf').read_text(encoding='utf-8')
+    assert 'laproteina-evaluators/ProteinMPNN/vanilla_model_weights' in module_text
+    assert 'laproteina/ProteinMPNN/vanilla_model_weights' not in module_text
+
+
+def test_caliby_native_uses_short_tmpdir_for_af_unix_sockets():
+    repo_root = Path(__file__).resolve().parents[3]
+    module_text = (repo_root / 'modules/caliby_native.nf').read_text(encoding='utf-8')
+    assert 'mktemp -d /tmp/bms-caliby.XXXXXX' in module_text
+    assert 'export TMPDIR=' in module_text
+    assert "trap 'rm -rf" in module_text
+

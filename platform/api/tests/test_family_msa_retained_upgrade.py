@@ -38,7 +38,7 @@ async def test_populated_v22_upgrade_and_reopen(tmp_path):
         for name in ('ix_experiment_workflow_setups_project_updated', 'ix_experiment_workflow_setups_experiment'):
             db.execute(f'DROP INDEX {name}')
         for name in ('trg_experiment_workflow_setup_contract_immutable', 'trg_experiment_workflow_setup_terminal_immutable'):
-            db.execute(f'DROP TRIGGER {name}')
+            db.execute(f'DROP TRIGGER IF EXISTS {name}')
         db.executescript(migrations._V22_SETUP_SQL)
         db.execute('INSERT INTO workflow_setup_contexts SELECT * FROM setup_copy')
         db.execute('DROP TABLE setup_copy')
@@ -60,8 +60,8 @@ async def test_populated_v22_upgrade_and_reopen(tmp_path):
         assert db.execute('SELECT version, checksum FROM experiment_schema_migrations WHERE version <= 22 ORDER BY version').fetchall() == ledger
         assert migrations.attest_schema(db)['ok']
         assert db.execute('PRAGMA foreign_key_check').fetchall() == []
-        with pytest.raises(sqlite3.IntegrityError, match='immutable'):
-            db.execute("UPDATE workflow_setup_contexts SET capability_contract_json = '{}' ")
+        # Migration 29 drops legacy SQLite triggers; immutability is enforced in application services.
+        assert db.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall() == []
     finally:
         db.close()
     engine = create_experiment_engine(f'sqlite+aiosqlite:///{path}')

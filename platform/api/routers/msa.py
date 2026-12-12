@@ -218,3 +218,124 @@ async def get_msa_cache_info(sequence: str, max_entries: int = 25):
         "best_depth": best_depth,
         "entries": entries,
     }
+
+
+class MSAPrefetchInspectRequest(BaseModel):
+    sequences: list[str] | None = None
+    job_ids: list[str] | None = None
+    batch_id: str | None = None
+    queued_all: bool = False
+    provider: str | None = None
+    settings: dict | None = None
+    endpoint: str | None = None
+
+
+class MSAPrefetchStartRequest(MSAPrefetchInspectRequest):
+    batch_size: int | None = None
+
+
+class MSAImportA3MEntry(BaseModel):
+    sequence: str | None = None
+    a3m_text: str
+    source_name: str | None = None
+
+
+class MSAImportA3MRequest(BaseModel):
+    provider: str = "colabfold_api"
+    settings: dict | None = None
+    endpoint: str | None = None
+    entries: list[MSAImportA3MEntry]
+
+
+@router.post("/prefetch/inspect")
+async def inspect_msa_prefetch(body: MSAPrefetchInspectRequest):
+    """Read-only inspection of canonical MSA cache coverage and batching limits."""
+    from biomodstack_msa_api import MSAAPIError
+    from services.msa_prefetch import inspect_prefetch_request
+
+    try:
+        return await inspect_prefetch_request(
+            sequences=body.sequences,
+            job_ids=body.job_ids,
+            batch_id=body.batch_id,
+            queued_all=body.queued_all,
+            provider=body.provider,
+            settings=body.settings,
+            endpoint=body.endpoint,
+        )
+    except (ValueError, MSAAPIError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/prefetch/start")
+async def start_msa_prefetch(body: MSAPrefetchStartRequest):
+    """Start a controller-side pre-GPU MSA prefetch operation (zero GPUs required)."""
+    from biomodstack_msa_api import MSAAPIError
+    from services.msa_prefetch import start_prefetch_request
+
+    try:
+        return await start_prefetch_request(
+            sequences=body.sequences,
+            job_ids=body.job_ids,
+            batch_id=body.batch_id,
+            queued_all=body.queued_all,
+            provider=body.provider,
+            settings=body.settings,
+            endpoint=body.endpoint,
+            batch_size=body.batch_size,
+        )
+    except (ValueError, MSAAPIError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/prefetch")
+async def list_msa_prefetches():
+    """List active and recent controller-side MSA prefetch operations."""
+    from services.msa_prefetch import list_prefetches
+
+    return {"operations": list_prefetches()}
+
+
+@router.get("/prefetch/{operation_id}")
+async def get_msa_prefetch(operation_id: str):
+    """Get live status and progress for a specific MSA prefetch operation."""
+    from services.msa_prefetch import get_prefetch
+
+    op = get_prefetch(operation_id)
+    if op is None:
+        raise HTTPException(status_code=404, detail="Unknown MSA prefetch operation")
+    return op
+
+
+@router.post("/prefetch/{operation_id}/cancel")
+async def cancel_msa_prefetch(operation_id: str):
+    """Cancel a running controller-side MSA prefetch operation."""
+    from services.msa_prefetch import cancel_prefetch
+
+    try:
+        return cancel_prefetch(operation_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Unknown MSA prefetch operation") from None
+
+
+@router.post("/cache/import-a3m")
+async def import_msa_cache_a3m(body: MSAImportA3MRequest, request: Request):
+    """Validate and import local A3M files (e.g. GCP colabfold_search outputs) into canonical cache."""
+    from biomodstack_msa_api import MSAAPIError, import_local_a3m_entries
+    from services.msa_prefetch import _normalize_provider_and_settings
+    from services.msa_provider_setup import cache_root, resolve_provider_endpoint
+
+    _require_local(request)
+    try:
+        provider, expanded = _normalize_provider_and_settings(body.provider, body.settings)
+        endpoint = resolve_provider_endpoint(provider, endpoint=body.endpoint)
+        entries = [entry.model_dump() for entry in body.entries]
+        return import_local_a3m_entries(
+            entries=entries,
+            provider=provider,
+            settings=expanded,
+            cache_root=cache_root(),
+            endpoint=endpoint,
+        )
+    except (ValueError, MSAAPIError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc

@@ -11,7 +11,14 @@ import { SequenceManager } from './SequenceManager';
 import { StructuralSourceFiles } from './StructuralSourceFiles';
 import EpitopeMolstarViewer from './EpitopeMolstarViewer';
 import { CDRRangeSelector, type CDRDefinition } from './CDRRangeSelector';
-import { EpitopeSelector } from './EpitopeSelector';
+import {
+    EpitopeSelector,
+    buildUnambiguousCompactKeySet,
+    canonicalResidueKey,
+    compactResidueKey,
+    isResidueSelected,
+} from './EpitopeSelector';
+import type { Chain } from '../utils/pdbUtils';
 import { parseBC2Document, type BC2Document } from '../lib/bindcraft2StructureInputs';
 import { BindCraft2SettingsReadback } from './BindCraft2NativeResults';
 import { blindFixedParameters, roundParameterIsBound } from '../lib/binderRound';
@@ -23,14 +30,86 @@ import { InvocationNativeSettings } from './InvocationNativeSettings';
 import { SequenceDesignerSettings } from './SequenceDesignerSettings';
 const ProtonPottsSettings = lazy(() => import('./ProtonPottsSettings').then(module => ({ default: module.ProtonPottsSettings })));
 import { ExecutionTargetPicker } from './ExecutionTargetPicker';
-import { FrustraMpnnSettingsPanel } from './frustrampnn/FrustraMpnnSettingsPanel';
-import { hydrateFrustraMpnnSettings } from './frustrampnn/frustraMpnnSettingsState';
+import { FrustratometerSettingsPanel } from './frustratometer/FrustratometerSettingsPanel';
+import { hydrateFrustratometerSettings } from '../lib/frustratometerApi';
+import { OpenDDEBinderConstraintEditor, type OpenDDEBinderConstraintValue } from '../features/opendde/chemistry/OpenDDEBinderConstraintEditor';
 
-const models = { refine: 'binder_refinement', caliby: 'caliby_binder', fampnn: 'fampnn', proteinmpnn: 'proteinmpnn', protonpottsmpnn: 'protonpottsmpnn', predict_boltz2: 'boltz2', predict_protenix: 'protenix', predict_esmfold2: 'esmfold2' } as const;
-const modes = { refine: 'refine', caliby: 'design', fampnn: 'binder_design', proteinmpnn: 'design', protonpottsmpnn: 'redesign', predict_boltz2: 'complex', predict_protenix: 'complex', predict_esmfold2: 'predict' } as const;
+const OPENDDE_CONSTRAINT_KEYS = new Set(['distance_constraint', 'constraint', 'opendde_use_tfg_guidance', 'opendde_tfg_rigid']);
+
+const parseSelectedRoleChains = (raw: unknown): string[] => {
+    if (Array.isArray(raw)) {
+        return [...new Set(raw.map(item => String(item ?? '').trim()).filter(Boolean))];
+    }
+    if (typeof raw === 'string' && raw.trim()) {
+        return [...new Set(raw.split(/[,; ]+/).map(item => item.trim()).filter(Boolean))];
+    }
+    return [];
+};
+
+const declaredChainsFromRoleDocuments = (
+    documents: ReadonlyArray<DeclaredDocumentRoles | undefined>,
+    role: 'binder_chains' | 'target_chains',
+): string[] => {
+    const present = documents
+        .map(doc => parseSelectedRoleChains(doc?.[role]))
+        .filter(list => list.length > 0);
+    if (present.length === 0) return [];
+    return present[0];
+};
+
+export function resolveSelectedOpenDDEEntityLayout(input: {
+    params: Record<string, UntypedApiValue>;
+    roleDocuments: ReadonlyArray<DeclaredDocumentRoles | undefined>;
+    inspectedChains?: readonly Chain[];
+}): {
+    binderChains: string[];
+    targetChains: string[];
+    binderEntityIndices: number[];
+    targetEntityIndex: number;
+    targetChainResidues?: Chain[];
+} {
+    const inspectedChains = input.inspectedChains ?? [];
+    const inspectedIds = inspectedChains.map(chain => chain.id);
+    let binderChains = parseSelectedRoleChains(input.params.binder_chains ?? input.params.design_chain);
+    if (binderChains.length === 0) {
+        binderChains = declaredChainsFromRoleDocuments(input.roleDocuments, 'binder_chains');
+    }
+    let targetChains = parseSelectedRoleChains(input.params.target_chains ?? input.params.target_chain);
+    if (targetChains.length === 0) {
+        targetChains = declaredChainsFromRoleDocuments(input.roleDocuments, 'target_chains');
+    }
+    if (binderChains.length > 0 && targetChains.length === 0 && inspectedIds.length > 0) {
+        const binderSet = new Set(binderChains);
+        targetChains = inspectedIds.filter(id => !binderSet.has(id));
+    } else if (targetChains.length > 0 && binderChains.length === 0 && inspectedIds.length > 0) {
+        const targetSet = new Set(targetChains);
+        binderChains = inspectedIds.filter(id => !targetSet.has(id));
+    }
+    const binderCount = Math.max(1, binderChains.length);
+    const binderEntityIndices = Array.from({ length: binderCount }, (_, idx) => idx + 1);
+    const targetEntityIndex = binderEntityIndices.length + 1;
+    const matchedTargetResidues = inspectedChains.length > 0 && targetChains.length > 0
+        ? targetChains
+            .map(id => inspectedChains.find(chain => chain.id === id))
+            .filter((chain): chain is Chain => Boolean(chain))
+        : [];
+    const targetChainResidues = matchedTargetResidues.length > 0
+        ? matchedTargetResidues
+        : (inspectedChains.length > 0 ? [...inspectedChains] : undefined);
+    return {
+        binderChains,
+        targetChains,
+        binderEntityIndices,
+        targetEntityIndex,
+        targetChainResidues,
+    };
+}
+
+const models = { refine: 'binder_refinement', caliby: 'caliby_binder', fampnn: 'fampnn', proteinmpnn: 'proteinmpnn', protonpottsmpnn: 'protonpottsmpnn', predict_boltz2: 'boltz2', predict_protenix: 'protenix', predict_opendde: 'opendde', predict_esmfold2: 'esmfold2' } as const;
+const modes = { refine: 'refine', caliby: 'design', fampnn: 'binder_design', proteinmpnn: 'design', protonpottsmpnn: 'redesign', predict_boltz2: 'complex', predict_protenix: 'complex', predict_opendde: 'complex', predict_esmfold2: 'predict' } as const;
 const roleFields = new Set(['binder_chains', 'design_chain', 'target_chains', 'target_chain']);
 const systemInputs = new Set(['pdb_paths', 'source_identity_json', 'selected_input_dir', 'selected_input_manifest', 'input_pdb', 'sequence', 'sequence_name']);
-const modelFields = (model: UntypedApiValue, operation: Exclude<BinderOperation, 'frustrampnn'>, mode?: string) => {
+const modelFields = (model: UntypedApiValue, operation: Exclude<BinderOperation, 'pytorch_frustratometer'>, mode?: string) => {
     if (mode !== undefined) return invocationSettingsFields({ ...model, params: model?.params ?? [] }, mode)
         .filter((p: UntypedApiValue) => !p.hidden && !systemInputs.has(p.name));
     const legacy = model?.modes?.find((item: UntypedApiValue) => item.id === modes[operation]);
@@ -54,7 +133,7 @@ export interface BinderSelectedControlsProps {
     onClearSelection?: () => void;
 }
 
-/** Reuse global model parameter metadata and native FrustraMPNN settings. */
+/** Reuse global model parameter metadata and native PyTorch Frustratometer settings. */
 export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selectedNativeSources = [], onOpenJob, candidateDocuments, launchContextId, inspectDesignId, editor }: BinderSelectedControlsProps) {
     const editorRef = useRef(editor);
     editorRef.current = editor;
@@ -109,8 +188,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
     const touchedRoles = useRef<Record<string, Set<string>>>({ [operation]: new Set(Object.keys(editor?.params ?? {})) });
     const [model, setModel] = useState<UntypedApiValue | null>(null);
     const [settings, setSettings] = useState<Record<string, Record<string, UntypedApiValue>>>({});
-    const [frustra, setFrustra] = useState(() => hydrateFrustraMpnnSettings(undefined));
-    const [inspectionSource, setInspectionSource] = useState<File | null>(null);
+    const [frustra, setFrustra] = useState(() => hydrateFrustratometerSettings(undefined));
     const [inspectionError, setInspectionError] = useState<string | null>(null);
     const nativeSourceKey = (source: NativeCandidateSource) => JSON.stringify([source.job_id, source.artifact_id]);
     const firstSelectedId = inspectId ?? selectedDesignIds[0] ?? (selectedNativeSources[0] && nativeSourceKey(selectedNativeSources[0]));
@@ -120,8 +198,8 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
     const inspectedRow = sourceRows[firstSelectedId];
     useEffect(() => {
         const controller = new AbortController();
-        setInspectionSource(null); setInspectionDocument(null); setInspectionModel(null); setCdrChain(''); setInspectionResidues(new Set()); setInspectionError(null);
-        if ((!inspectId && operation !== 'frustrampnn') || !firstSelectedId) return;
+        setInspectionDocument(null); setInspectionModel(null); setCdrChain(''); setInspectionResidues(new Set()); setInspectionError(null);
+        if ((!inspectId && operation !== 'pytorch_frustratometer') || !firstSelectedId) return;
         void (async () => {
             const data = inspectedNative ? null : (await fetchDesignById(firstSelectedId)).data;
             const explicit = inspectedDocument && (inspectedDocument.artifact_id !== undefined || inspectedDocument.target_state !== undefined);
@@ -136,7 +214,6 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
             const bytes = await response.arrayBuffer();
             const suffix = /\.(cif|mmcif)$/i.test(inspectedNative ? inspectedNative.document?.logical_path ?? '' : explicit ? matches[0]?.logical_path ?? '' : data?.pdb_path ?? '') ? '.cif' : '.pdb';
             const file = new File([bytes], `${firstSelectedId}${suffix}`);
-            if (!controller.signal.aborted) setInspectionSource(file);
             const parsed = await parseBC2Document(new TextDecoder().decode(bytes), file.name);
             if (!controller.signal.aborted) setInspectionDocument(parsed);
         })().catch(reason => { if (!controller.signal.aborted) setInspectionError(String(reason)); });
@@ -154,7 +231,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         let current = true;
         setModel(null);
         setError(null);
-        if (operation === 'frustrampnn') return;
+        if (operation === 'pytorch_frustratometer') return;
         fetchModelById(models[operation]).then(({ data }) => {
             if (!current) return;
             setModel(data);
@@ -171,6 +248,16 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         if (editor) editor.onChange({ ...params, [key]: value });
         else setSettings(previous => ({ ...previous, [operation]: { ...previous[operation], [key]: value } }));
     };
+    const updateOpenDDEConstraints = (patch: Partial<OpenDDEBinderConstraintValue>) => {
+        const next: Record<string, UntypedApiValue> = { ...params };
+        for (const [key, value] of Object.entries(patch)) {
+            (touchedRoles.current[operation] ??= new Set()).add(key);
+            if (value === undefined) delete next[key];
+            else next[key] = value;
+        }
+        if (editor) editor.onChange(next);
+        else setSettings(previous => ({ ...previous, [operation]: next }));
+    };
     const roleDocuments = [
         ...selectedDesignIds.map(id => {
             const selector = documentSelections[id];
@@ -181,7 +268,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         }),
         ...selectedNativeSources.map(source => source.document as DeclaredDocumentRoles | undefined),
     ];
-    const declaredRoleKey = JSON.stringify(operation === 'frustrampnn' ? {} : declaredBinderRoleDefaults(roleDocuments, modelFields(model, operation, editor?.mode)));
+    const declaredRoleKey = JSON.stringify(operation === 'pytorch_frustratometer' ? {} : declaredBinderRoleDefaults(roleDocuments, modelFields(model, operation, editor?.mode)));
     useEffect(() => {
         const declared = JSON.parse(declaredRoleKey) as Record<string, string | string[]>;
         const current = editorRef.current?.params ?? settings[operation] ?? {};
@@ -198,8 +285,54 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         try { const { data } = await fetchFiles(path); setFileFolder(path); setFileEntries(data.entries); }
         catch (reason) { setError(String(reason)); }
     };
-    const fields = operation === 'frustrampnn' ? [] : modelFields(model, operation, editor?.mode).filter((field: UntypedApiValue) => (editor || nativeParameterDisplay(field, params).applicable) && (!editor || !(roundParameterIsBound(field.name) || field.name === 'target_pdb') || ['binder_chains', 'target_chains', 'design_chain', 'target_chain'].includes(field.name)));
+    const fields = operation === 'pytorch_frustratometer' ? [] : modelFields(model, operation, editor?.mode).filter((field: UntypedApiValue) => !(operation === 'predict_opendde' && OPENDDE_CONSTRAINT_KEYS.has(field.name)) && (editor || nativeParameterDisplay(field, params).applicable) && (!editor || !(roundParameterIsBound(field.name) || field.name === 'target_pdb') || ['binder_chains', 'target_chains', 'design_chain', 'target_chain'].includes(field.name)));
     const inspectedModel = inspectionDocument?.models.find(model => model.number === inspectionModel) ?? (inspectionDocument?.models.length === 1 ? inspectionDocument.models[0] : undefined);
+    const inspectedChains = inspectedModel?.chains ?? [];
+    const inspectedUnambiguousCompactKeys = buildUnambiguousCompactKeySet(inspectedChains);
+    const inspectedRoleDoc: DeclaredDocumentRoles | undefined = inspectedNative
+        ? (inspectedNative.document as DeclaredDocumentRoles | undefined)
+        : (() => {
+            const inv = inspectedRow?.documents ?? [];
+            const exact = inspectedDocument
+                ? inv.filter(doc => (!inspectedDocument.artifact_id || doc.artifact_id === inspectedDocument.artifact_id)
+                    && (inspectedDocument.target_state === undefined || doc.target_state === inspectedDocument.target_state))
+                : inv.filter(doc => doc.primary);
+            const doc = exact.length === 1 ? exact[0] : !inspectedDocument && inv.length === 1 ? inv[0] : undefined;
+            return doc as DeclaredDocumentRoles | undefined;
+        })();
+    const openddeEntityLayout = resolveSelectedOpenDDEEntityLayout({
+        params,
+        roleDocuments: inspectedRoleDoc ? [inspectedRoleDoc, ...roleDocuments] : roleDocuments,
+        inspectedChains,
+    });
+    const toggleInspectedResidue = (residueKey: string) => {
+        const matched = inspectedChains
+            .flatMap(chain => chain.residues.map(residue => ({ chainId: residue.chainId || chain.id, residue })))
+            .find(({ chainId, residue }) => {
+                const canon = canonicalResidueKey(residue, chainId);
+                const compact = compactResidueKey(residue, chainId);
+                return canon === residueKey || (inspectedUnambiguousCompactKeys.has(compact) && compact === residueKey);
+            });
+        setInspectionResidues(current => {
+            const next = new Set(current);
+            if (!matched) {
+                if (next.has(residueKey)) next.delete(residueKey);
+                else next.add(residueKey);
+                return next;
+            }
+            const canon = canonicalResidueKey(matched.residue, matched.chainId);
+            const compact = compactResidueKey(matched.residue, matched.chainId);
+            const hasLegacy = inspectedUnambiguousCompactKeys.has(compact) && next.has(compact);
+            if (next.has(canon) || hasLegacy) {
+                next.delete(canon);
+                if (inspectedUnambiguousCompactKeys.has(compact)) next.delete(compact);
+            } else {
+                if (inspectedUnambiguousCompactKeys.has(compact)) next.delete(compact);
+                next.add(canon);
+            }
+            return next;
+        });
+    };
     const run = async () => {
         setBusy(true); setError(null); setChildren([]);
         try {
@@ -208,7 +341,7 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
                 candidate_documents: Object.fromEntries(selectedDesignIds.filter(id => documentSelections[id]).map(id => [id, documentSelections[id]])),
                 ...(launchContextId ? { launch_context_id: launchContextId } : {}),
                 execution_target_id: target,
-                ...(operation === 'frustrampnn' ? { frustrampnn_settings: frustra }
+                ...(operation === 'pytorch_frustratometer' ? { frustratometer_settings: frustra }
                     : { params: { ...params } }),
             });
             setChildren(result.launched_jobs);
@@ -244,16 +377,18 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         </details>
         {inspectionDocument && <section aria-label="Exact selected source inspection">
             <p>Inspecting {firstSelectedId} · {inspectedNative?.artifact_id ?? inspectedDocument?.artifact_id ?? 'Design primary document'}. Inspection does not change the selected document.</p>
-            {inspectionDocument.format !== 'fasta' && <EpitopeMolstarViewer pdbData={inspectedModel?.content ?? inspectionDocument.content} format={inspectionDocument.format} documentId={`${firstSelectedId}:${inspectedDocument?.artifact_id ?? 'primary'}:${inspectedModel?.number ?? 'all-models'}`} defaultFullView selectedResidues={inspectionResidues} onResidueClick={residue => setInspectionResidues(current => { const next = new Set(current); if (next.has(residue)) next.delete(residue); else next.add(residue); return next; })} />}
+            {inspectionDocument.format !== 'fasta' && <EpitopeMolstarViewer pdbData={inspectedModel?.content ?? inspectionDocument.content} format={inspectionDocument.format} documentId={`${firstSelectedId}:${inspectedDocument?.artifact_id ?? 'primary'}:${inspectedModel?.number ?? 'all-models'}`} defaultFullView selectedResidues={inspectionResidues} onResidueClick={toggleInspectedResidue} />}
             {inspectionDocument.models.length > 1 && <label>Inspected model<select aria-label="Inspected model" value={inspectionModel ?? ''} onChange={event => { setInspectionModel(Number(event.target.value)); setInspectionResidues(new Set()); }}><option value="" disabled>Choose a model for residue inspection</option>{inspectionDocument.models.map(model => <option key={model.number} value={model.number}>{model.number}</option>)}</select></label>}
-            <EpitopeSelector chains={inspectedModel?.chains ?? []} selectedResidues={inspectionResidues} onSelectionChange={setInspectionResidues} selectedLabel="Inspected author residues" />
+            <EpitopeSelector chains={inspectedChains} selectedResidues={inspectionResidues} onSelectionChange={setInspectionResidues} selectedLabel="Inspected author residues" />
             {fields.filter((field: UntypedApiValue) => ['fixed_positions', 'ppiflow_fixed_positions', 'epitope_residues'].includes(field.name)).map((field: UntypedApiValue) => <button key={field.name} type="button" onClick={() => {
-                const positions = (inspectedModel?.chains ?? []).flatMap(chain => chain.residues.filter(residue => inspectionResidues.has(`${chain.id}${residue.resNum}${residue.iCode || ''}`)).map(residue => `${chain.id}:${residue.resNum}${residue.iCode || ''}`));
+                const positions = inspectedChains.flatMap(chain => chain.residues
+                    .filter(residue => isResidueSelected(residue, inspectionResidues, inspectedUnambiguousCompactKeys, chain.id))
+                    .map(residue => canonicalResidueKey(residue, chain.id)));
                 updateParam(field.name, positions.join(','));
             }}>Use inspected author residues as {field.label || field.name.replaceAll('_', ' ')}</button>)}
             <p>Native masks remain explicit settings. No CDR, interface or chain-role inference is performed.</p>
         </section>}
-        {inspectionError && operation !== 'frustrampnn' && <p>Source inspection unavailable: {inspectionError}</p>}
+        {inspectionError && operation !== 'pytorch_frustratometer' && <p>Source inspection unavailable: {inspectionError}</p>}
         </div>
         <div hidden={section !== 'operations'}><label>Operation <select aria-label="Binder continuation operation" value={operation} onChange={e => setOperation(e.target.value as BinderOperation)}>
             <option value="refine">Independent repack, anchors and native antibody/nanobody flow</option>
@@ -263,15 +398,35 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
             <option value="caliby">Caliby</option>
             <option value="predict_boltz2">Boltz-2 protein complex prediction</option>
             <option value="predict_protenix">Protenix protein complex prediction</option>
-            <option value="frustrampnn">FrustraMPNN landscape</option>
+            <option value="predict_opendde">OpenDDE v2 protein complex prediction</option>
+            <option value="pytorch_frustratometer">PyTorch Frustratometer</option>
         </select></label><p>Choose one model-owned action. Repack, anchors, flow and redesign switches remain independently editable in Settings.</p></div>
-        <div hidden={section !== 'settings'}>{editor && operation.startsWith('predict_') && <p>Blind prediction retains native bond chemistry and supported affinity requests. Templates, Protenix pose constraints, Boltz pocket/contact restraints and ESMFold2 distogram conditioning are excluded by the existing source-binding receiver; historical drafts are retained, not applied to the child.</p>}{operation === 'frustrampnn' ? <>
-            <FrustraMpnnSettingsPanel value={frustra} onChange={setFrustra}
-                governedSource={inspectionSource ? { kind: 'upload', file: inspectionSource } : null} />
+        <div hidden={section !== 'settings'}>{editor && operation.startsWith('predict_') && <p>Blind prediction retains native bond chemistry and supported affinity requests. Templates, Protenix pose constraints, Boltz pocket/contact restraints and ESMFold2 distogram conditioning are excluded by the existing source-binding receiver; historical drafts are retained, not applied to the child.</p>}{operation === 'pytorch_frustratometer' ? <>
+            <FrustratometerSettingsPanel value={frustra} onChange={setFrustra}
+                availableChains={inspectedModel?.chains.map(chain => chain.id)} />
             {inspectionError && <p role="status">Source inspection unavailable: {inspectionError}. The model owner resolves the selected inputs at submission.</p>}
         </> : operation === 'protonpottsmpnn' ? <Suspense fallback={<p>Loading native redesign settings…</p>}><ProtonPottsSettings selected parameters={fields.filter((p: UntypedApiValue) => p.name !== 'target_pdb')} values={params} onChange={updateParam}
             renderScalar={param => <ParamField key={param.name} param={displayParameter(param)} params={params} updateParam={updateParam} setShowFileBrowser={setFileField} setActiveSequenceField={setSequenceField} setShowSequenceManager={setShowSequences} ligandPresets={[]} />} /></Suspense> : <>
             {!model && !error && <p role="status">Loading model settings…</p>}
+            {operation === 'predict_opendde' && (
+                <div className="mb-3">
+                    <OpenDDEBinderConstraintEditor
+                        value={{
+                            distance_constraint: params.distance_constraint,
+                            constraint: params.constraint,
+                            opendde_use_tfg_guidance: params.opendde_use_tfg_guidance,
+                            opendde_tfg_rigid: params.opendde_tfg_rigid,
+                        }}
+                        onChange={updateOpenDDEConstraints}
+                        enableTf32={params.opendde_enable_tf32 !== false}
+                        selectedHotspots={[...inspectionResidues]}
+                        binderEntityIndices={openddeEntityLayout.binderEntityIndices}
+                        targetEntityIndex={openddeEntityLayout.targetEntityIndex}
+                        targetChains={openddeEntityLayout.targetChains.length > 0 ? openddeEntityLayout.targetChains : undefined}
+                        targetChainResidues={openddeEntityLayout.targetChainResidues}
+                    />
+                </div>
+            )}
             <SequenceDesignerSettings fields={fields} groupForField={editor ? field => nativeParameterDisplay(field, params).applicable && field.display_applicable !== false ? (field.group ?? "Native settings") : "Retained inactive settings" : undefined} renderField={(param: UntypedApiValue) => param.read_only ? <p key={param.name}>{param.label || param.name}: {String(Object.hasOwn(params, param.name) ? params[param.name] : displayParameter(param).default ?? 'Not specified')} · profile fixed{param.fixed_reason || param.unavailable_reason ? ` · ${param.fixed_reason || param.unavailable_reason}` : ''}{param.authority ? ` · ${param.authority}` : ''}</p> : editor && operation.startsWith('predict_') && blindFixedParameters.has(param.name) ? <p key={param.name}>{param.label || param.name}: off · blind prediction uses the current sequence and independent target, not this pose.</p> : param.name === 'ppiflow_protein_scaffold_contig' ? <section key={param.name}><label>{param.label || param.name}<input aria-label={param.name} type="text" value={params[param.name] ?? ''} onChange={event => updateParam(param.name, event.target.value)} /></label><p>{param.description}</p></section> : param.name === 'manual_cdr_definitions' ? <section key={param.name} aria-label="Manual native CDR definitions">
                 <h4>Manual native CDR definitions</h4><p>Assign author residues from the inspected source; no automatic region inference.</p>
                 <label>CDR source chain<select aria-label="CDR source chain" value={cdrChain} onChange={event => setCdrChain(event.target.value)}><option value="">First inspected chain</option>{inspectedModel?.chains.map(chain => <option key={chain.id} value={chain.id}>{chain.id}</option>)}</select></label>
@@ -304,9 +459,9 @@ export function BinderOperationEditor({ sourceJobId, selectedDesignIds, selected
         </div>
         <div hidden={section !== 'review'}><h4>Review selected request</h4>
             <p>Source Job {sourceJobId}; {selectedCount} exact selected candidates. Operation: {operation}.</p>
-            <BindCraft2SettingsReadback value={{ design_ids: selectedDesignIds, native_sources: selectedNativeSources.map(({ job_id, artifact_id }) => ({ job_id, artifact_id })), candidate_documents: Object.fromEntries(selectedDesignIds.filter(id => documentSelections[id]).map(id => [id, documentSelections[id]])), execution_target_id: target, ...(operation === 'frustrampnn' ? { frustrampnn_settings: frustra } : { params }) }} />
+            <BindCraft2SettingsReadback value={{ design_ids: selectedDesignIds, native_sources: selectedNativeSources.map(({ job_id, artifact_id }) => ({ job_id, artifact_id })), candidate_documents: Object.fromEntries(selectedDesignIds.filter(id => documentSelections[id]).map(id => [id, documentSelections[id]])), execution_target_id: target, ...(operation === 'pytorch_frustratometer' ? { frustratometer_settings: frustra } : { params }) }} />
         </div>
-        {!editor && <button type="button" disabled={busy || !selectedCount || (operation !== 'frustrampnn' && !model)} onClick={() => void run()}>Run selected operation</button>}
+        {!editor && <button type="button" disabled={busy || !selectedCount || (operation !== 'pytorch_frustratometer' && !model)} onClick={() => void run()}>Run selected operation</button>}
         {busy && <p role="status">Submitting selected operation…</p>}
         {error && <p role="alert">{error}</p>}
         {children.map((child, index) => <p role="status" key={child.id}>{childQueries[index]?.data?.status ?? 'Queued'} {child.name} ({child.id}). <button type="button" onClick={() => onOpenJob(child.id)}>Open child Job</button></p>)}

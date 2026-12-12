@@ -81,6 +81,7 @@ export function nativeComparisonSelection(set: NativeComparisonSet, designs?: st
     const designIds = new Set(designs ?? []);
     const artifacts = new Set((sources ?? []).filter(source => source.job_id === set.job.id).map(source => source.artifact_id));
     return set.records.filter(row => (!!row.design_id && designIds.has(row.design_id))
+        || (row.candidate_ref?.kind === 'design' && designIds.has(row.candidate_ref.design_id))
         || row.structures?.some(document => artifacts.has(document.artifact_id))
         || (Array.isArray(row.comparison_bindings) && row.comparison_bindings.some(binding => {
             if (!binding || typeof binding !== 'object') return false;
@@ -90,8 +91,18 @@ export function nativeComparisonSelection(set: NativeComparisonSet, designs?: st
 }
 export function nativeComparisonOutcome(row: NativeGenerationRecord): string {
     const native = row.native_record && typeof row.native_record === 'object' ? row.native_record as Record<string, unknown> : row;
-    const outcome = native.outcome ?? native.disposition ?? row.outcome ?? row.disposition;
-    return typeof outcome === 'string' ? outcome : '';
+    const metrics = row.metrics && typeof row.metrics === 'object' && !Array.isArray(row.metrics) ? row.metrics as Record<string, unknown> : undefined;
+    const outcome = native.outcome ?? native.disposition ?? row.outcome ?? row.disposition ?? metrics?.outcome ?? metrics?.disposition;
+    return typeof outcome === 'string' ? outcome.trim() : '';
+}
+const PASSED_OUTCOMES = new Set(['pass', 'passed', 'accepted', 'retained', 'selected']);
+const REJECTED_OUTCOMES = new Set(['reject', 'rejected', 'failed', 'filtered']);
+export function nativeOutcomePopulation(outcome: string): 'passed' | 'rejected' | '' {
+    const normalized = outcome.trim().toLowerCase();
+    if (!normalized) return '';
+    if (PASSED_OUTCOMES.has(normalized)) return 'passed';
+    if (REJECTED_OUTCOMES.has(normalized) || normalized.startsWith('rejected_')) return 'rejected';
+    return '';
 }
 export const nativeComparisonValues = nativeGenerationMetrics;
 export function nativeComparisonLabel(row: NativeGenerationRecord, ordinal: number): string {

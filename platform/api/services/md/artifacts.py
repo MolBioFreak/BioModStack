@@ -184,8 +184,12 @@ async def project_durable_md_artifacts(
                 _invalid(f"artifact {row['id']} source belongs to another MD run")
             if row["semantic_role"] == "trajectory_frame_map":
                 source_row = rows_by_id[source_artifact.id]
+                source_roles = {source_row["semantic_role"]}
+                raw_source_roles = source_provenance.get("semantic_roles")
+                if isinstance(raw_source_roles, list):
+                    source_roles.update(r for r in raw_source_roles if isinstance(r, str) and r)
                 if (
-                    source_row["semantic_role"] != "analysis_trajectory"
+                    "analysis_trajectory" not in source_roles
                     or source_row["replica_run_id"] != row["replica_run_id"]
                 ):
                     _invalid(f"trajectory frame map {row['id']} source is not its replica trajectory")

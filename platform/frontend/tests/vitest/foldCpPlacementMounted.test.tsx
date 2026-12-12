@@ -18,10 +18,10 @@ vi.mock('../../src/lib/useSystemStatus', () => ({ useSystemStatus: () => ({ data
 ] } }, dataUpdatedAt: Date.now(), isError: false, isLoading: false }) }));
 const text = (n: ReactTestInstance): string => n.children.map(c => typeof c === 'string' ? c : text(c)).join('');
 const flush = async () => { await act(async () => { await new Promise(r => setTimeout(r, 5)); }); };
-const targets = ['one', 'two'].map(id => ({ id: `vast:${id}`, name: id, active: true, state: 'ready', capabilities: { gpu_count: 4, gpu_name: 'RTX 5060 Ti' } }));
-const telemetry = (id: string, indices = [0, 1, 2, 3]) => ({ source: 'active_vast', available: true,
+const targets = ['one', 'two'].map(id => ({ id: `vast:${id}`, name: id, active: true, state: 'ready', capabilities: { gpu_count: 4, gpu_name: 'Synthetic GPU' } }));
+const telemetry = (id: string, indices = [0, 1, 2, 3]) => ({ source: 'active_remote', available: true,
     observed_at: new Date().toISOString(), target: targets.find(t => t.id === id), gpus: indices.map(index => ({
-        id: `${id}:gpu:${index}`, execution_target_id: id, index, uuid: `GPU-${index}`, name: 'RTX 5060 Ti',
+        id: `${id}:gpu:${index}`, execution_target_id: id, index, uuid: `GPU-${index}`, name: 'Synthetic GPU',
         utilization: 0, memory_used_mb: 0, memory_total_mb: 16384, temperature: 30, power_draw_w: 10,
         controls: { fan: false, power: false },
     })) });
@@ -43,7 +43,7 @@ const nativeDefinition = { id: 'boltz_cp_experimental', name: 'Fold-CP', categor
         { name: 'seed', type: 'integer', default: 0, ui_group: 'General' },
         { name: 'write_full_pae', type: 'boolean', default: false, ui_group: 'General' }] };
 const fixture = { pred_method: 'fold_cp', sequence: 'MKTIIALSYIFCLVFADYKDDDDA', bcp_size_cp: 4,
-    boltz_num_samples: 1, boltz_use_msa: false, run_frustrampnn: false };
+    boltz_num_samples: 1, boltz_use_msa: false, run_frustratometer: false };
 async function mount(initialValues: any = fixture, target: string | null = null, parentRoute?: string) {
     posts = []; reads = []; cacheReads = []; drafts = []; templates = [];
     window.history.replaceState({}, '', '/submit');
@@ -75,16 +75,21 @@ async function mount(initialValues: any = fixture, target: string | null = null,
     await flush(); await flush();
 }
 const preview = () => renderer.root.findByType(ExecutionTargetPicker).props.workflowRequest;
-it.each([2, 3, 5, 6, 7, 8, 12, 15, 16])('1D CP %i permits non-square divisors without changing 2D derivation', sizeCp => {
-    const pinnedGpus = Array.from({ length: sizeCp }, (_, i) => i);
-    expect(deriveBoltzCpGpuLaunchSettings({ pinnedGpus, requestedSizeCp: sizeCp, cpTopology: '1d' }).error).toBeUndefined();
-    expect(deriveBoltzCpGpuLaunchSettings({ pinnedGpus, cpTopology: '1d' }).sizeCp).toBe(sizeCp);
-    const square = Number.isInteger(Math.sqrt(sizeCp));
-    expect(Boolean(deriveBoltzCpGpuLaunchSettings({ pinnedGpus, requestedSizeCp: sizeCp }).error)).toBe(!square);
+it('1D CP permits non-square divisors up to 16 without relaxing 2D square derivation', () => {
+    for (const sizeCp of [2, 3, 4, 6, 8, 12, 16]) {
+        const pinnedGpus = Array.from({ length: sizeCp }, (_, i) => i);
+        expect(deriveBoltzCpGpuLaunchSettings({ pinnedGpus, requestedSizeCp: sizeCp, cpTopology: '1d' }).error).toBeUndefined();
+        expect(deriveBoltzCpGpuLaunchSettings({ pinnedGpus, cpTopology: '1d' }).sizeCp).toBe(sizeCp);
+        const square = Number.isInteger(Math.sqrt(sizeCp));
+        expect(Boolean(deriveBoltzCpGpuLaunchSettings({ pinnedGpus, requestedSizeCp: sizeCp }).error)).toBe(!square);
+    }
 });
-it.each([0, -1, 1.5, 3, 17])('1D retains invalid size %i rather than silently changing the request', sizeCp => {
-    const result = deriveBoltzCpGpuLaunchSettings({ pinnedGpus: [0, 1, 2, 3], requestedSizeCp: sizeCp, cpTopology: '1d' });
-    expect(result.sizeCp).toBe(sizeCp); expect(result.error).toBeTruthy();
+it('1D retains invalid sizes (0, -1, 1.5, non-divisor 3, >16) with an error rather than mutating the request', () => {
+    for (const sizeCp of [0, -1, 1.5, 3, 17]) {
+        const result = deriveBoltzCpGpuLaunchSettings({ pinnedGpus: [0, 1, 2, 3], requestedSizeCp: sizeCp, cpTopology: '1d' });
+        expect(result.sizeCp).toBe(sizeCp);
+        expect(result.error).toBeTruthy();
+    }
 });
 it('omitted 2D still derives the largest square divisor while 1D stays bounded by 16', () => {
     const pinnedGpus = Array.from({ length: 24 }, (_, i) => i);
@@ -109,7 +114,6 @@ it('standalone model route uses the model-owned enum and sends cp_topology exact
     expect(topology).toBeTruthy();
     expect(topology!.findAllByType('option').map(n => n.props.value)).toEqual(['2d', '1d']);
     await act(async () => topology!.props.onChange({ target: { value: '1d' } })); await flush();
-    expect(text(renderer.root)).toContain('confidence values can diverge');
     await act(async () => renderer.root.findByProps({ 'aria-label': 'Fold-CP job name' }).props.onChange({ target: { value: 'offline-native-fold' } }));
     await click('Launch Experiment');
     expect(posts).toHaveLength(1);
@@ -120,7 +124,6 @@ it('standalone model route uses the model-owned enum and sends cp_topology exact
 it.each(['cp_topology', 'bcp_cp_topology'])('retains populated %s 1D through draft, serialized template reopen and submitted clone', async key => {
     await mount({ ...fixture, [key]: '1d', bcp_size_cp: 2, bcp_seed: 0, bcp_write_full_pae: true });
     expect(renderer.root.findByProps({ 'aria-label': 'Context Parallel Topology' }).props.value).toBe('1d');
-    expect(text(renderer.root)).toContain('confidence values can diverge');
     await click('Save Template');
     const saved = JSON.parse(JSON.stringify(templates.at(-1).currentParams));
     expect(saved).toMatchObject({ bcp_cp_topology: '1d', bcp_size_cp: 2, bcp_seed: 0, bcp_write_full_pae: true });
@@ -175,7 +178,9 @@ it('refuses local MSA only when Fold-CP actually needs an MSA', async () => {
     await mount({ ...fixture, bcp_size_cp: 1, msa_provider: 'local', boltz_use_msa: true });
     await click('Launch Prediction');
     expect(posts).toHaveLength(0);
-    expect(window.alert).toHaveBeenCalledWith(expect.stringMatching(/local.*disabled|disabled.*local/i));
+    expect(window.alert).not.toHaveBeenCalled();
+    const alerts = renderer.root.findAllByProps({ role: 'alert' }).map(node => text(node));
+    expect(alerts.some(msg => /local.*disabled|disabled.*local/i.test(msg))).toBe(true);
 });
 
 it('requires cache hits for every protein chain, not only the primary sequence', async () => {
@@ -192,7 +197,9 @@ it('requires cache hits for every protein chain, not only the primary sequence',
     expect(text(renderer.root)).toContain('Cache: miss');
     await click('Launch Prediction');
     expect(posts).toHaveLength(0);
-    expect(window.alert).toHaveBeenCalledWith(expect.stringContaining('verified native request cache replay'));
+    expect(window.alert).not.toHaveBeenCalled();
+    const alerts = renderer.root.findAllByProps({ role: 'alert' }).map(node => text(node));
+    expect(alerts.some(msg => /cache/i.test(msg))).toBe(true);
 });
 
 it('allows cache-only after all protein chains have verified hits', async () => {
@@ -229,7 +236,7 @@ it('names stale remote telemetry, refuses launch, and refreshes without stale-ca
     await mount(fixture, 'vast:one');
     await sample({ ...telemetry('vast:one'), observed_at: new Date(Date.now() - 60_000).toISOString() });
     expect(preview()).not.toBeNull(); // preloading stays available while telemetry is stale
-    expect(text(renderer.root)).toContain('Worker GPU telemetry is stale or unavailable');
+    expect(text(renderer.root)).toMatch(/stale or unavailable/i);
     await click('Launch Prediction');
     expect(posts).toHaveLength(0);
     await click('Refresh GPU telemetry');
@@ -244,7 +251,7 @@ it('actual Structure picker replaces local saved placement and sends four remote
     expect(reads).toContain('vast:one');
     expect(text(renderer.root)).not.toContain('Local GPU');
     expect(preview().params).toMatchObject({ bcp_gpu_ids: '0,1,2,3', bcp_size_cp: 4, lock_gpus: false, boltz_num_samples: 1 });
-    for (const ordinal of [1, 2, 3, 4]) await click(`RTX 5060 Ti #${ordinal}`);
+    for (const ordinal of [1, 2, 3, 4]) await click(`Synthetic GPU #${ordinal}`);
     expect(preview().params.pinned_gpus).toEqual([0, 1, 2, 3]);
     await click('Launch Prediction');
     expect(posts).toHaveLength(1);

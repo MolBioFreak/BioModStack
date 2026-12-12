@@ -1,0 +1,558 @@
+/* ============================================
+   PLOTLY CHART THEMING
+   Override Plotly's inline SVG styles where possible
+   ============================================ */
+
+/* Plotly container backgrounds */
+.js-plotly-plot .plotly,
+.js-plotly-plot .plot-container {
+  background-color: transparent !important;
+}
+
+/* Plotly main background layer */
+.js-plotly-plot .bg {
+  fill: var(--surface-plot, var(--bg-secondary)) !important;
+}
+
+/* Plotly axis labels and ticks */
+.js-plotly-plot .xtick text,
+.js-plotly-plot .ytick text,
+.js-plotly-plot .ztick text {
+  fill: var(--chart-axis, var(--text-secondary)) !important;
+}
+
+/* Plotly axis titles */
+.js-plotly-plot .g-xtitle text,
+.js-plotly-plot .g-ytitle text,
+.js-plotly-plot .g-ztitle text {
+  fill: var(--text-secondary) !important;
+}
+
+/* Plotly chart title */
+.js-plotly-plot .g-gtitle text {
+  fill: var(--text-primary) !important;
+}
+
+/* Plotly grid lines */
+.js-plotly-plot .xgrid line,
+.js-plotly-plot .ygrid line,
+.js-plotly-plot .zgrid line {
+  stroke: var(--chart-grid, var(--border-primary)) !important;
+}
+
+/* Plotly legend text */
+.js-plotly-plot .legendtext {
+  fill: var(--chart-legend, var(--text-primary)) !important;
+}
+
+/* Plotly colorbar labels */
+.js-plotly-plot .cbtitle text,
+.js-plotly-plot .cbaxis text {
+  fill: var(--text-secondary) !important;
+}
+
+/* Plotly hover labels */
+.js-plotly-plot .hovertext text {
+  fill: var(--text-primary) !important;
+}
+
+/* Plotly modebar (toolbar) icons */
+.js-plotly-plot .modebar-btn path {
+  fill: var(--text-muted) !important;
+}
+
+.js-plotly-plot .modebar-btn:hover path {
+  fill: var(--text-primary) !important;
+}
+
+/* Plotly annotation text */
+.js-plotly-plot .annotation-text {
+  fill: var(--text-primary) !important;
+}
+
+/* ============================================
+   FORM ELEMENT THEMING
+   ============================================ */
+
+/* Select dropdowns and inputs */
+select,
+input[type="text"],
+input[type="number"],
+textarea {
+  background-color: var(--bg-tertiary) !important;
+  border-color: var(--border-primary) !important;
+  color: var(--text-primary) !important;
+}
+
+select:focus,
+input:focus,
+textarea:focus {
+  border-color: var(--accent-primary) !important;
+  outline-color: var(--accent-primary) !important;
+}
+
+/* Cross-engine range sliders (fixes invisible native tracks in WebKitGTK/Safari) */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--border-primary, #334155) 75%, var(--bg-tertiary, #1e293b));
+  border: 1px solid color-mix(in srgb, var(--border-secondary, #475569) 60%, transparent);
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 9999px;
+  background: var(--range-thumb, var(--accent-primary, #38bdf8));
+  border: 2px solid var(--bg-primary, #0b1020);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+input[type="range"]::-moz-range-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--border-primary, #334155) 75%, var(--bg-tertiary, #1e293b));
+  border: 1px solid color-mix(in srgb, var(--border-secondary, #475569) 60%, transparent);
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--range-thumb, var(--accent-primary, #38bdf8));
+  border: 2px solid var(--bg-primary, #0b1020);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+/* Binder surfaces use this legacy token in their border utilities. Without
+   an explicit mapping, Tailwind 4 falls back to currentColor (near-white).
+   Keep the alias local so unrelated workspaces retain their existing styles. */
+.bms-binder-results,
+.bms-binder-controls {
+  --border-color: var(--border-primary);
+}
+
+:is(.bms-binder-results, .bms-binder-controls)
+  :is(button, summary)[class~="border-[var(--border-color)]"]:hover:not(:disabled) {
+  background-color: var(--bg-tertiary);
+  border-color: var(--border-secondary);
+}
+
+.bms-binder-controls button:disabled {
+  opacity: 0.5;
+}
+
+/* Idle borders are grouping, not focus. Keep keyboard focus explicit and
+   outside the control without changing its geometry or selected-state border. */
+:is(.bms-binder-results, .bms-binder-controls)
+  :is(button, summary, input, select, textarea):focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+/* De novo actions use filled/tonal states, never permanent white outlines.
+   Keep this scoped to the workflow and its native result controls. */
+:is([data-bms-de-novo-form], [data-native-de-novo], .bms-binder-results) button:not(.msp-plugin button) {
+  border-color: transparent !important;
+  outline: none;
+  box-shadow: none;
+  border-radius: .5rem;
+  min-height: 32px;
+  padding: .375rem .625rem;
+  background-color: var(--bg-tertiary);
+  color: var(--text-primary);
+}
+:is([data-bms-de-novo-form], [data-native-de-novo], .bms-binder-results) button:not(.msp-plugin button):hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent-primary) 15%, var(--bg-tertiary));
+}
+:is([data-bms-de-novo-form], [data-native-de-novo], .bms-binder-results) button:not(.msp-plugin button):disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+:is([data-bms-de-novo-form], [data-native-de-novo], .bms-binder-results) button:is([aria-pressed="true"], [aria-selected="true"]):not(.msp-plugin button) {
+  background-color: color-mix(in srgb, var(--accent-primary) 22%, var(--bg-tertiary)) !important;
+  color: var(--accent-primary) !important;
+  font-weight: 600;
+}
+:is([data-bms-de-novo-form], [data-native-de-novo], .bms-binder-results) button:not(.msp-plugin button):focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+[data-bms-de-novo-form] [data-de-novo-context] > label {
+  min-width: 0;
+}
+[data-bms-de-novo-form] [data-bms-protein-design-sections] {
+  margin-block: .75rem;
+}
+
+/* Own BMS form sizing explicitly rather than relying on the layered reset
+   and inherited third-party styles. A 100% content-box input crosses gutters. */
+.bms-model-parameter :is(input, select, textarea),
+.bms-binder-controls :is(input, select, textarea, button),
+.bms-structure-workbench :is(input, select, textarea, button) {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+}
+.bms-model-parameter,
+.bms-binder-controls {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.bms-binder-controls :is(section, fieldset, details, label) {
+  min-width: 0;
+}
+.bms-binder-controls label:has(> select) {
+  display: block;
+}
+.bms-binder-controls label > select {
+  display: block;
+  width: 100%;
+  margin-top: 0.25rem;
+}
+.bms-binder-controls button {
+  white-space: normal;
+}
+.bms-binder-controls [aria-label="Stage native editor"] {
+  display: grid;
+  gap: 0.75rem;
+}
+.bms-binder-controls [aria-label="Stage native editor"] > button {
+  justify-self: start;
+}
+/* Keep long native source identities readable without widening the page.
+   Tables retain their own explicit horizontal scrolling containers. */
+[aria-label="Native initial-generation results"] {
+  overflow-wrap: anywhere;
+}
+[aria-label="Native initial-generation results"] :is(input, select) {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Result controls own their layout; native selects must not run into labels. */
+.bms-cohort-ranking {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  align-items: end;
+  gap: 1rem;
+  margin-block: 1rem;
+}
+.bms-cohort-ranking > label {
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+  font-size: 0.875rem;
+}
+.bms-cohort-ranking select { width: 100%; }
+.bms-cohort-search > input[type="search"] { flex-basis: 18rem; }
+@media (max-width: 640px) {
+  .bms-cohort-search > input[type="search"] { flex-basis: 100%; width: 100%; }
+}
+
+/* Option elements */
+option {
+  background-color: var(--bg-secondary) !important;
+  color: var(--text-primary) !important;
+}
+
+/* Checkbox and radio styling */
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--accent-primary);
+}
+
+/* Range slider */
+input[type="range"] {
+  accent-color: var(--accent-primary);
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  background-color: var(--control-track, var(--bg-tertiary));
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  color: var(--control-thumb, var(--accent-primary));
+}
+
+/* ============================================
+   SEQVIZ DARK MODE OVERRIDES
+   Force theme-aware text colors for sequence viewer
+   ============================================ */
+
+/* All SVG text in SeqViz should use theme text colors */
+.sequence-viewer svg text,
+.sequence-viewer text,
+[class*="seqviz"] svg text,
+[class*="seqviz"] text {
+  fill: var(--text-primary) !important;
+}
+
+/* Circular view labels - annotation names */
+.sequence-viewer svg text[font-size],
+[class*="seqviz"] svg text[font-size] {
+  fill: var(--text-primary) !important;
+}
+
+/* Tick marks and index numbers around circular view */
+.sequence-viewer svg text[text-anchor],
+[class*="seqviz"] svg text[text-anchor] {
+  fill: var(--text-secondary) !important;
+}
+
+/* Sequence name in center of circular view */
+.sequence-viewer svg text[dominant-baseline="middle"][text-anchor="middle"],
+[class*="seqviz"] svg text[dominant-baseline="middle"][text-anchor="middle"] {
+  fill: var(--text-primary) !important;
+}
+
+/* Linear view - index row numbers */
+.sequence-viewer svg g text,
+[class*="seqviz"] svg g text {
+  fill: var(--text-primary) !important;
+}
+
+/* Axis lines and circles in circular view */
+.sequence-viewer svg circle[stroke],
+[class*="seqviz"] svg circle[stroke] {
+  stroke: var(--border-primary) !important;
+}
+
+/* Make sure feature labels specifically are visible */
+.sequence-viewer svg text[style*="font-size"],
+[class*="seqviz"] svg text[style*="font-size"] {
+  fill: var(--text-primary) !important;
+}
+
+/* ============================================
+   MOL BIO HEADER + SEQUENCE OVERVIEW INTERACTION
+   ============================================ */
+
+.sequence-header-scroll {
+  cursor: grab;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--accent-primary) color-mix(in srgb, var(--bg-primary) 70%, transparent);
+  touch-action: pan-y;
+  user-select: none;
+}
+
+.sequence-header-scroll:active {
+  cursor: grabbing;
+}
+
+.sequence-header-scroll button,
+.sequence-header-scroll [role="button"],
+.sequence-header-scroll input,
+.sequence-header-scroll select {
+  user-select: none;
+}
+
+.sequence-header-scroll::-webkit-scrollbar {
+  height: 8px;
+}
+
+.sequence-header-scroll::-webkit-scrollbar-track {
+  background: color-mix(in srgb, var(--bg-primary) 70%, transparent);
+  border-radius: 9999px;
+}
+
+.sequence-header-scroll::-webkit-scrollbar-thumb {
+  background: var(--accent-primary);
+  border-radius: 9999px;
+}
+
+.sequence-header-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--link-hover);
+}
+
+.sequence-viewer {
+  --bms-seq-track-bg: color-mix(in srgb, var(--bg-primary) 76%, black 24%);
+  --bms-seq-track-border: color-mix(in srgb, var(--accent-primary) 36%, var(--border-primary));
+}
+
+/* SeqViz's compact linear overview is important navigation, but the default
+   dark-theme rendering was too low-contrast and read like a throwaway strip. */
+.sequence-viewer svg[width][height] {
+  shape-rendering: geometricPrecision;
+}
+
+.sequence-viewer svg rect[fill="#fff"],
+.sequence-viewer svg rect[fill="white"],
+.sequence-viewer svg rect[fill="transparent"] {
+  stroke: var(--bms-seq-track-border) !important;
+  stroke-width: 0.75px !important;
+}
+
+.sequence-viewer svg text {
+  paint-order: stroke;
+  stroke: color-mix(in srgb, var(--bg-primary) 82%, transparent);
+  stroke-width: 2px;
+  stroke-linejoin: round;
+}
+
+/* IGV defaults target dense genome browsers. This workbench needs legible
+   controls and labels at normal desktop viewing distance. */
+.ngs-igv-toolbar,
+.ngs-igv-toolbar select,
+.ngs-igv-toolbar input,
+.ngs-igv-toolbar button {
+  font-size: 14px !important;
+  line-height: 1.25rem;
+}
+
+.ngs-igv-toolbar select,
+.ngs-igv-toolbar input,
+.ngs-igv-toolbar button {
+  min-height: 32px;
+}
+
+.ngs-readable-igv,
+.ngs-readable-igv input,
+.ngs-readable-igv button,
+.ngs-readable-igv select,
+.ngs-readable-igv .igv-track-label,
+.ngs-readable-igv .igv-ui-dropdown {
+  font-size: 14px !important;
+}
+
+.ngs-readable-igv svg text {
+  font-size: 13px !important;
+}
+
+.ngs-readable-igv .igv-navbar {
+  min-height: 40px;
+}
+
+
+/* Text accents need a different luminance from filled controls. The source
+   palettes remain color encodings; only UI text and sequence glyphs adapt. */
+.text-accent {
+  color: var(--text-action, var(--text-primary)) !important;
+}
+.bg-accent.text-white,
+.bg-accent .text-white {
+  color: var(--text-on-accent, #ffffff) !important;
+}
+
+:is([data-theme="light"], [data-theme="clean_light"], [data-theme="desert"]) :is(
+  .text-cyan-100,
+  .text-cyan-200,
+  .text-cyan-300,
+  .text-cyan-400,
+  .text-cyan-500,
+  .text-teal-100,
+  .text-teal-200,
+  .text-teal-300,
+  .text-teal-400,
+  .text-teal-500,
+  .text-sky-100,
+  .text-sky-200,
+  .text-sky-300,
+  .text-sky-400,
+  .text-sky-500,
+  .text-blue-100,
+  .text-blue-200,
+  .text-blue-300,
+  .text-blue-400,
+  .text-blue-500,
+  .text-purple-100,
+  .text-purple-200,
+  .text-purple-300,
+  .text-purple-400,
+  .text-purple-500,
+  .text-violet-100,
+  .text-violet-200,
+  .text-violet-300,
+  .text-violet-400,
+  .text-violet-500,
+  .text-indigo-100,
+  .text-indigo-200,
+  .text-indigo-300,
+  .text-indigo-400,
+  .text-indigo-500,
+  .text-pink-100,
+  .text-pink-200,
+  .text-pink-300,
+  .text-pink-400,
+  .text-pink-500,
+  .text-cyan-300\/70,
+  .text-cyan-100\/70,
+  .text-cyan-300\/80
+) {
+  color: var(--text-action) !important;
+}
+
+:is([data-theme="light"], [data-theme="clean_light"], [data-theme="desert"]) :is(
+  .text-green-100,
+  .text-green-200,
+  .text-green-300,
+  .text-green-400,
+  .text-green-500,
+  .text-emerald-100,
+  .text-emerald-200,
+  .text-emerald-300,
+  .text-emerald-400,
+  .text-emerald-500
+) {
+  color: var(--text-success) !important;
+}
+
+:is([data-theme="light"], [data-theme="clean_light"], [data-theme="desert"]) :is(
+  .text-amber-100,
+  .text-amber-200,
+  .text-amber-300,
+  .text-amber-400,
+  .text-amber-500,
+  .text-yellow-100,
+  .text-yellow-200,
+  .text-yellow-300,
+  .text-yellow-400,
+  .text-yellow-500
+) {
+  color: var(--text-warning) !important;
+}
+
+:is([data-theme="light"], [data-theme="clean_light"], [data-theme="desert"]) :is(
+  .text-red-100,
+  .text-red-200,
+  .text-red-300,
+  .text-red-400,
+  .text-red-500,
+  .text-rose-100,
+  .text-rose-200,
+  .text-rose-300,
+  .text-rose-400,
+  .text-rose-500
+) {
+  color: var(--text-error) !important;
+}
+
+/* Keep selected bases on the same readable surface and give labels a halo
+   where an imported feature color passes behind the text. */
+.sequence-viewer [data-testid="la-vz-selection-block"],
+.sequence-viewer .la-vz-selection {
+  fill: color-mix(in srgb, var(--text-primary) 8%, var(--bg-secondary)) !important;
+}
+.sequence-viewer .la-vz-selection-edge {
+  fill: var(--text-primary) !important;
+  stroke: var(--text-primary) !important;
+}
+.sequence-viewer .la-vz-annotation-label,
+.sequence-viewer .la-vz-translation-amino-acid-label {
+  paint-order: stroke;
+  stroke: var(--bg-secondary) !important;
+  stroke-width: 2.5px;
+  stroke-linejoin: round;
+}

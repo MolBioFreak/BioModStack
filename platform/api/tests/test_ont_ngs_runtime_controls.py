@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def _runtime_tools() -> tuple[Path, Path]:
-    nextflow = Path(os.environ.get("BMS_NEXTFLOW_BIN", "/usr/local/bin/nextflow"))
+    nextflow = Path(os.environ.get("BMS_NEXTFLOW_BIN") or shutil.which("nextflow") or "/usr/local/bin/nextflow")
     samtools = Path(os.environ.get("BMS_SAMTOOLS_BIN") or shutil.which("samtools") or "samtools")
     if not (nextflow.is_file() and os.access(nextflow, os.X_OK)):
         pytest.skip(f"real Nextflow launcher unavailable: {nextflow}")
@@ -128,7 +128,7 @@ def test_modified_base_tag_validation_requires_meaningful_pair_on_same_record(
     records: list[str],
     expected_success: bool,
 ) -> None:
-    nextflow = Path(os.environ.get("BMS_NEXTFLOW_BIN", "/usr/local/bin/nextflow"))
+    nextflow = Path(os.environ.get("BMS_NEXTFLOW_BIN") or shutil.which("nextflow") or "/usr/local/bin/nextflow")
     samtools = Path(os.environ.get("BMS_SAMTOOLS_BIN") or shutil.which("samtools") or "samtools")
     if not (nextflow.is_file() and os.access(nextflow, os.X_OK)):
         pytest.skip(f"Nextflow unavailable: {nextflow}")
@@ -226,7 +226,7 @@ def test_modified_base_tag_validation_requires_meaningful_pair_on_same_record(
 
 @pytest.mark.parametrize("workflow", ["ont_plasmid_qc", "ont_basecall_dna"])
 def test_tagged_bam_runs_real_modkit_pileup_and_summary(tmp_path: Path, workflow: str) -> None:
-    nextflow = Path(os.environ.get("BMS_NEXTFLOW_BIN", "/usr/local/bin/nextflow"))
+    nextflow = Path(os.environ.get("BMS_NEXTFLOW_BIN") or shutil.which("nextflow") or "/usr/local/bin/nextflow")
     samtools = Path(os.environ.get("BMS_SAMTOOLS_BIN") or shutil.which("samtools") or "samtools")
     apptainer = Path(shutil.which("apptainer") or "/usr/bin/apptainer")
     if not os.environ.get("BMS_DORADO_SIF"):

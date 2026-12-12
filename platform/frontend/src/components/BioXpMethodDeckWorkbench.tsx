@@ -31,14 +31,64 @@ import { BioXpMethodCustodyEditor, custodyMethodActions, custodyMetadata } from 
 import { isMethodNumber, methodNumber } from '../lib/bioxpMethodNumber';
 import { BioXpMethodThermalEditor, thermalMethodActions } from './BioXpMethodThermalEditor';
 import { MethodOutline, MethodFields, methodBindingsSchema, object, findMethodNode } from './BioXpMethodFields';
+import { BioXpBetaTipRackPanel, BioXpBetaTipsStep, type TipTrayNumber } from './BioXpBetaTipsStep';
+import { useBioXpUiLayout, type BioXpUiLayout } from '../lib/bioxpUiLayout';
 
-export type BioXpMethodView = 'deck' | 'steps' | 'check';
-const VIEWS: [BioXpMethodView, string][] = [['deck', 'Deck'], ['steps', 'Steps'], ['check', 'Check']];
+export type BioXpMethodView = 'deck' | 'tips' | 'steps' | 'check';
+const CLASSIC_VIEWS: [BioXpMethodView, string][] = [['deck', 'Deck'], ['steps', 'Steps'], ['check', 'Check']];
+const BETA_VIEWS: [BioXpMethodView, string][] = [['deck', 'Deck'], ['tips', 'Tips'], ['steps', 'Steps'], ['check', 'Check']];
+
+const TIP_WELL_INDEX = (well: string): number => {
+    const trimmed = well.trim().toUpperCase();
+    const row = trimmed.charCodeAt(0) - 65;
+    const col = Number(trimmed.slice(1)) - 1;
+    return row >= 0 && row < 8 && Number.isInteger(col) && col >= 0 && col < 12 ? row * 12 + col : -1;
+};
+
+/** Derives immediate 96-well tip occupancy by tray (1-4) from method.starting_deck / deck_plan.tip_racks. */
+function startingTipOccupancy(method: MethodValue, plan: WorkflowDeckPlan): Record<number, boolean[]> | undefined {
+    const tips: Record<number, boolean[]> = {};
+    const applyEntry = (trayValue: unknown, raw: unknown) => {
+        const tray = Number(trayValue);
+        if (!Number.isInteger(tray) || tray < 1 || tray > 4) return;
+        const entry = object(raw);
+        if (Array.isArray(entry.occupancy) && entry.occupancy.length === 96) {
+            tips[tray] = entry.occupancy.map(Boolean);
+            return;
+        }
+        if (entry.tips === 'full') {
+            tips[tray] = Array(96).fill(true);
+            return;
+        }
+        if (entry.tips === 'empty') {
+            tips[tray] = Array(96).fill(false);
+            return;
+        }
+        const available = object(entry.tips).available;
+        if (Array.isArray(available)) {
+            const occupied = Array(96).fill(false);
+            for (const well of available) {
+                const index = typeof well === 'string' ? TIP_WELL_INDEX(well) : -1;
+                if (index >= 0) occupied[index] = true;
+            }
+            tips[tray] = occupied;
+        }
+    };
+    const startingRacks = object(method.starting_deck).tip_racks;
+    if (Array.isArray(startingRacks)) {
+        for (const rack of startingRacks) applyEntry(object(rack).tray, rack);
+    } else if (startingRacks && typeof startingRacks === 'object') {
+        for (const [tray, rack] of Object.entries(object(startingRacks))) applyEntry(tray, rack);
+    }
+    for (const rack of plan.tip_racks ?? []) applyEntry(rack.tray, rack);
+    return Object.keys(tips).length ? tips : undefined;
+}
 
 /** Selection and setup are draft-only. Bound edits stay with the existing binding owner. */
-export function BioXpMethodDeckWorkbench({ method, onChange, catalog, rootSchema, findings, flat = false, actionProperties, bindings = {}, onBindingsChange, preview, initialState, dependencies = {}, onShowExamples, executionInput, executionContext, recordedAlignment = null, onRefreshAlignment, holderTargets = [], view: viewProp, onView, advancedHost, checkLeft, checkRight }: {
-    /** Deck, Steps or Check; owned here unless the caller draws the switch. */
+export function BioXpMethodDeckWorkbench({ method, onChange, catalog, rootSchema, findings, flat = false, actionProperties, bindings = {}, onBindingsChange, preview, initialState, dependencies = {}, onShowExamples, executionInput, executionContext, recordedAlignment = null, onRefreshAlignment, holderTargets = [], view: viewProp, onView, advancedHost, checkLeft, checkRight, uiLayout: uiLayoutProp }: {
+    /** Deck, Tips (Beta), Steps or Check; owned here unless the caller draws the switch. */
     view?: BioXpMethodView; onView?: (view: BioXpMethodView) => void;
+    uiLayout?: BioXpUiLayout;
     /** Where the developer panels are drawn; below the frame when absent. */
     advancedHost?: HTMLElement | null;
     /** Check tab content for the left and right columns. */
@@ -54,6 +104,10 @@ export function BioXpMethodDeckWorkbench({ method, onChange, catalog, rootSchema
     preview?: MethodCompile; initialState?: unknown; dependencies?: MethodValue;
     actionProperties?: (node: MethodValue, onChange: (node: MethodValue) => void) => React.ReactNode;
 }) {
+    const contextUiLayout = useBioXpUiLayout();
+    const uiLayout = uiLayoutProp ?? contextUiLayout;
+    const isBeta = uiLayout === 'beta';
+    const [selectedTray, setSelectedTray] = useState<TipTrayNumber>(1);
     const [selection, setSelection] = useState<BioXpDeckSelection>({ station: '', wells: [] });
     const [selectedId, setSelectedId] = useState(() => String(object(method.editor_state).instrument_path ?? ''));
     const [transferMode, setTransferMode] = useState('class');
@@ -79,7 +133,8 @@ export function BioXpMethodDeckWorkbench({ method, onChange, catalog, rootSchema
     const [addHost, setAddHost] = useState<HTMLDivElement | null>(null);
     const [connectionSource, setConnectionSource] = useState<BioXpDeckSelection | null>(null);
     const [ownView, setOwnView] = useState<BioXpMethodView>('deck');
-    const view = viewProp ?? ownView;
+    const rawView = viewProp ?? ownView;
+    const view: BioXpMethodView = !isBeta && rawView === 'tips' ? 'deck' : rawView;
     const setView = (next: BioXpMethodView) => { setOwnView(next); onView?.(next); };
     const [wellMenu, setWellMenu] = useState<{ left: number; top?: number; bottom?: number; at?: [number, number] } | null>(null);
     const popRef = useRef<HTMLDivElement>(null);
@@ -104,13 +159,15 @@ export function BioXpMethodDeckWorkbench({ method, onChange, catalog, rootSchema
         setWellMenu(spot.top + height / 2 > box.height / 2 ? { left: spot.left, bottom: Math.max(8, box.height - spot.top - height) } : { left: spot.left, top: spot.top });
     }, [wellMenu]);
     const fitHost = useRef<{ scroller: HTMLElement | null; pad: number; asked?: number } | null>(null);
-    // A tab change starts clean: no open editor, menu or half-made connection. The Deck tab shows the starting deck.
+    // A tab change starts clean: no open editor, menu or half-made connection. Deck and Tips show the starting deck.
     const shownView = useRef(view);
     useEffect(() => {
         if (shownView.current === view) return; shownView.current = view;
         setEditorOpen(false); setToolsOpen(false); setWellMenu(null); setConnecting(false); setConnectionSource(null);
-        if (view === 'deck') { setPageId('starting-deck'); setOccurrence(''); }
+        if (view === 'deck' || view === 'tips') { setPageId('starting-deck'); setOccurrence(''); }
     }, [view]);
+    // Reset cached layout metrics when toggling Classic <-> Beta UI so column heights recompute cleanly.
+    useEffect(() => { fitHost.current = null; }, [uiLayout]);
     // The three columns fill the window below the toolbar, so the whole deck is on screen.
     useLayoutEffect(() => {
         const fit = () => {
@@ -135,7 +192,7 @@ export function BioXpMethodDeckWorkbench({ method, onChange, catalog, rootSchema
         };
         fit(); window.addEventListener('resize', fit);
         return () => window.removeEventListener('resize', fit);
-    });
+    }, [view, sequenceOnly, editorOpen, expanded, uiLayout]);
     const occurrenceState = occurrence ? methodStateAfter(preview?.simulation, initialState, occurrence) : undefined;
     const openEditor = () => { const active = activationOrigin.current ?? document.activeElement as HTMLElement; if (!sheetRef.current?.contains(active)) returnFocus.current = active; activationOrigin.current = null; setEditorOpen(true); setWellMenu(null); requestAnimationFrame(() => { const body = sheetRef.current?.querySelector('.bioxp-editor-body'); if (body) body.scrollTop = 0; }); };
     const closeEditor = () => { setEditorOpen(false); const origin = returnFocus.current; if (origin?.isConnected) origin.focus(); else document.querySelector<HTMLElement>('[aria-label="Workflow view"] button')?.focus(); };
@@ -343,6 +400,14 @@ export function BioXpMethodDeckWorkbench({ method, onChange, catalog, rootSchema
             setConnecting(false); setConnectionSource(null); return;
         }
         setEmptyInstrument('');
+        if (isBeta && view === 'tips') {
+            const clickedRack = deckStations.find(s => s.id === next.station)?.tipTray;
+            if (clickedRack && clickedRack >= 1 && clickedRack <= 4) {
+                setSelectedTray(clickedRack as TipTrayNumber);
+                setEditorOpen(false);
+                return;
+            }
+        }
         if (next.wells.length && view === 'steps') {
             // On the Steps tab a well offers its actions next to it instead of opening the plate sheet.
             const host = mapRef.current, target = host?.querySelector(`[data-station="${next.station}"][data-well="${next.wells[next.wells.length - 1]}"]`) ?? host?.querySelector(`[data-holder-target="${next.station}"]`);
@@ -421,6 +486,9 @@ export function BioXpMethodDeckWorkbench({ method, onChange, catalog, rootSchema
     const lastIndex = Math.max(-1, ...pageActions.map(a => allActions.indexOf(a)));
     const throughActions = page.id === 'starting-deck' ? [] : allActions.slice(0, lastIndex + 1);
     const deckAfter = preview?.document ? stageDeck(plan, preview, initialState, manipulations, new Set(throughActions.map(a => String(a.action_id)))) : null;
+    const startingTips = startingTipOccupancy(method, plan);
+    const mergedStartingTips = startingTips || deckAfter?.tips ? { ...(deckAfter?.tips ?? {}), ...(startingTips ?? {}) } : undefined;
+    const deckTipOccupancy = page.id === 'starting-deck' || view === 'deck' || view === 'tips' ? mergedStartingTips : (deckAfter?.tips ?? startingTips);
     const pageCustody = custodySteps(preview, initialState, pageActions);
     // Display-only time/temperature view of this stage's waits, holds and operator pauses.
     const timeline = preview?.document && page.id !== 'starting-deck' ? stageTimeline(page.label, pageActions, allActions.slice(0, Math.max(0, allActions.indexOf(pageActions[0]))),
@@ -467,11 +535,19 @@ export function BioXpMethodDeckWorkbench({ method, onChange, catalog, rootSchema
     };
     const startConnection = () => { setConnecting(true); setConnectionSource(selection); setEditorOpen(false); setWellMenu(null); };
     const selectionText = `${station?.label ?? 'Select a station or well'}${selection.wells.length ? ` · ${selection.wells.join(', ')}` : ''}`;
+    const selectBetaTray = (tray: TipTrayNumber) => {
+        setSelectedTray(tray);
+        const rackStation = deckResources.find(r => r.tipTray === tray)?.id ?? `TECANRACK${tray}`;
+        setSelection({ station: rackStation, wells: [] });
+        setEditorOpen(false);
+    };
+    const visibleViews = isBeta ? BETA_VIEWS : CLASSIC_VIEWS;
     return <div ref={frameRef} className={`bioxp-method-workbench bxw is-${view}${sequenceOnly ? ' is-sequence-only' : ''}${editorOpen && expanded ? ' is-wide-editor' : ''}`} style={{ '--bxw-aspect': String(deckFit.width / deckFit.height) } as CSSProperties} onClickCapture={e => { const origin = (e.target as Element).closest<HTMLElement>('[role="button"],button'); activationOrigin.current = origin && !sheetRef.current?.contains(origin) ? origin : null; }}>
-        {viewProp === undefined && <div className="bxw-views" role="group" aria-label="Workflow view">{VIEWS.map(([id, label], i) => <button key={id} type="button" aria-pressed={view === id} onClick={() => setView(id)}>{i + 1} {label}</button>)}</div>}
+        {viewProp === undefined && <div className="bxw-views" role="group" aria-label="Workflow view">{visibleViews.map(([id, label], i) => <button key={id} type="button" aria-pressed={view === id} onClick={() => setView(id)}>{i + 1} {label}</button>)}</div>}
         <div className="bxw-grid">
         <aside className="bxw-left" aria-label="Workflow outline">
             <div className="bxw-card" hidden={view !== 'deck'}><BioXpMethodDeckChecklist plan={plan} onChange={deck_plan => onChange({ ...method, deck_plan })} generation={executionContext?.generation ?? 0} station={selection.station} onSetup={() => { setSetupOpen(true); openEditor(); }} onPlate={preparePlate} onStation={target => chooseObject({ station: target, wells: [] })} /></div>
+            {isBeta && view === 'tips' && <div className="bxw-card"><BioXpBetaTipsStep method={method} plan={plan} selectedTray={selectedTray} onSelectTray={selectBetaTray} onPlanChange={deck_plan => onChange({ ...method, deck_plan })} onMethodChange={onChange} generation={executionContext?.generation ?? 0} preview={preview} rootSchema={rootSchema} /></div>}
             <div className="bxw-card bxw-stages" hidden={view !== 'steps'}>
                 <header><b>Stages <small>{pages.length}</small></b><nav aria-label="Workflow stage navigation"><button type="button" aria-label="Previous stage" disabled={pageIndex === 0} onClick={() => turnPage(pageIndex - 1)}>Previous</button><button type="button" aria-label="Next stage" disabled={pageIndex === pages.length - 1} onClick={() => turnPage(pageIndex + 1)}>Next</button></nav></header>
                 <BioXpChoiceList className="bxc-rows" label="Workflow stage" value={page.id} options={pages.map((p, i) => ({ value: p.id, lead: <i>{i + 1}</i>, label: p.label, detail: p.id === 'starting-deck' ? 'start' : count(leaves(p.paths), 'action') }))} onChange={id => turnPage(pages.findIndex(p => p.id === id))} />
@@ -480,7 +556,7 @@ export function BioXpMethodDeckWorkbench({ method, onChange, catalog, rootSchema
         </aside>
         <section ref={mapRef} aria-label="Method deck" className="bioxp-method-map bxw-centre" hidden={sequenceOnly} style={{ '--bwd-stage-color': stageColor } as CSSProperties}>
             <div className={`bioxp-method-canvas${connecting ? ' is-connecting' : ''}`} onContextMenu={e => { const target = (e.target as Element).closest('[data-station]'); if (target) { e.preventDefault(); chooseObject({ station: target.getAttribute('data-station')!, wells: target.getAttribute('data-well') ? [target.getAttribute('data-well')!] : [] }); } }}>
-            <BioXpWorkflowDeck compact canvas fit={deckFit} toolsHost={deckToolsHost} navigationHost={navHost} holderTargets={holderTargets} selection={selection} onChange={chooseObject} contents={deckAfter?.contents ?? plannedContents} tipOccupancy={deckAfter?.tips} activity={activity} activityLabels={activityLabels} activityKinds={activityKinds} annotations={<><defs><marker id={`${arrowId}-liquid`} markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L10,5 L0,10 Z" className="bioxp-liquid-arrowhead" /></marker><marker id={`${arrowId}-origin`} markerWidth="6" markerHeight="6" refX="3" refY="3" markerUnits="userSpaceOnUse"><circle cx="3" cy="3" r="2.4" className="bioxp-liquid-origin" /></marker></defs>{timeline && <BioXpMethodStageMarkers markers={timeline.markers} reactions={reactionCounts} />}{preview?.document && <BioXpMethodStageAnnotations steps={pageCustody} door={doorAfter(throughActions)} covers={coversAfter} markerId={arrowId} />}<g aria-label="Ordered liquid connections">{links.map(({ node, path, pair, channel, sourceStation, destinationStation, source, destination }, index) => source && destination && <g key={`${path}:${pair}`} data-transfer-channel={channel ?? undefined} data-source-station={sourceStation} data-source-well={source?.well} data-destination-station={destinationStation} data-destination-well={destination?.well} role="button" tabIndex={0} aria-label={`Edit connection ${String(node.label || node.step_id)}`} className={`bioxp-method-link${selectedPath === path ? ' is-selected' : ''}${referenceOnly ? ' is-reference-only' : ''}`} onClick={e => { const under = wellUnder(e.clientX, e.clientY); if (under) chooseObject(under); else selectStep(path); }} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectStep(path); } }}>
+            <BioXpWorkflowDeck compact canvas fit={deckFit} toolsHost={deckToolsHost} navigationHost={navHost} holderTargets={holderTargets} selection={selection} onChange={chooseObject} contents={deckAfter?.contents ?? plannedContents} tipOccupancy={deckTipOccupancy} activity={activity} activityLabels={activityLabels} activityKinds={activityKinds} annotations={<><defs><marker id={`${arrowId}-liquid`} markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L10,5 L0,10 Z" className="bioxp-liquid-arrowhead" /></marker><marker id={`${arrowId}-origin`} markerWidth="6" markerHeight="6" refX="3" refY="3" markerUnits="userSpaceOnUse"><circle cx="3" cy="3" r="2.4" className="bioxp-liquid-origin" /></marker></defs>{timeline && <BioXpMethodStageMarkers markers={timeline.markers} reactions={reactionCounts} />}{preview?.document && <BioXpMethodStageAnnotations steps={pageCustody} door={doorAfter(throughActions)} covers={coversAfter} markerId={arrowId} />}<g aria-label="Ordered liquid connections">{links.map(({ node, path, pair, channel, sourceStation, destinationStation, source, destination }, index) => source && destination && <g key={`${path}:${pair}`} data-transfer-channel={channel ?? undefined} data-source-station={sourceStation} data-source-well={source?.well} data-destination-station={destinationStation} data-destination-well={destination?.well} role="button" tabIndex={0} aria-label={`Edit connection ${String(node.label || node.step_id)}`} className={`bioxp-method-link${selectedPath === path ? ' is-selected' : ''}${referenceOnly ? ' is-reference-only' : ''}`} onClick={e => { const under = wellUnder(e.clientX, e.clientY); if (under) chooseObject(under); else selectStep(path); }} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectStep(path); } }}>
                 {(() => { const lx = destination.x - source.x, ly = destination.y - source.y, span = Math.hypot(lx, ly) || 1; const side = Math.abs(lx) >= Math.abs(ly) ? (lx >= 0 ? 1 : -1) : (ly >= 0 ? -1 : 1); const bow = span < 200 ? 14 + span * 0.9 : Math.max(36, span * 0.45) + index % 4 * 8; /* Bow perpendicular to the path, scaled by length, so links sharing a line (e.g. down one column) nest instead of stacking. */ const mx = (source.x + destination.x) / 2 + ly / span * bow * side, my = (source.y + destination.y) / 2 - lx / span * bow * side; const dx = destination.x - mx, dy = destination.y - my, d = Math.hypot(dx, dy) || 1; return <><path className="bioxp-method-link-hit" d={`M ${source.x} ${source.y} Q ${mx} ${my} ${destination.x} ${destination.y}`} /><path className="bioxp-method-link-line" d={`M ${source.x} ${source.y} Q ${mx} ${my} ${destination.x - dx / d * 7} ${destination.y - dy / d * 7}`} markerStart={referenceOnly ? undefined : `url(#${arrowId}-origin)`} markerEnd={referenceOnly ? undefined : `url(#${arrowId}-liquid)`} /></>; })()}
                 <title>{referenceOnly ? 'Draft reference only' : `P${channel! + 1}: ${sourceStation} ${source.well} → ${destinationStation} ${destination.well}`} · {String(node.label || 'Liquid operation')} · ordered, not concurrent flow</title>
             </g>)}</g></>} overlay={<BioXpMethodPlateLayer holderLeft={holder.length ? Math.min(...holder.map(m => m.x)) - 11 : undefined} plan={plan} stations={Object.fromEntries(plan.labware.map(l => [l.id, String(plateBoundEndpoint({}, l.id, plan, stageState)?.station ?? '')]))} selectedPlate={plateId} selectedPath={selectedPath} links={carryLinks} onPrepare={preparePlate} onCarry={carry} onSelect={selectStep} />} />
@@ -525,6 +601,7 @@ export function BioXpMethodDeckWorkbench({ method, onChange, catalog, rootSchema
                 {carryPlate !== null && <section aria-label="Choose plate destination"><h4>Move {plan.labware.find(l => l.id === carryPlate)?.name || 'plate'} to…</h4>{destinations.map(d => <button key={String(d.token)} type="button" onClick={() => carry(carryPlate, String(d.station))}>Move to {String(d.label)}</button>)}<button type="button" onClick={() => { setCarryPlate(null); setCarryNotice(''); }}>Cancel plate move</button><p>Or select a destination on the deck. Adds one ordered custody step only; choose native object and handling details in its editor.</p></section>}
             </div><footer className="bioxp-editor-footer">{thermalEditing ? <nav className="bioxp-thermal-method-context" aria-label="Thermal program method context"><span>{selectedRootIndex > 0 ? contextName(nodes[selectedRootIndex - 1]) : 'Start of method'}</span><span aria-hidden="true">→</span><strong>{programTitle}</strong><span aria-hidden="true">→</span><span>{selectedRootIndex + 1 < nodes.length ? contextName(nodes[selectedRootIndex + 1]) : 'End of method'}</span></nav> : <span>{localPlate?.name || String(method.name || 'Method draft')}</span>}<button type="button" className="primary" onClick={closeEditor}>Done</button></footer></section>
             <div className="bxw-card bxw-hint" hidden={sequenceOnly || editorOpen || view !== 'deck'}><header><b>Set up the deck</b></header><p>Click a plate, strip or tip rack on the deck to set it up here. Drag a plate label to carry it to another station.</p><p>Nothing on this tab moves the robot.</p></div>
+            {isBeta && view === 'tips' && !sequenceOnly && !editorOpen && <div className="bxw-card"><BioXpBetaTipRackPanel plan={plan} tray={selectedTray} onPlanChange={deck_plan => onChange({ ...method, deck_plan })} generation={executionContext?.generation ?? 0} /></div>}
             <div className="bxw-card bxw-steps" hidden={!sequenceOnly && (editorOpen || view !== 'steps')}>
                 <header><b>{page.id === 'starting-deck' ? 'All steps' : `Stage ${pageIndex + 1} · ${page.label}`} <small>{count(page.id === 'starting-deck' ? entries.filter(e => !Array.isArray(e.node.steps)).length : leaves(page.paths), 'authored action')}{preview && page.id !== 'starting-deck' ? ` · ${count(pageActions.length, 'robot action')}` : ''}</small></b><button type="button" aria-expanded={toolsOpen} onClick={() => setToolsOpen(!toolsOpen)}>＋ Add step</button></header>
                 <BioXpMethodPageSummary list={false} page={page} method={method} bindings={bindings} actions={pageActions} preview={preview} catalog={catalog} onSelect={selectStep} custody={pageCustody} hazards={hazards} />

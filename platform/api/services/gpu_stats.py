@@ -102,12 +102,11 @@ def _infer_gpu_process_label(proc_name: str, cmdline: Optional[List[str]]) -> st
         ("boltz", "Boltz-2"),
         ("alphafold", "AlphaFold2"),
         ("af2", "AlphaFold2"),
-        ("frustrampnn", "FrustraMPNN"),
-        ("frustra", "FrustraMPNN"),
+        ("pytorch_frustratometer", "PyTorch Frustratometer"),
+        ("frustratometer", "PyTorch Frustratometer"),
         ("ligandmpnn", "LigandMPNN"),
         ("proteinmpnn", "ProteinMPNN"),
         ("mpnn", "ProteinMPNN"),
-        ("rf3", "RoseTTAFold3"),
         ("antiberty", "AntiBERTy"),
         ("anarcii", "ANARCII"),
         ("immunebuilder", "ImmuneBuilder"),
@@ -250,10 +249,14 @@ def _collect_gpu_stats() -> tuple[List[GPUStatusEnhanced], Optional[str]]:
             return [], "nvidia-smi returned no GPU records"
         return gpus, None
 
+    nvml_module = None
+    nvml_initialized = False
     try:
         import pynvml
 
+        nvml_module = pynvml
         pynvml.nvmlInit()
+        nvml_initialized = True
         device_count = pynvml.nvmlDeviceGetCount()
         gpus = []
 
@@ -341,7 +344,6 @@ def _collect_gpu_stats() -> tuple[List[GPUStatusEnhanced], Optional[str]]:
                 )
             )
 
-        pynvml.nvmlShutdown()
         return gpus, None
 
     except Exception as e:
@@ -351,6 +353,12 @@ def _collect_gpu_stats() -> tuple[List[GPUStatusEnhanced], Optional[str]]:
             logger.warning("pynvml failed (%s); using nvidia-smi fallback", message)
             return fallback_gpus, None
         return [], fallback_error or message
+    finally:
+        if nvml_initialized and nvml_module is not None:
+            try:
+                nvml_module.nvmlShutdown()
+            except Exception:
+                pass
 
 
 def _coerce_gpu_proxy_stats_payload(payload: Any) -> tuple[List[GPUStatusEnhanced], Optional[str]]:

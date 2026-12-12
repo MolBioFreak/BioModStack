@@ -57,6 +57,7 @@ def test_native_xy_failure_survives_strict_receipt_boundary(tmp_path, source):
                 assert response.status_code == 200, response.text
                 result = response.json()
                 assert result['status'] == 'failed'
+                assert result['completion_class'] == receipts['compact']['completion_class']
                 assert result['terminal'] is True
                 assert result['command_id'] == command_id
                 assert result['physical_effect_verified'] is False

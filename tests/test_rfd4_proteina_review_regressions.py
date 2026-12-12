@@ -29,7 +29,7 @@ def test_native_upper_and_fraction_bounds_remain(key, value):
         normalize_request(r)
 
 
-@pytest.mark.parametrize('profile,family', [('of3', None), ('of3', 'of3'), ('af3', 'of3'), ('af3', None)])
+@pytest.mark.parametrize('profile,family', [('protenix', None), ('protenix', 'protenix'), ('af3', 'protenix'), ('af3', None)])
 def test_actual_active_oracle_profile_trusted_bindings(profile, family):
     r = request()
     r['providers'] = {'refolding_oracles': {'profile': profile}}
@@ -37,7 +37,14 @@ def test_actual_active_oracle_profile_trusted_bindings(profile, family):
     if family is not None:
         r['oracle_parameter_family'] = family
     selected = family or profile
-    binding = {f'AF3_{key}': f'/selected/{selected}/{key}' for key in ['IMAGE', 'MODEL_DIR', 'JAX_CACHE_DIR']}
+    if selected == 'protenix':
+        binding = {
+            'PROTENIX_IMAGE': '/selected/protenix/colabfold_cuda.sif',
+            'PROTENIX_MODEL_DIR': '/selected/protenix/af3am-protenix2',
+            'PROTENIX_CCD_PATH': '/selected/protenix/components.cif',
+        }
+    else:
+        binding = {f'AF3_{key}': f'/selected/{selected}/{key}' for key in ['IMAGE', 'MODEL_DIR', 'JAX_CACHE_DIR']}
     assert selected_dependencies(r)['active_oracle_profiles'] == [profile]
     assert selected_dependencies(r)['oracle_parameter_family'] == selected
     assert oracle_environment(r, {selected: binding}) == binding

@@ -58,18 +58,36 @@ def test_wf_clone_exact_user_selections_are_preserved_and_unsupported_values_rej
     assert job.params["wf_clone_assembly_tool"] == "canu"
     assert job.params["wf_clone_basecaller_model"] == "dna_r10.4.1_e8.2_400bps_hac@v5.0.0"
 
-    for field, value in (
-        ("wf_clone_assembly_tool", "spades"),
-        ("wf_clone_basecaller_model", "dna_r10.4.1_e8.2_400bps_fast@v5.0.0"),
-    ):
-        with pytest.raises(ValueError, match="exact"):
-            _job_create_for_ont_submit(
-                "wf_clone_validation",
-                OntNgsSubmitRequest(
-                    params={
-                        "fastq_path": "/tmp/reads.fastq",
-                        "reference_fasta": "/tmp/reference.fasta",
-                        field: value,
-                    }
-                ),
-            )
+    with pytest.raises(ValueError, match="exact"):
+        _job_create_for_ont_submit(
+            "wf_clone_validation",
+            OntNgsSubmitRequest(
+                params={
+                    "fastq_path": "/tmp/reads.fastq",
+                    "reference_fasta": "/tmp/reference.fasta",
+                    "wf_clone_assembly_tool": "spades",
+                }
+            ),
+        )
+    custom_model_job = _job_create_for_ont_submit(
+        "wf_clone_validation",
+        OntNgsSubmitRequest(
+            params={
+                "fastq_path": "/tmp/reads.fastq",
+                "reference_fasta": "/tmp/reference.fasta",
+                "wf_clone_basecaller_model": "dna_r10.4.1_e8.2_400bps_fast@v5.0.0",
+            }
+        ),
+    )
+    assert custom_model_job.params["wf_clone_basecaller_model"] == "dna_r10.4.1_e8.2_400bps_fast@v5.0.0"
+    with pytest.raises(ValueError, match="valid Medaka/basecaller model"):
+        _job_create_for_ont_submit(
+            "wf_clone_validation",
+            OntNgsSubmitRequest(
+                params={
+                    "fastq_path": "/tmp/reads.fastq",
+                    "reference_fasta": "/tmp/reference.fasta",
+                    "wf_clone_basecaller_model": "../bad model",
+                }
+            ),
+        )

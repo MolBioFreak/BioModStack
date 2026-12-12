@@ -176,9 +176,16 @@ async def test_receipt_custody_survives_source_delete(read_model_store, tmp_path
     job_url = '/api/family-msa/jobs/canonical-job-completed'
     assert (await client.get(job_url)).status_code == 401
     assert (await client.get(job_url, headers={'x-test-actor':'owner'})).status_code == 200
-    job_row = (await client.get(f'{job_url}/documents/{alignment.id}', headers={'x-test-actor':'owner'})).json()['rows'][0]
+    job_doc = (await client.get(f'{job_url}/documents/{alignment.id}', headers={'x-test-actor':'owner'})).json()
+    job_row = job_doc['rows'][0]
     assert job_row['aligned'] == expected_aligned
     assert job_row['source_positions'] == [9, None, None, 0]
+    assert (await client.get(f'{job_url}/documents/{alignment.id}/similarity', params={'reference_row_id': job_row['row_id']})).status_code == 401
+    job_sim = await client.get(f'{job_url}/documents/{alignment.id}/similarity', params={'reference_row_id': job_row['row_id']}, headers={'x-test-actor': 'owner'})
+    assert job_sim.status_code == 200
+    assert job_sim.json()['reference_row_id'] == job_row['row_id']
+    assert job_sim.json()['pairs_complete'] is True
+    assert (await client.get(f'{job_url}/documents/{alignment.id}/similarity', params={'reference_row_id': 'nonexistent'}, headers={'x-test-actor': 'owner'})).status_code == 404
     assert (await client.get(f'{job_url}/artifacts/{alignment.id}', headers={'x-test-actor':'owner'})).content == original_bytes
     async with core_factory() as core:
         await core.delete(await core.get(Job, 'canonical-job-completed'))
@@ -201,6 +208,12 @@ async def test_receipt_custody_survives_source_delete(read_model_store, tmp_path
     retained_row = (await client.get(f'{url}/documents/{selected}', headers={'x-test-actor':'owner'})).json()['rows'][0]
     assert retained_row['aligned'] == expected_aligned
     assert retained_row['source_positions'] == [9, None, None, 0]
+    assert (await client.get(f'{url}/documents/{selected}/similarity', params={'reference_row_id': retained_row['row_id']})).status_code == 401
+    retained_sim = await client.get(f'{url}/documents/{selected}/similarity', params={'reference_row_id': retained_row['row_id']}, headers={'x-test-actor': 'owner'})
+    assert retained_sim.status_code == 200
+    assert retained_sim.json()['reference_row_id'] == retained_row['row_id']
+    assert retained_sim.json()['pairs_complete'] is True
+    assert (await client.get(f'{url}/documents/{selected}/similarity', params={'reference_row_id': 'nonexistent'}, headers={'x-test-actor': 'owner'})).status_code == 404
     assert (await client.get(f'{url}/artifacts/{selected}', headers={'x-test-actor':'owner'})).content == original_bytes
     assert (await client.get(f'{url}/artifacts/not-in-receipt', headers={'x-test-actor':'owner'})).status_code == 404
     state = {'marks': [

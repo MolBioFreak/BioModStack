@@ -203,7 +203,7 @@ export function BioXpWellPipettingPanel({ generation, connected, destinations = 
             <div className="my-3 grid gap-3 sm:grid-cols-2">
             <label hidden={!show('measure_fluid_height','source_fluid_offset')}>Detection speed<input aria-label="Detection speed" type="number" step="1" value={detectionSpeed} onChange={e => setDetectionSpeed(e.target.value)} /></label>
             <label hidden={!show('source_fluid_offset')}>Offset scan plate<select aria-label="Offset scan plate" value={scanPlate} onChange={e => setScanPlate(e.target.value as typeof scanPlate)}>{(['TC', 'MS', 'OC', 'RC', 'STRIP', 'OCMS'] as const).map(plate => <option key={plate}>{plate}</option>)}</select></label>
-            <label hidden={!show('source_fluid_offset')}><input aria-label="Prefill scan plate" type="checkbox" checked={scanPrefill} onChange={e => setScanPrefill(e.target.checked)} />Prefill from trough (OEM)</label>
+            <label hidden={!show('source_fluid_offset')}><input aria-label="Prefill scan plate" type="checkbox" checked={scanPrefill} onChange={e => setScanPrefill(e.target.checked)} />Prefill from bulk reagent holder (OEM)</label>
             <label hidden={!show('source_fluid_offset')}>Sample every N wells<input aria-label="Sample every N wells" type="number" min="1" step="1" value={scanSpacing} onChange={e => setScanSpacing(e.target.value)} /></label>
             </div>
             <p className="my-2 text-sm">Measure height at the current well, or scan the selected plate. Prefill transfers liquid. Detect Fluid moves the pool plate, scans five stations and parks on success. Neither diagnostic saves calibration.</p>

@@ -99,9 +99,9 @@ async def _async_result(ready: bool, status: str):
 
 async def _async_migration_result(ready: bool, status: str):
     return ready, status, {
-        "expected_version": 27, "expected_name": "add_frustrampnn_reviews",
-        "applied_version": 27 if ready else 26,
-        "applied_name": "add_frustrampnn_reviews" if ready else "add_frustrampnn_statistics",
+        "expected_version": 55, "expected_name": "add_jobs_assigned_gpus",
+        "applied_version": 55 if ready else 54,
+        "applied_name": "add_jobs_assigned_gpus" if ready else "drop_frustrampnn_tables",
     }
 
 
@@ -155,7 +155,7 @@ async def test_runtime_readiness_degrades_when_core_migrations_are_behind(monkey
     assert result["ready"] is False
     assert result["checks"]["core_database"]["ready"] is True
     assert result["checks"]["core_schema_migrations"]["status"] == "behind"
-    assert result["checks"]["core_schema_migrations"]["expected_version"] == 27
+    assert result["checks"]["core_schema_migrations"]["expected_version"] == 55
 
 
 @pytest.mark.asyncio
@@ -175,57 +175,40 @@ async def test_migration_readiness_rejects_head_ledger_without_required_schema_o
 
     assert ready is False
     assert status == "schema_objects_missing"
-    assert "frustrampnn_reviews" in metadata["missing_schema_objects"]
+    assert "jobs" in metadata["missing_schema_objects"]
+    assert "designs" in metadata["missing_schema_objects"]
     await candidate_engine.dispose()
-
 
 @pytest.mark.asyncio
-async def test_migration_readiness_rejects_named_but_malformed_head_schema(tmp_path, monkeypatch) -> None:
+async def test_drop_frustrampnn_tables_migration_drops_legacy_tables_and_readiness_accepts_head(tmp_path, monkeypatch) -> None:
     readiness = importlib.import_module("readiness")
-    candidate_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'forged-physical-head.db'}")
-    async with candidate_engine.begin() as connection:
-        await connection.exec_driver_sql("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
-        for migration in readiness.MIGRATIONS:
-            await connection.exec_driver_sql("INSERT INTO schema_migrations(version, name) VALUES (?, ?)", (migration.version, migration.name))
-        for table in ("frustrampnn_reviews", "frustrampnn_exports", "frustrampnn_review_artifacts"):
-            await connection.exec_driver_sql(f'CREATE TABLE "{table}" (id TEXT)')
-        await connection.exec_driver_sql("CREATE INDEX ix_frustrampnn_reviews_parent_job_id ON frustrampnn_reviews(id)")
-        await connection.exec_driver_sql("CREATE INDEX ix_frustrampnn_reviews_owner_job ON frustrampnn_reviews(id)")
-        await connection.exec_driver_sql("CREATE INDEX ix_frustrampnn_reviews_created_at ON frustrampnn_reviews(id)")
-        await connection.exec_driver_sql("CREATE INDEX ix_frustrampnn_exports_owner_job ON frustrampnn_exports(id)")
-        await connection.exec_driver_sql("CREATE INDEX ix_frustrampnn_review_artifacts_owner_review ON frustrampnn_review_artifacts(id)")
-    monkeypatch.setattr(readiness, "engine", candidate_engine)
-
-    ready, status, metadata = await readiness.core_migration_readiness()
-
-    assert ready is False
-    assert status == "physical_schema_invalid"
-    assert "frustrampnn_reviews:columns" in metadata["physical_schema_errors"]
-    await candidate_engine.dispose()
-
-
-def test_review_migration_rejects_preexisting_malformed_schema(tmp_path) -> None:
-    migration = importlib.import_module("migrations.add_frustrampnn_reviews")
-    db_path = tmp_path / "malformed-before-migration.db"
+    migration = importlib.import_module("migrations.drop_frustrampnn_tables")
+    db_path = tmp_path / "legacy-head.db"
     with sqlite3.connect(db_path) as connection:
         connection.executescript(
-            """
-            PRAGMA foreign_keys=ON;
-            CREATE TABLE jobs (id VARCHAR(36) PRIMARY KEY NOT NULL);
-            CREATE TABLE frustrampnn_results (
-                parent_job_id VARCHAR(36) NOT NULL,
-                invocation_id VARCHAR(128) NOT NULL,
-                UNIQUE(parent_job_id, invocation_id)
-            );
-            CREATE TABLE frustrampnn_reviews (review_id TEXT);
-            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL);
-            INSERT INTO schema_migrations(version, name) VALUES (26, 'add_frustrampnn_statistics');
-            """
+            "CREATE TABLE jobs (id VARCHAR(36) PRIMARY KEY NOT NULL);"
+            "CREATE TABLE designs (id VARCHAR(36) PRIMARY KEY NOT NULL);"
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL);"
         )
-
-    with pytest.raises(sqlite3.IntegrityError, match="physical-schema mismatch"):
-        migration.migrate(db_path)
-
+        for table in migration._FRUSTRAMPNN_TABLES:
+            connection.execute(f"CREATE TABLE {table} (id TEXT PRIMARY KEY)")
+        connection.execute(
+            "CREATE TRIGGER trg_frustrampnn_landscape_projection_retired_insert BEFORE INSERT ON frustrampnn_landscape_rows BEGIN SELECT RAISE(ABORT, 'retired'); END;"
+        )
+        for m in readiness.MIGRATIONS:
+            connection.execute("INSERT INTO schema_migrations(version, name) VALUES (?, ?)", (m.version, m.name))
+        connection.commit()
+    migration.migrate(db_path)
+    migration.migrate(db_path)  # idempotent
     with sqlite3.connect(db_path) as connection:
-        assert connection.execute("SELECT max(version) FROM schema_migrations").fetchone()[0] == 26
-        assert [row[1] for row in connection.execute("PRAGMA table_info(frustrampnn_reviews)")] == ["review_id"]
+        tables = {r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        triggers = {r[0] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        assert "jobs" in tables and "designs" in tables
+        assert not (tables & set(migration._FRUSTRAMPNN_TABLES))
+        assert not any("frustrampnn" in t.lower() for t in triggers)
+    candidate_engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    monkeypatch.setattr(readiness, "engine", candidate_engine)
+    ready, status, _metadata = await readiness.core_migration_readiness()
+    assert ready is True
+    assert status == "at_head"
+    await candidate_engine.dispose()

@@ -80,7 +80,7 @@ process RunCloneValidation {
     def modelValidator = shellQuote("${codeRoot}/scripts/validate_clone_input_model.py")
     def validator = shellQuote("${codeRoot}/scripts/validate_wf_clone_runtime.py")
     def lock = shellQuote(lockPath)
-    def wfCloneSingularityCache = "\$(${apiPython} ${validator} --lock ${lock} --resolve containers.cache_dir)"
+    def maxMemArg = task.memory ? "--max-memory ${shellQuote(task.memory.toString())}" : ''
     def wfCloneNxfHome = (params.wf_clone_nxf_home ?: System.getenv("NXF_HOME") ?: "${System.getenv('HOME')}/.nextflow").toString()
     """
     set -euo pipefail
@@ -88,19 +88,27 @@ process RunCloneValidation {
     export NXF_OFFLINE=true
     export NXF_DISABLE_CHECK_LATEST=true
     export NXF_DOCKER_ENABLED=false
-    export NXF_SINGULARITY_CACHEDIR="${wfCloneSingularityCache}"
     export NXF_HOME=${shellQuote(wfCloneNxfHome)}
     export NXF_VER=${shellQuote(runtimeLock.nextflow.version)}
     export NXF_DIST="\${NXF_HOME}/framework"
     mkdir -p "\${NXF_HOME}"
 
+    # Single validator invocation: validates lock, writes provenance + container config, avoids multi-GB image hashing.
     ${apiPython} ${validator} \
         --lock ${lock} \
         --model "${basecallerModel}" \
         --assembly-tool "${assemblyTool}" \
+        --skip-image-hash \
+        --max-cpus ${task.cpus} \
+        ${maxMemArg} \
+        --emit-container-config wf-clone-container.config \
         --output runtime_provenance.json
 
-    # The explicit profile is a declaration, never fabricated input provenance.
+    export NXF_SINGULARITY_CACHEDIR="\$(jq -r '.containers.cache_dir' runtime_provenance.json)"
+    resolved_nextflow="\$(jq -r '.nextflow.executable' runtime_provenance.json)"
+    resolved_source="\$(jq -r '.patched_source.path' runtime_provenance.json)"
+
+    # Fast header-only informational @RG provenance inspection (never gates execution).
     ${apiPython} ${modelValidator} \
         --bam "${bam}" \
         --runtime-lock ${lock} \
@@ -109,20 +117,14 @@ process RunCloneValidation {
 
     export NXF_SINGULARITY_ENABLED=true
     export NXF_APPTAINER_ENABLED=false
-    ${apiPython} - ${shellQuote(codeRoot)} ${lock} ${shellQuote(assemblyTool)} <<'PY'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from scripts.lib.component_adapter import wf_clone_container_config
-Path('wf-clone-container.config').write_text(wf_clone_container_config(sys.argv[2], sys.argv[3]))
-PY
     runtime_args=(-profile singularity -c "\$PWD/wf-clone-container.config")
 
     mkdir -p wf_clone_out
     set +e
-    "\${BMS_NEXTFLOW_EXECUTABLE:-\$(${apiPython} ${validator} --lock ${lock} --resolve nextflow.executable)}" -log wf_clone.log run "\$(${apiPython} ${validator} --lock ${lock} --resolve patched_source.path)" \
+    "\${BMS_NEXTFLOW_EXECUTABLE:-\${resolved_nextflow}}" -log wf_clone.log run "\${resolved_source}" \
         -offline \
         -executor.cpus ${task.cpus} ${nestedMemory} \
+        --threads ${task.cpus} \
         --disable_ping \
         "\${runtime_args[@]}" \
         -w wf_clone_work \
@@ -151,6 +153,10 @@ PY
     wf_clone_rc=\$?
     set -e
     if [[ \${wf_clone_rc} -ne 0 ]]; then
+        if [[ -f wf_clone.log ]]; then
+            echo "=== wf_clone.log (last 80 lines) ===" >&2
+            tail -n 80 wf_clone.log >&2 || true
+        fi
         printf 'wf-clone-validation failed (assembly_tool=%s, exit=%s)\n' "${assemblyTool}" "\${wf_clone_rc}" >&2
         exit "\${wf_clone_rc}"
     fi
@@ -300,8 +306,8 @@ process HostComposition {
     # An extra figure for the summary page, never a completion condition.
     (
         samtools fastq -F 2304 -n "${aligned_bam}" > population.fastq &&
-        samtools view -h -F 4 "${aligned_bam}" | cut -f 1-6 > plasmid.sam &&
-        minimap2 -a -x map-ont --secondary=no -t ${task.cpus} host_reference.fasta population.fastq 2> host_alignment.log | cut -f 1-6 > host.sam &&
+        samtools view -h -F 4 "${aligned_bam}" > plasmid.sam &&
+        minimap2 -a -x map-ont --secondary=no -t ${task.cpus} host_reference.fasta population.fastq 2> host_alignment.log > host.sam &&
         python3 ${builder} \
             --sample "${sampleName}" \
             --reads-fastq population.fastq \

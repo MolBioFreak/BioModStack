@@ -1,0 +1,329 @@
+From b2b840552ffe990f0388169a6e214d5a1a66b4c4 Mon Sep 17 00:00:00 2001
+From: BioModStack Patch Builder <bms-builder@local>
+Date: Wed, 9 Dec 2026 22:46:33 -0600
+Subject: [PATCH] Unlock C=256 FP8 triangle input for Protenix v2 and fix
+ cf-af3 VRAM leaks and foldFits
+
+Keeps Protenix v2 C=256 pair transition on stock FP16/BF16 transitionUpK +
+linear<B16,B16> (live 3,219-row deep-MSA DRT4 verification proved tf8 FP8
+transition caused -0.070 ipTM drift, whereas stock FP16/BF16 transition +
+triIn8_256 + VRAM fixes restored 0.7292 ipTM / 0.7344 ranking / 0.920 A
+vs cryo-EM 9VDO while preserving 50% tri.whole VRAM reduction).
+---
+ af3/src/af3.cu         | 26 +++++++++++++++++---------
+ af3/src/confidence.cuh |  4 ++--
+ af3/src/diffusion.cuh  | 16 ++++++++++++----
+ af3/src/fp8host.cuh    | 19 +++++++++++++++++--
+ af3/src/pairtrack.cuh  | 25 +++++++++++--------------
+ af3/src/trunk.cuh      | 23 +++++++++++++++--------
+ build.sh               |  3 ++-
+ 7 files changed, 76 insertions(+), 40 deletions(-)
+
+diff --git a/af3/src/af3.cu b/af3/src/af3.cu
+index 49f0522..3e5e512 100644
+--- a/af3/src/af3.cu
++++ b/af3/src/af3.cu
+@@ -79,7 +79,7 @@ static bool openddeFits(int tokens, bool fast) {
+     const double C = M.meta("trunk.embedder.pairChannels");
+     size_t f, t; deviceMemInfo(&f, &t);
+     for (auto& [name, slot] : SCRATCH) f += slot.second;
+-    const double pairs = (fast ? 5.5 : 7.5) * C * (double)ns * ns, spare = (double)spareKept(t, 20);
++    const double pairs = (fast ? 3.5 : 7.5) * C * (double)ns * ns, spare = (double)spareKept(t, 20);
+     if (pairs + spare > (double)f) {
+       const int most = (double)f > spare ? (int)(tokens * std::sqrt(((double)f - spare) / pairs)) : 0;
+       fprintf(stderr, "%d tokens do not fit this card: OpenDDE folds them on %d structural tokens, which needs ~%.1f GB "
+@@ -224,7 +224,7 @@ static int foldMain(int argc, char** argv) {
+   const bool haveWeights = !bundleDir.empty();
+   bool seedGiven = false;
+   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
+-  const bool keep16 = fast && ptc::ready();   // (pairStays16)
++  const bool keep16 = fast && bf16Tensor();   // (pairStays16: keep bf16 past trunk on Ampere/Ada/Hopper/Blackwell)
+   if (af3Defaults && modelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
+   if (af3Defaults || modelDefaults) {
+     bool setR = false, setS = false, setSteps = false;
+@@ -274,7 +274,7 @@ static int foldMain(int argc, char** argv) {
+   });
+   struct JoinAtExit { std::thread& t; ~JoinAtExit() { if (t.joinable()) t.join(); } } joinWarm{cublasWarm};
+   Trunk t{};
+-  if (haveWeights) { M.upload(0); if (fast) warmSegmentHalf(0); }      // now, beside the cuBLAS warm-up (both are needed before any fold)
++  if (haveWeights) { M.upload(0); if (fast) { warmSegmentHalf(0); compactFastMatrices(0); } }
+   if (!esmBundle.empty()) M.upload(esmSeg);
+   if (cublasWarm.joinable()) cublasWarm.join();
+   auto runInput = [&](size_t which) -> int {
+@@ -832,11 +832,10 @@ static int foldMain(int argc, char** argv) {
+     // ...and on a card short of room the conditioning pair itself: the steps read the precomputed
+     // single conditioning, the prepared encoder and the cached logits, never the pair (DCACHE stays
+     // ready - its single base is what a later batch's precompute reads)
++    // Free dead conditioning prep scratch before sampling on ALL sizes (never read by denoiser steps)
++    releaseScratch({ "dc.pair", "dc.f2", "dc.f2n", "dc.pairChunk", "dc.rel", "dc.relProj", "dc.tln", "dc.tproj", "pt." });
++    DCACHE.pair = nullptr;
+     if (shortPair((size_t)nD * nD, (int)M.meta("diffusion.conditioning.pairChannels"))) {
+-      releaseScratch({ "dc.pair" }); DCACHE.pair = nullptr;
+-      // ...the preparation's chunk buffers (a fixed cost that matters only here), and the trunk's pair: the
+-      // sampler never reads it, so on a card short of room it waits in host memory for the confidence head
+-      releaseScratch({ "dc.f2", "dc.f2n", "dc.pairChunk", "dc.rel", "dc.relProj", "dc.tln", "dc.tproj", "pt." });
+       // (OpenDDE's too: its diffusion reads the structural pair, and its confidence head unparks the residue one)
+       if (!sharded(t) && keptLo < 0 && t.pair && parkWorthIt("diff.pairOnCardAfter", pairs * t.C * (TRUNK_PAIR16 ? 2 : 4))) {
+         parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4)); df.trunkPair = nullptr;
+@@ -1077,7 +1076,14 @@ static int foldMain(int argc, char** argv) {
+     // the confidence head reads the pseudo-beta of the token space it runs in
+     std::vector<int> pbIdx(M.i("batch.tokenAtomsToPseudoBeta.indices"), M.i("batch.tokenAtomsToPseudoBeta.indices") + nD);
+     std::vector<float> pbMask(M.f("batch.tokenAtomsToPseudoBeta.mask"), M.f("batch.tokenAtomsToPseudoBeta.mask") + nD);
+-    if (structural) swapBatch();     // back to the residues, for the confidence's layout and the structure
++    if (structural) {
++      swapBatch();     // back to the residues, for the confidence's layout and the structure
++      if (c0 + cn == runs.size()) {
++        // Structural pair & diffusion scratch are dead once the final sampling batch completes
++        releaseScratch();
++        if (st.pair) { CK(cudaFree(st.pair)); st.pair = nullptr; }
++      }
++    }
+     // each sample's host work - its clash and disorder scores and, with several samples, its files - runs on a
+     // thread beside the next sample's confidence head, joined at the batch's end (before the next batch's
+     // swapBatch can change what the model's batch entries mean): 5 x ~23 ms of a 5-sample fold
+@@ -1128,8 +1134,10 @@ static int foldMain(int argc, char** argv) {
+           fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(t.pair), widened, pc);
+           resPair = widened;
+         }
++        const bool consumeDde = !TRUNK_PAIR16 && lastGroup && (c0 + k + 1 == (int)runs.size());
+         DdeConfidence dc = ddeConfidence(resPair, t.single, t.targetFeat, dRBeta, t.seqMask, t.pairMask, nullptr,
+-                                         t.n, dense, t.n, false, true);
++                                         t.n, dense, t.n, consumeDde, true);
++        releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "dc." });
+         if (widened) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(widened)); }
+         ck.plddt = std::move(dc.plddt);
+         ck.pae = std::move(dc.pae); ck.pde = std::move(dc.pde);
+diff --git a/af3/src/confidence.cuh b/af3/src/confidence.cuh
+index a9a27ed..d04453a 100644
+--- a/af3/src/confidence.cuh
++++ b/af3/src/confidence.cuh
+@@ -697,7 +697,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
+   }
+   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak
+   // apart rather than together
+-  if (shortPair(pairs, C)) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st." });
++  releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st." });
+   memReport("confidence: blocks done");
+   // the error bins: 64 of them up to 31 A, the last one step past the second-to-last
+   const int NB = 64; double step = 31.0 / (NB - 2);
+@@ -724,7 +724,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
+   }
+   // on a card short of room the heads' LayerNorm (and the symmetrised pair it reads) run in row chunks
+   bool chunked = shortPair(pairs, C) || p16;   // (a bf16 pair is read in widened row chunks)
+-  size_t rowsPer = chunked ? std::max<size_t>(1, std::min(pairs, CHUNK / C)) : pairs;
++  size_t rowsPer = chunked ? std::max<size_t>(1, std::min(pairs, ((size_t)16 << 20) / C)) : pairs;
+   float* ln = scratch<float>("conf.ln", rowsPer * C);
+   // chunked, each chunk's logits are taken down to their expectations at once, so they are a chunk's and not the
+   // whole matrix's - [pairs, 64] f32 is TWICE a 128-channel f32 pair (25.6 GB at 10,000 tokens)
+diff --git a/af3/src/diffusion.cuh b/af3/src/diffusion.cuh
+index 6d5959d..6d93813 100644
+--- a/af3/src/diffusion.cuh
++++ b/af3/src/diffusion.cuh
+@@ -998,7 +998,7 @@ inline void prepareTransformer(const float* pairCond, int n) {
+     // at the card's limit even one super block's set does not fit beside the f16 pair: one block's set, made as the step
+     // reaches each block - the f16 pair read four times a super block where it was read once, so only there (AF3's
+     // fused shape: 128 channels, 4 blocks of 16 heads)
+-    tc.oneBlock = lazy && kept == 0 && Cz == 128 && perSuper * heads == 64 && tc.stride % 8 == 0 && !fits(sbBytes + pnBytes);
++    tc.oneBlock = lazy && kept == 0 && (Cz == 128 || Cz == 256) && perSuper * heads == 64 && tc.stride % 8 == 0 && !fits(sbBytes + pnBytes);
+     if (given || lazy) {
+       // the LayerNorm'd pair kept in f16 (half the f32 pair it is made from); with `lazy`, biases for one
+       // super block at a time, made as the step reaches it - 24 blocks' biases held were 768 bytes a pair,
+@@ -1198,9 +1198,17 @@ inline void refreshBlockBias(int b, int n) {
+   const int ps = tc.perSuper, heads = tc.heads, rowsB = sh::DLO >= 0 ? sh::DROWS : n;
+   const std::string w = "diffusion.transformer.superBlocks." + std::to_string(b / ps) + ".pairLogitsProjection";
+   SuperBias sp{}; sp.p[0] = tc.biasHalf[b];
+-  constexpr int smem = (64 * (128 + 8) + 128 * (16 + 8)) * 2;
+-  if (rowsB) pairBiasSuperK<128, 16><<<dim3((unsigned)((tc.stride + 63) / 64), (unsigned)rowsB), 128, smem, STREAM>>>(
+-               tc.pn16, Wh(w) + (size_t)(b % ps) * heads, sp, heads, n, tc.stride, 0, rowsB, ps * heads);
++  if (rowsB) {
++    if (tc.Cz == 256) {
++      constexpr int smem256 = (64 * (256 + 8) + 256 * (16 + 8)) * 2;
++      pairBiasSuperK<256, 16><<<dim3((unsigned)((tc.stride + 63) / 64), (unsigned)rowsB), 128, smem256, STREAM>>>(
++        tc.pn16, Wh(w) + (size_t)(b % ps) * heads, sp, heads, n, tc.stride, 0, rowsB, ps * heads);
++    } else {
++      constexpr int smem = (64 * (128 + 8) + 128 * (16 + 8)) * 2;
++      pairBiasSuperK<128, 16><<<dim3((unsigned)((tc.stride + 63) / 64), (unsigned)rowsB), 128, smem, STREAM>>>(
++        tc.pn16, Wh(w) + (size_t)(b % ps) * heads, sp, heads, n, tc.stride, 0, rowsB, ps * heads);
++    }
++  }
+   addExtraBiasHalf(tc.biasHalf[b], heads, n, tc.stride);
+ }
+ // several GPUs, the tokens split (one sample): this rank's rows [lo, hi) of k and v (qkvg's columns [Wd, 3Wd)) written into
+diff --git a/af3/src/fp8host.cuh b/af3/src/fp8host.cuh
+index 57a53ea..6daf61b 100644
+--- a/af3/src/fp8host.cuh
++++ b/af3/src/fp8host.cuh
+@@ -4,6 +4,7 @@
+ // "The pair track on e4m3 MMAs, on an FP8 card").
+ #pragma once
+ #include "fp8pair.h"
++#include "../../ef2/src/fp8tri.h"
+ 
+ namespace f8a {
+ using F8 = __nv_fp8_e4m3;
+@@ -87,11 +88,24 @@ inline bool gridIn8(const std::string& pre, const std::string& wq, const float*
+                 b ? b->wt : nullptr, b ? b->inv / XN_SCALE : 0.f, bias, heads, stride, swap, qb, kv8, nullptr, wlo, whi, STREAM);
+   return true;
+ }
+-inline bool triIn8Applies(int C) { return on() && C == 128 && fitsSmem(triIn8Smem()); }
+-// the triangle multiplication's input through triIn8K (a and b e4m3, t2 f16 or e4m3): false where it does not apply
++inline bool triIn8Applies(int C) {
++  if (!on()) return false;
++  if (C == 128) return fitsSmem(triIn8Smem());
++  if (C == 256) return fitsSmem(f8t::triIn8Smem256(f8t::TILES4));
++  return false;
++}
++// the triangle multiplication's input through triIn8K (C=128) or triIn8K256 (C=256): false where it does not apply
+ inline bool triIn8(const std::string& pre, const half* wt, const float* pair, const float* mask, F8* a, F8* b, void* t2, bool t2e4m3,
+                    int n, int np, size_t cs, RectMap rm, int C) {
+   if (!triIn8Applies(C)) return false;
++  if (C == 256) {
++    if (!t2e4m3) return false;
++    const E4& w = triTiles8(pre + ".triIn#8", wt, C);
++    f8t::Rect r; r.i0 = rm.i0; r.J = rm.J; r.j0 = rm.j0; r.size = rm.size; r.T = rm.T; r.ab0 = rm.ab0; r.ab1 = rm.ab1;
++    f8t::launchTriIn8_256(f8t::TILES4, PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
++                          w.wt, w.inv / XN_SCALE, a, b, (F8*)t2, n, np, cs, r, STREAM);
++    return true;
++  }
+   const E4& w = triTiles8(pre + ".triIn#8", wt, C);
+   Rect r; r.i0 = rm.i0; r.J = rm.J; r.j0 = rm.j0; r.size = rm.size; r.T = rm.T; r.ab0 = rm.ab0; r.ab1 = rm.ab1;
+   launchTriIn8(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), w.wt, w.inv / XN_SCALE, a, b, t2, t2e4m3,
+@@ -99,6 +113,7 @@ inline bool triIn8(const std::string& pre, const half* wt, const float* pair, co
+   return true;
+ }
+ // the pair transition x += SwiGLU(LN(x) W1) W2 at C 128 through pairTransition8K's SwiGLU form; false where it does not apply
++// (C=256 Protenix v2 intentionally stays on stock FP16/BF16 transitionUpK + linear<B16,B16>: tf8::transitionUpF8K caused -0.070 ipTM drift on deep-MSA DRT4)
+ inline bool transition8(float* x, size_t rows, int C, int I, const std::string& pre) {
+   constexpr int WM = 8;
+   if (!on() || C != 128 || I % 32 || !fitsSmem(transition8Smem(WM))) return false;
+diff --git a/af3/src/pairtrack.cuh b/af3/src/pairtrack.cuh
+index daceae0..96516a6 100644
+--- a/af3/src/pairtrack.cuh
++++ b/af3/src/pairtrack.cuh
+@@ -1130,8 +1130,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
+     // (TIGHT_STACK: a narrower stack - the template's 64 channels - on a trunk short of room, where its own pair is
+     // under the threshold but the card is not: its whole form, 1.5 GB at 1530 tokens, was what ran out)
+     // (multi-GPU: the blocked form, whose blocks the ranks share)
+-    if (TIGHT_STACK || mg::splitting(pair) || !lever("tri.whole", 5 * cs * C * 2, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" })) {
+-      releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole" });
++    const size_t wholeBytes = (bf16Tensor() && fp8Tensor() && HW == C)
++      ? ((f8a::triIn8Applies(C) ? 5 : 6) * (size_t)((n + 15) / 16 * 16) * ((n + 15) / 16 * 16) * C)
++      : (5 * cs * C * 2);
++    if (TIGHT_STACK || mg::splitting(pair) || !lever("tri.whole", wholeBytes, { "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole", "tri.t28", "tri.a8", "tri.b8" })) {
++      releaseScratch({ "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole", "tri.t28", "tri.a8", "tri.b8" });
+       triangleBlocked<T>(pair, mask, n, C, pre, outgoing, divideByLength, np);
+       return;
+     }
+@@ -1182,7 +1185,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
+       // GEMM into the bf16 product, on a plane padded to 16 (an FP8 GEMM's leading dimensions)
+       const bool f8 = bf16Tensor() && fp8Tensor();
+       const int np8 = (n + 15) / 16 * 16; const size_t cs8 = (size_t)np8 * np8;
+-      half* t2 = scratch<half>("tri.t2whole", (f8 ? cs8 : cs) * C);
++      const bool useT28 = f8 && !ptc::ready() && (C == 128 || C == 256) && f8a::triIn8Applies(C);
++      half* t2 = useT28 ? nullptr : scratch<half>("tri.t2whole", (f8 ? cs8 : cs) * C);
+       if (f8) {
+         using F8 = __nv_fp8_e4m3;
+         F8* a8 = scratch<F8>("tri.a8", cs8 * C); F8* b8 = scratch<F8>("tri.b8", cs8 * C);
+@@ -1190,18 +1194,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
+         RectMap rm; rm.T = !outgoing;
+         wideWidth(C, [&](auto width) {
+           constexpr int CC = decltype(width)::value, WO = 4;
+-          // (a B200: pair_tc5.cuh's triInTc where it takes this form)
+-          const bool tcIn = CC == 128 &&
++          const bool tcIn = !useT28 && CC == 128 &&
+             ptc::triInTcRun(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
+                             Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, !outgoing);
+-          // (an FP8 card: the input kernel itself on e4m3 MMAs, fp8host.cuh - triIn256K's form at 128 channels, half its
+-          // fragments and stage bytes; the f16-MMA kernels where that form does not apply)
+-          // ...writing the output gate t2 e4m3 as well (half the bytes the output kernel, at the memory, reads back: AF2's
+-          // triangleOutK 81 -> 66 ms at 522 residues on the same card)
+-          // (in t2's own buffer, which is twice the bytes an e4m3 gate wants: no second allocation, and the next call's
+-          // f16 path finds it at its own size)
+-          const bool t28 = !tcIn && CC == 128 && f8a::triIn8Applies(C);
+-          __nv_fp8_e4m3* t2q = t28 ? reinterpret_cast<__nv_fp8_e4m3*>(t2) : nullptr;
++          const bool t28 = useT28 && !tcIn;
++          __nv_fp8_e4m3* t2q = t28 ? scratch<F8>("tri.t28", cs8 * C) : nullptr;
+           const bool in8 = t28 &&
+             f8a::triIn8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pair, mask,
+                         (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2q, true, n, np8, cs8, rm, C);
+@@ -1878,7 +1875,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int
+       // flash launches a trunk pass become 3,136, the grid attention 166.2 -> 163.2 s and gridInK 7.2 -> 6.3 of a 6,916-
+       // token pass
+       const size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row);
+-      size_t maxR = lean ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
++      size_t maxR = lean ? 256 : std::max<size_t>(256, ((size_t)1 << 20) / std::max(n, 1));
+       R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
+       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
+       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
+diff --git a/af3/src/trunk.cuh b/af3/src/trunk.cuh
+index 40a36c5..3d6473f 100644
+--- a/af3/src/trunk.cuh
++++ b/af3/src/trunk.cuh
+@@ -492,7 +492,7 @@ constexpr double CONF_FIT_TIMES = 1.19;
+ // Protenix-2 5,385 -> 4,352, Mol-1 3,326 -> 2,368). (Protenix-2 at 4,160, 96% of its 4,317, once failed "CUDA unknown
+ // error before stage single": the scratch pages had taken the card's last free memory, not this line - common.cuh,
+ // CARD_FREE_KEPT - and it folds since, in 558 s at OpenFold3's settings)
+-constexpr double BOLTZ2_FIT_TIMES = 1.34, CHAI1_FIT_TIMES = 1.99, PROTENIX2_FIT_TIMES = 1.53, MOL1_FIT_TIMES = 1.97;
++constexpr double BOLTZ2_FIT_TIMES = 1.34, CHAI1_FIT_TIMES = 1.99, PROTENIX2_FIT_TIMES = 1.05, MOL1_FIT_TIMES = 1.97;
+ // 🔴 ...AND THE WEIGHT CACHES THE FOLD MAKES AFTER IT IS ASKED: the modules build their half, bf16 and fused copies of
+ // the weights on first use, so they are not yet held when the check measures free memory - the same bytes at every
+ // length, by family. Measured on a 40 GB A100, from the trunk built to the fold's end at 512 and 1,024 tokens alike
+@@ -525,8 +525,10 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
+   const double fam = familyFitTimes();
+   double perPair = fam * C * 4 * std::max(stays16 ? (fusedTri ? PAIR16_FUSED_FIT_TIMES : PAIR16_FIT_TIMES) : 1.8,
+                                           M.has("confidence.pairChannels") ? CONF_FIT_TIMES : 0.0);
+-  // (batch.numMsa is a cap, boltz2's 16,384: past the 1,024 rows the factors were measured at, only the rows there are)
+-  const double msaRows = M.has("batch.numMsa") ? std::min<double>(M.meta("batch.numMsa"), std::max<double>(1024, M.meta("batch.sequences"))) : 1;
++  // Size MSA memory by the actual rows present (capped by batch.numMsa), not an inflated 1024/16384 ceiling
++  const double msaRows = M.has("batch.numMsa")
++    ? std::min<double>(M.meta("batch.numMsa"), std::max<double>(1.0, M.has("batch.sequences") ? M.meta("batch.sequences") : 1.0))
++    : 1.0;
+   const double perToken = fam * MSA_FIT_BYTES * msaRows;
+   const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
+   size_t need = (size_t)((double)n * n * perPair + n * perToken) + keep;
+@@ -1290,11 +1292,16 @@ void templateEmbedding(Trunk& t, float* out) {
+       // the exporter's sparse rows scattered back into the dense [pairs, width] matrix, then the same projection
+       int K = (int)M.meta(S + "featuresK");
+       if (M.len(S + "featuresIdx") != allPairs * K) { fprintf(stderr, "%sfeatures: %zu entries, not %zu x %d\n", S.c_str(), M.len(S + "featuresIdx"), allPairs, K); lfExit(1); }
+-      float* dense = scratch<float>("tmpl.features", pairs * width);
+-      CK(cudaMemsetAsync(dense, 0, pairs * width * 4, STREAM));
+-      scatterRowsK<<<blocks(pairs * K), 256, 0, STREAM>>>(Idev(S + "featuresIdx") + hf * K, Fdev(S + "featuresVal") + hf * K, dense,
+-                                                         pairs, K, width);
+-      linear<float, float>(dense, act, pairs, width, Ct, P + "aProjection", false, 1.f);
++      size_t perF = std::max<size_t>(1, std::min(pairs, (size_t)(16 << 20) / std::max(width, 1)));
++      float* dense = scratch<float>("tmpl.features", perF * width);
++      for (size_t r0 = 0; r0 < pairs; r0 += perF) {
++        size_t r = std::min(perF, pairs - r0);
++        CK(cudaMemsetAsync(dense, 0, r * width * 4, STREAM));
++        scatterRowsK<<<blocks(r * K), 256, 0, STREAM>>>(Idev(S + "featuresIdx") + (hf + r0) * K, Fdev(S + "featuresVal") + (hf + r0) * K, dense,
++                                                        r, K, width);
++        linear<float, float>(dense, act + r0 * Ct, r, width, Ct, P + "aProjection", false, 1.f);
++      }
++      releaseScratch({ "tmpl.features" });
+     } else {
+       onehotK<<<blocks((size_t)n * 31), 256, 0, STREAM>>>(Idev(S + "aatype"), oh, n, 31);   // on the device: capturable
+       linear<float, float>(oh, row, n, 31, Ct, P + "templatePairEmbedding2");
+diff --git a/build.sh b/build.sh
+index 93ece91..b5b668b 100644
+--- a/build.sh
++++ b/build.sh
+@@ -144,6 +144,7 @@ for port in "${ports[@]}"; do
+   # (the object a port links, and the stamp file that says it is the current one: the link waits
+   # for that stamp, so a featuriser compiling beside it is never linked half-built or stale)
+   extra=(); link=("$sobj"); linkstamp="$sobj.stamp"; linkwant="$fstamp"
++  [ "$port" != af3 ] || extra=("$here"/ef2/src/fp8tri.h "$here"/ef2/src/fp8tri.cu "$here"/ef2/src/transf8.cuh)
+   [ "$port" != msap ] || { extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu); link=(); }
+   # (mfold is Qwen3 on ef2's gemm and swiglu, so their headers are its sources too; it links no featuriser)
+   [ "$port" != mfold ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
+@@ -169,7 +170,7 @@ for port in "${ports[@]}"; do
+   # size of the unit it is compiled in, af2/src/fp8pair.cuh)
+   others=(); for x in "$here/$port"/src/*.cu; do [ "$(basename "$x")" = "$port.cu" ] || others+=("$x"); done
+   # (msap and bioemu2 run ef2's trunk, whose e4m3 triangle kernels are a unit of ef2's own - fp8tri.cu - linked in too)
+-  case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
++  case "$port" in af3|msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
+   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own)
+   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
+   ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
+-- 
+2.56.0
+

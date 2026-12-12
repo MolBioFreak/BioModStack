@@ -30,7 +30,10 @@ from experiment_services import (
     create_domain_experiment,
     create_global_experiment,
     create_workflow,
+    dump_compact_experiment_json,
+    load_experiment_json,
     sha256_text,
+    verify_experiment_json_digest,
 )
 from services.global_experiments.launch_contexts import create_prepared_launch_context
 from services.family_msa_project_capabilities import family_msa_capability
@@ -81,9 +84,9 @@ async def _detailed_document(
 ) -> dict[str, Any]:
     project = await session.get(ExperimentAggregateHead, row.project_id)
     experiment = await session.get(ExperimentAggregateHead, row.global_experiment_id)
-    contract = json.loads(row.capability_contract_json)
+    contract = load_experiment_json(row.capability_contract_json)
     capability = contract["capability"]
-    draft = json.loads(row.draft_json)
+    draft = load_experiment_json(row.draft_json)
     if contract["parameter_schema"].get("x-bms-native-editor-draft") or (
         "editor_state" in draft and protein_setup_parameter_schema(row.capability_id).get("x-bms-native-editor-draft")
     ):
@@ -140,7 +143,7 @@ async def _replay(
         return None
     if claim.request_sha256 != request_sha256:
         raise IdempotencyConflict("idempotency key was already used with a different request")
-    return json.loads(claim.response_json)
+    return load_experiment_json(claim.response_json)
 
 
 async def _claim(
@@ -158,7 +161,7 @@ async def _claim(
             idempotency_key=key,
             request_sha256=request_sha256,
             result_resource_id=result_resource_id,
-            response_json=canonical_json(response),
+            response_json=dump_compact_experiment_json(response),
             created_at=_now(),
         )
     )
@@ -283,7 +286,66 @@ def _materialize_draft(schema: dict[str, Any], supplied: dict[str, Any]) -> tupl
         Draft202012Validator(schema).validate(materialized)
     except (JsonSchemaValidationError, SchemaError) as exc:
         raise ValidationFailure(f"workflow setup draft is invalid: {exc.message}") from exc
+    if schema.get("x-bms-executable-authority") == "dedicated_conformational_mapping_api":
+        from experiment_services import _cm_submission_source_ids
+        from services.conformational_mapping.bioemu2_contract import (
+            BIOEMU2_BACKEND,
+            BioEmu2ContractError,
+            normalize_cm_bioemu2_settings,
+        )
+        from services.conformational_mapping.submission import SubmitRequest
+        req = materialized.get("request")
+        if not isinstance(req, dict):
+            raise ValidationFailure("workflow setup draft request must be an object")
+        try:
+            validated = SubmitRequest.model_validate(req)
+        except ValueError as exc:
+            raise ValidationFailure(f"workflow setup draft is invalid: {exc}") from exc
+        if validated.backend != materialized.get("backend"):
+            raise ValidationFailure("workflow setup draft backend disagrees with request backend")
+        if validated.backend == BIOEMU2_BACKEND:
+            raw_bioemu2 = req.get("bioemu2")
+            raw_prop = raw_bioemu2.get("propagation") if isinstance(raw_bioemu2, dict) else None
+            if isinstance(raw_prop, dict) and raw_prop.get("x0_sources") not in (None, []):
+                raise ValidationFailure(
+                    "bioemu2.propagation.x0_sources is server-owned; supply registered_x0_artifact_ids instead"
+                )
+            try:
+                normalize_cm_bioemu2_settings(raw_bioemu2, require_x0_sources=False)
+            except BioEmu2ContractError as exc:
+                raise ValidationFailure(f"workflow setup draft is invalid: {exc}") from exc
+        _cm_submission_source_ids(req)
     return materialized, "ready"
+
+
+def _cm_expected_cardinality(cm_request: dict[str, Any]) -> int:
+    from services.conformational_mapping.bioemu2_contract import (
+        BIOEMU2_BACKEND,
+        is_bioemu2_propagation_settings,
+    )
+    backend = str(cm_request.get("backend") or "")
+    seeds = max(1, len(cm_request.get("ordered_seeds") or []))
+    samples = max(1, int(cm_request.get("samples_per_seed") or 1))
+    if backend == BIOEMU2_BACKEND:
+        bioemu2 = cm_request.get("bioemu2")
+        if isinstance(bioemu2, dict) and is_bioemu2_propagation_settings(bioemu2):
+            x0_count = max(1, len(cm_request.get("registered_x0_artifact_ids") or []))
+            prop = bioemu2.get("propagation") if isinstance(bioemu2.get("propagation"), dict) else {}
+            steps_mult = (int(prop.get("rollout_steps") or 1) + 1) if prop.get("propagation_mode") == "rollout" else 1
+            return max(1, x0_count * seeds * samples * steps_mult)
+        return max(1, seeds * samples)
+    if backend == "confornets":
+        cn = cm_request.get("confornets") if isinstance(cm_request.get("confornets"), dict) else {}
+        task = cn.get("task")
+        if task == "diversity" and cn.get("output_count"):
+            return max(1, int(cn["output_count"]))
+        runs = 1 if task == "transfer" else max(1, int(cn.get("runs") or 1))
+        saved_steps = max(1, len(cn.get("saved_steps") or [])) if task == "diversity" else 1
+        networks = max(1, int(cn.get("confornet_count") or 1)) if task == "diversity" else 1
+        refs = max(1, len(cm_request.get("registered_reference_ids") or [])) if task == "mse" else 1
+        cn_samples = max(1, int(cn.get("samples") or samples))
+        return max(1, refs * runs * saved_steps * networks * cn_samples)
+    return max(1, seeds * samples)
 
 
 async def create_workflow_setup(
@@ -367,9 +429,9 @@ async def create_workflow_setup(
     )
     setup_context_id = f"workflow-setup:{uuid.uuid4()}"
     timestamp = _now()
-    contract_json = canonical_json(contract)
+    contract_json = dump_compact_experiment_json(contract)
     initial_draft, initial_validation_state = _materialize_draft(contract["parameter_schema"], {})
-    initial_draft_json = canonical_json(initial_draft)
+    initial_draft_json = dump_compact_experiment_json(initial_draft)
     session.add(
         ExperimentResource(
             id=setup_context_id,
@@ -447,16 +509,16 @@ async def save_workflow_setup_draft(
         raise RevisionConflict(
             f"workflow setup generation conflict: expected {expected_generation}, current {row.generation}"
         )
-    contract = json.loads(row.capability_contract_json)
-    if sha256_text(row.capability_contract_json) != row.capability_contract_sha256:
+    if not verify_experiment_json_digest(row.capability_contract_json, row.capability_contract_sha256):
         raise ValidationFailure("workflow setup capability contract digest mismatch")
+    contract = load_experiment_json(row.capability_contract_json)
     # Editor storage is separate from the immutable scientific capability
     # contract. Legacy flat drafts still use their original strict schema.
     draft_schema = contract['parameter_schema']
     if 'editor_state' in draft and not draft_schema.get('x-bms-native-editor-draft'):
         draft_schema = protein_setup_parameter_schema(row.capability_id)
     materialized, validation_state = _materialize_draft(draft_schema, draft)
-    row.draft_json = canonical_json(materialized)
+    row.draft_json = dump_compact_experiment_json(materialized)
     row.draft_sha256 = sha256_text(row.draft_json)
     row.generation += 1
     row.validation_state = validation_state
@@ -519,8 +581,8 @@ async def prepare_workflow_setup_launch(
     from experiment_models import ExperimentWorkflowDraft
 
     domain = await session.get(ExperimentAggregateHead, row.domain_experiment_id)
-    stored_draft = json.loads(row.draft_json)
-    native = json.loads(row.capability_contract_json)["parameter_schema"].get("x-bms-native-editor-draft") or (
+    stored_draft = load_experiment_json(row.draft_json)
+    native = load_experiment_json(row.capability_contract_json)["parameter_schema"].get("x-bms-native-editor-draft") or (
         "editor_state" in stored_draft and protein_setup_parameter_schema(row.capability_id).get("x-bms-native-editor-draft")
     )
     native_request = stored_draft.get("native_job_request") if native else None
@@ -548,10 +610,11 @@ async def prepare_workflow_setup_launch(
     domain_revision = await session.get(ExperimentRevision, authority.expected_domain_revision_id)
     payload = initial_workflow_plan_payload(
         plan_name=workflow.display_name, capability_contract=plan_contract,
-        domain_payload=json.loads(domain_revision.canonical_payload),
+        domain_payload=load_experiment_json(domain_revision.canonical_payload),
     )
+    is_cm = plan_contract["capability"].get("workflow_family") == "conformational_mapping"
     payload["parameters"] = (dict(plan_contract["capability"]["normalized_job_request"]["params"])
-                             if native else stored_draft)
+                             if native else copy.deepcopy(stored_draft))
     if native:
         native_job = plan_contract["capability"]["normalized_job_request"]
         payload["scheduler"]["name"] = native_job["name"]
@@ -578,9 +641,25 @@ async def prepare_workflow_setup_launch(
             payload["scheduler"]["resources"].update(
                 cpu_threads=cpu_threads, dram_gib=policy.memory_bytes / GIB,
             )
-    payload["scheduler"]["params"] = {
-        **payload["parameters"], "workflow_adapter": payload["adapter_id"],
-    }
+    if is_cm:
+        from experiment_services import _cm_submission_source_ids
+        cm_request = copy.deepcopy(stored_draft.get("request") or {})
+        source_ids = _cm_submission_source_ids(cm_request)
+        payload["source_receipt_ids"] = list(source_ids)
+        payload["expected_cardinality"] = _cm_expected_cardinality(cm_request)
+        payload["scheduler"]["name"] = str(cm_request.get("name") or workflow.display_name).strip()
+        for key in ("execution_target_id", "execution_policy"):
+            if key in cm_request:
+                payload["scheduler"][key] = copy.deepcopy(cm_request[key])
+        payload["scheduler"]["params"] = {
+            "workflow_adapter": payload["adapter_id"],
+            "cm_submission": cm_request,
+            "cm_source_receipt_ids": list(source_ids),
+        }
+    else:
+        payload["scheduler"]["params"] = {
+            **payload["parameters"], "workflow_adapter": payload["adapter_id"],
+        }
     draft = await session.scalar(select(ExperimentWorkflowDraft).where(
         ExperimentWorkflowDraft.workflow_id == row.workflow_id))
     await save_workflow_draft(session, row.workflow_id, payload, expected_generation=draft.generation)
@@ -591,7 +670,7 @@ async def prepare_workflow_setup_launch(
     preparation = await prepare_workflow(session, revision.resource_id, {
         "input_dataset_revision_ids": [],
         "launch_authority": await protein_setup_launch_authority(session, authority),
-    }, normalize_native_job=not native)  # Native Plan already pins model-owned normalized params.
+    }, core_session=core_session, normalize_native_job=(not native and not is_cm))  # Native/CM Plans already pin exact params.
     if preparation.validation_status != "valid":
         raise ValidationFailure(preparation.validation_receipt_json)
     preparation_id = preparation.resource_id

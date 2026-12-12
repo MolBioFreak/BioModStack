@@ -17,7 +17,7 @@ nextflow.enable.dsl = 2
 // Spawned by parent antibody_denovo workflow in exploration mode.
 // =============================================================================
 
-include { BatchBoltzValidation ; BatchProtenixValidation ; BatchESMFold2Validation ; BatchImmunogenicity } from '../modules/antibody_batch'
+include { BatchBoltzValidation ; AlignBoltzValidation ; BatchProtenixValidation ; BatchESMFold2Validation ; BatchOpenDDEValidation ; BatchImmunogenicity } from '../modules/antibody_batch'
 
 def resolveBooleanParam(value, defaultValue = false) {
     if (value == null) {
@@ -41,9 +41,13 @@ workflow ANTIBODY_CHILD {
     // Convert input paths to file objects if they aren't already
     def pdb_files = pdb_paths.collect { pathStr -> file(pathStr) }
 
-    def structure_validator = (params.structure_validator ?: 'boltz2').toString().toLowerCase()
+    def structure_validator = (params.structure_validator ?: 'boltz2').toString().trim().toLowerCase()
+    if (structure_validator in ['opendde_v1', 'opendde_abag'] || (structure_validator.contains('opendde') && structure_validator.contains('v1'))) {
+        error("OpenDDE v1 ('${params.structure_validator}') is forbidden in BioModStack (v2-only); use opendde or opendde_v2")
+    }
     if (structure_validator == 'protenix_v2') structure_validator = 'protenix'
-    if (!(structure_validator in ['boltz2', 'protenix', 'esmfold2'])) {
+    if (structure_validator in ['opendde_v2', 'opendde_v2_co']) structure_validator = 'opendde'
+    if (!(structure_validator in ['boltz2', 'protenix', 'esmfold2', 'opendde'])) {
         log.warn("Unknown structure_validator '${structure_validator}', defaulting to boltz2")
         structure_validator = 'boltz2'
     }
@@ -62,6 +66,10 @@ workflow ANTIBODY_CHILD {
         BatchProtenixValidation(pdb_files, msa_file)
         validated_pdbs_ch = BatchProtenixValidation.out.pdbs
         validation_scores_ch = BatchProtenixValidation.out.scores
+    } else if (structure_validator == 'opendde') {
+        BatchOpenDDEValidation(pdb_files, msa_file)
+        validated_pdbs_ch = BatchOpenDDEValidation.out.pdbs
+        validation_scores_ch = BatchOpenDDEValidation.out.scores
     } else {
         BatchBoltzValidation(pdb_files, msa_file)
         AlignBoltzValidation(

@@ -27,6 +27,9 @@ def selected_resources(root):
         'af2': {'AF2_IMAGE': root / 'images/af2-open.sif',
                 'AF2_MODEL_DIR': root / 'weights/alphafold',
                 'AF2_JAX_CACHE_DIR': root / 'controller-cache/af2'},
+        'protenix': {'PROTENIX_IMAGE': root / 'images/colabfold_cuda.sif',
+                     'PROTENIX_MODEL_DIR': root / 'weights/colabfold_cuda/af3am-protenix2',
+                     'PROTENIX_CCD_PATH': root / 'weights/protenix/common/components.cif'},
         'af3': {'AF3_IMAGE': root / 'images/af3-open.sif',
                 'AF3_MODEL_DIR': root / 'weights/af3',
                 'AF3_JAX_CACHE_DIR': root / 'controller-cache/af3'},
@@ -174,7 +177,12 @@ print('FIXTURE ONLY: captured shell argv; no container, model or oracle executed
                 bind = f'{resource}:{resource}:ro'
                 if bind not in selected:
                     selected.append(bind)
-        assert binds == expected + selected
+        if 'protenix' in runtime:
+            assert binds == expected + selected + ['/tmp:/tmp']
+            assert any(a.startswith('PROTENIX_LAUNCHER_SOCKET_TEMPLATE=/tmp/bms-oracle.') for a in argv)
+        else:
+            assert binds == expected + selected
+            assert not any(a.startswith('PROTENIX_LAUNCHER_SOCKET_TEMPLATE=') for a in argv)
         if case == 'worker-override':
             assert "worker path's resources" in '\n'.join(binds)
             assert str(run / 'controller') not in '\n'.join(binds)

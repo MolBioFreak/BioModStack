@@ -17,8 +17,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import (
     Design,
-    FrustraMPNNResult,
-    FrustraMPNNStatisticsAnalysis,
     Job,
     get_session as get_core_session,
 )
@@ -45,6 +43,8 @@ from experiment_models import (
 from experiment_services import (
     add_audit_event,
     canonical_json,
+    load_experiment_json,
+    verify_experiment_json_digest,
     ExistingJobMaterializer,
     ExperimentServiceError,
     IdempotencyConflict,
@@ -392,7 +392,7 @@ async def _launch_context_document(
         preparation = await session.get(ExperimentWorkflowPreparation, context.preparation_id)
         if preparation is not None:
             try:
-                scheduler = json.loads(preparation.scheduler_payload_json)
+                scheduler = load_experiment_json(preparation.scheduler_payload_json)
             except (TypeError, ValueError) as exc:
                 raise LaunchContextError(
                     "launch_context_preparation_invalid",
@@ -462,9 +462,11 @@ async def get_launch_context(
         document = await _launch_context_document(session, context)
         document["pinned_gpu"] = await workflow_pinned_gpu(session, context)
         if context.canonical_job_id is None:
+            from db_dialect import json_text
+
             job_ids = list((await core_session.scalars(
                 select(Job.id)
-                .where(func.json_extract(Job.provenance, "$.launch_context_id") == launch_context_id)
+                .where(json_text(Job.provenance, "launch_context_id") == launch_context_id)
                 .limit(2)
             )).all())
             if len(job_ids) == 1:
@@ -515,7 +517,7 @@ async def bind_launch_context_to_job(
         if context.state == "consumed":
             if context.canonical_job_id != payload.job_id or not context.binding_receipt_json:
                 raise LaunchContextError("launch_context_consumed", "Launch context was consumed by another Job.", status_code=409)
-            binding = json.loads(context.binding_receipt_json)
+            binding = load_experiment_json(context.binding_receipt_json)
         else:
             if context.state == "reserved" and context.claim_token:
                 claim_token = context.claim_token
@@ -653,570 +655,13 @@ async def _domain_hierarchy(session: AsyncSession, project_id: str, experiment_i
     return project, experiment, domain
 
 
-def _bounded_scope_diagnostic(value: Any) -> str | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    return value.strip()[:240]
-
-
-def _frustrampnn_scope_state(availability: str, canonical_state: str) -> str:
-    if availability != "available" or canonical_state == "missing":
-        return "missing"
-    if canonical_state in {"succeeded", "completed"}:
-        return "completed"
-    if canonical_state == "failed":
-        return "failed"
-    if canonical_state in {"not_run", "skipped"}:
-        return "skipped"
-    return "missing"
-
-
-@router.get(
-    "/api/projects/{project_id}/experiments/{experiment_id}/domains/{domain_id}/frustrampnn-results"
-)
-async def list_domain_frustrampnn_results(
-    project_id: str,
-    experiment_id: str,
-    domain_id: str,
-    global_experiment_revision_id: str = Query(min_length=1, max_length=128),
-    domain_revision_id: str = Query(min_length=1, max_length=128),
-    session: AsyncSession = Depends(get_experiment_session),
-    core_session: AsyncSession = Depends(get_core_session),
-) -> dict[str, Any]:
-    try:
-        await _domain_hierarchy(session, project_id, experiment_id, domain_id)
-        global_revision = await session.get(
-            ExperimentRevision, global_experiment_revision_id
-        )
-        domain_revision = await session.get(ExperimentRevision, domain_revision_id)
-        if global_revision is None or global_revision.subject_id != experiment_id:
-            raise NotFound("Global Experiment revision not found in Global Experiment")
-        if domain_revision is None or domain_revision.subject_id != domain_id:
-            raise NotFound("Domain revision not found in Domain Experiment")
-        parent_edges = list((await session.scalars(
-            select(ExperimentRevisionEdge)
-            .where(
-                ExperimentRevisionEdge.revision_id == domain_revision_id,
-                ExperimentRevisionEdge.role == "parent_global_revision",
-            )
-            .limit(2)
-        )).all())
-        global_revision_resource = await session.get(
-            ExperimentResource, global_experiment_revision_id
-        )
-        domain_revision_resource = await session.get(
-            ExperimentResource, domain_revision_id
-        )
-        if (
-            len(parent_edges) != 1
-            or parent_edges[0].target_resource_id != global_experiment_revision_id
-            or parent_edges[0].ordinal != 0
-            or parent_edges[0].metadata_json
-            != canonical_json({"authority": "server_resolved"})
-            or parent_edges[0].expected_sha256 != global_revision.payload_sha256
-            or hashlib.sha256(global_revision.canonical_payload.encode("utf-8")).hexdigest()
-            != global_revision.payload_sha256
-            or global_revision_resource is None
-            or global_revision_resource.kind != "revision"
-            or global_revision_resource.workspace_id != project_id
-            or global_revision_resource.lifecycle_owner_id != experiment_id
-            or domain_revision_resource is None
-            or domain_revision_resource.kind != "revision"
-            or domain_revision_resource.workspace_id != project_id
-            or domain_revision_resource.lifecycle_owner_id != domain_id
-        ):
-            raise NotFound(
-                "Domain revision not found for the selected Global Experiment revision"
-            )
-    except ExperimentServiceError as exc:
-        raise _service_error(exc) from exc
-
-    rows = list(
-        (
-            await session.execute(
-                select(ExperimentExternalEntityReceipt, ExperimentRevisionEdge)
-                .join(
-                    ExperimentRevisionEdge,
-                    ExperimentRevisionEdge.target_resource_id
-                    == ExperimentExternalEntityReceipt.id,
-                )
-                .where(
-                    ExperimentExternalEntityReceipt.workspace_id == project_id,
-                    ExperimentExternalEntityReceipt.entity_kind.in_(("design", "frustrampnn_result")),
-                    ExperimentRevisionEdge.revision_id == domain_revision_id,
-                    ExperimentRevisionEdge.role == "source_receipt",
-                )
-                .order_by(
-                    ExperimentExternalEntityReceipt.created_at.asc(),
-                    ExperimentExternalEntityReceipt.id.asc(),
-                    ExperimentRevisionEdge.role.asc(),
-                    ExperimentRevisionEdge.ordinal.asc(),
-                )
-                .limit(257)
-            )
-        ).all()
-    )
-    if len(rows) > 256:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "frustrampnn_scope_bound_exceeded",
-                "message": "FrustraMPNN experiment scope exceeds the supported 256-result bound",
-            },
-        )
-
-    items_by_identity: dict[tuple[str, str], dict[str, Any]] = {}
-    selected_design_memberships: list[tuple[ExperimentExternalEntityReceipt, int, str]] = []
-    for row, revision_edge in rows:
-        try:
-            acknowledgement = json.loads(row.acknowledgement_json)
-        except (json.JSONDecodeError, TypeError) as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "frustrampnn_scope_receipt_invalid",
-                    "message": "FrustraMPNN scope receipt acknowledgement is invalid",
-                },
-            ) from exc
-        metadata = acknowledgement.get("metadata") if isinstance(acknowledgement, dict) else None
-        if (
-            not isinstance(acknowledgement, dict)
-            or revision_edge.expected_sha256 != row.content_digest
-            or acknowledgement.get("schema") != "bms.global.external-entity-receipt.v1"
-            or acknowledgement.get("store_id") != row.store_id
-            or acknowledgement.get("entity_kind") != row.entity_kind
-            or acknowledgement.get("entity_id") != row.entity_id
-            or acknowledgement.get("entity_revision_id")
-            != row.generation_or_revision
-            or acknowledgement.get("content_digest") != row.content_digest
-            or acknowledgement.get("availability") != row.availability
-            or acknowledgement.get("verifier_id") != row.verification_authority
-            or row.store_id != "core"
-            or not isinstance(metadata, dict)
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "frustrampnn_scope_receipt_invalid",
-                    "message": "FrustraMPNN scope receipt authority is invalid",
-                },
-            )
-        if row.entity_kind == "design":
-            design_id = metadata.get("design_id")
-            if (
-                row.verification_authority != "bms.core.protein-result-reference.adapter.v1"
-                or row.availability != "available"
-                or not isinstance(design_id, str)
-                or design_id != row.entity_id
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "frustrampnn_scope_receipt_invalid",
-                        "message": "FrustraMPNN selected source membership is invalid",
-                    },
-                )
-            selected_design_memberships.append((row, int(revision_edge.ordinal), design_id))
-            continue
-        if (
-            row.entity_kind != "frustrampnn_result"
-            or row.verification_authority
-            != "bms.frustrampnn.result-reference.adapter.v1"
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "frustrampnn_scope_receipt_invalid",
-                    "message": "FrustraMPNN scope receipt authority is invalid",
-                },
-            )
-        parent_job_id = metadata.get("parent_job_id")
-        invocation_id = metadata.get("invocation_id")
-        candidate_id = metadata.get("candidate_id")
-        operator_label = metadata.get("operator_label")
-        design_id = metadata.get("design_id")
-        source_artifact_id = metadata.get("source_artifact_id")
-        source_artifact_sha256 = metadata.get("source_artifact_sha256")
-        canonical_state = metadata.get("canonical_state")
-        statistics_analysis_state = metadata.get("statistics_analysis_state", "not_started")
-        manifest_sha256 = metadata.get("manifest_sha256")
-        reopen_uri = acknowledgement.get("reopen_uri")
-        scope_state = _frustrampnn_scope_state(row.availability, str(canonical_state))
-        if (
-            not isinstance(parent_job_id, str)
-            or not parent_job_id
-            or not isinstance(invocation_id, str)
-            or not invocation_id
-            or not isinstance(candidate_id, str)
-            or not candidate_id
-            or not isinstance(operator_label, str)
-            or not operator_label
-            or len(operator_label) > 160
-            or (design_id is not None and (not isinstance(design_id, str) or not design_id))
-            or not isinstance(source_artifact_id, str)
-            or not source_artifact_id
-            or not isinstance(source_artifact_sha256, str)
-            or len(source_artifact_sha256) != 64
-            or canonical_state not in {"succeeded", "completed", "failed", "missing", "not_run", "skipped"}
-            or statistics_analysis_state not in {"not_started", "queued", "running", "completed", "failed"}
-            or (
-                scope_state == "completed"
-                and (not isinstance(manifest_sha256, str) or len(manifest_sha256) != 64)
-            )
-            or (
-                scope_state != "completed"
-                and manifest_sha256 is not None
-                and (not isinstance(manifest_sha256, str) or len(manifest_sha256) != 64)
-            )
-            or not isinstance(reopen_uri, str)
-            or not reopen_uri
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "frustrampnn_scope_receipt_invalid",
-                    "message": "FrustraMPNN scope receipt identity is incomplete",
-                },
-            )
-        item = {
-            "result_receipt_id": row.id,
-            "parent_job_id": parent_job_id,
-            "invocation_id": invocation_id,
-            "candidate_id": candidate_id,
-            "operator_label": operator_label,
-            "source_identity": {
-                "design_id": design_id,
-                "artifact_id": source_artifact_id,
-                "artifact_sha256": source_artifact_sha256,
-                "candidate_id": candidate_id,
-            },
-            "state": scope_state,
-            "diagnostic": _bounded_scope_diagnostic(metadata.get("diagnostic")),
-            "statistics_analysis": {
-                "state": statistics_analysis_state,
-                "diagnostic": _bounded_scope_diagnostic(
-                    metadata.get("statistics_analysis_diagnostic")
-                ),
-            },
-            "manifest_sha256": manifest_sha256 if scope_state == "completed" else None,
-            "content_digest": row.content_digest,
-            "reopen_uri": reopen_uri,
-        }
-        identity = (parent_job_id, invocation_id)
-        prior = items_by_identity.get(identity)
-        if prior is not None and prior != item:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "frustrampnn_scope_identity_conflict",
-                    "message": "FrustraMPNN scope has conflicting receipts for one result identity",
-                },
-            )
-        items_by_identity[identity] = item
-
-    if selected_design_memberships:
-        selected_design_ids = [design_id for _row, _ordinal, design_id in selected_design_memberships]
-        if len(selected_design_ids) != len(set(selected_design_ids)):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "frustrampnn_scope_identity_conflict",
-                    "message": "FrustraMPNN scope repeats one selected Design membership",
-                },
-            )
-        designs = list((await core_session.scalars(
-            select(Design).where(Design.id.in_(selected_design_ids)).limit(257)
-        )).all())
-        designs_by_id = {str(design.id): design for design in designs}
-        if len(designs_by_id) != len(selected_design_ids):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "frustrampnn_scope_source_unavailable",
-                    "message": "A selected Domain-revision Design is unavailable in the core store",
-                },
-            )
-
-        source_job_ids = sorted({str(design.job_id) for design in designs})
-        source_jobs = list((await core_session.scalars(
-            select(Job).where(Job.id.in_(source_job_ids)).limit(257)
-        )).all())
-        if len(source_jobs) != len(source_job_ids):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "frustrampnn_scope_source_unavailable",
-                    "message": "A selected Domain-revision Design has no owning core Job",
-                },
-            )
-        source_jobs_by_id = {str(job.id): job for job in source_jobs}
-        source_batch_ids = sorted({
-            str(job.batch_id) for job in source_jobs if job.batch_id is not None
-        })
-        child_owner_predicates = [
-            Job.parent_job_id.in_(source_job_ids),
-            Job.selection_source_job_id.in_(source_job_ids),
-        ]
-        if source_batch_ids:
-            child_owner_predicates.append(Job.batch_id.in_(source_batch_ids))
-        child_jobs = list((await core_session.scalars(
-            select(Job)
-            .where(
-                Job.model_id == "frustrampnn",
-                Job.child_stage == "frustrampnn",
-                or_(*child_owner_predicates),
-            )
-            .order_by(Job.created_at.desc(), Job.id.desc())
-            .limit(257)
-        )).all())
-        if len(child_jobs) > 256:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "frustrampnn_scope_bound_exceeded",
-                    "message": "FrustraMPNN scheduler authority exceeds the supported 256-job bound",
-                },
-            )
-        authority_by_design: dict[str, tuple[Job, dict[str, Any]]] = {}
-        memberships_by_design = {
-            design_id: membership
-            for membership, _ordinal, design_id in selected_design_memberships
-        }
-        for child in child_jobs:
-            envelope = (child.params or {}).get("_frustrampnn_child_v1")
-            if not isinstance(envelope, dict):
-                continue
-            selection = envelope.get("selection")
-            invocation_ids = envelope.get("component_invocation_ids")
-            if (
-                envelope.get("schema_name") != "bms.frustrampnn.scheduler-child.v1"
-                or envelope.get("schema_version") != 1
-                or envelope.get("execution_owner_job_id") != child.id
-                or not isinstance(selection, list)
-                or not isinstance(invocation_ids, list)
-                or len(selection) > 256
-                or len(invocation_ids) != len(selection)
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "frustrampnn_scope_scheduler_authority_invalid",
-                        "message": "FrustraMPNN scheduler child authority is invalid",
-                    },
-                )
-            for member in selection:
-                design_id = member.get("design_id") if isinstance(member, dict) else None
-                source_job_id = member.get("source_job_id") if isinstance(member, dict) else None
-                invocation_id = member.get("invocation_id") if isinstance(member, dict) else None
-                candidate_id = member.get("candidate_id") if isinstance(member, dict) else None
-                source_sha = member.get("sha256") if isinstance(member, dict) else None
-                if design_id not in designs_by_id:
-                    continue
-                design = designs_by_id[str(design_id)]
-                membership = memberships_by_design[str(design_id)]
-                if (
-                    source_job_id != str(design.job_id)
-                    or source_sha != membership.content_digest
-                ):
-                    continue
-                if (
-                    not isinstance(invocation_id, str)
-                    or invocation_id not in invocation_ids
-                    or not isinstance(candidate_id, str)
-                    or not candidate_id
-                    or not isinstance(source_sha, str)
-                    or len(source_sha) != 64
-                ):
-                    raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "code": "frustrampnn_scope_scheduler_authority_invalid",
-                            "message": "FrustraMPNN selected member authority is invalid",
-                        },
-                    )
-                authority_by_design.setdefault(str(design_id), (child, member))
-
-        child_ids = [str(child.id) for child, _member in authority_by_design.values()]
-        results = list((await core_session.scalars(
-            select(FrustraMPNNResult)
-            .where(FrustraMPNNResult.parent_job_id.in_(child_ids or [""]))
-            .limit(257)
-        )).all())
-        if len(results) > 256:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "frustrampnn_scope_bound_exceeded",
-                    "message": "FrustraMPNN persisted results exceed the supported 256-result bound",
-                },
-            )
-        results_by_identity = {
-            (str(result.parent_job_id), str(result.invocation_id)): result for result in results
-        }
-        analyses = list((await core_session.scalars(
-            select(FrustraMPNNStatisticsAnalysis)
-            .where(FrustraMPNNStatisticsAnalysis.parent_job_id.in_(child_ids or [""]))
-            .order_by(FrustraMPNNStatisticsAnalysis.created_at.desc())
-            .limit(257)
-        )).all())
-        if len(analyses) > 256:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "frustrampnn_scope_bound_exceeded",
-                    "message": "FrustraMPNN statistics authority exceeds the supported 256-analysis bound",
-                },
-            )
-        analysis_by_identity: dict[tuple[str, str], FrustraMPNNStatisticsAnalysis] = {}
-        for analysis in analyses:
-            analysis_by_identity.setdefault(
-                (str(analysis.parent_job_id), str(analysis.invocation_id)), analysis
-            )
-
-        projected_items: list[dict[str, Any]] = []
-        for membership, ordinal, design_id in sorted(
-            selected_design_memberships, key=lambda item: (item[1], item[0].id)
-        ):
-            authority = authority_by_design.get(design_id)
-            if authority is None:
-                design = designs_by_id[design_id]
-                source_job = source_jobs_by_id[str(design.job_id)]
-                explicitly_disabled = (source_job.params or {}).get("run_frustrampnn") is False
-                projected_items.append({
-                    "result_receipt_id": membership.id,
-                    "parent_job_id": None,
-                    "invocation_id": None,
-                    "candidate_id": design_id,
-                    "operator_label": str(design.name)[:160],
-                    "source_identity": {
-                        "design_id": design_id,
-                        "artifact_id": design_id,
-                        "artifact_sha256": membership.content_digest,
-                        "candidate_id": design_id,
-                    },
-                    "state": "skipped" if explicitly_disabled else "missing",
-                    "diagnostic": (
-                        "FrustraMPNN was explicitly disabled for this source workflow."
-                        if explicitly_disabled
-                        else "No FrustraMPNN execution exists for this selected Design."
-                    ),
-                    "statistics_analysis": {"state": "not_started", "diagnostic": None},
-                    "manifest_sha256": None,
-                    "content_digest": membership.content_digest,
-                    "reopen_uri": None,
-                })
-                continue
-            child, member = authority
-            invocation_id = str(member["invocation_id"])
-            candidate_id = str(member["candidate_id"])
-            identity = (str(child.id), invocation_id)
-            result = results_by_identity.get(identity)
-            if result is not None and (
-                str(result.design_id or "") != design_id
-                or str(result.candidate_id) != candidate_id
-                or str(result.source_artifact_sha256) != str(member["sha256"])
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "frustrampnn_scope_result_authority_conflict",
-                        "message": "Persisted FrustraMPNN result does not match the selected Design authority",
-                    },
-                )
-            analysis = analysis_by_identity.get(identity)
-            source_job = source_jobs_by_id[str(designs_by_id[design_id].job_id)]
-            explicitly_disabled = (source_job.params or {}).get("run_frustrampnn") is False
-            child_state = str(child.queue_status or child.status or "").lower()
-            if explicitly_disabled:
-                state = "skipped"
-                diagnostic = "FrustraMPNN was explicitly disabled for this source workflow."
-            elif child_state == "failed":
-                state = "failed"
-                diagnostic = _bounded_scope_diagnostic(child.error_message)
-            elif child_state in {"cancelled", "canceled"}:
-                state = "missing"
-                diagnostic = (
-                    _bounded_scope_diagnostic(child.error_message)
-                    or "FrustraMPNN execution was cancelled before a persisted result existed."
-                )
-            elif child_state == "completed" and result is not None:
-                state = "completed"
-                diagnostic = None
-            else:
-                state = "missing"
-                diagnostic = "expected persisted result absent"
-            manifest_sha = (
-                str(result.manifest_sha256)
-                if state == "completed" and result is not None
-                else None
-            )
-            projected_items.append({
-                "result_receipt_id": membership.id,
-                "parent_job_id": str(child.id),
-                "invocation_id": invocation_id,
-                "candidate_id": candidate_id,
-                "operator_label": str(designs_by_id[design_id].name)[:160],
-                "source_identity": {
-                    "design_id": design_id,
-                    "artifact_id": (
-                        str(result.source_artifact_id)
-                        if result is not None and result.source_artifact_id
-                        else design_id
-                    ),
-                    "artifact_sha256": str(member["sha256"]),
-                    "candidate_id": candidate_id,
-                },
-                "state": state,
-                "diagnostic": diagnostic,
-                "statistics_analysis": {
-                    "state": str(analysis.state) if analysis is not None else "not_started",
-                    "diagnostic": _bounded_scope_diagnostic(
-                        analysis.diagnostic if analysis is not None else None
-                    ),
-                },
-                "manifest_sha256": manifest_sha,
-                "content_digest": membership.content_digest,
-                "reopen_uri": (
-                    f"/designs/{child.id}?frustrampnn_invocation_id={invocation_id}"
-                ),
-            })
-        for item in projected_items:
-            identity = (
-                item["parent_job_id"] or f"membership:{item['result_receipt_id']}",
-                item["invocation_id"] or item["source_identity"]["design_id"],
-            )
-            prior = items_by_identity.get(identity)
-            if prior is not None and prior != item:
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "frustrampnn_scope_identity_conflict",
-                        "message": "FrustraMPNN scope has conflicting native authorities",
-                    },
-                )
-            items_by_identity[identity] = item
-
-    items = list(items_by_identity.values())
-    return {
-        "schema": "bms.project-frustrampnn-result-scope.v1",
-        "project_id": project_id,
-        "global_experiment_id": experiment_id,
-        "global_experiment_revision_id": global_experiment_revision_id,
-        "domain_experiment_id": domain_id,
-        "domain_revision_id": domain_revision_id,
-        "items": items,
-        "count": len(items),
-        "bounded": True,
-    }
-
-
 def _domain_capability_authority(
     revision: ExperimentRevision | None,
 ) -> tuple[str, dict[str, Any]]:
     if revision is None:
         raise ValidationFailure("current Domain revision authority is unavailable")
     try:
-        payload = json.loads(revision.canonical_payload)
+        payload = load_experiment_json(revision.canonical_payload)
     except (TypeError, json.JSONDecodeError) as exc:
         raise ValidationFailure("current Domain revision authority is malformed") from exc
     if not isinstance(payload, dict) or payload.get("domain_kind") not in {"ngs_molbio", "protein_in_silico"}:
@@ -1265,7 +710,7 @@ async def _is_native_protein_domain(session: AsyncSession, revision_id: str) -> 
     revision = await session.get(ExperimentRevision, revision_id)
     if revision is None:
         return False
-    payload = json.loads(revision.canonical_payload)
+    payload = load_experiment_json(revision.canonical_payload)
     # Connector-backed v2/v4 Domains retain their existing local proof, including
     # historical Protein Domains. Native setups use the global v1 hierarchy.
     return payload.get("schema") == "bms.domain-experiment.v1" and payload.get("domain_kind") == "protein_in_silico"
@@ -1314,7 +759,7 @@ async def _current_preparation_launch_authority(
     proof_cache: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     try:
-        normalized_preparation = json.loads(preparation.normalized_request_json)
+        normalized_preparation = load_experiment_json(preparation.normalized_request_json)
     except (TypeError, json.JSONDecodeError) as exc:
         raise ValidationFailure("replacement_preparation_required") from exc
     if not isinstance(normalized_preparation, dict):
@@ -1375,8 +820,9 @@ async def _require_v2_plan_launch_context(
         or context.preparation_id != preparation.resource_id
         or context.normalized_request_sha256 != preparation.normalized_request_sha256
         or context.validation_receipt_id != preparation.validation_resource_id
-        or context.validation_receipt_sha256
-        != hashlib.sha256(preparation.validation_receipt_json.encode("utf-8")).hexdigest()
+        or not verify_experiment_json_digest(
+            preparation.validation_receipt_json, context.validation_receipt_sha256
+        )
         or context.source_receipt_id != workflow_revision_id
     ):
         raise ValidationFailure("replacement_preparation_required")
@@ -1479,7 +925,7 @@ def _revision_document(revision: ExperimentRevision) -> dict[str, Any]:
 
 
 def _preparation_document(preparation: ExperimentWorkflowPreparation) -> dict[str, Any]:
-    normalized = json.loads(preparation.normalized_request_json)
+    normalized = load_experiment_json(preparation.normalized_request_json)
     input_authority = normalized.get("input_authority")
     if isinstance(input_authority, dict):
         datasets = input_authority.get("dataset_inputs")
@@ -1506,7 +952,7 @@ def _preparation_document(preparation: ExperimentWorkflowPreparation) -> dict[st
         "effective_settings": public_scheduler.get("params", {}),
         "scheduler": public_scheduler,
         "validation_receipt_id": preparation.validation_resource_id,
-        "validation": json.loads(preparation.validation_receipt_json),
+        "validation": load_experiment_json(preparation.validation_receipt_json),
         "status": preparation.validation_status,
         "expected_cardinality": preparation.expected_cardinality,
         "created_at": preparation.created_at, "prepared_at": preparation.prepared_at,
@@ -1526,7 +972,7 @@ async def _run_group_document(session: AsyncSession, group: ExperimentRunGroup) 
                 "preparation_id": attempt.preparation_id, "state": attempt.state,
                 "canonical_job_id": attempt.scheduler_job_id,
                 "launch_context": context_document(context) if context else None,
-                "terminal_receipt": json.loads(attempt.terminal_receipt_json) if attempt.terminal_receipt_json else None,
+                "terminal_receipt": load_experiment_json(attempt.terminal_receipt_json) if attempt.terminal_receipt_json else None,
             })
         items.append({"run_id": run.resource_id, "preparation_id": run.preparation_id, "state": run.state, "generation": run.generation, "attempts": projected_attempts})
     return {"schema": "bms.run-group.v1", "run_group_id": group.resource_id, "request_sha256": group.request_sha256, "state": group.state, "generation": group.generation, "runs": items, "created_at": group.created_at, "updated_at": group.updated_at}
@@ -1686,14 +1132,14 @@ async def prepare_domain_plan(project_id: str, experiment_id: str, domain_id: st
             await validate_preparation_authority(
                 session, preparation, core_session=core_session
             )
-            if json.loads(preparation.normalized_request_json).get("launch_authority") != launch_authority:
+            if load_experiment_json(preparation.normalized_request_json).get("launch_authority") != launch_authority:
                 raise IdempotencyConflict("preparation replay conflicts with its immutable launch authority")
         else:
             prior = await session.scalar(select(ExperimentWorkflowPreparation).join(ExperimentRevision, ExperimentRevision.resource_id == ExperimentWorkflowPreparation.workflow_revision_id).where(ExperimentRevision.subject_id == plan_id).order_by(ExperimentWorkflowPreparation.created_at.desc(), ExperimentWorkflowPreparation.resource_id.desc()))
             prior_authority = None
             if prior is not None:
                 try:
-                    prior_authority = json.loads(prior.normalized_request_json).get("launch_authority")
+                    prior_authority = load_experiment_json(prior.normalized_request_json).get("launch_authority")
                 except (TypeError, ValueError):
                     prior_authority = None
             if (

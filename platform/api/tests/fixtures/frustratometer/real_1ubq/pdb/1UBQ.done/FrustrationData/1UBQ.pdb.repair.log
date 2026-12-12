@@ -1,0 +1,7 @@
+# PDB repair log for /var/tmp/bms-pf-m1/inputs/1UBQ.pdb
+CB_PLACED: chain_index=0 residue_index=10 (auth 10)
+CB_PLACED: chain_index=0 residue_index=35 (auth 35)
+CB_PLACED: chain_index=0 residue_index=47 (auth 47)
+CB_PLACED: chain_index=0 residue_index=53 (auth 53)
+CB_PLACED: chain_index=0 residue_index=75 (auth 75)
+CB_PLACED: chain_index=0 residue_index=76 (auth 76)

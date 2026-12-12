@@ -1,4 +1,4 @@
-# De Novo Antibody Design Workflow Configuration
+# De Novo Binder Design Workflow Configuration
 # Two-phase pipeline: Generation → Validation & Scoring
 
 id: antibody_denovo
@@ -28,7 +28,8 @@ modes:
     params: [ppiflow_seed_complex_path, ppiflow_seed_input_dir]
   - id: antibody_denovo_pipeline
     name: Full Pipeline
-    description: Run the complete de novo antibody design pipeline
+    description: Historical de novo antibody pipeline retained for compatibility reads; use BoltzGen or seeded PPIFlow modes for new launches
+    compatibility_only: true
     params: []
   - id: antibody_refinement_pipeline
     name: Refinement Pipeline
@@ -305,6 +306,188 @@ params:
     enum:
       - boltz2
       - protenix
+      - esmfold2
+      - opendde
+
+  - name: opendde_checkpoint
+    type: string
+    description: OpenDDE v2 checkpoint for structure validation (v2-only)
+    default: opendde_v2
+    enum:
+      - opendde_v2
+      - opendde_v2_co
+
+  - name: opendde_seeds
+    type: string
+    description: Comma-separated OpenDDE v2 validation seeds
+    default: "101"
+
+  - name: opendde_n_sample
+    type: integer
+    description: OpenDDE v2 diffusion samples per seed
+    default: 5
+    minimum: 1
+    maximum: 32
+
+  - name: opendde_n_step
+    type: integer
+    description: OpenDDE v2 diffusion steps
+    default: 200
+    minimum: 1
+    maximum: 1000
+
+  - name: opendde_n_cycle
+    type: integer
+    description: OpenDDE v2 recycling cycles
+    default: 10
+    minimum: 1
+    maximum: 20
+
+  - name: opendde_use_msa
+    type: boolean
+    description: Use controller-prepared MSA for OpenDDE v2 validation
+    default: true
+
+  - name: opendde_msa_backend
+    type: string
+    description: Controller MSA provider for OpenDDE v2 validation (local search disabled)
+    default: auto
+    enum:
+      - auto
+      - neurosnap_api
+      - colabfold_api
+      - none
+
+  - name: opendde_dtype
+    type: string
+    description: OpenDDE v2 inference precision
+    default: bf16
+    enum:
+      - bf16
+      - fp32
+
+  - name: opendde_kernel_mode
+    type: string
+    description: OpenDDE-Kernel activation mode
+    default: auto
+    enum:
+      - auto
+      - "1"
+      - "0"
+
+  - name: opendde_low_memory
+    type: boolean
+    description: Enable OpenDDE-Kernel low-memory mode
+    default: false
+
+  - name: opendde_numeric_mode
+    type: string
+    description: OpenDDE-Kernel numeric mode
+    default: default
+    enum:
+      - default
+      - compat
+
+  - name: opendde_triatt_kernel
+    type: string
+    description: OpenDDE v2 triangular attention kernel
+    default: auto
+    enum:
+      - auto
+      - cuequivariance
+      - torch
+
+  - name: opendde_trimul_kernel
+    type: string
+    description: OpenDDE v2 triangular multiplication kernel
+    default: auto
+    enum:
+      - auto
+      - cuequivariance
+      - torch
+
+  - name: opendde_enable_cache
+    type: boolean
+    description: Enable OpenDDE v2 inference cache
+    default: true
+
+  - name: opendde_enable_fusion
+    type: boolean
+    description: Enable OpenDDE v2 operator fusion
+    default: true
+
+  - name: opendde_enable_tf32
+    type: boolean
+    description: Enable TF32 matmul acceleration for OpenDDE v2
+    default: true
+
+  - name: opendde_deterministic
+    type: boolean
+    description: Enable deterministic execution for OpenDDE v2
+    default: false
+
+  - name: opendde_layernorm_type
+    type: string
+    description: OpenDDE v2 LayerNorm backend (torch default; fast_layernorm falls back to torch if unavailable)
+    default: torch
+    enum:
+      - torch
+      - fast_layernorm
+
+  - name: opendde_enable_epitope_constraint
+    type: boolean
+    description: Opt-in OpenDDE v2 trunk epitope distance_constraint.site from target hotspots (false = blind refolding)
+    default: false
+
+  - name: opendde_epitope_max_distance
+    type: number
+    description: Maximum distance in Angstroms for opt-in OpenDDE v2 epitope site constraint (<= 32 A)
+    default: 8.0
+    minimum: 1.0
+    maximum: 32.0
+    step: 0.5
+
+  - name: opendde_distance_constraint
+    type: object
+    description: Opt-in OpenDDE v2 native trunk distance_constraint object (site and/or pair bounds up to 32 A)
+    required: false
+
+  - name: distance_constraint
+    type: object
+    description: Alias for opendde_distance_constraint (OpenDDE v2 native trunk distance_constraint up to 32 A)
+    required: false
+
+  - name: opendde_use_tfg_guidance
+    type: boolean
+    description: Enable OpenDDE v2 Training-Free Guidance
+    default: false
+
+  - name: opendde_tfg_constraint
+    type: object
+    description: Opt-in OpenDDE v2 Training-Free Guidance constraint object (movable_chains, epitope, or contact)
+    required: false
+
+  - name: constraint
+    type: object
+    description: Alias for opendde_tfg_constraint (OpenDDE v2 TFG constraint object)
+    required: false
+
+  - name: opendde_tfg_rigid
+    type: string_list
+    description: Repeatable --tfg_rigid KEY=VALUE overrides for OpenDDE v2 Training-Free Guidance
+    required: false
+
+  - name: opendde_need_atom_confidence
+    type: boolean
+    description: Emit per-atom confidence arrays for OpenDDE v2
+    default: true
+
+  - name: opendde_cp_size
+    type: integer
+    description: OpenDDE v2 multi-GPU Context Parallelism degree
+    default: 1
+    minimum: 1
+    maximum: 8
 
   - name: boltz_iptm_threshold
     type: number

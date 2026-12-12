@@ -12,7 +12,9 @@ type TipRow = { tip_type: number; offset_steps: number; measured: boolean; datas
     datasheet_delta_steps: number | null; source: string | null; confirmed?: { offset_steps: number; source: string; confirmed_at: string } | null };
 
 type LldRow = { threshold_adc: number; threshold_duration_ms: number; speed_increments_per_second: number; measured: boolean; source: string };
-type LldProfiles = { filtered_tips: boolean; profiles: Record<string, { filtered: LldRow; unfiltered: LldRow }> };
+type LldProfiles = { filtered_tips: boolean; filtered_tips_by_type?: Record<string, boolean>; profiles: Record<string, { filtered: LldRow; unfiltered: LldRow }> };
+
+const usesFilteredTips = (data: LldProfiles, tip: string) => data.filtered_tips_by_type?.[tip] ?? data.filtered_tips;
 
 /** pLLD settings per tip size; the robot applies the loaded tip's row at every liquid search. */
 export function BioXpLldProfiles({ generation, connected, visible = true }: { generation: number; connected: boolean; visible?: boolean }) {
@@ -42,14 +44,21 @@ export function BioXpLldProfiles({ generation, connected, visible = true }: { ge
         <p className="text-xs text-slate-400">The robot sets these on the pumps at the start of every liquid search, for the tip type loaded. Saving only records them.</p>
         {query.error && <p role="alert">Detection settings unavailable: {bioXpErrorText(query.error)}</p>}
         {data && <>
-            <label className="mt-2 block text-xs">Tips in use<select aria-label="Tips in use" className="ml-2" value={data.filtered_tips ? 'filtered' : 'unfiltered'}
-                onChange={e => void put({ filtered_tips: e.target.value === 'filtered' })}>
-                <option value="filtered">Filtered</option><option value="unfiltered">Unfiltered</option></select></label>
+            <fieldset className="mt-2 flex flex-wrap gap-3 text-xs">
+                <legend className="text-slate-400">Tips in use</legend>
+                {Object.keys(data.profiles).map(tip => <label key={tip}>{tip} µL
+                    <select aria-label={`${tip} µL tips in use`} className="ml-2" disabled={!connected}
+                        value={usesFilteredTips(data, tip) ? 'filtered' : 'unfiltered'}
+                        onChange={e => void put({ filtered_tips_by_type: { [tip]: e.target.value === 'filtered' } })}>
+                        <option value="filtered">Filtered</option><option value="unfiltered">Unfiltered</option>
+                    </select>
+                </label>)}
+            </fieldset>
             <table aria-label="Detection thresholds" className="mt-2 w-full text-left text-xs [&_td]:px-2 [&_td]:py-1 [&_th]:px-2">
                 <thead className="text-slate-400"><tr><th>Tip</th><th>Type</th><th>Threshold (ADC)</th><th>Source</th><th>New</th><th /></tr></thead>
                 <tbody>{Object.entries(data.profiles).flatMap(([tip, rows]) => (['filtered', 'unfiltered'] as const).map(kind => {
                     const row = rows[kind]; const id = `${tip}:${kind}`;
-                    const inUse = (kind === 'filtered') === data.filtered_tips;
+                    const inUse = (kind === 'filtered') === usesFilteredTips(data, tip);
                     return <tr key={id} data-lld-row={id} className={inUse ? '' : 'text-slate-500'}>
                         <th scope="row">{tip} µL</th><td>{kind}{inUse ? ' (in use)' : ''}</td><td>{row.threshold_adc}</td>
                         <td>{row.measured ? row.source : `${row.source} (not measured)`}</td>
@@ -124,7 +133,9 @@ export function BioXpPipetteCalibration({ generation, connected, destinations, v
 
     async function saveOffset(row: TipRow) {
         setSaveError(null);
-        const value = Number(edits[row.tip_type]);
+        const raw = edits[row.tip_type];
+        if (raw == null || String(raw).trim() === '') { setSaveError('Enter the offset in mm.'); return; }
+        const value = Number(raw);
         if (!Number.isFinite(value)) { setSaveError('Enter the offset in mm.'); return; }
         try {
             await api.put('/api/bioxp/tip-offsets', { expected_connection_generation: generation, tip_type: row.tip_type,
@@ -137,7 +148,9 @@ export function BioXpPipetteCalibration({ generation, connected, destinations, v
         if (!latest) return;
         const rows: [number, number][] = [];
         for (const [key, value] of Object.entries(latest.channels ?? {}) as [string, any][]) {
-            const volume = Number(knownUl[Number(key)]);
+            const raw = knownUl[Number(key)];
+            if (raw == null || String(raw).trim() === '') continue;
+            const volume = Number(raw);
             if (!value?.found || value.height_above_floor_mm == null || !Number.isFinite(volume)) continue;
             rows.push([Number(value.height_above_floor_mm) + ranClearance, volume]);   // height above calibrated low
         }

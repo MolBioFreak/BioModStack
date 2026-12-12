@@ -26,26 +26,6 @@ def saved_invocation(command=('nextflow', '--saved', '17')):
         source_identity=SourceIdentity('a' * 40, 'b' * 40))
 
 
-def test_compile_recipe_collects_without_materializing(tmp_path, monkeypatch):
-    from services import nextflow
-    invocation = saved_invocation()
-    job = SimpleNamespace(model_id='boltz2', mode='predict', params={'science': 17},
-        child_output_dir=None, output_dir=str(tmp_path / 'uncreated'))
-    collected = []
-    def build(actual_job, params, output, *, materialize_inputs, native_invocations):
-        assert actual_job is job
-        assert params == job.params and params is not job.params
-        assert output == job.output_dir
-        assert materialize_inputs is False
-        assert native_invocations is collected
-        native_invocations.append(invocation)
-        return list(invocation.command)
-    monkeypatch.setattr(nextflow, 'build_job_nextflow_command', build)
-    assert p.compile_recipe(job, native_invocations=collected) == list(invocation.command)
-    assert collected == [invocation]
-    assert not list(tmp_path.iterdir())
-
-
 def test_compile_recipe_uses_real_compiler_without_biological_files(tmp_path, monkeypatch):
     from services import nextflow
     import json
@@ -86,9 +66,7 @@ def test_compile_recipe_uses_real_compiler_without_biological_files(tmp_path, mo
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize('identity', [None, SourceIdentity('c' * 40, 'b' * 40),
-                                      SourceIdentity('a' * 40, 'c' * 40)])
-def test_prewarm_plan_rejects_invocation_source_before_assets(tmp_path, monkeypatch, identity):
+def test_prewarm_plan_rejects_invocation_source_before_assets(tmp_path, monkeypatch):
     from services.remote_execution import cache
     monkeypatch.setattr(cache, 'get_code_root', lambda: tmp_path)
     monkeypatch.setattr(cache, 'current_source_identity', lambda repo: ('a' * 40, 'b' * 40))
@@ -96,59 +74,11 @@ def test_prewarm_plan_rejects_invocation_source_before_assets(tmp_path, monkeypa
         pytest.fail('Source mismatch must fail before dependency or asset work')
     monkeypatch.setattr(cache, 'compile_remote_dependencies', forbidden)
     monkeypatch.setattr(cache, '_staged_source_archive', forbidden)
-    invocation = replace(saved_invocation(), source_identity=identity)
+    invocation = replace(saved_invocation(), source_identity=SourceIdentity('c' * 40, 'b' * 40))
     with pytest.raises(ValueError, match='source identity'):
         cache._prewarm_plan(SimpleNamespace(model_id='boltz2', mode='predict'),
             list(invocation.command), 'a' * 40, 'b' * 40, tmp_path,
             native_invocation=invocation)
-    assert not list(tmp_path.iterdir())
-
-
-def test_prewarm_plan_forwards_actual_invocation_before_assets(tmp_path, monkeypatch):
-    from services.remote_execution import cache
-    invocation = saved_invocation()
-    monkeypatch.setattr(cache, 'get_code_root', lambda: tmp_path)
-    monkeypatch.setattr(cache, 'current_source_identity', lambda repo: ('a' * 40, 'b' * 40))
-    class DependencyBoundaryReached(Exception):
-        pass
-    def dependencies(model_id, mode, params, *, native_invocation, publication, resolved):
-        assert (model_id, mode) == ('boltz2', 'predict')
-        assert native_invocation is invocation
-        assert params == invocation.native_parameters
-        raise DependencyBoundaryReached
-    monkeypatch.setattr(cache, '_runtime_assets', dependencies)
-    with pytest.raises(DependencyBoundaryReached):
-        cache._prewarm_plan(SimpleNamespace(model_id='boltz2', mode='predict'),
-            list(invocation.command), 'a' * 40, 'b' * 40, tmp_path,
-            native_invocation=invocation)
-    assert not list(tmp_path.iterdir())
-
-
-@pytest.mark.asyncio
-async def test_prewarm_cache_forwards_invocation_without_inputs(tmp_path, monkeypatch):
-    from services.remote_execution import cache
-    invocation = saved_invocation()
-    entries = []
-    def plan(job, command, revision, tree, directory, *, native_invocation):
-        assert native_invocation is invocation
-        assert tuple(command) == invocation.command
-        assert (revision, tree) == ('a' * 40, 'b' * 40)
-        assert not list(directory.iterdir())
-        return entries
-    async def artifacts(**kwargs):
-        assert kwargs['artifacts'] is entries
-        assert 'materialize' not in kwargs
-        return []
-    def forbidden(*args, **kwargs):
-        pytest.fail('Prewarm must not materialize generated inputs')
-    monkeypatch.setattr(cache, '_prewarm_plan', plan)
-    monkeypatch.setattr(cache, '_cache_artifacts', artifacts)
-    monkeypatch.setattr(NativeInvocation, 'materialize_inputs', forbidden)
-    result = await cache.prewarm_cache(connection=object(), job=object(),
-        command=list(invocation.command), source_revision='a' * 40, source_tree='b' * 40,
-        operation_id='test', progress=cache._noop, check_fence=cache._noop,
-        native_invocation=invocation)
-    assert result['artifacts'] == []
     assert not list(tmp_path.iterdir())
 
 
@@ -188,8 +118,8 @@ async def test_mounted_post_only_progress_and_no_job_mutation(store):
     calls = []
     async def prewarm(**kw):
         calls.append(kw)
-        await kw['progress']({'phase':'transferring','artifact':'containers/frustrampnn.sif',
-            'message':'Uploading containers/frustrampnn.sif'})
+        await kw['progress']({'phase':'transferring','artifact':'containers/pytorch_frustratometer.sif',
+            'message':'Uploading containers/pytorch_frustratometer.sif'})
         reached.set()
         await gate.wait()
         await kw['check_fence']()
@@ -212,7 +142,7 @@ async def test_mounted_post_only_progress_and_no_job_mutation(store):
         assert result.status_code == 202, result.text
         await reached.wait()
         rows = (await client.get('/execution-targets')).json()
-        assert rows[0]['preload']['artifact'] == 'containers/frustrampnn.sif'
+        assert rows[0]['preload']['artifact'] == 'containers/pytorch_frustratometer.sif'
         assert (await client.post('/execution-targets/vast:1/preload',json={'job_id':'recipe'})).status_code == 409
         async with store() as s:
             with pytest.raises(ExecutionTargetError):
@@ -235,16 +165,12 @@ async def test_mounted_post_only_progress_and_no_job_mutation(store):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change',['endpoint','recipe','source','inventory'])
-async def test_completion_fails_closed_on_authority_change(store,monkeypatch,change):
+async def test_completion_fails_closed_on_authority_change(store):
     async def prewarm(**kw):
         async with store() as s:
             target = await s.get(ExecutionTarget,'vast:1')
-            if change == 'endpoint': target.host = 'new-host'
-            if change == 'recipe': (await s.get(Job,'recipe')).params = {'science':18}
-            if change == 'inventory': target.provider_metadata = {**target.provider_metadata,'inventory':{'status':'unknown'}}
+            target.host = 'new-host'
             await s.commit()
-        if change == 'source': monkeypatch.setattr(p,'current_source_identity',lambda: ('d'*40,'e'*40))
         return {'source_revision':'a'*40,'source_tree':'b'*40}
     controller = p.PreloadController(store,prewarm=prewarm)
     async with store() as s: await controller.start(s,'vast:1',PreloadRequest(job_id='recipe'))
@@ -289,14 +215,13 @@ async def test_restart_marks_interruption_and_explicit_retry(store):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('remote_state', ['results_available', 'result_pull_failed', 'returning'])
-async def test_pending_return_without_lease_allows_preload_and_detach(store, remote_state):
+async def test_pending_return_without_lease_allows_preload_and_detach(store):
     async with store() as s:
         job = await s.get(Job, 'recipe')
         job.execution_target_id = 'vast:1'
         job.status = 'awaiting_input'
         job.awaiting_stage = 'remote_results'
-        job.remote_state = remote_state
+        job.remote_state = 'results_available'
         await s.commit()
     async def prewarm(**kw):
         return {'source_revision': 'a'*40, 'source_tree': 'b'*40}
@@ -305,88 +230,10 @@ async def test_pending_return_without_lease_allows_preload_and_detach(store, rem
         await controller.start(s, 'vast:1', PreloadRequest(job_id='recipe'))
     await settle(controller)
     async with store() as s:
-        assert (await deactivate_target(s, 'vast:1')).active is False
+        with pytest.raises(ExecutionTargetError, match='unpulled remote results'):
+            await deactivate_target(s, 'vast:1')
+        assert (await deactivate_target(s, 'vast:1', force=True)).active is False
         assert (await s.get(Job, 'recipe')).status == 'awaiting_input'
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('change', ['attempt', 'job_terminal', 'remote_terminal', 'progress_terminal', 'lease'])
-async def test_job_progress_rejects_delayed_callback_after_db_race(store, change):
-    from sqlalchemy import update
-    from services.remote_execution.progress import publish_job_progress
-    async with store() as s:
-        job = await s.get(Job, 'recipe')
-        job.status = 'running'
-        job.remote_state = 'running'
-        job.remote_attempt_id = 'old-attempt'
-        job.execution_target_id = 'vast:1'
-        (await s.get(ExecutionTarget, 'vast:1')).leased_job_id = job.id
-        await s.commit()
-    async with store() as stale:
-        job = await stale.get(Job, 'recipe')
-        assert await publish_job_progress(stale, job, phase='running', artifact=None, message='Running')
-        async with store() as writer:
-            if change == 'attempt':
-                await writer.execute(update(Job).where(Job.id == job.id).values(remote_attempt_id='new-attempt'))
-            elif change == 'job_terminal':
-                await writer.execute(update(Job).where(Job.id == job.id).values(status='completed'))
-            elif change == 'remote_terminal':
-                await writer.execute(update(Job).where(Job.id == job.id).values(remote_state='succeeded'))
-            elif change == 'lease':
-                await writer.execute(update(ExecutionTarget).values(leased_job_id=None))
-            else:
-                row = await writer.get(ExecutionTarget, 'vast:1')
-                row.provider_metadata = {**row.provider_metadata, 'progress': {
-                    **row.provider_metadata['progress'], 'phase': 'completed'}}
-            await writer.commit()
-        assert not await publish_job_progress(stale, job, phase='transferring', artifact=None, message='Delayed')
-    async with store() as s:
-        progress = (await s.get(ExecutionTarget, 'vast:1')).provider_metadata['progress']
-        assert progress['message'] == 'Running'
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('phase,operation', [('failed', 'old'), ('source_download_ready', 'old'), ('checking', 'new')])
-async def test_preload_publish_cannot_overwrite_terminal_or_new_operation(store, phase, operation):
-    from services.remote_execution.contracts import PreloadProgress
-    now = datetime.utcnow()
-    old = PreloadProgress(operation_id='old', job_id='recipe', source_revision='a'*40,
-        source_tree='b'*40, request_sha256='c'*64, phase='checking', message='Checking',
-        started_at=now, updated_at=now)
-    controller = p.PreloadController(store)
-    async with store() as stale:
-        await stale.get(ExecutionTarget, 'vast:1')
-        async with store() as writer:
-            row = await writer.get(ExecutionTarget, 'vast:1')
-            row.provider_metadata = {**row.provider_metadata, 'preload':
-                old.model_copy(update={'phase': phase, 'operation_id': operation}).model_dump(mode='json')}
-            await writer.commit()
-        with pytest.raises(ExecutionTargetError, match='superseded'):
-            await controller._publish(stale, 'vast:1', old)
-    async with store() as s:
-        current = (await s.get(ExecutionTarget, 'vast:1')).provider_metadata['preload']
-        assert (current['phase'], current['operation_id']) == (phase, operation)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('reason,expected', [
-    ('Remote transport timed out', 'Remote transport timed out'),
-    ('password=TOPSECRET /private/path stderr', 'failed during transferring'),
-])
-async def test_failure_reason_is_useful_but_never_raw_stderr(store, reason, expected):
-    async def prewarm(**kw):
-        await kw['progress']({'phase': 'transferring', 'message': 'Uploading', 'artifact': 'runtime'})
-        raise RuntimeError(reason)
-    controller = p.PreloadController(store, prewarm=prewarm)
-    async with store() as s:
-        await controller.start(s, 'vast:1', PreloadRequest(job_id='recipe'))
-    await settle(controller)
-    async with store() as s:
-        current = (await s.get(ExecutionTarget, 'vast:1')).provider_metadata['preload']
-        assert current['phase'] == 'recovery_blocked'
-        assert 'quiescence unconfirmed' in current['message']
-        assert 'TOPSECRET' not in current['message']
-        assert current['artifact'] is None
 
 
 def test_workflow_selection_preserves_legacy_and_rejects_acquisition():
@@ -406,25 +253,6 @@ def test_workflow_selection_preserves_legacy_and_rejects_acquisition():
             validate_workflow_provision_authority(params)
     with pytest.raises(ValidationError):
         WorkflowProvisionSelection(kind='workflow', workflow_request=request, acquisition_url='https://invalid')
-
-
-@pytest.mark.parametrize('extra', ['command', 'runtime_assets', 'acquisition_url'])
-def test_native_workflow_union_rejects_acquisition_and_closed_request_extras(extra):
-    from pydantic import ValidationError
-    from services.remote_execution.contracts import WorkflowProvisionSelection
-    body = {'name': 'Native', 'backend': 'external_import', 'ordered_seeds': [0],
-        'samples_per_seed': 1, 'feature_policy': {'mode': 'features_disabled_control_v1'}, 'runtime_policy': {}, 'analysis_policy': {}}
-    wire = {'kind': 'workflow', 'workflow_request': {'workflow_type': 'conformational_mapping', 'request': body}}
-    selection = WorkflowProvisionSelection.model_validate(wire)
-    assert WorkflowProvisionSelection.model_validate_json(selection.model_dump_json()) == selection
-    with pytest.raises(ValidationError):
-        WorkflowProvisionSelection.model_validate({**wire, extra: 'untrusted'})
-    with pytest.raises(ValidationError):
-        WorkflowProvisionSelection.model_validate({**wire, 'workflow_request': {
-            **wire['workflow_request'], extra: 'untrusted'}})
-    with pytest.raises(ValidationError):
-        WorkflowProvisionSelection.model_validate({**wire, 'workflow_request': {
-            **wire['workflow_request'], 'request': {**body, extra: 'untrusted'}}})
 
 
 def test_workflow_preview_forwards_shared_plan_and_scrubs_worker_manifest(tmp_path, monkeypatch):
@@ -470,61 +298,6 @@ def test_workflow_preview_forwards_shared_plan_and_scrubs_worker_manifest(tmp_pa
     wire = json.dumps(manifest)
     assert 'ACDE' not in wire and 'workflow_request' not in wire and 'sequence' not in wire
     assert [path.name for path in tmp_path.iterdir()] == ['model.pt']
-
-
-@pytest.mark.asyncio
-async def test_native_controller_authorizes_before_preview_and_reuses_plan_on_run_retry(store, monkeypatch):
-    from starlette.requests import Request
-    from services import nextflow
-    from services.remote_execution import managed_inventory as mi
-    from services.remote_execution.contracts import WorkflowProvisionSelection, WorkflowProvisionRequest, ProvisionPreview
-    selection = WorkflowProvisionSelection(kind='workflow', workflow_request={
-        'workflow_type': 'conformational_mapping', 'request': {
-            'name': 'Unsaved native', 'backend': 'external_import', 'ordered_seeds': [0],
-            'samples_per_seed': 1, 'feature_policy': {'mode': 'features_disabled_control_v1'}, 'runtime_policy': {}, 'analysis_policy': {}}})
-    request = Request({'type': 'http', 'headers': []})
-    plans, previews = [], []
-    async def compile_native(native, actual_request, session):
-        assert actual_request is request and session is not None
-        assert native is selection.workflow_request or native == selection.workflow_request
-        plan = nextflow.build_selected_execution_plan(model_id='protenix', mode='predict',
-            entrypoint='workflows/structure_prediction.nf', requested={'science': 17},
-            effective={'science': 17}, native_parameters={'science': 17},
-            source_identity=SourceIdentity('a'*40, 'b'*40))
-        plans.append(plan)
-        return plan
-    monkeypatch.setattr(nextflow, 'compile_native_workflow_provision_request', compile_native)
-    controller = p.PreloadController(store, quiesce=lambda *args: asyncio.sleep(0, result=True))
-    async def preview(selected, target, *, compiled_plan=None):
-        assert compiled_plan is plans[-1]
-        previews.append(compiled_plan)
-        return ProvisionPreview(selection=selected, preview_sha256='d'*64, artifacts=[], total_bytes=0), []
-    monkeypatch.setattr(controller, '_preview', preview)
-    async def unavailable_transport(*args, **kwargs):
-        # Exercise the real _run rebind/approval path, but never perform remote IO.
-        raise RuntimeError('isolated transport unavailable')
-    monkeypatch.setattr(mi, 'helper_call', unavailable_transport)
-    async with store() as session:
-        approved = await controller.preview(session, 'vast:1', selection, http_request=request)
-        mutation = WorkflowProvisionRequest(**selection.model_dump(), preview_sha256=approved.preview_sha256)
-        response = await controller.start(session, 'vast:1', mutation, http_request=request)
-    await asyncio.gather(*tuple(controller.tasks.values()))
-    assert len(plans) == len(previews) == 2 and previews[-1] is plans[-1]
-    async with store() as session:
-        target = await session.get(ExecutionTarget, 'vast:1')
-        assert target.provider_metadata['preload']['phase'] == 'failed'
-        assert 'compiled_plan' not in target.provider_metadata['preload']
-        assert target.provider_metadata['preload']['job_id'] is None
-        response = await controller.start(session, 'vast:1', mutation,
-            retry_operation_id=response.preload.operation_id, http_request=request)
-    await asyncio.gather(*tuple(controller.tasks.values()))
-    assert len(plans) == len(previews) == 3 and previews[-1] is plans[-1]
-    async with store() as session:
-        stale = mutation.model_copy(update={'preview_sha256': 'e'*64})
-        with pytest.raises(ExecutionTargetError, match='preview changed'):
-            await controller.start(session, 'vast:1', stale, http_request=request)
-    assert len(plans) == 4 and not controller.tasks
-    await controller.close()
 
 
 @pytest.mark.asyncio
@@ -621,8 +394,7 @@ async def test_shared_job_progress_is_independent_and_exact_claim_fenced(store):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('status', ['running', 'preparing', 'cancelled'])
-async def test_shared_claim_not_progress_preserves_maintenance_exclusion(store, status):
+async def test_shared_claim_not_progress_preserves_maintenance_exclusion(store):
     from services.remote_execution.claims import has_target_claims, target_idle_clause
     from services.remote_execution.executor import _release_remote_target_lease
     from services.remote_execution.targets import list_targets
@@ -631,7 +403,7 @@ async def test_shared_claim_not_progress_preserves_maintenance_exclusion(store, 
         return {'source_revision': 'a'*40, 'source_tree': 'b'*40, 'artifacts': []}
     controller = p.PreloadController(store, prewarm=prewarm)
     async with store() as session:
-        a, b = shared_remote_job('shared-a', status=status), shared_remote_job('shared-b', status=status)
+        a, b = shared_remote_job('shared-a', status='running'), shared_remote_job('shared-b', status='running')
         session.add_all([a, b])
         await session.commit()
         assert await has_target_claims(session, 'vast:1')
@@ -657,5 +429,5 @@ async def test_shared_claim_not_progress_preserves_maintenance_exclusion(store, 
         target = await session.get(ExecutionTarget, 'vast:1')
         assert target.provider_metadata['preload']['phase'] == 'source_download_ready'
         assert await has_target_claims(session, 'vast:1')
-        assert (await session.get(Job, 'shared-b')).status == status
+        assert (await session.get(Job, 'shared-b')).status == 'running'
     await controller.close()

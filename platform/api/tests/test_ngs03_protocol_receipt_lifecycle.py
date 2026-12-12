@@ -151,7 +151,7 @@ async def test_each_passive_read_checks_current_device_before_reuse(lane, change
     first = (await catalog(lane))["options"][0]
     original = copy.deepcopy(lane.payload)
     if change == "unsupported":
-        lane.payload["device_type"] = "promethion"
+        lane.payload["device_type"] = "unknown"
     elif change == "unreachable":
         lane.payload.update(can_start=False, blockers=["host_unreachable"])
     elif change == "absent":

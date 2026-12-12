@@ -1,6 +1,7 @@
 """Compile the real plasmid graphs; no native processing or inference is launched."""
 from pathlib import Path
 import os
+import shutil
 import subprocess
 
 import pytest
@@ -11,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 @pytest.mark.parametrize('workflow', ['wf_clone_validation', 'ont_construct_screening', 'ont_plasmid_qc'])
 @pytest.mark.parametrize('mode', ['pod5', 'bam', 'fastq'])
 def test_plasmid_modkit_graph_and_nonblocking_fastq_default(tmp_path, workflow, mode):
-    launcher = Path(os.environ.get('BMS_NEXTFLOW_BIN', '/usr/local/bin/nextflow'))
+    launcher = Path(os.environ.get('BMS_NEXTFLOW_BIN') or shutil.which('nextflow') or '/usr/local/bin/nextflow')
     if not launcher.is_file():
         pytest.skip('installed Nextflow unavailable; no graph qualification')
     reads = tmp_path / ('pod5' if mode == 'pod5' else f'reads.{mode}')

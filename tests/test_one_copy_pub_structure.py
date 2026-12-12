@@ -191,8 +191,16 @@ def test_real_filter_cli_retains_accepted_payloads(tmp_path, script):
 
 
 def nextflow(tmp_path, workflow, params, resume=False):
-    jar = Path(os.environ.get('BMS_TEST_NEXTFLOW_JAR') or os.environ.get('ONE_COPY_NEXTFLOW_JAR') or Path.home() / '.nextflow/framework/25.10.1/nextflow-25.10.1-one.jar')
-    assert jar.is_file()
+    configured = (os.environ.get('BMS_TEST_NEXTFLOW_JAR') or os.environ.get('ONE_COPY_NEXTFLOW_JAR') or '').strip()
+    if configured:
+        jar = Path(configured)
+        assert jar.is_file(), f'Nextflow jar missing: {jar}'
+    else:
+        jar = Path.home() / '.nextflow/framework/25.10.1/nextflow-25.10.1-one.jar'
+        if not jar.is_file():
+            pytest.skip('offline Nextflow jar not installed; set BMS_TEST_NEXTFLOW_JAR')
+    if shutil.which('java') is None:
+        pytest.skip('java executable not installed on PATH')
     script = tmp_path / 'fixture.nf'
     config = tmp_path / 'fixture.config'
     settings = tmp_path / 'params.json'

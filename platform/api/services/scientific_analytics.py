@@ -137,6 +137,9 @@ def projection(design, *, records=(), invalid_reason=None, model_id=None, source
         if model_id == 'protenix':
             from services.protenix_scientific_consumer import SCALAR_DESCRIPTORS
             expected = {d['metric_key']: (d['unit'], d['scope']) for d in SCALAR_DESCRIPTORS}
+        if model_id == 'opendde':
+            from services.opendde_scientific_consumer import SCALAR_DESCRIPTORS
+            expected = {d['metric_key']: (d['unit'], d['scope']) for d in SCALAR_DESCRIPTORS}
         if model_id == 'bindcraft2':
             from services.bindcraft2_scientific_consumer import DESCRIPTORS
             expected = {k: (unit, scope) for k, (unit, scope, _) in DESCRIPTORS.items()}
@@ -216,6 +219,9 @@ async def persisted_projection(design, session):
             if job.model_id == 'protenix':
                 from services.protenix_scientific_consumer import verified_scalar_metrics
                 return projection(design, records=await verified_scalar_metrics(design, session))
+            if job.model_id == 'opendde':
+                from services.opendde_scientific_consumer import verified_scalar_metrics
+                return projection(design, records=await verified_scalar_metrics(design, session))
             # Other model adapters must independently validate native source
             # bytes before contributing canonical scalar records here.
             return projection(design, invalid_reason='missing_canonical_publication', model_id=job.model_id)
@@ -278,9 +284,8 @@ async def bulk_scalar_projections(designs, owners, session):
             key = (str(job.output_dir), descriptor['path'], descriptor['sha256'])
             if key not in cache:
                 path = Path(descriptor['path'])
-                path = resolve_runtime_data_path(path) if path.is_absolute() else get_data_root() / path
-                root = Path(job.output_dir)
-                root = resolve_runtime_data_path(root) if root.is_absolute() else get_data_root() / root
+                path = resolve_runtime_data_path(path)
+                root = resolve_runtime_data_path(job.output_dir)
                 observed, value = scalar_read(root, path.relative_to(root).as_posix())
                 if observed['sha256'] != descriptor['sha256']:
                     raise ValueError('changed scalar publication artifact')
@@ -311,6 +316,8 @@ async def bulk_scalar_projections(designs, owners, session):
                     from services.esmfold2_scientific_consumer import scalar_records_from_publication
                 elif job.model_id == 'protenix':
                     from services.protenix_scientific_consumer import scalar_records_from_publication
+                elif job.model_id == 'opendde':
+                    from services.opendde_scientific_consumer import scalar_records_from_publication
                 else:
                     continue  # Unchanged non-prediction native owners below.
                 result[design.id] = projection(design, records=scalar_records_from_publication(design, job, read))
@@ -613,7 +620,7 @@ async def partition_rows(designs, owners, session, projections=None):
         if not native_scalar_owner(owners.get(design.job_id)):
             legacy.append(design)
         else:
-            value = projections[design.id] if projections is not None else await persisted_projection(design, session)
+            value = projections[design.id] if (projections is not None and design.id in projections) else await persisted_projection(design, session)
             grouped.setdefault(value['cohort_key'], []).append((design.id, value))
     return legacy, grouped
 

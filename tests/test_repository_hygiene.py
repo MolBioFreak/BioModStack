@@ -107,6 +107,15 @@ class HygieneTest(unittest.TestCase):
         self.assertTrue(any("GitHub token" in error for error in errors))
         self.assertNotIn(fake, "\n".join(errors))
 
+    def test_gzipped_fixture_secret_is_detected(self) -> None:
+        import gzip
+
+        fake = ("ghp_" + "B" * 36).encode("utf-8")
+        self.put("tests/fixtures/secret.json.gz", gzip.compress(fake, mtime=0))
+        errors = self.errors()
+        self.assertTrue(any("GitHub token" in error for error in errors))
+        self.assertNotIn(fake.decode("utf-8"), "\n".join(errors))
+
     def test_unreviewed_large_blob_is_rejected(self) -> None:
         self.assertIsNotNone(hygiene.violation("data/example.json", 5 * 1024 * 1024 + 1))
 
