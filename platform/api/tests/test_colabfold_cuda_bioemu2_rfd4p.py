@@ -1414,3 +1414,354 @@ def test_r107_bioemu2_adapter_precision_matmul_batch_checkpoint_and_partial_resu
     # 9. Nextflow module keeps explicit fail-closed registry guard
     nf_src = (REPO_ROOT / "modules" / "conformational_mapping_bioemu2.nf").read_text(encoding="utf-8")
     assert "refusing colabfold_cuda BioEmu2 execution against non-colabfold_cuda registry" in nf_src
+    assert "system.yaml" in nf_src
+
+
+# =====================================================================
+# 6. C1.08 BioEmu2 physicality check boundary, controls, and packaging
+# =====================================================================
+
+
+def _nan_pdb_text() -> str:
+    return (
+        "REMARK   1 BioEmu2 (bioemu2-preview): synthetic nonfinite middle frame\n"
+        "ATOM      1  N   MET A   1       1.000   0.000   0.000  1.00  0.00           N\n"
+        "ATOM      2  CA  MET A   1         nan   0.000   0.000  1.00  0.00           C\n"
+        "ATOM      3  N   ALA A   2       3.000   1.000   0.000  1.00  0.00           N\n"
+        "ATOM      4  CA  ALA A   2       4.000   1.000   0.000  1.00  0.00           C\n"
+        "ATOM      5  N   GLY A   3       5.000   0.000   1.000  1.00  0.00           N\n"
+        "ATOM      6  CA  GLY A   3       6.000   0.000   1.000  1.00  0.00           C\n"
+        "END\n"
+    )
+
+
+def test_c108_bioemu2_trajectory_boundary_equivalence_and_missing_nonfinite_middle_frame(
+    tmp_path: Path,
+) -> None:
+    """C1.08: Compare PyTorch reference and native adapter physicality boundaries on identical
+    logical 3-frame inputs with a nonfinite middle frame, a physicality-rejected frame,
+    and a missing middle frame fail-closed control.
+    """
+    from types import SimpleNamespace
+    import numpy as np
+
+    ref_runner = _load_script("run_bioemu2_conformational_mapping.py")
+    cf_adapter = _load_script("run_cf_bioemu2_adapter.py")
+
+    # Build 3 PDB frames: frame 0 finite+pass, frame 1 nonfinite (NaN middle), frame 2 finite+clash
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    f0 = frames_dir / "cf_bioemu2.pdb"
+    f1 = frames_dir / "cf_bioemu2_sample-1.pdb"
+    f2 = frames_dir / "cf_bioemu2_sample-2.pdb"
+    f0.write_text(_sample_pdb_text(offset_x=0.0), encoding="utf-8")
+    f1.write_text(_nan_pdb_text(), encoding="utf-8")
+    f2.write_text(_sample_pdb_text(offset_x=1.5), encoding="utf-8")
+
+    sys_yaml = tmp_path / "system.yaml"
+    sys_yaml.write_text("chains: []\n", encoding="utf-8")
+
+    # Construct exact matching logical 3-frame trajectory in nm units for PyTorch reference helper
+    _, a0, _ = cf_adapter._parse_pdb_all_atom_coords(f0)
+    _, a1, _ = cf_adapter._parse_pdb_all_atom_coords(f1)
+    _, a2, _ = cf_adapter._parse_pdb_all_atom_coords(f2)
+    xyz_nm = np.stack([a0, a1, a2], axis=0) / np.float32(10.0)
+    fake_ref_traj = SimpleNamespace(n_frames=3, xyz=xyz_nm)
+
+    seen_calls: list[dict] = []
+
+    def _shared_checker(traj, mode, *, system=None):
+        # Verify logical 3-frame input before any finite-only slicing
+        n_frames = int(traj.n_frames)
+        assert n_frames == 3
+        if hasattr(traj, "units"):
+            assert traj.units == "nm"
+            assert len(traj.xyz_nm) == 3
+            assert np.allclose(traj.xyz_nm[0], xyz_nm[0])
+            assert not np.isfinite(traj.xyz_nm[1]).all()
+            assert np.allclose(traj.xyz_nm[2], xyz_nm[2])
+        seen_calls.append({"n_frames": n_frames, "mode": str(mode), "system": system})
+        # Upstream PhysicalityReport shape: frame 0 passed, frame 1 non_finite_atoms, frame 2 steric_clash
+        return SimpleNamespace(
+            passed=np.asarray([True, False, False], dtype=bool),
+            reasons=[None, "non_finite_atoms", "steric_clash"],
+            mode=str(mode),
+            checked=True,
+        )
+
+    ref_boundary, ref_s = ref_runner.check_trajectory_physicality_boundary(
+        traj=fake_ref_traj,
+        expected_frames=3,
+        system=sys_yaml,
+        phys_mode="high_quality",
+        check_physicality_fn=_shared_checker,
+    )
+    cf_boundary, cf_cas, cf_s = cf_adapter.evaluate_cf_bioemu2_trajectory_physicality(
+        frame_paths=[f0, f1, f2],
+        expected_frames=3,
+        phys_mode="high_quality",
+        run_dir=tmp_path / "cf_run",
+        system_yaml_path=sys_yaml,
+        check_physicality_fn=_shared_checker,
+    )
+    assert ref_s >= 0.0 and cf_s >= 0.0
+    assert len(seen_calls) == 2
+    assert seen_calls[0]["system"] == sys_yaml and seen_calls[1]["system"] == sys_yaml
+
+    # Exact 1:1 parity across every per-frame decision, reason, omission, and index mapping
+    assert cf_boundary == ref_boundary
+    assert cf_boundary["physicality_records"] == [
+        {"frame": 0, "status": "passed", "reason": None},
+        {"frame": 1, "status": "rejected", "reason": "non_finite_atoms"},
+        {"frame": 2, "status": "rejected", "reason": "steric_clash"},
+    ]
+    assert cf_boundary["finite_mask"] == [True, False, True]
+    assert cf_boundary["finite_frame_indices"] == [0, 2]
+    assert cf_boundary["nonfinite_frame_indices"] == [1]
+    assert cf_boundary["physicality_rejected_frame_indices"] == [2]
+    assert cf_boundary["original_to_finite_storage"] == {0: 0, 2: 1}
+    assert cf_boundary["xtc_frame_map"]["original_to_finite_storage"] == {"0": 0, "2": 1}
+
+    # Distinguish nonfinite coordinate omission (frame 1) from physicality-check rejection (frame 2)
+    fc = cf_boundary["frame_classifications"]
+    assert fc[0]["rejection_source"] is None and fc[0]["finite_storage_index"] == 0 and fc[0]["retained_row_index"] == 0
+    assert fc[1]["rejection_source"] == "nonfinite_coordinates" and fc[1]["nonfinite_omitted"] is True and fc[1]["finite_storage_index"] is None
+    assert fc[2]["rejection_source"] == "physicality_check" and fc[2]["nonfinite_omitted"] is False and fc[2]["finite_storage_index"] == 1 and fc[2]["retained_row_index"] == 1
+    assert cf_cas[0] is not None and cf_cas[1] is None and cf_cas[2] is not None
+
+    # Persisted physicality.json & xtc_frame_map.json match on reload
+    assert json.loads((tmp_path / "cf_run" / "physicality.json").read_text(encoding="utf-8")) == cf_boundary["physicality_records"]
+    assert json.loads((tmp_path / "cf_run" / "xtc_frame_map.json").read_text(encoding="utf-8")) == cf_boundary["xtc_frame_map"]
+
+    # Missing middle frame MUST fail closed on BOTH paths (never shift indices!)
+    f1.unlink()
+    with pytest.raises(cf_adapter.BioEmu2MappingError, match="did not write expected frame 1"):
+        cf_adapter.evaluate_cf_bioemu2_trajectory_physicality(
+            frame_paths=[f0, f1, f2],
+            expected_frames=3,
+            phys_mode="high_quality",
+            run_dir=tmp_path / "cf_missing",
+            system_yaml_path=sys_yaml,
+            check_physicality_fn=_shared_checker,
+        )
+    with pytest.raises(ref_runner.BioEmu2MappingError, match="sampled frame count 2 != expected 3"):
+        ref_runner.check_trajectory_physicality_boundary(
+            traj=SimpleNamespace(n_frames=2, xyz=xyz_nm[[0, 2]]),
+            expected_frames=3,
+            system=sys_yaml,
+            phys_mode="high_quality",
+            check_physicality_fn=_shared_checker,
+        )
+
+
+def test_c108_bioemu2_default_high_quality_controls_overhead_and_policy_packaging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C1.08: End-to-end native sampling + physicality boundary for default high_quality,
+    unchecked control (no_filter), checker-error control, independent timing overhead,
+    and honest policy postprocessor_roles reporting when compact image lacks checker deps.
+    """
+    from types import SimpleNamespace
+    import numpy as np
+    from services.colabfold_cuda_policy import (
+        BIOEMU2_PHYSICALITY_CHECKER_PACKAGED_IN_CF_SIF,
+        resolve_workflow_colabfold_cuda_flags,
+    )
+    from services.conformational_mapping.bioemu2_contract import (
+        BIOEMU2_PHYSICALITY_CHECKER_MISSING_ROLE,
+        BIOEMU2_PHYSICALITY_CHECKER_PACKAGED_ROLE,
+    )
+
+    adapter = _load_script("run_cf_bioemu2_adapter.py")
+    prov_path = tmp_path / "BUILD_PROVENANCE.json"
+    prov_path.write_text(json.dumps(_valid_cf_provenance()), encoding="utf-8")
+
+    def _setup_case(name: str, *, phys_mode: str, emit_nan_middle: bool = True):
+        case_dir = tmp_path / name
+        w_root, _blob, blob_sha = _stage_cf_weights(case_dir, "bioemu2", "af3am-bioemu2", "bioemu2.int8.bin.zst")
+        cf_w = w_root / "colabfold_cuda"
+        pf = case_dir / "preflight"
+        (pf / "request").mkdir(parents=True)
+        (pf / "targets" / "target-pep").mkdir(parents=True)
+        (pf / "targets" / "target-pep" / "system.yaml").write_text("chains: []\n", encoding="utf-8")
+        req = {
+            "schema_name": "cm_request",
+            "schema_version": 1,
+            "request_id": str(uuid.uuid4()),
+            "request_sha256": "e" * 64,
+            "backend": BIOEMU2_BACKEND,
+            "targets": [{"target_id": "target_pep", "target_order": 0}],
+            "ordered_seeds": [7],
+            "samples_per_seed": 3,
+            "feature_policy": {
+                "mode": "features_disabled_control_v1",
+                "protein_msa_enabled": False,
+                "templates_enabled": False,
+                "rna_msa_enabled": False,
+            },
+            "bioemu2": {
+                "mode": "equilibrium",
+                "sampler_preset": "default",
+                "num_steps": 8,
+                "batch_size": 4,
+                "precision": "bf16-mixed",
+                "matmul_precision": "high",
+                "physicality_filter_mode": phys_mode,
+                "contacts": [],
+                "compute_pairwise_rmsd": True,
+            },
+        }
+        snaps = [_sample_snapshot()]
+        (pf / "request" / "cm_request_v1.json").write_text(json.dumps(req), encoding="utf-8")
+        (pf / "request" / "cm_complex_snapshots_v1.json").write_text(json.dumps(snaps), encoding="utf-8")
+        cm_bioemu2.prepare_bioemu2_execution_snapshot(
+            weights_root=cf_w,
+            runner_script=SCRIPTS_DIR / "run_cf_bioemu2_adapter.py",
+            runtime_root=pf / "execution-snapshot",
+            receipt_path=pf / "cm_bioemu2_execution_snapshot_v1.json",
+            expected_checkpoint_sha256=blob_sha,
+            runtime_backend="colabfold_cuda",
+        )
+        sampler_calls: list[list[str]] = []
+
+        def _fake_subproc(cmd, check=False, capture_output=True, text=True, **kwargs):
+            if Path(cmd[0]).name == "cf-bioemu2":
+                sampler_calls.append(list(cmd))
+                out_arg = next(a.split("=", 1)[1] for a in cmd if a.startswith("--out="))
+                out_p = Path(out_arg)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(_sample_pdb_text(offset_x=0.0), encoding="utf-8")
+                s1 = out_p.with_name(f"{out_p.stem}_sample-1{out_p.suffix}")
+                s1.write_text(_nan_pdb_text() if emit_nan_middle else _sample_pdb_text(offset_x=0.5), encoding="utf-8")
+                s2 = out_p.with_name(f"{out_p.stem}_sample-2{out_p.suffix}")
+                s2.write_text(_sample_pdb_text(offset_x=1.5), encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        return pf, cf_w, case_dir / "out", req, snaps, sampler_calls, _fake_subproc
+
+    # 1. Default high_quality with compact-worker checker hook: native sampler runs ONCE, report persists, reload survives
+    pf_hq, w_hq, out_hq, req_hq, _snaps_hq, samp_hq, sub_hq = _setup_case("hq_default", phys_mode="high_quality")
+    monkeypatch.setattr(adapter.subprocess, "run", sub_hq)
+    checker_calls: list[str] = []
+
+    def _ok_checker(traj, mode, *, system=None):
+        checker_calls.append(str(mode))
+        return SimpleNamespace(
+            passed=np.asarray([True, False, False], dtype=bool),
+            reasons=[None, "non_finite_atoms", "bond_length_violation"],
+            mode=str(mode),
+            checked=True,
+        )
+
+    att_hq = adapter.run_cf_bioemu2_conformational_mapping(
+        preflight_dir=pf_hq, cf_weights_root=w_hq, out_dir=out_hq, provenance_path=prov_path,
+        featurise_bin="bioemu2-featurise", cf_bioemu2_bin="cf-bioemu2", use_serve=False,
+        check_physicality_fn=_ok_checker,
+    )
+    assert len(samp_hq) == 1  # Native sampler ran once; no alternate or second sampler ran
+    assert checker_calls == ["high_quality"]
+    assert "timings" in att_hq
+    assert set(att_hq["timings"].keys()) == {"sampling_seconds", "physicality_check_seconds"}
+    assert att_hq["timings"]["sampling_seconds"] >= 0.0
+    assert att_hq["timings"]["physicality_check_seconds"] >= 0.0
+
+    # Reload ledger, physicality.json, and xtc_frame_map.json from disk and verify counts & identities
+    ledger_lines = (out_hq / "cm_bioemu2_coordinate_ledger_v1.jsonl").read_text(encoding="utf-8").splitlines()
+    rows = [json.loads(line) for line in ledger_lines if line.strip()]
+    assert len(rows) == 3
+    assert [r["frame_index"] for r in rows] == [0, 1, 2]
+    assert rows[0]["physicality"] == {"status": "passed", "reason": None, "mode": "high_quality", "checked": True}
+    assert rows[0]["nonfinite_omitted"] is False and len(rows[0]["artifacts"]) == 1
+    assert rows[1]["physicality"] == {"status": "rejected", "reason": "non_finite_atoms", "mode": "high_quality", "checked": True}
+    assert rows[1]["nonfinite_omitted"] is True and rows[1]["artifacts"] == []
+    assert rows[2]["physicality"] == {"status": "rejected", "reason": "bond_length_violation", "mode": "high_quality", "checked": True}
+    assert rows[2]["nonfinite_omitted"] is False and len(rows[2]["artifacts"]) == 1
+    run_dir_hq = out_hq / rows[0]["run_dir"]
+    assert (run_dir_hq / "physicality.json").is_file()
+    assert (run_dir_hq / "xtc_frame_map.json").is_file()
+
+    # 2. Explicit unchecked control (no_filter): checker never called; nonfinite middle frame still omitted & finalizes cleanly
+    pf_nf, w_nf, out_nf, req_nf, snaps_nf, samp_nf, sub_nf = _setup_case("unchecked_ctrl", phys_mode="no_filter")
+    monkeypatch.setattr(adapter.subprocess, "run", sub_nf)
+    unchecked_checker_calls: list[str] = []
+
+    def _must_not_run(*a, **kw):
+        unchecked_checker_calls.append("called")
+        raise AssertionError("checker must not run in no_filter mode")
+
+    att_nf = adapter.run_cf_bioemu2_conformational_mapping(
+        preflight_dir=pf_nf, cf_weights_root=w_nf, out_dir=out_nf, provenance_path=prov_path,
+        featurise_bin="bioemu2-featurise", cf_bioemu2_bin="cf-bioemu2", use_serve=False,
+        check_physicality_fn=_must_not_run,
+    )
+    assert len(samp_nf) == 1
+    assert unchecked_checker_calls == []
+    assert att_nf["timings"]["physicality_check_seconds"] == 0.0
+    _nat_nf, ens_nf = cm_bioemu2.finalize_bioemu2_ensemble(req_nf, snaps_nf, out_nf, tmp_path / "canon_nf", att_nf)
+    assert len(ens_nf["candidates"]) == 2  # frames 0 and 2 retained; frame 1 nonfinite omitted
+    assert [c["backend_coordinates"]["sample_index"] for c in ens_nf["candidates"]] == [0, 2]
+    assert all(c["physicality"]["status"] == "not_checked" and c["physicality"]["checked"] is False for c in ens_nf["candidates"])
+    assert any("frame=1:reason=non_finite_atoms" in om for om in ens_nf["omissions"])
+
+    # 3. Checker-error control: exception fails closed and never triggers a second sampler
+    pf_err, w_err, out_err, _req_err, _snaps_err, samp_err, sub_err = _setup_case("checker_err", phys_mode="high_quality")
+    monkeypatch.setattr(adapter.subprocess, "run", sub_err)
+
+    def _boom_checker(*a, **kw):
+        raise RuntimeError("upstream checker crashed")
+
+    with pytest.raises(adapter.BioEmu2MappingError, match="BioEmu2 physicality checker failed: upstream checker crashed"):
+        adapter.run_cf_bioemu2_conformational_mapping(
+            preflight_dir=pf_err, cf_weights_root=w_err, out_dir=out_err, provenance_path=prov_path,
+            featurise_bin="bioemu2-featurise", cf_bioemu2_bin="cf-bioemu2", use_serve=False,
+            check_physicality_fn=_boom_checker,
+        )
+    assert len(samp_err) == 1  # Never retried or ran an alternate sampler
+    assert not (out_err / "runtime" / "bioemu2-runtime-attestation.json").exists()
+
+    # 4. Policy packaging boundary: compact image without checker keeps reference fallback & names exact missing role
+    assert BIOEMU2_PHYSICALITY_CHECKER_PACKAGED_IN_CF_SIF is False
+    default_hq_params = {"cm_request": {"backend": BIOEMU2_BACKEND}}
+    pol_unpacked = resolve_workflow_colabfold_cuda_flags(
+        "conformational_mapping",
+        default_hq_params,
+        mode="map",
+        target_kind="remote",
+        target_availability={"has_container": True, "available_weight_keys": ["bioemu2"]},
+    )
+    dec_unpacked = pol_unpacked["stage_decisions"]["CanonicalBioEmu2Ensemble"]
+    assert dec_unpacked["backend"] == "pytorch"
+    assert dec_unpacked["eligibility_status"] == "not_supported"
+    assert dec_unpacked["image_role"] == "bioemu2.sif"
+    assert "bioemu2_physicality_filter_requires_pytorch:high_quality" in dec_unpacked["reason"]
+    assert BIOEMU2_PHYSICALITY_CHECKER_MISSING_ROLE in dec_unpacked["postprocessor_roles"]
+    assert dec_unpacked["effective_options"]["physicality_checker_packaged"] is False
+    assert dec_unpacked["effective_options"]["physicality_checker_missing_packages"] == ["bioemu2", "mdtraj", "scipy"]
+
+    # When target declares packaged checker, default high_quality routes natively with packaged postprocessor role
+    pol_packaged = resolve_workflow_colabfold_cuda_flags(
+        "conformational_mapping",
+        default_hq_params,
+        mode="map",
+        target_kind="remote",
+        target_availability={
+            "has_container": True,
+            "available_weight_keys": ["bioemu2"],
+            "bioemu2_physicality_checker_available": True,
+        },
+    )
+    dec_packaged = pol_packaged["stage_decisions"]["CanonicalBioEmu2Ensemble"]
+    assert dec_packaged["backend"] == "colabfold_cuda"
+    assert dec_packaged["eligibility_status"] == "supported"
+    assert dec_packaged["weight_keys"] == ["bioemu2"]
+    assert BIOEMU2_PHYSICALITY_CHECKER_PACKAGED_ROLE in dec_packaged["postprocessor_roles"]
+
+    # Unchecked no_filter omits physicality checker from postprocessor_roles
+    pol_unchecked = resolve_workflow_colabfold_cuda_flags(
+        "conformational_mapping",
+        {"cm_request": {"backend": BIOEMU2_BACKEND, "bioemu2": {"physicality_filter_mode": "no_filter"}}},
+        mode="map",
+        target_kind="remote",
+        target_availability={"has_container": True, "available_weight_keys": ["bioemu2"]},
+    )
+    assert pol_unchecked["stage_decisions"]["CanonicalBioEmu2Ensemble"]["postprocessor_roles"] == []

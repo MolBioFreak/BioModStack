@@ -37,6 +37,14 @@ BIOEMU2_PHYSICALITY_MODES = ('high_quality', 'high_quality_per_residue', 'no_vio
 BIOEMU2_UNCHECKED_PHYSICALITY_MODE = 'no_filter'
 BIOEMU2_CF_MIN_NUM_STEPS = 2
 BIOEMU2_PHYSICALITY_STATUSES = ('passed', 'rejected', 'not_checked')
+BIOEMU2_NONFINITE_REASON = 'non_finite_atoms'
+BIOEMU2_PHYSICALITY_CHECKER_REQUIRED_PACKAGES = ('bioemu2', 'mdtraj', 'scipy')
+BIOEMU2_PHYSICALITY_CHECKER_MISSING_ROLE = (
+    'bioemu2_physicality_checker:missing_in_colabfold_cuda_sif(bioemu2,mdtraj,scipy)'
+)
+BIOEMU2_PHYSICALITY_CHECKER_PACKAGED_ROLE = (
+    'bioemu2_physicality_checker(bioemu2,mdtraj,scipy)'
+)
 BIOEMU2_CONTACT_MIN_DISTANCE = 4.0
 BIOEMU2_CONTACT_MAX_DISTANCE = 20.0
 BIOEMU2_NONFINITE_OMISSION_PREFIX = 'nonfinite_coordinates:'
@@ -426,3 +434,123 @@ def normalize_candidate_physicality(value: Any) -> dict[str, Any]:
     if not isinstance(checked, bool):
         raise BioEmu2ContractError('candidate physicality.checked must be a boolean')
     return {'status': status, 'reason': reason, 'mode': mode, 'checked': checked}
+
+
+def build_bioemu2_trajectory_frame_boundary(
+    *,
+    expected_frames: int,
+    finite_mask: Sequence[bool],
+    raw_physicality_records: Sequence[Mapping[str, Any]],
+    physicality_filter_mode: str,
+) -> dict[str, Any]:
+    """Resolve per-frame physicality decisions and original -> finite storage -> retained row mapping.
+
+    Shared across PyTorch reference and colabfold_cuda native trajectories BEFORE any
+    finite-only slicing or conformer publication. Explicitly distinguishes non-finite
+    coordinate omission from physicality-threshold failure on finite frames.
+    """
+    if type(expected_frames) is not int or expected_frames < 1:
+        raise BioEmu2ContractError(f'expected_frames must be a positive integer, got {expected_frames!r}')
+    mode_norm = str(physicality_filter_mode or '').strip()
+    if mode_norm not in BIOEMU2_PHYSICALITY_MODES:
+        raise BioEmu2ContractError(
+            f'physicality_filter_mode must be one of {BIOEMU2_PHYSICALITY_MODES}, got {mode_norm!r}'
+        )
+    if len(finite_mask) != expected_frames:
+        raise BioEmu2ContractError(
+            f'finite_mask length {len(finite_mask)} != expected_frames {expected_frames}'
+        )
+    if len(raw_physicality_records) != expected_frames:
+        raise BioEmu2ContractError(
+            f'physicality records length {len(raw_physicality_records)} != expected_frames {expected_frames}'
+        )
+
+    finite_bools = [bool(ok) for ok in finite_mask]
+    finite_indices = [i for i, ok in enumerate(finite_bools) if ok]
+    nonfinite_indices = [i for i, ok in enumerate(finite_bools) if not ok]
+    original_to_finite: dict[int, int] = {orig_idx: pos for pos, orig_idx in enumerate(finite_indices)}
+
+    phys_records: list[dict[str, Any]] = []
+    candidate_physicality_by_frame: list[dict[str, Any]] = []
+    frame_classifications: list[dict[str, Any]] = []
+    phys_rejected_indices: list[int] = []
+    passed_indices: list[int] = []
+    not_checked_indices: list[int] = []
+
+    for idx in range(expected_frames):
+        raw_entry = raw_physicality_records[idx]
+        if not isinstance(raw_entry, Mapping):
+            raise BioEmu2ContractError(f'physicality record[{idx}] must be an object')
+        frame_num = raw_entry.get('frame', idx)
+        if type(frame_num) is not int or frame_num != idx:
+            raise BioEmu2ContractError(f'physicality record[{idx}] frame index mismatch: {frame_num!r}')
+        raw_status = str(raw_entry.get('status') or '')
+        if raw_status not in BIOEMU2_PHYSICALITY_STATUSES:
+            raise BioEmu2ContractError(f'physicality record[{idx}] invalid status: {raw_status!r}')
+        raw_reason = raw_entry.get('reason')
+        if raw_reason is not None and (not isinstance(raw_reason, str) or not raw_reason.strip()):
+            raise BioEmu2ContractError(f'physicality record[{idx}] invalid reason: {raw_reason!r}')
+
+        is_finite = finite_bools[idx]
+        if not is_finite:
+            status = 'rejected'
+            reason = raw_reason or BIOEMU2_NONFINITE_REASON
+            rejection_source: str | None = 'nonfinite_coordinates'
+            finite_pos: int | None = None
+        else:
+            status = raw_status
+            reason = raw_reason
+            finite_pos = original_to_finite[idx]
+            if status == 'rejected':
+                rejection_source = 'physicality_check'
+                phys_rejected_indices.append(idx)
+            elif status == 'passed':
+                rejection_source = None
+                passed_indices.append(idx)
+            else:
+                rejection_source = None
+                not_checked_indices.append(idx)
+
+        checked = status != 'not_checked'
+        phys_records.append({'frame': idx, 'status': status, 'reason': reason})
+        cand_phys = normalize_candidate_physicality({
+            'status': status,
+            'reason': reason,
+            'mode': mode_norm,
+            'checked': checked,
+        })
+        candidate_physicality_by_frame.append(cand_phys)
+        frame_classifications.append({
+            'original_frame_index': idx,
+            'finite': is_finite,
+            'finite_storage_index': finite_pos,
+            'retained_row_index': finite_pos,
+            'nonfinite_omitted': not is_finite,
+            'rejection_source': rejection_source,
+            'status': status,
+            'reason': reason,
+            'checked': checked,
+        })
+
+    xtc_frame_map = {
+        'schema_name': 'bioemu2_xtc_frame_map',
+        'schema_version': 1,
+        'total_frames': expected_frames,
+        'finite_frame_indices': finite_indices,
+        'nonfinite_frame_indices': nonfinite_indices,
+        'original_to_finite_storage': {str(k): v for k, v in original_to_finite.items()},
+        'physicality_rejected_frame_indices': phys_rejected_indices,
+    }
+    return {
+        'physicality_records': phys_records,
+        'candidate_physicality_by_frame': candidate_physicality_by_frame,
+        'frame_classifications': frame_classifications,
+        'finite_mask': finite_bools,
+        'finite_frame_indices': finite_indices,
+        'nonfinite_frame_indices': nonfinite_indices,
+        'physicality_rejected_frame_indices': phys_rejected_indices,
+        'passed_frame_indices': passed_indices,
+        'not_checked_frame_indices': not_checked_indices,
+        'original_to_finite_storage': original_to_finite,
+        'xtc_frame_map': xtc_frame_map,
+    }

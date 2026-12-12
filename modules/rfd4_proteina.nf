@@ -63,51 +63,35 @@ process RunRFD4Proteina {
     ${hostDaemons.join('\n    ')}""" : ''
     def daemonArgs = hostDaemons ? ' ${BMS_ORACLE_ARGS[@]+"${BMS_ORACLE_ARGS[@]}"}' : ''
 
-    // Route eligible generation jobs to untouched colabfold_cuda.sif (cf-rfd4p --int8=...) on :ro weights;
-    // keep evaluate, preview_settings, CFG/guidance, beam search, Foldseek/CATH/Rosetta, pair_conditions,
-    // and Protenix V2 / AF2 / AF3 refolding oracles automatically on rfd4_proteina.sif.
+    // Route eligible generation jobs via authoritative stage-level policy in colabfold_cuda_policy.py (R1.10);
+    // keep evaluate, preview_settings, CFG/guidance, saved states/resume, pair_conditions,
+    // external evaluators, and refolding oracles automatically on rfd4_proteina.sif.
     def cfImage = params.colabfold_cuda_container_path ?: (System.getenv('BMS_COLABFOLD_CUDA_CONTAINER_PATH') ?: (System.getenv('BMS_SELECTED_IMAGE_COLABFOLD_CUDA_SIF') ?: "${params.container_dir}/colabfold_cuda.sif"))
     def cfWeights = params.colabfold_cuda_weights ?: "${params.weights_root}/colabfold_cuda"
     def cfInt8Dir = new File(cfWeights.toString(), 'model-rfd4p-int8')
-    def reqSettings = (reqObj instanceof Map && reqObj.settings instanceof Map) ? reqObj.settings : [:]
-    def reqGenArgs = (reqSettings.generation instanceof Map && reqSettings.generation.args instanceof Map) ? reqSettings.generation.args : [:]
-    def reqSearch = (reqSettings.search instanceof Map) ? reqSettings.search : [:]
-    def reqTags = (reqSettings.metrics_tags instanceof List) ? reqSettings.metrics_tags.collect { it.toString().toLowerCase() } : []
-    def gwVal = reqGenArgs.guidance_w
-    def gwOk = (gwVal == null) || (!(gwVal instanceof Boolean) && Math.abs((gwVal as Double) - 1.0d) <= 1.0e-6d)
-    def hasPairConds = (reqObj instanceof Map && reqObj.input instanceof Map && reqObj.input.kind == 'condition_spec' &&
-        (reqObj.input.examples instanceof List) && reqObj.input.examples.any { it instanceof Map && it.pair_conditions })
-    def hasExtEvalTag = reqTags.any { t -> t.contains('rosetta') || t.contains('foldseek') || t.contains('cath') || t.contains('developability') || t.contains('refold') || t.contains('oracle') || t == 'antibody' }
-    def inlineProfile = (reqObj instanceof Map && reqObj.providers instanceof Map && reqObj.providers.inline_metrics instanceof Map) ?
-        (reqObj.providers.inline_metrics.profile?.toString()?.toLowerCase() ?: '') : ''
-    def refoldProfile = (reqObj instanceof Map && reqObj.providers instanceof Map && reqObj.providers.refolding_oracles instanceof Map) ?
-        (reqObj.providers.refolding_oracles.profile?.toString()?.toLowerCase() ?: '') : ''
     def cfRawFlag = (params.containsKey('use_colabfold_cuda_rfd4_proteina') && params.use_colabfold_cuda_rfd4_proteina != null) ? params.use_colabfold_cuda_rfd4_proteina : params.use_colabfold_cuda
-    def useCfCuda = (cfRawFlag == true || cfRawFlag?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on']) &&
-        (reqObj instanceof Map) &&
-        (reqObj.mode == 'generate') &&
-        !reqObj.guidance &&
-        !(reqObj.groups instanceof Map && reqObj.groups.guidance) &&
-        (reqObj.resume_slot == null) &&
-        (reqObj.adapter_slot == null) &&
-        !(reqObj.metric_extensions) &&
-        !(reqSearch.checkpoints) &&
-        !(reqSearch.save_states) &&
-        !(reqSearch.save_rollouts) &&
-        gwOk &&
-        (((reqGenArgs.save_trajectory_every ?: 0) as Integer) <= 0) &&
-        !(reqObj.oracle_parameter_family?.toString()?.toLowerCase() in ['protenix', 'af3']) &&
-        (inlineProfile != 'developability_metrics') &&
-        !hasPairConds &&
-        !hasExtEvalTag &&
-        hostDaemons.isEmpty() &&
-        !oracleRuntime.containsKey('protenix') &&
-        !oracleRuntime.containsKey('af3') &&
-        !oracleRuntime.containsKey('af2') &&
-        !oracleRuntime.containsKey('foldseek') &&
-        new File(cfImage.toString()).isFile() &&
-        new File(cfInt8Dir, 'manifest.json').isFile() &&
-        new File(cfInt8Dir, 'config.json').isFile()
+    def cfFlagEnabled = (cfRawFlag == true || cfRawFlag?.toString()?.trim()?.toLowerCase() in ['true', '1', 'yes', 'on'])
+    def stageDecs = (params.containsKey('colabfold_cuda_stage_decisions') && params.colabfold_cuda_stage_decisions instanceof Map) ? params.colabfold_cuda_stage_decisions : [:]
+    def genStageDec = (stageDecs['RunRFD4Proteina'] instanceof Map) ? stageDecs['RunRFD4Proteina'] : null
+    def stageAllowsCf = (genStageDec == null) || (genStageDec['backend']?.toString()?.trim()?.toLowerCase() == 'colabfold_cuda')
+    def policyAllowsCf = false
+    if (cfFlagEnabled && stageAllowsCf && hostDaemons.isEmpty() && new File(cfImage.toString()).isFile() && new File(cfInt8Dir, 'manifest.json').isFile() && new File(cfInt8Dir, 'config.json').isFile()) {
+        def policyScript = new File("${params.code_root}/platform/api/services/colabfold_cuda_policy.py")
+        if (policyScript.isFile()) {
+            def pb = new ProcessBuilder('python3', policyScript.path, '--check-rfd4-request', closure.toRealPath().resolve('request.json').toString())
+            if (runtimeJson != null) {
+                pb.environment().put('BMS_RFD4_ORACLE_RUNTIME', runtimeJson.toString())
+            }
+            def proc = pb.start()
+            def stdoutText = proc.inputStream.text
+            proc.errorStream.text
+            if (proc.waitFor() == 0 && stdoutText) {
+                def parsedPolicy = new groovy.json.JsonSlurper().parseText(stdoutText)
+                policyAllowsCf = (parsedPolicy instanceof Map) && (parsedPolicy.use_colabfold_cuda == true)
+            }
+        }
+    }
+    def useCfCuda = cfFlagEnabled && stageAllowsCf && policyAllowsCf && hostDaemons.isEmpty()
 
     if (useCfCuda) {
         return """

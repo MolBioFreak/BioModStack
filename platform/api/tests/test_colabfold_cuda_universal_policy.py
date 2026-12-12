@@ -1053,3 +1053,177 @@ def test_r104_scoped_workflow_policy_reuses_and_recomputes_on_input_or_target_ch
         inv3 = nf_service.compile_job_nextflow_invocation(job_local, opt_out_params, str(out_dir))
         assert inv3.native_parameters.get("use_colabfold_cuda_bioemu2") is False
         assert len(calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# R1.10 / C1.10 — RFD4 nested option policy, seed/zero handling & mixed backend
+# ---------------------------------------------------------------------------
+
+
+def test_c110_rfd4_nested_fresh_saved_resumed_seed_zero_and_mixed_backend(tmp_path: Path):
+    """C1.10: Compare freshly authored, saved, and resumed RFD4 requests, including
+    legacy seed handling, omitted/null/zero values, nested saved-state/resume/pair-condition/
+    metric options, mixed backend (PyTorch generator + native Protenix refold validator),
+    and module policy CLI parity.
+    """
+    import subprocess
+    from services.colabfold_cuda_policy import resolve_rfd4_stage_policy
+
+    containers, weights = _install_fake_cf_assets(tmp_path)
+    policy_script = REPO_ROOT / "platform" / "api" / "services" / "colabfold_cuda_policy.py"
+
+    base_req = {
+        "mode": "generate",
+        "input": {
+            "kind": "unconditional",
+            "name": "mono40",
+            "chains": [{"chain_id": "A", "min_length": 40, "max_length": 40}],
+        },
+        "settings": {"num_replicates": 2, "seed": 0},
+    }
+
+    # 1. Fresh inline vs saved prepared request JSON vs resumed closure dir -> identical decisions & CLI parity
+    prepared_file = tmp_path / "saved_request.json"
+    prepared_file.write_text(json.dumps({"request": base_req, "oracle_runtime": {}}), encoding="utf-8")
+    closure_dir = tmp_path / "resumed_closure"
+    closure_dir.mkdir()
+    (closure_dir / "request.json").write_text(json.dumps({"request": base_req, "oracle_runtime": {}}), encoding="utf-8")
+
+    fresh_res = resolve_workflow_colabfold_cuda_flags("rfd4_proteina", {"rfd4_request": base_req}, container_root=containers, weights_root=weights)
+    saved_res = resolve_workflow_colabfold_cuda_flags("rfd4_proteina", {"rfd4_prepared_request": str(prepared_file)}, container_root=containers, weights_root=weights)
+    resumed_res = resolve_workflow_colabfold_cuda_flags("rfd4_proteina", {"rfd4_input_closure": str(closure_dir)}, container_root=containers, weights_root=weights)
+
+    for res, expected_src in ((fresh_res, "inline"), (saved_res, "prepared_file"), (resumed_res, "closure_dir")):
+        dec = res["stage_decisions"]["RunRFD4Proteina"]
+        assert dec["backend"] == "colabfold_cuda"
+        assert dec["eligibility_status"] == "supported"
+        assert dec["weight_keys"] == ["rfd4p"]
+        assert dec["effective_options"]["stage_role"] == "generator"
+        assert dec["effective_options"]["request_source"] == expected_src
+        assert dec["effective_options"]["seed"] == 0
+        assert dec["effective_options"]["seed_source"] == "settings.seed"
+        assert "RunRFD4ProteinaRefold" not in res["stage_decisions"]
+
+    cli_ok = subprocess.run([sys.executable, str(policy_script), "--check-rfd4-request", str(prepared_file)], check=True, capture_output=True, text=True)
+    assert json.loads(cli_ok.stdout)["use_colabfold_cuda"] is True
+
+    # 2. Legacy seed handling & omitted/null/False/zero distinctions
+    legacy_seed_zero = resolve_rfd4_stage_policy({"seed": 0, "rfd4_request": {"mode": "generate", "input": base_req["input"]}})
+    assert legacy_seed_zero["reasons"] == []
+    assert legacy_seed_zero["effective_options"]["seed"] == 0
+    assert legacy_seed_zero["effective_options"]["seed_source"] == "legacy_seed"
+
+    canonical_beats_legacy = resolve_rfd4_stage_policy({"seed": 99, "rfd4_request": base_req})
+    assert canonical_beats_legacy["effective_options"]["seed"] == 0
+    assert canonical_beats_legacy["effective_options"]["seed_source"] == "settings.seed"
+
+    omitted_seed = resolve_rfd4_stage_policy({"rfd4_request": {"mode": "generate", "input": base_req["input"], "settings": {"seed": None}}})
+    assert omitted_seed["reasons"] == []
+    assert omitted_seed["effective_options"]["seed"] is None
+    assert omitted_seed["effective_options"]["seed_source"] == "omitted"
+
+    # Omitted / null / False / 0 benign values stay colabfold_cuda
+    benign_req = {
+        **base_req,
+        "resume_slot": None,
+        "adapter_slot": None,
+        "metric_extensions": [],
+        "settings": {
+            "seed": 0,
+            "search": {"save_states": False, "save_rollouts": False, "checkpoints": None, "resume_seed": None},
+            "generation": {"args": {"guidance_w": None, "save_trajectory_every": 0}},
+        },
+        "input": {
+            "kind": "condition_spec",
+            "examples": [{"name": "ex1", "sources": [{"slot": "s0"}], "pair_conditions": []}],
+            "global_args": {"assembly_id": "1"},
+        },
+    }
+    assert colabfold_cuda_fallback_reasons("rfd4_proteina", {"rfd4_request": benign_req}) == []
+
+    # 3. Every nested saved-state, resume (including resume_seed=0!), pair-condition, guidance_w=0, and metric option routes to PyTorch
+    nested_fallback_cases = [
+        ("save_states", {**base_req, "settings": {"search": {"save_states": True}}}, "rfd4p_saved_states_require_pytorch"),
+        ("save_rollouts", {**base_req, "settings": {"search": {"save_rollouts": True}}}, "rfd4p_saved_rollouts_require_pytorch"),
+        ("resume_seed_zero", {**base_req, "settings": {"search": {"resume_seed": 0}}}, "rfd4p_search_resume_seed_requires_pytorch"),
+        ("checkpoints", {**base_req, "settings": {"search": {"checkpoints": {"step_5": {"metrics": ["m1"]}}}}}, "rfd4p_beam_search_requires_pytorch"),
+        ("resume_slot", {**base_req, "resume_slot": "state_0"}, "rfd4p_search_resume_requires_pytorch"),
+        ("adapter_slot", {**base_req, "adapter_slot": "lora_0"}, "rfd4p_adapter_requires_pytorch"),
+        ("metric_extensions", {**base_req, "metric_extensions": [{"name": "ext"}]}, "rfd4p_metric_extensions_require_pytorch"),
+        ("nested_guidance_w_zero", {**base_req, "settings": {"generation": {"args": {"guidance_w": 0}}}}, "rfd4p_cfg_guidance_requires_pytorch"),
+        ("save_trajectory_every_pos", {**base_req, "settings": {"generation": {"args": {"save_trajectory_every": 5}}}}, "rfd4p_trajectory_saving_requires_pytorch"),
+        ("pair_conditions", {**base_req, "input": {"kind": "condition_spec", "examples": [{"name": "e1", "sources": [{"slot": "s0"}], "pair_conditions": [{"left": "A1", "right": "A5", "value": "PAIR"}]}]}}, "rfd4p_pair_conditions_require_pytorch"),
+        ("nested_assembly_2", {**base_req, "input": {"kind": "condition_spec", "examples": [{"name": "e1", "sources": [{"slot": "s0"}]}], "global_args": {"assembly_id": "2"}}}, "rfd4p_non_unit_assembly_requires_pytorch:2"),
+        ("developability_profile", {**base_req, "providers": {"inline_metrics": {"profile": "developability_metrics"}}}, "rfd4p_external_evaluator_profile_requires_pytorch:developability_metrics"),
+        ("foldseek_tag", {**base_req, "settings": {"metrics_tags": ["foldseek_novelty"]}}, "rfd4p_external_evaluator_tag_requires_pytorch:foldseek_novelty"),
+    ]
+    for label, nested_req, expected_reason in nested_fallback_cases:
+        f_req = tmp_path / f"nested_{label}.json"
+        f_req.write_text(json.dumps({"request": nested_req, "oracle_runtime": {}}), encoding="utf-8")
+        reasons_inline = colabfold_cuda_fallback_reasons("rfd4_proteina", {"rfd4_request": nested_req})
+        reasons_saved = colabfold_cuda_fallback_reasons("rfd4_proteina", {"rfd4_prepared_request": str(f_req)})
+        assert expected_reason in reasons_inline, (label, reasons_inline)
+        assert reasons_saved == reasons_inline, label
+        cli_out = json.loads(
+            subprocess.run([sys.executable, str(policy_script), "--check-rfd4-request", str(f_req)], check=True, capture_output=True, text=True).stdout
+        )
+        assert cli_out["use_colabfold_cuda"] is False, label
+        assert expected_reason in cli_out["reasons"], (label, cli_out)
+
+    # 4. Mixed backend job: PyTorch RFD4 generator + native colabfold_cuda Protenix V2 refold validator
+    mixed_req = {
+        **base_req,
+        "settings": {"num_replicates": 2, "seed": 0, "metrics_tags": ["unconditional_refolding"]},
+    }
+    mixed_res = resolve_workflow_colabfold_cuda_flags(
+        "rfd4_proteina", {"rfd4_request": mixed_req}, container_root=containers, weights_root=weights, require_installed=True
+    )
+    decs = mixed_res["stage_decisions"]
+    assert set(decs.keys()) == {"RunRFD4Proteina", "RunRFD4ProteinaRefold"}
+    assert decs["RunRFD4Proteina"]["backend"] == "pytorch"
+    assert decs["RunRFD4Proteina"]["image_role"] == "rfd4_proteina.sif"
+    assert decs["RunRFD4Proteina"]["effective_options"]["stage_role"] == "generator"
+    assert decs["RunRFD4Proteina"]["weight_keys"] == []
+    # Independent refold validator runs natively on colabfold_cuda without implying native generation!
+    assert decs["RunRFD4ProteinaRefold"]["model_key"] == "protenix"
+    assert decs["RunRFD4ProteinaRefold"]["backend"] == "colabfold_cuda"
+    assert decs["RunRFD4ProteinaRefold"]["image_role"] == "colabfold_cuda.sif"
+    assert decs["RunRFD4ProteinaRefold"]["weight_keys"] == ["protenix2"]
+    assert decs["RunRFD4ProteinaRefold"]["common_asset_roles"] == ["protenix/common/components.cif"]
+    assert decs["RunRFD4ProteinaRefold"]["effective_options"]["stage_role"] == "refold"
+    assert decs["RunRFD4ProteinaRefold"]["effective_options"]["optional"] is True
+    assert mixed_res["params_updates"]["use_colabfold_cuda_rfd4_proteina"] is False
+    assert mixed_res["params_updates"]["use_colabfold_cuda_protenix"] is True
+    assert "use_colabfold_cuda" not in mixed_res["params_updates"]
+    assert mixed_res["active_models"] == ["protenix"]
+
+    # Opting out of Protenix independently disables ONLY the refold validator stage
+    mixed_optout = resolve_workflow_colabfold_cuda_flags(
+        "rfd4_proteina",
+        {"rfd4_request": mixed_req, "use_colabfold_cuda_protenix": False},
+        container_root=containers,
+        weights_root=weights,
+        require_installed=True,
+    )
+    assert mixed_optout["stage_decisions"]["RunRFD4Proteina"]["eligibility_status"] == "not_supported"
+    assert mixed_optout["stage_decisions"]["RunRFD4ProteinaRefold"]["eligibility_status"] == "disabled"
+    assert mixed_optout["stage_decisions"]["RunRFD4ProteinaRefold"]["backend"] == "pytorch"
+
+    # 5. Evaluate mode with Protenix refold keeps evaluation (PyTorch) and refold (colabfold_cuda) independent
+    eval_mixed_req = {
+        "mode": "evaluate",
+        "input": {"kind": "annotated", "slots": ["s0"]},
+        "settings": {"metrics_tags": ["unconditional_refolding"]},
+    }
+    eval_res = resolve_workflow_colabfold_cuda_flags(
+        "rfd4_proteina", {"rfd4_request": eval_mixed_req}, mode="evaluate", container_root=containers, weights_root=weights
+    )
+    assert eval_res["stage_decisions"]["RunRFD4Proteina"]["effective_options"]["stage_role"] == "evaluation"
+    assert eval_res["stage_decisions"]["RunRFD4Proteina"]["backend"] == "pytorch"
+    assert eval_res["stage_decisions"]["RunRFD4ProteinaRefold"]["effective_options"]["stage_role"] == "refold"
+    assert eval_res["stage_decisions"]["RunRFD4ProteinaRefold"]["backend"] == "colabfold_cuda"
+
+    # 6. modules/rfd4_proteina.nf delegates nested request eligibility to colabfold_cuda_policy.py
+    nf_src = (REPO_ROOT / "modules" / "rfd4_proteina.nf").read_text(encoding="utf-8")
+    assert "colabfold_cuda_policy.py" in nf_src
+    assert "--check-rfd4-request" in nf_src

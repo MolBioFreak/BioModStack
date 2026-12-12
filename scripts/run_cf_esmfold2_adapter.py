@@ -18,8 +18,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 try:
     import numpy as np
@@ -31,6 +32,8 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from run_esmfold2_inference import (
+    DEFAULT_FAST_MODEL,
+    DEFAULT_FULL_MODEL,
     DNA_3TO1,
     ESMFold2InputError,
     PROTEIN_3TO1,
@@ -623,27 +626,150 @@ def resolve_ccd_path(explicit: str | None = None) -> Path | None:
     return None
 
 
+_ESMFOLD2_BUILTIN_RESETTABLE_IDS = frozenset({
+    "biohub/esmfold2-fast",
+    "biohub/esmfold2",
+    "biohub/esmfold2.1-fast",
+    "biohub/esmfold2.1",
+    "ef2.1-fast",
+    "ef2.1",
+})
+
+
+def _clean_ef2_str(val: Any) -> str:
+    return val.strip() if isinstance(val, str) else ""
+
+
+def resolve_ef2_model_selection(
+    *,
+    model_variant: str = "",
+    model_id_or_path: str = "",
+    settings: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Single authoritative ESMFold2 Full vs Fast selection for colabfold_cuda adapter.
+
+    Matches ``colabfold_cuda_policy.resolve_esmfold2_model_selection``:
+    - Explicit supported Full/Fast IDs (e.g. ``biohub/ESMFold2.1``, ``ef2.1``,
+      ``biohub/ESMFold2.1-Fast``, ``ef2.1-fast``) take precedence over ``model_variant``
+      and never inherit default Fast weights.
+    - For legacy/cloned settings dicts where visible UI ``model_variant`` is explicitly
+      set and ``model_id_or_path`` is blank/omitted, UI ``model_variant`` overrides
+      a stale prefixed built-in default in ``esmf_model_id_or_path``.
+    - Custom / non-2.1 model IDs fail closed instead of falling back to Fast.
+    """
+    explicit_id = ""
+    raw_variant = ""
+    selection_source = "default"
+
+    if isinstance(settings, Mapping):
+        val_id = _clean_ef2_str(settings.get("esmfold2_validation_model_id_or_path"))
+        ui_id = _clean_ef2_str(settings.get("model_id_or_path"))
+        esmf_id = _clean_ef2_str(settings.get("esmf_model_id_or_path"))
+        val_var = _clean_ef2_str(settings.get("esmfold2_validation_variant"))
+        ui_var = _clean_ef2_str(settings.get("model_variant"))
+        esmf_var = _clean_ef2_str(settings.get("esmf_model_variant"))
+        ui_var_present = "model_variant" in settings and bool(ui_var)
+        ui_id_present = "model_id_or_path" in settings and bool(ui_id)
+
+        if val_id:
+            explicit_id = val_id
+            selection_source = "explicit_validation_model_id"
+        elif ui_id_present:
+            explicit_id = ui_id
+            selection_source = "explicit_model_id"
+        elif esmf_id:
+            if ui_var_present and not ui_id_present and esmf_id.lower() in _ESMFOLD2_BUILTIN_RESETTABLE_IDS:
+                explicit_id = ""
+                selection_source = "ui_variant_overrode_legacy_default"
+            else:
+                explicit_id = esmf_id
+                selection_source = "explicit_esmf_model_id"
+
+        if val_var:
+            raw_variant = val_var
+            if not explicit_id and selection_source == "default":
+                selection_source = "validation_variant"
+        elif ui_var:
+            raw_variant = ui_var
+            if not explicit_id and selection_source == "default":
+                selection_source = "model_variant"
+        elif esmf_var:
+            raw_variant = esmf_var
+            if not explicit_id and selection_source == "default":
+                selection_source = "esmf_model_variant"
+    else:
+        explicit_id = _clean_ef2_str(model_id_or_path)
+        raw_variant = _clean_ef2_str(model_variant)
+        if explicit_id:
+            selection_source = "explicit_model_id"
+        elif raw_variant:
+            selection_source = "model_variant"
+
+    if explicit_id:
+        norm_id = explicit_id.lower()
+        if norm_id in ("biohub/esmfold2.1", "ef2.1"):
+            return {
+                "variant_name": "full",
+                "effective_variant": "ef2.1",
+                "model_id_or_path": DEFAULT_FULL_MODEL,
+                "bundle_name": "af3am-esmfold2_1",
+                "esmc_bundle_name": "af3am-esmc",
+                "selection_source": selection_source,
+            }
+        if norm_id in ("biohub/esmfold2.1-fast", "ef2.1-fast"):
+            return {
+                "variant_name": "fast",
+                "effective_variant": "ef2.1-fast",
+                "model_id_or_path": DEFAULT_FAST_MODEL,
+                "bundle_name": "af3am-esmfold2_1_fast",
+                "esmc_bundle_name": "af3am-esmc",
+                "selection_source": selection_source,
+            }
+        raise ESMFold2InputError(
+            f"Unsupported colabfold-cuda ESMFold2 model_id_or_path: {explicit_id!r}"
+        )
+
+    norm_var = (raw_variant or "fast").lower()
+    if norm_var in ("full", "ef2.1", "biohub/esmfold2.1"):
+        return {
+            "variant_name": "full",
+            "effective_variant": "ef2.1",
+            "model_id_or_path": DEFAULT_FULL_MODEL,
+            "bundle_name": "af3am-esmfold2_1",
+            "esmc_bundle_name": "af3am-esmc",
+            "selection_source": selection_source,
+        }
+    if norm_var in ("fast", "ef2.1-fast", "biohub/esmfold2.1-fast"):
+        return {
+            "variant_name": "fast",
+            "effective_variant": "ef2.1-fast",
+            "model_id_or_path": DEFAULT_FAST_MODEL,
+            "bundle_name": "af3am-esmfold2_1_fast",
+            "esmc_bundle_name": "af3am-esmc",
+            "selection_source": selection_source,
+        }
+    raise ESMFold2InputError(
+        f"Unsupported colabfold-cuda ESMFold2 model_variant: {raw_variant!r}"
+    )
+
+
 def resolve_ef2_bundles(
     weights_dir: Path,
     *,
     model_variant: str,
     model_id_or_path: str,
 ) -> tuple[Path, Path, str]:
-    resolved_model_id = model_id_or_path or default_model_for_variant(model_variant)
-    norm_id = resolved_model_id.strip().lower()
-    norm_var = (model_variant or "fast").strip().lower()
-    if norm_var == "full" or norm_id in ("biohub/esmfold2.1", "ef2.1"):
-        fold_bundle = weights_dir / "af3am-esmfold2_1"
-    elif norm_var == "fast" or norm_id in ("biohub/esmfold2.1-fast", "ef2.1-fast"):
-        fold_bundle = weights_dir / "af3am-esmfold2_1_fast"
-    else:
-        raise ESMFold2InputError(f"Unsupported colabfold-cuda ESMFold2 variant/model: {model_variant!r} / {model_id_or_path!r}")
-    esmc_bundle = weights_dir / "af3am-esmc"
+    sel = resolve_ef2_model_selection(
+        model_variant=model_variant,
+        model_id_or_path=model_id_or_path,
+    )
+    fold_bundle = weights_dir / sel["bundle_name"]
+    esmc_bundle = weights_dir / sel["esmc_bundle_name"]
     if not fold_bundle.is_dir():
         raise FileNotFoundError(f"Missing pre-decompressed ESMFold2 bundle: {fold_bundle}")
     if not esmc_bundle.is_dir():
         raise FileNotFoundError(f"Missing pre-decompressed ESM-C bundle: {esmc_bundle}")
-    return fold_bundle, esmc_bundle, resolved_model_id
+    return fold_bundle, esmc_bundle, sel["model_id_or_path"]
 
 
 def _extract_cf_ef2_scalars(summary: dict[str, Any]) -> dict[str, Any]:
@@ -1059,6 +1185,12 @@ def finalize_ef2_item_outputs(
     if fmt not in {"pdb", "cif"}:
         raise ValueError(f"Unsupported ESMFold2 output_format: {fmt!r}")
     model_id_or_path = prep["model_id_or_path"]
+    effective_sel = resolve_ef2_model_selection(
+        model_variant=args.model_variant,
+        model_id_or_path=model_id_or_path,
+    )
+    effective_model_variant = effective_sel["variant_name"]
+    effective_model_id = effective_sel["model_id_or_path"]
     manifest_components = prep["manifest_components"]
     sequence_length = prep["sequence_length"]
     total_polymer_residues = prep["total_polymer_residues"]
@@ -1089,8 +1221,8 @@ def finalize_ef2_item_outputs(
             "total_polymer_residues": total_polymer_residues,
             "component_count": len(manifest_components),
             "components": manifest_components,
-            "model_variant": args.model_variant,
-            "model_id_or_path": model_id_or_path,
+            "model_variant": effective_model_variant,
+            "model_id_or_path": effective_model_id,
             "local_files_only": args.local_files_only,
             "num_loops": args.num_loops,
             "num_sampling_steps": args.num_sampling_steps,
@@ -1137,8 +1269,8 @@ def finalize_ef2_item_outputs(
         "total_polymer_residues": total_polymer_residues,
         "component_count": len(manifest_components),
         "components": manifest_components,
-        "model_variant": args.model_variant,
-        "model_id_or_path": model_id_or_path,
+        "model_variant": effective_model_variant,
+        "model_id_or_path": effective_model_id,
         "local_files_only": args.local_files_only,
         "samples": samples,
     }
@@ -1178,6 +1310,9 @@ def build_ef2_validation_requests(
             defaults[key] = value
     if settings.get("esmfold2_validation_variant") is not None:
         defaults["model_variant"] = settings["esmfold2_validation_variant"]
+    resolved_val_sel = resolve_ef2_model_selection(settings=settings)
+    defaults["model_variant"] = resolved_val_sel["variant_name"]
+    defaults["model_id_or_path"] = resolved_val_sel["model_id_or_path"]
 
     alignments: dict[str, str] = {}
     supplied_msa = [*msa_files]
