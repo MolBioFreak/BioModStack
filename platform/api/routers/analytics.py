@@ -1450,3 +1450,232 @@ async def get_structural_surface(
         error_message=run.error_message,
     )
     return StructuralSurfaceResponse.model_validate(payload)
+
+
+# =============================================================================
+# Unified Populations: Definition Validation, Geometry Preview & Rule Preview
+# (R2.05, R2.06, R2.22, R2.23 — read-only preview routes under /api/analytics/populations/*;
+#  durable statistical execution belongs to Stats Toolkit via /api/analyses/*)
+# =============================================================================
+
+
+class PopulationDefinitionValidateRequest(BaseModel):
+    definition: Dict[str, Any]
+    strict_conflicts: bool = False
+
+
+class PopulationGeometryPreviewRequest(BaseModel):
+    observable: Dict[str, Any]
+    structure: Optional[Dict[str, Any]] = None
+    path: Optional[str] = None
+    design_id: Optional[str] = None
+    model_number: Optional[int] = Field(default=None, ge=1)
+    pbc_policy: str = "none"
+    reference_source: Optional[Dict[str, Any]] = None
+
+
+class PopulationDefinitionPreviewRequest(BaseModel):
+    sources: List[Dict[str, Any]] = Field(..., min_length=1)
+    definition: Dict[str, Any]
+    alternate_definition: Optional[Dict[str, Any]] = None
+    preview_limit: int = Field(default=100, ge=1, le=500)
+
+
+@router.post("/populations/definitions/validate")
+async def validate_population_definition_endpoint(
+    request: PopulationDefinitionValidateRequest,
+):
+    """Validate and normalize a reusable population state definition (R2.06)."""
+    from services.populations import validate_population_definition
+
+    try:
+        normalized = validate_population_definition(
+            request.definition,
+            strict_conflicts=bool(request.strict_conflicts),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "valid": True,
+        "definition": normalized,
+        "definition_digest": normalized["definition_digest"],
+        "measurement_digest": normalized["measurement_digest"],
+        "semantic_digest": normalized["semantic_digest"],
+        "rule_conflicts": normalized["rule_conflicts"],
+        "has_ambiguity": normalized["has_ambiguity"],
+    }
+
+
+@router.post("/populations/geometry/preview")
+async def preview_population_geometry_endpoint(
+    request: PopulationGeometryPreviewRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    """Preview a single-structure coordinate geometry observable with exact atom identities (R2.22/C2.22)."""
+    from services.populations.geometry import (
+        GeometryError,
+        evaluate_geometry_observable,
+        load_structure_frame,
+    )
+    from services.populations.projection import _resolve_existing_path, _resolve_reference_frame
+
+    frame = None
+    try:
+        if request.structure is not None:
+            frame = load_structure_frame(request.structure, model_number=request.model_number)
+        elif request.path is not None:
+            resolved = _resolve_existing_path(request.path)
+            if resolved is None:
+                raise HTTPException(status_code=404, detail=f"Structure path not found: {request.path}")
+            frame = load_structure_frame(resolved, model_number=request.model_number)
+        elif request.design_id is not None:
+            design = await session.get(Design, str(request.design_id))
+            if design is None:
+                raise HTTPException(status_code=404, detail=f"Design not found: {request.design_id}")
+            resolved = _resolve_existing_path(design.pdb_path)
+            if resolved is None:
+                raise HTTPException(status_code=404, detail=f"Design structure file missing: {design.pdb_path}")
+            frame = load_structure_frame(resolved, model_number=request.model_number)
+        else:
+            raise HTTPException(status_code=400, detail="Provide structure, path, or design_id for geometry preview")
+    except KeyError:
+        return {
+            "value": None,
+            "unit": request.observable.get("unit"),
+            "eligible": False,
+            "exclusion_reason": "missing_requested_model",
+            "resolved_atoms": [],
+            "fit_atoms": [],
+            "pbc_applied": False,
+            "rotation_det": None,
+            "fit_rmsd": None,
+            "details": {"requested_model_number": request.model_number},
+            "mapping_metadata": {},
+        }
+    except (GeometryError, ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    ref_frame = None
+    ref_err = None
+    if request.reference_source is not None:
+        ref_frame, ref_err = await _resolve_reference_frame(session, request.reference_source, principal_id=None)
+        if ref_err is not None:
+            return {
+                "value": None,
+                "unit": request.observable.get("unit"),
+                "eligible": False,
+                "exclusion_reason": ref_err,
+                "resolved_atoms": [],
+                "fit_atoms": [],
+                "pbc_applied": False,
+                "rotation_det": None,
+                "fit_rmsd": None,
+                "details": {},
+                "mapping_metadata": {},
+            }
+
+    try:
+        measurement = evaluate_geometry_observable(
+            frame,
+            request.observable,
+            reference_frame=ref_frame,
+            pbc_policy=request.pbc_policy,
+        )
+    except (GeometryError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return measurement.to_dict()
+
+
+@router.post("/populations/definitions/preview")
+async def preview_population_definition_endpoint(
+    request: PopulationDefinitionPreviewRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    """Read-only rule coverage & sensitivity preview over unified sources (R2.05/R2.06/R2.23).
+
+    Returns coverage, exclusions, and optional paired sensitivity counts without inventing
+    local statistical occupancy estimates (Stats Toolkit owns descriptive.state_occupancy).
+    """
+    from services.populations import (
+        compare_population_sensitivity,
+        project_population_observations,
+        reclassify_projection,
+        validate_population_definition,
+    )
+
+    try:
+        base_proj = await project_population_observations(
+            session,
+            sources=request.sources,
+            definition=request.definition,
+            current_user=None,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    sensitivity = None
+    alt_summary = None
+    if request.alternate_definition is not None:
+        try:
+            norm_alt = validate_population_definition(request.alternate_definition)
+            if base_proj.definition.get("measurement_digest") == norm_alt.get("measurement_digest"):
+                alt_proj = reclassify_projection(base_proj, norm_alt)
+            else:
+                alt_proj = await project_population_observations(
+                    session,
+                    sources=request.sources,
+                    definition=norm_alt,
+                    current_user=None,
+                )
+            sensitivity = compare_population_sensitivity(base_proj, alt_proj)
+            alt_summary = {
+                "definition_digest": alt_proj.definition_digest,
+                "row_count": alt_proj.row_count,
+                "categories": alt_proj.categories,
+                "mapping_diagnostics": alt_proj.mapping_diagnostics,
+            }
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    cols = base_proj.columns
+    n_preview = min(int(request.preview_limit), base_proj.row_count)
+    preview_rows = [
+        {
+            "observation_id": cols["observation_ids"][i],
+            "group": cols["groups"][i],
+            "source_id": cols["source_ids"][i],
+            "state": cols["states"][i],
+            "value": cols["values"][i],
+            "exclusion_reason": cols["exclusion_reasons"][i],
+            "replica_id": cols["replica_ids"][i],
+            "time": cols["times"][i],
+            "model_number": cols["model_numbers"][i],
+            "candidate_ref": cols["candidate_refs"][i],
+            "additional_flags": cols["additional_flags"][i],
+        }
+        for i in range(n_preview)
+    ]
+    return {
+        "schema_version": base_proj.schema_version,
+        "row_count": base_proj.row_count,
+        "preview_row_count": len(preview_rows),
+        "preview_rows": preview_rows,
+        "sampling_basis": base_proj.sampling_basis,
+        "event_mode": base_proj.event_mode,
+        "unit_of_independence": base_proj.unit_of_independence,
+        "categories": base_proj.categories,
+        "group_order": base_proj.group_order,
+        "requested_counts_by_group": base_proj.requested_counts_by_group,
+        "definition": base_proj.definition,
+        "definition_digest": base_proj.definition_digest,
+        "source_fingerprints": base_proj.source_fingerprints,
+        "mapping_diagnostics": base_proj.mapping_diagnostics,
+        "preparation_vs_production": base_proj.preparation_vs_production,
+        "alternate_summary": alt_summary,
+        "sensitivity": sensitivity,
+        "stats_authority": "stats_toolkit_required",
+    }

@@ -763,3 +763,56 @@ async def ingest_bioemu2_convergence_for_job(
             record_key=BIOEMU2_CONVERGENCE_RECORD_KEY,
         )
     return conv_payload
+
+
+def extract_bioemu2_rollout_population_source(
+    rollouts: Sequence[Mapping[str, Any]],
+    metadata: Mapping[str, Any] | None = None,
+    *,
+    request_id: str | None = None,
+    group: str | None = None,
+    condition: str | None = None,
+) -> dict[str, Any]:
+    """Expose BioEmu2 rollout traces as population time-series preserving frame 0 (C2.03/R2.05).
+
+    Never drops deterministic frame 0 (t == 0.0) when forming the population denominator.
+    """
+    meta = dict(metadata or {})
+    time_unit = str(meta.get("time_units") or "ns")
+    src_id = f"bioemu2_rollout:{request_id or 'ensemble'}"
+    observations: list[dict[str, Any]] = []
+    for rollout in rollouts:
+        rid = str(rollout["rollout_id"])
+        times = list(rollout.get("time_ns") or ())
+        rmsds = list(rollout.get("rmsd_to_x0_angstrom") or ())
+        cids = list(rollout.get("candidate_ids") or ())
+        for f_idx, (t_val, r_val) in enumerate(zip(times, rmsds)):
+            cid = str(cids[f_idx]) if f_idx < len(cids) else f"{rid}:f{f_idx}"
+            observations.append({
+                "observation_id": f"{src_id}:{rid}:f{f_idx}",
+                "group": group or src_id,
+                "unit_id": f"{src_id}:{rid}",
+                "replica_id": rid,
+                "segment_id": "rollout_0",
+                "time": float(t_val),
+                "time_unit": time_unit,
+                "frame_index": f_idx,
+                "fields": {
+                    "rollout_id": rid,
+                    "candidate_id": cid,
+                    "time_ns": float(t_val),
+                    "rmsd_to_x0_angstrom": float(r_val),
+                    "x0_index": rollout.get("x0_index"),
+                    "x0_candidate_id": rollout.get("x0_candidate_id"),
+                },
+                "condition": condition,
+                "stage": "production",
+            })
+    return {
+        "source_kind": "inline_observations",
+        "source_id": src_id,
+        "group": group or src_id,
+        "time_unit": time_unit,
+        "condition": condition,
+        "observations": observations,
+    }

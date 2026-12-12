@@ -2300,9 +2300,57 @@ def format_structural_cross_analysis_response(
     }
 
 
+def build_cross_analysis_population_sources(
+    job_ids: Sequence[str],
+    *,
+    groups_by_job_id: Mapping[str, str] | None = None,
+    conditions_by_job_id: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build uncapped unified population source specs for structural cross-analysis jobs (R2.05/R2.22)."""
+    ordered = _normalize_str_list(job_ids)
+    sources: list[dict[str, Any]] = []
+    for jid in ordered:
+        entry: dict[str, Any] = {
+            "source_kind": "structure_prediction",
+            "job_id": jid,
+            "source_id": jid,
+            "group": str(groups_by_job_id[jid]) if (groups_by_job_id and jid in groups_by_job_id) else jid,
+        }
+        if conditions_by_job_id and jid in conditions_by_job_id:
+            entry["condition"] = str(conditions_by_job_id[jid])
+        sources.append(entry)
+    return sources
+
+
+async def project_cross_analysis_population(
+    session: AsyncSession,
+    *,
+    job_ids: Sequence[str],
+    definition: Mapping[str, Any],
+    groups_by_job_id: Mapping[str, str] | None = None,
+    conditions_by_job_id: Mapping[str, str] | None = None,
+    current_user: Any = None,
+):
+    """Project the full cross-analysis job set into PopulationProjectionResult without representative truncation."""
+    from services.populations import project_population_observations
+
+    sources = build_cross_analysis_population_sources(
+        job_ids,
+        groups_by_job_id=groups_by_job_id,
+        conditions_by_job_id=conditions_by_job_id,
+    )
+    return await project_population_observations(
+        session,
+        sources=sources,
+        definition=definition,
+        current_user=current_user,
+    )
+
+
 __all__ = [
     "STRUCTURAL_CROSS_ANALYSIS_V1",
     "ParsedBackboneChain",
+    "build_cross_analysis_population_sources",
     "compute_structural_cross_analysis",
     "compute_structural_cross_analysis_selection_signature",
     "format_structural_cross_analysis_response",
@@ -2313,6 +2361,7 @@ __all__ = [
     "normalize_paralog_diff_pair",
     "normalize_subdomains",
     "parse_backbone_chain",
+    "project_cross_analysis_population",
     "compute_job_contact_persistence",
     "compute_model_interchain_contacts",
     "compute_paralog_diff",

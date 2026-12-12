@@ -594,3 +594,47 @@ def derive_state_landscape_analysis_from_frustratometer_outputs(
         structure_maps,
         comparison=comparison,
     )
+
+
+def build_state_landscape_population_source(
+    state_analysis: Mapping[str, Any],
+    *,
+    group: str | None = None,
+    condition: str | None = None,
+) -> dict[str, Any]:
+    """Expose state-landscape comparison rows as paired population observations (R2.05/R2.23)."""
+    req_id = str(state_analysis.get("request_id") or "cm_state_landscape")
+    analysis_id = str(state_analysis.get("analysis_id") or req_id)
+    observations: list[dict[str, Any]] = []
+    for idx, row in enumerate(state_analysis.get("rows") or ()):
+        if not isinstance(row, Mapping):
+            continue
+        pair_id = str(row.get("pair_id") or f"pair_{idx}")
+        res_key = f"{row.get('auth_asym_id', '')}:{row.get('auth_seq_id', '')}{row.get('insertion_code') or ''}"
+        metrics = row.get("metrics") if isinstance(row.get("metrics"), Mapping) else {}
+        avail = row.get("availability") if isinstance(row.get("availability"), Mapping) else {}
+        observations.append({
+            "observation_id": f"state_landscape:{analysis_id}:{pair_id}:{res_key}",
+            "group": group or str(row.get("target_id") or analysis_id),
+            "unit_id": f"residue:{row.get('entity_instance_id', '')}:{res_key}",
+            "pair_id": pair_id,
+            "fields": {
+                "pair_id": pair_id,
+                "candidate_a_id": row.get("candidate_a_id"),
+                "candidate_b_id": row.get("candidate_b_id"),
+                "target_id": row.get("target_id"),
+                "auth_asym_id": row.get("auth_asym_id"),
+                "auth_seq_id": row.get("auth_seq_id"),
+                "insertion_code": row.get("insertion_code") or "",
+                **dict(metrics),
+                "availability": dict(avail),
+            },
+            "condition": condition,
+        })
+    return {
+        "source_kind": "inline_observations",
+        "source_id": f"state_landscape:{analysis_id}",
+        "group": group or analysis_id,
+        "condition": condition,
+        "observations": observations,
+    }
