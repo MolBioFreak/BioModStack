@@ -689,3 +689,205 @@ def test_md_convergence_falls_back_to_inline_when_parquet_import_rejected(
     assert len(seen_runs) == 1
     assert seen_runs[0]["inputs"]["values"] == [p["rmsd_angstrom"] for p in points]
     assert seen_runs[0]["inputs"]["times"] == [p["time_ps"] for p in points]
+
+
+def test_run_state_occupancy_inline_and_parquet_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2.12/R2.13: descriptive.state_occupancy uses inline <=10k and Parquet >10k with <2KB run JSON."""
+    import io
+    import pyarrow.parquet as pq
+
+    clear_workspace_cache()
+    seen_imports: list[bytes] = []
+    seen_runs: list[tuple[dict[str, str], dict[str, Any], int]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/workspaces":
+            return httpx.Response(200, json={"workspaces": [{"workspace_id": "ws-so", "name": "BioModStack analyses"}]})
+        if request.method == "POST" and request.url.path == "/api/v1/datasets/import":
+            # Extract raw parquet bytes from multipart body
+            raw = request.content
+            magic = b"PAR1"
+            start = raw.find(magic)
+            end = raw.rfind(magic)
+            assert start != -1 and end > start
+            pq_bytes = raw[start : end + 4]
+            seen_imports.append(pq_bytes)
+            tbl = pq.read_table(io.BytesIO(pq_bytes))
+            cols = [
+                {"column_id": f"c_{name}", "display_name": name, "source_name": name}
+                for name in tbl.column_names
+            ]
+            return httpx.Response(201, json={"dataset_version_id": f"dsv-so-{len(seen_imports)}", "columns": cols})
+        if request.method == "POST" and request.url.path == "/api/v1/runs":
+            raw_len = len(request.content)
+            body = json.loads(request.content.decode("utf-8"))
+            seen_runs.append((dict(request.headers), body, raw_len))
+            return httpx.Response(
+                200,
+                json={
+                    "run_id": f"st-so-{len(seen_runs)}",
+                    "workspace_id": "ws-so",
+                    "tool_id": stc.STATE_OCCUPANCY_TOOL_ID,
+                    "tool_version": "1.0.0",
+                    "status": "completed",
+                    "result": {"returned_count": 10, "method_version": "1.0.0", "groups": []},
+                },
+            )
+        return httpx.Response(404)
+
+    client = StatsToolkitClient(base_url="http://stats-so.test", transport=httpx.MockTransport(handler))
+
+    # 1. Small inline (<= 10,000 rows)
+    ref_small, out_small, meta_small = client.run_state_occupancy(
+        {
+            "sampling_basis": "independent",
+            "event_mode": "exclusive",
+            "unit_of_independence": "observation",
+            "states": ["open", "closed"] * 50,
+            "groups": ["WT"] * 50 + ["MUT"] * 50,
+            "categories": ["open", "closed"],
+        },
+        idempotency_key="idem-small-1",
+    )
+    assert ref_small["run_id"] == "st-so-1"
+    assert meta_small["transport"] == "inline"
+    assert len(seen_imports) == 0
+    assert seen_runs[0][0].get("idempotency-key") == "idem-small-1"
+    assert "inputs" in seen_runs[0][1] and "dataset_version_id" not in seen_runs[0][1]
+
+    # 2. Large (> 10,000 rows) -> columnar Parquet import + tiny (<2KB) /api/v1/runs JSON
+    n_big = 10_500
+    imported_cb: list[dict[str, Any]] = []
+    ref_big, out_big, meta_big = client.run_state_occupancy(
+        {
+            "sampling_basis": "time_series",
+            "event_mode": "exclusive",
+            "unit_of_independence": "replica",
+            "states": ["open" if i % 2 == 0 else "closed" for i in range(n_big)],
+            "groups": ["WT" if i < n_big // 2 else "MUT" for i in range(n_big)],
+            "replica_ids": [f"rep_{i % 4}" for i in range(n_big)],
+            "times": [float(i) for i in range(n_big)],
+            "durations": [1.0] * n_big,
+            "categories": ["open", "closed"],
+            "contrasts": [{"left": "WT", "right": "MUT", "label": "MUT_vs_WT"}],
+        },
+        dataset_name="bms_state_occ_10500",
+        idempotency_key="idem-big-1",
+        on_dataset_imported=imported_cb.append,
+    )
+    assert ref_big["run_id"] == "st-so-2"
+    assert meta_big["transport"] == "parquet"
+    assert meta_big["dataset_version_id"] == "dsv-so-1"
+    assert meta_big["request_bytes"] < 2048
+    assert len(seen_imports) == 1
+    assert len(imported_cb) == 1 and imported_cb[0]["dataset_version_id"] == "dsv-so-1"
+    hdrs_big, body_big, raw_len_big = seen_runs[1]
+    assert raw_len_big < 2048
+    assert hdrs_big.get("idempotency-key") == "idem-big-1"
+    assert body_big["dataset_version_id"] == "dsv-so-1"
+    assert set(body_big["variables"].keys()) == {"states", "groups", "replica_ids", "times", "durations"}
+    assert body_big["parameters"]["sampling_basis"] == "time_series"
+    assert body_big["parameters"]["contrasts"][0]["label"] == "MUT_vs_WT"
+    assert "inputs" not in body_big
+
+
+def test_run_state_occupancy_arrow_table_overlapping_flags_nan_null_and_recovery() -> None:
+    """R2.12/R2.13: Arrow NULL vs IEEE NaN, event_indicators, additional_flags, & recover_run/list_runs."""
+    import io
+    import math
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    clear_workspace_cache()
+    captured_tables: list[pa.Table] = []
+    seen_runs: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/workspaces":
+            return httpx.Response(200, json={"workspaces": [{"workspace_id": "ws-ar", "name": "BioModStack analyses"}]})
+        if request.method == "POST" and request.url.path == "/api/v1/datasets/import":
+            raw = request.content
+            start = raw.find(b"PAR1")
+            end = raw.rfind(b"PAR1")
+            tbl = pq.read_table(io.BytesIO(raw[start : end + 4]))
+            captured_tables.append(tbl)
+            cols = [
+                {"column_id": f"col_{i}", "display_name": name, "source_name": name}
+                for i, name in enumerate(tbl.column_names)
+            ]
+            return httpx.Response(201, json={"dataset_version_id": "dsv-ar-1", "columns": cols})
+        if request.method == "POST" and request.url.path == "/api/v1/runs":
+            body = json.loads(request.content.decode("utf-8"))
+            seen_runs.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "run_id": "st-ar-1",
+                    "workspace_id": "ws-ar",
+                    "tool_id": stc.STATE_OCCUPANCY_TOOL_ID,
+                    "status": "completed",
+                    "result": {"returned_count": 4, "method_version": "1.0.0"},
+                },
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/runs/st-ar-1":
+            return httpx.Response(
+                200,
+                json={
+                    "run_id": "st-ar-1",
+                    "workspace_id": "ws-ar",
+                    "tool_id": stc.STATE_OCCUPANCY_TOOL_ID,
+                    "tool_version": "1.0.0",
+                    "status": "completed",
+                    "result": {"returned_count": 4, "method_version": "1.0.0"},
+                },
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/runs":
+            return httpx.Response(
+                200,
+                json={"runs": [{"run_id": "st-ar-1", "tool_id": stc.STATE_OCCUPANCY_TOOL_ID, "status": "completed"}]},
+            )
+        return httpx.Response(404)
+
+    client = StatsToolkitClient(base_url="http://stats-ar.test", transport=httpx.MockTransport(handler))
+
+    # Direct pyarrow.Table containing event_indicators.*, list<string> additional_flags, and BOTH NULL + IEEE NaN
+    table = pa.table(
+        {
+            "groups": pa.array(["WT", "WT", "MUT", "MUT"], type=pa.string()),
+            "weights": pa.array([1.0, None, float("nan"), 2.5], type=pa.float64(), from_pandas=False),
+            "additional_flags": pa.array([["qc"], [], None, ["qc", "trim"]], type=pa.list_(pa.string())),
+            "event_indicators.alpha": pa.array([1, 0, 1, None], type=pa.int64()),
+            "event_indicators.beta": pa.array([0, 1, 1, 0], type=pa.int64()),
+        }
+    )
+    ref, out, meta = client.run_state_occupancy(
+        arrow_table=table,
+        parameters={
+            "sampling_basis": "weighted",
+            "event_mode": "overlapping",
+            "unit_of_independence": "observation",
+            "categories": ["alpha", "beta"],
+        },
+        idempotency_key="idem-ar-1",
+    )
+    assert ref["run_id"] == "st-ar-1"
+    # IEEE NaN in weights automatically routes via Parquet even though num_rows == 4 <= 10,000!
+    assert meta["transport"] == "parquet"
+    assert len(captured_tables) == 1
+    rt = captured_tables[0]
+    w_list = rt["weights"].to_pylist()
+    assert w_list[0] == 1.0
+    assert w_list[1] is None
+    assert isinstance(w_list[2], float) and math.isnan(w_list[2])
+    assert w_list[3] == 2.5
+    assert pa.types.is_list(rt.schema.field("additional_flags").type)
+    col_id_by_name = {name: f"col_{i}" for i, name in enumerate(rt.column_names)}
+    assert seen_runs[0]["variables"]["event_indicators"] == [col_id_by_name["alpha"], col_id_by_name["beta"]]
+
+    # Recovery & list_runs helpers
+    rec = client.recover_run("st-ar-1")
+    assert rec is not None and rec[0]["run_id"] == "st-ar-1" and rec[1]["returned_count"] == 4
+    listed = client.list_runs(workspace_id="ws-ar", tool_id=stc.STATE_OCCUPANCY_TOOL_ID)
+    assert len(listed) == 1 and listed[0]["run_id"] == "st-ar-1"

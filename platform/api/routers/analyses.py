@@ -3,18 +3,20 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.params import Param
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import Design, Job, get_session
 from services.analysis_registry import (
+    CONFORMATIONAL_POPULATION_ANALYSIS,
     build_analysis_input_signature,
     get_analysis_definition,
 )
 from services.analysis_runs import (
+    cancel_analysis_run,
     validate_owned_design_analysis_request,
     get_analysis_run_by_id,
     get_latest_job_analysis_run_for_scope,
@@ -25,6 +27,12 @@ from services.analysis_runs import (
     serialize_analysis_run,
     validate_job_analysis_request,
 )
+from services.populations_runner import (
+    PopulationSourceAccessDeniedError,
+    evaluate_population_run_readback,
+    export_population_run,
+    submit_population_analysis,
+)
 
 
 router = APIRouter()
@@ -33,6 +41,37 @@ router = APIRouter()
 class AnalysisRunRequest(BaseModel):
     params: Dict[str, Any] = Field(default_factory=dict)
     force_refresh: bool = False
+
+
+class PopulationAnalysisRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    sources: list[Dict[str, Any]] = Field(default_factory=list)
+    selection: Dict[str, Any] = Field(default_factory=dict)
+    measure: Dict[str, Any] = Field(default_factory=dict)
+    definition: Dict[str, Any] = Field(default_factory=dict)
+    estimate: Dict[str, Any] = Field(default_factory=dict)
+    interval: Dict[str, Any] = Field(default_factory=dict)
+    contrasts: list[Dict[str, Any]] = Field(default_factory=list)
+    options: Dict[str, Any] = Field(default_factory=dict)
+    observations: Optional[Dict[str, Any]] = None
+    force_refresh: bool = False
+    idempotency_key: Optional[str] = None
+
+
+def _extract_current_user(request: Request | None) -> Any:
+    if request is None:
+        return None
+    state_user = getattr(request.state, "current_user", None)
+    if state_user is not None:
+        return state_user
+    state_principal = getattr(request.state, "authenticated_principal", None)
+    if state_principal is not None:
+        return state_principal
+    hdr = request.headers.get("X-BMS-Principal") or request.headers.get("X-BMS-User")
+    if hdr and hdr.strip():
+        return {"id": hdr.strip(), "roles": []}
+    return None
 
 
 class AnalysisRunResponse(BaseModel):
@@ -299,14 +338,162 @@ async def trigger_job_analysis(
     )
 
 
-@router.get("/analyses/{run_id}", response_model=AnalysisRunResponse)
-async def get_analysis_run(
+@router.post("/analyses/populations", response_model=AnalysisRunResponse)
+async def create_population_analysis(
+    body: PopulationAnalysisRequest,
+    request: Request = None,
+    session: AsyncSession = Depends(get_session),
+):
+    current_user = _extract_current_user(request)
+    payload = body.model_dump(mode="python")
+    try:
+        run, cache_hit = await submit_population_analysis(
+            session,
+            payload,
+            current_user=current_user,
+            requested_by="ui",
+        )
+    except PopulationSourceAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "reason": "source_access_denied",
+                "detail": exc.detail,
+                "inaccessible_sources": exc.inaccessible_sources,
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    try:
+        serialized = await evaluate_population_run_readback(
+            session,
+            run,
+            current_user=current_user,
+            include_result=True,
+        )
+    except PopulationSourceAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "reason": "source_access_denied",
+                "detail": exc.detail,
+                "inaccessible_sources": exc.inaccessible_sources,
+            },
+        )
+    serialized["cache_hit"] = bool(cache_hit)
+    return AnalysisRunResponse.model_validate(serialized)
+
+
+@router.post("/analyses/{run_id}/cancel", response_model=AnalysisRunResponse)
+async def cancel_analysis_run_endpoint(
     run_id: str,
+    request: Request = None,
+    session: AsyncSession = Depends(get_session),
+):
+    existing = await get_analysis_run_by_id(session, run_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Analysis run not found")
+    if existing.subject_kind == "selection" and existing.analysis_type == CONFORMATIONAL_POPULATION_ANALYSIS:
+        try:
+            await evaluate_population_run_readback(
+                session,
+                existing,
+                current_user=_extract_current_user(request),
+                include_result=False,
+            )
+        except PopulationSourceAccessDeniedError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "reason": "source_access_denied",
+                    "detail": exc.detail,
+                    "inaccessible_sources": exc.inaccessible_sources,
+                },
+            )
+    try:
+        run = await cancel_analysis_run(session, run_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if run is None:
+        raise HTTPException(status_code=404, detail="Analysis run not found")
+    return AnalysisRunResponse.model_validate(
+        serialize_analysis_run(
+            run,
+            analysis_type=run.analysis_type,
+            subject_kind=run.subject_kind,
+            subject_id=run.subject_id,
+            params=run.params_json or {},
+            cache_hit=False,
+            include_result=False,
+        )
+    )
+
+
+@router.get("/analyses/{run_id}/export")
+async def export_analysis_run(
+    run_id: str,
+    format: str = Query("json", description="Export format: json or csv"),
+    request: Request = None,
     session: AsyncSession = Depends(get_session),
 ):
     run = await get_analysis_run_by_id(session, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="Analysis run not found")
+    if run.analysis_type != CONFORMATIONAL_POPULATION_ANALYSIS:
+        raise HTTPException(status_code=400, detail="Export is only supported for conformational_population runs")
+    try:
+        media_type, content = await export_population_run(
+            session,
+            run,
+            export_format=_unwrap_param(format),
+            current_user=_extract_current_user(request),
+        )
+    except PopulationSourceAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "reason": "source_access_denied",
+                "detail": exc.detail,
+                "inaccessible_sources": exc.inaccessible_sources,
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return Response(content=content, media_type=media_type)
+
+
+@router.get("/analyses/{run_id}", response_model=AnalysisRunResponse)
+async def get_analysis_run(
+    run_id: str,
+    include_result: bool = Query(True),
+    request: Request = None,
+    session: AsyncSession = Depends(get_session),
+):
+    run = await get_analysis_run_by_id(session, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Analysis run not found")
+    include_result_flag = bool(_unwrap_param(include_result))
+
+    # Strictly observational ZERO-WRITE readback for conformational_population (R2.15).
+    if run.subject_kind == "selection" and run.analysis_type == CONFORMATIONAL_POPULATION_ANALYSIS:
+        try:
+            serialized = await evaluate_population_run_readback(
+                session,
+                run,
+                current_user=_extract_current_user(request),
+                include_result=include_result_flag,
+            )
+        except PopulationSourceAccessDeniedError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "reason": "source_access_denied",
+                    "detail": exc.detail,
+                    "inaccessible_sources": exc.inaccessible_sources,
+                },
+            )
+        return AnalysisRunResponse.model_validate(serialized)
 
     is_stale = False
     authority_error: Optional[str] = None
@@ -355,7 +542,7 @@ async def get_analysis_run(
             subject_id=run.subject_id,
             params=run.params_json or {},
             cache_hit=run.status == "completed" and not is_stale,
-            include_result=True,
+            include_result=include_result_flag,
             stale=is_stale,
         )
     )

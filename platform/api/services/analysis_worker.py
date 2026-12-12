@@ -104,6 +104,9 @@ class AnalysisWorker:
             await self._terminate_running_processes()
 
     async def _recover_orphaned_runs(self) -> None:
+        from services.analysis_registry import CONFORMATIONAL_POPULATION_ANALYSIS
+        from services.populations_runner import recover_orphaned_population_run
+
         async with self._db_session_factory() as session:
             result = await session.execute(select(AnalysisRun).where(AnalysisRun.status == "running"))
             runs = list(result.scalars().all())
@@ -111,10 +114,32 @@ class AnalysisWorker:
                 return
             now = datetime.utcnow()
             for run in runs:
+                if run.analysis_type == CONFORMATIONAL_POPULATION_ANALYSIS:
+                    if await recover_orphaned_population_run(session, run):
+                        continue
                 run.status = "failed"
                 run.error_message = "Analysis worker restarted before completion"
                 run.completed_at = now
             await session.commit()
+
+    def cancel_run(self, run_id: str) -> bool:
+        """Terminate an active analysis subprocess cleanly on acknowledged cancellation."""
+        entry = self._running.pop(str(run_id), None)
+        if entry is None:
+            return False
+        try:
+            entry.process.terminate()
+        except Exception:
+            pass
+        try:
+            entry.stdout_handle.close()
+        except Exception:
+            pass
+        try:
+            entry.stderr_handle.close()
+        except Exception:
+            pass
+        return True
 
     async def _reconcile_processes(self) -> None:
         completed: list[tuple[str, int]] = []

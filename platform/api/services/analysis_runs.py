@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 import hashlib
 import json
 import uuid
+import weakref
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +34,29 @@ from services.stats_toolkit_client import (
 ACTIVE_ANALYSIS_STATUSES = {"queued", "running"}
 REUSABLE_ANALYSIS_STATUSES = {"queued", "running", "completed"}
 TERMINAL_ANALYSIS_STATUSES = {"completed", "failed", "cancelled", "stale"}
+
+_LOOP_COALESCE_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, str, str, str], asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _coalesce_lock_for_key(
+    subject_kind: str,
+    subject_id: str,
+    analysis_type: str,
+    cache_key: str,
+) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    bucket = _LOOP_COALESCE_LOCKS.get(loop)
+    if bucket is None:
+        bucket = {}
+        _LOOP_COALESCE_LOCKS[loop] = bucket
+    key = (subject_kind, str(subject_id), analysis_type, cache_key)
+    lock = bucket.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        bucket[key] = lock
+    return lock
 
 
 def stable_json_hash(payload: dict[str, Any]) -> str:
@@ -91,11 +116,20 @@ def _cache_key_for_subject(
 def _preferred_run(runs: list[AnalysisRun]) -> AnalysisRun | None:
     if not runs:
         return None
-    for status in ("running", "queued", "completed", "failed", "cancelled", "stale"):
-        for run in runs:
+    ordered = _order_superseding_runs(runs)
+    superseded_ids = {str(r.supersedes_run_id) for r in ordered if r.supersedes_run_id}
+    non_superseded = [r for r in ordered if str(r.id) not in superseded_ids]
+    # Prefer non-superseded active/completed runs so out-of-order completion of an older
+    # superseded run never shadows or regresses a newer superseding run.
+    for status in ("running", "queued", "completed"):
+        for run in non_superseded:
             if run.status == status:
                 return run
-    return runs[0]
+    for status in ("running", "queued", "completed", "failed", "cancelled", "stale"):
+        for run in ordered:
+            if run.status == status:
+                return run
+    return ordered[0]
 
 
 def extract_stats_run(run: AnalysisRun | None) -> dict[str, Any] | None:
@@ -326,6 +360,27 @@ async def get_latest_job_analysis_run_for_scope(
     return newest, definition, newest.params_json or normalized_params, current_cache_key, False
 
 
+async def _query_matching_analysis_run_by_cache_key(
+    session: AsyncSession,
+    *,
+    subject_kind: str,
+    subject_id: str,
+    analysis_type: str,
+    cache_key: str,
+) -> AnalysisRun | None:
+    result = await session.execute(
+        select(AnalysisRun)
+        .where(
+            AnalysisRun.subject_kind == subject_kind,
+            AnalysisRun.subject_id == str(subject_id),
+            AnalysisRun.analysis_type == analysis_type,
+            AnalysisRun.cache_key == cache_key,
+        )
+        .order_by(AnalysisRun.queued_at.desc())
+    )
+    return _preferred_run(list(result.scalars().all()))
+
+
 async def request_analysis(
     session: AsyncSession,
     *,
@@ -350,49 +405,77 @@ async def request_analysis(
         # from reuse_count / last_accessed_at updates on unchanged observational reads.
         return existing, True
 
-    now = datetime.utcnow()
-    supersedes_id = existing.id if existing is not None else None
-    if supersedes_id is None and definition.toolkit_backed and subject_kind == "job":
-        target_scope = _normalize_scope_tuple(params)
-        prior_result = await session.execute(
-            select(AnalysisRun)
-            .where(
-                AnalysisRun.subject_kind == subject_kind,
-                AnalysisRun.subject_id == str(subject_id),
-                AnalysisRun.analysis_type == definition.analysis_type,
+    lock = _coalesce_lock_for_key(subject_kind, str(subject_id), definition.analysis_type, cache_key)
+    async with lock:
+        if not force_refresh:
+            rechecked = await _query_matching_analysis_run_by_cache_key(
+                session,
+                subject_kind=subject_kind,
+                subject_id=str(subject_id),
+                analysis_type=definition.analysis_type,
+                cache_key=cache_key,
             )
-            .order_by(AnalysisRun.queued_at.desc())
+            if rechecked is not None and rechecked.status in REUSABLE_ANALYSIS_STATUSES:
+                return rechecked, True
+            if rechecked is not None:
+                existing = rechecked
+
+        now = datetime.utcnow()
+        supersedes_id = existing.id if existing is not None else None
+        if supersedes_id is None and definition.toolkit_backed and subject_kind == "job":
+            target_scope = _normalize_scope_tuple(params)
+            prior_result = await session.execute(
+                select(AnalysisRun)
+                .where(
+                    AnalysisRun.subject_kind == subject_kind,
+                    AnalysisRun.subject_id == str(subject_id),
+                    AnalysisRun.analysis_type == definition.analysis_type,
+                )
+                .order_by(AnalysisRun.queued_at.desc())
+            )
+            prior_scoped = [
+                row
+                for row in prior_result.scalars().all()
+                if _normalize_scope_tuple(row.params_json) == target_scope
+            ]
+            if prior_scoped:
+                supersedes_id = _order_superseding_runs(prior_scoped)[0].id
+        elif supersedes_id is None and definition.toolkit_backed and subject_kind == "selection":
+            prior_sel = await session.execute(
+                select(AnalysisRun)
+                .where(
+                    AnalysisRun.subject_kind == "selection",
+                    AnalysisRun.subject_id == str(subject_id),
+                    AnalysisRun.analysis_type == definition.analysis_type,
+                )
+                .order_by(AnalysisRun.queued_at.desc())
+            )
+            prior_sel_rows = list(prior_sel.scalars().all())
+            if prior_sel_rows:
+                supersedes_id = _order_superseding_runs(prior_sel_rows)[0].id
+        params_hash = stable_json_hash(params)
+        run = AnalysisRun(
+            id=str(uuid.uuid4()),
+            subject_kind=subject_kind,
+            subject_id=str(subject_id),
+            analysis_type=definition.analysis_type,
+            status="queued",
+            resource_class=definition.resource_class,
+            params_json=params,
+            params_hash=params_hash,
+            input_signature=input_signature,
+            code_version=definition.version,
+            cache_key=cache_key,
+            requested_by=requested_by,
+            queued_at=now,
+            last_accessed_at=now,
+            supersedes_run_id=supersedes_id,
         )
-        prior_scoped = [
-            row
-            for row in prior_result.scalars().all()
-            if _normalize_scope_tuple(row.params_json) == target_scope
-        ]
-        if prior_scoped:
-            supersedes_id = _order_superseding_runs(prior_scoped)[0].id
-    params_hash = stable_json_hash(params)
-    run = AnalysisRun(
-        id=str(uuid.uuid4()),
-        subject_kind=subject_kind,
-        subject_id=str(subject_id),
-        analysis_type=definition.analysis_type,
-        status="queued",
-        resource_class=definition.resource_class,
-        params_json=params,
-        params_hash=params_hash,
-        input_signature=input_signature,
-        code_version=definition.version,
-        cache_key=cache_key,
-        requested_by=requested_by,
-        queued_at=now,
-        last_accessed_at=now,
-        supersedes_run_id=supersedes_id,
-    )
-    run.artifact_manifest = build_artifact_manifest_for_run(run)
-    session.add(run)
-    await session.commit()
-    await session.refresh(run)
-    return run, False
+        run.artifact_manifest = build_artifact_manifest_for_run(run)
+        session.add(run)
+        await session.commit()
+        await session.refresh(run)
+        return run, False
 
 
 async def validate_owned_design_analysis_request(design: Design, analysis_type: str, session: AsyncSession) -> str | None:
@@ -516,13 +599,16 @@ async def request_selection_analysis(
     *,
     force_refresh: bool = False,
     requested_by: str = "ui",
+    subject_context: Optional[dict[str, Any]] = None,
 ) -> tuple[AnalysisRun, bool]:
     definition = get_analysis_definition(analysis_type)
     if definition is None or definition.subject_kind != "selection":
         raise ValueError(f"Unknown selection analysis type: {analysis_type}")
+    subject_payload = dict(subject_context or {})
+    subject_payload.setdefault("selection_signature", str(selection_signature))
     return await request_analysis(
         session,
-        subject={"selection_signature": str(selection_signature)},
+        subject=subject_payload,
         subject_kind="selection",
         subject_id=str(selection_signature),
         analysis_type=analysis_type,
@@ -530,6 +616,35 @@ async def request_selection_analysis(
         force_refresh=force_refresh,
         requested_by=requested_by,
     )
+
+
+async def cancel_analysis_run(
+    session: AsyncSession,
+    run_id: str,
+    *,
+    reason: str = "Cancelled by user",
+) -> AnalysisRun | None:
+    """Acknowledge cancellation of a queued/running AnalysisRun without overwriting terminal states."""
+    result = await session.execute(select(AnalysisRun).where(AnalysisRun.id == run_id))
+    run = result.scalar_one_or_none()
+    if run is None:
+        return None
+    if run.status == "cancelled":
+        return run
+    if run.status not in ACTIVE_ANALYSIS_STATUSES:
+        raise ValueError(f"Cannot cancel analysis run in terminal status '{run.status}'")
+    run.status = "cancelled"
+    run.error_message = str(reason or "Cancelled by user")[:4000]
+    run.completed_at = datetime.utcnow()
+    await session.commit()
+    await session.refresh(run)
+    try:
+        from services.populations_runner import cancel_inflight_population_task
+
+        cancel_inflight_population_task(str(run.id))
+    except Exception:
+        pass
+    return run
 
 
 def _resolve_artifact_path(run: AnalysisRun, key: str) -> Path | None:
@@ -884,6 +999,12 @@ async def complete_analysis_run(
     commit: bool = True,
 ) -> dict[str, Any]:
     """Mark an AnalysisRun completed and sync its metrics atomically in the same transaction."""
+    # Never overwrite an acknowledged cancellation with a late completion.
+    live_status = (
+        await session.execute(select(AnalysisRun.status).where(AnalysisRun.id == run.id))
+    ).scalar_one_or_none()
+    if live_status == "cancelled" or run.status == "cancelled":
+        return {"skipped_cancelled": True}
     ts = completed_at or datetime.utcnow()
     if run.subject_kind == "design" and design_updates and update_design_columns:
         design_result = await session.execute(select(Design).where(Design.id == run.subject_id))

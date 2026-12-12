@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import stat
@@ -23,11 +24,42 @@ DEFAULT_BMS_WORKSPACE_DESCRIPTION = "BioModStack centralized statistical analyse
 STATS_TOOLKIT_UNAVAILABLE_REASON = "stats_toolkit_unavailable"
 BMS_STATS_PARQUET_ROOT_MAP_ENV = "BMS_STATS_PARQUET_ROOT_MAP"
 DEFAULT_INLINE_VECTOR_CAP = 10_000
+STATE_OCCUPANCY_TOOL_ID = "descriptive.state_occupancy"
+STATE_OCCUPANCY_INLINE_ROW_CAP = DEFAULT_INLINE_VECTOR_CAP
 INLINE_JSON_OVERFLOW_BYTES = 12 * 1024 * 1024
 TOOL_INLINE_ROW_CAPS: dict[str, int] = {
     "multivariate.pca": 5_000,
     "ranking.classification_metrics": 50_000,
 }
+_STATE_OCCUPANCY_STRING_ROLES = frozenset(
+    {
+        "states",
+        "groups",
+        "observation_ids",
+        "unit_ids",
+        "pair_ids",
+        "replica_ids",
+        "segment_ids",
+        "exclusion_reasons",
+    }
+)
+_STATE_OCCUPANCY_FLOAT_ROLES = frozenset(
+    {
+        "times",
+        "durations",
+        "interval_starts",
+        "interval_ends",
+        "weights",
+        "values",
+    }
+)
+_STATE_OCCUPANCY_LIST_ROLES = frozenset({"additional_flags"})
+_STATE_OCCUPANCY_SINGLE_ROLES = (
+    _STATE_OCCUPANCY_STRING_ROLES
+    | _STATE_OCCUPANCY_FLOAT_ROLES
+    | _STATE_OCCUPANCY_LIST_ROLES
+)
+_STATE_OCCUPANCY_VECTOR_ROLES = _STATE_OCCUPANCY_SINGLE_ROLES | frozenset({"event_indicators"})
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SHA256_CHUNK_BYTES = 1024 * 1024
@@ -45,6 +77,12 @@ _NON_VECTOR_LIST_KEYS = frozenset(
         "interactions",
         "histogram_range",
         "objectives",
+        "categories",
+        "unknown_labels",
+        "group_order",
+        "contrasts",
+        "sensitivity_block_sizes",
+        "sensitivity_block_durations",
     }
 )
 _STRING_VECTOR_KEYS = frozenset(
@@ -251,7 +289,56 @@ def _estimate_input_vector_count(tool_id: str, inputs: dict[str, Any]) -> int:
                 if isinstance(val, (list, tuple)):
                     counts.append(len(val))
         return max(counts, default=0)
-    if tool_id in {"descriptive.summary", "inference.correlation_matrix"}:
+    if tool_id == STATE_OCCUPANCY_TOOL_ID:
+        counts: list[int] = []
+        for role in _STATE_OCCUPANCY_SINGLE_ROLES:
+            raw = inputs.get(role)
+            if isinstance(raw, (list, tuple)):
+                counts.append(len(raw))
+        indicators = inputs.get("event_indicators")
+        if isinstance(indicators, dict):
+            for val in indicators.values():
+                if isinstance(val, (list, tuple)):
+                    counts.append(len(val))
+        return max(counts, default=0)
+    if tool_id == STATE_OCCUPANCY_TOOL_ID:
+        indicators = inputs.get("event_indicators")
+        if "event_indicators" in inputs:
+            consumed_keys.add("event_indicators")
+        if isinstance(indicators, dict) and indicators:
+            ind_cols: list[str] = []
+            for state_name, state_vals in indicators.items():
+                if not isinstance(state_vals, (list, tuple)):
+                    raise StatsToolkitValidationError(
+                        f"event_indicators.{state_name} must be a sequence"
+                    )
+                converted = [None if v is None else int(v) for v in state_vals]
+                ind_cols.append(_add_column(str(state_name), converted, "int", exact_name=True))
+            column_bindings["event_indicators"] = ind_cols
+        elif indicators is not None:
+            raise StatsToolkitValidationError("event_indicators must be a non-empty mapping")
+        for role in sorted(_STATE_OCCUPANCY_SINGLE_ROLES):
+            if role not in inputs:
+                continue
+            consumed_keys.add(role)
+            raw_col = inputs.get(role)
+            if raw_col is None:
+                continue
+            if not isinstance(raw_col, (list, tuple)):
+                raise StatsToolkitValidationError(f"{tool_id} role '{role}' must be a sequence")
+            if role in _STATE_OCCUPANCY_STRING_ROLES:
+                col_name = _add_column(role, [None if v is None else str(v) for v in raw_col], "string")
+            elif role in _STATE_OCCUPANCY_FLOAT_ROLES:
+                col_name = _add_column(role, [None if v is None else float(v) for v in raw_col], "float")
+            else:
+                col_name = _add_column(
+                    role,
+                    [None if v is None else [str(item) for item in v] for v in raw_col],
+                    "list_string",
+                )
+            column_bindings[role] = [col_name]
+
+    elif tool_id in {"descriptive.summary", "inference.correlation_matrix"}:
         cols = inputs.get("columns")
         if isinstance(cols, dict):
             return max((len(v) for v in cols.values() if isinstance(v, (list, tuple))), default=0)
@@ -453,6 +540,43 @@ def _serialize_inputs_to_parquet(
             column_bindings["group_ids"] = [_add_column("group_ids", [str(v) for v in group_ids], "string")]
             consumed_keys.add("group_ids")
 
+    elif tool_id == STATE_OCCUPANCY_TOOL_ID:
+        ev_ind = inputs.get("event_indicators")
+        if isinstance(ev_ind, dict) and ev_ind:
+            ind_cols: list[str] = []
+            for state_key, ind_vals in ev_ind.items():
+                if not isinstance(ind_vals, (list, tuple)):
+                    raise StatsToolkitValidationError(
+                        f"event_indicators.{state_key} must be a sequence"
+                    )
+                clean_ind = [None if v is None else int(bool(v) if isinstance(v, bool) else v) for v in ind_vals]
+                ind_cols.append(_add_column(str(state_key), clean_ind, "int", exact_name=True))
+            column_bindings["event_indicators"] = ind_cols
+            consumed_keys.add("event_indicators")
+        for role in sorted(_STATE_OCCUPANCY_SINGLE_ROLES):
+            val = inputs.get(role)
+            if val is None:
+                consumed_keys.add(role)
+                continue
+            if not isinstance(val, (list, tuple)):
+                continue
+            if len(val) == 0:
+                consumed_keys.add(role)
+                continue
+            if role in _STATE_OCCUPANCY_STRING_ROLES:
+                clean_str = [None if v is None else str(v) for v in val]
+                col_name = _add_column(role, clean_str, "string")
+            elif role in _STATE_OCCUPANCY_LIST_ROLES:
+                clean_lists = [
+                    None if v is None else [str(item) for item in v]
+                    for v in val
+                ]
+                col_name = _add_column(role, clean_lists, "list_string")
+            else:
+                col_name = _add_column(role, list(val), "float")
+            column_bindings[role] = [col_name]
+            consumed_keys.add(role)
+
     else:
         for key, val in inputs.items():
             if key in _SIMPLE_VECTOR_KEYS and isinstance(val, (list, tuple)) and val:
@@ -489,8 +613,10 @@ def _serialize_inputs_to_parquet(
             arrow_cols[col_name] = pa.array(vals, type=pa.int64())
         elif kind == "string":
             arrow_cols[col_name] = pa.array(vals, type=pa.string())
+        elif kind == "list_string":
+            arrow_cols[col_name] = pa.array(vals, type=pa.list_(pa.string()))
         else:
-            arrow_cols[col_name] = pa.array(vals, type=pa.float64())
+            arrow_cols[col_name] = pa.array(vals, type=pa.float64(), from_pandas=False)
 
     table = pa.table(arrow_cols)
     buf = io.BytesIO()
@@ -498,9 +624,100 @@ def _serialize_inputs_to_parquet(
 
     for key, val in inputs.items():
         if key not in consumed_keys:
+            if tool_id == STATE_OCCUPANCY_TOOL_ID and val is None:
+                continue
             parameters[key] = val
 
     return buf.getvalue(), column_bindings, parameters
+
+
+def _has_nonfinite_state_occupancy_float(inputs: dict[str, Any]) -> bool:
+    for role in _STATE_OCCUPANCY_FLOAT_ROLES:
+        raw = inputs.get(role)
+        if not isinstance(raw, (list, tuple)):
+            continue
+        for v in raw:
+            if v is not None:
+                try:
+                    if not math.isfinite(float(v)):
+                        return True
+                except (TypeError, ValueError):
+                    return True
+    return False
+
+
+def _serialize_state_occupancy_table_to_parquet(
+    table: Any,
+    *,
+    event_indicator_columns: list[str] | None = None,
+) -> tuple[bytes, dict[str, list[str]]]:
+    """Serialize a projected PyArrow Table into Parquet bytes + variable bindings for descriptive.state_occupancy."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if not isinstance(table, pa.Table):
+        raise StatsToolkitValidationError("arrow_table must be a pyarrow.Table")
+    if table.num_rows == 0:
+        raise StatsToolkitValidationError("arrow_table must contain at least one row")
+
+    selected_cols: dict[str, Any] = {}
+    column_bindings: dict[str, list[str]] = {}
+
+    explicit_indicators = list(event_indicator_columns or [])
+    prefixed_indicators = [
+        name for name in table.column_names if name.startswith("event_indicators.")
+    ]
+    ind_col_names: list[str] = []
+    for src_name in explicit_indicators:
+        if src_name not in table.column_names:
+            raise StatsToolkitValidationError(
+                f"Event indicator column '{src_name}' missing from Arrow table"
+            )
+        col = table[src_name]
+        if pa.types.is_null(col.type):
+            col = pa.nulls(table.num_rows, type=pa.int64())
+        elif pa.types.is_boolean(col.type):
+            col = col.cast(pa.int8())
+        selected_cols[src_name] = col
+        ind_col_names.append(src_name)
+    for src_name in prefixed_indicators:
+        state_key = src_name[len("event_indicators."):]
+        if not state_key or state_key in selected_cols:
+            continue
+        col = table[src_name]
+        if pa.types.is_null(col.type):
+            col = pa.nulls(table.num_rows, type=pa.int64())
+        elif pa.types.is_boolean(col.type):
+            col = col.cast(pa.int8())
+        selected_cols[state_key] = col
+        ind_col_names.append(state_key)
+    if ind_col_names:
+        column_bindings["event_indicators"] = ind_col_names
+
+    for role in sorted(_STATE_OCCUPANCY_SINGLE_ROLES):
+        if role not in table.column_names:
+            continue
+        col = table[role]
+        if pa.types.is_null(col.type):
+            continue
+        target_name = role
+        if target_name in selected_cols:
+            suffix = 1
+            target_name = f"__bms_{role}"
+            while target_name in selected_cols:
+                suffix += 1
+                target_name = f"__bms_{role}_{suffix}"
+        selected_cols[target_name] = col
+        column_bindings[role] = [target_name]
+
+    if not selected_cols or not column_bindings:
+        raise StatsToolkitValidationError(
+            "Arrow table contains no descriptive.state_occupancy columns"
+        )
+    out_table = pa.table(selected_cols)
+    buf = io.BytesIO()
+    pq.write_table(out_table, buf, compression="snappy")
+    return buf.getvalue(), column_bindings
 
 
 class StatsToolkitClient:
@@ -1042,6 +1259,364 @@ class StatsToolkitClient:
             poll_interval=poll_interval,
         )
 
+    def list_runs(
+        self,
+        *,
+        workspace_id: str | None = None,
+        tool_id: str | None = None,
+        status: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List persisted runs from GET /api/v1/runs."""
+        params: dict[str, Any] = {"offset": int(offset), "limit": int(limit)}
+        if workspace_id:
+            params["workspace_id"] = str(workspace_id).strip()
+        if tool_id:
+            params["tool_id"] = str(tool_id).strip()
+        if status:
+            params["status"] = str(status).strip()
+        data = self._request(
+            "GET",
+            "/api/v1/runs",
+            params=params,
+            timeout=DEFAULT_STATS_TOOLKIT_READ_TIMEOUT_SECONDS,
+        )
+        runs = data.get("runs")
+        if not isinstance(runs, list):
+            raise StatsToolkitUnavailableError("Stats Toolkit runs response missing list")
+        return [item for item in runs if isinstance(item, dict)]
+
+    def recover_run(
+        self,
+        run_id: str,
+        *,
+        tool_id: str | None = None,
+        workspace_id: str | None = None,
+        poll_timeout: float | None = None,
+        poll_interval: float = 0.05,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Reconcile an already-created Toolkit run by run_id without re-executing."""
+        envelope = self.get_run(run_id)
+        resolved_ws = str(envelope.get("workspace_id") or workspace_id or "").strip()
+        tool_obj = envelope.get("tool") if isinstance(envelope.get("tool"), dict) else {}
+        resolved_tool = str(envelope.get("tool_id") or tool_obj.get("id") or tool_id or "").strip()
+        return self._finalize_run(
+            envelope,
+            tool_id=resolved_tool,
+            resolved_ws=resolved_ws,
+            poll_timeout=poll_timeout,
+            poll_interval=poll_interval,
+        )
+
+    def run_state_occupancy(
+        self,
+        inputs: dict[str, Any] | None = None,
+        *,
+        arrow_table: Any | None = None,
+        parameters: dict[str, Any] | None = None,
+        event_indicator_columns: list[str] | None = None,
+        workspace_id: str | None = None,
+        dataset_name: str | None = None,
+        idempotency_key: str | None = None,
+        inline_row_cap: int | None = None,
+        inline_byte_cap: int = INLINE_JSON_OVERFLOW_BYTES,
+        force_parquet: bool = False,
+        existing_run_id: str | None = None,
+        existing_dataset_version_id: str | None = None,
+        existing_variables: dict[str, list[str]] | None = None,
+        on_dataset_imported: Any | None = None,
+        poll_timeout: float | None = None,
+        poll_interval: float = 0.05,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Execute descriptive.state_occupancy via inline JSON (<=cap) or columnar Parquet (>cap).
+
+        Supports post-commit recovery via existing_run_id (GET /api/v1/runs/{id}) or
+        idempotent replay using existing_dataset_version_id + existing_variables + idempotency_key.
+        Returns (run_ref, outputs, execution_meta).
+        """
+        if existing_run_id:
+            run_ref, outputs = self.recover_run(
+                existing_run_id,
+                tool_id=STATE_OCCUPANCY_TOOL_ID,
+                workspace_id=workspace_id,
+                poll_timeout=poll_timeout,
+                poll_interval=poll_interval,
+            )
+            return (
+                run_ref,
+                outputs,
+                {
+                    "transport": "recovered",
+                    "recovered": True,
+                    "dataset_version_id": existing_dataset_version_id,
+                    "variables": existing_variables,
+                    "request_bytes": 0,
+                    "row_count": int(outputs.get("returned_count") or 0),
+                    "idempotency_key": idempotency_key,
+                },
+            )
+
+        resolved_ws = str(workspace_id).strip() if workspace_id else self.resolve_workspace_id()
+        clean_params: dict[str, Any] = {}
+        if isinstance(inputs, dict):
+            for k, v in inputs.items():
+                if k not in _STATE_OCCUPANCY_VECTOR_ROLES and v is not None:
+                    clean_params[k] = v
+        if isinstance(parameters, dict):
+            for k, v in parameters.items():
+                if k not in _STATE_OCCUPANCY_VECTOR_ROLES and v is not None:
+                    clean_params[k] = v
+
+        if existing_dataset_version_id and existing_variables:
+            req_body_preview = {
+                "schema_version": "1.0",
+                "workspace_id": resolved_ws,
+                "tool_id": STATE_OCCUPANCY_TOOL_ID,
+                "dataset_version_id": str(existing_dataset_version_id),
+                "variables": existing_variables,
+                "parameters": clean_params,
+            }
+            req_bytes = len(json.dumps(req_body_preview, separators=(",", ":")).encode("utf-8"))
+            run_ref, outputs = self.run_tool_on_dataset(
+                STATE_OCCUPANCY_TOOL_ID,
+                dataset_version_id=str(existing_dataset_version_id),
+                variables=existing_variables,
+                parameters=clean_params,
+                workspace_id=resolved_ws,
+                idempotency_key=idempotency_key,
+                poll_timeout=poll_timeout,
+                poll_interval=poll_interval,
+            )
+            return (
+                run_ref,
+                outputs,
+                {
+                    "transport": "parquet",
+                    "recovered": True,
+                    "dataset_version_id": str(existing_dataset_version_id),
+                    "variables": existing_variables,
+                    "request_bytes": req_bytes,
+                    "row_count": int(outputs.get("returned_count") or 0),
+                    "idempotency_key": idempotency_key,
+                },
+            )
+
+        row_cap = _inline_row_cap_for_tool(STATE_OCCUPANCY_TOOL_ID, override=inline_row_cap)
+
+        if arrow_table is not None:
+            row_count = int(getattr(arrow_table, "num_rows", 0))
+            use_parquet = bool(force_parquet) or row_count > row_cap
+            if not use_parquet:
+                inline_dict: dict[str, Any] = dict(clean_params)
+                ind_cols = list(event_indicator_columns or [])
+                prefixed = [n for n in arrow_table.column_names if n.startswith("event_indicators.")]
+                if ind_cols or prefixed:
+                    ev_map: dict[str, list[Any]] = {}
+                    for col_name in ind_cols:
+                        ev_map[col_name] = [None if v is None else int(v) for v in arrow_table[col_name].to_pylist()]
+                    for col_name in prefixed:
+                        state_key = col_name[len("event_indicators."):]
+                        if state_key and state_key not in ev_map:
+                            ev_map[state_key] = [None if v is None else int(v) for v in arrow_table[col_name].to_pylist()]
+                    if ev_map:
+                        inline_dict["event_indicators"] = ev_map
+                for role in sorted(_STATE_OCCUPANCY_SINGLE_ROLES):
+                    if role in arrow_table.column_names:
+                        vals = arrow_table[role].to_pylist()
+                        if any(v is not None for v in vals):
+                            inline_dict[role] = vals
+                req_bytes = 0
+                if _has_nonfinite_state_occupancy_float(inline_dict):
+                    use_parquet = True
+                else:
+                    try:
+                        req_bytes = _serialized_json_byte_size(inline_dict)
+                        if inline_byte_cap > 0 and req_bytes > int(inline_byte_cap):
+                            use_parquet = True
+                    except (TypeError, ValueError):
+                        use_parquet = True
+                if not use_parquet:
+                    run_ref, outputs = self.run_tool(
+                        resolved_ws,
+                        STATE_OCCUPANCY_TOOL_ID,
+                        inline_dict,
+                        idempotency_key=idempotency_key,
+                        poll_timeout=poll_timeout,
+                        poll_interval=poll_interval,
+                    )
+                    return (
+                        run_ref,
+                        outputs,
+                        {
+                            "transport": "inline",
+                            "recovered": False,
+                            "dataset_version_id": None,
+                            "variables": None,
+                            "request_bytes": req_bytes,
+                            "row_count": row_count,
+                            "idempotency_key": idempotency_key,
+                        },
+                    )
+
+            parquet_bytes, column_bindings = _serialize_state_occupancy_table_to_parquet(
+                arrow_table,
+                event_indicator_columns=event_indicator_columns,
+            )
+            ds_name = (dataset_name or "bms_state_occupancy").strip()
+            dataset = self.import_parquet_bytes(
+                resolved_ws,
+                ds_name,
+                parquet_bytes,
+                filename="state_occupancy.parquet",
+            )
+            dataset_version_id, resolved_variables = _resolve_dataset_column_bindings(
+                dataset, column_bindings
+            )
+            if callable(on_dataset_imported):
+                on_dataset_imported(
+                    {
+                        "workspace_id": resolved_ws,
+                        "dataset_version_id": dataset_version_id,
+                        "variables": resolved_variables,
+                        "row_count": row_count,
+                        "parquet_bytes": len(parquet_bytes),
+                    }
+                )
+            req_body_preview = {
+                "schema_version": "1.0",
+                "workspace_id": resolved_ws,
+                "tool_id": STATE_OCCUPANCY_TOOL_ID,
+                "dataset_version_id": dataset_version_id,
+                "variables": resolved_variables,
+                "parameters": clean_params,
+            }
+            req_bytes = len(json.dumps(req_body_preview, separators=(",", ":")).encode("utf-8"))
+            run_ref, outputs = self.run_tool_on_dataset(
+                STATE_OCCUPANCY_TOOL_ID,
+                dataset_version_id=dataset_version_id,
+                variables=resolved_variables,
+                parameters=clean_params,
+                workspace_id=resolved_ws,
+                idempotency_key=idempotency_key,
+                poll_timeout=poll_timeout,
+                poll_interval=poll_interval,
+            )
+            return (
+                run_ref,
+                outputs,
+                {
+                    "transport": "parquet",
+                    "recovered": False,
+                    "dataset_version_id": dataset_version_id,
+                    "variables": resolved_variables,
+                    "request_bytes": req_bytes,
+                    "row_count": row_count,
+                    "parquet_bytes": len(parquet_bytes),
+                    "idempotency_key": idempotency_key,
+                },
+            )
+
+        merged_inputs: dict[str, Any] = {}
+        if isinstance(inputs, dict):
+            for k, v in inputs.items():
+                if v is not None:
+                    merged_inputs[k] = v
+        for k, v in clean_params.items():
+            merged_inputs.setdefault(k, v)
+
+        row_count = _estimate_input_vector_count(STATE_OCCUPANCY_TOOL_ID, merged_inputs)
+        has_nonfinite = _has_nonfinite_state_occupancy_float(merged_inputs)
+        exceeds_rows = row_count > row_cap
+        exceeds_bytes = False
+        req_bytes = 0
+        if not force_parquet and not exceeds_rows and not has_nonfinite:
+            try:
+                req_bytes = _serialized_json_byte_size(merged_inputs)
+                exceeds_bytes = inline_byte_cap > 0 and req_bytes > int(inline_byte_cap)
+            except (TypeError, ValueError):
+                exceeds_bytes = True
+
+        if not force_parquet and not exceeds_rows and not exceeds_bytes and not has_nonfinite:
+            run_ref, outputs = self.run_tool(
+                resolved_ws,
+                STATE_OCCUPANCY_TOOL_ID,
+                merged_inputs,
+                idempotency_key=idempotency_key,
+                poll_timeout=poll_timeout,
+                poll_interval=poll_interval,
+            )
+            return (
+                run_ref,
+                outputs,
+                {
+                    "transport": "inline",
+                    "recovered": False,
+                    "dataset_version_id": None,
+                    "variables": None,
+                    "request_bytes": req_bytes,
+                    "row_count": row_count,
+                    "idempotency_key": idempotency_key,
+                },
+            )
+
+        parquet_bytes, column_bindings, residual_params = _serialize_inputs_to_parquet(
+            STATE_OCCUPANCY_TOOL_ID, merged_inputs
+        )
+        ds_name = (dataset_name or "bms_state_occupancy").strip()
+        dataset = self.import_parquet_bytes(
+            resolved_ws,
+            ds_name,
+            parquet_bytes,
+            filename="state_occupancy.parquet",
+        )
+        dataset_version_id, resolved_variables = _resolve_dataset_column_bindings(
+            dataset, column_bindings
+        )
+        if callable(on_dataset_imported):
+            on_dataset_imported(
+                {
+                    "workspace_id": resolved_ws,
+                    "dataset_version_id": dataset_version_id,
+                    "variables": resolved_variables,
+                    "row_count": row_count,
+                    "parquet_bytes": len(parquet_bytes),
+                }
+            )
+        req_body_preview = {
+            "schema_version": "1.0",
+            "workspace_id": resolved_ws,
+            "tool_id": STATE_OCCUPANCY_TOOL_ID,
+            "dataset_version_id": dataset_version_id,
+            "variables": resolved_variables,
+            "parameters": residual_params,
+        }
+        req_bytes = len(json.dumps(req_body_preview, separators=(",", ":")).encode("utf-8"))
+        run_ref, outputs = self.run_tool_on_dataset(
+            STATE_OCCUPANCY_TOOL_ID,
+            dataset_version_id=dataset_version_id,
+            variables=resolved_variables,
+            parameters=residual_params,
+            workspace_id=resolved_ws,
+            idempotency_key=idempotency_key,
+            poll_timeout=poll_timeout,
+            poll_interval=poll_interval,
+        )
+        return (
+            run_ref,
+            outputs,
+            {
+                "transport": "parquet",
+                "recovered": False,
+                "dataset_version_id": dataset_version_id,
+                "variables": resolved_variables,
+                "request_bytes": req_bytes,
+                "row_count": row_count,
+                "parquet_bytes": len(parquet_bytes),
+                "idempotency_key": idempotency_key,
+            },
+        )
+
     def read_run_outputs(self, run_id: str) -> dict[str, Any]:
         """Read persisted outputs for a completed Toolkit run via GET /api/v1/runs/{run_id}."""
         envelope = self.get_run(run_id)
@@ -1077,6 +1652,8 @@ __all__ = [
     "DEFAULT_BMS_WORKSPACE_DESCRIPTION",
     "DEFAULT_BMS_WORKSPACE_NAME",
     "DEFAULT_INLINE_VECTOR_CAP",
+    "STATE_OCCUPANCY_INLINE_ROW_CAP",
+    "STATE_OCCUPANCY_TOOL_ID",
     "DEFAULT_STATS_TOOLKIT_TIMEOUT_SECONDS",
     "DEFAULT_STATS_TOOLKIT_URL",
     "INLINE_JSON_OVERFLOW_BYTES",
