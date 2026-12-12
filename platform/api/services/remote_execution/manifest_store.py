@@ -122,6 +122,8 @@ APPROVAL_FIELD_INLINE_LIMIT = 32_768
 APPROVAL_NATIVE_PARAM_INLINE_LIMIT = 1_024
 PROVENANCE_STORE_NAMESPACE = "provenance-store"
 NATIVE_GENERATION_NAMESPACE = "native-generation-manifests"
+NATIVE_GENERATION_INDEX_SCHEMA = "bms.native-generation-manifest-index.v1"
+NATIVE_GENERATION_RECORD_CHUNK_SIZE = 32
 
 
 def _compact_plan_dict(plan: dict[str, Any], *, data_dir: str | Path | None = None) -> dict[str, Any]:
@@ -282,3 +284,252 @@ def hydrate_execution_plan_approval(
                 raise ValueError("Approved execution plan blob is unavailable")
             out["plan"] = loaded_plan
     return out
+
+
+def put_indexed_native_manifest(
+    manifest: dict[str, Any],
+    records: list[dict[str, Any]],
+    *,
+    contract: str,
+    model_id: str,
+    manifest_blob_sha256: str,
+    chunk_size: int = NATIVE_GENERATION_RECORD_CHUNK_SIZE,
+    root: Path | None = None,
+    namespace: str = NATIVE_GENERATION_NAMESPACE,
+) -> tuple[str, dict[str, Any]]:
+    """Persist a sectioned, chunk-indexed view of a native generation manifest.
+
+    Separates record chunks, document->ordinal locator, receipt, request, and
+    non-empty artifact metadata into individual content-addressed blobs so
+    exact lookups and paged reads hydrate only their target slice instead of
+    the entire manifest.
+    """
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+        raise ValueError("Invalid native manifest chunk size")
+
+    populations: dict[str, int] = {}
+    observations = 0
+    document_index: dict[str, list[int]] = {}
+    for position, row in enumerate(records):
+        population = row.get("population", "unreported")
+        populations[population] = populations.get(population, 0) + 1
+        doc = row.get("document")
+        if not doc and not row.get("sequence") and not row.get("sequences"):
+            observations += 1
+        if isinstance(doc, str) and doc:
+            document_index.setdefault(doc, []).append(position)
+
+    total = len(records)
+    record_chunks: list[dict[str, Any]] = []
+    for start in range(0, total, chunk_size):
+        chunk = records[start : start + chunk_size]
+        chunk_sha, chunk_bytes = put_json(chunk, root=root, namespace=namespace)
+        record_chunks.append({
+            "offset": start,
+            "count": len(chunk),
+            "sha256": chunk_sha,
+            "bytes": chunk_bytes,
+        })
+
+    receipt_payload = manifest.get("receipt")
+    receipt_sha: str | None = None
+    if isinstance(receipt_payload, dict) and receipt_payload:
+        receipt_sha, _ = put_json(receipt_payload, root=root, namespace=namespace)
+
+    request_payload = manifest.get("request")
+    request_sha: str | None = None
+    if request_payload is not None:
+        request_sha, _ = put_json(request_payload, root=root, namespace=namespace)
+
+    artifacts_meta: dict[str, dict[str, Any]] = {}
+    for member in manifest.get("artifacts", []):
+        if not isinstance(member, dict):
+            continue
+        member_path = member.get("path")
+        if not isinstance(member_path, str) or not member_path:
+            continue
+        role = member.get("role")
+        relations = member.get("relations")
+        if role is not None or relations:
+            entry: dict[str, Any] = {}
+            if role is not None:
+                entry["role"] = role
+            if relations:
+                entry["relations"] = relations
+            artifacts_meta[member_path] = entry
+    artifacts_sha: str | None = None
+    if artifacts_meta:
+        artifacts_sha, _ = put_json(artifacts_meta, root=root, namespace=namespace)
+
+    doc_index_sha: str | None = None
+    if document_index:
+        doc_index_sha, _ = put_json(document_index, root=root, namespace=namespace)
+    ambiguous_documents = sorted(doc for doc, ordinals in document_index.items() if len(ordinals) > 1)
+
+    index_doc: dict[str, Any] = {
+        "schema": NATIVE_GENERATION_INDEX_SCHEMA,
+        "contract": contract,
+        "model_id": model_id,
+        "manifest_blob_sha256": manifest_blob_sha256,
+        "chunk_size": chunk_size,
+        "execution_status": manifest.get("execution_status"),
+        "population_completeness": manifest.get("population_completeness"),
+        "observation_errors": manifest.get("observation_errors", []),
+        "missingness": manifest.get("missingness"),
+        "record_counts": {
+            "total": total,
+            "observations": observations,
+            "molecular_records": total - observations,
+            "populations": populations,
+        },
+        "receipt_blob_sha256": receipt_sha,
+        "request_blob_sha256": request_sha,
+        "artifacts_blob_sha256": artifacts_sha,
+        "document_index_blob_sha256": doc_index_sha,
+        "ambiguous_documents": ambiguous_documents,
+        "record_chunks": record_chunks,
+    }
+    index_sha, _ = put_json(index_doc, root=root, namespace=namespace)
+    return index_sha, index_doc
+
+
+def get_indexed_native_manifest(
+    index_sha: Any,
+    *,
+    expected_manifest_blob_sha256: str | None = None,
+    expected_contract: str | None = None,
+    expected_model_id: str | None = None,
+    root: Path | None = None,
+    namespace: str = NATIVE_GENERATION_NAMESPACE,
+) -> dict[str, Any] | None:
+    """Load and validate a sectioned native generation manifest index blob."""
+    doc = get_json(index_sha, root=root, namespace=namespace)
+    if doc is None:
+        return None
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema") != NATIVE_GENERATION_INDEX_SCHEMA
+        or not isinstance(doc.get("record_counts"), dict)
+        or not isinstance(doc.get("record_chunks"), list)
+        or isinstance(doc.get("chunk_size"), bool)
+        or not isinstance(doc.get("chunk_size"), int)
+        or doc["chunk_size"] < 1
+    ):
+        raise ValueError("Native publication manifest index is invalid")
+    if expected_contract is not None and doc.get("contract") != expected_contract:
+        raise ValueError("Native publication manifest index contract mismatch")
+    if expected_model_id is not None and doc.get("model_id") != expected_model_id:
+        raise ValueError("Native publication manifest index model mismatch")
+    if expected_manifest_blob_sha256 is not None and doc.get("manifest_blob_sha256") != expected_manifest_blob_sha256:
+        raise ValueError("Native publication manifest index digest mismatch")
+    return doc
+
+
+def _locate_chunk_for_ordinal(index_doc: dict[str, Any], ordinal: int) -> dict[str, Any]:
+    chunks = index_doc["record_chunks"]
+    chunk_size = index_doc["chunk_size"]
+    guess = ordinal // chunk_size
+    if 0 <= guess < len(chunks):
+        meta = chunks[guess]
+        if meta["offset"] <= ordinal < meta["offset"] + meta["count"]:
+            return meta
+    for meta in chunks:
+        if meta["offset"] <= ordinal < meta["offset"] + meta["count"]:
+            return meta
+    raise ValueError("Native publication manifest chunk layout is inconsistent")
+
+
+def read_indexed_record(
+    index_doc: dict[str, Any],
+    ordinal: int,
+    *,
+    root: Path | None = None,
+    namespace: str = NATIVE_GENERATION_NAMESPACE,
+) -> dict[str, Any] | None:
+    """Hydrate only the single record chunk covering ``ordinal`` and return that record."""
+    total = int(index_doc["record_counts"]["total"])
+    if ordinal < 0 or ordinal >= total:
+        return None
+    meta = _locate_chunk_for_ordinal(index_doc, ordinal)
+    chunk = get_json(meta["sha256"], root=root, namespace=namespace)
+    if not isinstance(chunk, list) or len(chunk) != meta["count"]:
+        raise ValueError("Native publication manifest chunk is invalid or unavailable")
+    row = chunk[ordinal - meta["offset"]]
+    if not isinstance(row, dict):
+        raise ValueError("Native publication manifest record is invalid")
+    return row
+
+
+def read_indexed_record_slice(
+    index_doc: dict[str, Any],
+    offset: int,
+    limit: int,
+    *,
+    root: Path | None = None,
+    namespace: str = NATIVE_GENERATION_NAMESPACE,
+) -> list[tuple[int, dict[str, Any]]]:
+    """Hydrate only the record chunks overlapping ``[offset, offset + limit)``."""
+    total = int(index_doc["record_counts"]["total"])
+    if offset < 0 or limit <= 0 or offset >= total:
+        return []
+    end = min(offset + limit, total)
+    chunks = index_doc["record_chunks"]
+    chunk_size = index_doc["chunk_size"]
+    start_idx = offset // chunk_size
+    end_idx = (end - 1) // chunk_size
+    if not (0 <= start_idx <= end_idx < len(chunks)):
+        raise ValueError("Native publication manifest chunk layout is inconsistent")
+    selected: list[tuple[int, dict[str, Any]]] = []
+    for idx in range(start_idx, end_idx + 1):
+        meta = chunks[idx]
+        chunk_start = int(meta["offset"])
+        chunk_count = int(meta["count"])
+        chunk = get_json(meta["sha256"], root=root, namespace=namespace)
+        if not isinstance(chunk, list) or len(chunk) != chunk_count:
+            raise ValueError("Native publication manifest chunk is invalid or unavailable")
+        local_start = max(offset - chunk_start, 0)
+        local_end = min(end - chunk_start, chunk_count)
+        for local_pos in range(local_start, local_end):
+            row = chunk[local_pos]
+            if not isinstance(row, dict):
+                raise ValueError("Native publication manifest record is invalid")
+            selected.append((chunk_start + local_pos, row))
+    return selected
+
+
+def lookup_indexed_document_ordinals(
+    index_doc: dict[str, Any],
+    relative_document: str,
+    *,
+    root: Path | None = None,
+    namespace: str = NATIVE_GENERATION_NAMESPACE,
+) -> list[int]:
+    """Resolve ``relative_document`` to its published record ordinal(s) via the document index blob."""
+    doc_index_sha = index_doc.get("document_index_blob_sha256")
+    if not doc_index_sha:
+        return []
+    doc_index = get_json(doc_index_sha, root=root, namespace=namespace)
+    if not isinstance(doc_index, dict):
+        raise ValueError("Native publication document index is invalid or unavailable")
+    ordinals = doc_index.get(relative_document)
+    if not isinstance(ordinals, list):
+        return []
+    return [int(pos) for pos in ordinals]
+
+
+def read_indexed_section(
+    index_doc: dict[str, Any],
+    section_key: str,
+    *,
+    default: Any = None,
+    root: Path | None = None,
+    namespace: str = NATIVE_GENERATION_NAMESPACE,
+) -> Any:
+    """Hydrate an optional manifest section blob (receipt, request, or artifacts metadata) on demand."""
+    sha = index_doc.get(section_key)
+    if not sha:
+        return default
+    loaded = get_json(sha, root=root, namespace=namespace)
+    if loaded is None:
+        raise ValueError(f"Native publication manifest section unavailable: {section_key}")
+    return loaded
