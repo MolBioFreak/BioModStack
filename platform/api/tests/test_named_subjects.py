@@ -332,3 +332,37 @@ async def test_named_inputs_are_exact_and_follow_native_publication(client):
         retry.params={'complex_components':[{**inputs[0],'sequence':'EFGH'}]}
         await db.commit()
     assert (await c.get('subjects/'+key+'/evidence')).status_code==404
+
+@pytest.mark.asyncio
+async def test_batch_model_ownership_never_broadens_to_all_targets(client):
+    from database import Job, Design
+    from services.nextflow import sequence_batch_roster
+    c,sessions=client
+    payload=dict(sequence_batch_component_id='A',sequence_batch_prefix='variant',
+                 complex_components=[dict(type='protein',id='A',sequence='ACDE',name='placeholder'),
+                                     dict(type='protein',id='B',sequence='FGHI',name='shared')],
+                 sequence_batch_entries=[dict(name='duplicate',sequence='ACDE'),dict(name='duplicate',sequence='KLMN')])
+    async with sessions() as db:
+        db.add(Job(id='batch',name='batch test',model_id='protenix',mode='complex',status='completed',params=payload))
+        for i,entry in enumerate(sequence_batch_roster(payload)):
+            name=entry['name']
+            db.add(Design(id=str(i),job_id='batch',name='same',pdb_path=f'outputs/{name}/seed_101/predictions/{name}_sample0.cif'))
+        db.add(Design(id='unknown',job_id='batch',name='same',pdb_path='orphan.cif'))
+        await db.commit()
+    page=(await c.get('subjects/inputs')).json()
+    assert page['total']==3
+    targets=(await c.get('subjects/inputs?q=duplicate')).json()['items']
+    assert len(targets)==2
+    for row in targets:
+        assert row['output_count']==1
+        key=row['id'];idx=row['batch_index']-1
+        assert (await c.get('subjects/'+key)).json()['sequence']==payload['sequence_batch_entries'][idx]['sequence']
+        saved=(await c.post('subjects/adopt',json={'inputs':[key]})).json()['items'][0]['id']
+        for ref in (key,saved):
+            models=(await c.get('subjects/models',params={'subject_id':ref})).json()
+            assert [m['design_id'] for m in models['items']]==[str(idx)]
+        result=(await c.get(f'subjects/structure:{idx}/evidence')).json()
+        assert {r['id'] for r in result['inputs'] if r['component']=='A'}=={key}
+    unknown=(await c.get('subjects/structure:unknown/evidence')).json()
+    assert [r['component'] for r in unknown['inputs']]==['B']
+    assert (await c.get('subjects/models?coverage=unlinked')).json()['total']==1

@@ -20,6 +20,60 @@ PREFIX = 'input:'
 PREDICTORS = ('protenix', 'boltz2', 'boltz_cp_experimental', 'esmfold2')
 
 
+def _components(params,parts):
+    batch=params.get('sequence_batch_entries')
+    if not batch:
+        for i,part in enumerate(parts):
+            yield i,part,None
+        return
+    from services.nextflow import sequence_batch_roster
+    replace=str(params.get('sequence_batch_component_id') or '')
+    chosen=None
+    for i,part in enumerate(parts):
+        if not isinstance(part,dict):
+            continue
+        if replace and part.get('id')==replace:
+            chosen=part
+        elif replace and isinstance(part.get('id'),str) and replace not in (part.get('copy_ids') or []):
+            yield i,part,None
+    for entry in sequence_batch_roster(params):
+        index=int(entry['batch_index'])
+        target=dict(chosen or {},type='protein',sequence=entry['sequence'],name=entry['label'])
+        yield -index,target,entry['name']
+
+
+def output_target(path):
+    # Match the producing Job's canonical batch key in both the retained output
+    # hierarchy and sample file. A label or a suffix by itself is not ownership.
+    parts=str(path or '').replace(chr(92),'/').split('/')
+    if len(parts)<4 or parts[-2]!='predictions' or not parts[-3].startswith('seed_'):
+        return None
+    stem=parts[-1].rsplit('.',1)[0]
+    target,sep,sample=stem.rpartition('_sample')
+    return target if sep and sample.lstrip('_').isdigit() and target==parts[-4] else None
+
+
+def contains(row,path):
+    return not row.get('batch_target') or row['batch_target']==output_target(path)
+
+
+async def selected_outputs(db,rows):
+    owners=set()
+    targets=defaultdict(set)
+    for row in rows:
+        if row.get('batch_target'):
+            targets[row['job_id']].add(row['batch_target'])
+        else:
+            owners.add(row['job_id'])
+    exact=set()
+    if targets:
+        query=select(Design.id,Design.job_id,Design.pdb_path).where(Design.job_id.in_(targets))
+        for key,jid,path in await db.execute(query):
+            if output_target(path) in targets[jid]:
+                exact.add(key)
+    return Design.job_id.in_(owners) | Design.id.in_(exact)
+
+
 def _occurrences(job, *, sequence=False):
     if job.model_id not in PREDICTORS or not isinstance(job.params, dict):
         return []
@@ -30,14 +84,14 @@ def _occurrences(job, *, sequence=False):
     if not isinstance(parts, list):
         return []
     rows = []
-    for i, part in enumerate(parts):
+    for i, part, target in _components(params,parts):
         if not isinstance(part, dict) or part.get('type') != 'protein':
             continue
         seq = part.get('sequence')
         if not isinstance(seq, str) or not seq.strip():
             continue
         # No cross-job deduplication. An edited source cannot retarget a link.
-        digest = sha256(json.dumps(part, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        digest = sha256(json.dumps([target,part] if target else part, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         primary = str(part.get('id') or '')
         copies = part.get('copy_ids')
         if not isinstance(copies, list):
@@ -46,6 +100,8 @@ def _occurrences(job, *, sequence=False):
                    kind='protein input', component=primary, ordinal=i, job_id=job.id,
                    copies=copies, copy_count=part.get('count', 1), length=len(seq),
                    producer=job.name, status=job.status, source_digest=digest)
+        if target:
+            row.update(batch_index=-i,batch_target=target)
         if sequence:
             row['sequence'] = seq
             row['msa_provider'] = params.get('msa_provider')
@@ -79,7 +135,7 @@ async def get_input(db, key):
     if not item:
         raise HTTPException(404, 'This exact input is no longer available')
     item['output_count'] = await db.scalar(select(func.count()).select_from(Design).where(
-        Design.job_id == item['job_id']))
+        await selected_outputs(db,[item])))
     return item
 
 
@@ -90,7 +146,7 @@ async def curated_jobs(db, actor, rid):
         SubjectLink.owner==actor, SubjectLink.subject_id==rid,
         SubjectLink.latest.is_not(None), SubjectLink.withdrawn.is_(False),
         SubjectLink.role=='component', SubjectLink.ref.startswith(PREFIX)))
-    return {v['job_id'] for v in (await resolve_inputs(db, keys)).values()}
+    return await selected_outputs(db,(await resolve_inputs(db, keys)).values())
 
 
 def _index(db, job_ids, term):
@@ -105,6 +161,11 @@ def _index(db, job_ids, term):
             return func.json_extract(obj, '$.' + key)
         ordinal = parts.c.key
         single = func.coalesce(func.json_array_length(array),0) == 0
+        batch = func.json_extract(Job.params, '$.sequence_batch_entries')
+        entries = func.json_each(batch).table_valued('key','value','type',joins_implicitly=True)
+        value = case((entries.c.type=='object',entries.c.value),else_='{}')
+        bname,bseq,bpos = func.json_extract(value,'$.name'),func.json_extract(value,'$.sequence'),-entries.c.key-1
+        no_batch = func.coalesce(func.json_array_length(batch),0)==0
     else:
         array = cast(component, JSONB)
         valid = func.jsonb_typeof(array) == 'array'
@@ -114,6 +175,12 @@ def _index(db, job_ids, term):
             return cast(parts.c.value, JSONB)[key].astext
         ordinal = parts.c.ord - 1
         single = func.jsonb_array_length(array) == 0
+        batch = cast(Job.params['sequence_batch_entries'],JSONB)
+        batch = case((func.jsonb_typeof(batch)=='array',batch),else_=cast(literal('[]'),JSONB))
+        entries = func.jsonb_array_elements(batch).table_valued('value',with_ordinality='ord').render_derived()
+        value = cast(entries.c.value, JSONB)
+        bname,bseq,bpos = value['name'].astext,value['sequence'].astext,-entries.c.ord
+        no_batch = func.jsonb_array_length(batch)==0
     base = [Job.model_id.in_(PREDICTORS)]
     if job_ids is not None:
         base.append(Job.id.in_(job_ids))
@@ -126,9 +193,10 @@ def _index(db, job_ids, term):
                                 | (Job.id == term) | seq.icontains(term, autoescape=True))
         return query
     multiple = projection(ordinal,field('name'),field('sequence')).select_from(Job).join(parts,true()).where(
-        field('type') == 'protein')
-    only = projection(literal(0),Job.params['sequence_name'].as_string(),Job.params['sequence'].as_string()).where(single)
-    return union_all(multiple,only).subquery()
+        field('type') == 'protein',no_batch | (field('id') != Job.params['sequence_batch_component_id'].as_string()))
+    only = projection(literal(0),Job.params['sequence_name'].as_string(),Job.params['sequence'].as_string()).where(single,no_batch)
+    targets = projection(bpos,bname,bseq).select_from(Job).join(entries,true())
+    return union_all(multiple,only,targets).subquery()
 
 
 async def page_inputs(db, job_ids, q, offset, limit):
@@ -143,6 +211,14 @@ async def page_inputs(db, job_ids, q, offset, limit):
     rows = {(jid,r['ordinal']):r for jid,items in owners.items() for r in items}
     counts = dict((await db.execute(select(Design.job_id,func.count()).where(
         Design.job_id.in_(ids)).group_by(Design.job_id))).all())
-    items = [dict(rows[r.jid,r.position],output_count=counts.get(r.jid,0))
+    from collections import Counter
+    targets = {row['job_id'] for row in rows.values() if row.get('batch_target')}
+    separate = Counter()
+    if targets:
+        outputs = await db.execute(select(Design.job_id,Design.pdb_path).where(Design.job_id.in_(targets)))
+        separate.update((jid,output_target(path)) for jid,path in outputs)
+    def total(row):
+        return separate[row['job_id'],row['batch_target']] if 'batch_target' in row else counts.get(row['job_id'],0)
+    items = [dict(rows[r.jid,r.position],output_count=total(rows[r.jid,r.position]))
              for r in page if (r.jid,r.position) in rows]
     return dict(items=items,total=page[0].total,offset=offset)

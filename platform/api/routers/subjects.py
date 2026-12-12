@@ -532,7 +532,7 @@ async def models(db: Session, actor: Actor, request: Request, projects: Projects
         statement = statement.where(Design.job_id.in_(producers) | Design.id.in_(selected))
     if subject_id and subject_id.startswith(inputs.PREFIX):
         source_input = await inputs.get_input(db,subject_id)
-        statement = statement.where(Design.job_id == source_input['job_id'])
+        statement = statement.where(await inputs.selected_outputs(db,[source_input]))
     elif subject_id is not None:
         await current(db, actor, subject_id)
         active = (SubjectLink.owner==actor,SubjectLink.latest.is_not(None),SubjectLink.withdrawn.is_(False))
@@ -541,7 +541,7 @@ async def models(db: Session, actor: Actor, request: Request, projects: Projects
         inbound = select(func.substr(SubjectLink.subject_id,11)).where(
             *active,SubjectLink.ref==subject_id,SubjectLink.subject_id.startswith('structure:'))
         job_inputs = await inputs.curated_jobs(db,actor,subject_id)
-        statement = statement.where(Design.id.in_(outbound.union_all(inbound)) | Design.job_id.in_(job_inputs))
+        statement = statement.where(Design.id.in_(outbound.union_all(inbound)) | job_inputs)
     if coverage=='direct':
         if not project_id:
             raise HTTPException(422,'Choose a project for direct membership')
@@ -554,8 +554,8 @@ async def models(db: Session, actor: Actor, request: Request, projects: Projects
             *active,~SubjectLink.ref.contains(':'),SubjectLink.subject_id.startswith('structure:'))
         keys = await db.scalars(select(SubjectLink.ref).where(*active,
             ~SubjectLink.subject_id.contains(':'),SubjectLink.role=='component',SubjectLink.ref.startswith(inputs.PREFIX)))
-        producers = {r['job_id'] for r in (await inputs.resolve_inputs(db,keys)).values()}
-        statement = statement.where(Design.id.not_in(outbound.union_all(inbound)), Design.job_id.not_in(producers))
+        linked_outputs = await inputs.selected_outputs(db,(await inputs.resolve_inputs(db,keys)).values())
+        statement = statement.where(Design.id.not_in(outbound.union_all(inbound)), ~linked_outputs)
     elif coverage:
         from database import StructureParticipant as Member, AnalysisRun as Run
         if coverage.endswith('frustration'):
@@ -638,6 +638,9 @@ async def evidence(rid: str, db: Session, actor: Actor, request: Request, projec
     links,more=await linked(db,actor,rid,projects,molecular,request,offset,limit)
     owner = rid[4:] if rid.startswith('job:') else source.get('job_id') if source.get('design_id') else None
     components = (await inputs.for_jobs(db,[owner])).get(owner,[]) if owner else []
+    if source.get('design_id') and any(x.get('batch_target') for x in components):
+        path = await db.scalar(select(Design.pdb_path).where(Design.id==source['design_id']))
+        components = [x for x in components if inputs.contains(x,path)]
     await attached_records(db,actor,components)
     return dict(source=source, inputs=components, frustration=fr, links=links, has_more_links=more, analyses=results)
 
