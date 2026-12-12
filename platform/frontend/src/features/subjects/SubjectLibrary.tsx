@@ -167,6 +167,11 @@ function copies(row:Entry) {
     return row.copies?.length ? `Input ${row.copies.join(', ')}` : `${row.copy_count??1} copies · chain mapping unavailable`;
 }
 
+function coverageLabel(frustration:number,surfaces:number,poses:number) {
+    const count=(n:number,label:string)=>`${n} ${label}${n===1?'':'s'}`;
+    return [count(frustration,'Frustration result'),count(surfaces,'surface run'),count(poses,'pose comparison')].join(' · ');
+}
+
 function OutputRoster({id}:{id:string}) {
     type Resolved = {design_id:string; summaries:Record<string,string[]>;analyses:{role:string;run_id:string;scope:string}[]};
     const [offset,setOffset]=useState(0);
@@ -185,9 +190,10 @@ function OutputRoster({id}:{id:string}) {
             const row=all.get(m.design_id!);
             return <div className="break-words" key={m.id}>
                 <Link className="text-accent" to={itemPath(m.id)+'?from='+encodeURIComponent(id)}>{keyFor(m)}</Link>
-                {row?<p className="text-sm text-content-secondary">{Object.values(row.summaries).filter(v=>v.length).length} Frustration
-                    {' · '}{row.analyses.filter(a=>a.role==='measured').length} surface
-                    {' · '}{row.analyses.filter(a=>a.role==='participant').length} pose comparisons</p>:<p>Coverage unavailable</p>}
+                {row?<p className="text-sm text-content-secondary">{coverageLabel(
+                    Object.values(row.summaries).filter(v=>v.length).length,
+                    new Set(row.analyses.filter(a=>a.role==='measured').map(a=>a.run_id)).size,
+                    new Set(row.analyses.filter(a=>a.role==='participant').map(a=>a.run_id)).size)}</p>:<p>Coverage unavailable</p>}
             </div>;
         })}
         {offset>0 && <button className={btn} onClick={()=>setOffset(offset-25)}>Previous models</button>}
@@ -270,7 +276,7 @@ function RecordView({id}:{id:string}) {
         {r.design_id && <ExactSurface entries={[r]}/> }
         {(data.links.length>0 || offset>0) && <section className={card}><h2>Related records</h2>{data.links.map(l=><div key={l.id} className="flex flex-wrap gap-3 items-center break-words">
             <span>{l.role} {l.row_href?<Link className="text-accent" to={l.row_href}>Open exact row</Link>:l.scope}</span>{l.name?<Link className="text-accent flex-1 min-w-0 break-all" to={itemPath(l.other_id)+'?'+params.toString()}>{l.name}</Link>:<span>Unavailable</span>}
-            {l.model_coverage && <span className="text-sm text-content-secondary">On this model: {l.model_coverage.frustration} Frustration · {l.model_coverage.surface} surface · {l.model_coverage.comparison} pose comparisons</span>}
+            {l.model_coverage && <span className="text-sm text-content-secondary">On this model: {coverageLabel(l.model_coverage.frustration,l.model_coverage.surface,l.model_coverage.comparison)}</span>}
             {l.outgoing && <button className={btn} disabled={change.isPending} onClick={()=>change.mutate({route:encodeURIComponent(id)+'/links',payload:{ref:l.ref,role:l.role,scope:l.scope,withdraw:true}})}>Unlink</button>}</div>)}
             {offset>0 && <button className={btn} onClick={()=>setOffset(offset-25)}>Previous records</button>}
             {data.has_more_links && <button className={btn} onClick={()=>setOffset(offset+25)}>More records</button>}
