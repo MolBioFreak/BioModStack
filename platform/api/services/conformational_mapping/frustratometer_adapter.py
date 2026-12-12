@@ -381,9 +381,18 @@ class PinnedContainer:
         self.close()
 
 
-def _stat_signature(path: Path, fd: int) -> tuple[str, int, int, int, int, int]:
+def _stat_signature(path: Path, fd: int) -> tuple[str, str, int, int, int, int, int, int]:
     info = os.fstat(fd)
-    return (str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return (
+        str(path),
+        os.path.realpath(path),
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
 
 
 def _resolve_managed_frustratometer_digest(container_dir: Path) -> str | None:
@@ -392,11 +401,14 @@ def _resolve_managed_frustratometer_digest(container_dir: Path) -> str | None:
         os.environ.get("BMS_RUNTIME_IMAGE_STORE", "").strip()
         or container_dir / ".image-store"
     )
-    if not store_root.is_absolute() or not (store_root / "state.json").is_file():
+    if not store_root.is_absolute() or not (
+        (store_root / "references" / "state.json").is_file()
+        or (store_root / "state.json").is_file()
+    ):
         return None
     try:
         from scripts.lib.runtime_image_lifecycle import load_state, object_path
-        from scripts.lib.shared_runtime_images import verify_image
+        from scripts.lib.shared_runtime_images import verify_image_cached
 
         state = load_state(store_root)
         configured = (
@@ -424,7 +436,7 @@ def _resolve_managed_frustratometer_digest(container_dir: Path) -> str | None:
         obj = object_path(store_root, str(image["sha256"]))
         if str(obj) != image.get("path"):
             return None
-        verified = verify_image(obj, str(image["sha256"]))
+        verified = verify_image_cached(obj, str(image["sha256"]))
         return str(verified["sha256"])
     except Exception:
         return None
@@ -453,7 +465,8 @@ def cm_analysis_runtime_registry_v1(container_dir: Path | str) -> dict[str, str]
             digest = _container_digest_cache[1]
         else:
             digest = sha256_fd(fd)
-            _container_digest_cache = (sig, digest)
+            if _stat_signature(image_path, fd) == sig:
+                _container_digest_cache = (sig, digest)
     finally:
         os.close(fd)
     return {

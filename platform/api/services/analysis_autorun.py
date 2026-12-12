@@ -316,7 +316,12 @@ async def _ensure_bioemu2_job_analytics(session, job: Job) -> tuple[int, int, in
     return queued, reused, skipped
 
 
-async def _ensure_job_stats_analyses(session, job: Job) -> dict[str, int]:
+async def _ensure_job_stats_analyses(
+    session,
+    job: Job,
+    *,
+    existing_job_tasks: set[tuple[str, str, str]] | None = None,
+) -> dict[str, int]:
     queued = reused = skipped = 0
     if str(job.model_id or "").strip().lower() == "pytorch_frustratometer":
         try:
@@ -335,11 +340,18 @@ async def _ensure_job_stats_analyses(session, job: Job) -> dict[str, int]:
             skipped += 1
             logger.warning("[ANALYSIS AUTO] BioEmu2 analytics recovery failed for %s (%s): %s", job.name, job.id, exc)
     for analysis_type in _JOB_STATS_ANALYSIS_TYPES:
+        if existing_job_tasks is not None:
+            definition, params = normalize_analysis_params(analysis_type, None)
+            if (analysis_type, definition.version, stable_json_hash(params)) in existing_job_tasks:
+                reused += 1
+                continue
         try:
             _r, wr = await request_job_analysis(session, job, analysis_type, requested_by="system:auto")
             reused += int(bool(wr)); queued += int(not wr)
         except ValueError:
             skipped += 1
+    if not job.output_dir:
+        return {"queued": queued, "reused": reused, "skipped": skipped}
     try:
         from services.frustratometer.jobs import list_published_candidates, load_frustratometer_job_output_root
         cp = await list_published_candidates(session, str(job.id))
@@ -380,10 +392,26 @@ async def _ensure_viewer_minimum_analyses_for_job_unlocked(job_id: str) -> dict[
                 and str(job.status or "").strip().lower() != "awaiting_input"):
             return {"designs": 0, "queued": 0, "reused": 0, "skipped": 0}
 
+        round_prediction = _is_binder_round_prediction(job)
+        existing_job_tasks: set[tuple[str, str, str]] | None = None
+        if round_prediction:
+            job_task_rows = await session.execute(
+                select(
+                    AnalysisRun.analysis_type,
+                    AnalysisRun.code_version,
+                    AnalysisRun.params_hash,
+                ).where(
+                    AnalysisRun.subject_kind == "job",
+                    AnalysisRun.subject_id == str(job.id),
+                    AnalysisRun.status.in_(REUSABLE_ANALYSIS_STATUSES),
+                )
+            )
+            existing_job_tasks = {tuple(row) for row in job_task_rows}
+
         # Queue job-level stats analyses in an isolated error boundary independent
         # of the 500-design per-design viewer cap (R09).
         try:
-            await _ensure_job_stats_analyses(session, job)
+            await _ensure_job_stats_analyses(session, job, existing_job_tasks=existing_job_tasks)
         except Exception as exc:
             logger.warning(
                 "[ANALYSIS AUTO] Failed job-level stats queueing for %s (%s): %s",
@@ -401,7 +429,6 @@ async def _ensure_viewer_minimum_analyses_for_job_unlocked(job_id: str) -> dict[
         design_count = len(designs)
         if design_count == 0:
             return {"designs": 0, "queued": 0, "reused": 0, "skipped": 0}
-        round_prediction = _is_binder_round_prediction(job)
         if design_count > _autorun_max_designs() and not round_prediction:
             logger.info(
                 "[ANALYSIS AUTO] Skipping viewer-minimum bundle for %s (%s designs exceeds cap %s)",

@@ -67,15 +67,280 @@ def cf_boltz2_scalar_records(raw_summary, chain_map, source, producer_version):
     )
 
 
-async def verified_boltz_design(design, session) -> dict[str, Any]:
+class _HydratedJobProxy:
+    """Read-only Job proxy exposing hydrated candidate publication without mutating ORM state."""
+    __slots__ = ('_job', 'provenance')
+
+    def __init__(self, job, hydrated_pub):
+        self._job = job
+        prov = dict(job.provenance or {})
+        prov['core_protein_candidate_publication'] = hydrated_pub
+        self.provenance = prov
+
+    def __getattr__(self, name):
+        return getattr(self._job, name)
+
+
+def _hydrate_boltz_publication(job):
+    from services.storage_blobs import hydrate_if_blob_ref, is_blob_ref
+    raw = (job.provenance or {}).get('core_protein_candidate_publication')
+    if is_blob_ref(raw):
+        hydrated = hydrate_if_blob_ref(raw)
+        return hydrated, _HydratedJobProxy(job, hydrated)
+    return raw, job
+
+
+def _verify_boltz_job_authority_and_inventory(job, root):
+    from paths import resolve_runtime_data_path
+    from services.boltz_launch_authority import KEY, MAX_BYTES, digest
+    from services.boltz_scientific_persistence import _json, _request_matches_launch, _snapshot
+    from services.storage_paths import same_storage_path
+    import re
+
+    if not isinstance(job.output_dir, str) or not job.output_dir:
+        raise ValueError('missing trusted job result root')
+    owned_root = resolve_runtime_data_path(job.output_dir)
+    if not same_storage_path(root, owned_root):
+        raise ValueError('foreign job result root')
+    authority = (job.provenance or {}).get(KEY)
+    if not isinstance(authority, dict) or set(authority) != {
+        'schema_name', 'schema_version', 'job_id', 'attempt', 'result_root',
+        'request_sha256', 'tasks', 'input_files', 'model_id', 'mode',
+    }:
+        raise ValueError('missing or invalid Boltz launch authority')
+    if (authority['schema_name'] != KEY or type(authority['schema_version']) is not int
+            or authority['schema_version'] != 1 or type(authority['attempt']) is not int
+            or authority['attempt'] != job.retry_count or authority['job_id'] != str(job.id)
+            or authority['model_id'] != job.model_id or authority['mode'] != job.mode
+            or not same_storage_path(authority['result_root'], root)
+            or not _request_matches_launch(job, authority['request_sha256'])):
+        raise ValueError('Boltz launch authority job/input binding changed')
+    authority_bytes = canonical_json_bytes(authority)
+    if len(authority_bytes) > MAX_BYTES:
+        raise ValueError('Boltz launch authority exceeds byte bound')
+    tasks = authority['tasks']
+    if not isinstance(tasks, list) or not tasks or len(tasks) > 10000:
+        raise ValueError('invalid launch task inventory')
+    expected_tasks = {}
+    for task in tasks:
+        if (not isinstance(task, dict) or set(task) != {'namespace', 'owner', 'metadata', 'input_sha256'}
+                or not isinstance(task['namespace'], str)
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', task['namespace'])
+                or task['namespace'] in expected_tasks):
+            raise ValueError('invalid or duplicate launch task identity')
+        expected_tasks[task['namespace']] = task
+    workflow_artifact, workflow_bytes = _snapshot(root, 'scientific/boltz_workflow_inventory.json')
+    if len(workflow_bytes) > MAX_BYTES:
+        raise ValueError('workflow task inventory exceeds byte bound')
+    workflow = _json(workflow_bytes)
+    expected_workflow = dict(
+        schema_name='boltz_workflow_inventory', schema_version=1,
+        job_id=authority['job_id'], attempt=authority['attempt'], result_root=authority['result_root'],
+        launch_sha256=digest(authority_bytes), tasks=tasks,
+    )
+    if canonical_json_bytes(workflow) != canonical_json_bytes(expected_workflow):
+        raise ValueError('independent workflow task inventory does not match launch authority')
+    return authority, authority_bytes, expected_tasks, workflow_artifact
+
+
+def _verify_boltz_task_manifest(root, authority, authority_bytes, expected_tasks, manifest_key):
+    import base64
+    import json
+    from pathlib import PurePosixPath
+    from services import aligned_error_utils
+    from lib.boltz_native_identity import COLABFOLD_CUDA_BOLTZ2_DIALECT
+    from write_sequence_producer_manifest import _SEQUENCE_FIELDS, _load_metadata
+    from services.boltz_launch_authority import MAX_BYTES, digest
+    from services.boltz_scientific_persistence import _json, _snapshot
+
+    if (len(manifest_key.parts) != 4 or manifest_key.parts[:2] != ('scientific', 'boltz')
+            or manifest_key.name != 'producer_candidates.json' or manifest_key.parts[2] not in expected_tasks):
+        raise ValueError('foreign selected producer manifest')
+    ns = manifest_key.parts[2]
+    expected_task = expected_tasks[ns]
+    binding_artifact, binding_bytes = _snapshot(root, (manifest_key.parent / 'boltz_task_binding.json').as_posix())
+    expected_binding = dict(
+        schema_name='boltz_task_binding', schema_version=1,
+        job_id=authority['job_id'], attempt=authority['attempt'], result_root=authority['result_root'],
+        launch_sha256=digest(authority_bytes), task=expected_task,
+    )
+    if len(binding_bytes) > MAX_BYTES or canonical_json_bytes(_json(binding_bytes)) != canonical_json_bytes(expected_binding):
+        raise ValueError('Boltz producer task attempt binding differs from launch authority')
+    manifest_artifact, content = _snapshot(root, manifest_key.as_posix())
+    manifest = _json(content)
+    if not isinstance(manifest, dict) or set(manifest) != {'schema_name', 'schema_version', 'candidates'}:
+        raise ValueError('producer manifest requires exact fields')
+    sequence = manifest['schema_name'] == 'sequence_structure_producer_candidates'
+    if (manifest['schema_name'] not in {'sequence_structure_producer_candidates', 'structure_producer_candidates'}
+            or type(manifest['schema_version']) is not int or manifest['schema_version'] != 1):
+        raise ValueError('unsupported producer manifest schema')
+    entries = manifest['candidates']
+    if not isinstance(entries, list) or not entries:
+        raise ValueError('missing Boltz producer candidate inventory')
+    base = manifest_key.parent / 'predictions'
+    entries_by_doc = {}
+    for entry in entries:
+        fields = {
+            'producer_method', 'producer_sample', 'producer_rank', 'producer_output_key',
+            'producer_artifact_sha256', 'source_format', 'protein_science_contract_revision', 'boltz_native_identity',
+        }
+        if sequence:
+            fields |= _SEQUENCE_FIELDS
+        if not isinstance(entry, dict) or set(entry) != fields:
+            raise ValueError('producer candidate requires exact fields')
+        claimed_preview = entry.get('boltz_native_identity')
+        is_cf_boltz2 = isinstance(claimed_preview, dict) and claimed_preview.get('dialect') == COLABFOLD_CUDA_BOLTZ2_DIALECT
+        allowed_formats = ('pdb', 'mmcif') if is_cf_boltz2 else ('pdb',)
+        if (entry['producer_method'] != 'boltz' or entry['source_format'] not in allowed_formats
+                or type(entry['protein_science_contract_revision']) is not int
+                or entry['protein_science_contract_revision'] != 1):
+            raise ValueError('unsupported native Boltz producer candidate')
+        rank = entry['producer_rank']
+        if rank is not None and (type(rank) is not int or rank < 0):
+            raise ValueError('invalid producer rank')
+        document = entry['producer_output_key']
+        candidate = document
+        structure_key = document
+        if sequence:
+            metadata = {k: entry[k] for k in _SEQUENCE_FIELDS}
+            if (expected_task['owner'] not in ('BoltzFromSequenceTask', 'BoltzFromSequenceWithMSATask')
+                    or canonical_json_bytes({k: v for k, v in metadata.items() if k != 'producer_rank'})
+                    != canonical_json_bytes({k: v for k, v in expected_task['metadata'].items() if k != 'producer_rank'})):
+                raise ValueError('producer input identity differs from launch task')
+            _load_metadata(base64.b64encode(json.dumps(metadata).encode()).decode())
+            candidate = entry['producer_artifact_id']
+            prefix = entry['producer_artifact_key'] + '/'
+            if not isinstance(document, str) or not document.startswith(prefix):
+                raise ValueError('foreign producer document key')
+            structure_key = document[len(prefix):]
+        elif expected_task['owner'] != 'BoltzFromComplex' or entry['producer_sample'] != expected_task['namespace']:
+            raise ValueError('complex producer sample differs from launch task')
+        if not isinstance(document, str) or not document or document in entries_by_doc:
+            raise ValueError('duplicate or invalid producer document')
+        if not isinstance(structure_key, str) or PurePosixPath(structure_key).name != structure_key:
+            raise ValueError('invalid producer structure key')
+        entries_by_doc[document] = (entry, candidate, structure_key, is_cf_boltz2)
+    return ns, binding_artifact, manifest_artifact, base, entries_by_doc
+
+
+def _verify_boltz_lightweight_row(
+    job,
+    row,
+    root,
+    *,
+    prior,
+    authority_bundle,
+    task_cache,
+    structure_only=True,
+    required_roles=None,
+    need_structure_bytes=True,
+):
+    """Verify Boltz launch/task/manifest/receipt/DB/structure custody without reading .npz tensors."""
+    from pathlib import PurePosixPath
+    from services.boltz_scientific_persistence import _snapshot
+    from services.core_protein_scientific_contract import verified_regular_artifact
+    from services.storage_paths import same_storage_path
+
+    authority, authority_bytes, expected_tasks, workflow_artifact = authority_bundle
+    if not isinstance(prior, dict) or prior.get('workflow_inventory') != workflow_artifact:
+        raise ValueError('persisted publication receipt mismatch')
+    cand_prior = prior['candidates'][row.name]
+    manifest_key = Path(cand_prior['manifest']['path']).relative_to(root)
+    cache_key = manifest_key.as_posix()
+    cached_task = task_cache.get(cache_key)
+    if cached_task is None:
+        cached_task = _verify_boltz_task_manifest(root, authority, authority_bytes, expected_tasks, manifest_key)
+        task_cache[cache_key] = cached_task
+    ns, binding_artifact, manifest_artifact, base, entries_by_doc = cached_task
+    if ((prior.get('task_bindings') or {}).get(ns) != binding_artifact
+            or cand_prior.get('manifest') != manifest_artifact):
+        raise ValueError('persisted publication receipt mismatch')
+    if row.name not in entries_by_doc:
+        raise ValueError('missing selected producer document')
+    entry, candidate, structure_key, is_cf_boltz2 = entries_by_doc[row.name]
+    claimed = entry['boltz_native_identity']
+    if need_structure_bytes:
+        structure, source = _snapshot(root, (base / structure_key).as_posix())
+        if structure['sha256'] != entry['producer_artifact_sha256']:
+            raise ValueError('producer structure hash mismatch')
+    else:
+        structure, _size = verified_regular_artifact(
+            root, (base / structure_key).as_posix(), entry['producer_artifact_sha256'],
+        )
+        source = None
+    if is_cf_boltz2:
+        vectors = claimed.get('vectors')
+        if not isinstance(vectors, list) or len(vectors) != 1 or not isinstance(vectors[0], dict):
+            raise ValueError('invalid colabfold-cuda Boltz-2 vectors descriptor')
+        if (vectors[0].get('artifact_key') != claimed['aligned_error'].get('artifact_key')
+                or vectors[0].get('artifact_sha256') != claimed['aligned_error'].get('artifact_sha256')):
+            raise ValueError('colabfold-cuda Boltz-2 vector artifact disagrees with confidences artifact')
+        role_descriptors = {'pae': claimed['aligned_error'], 'metrics': claimed['confidence']}
+    else:
+        role_descriptors = {
+            'ledger': claimed['processed_structure'],
+            'pae': claimed['aligned_error'],
+            'plddt': claimed['vectors'][0],
+            'metrics': claimed['confidence'],
+        }
+    expected_artifacts = {'structure': structure, 'manifest': manifest_artifact}
+    for role, descriptor in role_descriptors.items():
+        key = descriptor['artifact_key']
+        if not isinstance(key, str) or PurePosixPath(key).name != key:
+            raise ValueError('invalid native artifact key')
+        expected_artifacts[role] = {
+            'path': str(root / base / key),
+            'sha256': descriptor['artifact_sha256'],
+        }
+    if cand_prior != expected_artifacts:
+        raise ValueError('persisted publication receipt mismatch')
+    confidence = row.confidence_metrics or {}
+    persisted_block = confidence.get('core_protein_scientific')
+    if (not isinstance(persisted_block, dict)
+            or persisted_block.get('schema_name') != 'boltz_scientific_design'
+            or persisted_block.get('schema_version') != 1
+            or persisted_block.get('design_id') != row.id
+            or persisted_block.get('candidate_id') != candidate
+            or persisted_block.get('document_id') != row.name
+            or persisted_block.get('producer') != {
+                k: entry[k] for k in ('producer_method', 'producer_sample', 'producer_rank', 'producer_output_key')
+            }
+            or persisted_block.get('artifacts') != expected_artifacts
+            or confidence.get('core_protein_candidate_artifacts') != expected_artifacts
+            or not same_storage_path(row.pdb_path, expected_artifacts['structure']['path'])
+            or not same_storage_path(row.json_path, expected_artifacts['metrics']['path'])
+            or not same_storage_path(row.aligned_error_path, expected_artifacts['pae']['path'])
+            or row.aligned_error_format != claimed['aligned_error']['format']
+            or row.aligned_error_key != claimed['aligned_error']['matrix_key']):
+        raise ValueError('persisted native design binding mismatch')
+    if not structure_only and required_roles is not None:
+        for role in required_roles:
+            if role in role_descriptors:
+                descriptor = role_descriptors[role]
+                verified_regular_artifact(
+                    root, (base / descriptor['artifact_key']).as_posix(), descriptor['artifact_sha256'],
+                )
+    block = {k: v for k, v in persisted_block.items() if k != 'design_id'}
+    snapshots = {'structure': source} if source is not None else {}
+    return dict(
+        design_id=row.id,
+        publication_root=root,
+        artifacts=expected_artifacts,
+        block=block,
+        snapshots=snapshots,
+    )
+
+
+async def verified_boltz_design(design, session, *, job=None) -> dict[str, Any]:
     """Return freshly verified native identity; no UUID allocation or DB writes.
 
     Verify selected bytes against launch/workflow authority and the committed
     receipt. Cohort admission is deliberately not repeated for a selected view.
     """
-    from paths import get_data_root, resolve_runtime_data_path
+    from paths import resolve_runtime_data_path
     with session.no_autoflush:
-        job = await session.scalar(select(Job).where(Job.id == design.job_id))
+        if job is None or str(getattr(job, 'id', None)) != str(design.job_id):
+            job = await session.scalar(select(Job).where(Job.id == design.job_id))
         if job is None or revision_for_job(job) != 1 or job.model_id not in ('boltz', 'boltz2'):
             raise ValueError('missing_producer_native_axis_ledger')
         if not isinstance(job.output_dir, str) or not job.output_dir:
@@ -85,9 +350,9 @@ async def verified_boltz_design(design, session) -> dict[str, Any]:
             Design.id == design.id, Design.job_id == job.id, Design.source_stage.is_(None)))
         if row is None:
             raise ValueError('foreign selected design')
-        prepared, receipt = _verified_publication(job, root, document=row.name)
+        prior, job_for_verify = _hydrate_boltz_publication(job)
+        prepared, receipt = _verified_publication(job_for_verify, root, document=row.name)
         selected = prepared[row.name]
-        prior = (job.provenance or {})['core_protein_candidate_publication']
         expected_receipt = dict(receipt,
             workflow_inventory=prior['workflow_inventory'],
             task_bindings={key: prior['task_bindings'][key] for key in receipt['task_bindings']},
@@ -134,7 +399,8 @@ async def verified_boltz_design(design, session) -> dict[str, Any]:
 def scalar_records_from_publication(design, job, read):
     """Scalar companion verification with persisted (not rehashed) coordinates."""
     from services.core_protein_result_contract import _persisted_candidate_artifacts
-    artifacts = _persisted_candidate_artifacts(job.provenance['core_protein_candidate_publication'], design)
+    from services.core_protein_scientific_contract import hydrate_candidate_publication
+    artifacts = _persisted_candidate_artifacts(hydrate_candidate_publication(job, cache_key_obj=read), design)
     block = design.confidence_metrics['core_protein_scientific']
     manifest = read(artifacts['manifest'])
     if manifest.get('schema_version') != 1 or manifest.get('schema_name') not in ('structure_producer_candidates', 'sequence_structure_producer_candidates'):
@@ -337,22 +603,119 @@ def retained_cp_metric(design, job, metric, params=None):
             design, metric, 'retained_native_evidence_unpublished_or_mapping_unavailable'))
 
 
-async def verified_native_design(design, session, *, structure_only=False):
-    return await verified_boltz_design(design, session)
+async def verified_native_design(
+    design,
+    session,
+    *,
+    structure_only=False,
+    required_roles=None,
+    parse_native=True,
+    verify_only=False,
+    job=None,
+):
+    if not structure_only and parse_native:
+        return await verified_boltz_design(design, session, job=job)
+    from paths import resolve_runtime_data_path
+    with session.no_autoflush:
+        if job is None or str(getattr(job, 'id', None)) != str(design.job_id):
+            job = await session.scalar(select(Job).where(Job.id == design.job_id))
+        if job is None or revision_for_job(job) != 1 or job.model_id not in ('boltz', 'boltz2'):
+            raise ValueError('missing_producer_native_axis_ledger')
+        if not isinstance(job.output_dir, str) or not job.output_dir:
+            raise ValueError('missing_producer_publication_root')
+        root = resolve_runtime_data_path(job.output_dir)
+        row = await session.scalar(select(Design).where(
+            Design.id == design.id, Design.job_id == job.id, Design.source_stage.is_(None)))
+        if row is None:
+            raise ValueError('foreign selected design')
+        prior, _ = _hydrate_boltz_publication(job)
+        authority_bundle = _verify_boltz_job_authority_and_inventory(job, root)
+        return _verify_boltz_lightweight_row(
+            job,
+            row,
+            root,
+            prior=prior,
+            authority_bundle=authority_bundle,
+            task_cache={},
+            structure_only=structure_only,
+            required_roles=required_roles,
+            need_structure_bytes=structure_only,
+        )
 
 
-async def scientific_document(design, session):
+def _batch_documents_sync(job, rows_by_id, designs, root):
+    from services.scientific_viewer_contract import ViewerDocument
+    prior, _ = _hydrate_boltz_publication(job)
+    authority_bundle = _verify_boltz_job_authority_and_inventory(job, root)
+    task_cache = {}
+    documents = {}
+    for design in designs:
+        row = rows_by_id.get(design.id)
+        if row is None:
+            continue
+        if (not isinstance(getattr(row, 'confidence_metrics', None), dict)
+                or not row.confidence_metrics.get('core_protein_scientific')):
+            continue
+        try:
+            selected = _verify_boltz_lightweight_row(
+                job,
+                row,
+                root,
+                prior=prior,
+                authority_bundle=authority_bundle,
+                task_cache=task_cache,
+                structure_only=True,
+                need_structure_bytes=False,
+            )
+            documents[design.id] = ViewerDocument(
+                documentId='primary',
+                candidateId=design.id,
+                contentSha256=selected['artifacts']['structure']['sha256'],
+                sourceKind=_structure_source_kind(selected['artifacts']['structure']['path']),
+            )
+        except (ValueError, TypeError, KeyError, IndexError, OSError, RuntimeError):
+            continue
+    return documents
+
+
+async def scientific_documents(designs, session, *, job=None):
+    """Resolve Boltz spatial documents for one Job with one batched verification pass and 0 .npz reads."""
+    from paths import resolve_runtime_data_path
+    from starlette.concurrency import run_in_threadpool
+    if not designs:
+        return {}
+    eligible = [
+        d for d in designs
+        if isinstance(getattr(d, 'confidence_metrics', None), dict)
+        and d.confidence_metrics.get('core_protein_scientific')
+    ]
+    if not eligible:
+        return {}
+    try:
+        job_id = eligible[0].job_id
+        with session.no_autoflush:
+            if job is None or str(getattr(job, 'id', None)) != str(job_id):
+                job = await session.scalar(select(Job).where(Job.id == job_id))
+            if job is None or revision_for_job(job) != 1 or job.model_id not in ('boltz', 'boltz2'):
+                return {}
+            if not isinstance(job.output_dir, str) or not job.output_dir:
+                return {}
+            ids = [d.id for d in eligible]
+            rows = (await session.execute(
+                select(Design).where(Design.id.in_(ids), Design.job_id == job.id, Design.source_stage.is_(None))
+            )).scalars().all()
+            rows_by_id = {row.id: row for row in rows}
+            root = resolve_runtime_data_path(job.output_dir)
+        return await run_in_threadpool(_batch_documents_sync, job, rows_by_id, eligible, root)
+    except (ValueError, TypeError, KeyError, IndexError, OSError, RuntimeError):
+        return {}
+
+
+async def scientific_document(design, session, *, job=None):
     # Missing compact materialization is not an invitation to legacy inference.
     if not isinstance(getattr(design, 'confidence_metrics', None), dict) or not design.confidence_metrics.get('core_protein_scientific'):
         return None
-    try:
-        selected = await verified_boltz_design(design, session)
-    except (ValueError, TypeError, KeyError, IndexError, OSError, RuntimeError):
-        return None
-    from services.scientific_viewer_contract import ViewerDocument
-    return ViewerDocument(documentId='primary', candidateId=design.id,
-        contentSha256=selected['artifacts']['structure']['sha256'],
-        sourceKind=_structure_source_kind(selected['artifacts']['structure']['path']))
+    return (await scientific_documents([design], session, job=job)).get(design.id)
 
 
 async def compute_persisted_native_metric(design, metric, session, *, selected=None):

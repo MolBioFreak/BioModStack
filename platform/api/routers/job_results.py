@@ -473,9 +473,9 @@ async def list_jobs(
     job_responses = []
     for job, design_count in rows:
         completed_stages = _dedupe_preserve_order(list(job.completed_stages or []))
-        if not summary and job.status in {JobStatus.COMPLETED.value, JobStatus.AWAITING_INPUT.value}:
+        if not summary and (design_count or 0) == 0 and job.status in {JobStatus.COMPLETED.value, JobStatus.AWAITING_INPUT.value}:
             review_count = _review_candidate_count_cached(job)
-            if (design_count or 0) == 0 and review_count is not None:
+            if review_count is not None:
                 design_count = review_count
         if (design_count or 0) == 0 and job.status in {JobStatus.COMPLETED.value, JobStatus.AWAITING_INPUT.value}:
             child_design_count = child_design_count_by_parent.get(job.id)

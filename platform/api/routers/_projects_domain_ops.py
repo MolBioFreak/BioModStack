@@ -971,13 +971,38 @@ def _preparation_document(preparation: ExperimentWorkflowPreparation) -> dict[st
 
 
 async def _run_group_document(session: AsyncSession, group: ExperimentRunGroup) -> dict[str, Any]:
-    runs = (await session.scalars(select(ExperimentWorkflowRun).where(ExperimentWorkflowRun.run_group_id == group.resource_id).order_by(ExperimentWorkflowRun.created_at, ExperimentWorkflowRun.resource_id))).all()
+    runs = (await session.scalars(
+        select(ExperimentWorkflowRun)
+        .where(ExperimentWorkflowRun.run_group_id == group.resource_id)
+        .order_by(ExperimentWorkflowRun.created_at, ExperimentWorkflowRun.resource_id)
+    )).all()
+    run_ids = [run.resource_id for run in runs]
+    attempts_by_run: dict[str, list[ExperimentRunAttempt]] = {rid: [] for rid in run_ids}
+    all_attempt_ids: list[str] = []
+    for idx in range(0, len(run_ids), 500):
+        chunk = run_ids[idx:idx + 500]
+        chunk_attempts = (await session.scalars(
+            select(ExperimentRunAttempt)
+            .where(ExperimentRunAttempt.workflow_run_id.in_(chunk))
+            .order_by(ExperimentRunAttempt.attempt_number, ExperimentRunAttempt.resource_id)
+        )).all()
+        for attempt in chunk_attempts:
+            attempts_by_run.setdefault(attempt.workflow_run_id, []).append(attempt)
+            all_attempt_ids.append(attempt.resource_id)
+    contexts_by_attempt: dict[str, ExperimentLaunchContext] = {}
+    for idx in range(0, len(all_attempt_ids), 500):
+        chunk = all_attempt_ids[idx:idx + 500]
+        chunk_contexts = (await session.scalars(
+            select(ExperimentLaunchContext)
+            .where(ExperimentLaunchContext.run_attempt_id.in_(chunk))
+        )).all()
+        for ctx in chunk_contexts:
+            contexts_by_attempt[ctx.run_attempt_id] = ctx
     items: list[dict[str, Any]] = []
     for run in runs:
-        attempts = (await session.scalars(select(ExperimentRunAttempt).where(ExperimentRunAttempt.workflow_run_id == run.resource_id).order_by(ExperimentRunAttempt.attempt_number))).all()
         projected_attempts = []
-        for attempt in attempts:
-            context = await session.scalar(select(ExperimentLaunchContext).where(ExperimentLaunchContext.run_attempt_id == attempt.resource_id))
+        for attempt in attempts_by_run.get(run.resource_id, []):
+            context = contexts_by_attempt.get(attempt.resource_id)
             projected_attempts.append({
                 "attempt_id": attempt.resource_id, "attempt_number": attempt.attempt_number,
                 "preparation_id": attempt.preparation_id, "state": attempt.state,
@@ -1451,14 +1476,16 @@ async def get_retained_native_artifact(project_id: str, receipt_id: str, artifac
                                        session: AsyncSession = Depends(get_experiment_session)):
     from fastapi.responses import FileResponse
     from pathlib import PurePosixPath
-    from services.global_experiments.receipts import retained_native_result
+    from services.global_experiments.receipts import retained_native_artifact
     from services.family_msa.publication import CustodyError
     await _require_mutation_owner(request, session, resource_id=project_id)
     try:
-        _, files = await retained_native_result(session, workspace_id=project_id, receipt_id=receipt_id)
-        for entry, path in files:
-            if entry['resource_id'] == artifact_id:
-                return FileResponse(path, media_type=entry['media_type'], filename=PurePosixPath(entry['logical_path']).name)
-        raise HTTPException(404, "Retained native artifact not found")
+        found = await retained_native_artifact(
+            session, workspace_id=project_id, receipt_id=receipt_id, artifact_id=artifact_id,
+        )
+        if found is None:
+            raise HTTPException(404, "Retained native artifact not found")
+        _, entry, path = found
+        return FileResponse(path, media_type=entry['media_type'], filename=PurePosixPath(entry['logical_path']).name)
     except (CustodyError, ValidationFailure, ValueError, KeyError, TypeError) as exc:
         raise HTTPException(409, "Retained native result is unavailable or changed") from exc

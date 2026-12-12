@@ -158,8 +158,21 @@ def _same_storage_path(left: str | None, right: str | None) -> bool:
         return False
 
 
-def verify_publication(job, design, root, *, confidence=True, scalar_only=False):
+def verify_publication(
+    job,
+    design,
+    root,
+    *,
+    confidence=True,
+    scalar_only=False,
+    required_roles=None,
+    parse_native=True,
+    verify_only=False,
+    hydrated_pub=None,
+):
     """No DB mutation, inference or retrospective publication of discovered files."""
+    from services.core_protein_scientific_contract import verified_regular_artifact
+
     rev = revision_for_job(job)
     if (job.model_id != 'opendde' or rev not in (None, 1)
             or design.job_id != job.id or design.source_stage is not None):
@@ -169,13 +182,35 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False)
     if native['producer_method'] != 'opendde' or native['source_format'] != 'mmcif':
         raise ValueError('foreign native producer')
     artifacts = (design.confidence_metrics or {})['core_protein_candidate_artifacts']
-    published = job.provenance['core_protein_candidate_publication']['candidates'][design.name]
+    if hydrated_pub is not None:
+        pub_receipt = hydrated_pub
+    else:
+        from services.storage_blobs import hydrate_if_blob_ref
+        pub_receipt = hydrate_if_blob_ref(job.provenance['core_protein_candidate_publication'])
+    published = pub_receipt['candidates'][design.name]
     required = ('structure', 'metrics') if confidence else ('structure',)
     if (any(artifacts.get(key) != published.get(key) for key in required)
             or not _same_storage_path(design.pdb_path, artifacts['structure']['path'])
             or (confidence and not _same_storage_path(design.json_path, artifacts['metrics']['path']))):
         raise ValueError('foreign persisted native candidate')
-    snapshots = {key: _checked(root, artifacts[key])[1] for key in required}
+    req_set = set(required_roles) if required_roles is not None else None
+    need_struct_bytes = (
+        not verify_only
+        and (not confidence or parse_native or req_set is None or 'structure' in req_set)
+    )
+    snapshots = {}
+    snapshot_sizes = {}
+    if need_struct_bytes:
+        _, struct_raw = _checked(root, artifacts['structure'])
+        snapshots['structure'] = struct_raw
+        struct_size = len(struct_raw)
+    else:
+        struct_art, struct_size = verified_regular_artifact(
+            root, _key(root, artifacts['structure']['path']), artifacts['structure']['sha256'],
+        )
+        if struct_art != artifacts['structure']:
+            raise ValueError('changed native publication artifact')
+    snapshot_sizes['structure'] = struct_size
     if artifacts['structure']['sha256'] != native['producer_artifact_sha256']:
         raise ValueError('foreign native structure digest')
     matches = []
@@ -201,7 +236,7 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False)
             binding = bindings[key]
             if (candidates[key] != native or binding['source_format'] != 'mmcif'
                     or binding['sha256'] != artifacts['structure']['sha256']
-                    or binding['size_bytes'] != len(snapshots['structure'])
+                    or binding['size_bytes'] != struct_size
                     or binding['published_relative_path'] != _key(root, design.pdb_path)):
                 raise ValueError('foreign native publication binding')
             matches.append((binding, pub))
@@ -213,6 +248,7 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False)
         design_id=design.id,
         publication_root=root,
         snapshots=snapshots,
+        snapshot_sizes=snapshot_sizes,
         artifacts=dict(artifacts),
         block=dict(candidate_id=native['producer_output_key'], document_id=native['producer_output_key']),
         source_kind='mmcif',
@@ -228,24 +264,46 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False)
         if scalar_only and kind != 'metrics':
             continue
         key = str(Path(binding['published_relative_path']).parent / name)
-        artifact, raw = _snapshot(root, key)
+        role_needed = scalar_only or req_set is None or kind in req_set
+        stat_only = verify_only or (not role_needed)
         if descriptors is not None:
             expected = descriptors[kind]
-            if (expected['published_relative_path'] != key or expected['sha256'] != artifact['sha256']
-                    or expected['size_bytes'] != len(raw)):
+            if expected['published_relative_path'] != key:
                 raise ValueError('changed native confidence publication')
+            if stat_only:
+                artifact, raw_size = verified_regular_artifact(
+                    root, key, expected['sha256'], expected_size=expected['size_bytes'],
+                )
+                raw = None
+            else:
+                artifact, raw = _snapshot(root, key)
+                raw_size = len(raw)
+                if expected['sha256'] != artifact['sha256'] or expected['size_bytes'] != raw_size:
+                    raise ValueError('changed native confidence publication')
         else:
             expected = returned[key]
-            if expected.sha256 != artifact['sha256'] or expected.size_bytes != len(raw):
-                raise ValueError('changed returned native confidence')
-        if kind == 'metrics' and (artifact != artifacts['metrics'] or raw != snapshots['metrics']):
+            if stat_only:
+                artifact, raw_size = verified_regular_artifact(
+                    root, key, expected.sha256, expected_size=expected.size_bytes,
+                )
+                raw = None
+            else:
+                artifact, raw = _snapshot(root, key)
+                raw_size = len(raw)
+                if expected.sha256 != artifact['sha256'] or expected.size_bytes != raw_size:
+                    raise ValueError('changed returned native confidence')
+        if kind == 'metrics' and artifact != artifacts['metrics']:
             raise ValueError('foreign native summary pairing')
         selected['artifacts'][kind] = artifact
-        selected['snapshots'][kind] = raw
-    if scalar_only:
+        selected['snapshot_sizes'][kind] = raw_size
+        if raw is not None:
+            selected['snapshots'][kind] = raw
+    if scalar_only or verify_only or not parse_native:
         return selected
+    use_pae = selected['snapshots'].get('pae') if (req_set is None or 'pae' in req_set) else None
+    use_metrics = selected['snapshots'].get('metrics') if (req_set is None or 'metrics' in req_set) else None
     selected['native'] = derive_native_identity(
-        snapshots['structure'], selected['snapshots']['pae'], snapshots['metrics'], selected['block'],
+        snapshots['structure'], use_pae, use_metrics, selected['block'],
         dialect=dialect,
     )
     return selected
@@ -257,10 +315,14 @@ def derive_native_identity(source, full_raw, summary_raw, binding, *, dialect=No
     import numpy as np
     from services.aligned_error_utils import load_native_confidence_payload
     cif = MMCIF2Dict(StringIO(source.decode('utf-8')))
-    full, is_cf = load_native_confidence_payload(
-        full_raw, dialect=dialect, colabfold_dialect=COLABFOLD_CUDA_DIALECT,
+    full, is_cf = (
+        load_native_confidence_payload(
+            full_raw, dialect=dialect, colabfold_dialect=COLABFOLD_CUDA_DIALECT,
+        )
+        if full_raw is not None
+        else (None, dialect == COLABFOLD_CUDA_DIALECT)
     )
-    summary = _json(summary_raw)
+    summary = _json(summary_raw) if summary_raw is not None else None
 
     required_fields = (
         'id', 'label_atom_id', 'type_symbol', 'label_comp_id',
@@ -276,36 +338,36 @@ def derive_native_identity(source, full_raw, summary_raw, binding, *, dialect=No
     if columns['id'] != [str(i + 1) for i in range(count)]:
         raise ValueError('reordered native atom positions')
 
-    if is_cf:
-        raw_plddts = full['atom_plddts']
-        if (not isinstance(raw_plddts, list) or len(raw_plddts) != count
-                or any(type(v) not in (float, int) or not math.isfinite(v) or not 0 <= v <= 100 for v in raw_plddts)):
-            raise ValueError('invalid colabfold-cuda atom_plddts vector')
-        values = [float(v) / 100.0 for v in raw_plddts]
-        atom_chain_ids = full.get('atom_chain_ids')
-        if atom_chain_ids is not None:
-            if not isinstance(atom_chain_ids, list) or len(atom_chain_ids) != count:
-                raise ValueError('invalid colabfold-cuda atom_chain_ids vector')
-        token_chain_ids = full['token_chain_ids']
-        token_res_ids = full['token_res_ids']
-        if (not isinstance(token_chain_ids, list) or not isinstance(token_res_ids, list)
-                or len(token_chain_ids) != len(token_res_ids) or not token_chain_ids
-                or any(not isinstance(c, str) or not c.strip() for c in token_chain_ids)
-                or any(type(r) is not int or r < 1 for r in token_res_ids)):
-            raise ValueError('invalid colabfold-cuda token axis metadata')
-        atom_map, asym = None, None
-        bfactor_tol = 0.015
-    else:
-        values = full['atom_plddt']
-        atom_map, asym = full['atom_to_token_idx'], full['token_asym_id']
-        if (len(values) != count or len(atom_map) != count
-                or any(type(v) not in (float, int) or not math.isfinite(v) or not 0 <= v <= 1 for v in values)
-                or any(type(i) is not int or i < 0 for i in atom_map + asym)):
-            raise ValueError('invalid native confidence vector/map')
-        atom_chain_ids = None
-        token_chain_ids = None
-        token_res_ids = None
-        bfactor_tol = 0.005051
+    values = None
+    atom_map = asym = None
+    atom_chain_ids = token_chain_ids = token_res_ids = None
+    bfactor_tol = 0.005051
+    if full is not None:
+        if is_cf:
+            raw_plddts = full['atom_plddts']
+            if (not isinstance(raw_plddts, list) or len(raw_plddts) != count
+                    or any(type(v) not in (float, int) or not math.isfinite(v) or not 0 <= v <= 100 for v in raw_plddts)):
+                raise ValueError('invalid colabfold-cuda atom_plddts vector')
+            values = [float(v) / 100.0 for v in raw_plddts]
+            atom_chain_ids = full.get('atom_chain_ids')
+            if atom_chain_ids is not None:
+                if not isinstance(atom_chain_ids, list) or len(atom_chain_ids) != count:
+                    raise ValueError('invalid colabfold-cuda atom_chain_ids vector')
+            token_chain_ids = full['token_chain_ids']
+            token_res_ids = full['token_res_ids']
+            if (not isinstance(token_chain_ids, list) or not isinstance(token_res_ids, list)
+                    or len(token_chain_ids) != len(token_res_ids) or not token_chain_ids
+                    or any(not isinstance(c, str) or not c.strip() for c in token_chain_ids)
+                    or any(type(r) is not int or r < 1 for r in token_res_ids)):
+                raise ValueError('invalid colabfold-cuda token axis metadata')
+            bfactor_tol = 0.015
+        else:
+            values = full['atom_plddt']
+            atom_map, asym = full['atom_to_token_idx'], full['token_asym_id']
+            if (len(values) != count or len(atom_map) != count
+                    or any(type(v) not in (float, int) or not math.isfinite(v) or not 0 <= v <= 1 for v in values)
+                    or any(type(i) is not int or i < 0 for i in atom_map + asym)):
+                raise ValueError('invalid native confidence vector/map')
 
     polymer = dict(zip(cif.get('_entity_poly.entity_id', []), cif.get('_entity_poly.type', []), strict=True))
     atom_rows, tokens, chains = [], [], {}
@@ -359,29 +421,34 @@ def derive_native_identity(source, full_raw, summary_raw, binding, *, dialect=No
             expected_asym.append(chain_index)
         expected_map.append(len(tokens) - 1)
         bfactor = float(row['B_iso_or_equiv'])
-        if not math.isfinite(bfactor) or abs(bfactor / 100 - values[i]) > bfactor_tol:
+        if not math.isfinite(bfactor):
+            raise ValueError('native atom confidence/CIF disagreement')
+        if values is not None and abs(bfactor / 100 - values[i]) > bfactor_tol:
             raise ValueError('native atom confidence/CIF disagreement')
 
-    if is_cf:
-        if len(token_chain_ids) != len(tokens):
-            raise ValueError('colabfold-cuda token_chain_ids length disagrees with CIF tokens')
-        for idx, tok in enumerate(tokens):
-            if token_chain_ids[idx] not in (tok['label_asym_id'], tok['auth_asym_id']):
-                raise ValueError('colabfold-cuda token_chain_ids disagrees with CIF token chain')
-            if token_res_ids[idx] not in (tok['auth_seq_id'], tok['label_seq_id']):
-                raise ValueError('colabfold-cuda token_res_ids disagrees with CIF token residue')
-        pae = full['pae']
-        pae_matrix_key = 'pae'
-    else:
-        if atom_map != expected_map or asym != expected_asym:
-            raise ValueError('native token/chain mapping disagrees with source contract')
-        pae = full['token_pair_pae']
-        pae_matrix_key = 'token_pair_pae'
+    pae = None
+    pae_matrix_key = None
+    if full is not None:
+        if is_cf:
+            if len(token_chain_ids) != len(tokens):
+                raise ValueError('colabfold-cuda token_chain_ids length disagrees with CIF tokens')
+            for idx, tok in enumerate(tokens):
+                if token_chain_ids[idx] not in (tok['label_asym_id'], tok['auth_asym_id']):
+                    raise ValueError('colabfold-cuda token_chain_ids disagrees with CIF token chain')
+                if token_res_ids[idx] not in (tok['auth_seq_id'], tok['label_seq_id']):
+                    raise ValueError('colabfold-cuda token_res_ids disagrees with CIF token residue')
+            pae = full['pae']
+            pae_matrix_key = 'pae'
+        else:
+            if atom_map != expected_map or asym != expected_asym:
+                raise ValueError('native token/chain mapping disagrees with source contract')
+            pae = full['token_pair_pae']
+            pae_matrix_key = 'token_pair_pae'
 
-    n = len(tokens)
-    if (not isinstance(pae, np.ndarray) or pae.ndim != 2 or pae.shape != (n, n)
-            or pae.dtype.kind not in 'iuf' or not bool(np.isfinite(pae).all()) or bool((pae < 0).any())):
-        raise ValueError('invalid native token PAE')
+        n = len(tokens)
+        if (not isinstance(pae, np.ndarray) or pae.ndim != 2 or pae.shape != (n, n)
+                or pae.dtype.kind not in 'iuf' or not bool(np.isfinite(pae).all()) or bool((pae < 0).any())):
+            raise ValueError('invalid native token PAE')
     axis = lambda rows: dict(binding, source_sha256=hashlib.sha256(source).hexdigest(), residues=rows)
     entity_ids = {entity: i for i, entity in enumerate(sorted({value[2] for value in chains.values()}))}
     chain_map = [
@@ -392,10 +459,18 @@ def derive_native_identity(source, full_raw, summary_raw, binding, *, dialect=No
         )
         for chain, (index, auth, entity) in chains.items()
     ]
-    k = len(chains)
-    if (len(summary['chain_ptm']) != k or len(summary['chain_pair_iptm']) != k
-            or any(len(row) != k for row in summary['chain_pair_iptm'])):
-        raise ValueError('invalid native chain matrix shape')
+    chains_ptm = None
+    pair_chains_iptm = None
+    if summary is not None:
+        k = len(chains)
+        if (len(summary['chain_ptm']) != k or len(summary['chain_pair_iptm']) != k
+                or any(len(row) != k for row in summary['chain_pair_iptm'])):
+            raise ValueError('invalid native chain matrix shape')
+        chains_ptm = {str(i): v for i, v in enumerate(summary['chain_ptm'])}
+        pair_chains_iptm = {
+            str(i): {str(j): v for j, v in enumerate(row)}
+            for i, row in enumerate(summary['chain_pair_iptm'])
+        }
     return dict(
         atom_axis=axis(atom_rows),
         token_axis=axis(tokens),
@@ -403,11 +478,8 @@ def derive_native_identity(source, full_raw, summary_raw, binding, *, dialect=No
         pae=pae,
         pae_matrix_key=pae_matrix_key,
         chain_index_map=chain_map,
-        chains_ptm={str(i): v for i, v in enumerate(summary['chain_ptm'])},
-        pair_chains_iptm={
-            str(i): {str(j): v for j, v in enumerate(row)}
-            for i, row in enumerate(summary['chain_pair_iptm'])
-        },
+        chains_ptm=chains_ptm,
+        pair_chains_iptm=pair_chains_iptm,
     )
 
 
@@ -513,15 +585,35 @@ def project_round_roles(selected, job):
     return roles, dict(source='binder_round_step.input_components', input_to_output_chain=mapping)
 
 
-async def verified_native_design(design, session, *, structure_only=False, scalar_only=False):
-    from paths import get_data_root, resolve_runtime_data_path
+async def verified_native_design(
+    design,
+    session,
+    *,
+    structure_only=False,
+    scalar_only=False,
+    required_roles=None,
+    parse_native=True,
+    verify_only=False,
+    job=None,
+):
+    from paths import resolve_runtime_data_path
     with session.no_autoflush:
-        job = await session.scalar(select(Job).where(Job.id == design.job_id))
+        if job is None or str(getattr(job, 'id', None)) != str(design.job_id):
+            job = await session.scalar(select(Job).where(Job.id == design.job_id))
         row = await session.scalar(select(Design).where(Design.id == design.id, Design.job_id == design.job_id))
         if job is None or row is None or not job.output_dir:
             raise ValueError('missing native publication owner')
         root = resolve_runtime_data_path(job.output_dir)
-        return verify_publication(job, row, root, confidence=not structure_only, scalar_only=scalar_only)
+        return verify_publication(
+            job,
+            row,
+            root,
+            confidence=not structure_only,
+            scalar_only=scalar_only,
+            required_roles=required_roles,
+            parse_native=parse_native,
+            verify_only=verify_only,
+        )
 
 
 SCALAR_DESCRIPTORS = tuple(
@@ -560,7 +652,8 @@ def scalar_records_from_publication(design, job, read):
     from services.core_protein_result_contract import _persisted_candidate_artifacts
     from paths import get_data_root, resolve_runtime_data_path
     _assert_v2_provenance(job, design)
-    artifacts = _persisted_candidate_artifacts(job.provenance['core_protein_candidate_publication'], design)
+    from services.core_protein_scientific_contract import hydrate_candidate_publication
+    artifacts = _persisted_candidate_artifacts(hydrate_candidate_publication(job, cache_key_obj=read), design)
     native = design.provenance['native_producer']
     root = resolve_runtime_data_path(job.output_dir)
     key = native['producer_output_key']
@@ -656,12 +749,103 @@ def scalar_records(summary, source, *, producer_version=PINNED_PRODUCER, dialect
 scalar_metric_records = scalar_records
 
 
-async def scientific_document(design, session):
+def _batch_documents_sync(job, rows_by_id, designs, root):
+    from services.core_protein_scientific_contract import verified_regular_artifact
+    from services.storage_blobs import hydrate_if_blob_ref
+    pub_receipt = hydrate_if_blob_ref(job.provenance['core_protein_candidate_publication'])
+    published_map = pub_receipt['candidates']
+    candidate_map = {}
+    seen = set()
+    for entry in job.provenance['opendde_primary_publication']:
+        pub = _json(_checked(root, entry['publication'])[1])
+        manifest = _json(_checked(root, entry['producer_manifest'])[1])
+        if (pub['schema_name'] != 'structure_producer_publication' or pub['schema_version'] != 1
+                or manifest['schema_name'] not in ('structure_producer_candidates', 'sequence_structure_producer_candidates')
+                or manifest['schema_version'] != 1
+                or pub['producer_manifest']['sha256'] != entry['producer_manifest']['sha256']
+                or pub['producer_manifest']['relative_path'] != _key(root, entry['producer_manifest']['path'])):
+            raise ValueError('foreign native publication')
+        candidates = {c['producer_output_key']: c for c in manifest['candidates']}
+        bindings = {b['producer_output_key']: b for b in pub['bindings']}
+        if (not candidates or len(candidates) != len(manifest['candidates'])
+                or len(bindings) != len(pub['bindings']) or set(bindings) != set(candidates)
+                or seen.intersection(candidates)):
+            raise ValueError('duplicate or incomplete native publication')
+        seen.update(candidates)
+        for key, cand in candidates.items():
+            candidate_map[key] = (cand, bindings[key], pub)
+    documents = {}
+    for design in designs:
+        row = rows_by_id.get(design.id)
+        if row is None or row.source_stage is not None:
+            continue
+        try:
+            _assert_v2_provenance(job, row)
+            native = (row.provenance or {})['native_producer']
+            if native['producer_method'] != 'opendde' or native['source_format'] != 'mmcif':
+                continue
+            artifacts = (row.confidence_metrics or {})['core_protein_candidate_artifacts']
+            published = published_map[row.name]
+            if (artifacts.get('structure') != published.get('structure')
+                    or not _same_storage_path(row.pdb_path, artifacts['structure']['path'])):
+                continue
+            if artifacts['structure']['sha256'] != native['producer_artifact_sha256']:
+                continue
+            key = native['producer_output_key']
+            if key not in candidate_map:
+                continue
+            cand, binding, matched_pub = candidate_map[key]
+            if (cand != native or binding['source_format'] != 'mmcif'
+                    or binding['sha256'] != artifacts['structure']['sha256']
+                    or binding['published_relative_path'] != _key(root, row.pdb_path)):
+                continue
+            _resolve_dialect_and_producer(native, binding, matched_pub)
+            struct_art, _struct_size = verified_regular_artifact(
+                root,
+                _key(root, artifacts['structure']['path']),
+                artifacts['structure']['sha256'],
+                expected_size=binding['size_bytes'],
+            )
+            if struct_art != artifacts['structure']:
+                continue
+            documents[design.id] = ViewerDocument(
+                documentId='primary',
+                candidateId=design.id,
+                contentSha256=artifacts['structure']['sha256'],
+                sourceKind='mmcif',
+            )
+        except _ERRORS:
+            continue
+    return documents
+
+
+async def scientific_documents(designs, session, *, job=None):
+    """Resolve OpenDDE v2 spatial documents for one Job with one batched verification pass."""
+    from paths import resolve_runtime_data_path
+    from starlette.concurrency import run_in_threadpool
+    if not designs:
+        return {}
     try:
-        selected = await verified_native_design(design, session, structure_only=True)
-        return _document(design, selected)
+        job_id = designs[0].job_id
+        with session.no_autoflush:
+            if job is None or str(getattr(job, 'id', None)) != str(job_id):
+                job = await session.scalar(select(Job).where(Job.id == job_id))
+            rev = revision_for_job(job) if job is not None else None
+            if job is None or job.model_id != 'opendde' or rev not in (None, 1) or not job.output_dir:
+                return {}
+            ids = [d.id for d in designs]
+            rows = (await session.execute(
+                select(Design).where(Design.id.in_(ids), Design.job_id == job.id, Design.source_stage.is_(None))
+            )).scalars().all()
+            rows_by_id = {row.id: row for row in rows}
+            root = resolve_runtime_data_path(job.output_dir)
+        return await run_in_threadpool(_batch_documents_sync, job, rows_by_id, designs, root)
     except _ERRORS:
-        return None
+        return {}
+
+
+async def scientific_document(design, session, *, job=None):
+    return (await scientific_documents([design], session, job=job)).get(design.id)
 
 
 def _document(design, selected):
@@ -682,7 +866,13 @@ def _unavailable(design, metric):
 
 async def compute_persisted_native_metric(design, metric, session, *, selected=None):
     try:
-        selected = selected or await verified_native_design(design, session)
+        if metric == 'residue_plddt':
+            req = ('structure', 'pae')
+        elif metric == 'chain_metrics':
+            req = ('structure', 'metrics')
+        else:
+            raise ValueError('unsupported native metric')
+        selected = selected or await verified_native_design(design, session, required_roles=req)
         if selected['design_id'] != design.id or selected.get('source_kind') != 'mmcif':
             raise ValueError('foreign selected native snapshot')
         native = selected['native']
@@ -701,6 +891,8 @@ async def compute_persisted_native_metric(design, metric, session, *, selected=N
             native_positions=[r['index'] for r in axis['residues']],
         )
         if metric == 'residue_plddt':
+            if native.get('atom_values') is None or 'pae' not in selected.get('artifacts', {}):
+                raise ValueError('missing native full_detail atom_plddt')
             return ScientificAtomMetric(
                 **payload,
                 metric='atom_plddt',
@@ -709,6 +901,9 @@ async def compute_persisted_native_metric(design, metric, session, *, selected=N
                 values=native['atom_values'],
             )
         if metric == 'chain_metrics':
+            if (native.get('chains_ptm') is None or native.get('pair_chains_iptm') is None
+                    or 'metrics' not in selected.get('artifacts', {})):
+                raise ValueError('missing native summary chain_metrics')
             return ScientificChainMetric(
                 **payload,
                 metric=metric,
@@ -726,7 +921,7 @@ async def compute_persisted_native_metric(design, metric, session, *, selected=N
 
 async def compute_persisted_pae(design, params, session, *, selected=None):
     try:
-        selected = selected or await verified_native_design(design, session)
+        selected = selected or await verified_native_design(design, session, required_roles=('structure', 'pae'))
         if selected['design_id'] != design.id or selected.get('source_kind') != 'mmcif':
             raise ValueError('foreign selected native snapshot')
         native = selected['native']

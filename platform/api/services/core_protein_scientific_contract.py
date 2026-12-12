@@ -6,13 +6,20 @@ must supply approved descriptors and consumers must supply trusted source identi
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from copy import deepcopy
+import hashlib
 import json
 import math
+import os
+from pathlib import Path, PurePosixPath
 import re
+import stat
+import threading
 from types import MappingProxyType
 from typing import Any
+import weakref
 
 REVISION_KEY = "core_protein_scientific_contract"
 REVISION = 1
@@ -240,7 +247,152 @@ def validate_metrics(payloads: list, descriptors: list, *, expected_source: Mapp
     return result
 
 
-async def native_spatial_consumer(design, session):
+_VERIFIED_ARTIFACT_STAMPS_LOCK = threading.Lock()
+_VERIFIED_ARTIFACT_STAMPS: OrderedDict[tuple[Any, ...], int] = OrderedDict()
+_VERIFIED_ARTIFACT_STAMPS_MAX = 4096
+_READ_SCOPED_PUB_CACHE: "weakref.WeakKeyDictionary[Any, dict[tuple[str, str], Any]]" = weakref.WeakKeyDictionary()
+
+
+def clear_verified_artifact_stamps() -> None:
+    """Clear the process-level verified scientific artifact stamp cache."""
+    with _VERIFIED_ARTIFACT_STAMPS_LOCK:
+        _VERIFIED_ARTIFACT_STAMPS.clear()
+
+
+def hydrate_candidate_publication(job: Any, *, cache_key_obj: Any = None) -> Any:
+    """Hydrate Job.provenance['core_protein_candidate_publication'] once per request scope."""
+    from services.storage_blobs import hydrate_if_blob_ref, is_blob_ref
+
+    raw = (getattr(job, "provenance", None) or {}).get("core_protein_candidate_publication")
+    if not is_blob_ref(raw):
+        return raw
+    if cache_key_obj is not None:
+        try:
+            bucket = _READ_SCOPED_PUB_CACHE.get(cache_key_obj)
+        except TypeError:
+            bucket = None
+        cache_key = (str(getattr(job, "id", "")), str(raw.get("sha256", "")))
+        if bucket is not None and cache_key in bucket:
+            return bucket[cache_key]
+        hydrated = hydrate_if_blob_ref(raw)
+        try:
+            if bucket is None:
+                bucket = {}
+                _READ_SCOPED_PUB_CACHE[cache_key_obj] = bucket
+            bucket[cache_key] = hydrated
+        except TypeError:
+            pass
+        return hydrated
+    return hydrate_if_blob_ref(raw)
+
+
+def verified_regular_artifact(
+    root: Path,
+    key: str,
+    expected_sha256: str,
+    *,
+    expected_size: int | None = None,
+    allow_empty: bool = False,
+) -> tuple[dict[str, str], int]:
+    """Verify one immutable regular file with O_NOFOLLOW traversal and full stat+inode+mode+ctime stamp.
+
+    On warm hits for unchanged regular files, verifies O_NOFOLLOW component traversal,
+    realpath containment, S_ISREG, and (dev, ino, mode, size, mtime_ns, ctime_ns)
+    against the previously full-body-hashed digest without re-reading the body.
+    Any change in inode, mode, size, mtime_ns, ctime_ns, realpath, or expected digest
+    forces a full descriptor-bound SHA-256 read and verification.
+    """
+    if not isinstance(key, str) or not key or "\\" in key:
+        raise ValueError("invalid publication artifact key")
+    parts = PurePosixPath(key)
+    if parts.is_absolute() or parts.as_posix() != key or any(p in (".", "..") for p in parts.parts):
+        raise ValueError("noncanonical publication artifact key")
+    root_path = Path(root)
+    root_real = os.path.realpath(root_path)
+    fd = os.open(root_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for component in parts.parts[:-1]:
+            next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        data_fd = os.open(parts.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+    try:
+        before = os.fstat(data_fd)
+        if not stat.S_ISREG(before.st_mode) or (before.st_mode & 0o7000):
+            raise ValueError("publication artifact is not regular")
+        if not allow_empty and before.st_size == 0:
+            raise ValueError("empty publication artifact")
+        if expected_size is not None and before.st_size != expected_size:
+            raise ValueError("changed native publication artifact")
+        full_path = root_path / key
+        real_target = os.path.realpath(full_path)
+        if real_target != root_real and not real_target.startswith(root_real + os.sep):
+            raise ValueError("publication artifact escapes root")
+        stamp = (
+            root_real,
+            key,
+            real_target,
+            before.st_dev,
+            before.st_ino,
+            before.st_mode,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+            expected_sha256,
+        )
+        with _VERIFIED_ARTIFACT_STAMPS_LOCK:
+            cached_size = _VERIFIED_ARTIFACT_STAMPS.get(stamp)
+            if cached_size is not None:
+                _VERIFIED_ARTIFACT_STAMPS.move_to_end(stamp)
+                return {"path": str(full_path), "sha256": expected_sha256}, cached_size
+        digest = hashlib.sha256()
+        size = 0
+        while True:
+            chunk = os.read(data_fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            size += len(chunk)
+        if not allow_empty and size == 0:
+            raise ValueError("empty publication artifact")
+        if digest.hexdigest() != expected_sha256 or (expected_size is not None and size != expected_size):
+            raise ValueError("changed native publication artifact")
+        after = os.fstat(data_fd)
+        if (
+            (after.st_dev, after.st_ino, after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+            == (before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+        ):
+            with _VERIFIED_ARTIFACT_STAMPS_LOCK:
+                _VERIFIED_ARTIFACT_STAMPS[stamp] = size
+                _VERIFIED_ARTIFACT_STAMPS.move_to_end(stamp)
+                while len(_VERIFIED_ARTIFACT_STAMPS) > _VERIFIED_ARTIFACT_STAMPS_MAX:
+                    _VERIFIED_ARTIFACT_STAMPS.popitem(last=False)
+        return {"path": str(full_path), "sha256": expected_sha256}, size
+    finally:
+        os.close(data_fd)
+
+
+def _consumer_for_job(job: Any):
+    if job is None or revision_for_job(job) != 1:
+        raise ValueError('missing_native_spatial_authority')
+    if job.model_id in ('boltz', 'boltz2'):
+        from services import boltz_scientific_consumer
+        return boltz_scientific_consumer
+    if job.model_id == 'protenix':
+        from services import protenix_scientific_consumer
+        return protenix_scientific_consumer
+    if job.model_id == 'opendde':
+        from services import opendde_scientific_consumer
+        return opendde_scientific_consumer
+    if job.model_id == 'esmfold2':
+        from services import esmfold2_scientific_consumer
+        return esmfold2_scientific_consumer
+    return None
+
+
+async def native_spatial_consumer(design, session, *, job=None):
     """Model applicability comes from the owning Job, never the revision alone.
 
     Native token arrays and structure-residue axes stay distinct. Marked
@@ -249,59 +401,102 @@ async def native_spatial_consumer(design, session):
     from sqlalchemy import select
     from database import Job
     with session.no_autoflush:
-        job = await session.scalar(select(Job).where(Job.id == design.job_id))
-        if job is None or revision_for_job(job) != 1:
-            raise ValueError('missing_native_spatial_authority')
-        if job.model_id in ('boltz', 'boltz2'):
-            from services import boltz_scientific_consumer
-            return boltz_scientific_consumer
-        if job.model_id == 'protenix':
-            from services import protenix_scientific_consumer
-            return protenix_scientific_consumer
-        if job.model_id == 'opendde':
-            from services import opendde_scientific_consumer
-            return opendde_scientific_consumer
-        if job.model_id == 'esmfold2':
-            from services import esmfold2_scientific_consumer
-            return esmfold2_scientific_consumer
-    return None
+        if job is None or str(getattr(job, 'id', None)) != str(design.job_id):
+            job = await session.scalar(select(Job).where(Job.id == design.job_id))
+        return _consumer_for_job(job)
 
 
-async def scientific_document(design, session):
+async def scientific_document(design, session, *, job=None):
     """Only publish a spatial document for a proven model-native dialect."""
-    consumer = await native_spatial_consumer(design, session)
-    return await consumer.scientific_document(design, session) if consumer is not None else None
+    from sqlalchemy import select
+    from database import Job
+    with session.no_autoflush:
+        if job is None or str(getattr(job, 'id', None)) != str(design.job_id):
+            job = await session.scalar(select(Job).where(Job.id == design.job_id))
+        consumer = _consumer_for_job(job)
+    if consumer is None:
+        return None
+    try:
+        return await consumer.scientific_document(design, session, job=job)
+    except TypeError:
+        return await consumer.scientific_document(design, session)
 
 
-async def scientific_documents(designs, session):
+async def scientific_documents(designs, session, *, owners=None):
     """Resolve documents for one Job's designs with a single publication check.
 
     Consumers that verify a whole producer publication expose a batch entry
     point; without this a list of N designs re-verified the same publication N
     times. Designs from different Jobs are resolved separately.
     """
+    from sqlalchemy import select
+    from database import Job
+
     documents = {}
     by_job: dict[str, list] = {}
     for design in designs:
         by_job.setdefault(design.job_id, []).append(design)
-    for group in by_job.values():
-        consumer = await native_spatial_consumer(group[0], session)
+    if not by_job:
+        return documents
+    resolved_owners = dict(owners) if owners else {}
+    missing_job_ids = [jid for jid in by_job if jid not in resolved_owners]
+    if missing_job_ids:
+        with session.no_autoflush:
+            rows = (await session.execute(select(Job).where(Job.id.in_(missing_job_ids)))).scalars().all()
+            for row in rows:
+                resolved_owners[row.id] = row
+    for job_id, group in by_job.items():
+        owner = resolved_owners.get(job_id)
+        consumer = _consumer_for_job(owner)
         batch = getattr(consumer, "scientific_documents", None)
         if batch is not None:
-            documents.update(await batch(group, session))
+            try:
+                documents.update(await batch(group, session, job=owner))
+            except TypeError:
+                documents.update(await batch(group, session))
             continue
         for design in group:
-            documents[design.id] = (
-                await consumer.scientific_document(design, session) if consumer is not None else None
-            )
+            if consumer is None:
+                documents[design.id] = None
+            else:
+                try:
+                    documents[design.id] = await consumer.scientific_document(design, session, job=owner)
+                except TypeError:
+                    documents[design.id] = await consumer.scientific_document(design, session)
     return documents
 
 
-async def verified_native_spatial_design(design, session, *, structure_only=False):
-    consumer = await native_spatial_consumer(design, session)
+async def verified_native_spatial_design(
+    design,
+    session,
+    *,
+    structure_only=False,
+    required_roles=None,
+    parse_native=True,
+    verify_only=False,
+    job=None,
+):
+    from sqlalchemy import select
+    from database import Job
+    with session.no_autoflush:
+        if job is None or str(getattr(job, 'id', None)) != str(design.job_id):
+            job = await session.scalar(select(Job).where(Job.id == design.job_id))
+        consumer = _consumer_for_job(job)
     if consumer is None:
         raise ValueError('unsupported_model_native_spatial_metric')
-    return await consumer.verified_native_design(design, session, structure_only=structure_only)
+    kwargs = {'structure_only': structure_only}
+    if required_roles is not None:
+        kwargs['required_roles'] = required_roles
+    if not parse_native:
+        kwargs['parse_native'] = False
+    if verify_only:
+        kwargs['verify_only'] = True
+    if job is not None:
+        kwargs['job'] = job
+    try:
+        return await consumer.verified_native_design(design, session, **kwargs)
+    except TypeError:
+        return await consumer.verified_native_design(design, session, structure_only=structure_only)
 
 
 async def compute_persisted_native_metric(design, metric, session, *, selected=None):

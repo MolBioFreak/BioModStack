@@ -2640,14 +2640,20 @@ async def _native_design_list(query, native, output, limit, offset, model_counts
     return DesignList(designs=responses, total=len(matching), model_counts=model_counts, scientific=scientific)
 
 
-async def _resolve_core_protein_documents(designs, responses, session):
+async def _resolve_core_protein_documents(designs, responses, session, *, owners=None):
     """Contract revision and spatial document for a page of designs.
 
     One Job read per Job for the revision and one publication verification per
     Job for the documents, rather than both once per design.
     """
-    from services.analysis_registry import scientific_contract_revisions
-    revisions = await scientific_contract_revisions(designs, session)
+    revisions = {}
+    if owners:
+        for job_id, owner in owners.items():
+            revisions[job_id] = revision_for_job(owner)
+    missing = [d for d in designs if d.job_id not in revisions]
+    if missing:
+        from services.analysis_registry import scientific_contract_revisions
+        revisions.update(await scientific_contract_revisions(missing, session))
     for design, response in zip(designs, responses):
         response.core_protein_scientific_contract = (revisions.get(design.job_id)
             or (1 if response.native_sample and response.scientific_structure_document else None))
@@ -2656,7 +2662,9 @@ async def _resolve_core_protein_documents(designs, responses, session):
                and not response.native_sample]
     if pending:
         from services.core_protein_scientific_contract import scientific_documents
-        resolved = await scientific_documents([design for design, _response in pending], session)
+        resolved = await scientific_documents(
+            [design for design, _response in pending], session, owners=owners,
+        )
         for design, response in pending:
             response.scientific_structure_document = resolved.get(design.id)
 
@@ -2988,7 +2996,7 @@ async def list_designs(
     for design, response in zip(designs, responses):
         if design.id in bc2_documents:
             response.scientific_structure_document = bc2_documents[design.id]
-    await _resolve_core_protein_documents(designs, responses, session)
+    await _resolve_core_protein_documents(designs, responses, session, owners=owners)
     _enrich_design_responses_from_sources(responses)
     
     return DesignList(
@@ -3228,15 +3236,17 @@ async def get_design(
         job=owners.get(design.job_id),
         normalized_metrics=normalized_map.get(design.id),
     )
-    if owners.get(design.job_id) and owners[design.job_id].model_id == 'bindcraft2':
+    owner = owners.get(design.job_id)
+    if owner and owner.model_id == 'bindcraft2':
         from services.bindcraft2_scientific_consumer import scientific_document
         response.scientific_structure_document = await scientific_document(
             design, session, artifact_id=artifact_id, target_state=target_state)
-    response.core_protein_scientific_contract = (await scientific_contract_revision(design, session)
+    owner_rev = revision_for_job(owner) if owner is not None else await scientific_contract_revision(design, session)
+    response.core_protein_scientific_contract = (owner_rev
             or (1 if response.native_sample and response.scientific_structure_document else None))
     if response.core_protein_scientific_contract == 1 and not response.native_sample:
         from services.core_protein_scientific_contract import scientific_document
-        response.scientific_structure_document = await scientific_document(design, session)
+        response.scientific_structure_document = await scientific_document(design, session, job=owner)
     return response
 
 
@@ -3269,11 +3279,11 @@ async def get_design_pdb(
             raise HTTPException(404, 'Selected native document unavailable')
         return Response(content=raw, media_type='chemical/x-mmcif', headers={'Cache-Control': 'no-store'})
     from services.core_protein_scientific_contract import native_spatial_consumer, verified_native_spatial_design
-    native_consumer = await native_spatial_consumer(design, session) if revision_for_job(owner) == 1 else None
+    native_consumer = await native_spatial_consumer(design, session, job=owner) if revision_for_job(owner) == 1 else None
     if native_consumer is not None:
         from fastapi.responses import Response
         try:
-            selected = await verified_native_spatial_design(design, session, structure_only=True)
+            selected = await verified_native_spatial_design(design, session, structure_only=True, job=owner)
         except (ValueError, TypeError, KeyError, IndexError, OSError, RuntimeError):
             raise HTTPException(status_code=409, detail="invalid_scientific_structure_binding")
         # Serve the very snapshot validated with the metric ledger, never reopen
@@ -3652,7 +3662,7 @@ async def get_designs_for_job(
     for design, response in zip(designs, responses):
         if design.id in bc2_documents:
             response.scientific_structure_document = bc2_documents[design.id]
-    await _resolve_core_protein_documents(designs, responses, session)
+    await _resolve_core_protein_documents(designs, responses, session, owners=owners)
     _enrich_design_responses_from_sources(responses)
     
     return DesignList(
@@ -3818,10 +3828,10 @@ async def get_confidence_artifacts(design_id: str, session: AsyncSession = Depen
         raise HTTPException(status_code=404, detail='Design not found')
     job = await session.get(Job, design.job_id)
     entries, producer = [], None
-    native_snapshots = None
+    native_meta = None
     try:
         if job and revision_for_job(job) == 1 and job.model_id in ('boltz', 'boltz2'):
-            selected = await verified_boltz_design(design, session)
+            selected = await verified_boltz_design(design, session, job=job)
             producer = selected['block']['producer']
             root = selected['publication_root']
             keys = {role: Path(a['path']).relative_to(root).as_posix() for role,a in selected['artifacts'].items()}
@@ -3832,18 +3842,24 @@ async def get_confidence_artifacts(design_id: str, session: AsyncSession = Depen
         elif job and revision_for_job(job) == 1 and job.model_id in ('protenix', 'opendde', 'esmfold2'):
             if job.model_id == 'protenix':
                 from services.protenix_scientific_consumer import verified_native_design
+                selected = await verified_native_design(design, session, parse_native=False, verify_only=True, job=job)
             elif job.model_id == 'opendde':
                 from services.opendde_scientific_consumer import verified_native_design
+                selected = await verified_native_design(design, session, parse_native=False, verify_only=True, job=job)
             else:
                 from services.esmfold2_scientific_consumer import verified_native_design
-            selected = await verified_native_design(design, session)
-            native_snapshots = {role: (artifact, selected['snapshots'][role])
-                                for role, artifact in selected['artifacts'].items()
-                                if role in selected['snapshots']}
+                selected = await verified_native_design(design, session, job=job)
+            sizes = selected.get('snapshot_sizes') or {}
+            snaps = selected.get('snapshots') or {}
+            native_meta = {
+                role: (artifact, sizes[role] if role in sizes else len(snaps[role]))
+                for role, artifact in selected['artifacts'].items()
+                if role in sizes or role in snaps
+            }
             producer = job.model_id
             root = selected['publication_root']
             keys = {role: Path(artifact['path']).relative_to(root).as_posix()
-                    for role, (artifact, _) in native_snapshots.items()}
+                    for role, (artifact, _) in native_meta.items()}
         else:
             found = retained_cp_paths(design, job)
             if found is None:
@@ -3851,15 +3867,19 @@ async def get_confidence_artifacts(design_id: str, session: AsyncSession = Depen
             root, keys, producer = found
         for role, key in keys.items():
             try:
-                artifact, content = native_snapshots[role] if native_snapshots is not None else _snapshot(root, key)
+                if native_meta is not None:
+                    artifact, size_bytes = native_meta[role]
+                else:
+                    artifact, content = _snapshot(root, key)
+                    size_bytes = len(content)
                 relative = _safe_allowed_relative(artifact['path'])
                 entries.append(dict(role=role, filename=Path(key).name, retained=True,
-                    artifact_sha256=artifact['sha256'], size_bytes=len(content),
+                    artifact_sha256=artifact['sha256'], size_bytes=size_bytes,
                     scope='original_native_artifact',
                     download_url=('/api/files/download/' + quote(relative, safe='/') if relative else
                         f'/api/designs/{design_id}/confidence-artifacts/{quote(role, safe="")}/download'
-                        if native_snapshots is not None else None),
-                    download_reason=None if relative or native_snapshots is not None else 'outside_existing_download_owner'))
+                        if native_meta is not None else None),
+                    download_reason=None if relative or native_meta is not None else 'outside_existing_download_owner'))
             except (ValueError, OSError):
                 entries.append(dict(role=role, filename=Path(key).name, retained=False,
                     scope='original_native_artifact', download_url=None, download_reason='not_retained'))
@@ -3892,7 +3912,17 @@ async def download_confidence_artifact(design_id: str, role: str, session: Async
     else:
         raise HTTPException(status_code=404, detail='Native artifact not found')
     try:
-        selected = await verified_native_design(design, session)
+        if job.model_id in ('protenix', 'opendde'):
+            if role == 'structure':
+                selected = await verified_native_design(design, session, structure_only=True, job=job)
+            elif role in ('metrics', 'pae'):
+                selected = await verified_native_design(
+                    design, session, required_roles=(role,), parse_native=False, job=job,
+                )
+            else:
+                raise KeyError(role)
+        else:
+            selected = await verified_native_design(design, session, job=job)
         artifact = selected['artifacts'][role]
         content = selected['snapshots'][role]
     except (ValueError, TypeError, KeyError, OSError):
@@ -4263,24 +4293,23 @@ async def export_fasta(
                 continue
 
         seq = _compute_binder_sequence_response_value(d)
-        if d.pdb_path:
+        detected_binder_chains = {
+            chain_id.strip()
+            for chain_id in str(getattr(d, "detected_antibody_chains", "") or "").split(",")
+            if chain_id.strip()
+        }
+        if d.pdb_path and detected_binder_chains:
             try:
                 structure_path = resolve_runtime_data_path(d.pdb_path)
                 if structure_path.exists():
                     sequences = extract_sequence_from_pdb(str(structure_path))
-                    detected_binder_chains = {
-                        chain_id.strip()
-                        for chain_id in str(getattr(d, "detected_antibody_chains", "") or "").split(",")
-                        if chain_id.strip()
-                    }
-                    if detected_binder_chains:
-                        binder_seqs = [
-                            sequences[cid].strip()
-                            for cid in detected_binder_chains
-                            if isinstance(sequences.get(cid), str) and sequences[cid].strip()
-                        ]
-                        if binder_seqs:
-                            seq = "|".join(binder_seqs)
+                    binder_seqs = [
+                        sequences[cid].strip()
+                        for cid in detected_binder_chains
+                        if isinstance(sequences.get(cid), str) and sequences[cid].strip()
+                    ]
+                    if binder_seqs:
+                        seq = "|".join(binder_seqs)
             except Exception:
                 pass
         if seq:

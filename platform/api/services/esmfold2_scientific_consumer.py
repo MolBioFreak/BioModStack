@@ -158,12 +158,13 @@ def _resolve_esmfold2_final_root(output_path, job=None):
     return None
 
 
-async def _verified_publication(job_id, session):
+async def _verified_publication(job_id, session, *, job=None):
     """Verify one Job's whole publication once; callers select from it."""
-    from paths import get_data_root, resolve_runtime_data_path
-    from services.core_protein_result_contract import prepare_esmfold2_publication, revalidate_prepared_publication
+    from paths import resolve_runtime_data_path
+    from services.core_protein_result_contract import prepare_esmfold2_publication
     with session.no_autoflush:
-        job = await session.scalar(select(Job).where(Job.id == job_id))
+        if job is None or str(getattr(job, 'id', None)) != str(job_id):
+            job = await session.scalar(select(Job).where(Job.id == job_id))
         if job is None or revision_for_job(job) != 1 or job.model_id != 'esmfold2':
             raise ValueError('missing_esmfold2_publication_authority')
         if not isinstance(job.output_dir, str) or not job.output_dir:
@@ -181,7 +182,6 @@ async def _verified_publication(job_id, session):
             prepared, receipt = cached[1], cached[2]
         else:
             prepared, receipt = prepare_esmfold2_publication(job, root, rows)
-            revalidate_prepared_publication(root, receipt)
             _VERIFIED_PUBLICATIONS[job.id] = (key, prepared, receipt)
             _VERIFIED_PUBLICATIONS.move_to_end(job.id)
             while len(_VERIFIED_PUBLICATIONS) > _VERIFIED_PUBLICATION_LIMIT:
@@ -214,18 +214,20 @@ def _publication_fingerprint(job, root, rows) -> str:
     digest.update(json.dumps({'provenance': job.provenance or {}, 'params': job.params or {},
                               'rows': row_state}, sort_keys=True, default=str).encode())
     for path in sorted(p for p in root.resolve().rglob('*') if p.is_file()):
-        stat = path.stat()
-        digest.update(f'{path}\0{stat.st_size}\0{stat.st_mtime_ns}\0{stat.st_ino}\n'.encode())
+        stat = path.lstat()
+        digest.update(
+            f'{path}\0{stat.st_size}\0{stat.st_mtime_ns}\0{stat.st_ctime_ns}\0{stat.st_mode}\0{stat.st_ino}\n'.encode()
+        )
     return digest.hexdigest()
 
 
-async def verified_esmfold2_design(design, session):
+async def verified_esmfold2_design(design, session, *, job=None):
     """Return selected {block, artifacts, payload, ...} after whole-set verification.
 
     block.metrics are native fractional scalars. Only display pLDDT uses x100.
     No DB writes or legacy authority inference; consumers use verified snapshots.
     """
-    rows, prepared, root, receipt = await _verified_publication(design.job_id, session)
+    rows, prepared, root, receipt = await _verified_publication(design.job_id, session, job=job)
     row = rows.get(design.id)
     if row is None:
         raise ValueError('foreign selected design')
@@ -235,12 +237,12 @@ async def verified_esmfold2_design(design, session):
     return dict(selected, publication_root=root, publication_receipt=receipt)
 
 
-async def scientific_documents(designs, session):
+async def scientific_documents(designs, session, *, job=None):
     """Documents for one Job's designs from a single publication verification."""
     if not designs:
         return {}
     try:
-        rows, prepared, _root, _receipt = await _verified_publication(designs[0].job_id, session)
+        rows, prepared, _root, _receipt = await _verified_publication(designs[0].job_id, session, job=job)
     except _ERRORS:
         return {}
     documents = {}
@@ -255,7 +257,8 @@ async def scientific_documents(designs, session):
 def scalar_records_from_publication(design, job, read):
     """Verify scalar bytes and committed document binding, not coordinate bytes."""
     from services.core_protein_result_contract import _persisted_candidate_artifacts
-    receipt = job.provenance['core_protein_candidate_publication']
+    from services.core_protein_scientific_contract import hydrate_candidate_publication
+    receipt = hydrate_candidate_publication(job, cache_key_obj=read)
     artifacts = _persisted_candidate_artifacts(receipt, design)
     from services.core_protein_result_contract import candidate_manifest
     descriptor = candidate_manifest(receipt, design.name)
@@ -298,9 +301,9 @@ def _source_kind(selected):
     return 'mmcif' if Path(selected['artifacts']['structure']['path']).suffix.lower() in ('.cif', '.mmcif') else 'pdb'
 
 
-async def verified_native_design(design, session, *, structure_only=False):
+async def verified_native_design(design, session, *, structure_only=False, required_roles=None, parse_native=True, verify_only=False, job=None):
     # Optional tensor parsing is deliberately NOT part of structure authority.
-    selected = await verified_esmfold2_design(design, session)
+    selected = await verified_esmfold2_design(design, session, job=job)
     return dict(selected, design_id=design.id, source_kind=_source_kind(selected),
         native={'confidence_dialect': selected['payload'].get('confidence_dialect')})
 
@@ -315,9 +318,9 @@ def _document(design, selected):
         contentSha256=selected['artifacts']['structure']['sha256'], sourceKind=selected['source_kind'])
 
 
-async def scientific_document(design, session):
+async def scientific_document(design, session, *, job=None):
     try:
-        return _document(design, await verified_native_design(design, session, structure_only=True))
+        return _document(design, await verified_native_design(design, session, structure_only=True, job=job))
     except _ERRORS:
         return None
 

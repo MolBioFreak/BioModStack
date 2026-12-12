@@ -208,21 +208,47 @@ def _verify_publication_identity_and_attempt(job, pub, binding, native, *, diale
     return names, key_info
 
 
-def verify_publication(job, design, root, *, confidence=True, scalar_only=False, required_roles=None):
+def verify_publication(
+    job,
+    design,
+    root,
+    *,
+    confidence=True,
+    scalar_only=False,
+    required_roles=None,
+    parse_native=True,
+    verify_only=False,
+    hydrated_pub=None,
+):
     """No DB mutation, inference or retrospective publication of discovered files."""
+    from services.core_protein_scientific_contract import verified_regular_artifact
+
     if (job.model_id != 'protenix' or revision_for_job(job) != 1
             or design.job_id != job.id or design.source_stage is not None):
         raise ValueError('foreign selected native design')
     if (job.provenance or {}).get('external_import', {}).get('provider') == 'protenix_native':
         from services.external_imports.protenix import verify_imported_publication
-        return verify_imported_publication(job, design, root, confidence=confidence, scalar_only=scalar_only)
+        imp_conf = confidence
+        imp_scalar = scalar_only
+        if required_roles is not None:
+            req = set(required_roles)
+            if req == {'structure'}:
+                imp_conf = False
+            elif 'pae' not in req:
+                imp_scalar = True
+        elif verify_only or not parse_native:
+            imp_scalar = False
+        return verify_imported_publication(job, design, root, confidence=imp_conf, scalar_only=imp_scalar)
     native = (design.provenance or {})['native_producer']
     if native['producer_method'] != 'protenix' or native['source_format'] != 'mmcif':
         raise ValueError('foreign native producer')
     artifacts = (design.confidence_metrics or {})['core_protein_candidate_artifacts']
-    from services.storage_blobs import hydrate_if_blob_ref
-    pub = hydrate_if_blob_ref(job.provenance['core_protein_candidate_publication'])
-    published = pub['candidates'][design.name]
+    if hydrated_pub is not None:
+        pub_receipt = hydrated_pub
+    else:
+        from services.storage_blobs import hydrate_if_blob_ref
+        pub_receipt = hydrate_if_blob_ref(job.provenance['core_protein_candidate_publication'])
+    published = pub_receipt['candidates'][design.name]
     if (artifacts.get('structure') != published.get('structure')
             or not isinstance(artifacts.get('structure'), dict)
             or not _same_storage_path(design.pdb_path, artifacts['structure']['path'])):
@@ -235,10 +261,24 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False,
                 or not isinstance(artifacts.get('metrics'), dict)
                 or not _same_storage_path(design.json_path, artifacts['metrics']['path'])):
             raise ValueError('foreign persisted native candidate')
-    snapshots = {'structure': _checked(root, artifacts['structure'])[1]}
-    if confidence and has_persisted_metrics:
-        metrics_needed = scalar_only or required_roles is None or 'metrics' in required_roles
-        snapshots['metrics'] = _checked(root, artifacts['metrics'], allow_empty=not metrics_needed)[1]
+    req_set = set(required_roles) if required_roles is not None else None
+    need_struct_bytes = (
+        not verify_only
+        and (not confidence or parse_native or req_set is None or 'structure' in req_set)
+    )
+    snapshots = {}
+    snapshot_sizes = {}
+    if need_struct_bytes:
+        _, struct_raw = _checked(root, artifacts['structure'])
+        snapshots['structure'] = struct_raw
+        struct_size = len(struct_raw)
+    else:
+        struct_art, struct_size = verified_regular_artifact(
+            root, _key(root, artifacts['structure']['path']), artifacts['structure']['sha256'],
+        )
+        if struct_art != artifacts['structure']:
+            raise ValueError('changed native publication artifact')
+    snapshot_sizes['structure'] = struct_size
     if artifacts['structure']['sha256'] != native['producer_artifact_sha256']:
         raise ValueError('foreign native structure digest')
     matches = []
@@ -264,7 +304,7 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False,
             binding = bindings[key]
             if (candidates[key] != native or binding['source_format'] != 'mmcif'
                     or binding['sha256'] != artifacts['structure']['sha256']
-                    or binding['size_bytes'] != len(snapshots['structure'])
+                    or binding['size_bytes'] != struct_size
                     or binding['published_relative_path'] != _key(root, design.pdb_path)):
                 raise ValueError('foreign native publication binding')
             matches.append((binding, pub, entry))
@@ -283,14 +323,15 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False,
         returned = _return_artifacts(job, root)
         struct_ret = returned.get(binding['published_relative_path'])
         if (struct_ret is None or struct_ret.sha256 != artifacts['structure']['sha256']
-                or struct_ret.size_bytes != len(snapshots['structure'])):
+                or struct_ret.size_bytes != struct_size):
             raise ValueError('changed or foreign returned native structure')
     role_states = {
         'coordinates': {'state': 'ok', 'reason': None, 'relative_path': binding['published_relative_path']},
         'summary': {'state': 'unchecked', 'reason': None, 'relative_path': None},
         'full_detail': {'state': 'unchecked', 'reason': None, 'relative_path': None},
     }
-    selected = dict(design_id=design.id, publication_root=root, snapshots=snapshots, artifacts=dict(artifacts),
+    selected = dict(design_id=design.id, publication_root=root, snapshots=snapshots, snapshot_sizes=snapshot_sizes,
+                    artifacts=dict(artifacts),
                     block=dict(candidate_id=native['producer_output_key'], document_id=native['producer_output_key']),
                     publication_sha256=matched_entry['publication']['sha256'],
                     source_kind='mmcif', producer_dialect=dialect, producer_version=producer_version,
@@ -301,7 +342,6 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False,
     if descriptors is not None:
         if not isinstance(descriptors, dict) or set(descriptors) - {'metrics', 'pae'}:
             raise ValueError('invalid native confidence role descriptors')
-    req_set = set(required_roles) if required_roles is not None else None
     role_key_map = {'metrics': 'summary', 'pae': 'full_detail'}
     # Verify exact role files strictly in the declared structure directory.
     # Never allow *_summary_confidences.json to satisfy full_detail or cross-seed/attempt paths.
@@ -309,6 +349,8 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False,
         if scalar_only and kind != 'metrics':
             continue
         key = str(Path(binding['published_relative_path']).parent / name)
+        role_needed = scalar_only or req_set is None or kind in req_set
+        stat_only = verify_only or (not role_needed) or (not parse_native and not scalar_only and req_set is not None and kind not in req_set)
         if descriptors is not None:
             declared = descriptors.get(kind)
             if declared is None:
@@ -320,14 +362,22 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False,
                 if req_set is not None and kind in req_set:
                     raise ValueError(f'missing native {role_key_map[kind]} role')
                 continue
-            role_needed = scalar_only or req_set is None or kind in req_set
-            artifact, raw = (_snapshot if role_needed else _snapshot_allow_empty)(root, key)
-            if (declared['published_relative_path'] != key or declared['sha256'] != artifact['sha256']
-                    or declared['size_bytes'] != len(raw)):
+            if declared['published_relative_path'] != key:
                 raise ValueError('changed native confidence publication')
+            if stat_only:
+                artifact, raw_size = verified_regular_artifact(
+                    root, key, declared['sha256'], expected_size=declared['size_bytes'],
+                    allow_empty=not role_needed,
+                )
+                raw = None
+            else:
+                artifact, raw = _snapshot(root, key)
+                raw_size = len(raw)
+                if declared['sha256'] != artifact['sha256'] or declared['size_bytes'] != raw_size:
+                    raise ValueError('changed native confidence publication')
             if returned is not None:
                 ret_entry = returned.get(key)
-                if ret_entry is None or ret_entry.sha256 != artifact['sha256'] or ret_entry.size_bytes != len(raw):
+                if ret_entry is None or ret_entry.sha256 != artifact['sha256'] or ret_entry.size_bytes != raw_size:
                     raise ValueError('changed returned native confidence')
         else:
             if key not in returned:
@@ -335,17 +385,32 @@ def verify_publication(job, design, root, *, confidence=True, scalar_only=False,
                 if scalar_only or (req_set is not None and kind in req_set):
                     raise ValueError(f'missing returned native {role_key_map[kind]} role')
                 continue
-            artifact, raw = _snapshot(root, key)
             expected = returned[key]
-            if expected.sha256 != artifact['sha256'] or expected.size_bytes != len(raw):
-                raise ValueError('changed returned native confidence')
+            if stat_only:
+                artifact, raw_size = verified_regular_artifact(
+                    root, key, expected.sha256, expected_size=expected.size_bytes,
+                    allow_empty=not role_needed,
+                )
+                raw = None
+            else:
+                artifact, raw = _snapshot(root, key)
+                raw_size = len(raw)
+                if expected.sha256 != artifact['sha256'] or expected.size_bytes != raw_size:
+                    raise ValueError('changed returned native confidence')
         if kind == 'metrics':
-            if not has_persisted_metrics or artifact != artifacts['metrics'] or raw != snapshots['metrics']:
+            if not has_persisted_metrics or artifact != artifacts['metrics']:
                 raise ValueError('foreign native summary pairing')
         selected['artifacts'][kind] = artifact
-        selected['snapshots'][kind] = raw
+        selected['snapshot_sizes'][kind] = raw_size
+        if raw is not None:
+            selected['snapshots'][kind] = raw
         role_states[role_key_map[kind]] = {'state': 'ok', 'reason': None, 'relative_path': key}
-    if scalar_only:
+    if scalar_only or verify_only or not parse_native:
+        if req_set is not None:
+            if 'pae' in req_set and 'pae' not in selected['artifacts']:
+                raise ValueError('missing native full_detail role')
+            if 'metrics' in req_set and 'metrics' not in selected['artifacts']:
+                raise ValueError('missing native summary role')
         return selected
     use_pae = selected['snapshots'].get('pae') if (req_set is None or 'pae' in req_set) else None
     use_metrics = selected['snapshots'].get('metrics') if (req_set is None or 'metrics' in req_set) else None
@@ -641,16 +706,34 @@ def project_round_roles(selected, job):
     return roles, dict(source='binder_round_step.input_components', input_to_output_chain=mapping)
 
 
-async def verified_native_design(design, session, *, structure_only=False, scalar_only=False, required_roles=None):
-    from paths import get_data_root, resolve_runtime_data_path
+async def verified_native_design(
+    design,
+    session,
+    *,
+    structure_only=False,
+    scalar_only=False,
+    required_roles=None,
+    parse_native=True,
+    verify_only=False,
+    job=None,
+):
+    from paths import resolve_runtime_data_path
     with session.no_autoflush:
-        job = await session.scalar(select(Job).where(Job.id == design.job_id))
+        if job is None or str(getattr(job, 'id', None)) != str(design.job_id):
+            job = await session.scalar(select(Job).where(Job.id == design.job_id))
         row = await session.scalar(select(Design).where(Design.id == design.id, Design.job_id == design.job_id))
         if job is None or row is None or not job.output_dir:
             raise ValueError('missing native publication owner')
         root = resolve_runtime_data_path(job.output_dir)
         return verify_publication(
-            job, row, root, confidence=not structure_only, scalar_only=scalar_only, required_roles=required_roles,
+            job,
+            row,
+            root,
+            confidence=not structure_only,
+            scalar_only=scalar_only,
+            required_roles=required_roles,
+            parse_native=parse_native,
+            verify_only=verify_only,
         )
 
 
@@ -695,8 +778,8 @@ def scalar_records_from_publication(design, job, read):
         return scalar_records(_json(selected['snapshots']['metrics']),
             dict(selected['block'], artifact_sha256=selected['artifacts']['metrics']['sha256']),
         producer_version=selected.get('producer_version', PINNED_PRODUCER))
-    from services.storage_blobs import hydrate_if_blob_ref
-    artifacts = _persisted_candidate_artifacts(hydrate_if_blob_ref(job.provenance['core_protein_candidate_publication']), design)
+    from services.core_protein_scientific_contract import hydrate_candidate_publication
+    artifacts = _persisted_candidate_artifacts(hydrate_candidate_publication(job, cache_key_obj=read), design)
     native = design.provenance['native_producer']
     from paths import get_data_root, resolve_runtime_data_path
     root = resolve_runtime_data_path(job.output_dir)
@@ -805,12 +888,142 @@ def scalar_records(summary, source, *, producer_version=PINNED_PRODUCER, dialect
     return records
 
 
-async def scientific_document(design, session):
+def _batch_documents_sync(job, rows_by_id, designs, root):
+    from services.core_protein_scientific_contract import verified_regular_artifact
+    documents = {}
+    if (job.provenance or {}).get('external_import', {}).get('provider') == 'protenix_native':
+        from services.storage_paths import same_storage_path
+        provenance = job.provenance['external_import']
+        if job.model_id != 'protenix' or job.mode != 'external_import':
+            return {}
+        descriptor, raw = _snapshot(root, 'normalized/import-manifest.json')
+        if descriptor['sha256'] != provenance['manifest_sha256']:
+            return {}
+        manifest = _json(raw)
+        samples = {s['sample_id']: s for s in manifest['samples']}
+        inventory = {a['path']: a for a in manifest['artifacts']}
+        for design in designs:
+            row = rows_by_id.get(design.id)
+            if row is None:
+                continue
+            try:
+                sample_id = row.provenance['external_import']['sample_id']
+                sample = samples[sample_id]
+                if not same_storage_path(row.pdb_path, root / sample['structure_path']):
+                    continue
+                expected = inventory[sample['structure_path']]
+                artifact, _size = verified_regular_artifact(
+                    root, sample['structure_path'], expected['sha256'], expected_size=expected['size_bytes'],
+                )
+                documents[design.id] = ViewerDocument(
+                    documentId='primary', candidateId=design.id,
+                    contentSha256=artifact['sha256'], sourceKind='mmcif',
+                )
+            except _ERRORS:
+                continue
+        return documents
+    from services.storage_blobs import hydrate_if_blob_ref
+    pub_receipt = hydrate_if_blob_ref(job.provenance['core_protein_candidate_publication'])
+    published_map = pub_receipt['candidates']
+    candidate_map = {}
+    seen = set()
+    for entry in job.provenance['protenix_primary_publication']:
+        pub = _json(_checked(root, entry['publication'])[1])
+        manifest = _json(_checked(root, entry['producer_manifest'])[1])
+        if (pub['schema_name'] != 'structure_producer_publication' or pub['schema_version'] != 1
+                or manifest['schema_name'] not in ('structure_producer_candidates', 'sequence_structure_producer_candidates')
+                or manifest['schema_version'] != 1
+                or pub['producer_manifest']['sha256'] != entry['producer_manifest']['sha256']
+                or pub['producer_manifest']['relative_path'] != _key(root, entry['producer_manifest']['path'])):
+            raise ValueError('foreign native publication')
+        candidates = {c['producer_output_key']: c for c in manifest['candidates']}
+        bindings = {b['producer_output_key']: b for b in pub['bindings']}
+        if (not candidates or len(candidates) != len(manifest['candidates'])
+                or len(bindings) != len(pub['bindings']) or set(bindings) != set(candidates)
+                or seen.intersection(candidates)):
+            raise ValueError('duplicate or incomplete native publication')
+        seen.update(candidates)
+        for key, cand in candidates.items():
+            candidate_map[key] = (cand, bindings[key], pub, entry)
+    has_remote_custody = bool(
+        (job.provenance or {}).get('remote_result_generation')
+        or (job.provenance or {}).get('remote_execution_receipt')
+    )
+    returned = _return_artifacts(job, root) if has_remote_custody else None
+    for design in designs:
+        row = rows_by_id.get(design.id)
+        if row is None or row.source_stage is not None:
+            continue
+        try:
+            native = (row.provenance or {})['native_producer']
+            if native['producer_method'] != 'protenix' or native['source_format'] != 'mmcif':
+                continue
+            artifacts = (row.confidence_metrics or {})['core_protein_candidate_artifacts']
+            published = published_map[row.name]
+            if (artifacts.get('structure') != published.get('structure')
+                    or not isinstance(artifacts.get('structure'), dict)
+                    or not _same_storage_path(row.pdb_path, artifacts['structure']['path'])):
+                continue
+            if artifacts['structure']['sha256'] != native['producer_artifact_sha256']:
+                continue
+            key = native['producer_output_key']
+            if key not in candidate_map:
+                continue
+            cand, binding, matched_pub, _entry = candidate_map[key]
+            if (cand != native or binding['source_format'] != 'mmcif'
+                    or binding['sha256'] != artifacts['structure']['sha256']
+                    or binding['published_relative_path'] != _key(root, row.pdb_path)):
+                continue
+            dialect, _producer_version = _resolve_dialect_and_producer(native, binding, matched_pub)
+            _verify_publication_identity_and_attempt(job, matched_pub, binding, native, dialect=dialect)
+            struct_art, struct_size = verified_regular_artifact(
+                root,
+                _key(root, artifacts['structure']['path']),
+                artifacts['structure']['sha256'],
+                expected_size=binding['size_bytes'],
+            )
+            if struct_art != artifacts['structure']:
+                continue
+            if returned is not None:
+                struct_ret = returned.get(binding['published_relative_path'])
+                if (struct_ret is None or struct_ret.sha256 != artifacts['structure']['sha256']
+                        or struct_ret.size_bytes != struct_size):
+                    continue
+            documents[design.id] = ViewerDocument(
+                documentId='primary', candidateId=design.id,
+                contentSha256=artifacts['structure']['sha256'], sourceKind='mmcif',
+            )
+        except _ERRORS:
+            continue
+    return documents
+
+
+async def scientific_documents(designs, session, *, job=None):
+    """Resolve Protenix spatial documents for one Job with one batched verification pass."""
+    from paths import resolve_runtime_data_path
+    from starlette.concurrency import run_in_threadpool
+    if not designs:
+        return {}
     try:
-        selected = await verified_native_design(design, session, structure_only=True)
-        return _document(design, selected)
+        job_id = designs[0].job_id
+        with session.no_autoflush:
+            if job is None or str(getattr(job, 'id', None)) != str(job_id):
+                job = await session.scalar(select(Job).where(Job.id == job_id))
+            if job is None or job.model_id != 'protenix' or revision_for_job(job) != 1 or not job.output_dir:
+                return {}
+            ids = [d.id for d in designs]
+            rows = (await session.execute(
+                select(Design).where(Design.id.in_(ids), Design.job_id == job.id, Design.source_stage.is_(None))
+            )).scalars().all()
+            rows_by_id = {row.id: row for row in rows}
+            root = resolve_runtime_data_path(job.output_dir)
+        return await run_in_threadpool(_batch_documents_sync, job, rows_by_id, designs, root)
     except _ERRORS:
-        return None
+        return {}
+
+
+async def scientific_document(design, session, *, job=None):
+    return (await scientific_documents([design], session, job=job)).get(design.id)
 
 
 def _document(design, selected):

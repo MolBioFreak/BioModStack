@@ -49,7 +49,7 @@ from datetime import datetime
 from paths import get_container_dir, get_data_root, get_weights_root
 from scripts.attest_opendde_runtime import PINNED_CHECKPOINTS as _OPENDDE_PINNED_CHECKPOINTS
 from scripts.lib.runtime_image_lifecycle import load_state, object_path
-from scripts.lib.shared_runtime_images import verify_image
+from scripts.lib.shared_runtime_images import verify_image, verify_image_cached
 
 PINNED_OPENDDE_V2_SHA256 = _OPENDDE_PINNED_CHECKPOINTS["opendde_v2"]["sha256"]
 
@@ -361,8 +361,73 @@ def _sha256_path(path: Path) -> str:
     return digest.hexdigest()
 
 
+from collections import OrderedDict as _OrderedDict
+import threading as _threading
+
+_VERIFIED_ASSET_DIGEST_LOCK = _threading.Lock()
+_VERIFIED_ASSET_DIGEST_CACHE: _OrderedDict[tuple[Any, ...], str] = _OrderedDict()
+_VERIFIED_ASSET_DIGEST_MAX = 512
+
+
+def clear_verified_asset_digest_cache() -> None:
+    """Clear the process-level verified CM asset digest cache."""
+    global _confornets_discovery_digest
+    with _VERIFIED_ASSET_DIGEST_LOCK:
+        _VERIFIED_ASSET_DIGEST_CACHE.clear()
+        _confornets_discovery_digest = None
+
+
+def _cached_regular_file_identity(path: Path) -> tuple[str, int]:
+    """Verify and cache regular asset digests keyed by realpath+dev+ino+mode+size+mtime+ctime."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or (before.st_mode & 0o7000):
+            raise OSError(f"not a regular asset file: {path}")
+        real_path = os.path.realpath(path)
+        stamp = (
+            str(path),
+            real_path,
+            before.st_dev,
+            before.st_ino,
+            before.st_mode,
+            before.st_size,
+            before.st_mtime_ns,
+            before.st_ctime_ns,
+        )
+        with _VERIFIED_ASSET_DIGEST_LOCK:
+            cached = _VERIFIED_ASSET_DIGEST_CACHE.get(stamp)
+            if cached is not None:
+                _VERIFIED_ASSET_DIGEST_CACHE.move_to_end(stamp)
+                return cached, before.st_size
+        digest = hashlib.sha256()
+        size = 0
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            size += len(chunk)
+        hexdigest = digest.hexdigest()
+        after = os.fstat(fd)
+        if (
+            size == before.st_size
+            and (after.st_dev, after.st_ino, after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+            == (before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+        ):
+            with _VERIFIED_ASSET_DIGEST_LOCK:
+                _VERIFIED_ASSET_DIGEST_CACHE[stamp] = hexdigest
+                _VERIFIED_ASSET_DIGEST_CACHE.move_to_end(stamp)
+                while len(_VERIFIED_ASSET_DIGEST_CACHE) > _VERIFIED_ASSET_DIGEST_MAX:
+                    _VERIFIED_ASSET_DIGEST_CACHE.popitem(last=False)
+        return hexdigest, size
+    finally:
+        os.close(fd)
+
+
 def _hash_regular_file_with_size(path: Path) -> tuple[str, int]:
-    return _sha256_path(path), path.stat().st_size
+    return _cached_regular_file_identity(path)
 
 
 def _registered_image_digest(selector: str) -> str:
@@ -394,7 +459,7 @@ def _registered_image_digest(selector: str) -> str:
         path = object_path(root, image["sha256"])
         if str(path) != image["path"]:
             raise ValueError("managed image path differs from shared store")
-        return verify_image(path, image["sha256"])["sha256"]
+        return verify_image_cached(path, image["sha256"])["sha256"]
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         raise HTTPException(status_code=503, detail=f"registered runtime image is unavailable: {selector}") from exc
 
@@ -430,20 +495,7 @@ def _confornets_checkpoint_observation(
 
 
 def _confornets_discovery_checksum(checkpoint: Path) -> tuple[str, int]:
-    global _confornets_discovery_digest
-    before = _confornets_checkpoint_observation(checkpoint)
-    if before is not None and _confornets_discovery_digest is not None:
-        observed, digest = _confornets_discovery_digest
-        if before == observed:
-            return digest, before[3]
-    _confornets_discovery_digest = None
-    digest = _sha256_path(checkpoint)
-    size = checkpoint.stat().st_size
-    after = _confornets_checkpoint_observation(checkpoint)
-    # Uncertainty disables reuse, not discovery: keep the existing single read.
-    if before is not None and before == after:
-        _confornets_discovery_digest = (before, digest)
-    return digest, size
+    return _cached_regular_file_identity(checkpoint)
 
 
 async def _read_managed_confornets_checkpoint(
@@ -1173,12 +1225,12 @@ def _colabfold_cuda_image_digest(container_root: Path) -> str:
     except HTTPException:
         pass
     sif = resolve_colabfold_cuda_container(container_root)
-    if sif is None or not sif.is_file():
+    if sif is None or not sif.is_file() or sif.is_symlink():
         raise HTTPException(
             status_code=503,
             detail="registered colabfold-cuda runtime image is unavailable",
         )
-    return _sha256_path(sif)
+    return _cached_regular_file_identity(sif)[0]
 
 
 def _colabfold_cuda_runtime_registry(
@@ -1225,7 +1277,7 @@ def _colabfold_cuda_runtime_registry(
             detail=f"registered colabfold-cuda weights are unavailable for {backend}",
         )
     digest = _colabfold_cuda_image_digest(container_root)
-    blob_sha256 = _sha256_path(blob)
+    blob_sha256 = _cached_regular_file_identity(blob)[0]
     entry: dict[str, Any] = {
         "schema_name": "cm_runtime_registry",
         "schema_version": 1,
@@ -1292,7 +1344,7 @@ def runtime_registry(
             "backend_version": "protenix-v2", "backend_commit": "c3bfc365b3e1341a11935eddfe7bfdc308092147",
             "runtime_identity": "installed-protenix-v2", "model_id": "protenix-v2",
             "container_digest": f"sha256:{digest}",
-            "checkpoint_sha256": _sha256_path(checkpoint),
+            "checkpoint_sha256": _cached_regular_file_identity(checkpoint)[0],
             "checkpoint_relative_path": "checkpoint/protenix-v2.pt",
             "analysis_runtime": analysis_runtime,
         }
@@ -1301,7 +1353,7 @@ def runtime_registry(
         checkpoint = get_weights_root() / "opendde" / "checkpoint" / "opendde_v2.pt"
         if not checkpoint.is_file() or checkpoint.is_symlink():
             raise HTTPException(status_code=503, detail="registered OpenDDE v2 runtime is unavailable")
-        checkpoint_sha256 = _sha256_path(checkpoint)
+        checkpoint_sha256 = _cached_regular_file_identity(checkpoint)[0]
         if checkpoint_sha256 != PINNED_OPENDDE_V2_SHA256:
             raise HTTPException(
                 status_code=503,
@@ -1340,9 +1392,9 @@ def runtime_registry(
             "runtime_identity": f"installed-{BIOEMU2_MODEL_ID}",
             "model_id": BIOEMU2_MODEL_ID,
             "container_digest": f"sha256:{digest}",
-            "checkpoint_sha256": _sha256_path(checkpoint),
+            "checkpoint_sha256": _cached_regular_file_identity(checkpoint)[0],
             "checkpoint_relative_path": f"{BIOEMU2_MODEL_ID}/checkpoint.ckpt",
-            "config_sha256": _sha256_path(config),
+            "config_sha256": _cached_regular_file_identity(config)[0],
             "config_relative_path": f"{BIOEMU2_MODEL_ID}/config.yaml",
             "expected_checkpoint_sha256": BIOEMU2_CHECKPOINT_SHA256,
             "expected_config_sha256": BIOEMU2_CONFIG_SHA256,
