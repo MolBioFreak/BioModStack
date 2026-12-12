@@ -109,6 +109,19 @@ describe('alignment route receiver', () => {
         expect(div.querySelector('a[href="/api/family-msa/projects/p/receipts/r/artifacts/raw"]')).not.toBeNull();
         await act(async () => root.unmount()); client.clear(); get.mockRestore();
     });
+    it('opens the pinned member and duplicate row by ID, never by label', async()=>{
+        const get=vi.spyOn(api,'get').mockImplementation(async url=>({data:String(url).includes('/documents/')?
+            {result_id:'b',rows:[{row_id:'r1',label:'duplicate',aligned:'AC'},{row_id:'r2',label:'duplicate',aligned:'AC'}]}:
+            {artifacts:[{id:'a',role:'alignment'},{id:'b',role:'alignment'}]}}));
+        const div=document.createElement('div');const root=createRoot(div);const client=new QueryClient();
+        try {
+            await act(async()=>root.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/alignments?project_id=p&receipt_id=r&artifact_id=b&row_id=r2']}>
+                <Routes><Route path="/alignments" element={<AlignmentPage/>}/></Routes></MemoryRouter></QueryClientProvider>));
+            await vi.waitFor(()=>expect(div.querySelector('option[value="r2"]')?.closest('select')?.value).toBe('r2'));
+            expect(get).toHaveBeenCalledWith('/api/family-msa/projects/p/receipts/r/documents/b',expect.anything());
+            expect(get).not.toHaveBeenCalledWith('/api/family-msa/projects/p/receipts/r/documents/a',expect.anything());
+        } finally {await act(async()=>root.unmount());get.mockRestore();client.clear();}
+    });
     it('reopens exact retained Project documents and downloads', async () => {
         const get = vi.spyOn(api, 'get').mockImplementation(async (url) => ({data: String(url).includes('/documents/') ? {result_id:'a', rows:[{row_id:'r', label:'one', aligned:'AC'}]} : {artifacts:[{id:'a', role:'alignment'}]}}));
         const div = document.createElement('div'); const root = createRoot(div); const client = new QueryClient();

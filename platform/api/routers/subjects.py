@@ -1,7 +1,7 @@
 """Subject library: names and assertions, not copies of producer-owned results."""
 import json
 from hashlib import sha256
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -312,6 +312,17 @@ async def reference(db, actor, key):
     return display(await current(db, actor, key))
 
 
+def row_scope(scope):
+    if scope.startswith('row:'):
+        try:
+            pair = json.loads(scope[4:])
+        except ValueError:
+            return None
+        if isinstance(pair,list) and len(pair)==2 and all(isinstance(x,str) and x for x in pair):
+            return pair
+    return None
+
+
 @router.post('/{rid}/links')
 async def associate(rid: str, body: Link, db: Session, actor: Actor, request: Request, projects: Projects, molecular: Molecular):
     if rid == body.ref or rid.startswith('job:'):
@@ -321,7 +332,18 @@ async def associate(rid: str, body: Link, db: Session, actor: Actor, request: Re
         if body.ref.startswith('aa:'):
             await freeze_sequence(db, actor, body.ref)
         elif body.ref.startswith(('receipt:','dna:')):
-            await external(body.ref, projects, molecular, lambda pid: _require_mutation_owner(request,projects,resource_id=pid))
+            selected = await external(body.ref, projects, molecular, lambda pid: _require_mutation_owner(request,projects,resource_id=pid))
+            if body.role=='alignment' and body.scope.startswith('row:'):
+                from services.family_msa.results import project_result_data, document
+                pair = row_scope(body.scope)
+                if not pair or not selected.get('receipt_id'):
+                    raise HTTPException(422,'Choose the alignment member and exact row')
+                entries, read = await project_result_data(projects,selected['project_id'],selected['receipt_id'])
+                if not any(x['id']==pair[0] and x['role']=='alignment' for x in entries):
+                    raise HTTPException(422,'Alignment member not found')
+                data = await document(entries,read,pair[0])
+                if sum(row['row_id']==pair[1] for row in data['rows'])!=1:
+                    raise HTTPException(422,'Exact alignment row unavailable')
         else:
             await reference(db, actor, body.ref)
     data = dict(owner=actor, subject_id=rid, ref=body.ref, role=body.role, scope=body.scope)
@@ -355,6 +377,7 @@ async def linked(db, actor, rid, projects, molecular, request, offset, limit):
     hidden=set(await db.scalars(query.with_only_columns(SubjectLink.ref).where(SubjectLink.ref.startswith('receipt:'))))
     source_keys={key.split(':')[1] for key in hidden}
     authorized={}
+    alignments={}
     if source_keys:
         for row in await projects.scalars(select(Receipt).where(Receipt.id.in_(source_keys))):
             if row.workspace_id not in authorized:
@@ -367,6 +390,8 @@ async def linked(db, actor, rid, projects, molecular, request, offset, limit):
                 item=receipt_entry(row)
                 hidden.discard(item['id'])
                 labels[item['id']]=item['name']
+                if row.entity_kind in ('family_msa_import','family_msa_job_result'):
+                    alignments[item['id']]=item
         if hidden:
             query=query.where(SubjectLink.ref.not_in(hidden))
     links=(await db.scalars(query.order_by(SubjectLink.created_at,SubjectLink.id).offset(offset).limit(limit+1))).all()
@@ -406,7 +431,13 @@ async def linked(db, actor, rid, projects, molecular, request, offset, limit):
     result = []
     for x in links[:limit]:
         key = x.ref if x.subject_id == rid else x.subject_id
-        result.append(dict(id=x.id, subject_id=x.subject_id, ref=x.ref, role=x.role, scope=x.scope,
+        row_href = None
+        pair = row_scope(x.scope) if x.role=='alignment' and key in alignments else None
+        if pair:
+            item=alignments[key]
+            row_href='/alignments?'+urlencode(dict(project_id=item['project_id'],receipt_id=item['receipt_id'],
+                                                  artifact_id=pair[0],row_id=pair[1]))
+        result.append(dict(id=x.id, subject_id=x.subject_id, ref=x.ref, role=x.role, scope=x.scope,row_href=row_href,
                            other_id=key, name=labels.get(key), model_coverage=coverage.get(key), outgoing=x.subject_id==rid))
     return result,len(links)>limit
 

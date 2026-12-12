@@ -6,13 +6,13 @@ export interface Entry {
     id: string; name: string; kind: string; job_id?: string; design_id?: string; href?: string;
     revision?: number; aliases?: string[]; accession?: string; organism?: string; notes?: string;
     output_count?: number; input_model?: Entry | null; status?: string;
-    input_count?:number; membership?: string; component?: string; copies?: string[]; copy_count?: number; ordinal?: number;
+    input_count?:number; family?:boolean; project_id?:string; receipt_id?:string; membership?: string; component?: string; copies?: string[]; copy_count?: number; ordinal?: number;
     records?: {id:string;name:string;scope:string}[]; msa_setting?: boolean; msa_provider?: string;
     filename?: string; producer?: string; archived?: boolean; sequence?: string; length?: number; role?: string; scope?: string;
 }
 export interface Evidence {
     inputs?: Entry[]; source: Entry; has_more_links?: boolean;
-    links: { id: string; ref: string; subject_id: string; other_id: string; name: string | null; role: string; scope: string; outgoing: boolean; model_coverage?: { frustration:number; surface:number; comparison:number } | null }[];
+    links: { row_href?:string|null; id: string; ref: string; subject_id: string; other_id: string; name: string | null; role: string; scope: string; outgoing: boolean; model_coverage?: { frustration:number; surface:number; comparison:number } | null }[];
     frustration: { job_id: string; name: string; status: string; summary_ids: string[]; href: string }[];
     analyses: { run_id:string; kind:string; role:string; scope:string; status:string }[];
 }

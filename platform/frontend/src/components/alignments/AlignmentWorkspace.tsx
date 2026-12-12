@@ -16,6 +16,7 @@ export interface AlignmentViewerProps {
 }
 export interface AlignmentWorkspaceProps {
   importedStateIds?: string[];
+  initialRowId?: string
   projectLabel?: string
   projectId?: string
   receiptId?: string
@@ -32,10 +33,11 @@ const viewerNames: Record<AlignmentViewerId, string> = {
 }
 
 /** Host for real viewer adapters. It never silently substitutes a fake renderer. */
-export default function AlignmentWorkspace({ projectLabel, projectId, receiptId, document, referenceSimilarityUrl, viewers = {}, downloads = [], onSelectionChange, importedStateIds }: AlignmentWorkspaceProps) {
+export default function AlignmentWorkspace({ initialRowId, projectLabel, projectId, receiptId, document, referenceSimilarityUrl, viewers = {}, downloads = [], onSelectionChange, importedStateIds }: AlignmentWorkspaceProps) {
   const [viewerId, setViewerId] = useState<AlignmentViewerId>('jbrowse')
   const [selection, setSelection] = useState<ResidueAnchor>()
-  const [rowId, setRowId] = useState('')
+  const [chosenRow, setRowId] = useState<string>()
+  const rowId = chosenRow ?? document?.rows.find(row=>row.rowId===initialRowId)?.rowId ?? ''
   const [column, setColumn] = useState('1')
   const [layouts, setLayouts] = useState<Record<string, {order: string[]; hidden: string[]}>>({})
   const [marks, setMarks] = useState<Mark[]>([])

@@ -95,8 +95,10 @@ export default function AlignmentPage() {
         queryFn: async ({ signal }) => (await api.get<{format_observations?: string[]}>(`${base}/artifacts/${encodeURIComponent(sourceMetadata!.id)}`, { signal })).data.format_observations ?? [],
         enabled: Boolean(base && sourceMetadata), retry: false,
     });
-    const selected = selection.base === base ? selection.id : '';
-    const member = selected || (alignments.length === 1 ? alignments[0].id : '');
+    const pinned = query.get('artifact_id');
+    const selected = selection.base === base ? selection.id : (alignments.find(a=>a.id===pinned)?.id ?? '');
+    const member = selected || (!pinned && alignments.length === 1 ? alignments[0].id : '');
+    const pinnedRow = member && member===pinned ? query.get('row_id') : null;
     const documentQuery = useQuery({
         queryKey: ['alignment-result-document', base, member],
         queryFn: async ({ signal }) => {
@@ -147,6 +149,8 @@ export default function AlignmentPage() {
         {!base && !resultId && section === 'New' && <AlignmentEditor key={`${model}:${JSON.stringify(query.getAll(MOLECULAR_ALIGNMENT_PARAM))}`} model={model} initialMolecule={queryModel === 'family_msa_nucleic' ? (query.get('molecule') === 'rna' ? 'rna' : 'dna') : queryModel ? undefined : selectedMolecule} onModelChange={queryModel ? undefined : (next, molecule) => { setSelectedMolecule(molecule); setSelectedModel(next); }}/>}
         {!base && !resultId && section === 'Library' && <AlignmentLibrary initialProject={projectId}/>}
         {!base && !resultId && section === 'Compare' && <AlignmentComparison key={projectId || ''} initialProject={projectId} savedState={query.get('shared_state_id')} operationJob={query.get('operation_job_id')}/> }
-        {base && <AlignmentWorkspace importedStateIds={(manifest.data?.import_provenance?.shared_states ?? []).flatMap(item => item.dataset_id ? [item.dataset_id] : [])} viewers={alignmentViewers} projectLabel={setup.setup?.project_label || projectId || undefined} projectId={projectId || undefined} receiptId={projectId ? receiptId || undefined : undefined} document={document} referenceSimilarityUrl={base && member ? `${base}/documents/${encodeURIComponent(member)}/similarity` : undefined} downloads={base ? artifacts.map(x => ({label: downloadLabel(x.role, x.logical_path), href: `${base}/artifacts/${encodeURIComponent(x.id)}`})) : []} /> }
+        {base && manifest.data && pinned && !member && <p role="status">Pinned alignment unavailable.</p>}
+        {document && pinnedRow && !document.rows.some(r=>r.rowId===pinnedRow) && <p role="status">Pinned row unavailable in this alignment.</p>}
+        {base && <AlignmentWorkspace key={JSON.stringify([base,member,pinnedRow])} initialRowId={pinnedRow??undefined} importedStateIds={(manifest.data?.import_provenance?.shared_states ?? []).flatMap(item => item.dataset_id ? [item.dataset_id] : [])} viewers={alignmentViewers} projectLabel={setup.setup?.project_label || projectId || undefined} projectId={projectId || undefined} receiptId={projectId ? receiptId || undefined : undefined} document={document} referenceSimilarityUrl={base && member ? `${base}/documents/${encodeURIComponent(member)}/similarity` : undefined} downloads={base ? artifacts.map(x => ({label: downloadLabel(x.role, x.logical_path), href: `${base}/artifacts/${encodeURIComponent(x.id)}`})) : []} /> }
     </div>;
 }

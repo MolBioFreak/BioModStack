@@ -142,7 +142,7 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
             {page.data.items.map(row=><div key={row.id} className="border-t border-border-primary py-2 break-words">
                 {models && !pin && <input type="checkbox" className="mr-2" aria-label={'Select '+row.name} checked={selection.some(r=>r.id===row.id)}
                     onChange={e=>setSelection(e.target.checked?[...selection,row]:selection.filter(r=>r.id!==row.id))}/>}
-                {pin?<button className="text-left text-accent" onClick={()=>pin(row)}>{keyFor(row)}</button>:
+                {pin?<button className="text-left text-accent" onClick={()=>pin({...row,family:view==='alignment'})}>{keyFor(row)}</button>:
                  <Link className="text-accent" to={itemPath(row.id)+'?'+active.toString()}>{keyFor(row)}</Link>}
                 {!!row.input_count && <p>{row.input_count>1?`${row.input_count} linked inputs`:copies(row)}</p>}
                 {native && <p>{copies(row)} · {row.output_count} models</p>}
@@ -195,6 +195,23 @@ function OutputRoster({id}:{id:string}) {
     </section>;
 }
 
+function AlignmentScope({entry}:{entry:Entry}) {
+    const root=`/api/family-msa/projects/${encodeURIComponent(entry.project_id!)}/receipts/${encodeURIComponent(entry.receipt_id!)}`;
+    const [choice,setChoice]=useState('');
+    const manifest=useQuery({queryKey:['retained-members',root],retry:false,queryFn:async({signal})=>
+        (await api.get<{artifacts:{id:string;role:string;logical_path:string}[]}>(root,{signal})).data.artifacts.filter(a=>a.role==='alignment')});
+    const members=manifest.data??[];
+    const artifact=choice||(members.length===1?members[0].id:'');
+    const rows=useQuery({queryKey:['retained-rows',root,artifact],enabled:!!artifact,retry:false,queryFn:async({signal})=>
+        (await api.get<{rows:{row_id:string;label:string}[]}>(root+'/documents/'+encodeURIComponent(artifact),{signal})).data.rows});
+    return <>{members.length>1 && <select className={field} aria-label="Alignment member" value={choice} onChange={e=>setChoice(e.target.value)}>
+        <option value="">Choose a member</option>{members.map(m=><option key={m.id} value={m.id}>{m.logical_path}</option>)}</select>}
+        <select className={field} key={artifact} name="scope" aria-label="Alignment row">
+            <option value="">Whole alignment</option>
+            {rows.data?.map((r,i)=><option key={r.row_id} value={'row:'+JSON.stringify([artifact,r.row_id])}>{i+1}. {r.label} · {r.row_id}</option>)}
+        </select>{(manifest.isError||rows.isError) && <p>Individual rows unavailable.</p>}</>;
+}
+
 function RecordView({id}:{id:string}) {
     const [params]=useSearchParams(); const project=params.get('project');
     const [offset,setOffset]=useState(0);
@@ -245,14 +262,14 @@ function RecordView({id}:{id:string}) {
             {change.isSuccess && <p role="status">Saved</p>}{change.error && <p role="alert">{problem(change.error)}</p>}
         </section>
         {choosing && (!picked?<Catalogue pin={setPicked}/>:<form onSubmit={add} className={card}><p>{picked.name}</p>
-            <select name="role" className={field} aria-label="Relationship" defaultValue={picked.id.startsWith('input:')?'component':picked.id.startsWith('aa:')?'sequence':picked.id.startsWith('dna:')?'encoding':picked.id.startsWith('job:')?'input':picked.id.startsWith('receipt:')?'related':'model'}>{['model','component','variant','derived','reference','related','sequence','encoding','input','output','alignment','sample','observation','analysis','comparison'].map(k=><option key={k}>{k}</option>)}</select>
-            <input name="scope" className={field} placeholder="Chain, region, row or barcode" aria-label="Scope"/><button disabled={change.isPending} className={btn}>Link</button></form>)}
+            <select name="role" className={field} aria-label="Relationship" defaultValue={picked.family?'alignment':picked.id.startsWith('input:')?'component':picked.id.startsWith('aa:')?'sequence':picked.id.startsWith('dna:')?'encoding':picked.id.startsWith('job:')?'input':picked.id.startsWith('receipt:')?'related':'model'}>{['model','component','variant','derived','reference','related','sequence','encoding','input','output','alignment','sample','observation','analysis','comparison'].map(k=><option key={k}>{k}</option>)}</select>
+            {picked.family?<AlignmentScope entry={picked}/>:<input name="scope" className={field} placeholder="Chain, region, row or barcode" aria-label="Scope"/>}<button disabled={change.isPending} className={btn}>Link</button></form>)}
         {data.frustration.length>0 && <section className={card}><h2>Frustration</h2><FrustrationLinks data={data}/></section>}
         {!!data.inputs?.length && <InputLinks rows={data.inputs} query={params}/>}
         {(r.revision || native) && <OutputRoster id={id}/>}
         {r.design_id && <ExactSurface entries={[r]}/> }
         {(data.links.length>0 || offset>0) && <section className={card}><h2>Related records</h2>{data.links.map(l=><div key={l.id} className="flex flex-wrap gap-3 items-center break-words">
-            <span>{l.role} {l.scope}</span>{l.name?<Link className="text-accent flex-1 min-w-0 break-all" to={itemPath(l.other_id)+'?'+params.toString()}>{l.name}</Link>:<span>Unavailable</span>}
+            <span>{l.role} {l.row_href?<Link className="text-accent" to={l.row_href}>Open exact row</Link>:l.scope}</span>{l.name?<Link className="text-accent flex-1 min-w-0 break-all" to={itemPath(l.other_id)+'?'+params.toString()}>{l.name}</Link>:<span>Unavailable</span>}
             {l.model_coverage && <span className="text-sm text-content-secondary">On this model: {l.model_coverage.frustration} Frustration · {l.model_coverage.surface} surface · {l.model_coverage.comparison} pose comparisons</span>}
             {l.outgoing && <button className={btn} disabled={change.isPending} onClick={()=>change.mutate({route:encodeURIComponent(id)+'/links',payload:{ref:l.ref,role:l.role,scope:l.scope,withdraw:true}})}>Unlink</button>}</div>)}
             {offset>0 && <button className={btn} onClick={()=>setOffset(offset-25)}>Previous records</button>}
