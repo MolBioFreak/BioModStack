@@ -143,7 +143,7 @@ def _order_superseding_runs(runs: list[AnalysisRun]) -> list[AnalysisRun]:
     )
 
 
-async def get_matching_analysis_run(
+async def _find_matching_analysis_run(
     session: AsyncSession,
     *,
     subject: Any,
@@ -151,7 +151,7 @@ async def get_matching_analysis_run(
     subject_id: str,
     analysis_type: str,
     raw_params: Optional[dict[str, Any]] = None,
-) -> tuple[Optional[AnalysisRun], AnalysisDefinition, dict[str, Any], str]:
+) -> tuple[Optional[AnalysisRun], AnalysisDefinition, dict[str, Any], str, str]:
     definition, params = normalize_analysis_params(analysis_type, raw_params)
     if definition.subject_kind != subject_kind:
         raise ValueError(f"Analysis type {definition.analysis_type} is not valid for {subject_kind} subjects")
@@ -175,7 +175,27 @@ async def get_matching_analysis_run(
         .order_by(AnalysisRun.queued_at.desc())
     )
     runs = list(result.scalars().all())
-    return _preferred_run(runs), definition, params, cache_key
+    return _preferred_run(runs), definition, params, cache_key, input_signature
+
+
+async def get_matching_analysis_run(
+    session: AsyncSession,
+    *,
+    subject: Any,
+    subject_kind: str,
+    subject_id: str,
+    analysis_type: str,
+    raw_params: Optional[dict[str, Any]] = None,
+) -> tuple[Optional[AnalysisRun], AnalysisDefinition, dict[str, Any], str]:
+    run, definition, params, cache_key, _input_signature = await _find_matching_analysis_run(
+        session,
+        subject=subject,
+        subject_kind=subject_kind,
+        subject_id=subject_id,
+        analysis_type=analysis_type,
+        raw_params=raw_params,
+    )
+    return run, definition, params, cache_key
 
 
 async def get_matching_design_analysis_run(
@@ -317,7 +337,7 @@ async def request_analysis(
     force_refresh: bool = False,
     requested_by: str = "ui",
 ) -> tuple[AnalysisRun, bool]:
-    existing, definition, params, cache_key = await get_matching_analysis_run(
+    existing, definition, params, cache_key, input_signature = await _find_matching_analysis_run(
         session,
         subject=subject,
         subject_kind=subject_kind,
@@ -325,15 +345,12 @@ async def request_analysis(
         analysis_type=analysis_type,
         raw_params=raw_params,
     )
-    now = datetime.utcnow()
-
     if existing is not None and not force_refresh and existing.status in REUSABLE_ANALYSIS_STATUSES:
-        existing.last_accessed_at = now
-        if existing.status == "completed":
-            existing.reuse_count = int(existing.reuse_count or 0) + 1
-        await session.commit()
+        # Completed/in-flight cache hits are strictly read-only: avoid WAL churn
+        # from reuse_count / last_accessed_at updates on unchanged observational reads.
         return existing, True
 
+    now = datetime.utcnow()
     supersedes_id = existing.id if existing is not None else None
     if supersedes_id is None and definition.toolkit_backed and subject_kind == "job":
         target_scope = _normalize_scope_tuple(params)
@@ -353,8 +370,6 @@ async def request_analysis(
         ]
         if prior_scoped:
             supersedes_id = _order_superseding_runs(prior_scoped)[0].id
-
-    input_signature = await build_analysis_input_signature(definition, subject, params, session)
     params_hash = stable_json_hash(params)
     run = AnalysisRun(
         id=str(uuid.uuid4()),
@@ -399,10 +414,12 @@ async def request_design_analysis(
     *,
     force_refresh: bool = False,
     requested_by: str = "ui",
+    validated: bool = False,
 ) -> tuple[AnalysisRun, bool]:
-    contract_error = await validate_owned_design_analysis_request(design, analysis_type, session)
-    if contract_error:
-        raise ValueError(contract_error)
+    if not validated:
+        contract_error = await validate_owned_design_analysis_request(design, analysis_type, session)
+        if contract_error:
+            raise ValueError(contract_error)
     return await request_analysis(
         session,
         subject=design,

@@ -185,6 +185,7 @@ async def trigger_design_analysis(
             raw_params=request.params,
             force_refresh=request.force_refresh,
             requested_by="ui",
+            validated=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

@@ -668,14 +668,9 @@ async def retain_native_result(core_session, experiment_session, receipt, *,
     receipt['metadata']['retained_owner_id'] = lifecycle_owner_id
 
 
-async def retained_native_result(experiment_session, *, workspace_id, receipt_id):
-    """Cold-open Project-owned native files without consulting any producer row.
-
-    HTTP owners still authorize the workspace. This owner checks receipt and
-    artifact scope and verifies blob bytes through the existing custody store.
-    """
-    from experiment_models import ExperimentArtifact, ExperimentResource, ExperimentExternalEntityReceipt
-    from services.family_msa.publication import retained_path, CustodyError
+async def _validate_retained_native_receipt(experiment_session, *, workspace_id, receipt_id):
+    from experiment_models import ExperimentExternalEntityReceipt
+    from services.family_msa.publication import CustodyError
     receipt = await experiment_session.get(ExperimentExternalEntityReceipt, receipt_id)
     if receipt is None or receipt.workspace_id != workspace_id:
         raise CustodyError('Project result receipt not found')
@@ -687,6 +682,39 @@ async def retained_native_result(experiment_session, *, workspace_id, receipt_id
         raise CustodyError('Project result has no independently retained native artifacts')
     if len({entry['resource_id'] for entry in entries}) != len(entries):
         raise CustodyError('Project result inventory repeats an artifact')
+    return acknowledgement, entries
+
+
+async def retained_native_artifact(experiment_session, *, workspace_id, receipt_id, artifact_id):
+    """Verify receipt authority and open ONLY the requested retained artifact (O(1) SQL + 1 blob hash)."""
+    from experiment_models import ExperimentArtifact, ExperimentResource
+    from services.family_msa.publication import retained_path, CustodyError
+    acknowledgement, entries = await _validate_retained_native_receipt(
+        experiment_session, workspace_id=workspace_id, receipt_id=receipt_id,
+    )
+    entry = next((item for item in entries if item['resource_id'] == artifact_id), None)
+    if entry is None:
+        return None
+    artifact = await experiment_session.get(ExperimentArtifact, entry['resource_id'])
+    resource = await experiment_session.get(ExperimentResource, entry['resource_id'])
+    if (artifact is None or resource is None or resource.workspace_id != workspace_id
+            or resource.lifecycle_owner_id != acknowledgement['metadata']['retained_owner_id']
+            or artifact.blob_sha256 != entry['sha256'] or artifact.logical_key != entry['logical_path']):
+        raise CustodyError('Project native result artifact disagrees with its receipt')
+    return acknowledgement, entry, await retained_path(experiment_session, artifact)
+
+
+async def retained_native_result(experiment_session, *, workspace_id, receipt_id):
+    """Cold-open Project-owned native files without consulting any producer row.
+
+    HTTP owners still authorize the workspace. This owner checks receipt and
+    artifact scope and verifies blob bytes through the existing custody store.
+    """
+    from experiment_models import ExperimentArtifact, ExperimentResource
+    from services.family_msa.publication import retained_path, CustodyError
+    acknowledgement, entries = await _validate_retained_native_receipt(
+        experiment_session, workspace_id=workspace_id, receipt_id=receipt_id,
+    )
     files = []
     for entry in entries:
         artifact = await experiment_session.get(ExperimentArtifact, entry['resource_id'])

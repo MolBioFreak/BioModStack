@@ -189,10 +189,11 @@ async def build_analysis_input_signature(
     if (definition.subject_kind == "design" and definition.analysis_type in {PAE_MATRIX_ANALYSIS, CHAIN_METRICS_ANALYSIS, IPSAE_INTERFACE_ANALYSIS}
             and await scientific_contract_revision(subject, session) == 1):
         from services.core_protein_scientific_contract import verified_native_spatial_design
-        identity = {"core_protein_scientific_contract":1, "viewer_identity_adapter":3,
-            "design_id":subject.id, "analysis_type":definition.analysis_type, "params":params}
+        owner = await session.scalar(select(Job).where(Job.id == subject.job_id))
+        owner_model = getattr(owner, "model_id", None)
+        identity = {"core_protein_scientific_contract": 1, "viewer_identity_adapter": 4,
+            "design_id": subject.id, "analysis_type": definition.analysis_type, "params": params}
         if definition.analysis_type == IPSAE_INTERFACE_ANALYSIS:
-            owner = await session.scalar(select(Job).where(Job.id == subject.job_id))
             identity.update(native_ipsae_adapter=1,
                 binder_round_step=(owner.provenance or {}).get('binder_round_step') if owner else None,
                 complex_components=(owner.params or {}).get('complex_components') if owner else None)
@@ -201,16 +202,56 @@ async def build_analysis_input_signature(
                 detected_antibody_chains=subject.detected_antibody_chains,
                 detected_target_chain=subject.detected_target_chain,
                 producer_record=subject.confidence_metrics)
+        if definition.analysis_type == CHAIN_METRICS_ANALYSIS:
+            req_roles = ("structure", "metrics", "ledger")
+            sig_roles = frozenset({"structure", "metrics", "manifest", "ledger"})
+        else:
+            req_roles = ("structure", "pae", "ledger")
+            sig_roles = frozenset({"structure", "pae", "manifest", "ledger", "native_confidence"})
         try:
-            selected = native_selection or await verified_native_spatial_design(subject, session)
+            selected = native_selection or await verified_native_spatial_design(
+                subject, session, required_roles=req_roles, parse_native=False, verify_only=True, job=owner,
+            )
             if selected["design_id"] != subject.id:
                 raise ValueError("foreign selected snapshot")
+            artifacts = selected.get("artifacts") or {}
+            sig_artifacts = {
+                role: {"path": art["path"], "sha256": art["sha256"]}
+                for role, art in sorted(artifacts.items())
+                if isinstance(art, dict) and role in sig_roles and "path" in art and "sha256" in art
+            }
+            if "structure" not in sig_artifacts:
+                raise ValueError("missing required structure artifact")
+            if definition.analysis_type == CHAIN_METRICS_ANALYSIS:
+                if "metrics" not in sig_artifacts:
+                    raise ValueError("missing required metrics artifact")
+            elif owner_model != "esmfold2":
+                if "pae" not in sig_artifacts:
+                    raise ValueError("missing required pae artifact")
         except (ValueError, TypeError, KeyError, IndexError, OSError, RuntimeError):
             # This distinct namespace can only cache unavailable results. It
             # never falls back to legacy paths or reuses a prior healthy run.
-            return _json_hash({**identity, "status":"unavailable"})
-        return _json_hash({**identity, "status":"ok", "native":selected['native'],
-            "artifacts":selected['artifacts'], "block":selected['block']})
+            return _json_hash({**identity, "status": "unavailable"})
+        raw_block = selected.get("block")
+        compact_block = (
+            {k: v for k, v in raw_block.items() if k != "metrics"}
+            if isinstance(raw_block, dict)
+            else raw_block
+        )
+        sig_payload = {
+            **identity,
+            "status": "ok",
+            "artifacts": sig_artifacts,
+            "block": compact_block,
+            "source_kind": selected.get("source_kind"),
+            "producer_dialect": selected.get("producer_dialect"),
+            "producer_version": selected.get("producer_version"),
+            "publication_sha256": selected.get("publication_sha256"),
+        }
+        raw_native = selected.get("native")
+        if isinstance(raw_native, dict) and "confidence_dialect" in raw_native:
+            sig_payload["confidence_dialect"] = raw_native.get("confidence_dialect")
+        return _json_hash(sig_payload)
     value = definition.build_input_signature(subject, params, session)
     if inspect.isawaitable(value):
         value = await value
@@ -454,22 +495,48 @@ async def _job_design_scope_rows(
 
 async def correlation_scientific_scope(designs, session):
     """One canonical read path for cached computation and source-bound keys (no stats math)."""
-    from services.scientific_analytics import cohort_structure, owning_jobs, partition_rows, persisted_projection, serialize_cohort_metadata
+    from services.scientific_analytics import (
+        bulk_scalar_projections, cohort_structure, owning_jobs, partition_rows, serialize_cohort_metadata,
+    )
     from services.core_protein_scientific_contract import revision_for_job
     owners = await owning_jobs(session, designs)
-    projections, sources = {}, []
+    rev1_designs = []
+    rev1_owners = {}
     for design in designs:
         owner = owners.get(design.job_id)
         if owner is None or revision_for_job(owner) != 1:
             continue
-        value = await persisted_projection(design, session)
-        projections[design.id] = value
-        sources.append({"id": design.id, "job_id": design.job_id, "revision": 1,
-            "owner_model": owner.model_id, "owner_provenance": owner.provenance,
+        rev1_designs.append(design)
+        rev1_owners[owner.id] = owner
+    projections = (
+        await bulk_scalar_projections(rev1_designs, rev1_owners, session)
+        if rev1_designs
+        else {}
+    )
+    owner_prov_digests = {
+        job_id: _json_hash(owner.provenance or {})
+        for job_id, owner in rev1_owners.items()
+    }
+    sources = []
+    for design in rev1_designs:
+        owner = rev1_owners[design.job_id]
+        value = projections[design.id]
+        sources.append({
+            "id": design.id,
+            "job_id": design.job_id,
+            "revision": 1,
+            "owner_model": owner.model_id,
+            "owner_provenance_sha256": owner_prov_digests[design.job_id],
             "producer_record": design.confidence_metrics,
-            "projection": {key: ({k: v.model_dump(mode="json") if hasattr(v, "model_dump") else v
-                for k, v in item.items()} if isinstance(item, dict) else item)
-                for key, item in value.items()}})
+            "projection": {
+                key: (
+                    {k: v.model_dump(mode="json") if hasattr(v, "model_dump") else v for k, v in item.items()}
+                    if isinstance(item, dict)
+                    else (item.model_dump(mode="json") if hasattr(item, "model_dump") else item)
+                )
+                for key, item in value.items()
+            },
+        })
     legacy, grouped = await partition_rows(designs, owners, session, projections=projections)
     cohorts = []
     for key, rows in sorted(grouped.items()):

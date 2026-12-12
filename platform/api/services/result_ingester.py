@@ -1868,7 +1868,7 @@ async def ingest_esmfold2_results(
     receipt = None
     if strict:
         prepared, receipt = prepare_esmfold2_publication(persisted_job, final_root, existing_designs)
-        revalidate_prepared_publication(final_root, receipt)
+        revalidate_prepared_publication(final_root, receipt, prepared=prepared)
         if existing_designs:
             return 0
 
@@ -3493,16 +3493,44 @@ async def _finalize_ingested_designs(
         "boltzgen_child",
     }
 
+    from sqlalchemy.exc import OperationalError
+    from metric_models import upsert_design_metrics
+    from services.metric_extractors.registry import apply_core_design_scalars, extract_design_metrics
+
+    batch_rows: list[dict[str, Any]] = []
+    batch_design_count = 0
+
+    async def _flush_metric_batch() -> None:
+        nonlocal batch_rows, batch_design_count
+        if not batch_rows:
+            batch_design_count = 0
+            return
+        try:
+            await upsert_design_metrics(session, None, batch_rows, commit=False)
+        except OperationalError as exc:
+            msg = str(exc).lower()
+            if "no such table" not in msg and "does not exist" not in msg:
+                raise
+        batch_rows = []
+        batch_design_count = 0
+
     for design in designs:
+        extracted = extract_design_metrics(design, job=job)
         if not preserve_strict_null_scalars:
-            extract_and_apply_design_metrics(design, job=job, overwrite=False)
-        await sync_design_metrics_to_db(
-            session,
-            design,
-            job=job,
-            update_design_columns=not preserve_strict_null_scalars,
-            commit=False,
-        )
+            apply_core_design_scalars(design, extracted.core_scalars, overwrite=False)
+        if extracted.design_metrics:
+            did = str(design.id)
+            prod_ver = extracted.producer_version
+            for item in extracted.design_metrics:
+                row = dict(item)
+                row["design_id"] = did
+                if prod_ver and not row.get("producer_version"):
+                    row["producer_version"] = prod_ver
+                batch_rows.append(row)
+            batch_design_count += 1
+            if batch_design_count >= 250:
+                await _flush_metric_batch()
+    await _flush_metric_batch()
 
     if job is not None:
         await sync_job_metrics_to_db(session, job, designs=designs, commit=False)

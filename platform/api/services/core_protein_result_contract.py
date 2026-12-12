@@ -61,6 +61,34 @@ def validate_candidate_accounting(*, stage_id: str, requested_count: int | None,
             'unevaluable_count': sum(d['disposition'] == 'unevaluable' for d in dispositions)}
 
 
+class _PreparedPublication(dict):
+    """Prepared candidate dict carrying single-pass file/directory stat stamps for revalidation."""
+
+    def __init__(self, *args, observed_stamps=None, dir_stamps=None, observations=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._observed_stamps = dict(observed_stamps) if observed_stamps else {}
+        self._dir_stamps = dict(dir_stamps) if dir_stamps else {}
+        self._observations = dict(observations) if observations else {}
+
+
+def _file_stamp(path):
+    import os
+    import stat
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or (info.st_mode & 0o7000):
+        return None
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _dir_stamp(path):
+    import os
+    import stat
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def _artifact(root, raw, candidate_id=None):
     import hashlib
     from pathlib import Path
@@ -115,16 +143,27 @@ def _structure_confidence(content: bytes, path: str):
         raise CandidateIntegrityError('candidate_structure_invalid', f'unusable declared structure: {path}: {exc}') from exc
 
 
-def _validate_esmfold2_inventory(root, candidates):
+def _validate_esmfold2_inventory(root, candidates, *, dir_stamps=None):
     """Structures, native metrics and declared optional confidence are publications.
 
     Summaries, command captures and other ancillary JSON remain allowed.
     """
     from pathlib import Path
+    root_resolved = Path(root).resolve()
     expected = {Path(a['path']).resolve() for c in candidates.values() for a in c.values()}
-    observed = {p.absolute() for p in Path(root).resolve().rglob('*')
-                if p.is_file() and (p.suffix.lower() in {'.pdb', '.cif', '.mmcif'}
-                                    or p.name.endswith(('.metrics.json', '.confidence.npz')))}
+    observed = set()
+    if dir_stamps is not None:
+        root_stamp = _dir_stamp(root_resolved)
+        if root_stamp is not None:
+            dir_stamps[str(root_resolved)] = root_stamp
+    for p in root_resolved.rglob('*'):
+        if dir_stamps is not None and p.is_dir() and not p.is_symlink():
+            stamp = _dir_stamp(p)
+            if stamp is not None:
+                dir_stamps[str(p)] = stamp
+        if p.is_file() and (p.suffix.lower() in {'.pdb', '.cif', '.mmcif'}
+                            or p.name.endswith(('.metrics.json', '.confidence.npz'))):
+            observed.add(p.absolute())
     if observed != expected:
         raise CandidateIntegrityError('candidate_publication_mismatch', 'scientific publication inventory differs from manifest')
 
@@ -153,13 +192,33 @@ def _revalidate_esmfold2_inventory(receipt):
                                                 if Path(a['metrics']['path']).parent == directory})
 
 
-def revalidate_prepared_publication(root, receipt):
+def revalidate_prepared_publication(root, receipt, *, prepared=None):
     """Controlled path revalidation only: never reinterpret replacement payloads."""
-    if receipt['summary'].get('stage_id') == 'esmfold2':
-        _revalidate_esmfold2_inventory(receipt)
+    from pathlib import Path
     evidence = list(publication_manifests(receipt))
     evidence.extend(r['artifact'] for r in receipt.get('execution_settings', []))
     evidence.extend(artifact for candidate in receipt['candidates'].values() for artifact in candidate.values())
+    obs_stamps = getattr(prepared, '_observed_stamps', None) if prepared is not None else None
+    dir_stamps = getattr(prepared, '_dir_stamps', None) if prepared is not None else None
+    if obs_stamps and dir_stamps:
+        stamps_match = True
+        try:
+            for dir_path, expected_dir_stamp in dir_stamps.items():
+                if _dir_stamp(Path(dir_path)) != expected_dir_stamp:
+                    stamps_match = False
+                    break
+            if stamps_match:
+                for expected in evidence:
+                    expected_stamp = obs_stamps.get(expected['path'])
+                    if expected_stamp is None or _file_stamp(Path(expected['path'])) != expected_stamp:
+                        stamps_match = False
+                        break
+        except OSError:
+            stamps_match = False
+        if stamps_match:
+            return
+    if receipt['summary'].get('stage_id') == 'esmfold2':
+        _revalidate_esmfold2_inventory(receipt)
     for expected in evidence:
         current, _ = _artifact(root, expected['path'])
         if current != expected:
@@ -169,7 +228,33 @@ def revalidate_prepared_publication(root, receipt):
 def _prepare_esmfold2_task(job, root):
     """Bind the existing ESMFold2 producer samples manifest, before any row mutation."""
     import json
-    manifest_artifact, content = _artifact(root, 'manifest.json')
+    from pathlib import Path
+    observed_stamps = {}
+    dir_stamps = {}
+    observations = {}
+
+    def _read_artifact(raw, candidate_id=None):
+        before = None
+        if isinstance(raw, str) and raw:
+            p = Path(raw)
+            resolved = (root / p).resolve() if not p.is_absolute() else p.resolve()
+            try:
+                before = _file_stamp(resolved)
+            except OSError:
+                before = None
+        artifact, raw_bytes = _artifact(root, raw, candidate_id)
+        art_path = artifact['path']
+        observations[art_path] = (artifact, raw_bytes)
+        if before is not None:
+            try:
+                after = _file_stamp(art_path)
+                if after == before:
+                    observed_stamps[art_path] = before
+            except OSError:
+                pass
+        return artifact, raw_bytes
+
+    manifest_artifact, content = _read_artifact('manifest.json')
     try:
         manifest = json.loads(content)
     except (ValueError, UnicodeError) as exc:
@@ -198,9 +283,9 @@ def _prepare_esmfold2_task(job, root):
             structure_role, declared_structure = 'pdb', pdb_decl
         else:
             raise CandidateIntegrityError('candidate_artifact_missing', 'declared artifact path is required', candidate)
-        structure, structure_bytes = _artifact(root, declared_structure, candidate)
+        structure, structure_bytes = _read_artifact(declared_structure, candidate)
         confidence = _structure_confidence(structure_bytes, structure['path'])
-        metrics, metrics_bytes = _artifact(root, entry.get('metrics'), candidate)
+        metrics, metrics_bytes = _read_artifact(entry.get('metrics'), candidate)
         try:
             payload = json.loads(metrics_bytes)
         except (ValueError, UnicodeError) as exc:
@@ -218,7 +303,7 @@ def _prepare_esmfold2_task(job, root):
         if payload.get('native_confidence') is not None:
             if payload['native_confidence'] != entry.get('native_confidence'):
                 raise CandidateIntegrityError('foreign_candidate_artifact', 'confidence differs from declared sample')
-            artifacts['native_confidence'], snapshots['native_confidence'] = _artifact(root, payload['native_confidence'], candidate)
+            artifacts['native_confidence'], snapshots['native_confidence'] = _read_artifact(payload['native_confidence'], candidate)
         prepared[candidate] = {'manifest_path': root / 'manifest.json', 'block': block, 'payload': {**manifest, **entry, **payload},
                                'structure_confidence': confidence,
                                'artifacts': artifacts, 'snapshots': snapshots}
@@ -227,7 +312,7 @@ def _prepare_esmfold2_task(job, root):
     if len(counts) == 2 and (type(counts[0]) is not type(counts[1]) or counts[0] != counts[1]):
         raise CandidateIntegrityError('conflicting_requested_count', 'sample-count aliases disagree')
     requested = counts[0] if counts else None
-    _validate_esmfold2_inventory(root, {i: prepared[i]['artifacts'] for i in ids})
+    _validate_esmfold2_inventory(root, {i: prepared[i]['artifacts'] for i in ids}, dir_stamps=dir_stamps)
     summary = validate_candidate_accounting(stage_id='esmfold2', requested_count=requested,
         generated_ids=ids, dispositions=[{'candidate_id': i, 'disposition': 'selected'} for i in ids],
         expected_publication_ids=ids, persisted_ids=ids)
@@ -235,8 +320,17 @@ def _prepare_esmfold2_task(job, root):
                'candidates': {i: prepared[i]['artifacts'] for i in ids}}
     if 'core_protein_requested_params' in (job.provenance or {}):
         from services.core_protein_execution_settings import prepare_receipt
-        receipt['execution_settings'] = [prepare_receipt(job, root, root / 'effective_settings.json')]
-    return prepared, receipt
+        exec_rec = prepare_receipt(job, root, root / 'effective_settings.json')
+        receipt['execution_settings'] = [exec_rec]
+        exec_path = exec_rec.get('artifact', {}).get('path')
+        if isinstance(exec_path, str):
+            try:
+                est = _file_stamp(exec_path)
+                if est is not None:
+                    observed_stamps[exec_path] = est
+            except OSError:
+                pass
+    return _PreparedPublication(prepared, observed_stamps=observed_stamps, dir_stamps=dir_stamps, observations=observations), receipt
 
 
 def prepare_esmfold2_publication(job, root, existing):
@@ -244,13 +338,18 @@ def prepare_esmfold2_publication(job, root, existing):
     if not roots:
         prepared, receipt = _prepare_esmfold2_task(job, root)
     else:
+        merged_stamps, merged_dirs, merged_obs = {}, {}, {}
         prepared, receipts = {}, []
         for child in roots:
             rows, part = _prepare_esmfold2_task(job, child)
             if set(rows) & prepared.keys() or any(row['payload'].get('sequence_name') != child.parent.name for row in rows.values()):
                 raise CandidateIntegrityError('foreign_candidate_id', 'duplicate or foreign ESMFold2 task candidate')
             prepared.update(rows)
+            merged_stamps.update(getattr(rows, '_observed_stamps', {}))
+            merged_dirs.update(getattr(rows, '_dir_stamps', {}))
+            merged_obs.update(getattr(rows, '_observations', {}))
             receipts.append(part)
+        prepared = _PreparedPublication(prepared, observed_stamps=merged_stamps, dir_stamps=merged_dirs, observations=merged_obs)
         summary = {key: (value if key == 'stage_id' or value is None else
                          sum(part['summary'][key] for part in receipts))
                    for key, value in receipts[0]['summary'].items()}
@@ -264,7 +363,9 @@ def prepare_esmfold2_publication(job, root, existing):
     if existing or prior is not None:
         if prior != receipt:
             raise CandidateIntegrityError('candidate_replay_changed', 'existing rows have no matching candidate replay receipt')
-        validate_persisted_publication(job, existing, root)
+        validate_persisted_publication(
+            job, existing, root, observations=getattr(prepared, '_observations', None), inventory_verified=True,
+        )
         from services.esmfold2_scientific_consumer import canonical_bytes
         for row in existing:
             metrics = _resolved_confidence_metrics(row)
@@ -342,14 +443,14 @@ def _persisted_candidate_artifacts(receipt, row):
     return artifacts
 
 
-def validate_persisted_publication(job, rows, root, *, observations=None):
+def validate_persisted_publication(job, rows, root, *, observations=None, inventory_verified=False):
     """Exact row identity plus required artifact/hash validation; no basename join."""
     from pathlib import Path
     receipt = _candidate_publication(job)
     if not isinstance(receipt, dict) or not isinstance(receipt.get('candidates'), dict):
         raise CandidateIntegrityError('missing_candidate_declaration', 'marked generic result lacks candidate publication authority')
     expected = receipt['candidates']
-    if receipt['summary'].get('stage_id') == 'esmfold2':
+    if receipt['summary'].get('stage_id') == 'esmfold2' and not inventory_verified:
         _revalidate_esmfold2_inventory(receipt)
     actual = _ids([row.name for row in rows], 'persisted candidates')
     if actual != set(expected):

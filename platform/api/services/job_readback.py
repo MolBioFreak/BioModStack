@@ -424,19 +424,27 @@ def _infer_nanopore_stage_outputs(
 def _resolve_stage_state_for_response(job: Job) -> tuple[List[str], Dict[str, List[str]]]:
     completed = _dedupe_preserve_order(list(job.completed_stages or []))
     stage_outputs = dict(job.stage_outputs or {})
+    is_terminal = str(job.status or "").strip().lower() in {
+        JobStatus.COMPLETED.value,
+        JobStatus.FAILED.value,
+        JobStatus.CANCELLED.value,
+    }
+    has_recorded_outputs = any(
+        isinstance(value, list) and bool(value) for value in stage_outputs.values()
+    )
+    if not (is_terminal and has_recorded_outputs):
+        if _uses_nanopore_stage_response(job):
+            stage_outputs = _sanitize_nanopore_stage_outputs(stage_outputs, job.output_dir)
+            inferred_outputs = _infer_nanopore_stage_outputs(job.output_dir, job.params, mode=job.mode)
+            for stage, outputs in inferred_outputs.items():
+                existing = stage_outputs.get(stage)
+                if isinstance(existing, list):
+                    merged = _dedupe_preserve_order([*existing, *outputs])
+                else:
+                    merged = outputs
+                stage_outputs[stage] = merged
 
-    if _uses_nanopore_stage_response(job):
-        stage_outputs = _sanitize_nanopore_stage_outputs(stage_outputs, job.output_dir)
-        inferred_outputs = _infer_nanopore_stage_outputs(job.output_dir, job.params, mode=job.mode)
-        for stage, outputs in inferred_outputs.items():
-            existing = stage_outputs.get(stage)
-            if isinstance(existing, list):
-                merged = _dedupe_preserve_order([*existing, *outputs])
-            else:
-                merged = outputs
-            stage_outputs[stage] = merged
-
-    _inferred_completed, stage_outputs = infer_antibody_stage_state(job, list(completed), stage_outputs)
+        _inferred_completed, stage_outputs = infer_antibody_stage_state(job, list(completed), stage_outputs)
 
     return completed, stage_outputs
 
@@ -482,9 +490,10 @@ async def read_job(
         child_design_count = (await session.execute(child_design_count_query)).scalar()
         if child_design_count:
             design_count = child_design_count
-    review_count = _review_candidate_count(job)
-    if (design_count or 0) == 0 and review_count is not None:
-        design_count = review_count
+    if (design_count or 0) == 0:
+        review_count = _review_candidate_count(job)
+        if review_count is not None:
+            design_count = review_count
     completed_stages, stage_outputs = _resolve_stage_state_for_response(job)
     native_result_count = 0
     if (design_count or 0) == 0 and job.status in {JobStatus.COMPLETED.value, JobStatus.AWAITING_INPUT.value}:
