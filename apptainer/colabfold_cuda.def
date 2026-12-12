@@ -6,7 +6,8 @@
 # - https://github.com/sokrypton/colabfold-cuda @ b3b5187eb624132aa8ab1593cad1dd4793c9d7d9
 #   with submodule sokrypton/colabfold-cpp @ f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23
 # - apptainer/patches/colabfold_cuda/*.patch (patch_set_sha256: b0beef8af34d9975c4a3e6e8da8036f9febaaedebb7a7103df5ded7f21fbb150)
-# Ships binaries: cf-af3, cf-ef2, cf-bioemu2, cf-rfd4p, and native featurisers.
+# - implementation_revision: cf-b3b5187e+cpp-f7a6a02f+patch-b0beef8af34d (derived from immutable build receipt)
+# Ships binaries: cf-af3, cf-ef2, cf-bioemu2, cf-rfd4p, native featurisers, and offline BioEmu2 steering table.
 # Model weights and CCD are kept separate and bind-mounted read-only at runtime.
 
 Bootstrap: docker
@@ -95,13 +96,39 @@ Stage: build
     install -m 0755 cf-af3 cf-ef2 cf-bioemu2 cf-rfd4p /opt/colabfold-cuda/bin/
     install -m 0755 cpp/featurise/featurise /opt/colabfold-cuda/bin/featurise
     install -m 0755 cpp/rfd4p/featurise/rfd4p-featurise /opt/colabfold-cuda/bin/rfd4p-featurise
-    for tool in af3-featurise ef2-featurise bioemu2-featurise fetch-weights chem-probe resolve-templates; do
+    for tool in af3-featurise ef2-featurise bioemu2-featurise fetch-weights chem-probe resolve-templates msa-search; do
         ln -sfn featurise "/opt/colabfold-cuda/bin/${tool}"
     done
+
+    # Bundle pinned offline BioEmu2 stereo_chemistry.yaml for steered sampling without runtime network access
+    mkdir -p /opt/colabfold-cuda/share/bioemu2
+    STEERING_URL="https://raw.githubusercontent.com/microsoft/bioemu2/7846769/src/bioemu2/assets/stereo_chemistry.yaml"
+    STEERING_SHA256="834b6b89cb2765102a3105ed189fbb1435eeafee6a47c7310b3ee5aff03efc64"
+    STEERING_DST="/opt/colabfold-cuda/share/bioemu2/stereo_chemistry.7846769.yaml"
+    curl -fsSL --retry 3 --retry-delay 2 "${STEERING_URL}" -o "${STEERING_DST}"
+    printf '%s  %s\n' "${STEERING_SHA256}" "${STEERING_DST}" | sha256sum -c -
+    chmod 0444 "${STEERING_DST}"
 
     python3 - <<'PY'
 import hashlib, json, subprocess
 from pathlib import Path
+
+upstream_commit = "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
+cpp_commit = "f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23"
+expected_patch_set_sha256 = "b0beef8af34d9975c4a3e6e8da8036f9febaaedebb7a7103df5ded7f21fbb150"
+patch_dir = Path("/opt/bms-patches")
+patch_files = sorted(patch_dir.glob("*.patch"))
+assert len(patch_files) == 6, f"Expected 6 patches, found {len(patch_files)}"
+bms_patches = [
+    {"file": p.name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+    for p in patch_files
+]
+manifest_lines = "\n".join(f"{entry['sha256']}  {entry['file']}" for entry in bms_patches) + "\n"
+patch_set_sha256 = hashlib.sha256(manifest_lines.encode("utf-8")).hexdigest()
+assert patch_set_sha256 == expected_patch_set_sha256, (
+    f"Patch set digest mismatch: {patch_set_sha256} != {expected_patch_set_sha256}"
+)
+impl_rev = f"cf-{upstream_commit[:8]}+cpp-{cpp_commit[:8]}+patch-{patch_set_sha256[:12]}"
 
 bin_dir = Path("/opt/colabfold-cuda/bin")
 bins = ["cf-af3", "cf-ef2", "cf-bioemu2", "cf-rfd4p", "featurise", "rfd4p-featurise"]
@@ -111,33 +138,49 @@ for name in bins:
     assert p.is_file(), f"Missing built binary: {p}"
     digests[name] = hashlib.sha256(p.read_bytes()).hexdigest()
 
+steering_path = Path("/opt/colabfold-cuda/share/bioemu2/stereo_chemistry.7846769.yaml")
+steering_bytes = steering_path.read_bytes()
+steering_sha256 = hashlib.sha256(steering_bytes).hexdigest()
+assert steering_sha256 == "834b6b89cb2765102a3105ed189fbb1435eeafee6a47c7310b3ee5aff03efc64"
+
 nvcc_out = subprocess.check_output(["nvcc", "--version"], text=True).strip()
 prov = {
     "schema": "bms.colabfold_cuda.build_provenance.v1",
     "upstream_repo": "https://github.com/sokrypton/colabfold-cuda",
-    "upstream_commit": "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9",
-    "cpp_submodule_commit": "f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23",
+    "upstream_commit": upstream_commit,
+    "cpp_submodule_commit": cpp_commit,
     "upstream_modified": True,
-    "bms_patch_set_sha256": "b0beef8af34d9975c4a3e6e8da8036f9febaaedebb7a7103df5ded7f21fbb150",
-    "bms_patches": [
-        {"file": "0001-shared-sm120-spills-bank-conflicts-compact-weights.patch", "sha256": "7f912bca9bf3652fd2781ce4ece20629172091f34d3cb822e4be430125b9dd29"},
-        {"file": "0002-cf-af3-protenix2-fp8-256-and-vram-fixes.patch", "sha256": "8926c9428d95fdc4c320a68f45e084ff5502fdb6e272a8efa67110214d35cbed"},
-        {"file": "0003-cf-ef2-gpu-fp8-quant-towerlent-compact-esmc-vec.patch", "sha256": "387b9abdcc55fcf5cf8a672e18650812c47ac08b6491bdf2153eeacf204cb823"},
-        {"file": "0004-cf-bioemu2-vram-leaks-condbatch-cap-fp8-room.patch", "sha256": "432ab72444652ccd36e38f39b4a7901f4deec08da048f033738676a4fadf2d26"},
-        {"file": "0005-cf-rfd4p-vram-encoder-cycle0-shared-pairbias.patch", "sha256": "7f1db118d6bc62f8766421baa4c5b73d6f39128d8b1d5d2e1c642649408b058d"},
-        {"file": "0006-cf-af3-protenix2-v3-flash8-shortpair-tmsa.patch", "sha256": "40c9bc9dfb563eed388149c80793e6654b282b948f1ef6475cc5d2a005b5c6c4"},
-    ],
+    "bms_patch_set_sha256": patch_set_sha256,
+    "bms_patches": bms_patches,
+    "implementation_revision": impl_rev,
+    "build_label": impl_rev,
     "cuda_archs": ["sm_75", "sm_80", "sm_86", "sm_89", "sm_90a", "sm_120"],
     "ports": ["cf-af3", "cf-ef2", "cf-bioemu2", "cf-rfd4p"],
-    "featurisers": ["af3-featurise", "ef2-featurise", "bioemu2-featurise", "rfd4p-featurise", "fetch-weights"],
+    "featurisers": [
+        "af3-featurise",
+        "ef2-featurise",
+        "bioemu2-featurise",
+        "rfd4p-featurise",
+        "fetch-weights",
+        "chem-probe",
+        "resolve-templates",
+        "msa-search",
+    ],
+    "assets": {
+        "bioemu2_steering_table": {
+            "path": str(steering_path),
+            "source_url": "https://raw.githubusercontent.com/microsoft/bioemu2/7846769/src/bioemu2/assets/stereo_chemistry.yaml",
+            "sha256": steering_sha256,
+            "bytes": len(steering_bytes),
+        },
+    },
     "nvcc_version": nvcc_out.splitlines()[-1] if nvcc_out else "",
     "binary_sha256": digests,
 }
-Path("/opt/colabfold-cuda/BUILD_PROVENANCE.json").write_text(
-    json.dumps(prov, indent=2, sort_keys=True) + "\n",
-    encoding="utf-8",
-)
+prov_path = Path("/opt/colabfold-cuda/BUILD_PROVENANCE.json")
+prov_path.write_text(json.dumps(prov, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
+    chmod 0444 /opt/colabfold-cuda/BUILD_PROVENANCE.json
 
 Bootstrap: docker
 From: nvidia/cuda:12.9.1-runtime-ubuntu24.04
@@ -158,6 +201,8 @@ Stage: final
         curl \
         libzstd1 \
         python3 \
+        python3-biopython \
+        python3-jsonschema \
         python3-numpy \
         python3-yaml
     apt-get clean
@@ -187,6 +232,8 @@ from pathlib import Path
 from typing import Any
 
 BLOB_SHARD = 256 << 20  # 256 MiB, matching af3/src/common.cuh:564
+BIOEMU2_STEERING_TABLE_NAME = "stereo_chemistry.7846769.yaml"
+BIOEMU2_STEERING_TABLE_BAKED = Path("/opt/colabfold-cuda/share/bioemu2") / BIOEMU2_STEERING_TABLE_NAME
 
 AF3_ANY_MODEL = "https://huggingface.co/sokrypton/af3-any-model/resolve/"
 RFD4P_INT8 = (
@@ -480,7 +527,12 @@ def stage_model(weights_root: Path, model_key: str, *, fetch: bool = True, fetch
     source_path = dest_dir / ".source"
     if fetch and (not blob_path.is_file() or not source_path.is_file() or source_path.read_text(encoding="utf-8").strip() != spec["url"]):
         if fetch_weights_bin:
-            subprocess.run([fetch_weights_bin, f"--weights-dir={weights_root}", model_key], check=True)
+            fw_alias = {
+                "esmfold2_1": "ef2.1",
+                "esmfold2_1_fast": "ef2.1-fast",
+                "esmc": "ef2.1-fast",
+            }.get(model_key, model_key)
+            subprocess.run([fetch_weights_bin, f"--weights-dir={weights_root}", fw_alias], check=True)
         else:
             _download(spec["url"], blob_path)
             if spec.get("companion"):
@@ -498,6 +550,12 @@ def stage_model(weights_root: Path, model_key: str, *, fetch: bool = True, fetch
         if comp_path.is_file():
             companion_raw = predecompress_npz(comp_path)
 
+    if model_key == "bioemu2" and BIOEMU2_STEERING_TABLE_BAKED.is_file():
+        steering_dst = dest_dir / BIOEMU2_STEERING_TABLE_NAME
+        if not steering_dst.is_file():
+            tmp_steering = steering_dst.with_suffix(steering_dst.suffix + ".tmp")
+            shutil.copyfile(BIOEMU2_STEERING_TABLE_BAKED, tmp_steering)
+            tmp_steering.replace(steering_dst)
     ready = (
         blob_path.is_file()
         and (Path(f"{blob_path}.raw") / "done").is_file()
@@ -558,9 +616,24 @@ BMS_STAGE_EOF
     chmod 0755 /opt/colabfold-cuda/bin/bms-cf-fetch-stage
 
     # Ensure standard symlink aliases inside bin
-    for tool in af3-featurise ef2-featurise bioemu2-featurise fetch-weights chem-probe resolve-templates; do
+    for tool in af3-featurise ef2-featurise bioemu2-featurise fetch-weights chem-probe resolve-templates msa-search; do
         ln -sfn featurise "/opt/colabfold-cuda/bin/${tool}"
     done
+
+    # Derive immutable Apptainer labels directly from BUILD_PROVENANCE.json
+    if [ -n "${APPTAINER_LABELS:-}" ]; then
+        python3 - <<'PY' >> "${APPTAINER_LABELS}"
+import json
+from pathlib import Path
+prov = json.loads(Path("/opt/colabfold-cuda/BUILD_PROVENANCE.json").read_text(encoding="utf-8"))
+impl_rev = prov["implementation_revision"]
+print(f"Version {impl_rev}")
+print(f"ImplementationRevision {impl_rev}")
+print(f"UpstreamCommit {prov['upstream_commit']}")
+print(f"CppSubmoduleCommit {prov['cpp_submodule_commit']}")
+print(f"PatchSetSha256 {prov['bms_patch_set_sha256']}")
+PY
+    fi
 
 %environment
     export PATH="/opt/colabfold-cuda/bin:${PATH}"
@@ -568,13 +641,18 @@ BMS_STAGE_EOF
     export LANG=C.UTF-8
     export PYTHONDONTWRITEBYTECODE=1
     export PYTHONUNBUFFERED=1
+    export BMS_CF_BIOEMU2_STEERING_TABLE="${BMS_CF_BIOEMU2_STEERING_TABLE:-/opt/colabfold-cuda/share/bioemu2/stereo_chemistry.7846769.yaml}"
+    export BMS_COLABFOLD_CUDA_BUILD_PROVENANCE_PATH="${BMS_COLABFOLD_CUDA_BUILD_PROVENANCE_PATH:-/opt/colabfold-cuda/BUILD_PROVENANCE.json}"
 
 %test
     set -eu
     export PATH="/opt/colabfold-cuda/bin:${PATH}"
     python3 - <<'PY'
-import ctypes, hashlib, json, subprocess
+import ctypes, hashlib, json, os, subprocess
 from pathlib import Path
+import Bio.Data.PDBData
+import Bio.PDB
+import jsonschema
 import numpy
 import yaml
 
@@ -582,8 +660,23 @@ prov = json.loads(Path("/opt/colabfold-cuda/BUILD_PROVENANCE.json").read_text(en
 assert prov["upstream_commit"] == "b3b5187eb624132aa8ab1593cad1dd4793c9d7d9"
 assert prov["cpp_submodule_commit"] == "f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23"
 assert prov["upstream_modified"] is True
-assert prov["bms_patch_set_sha256"] == "b0beef8af34d9975c4a3e6e8da8036f9febaaedebb7a7103df5ded7f21fbb150"
-assert len(prov["bms_patches"]) == 6
+patches = prov["bms_patches"]
+assert len(patches) == 6
+patch_manifest = "\n".join(f"{entry['sha256']}  {entry['file']}" for entry in sorted(patches, key=lambda item: item['file'])) + "\n"
+derived_patch_set_sha256 = hashlib.sha256(patch_manifest.encode("utf-8")).hexdigest()
+assert derived_patch_set_sha256 == "b0beef8af34d9975c4a3e6e8da8036f9febaaedebb7a7103df5ded7f21fbb150"
+assert prov["bms_patch_set_sha256"] == derived_patch_set_sha256
+expected_impl_rev = f"cf-{prov['upstream_commit'][:8]}+cpp-{prov['cpp_submodule_commit'][:8]}+patch-{derived_patch_set_sha256[:12]}"
+assert prov["implementation_revision"] == expected_impl_rev
+assert prov["build_label"] == expected_impl_rev
+
+labels_path = Path("/.singularity.d/labels.json")
+if labels_path.is_file():
+    labels = json.loads(labels_path.read_text(encoding="utf-8"))
+    assert labels.get("Version") == expected_impl_rev, f"Stale Version label: {labels.get('Version')!r} != {expected_impl_rev!r}"
+    assert labels.get("ImplementationRevision") == expected_impl_rev
+    assert labels.get("PatchSetSha256") == derived_patch_set_sha256
+
 for name, expected in prov["binary_sha256"].items():
     p = Path("/opt/colabfold-cuda/bin") / name
     assert p.is_file(), f"Missing {p}"
@@ -591,17 +684,47 @@ for name, expected in prov["binary_sha256"].items():
     ldd_out = subprocess.check_output(["ldd", str(p)], text=True)
     assert "not found" not in ldd_out, f"Missing shared lib in {name}:\n{ldd_out}"
 
+for alias in (
+    "af3-featurise",
+    "ef2-featurise",
+    "bioemu2-featurise",
+    "fetch-weights",
+    "chem-probe",
+    "resolve-templates",
+    "msa-search",
+):
+    ap = Path("/opt/colabfold-cuda/bin") / alias
+    assert ap.is_symlink() and ap.resolve().name == "featurise", f"Bad featurise alias: {ap}"
+
+stage_bin = Path("/opt/colabfold-cuda/bin/bms-cf-fetch-stage")
+assert stage_bin.is_file() and os.access(stage_bin, os.X_OK)
+
+steering = Path("/opt/colabfold-cuda/share/bioemu2/stereo_chemistry.7846769.yaml")
+assert steering.is_file(), f"Missing baked steering table: {steering}"
+assert hashlib.sha256(steering.read_bytes()).hexdigest() == "834b6b89cb2765102a3105ed189fbb1435eeafee6a47c7310b3ee5aff03efc64"
+
 ctypes.CDLL("libzstd.so.1")
-print("ColabFold-CUDA provenance, binaries, ldd, libzstd, numpy, yaml verified OK")
+assert hasattr(Bio.PDB, "MMCIFParser")
+assert hasattr(jsonschema, "Draft202012Validator")
+print(f"ColabFold-CUDA {expected_impl_rev} provenance, labels, binaries, aliases, steering asset, biopython, jsonschema, ldd, libzstd, numpy, yaml verified OK")
 PY
     cf-af3 --help >/dev/null 2>&1 || true
     cf-ef2 --help >/dev/null 2>&1 || true
     cf-bioemu2 --help >/dev/null 2>&1 || true
     cf-rfd4p --help >/dev/null 2>&1 || true
     af3-featurise --help >/dev/null 2>&1 || true
+    ef2-featurise --help >/dev/null 2>&1 || true
+    bioemu2-featurise --help >/dev/null 2>&1 || true
+    fetch-weights --help >/dev/null 2>&1 || true
+    rfd4p-featurise --help >/dev/null 2>&1 || true
+    bms-cf-fetch-stage --help >/dev/null 2>&1
     echo "ColabFold-CUDA container tests passed"
 
 %labels
     Author BioModStack
-    Version b3b5187e-bms-v2
+    Version cf-b3b5187e+cpp-f7a6a02f+patch-b0beef8af34d
+    ImplementationRevision cf-b3b5187e+cpp-f7a6a02f+patch-b0beef8af34d
+    UpstreamCommit b3b5187eb624132aa8ab1593cad1dd4793c9d7d9
+    CppSubmoduleCommit f7a6a02f043b9c9359488ee9d84ba2dfc53c2b23
+    PatchSetSha256 b0beef8af34d9975c4a3e6e8da8036f9febaaedebb7a7103df5ded7f21fbb150
     Description "sokrypton/colabfold-cuda b3b5187e + verified BMS kernel/VRAM patch set (cf-af3, cf-ef2, cf-bioemu2, cf-rfd4p) for sm_75..sm_120 on CUDA 12.9 runtime"
