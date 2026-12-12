@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import UserSequence, SubjectSequenceSnapshot as Snapshot, Design, Job, SubjectLink, SubjectRevision as Record, get_session
+from services import subject_inputs as inputs
 from services.subjects import analyses, described_model, exact_jobs, fr_results, get_model, model
 from routers._project_auth import _mutation_principal, _require_mutation_owner
 from molbio_database import get_molbio_session
@@ -146,6 +147,8 @@ def revision_row(actor, body, old=None, key=None):
 
 @router.post('')
 async def create(body: Create, db: Session, actor: Actor, idempotency_key: Annotated[Label, Header()]):
+    if idempotency_key.startswith(inputs.PREFIX):
+        raise HTTPException(409,'Reserved source key')
     row = revision_row(actor, body, key=idempotency_key)
     db.add(row)
     try:
@@ -182,13 +185,34 @@ def heads(actor):
     return select(Record).join(latest, (Record.id == latest.c.id) & (Record.revision == latest.c.rev))
 
 
+async def project_producers(projects, project_id):
+    return set(await projects.scalars(select(Receipt.entity_id).where(
+        Receipt.workspace_id==project_id, Receipt.store_id=='core',
+        Receipt.entity_kind=='typed_core_job_result')))
+
+
+async def derived_records(db, actor, producers):
+    if not producers:
+        return set()
+    # Resolved source keys only. No inference from neighboring records, labels,
+    # sequence hashes, or project membership of a different attempt.
+    candidates = (await db.execute(select(SubjectLink.subject_id,SubjectLink.ref).where(
+        SubjectLink.owner==actor,SubjectLink.latest.is_not(None),SubjectLink.withdrawn.is_(False),
+        SubjectLink.role=='component',SubjectLink.ref.startswith(inputs.PREFIX)))).all()
+    refs = {key for _,key in candidates if key.split(':',2)[1] in producers}
+    valid = await inputs.resolve_inputs(db,refs)
+    return {rid for rid,key in candidates if key in valid}
+
+
 @router.get('')
 async def search(db: Session, actor: Actor, request: Request, projects: Projects, project_id: str | None = None, q: str = '', kind: Kind | None = None,
                  archived: bool = False, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
     query = heads(actor).where(Record.archived == archived)
     if project_id:
         members = await membership_heads(projects,project_id,request)
-        query = query.where(Record.id.in_([k for k,(_,active) in members.items() if active]))
+        direct = {key for key,(_,active) in members.items() if active}
+        inferred = await derived_records(db, actor, await project_producers(projects,project_id))
+        query = query.where(Record.id.in_(direct | inferred))
     if q.strip():
         seq_match = select(SubjectLink.subject_id).join(Snapshot, (SubjectLink.ref == Snapshot.ref) &
             (SubjectLink.owner == Snapshot.owner)).where(SubjectLink.owner==actor, SubjectLink.latest.is_not(None),
@@ -198,7 +222,24 @@ async def search(db: Session, actor: Actor, request: Request, projects: Projects
         query = query.where(Record.kind == kind)
     total = await db.scalar(select(func.count()).select_from(query.subquery()))
     page = await db.scalars(query.order_by(Record.name, Record.id).offset(offset).limit(limit))
-    return dict(items=[display(r) for r in page], total=total, offset=offset)
+    items = [display(r) for r in page]
+    if items:
+        component_links = (await db.execute(select(SubjectLink.subject_id,SubjectLink.ref).where(
+            SubjectLink.owner==actor,SubjectLink.latest.is_not(None),SubjectLink.withdrawn.is_(False),
+            SubjectLink.subject_id.in_([item['id'] for item in items]),SubjectLink.role=='component',
+            SubjectLink.ref.startswith(inputs.PREFIX)).order_by(SubjectLink.created_at,SubjectLink.id))).all()
+        resolved = await inputs.resolve_inputs(db,[key for _,key in component_links])
+        by_id = {item['id']:item for item in items}
+        for rid,key in component_links:
+            if key in resolved:
+                entry = by_id[rid]
+                entry.setdefault('producer',resolved[key]['producer'])
+                entry.setdefault('copies',resolved[key]['copies'])
+                entry['input_count'] = entry.get('input_count',0)+1
+    if project_id:
+        for item in items:
+            item['membership'] = 'direct' if item['id'] in direct else 'from prediction'
+    return dict(items=items, total=total, offset=offset)
 
 
 def sequence_key(row):
@@ -253,6 +294,8 @@ class Link(BaseModel):
 
 
 async def reference(db, actor, key):
+    if key.startswith(inputs.PREFIX):
+        return await inputs.get_input(db, key)
     if key.startswith('aa:'):
         row = await db.get(Snapshot,(actor,key))
         if not row:
@@ -329,6 +372,7 @@ async def linked(db, actor, rid, projects, molecular, request, offset, limit):
     links=(await db.scalars(query.order_by(SubjectLink.created_at,SubjectLink.id).offset(offset).limit(limit+1))).all()
     keys = {x.ref if x.subject_id == rid else x.subject_id for x in links}
     if keys:
+        labels.update({k:v['name'] for k,v in (await inputs.resolve_inputs(db,keys)).items()})
         for key,name in await db.execute(select(Snapshot.ref,Snapshot.name).where(Snapshot.owner==actor,Snapshot.ref.in_(keys))):
             labels[key]=name
         for x in await db.scalars(heads(actor).where(Record.id.in_(keys))):
@@ -367,6 +411,70 @@ async def linked(db, actor, rid, projects, molecular, request, offset, limit):
     return result,len(links)>limit
 
 
+class Adopt(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    inputs: list[Label] = Field(min_length=1,max_length=200)
+
+
+async def attached_records(db, actor, components):
+    if not components:
+        return
+    by_key = {r['id']:r for r in components}
+    for r in components:
+        r['records'] = []
+    current_rows = heads(actor).subquery()
+    refs = select(SubjectLink.ref,current_rows.c.name,current_rows.c.id,SubjectLink.scope).join(
+        current_rows,current_rows.c.id==SubjectLink.subject_id).where(
+        SubjectLink.owner==actor,SubjectLink.latest.is_not(None),SubjectLink.withdrawn.is_(False),
+        SubjectLink.role=='component',SubjectLink.ref.in_(by_key),current_rows.c.archived.is_(False))
+    for ref,name,rid,scope in await db.execute(refs):
+        by_key[ref]['records'].append(dict(id=rid,name=name,scope=scope))
+
+
+@router.post('/adopt')
+async def adopt(body: Adopt, db: Session, actor: Actor):
+    """Name selected input occurrences without claiming identical sequences are one protein."""
+    keys = list(dict.fromkeys(body.inputs))
+    rows = await inputs.resolve_inputs(db,keys)
+    if len(rows)!=len(keys):
+        raise HTTPException(409,'One or more selected inputs changed. Refresh to review.')
+    for attempt in range(2):
+        existing = dict((await db.execute(select(Record.creation_key,Record.id).where(
+            Record.owner==actor,Record.creation_key.in_(keys)))).all())
+        items = []
+        for key in keys:
+            if key not in existing:
+                row = revision_row(actor,Create(name=rows[key]['name'][:255],kind='construct'),key=key)
+                db.add(row)
+                data = dict(owner=actor,subject_id=row.id,ref=key,role='component',scope='')
+                identity = sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
+                db.add(SubjectLink(**data,latest=identity,withdrawn=False))
+                rid = row.id
+            else:
+                # Never resurrect an intentionally withdrawn relationship on replay.
+                rid = existing[key]
+            items.append(dict(id=rid,ref=key))
+        try:
+            await db.commit()
+            return dict(items=items,created=len(keys)-len(existing))
+        except IntegrityError:
+            await db.rollback()
+    raise HTTPException(409,'Concurrent edit. Refresh the inputs.')
+
+
+@router.get('/inputs')
+async def named_inputs(db: Session, actor: Actor, request: Request, projects: Projects,
+                       project_id: str | None = None, q: str = '', offset: int=Query(0,ge=0),
+                       limit: int=Query(50,ge=1,le=200)):
+    producers = None
+    if project_id:
+        await _require_mutation_owner(request,projects,resource_id=project_id)
+        producers = await project_producers(projects,project_id)
+    page = await inputs.page_inputs(db,producers,q,offset,limit)
+    await attached_records(db,actor,page['items'])
+    return page
+
+
 @router.get('/models')
 async def models(db: Session, actor: Actor, request: Request, projects: Projects, project_id: str | None = None, q: str = '', job_id: str | None = None,
                  subject_id: Label | None = None,
@@ -391,24 +499,32 @@ async def models(db: Session, actor: Actor, request: Request, projects: Projects
         for category, key in native:
             (selected if category=='design' else producers).append(key)
         statement = statement.where(Design.job_id.in_(producers) | Design.id.in_(selected))
-    if subject_id is not None:
+    if subject_id and subject_id.startswith(inputs.PREFIX):
+        source_input = await inputs.get_input(db,subject_id)
+        statement = statement.where(Design.job_id == source_input['job_id'])
+    elif subject_id is not None:
         await current(db, actor, subject_id)
-        key = 'structure:' + Design.id
-        attached = select(SubjectLink.id).where(
-            SubjectLink.owner == actor, SubjectLink.latest.is_not(None), SubjectLink.withdrawn.is_(False),
-            ((SubjectLink.subject_id == subject_id) & (SubjectLink.ref == key)) |
-            ((SubjectLink.subject_id == key) & (SubjectLink.ref == subject_id)))
-        statement = statement.where(attached.exists())
+        active = (SubjectLink.owner==actor,SubjectLink.latest.is_not(None),SubjectLink.withdrawn.is_(False))
+        outbound = select(func.substr(SubjectLink.ref,11)).where(
+            *active,SubjectLink.subject_id==subject_id,SubjectLink.ref.startswith('structure:'))
+        inbound = select(func.substr(SubjectLink.subject_id,11)).where(
+            *active,SubjectLink.ref==subject_id,SubjectLink.subject_id.startswith('structure:'))
+        job_inputs = await inputs.curated_jobs(db,actor,subject_id)
+        statement = statement.where(Design.id.in_(outbound.union_all(inbound)) | Design.job_id.in_(job_inputs))
     if coverage=='direct':
         if not project_id:
             raise HTTPException(422,'Choose a project for direct membership')
         statement=statement.where(Design.id.in_([k[10:] for k,(_,active) in members.items() if active and k.startswith('structure:')]))
     elif coverage=='unlinked':
-        key='structure:'+Design.id
-        attached=select(SubjectLink.id).where(SubjectLink.owner==actor,SubjectLink.latest.is_not(None),
-            SubjectLink.withdrawn.is_(False),((SubjectLink.ref==key) & ~SubjectLink.subject_id.contains(':')) |
-            ((SubjectLink.subject_id==key) & ~SubjectLink.ref.contains(':')))
-        statement=statement.where(~attached.exists())
+        active = (SubjectLink.owner==actor,SubjectLink.latest.is_not(None),SubjectLink.withdrawn.is_(False))
+        outbound = select(func.substr(SubjectLink.ref,11)).where(
+            *active,~SubjectLink.subject_id.contains(':'),SubjectLink.ref.startswith('structure:'))
+        inbound = select(func.substr(SubjectLink.subject_id,11)).where(
+            *active,~SubjectLink.ref.contains(':'),SubjectLink.subject_id.startswith('structure:'))
+        keys = await db.scalars(select(SubjectLink.ref).where(*active,
+            ~SubjectLink.subject_id.contains(':'),SubjectLink.role=='component',SubjectLink.ref.startswith(inputs.PREFIX)))
+        producers = {r['job_id'] for r in (await inputs.resolve_inputs(db,keys)).values()}
+        statement = statement.where(Design.id.not_in(outbound.union_all(inbound)), Design.job_id.not_in(producers))
     elif coverage:
         from database import StructureParticipant as Member, AnalysisRun as Run
         if coverage.endswith('frustration'):
@@ -489,11 +605,14 @@ async def evidence(rid: str, db: Session, actor: Actor, request: Request, projec
     fr = await fr_results(db, source['design_id']) if 'design_id' in source else []
     results = await analyses(db, source['design_id']) if 'design_id' in source else []
     links,more=await linked(db,actor,rid,projects,molecular,request,offset,limit)
-    return dict(source=source, frustration=fr, links=links, has_more_links=more, analyses=results)
+    owner = rid[4:] if rid.startswith('job:') else source.get('job_id') if source.get('design_id') else None
+    components = (await inputs.for_jobs(db,[owner])).get(owner,[]) if owner else []
+    await attached_records(db,actor,components)
+    return dict(source=source, inputs=components, frustration=fr, links=links, has_more_links=more, analyses=results)
 
 
 @router.get('/{rid}')
 async def detail(rid: str, db: Session, actor: Actor, revision: int | None = None):
-    if rid.startswith(('structure:', 'aa:')):
+    if rid.startswith(('structure:', 'aa:', inputs.PREFIX)):
         return await reference(db, actor, rid)
     return display(await current(db, actor, rid, revision))

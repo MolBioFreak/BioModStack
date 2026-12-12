@@ -10,6 +10,7 @@ it('opens the exact structure and offers its prior Frustration result without su
     const get = vi.spyOn(api, 'get').mockResolvedValue({ data: {
         source: {id:'structure:did',kind:'structure',name:'Sample 2',job_id:'parent',design_id:'did',href:'/designs/parent?design_id=did&include_children=false'},
         frustration:[{job_id:'fr',name:'Existing analysis',status:'completed',summary_ids:['r'],href:'/designs/fr'}],
+        inputs:[{id:'input:parent:0:hash',name:'Construct X',copies:['A','C'],component:'A',copy_count:2,records:[]}],
         links:[],analyses:[{run_id:'stored',role:'participant',kind:'cohort_structural_compare_v1',status:'completed',scope:'A:B'}],
     }});
     const post = vi.spyOn(api, 'post');
@@ -27,6 +28,8 @@ it('opens the exact structure and offers its prior Frustration result without su
         expect(rootNode.querySelector('a[href*="/analysis/stored"]')).toBeTruthy();
         expect(rootNode.textContent).toContain('Analyze this exact model');
         expect(rootNode.textContent).toContain('Used in analyses');
+        expect(rootNode.querySelector('a[href*="input%3Aparent"]')?.textContent).toContain('Construct X');
+        expect(rootNode.textContent).toContain('A, C');
         const choose=Array.from(rootNode.querySelectorAll('button')).find(b=>b.textContent==='Link a record or model');
         await act(async()=>choose?.click());
         expect(rootNode.textContent).toContain('Protein sequences');

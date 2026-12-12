@@ -262,3 +262,73 @@ async def test_explicit_surface_keeps_siblings_separate(client):
     for name in ['a','b']:
         a=(await c.get('subjects/structure:'+name+'/evidence')).json()['analyses']
         assert len(a)==1 and a[0]['role']=='selected' and a[0]['status']=='queued'
+
+@pytest.mark.asyncio
+async def test_named_inputs_are_exact_and_follow_native_publication(client):
+    from database import Job, Design
+    c, sessions = client
+    inputs = [dict(type='protein', name='same', id='A', count=2, copy_ids=['A','B'], sequence='ABCD'),
+              dict(type='protein', name='same', id='C', sequence='ABCD')]
+    async with sessions() as db:
+        for jid, status in [('original','cancelled'), ('retry','queued')]:
+            db.add(Job(id=jid, name='run', model_id='protenix', mode='complex', status=status,
+                       lineage_root_job_id='original', params={'complex_components':inputs}))
+        await db.commit()
+    page = await c.get('subjects/inputs?q=same')
+    assert page.status_code == 200
+    rows = page.json()['items']
+    assert page.json()['total'] == len({x['id'] for x in rows}) == 4
+    item = next(x for x in rows if x['job_id']=='retry' and x['component']=='A')
+    assert item['copies']==['A','B'] and item['output_count']==0
+    key = item['id']
+    async with sessions() as db:
+        for name in ['one','two']:
+            db.add(Design(id=name,name=name,job_id='retry',pdb_path=name+'.cif'))
+        db.add(Design(id='sibling',name='sibling',job_id='original',pdb_path='other.cif'))
+        await db.commit()
+    model=(await c.get('subjects/structure:one/evidence')).json()
+    assert {x['id'] for x in model['inputs']}=={x['id'] for x in rows if x['job_id']=='retry'}
+    detail=(await c.get('subjects/'+key+'/evidence')).json()['source']
+    assert detail['sequence']=='ABCD' and detail['output_count']==2
+    assert detail['status']=='queued'
+    batch={'inputs':[key, key, next(x['id'] for x in rows if x['job_id']=='original' and x['component']=='A')]}
+    saved=await c.post('subjects/adopt',json=batch)
+    assert saved.status_code == 200
+    assert saved.json()['created']==2
+    adopted=saved.json()['items'][0]['id']
+    assert (await c.post('subjects/adopt',json=batch)).json()['created']==0
+    assert (await c.get('subjects/'+adopted+'/evidence')).json()['links'][0]['other_id']==key
+    assert (await c.get('subjects/models',params={'subject_id':adopted})).json()['total']==2
+    assert (await c.get('subjects/structure:one/evidence')).json()['inputs'][0]['records'][0]['id']==adopted
+    assert not (await c.get('subjects/structure:one/evidence',headers={'actor':'bob'})).json()['inputs'][0]['records']
+    from experiment_models import ExperimentResource, ExperimentAuditEvent, ExperimentExternalEntityReceipt
+    async with sessions() as db:
+        db.add(ExperimentResource(id='work',kind='workspace'))
+        db.add(ExperimentAuditEvent(id='bound',workspace_id='work',resource_id='work',generation=1,
+            event_type='workspace_owner_bound',payload_json='{"principal_id":"alice"}'))
+        db.add(ExperimentExternalEntityReceipt(id='receipt',workspace_id='work',resource_id='work',
+            entity_kind='typed_core_job_result',store_id='core',entity_id='retry',generation_or_revision='1',content_digest='0'*64))
+        await db.commit()
+    project=(await c.get('subjects?project_id=work')).json()
+    assert project['total']==1 and project['items'][0]['id']==adopted
+    assert project['items'][0]['membership']=='from prediction'
+    assert project['items'][0]['producer']=='run' and project['items'][0]['copies']==['A','B']
+    assert (await c.get('subjects/models?coverage=unlinked')).json()['total']==0
+    assert (await c.get('subjects/models?coverage=unlinked',headers={'actor':'bob'})).json()['total']==3
+    assert (await c.get('subjects/inputs?project_id=work',headers={'actor':'bob'})).status_code==404
+    assert (await c.post('subjects/'+adopted+'/links',json={'ref':key,'role':'component','scope':'','withdraw':True})).status_code==200
+    assert (await c.post('subjects/adopt',json=batch)).json()['created']==0
+    assert (await c.get('subjects/models',params={'subject_id':adopted})).json()['total']==0
+    page=(await c.get('subjects/models',params={'subject_id':key})).json()
+    assert {x['design_id'] for x in page['items']}=={'one','two'}
+    record=(await c.post('subjects',json={'kind':'construct','name':'Curated'},headers={'Idempotency-Key':'named'})).json()['id']
+    relation={'ref':key,'role':'component','scope':'B'}
+    assert (await c.post('subjects/'+record+'/links',json=relation)).status_code==200
+    assert (await c.get('subjects/models',params={'subject_id':record})).json()['total']==2
+    assert (await c.post('subjects/'+record+'/links',json={**relation,'withdraw':True})).status_code==200
+    assert (await c.get('subjects/models',params={'subject_id':record})).json()['total']==0
+    async with sessions() as db:
+        retry=await db.get(Job,'retry')
+        retry.params={'complex_components':[{**inputs[0],'sequence':'EFGH'}]}
+        await db.commit()
+    assert (await c.get('subjects/'+key+'/evidence')).status_code==404

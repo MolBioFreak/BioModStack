@@ -91,8 +91,9 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
     const q=active.get('q')??''; const project=active.get('project')??'';
     const view=active.get('view')||'names';
     const archived=!pin && view==='archived';
+    const native=view==='inputs';
     const models=view==='models'; const jobId=models?active.get('job')||'':'';
-    const subjectId=models?active.get('subject')||'':''; const coverage=models?active.get('coverage')||'':''; const external=pin && !models && view!=='names';
+    const subjectId=models?active.get('subject')||'':''; const coverage=models?active.get('coverage')||'':''; const external=pin && !models && !native && view!=='names';
     const needsProject=external && !['job','protein_sequence','molecular'].includes(view);
     const ready=!needsProject || Boolean(project);
     const offset=Number(active.get('offset'))||0;
@@ -108,11 +109,11 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
     if(q)modelSearch.set('q',q);
     if(project)modelSearch.set('project',project);
     const page=useQuery({queryKey:['subject-page',view,q,project,offset,coverage,jobId,subjectId],enabled:ready,queryFn:async({signal})=>
-        (await api.get<Page>(base+(models?'/models':external?'/sources':''),{params:{q,offset,archived:archived||undefined,job_id:jobId||undefined,subject_id:subjectId||undefined,limit:25,coverage:coverage||undefined,kind:external?view:undefined,project_id:project||undefined},signal})).data});
+        (await api.get<Page>(base+(models?'/models':native?'/inputs':external?'/sources':''),{params:{q,offset,archived:archived||undefined,job_id:jobId||undefined,subject_id:subjectId||undefined,limit:25,coverage:coverage||undefined,kind:external?view:undefined,project_id:project||undefined},signal})).data});
     return <section className={card}>
         <div className="flex gap-2 flex-wrap">
             <select className={field} aria-label="Collection" value={view} onChange={e=>change({view:e.target.value,job:'',subject:'',coverage:''})}>
-                <option value="names">Named records</option><option value="models">Structures by model</option>
+                <option value="names">Named records</option><option value="inputs">Protein inputs</option><option value="models">Structures by model</option>
                 {!pin && <option value="archived">Archived records</option>}
                 {pin && <><option value="job">Jobs</option><option value="protein_sequence">Protein sequences</option><option value="molecular">Molecular revisions</option>
                     <option value="alignment">Family alignments</option><option value="sequencing">Sequencing evidence</option>
@@ -131,23 +132,69 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
         </div>
         {!pin && view==='names' && matching.data!==undefined && matching.data>0 &&
             <Link className="inline-block text-accent" to={'/subjects?'+modelSearch}>{matching.data} matching {matching.data===1?'model':'models'} · Browse structures</Link>}
+        {!pin && view==='names' && <Link className="block text-accent" to={'/subjects?'+new URLSearchParams({...Object.fromEntries(modelSearch),view:'inputs'})}>Browse protein inputs by name</Link>}
         {subjectId && <p>Models linked to <Link className="text-accent" to={itemPath(subjectId)}>this record</Link> · <button onClick={()=>change({subject:''})}>Clear record filter</button></p>}
         {jobId && <p>Outputs of <Link className="text-accent" to={itemPath('job:'+jobId)}>this job</Link> · <button onClick={()=>change({job:''})}>Clear job filter</button></p>}
         {models && !pin && selection.length>0 && <><ExactSurface key={selection.map(x=>x.id).join()} entries={selection}/>
             <button className={btn} onClick={()=>setSelection([])}>Clear selection</button></>}
         {!ready?<p>Choose the source project.</p>:page.isPending?<p>Loading…</p>:page.isError?<p role="alert">Library unavailable.</p>:<>
-            <p className="text-sm text-content-secondary">{page.data.total} {models?(page.data.total===1?'model':'models'):external?'sources':'named records'}{project && !models && !external?' explicitly added to this project':''}</p>
+            <p className="text-sm text-content-secondary">{page.data.total} {models?(page.data.total===1?'model':'models'):native?'protein inputs':external?'sources':'named records'}{project && !models && !native && !external?' · direct and from project predictions':''}</p>
             {page.data.items.map(row=><div key={row.id} className="border-t border-border-primary py-2 break-words">
                 {models && !pin && <input type="checkbox" className="mr-2" aria-label={'Select '+row.name} checked={selection.some(r=>r.id===row.id)}
                     onChange={e=>setSelection(e.target.checked?[...selection,row]:selection.filter(r=>r.id!==row.id))}/>}
                 {pin?<button className="text-left text-accent" onClick={()=>pin(row)}>{keyFor(row)}</button>:
                  <Link className="text-accent" to={itemPath(row.id)+'?'+active.toString()}>{keyFor(row)}</Link>}
-                <p className="text-xs text-content-secondary">{row.kind} {row.status} {row.length?`· length ${row.length}`:''} {row.revision?`· revision ${row.revision}`:''}</p></div>)}
+                {!!row.input_count && <p>{row.input_count>1?`${row.input_count} linked inputs`:copies(row)}</p>}
+                {native && <p>{copies(row)} · {row.output_count} models</p>}
+                {native && !pin && row.records?.map(r=><Link className="block text-accent" key={r.id+':'+r.scope} to={itemPath(r.id)}>{r.name} {r.scope}</Link>)}
+                <p className="text-xs text-content-secondary">{row.kind} {row.status} {row.membership && `· ${row.membership}`} {row.length?`· length ${row.length}`:''} {row.revision?`· revision ${row.revision}`:''}</p></div>)}
             <div className="flex gap-3">{offset>0 && <button className={btn} onClick={()=>change({offset:String(Math.max(offset-25,0))})}>Previous</button>}
                 {offset+25<page.data.total && <button className={btn} onClick={()=>change({offset:String(offset+25)})}>Next</button>}</div>
         </>}
     </section>;
 }
+function InputLinks({rows,query}:{rows:Entry[];query:URLSearchParams}) {
+    return <section className={card}><h2>Protein inputs</h2>
+        {rows.map(row=><div key={row.id} className="break-words">
+            <Link className="text-accent" to={itemPath(row.id)+'?'+query}>{row.name}</Link>
+            {' · '}{copies(row)}
+            {row.records?.map(record=><p key={record.id+':'+record.scope}>Named record: <Link className="text-accent" to={itemPath(record.id)}>{record.name}</Link> {record.scope}</p>)}
+        </div>)}
+    </section>;
+}
+
+function copies(row:Entry) {
+    return row.copies?.length ? `Input ${row.copies.join(', ')}` : `${row.copy_count??1} copies · chain mapping unavailable`;
+}
+
+function OutputRoster({id}:{id:string}) {
+    type Resolved = {design_id:string; summaries:Record<string,string[]>;analyses:{role:string;run_id:string;scope:string}[]};
+    const [offset,setOffset]=useState(0);
+    const models=useQuery({queryKey:['subject-page','outputs',id,offset],queryFn:async({signal})=>{
+        const page=(await api.get<Page>(base+'/models',{params:{subject_id:id,offset,limit:25},signal})).data;
+        if(!page.items.length)return {page,all:new Map<string,Resolved>()};
+        const details=(await api.post<{items:Resolved[]}>(base+'/resolve',{design_ids:page.items.map(x=>x.design_id)},{signal})).data;
+        return {page,all:new Map(details.items.map(item=>[item.design_id,item]))};
+    }});
+    if(models.isError)return <p role="alert">Model coverage unavailable.</p>;
+    if(!models.data)return <p>Loading linked models…</p>;
+    const {page,all}=models.data;
+    if(!page.total)return null;
+    return <section className={card}><h2>Linked structures ({page.total})</h2>
+        {page.items.map(m=>{
+            const row=all.get(m.design_id!);
+            return <div className="break-words" key={m.id}>
+                <Link className="text-accent" to={itemPath(m.id)+'?from='+encodeURIComponent(id)}>{keyFor(m)}</Link>
+                {row?<p className="text-sm text-content-secondary">{Object.values(row.summaries).filter(v=>v.length).length} Frustration
+                    {' · '}{row.analyses.filter(a=>a.role==='measured').length} surface
+                    {' · '}{row.analyses.filter(a=>a.role==='participant').length} pose comparisons</p>:<p>Coverage unavailable</p>}
+            </div>;
+        })}
+        {offset>0 && <button className={btn} onClick={()=>setOffset(offset-25)}>Previous models</button>}
+        {offset+25<page.total && <button className={btn} onClick={()=>setOffset(offset+25)}>More models</button>}
+    </section>;
+}
+
 function RecordView({id}:{id:string}) {
     const [params]=useSearchParams(); const project=params.get('project');
     const [offset,setOffset]=useState(0);
@@ -162,12 +209,13 @@ function RecordView({id}:{id:string}) {
     const change=useMutation({mutationFn:({route,payload}:{route:string;payload:object})=>api.post(`${base}/${route}`,payload),
         onSuccess:()=>{refresh();void cache.invalidateQueries({queryKey:['subject-memberships']});setChoosing(false);setPicked(undefined);}});
     if(!data)return <p>{isError?'Record not available.':'Loading…'}</p>;
-    const r=data.source;const primary=Boolean(r.revision || r.design_id);
+    const r=data.source;const native=id.startsWith('input:');const primary=Boolean(r.revision || r.design_id || native);
     const add=(e:FormEvent<HTMLFormElement>)=>{
         e.preventDefault();change.mutate({route:encodeURIComponent(id)+'/links',payload:{ref:picked?.id,...Object.fromEntries(new FormData(e.currentTarget))}});
     };
     return <>
         <Link className="text-accent" to={'/subjects?'+params.toString()}>Back to library</Link>
+        {params.get('from') && <Link className="ml-4 text-accent" to={itemPath(params.get('from')!)}>Return to record</Link>}
         <section className={card}>
             <div className="text-sm text-content-secondary">{r.kind} {r.status}{r.revision?` · revision ${r.revision}`:''}</div>
             <h1 className="break-words text-2xl font-semibold">{r.design_id?keyFor(r):r.name}</h1>
@@ -178,12 +226,14 @@ function RecordView({id}:{id:string}) {
                 {r.job_id && <Link className={btn} to={`/jobs/${encodeURIComponent(r.job_id)}`}>Prediction job</Link>}
                 {r.job_id && <Link className={btn} to={itemPath('job:'+r.job_id)}>Job records</Link>}
                 {r.input_model && <Link className={btn} to={itemPath(r.input_model.id)}>Source structure: {r.input_model.name}</Link>}
-                {!!r.output_count && <Link className={btn} to={'/subjects?view=models&job='+encodeURIComponent(id.slice(4))}>Output models ({r.output_count})</Link>}
+                {!native && !!r.output_count && <Link className={btn} to={'/subjects?view=models&job='+encodeURIComponent(id.slice(4))}>Output models ({r.output_count})</Link>}
+                {native && !data.links.some(l=>l.role==='component'&&!l.outgoing) && <button className={btn} disabled={change.isPending} onClick={()=>change.mutate({route:'adopt',payload:{inputs:[id]}})}>Save as named construct</button>}
                 {r.revision && <Link className={btn} to={'/subjects?view=models&subject='+encodeURIComponent(id)}>Browse linked models</Link>}
                 {r.revision && <button className={btn} onClick={()=>setEditing(!editing)}>Edit record</button>}
                 {primary && <><button className={btn} onClick={()=>setOrganize(!organize)}>Projects</button>
                 <button className={btn} onClick={()=>setChoosing(!choosing)}>Link a record or model</button></>}
             </div>
+            {native && <p>{r.producer} · {copies(r)} · MSA: {r.msa_setting===false?'disabled':`retained input not verified${r.msa_provider?' (requested '+r.msa_provider+')':''}`}</p>}
             {r.sequence && <details><summary>Saved amino-acid sequence · {r.sequence.length} residues</summary><code className="break-all">{r.sequence}</code></details>}
             {editing && <Editor record={r} done={()=>{setEditing(false);refresh();}}/>}
             {organize && memberships.data && <p>Direct membership: {memberships.data.length ? projects.data?.items.filter(p=>memberships.data.includes(p.id)).map(p=>p.name).join(', ') : 'None'}</p>}
@@ -195,9 +245,11 @@ function RecordView({id}:{id:string}) {
             {change.isSuccess && <p role="status">Saved</p>}{change.error && <p role="alert">{problem(change.error)}</p>}
         </section>
         {choosing && (!picked?<Catalogue pin={setPicked}/>:<form onSubmit={add} className={card}><p>{picked.name}</p>
-            <select name="role" className={field} aria-label="Relationship" defaultValue={picked.id.startsWith('aa:')?'sequence':picked.id.startsWith('dna:')?'encoding':picked.id.startsWith('job:')?'input':picked.id.startsWith('receipt:')?'related':'model'}>{['model','component','variant','derived','reference','related','sequence','encoding','input','output','alignment','sample','observation','analysis','comparison'].map(k=><option key={k}>{k}</option>)}</select>
+            <select name="role" className={field} aria-label="Relationship" defaultValue={picked.id.startsWith('input:')?'component':picked.id.startsWith('aa:')?'sequence':picked.id.startsWith('dna:')?'encoding':picked.id.startsWith('job:')?'input':picked.id.startsWith('receipt:')?'related':'model'}>{['model','component','variant','derived','reference','related','sequence','encoding','input','output','alignment','sample','observation','analysis','comparison'].map(k=><option key={k}>{k}</option>)}</select>
             <input name="scope" className={field} placeholder="Chain, region, row or barcode" aria-label="Scope"/><button disabled={change.isPending} className={btn}>Link</button></form>)}
         {data.frustration.length>0 && <section className={card}><h2>Frustration</h2><FrustrationLinks data={data}/></section>}
+        {!!data.inputs?.length && <InputLinks rows={data.inputs} query={params}/>}
+        {(r.revision || native) && <OutputRoster id={id}/>}
         {r.design_id && <ExactSurface entries={[r]}/> }
         {(data.links.length>0 || offset>0) && <section className={card}><h2>Related records</h2>{data.links.map(l=><div key={l.id} className="flex flex-wrap gap-3 items-center break-words">
             <span>{l.role} {l.scope}</span>{l.name?<Link className="text-accent flex-1 min-w-0 break-all" to={itemPath(l.other_id)+'?'+params.toString()}>{l.name}</Link>:<span>Unavailable</span>}
