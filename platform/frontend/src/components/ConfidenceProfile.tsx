@@ -12,15 +12,23 @@ const DEFAULT_PLOT_CONFIG = {
     displaylogo: false,
     toImageButtonOptions: { format: 'svg' as const },
 };
-const CHAIN_COLORS = ['#60a5fa', '#2dd4bf', '#f59e0b', '#a78bfa'];
-export type ConfidenceChainMetric = ChainMetric & { positionLabels?: string[]; identities?: AtomRef[]; label?: string };
+const CHAIN_COLORS = ['#60a5fa', '#2dd4bf', '#f59e0b', '#a78bfa', '#f472b6', '#34d399'];
+export type ConfidenceChainMetric = ChainMetric & {
+    positionLabels?: string[];
+    identities?: AtomRef[];
+    label?: string;
+    role?: string;
+    color?: string;
+};
 type ConfidenceProfileProps = {
     chainMetrics: Record<string, ConfidenceChainMetric>;
     onInspect?: (ref: AtomRef) => void;
     height?: number;
+    /** Atomic identity key (e.g. job:design:documentSha) so Plotly resets stale axes/zoom across alternatives. */
+    selectionKey?: string;
 };
 
-export function ConfidenceProfile({ chainMetrics, onInspect, height = 270 }: ConfidenceProfileProps) {
+export function ConfidenceProfile({ chainMetrics, onInspect, height = 270, selectionKey }: ConfidenceProfileProps) {
     const colors = useThemeColors();
     const container = useRef<HTMLDivElement>(null);
     const [width, setWidth] = useState<number>();
@@ -38,7 +46,11 @@ export function ConfidenceProfile({ chainMetrics, onInspect, height = 270 }: Con
 
     const profile = useMemo(() => {
         const chains = Object.entries(chainMetrics || {})
-            .filter(([, metric]) => metric.type !== 'ligand')
+            .filter(([, metric]) => (
+                metric.type !== 'ligand'
+                && Array.isArray(metric.plddt)
+                && metric.plddt.some((value) => typeof value === 'number' && Number.isFinite(value))
+            ))
             .sort(([leftId, leftMetric], [rightId, rightMetric]) => {
                 const order: Record<string, number> = { protein: 0, dna: 1, rna: 2, ligand: 3 };
                 return (order[leftMetric.type] ?? 4) - (order[rightMetric.type] ?? 4) || leftId.localeCompare(rightId);
@@ -58,6 +70,11 @@ export function ConfidenceProfile({ chainMetrics, onInspect, height = 270 }: Con
             if (categorical) labels.forEach(label => {
                 if (!seen.has(label)) { seen.add(label); categories.push(label); }
             });
+            const baseLabel = metric.label ?? `Chain ${chainId}`;
+            const traceName = metric.role && !baseLabel.toLowerCase().includes(metric.role.toLowerCase())
+                ? `${baseLabel} (${metric.role})`
+                : baseLabel;
+            const roleTypeLabel = metric.role ? `${metric.role} · ${metric.type}` : metric.type;
             return {
                 type: 'scatter' as const,
                 mode: 'lines' as const,
@@ -65,16 +82,26 @@ export function ConfidenceProfile({ chainMetrics, onInspect, height = 270 }: Con
                 y: metric.plddt,
                 text: labels,
                 customdata: metric.identities,
-                name: metric.label ?? `Chain ${chainId}`,
-                meta: [metric.label ?? `Chain ${chainId}`, metric.type, metric.avg_plddt?.toFixed(1) ?? 'n/a'],
-                line: { width: 1.8, color: CHAIN_COLORS[index % CHAIN_COLORS.length], shape: 'linear' as const },
+                name: traceName,
+                meta: [traceName, roleTypeLabel, metric.avg_plddt?.toFixed(1) ?? 'n/a'],
+                line: { width: 1.8, color: metric.color ?? CHAIN_COLORS[index % CHAIN_COLORS.length], shape: 'linear' as const },
                 hovertemplate: '<b>%{meta[0]}</b><br>Position %{text}<br>pLDDT: %{y}<br>%{meta[1]} · mean %{meta[2]}<extra></extra>',
             };
         });
         const numericPositions = categorical ? [] : data.flatMap(trace => trace.x.map(Number)).filter(Number.isFinite);
         const numericExtent = numericPositions.reduce(([min, max], value) => [Math.min(min, value), Math.max(max, value)], [Infinity, -Infinity]);
-        return { data: data as Data[], categorical, categories, positional, numericExtent };
-    }, [chainMetrics]);
+        const signature = [
+            selectionKey ?? '',
+            categorical ? 'cat' : 'num',
+            ...chains.map(([cid, metric]) => `${cid}:${metric.label ?? ''}:${metric.role ?? ''}:${metric.plddt.length}:${metric.plddt[0] ?? ''}:${metric.plddt[metric.plddt.length - 1] ?? ''}`),
+        ].join('|');
+        return { data: data as Data[], categorical, categories, positional, numericExtent, signature };
+    }, [chainMetrics, selectionKey]);
+
+    if (profile.data.length === 0) {
+        return null;
+    }
+
     const tickCount = Math.max(3, Math.min(7, Math.floor(((width ?? 600) - 70) / 60)));
     const [firstPosition, lastPosition] = profile.numericExtent;
     const numericTicks = Number.isFinite(firstPosition) && Number.isFinite(lastPosition)
@@ -92,6 +119,7 @@ export function ConfidenceProfile({ chainMetrics, onInspect, height = 270 }: Con
         autosize: true,
         width,
         height: plotHeight,
+        datarevision: profile.signature,
         paper_bgcolor: 'transparent',
         plot_bgcolor: colors.bgSecondary,
         font: { color: colors.textPrimary, size: 12 },
@@ -155,8 +183,9 @@ export function ConfidenceProfile({ chainMetrics, onInspect, height = 270 }: Con
         dragmode: 'zoom',
     };
 
-    return <div ref={container} style={{ width: '100%', minWidth: 0 }}>
+    return <div ref={container} data-selection-key={selectionKey} style={{ width: '100%', minWidth: 0 }}>
         <InspectablePlot
+            key={profile.signature}
             figureLabel="Per-residue pLDDT profile"
             data={profile.data}
             layout={layout}
