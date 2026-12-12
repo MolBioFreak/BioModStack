@@ -207,6 +207,12 @@ export async function runProjectPairedCompare(
     )).data;
 }
 
+export async function startStructuralBatch(kind:'cross'|'surface', settings:Record<string,unknown>) {
+    return (await api.post<{parts:{run_id:string;job_ids:string[];status:string}[]}>(
+        '/api/analytics/structural-batch', {kind,settings}, {timeout:180000},
+    )).data.parts;
+}
+
 export async function startStructuralCrossAnalysis(
     payload: Record<string, unknown>,
 ): Promise<StructuralCrossAnalysisResponse> {

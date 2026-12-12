@@ -1,5 +1,4 @@
-import {referencePages} from './analyticsDataset';
-import { useEffect, useMemo, useState, useRef } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { Play, Layers, ChevronDown, ChevronRight, Download } from 'lucide-react';
 import type { Job } from '../../lib/api';
@@ -13,6 +12,7 @@ import {
     getStructuralCrossAlignedCifUrl,
     getStructuralCrossAnalysis,
     getStructuralSurface,
+    startStructuralBatch,
     startStructuralCrossAnalysis,
     startStructuralSurface,
     type InterfaceComplementaritySummary,
@@ -33,7 +33,7 @@ interface StructuralSurfaceTabProps {
     onFocusResidueRange: (range: [number, number] | null) => void;
     requestedColorMode?: MolColorMode | null;
     onRequestedColorModeApplied?: () => void;
-    onAnalysisRunReady?: (runRef: { runId: string; toolId: string; title: string }) => void;
+    onAnalysisRunReady?: (runRef: { runId: string; toolId: string; ids:string[]; title: string }) => void;
 }
 
 const MEDOID_PALETTE = ['#54d8a2', '#ffb84a', '#83a7ff', '#b28cff', '#ff6b78', '#22d3ee'];
@@ -105,11 +105,11 @@ export function StructuralSurfaceTab({
     const [surfaceRunId, setSurfaceRunId] = useState<string | null>(initialSurfaceRunId);
 
     useEffect(() => {
-        if (initialCrossRunId) setCrossRunId(initialCrossRunId);
+        setCrossRunId(initialCrossRunId);
     }, [initialCrossRunId]);
 
     useEffect(() => {
-        if (initialSurfaceRunId) setSurfaceRunId(initialSurfaceRunId);
+        setSurfaceRunId(initialSurfaceRunId);
     }, [initialSurfaceRunId]);
     const [reference,setReference]=useState('');
     const [anchorChain, setAnchorChain] = useState('A');
@@ -144,31 +144,26 @@ export function StructuralSurfaceTab({
 
     const hasValidParalogPair = Boolean(paralogJobA && paralogJobB && paralogJobA !== paralogJobB);
 
-    const stopAfterPart = useRef(false);
     const [progress,setProgress]=useState('');
-    useEffect(()=>()=>{stopAfterPart.current=true;},[]);
-    async function submitParts<T extends {run_id:string;status:string;error_message?:string|null}>(
-        payload:Record<string,unknown>, limit:number, start:(body:Record<string,unknown>)=>Promise<T>,
-        read:(id:string)=>Promise<T>, toolId:string, title:string, display:(id:string)=>void,
-    ) {
-        const pages=referencePages(jobIds,String(payload.reference_job_id),limit);
-        stopAfterPart.current=false;
-        for(const [index,part] of pages.entries()){
-            if(stopAfterPart.current) break;
-            const label=pages.length>1?` · part ${index+1}/${pages.length}`:'';
-            setProgress(label);
-            let response=await start({...payload,job_ids:part});
-            display(response.run_id);
-            onAnalysisRunReady?.({runId:response.run_id,toolId,title:`${config.title || 'Project'} · ${title}${label}`});
-            if(pages.length===1) return;
-            while(!['completed','failed','cancelled'].includes(response.status)){
-                if(stopAfterPart.current) return;
-                await new Promise(resolve=>setTimeout(resolve,3000));
-                response=await read(response.run_id);
-            }
-            if(response.status!=='completed') throw Error(response.error_message||response.status);
+    async function submitParts(payload:Record<string,unknown>, kind:'cross'|'surface', display:(id:string)=>void) {
+        const cross = kind==='cross';
+        const limit = cross ? MAX_CROSS_ANALYSIS_JOBS : MAX_SURFACE_ANALYSIS_JOBS;
+        const title = cross ? 'Structural Cross-Analysis' : 'Surface SASA & Screened ESP';
+        const toolId = cross ? 'structural_cross_analysis_v1' : 'structural_surface_v1';
+        setProgress('Submitting selection…');
+        try {
+            const parts = jobIds.length > limit ? await startStructuralBatch(kind,payload)
+                : [{...await (cross ? startStructuralCrossAnalysis : startStructuralSurface)(payload), job_ids:[...jobIds]}];
+            display(parts[0].run_id);
+            parts.forEach((part,index)=>onAnalysisRunReady?.({
+                runId:part.run_id, toolId, ids:part.job_ids,
+                title:`${config.title || 'Project'} · ${title}${parts.length>1?` · part ${index+1}/${parts.length}`:''}`,
+            }));
+            setProgress(`${jobIds.length} runs · ${parts.length} ${parts.length===1?'part':'parts'} submitted. You can leave this page.`);
+        } catch (error) {
+            setProgress('Submission not confirmed. Check project activity before retrying.');
+            throw error;
         }
-        setProgress(stopAfterPart.current?'No further parts will be submitted':'All parts finished. Open Saved Analyses for individual results.');
     }
     const crossStart = useMutation({
         mutationFn: async () => {
@@ -202,7 +197,7 @@ export function StructuralSurfaceTab({
                     partner_chain: partnerChain.trim() || null,
                 };
             }
-            return submitParts(payload, MAX_CROSS_ANALYSIS_JOBS, startStructuralCrossAnalysis, getStructuralCrossAnalysis, 'structural_cross_analysis_v1', 'Structural Cross-Analysis', setCrossRunId);
+            return submitParts(payload, 'cross', setCrossRunId);
         },
     });
 
@@ -226,7 +221,7 @@ export function StructuralSurfaceTab({
                 payload.partner_chain = partnerChain.trim() || null;
                 payload.interface_distance_cutoff_angstrom = Number.isFinite(parsedIfaceCutoff) && parsedIfaceCutoff > 0 ? parsedIfaceCutoff : 6.0;
             }
-            return submitParts(payload, MAX_SURFACE_ANALYSIS_JOBS, startStructuralSurface, getStructuralSurface, 'structural_surface_v1', 'Surface SASA & Screened ESP', setSurfaceRunId);
+            return submitParts(payload, 'surface', setSurfaceRunId);
         },
     });
 
@@ -477,12 +472,15 @@ export function StructuralSurfaceTab({
                 </div>
             </div>
             {(crossStart.error||surfaceStart.error||crossQuery.error||surfaceQuery.error) && <p role="alert">{String(crossStart.error||surfaceStart.error||crossQuery.error||surfaceQuery.error)}</p>}
-            {progress && <p>{progress} {(crossStart.isPending||surfaceStart.isPending) && <button onClick={()=>{stopAfterPart.current=true;setProgress('Stopping after current submission');}}>Stop submitting more parts</button>}</p>}
+            {[crossQuery.data,surfaceQuery.data].map(run=>run?.status==='failed' && <p key={run.run_id} role="alert" className="text-error">
+                {run.error_message?.trim().split('\n').pop() || 'Analysis failed'}
+            </p>)}
+            {progress && <p role="status">{progress}</p>}
             {(jobIds.length > MAX_CROSS_ANALYSIS_JOBS || crossData?.pairwise_mode === 'reference_vs_each' || surfaceData?.pairwise_mode === 'reference_vs_each') && (
                 <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                     {jobIds.length > MAX_CROSS_ANALYSIS_JOBS && (
                         <span>
-                            {jobIds.length} runs are currently scoped. Large selections run in separate parts (up to {MAX_CROSS_ANALYSIS_JOBS} cross or {MAX_SURFACE_ANALYSIS_JOBS} surface jobs each), with one shared reference. Stay on this tab for subsequent submissions. Each part has its own results; this is not an all-pairs matrix. Choose a single part for a paralog diff.{' '}
+                            {jobIds.length} runs are currently scoped. Large selections run in separate parts (up to {MAX_CROSS_ANALYSIS_JOBS} cross or {MAX_SURFACE_ANALYSIS_JOBS} surface jobs each), with one shared reference. The server queues all parts together. Each part has its own results; this is not an all-pairs matrix. Choose a single part for a paralog diff.{' '}
                         </span>
                     )}
                     {(crossData?.pairwise_mode === 'reference_vs_each' || surfaceData?.pairwise_mode === 'reference_vs_each') && (

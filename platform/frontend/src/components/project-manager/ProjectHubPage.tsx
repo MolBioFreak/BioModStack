@@ -197,6 +197,7 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
         queryKey: ['project-hub', projectId],
         initialPageParam: undefined as string | undefined,
         queryFn: ({ signal, pageParam }) => getProjectHub(projectId, { signal, cursor: pageParam }),
+        refetchInterval: q => q.state.data?.pages.some(p=>p.sections.analytics_runs?.some(r=>['running','queued'].includes(r.status))) ? 15000 : false,
         getNextPageParam: page => page.next_cursor ?? undefined,
         select: ({ pages }) => ({ ...pages[0], sections: {
             in_silico: pages.flatMap(p => p.sections.in_silico),

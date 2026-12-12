@@ -86,6 +86,7 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
     const [suggestedFactors, setSuggestedFactors] = useState<SuggestFactorTableResponse | null>(null);
     const [calibratedThreshold, setCalibratedThreshold] = useState<CalibratedThresholdSelection | null>(null);
     const [activeRunRef, setActiveRunRef] = useState<{
+        ids?: string[];
         runId: string;
         toolId: string;
         title: string;
@@ -107,6 +108,7 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
         queryKey: ['project-hub-analytics-scope-all', projectId],
         enabled: Boolean(projectId),
         queryFn: ({ signal }) => getAllProjectHub(projectId, signal),
+        refetchInterval:q=>q.state.data?.sections.analytics_runs?.some(r=>['running','queued'].includes(r.status))?15000:false,
     });
 
     const allInSilicoItems = useMemo(
@@ -233,7 +235,7 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
                 entity_kind: target.entityKind,
                 tool_id: target.toolId,
                 title: target.title,
-                source_job_ids: overrideRef?.ids??selectedJobIds,
+                source_job_ids: target.ids??selectedJobIds,
             });
         },
         onError: (error,ref)=>{
@@ -269,18 +271,20 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
         });
     },[pendingResults,pending,saveHandoffMutation]);
     const handleRunReady = (ref: {
+        ids?: string[];
         runId: string;
         toolId: string;
         title: string;
         entityKind: 'stats_toolkit_run' | 'analysis_run';
     } | null) => {
         setActiveRunRef(ref);
+        if(ref?.entityKind==='analysis_run') void queryClient.invalidateQueries({queryKey:['project-hub-analytics-scope-all',projectId]});
         if (!ref || !autoSaveToHub) return;
         const alreadySaved = savedAnalyticsRuns.some((item) => item.id === ref.runId)
             || autoSavedIdsRef.current.has(ref.runId);
         if (alreadySaved) return;
         if(ref.entityKind==='analysis_run') {
-            const item:PendingReport={...ref,entityKind:'analysis_run',ids:selectedJobIds};
+            const item:PendingReport={...ref,entityKind:'analysis_run',ids:ref.ids??selectedJobIds};
             if(['structural_cross_analysis_v1','structural_surface_v1','cohort_structural_compare_v1'].includes(ref.toolId)){
                 setPending(prev=>prev.some(r=>r.runId===ref.runId)?prev:[...prev,item]);
             } else {
@@ -292,6 +296,18 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
 
     const projectName = hubQuery.data?.project.name ?? projectId;
     const jobs = jobsQuery.data ?? [];
+    const completedJobs = jobs.filter(j=>j.status==='completed');
+    const emptyJobs = new Set(allInSilicoItems.filter(j=>j.design_count===0).map(j=>j.id));
+    const structuralJobs = completedJobs.filter(j=>!emptyJobs.has(j.id));
+    const activity = savedAnalyticsRuns.filter(r=>['structural_cross_analysis_v1','structural_surface_v1','cohort_structural_compare_v1'].includes(r.tool_id??''));
+    const running = activity.filter(r=>r.status==='running').length;
+    const activeCount = running + activity.filter(r=>r.status==='queued').length;
+    const activityGroups = new Map<string,ProjectHubItem[]>();
+    for(const row of activity){
+        const key=row.batch_id||row.id;
+        activityGroups.set(key,[...(activityGroups.get(key)??[]),row]);
+    }
+    useEffect(()=>{ if(projectId) sessionStorage.setItem('bms.stats.project',projectId); },[projectId]);
     const effectiveConfig = configQuery.data?.config ?? EMPTY_CONFIG;
 
     const handleTabSwitch = (nextTab: AnalyticsTabId) => {
@@ -414,7 +430,7 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
                     <a
                         href={(activeRunRef?.entityKind === 'stats_toolkit_run'
                             ? buildStatsToolkitRunUrl(activeRunRef.runId)
-                            : null) ?? '/stats'}
+                            : null) ?? `/stats?project=${encodeURIComponent(projectId)}`}
                         className="inline-flex items-center gap-1 rounded-lg border border-border-primary bg-surface px-3 py-1.5 text-xs font-semibold text-content-primary hover:bg-surface-tertiary"
                     >
                         Open in Stats Toolkit <ExternalLink className="h-3.5 w-3.5" />
@@ -434,6 +450,19 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
             {jobsQuery.isError && <p role="alert">{projectManagerErrorMessage(jobsQuery.error)}</p>}
             {analysisEnvelopeQuery.isError && <p role="alert">{projectManagerErrorMessage(analysisEnvelopeQuery.error)}</p>}
             <p className="text-xs text-content-muted">{jobs.length} loaded · {jobs.filter(j=>j.status==='completed').length} completed · Factorial and calibration use saved factor rows ({effectiveConfig.factor_rows.length}, {effectiveConfig.factor_rows.filter(r=>selectedJobIds.includes(r.job_id)).length} in scope). Use Auto-Suggest to preview replacement rows.</p>
+            <details className="rounded-xl border border-border-primary bg-surface px-4 py-3 text-xs" open={activeCount>0}>
+                <summary className="cursor-pointer font-semibold">Analysis activity · {running} running · {activeCount-running} queued · {activity.filter(r=>r.status==='failed').length} failed</summary>
+                <div className="mt-2 max-h-64 overflow-auto">
+                    {Array.from(activityGroups, ([id,items])=><div key={id} className="border-t border-border-primary py-2">
+                        {items.length>1 && <div className="mb-1 font-semibold">{new Set(items.flatMap(r=>r.source_job_ids??[])).size} unique runs · {items.filter(r=>['completed','verified'].includes(r.status)).length}/{items.length} parts complete</div>}
+                        {items.map(r=><button type="button" key={r.id} onClick={()=>handleLoadSavedAnalysisRun(r)} className="flex w-full items-center gap-3 rounded px-2 py-1 text-left hover:bg-surface-secondary">
+                            <span className="font-semibold">{r.title}</span><span className="flex-1 text-content-muted">{r.subtitle}</span>
+                            <span>{r.updated_at?.slice(0,16).replace('T',' ')}</span><span className="text-accent">Open</span>
+                        </button>)}
+                    </div>)}
+                    {!activity.length && <p>No structural analyses yet.</p>}
+                </div>
+            </details>
             {/* Collapsible Run Scope, Cohort Selector & Saved Analyses Switcher */}
             <ProjectRunScopeBar
                 allItems={allInSilicoItems}
@@ -564,9 +593,12 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
                 />
             )}
 
+            {(activeTab==='structural'||activeTab==='contacts') && <p className="text-xs text-content-muted">
+                {structuralJobs.length} structural runs · {completedJobs.length-structuralJobs.length} completed runs without designs excluded
+            </p>}
             {activeTab === 'structural' && (
                 <StructuralSurfaceTab key={activeAnalysisRunId??'new'}
-                    jobs={jobs.filter(j=>j.status==='completed')}
+                    jobs={structuralJobs}
                     config={effectiveConfig}
                     cohortRunId={cohortRunId}
                     initialCrossRunId={hydratedCrossRunId}
@@ -583,10 +615,10 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
             {activeTab === 'contacts' && (
                 <PoseContactsMsaTab
                     projectId={projectId}
-                    jobs={jobs.filter(j=>j.status==='completed')}
+                    jobs={structuralJobs}
                     config={effectiveConfig}
                     cohortRunId={cohortRunId}
-                    onCohortRunIdChange={runId=>{setCohortRunId(runId);handleRunReady({runId,entityKind:'analysis_run',toolId:'cohort_structural_compare_v1',title:'Pose geometry and contacts'});}}
+                    onCohortRunIdChange={runId=>{setCohortRunId(runId);handleRunReady({runId,entityKind:'analysis_run',toolId:'cohort_structural_compare_v1',ids:structuralJobs.map(j=>j.id),title:'Pose geometry and contacts'});}}
                     msaProjection={msaProjection}
                     onMsaProjectionChange={setMsaProjection}
                     onFocusResidueInMolstar={(pos) => {

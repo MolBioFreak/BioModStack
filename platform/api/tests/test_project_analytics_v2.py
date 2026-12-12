@@ -38,6 +38,46 @@ from services.structural_cross_analysis import (
 from services.structural_surface_analytics import normalize_structural_surface_params
 
 
+
+
+@pytest.mark.asyncio
+async def test_structural_batch_survives_disconnect_and_reopens_by_project():
+    from routers import analytics
+    from services import project_hub
+    engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False)
+    ids = [f'job-{i}' for i in range(1080)]
+    async with sf() as s:
+        s.add_all(Job(id=j, name=j, model_id='protenix', mode='analyze', status='completed', params={}) for j in ids)
+        await s.commit()
+        req = analytics.StructuralBatch(kind='surface', settings={'job_ids': ids, 'reference_job_id': ids[-1]})
+        from fastapi import HTTPException
+        from sqlalchemy import select
+        missing = analytics.StructuralBatch(kind='cross', settings={'job_ids': [*ids[:255], 'missing']})
+        with pytest.raises(HTTPException) as exc:
+            await analytics.submit_structural_batch(missing, s)
+        assert exc.value.status_code == 404
+        assert not (await s.execute(select(AnalysisRun.id))).all()
+        result = await analytics.submit_structural_batch(req, s)
+        assert len(result['parts']) == 3
+    async with sf() as s:
+        rows = await project_hub.structural_activity(s, 'p', set(ids))
+        assert len(rows) == 3 and {r['status'] for r in rows} == {'queued'}
+        assert all(ids[-1] in r['source_job_ids'] for r in rows)
+        assert set().union(*(set(r['source_job_ids']) for r in rows)) == set(ids)
+        assert not await project_hub.structural_activity(s, 'q', set(ids[:-1]))
+        for row in rows:
+            run = await s.get(AnalysisRun, row['id'])
+            run.status = 'completed'
+        await s.commit()
+    async with sf() as s:
+        rows = await project_hub.structural_activity(s, 'p', set(ids))
+        assert all(r['status'] == 'completed' and r['id'] in r['open_href'] for r in rows)
+    await engine.dispose()
+
+
 class _FakeStatsClient:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []

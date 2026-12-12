@@ -19,6 +19,9 @@ vi.mock('../../src/components/MolstarViewer', () => ({
     default: () => <div data-testid="mock-molstar" />,
 }));
 
+import {StatsToolkitLauncher} from '../../src/components/StatsToolkitLauncher';
+vi.mock('../../src/runtime/statsToolkitThemeBridge',()=>({buildStatsThemePayload:()=>({}),resolveExactTargetOrigin:()=>'*',isStatsThemeReadyPayload:()=>false}));
+vi.mock('../../src/components/themeContext',()=>({useTheme:()=>({theme:'midnight'})}));
 import ProjectAnalyticsPage from '../../src/features/projectAnalytics/ProjectAnalyticsPage';
 
 async function flushUi(rounds = 6) {
@@ -47,6 +50,21 @@ describe('Project Analytics v2: pagination, saved-run hydration, run selector, a
         httpMock.put.mockReset();
     });
 
+    it('opens a named saved project result rather than the default workbook', async () => {
+        vi.stubGlobal('fetch',vi.fn(async()=>({ok:true,json:async()=>({available:true,entry_url:'http://localhost:18180/stats/'})})));
+        httpMock.get.mockImplementation(async(url:string)=>({data:url.includes('/hub')?{
+            sections:{in_silico:[],analytics_runs:[{id:'run_a',title:'Species pairing',kind:'stats_toolkit_run'}]},next_cursor:null,
+        }:{items:[{id:'p1',name:'Project one'}]}}));
+        container=document.createElement('div'); document.body.appendChild(container);root=createRoot(container);
+        const client=new QueryClient({defaultOptions:{queries:{retry:false}}});
+        try {
+            await act(async()=>root?.render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/stats?project=p1']}><StatsToolkitLauncher/></MemoryRouter></QueryClientProvider>));
+            await flushUi();
+            expect(container.querySelector('iframe')?.src).toContain('run_id=run_a&view=run');
+            expect(container.textContent).toContain('Species pairing');
+        } finally {vi.unstubAllGlobals();}
+    });
+
     it('paginates all project hub pages beyond 500 and hydrates saved structural surface runs from URL without tab=structural', async () => {
         httpMock.get.mockImplementation(async (url: string, cfg?: { params?: Record<string, unknown> }) => {
             if (url.includes('/hub')) {
@@ -69,8 +87,8 @@ describe('Project Analytics v2: pagination, saved-run hydration, run selector, a
                                         subtitle: 'structural_surface_v1 · 2 runs',
                                         kind: 'analysis_run',
                                         tool_id: 'structural_surface_v1',
-                                        status: 'verified',
-                                        badges: ['Verified'],
+                                        status: 'running',
+                                        badges: ['running'],
                                         open_href: '/projects/p1/analytics?tab=structural&analysis_run_id=surf-99',
                                     },
                                 ],
@@ -89,7 +107,7 @@ describe('Project Analytics v2: pagination, saved-run hydration, run selector, a
                         sections: {
                             in_silico: [
                                 { id: 'j3', title: 'sp2_Ba_GTD', kind: 'in_silico', status: 'completed', batch_name: 'Batch B', mode: 'complex', badges: [], open_href: '/designs/j3' },
-                                { id: 'j4', title: 'sp2_Bb_GTD', kind: 'in_silico', status: 'completed', batch_name: 'Batch B', mode: 'complex', badges: [], open_href: '/designs/j4' },
+                                { id: 'j4', design_count:0, title: 'sp2_Bb_GTD', kind: 'in_silico', status: 'completed', batch_name: 'Batch B', mode: 'complex', badges: [], open_href: '/designs/j4' },
                             ],
                             analytics_runs: [],
                             molecular_sequences: [],
@@ -236,6 +254,8 @@ describe('Project Analytics v2: pagination, saved-run hydration, run selector, a
         expect(text).toContain('structural_cross_analysis_v1: completed');
         expect(text).toContain('Large-cohort mode active');
         expect(text).toContain('Saved Analyses (1)');
+        expect(text).toContain('1 running');
+        expect(text).toContain('3 structural runs · 1 completed runs without designs excluded');
     });
 
     it('runs Tab 5 Cohort Group & Biophysical Stats and displays results table + PCA', async () => {

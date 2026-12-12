@@ -316,6 +316,7 @@ async def request_analysis(
     raw_params: Optional[dict[str, Any]] = None,
     force_refresh: bool = False,
     requested_by: str = "ui",
+    commit: bool = True,
 ) -> tuple[AnalysisRun, bool]:
     existing, definition, params, cache_key = await get_matching_analysis_run(
         session,
@@ -331,7 +332,8 @@ async def request_analysis(
         existing.last_accessed_at = now
         if existing.status == "completed":
             existing.reuse_count = int(existing.reuse_count or 0) + 1
-        await session.commit()
+        if commit:
+            await session.commit()
         return existing, True
 
     supersedes_id = existing.id if existing is not None else None
@@ -375,8 +377,11 @@ async def request_analysis(
     )
     run.artifact_manifest = build_artifact_manifest_for_run(run)
     session.add(run)
-    await session.commit()
-    await session.refresh(run)
+    if commit:
+        await session.commit()
+        await session.refresh(run)
+    else:
+        await session.flush()
     return run, False
 
 
@@ -499,6 +504,7 @@ async def request_selection_analysis(
     *,
     force_refresh: bool = False,
     requested_by: str = "ui",
+    commit: bool = True,
 ) -> tuple[AnalysisRun, bool]:
     definition = get_analysis_definition(analysis_type)
     if definition is None or definition.subject_kind != "selection":
@@ -512,6 +518,7 @@ async def request_selection_analysis(
         raw_params=raw_params,
         force_refresh=force_refresh,
         requested_by=requested_by,
+        commit=commit,
     )
 
 
