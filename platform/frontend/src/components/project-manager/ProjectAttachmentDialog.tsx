@@ -12,7 +12,7 @@ import {
     type LineageRole,
 } from '../../lib/projectManager';
 import { addMolecularProjectMember, exportMolecularProjectHistory, readMolecularProjectHistory, MOLECULAR_MEMBER_ADAPTER, type ProjectExportJournalEntry } from '../../lib/molecularProjectMembership';
-import { ensureNativeProjectWorkspace, listNativeProjectWorkspaces } from '../../lib/nativeProjectWorkspace';
+import { ensureProjectAttachmentWorkspace, listProjectAttachmentWorkspaces, type AttachmentDomainKind } from '../../lib/nativeProjectWorkspace';
 
 export type AttachmentOperationMode = 'attach_reference' | 'bind_input' | 'link_output' | 'attach_evidence' | 'clone_import_revision';
 
@@ -104,21 +104,47 @@ export function ProjectAttachmentDialog({ open, source, projectId: fixedProjectI
 
     const fixedProject = useQuery({ queryKey: ['project-manager', 'attachment-project', projectId], queryFn: () => getProject(projectId), enabled: open && Boolean(projectId) && !summary });
     const projects = useQuery({ queryKey: ['project-manager', 'attachment-projects'], queryFn: ({ signal }) => listProjects(signal), enabled: open && !fixedProjectId });
-    const workspaces = useQuery({ queryKey: ['project-manager', 'attachment-workspaces', projectId], queryFn: () => listNativeProjectWorkspaces(projectId), enabled: open && !fixedContext && Boolean(projectId) });
+    const selectedProjectScope = fixedProject.data?.project_scope
+        ?? projects.data?.items.find((project) => project.id === projectId)?.project_scope;
     const adapters = useQuery({ queryKey: ['project-manager', 'attachment-adapters'], queryFn: ({ signal }) => listDomainAdapters(signal), enabled: open });
-    const compatibleAdapters = useMemo(() => (adapters.data?.adapters ?? []).filter((adapter) => adapter.domain_kind === 'ngs_molbio'), [adapters.data?.adapters]);
-    useEffect(() => {
-        if (!fixedContext && workspaces.data?.length === 1) {
-            setGlobalId(workspaces.data[0].globalExperimentId); setDomainId(workspaces.data[0].domainExperimentId);
+    const compatibleAdapters = useMemo(() => {
+        const all = adapters.data?.adapters ?? [];
+        if (selectedProjectScope === 'ngs_molbio_local') {
+            return all.filter((adapter) => adapter.domain_kind === 'ngs_molbio');
         }
-    }, [fixedContext, workspaces.data]);
+        return all.filter((adapter) => adapter.domain_kind === 'ngs_molbio' || adapter.domain_kind === 'protein_in_silico');
+    }, [adapters.data?.adapters, selectedProjectScope]);
+    const activeAdapter = (adapters.data?.adapters ?? []).find((adapter) => adapter.adapter_id === adapterId);
+    const selectedDomainKind: AttachmentDomainKind = activeAdapter?.domain_kind === 'protein_in_silico' ? 'protein_in_silico' : 'ngs_molbio';
+    const eligibleProjects = useMemo(() => {
+        const all = (projects.data?.items ?? []).filter((project) => project.lifecycle_state !== 'archived');
+        if (selectedDomainKind === 'protein_in_silico') {
+            return all.filter((project) => project.project_scope !== 'ngs_molbio_local');
+        }
+        return all;
+    }, [projects.data?.items, selectedDomainKind]);
+    const workspaces = useQuery({
+        queryKey: ['project-manager', 'attachment-workspaces', projectId, selectedDomainKind],
+        queryFn: () => listProjectAttachmentWorkspaces(projectId, selectedDomainKind),
+        enabled: open && !fixedContext && Boolean(projectId),
+    });
+    useEffect(() => {
+        if (fixedContext) return;
+        if (workspaces.data?.length === 1) {
+            setGlobalId(workspaces.data[0].globalExperimentId); setDomainId(workspaces.data[0].domainExperimentId);
+        } else if (domainId && workspaces.data && !workspaces.data.some((item) => item.domainExperimentId === domainId)) {
+            setGlobalId(''); setDomainId('');
+        }
+    }, [domainId, fixedContext, workspaces.data]);
     const expectedHeadGeneration = summary?.project.head_generation
         ?? fixedProject.data?.head_generation
         ?? projects.data?.items.find((project) => project.id === projectId)?.head_generation;
 
     useEffect(() => {
-        if (source || adapterId || !compatibleAdapters.length) return;
+        if (source || !compatibleAdapters.length) return;
+        if (adapterId && compatibleAdapters.some((adapter) => adapter.adapter_id === adapterId)) return;
         setAdapterId(compatibleAdapters.find((adapter) => adapter.adapter_id === MOLECULAR_MEMBER_ADAPTER)?.adapter_id ?? compatibleAdapters[0]?.adapter_id ?? '');
+        setSelected(null);
     }, [adapterId, compatibleAdapters, source]);
 
 
@@ -129,7 +155,7 @@ export function ProjectAttachmentDialog({ open, source, projectId: fixedProjectI
     const attachMutation = useMutation({
         mutationFn: async () => {
             if (!projectId || !adapterId || !selected) throw new Error('Choose a Project and a saved source.');
-            const context = await ensureNativeProjectWorkspace(projectId, globalId && domainId ? { globalExperimentId: globalId, domainExperimentId: domainId } : null);
+            const context = await ensureProjectAttachmentWorkspace(projectId, selectedDomainKind, globalId && domainId ? { globalExperimentId: globalId, domainExperimentId: domainId } : null);
             const targetGlobalId = context.globalExperimentId; const targetDomainId = context.domainExperimentId;
             const currentProject = await getProject(projectId);
             if (!Number.isInteger(expectedHeadGeneration)) throw new Error('The current Project generation is unavailable.');
@@ -203,7 +229,7 @@ export function ProjectAttachmentDialog({ open, source, projectId: fixedProjectI
                     <div className="grid gap-3 sm:grid-cols-2">
                         <label className="text-xs font-semibold text-content-secondary">Project
                             <select aria-label="Attachment Project" value={projectId} disabled={Boolean(fixedProjectId) || attachMutation.isPending} onChange={(event) => { setProjectId(event.target.value); setGlobalId(''); setDomainId(''); }} className="mt-1.5 w-full rounded-lg border border-border-primary bg-surface px-3 py-2.5 text-content disabled:opacity-70">
-                                {fixedProjectId ? <option value={fixedProjectId}>{projectName ?? summary?.project.name ?? fixedProject.data?.name ?? fixedProjectId}</option> : <><option value="">Select Project…</option>{(projects.data?.items ?? []).map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</>}
+                                {fixedProjectId ? <option value={fixedProjectId}>{projectName ?? summary?.project.name ?? fixedProject.data?.name ?? fixedProjectId}</option> : <><option value="">Select Project…</option>{eligibleProjects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</>}
                             </select>
                         </label>
                         {workspaces.data && workspaces.data.length > 1 && !fixedContext && <label className="text-xs font-semibold text-content-secondary">Workspace
@@ -212,7 +238,7 @@ export function ProjectAttachmentDialog({ open, source, projectId: fixedProjectI
                             </select>
                         </label>}
                     </div>
-                    {projectId && workspaces.isSuccess && workspaces.data.length === 0 && <p className="text-xs text-content-secondary">This Project is ready for its first record. Its sequence workspace will be prepared when you attach.</p>}
+                    {projectId && workspaces.isSuccess && workspaces.data.length === 0 && <p className="text-xs text-content-secondary">This Project is ready for its first record. Its {selectedDomainKind === 'protein_in_silico' ? 'in silico' : 'sequence'} workspace will be prepared when you attach.</p>}
                                         {!isSequenceExport && <>
                     <div className="grid gap-3 sm:grid-cols-2">
                         <label className="text-xs font-semibold text-content-secondary">Operation mode

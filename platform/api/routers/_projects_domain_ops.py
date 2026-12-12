@@ -88,6 +88,7 @@ from services.global_experiments.workflow_setups import (
 )
 from services.global_experiments.receipts import attach_verified_entity
 from services.global_experiments.result_surfaces import result_surface_for_receipt
+from services.project_hub import resolve_hub_capabilities
 from services.ngs_molbio_binding import exact_local_launch_authority
 from services.ngs_molbio_capabilities import NgsMolBioCapabilityError, capability_inventory
 from services.protein_project_capabilities import (
@@ -238,17 +239,26 @@ def _launch_context_error(exc: LaunchContextError) -> HTTPException:
     )
 
 
+def _allowed_adapter_domain_kinds(request: Request | None = None) -> frozenset[str]:
+    caps = resolve_hub_capabilities(request)
+    allowed = {"ngs_molbio"}
+    if caps.get("has_in_silico"):
+        allowed.add("protein_in_silico")
+    return frozenset(allowed)
+
+
 @router.get("/api/domain-adapters")
-async def list_domain_adapters() -> dict:
+async def list_domain_adapters(request: Request) -> dict:
+    allowed = _allowed_adapter_domain_kinds(request)
     return {"schema": "bms.global.adapter-registry.v1", "adapters": [
-        item for item in registry.list() if item["domain_kind"] == "ngs_molbio"
+        item for item in registry.list() if item["domain_kind"] in allowed
     ]}
 
 
-def _edition_adapter(adapter_id: str):
+def _edition_adapter(adapter_id: str, request: Request | None = None):
     adapter = registry.get(adapter_id)
-    if adapter.domain_kind != "ngs_molbio":
-        raise AdapterError("unknown_adapter", "adapter is not available in the NGS/MolBio edition")
+    if adapter.domain_kind not in _allowed_adapter_domain_kinds(request):
+        raise AdapterError("unknown_adapter", "adapter is not available when protein compute is not installed")
     return adapter
 
 
@@ -561,12 +571,13 @@ async def bind_launch_context_to_job(
 @router.get("/api/domain-adapters/{adapter_id}/entities/search")
 async def search_adapter_entities(
     adapter_id: str,
+    request: Request,
     q: str = Query(default="", max_length=255),
     limit: int = Query(default=25, ge=1, le=100),
     core_session: AsyncSession = Depends(get_core_session),
 ) -> dict:
     try:
-        adapter = _edition_adapter(adapter_id)
+        adapter = _edition_adapter(adapter_id, request)
         projections = await adapter.search(core_session, query=q, limit=limit)
         items: list[dict] = []
         for projection in projections:
@@ -611,7 +622,7 @@ async def attach_domain_entity(
 ) -> dict:
     try:
         await _require_mutation_owner(request, experiment_session, resource_id=project_id)
-        _edition_adapter(payload.adapter_id)
+        _edition_adapter(payload.adapter_id, request)
         receipt = await attach_verified_entity(
             experiment_session,
             core_session,

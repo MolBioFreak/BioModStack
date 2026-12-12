@@ -83,10 +83,188 @@ async def test_uploaded_inputs_must_belong_to_project_and_match_size(project_sto
 
 
 @pytest.mark.asyncio
-async def test_public_edition_catalogue_excludes_protein_even_without_workspace():
-    catalogue = await list_domain_adapters()
-    assert catalogue['adapters']
-    assert all(item['domain_kind'] == 'ngs_molbio' for item in catalogue['adapters'])
-    assert any(item['adapter_id'] == 'bms.molbio.member-molecular-revision.adapter.v1' for item in catalogue['adapters'])
+async def test_domain_adapter_catalogue_gates_protein_by_runtime_capability():
+    from types import SimpleNamespace
+
+    bns_only_req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(hub_capabilities_override={'has_in_silico': False})))
+    bns_catalogue = await list_domain_adapters(bns_only_req)
+    assert bns_catalogue['adapters']
+    assert all(item['domain_kind'] == 'ngs_molbio' for item in bns_catalogue['adapters'])
+    assert any(item['adapter_id'] == 'bms.molbio.member-molecular-revision.adapter.v1' for item in bns_catalogue['adapters'])
     with pytest.raises(AdapterError):
-        _edition_adapter('bms.cm.protenix_v2.adapter.v1')
+        _edition_adapter('bms.cm.protenix_v2.adapter.v1', bns_only_req)
+    with pytest.raises(AdapterError):
+        _edition_adapter('bms.core-job.protenix.adapter.v1', bns_only_req)
+
+    full_bms_req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(hub_capabilities_override={'has_in_silico': True})))
+    full_catalogue = await list_domain_adapters(full_bms_req)
+    ids = {item['adapter_id'] for item in full_catalogue['adapters']}
+    assert 'bms.molbio.member-molecular-revision.adapter.v1' in ids
+    assert 'bms.core-job.protenix.adapter.v1' in ids
+    assert 'bms.core-job.pytorch_frustratometer.adapter.v1' in ids
+    assert 'bms.cm.protenix_v2.adapter.v1' in ids
+    assert 'bms.family-msa.family_msa_protein.adapter.v1' in ids
+    assert _edition_adapter('bms.core-job.protenix.adapter.v1', full_bms_req).domain_kind == 'protein_in_silico'
+    assert _edition_adapter('bms.core-job.pytorch_frustratometer.adapter.v1', full_bms_req).domain_kind == 'protein_in_silico'
+
+
+@pytest.mark.asyncio
+async def test_domain_adapters_http_route_honors_has_in_silico_capability(project_store):
+    from database import Base, get_session as get_core_session
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    _, factory = project_store
+    core_engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+    async with core_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    core_factory = async_sessionmaker(core_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def override_core():
+        async with core_factory() as session:
+            yield session
+
+    try:
+        bns_app = _app(factory)
+        bns_app.state.hub_capabilities_override = {'has_in_silico': False}
+        bns_app.dependency_overrides[get_core_session] = override_core
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=bns_app), base_url='http://test') as client:
+            resp = await client.get('/api/domain-adapters')
+            assert resp.status_code == 200
+            assert all(item['domain_kind'] == 'ngs_molbio' for item in resp.json()['adapters'])
+            search_resp = await client.get('/api/domain-adapters/bms.core-job.protenix.adapter.v1/entities/search')
+            assert search_resp.status_code == 404
+
+        full_app = _app(factory)
+        full_app.state.hub_capabilities_override = {'has_in_silico': True}
+        full_app.dependency_overrides[get_core_session] = override_core
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=full_app), base_url='http://test') as client:
+            resp = await client.get('/api/domain-adapters')
+            assert resp.status_code == 200
+            ids = {item['adapter_id'] for item in resp.json()['adapters']}
+            assert 'bms.core-job.protenix.adapter.v1' in ids
+            assert 'bms.core-job.pytorch_frustratometer.adapter.v1' in ids
+            search_resp = await client.get('/api/domain-adapters/bms.core-job.protenix.adapter.v1/entities/search')
+            assert search_resp.status_code == 200
+            assert search_resp.json()['adapter_id'] == 'bms.core-job.protenix.adapter.v1'
+    finally:
+        await core_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_attach_protein_core_job_respects_has_in_silico_and_persists_receipt(project_store, tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from database import Base, Design, Job, get_session as get_core_session
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    _, factory = project_store
+    results_root = tmp_path / 'results'
+    job_id = '11111111-2222-3333-4444-555555555555'
+    job_dir = results_root / job_id
+    job_dir.mkdir(parents=True)
+    (job_dir / 'summary.json').write_text(json.dumps({'ok': True}), encoding='utf-8')
+    cif_file = job_dir / 'sample_0.cif'
+    cif_bytes = b'data_test' + bytes([10]) + b'#' + bytes([10])
+    cif_file.write_bytes(cif_bytes)
+    cif_digest = hashlib.sha256(cif_bytes).hexdigest()
+    monkeypatch.setenv('BMS_RESULTS_DIR', str(results_root))
+    monkeypatch.setenv('BMS_RESULTS_ROOT', str(results_root))
+
+    core_engine = create_async_engine('sqlite+aiosqlite:///:memory:')
+    async with core_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    core_factory = async_sessionmaker(core_engine, class_=AsyncSession, expire_on_commit=False)
+    async with core_factory() as core_session:
+        core_session.add(Job(
+            id=job_id,
+            name='Myosin V test fold',
+            model_id='protenix',
+            mode='structure_prediction',
+            status='completed',
+            params={},
+            output_dir=str(job_dir),
+        ))
+        core_session.add(Design(
+            id='22222222-3333-4444-5555-666666666666',
+            job_id=job_id,
+            name='sample_0',
+            producer_model_id='protenix',
+            pdb_path=str(cif_file),
+            json_path=str(job_dir / 'summary.json'),
+            review_profile_id='structure_prediction_v1',
+            review_contract_version=1,
+            review_contract_source='producer',
+            review_artifact_manifest={
+                'schema': 'bms.review-artifacts.v1',
+                'structure': {
+                    'kind': 'structure',
+                    'state': 'ready',
+                    'path': str(cif_file),
+                    'sha256': cif_digest,
+                    'bytes': len(cif_bytes),
+                },
+                'roles': {'result_role': 'structure'},
+            },
+            review_role_map={'result_role': 'structure'},
+        ))
+        await core_session.commit()
+
+    async def override_core():
+        async with core_factory() as session:
+            yield session
+
+    try:
+        full_app = _app(factory)
+        full_app.state.hub_capabilities_override = {'has_in_silico': True}
+        full_app.dependency_overrides[get_core_session] = override_core
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=full_app), base_url='http://test') as client:
+            project = (await client.post('/api/projects', json=_project_payload())).json()
+            setup_resp = await client.post(
+                f"/api/projects/{project['id']}/workflow-setups",
+                headers={'Idempotency-Key': 'create-test-setup-1'},
+                json={
+                    'schema': 'bms.project-workflow-setup.create.v1',
+                    'relationship_kind': 'primary',
+                    'global_experiment_id': None,
+                    'experiment': {'name': 'In silico test', 'objective': 'Verify core job attachment'},
+                    'domain_kind': 'protein_in_silico',
+                    'capability_id': 'protein.structure_prediction.protenix_v2',
+                },
+            )
+            assert setup_resp.status_code == 201, setup_resp.text
+            setup = setup_resp.json()
+            del_resp = await client.delete(
+                f"/api/projects/{project['id']}/workflow-setups/{setup['setup_context_id']}",
+                headers={'Idempotency-Key': 'delete-test-setup-1'},
+            )
+            assert del_resp.status_code == 200, del_resp.text
+
+            head_gen = (await client.get(f"/api/projects/{project['id']}")).json()['head_generation']
+            attach_url = f"/api/projects/{project['id']}/experiments/{setup['global_experiment_id']}/domains/{setup['domain_experiment_id']}/attach"
+            attach_body = {
+                'adapter_id': 'bms.core-job.protenix.adapter.v1',
+                'entity_id': job_id,
+                'operation': 'attach_reference',
+                'role': 'references',
+                'note': 'backfill test',
+                'expected_head_generation': head_gen,
+            }
+            attached = await client.post(attach_url, json=attach_body)
+            assert attached.status_code == 201, attached.text
+            receipt = attached.json()
+            assert receipt['adapter_id'] == 'bms.core-job.protenix.adapter.v1'
+            assert receipt['source_receipt']['entity_id'] == job_id
+
+            # Idempotent re-attach returns the exact same receipt
+            replay = await client.post(attach_url, json={**attach_body, 'expected_head_generation': head_gen + 1})
+            assert replay.status_code == 201, replay.text
+            assert replay.json()['attachment_receipt_id'] == receipt['attachment_receipt_id']
+
+        bns_app = _app(factory)
+        bns_app.state.hub_capabilities_override = {'has_in_silico': False}
+        bns_app.dependency_overrides[get_core_session] = override_core
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=bns_app), base_url='http://test') as client:
+            blocked = await client.post(attach_url, json={**attach_body, 'expected_head_generation': head_gen + 1})
+            assert blocked.status_code == 404, blocked.text
+    finally:
+        await core_engine.dispose()

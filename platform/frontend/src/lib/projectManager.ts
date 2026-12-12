@@ -410,6 +410,7 @@ export interface HierarchyMutationResult {
     global_experiment_id?: string;
     domain_experiment_id?: string;
     domain_kind?: string;
+    project_scope?: 'global' | 'ngs_molbio_local' | null;
 }
 
 export type HierarchyPatch = Record<string, JsonValue> & { expected_head_generation: number };
@@ -739,7 +740,7 @@ export async function prepareProjectWorkflowSetup(projectId: string, setupContex
 }
 
 export async function deleteProjectWorkflowSetup(projectId: string, setupContextId: string): Promise<void> {
-    await api.delete(`/api/projects/${segment(projectId)}/workflow-setups/${segment(setupContextId)}`);
+    await api.delete(`/api/projects/${segment(projectId)}/workflow-setups/${segment(setupContextId)}`, { headers: { 'Idempotency-Key': crypto.randomUUID() } });
 }
 
 export async function searchAdapterEntities(adapterId: string, query: string, limit = 25, signal?: AbortSignal): Promise<AdapterSearchResult> {

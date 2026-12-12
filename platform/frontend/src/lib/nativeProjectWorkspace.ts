@@ -1,21 +1,41 @@
 import { fetchMolBioNgsDomainState } from './api';
-import { createDomainExperiment, createGlobalExperiment, listDomainExperiments, listGlobalExperiments } from './projectManager';
+import {
+    createDomainExperiment,
+    createGlobalExperiment,
+    createProjectWorkflowSetup,
+    deleteProjectWorkflowSetup,
+    listDomainExperiments,
+    listGlobalExperiments,
+} from './projectManager';
 
+export type AttachmentDomainKind = 'ngs_molbio' | 'protein_in_silico';
 export interface NativeWorkspace { globalExperimentId: string; domainExperimentId: string; label?: string }
 const pending = new Map<string, Promise<NativeWorkspace>>();
 
-export async function listNativeProjectWorkspaces(projectId: string) {
+export async function listProjectAttachmentWorkspaces(
+    projectId: string,
+    domainKind: AttachmentDomainKind = 'ngs_molbio',
+): Promise<NativeWorkspace[]> {
     const globals = (await listGlobalExperiments(projectId)).filter((item) => item.lifecycle_state !== 'archived' && item.status !== 'archived');
     return (await Promise.all(globals.map(async (global) => (await listDomainExperiments(projectId, global.id))
-        .filter((item) => item.domain_kind === 'ngs_molbio' && item.lifecycle_state !== 'archived' && item.status !== 'archived')
-        .map((domain) => ({ globalExperimentId: global.id, domainExperimentId: domain.id, label: domain.name }))))).flat();
+        .filter((item) => item.domain_kind === domainKind && item.lifecycle_state !== 'archived' && item.status !== 'archived')
+        .map((domain) => ({
+            globalExperimentId: global.id,
+            domainExperimentId: domain.id,
+            label: domain.name === global.name ? domain.name : `${global.name} · ${domain.name}`,
+        }))))).flat();
+}
+
+export async function listNativeProjectWorkspaces(projectId: string) {
+    return listProjectAttachmentWorkspaces(projectId, 'ngs_molbio');
 }
 
 // Reserved for mutations that save/attach into a project with no NGS/MolBio domain yet.
 // Opening the Molecular Toolset never calls this; use nativeProjectToolHref directly.
 export function ensureNativeProjectWorkspace(projectId: string, preferred?: NativeWorkspace | null): Promise<NativeWorkspace> {
     if (preferred) return Promise.resolve(preferred);
-    const existing = pending.get(projectId);
+    const pendingKey = `${projectId}:ngs_molbio`;
+    const existing = pending.get(pendingKey);
     if (existing) return existing;
     const work = (async () => {
         const globals = (await listGlobalExperiments(projectId)).filter((item) => item.lifecycle_state !== 'archived' && item.status !== 'archived');
@@ -48,8 +68,51 @@ export function ensureNativeProjectWorkspace(projectId: string, preferred?: Nati
             }
         }
         return { globalExperimentId: global.id, domainExperimentId: domain.id };
-    })().finally(() => { pending.delete(projectId); });
-    pending.set(projectId, work);
+    })().finally(() => { pending.delete(pendingKey); });
+    pending.set(pendingKey, work);
+    return work;
+}
+
+export function ensureProjectAttachmentWorkspace(
+    projectId: string,
+    domainKind: AttachmentDomainKind,
+    preferred?: NativeWorkspace | null,
+): Promise<NativeWorkspace> {
+    if (domainKind === 'ngs_molbio') {
+        return ensureNativeProjectWorkspace(projectId, preferred);
+    }
+    if (preferred) return Promise.resolve(preferred);
+    const pendingKey = `${projectId}:protein_in_silico`;
+    const existing = pending.get(pendingKey);
+    if (existing) return existing;
+    const work = (async () => {
+        const candidates = await listProjectAttachmentWorkspaces(projectId, 'protein_in_silico');
+        if (candidates.length > 1) {
+            throw new Error('This Project has multiple in silico workspaces. Choose the destination workspace before attaching.');
+        }
+        if (candidates.length === 1) return candidates[0];
+        const created = await createProjectWorkflowSetup(projectId, {
+            schema: 'bms.project-workflow-setup.create.v1',
+            relationship_kind: 'primary',
+            global_experiment_id: null,
+            experiment: {
+                name: 'In silico results',
+                objective: 'Project in silico results workspace',
+            },
+            domain_kind: 'protein_in_silico',
+            capability_id: 'protein.structure_prediction.protenix_v2',
+        });
+        try {
+            await deleteProjectWorkflowSetup(projectId, created.setup_context_id);
+        } catch {
+            // Keep the created in silico domain even if draft setup cleanup fails.
+        }
+        return {
+            globalExperimentId: created.global_experiment_id,
+            domainExperimentId: created.domain_experiment_id,
+        };
+    })().finally(() => { pending.delete(pendingKey); });
+    pending.set(pendingKey, work);
     return work;
 }
 
