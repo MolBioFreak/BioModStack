@@ -198,16 +198,48 @@ def _extract_requested_count_for_job(job: Any) -> int | None:
     return None
 
 
-def _job_principal_matches(job: Any, principal_id: str | None) -> bool:
-    if principal_id is None:
-        return True
+def _job_principal_matches(job: Any, principal_id: str | None, roles: set[str] | None = None) -> bool:
     params = getattr(job, "params", None) or {}
     prov = getattr(job, "provenance", None) or {}
+    role_set = {str(r).strip().lower() for r in (roles or set()) if str(r).strip()}
+    ac = None
+    for container in (params, prov):
+        if isinstance(container, Mapping) and isinstance(container.get("access_control"), Mapping):
+            ac = container["access_control"]
+            break
+    owners: set[str] = set()
     for container in (params, prov):
         if isinstance(container, Mapping):
-            owner = container.get("principal_id") or container.get("cm_principal_id")
-            if isinstance(owner, str) and owner.strip() and owner.strip() != principal_id:
+            for key in ("principal_id", "cm_principal_id", "owner"):
+                val = container.get(key)
+                if isinstance(val, str) and val.strip():
+                    owners.add(val.strip())
+    if isinstance(ac, Mapping):
+        if ac.get("revoked") is True:
+            return False
+        restricted = bool(
+            ac.get("restricted") is True
+            or "allowed_principals" in ac
+            or "allowed_users" in ac
+        )
+        if restricted:
+            if not principal_id:
                 return False
+            if "admin" in role_set:
+                return True
+            allowed = set(owners)
+            if isinstance(ac.get("owner"), str) and ac["owner"].strip():
+                allowed.add(ac["owner"].strip())
+            raw_allowed = ac.get("allowed_principals") or ac.get("allowed_users") or []
+            if isinstance(raw_allowed, (list, tuple, set)):
+                allowed.update(str(x).strip() for x in raw_allowed if str(x).strip())
+            return principal_id in allowed
+    if principal_id is None:
+        return True
+    if "admin" in role_set:
+        return True
+    if owners and principal_id not in owners:
+        return False
     return True
 
 
@@ -468,7 +500,20 @@ async def _fingerprint_single_source(
     index: int,
     principal_id: str | None,
 ) -> dict[str, Any]:
-    kind = _normalize_source_kind(source.get("source_kind", source.get("kind")))
+    raw_kind = str(source.get("source_kind", source.get("kind")) or "").strip().lower()
+    try:
+        kind = _normalize_source_kind(raw_kind)
+    except ValueError:
+        raw_sid = str(source.get("source_id") or source.get("job_id") or f"{raw_kind or 'external'}:{index}").strip()
+        return {
+            "source_kind": raw_kind or "external",
+            "source_id": raw_sid,
+            "fingerprint": None,
+            "revision": None,
+            "row_count": None,
+            "status": "unknown_revision",
+            "accessible": True,
+        }
     source_id = _source_identifier(source, kind, index)
 
     if kind == "inline_observations":

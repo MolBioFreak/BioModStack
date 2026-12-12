@@ -486,9 +486,13 @@ def validate_population_definition_sync(definition: Mapping[str, Any] | None) ->
     raw = dict(definition or {})
     pop_pkg = _load_populations_package()
     if pop_pkg is not None and hasattr(pop_pkg, "validate_population_definition"):
-        res = pop_pkg.validate_population_definition(raw)
-        if not inspect.isawaitable(res) and isinstance(res, Mapping):
-            return dict(res)
+        try:
+            res = pop_pkg.validate_population_definition(raw)
+            if not inspect.isawaitable(res) and isinstance(res, Mapping):
+                return dict(res)
+        except ValueError:
+            if isinstance(raw.get("observable"), Mapping):
+                raise
     return _validate_definition_fallback(raw)
 
 
@@ -1315,17 +1319,34 @@ async def project_population_observations_for_run(
     # Delegate to Lane 2E services.populations when installed.
     pop_pkg = _load_populations_package()
     if pop_pkg is not None and hasattr(pop_pkg, "project_population_observations"):
-        proj = await _maybe_await(
-            pop_pkg.project_population_observations(
-                session,
-                sources=sources,
-                definition=definition,
-                current_user=current_user,
+        pop_def = dict(definition)
+        if not isinstance(pop_def.get("observable"), Mapping):
+            obs_name = str(pop_def.get("observable") or measure.get("observable") or measure.get("kind") or "").strip()
+            if obs_name:
+                pop_def["observable"] = {"kind": "stored_field", "field": obs_name}
+        if isinstance(pop_def.get("state_rules"), Sequence):
+            norm_rules = []
+            for r in pop_def["state_rules"]:
+                if isinstance(r, Mapping):
+                    rc = dict(r)
+                    if "state" not in rc and rc.get("label"):
+                        rc["state"] = rc["label"]
+                    norm_rules.append(rc)
+                else:
+                    norm_rules.append(r)
+            pop_def["state_rules"] = norm_rules
+        if isinstance(pop_def.get("observable"), Mapping):
+            proj = await _maybe_await(
+                pop_pkg.project_population_observations(
+                    session,
+                    sources=sources,
+                    definition=pop_def,
+                    current_user=current_user,
+                )
             )
-        )
-        fps = list(getattr(proj, "source_fingerprints", None) or [])
-        _assert_sources_accessible(fps)
-        return proj
+            fps = list(getattr(proj, "source_fingerprints", None) or [])
+            _assert_sources_accessible(fps)
+            return proj
 
     # Standalone DB fallback adapter for BMS Job/Design cohorts when Lane 2E is not installed.
     fps = await compute_population_source_fingerprints(
@@ -2181,13 +2202,13 @@ async def evaluate_population_run_readback(
         cur_fp = cur.get("fingerprint")
         saved_rev = saved.get("revision")
         cur_rev = cur.get("revision")
-        if cur_status == "removed":
+        if cur_status in {"removed", "missing"}:
             state = "removed_retained"
             stale_src = False
             removed_src = True
             unknown_src = False
             has_removed = True
-        elif cur_status == "unknown_revision" or (saved_fp is None and cur_fp is None):
+        elif cur_status in {"unknown_revision", "unknown", "unsupported"} or (saved_fp is None and cur_fp is None):
             state = "unknown_revision"
             stale_src = False
             removed_src = False

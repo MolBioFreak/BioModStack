@@ -427,8 +427,11 @@ def test_r17_colabfold_cuda_vram_resolution_rfd4p_and_wrappers(tmp_path: Path, m
 
     # 8. conformational_mapping (bioemu2, opendde, protenix, confornets)
     assert estimate_vram(
-        "conformational_mapping", 400, {"cm_request": {"backend": "bioemu2_ensemble"}, "use_colabfold_cuda": True}
+        "conformational_mapping", 400, {"cm_request": {"backend": "bioemu2_ensemble", "bioemu2": {"physicality_filter_mode": "off"}}, "use_colabfold_cuda": True}
     ) == COLABFOLD_CUDA_VRAM_PROFILES["bioemu2"]["base"] + COLABFOLD_CUDA_VRAM_PROFILES["bioemu2"]["scale"] * 16
+    assert estimate_vram(
+        "conformational_mapping", 400, {"cm_request": {"backend": "bioemu2_ensemble"}, "use_colabfold_cuda": True}
+    ) == VRAM_PROFILES["bioemu2"]["base"] + VRAM_PROFILES["bioemu2"]["scale"] * 16
     assert estimate_vram(
         "conformational_mapping",
         400,

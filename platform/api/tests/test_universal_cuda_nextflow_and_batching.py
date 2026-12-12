@@ -321,6 +321,8 @@ def test_compile_conformational_mapping_emits_per_model_cf_flags(
             "sequence": "MKTAYIAKQRQISFVK",
             "sequence_name": f"cm_{backend}_test",
         }
+        if backend == "bioemu2_ensemble":
+            req_payload["bioemu2"] = {"physicality_filter_mode": "off"}
         req_file.write_text(json.dumps(req_payload), encoding="utf-8")
         params = {"cm_request_path": str(req_file), "gpu_id": 0}
         job = SimpleNamespace(
