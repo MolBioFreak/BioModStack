@@ -6,7 +6,7 @@ export interface Entry {
     id: string; name: string; kind: string; job_id?: string; design_id?: string; href?: string;
     revision?: number; aliases?: string[]; accession?: string; organism?: string; notes?: string;
     output_count?: number; input_model?: Entry | null; status?: string;
-    producer?: string; archived?: boolean; sequence?: string; length?: number; role?: string; scope?: string;
+    filename?: string; producer?: string; archived?: boolean; sequence?: string; length?: number; role?: string; scope?: string;
 }
 export interface Evidence {
     source: Entry; has_more_links?: boolean;

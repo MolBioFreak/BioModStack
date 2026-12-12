@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import UserSequence, SubjectSequenceSnapshot as Snapshot, Design, Job, SubjectLink, SubjectRevision as Record, get_session
-from services.subjects import analyses, exact_jobs, fr_results, get_model, model
+from services.subjects import analyses, described_model, exact_jobs, fr_results, get_model, model
 from routers._project_auth import _mutation_principal, _require_mutation_owner
 from molbio_database import get_molbio_session
 from services.subject_sources import options, external, require_molecular, dna_query, dna_entry, receipt_entry, Rev
@@ -372,11 +372,15 @@ async def models(db: Session, actor: Actor, request: Request, projects: Projects
                  subject_id: Label | None = None,
                  coverage: Literal['unlinked','frustration','no_frustration','surface','no_surface','comparison','direct']|None=None,
                  offset: int = Query(0,ge=0), limit: int = Query(50,ge=1,le=200)):
-    statement = select(Design.id, Design.name, Design.job_id, Job.name.label('producer')).join(Job, Job.id == Design.job_id)
+    statement = select(Design.id, Design.name, Design.job_id, Design.pdb_path, Job.name.label('producer')).join(Job, Job.id == Design.job_id)
     if q.strip():
         term = q.strip()
-        statement = statement.where((Design.id == term) | Design.name.icontains(term,autoescape=True) |
-                                   Job.name.icontains(term,autoescape=True))
+        matches = ((Design.id == term) | Design.name.icontains(term,autoescape=True) |
+                   Job.name.icontains(term,autoescape=True))
+        if '/' not in term and chr(92) not in term:
+            path = func.replace(Design.pdb_path, chr(92), '/')
+            matches = matches | (path == term) | path.endswith('/' + term, autoescape=True)
+        statement = statement.where(matches)
     if project_id:
         members = await membership_heads(projects, project_id, request)
         selected = [k[10:] for k,(_,active) in members.items() if active and k.startswith('structure:')]
@@ -418,7 +422,7 @@ async def models(db: Session, actor: Actor, request: Request, projects: Projects
         statement = statement.where(Design.job_id == job_id)
     total = await db.scalar(select(func.count()).select_from(statement.subquery()))
     page = await db.execute(statement.order_by(Design.created_at.desc(),Design.id).offset(offset).limit(limit))
-    return dict(total=total, offset=offset, items=[dict(model(d), producer=d.producer) for d in page])
+    return dict(total=total, offset=offset, items=[described_model(d) for d in page])
 
 
 @router.get('/participants/{run_id}')

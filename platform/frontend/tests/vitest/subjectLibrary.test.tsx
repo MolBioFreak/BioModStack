@@ -43,3 +43,20 @@ it('retains exact model provenance and nonmissing metric keys when averaging',()
     expect(rows[0].metrics).toEqual({m1:5,m2:5});
     expect(rows[0]).toMatchObject({source_models:[{design_id:'d1',job_id:'j1',row:2,metrics:['m1']},{design_id:'d2',job_id:'j1',row:3,metrics:['m1','m2']}]});
 });
+
+it('finds existing models from a name search with no curated records and retains project scope',async()=>{
+    const get=vi.spyOn(api,'get').mockImplementation(async path=>({data:{items:[],total:path==='/api/subjects/models'?5:0}}));
+    const rootNode=document.createElement('div');
+    const root=createRoot(rootNode);
+    const cache=new QueryClient({defaultOptions:{queries:{retry:false}}});
+    try {
+        await act(async()=>root.render(<QueryClientProvider client={cache}><MemoryRouter initialEntries={['/subjects?project=study&q=Myo&offset=25']}>
+            <Routes><Route path="/subjects" element={<Library/>}/></Routes></MemoryRouter></QueryClientProvider>));
+        await vi.waitFor(()=>expect(rootNode.textContent).toContain('5 matching models'));
+        const target=new URL(rootNode.querySelector('a[href*="view=models"]')!.getAttribute('href')!, 'http://test');
+        expect(target.searchParams.get('q')).toBe('Myo');
+        expect(target.searchParams.get('project')).toBe('study');
+        expect(target.searchParams.has('offset')).toBe(false);
+        expect(rootNode.textContent).toContain('Archived records');
+    } finally { await act(async()=>root.unmount()); get.mockRestore(); cache.clear(); }
+});

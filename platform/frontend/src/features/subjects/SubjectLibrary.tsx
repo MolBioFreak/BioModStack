@@ -12,7 +12,9 @@ const base='/api/subjects';
 const itemPath=(id:string)=>'/subjects/'+encodeURIComponent(id);
 const kinds=['protein','construct','variant','complex','structure','ensemble'];
 type Page = {items:Entry[];total:number};
-const keyFor=(e:Entry)=>[e.name,e.organism,e.accession,e.producer].filter(Boolean).join(' · ');
+const keyFor=(e:Entry)=>e.design_id && e.filename && e.producer
+    ? `${e.producer} · ${e.filename}`
+    : [e.name,e.organism,e.accession,e.producer].filter(Boolean).join(' · ');
 function problem(error:unknown){
     const detail=(error as {response?:{data?:{detail?:unknown}}})?.response?.data?.detail;
     return typeof detail==='string'?detail:'Could not save this change. Refresh to check the latest revision.';
@@ -22,7 +24,7 @@ function Editor({record,done}:{record?:Entry; done:(id:string)=>void}) {
     const save=useMutation({mutationFn:async (form:HTMLFormElement)=>{
         const body=Object.fromEntries(new FormData(form));
         const metadata={...body,aliases:String(body.aliases).split(',').map(x=>x.trim()).filter(Boolean)};
-        if(record) return (await api.post<Entry>(`${base}/${record.id}/revisions`,{...metadata,expected_revision:record.revision})).data;
+        if(record) return (await api.post<Entry>(`${base}/${record.id}/revisions`,{...metadata,archived:body.archived==='yes',expected_revision:record.revision})).data;
         key.current ||= crypto.randomUUID();
         return (await api.post<Entry>(base,metadata,{headers:{'Idempotency-Key':key.current}})).data;
     },onSuccess:r=>done(r.id)});
@@ -32,6 +34,8 @@ function Editor({record,done}:{record?:Entry; done:(id:string)=>void}) {
         <input className={field} name="organism" defaultValue={record?.organism} aria-label="Organism" placeholder="Organism"/>
         <input className={field} name="accession" defaultValue={record?.accession} aria-label="Accession" placeholder="Accession"/>
         <input className={field} name="aliases" defaultValue={record?.aliases?.join(', ')} aria-label="Aliases" placeholder="Aliases, comma separated"/>
+        {record && <label>Library visibility <select className={field} name="archived" defaultValue={record.archived?'yes':'no'}>
+            <option value="no">Active</option><option value="yes">Archived</option></select></label>}
         <input className={field} name="notes" defaultValue={record?.notes} aria-label="Notes" placeholder="Notes"/>
         <button className={btn} disabled={save.isPending}>{record?'Save revision':'Create record'}</button>
         {save.error && <p role="alert">{problem(save.error)}</p>}
@@ -86,6 +90,7 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
     const active=pin?local:params;
     const q=active.get('q')??''; const project=active.get('project')??'';
     const view=active.get('view')||'names';
+    const archived=!pin && view==='archived';
     const models=view==='models'; const jobId=models?active.get('job')||'':'';
     const subjectId=models?active.get('subject')||'':''; const coverage=models?active.get('coverage')||'':''; const external=pin && !models && view!=='names';
     const needsProject=external && !['job','protein_sequence','molecular'].includes(view);
@@ -97,12 +102,18 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
         if(pin)setLocal(next);else setParams(next,{replace:true});
     };
     const projects=useQuery({queryKey:['subject-projects'],queryFn:({signal})=>listProjects(signal),enabled:!pin||Boolean(needsProject)});
+    const matching=useQuery({queryKey:['subject-page','model-count',q,project],enabled:!pin && view==='names',
+        queryFn:async({signal})=>(await api.get<Page>(base+'/models',{params:{q,project_id:project||undefined,limit:1},signal})).data.total});
+    const modelSearch=new URLSearchParams({view:'models'});
+    if(q)modelSearch.set('q',q);
+    if(project)modelSearch.set('project',project);
     const page=useQuery({queryKey:['subject-page',view,q,project,offset,coverage,jobId,subjectId],enabled:ready,queryFn:async({signal})=>
-        (await api.get<Page>(base+(models?'/models':external?'/sources':''),{params:{q,offset,job_id:jobId||undefined,subject_id:subjectId||undefined,limit:25,coverage:coverage||undefined,kind:external?view:undefined,project_id:project||undefined},signal})).data});
+        (await api.get<Page>(base+(models?'/models':external?'/sources':''),{params:{q,offset,archived:archived||undefined,job_id:jobId||undefined,subject_id:subjectId||undefined,limit:25,coverage:coverage||undefined,kind:external?view:undefined,project_id:project||undefined},signal})).data});
     return <section className={card}>
         <div className="flex gap-2 flex-wrap">
             <select className={field} aria-label="Collection" value={view} onChange={e=>change({view:e.target.value,job:'',subject:'',coverage:''})}>
                 <option value="names">Named records</option><option value="models">Structures by model</option>
+                {!pin && <option value="archived">Archived records</option>}
                 {pin && <><option value="job">Jobs</option><option value="protein_sequence">Protein sequences</option><option value="molecular">Molecular revisions</option>
                     <option value="alignment">Family alignments</option><option value="sequencing">Sequencing evidence</option>
                     <option value="statistics">Saved analyses and statistics</option><option value="molecular_evidence">Molecular evidence</option></>}
@@ -118,12 +129,14 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
             </select>}
             <input className={field+' flex-1'} type="search" aria-label="Search library" placeholder={models?'Model or prediction name':external?'Search sources':'Name, alias, organism, sequence or accession'} value={q} onChange={e=>change({q:e.target.value})}/>
         </div>
+        {!pin && view==='names' && matching.data!==undefined && matching.data>0 &&
+            <Link className="inline-block text-accent" to={'/subjects?'+modelSearch}>{matching.data} matching {matching.data===1?'model':'models'} · Browse structures</Link>}
         {subjectId && <p>Models linked to <Link className="text-accent" to={itemPath(subjectId)}>this record</Link> · <button onClick={()=>change({subject:''})}>Clear record filter</button></p>}
         {jobId && <p>Outputs of <Link className="text-accent" to={itemPath('job:'+jobId)}>this job</Link> · <button onClick={()=>change({job:''})}>Clear job filter</button></p>}
         {models && !pin && selection.length>0 && <><ExactSurface key={selection.map(x=>x.id).join()} entries={selection}/>
             <button className={btn} onClick={()=>setSelection([])}>Clear selection</button></>}
         {!ready?<p>Choose the source project.</p>:page.isPending?<p>Loading…</p>:page.isError?<p role="alert">Library unavailable.</p>:<>
-            <p className="text-sm text-content-secondary">{page.data.total} {models?'models':external?'sources':'named records'}{project && !models && !external?' explicitly added to this project':''}</p>
+            <p className="text-sm text-content-secondary">{page.data.total} {models?(page.data.total===1?'model':'models'):external?'sources':'named records'}{project && !models && !external?' explicitly added to this project':''}</p>
             {page.data.items.map(row=><div key={row.id} className="border-t border-border-primary py-2 break-words">
                 {models && !pin && <input type="checkbox" className="mr-2" aria-label={'Select '+row.name} checked={selection.some(r=>r.id===row.id)}
                     onChange={e=>setSelection(e.target.checked?[...selection,row]:selection.filter(r=>r.id!==row.id))}/>}
@@ -157,7 +170,8 @@ function RecordView({id}:{id:string}) {
         <Link className="text-accent" to={'/subjects?'+params.toString()}>Back to library</Link>
         <section className={card}>
             <div className="text-sm text-content-secondary">{r.kind} {r.status}{r.revision?` · revision ${r.revision}`:''}</div>
-            <h1 className="break-words text-2xl font-semibold">{r.name}</h1>
+            <h1 className="break-words text-2xl font-semibold">{r.design_id?keyFor(r):r.name}</h1>
+            {r.design_id && r.filename && <details><summary>Original model name</summary><p className="break-all">{r.name}</p></details>}
             <p>{[r.organism,r.accession,...(r.aliases??[])].filter(Boolean).join(' · ')}</p>{r.notes && <p>{r.notes}</p>}
             <div className="flex gap-2 flex-wrap">
                 {r.href && <Link className={btn} to={r.href}>{r.design_id?'Open exact model':'Open original record'}</Link>}

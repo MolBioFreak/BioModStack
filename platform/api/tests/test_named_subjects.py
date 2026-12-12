@@ -77,6 +77,8 @@ async def test_exact_structure_frustration_round_trip(client):
     assert resp.status_code == 200
     data = resp.json()
     assert data['source']['href'] == '/designs/j?design_id=two&include_children=false'
+    assert data['source']['producer']=='test' and data['source']['filename']=='two.cif'
+    assert (await c.get('subjects/models?q=two.cif')).json()['total']==1
     assert [(a['job_id'],a['summary_ids']) for a in data['frustration']] == [('fr',['summary'])]
     assert not (await c.get('subjects/structure:one/evidence')).json()['frustration']
     assert (await c.get('subjects/structure:none/evidence')).status_code == 404

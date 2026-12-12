@@ -31,12 +31,18 @@ def model(d):
                 urlencode({'design_id': d.id, 'include_children': 'false'}))
 
 
+def described_model(row):
+    filename = (row.pdb_path or '').replace(chr(92), '/').rsplit('/', 1)[-1]
+    return {**model(row), 'producer': row.producer, 'filename': filename}
+
+
 async def get_model(db, rid):
-    d = (await db.execute(select(Design.id, Design.name, Design.job_id).where(
+    d = (await db.execute(select(Design.id, Design.name, Design.job_id, Design.pdb_path,
+                                 Job.name.label('producer')).outerjoin(Job, Job.id == Design.job_id).where(
         Design.id == rid.removeprefix('structure:')))).first()
     if not d:
         raise HTTPException(404, 'Exact model unavailable')
-    return model(d)
+    return described_model(d)
 
 
 async def fr_results(db, design_id):
