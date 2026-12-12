@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { getAllProjectHub } from '../features/projectAnalytics/projectAnalyticsApi';
+import { listProjects } from '../lib/projectManager';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { resolveStatsToolkitEntryUrl } from '../runtime/tailnetEnvironment';
@@ -25,8 +27,18 @@ async function fetchStatsToolkitStatus(): Promise<StatsToolkitStatus> {
 
 export function StatsToolkitLauncher() {
   const { theme } = useTheme();
-  const [search] = useSearchParams();
-  const runId = search.get('run_id');
+  const [search, setSearch] = useSearchParams();
+  const explicitId = search.get('run_id');
+  const project = search.get('project') ?? (explicitId ? '' : sessionStorage.getItem('bms.stats.project') ?? '');
+  const projects = useQuery({queryKey:['stats-projects'],queryFn:({signal})=>listProjects(signal),staleTime:60000});
+  const hub = useQuery({queryKey:['project-hub-analytics-scope-all',project],enabled:!!project,
+    queryFn:({signal})=>getAllProjectHub(project,signal)});
+  const results = (hub.data?.sections.analytics_runs ?? []).filter(r=>r.kind==='stats_toolkit_run');
+  const runId = explicitId || (search.get('mode')==='workbench' ? null : results[0]?.id);
+  const chooseProject = (id:string) => {
+    sessionStorage.setItem('bms.stats.project',id);
+    setSearch({project:id});
+  };
   const frameRef = useRef<HTMLIFrameElement>(null);
   const query = useQuery({
     queryKey: ['stats-toolkit-status'],
@@ -39,7 +51,7 @@ export function StatsToolkitLauncher() {
   const status = query.data;
   const apiBaseUrl = window.__BMS_API_BASE_URL__;
   const entryUrl = useMemo(
-    () => status?.entry_url ? resolveStatsToolkitEntryUrl(status.entry_url, window.location.hostname, apiBaseUrl, runId) : null,
+    () => status?.entry_url ? resolveStatsToolkitEntryUrl(status.entry_url, window.location.hostname, apiBaseUrl, runId, {view:'run'}) : null,
     [status?.entry_url, apiBaseUrl, runId],
   );
   const sendTheme = useCallback(() => {
@@ -98,10 +110,25 @@ export function StatsToolkitLauncher() {
   }
 
   return (
-    <div className="h-[calc(100vh-3.5rem)] min-h-[42rem] w-full overflow-hidden bg-[var(--bg-primary)]">
+    <div className="flex h-[calc(100vh-6rem)] min-h-[36rem] w-full flex-col overflow-hidden bg-[var(--bg-primary)]">
+      <div className="flex flex-wrap items-center gap-2 border-b border-border-primary px-3 py-2 text-xs text-content-primary">
+        <label>Project <select className="max-w-64 rounded bg-surface-secondary p-2" value={project} onChange={e=>chooseProject(e.target.value)}>
+          <option value="">All workspaces</option>
+          {projects.data?.items.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
+        </select></label>
+        <select aria-label="Saved statistical results" className="min-w-0 flex-1 rounded bg-surface-secondary p-2" value={runId??''}
+          onChange={e=>setSearch(e.target.value?{project,run_id:e.target.value}:{project,mode:'workbench'})}>
+          <option value="">{hub.isFetching?'Loading results…':hub.isError?'Project unavailable':project?`Workbench · ${results.length} linked results`:'Choose a project for saved results'}</option>
+          {runId&&!results.some(r=>r.id===runId)&&<option value={runId}>Saved result · {runId}</option>}
+          {results.map(r=><option key={r.id} value={r.id}>{r.title}</option>)}
+        </select>
+        {project && <><a className="text-accent" href={`/projects/${encodeURIComponent(project)}/analytics`}>Project activity</a>
+        <button type="button" onClick={()=>void hub.refetch()}>Refresh results</button></>}
+        {runId && <button type="button" onClick={()=>setSearch({project,mode:'workbench'})}>New analysis</button>}
+      </div>
       <iframe
         ref={frameRef}
-        className="h-full w-full border-0"
+        className="min-h-0 w-full flex-1 border-0"
         src={entryUrl ?? undefined}
         onLoad={scheduleTheme}
         title="BioModStack Stats Toolkit workspace"

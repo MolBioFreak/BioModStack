@@ -80,6 +80,25 @@ _INTERNAL_BOOKKEEPING_KINDS = {
 }
 
 
+_ANALYSIS_TYPE_TO_ANALYTICS_TAB: dict[str, str] = {
+    "structural_cross_analysis_v1": "structural",
+    "structural_surface_v1": "structural",
+    "cohort_structural_compare_v1": "contacts",
+    "protein_factorial_matrix_v1": "factorial",
+    "protein_calibration_screening_v1": "calibration",
+    "protein_paired_compare_v1": "calibration",
+    "protein_cohort_group_compare_v1": "cohort_stats",
+}
+
+
+def analytics_open_href_for_run(project_id: str, run_id: str, analysis_type: str | None = None) -> str:
+    tab = _ANALYSIS_TYPE_TO_ANALYTICS_TAB.get(str(analysis_type or "").strip())
+    base = f"/projects/{quote(project_id, safe='')}/analytics"
+    if tab:
+        return f"{base}?tab={quote(tab, safe='')}&analysis_run_id={quote(str(run_id), safe='')}"
+    return f"{base}?analysis_run_id={quote(str(run_id), safe='')}"
+
+
 def _iso(value: Any) -> str | None:
     if value is None:
         return None
@@ -678,7 +697,7 @@ async def get_projects_summary_counts(
     core_rcpt_candidates: list[tuple[str, str, str]] = []
 
     for wid, store_id, entity_kind, entity_id in receipt_rows:
-        if entity_kind in _INTERNAL_BOOKKEEPING_KINDS:
+        if entity_kind in _INTERNAL_BOOKKEEPING_KINDS or entity_kind in _ANALYTICS_ENTITY_KINDS:
             continue
         if entity_kind == "molbio_operation":
             op_ids[wid].add(entity_id)
@@ -791,7 +810,40 @@ async def get_projects_summary_counts(
         except HTTPException as exc:
             if exc.status_code != 503:
                 raise
+    attempt_jobs_by_project: dict[str, set[str]] = defaultdict(set)
+    lc_summary_rows = (
+        await session.execute(
+            select(
+                ExperimentLaunchContext.project_id,
+                ExperimentLaunchContext.canonical_job_id,
+            ).where(
+                ExperimentLaunchContext.project_id.in_(project_ids),
+                ExperimentLaunchContext.canonical_job_id.is_not(None),
+            )
+        )
+    ).all()
+    for pid, jid_raw in lc_summary_rows:
+        jid = str(jid_raw or "").strip()
+        if pid and jid:
+            attempt_jobs_by_project[str(pid)].add(jid)
+    ra_summary_rows = (
+        await session.execute(
+            select(
+                ExperimentRunAttempt.workspace_id,
+                ExperimentRunAttempt.scheduler_job_id,
+            ).where(
+                ExperimentRunAttempt.workspace_id.in_(project_ids),
+                ExperimentRunAttempt.scheduler_job_id.is_not(None),
+            )
+        )
+    ).all()
+    for pid, jid_raw in ra_summary_rows:
+        jid = str(jid_raw or "").strip()
+        if pid and jid:
+            attempt_jobs_by_project[str(pid)].add(jid)
+
     async def _classify_core_summary(active_core: AsyncSession) -> None:
+        seen_by_project: dict[str, set[str]] = defaultdict(set)
         if core_rcpt_candidates:
             candidate_eids = list({eid for _wid, _ek, eid in core_rcpt_candidates})
             jobs_found = (
@@ -803,6 +855,7 @@ async def get_projects_summary_counts(
             ).scalars().all()
             jobs_map = {str(j.id): j for j in jobs_found}
             for wid, ek, eid in core_rcpt_candidates:
+                seen_by_project[wid].add(str(eid))
                 bucket = _classify_core_job(ek, jobs_map.get(str(eid)))
                 if bucket == "alignment":
                     align_ids[wid].add(eid)
@@ -815,6 +868,49 @@ async def get_projects_summary_counts(
         await _index_project_card_jobs_for_counts(
             active_core, project_ids, in_silico_ids, align_ids, ngs_job_ids, job_cards_count
         )
+        pending_attempt_eids = list({
+            jid
+            for pid, jids in attempt_jobs_by_project.items()
+            for jid in jids
+            if jid not in seen_by_project[pid]
+        })
+        if pending_attempt_eids:
+            from services.project_job_cards import _is_internal_child_job
+            att_found = (
+                await active_core.execute(
+                    select(Job)
+                    .options(
+                        load_only(
+                            Job.id,
+                            Job.model_id,
+                            Job.mode,
+                            Job.parent_job_id,
+                            Job.child_stage,
+                            Job.stage_family,
+                            Job.stage_mode,
+                        )
+                    )
+                    .where(Job.id.in_(pending_attempt_eids), visible_job_clause())
+                )
+            ).scalars().all()
+            att_map = {str(j.id): j for j in att_found if not _is_internal_child_job(j)}
+            for pid, jids in attempt_jobs_by_project.items():
+                for jid in jids:
+                    if jid in seen_by_project[pid]:
+                        continue
+                    job = att_map.get(jid)
+                    if job is None:
+                        continue
+                    seen_by_project[pid].add(jid)
+                    bucket = _classify_core_job("job", job)
+                    if bucket == "alignment":
+                        align_ids[pid].add(jid)
+                    elif bucket == "ont_run":
+                        ont_run_ids[pid].add(jid)
+                    elif bucket == "ngs_job":
+                        ngs_job_ids[pid].add(jid)
+                    else:
+                        in_silico_ids[pid].add(jid)
 
     job_cards_count: dict[str, int] = defaultdict(int)
     if core_session is not None:
@@ -853,6 +949,34 @@ async def get_projects_summary_counts(
             "job_cards": int(job_cards_count[pid]),
         }
     return counts
+
+
+async def structural_activity(core_session: AsyncSession, project_id: str, job_ids: set[str]):
+    """Recover server records even when no browser stayed to create a receipt."""
+    from database import AnalysisRun as Run
+    if not job_ids:
+        return []
+    labels = {"structural_surface_v1": "Surface SASA & ESP", "structural_cross_analysis_v1": "3D cross-analysis",
+              "cohort_structural_compare_v1": "Pose geometry & contacts"}
+    query = select(Run.id, Run.analysis_type, Run.status, Run.queued_at, Run.completed_at,
+                   Run.requested_by, Run.params_json["job_ids"], Run.params_json["apo_job_ids"],
+                   Run.params_json["compute_interface_complementarity"], Run.error_message).where(
+                       Run.analysis_type.in_(labels))
+    items = []
+    for rid, kind, state, queued, finished, actor, ids, apo, interface, error in await core_session.execute(query):
+        if not ids or not job_ids.issuperset(ids) or (apo and not job_ids.issuperset(apo)):
+            continue
+        title = labels[kind] + (" + interface" if interface else "")
+        batch = (actor or "").split(":")
+        grouped = len(batch) == 3 and batch[0] == "ui"
+        href = analytics_open_href_for_run(project_id, rid, kind)
+        items.append(dict(id=rid, title=title + (f" · part {batch[2]}" if grouped else ""),
+                          batch_id=batch[1] if grouped else None, kind="analysis_run", tool_id=kind,
+                          subtitle=f"{state} · {len(ids)} runs" + (f" · {error.splitlines()[-1][:180]}" if error else ""),
+                          status=state, badges=[state], source_job_ids=ids, verified=False,
+                          updated_at=_iso(finished or queued), open_href=href, analytics_href=href,
+                          experiment_id=None, detach=None))
+    return items
 
 
 async def get_project_hub_payload(
@@ -1088,12 +1212,12 @@ async def get_project_hub_payload(
             )
             source_job_ids = meta.get("source_job_ids") if isinstance(meta.get("source_job_ids"), list) else []
             reopen_uri = ack.get("reopen_uri") if isinstance(ack.get("reopen_uri"), str) else None
-            if not reopen_uri:
-                reopen_uri = (
-                    f"/stats?run_id={quote(str(r.entity_id), safe='')}"
-                    if r.entity_kind == "stats_toolkit_run"
-                    else f"/projects/{quote(project_id, safe='')}/analytics?analysis_run_id={quote(str(r.entity_id), safe='')}"
-                )
+            if r.entity_kind == "stats_toolkit_run":
+                if not reopen_uri:
+                    reopen_uri = f"/stats?run_id={quote(str(r.entity_id), safe='')}"
+            else:
+                analysis_type_hint = str(ack.get("analysis_type") or tool_id or "")
+                reopen_uri = analytics_open_href_for_run(project_id, str(r.entity_id), analysis_type_hint)
             analytics_href = f"/projects/{quote(project_id, safe='')}/analytics"
             if source_job_ids:
                 analytics_href += "?" + urlencode({"jobs": ",".join(str(j) for j in source_job_ids[:100])})
@@ -1804,6 +1928,14 @@ async def get_project_hub_payload(
                 }
             )
 
+    for activity in await structural_activity(core_session, project_id, {item["id"] for item in in_silico_items}):
+        idx = seen_analytics_runs.get(activity["id"])
+        if idx is None:
+            analytics_run_items.append(activity)
+        elif activity.get("batch_id"):
+            analytics_run_items[idx]["batch_id"] = activity["batch_id"]
+            analytics_run_items[idx]["source_job_ids"] = activity["source_job_ids"]
+
     # Compute per-experiment item counts across all sections before optional experiment_id filter
     exp_item_counts: dict[str, int] = defaultdict(int)
     all_items_unfiltered = (
@@ -1911,6 +2043,7 @@ async def get_project_hub_payload(
     )
 
     exp_name_by_id = {e.aggregate_id: str(e.display_name or e.aggregate_id) for e in experiments}
+    archived_exp_ids = {e.aggregate_id for e in experiments if e.lifecycle_state == "archived"}
     setups = (await session.execute(
         select(
             ExperimentWorkflowSetupContext.setup_context_id,
@@ -1972,6 +2105,8 @@ async def get_project_hub_payload(
         submitted_at,
         wf_display_name,
     ) in setups:
+        if gexp_id and str(gexp_id) in archived_exp_ids:
+            continue
         draft = _safe_json(draft_json)
         native_req = draft.get("native_job_request") if isinstance(draft.get("native_job_request"), Mapping) else {}
         editor_state = draft.get("editor_state") if isinstance(draft.get("editor_state"), Mapping) else {}

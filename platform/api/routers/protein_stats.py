@@ -30,6 +30,11 @@ from services.protein_advanced_stats import (
     run_paired_compare,
     suggest_factor_table,
 )
+from services.project_cohort_stats import (
+    CohortGroupCompareRequest,
+    CohortGroupCompareResponse,
+    run_cohort_group_compare,
+)
 from services.stats_toolkit_client import StatsToolkitClient, get_stats_toolkit_client
 
 router = APIRouter(prefix="/api/analytics/protein-stats", tags=["analytics"])
@@ -118,6 +123,21 @@ async def post_suggest_factor_table(
         return await suggest_factor_table(
             session, req, experiment_session=experiment_session
         )
+    except ProteinStatsNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ProteinStatsInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/cohort-group-compare", response_model=CohortGroupCompareResponse)
+async def post_cohort_group_compare(
+    req: CohortGroupCompareRequest,
+    session: AsyncSession = Depends(get_session),
+    client: StatsToolkitClient = Depends(get_toolkit_client),
+) -> CohortGroupCompareResponse:
+    """Run Stats Toolkit group/paired/biophysical comparison + PCA + correlation across large project cohorts."""
+    try:
+        return await run_cohort_group_compare(session, req, client=client)
     except ProteinStatsNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ProteinStatsInputError as exc:

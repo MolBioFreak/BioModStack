@@ -1,6 +1,10 @@
 import { api } from '../../lib/api/http';
 import type { Job } from '../../lib/api';
+import { getProjectHub, type ProjectHubResponse } from '../../lib/projectManager';
 import type {
+    AnalysisRunEnvelope,
+    CohortGroupCompareRequest,
+    CohortGroupCompareResponse,
     FactorialMatrixRequest,
     FactorialMatrixResponse,
     LinkableProjectMsa,
@@ -21,20 +25,123 @@ import type {
 
 export * from './projectAnalyticsTypes';
 
-export async function fetchProjectJobsByIds(jobIds: readonly string[], signal?: AbortSignal): Promise<Job[]> {
-    if (jobIds.length === 0) return [];
-    const resp = await api.get<{ jobs?: Job[]; items?: Job[] } | Job[]>('/api/jobs', {
-        params: {
-            job_ids: jobIds.slice(0, 500).join(','),
-            summary: true,
-            include_children: true,
-            limit: Math.min(500, Math.max(50, jobIds.length)),
+export const MAX_CROSS_ANALYSIS_JOBS = 250;
+export const MAX_SURFACE_ANALYSIS_JOBS = 500;
+
+export async function getAllProjectHub(
+    projectId: string,
+    signal?: AbortSignal,
+): Promise<ProjectHubResponse> {
+    let cursor: string | undefined = undefined;
+    let firstPage: ProjectHubResponse | null = null;
+    const allInSilico = new Map<string, ProjectHubResponse['sections']['in_silico'][number]>();
+    const allAnalyticsRuns = new Map<string, NonNullable<ProjectHubResponse['sections']['analytics_runs']>[number]>();
+    const seenCursors = new Set<string>();
+
+    while (true) {
+        const page = await getProjectHub(projectId, { limit: 500, cursor, signal });
+        if (!firstPage) firstPage = page;
+        for (const item of page.sections.in_silico ?? []) {
+            if (!allInSilico.has(item.id)) allInSilico.set(item.id, item);
+        }
+        for (const item of page.sections.analytics_runs ?? []) {
+            if (!allAnalyticsRuns.has(item.id)) allAnalyticsRuns.set(item.id, item);
+        }
+        if (!page.next_cursor) break;
+        if (seenCursors.has(page.next_cursor)) throw Error('Project membership cursor repeated');
+        seenCursors.add(page.next_cursor);
+        cursor = page.next_cursor;
+    }
+
+    if (!firstPage) {
+        return getProjectHub(projectId, { limit: 500, signal });
+    }
+    return {
+        ...firstPage,
+        next_cursor: null,
+        sections: {
+            ...firstPage.sections,
+            in_silico: [...allInSilico.values()],
+            analytics_runs: [...allAnalyticsRuns.values()],
         },
-        signal,
-    });
-    const data = resp.data;
-    if (Array.isArray(data)) return data;
-    return data.jobs ?? data.items ?? [];
+    };
+}
+
+export async function fetchProjectJobsByIds(jobIds: readonly string[], signal?: AbortSignal): Promise<Job[]> {
+    const uniqueIds = [...new Set(jobIds.map((id) => id.trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) return [];
+    const CHUNK = 100;
+    const out: Job[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+        const chunk = uniqueIds.slice(i, i + CHUNK);
+        const resp = await api.get<{ jobs?: Job[]; items?: Job[] } | Job[]>('/api/jobs', {
+            params: {
+                job_ids: chunk.join(','),
+                summary: true,
+                include_children: true,
+                limit: Math.max(50, chunk.length),
+            },
+            signal,
+        });
+        const data = resp.data;
+        const rows = Array.isArray(data) ? data : (data.jobs ?? data.items ?? []);
+        for (const j of rows) {
+            if (!seen.has(j.id)) {
+                seen.add(j.id);
+                out.push(j);
+            }
+        }
+    }
+    const indexed = new Map(out.map(j=>[j.id,j]));
+    const missing = uniqueIds.filter(id=>!indexed.has(id));
+    if(missing.length) throw Error(`Unable to load ${missing.length} selected jobs. Refresh the scope.`);
+    return uniqueIds.map(id=>indexed.get(id)!);
+}
+
+export async function getAnalysisRunEnvelope(
+    runId: string,
+    signal?: AbortSignal,
+): Promise<AnalysisRunEnvelope> {
+    return (await api.get<AnalysisRunEnvelope>(
+        `/api/analyses/${encodeURIComponent(runId)}`,
+        { signal },
+    )).data;
+}
+
+export async function runCohortGroupCompare(
+    payload: CohortGroupCompareRequest,
+    signal?: AbortSignal,
+): Promise<CohortGroupCompareResponse> {
+    return (await api.post<CohortGroupCompareResponse>(
+        '/api/analytics/protein-stats/cohort-group-compare',
+        payload,
+        { signal },
+    )).data;
+}
+
+export function downloadTsv(
+    filename: string,
+    headers: readonly string[],
+    rows: ReadonlyArray<ReadonlyArray<string | number | null | undefined>>,
+): void {
+    const escapeCell = (val: string | number | null | undefined): string => {
+        if (val == null) return '';
+        return String(val).replace(/[\t\r\n]+/g, ' ');
+    };
+    const lines = [
+        headers.map(escapeCell).join('\t'),
+        ...rows.map((r) => r.map(escapeCell).join('\t')),
+    ];
+    const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/tab-separated-values;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
 }
 
 export async function getProjectAnalyticsConfig(
@@ -98,6 +205,12 @@ export async function runProjectPairedCompare(
         payload,
         { signal },
     )).data;
+}
+
+export async function startStructuralBatch(kind:'cross'|'surface', settings:Record<string,unknown>) {
+    return (await api.post<{parts:{run_id:string;job_ids:string[];status:string}[]}>(
+        '/api/analytics/structural-batch', {kind,settings}, {timeout:180000},
+    )).data.parts;
 }
 
 export async function startStructuralCrossAnalysis(

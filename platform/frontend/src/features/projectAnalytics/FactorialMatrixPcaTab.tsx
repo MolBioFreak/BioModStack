@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { Play, ExternalLink, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
@@ -17,10 +17,11 @@ interface FactorialMatrixPcaTabProps {
     projectId: string;
     config: ProjectAnalyticsConfig;
     calibratedThreshold?: CalibratedThresholdSelection | null;
+    hydratedResult?: FactorialMatrixResponse | null;
     suggestingFactors?: boolean;
     onSuggestFactors?: () => void;
     onOpenConfig: () => void;
-    onActiveStatsRunChange?: (runRef: { runId: string; toolId: string; title: string } | null) => void;
+    onActiveStatsRunChange?: (runRef: { runId: string; toolId: string; title: string; entityKind?: 'stats_toolkit_run' | 'analysis_run' } | null) => void;
 }
 
 const CLUSTER_COLORS = ['#83a7ff', '#54d8a2', '#b28cff', '#ffb84a', '#ff6b78', '#22d3ee'];
@@ -57,6 +58,7 @@ export function FactorialMatrixPcaTab({
     projectId,
     config,
     calibratedThreshold,
+    hydratedResult = null,
     suggestingFactors = false,
     onSuggestFactors,
     onOpenConfig,
@@ -68,7 +70,14 @@ export function FactorialMatrixPcaTab({
     const [calibrationThresholdInput, setCalibrationThresholdInput] = useState<string>('');
     const [calibrationGrayMarginInput, setCalibrationGrayMarginInput] = useState<string>('0.05');
     const [selectedCell, setSelectedCell] = useState<FactorialMatrixCell | null>(null);
-    const [result, setResult] = useState<FactorialMatrixResponse | null>(null);
+    const [result, setResult] = useState<FactorialMatrixResponse | null>(hydratedResult);
+
+    useEffect(() => {
+        if (hydratedResult) {
+            setResult(hydratedResult);
+            setSelectedCell(hydratedResult.matrix_cells[0] ?? null);
+        }
+    }, [hydratedResult]);
 
     const lowerIsBetter = useMemo(
         () => PROTEIN_STATS_METRICS.some((m) => m.value === metric && m.lowerIsBetter),
@@ -102,13 +111,25 @@ export function FactorialMatrixPcaTab({
         onSuccess: (data) => {
             setResult(data);
             setSelectedCell(data.matrix_cells[0] ?? null);
-            const runId = data.factorial_anova?.stats_run?.run_id ?? data.pca?.stats_run?.run_id;
-            if (runId && onActiveStatsRunChange) {
-                onActiveStatsRunChange({
-                    runId,
-                    toolId: data.factorial_anova?.stats_run?.tool_id ?? 'inference.factorial_anova',
-                    title: `${config.title || 'Project'} · Factorial Matrix (${data.metric})`,
-                });
+            if (onActiveStatsRunChange) {
+                if (data.analysis_run_id) {
+                    onActiveStatsRunChange({
+                        runId: data.analysis_run_id,
+                        toolId: 'protein_factorial_matrix_v1',
+                        title: `${config.title || 'Project'} · Factorial Matrix (${data.metric})`,
+                        entityKind: 'analysis_run',
+                    });
+                } else {
+                    const runId = data.factorial_anova?.stats_run?.run_id ?? data.pca?.stats_run?.run_id;
+                    if (runId) {
+                        onActiveStatsRunChange({
+                            runId,
+                            toolId: data.factorial_anova?.stats_run?.tool_id ?? 'inference.factorial_anova',
+                            title: `${config.title || 'Project'} · Factorial Matrix (${data.metric})`,
+                            entityKind: 'stats_toolkit_run',
+                        });
+                    }
+                }
             }
         },
     });

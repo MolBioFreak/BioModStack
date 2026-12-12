@@ -25,6 +25,7 @@ from pydantic import ValidationError
 from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from database import (
     ConformationalMappingRequest,
@@ -954,6 +955,7 @@ async def _list_unimported_open_setups(
     core_session: AsyncSession,
     project_id: str,
 ) -> list[dict[str, Any]]:
+    exp_head = aliased(ExperimentAggregateHead)
     rows = (
         await experiment_session.execute(
             select(
@@ -967,10 +969,15 @@ async def _list_unimported_open_setups(
                 ExperimentAggregateHead,
                 ExperimentAggregateHead.aggregate_id == ExperimentWorkflowSetupContext.workflow_id,
             )
+            .outerjoin(
+                exp_head,
+                exp_head.aggregate_id == ExperimentWorkflowSetupContext.global_experiment_id,
+            )
             .where(
                 ExperimentWorkflowSetupContext.project_id == project_id,
                 ExperimentWorkflowSetupContext.deleted_at.is_(None),
                 ExperimentWorkflowSetupContext.lifecycle_state == "open",
+                or_(exp_head.lifecycle_state.is_(None), exp_head.lifecycle_state != "archived"),
             )
             .order_by(
                 ExperimentWorkflowSetupContext.updated_at.desc(),
@@ -1861,16 +1868,22 @@ async def import_project_workflow_setups(
     if card_state not in {"draft", "staged"}:
         raise HTTPException(status_code=422, detail="card_state must be 'draft' or 'staged'")
 
+    exp_head = aliased(ExperimentAggregateHead)
     stmt = (
         select(ExperimentWorkflowSetupContext, ExperimentAggregateHead.display_name)
         .outerjoin(
             ExperimentAggregateHead,
             ExperimentAggregateHead.aggregate_id == ExperimentWorkflowSetupContext.workflow_id,
         )
+        .outerjoin(
+            exp_head,
+            exp_head.aggregate_id == ExperimentWorkflowSetupContext.global_experiment_id,
+        )
         .where(
             ExperimentWorkflowSetupContext.project_id == project_id,
             ExperimentWorkflowSetupContext.deleted_at.is_(None),
             ExperimentWorkflowSetupContext.lifecycle_state == "open",
+            or_(exp_head.lifecycle_state.is_(None), exp_head.lifecycle_state != "archived"),
         )
         .order_by(
             ExperimentWorkflowSetupContext.created_at.asc(),

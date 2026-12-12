@@ -1886,6 +1886,14 @@ class ProjectAnalyticsPocketPair(StrictRequestModel):
     pos_b: int
 
 
+class ProjectAnalyticsSavedCohort(StrictRequestModel):
+    id: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=160)
+    job_ids: list[str] = Field(default_factory=list)
+    filter_query: str | None = Field(default=None, max_length=255)
+    created_at: str | None = Field(default=None, max_length=64)
+
+
 class ProjectAnalyticsConfigPayload(StrictRequestModel):
     schema_name: Literal["bms.project.analytics-config.v1"] = Field(
         default=PROJECT_ANALYTICS_CONFIG_SCHEMA,
@@ -1901,6 +1909,7 @@ class ProjectAnalyticsConfigPayload(StrictRequestModel):
     pocket_pairs: list[ProjectAnalyticsPocketPair] = Field(default_factory=list)
     residue_crosswalk: dict[str, dict[str, int]] = Field(default_factory=dict)
     linked_msa_receipt_id: str | None = Field(default=None, max_length=255)
+    saved_cohorts: list[ProjectAnalyticsSavedCohort] = Field(default_factory=list)
 
 
 @_projects_router.get("/{project_id}/analytics/config")
@@ -2043,9 +2052,12 @@ async def register_stats_toolkit_handoff(
         if payload.source_job_ids:
             unique_jids = list(dict.fromkeys(str(j).strip() for j in payload.source_job_ids if str(j).strip()))
             if unique_jids:
-                existing_jids = set(
-                    (await core_session.execute(select(Job.id).where(Job.id.in_(unique_jids)))).scalars().all()
-                )
+                existing_jids: set[str] = set()
+                for i in range(0, len(unique_jids), 400):
+                    chunk = unique_jids[i : i + 400]
+                    existing_jids.update(
+                        (await core_session.execute(select(Job.id).where(Job.id.in_(chunk)))).scalars().all()
+                    )
                 missing_jids = [jid for jid in unique_jids if jid not in existing_jids]
                 if missing_jids:
                     raise HTTPException(
@@ -2075,9 +2087,16 @@ async def register_stats_toolkit_handoff(
                 )
             store_id = "core"
             verification_authority = ANALYSIS_RUN_VERIFIER
-            resolved_tool_id = resolved_tool_id or str(analysis_run.analysis_type)
+            resolved_tool_id = str(analysis_run.analysis_type)
+            params = analysis_run.params_json or {}
+            sources = (analysis_run.summary_json or {}).get("source_job_ids")
+            if sources is None and params.get("job_ids"):
+                sources = [*params["job_ids"], *(params.get("apo_job_ids") or [])]
+            if sources is not None:
+                validated_job_ids = list(dict.fromkeys(sources))
             resolved_revision = str(analysis_run.code_version or payload.result_generation_or_revision)
-            reopen_uri = f"/projects/{quote(project_id, safe='')}/analytics?analysis_run_id={quote(payload.stats_run_id, safe='')}"
+            from services.project_hub import analytics_open_href_for_run
+            reopen_uri = analytics_open_href_for_run(project_id, payload.stats_run_id, str(analysis_run.analysis_type))
             digest_basis = {
                 "analysis_run_id": str(analysis_run.id),
                 "analysis_type": str(analysis_run.analysis_type),

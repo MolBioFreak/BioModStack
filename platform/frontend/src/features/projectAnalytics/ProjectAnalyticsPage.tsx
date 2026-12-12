@@ -1,28 +1,37 @@
-import { useMemo, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom';
+import { useMutation, useQuery, useQueries, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, BookmarkCheck, ExternalLink, SlidersHorizontal, Sparkles } from 'lucide-react';
-import { getProjectHub, projectManagerErrorMessage } from '../../lib/projectManager';
+import { projectManagerErrorMessage, type ProjectHubItem } from '../../lib/projectManager';
 import { Button } from '../../components/ui/Button';
-import { buildStatsToolkitRunUrl } from '../analytics/proteinAdvancedStatsApi';
+import { buildStatsToolkitRunUrl, type CalibrationScreeningResponse } from '../analytics/proteinAdvancedStatsApi';
 import {
     PROJECT_ANALYTICS_CONFIG_SCHEMA,
     fetchProjectJobsByIds,
+    getAllProjectHub,
+    getAnalysisRunEnvelope,
     getProjectAnalyticsConfig,
     registerProjectStatsHandoff,
     saveProjectAnalyticsConfig,
     suggestFactorTable,
+    type CohortGroupCompareResponse,
+    type FactorialMatrixResponse,
     type MsaConservationProjection,
     type ProjectAnalyticsConfig,
+    type ProjectPairedCompareResponse,
     type SuggestFactorTableResponse,
 } from './projectAnalyticsApi';
 import { ProjectConfigDrawer } from './ProjectConfigDrawer';
+import { ProjectRunScopeBar } from './ProjectRunScopeBar';
 import { FactorialMatrixPcaTab } from './FactorialMatrixPcaTab';
 import { CalibrationPairedTab } from './CalibrationPairedTab';
 import { StructuralSurfaceTab, type MolColorMode } from './StructuralSurfaceTab';
 import { PoseContactsMsaTab } from './PoseContactsMsaTab';
+import { CohortGroupStatsTab } from './CohortGroupStatsTab';
 
-type AnalyticsTabId = 'factorial' | 'calibration' | 'structural' | 'contacts';
+type AnalyticsTabId = 'factorial' | 'calibration' | 'structural' | 'contacts' | 'cohort_stats';
+
+const VALID_TABS: readonly AnalyticsTabId[] = ['factorial', 'calibration', 'structural', 'contacts', 'cohort_stats'];
 
 export interface CalibratedThresholdSelection {
     metric: string;
@@ -42,46 +51,94 @@ const EMPTY_CONFIG: ProjectAnalyticsConfig = {
     pocket_pairs: [],
     residue_crosswalk: {},
     linked_msa_receipt_id: null,
+    saved_cohorts: [],
 };
 
 export default function ProjectAnalyticsPage() {
     const { projectId = '' } = useParams<{ projectId: string }>();
+    return <AnalyticsWorkspace key={projectId} projectId={projectId}/>;
+}
+function AnalyticsWorkspace({projectId}:{projectId:string}) {
     const [searchParams, setSearchParams] = useSearchParams();
     const queryClient = useQueryClient();
 
-    const initialTab = (searchParams.get('tab') as AnalyticsTabId | null) ?? 'factorial';
+    const initialTabParam = searchParams.get('tab') as AnalyticsTabId | null;
     const [activeTab, setActiveTab] = useState<AnalyticsTabId>(
-        ['factorial', 'calibration', 'structural', 'contacts'].includes(initialTab) ? initialTab : 'factorial',
+        initialTabParam && VALID_TABS.includes(initialTabParam) ? initialTabParam : 'factorial',
     );
     const [configOpen, setConfigOpen] = useState(false);
-    const [cohortRunId, setCohortRunId] = useState<string | null>(searchParams.get('analysis_run_id'));
+    const [customSelectedJobIds, setCustomSelectedJobIds] = useState<string[] | null>(null);
+    const [autoSaveToHub, setAutoSaveToHub] = useState<boolean>(true);
+
+    // Saved/hydrated run states across all 5 tabs
+    const [activeAnalysisRunId, setActiveAnalysisRunId] = useState<string | null>(searchParams.get('analysis_run_id'));
+    const [hydratedCrossRunId, setHydratedCrossRunId] = useState<string | null>(null);
+    const [hydratedSurfaceRunId, setHydratedSurfaceRunId] = useState<string | null>(null);
+    const [cohortRunId, setCohortRunId] = useState<string | null>(null);
+    const [hydratedFactorial, setHydratedFactorial] = useState<FactorialMatrixResponse | null>(null);
+    const [hydratedCalibration, setHydratedCalibration] = useState<CalibrationScreeningResponse | null>(null);
+    const [hydratedPaired, setHydratedPaired] = useState<ProjectPairedCompareResponse | null>(null);
+    const [hydratedCohortGroup, setHydratedCohortGroup] = useState<CohortGroupCompareResponse | null>(null);
+
     const [msaProjection, setMsaProjection] = useState<MsaConservationProjection | null>(null);
     const [focusedResidueRange, setFocusedResidueRange] = useState<[number, number] | null>(null);
     const [requestedMolColorMode, setRequestedMolColorMode] = useState<MolColorMode | null>(null);
     const [suggestedFactors, setSuggestedFactors] = useState<SuggestFactorTableResponse | null>(null);
     const [calibratedThreshold, setCalibratedThreshold] = useState<CalibratedThresholdSelection | null>(null);
     const [activeRunRef, setActiveRunRef] = useState<{
+        ids?: string[];
         runId: string;
         toolId: string;
         title: string;
         entityKind: 'stats_toolkit_run' | 'analysis_run';
     } | null>(null);
     const [handoffNotice, setHandoffNotice] = useState<string | null>(null);
+    const autoSavedIdsRef = useRef<Set<string>>(new Set());
 
+    // Sync URL analysis_run_id changes (e.g. browser navigation)
+    const urlAnalysisRunId = searchParams.get('analysis_run_id');
+    useEffect(() => {
+        if (urlAnalysisRunId !== activeAnalysisRunId) {
+            setActiveAnalysisRunId(urlAnalysisRunId);
+        }
+    }, [urlAnalysisRunId, activeAnalysisRunId]);
+
+    // Fetch ALL project hub pages (removes the 500-run silent cutoff)
     const hubQuery = useQuery({
-        queryKey: ['project-hub-analytics-scope', projectId],
+        queryKey: ['project-hub-analytics-scope-all', projectId],
         enabled: Boolean(projectId),
-        queryFn: ({ signal }) => getProjectHub(projectId, { limit: 500, signal }),
+        queryFn: ({ signal }) => getAllProjectHub(projectId, signal),
+        refetchInterval:q=>q.state.data?.sections.analytics_runs?.some(r=>['running','queued'].includes(r.status))?15000:false,
     });
 
-    const selectedJobIds = useMemo(() => {
+    const allInSilicoItems = useMemo(
+        () => hubQuery.data?.sections.in_silico ?? [],
+        [hubQuery.data?.sections.in_silico],
+    );
+    const savedAnalyticsRuns = useMemo(
+        () => hubQuery.data?.sections.analytics_runs ?? [],
+        [hubQuery.data?.sections.analytics_runs],
+    );
+
+    const location = useLocation();
+    const urlJobIds = useMemo(() => {
         const raw = searchParams.get('jobs');
         if (raw && raw.trim()) {
             return [...new Set(raw.split(',').map((s) => s.trim()).filter(Boolean))];
         }
-        return (hubQuery.data?.sections.in_silico ?? []).map((item) => item.id);
-    }, [hubQuery.data?.sections.in_silico, searchParams]);
+        return location.state?.projectId===projectId && Array.isArray(location.state.jobIds)
+            ? location.state.jobIds as string[] : null;
+    }, [searchParams,location.state,projectId]);
 
+    const selectedJobIds = useMemo(() => {
+        if (customSelectedJobIds !== null) return customSelectedJobIds;
+        if (urlJobIds && !activeAnalysisRunId) return urlJobIds;
+        const saved = savedAnalyticsRuns.find(item=>item.id===activeAnalysisRunId);
+        if(saved?.source_job_ids?.length) return saved.source_job_ids;
+        return allInSilicoItems.map((item) => item.id);
+    }, [customSelectedJobIds, urlJobIds, allInSilicoItems,savedAnalyticsRuns,activeAnalysisRunId]);
+
+    // Only hydrate full Job details for up to active selected runs (chunked, never truncated at 500)
     const jobsQuery = useQuery({
         queryKey: ['project-analytics-jobs', projectId, selectedJobIds],
         enabled: selectedJobIds.length > 0,
@@ -94,6 +151,56 @@ export default function ProjectAnalyticsPage() {
         queryFn: ({ signal }) => getProjectAnalyticsConfig(projectId, signal),
     });
 
+    // Hydrate ANY saved AnalysisRun from ?analysis_run_id= or Saved Analyses picker
+    const analysisEnvelopeQuery = useQuery({
+        queryKey: ['project-analytics-hydrate-run', activeAnalysisRunId],
+        enabled: Boolean(activeAnalysisRunId),
+        retry: false,
+        queryFn: ({ signal }) => getAnalysisRunEnvelope(activeAnalysisRunId!, signal),
+    });
+
+    useEffect(() => {
+        const env = analysisEnvelopeQuery.data;
+        if (!env || !env.run_id) return;
+        setHydratedCrossRunId(null);setHydratedSurfaceRunId(null);setCohortRunId(null);
+        setHydratedCalibration(null);setHydratedPaired(null);setHydratedFactorial(null);setHydratedCohortGroup(null);
+        setActiveRunRef(null);
+        const aType = env.analysis_type;
+        if (aType === 'structural_cross_analysis_v1') {
+            setActiveTab('structural');
+            setHydratedCrossRunId(env.run_id);
+            setHandoffNotice(`Loaded saved 3D Cross-Analysis (${env.run_id.slice(0, 12)}).`);
+        } else if (aType === 'structural_surface_v1') {
+            setActiveTab('structural');
+            setHydratedSurfaceRunId(env.run_id);
+            const linkedCross = typeof env.params?.cross_analysis_run_id === 'string'
+                ? env.params.cross_analysis_run_id
+                : null;
+            if (linkedCross) setHydratedCrossRunId(linkedCross);
+            setHandoffNotice(`Loaded saved Surface SASA & ESP (${env.run_id.slice(0, 12)}).`);
+        } else if (aType === 'cohort_structural_compare_v1') {
+            setActiveTab('contacts');
+            setCohortRunId(env.run_id);
+            setHandoffNotice(`Loaded saved Pose Geometry & Contacts (${env.run_id.slice(0, 12)}).`);
+        } else if (aType === 'protein_factorial_matrix_v1' && env.result) {
+            setActiveTab('factorial');
+            setHydratedFactorial(env.result as unknown as FactorialMatrixResponse);
+            setHandoffNotice(`Loaded saved Factorial Matrix (${env.run_id.slice(0, 12)}).`);
+        } else if (aType === 'protein_calibration_screening_v1' && env.result) {
+            setActiveTab('calibration');
+            setHydratedCalibration(env.result as unknown as CalibrationScreeningResponse);
+            setHandoffNotice(`Loaded saved Calibration ROC (${env.run_id.slice(0, 12)}).`);
+        } else if (aType === 'protein_paired_compare_v1' && env.result) {
+            setActiveTab('calibration');
+            setHydratedPaired(env.result as unknown as ProjectPairedCompareResponse);
+            setHandoffNotice(`Loaded saved Paired Compare (${env.run_id.slice(0, 12)}).`);
+        } else if (aType === 'protein_cohort_group_compare_v1' && env.result) {
+            setActiveTab('cohort_stats');
+            setHydratedCohortGroup(env.result as unknown as CohortGroupCompareResponse);
+            setHandoffNotice(`Loaded saved Cohort Group Stats (${env.run_id.slice(0, 12)}).`);
+        }
+    }, [analysisEnvelopeQuery.data]);
+
     const saveConfigMutation = useMutation({
         mutationFn: (next: ProjectAnalyticsConfig) => saveProjectAnalyticsConfig(projectId, next),
         onSuccess: async () => {
@@ -103,9 +210,9 @@ export default function ProjectAnalyticsPage() {
     });
 
     const suggestFactorsMutation = useMutation({
-        mutationFn: () => suggestFactorTable({
+        mutationFn: () => !selectedJobIds.length ? Promise.reject(new Error("Select jobs first")) : suggestFactorTable({
             project_id: projectId,
-            job_ids: selectedJobIds.length > 0 ? selectedJobIds : undefined,
+            job_ids: selectedJobIds,
             include_completed_only: true,
         }),
         onSuccess: (data) => {
@@ -114,31 +221,148 @@ export default function ProjectAnalyticsPage() {
     });
 
     const saveHandoffMutation = useMutation({
-        mutationFn: async () => {
-            if (!activeRunRef) throw new Error('Run an analysis first before saving a verified receipt.');
+        mutationFn: async (overrideRef?: {
+            ids?:string[];
+            runId: string;
+            toolId: string;
+            title: string;
+            entityKind: 'stats_toolkit_run' | 'analysis_run';
+        }) => {
+            const target = overrideRef ?? activeRunRef;
+            if (!target) throw new Error('Run an analysis first before saving a verified receipt.');
             return registerProjectStatsHandoff(projectId, {
-                stats_run_id: activeRunRef.runId,
-                entity_kind: activeRunRef.entityKind,
-                tool_id: activeRunRef.toolId,
-                title: activeRunRef.title,
-                source_job_ids: selectedJobIds,
+                stats_run_id: target.runId,
+                entity_kind: target.entityKind,
+                tool_id: target.toolId,
+                title: target.title,
+                source_job_ids: target.ids??selectedJobIds,
             });
+        },
+        onError: (error,ref)=>{
+            if(ref) autoSavedIdsRef.current.delete(ref.runId);
+            setHandoffNotice(`Report not linked. Retry Save. ${projectManagerErrorMessage(error)}`);
         },
         onSuccess: async (receipt) => {
             setHandoffNotice(`Saved verified receipt (${receipt.receipt_id.slice(0, 12)}) to Project Hub.`);
             await queryClient.invalidateQueries({ queryKey: ['project-hub', projectId] });
+            await queryClient.invalidateQueries({ queryKey: ['project-hub-analytics-scope-all', projectId] });
         },
     });
 
+    type PendingReport = {runId:string;toolId:string;title:string;entityKind:'analysis_run';ids:string[]};
+    const [pending,setPending]=useState<PendingReport[]>([]);
+    const pendingResults=useQueries({queries:pending.map(r=>({
+        queryKey:['pending-project-analysis',projectId,r.runId],
+        queryFn:()=>getAnalysisRunEnvelope(r.runId),
+        refetchInterval:2500,
+    }))});
+    useEffect(()=>{
+        pendingResults.forEach((q,i)=>{
+            const item=pending[i];
+            if(!item || autoSavedIdsRef.current.has(item.runId)) return;
+            if(q.isError || ['failed','cancelled'].includes(q.data?.status??'')){
+                setHandoffNotice(`Could not save ${item.title}: ${q.data?.status??'status unavailable'}`);
+                setPending(prev=>prev.filter(x=>x.runId!==item.runId));return;
+            }
+            if(q.data?.status!=='completed') return;
+            autoSavedIdsRef.current.add(item.runId);
+            setPending(prev=>prev.filter(x=>x.runId!==item.runId));
+            saveHandoffMutation.mutate(item);
+        });
+    },[pendingResults,pending,saveHandoffMutation]);
+    const handleRunReady = (ref: {
+        ids?: string[];
+        runId: string;
+        toolId: string;
+        title: string;
+        entityKind: 'stats_toolkit_run' | 'analysis_run';
+    } | null) => {
+        setActiveRunRef(ref);
+        if(ref?.entityKind==='analysis_run') void queryClient.invalidateQueries({queryKey:['project-hub-analytics-scope-all',projectId]});
+        if (!ref || !autoSaveToHub) return;
+        const alreadySaved = savedAnalyticsRuns.some((item) => item.id === ref.runId)
+            || autoSavedIdsRef.current.has(ref.runId);
+        if (alreadySaved) return;
+        if(ref.entityKind==='analysis_run') {
+            const item:PendingReport={...ref,entityKind:'analysis_run',ids:ref.ids??selectedJobIds};
+            if(['structural_cross_analysis_v1','structural_surface_v1','cohort_structural_compare_v1'].includes(ref.toolId)){
+                setPending(prev=>prev.some(r=>r.runId===ref.runId)?prev:[...prev,item]);
+            } else {
+                autoSavedIdsRef.current.add(ref.runId);
+                saveHandoffMutation.mutate(item);
+            }
+        }
+    };
+
     const projectName = hubQuery.data?.project.name ?? projectId;
     const jobs = jobsQuery.data ?? [];
+    const completedJobs = jobs.filter(j=>j.status==='completed');
+    const emptyJobs = new Set(allInSilicoItems.filter(j=>j.design_count===0).map(j=>j.id));
+    const structuralJobs = completedJobs.filter(j=>!emptyJobs.has(j.id));
+    const activity = savedAnalyticsRuns.filter(r=>['structural_cross_analysis_v1','structural_surface_v1','cohort_structural_compare_v1'].includes(r.tool_id??''));
+    const running = activity.filter(r=>r.status==='running').length;
+    const activeCount = running + activity.filter(r=>r.status==='queued').length;
+    const activityGroups = new Map<string,ProjectHubItem[]>();
+    for(const row of activity){
+        const key=row.batch_id||row.id;
+        activityGroups.set(key,[...(activityGroups.get(key)??[]),row]);
+    }
+    useEffect(()=>{ if(projectId) sessionStorage.setItem('bms.stats.project',projectId); },[projectId]);
     const effectiveConfig = configQuery.data?.config ?? EMPTY_CONFIG;
 
     const handleTabSwitch = (nextTab: AnalyticsTabId) => {
+        setActiveRunRef(null);
+        if(activeAnalysisRunId) setCustomSelectedJobIds(selectedJobIds);
         setActiveTab(nextTab);
         const nextParams = new URLSearchParams(searchParams);
+        nextParams.delete('analysis_run_id');
         nextParams.set('tab', nextTab);
-        setSearchParams(nextParams, { replace: true });
+        setSearchParams(nextParams, { replace: true,state:{projectId,jobIds:selectedJobIds} });
+    };
+
+    const handleLoadSavedAnalysisRun = (item: ProjectHubItem) => {
+        setCustomSelectedJobIds(item.source_job_ids?.length ? item.source_job_ids : null);
+        setActiveAnalysisRunId(item.id);
+        const nextParams = new URLSearchParams(searchParams);
+        nextParams.set('analysis_run_id', item.id);
+        if (item.tool_id === 'structural_cross_analysis_v1' || item.tool_id === 'structural_surface_v1') {
+            setActiveTab('structural');
+            nextParams.set('tab', 'structural');
+            if (item.tool_id === 'structural_cross_analysis_v1') setHydratedCrossRunId(item.id);
+            else setHydratedSurfaceRunId(item.id);
+        } else if (item.tool_id === 'cohort_structural_compare_v1') {
+            setActiveTab('contacts');
+            nextParams.set('tab', 'contacts');
+            setCohortRunId(item.id);
+        } else if (item.tool_id === 'protein_cohort_group_compare_v1') {
+            setActiveTab('cohort_stats');
+            nextParams.set('tab', 'cohort_stats');
+        }
+        setSearchParams(nextParams, { replace: true,state:{projectId,jobIds:selectedJobIds} });
+    };
+
+    const handleSaveCohort = async (name: string, jobIds: string[], filterQuery: string) => {
+        const existing = effectiveConfig.saved_cohorts ?? [];
+        const nextCohort = {
+            id: `cohort_${Date.now().toString(36)}`,
+            name,
+            job_ids: [...new Set(jobIds)],
+            filter_query: filterQuery || null,
+            created_at: new Date().toISOString(),
+        };
+        await saveConfigMutation.mutateAsync({
+            ...effectiveConfig,
+            saved_cohorts: [...existing.filter((c) => c.name !== name), nextCohort],
+        });
+        setHandoffNotice(`Saved cohort "${name}" (${nextCohort.job_ids.length} runs).`);
+    };
+
+    const handleDeleteCohort = async (cohortId: string) => {
+        const existing = effectiveConfig.saved_cohorts ?? [];
+        await saveConfigMutation.mutateAsync({
+            ...effectiveConfig,
+            saved_cohorts: existing.filter((c) => c.id !== cohortId),
+        });
     };
 
     const handleApplySuggestedFactors = async () => {
@@ -186,6 +410,7 @@ export default function ProjectAnalyticsPage() {
                         </h1>
                         <span className="rounded-full border border-accent/40 bg-accent/10 px-2.5 py-0.5 text-xs font-semibold text-accent">
                             {selectedJobIds.length} project runs scoped
+                            {allInSilicoItems.length > selectedJobIds.length ? ` (of ${allInSilicoItems.length})` : ''}
                         </span>
                     </div>
                 </div>
@@ -205,7 +430,7 @@ export default function ProjectAnalyticsPage() {
                     <a
                         href={(activeRunRef?.entityKind === 'stats_toolkit_run'
                             ? buildStatsToolkitRunUrl(activeRunRef.runId)
-                            : null) ?? '/stats'}
+                            : null) ?? `/stats?project=${encodeURIComponent(projectId)}`}
                         className="inline-flex items-center gap-1 rounded-lg border border-border-primary bg-surface px-3 py-1.5 text-xs font-semibold text-content-primary hover:bg-surface-tertiary"
                     >
                         Open in Stats Toolkit <ExternalLink className="h-3.5 w-3.5" />
@@ -213,13 +438,52 @@ export default function ProjectAnalyticsPage() {
                     <Button
                         size="sm"
                         disabled={!activeRunRef || saveHandoffMutation.isPending}
-                        onClick={() => saveHandoffMutation.mutate()}
+                        onClick={() => saveHandoffMutation.mutate(undefined)}
                     >
                         <BookmarkCheck className="h-3.5 w-3.5" />
                         {saveHandoffMutation.isPending ? 'Verifying…' : 'Save Verified Receipt'}
                     </Button>
                 </div>
             </header>
+
+            {analysisEnvelopeQuery.data && <details className="text-xs"><summary>Saved settings and source data · {analysisEnvelopeQuery.data.status}</summary><pre className="max-h-64 overflow-auto">{JSON.stringify(analysisEnvelopeQuery.data.params,null,2)}</pre></details>}
+            {jobsQuery.isError && <p role="alert">{projectManagerErrorMessage(jobsQuery.error)}</p>}
+            {analysisEnvelopeQuery.isError && <p role="alert">{projectManagerErrorMessage(analysisEnvelopeQuery.error)}</p>}
+            <p className="text-xs text-content-muted">{jobs.length} loaded · {jobs.filter(j=>j.status==='completed').length} completed · Factorial and calibration use saved factor rows ({effectiveConfig.factor_rows.length}, {effectiveConfig.factor_rows.filter(r=>selectedJobIds.includes(r.job_id)).length} in scope). Use Auto-Suggest to preview replacement rows.</p>
+            <details className="rounded-xl border border-border-primary bg-surface px-4 py-3 text-xs" open={activeCount>0}>
+                <summary className="cursor-pointer font-semibold">Analysis activity · {running} running · {activeCount-running} queued · {activity.filter(r=>r.status==='failed').length} failed</summary>
+                <div className="mt-2 max-h-64 overflow-auto">
+                    {Array.from(activityGroups, ([id,items])=><div key={id} className="border-t border-border-primary py-2">
+                        {items.length>1 && <div className="mb-1 font-semibold">{new Set(items.flatMap(r=>r.source_job_ids??[])).size} unique runs · {items.filter(r=>['completed','verified'].includes(r.status)).length}/{items.length} parts complete</div>}
+                        {items.map(r=><button type="button" key={r.id} onClick={()=>handleLoadSavedAnalysisRun(r)} className="flex w-full items-center gap-3 rounded px-2 py-1 text-left hover:bg-surface-secondary">
+                            <span className="font-semibold">{r.title}</span><span className="flex-1 text-content-muted">{r.subtitle}</span>
+                            <span>{r.updated_at?.slice(0,16).replace('T',' ')}</span><span className="text-accent">Open</span>
+                        </button>)}
+                    </div>)}
+                    {!activity.length && <p>No structural analyses yet.</p>}
+                </div>
+            </details>
+            {/* Collapsible Run Scope, Cohort Selector & Saved Analyses Switcher */}
+            <ProjectRunScopeBar
+                allItems={allInSilicoItems}
+                selectedJobIds={selectedJobIds}
+                onChangeSelectedJobIds={(nextIds) => {
+                    setActiveRunRef(null);setCustomSelectedJobIds(nextIds);setSuggestedFactors(null);
+                    setHydratedCrossRunId(null);setHydratedSurfaceRunId(null);setCohortRunId(null);
+                    setHydratedCohortGroup(null);setHydratedPaired(null);setHandoffNotice(null);
+                    const next=new URLSearchParams(searchParams);next.delete('analysis_run_id');next.delete('jobs');
+                    setSearchParams(next,{replace:true,state:{projectId,jobIds:nextIds}});
+                }}
+                savedCohorts={effectiveConfig.saved_cohorts ?? []}
+                onSaveCohort={handleSaveCohort}
+                onDeleteCohort={handleDeleteCohort}
+                savingConfig={saveConfigMutation.isPending}
+                savedAnalyticsRuns={savedAnalyticsRuns}
+                activeAnalysisRunId={activeAnalysisRunId}
+                onLoadSavedAnalysisRun={handleLoadSavedAnalysisRun}
+                autoSaveToHub={autoSaveToHub}
+                onToggleAutoSaveToHub={setAutoSaveToHub}
+            />
 
             {suggestedFactors && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent/40 bg-accent/10 px-4 py-3 text-xs">
@@ -263,8 +527,11 @@ export default function ProjectAnalyticsPage() {
             )}
 
             {handoffNotice && (
-                <div className="rounded-lg border border-success/40 bg-success/10 px-4 py-2 text-xs font-medium text-success">
-                    {handoffNotice}
+                <div className="flex items-center justify-between rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-xs text-emerald-300">
+                    <span>{handoffNotice}</span>
+                    <button type="button" onClick={() => setHandoffNotice(null)} className="text-[11px] underline">
+                        Dismiss
+                    </button>
                 </div>
             )}
             {saveHandoffMutation.isError && (
@@ -273,13 +540,14 @@ export default function ProjectAnalyticsPage() {
                 </div>
             )}
 
-            {/* Unified 4-Tab Bar */}
+            {/* Unified 5-Tab Bar */}
             <nav aria-label="Project analytics tabs" className="flex items-center gap-1.5 overflow-x-auto pb-1">
                 {([
                     ['factorial', '1. Factorial Matrix & Clade PCA'],
                     ['calibration', '2. Calibration ROC & Paired Δ'],
                     ['structural', '3. 3D Cross-Analysis & Surface ESP'],
                     ['contacts', '4. Pose Geometry, Contacts & MSA'],
+                    ['cohort_stats', '5. Cohort Group & Biophysical Stats'],
                 ] as const).map(([tabId, label]) => (
                     <button
                         key={tabId}
@@ -302,10 +570,13 @@ export default function ProjectAnalyticsPage() {
                     projectId={projectId}
                     config={effectiveConfig}
                     calibratedThreshold={calibratedThreshold}
+                    hydratedResult={hydratedFactorial}
                     suggestingFactors={suggestFactorsMutation.isPending}
                     onSuggestFactors={() => suggestFactorsMutation.mutate()}
                     onOpenConfig={() => setConfigOpen(true)}
-                    onActiveStatsRunChange={(ref) => setActiveRunRef(ref ? { ...ref, entityKind: 'stats_toolkit_run' } : null)}
+                    onActiveStatsRunChange={(ref) =>
+                        handleRunReady(ref ? { ...ref, entityKind: ref.entityKind ?? 'stats_toolkit_run' } : null)
+                    }
                 />
             )}
 
@@ -313,32 +584,41 @@ export default function ProjectAnalyticsPage() {
                 <CalibrationPairedTab
                     config={effectiveConfig}
                     jobs={jobs}
+                    hydratedCalibrationResult={hydratedCalibration}
+                    hydratedPairedResult={hydratedPaired}
                     onYoudenThresholdChange={setCalibratedThreshold}
-                    onActiveStatsRunChange={(ref) => setActiveRunRef(ref ? { ...ref, entityKind: 'stats_toolkit_run' } : null)}
+                    onActiveStatsRunChange={(ref) =>
+                        handleRunReady(ref ? { ...ref, entityKind: ref.entityKind ?? 'stats_toolkit_run' } : null)
+                    }
                 />
             )}
 
+            {(activeTab==='structural'||activeTab==='contacts') && <p className="text-xs text-content-muted">
+                {structuralJobs.length} structural runs · {completedJobs.length-structuralJobs.length} completed runs without designs excluded
+            </p>}
             {activeTab === 'structural' && (
-                <StructuralSurfaceTab
-                    jobs={jobs}
+                <StructuralSurfaceTab key={activeAnalysisRunId??'new'}
+                    jobs={structuralJobs}
                     config={effectiveConfig}
                     cohortRunId={cohortRunId}
+                    initialCrossRunId={hydratedCrossRunId}
+                    initialSurfaceRunId={hydratedSurfaceRunId}
                     msaProjection={msaProjection}
                     focusedResidueRange={focusedResidueRange}
                     onFocusResidueRange={setFocusedResidueRange}
                     requestedColorMode={requestedMolColorMode}
                     onRequestedColorModeApplied={() => setRequestedMolColorMode(null)}
-                    onAnalysisRunReady={(ref) => setActiveRunRef({ ...ref, entityKind: 'analysis_run' })}
+                    onAnalysisRunReady={(ref) => handleRunReady({ ...ref, entityKind: 'analysis_run' })}
                 />
             )}
 
             {activeTab === 'contacts' && (
                 <PoseContactsMsaTab
                     projectId={projectId}
-                    jobs={jobs}
+                    jobs={structuralJobs}
                     config={effectiveConfig}
                     cohortRunId={cohortRunId}
-                    onCohortRunIdChange={setCohortRunId}
+                    onCohortRunIdChange={runId=>{setCohortRunId(runId);handleRunReady({runId,entityKind:'analysis_run',toolId:'cohort_structural_compare_v1',ids:structuralJobs.map(j=>j.id),title:'Pose geometry and contacts'});}}
                     msaProjection={msaProjection}
                     onMsaProjectionChange={setMsaProjection}
                     onFocusResidueInMolstar={(pos) => {
@@ -349,6 +629,17 @@ export default function ProjectAnalyticsPage() {
                         setRequestedMolColorMode('jsd');
                         handleTabSwitch('structural');
                     }}
+                />
+            )}
+
+            {activeTab === 'cohort_stats' && (
+                <CohortGroupStatsTab
+                    projectId={projectId}
+                    hubItems={allInSilicoItems}
+                    selectedJobIds={selectedJobIds}
+                    savedAnalyticsRuns={savedAnalyticsRuns}
+                    hydratedResult={hydratedCohortGroup}
+                    onAnalysisRunReady={(ref) => handleRunReady(ref)}
                 />
             )}
 

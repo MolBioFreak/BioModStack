@@ -47,6 +47,14 @@ export interface ProjectAnalyticsPocketPair {
     pos_b: number;
 }
 
+export interface ProjectAnalyticsSavedCohort {
+    id: string;
+    name: string;
+    job_ids: string[];
+    filter_query?: string | null;
+    created_at?: string | null;
+}
+
 export interface ProjectAnalyticsConfig {
     schema: typeof PROJECT_ANALYTICS_CONFIG_SCHEMA;
     title: string;
@@ -59,6 +67,7 @@ export interface ProjectAnalyticsConfig {
     pocket_pairs: ProjectAnalyticsPocketPair[];
     residue_crosswalk: Record<string, Record<string, number>>;
     linked_msa_receipt_id?: string | null;
+    saved_cohorts?: ProjectAnalyticsSavedCohort[];
 }
 
 export interface ProjectAnalyticsConfigEnvelope {
@@ -110,6 +119,7 @@ export interface FactorialMatrixRequest {
     contrasts?: Array<[string, string, string]> | null;
     calibration_threshold?: number | null;
     calibration_gray_margin?: number | null;
+    force_refresh?: boolean;
 }
 
 export interface FactorialMatrixCell {
@@ -161,6 +171,8 @@ export interface FactorialContrastEntry {
 }
 
 export interface FactorialMatrixResponse {
+    analysis_run_id?: string | null;
+    cache_hit?: boolean;
     stats_toolkit_status: 'ready' | 'unavailable' | 'partial';
     reason?: string | null;
     project_id?: string | null;
@@ -244,6 +256,7 @@ export interface ProjectPairedCompareRequest {
     alpha?: number;
     outgroup_reference_value?: number | null;
     outgroup_tolerance?: number;
+    force_refresh?: boolean;
 }
 
 export interface ProjectPairedCompareOutputPair {
@@ -258,6 +271,8 @@ export interface ProjectPairedCompareOutputPair {
 }
 
 export interface ProjectPairedCompareResponse {
+    analysis_run_id?: string | null;
+    cache_hit?: boolean;
     stats_toolkit_status: 'ready' | 'partial' | 'unavailable';
     reason: string | null;
     label_a: string;
@@ -500,6 +515,7 @@ export interface StructuralCrossParalogDiff {
 
 export interface StructuralCrossAnalysisResponse {
     run_id: string;
+    pairwise_mode?: 'all_pairs' | 'reference_vs_each' | string;
     status: string;
     cache_hit: boolean;
     selection_signature: string;
@@ -580,6 +596,7 @@ export interface InterfaceComplementaritySummary {
 
 export interface StructuralSurfaceResponse {
     run_id: string;
+    pairwise_mode?: 'all_pairs' | 'reference_vs_each' | string;
     status: string;
     cache_hit: boolean;
     selection_signature: string;
@@ -606,4 +623,154 @@ export interface StructuralSurfaceResponse {
     }>;
     interface_complementarity?: InterfaceComplementaritySummary[] | null;
     stats_toolkit_status: string;
+}
+
+export interface AnalysisRunEnvelope {
+    run_id: string | null;
+    analysis_type: string;
+    subject_kind: string;
+    subject_id: string;
+    status: string;
+    params: Record<string, unknown>;
+    cache_hit: boolean;
+    summary: Record<string, unknown> | null;
+    result: Record<string, unknown> | null;
+    error_message: string | null;
+    completed_at: string | null;
+}
+
+export interface CohortGroupRule {
+    name: string;
+    pattern: string;
+    is_regex?: boolean;
+}
+
+export interface CohortGroupCompareRequest {
+    project_id?: string | null;
+    job_ids: string[];
+    surface_run_ids?: string[];
+    cross_run_ids?: string[];
+    observations?: import('./analyticsDataset').Observation[];
+    column_mapping?: import('./analyticsDataset').TableMapping;
+    grouping_mode: 'table' | 'pattern_rules' | 'batch' | 'mode' | 'model';
+    group_rules?: CohortGroupRule[];
+    target_granularity?: 'job' | 'target';
+    pairing_mode?: 'key' | 'none' | 'strip_group_token' | 'regex_capture';
+    pairing_regex?: string | null;
+    metrics: string[];
+    chain_pair?: [number, number] | null;
+    surface_run_id?: string | null;
+    cross_run_id?: string | null;
+    correlate_x?: string | null;
+    correlate_y?: string | null;
+    run_pca?: boolean;
+    alpha?: number;
+    force_refresh?: boolean;
+}
+
+export interface CohortGroupStatValues {
+    n?: number | null;
+    mean?: number | null;
+    sd?: number | null;
+    median?: number | null;
+    q25?: number | null;
+    q75?: number | null;
+    min?: number | null;
+    max?: number | null;
+}
+
+export interface CohortGroupMetricSummary {
+    metric: string;
+    label: string;
+    group_stats: Record<string, CohortGroupStatValues>;
+    test_family?: string | null;
+    primary_test?: string | null;
+    statistic?: number | null;
+    p_value?: number | null;
+    q_value?: number | null;
+    secondary_test?: string | null;
+    secondary_p_value?: number | null;
+    effect_size?: number | null;
+    effect_size_label?: string | null;
+    delta_mean?: number | null;
+    delta_median?: number | null;
+    delta_ci_low?: number | null;
+    delta_ci_high?: number | null;
+    n_pairs: number;
+    frac_b_gt_a?: number | null;
+    post_hoc: Array<Record<string, unknown>>;
+    stats_run?: { run_id?: string | null; tool_id?: string | null; workspace_id?: string | null } | null;
+    secondary_stats_run?: { run_id?: string | null; tool_id?: string | null; workspace_id?: string | null } | null;
+    reason?: string | null;
+}
+
+export interface CohortGroupPcaSummary {
+    status: 'completed' | 'skipped' | 'unavailable';
+    reason?: string | null;
+    feature_names: string[];
+    explained_variance_ratio: number[];
+    points: Array<{ unit_id: string; job_id: string; label: string; group: string; pc1: number; pc2: number }>;
+    centroids: Record<string, { n: number; pc1_mean: number; pc2_mean: number }>;
+    loadings: Array<{ feature: string; label: string; pc1: number; pc2: number }>;
+    stats_run?: { run_id?: string | null; tool_id?: string | null } | null;
+}
+
+export interface CohortGroupCorrelationSummary {
+    status: 'completed' | 'skipped' | 'unavailable';
+    reason?: string | null;
+    metric_x?: string | null;
+    metric_y?: string | null;
+    n_points: number;
+    spearman_rho?: number | null;
+    spearman_p?: number | null;
+    pearson_r?: number | null;
+    pearson_p?: number | null;
+    points: Array<{ unit_id: string; job_id: string; label: string; group: string; x: number; y: number }>;
+    stats_run?: { run_id?: string | null; tool_id?: string | null } | null;
+}
+
+export interface CohortGroupCompareResponse {
+    ambiguous_keys?: string[];
+    mixed_effects?: Record<string, unknown>;
+    column_mapping?: Record<string,unknown>;
+    analysis_run_id?: string | null;
+    cache_hit: boolean;
+    stats_toolkit_status: 'ready' | 'partial' | 'unavailable';
+    reason?: string | null;
+    project_id?: string | null;
+    grouping_mode: string;
+    target_granularity: string;
+    pairing_mode: string;
+    groups: string[];
+    group_counts: Record<string, number>;
+    n_jobs_input: number;
+    n_units_total: number;
+    n_units_grouped: number;
+    n_units_unmatched: number;
+    n_matched_pairs: number;
+    available_metrics: Array<{ metric: string; label: string; source: string }>;
+    metric_summaries: CohortGroupMetricSummary[];
+    pca?: CohortGroupPcaSummary | null;
+    correlation?: CohortGroupCorrelationSummary | null;
+    units: Array<{
+        unit_id: string;
+        job_id: string;
+        label: string;
+        group: string;
+        pair_key?: string | null;
+        batch_name?: string | null;
+        n_models: number;
+        metrics: Record<string, number>;
+    }>;
+    paired_rows: Array<{
+        pair_key: string;
+        job_a_id: string;
+        job_b_id: string;
+        label_a: string;
+        label_b: string;
+        metrics: Record<string, { a: number; b: number; delta: number }>;
+    }>;
+    linked_surface_run_id?: string | null;
+    linked_cross_run_id?: string | null;
+    tools_invoked: string[];
 }

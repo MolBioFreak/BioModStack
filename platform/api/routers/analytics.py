@@ -1108,7 +1108,7 @@ async def get_cohort_structural_compare_aligned_cif(
 
 
 class StructuralCrossAnalysisRequest(BaseModel):
-    job_ids: List[str] = Field(..., min_length=1, max_length=24)
+    job_ids: List[str] = Field(..., min_length=1, max_length=250)
     anchor_chain: str = "A"
     cohort_run_id: Optional[str] = None
     reference_job_id: Optional[str] = None
@@ -1137,6 +1137,7 @@ class StructuralCrossAnalysisResponse(BaseModel):
     selection_signature: str
     error_message: Optional[str] = None
     config: Dict[str, Any] = Field(default_factory=dict)
+    pairwise_mode: str = "all_pairs"
     jobs: List[Dict[str, Any]] = Field(default_factory=list)
     pairwise_comparisons: List[Dict[str, Any]] = Field(default_factory=list)
     pocket_widths: List[Dict[str, Any]] = Field(default_factory=list)
@@ -1155,9 +1156,31 @@ async def request_structural_cross_analysis(
     session: AsyncSession = Depends(get_session),
 ):
     """Queue or reuse a structural cross-analysis run (200 on completed cache hit, 202 when queued/running)."""
+    from services.structural_cross_analysis import format_structural_cross_analysis_response
+    run, cache_hit, selection_signature, normalized = await _queue_cross_analysis(request, session)
+
+    if run.status == "completed" and cache_hit:
+        response.status_code = 200
+    elif run.status in {"queued", "running"}:
+        response.status_code = 202
+    else:
+        response.status_code = 200
+
+    full_result = load_analysis_result(run) if run.status == "completed" else None
+    payload = format_structural_cross_analysis_response(
+        full_result,
+        run_id=str(run.id),
+        status=str(run.status),
+        cache_hit=bool(cache_hit),
+        selection_signature=selection_signature,
+        config=run.params_json or normalized,
+        error_message=run.error_message,
+    )
+    return StructuralCrossAnalysisResponse.model_validate(payload)
+
+async def _queue_cross_analysis(request: StructuralCrossAnalysisRequest, session: AsyncSession, *, commit=True, actor="ui"):
     from services.structural_cross_analysis import (
         compute_structural_cross_analysis_selection_signature,
-        format_structural_cross_analysis_response,
         normalize_structural_cross_analysis_params,
     )
 
@@ -1191,29 +1214,16 @@ async def request_structural_cross_analysis(
             STRUCTURAL_CROSS_ANALYSIS_V1,
             raw_params=normalized,
             force_refresh=bool(request.force_refresh),
-            requested_by="ui",
+            requested_by=actor,
+            commit=commit,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    if run.status == "completed" and cache_hit:
-        response.status_code = 200
-    elif run.status in {"queued", "running"}:
-        response.status_code = 202
-    else:
-        response.status_code = 200
+    return run, cache_hit, selection_signature, normalized
 
-    full_result = load_analysis_result(run) if run.status == "completed" else None
-    payload = format_structural_cross_analysis_response(
-        full_result,
-        run_id=str(run.id),
-        status=str(run.status),
-        cache_hit=bool(cache_hit),
-        selection_signature=selection_signature,
-        config=run.params_json or normalized,
-        error_message=run.error_message,
-    )
-    return StructuralCrossAnalysisResponse.model_validate(payload)
+
+
 
 
 @router.get("/structural-cross-analysis/{run_id}", response_model=StructuralCrossAnalysisResponse)
@@ -1312,7 +1322,7 @@ async def get_structural_cross_analysis_aligned_cif(
 
 
 class StructuralSurfaceRequest(BaseModel):
-    job_ids: List[str] = Field(..., min_length=1, max_length=24)
+    job_ids: List[str] = Field(..., min_length=1, max_length=500)
     anchor_chain: str = "A"
     cross_analysis_run_id: Optional[str] = None
     cohort_run_id: Optional[str] = None
@@ -1340,6 +1350,7 @@ class StructuralSurfaceResponse(BaseModel):
     selection_signature: str
     error_message: Optional[str] = None
     config: Dict[str, Any] = Field(default_factory=dict)
+    pairwise_mode: str = "all_pairs"
     physics: Dict[str, Any] = Field(default_factory=dict)
     patch_definitions: Dict[str, Any] = Field(default_factory=dict)
     jobs: List[Dict[str, Any]] = Field(default_factory=list)
@@ -1351,6 +1362,52 @@ class StructuralSurfaceResponse(BaseModel):
     stats_toolkit: Dict[str, Any] = Field(default_factory=dict)
 
 
+class StructuralBatch(BaseModel):
+    kind: str = Field(pattern="^(cross|surface)$")
+    settings: dict[str, Any]
+
+
+@router.post("/structural-batch", status_code=202)
+async def submit_structural_batch(request: StructuralBatch, session: AsyncSession = Depends(get_session)):
+    """Commit every reference-anchored part together before acknowledging submission."""
+    from uuid import uuid4
+    from pydantic import ValidationError
+    from services.structural_cross_analysis import MAX_JOBS_PER_CROSS_ANALYSIS, MAX_JOBS_PER_SURFACE_ANALYSIS
+
+    raw = request.settings.get("job_ids")
+    if not isinstance(raw, list) or not raw or not all(isinstance(j, str) and j.strip() for j in raw):
+        raise HTTPException(422, "Select source jobs")
+    ids = list(dict.fromkeys(raw))
+    ref = request.settings.get("reference_job_id") or ids[0]
+    if ref not in ids:
+        raise HTTPException(422, "Reference must belong to the selection")
+    ids.remove(ref)
+    if request.kind == "surface":
+        model, queue, limit = StructuralSurfaceRequest, _queue_surface, MAX_JOBS_PER_SURFACE_ANALYSIS
+    else:
+        model, queue, limit = StructuralCrossAnalysisRequest, _queue_cross_analysis, MAX_JOBS_PER_CROSS_ANALYSIS
+    if len(ids) >= limit and request.settings.get("paralog_diff_pair"):
+        raise HTTPException(422, "Choose a single part for a paralog comparison")
+    width = limit - 1
+    try:
+        pages = [model.model_validate({**request.settings, "reference_job_id": ref,
+                 "job_ids": [ref, *ids[i:i+width]]}) for i in range(0, max(1, len(ids)), width)]
+    except ValidationError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    batch_id = uuid4().hex
+    parts = []
+    try:
+        for index, page in enumerate(pages, 1):
+            actor = f"ui:{batch_id}:{index}/{len(pages)}" if len(pages) > 1 else "ui"
+            run, hit, _, _ = await queue(page, session, commit=False, actor=actor)
+            parts.append({"run_id": run.id, "status": run.status, "cache_hit": hit, "job_ids": page.job_ids})
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
+    return {"parts": parts}
+
+
 @router.post("/structural-surface", response_model=StructuralSurfaceResponse)
 async def request_structural_surface(
     request: StructuralSurfaceRequest,
@@ -1358,9 +1415,31 @@ async def request_structural_surface(
     session: AsyncSession = Depends(get_session),
 ):
     """Queue or reuse a structural surface biophysics run (200 on completed cache hit, 202 when queued/running)."""
+    from services.structural_surface_analytics import format_structural_surface_response
+    run, cache_hit, selection_signature, normalized = await _queue_surface(request, session)
+
+    if run.status == "completed" and cache_hit:
+        response.status_code = 200
+    elif run.status in {"queued", "running"}:
+        response.status_code = 202
+    else:
+        response.status_code = 200
+
+    full_result = load_analysis_result(run) if run.status == "completed" else None
+    payload = format_structural_surface_response(
+        full_result,
+        run_id=str(run.id),
+        status=str(run.status),
+        cache_hit=bool(cache_hit),
+        selection_signature=selection_signature,
+        config=run.params_json or normalized,
+        error_message=run.error_message,
+    )
+    return StructuralSurfaceResponse.model_validate(payload)
+
+async def _queue_surface(request: StructuralSurfaceRequest, session: AsyncSession, *, commit=True, actor="ui"):
     from services.structural_surface_analytics import (
         compute_structural_surface_selection_signature,
-        format_structural_surface_response,
         normalize_structural_surface_params,
     )
 
@@ -1402,29 +1481,16 @@ async def request_structural_surface(
             STRUCTURAL_SURFACE_V1,
             raw_params=normalized,
             force_refresh=bool(request.force_refresh),
-            requested_by="ui",
+            requested_by=actor,
+            commit=commit,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    if run.status == "completed" and cache_hit:
-        response.status_code = 200
-    elif run.status in {"queued", "running"}:
-        response.status_code = 202
-    else:
-        response.status_code = 200
+    return run, cache_hit, selection_signature, normalized
 
-    full_result = load_analysis_result(run) if run.status == "completed" else None
-    payload = format_structural_surface_response(
-        full_result,
-        run_id=str(run.id),
-        status=str(run.status),
-        cache_hit=bool(cache_hit),
-        selection_signature=selection_signature,
-        config=run.params_json or normalized,
-        error_message=run.error_message,
-    )
-    return StructuralSurfaceResponse.model_validate(payload)
+
+
 
 
 @router.get("/structural-surface/{run_id}", response_model=StructuralSurfaceResponse)

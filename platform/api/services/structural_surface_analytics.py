@@ -57,7 +57,9 @@ from services.stats_toolkit_client import (
     StatsToolkitUnavailableError,
 )
 from services.structural_cross_analysis import (
+    FULL_PAIRWISE_MAX_JOBS,
     MAX_JOBS_PER_CROSS_ANALYSIS,
+    MAX_JOBS_PER_SURFACE_ANALYSIS,
     STRUCTURAL_CROSS_ANALYSIS_V1,
     normalize_residue_crosswalk,
     normalize_subdomains,
@@ -199,8 +201,8 @@ def normalize_structural_surface_params(raw: dict[str, Any] | None) -> dict[str,
     ordered_job_ids = _normalize_str_list(params.get("job_ids"))
     if not ordered_job_ids:
         raise ValueError("job_ids must contain at least one job ID")
-    if len(ordered_job_ids) > MAX_JOBS_PER_CROSS_ANALYSIS:
-        raise ValueError(f"job_ids supports at most {MAX_JOBS_PER_CROSS_ANALYSIS} jobs per surface analysis")
+    if len(ordered_job_ids) > MAX_JOBS_PER_SURFACE_ANALYSIS:
+        raise ValueError(f"job_ids supports at most {MAX_JOBS_PER_SURFACE_ANALYSIS} jobs per surface analysis")
 
     anchor_chain = str(params.get("anchor_chain") or "A").strip()
     if not anchor_chain:
@@ -1586,8 +1588,11 @@ async def compute_structural_surface(
         summary_columns["cohort::salt_bridge_count"] = [float(j["salt_bridge_count"]) for j in jobs_output]
 
     # Pairwise exposed charge-reversal diffs (+ <-> - at aligned canonical positions where SASA >= exposed_thresh)
+    # Full all-pairs up to FULL_PAIRWISE_MAX_JOBS; O(N) reference-vs-each above that so up to 500 jobs scale cleanly.
+    pairwise_mode = "all_pairs" if len(ordered_job_ids) <= FULL_PAIRWISE_MAX_JOBS else "reference_vs_each"
+    outer_range = range(len(ordered_job_ids)) if pairwise_mode == "all_pairs" else range(1)
     pairwise_charge_diffs: list[dict[str, Any]] = []
-    for idx_a in range(len(ordered_job_ids)):
+    for idx_a in outer_range:
         for idx_b in range(idx_a + 1, len(ordered_job_ids)):
             jid_a = ordered_job_ids[idx_a]
             jid_b = ordered_job_ids[idx_b]
@@ -1636,6 +1641,11 @@ async def compute_structural_surface(
                 if is_rev:
                     reversals.append(entry)
 
+            compact_shifts = (
+                sorted(exposed_shifts, key=lambda x: (-abs(float(x.get("delta_q", 0.0))), -abs(float(x.get("delta_esp_kTe", 0.0)))))[:40]
+                if pairwise_mode == "reference_vs_each" and len(exposed_shifts) > 40
+                else exposed_shifts
+            )
             pairwise_charge_diffs.append({
                 "job_a_id": jid_a,
                 "job_a_name": str(jobs_by_id[jid_a].name or jid_a),
@@ -1645,7 +1655,7 @@ async def compute_structural_surface(
                 "n_exposed_charge_shifts": len(exposed_shifts),
                 "n_full_reversals": len(reversals),
                 "reversals": reversals,
-                "exposed_shifts": exposed_shifts,
+                "exposed_shifts": compact_shifts,
             })
 
     # Optional R5: Inter-chain interface electrostatic complementarity & paralog delta-complementarity
@@ -1859,14 +1869,15 @@ async def compute_structural_surface(
         st_block["status"] = "ready"
         st_block["reason"] = None
 
-    # Compact per-canonical-position surface track
-    all_canon_positions = sorted({hp for m in canon_to_crop.values() for hp in m.keys()})
+    # Compact per-canonical-position surface track (cap inline JSON to 48 jobs; full cohort is in residue_surface.parquet)
+    track_job_ids = ordered_job_ids[:48] if len(ordered_job_ids) > 48 else ordered_job_ids
+    all_canon_positions = sorted({hp for jid in track_job_ids for hp in canon_to_crop[jid].keys()})
     residue_surface_track: list[dict[str, Any]] = []
     for hp in all_canon_positions:
         per_job_sasa: dict[str, float] = {}
         per_job_esp: dict[str, float] = {}
         per_job_aa: dict[str, str] = {}
-        for jid in ordered_job_ids:
+        for jid in track_job_ids:
             cp = canon_to_crop[jid].get(hp)
             if cp is None:
                 continue
@@ -1897,6 +1908,7 @@ async def compute_structural_surface(
     full_result: dict[str, Any] = {
         "selection_signature": selection_signature,
         "config": cfg,
+        "pairwise_mode": pairwise_mode,
         "physics": physics_constants,
         "patch_definitions": patch_definitions,
         "jobs": jobs_output,
@@ -1911,6 +1923,7 @@ async def compute_structural_surface(
         "selection_signature": selection_signature,
         "job_ids": ordered_job_ids,
         "reference_job_id": reference_job_id,
+        "pairwise_mode": pairwise_mode,
         "n_jobs": len(jobs_output),
         "n_patches": len(patch_definitions),
         "n_pairs": len(pairwise_charge_diffs),
@@ -1941,6 +1954,7 @@ def format_structural_surface_response(
             "selection_signature": selection_signature,
             "error_message": error_message,
             "config": dict(config),
+            "pairwise_mode": "all_pairs",
             "physics": {},
             "patch_definitions": {},
             "jobs": [],
@@ -1960,6 +1974,7 @@ def format_structural_surface_response(
         "selection_signature": str(full_result.get("selection_signature") or selection_signature),
         "error_message": error_message,
         "config": dict(full_result.get("config") or config),
+        "pairwise_mode": str(full_result.get("pairwise_mode") or "all_pairs"),
         "physics": dict(full_result.get("physics") or {}),
         "patch_definitions": dict(full_result.get("patch_definitions") or {}),
         "jobs": list(full_result.get("jobs") or []),
