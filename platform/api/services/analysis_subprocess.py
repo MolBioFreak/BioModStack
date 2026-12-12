@@ -29,6 +29,7 @@ from services.analysis_registry import (
     JOB_METRIC_SUMMARY_ANALYSIS,
     PAE_MATRIX_ANALYSIS,
     COHORT_STRUCTURAL_COMPARE_ANALYSIS,
+    CONFORMATIONAL_POPULATION_ANALYSIS,
     STRUCTURAL_CROSS_ANALYSIS_V1,
     STRUCTURAL_SURFACE_V1,
     SELECTION_BATCH_SUMMARY_ANALYSIS,
@@ -1182,6 +1183,8 @@ async def _mark_failed(
         run = result.scalar_one_or_none()
         if run is None:
             return 1
+        if run.status == "cancelled":
+            return 0
         run.status = "failed"
         run.error_message = message[:4000]
         if summary_json is not None:
@@ -1366,11 +1369,27 @@ async def _run_analysis_with_session(session, run_id: str) -> int:
                     cache_key=str(run.cache_key),
                     bms_run_id=str(run.id),
                 )
+            elif run.analysis_type == CONFORMATIONAL_POPULATION_ANALYSIS:
+                result_payload, summary_payload, inline_payload, stats_run = await _compute_conformational_population(
+                    session,
+                    str(run.subject_id),
+                    params,
+                    cache_key=str(run.cache_key),
+                    bms_run_id=str(run.id),
+                    artifact_manifest=manifest,
+                    supersedes_run_id=run.supersedes_run_id,
+                )
             else:
                 raise ValueError(f"Unsupported selection analysis type: {run.analysis_type}")
         else:
             raise ValueError(f"Unsupported subject kind: {run.subject_kind}")
 
+        # Re-check cancellation right before persisting artifacts/completion.
+        live_status = (
+            await session.execute(select(AnalysisRun.status).where(AnalysisRun.id == run.id))
+        ).scalar_one_or_none()
+        if live_status == "cancelled":
+            return 0
         completed_at = datetime.utcnow()
         summary_record = {
             "analysis_type": run.analysis_type,
@@ -1465,6 +1484,29 @@ async def _compute_structural_surface(
         params=params,
         cache_key=cache_key,
         bms_run_id=bms_run_id,
+    )
+
+
+async def _compute_conformational_population(
+    session,
+    selection_signature: str,
+    params: dict[str, Any],
+    *,
+    cache_key: str,
+    bms_run_id: str,
+    artifact_manifest: dict[str, Any] | None = None,
+    supersedes_run_id: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
+    from services.populations_runner import compute_conformational_population
+
+    return await compute_conformational_population(
+        session,
+        selection_signature=selection_signature,
+        params=params,
+        cache_key=cache_key,
+        bms_run_id=bms_run_id,
+        artifact_manifest=artifact_manifest,
+        supersedes_run_id=supersedes_run_id,
     )
 
 
@@ -1592,10 +1634,12 @@ async def execute_analysis_run_in_session(session, run_id: str) -> int:
 
     try:
         return await _run_analysis_with_session(session, run_id)
+    except asyncio.CancelledError:
+        return 0
     except StatsToolkitUnavailableError as exc:
         result = await session.execute(select(AnalysisRun).where(AnalysisRun.id == run_id))
         run = result.scalar_one_or_none()
-        if run is not None:
+        if run is not None and run.status != "cancelled":
             run.status = "failed"
             run.error_message = STATS_TOOLKIT_UNAVAILABLE_REASON
             run.summary_json = {
@@ -1609,7 +1653,7 @@ async def execute_analysis_run_in_session(session, run_id: str) -> int:
         message = traceback.format_exc()
         result = await session.execute(select(AnalysisRun).where(AnalysisRun.id == run_id))
         run = result.scalar_one_or_none()
-        if run is not None:
+        if run is not None and run.status != "cancelled":
             run.status = "failed"
             run.error_message = message[:4000]
             run.completed_at = datetime.utcnow()

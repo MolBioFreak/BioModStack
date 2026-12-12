@@ -72,6 +72,7 @@ SELECTION_BATCH_SUMMARY_ANALYSIS = "selection_batch_summary"
 COHORT_STRUCTURAL_COMPARE_ANALYSIS = "cohort_structural_compare_v1"
 STRUCTURAL_CROSS_ANALYSIS_V1 = "structural_cross_analysis_v1"
 STRUCTURAL_SURFACE_V1 = "structural_surface_v1"
+CONFORMATIONAL_POPULATION_ANALYSIS = "conformational_population"
 
 TOOLKIT_BACKED_ANALYSIS_TYPES = frozenset({
     JOB_METRIC_SUMMARY_ANALYSIS,
@@ -81,6 +82,7 @@ TOOLKIT_BACKED_ANALYSIS_TYPES = frozenset({
     COHORT_STRUCTURAL_COMPARE_ANALYSIS,
     STRUCTURAL_CROSS_ANALYSIS_V1,
     STRUCTURAL_SURFACE_V1,
+    CONFORMATIONAL_POPULATION_ANALYSIS,
     FRUSTRATOMETER_SUMMARY_ANALYSIS,
 })
 
@@ -632,6 +634,26 @@ def normalize_structural_surface_params(raw: dict[str, Any] | None) -> dict[str,
     return _normalize(raw)
 
 
+def normalize_conformational_population_params(raw: dict[str, Any] | None) -> dict[str, Any]:
+    from services.populations_runner import (
+        normalize_conformational_population_params as _normalize,
+    )
+
+    return _normalize(raw)
+
+
+async def build_conformational_population_signature(
+    subject: Any,
+    params: dict[str, Any],
+    session: AsyncSession,
+) -> str:
+    from services.populations_runner import (
+        build_conformational_population_signature as _build,
+    )
+
+    return await _build(subject, params, session)
+
+
 def build_selection_input_signature(selection: Any, params: dict[str, Any], _session: AsyncSession) -> str:
     if isinstance(selection, dict):
         sig = str(selection.get("selection_signature") or selection.get("signature") or "").strip()
@@ -887,6 +909,16 @@ ANALYSIS_DEFINITIONS: Dict[str, AnalysisDefinition] = {
         resource_class="cpu_heavy",
         normalize_params=normalize_structural_surface_params,
         build_input_signature=build_selection_input_signature,
+        toolkit_backed=True,
+        persists_result_json=True,
+    ),
+    CONFORMATIONAL_POPULATION_ANALYSIS: AnalysisDefinition(
+        analysis_type=CONFORMATIONAL_POPULATION_ANALYSIS,
+        subject_kind="selection",
+        version="2026-12-12-v1",
+        resource_class="cpu_heavy",
+        normalize_params=normalize_conformational_population_params,
+        build_input_signature=build_conformational_population_signature,
         toolkit_backed=True,
         persists_result_json=True,
     ),
