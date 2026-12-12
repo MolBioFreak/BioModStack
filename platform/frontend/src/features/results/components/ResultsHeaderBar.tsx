@@ -308,6 +308,10 @@ export function ResultsHeaderBar({ resultModelSelector, mdHandoffAvailable, mdHa
         activeTab,
         returnParams,
         safeReturnTo,
+        isPopulationsView,
+        populationRunId,
+        openPopulationsView,
+        closePopulationsView,
         jobSelectorRef,
         categoryVisibility,
         setCategoryVisibility,
@@ -630,6 +634,17 @@ export function ResultsHeaderBar({ resultModelSelector, mdHandoffAvailable, mdHa
                         </div>
                     )}
                 </div>
+
+                <button
+                    type="button"
+                    data-testid="results-populations-toggle"
+                    aria-pressed={isPopulationsView}
+                    onClick={() => (isPopulationsView ? closePopulationsView() : openPopulationsView(populationRunId || undefined))}
+                    className="rounded-lg border px-3 py-2 text-xs font-semibold transition-colors"
+                    style={isPopulationsView ? themedSelectedStyle('var(--accent-primary)') : themedInsetStyle}
+                >
+                    Populations
+                </button>
 
                 {/* Quick job info badge */}
                 {activeJob && (

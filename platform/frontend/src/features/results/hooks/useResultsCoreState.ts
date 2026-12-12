@@ -38,6 +38,38 @@ export function useResultsCoreState() {
     const returnParams = useMemo(() => new URLSearchParams(location.search), [location.search]);
     const returnTo = returnParams.get('return_to') ?? '';
     const safeReturnTo = sourceResultReturn(returnTo);
+    const isPopulationsView = returnParams.get('view') === 'populations';
+    const populationRunId = (returnParams.get('population_run_id') ?? returnParams.get('population_run') ?? '').trim();
+    const openPopulationsView = useCallback((runId?: string | null) => {
+        const params = new URLSearchParams(location.search);
+        params.set('view', 'populations');
+        params.delete('population_run');
+        if (typeof runId === 'string' && runId.trim()) {
+            params.set('population_run_id', runId.trim());
+        } else if (runId === null) {
+            params.delete('population_run_id');
+        }
+        navigate(`${location.pathname}?${params.toString()}`);
+    }, [location.pathname, location.search, navigate]);
+    const closePopulationsView = useCallback(() => {
+        const params = new URLSearchParams(location.search);
+        params.delete('view');
+        params.delete('population_run_id');
+        params.delete('population_run');
+        const query = params.toString();
+        navigate(`${location.pathname}${query ? `?${query}` : ''}`);
+    }, [location.pathname, location.search, navigate]);
+    const setPopulationRunId = useCallback((runId: string | null) => {
+        const params = new URLSearchParams(location.search);
+        params.set('view', 'populations');
+        params.delete('population_run');
+        if (runId && runId.trim()) {
+            params.set('population_run_id', runId.trim());
+        } else {
+            params.delete('population_run_id');
+        }
+        navigate(`${location.pathname}?${params.toString()}`, { replace: true });
+    }, [location.pathname, location.search, navigate]);
     const requestedDesignId = new URLSearchParams(location.search).get('design_id')?.trim() ?? '';
     const exactJobScope = new URLSearchParams(location.search).get('include_children') === 'false';
     const destinationLaunchContextId = new URLSearchParams(location.search).get('launch_context_id');
@@ -336,7 +368,7 @@ export function useResultsCoreState() {
         }
     };
 
-    return { navigate, location, queryClient, selectedJobId, showOverviewAnalysisMenu, setShowOverviewAnalysisMenu, activeTab, setActiveTab, returnParams, returnTo, safeReturnTo, requestedDesignId, exactJobScope, destinationLaunchContextId, exactArtifactId, exactTargetState, localDesignId, setSelectedDesignId, selectedDesignId, internalDesignSelection, selectDesign, designSelection, setDesignSelection, selectedDesignIds, setSelectedDesignIds, nativeSelection, setNativeSelection, selectedNativeSources, setSelectedNativeSources, comparison, setComparison, mdRoute, iterationMessage, setIterationMessage, overviewAnalysisActionErrors, setOverviewAnalysisActionErrors, outputSourceFilter, setOutputSourceFilter, resultSetFilter, setResultSetFilter, antibodySourceFilter, setAntibodySourceFilter, manualOutputSourceSelectionRef, outputSourceSelectionJobRef, sortField, setSortField, sortDir, setSortDir, filterText, setFilterText, colorMode, setColorMode, selectedBackboneId, setSelectedBackboneId, rfReviewSet, setRfReviewSet, rfMetricScope, setRfMetricScope, nativeQuery, setNativeQuery, nativeRetryFilters, setNativeRetryFilters, nativeExportScope, setNativeExportScope, plddtMin, setPlddtMin, iptmMin, setIptmMin, ipsaeMin, setIpsaeMin, contactsMin, setContactsMin, targetContactsMin, setTargetContactsMin, binderSizeMin, setBinderSizeMin, binderSizeMax, setBinderSizeMax, cdrH1Min, setCdrH1Min, cdrH1Max, setCdrH1Max, cdrH2Min, setCdrH2Min, cdrH2Max, setCdrH2Max, cdrH3Min, setCdrH3Min, cdrH3Max, setCdrH3Max, rogMin, setRogMin, rogMax, setRogMax, rfdRogMin, setRfdRogMin, rfdRogMax, setRfdRogMax, epitopeMaxDist, setEpitopeMaxDist, targetMaxDist, setTargetMaxDist, pageSize, setPageSize, currentPage, setCurrentPage, topSelectionCount, setTopSelectionCount, boltzgenClusterMode, setBoltzgenClusterMode, savedFilterSetName, setSavedFilterSetName, appliedSavedFilterSetId, setAppliedSavedFilterSetId, savedReviewFilterSetsOverride, setSavedReviewFilterSetsOverride, sequenceCopyFeedback, setSequenceCopyFeedback, filterDraft, setFilterDraft, jobSelectorRef, overviewAnalysisMenuRef, handleCopySequenceText, updateFilterDraft, applyDraftFilters, filterDraftDirty, handleDraftFilterKeyDown, jobId };
+    return { navigate, location, queryClient, selectedJobId, showOverviewAnalysisMenu, setShowOverviewAnalysisMenu, activeTab, setActiveTab, returnParams, returnTo, safeReturnTo, isPopulationsView, populationRunId, openPopulationsView, closePopulationsView, setPopulationRunId, requestedDesignId, exactJobScope, destinationLaunchContextId, exactArtifactId, exactTargetState, localDesignId, setSelectedDesignId, selectedDesignId, internalDesignSelection, selectDesign, designSelection, setDesignSelection, selectedDesignIds, setSelectedDesignIds, nativeSelection, setNativeSelection, selectedNativeSources, setSelectedNativeSources, comparison, setComparison, mdRoute, iterationMessage, setIterationMessage, overviewAnalysisActionErrors, setOverviewAnalysisActionErrors, outputSourceFilter, setOutputSourceFilter, resultSetFilter, setResultSetFilter, antibodySourceFilter, setAntibodySourceFilter, manualOutputSourceSelectionRef, outputSourceSelectionJobRef, sortField, setSortField, sortDir, setSortDir, filterText, setFilterText, colorMode, setColorMode, selectedBackboneId, setSelectedBackboneId, rfReviewSet, setRfReviewSet, rfMetricScope, setRfMetricScope, nativeQuery, setNativeQuery, nativeRetryFilters, setNativeRetryFilters, nativeExportScope, setNativeExportScope, plddtMin, setPlddtMin, iptmMin, setIptmMin, ipsaeMin, setIpsaeMin, contactsMin, setContactsMin, targetContactsMin, setTargetContactsMin, binderSizeMin, setBinderSizeMin, binderSizeMax, setBinderSizeMax, cdrH1Min, setCdrH1Min, cdrH1Max, setCdrH1Max, cdrH2Min, setCdrH2Min, cdrH2Max, setCdrH2Max, cdrH3Min, setCdrH3Min, cdrH3Max, setCdrH3Max, rogMin, setRogMin, rogMax, setRogMax, rfdRogMin, setRfdRogMin, rfdRogMax, setRfdRogMax, epitopeMaxDist, setEpitopeMaxDist, targetMaxDist, setTargetMaxDist, pageSize, setPageSize, currentPage, setCurrentPage, topSelectionCount, setTopSelectionCount, boltzgenClusterMode, setBoltzgenClusterMode, savedFilterSetName, setSavedFilterSetName, appliedSavedFilterSetId, setAppliedSavedFilterSetId, savedReviewFilterSetsOverride, setSavedReviewFilterSetsOverride, sequenceCopyFeedback, setSequenceCopyFeedback, filterDraft, setFilterDraft, jobSelectorRef, overviewAnalysisMenuRef, handleCopySequenceText, updateFilterDraft, applyDraftFilters, filterDraftDirty, handleDraftFilterKeyDown, jobId };
 }
 
 export type ResultsCoreState = ReturnType<typeof useResultsCoreState>;

@@ -26,6 +26,7 @@ function ResultsViewerContent() {
         navigate,
         location,
         returnParams,
+        isPopulationsView,
         requestedDesignId,
         destinationLaunchContextId,
         exactArtifactId,
@@ -58,6 +59,7 @@ function ResultsViewerContent() {
     } = vm;
 
     const showDataHubLanding = !activeJob
+        && !isPopulationsView
         && !jobsError
         && !routedJobError
         && !(jobsLoading || (jobId && routedJobLoading));
@@ -89,7 +91,7 @@ function ResultsViewerContent() {
         return <div role="alert">Requested Design {requestedDesignId} is unavailable in this Job lineage. No other candidate has been selected.</div>;
     }
 
-    if (activeJob?.model_id === 'conformational_mapping') {
+    if (activeJob?.model_id === 'conformational_mapping' && !isPopulationsView) {
         if (!activeJob.conformational_mapping_request_id) {
             return <div
                 role="alert"
@@ -105,7 +107,7 @@ function ResultsViewerContent() {
         }
         return <ConformationalMappingViewer requestId={activeJob.conformational_mapping_request_id} title={activeJob.name} job={activeJob} />;
     }
-    if (activeJob && frustratometerSurfaceAvailable && resultSurface === 'pytorch_frustratometer') {
+    if (activeJob && frustratometerSurfaceAvailable && resultSurface === 'pytorch_frustratometer' && !isPopulationsView) {
         return <div className="min-h-screen bg-[var(--bg-primary)] text-[var(--text-primary)]">
             <div className="mx-auto max-w-[1800px] px-6 pt-4">{resultModelSelector}</div>
             <Suspense fallback={<div className="p-8 text-sm text-[var(--text-secondary)]">Loading Frustration Results...</div>}>
