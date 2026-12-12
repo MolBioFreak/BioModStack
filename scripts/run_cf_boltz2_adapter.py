@@ -1342,6 +1342,27 @@ def build_cf_boltz2_producer_manifest(
     }
 
 
+def build_cf_boltz2_invocation(
+    *,
+    cf_af3_bin: str,
+    bundle: Path | str,
+    item_flags: Sequence[str] = (),
+    gpu_count: int = 1,
+    no_fp8: bool = False,
+):
+    """Build unified Boltz-2 invocation shared across direct, batch-local serve, and cross-job resident paths."""
+    from lib.cf_resident_pool import build_cf_native_invocation
+
+    return build_cf_native_invocation(
+        family="boltz2",
+        binary=cf_af3_bin,
+        bundle=bundle,
+        no_fp8=no_fp8,
+        gpu_count=gpu_count,
+        item_flags=item_flags,
+    )
+
+
 def build_cf_boltz2_serve_server_cmd(
     *,
     cf_af3_bin: str,
@@ -1349,20 +1370,13 @@ def build_cf_boltz2_serve_server_cmd(
     serve_dir: Path,
     no_fp8: bool = False,
 ) -> list[str]:
-    """Build single-GPU resident `cf-af3 --family=boltz2 --serve=<dir>` command."""
-    cmd = [
-        cf_af3_bin,
-        "-",
-        f"--bundle={bundle}",
-        "--family=boltz2",
-        "--fold",
-        "--fast",
-        "--msa-draw=pass",
-    ]
-    if no_fp8:
-        cmd.append("--no-fp8")
-    cmd.append(f"--serve={serve_dir}")
-    return cmd
+    """Build single-GPU resident `cf-af3 --family=boltz2 --serve=<dir>` command via unified builder."""
+    return build_cf_boltz2_invocation(
+        cf_af3_bin=cf_af3_bin,
+        bundle=bundle,
+        gpu_count=1,
+        no_fp8=no_fp8,
+    ).build_serve_server_cmd(serve_dir)
 
 
 def _count_a3m_rows(a3m_text: Any) -> int:
@@ -1617,6 +1631,41 @@ def discover_boltz_yamls(input_dir: Path) -> list[Path]:
     )
 
 
+def resolve_boltz2_execution_mode(
+    *,
+    no_serve: bool,
+    gpu_count: int,
+    item_count: int,
+    bundle_id: str,
+    no_fp8: bool,
+    seeds: Sequence[int] | None = None,
+) -> str:
+    """Distinguish cross-job resident reuse, batch-local serve, and direct native execution."""
+    if no_serve or gpu_count > 1 or item_count < 1:
+        return "direct_native"
+    if seeds is not None and len(seeds) > 1:
+        return "direct_native"
+    from lib.cf_serve_batch import can_use_serve_batch, has_compatible_resident_server
+
+    if not can_use_serve_batch(
+        gpu_count=gpu_count,
+        item_count=item_count,
+        eligible=True,
+        family="boltz2",
+        weights_bundle_id=bundle_id,
+        no_fp8=no_fp8,
+    ):
+        return "direct_native"
+    if has_compatible_resident_server(
+        family="boltz2",
+        weights_bundle_id=bundle_id,
+        no_fp8=no_fp8,
+        gpu_count=1,
+    ):
+        return "cross_job_resident"
+    return "batch_local_serve" if int(item_count) >= 2 else "cross_job_resident"
+
+
 def resolve_use_serve_decision(
     *,
     no_serve: bool,
@@ -1627,20 +1676,14 @@ def resolve_use_serve_decision(
     seeds: Sequence[int] | None = None,
 ) -> bool:
     """Shared serve-routing decision used identically by --dry-run and actual invocation."""
-    if no_serve or gpu_count > 1 or item_count < 1:
-        return False
-    # cf_serve_batch manifest carries a single integer seed; multi-seed runs execute directly.
-    if seeds is not None and len(seeds) > 1:
-        return False
-    from lib.cf_serve_batch import can_use_serve_batch
-    return bool(can_use_serve_batch(
+    return resolve_boltz2_execution_mode(
+        no_serve=no_serve,
         gpu_count=gpu_count,
         item_count=item_count,
-        eligible=True,
-        family="boltz2",
-        weights_bundle_id=bundle_id,
+        bundle_id=bundle_id,
         no_fp8=no_fp8,
-    ))
+        seeds=seeds,
+    ) in {"cross_job_resident", "batch_local_serve"}
 
 
 def run_single_yaml(
@@ -1688,28 +1731,15 @@ def run_single_yaml(
     print(f"[cf-boltz2] Stage 1 ({source}): {' '.join(feat_cmd)}", flush=True)
     subprocess.run(feat_cmd, check=True)
 
-    # Stage 2: cf-af3 direct fold against :ro bundle
-    fold_cmd = [
-        cf_af3_bin,
-        str(feat_dir),
-        f"--bundle={bundle}",
-        "--family=boltz2",
-        "--fold",
-        "--fast",
-        f"--recycles={int(recycling_steps)}",
-        f"--steps={int(sampling_steps)}",
-        f"--samples={int(diffusion_samples)}",
-        "--msa-draw=pass",
-        f"--out={fold_out}",
-    ]
-    if gpu_count > 1:
-        fold_cmd.append(f"--gpus={int(gpu_count)}")
-    if no_fp8:
-        fold_cmd.append("--no-fp8")
-    if req_seeds:
-        fold_cmd.append(f"--seeds={','.join(str(s) for s in req_seeds)}")
-    if step_scale is not None:
-        fold_cmd.append(f"--step-scale={step_scale}")
+    # Stage 2: cf-af3 direct native fold against :ro bundle via unified invocation builder
+    invocation = build_cf_boltz2_invocation(
+        cf_af3_bin=cf_af3_bin,
+        bundle=bundle,
+        item_flags=prep["serve_flags"],
+        gpu_count=gpu_count,
+        no_fp8=no_fp8,
+    )
+    fold_cmd = invocation.build_direct_cmd(feat_dir)
     print(f"[cf-boltz2] Stage 2 ({source}): {' '.join(fold_cmd)}", flush=True)
     subprocess.run(fold_cmd, check=True)
 
@@ -1794,7 +1824,7 @@ def main(argv: list[str] | None = None) -> int:
                 bundle_id = resolve_bundle_path(args.bundle).name
             except FileNotFoundError:
                 bundle_id = Path(args.bundle).name if args.bundle else "af3am-boltz2"
-            dry_use_serve = resolve_use_serve_decision(
+            dry_exec_mode = resolve_boltz2_execution_mode(
                 no_serve=bool(args.no_serve),
                 gpu_count=int(args.gpu_count),
                 item_count=len(yamls),
@@ -1802,8 +1832,11 @@ def main(argv: list[str] | None = None) -> int:
                 no_fp8=bool(args.no_fp8),
                 seeds=req_seeds,
             )
+            dry_use_serve = dry_exec_mode in {"cross_job_resident", "batch_local_serve"}
             plan = {
                 "family": "boltz2",
+                "runtime_backend": "colabfold_cuda",
+                "execution_mode": dry_exec_mode,
                 "yamls": [str(p) for p in yamls],
                 "sources": [p.stem for p in yamls],
                 "item_count": len(yamls),
@@ -1857,9 +1890,11 @@ def main(argv: list[str] | None = None) -> int:
                 seeds=req_seeds,
             )
 
+            timings_out_env = os.environ.get("BMS_CF_STAGE_TIMINGS_OUT", "").strip() or None
             ran_via_serve = False
+            resident_miss = False
             if use_serve:
-                from lib.cf_serve_batch import SCHEMA_MANIFEST, run_batch_manifest
+                from lib.cf_serve_batch import SCHEMA_MANIFEST, ServeJobFailedError, run_batch_manifest
                 from lib.cf_resident_pool import ResidentServerUnavailableError
 
                 serve_manifest: dict[str, Any] = {
@@ -1879,6 +1914,7 @@ def main(argv: list[str] | None = None) -> int:
                     "sampling_steps": int(args.sampling_steps),
                     "diffusion_samples": int(args.diffusion_samples),
                     "seed": req_seeds[0] if req_seeds else args.seed,
+                    "seeds": req_seeds,
                     "step_scale": args.step_scale,
                     "no_fp8": bool(args.no_fp8),
                     "bundle": str(bundle),
@@ -1887,18 +1923,36 @@ def main(argv: list[str] | None = None) -> int:
                     "cf_af3_bin": args.cf_af3_bin,
                     "work_dir": str(work_root.expanduser().resolve()),
                     "fallback_to_local_server": len(yamls) > 1,
+                    "request_id": os.environ.get("BMS_JOB_ID") or None,
+                    "attempt_id": os.environ.get("BMS_ATTEMPT_ID") or None,
+                    "timings_out": timings_out_env,
                 }
                 try:
-                    run_batch_manifest(serve_manifest)
+                    serve_receipt = run_batch_manifest(serve_manifest)
+                    if isinstance(serve_receipt, dict) and int(serve_receipt.get("failed_count", 0) or 0) > 0:
+                        first_err = next(
+                            (it for it in serve_receipt.get("items", []) if it.get("status") != "ok"),
+                            {},
+                        )
+                        rc = int(first_err.get("exit_code") or 1)
+                        raise SystemExit(rc if rc != 0 else 1)
                     ran_via_serve = True
+                except ServeJobFailedError as exc:
+                    print(str(exc), file=sys.stderr, flush=True)
+                    raise SystemExit(int(exc.exit_code) if exc.exit_code else 1)
                 except ResidentServerUnavailableError as exc:
+                    resident_miss = True
                     print(
-                        f"[cf-boltz2] Resident --serve unavailable ({exc}); falling back cleanly to direct execution",
+                        f"[cf-boltz2] Resident --serve unavailable ({exc}); falling back cleanly to direct native colabfold-cuda execution",
                         file=sys.stderr,
                         flush=True,
                     )
 
             if not ran_via_serve:
+                import time as _time
+                from lib.cf_resident_pool import build_stage_timings
+
+                t_direct0 = _time.monotonic()
                 all_rows: list[dict[str, Any]] = []
                 for yaml_path in yamls:
                     rows = run_single_yaml(
@@ -1921,6 +1975,19 @@ def main(argv: list[str] | None = None) -> int:
                         no_fp8=bool(args.no_fp8),
                     )
                     all_rows.extend(rows)
+                if timings_out_env:
+                    total_ms = max(0.0, (_time.monotonic() - t_direct0) * 1000.0)
+                    direct_timings = build_stage_timings(compute_ms=total_ms, total_ms=total_ms)
+                    direct_timings.update({
+                        "family": "boltz2",
+                        "runtime_backend": "colabfold_cuda",
+                        "execution_mode": "direct_native",
+                        "reuse_scope": "none",
+                        "resident_miss": resident_miss,
+                        "gpu_count": int(args.gpu_count),
+                        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+                    })
+                    _atomic_write_json(Path(timings_out_env).expanduser().resolve(), direct_timings)
         finally:
             if work_ctx is not None:
                 work_ctx.cleanup()

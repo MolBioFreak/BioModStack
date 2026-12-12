@@ -1109,3 +1109,627 @@ def test_pool_root_gpu_discovery_and_worker_standalone_fallback(tmp_path: Path) 
         rp.evict_all(pool_root)
     assert not rp.is_process_alive(st1["pid"], st1["start_ticks"])
 
+# ---------------------------------------------------------------------------
+# C1.06 Discriminating Acceptance Suite (R1.06)
+# ---------------------------------------------------------------------------
+
+def _make_programmable_cf_server(
+    tmp_path: Path,
+    *,
+    tag: str,
+    trace_file: Path,
+    delay_seconds: float = 0.0,
+    exit_code: int = 0,
+    emit_stale_first: bool = False,
+    write_decoy_on_fail: bool = False,
+    write_bound_meta: bool = True,
+) -> tuple[Path, Path]:
+    """Create a mock af3-featurise + cf-af3 supporting direct & --serve with programmable C1.06 fault modes."""
+    feat_bin = _write_executable(
+        tmp_path / f"mock_c106_feat_{tag}.py",
+        f"""#!{sys.executable}
+import json, pathlib, sys
+args = sys.argv[1:]
+out_dir = None
+for i, tok in enumerate(args):
+    if tok.startswith('--out='):
+        out_dir = tok.split('=', 1)[1]
+    elif tok == '--out' and i + 1 < len(args):
+        out_dir = args[i + 1]
+if not out_dir and args and not args[0].startswith('-'):
+    out_dir = args[0]
+assert out_dir, f'missing out_dir in {{args}}'
+p = pathlib.Path(out_dir)
+p.mkdir(parents=True, exist_ok=True)
+(p / 'featurised.bin').write_text(json.dumps({{'args': args}}), encoding='utf-8')
+""",
+    )
+    cf_bin = _write_executable(
+        tmp_path / f"mock_c106_cf_{tag}.py",
+        f"""#!{sys.executable}
+import json, os, pathlib, sys, time
+TRACE = pathlib.Path({str(trace_file)!r})
+DELAY = {float(delay_seconds)!r}
+EXIT_CODE = {int(exit_code)!r}
+EMIT_STALE = {bool(emit_stale_first)!r}
+DECOY_ON_FAIL = {bool(write_decoy_on_fail)!r}
+WRITE_META = {bool(write_bound_meta)!r}
+
+def log_ev(ev):
+    ev['pid'] = os.getpid()
+    ev['cuda_visible_devices'] = os.environ.get('CUDA_VISIBLE_DEVICES')
+    ev['ts'] = time.time()
+    with TRACE.open('a', encoding='utf-8') as fh:
+        fh.write(json.dumps(ev) + chr(10))
+
+def emit_outputs(out_dir: pathlib.Path, *, stem: str, ext: str):
+    if out_dir.suffix in ('.pdb', '.cif'):
+        out_dir.parent.mkdir(parents=True, exist_ok=True)
+        s = out_dir.stem
+        if out_dir.suffix == '.pdb':
+            out_dir.write_text('ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 90.00           C' + chr(10) + 'END' + chr(10), encoding='utf-8')
+        else:
+            out_dir.write_text(f'data_{{s}}' + chr(10) + f'# c106_ok pid={{os.getpid()}}' + chr(10), encoding='utf-8')
+        (out_dir.parent / f'{{s}}_summary_confidences.json').write_text(json.dumps({{'ptm': 0.91, 'iptm': 0.85, 'ranking_score': 0.88}}), encoding='utf-8')
+        (out_dir.parent / f'{{s}}_confidences.json').write_text(json.dumps({{'atom_plddts': [92.0, 93.0]}}), encoding='utf-8')
+        (out_dir.parent / f'{{s}}_ranking_scores.csv').write_text('seed,sample,ranking_score' + chr(10) + '42,0,0.88' + chr(10), encoding='utf-8')
+        return
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if ext == 'pdb':
+        (out_dir / 'sample_0.pdb').write_text('ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 90.00           C' + chr(10) + 'END' + chr(10), encoding='utf-8')
+    else:
+        (out_dir / f'{{stem}}.cif').write_text(f'data_{{stem}}' + chr(10) + f'# c106_ok pid={{os.getpid()}}' + chr(10), encoding='utf-8')
+    (out_dir / 'summary_confidence.json').write_text(json.dumps({{'ptm': 0.91, 'iptm': 0.85, 'ranking_score': 0.88}}), encoding='utf-8')
+
+args = sys.argv[1:]
+serve_dir = None
+family = 'boltz2'
+for tok in args:
+    if tok.startswith('--serve='):
+        serve_dir = pathlib.Path(tok.split('=', 1)[1])
+    elif tok.startswith('--family='):
+        family = tok.split('=', 1)[1]
+
+if serve_dir is None:
+    out_dir = None
+    for tok in args:
+        if tok.startswith('--out='):
+            out_dir = pathlib.Path(tok.split('=', 1)[1])
+    log_ev({{'event': 'direct_exec', 'family': family, 'args': args}})
+    if DELAY > 0:
+        time.sleep(DELAY)
+    if EXIT_CODE == 0:
+        assert out_dir is not None
+        emit_outputs(out_dir, stem='direct', ext='pdb' if family == 'boltz2' else 'cif')
+    elif DECOY_ON_FAIL and out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / 'decoy_partial.cif').write_text('PARTIAL_BAD', encoding='utf-8')
+    sys.exit(EXIT_CODE)
+
+serve_dir.mkdir(parents=True, exist_ok=True)
+log_ev({{'event': 'server_start', 'family': family, 'args': args}})
+print(f'cf-af3: serving {{serve_dir}}', flush=True)
+while True:
+    jobs = sorted(p for p in serve_dir.iterdir() if p.is_file() and p.name.endswith('.job'))
+    if not jobs:
+        time.sleep(0.01)
+        continue
+    jp = jobs[0]
+    jid = jp.stem
+    body = jp.read_text(encoding='utf-8')
+    jp.unlink(missing_ok=True)
+    if body.strip() == 'quit':
+        log_ev({{'event': 'server_quit'}})
+        sys.exit(0)
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    out_dir = None
+    for tok in lines[1:]:
+        if tok.startswith('--out='):
+            out_dir = pathlib.Path(tok.split('=', 1)[1])
+    if EMIT_STALE:
+        stale_tmp = serve_dir / f'{{jid}}.done.tmp'
+        stale_tmp.write_text('0 request_id=stale-wrong-req attempt_id=stale-att server_pid=999999' + chr(10), encoding='utf-8')
+        os.replace(stale_tmp, serve_dir / f'{{jid}}.done')
+        log_ev({{'event': 'stale_emitted', 'job_id': jid}})
+        time.sleep(0.08)
+    if DELAY > 0:
+        time.sleep(DELAY)
+    if EXIT_CODE == 0 and out_dir is not None:
+        emit_outputs(out_dir, stem=jid, ext='pdb' if family == 'boltz2' else 'cif')
+    elif DECOY_ON_FAIL and out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / 'decoy_partial.cif').write_text('PARTIAL_BAD', encoding='utf-8')
+    (serve_dir / f'{{jid}}.log').write_text(f'c106 job={{jid}} rc={{EXIT_CODE}}' + chr(10), encoding='utf-8')
+    done_tmp = serve_dir / f'{{jid}}.done.tmp'
+    if WRITE_META:
+        done_tmp.write_text(f'{{EXIT_CODE}} job_token={{jid}} server_pid={{os.getpid()}}' + chr(10), encoding='utf-8')
+    else:
+        done_tmp.write_text(f'{{EXIT_CODE}}' + chr(10), encoding='utf-8')
+    os.replace(done_tmp, serve_dir / f'{{jid}}.done')
+    log_ev({{'event': 'job_done', 'job_id': jid, 'exit_code': EXIT_CODE}})
+""",
+    )
+    return feat_bin, cf_bin
+
+
+def test_c106_unified_invocation_builder_parity_direct_serve_resident_and_sharding(tmp_path: Path) -> None:
+    """C1.06: One shared invocation builder serves direct native, batch-local serve, and cross-job resident paths."""
+    import run_cf_boltz2_adapter as b2_adapter
+
+    # Exact parity between build_cf_native_invocation.build_serve_server_cmd and build_cf_serve_inner_cmd
+    for fam, bundle_id in [
+        ("protenix2", "af3am-protenix2"),
+        ("opendde_v2", "af3am-opendde_v2"),
+        ("boltz2", "af3am-boltz2"),
+        ("ef2", "af3am-esmfold2_1_fast+af3am-esmc"),
+        ("bioemu2", "af3am-bioemu2"),
+    ]:
+        inv = rp.build_cf_native_invocation(
+            family=fam,
+            bundle=f"/cf_weights/{bundle_id}" if fam != "ef2" else "/cf_weights/af3am-esmfold2_1_fast",
+            esmc_bundle="/cf_weights/af3am-esmc" if fam == "ef2" else None,
+            no_fp8=(fam != "bioemu2"),
+            gpu_count=1,
+            item_flags=("--out=/tmp/out",),
+        )
+        serve_cmd = inv.build_serve_server_cmd("/spool")
+        inner_cmd = rp.build_cf_serve_inner_cmd(
+            family=fam, weights_bundle_id=bundle_id, serve_dir="/spool",
+            weights_mount="/cf_weights", no_fp8=(fam != "bioemu2"),
+        )
+        assert serve_cmd == inner_cmd
+        direct_cmd = inv.build_direct_cmd("/tmp/feat")
+        assert direct_cmd[0] == serve_cmd[0]
+        assert direct_cmd[1] == "/tmp/feat"
+        for arg in inv.server_base_args:
+            assert arg in direct_cmd and arg in serve_cmd
+        assert "--out=/tmp/out" in direct_cmd and "--out=/tmp/out" in inv.build_serve_job_flags()
+
+    # Boltz2 adapter uses the same unified builder and preserves multi-GPU sharding on direct while rejecting --serve
+    b_path = tmp_path / "af3am-boltz2"
+    b_path.mkdir()
+    b2_inv_2gpu = b2_adapter.build_cf_boltz2_invocation(
+        cf_af3_bin="cf-af3", bundle=b_path, item_flags=("--samples=2", "--out=/tmp/o"), gpu_count=2, no_fp8=True
+    )
+    direct_2gpu = b2_inv_2gpu.build_direct_cmd("/tmp/feat")
+    assert "--gpus=2" in direct_2gpu
+    assert "--no-fp8" in direct_2gpu
+    with pytest.raises(ValueError, match="single-GPU"):
+        b2_inv_2gpu.build_serve_server_cmd("/tmp/serve")
+    assert b2_adapter.build_cf_boltz2_serve_server_cmd(
+        cf_af3_bin="cf-af3", bundle=b_path, serve_dir=tmp_path / "s", no_fp8=True
+    ) == b2_adapter.build_cf_boltz2_invocation(
+        cf_af3_bin="cf-af3", bundle=b_path, gpu_count=1, no_fp8=True
+    ).build_serve_server_cmd(tmp_path / "s")
+
+
+def test_c106_cold_vs_warm_process_identity_reuse_scope_and_non_sql_stage_timings(tmp_path: Path) -> None:
+    """C1.06: Distinguish direct_native, batch_local_serve, and cross_job_resident with process identity & file-only stage timings."""
+    weights_dir, ccd = _prepare_af3_weights(tmp_path, "boltz2")
+    trace = tmp_path / "c106_cold_warm.jsonl"
+    feat_bin, cf_bin = _make_programmable_cf_server(tmp_path, tag="cw", trace_file=trace)
+    y1 = tmp_path / "cand_a.yaml"
+    y2 = tmp_path / "cand_b.yaml"
+    for yp, seq in [(y1, "ACDEFGH"), (y2, "GHIKLMN")]:
+        yp.write_text(f"version: 1\nsequences:\n  - protein:\n      id: A\n      sequence: {seq}\n      msa: empty\n", encoding="utf-8")
+
+    # (A) Cold direct native via adapter --no-serve
+    direct_timings_path = tmp_path / "timings_direct.json"
+    env_direct = os.environ.copy()
+    env_direct[rp.ENV_RESIDENT_ENABLED] = "0"
+    env_direct["BMS_CF_STAGE_TIMINGS_OUT"] = str(direct_timings_path)
+    env_direct["CUDA_VISIBLE_DEVICES"] = "0"
+    subprocess.run(
+        [
+            sys.executable, str(SCRIPTS_DIR / "run_cf_boltz2_adapter.py"),
+            "--yaml", str(y1), "--output-dir", str(tmp_path / "out_direct"),
+            "--output-format", "pdb", "--recycling-steps", "1", "--sampling-steps", "5", "--diffusion-samples", "1",
+            "--bundle", str(weights_dir / "af3am-boltz2"), "--ccd", str(ccd),
+            "--af3-featurise-bin", str(feat_bin), "--cf-af3-bin", str(cf_bin), "--no-serve",
+        ],
+        check=True,
+        env=env_direct,
+    )
+    dt = json.loads(direct_timings_path.read_text(encoding="utf-8"))
+    assert dt["schema_name"] == rp.STAGE_TIMINGS_SCHEMA
+    assert dt["storage"] == "file_receipt_only"
+    assert dt["execution_mode"] == "direct_native"
+    assert dt["reuse_scope"] == "none"
+    assert dt["runtime_backend"] == "colabfold_cuda"
+    for key in ("startup_ms", "load_ms", "queue_ms", "transfer_ms", "compute_ms", "ingestion_ms", "total_ms"):
+        assert key in dt and dt[key] >= 0.0
+
+    # (B) Cold batch-local serve (no resident pool; 2 items share one ephemeral server)
+    bl_timings_path = tmp_path / "timings_batch_local.json"
+    old_enabled = os.environ.get(rp.ENV_RESIDENT_ENABLED)
+    os.environ[rp.ENV_RESIDENT_ENABLED] = "0"
+    try:
+        bl_receipt = sb.run_batch_manifest({
+            "schema_name": sb.SCHEMA_MANIFEST, "schema_version": 1, "family": "boltz2", "gpus": 1,
+            "yamls": [str(y1), str(y2)], "output_dir": str(tmp_path / "out_batch_local"),
+            "output_format": "pdb", "recycling_steps": 1, "sampling_steps": 5, "diffusion_samples": 1,
+            "bundle": str(weights_dir / "af3am-boltz2"), "ccd": str(ccd),
+            "af3_featurise_bin": str(feat_bin), "cf_af3_bin": str(cf_bin),
+            "work_dir": str(tmp_path / "work_bl"), "timings_out": str(bl_timings_path),
+        })
+    finally:
+        if old_enabled is None:
+            os.environ.pop(rp.ENV_RESIDENT_ENABLED, None)
+        else:
+            os.environ[rp.ENV_RESIDENT_ENABLED] = old_enabled
+    assert bl_receipt["execution_mode"] == "batch_local_serve"
+    assert bl_receipt["reuse_scope"] == "batch_local"
+    assert bl_receipt["resident_serve_used"] is False
+    assert [it["source_id"] for it in bl_receipt["items"]] == ["cand_a", "cand_b"]
+    assert len(bl_receipt["process_identities"]) == 1
+    assert bl_receipt["process_identities"][0]["mode"] == "batch_local_serve"
+    bl_t = json.loads(bl_timings_path.read_text(encoding="utf-8"))
+    assert bl_t["storage"] == "file_receipt_only" and bl_t["execution_mode"] == "batch_local_serve"
+
+    # (C) Warm cross-job resident reuse across 2 independent jobs -> SAME pid & start_ticks, 0ms warm startup/load
+    pool_root = tmp_path / "pool_cw"
+    spec = rp.ResidentServerSpec("boltz2", "af3am-boltz2", "mock", "0")
+    st = rp.ensure_resident_server(
+        pool_root, spec, [sys.executable, str(cf_bin), "-", "--family=boltz2"],
+        startup_timeout=15.0, start_watchdog=False,
+    )
+    assert st["startup_ms"] >= 0.0 and st["load_ms"] >= 0.0
+    try:
+        receipts = []
+        for idx, yp in enumerate([y1, y2], start=1):
+            t_out = tmp_path / f"timings_warm_{idx}.json"
+            prev_dir = os.environ.get(rp.ENV_RESIDENT_DIR)
+            prev_en = os.environ.get(rp.ENV_RESIDENT_ENABLED)
+            os.environ[rp.ENV_RESIDENT_DIR] = st["spool_dir"]
+            os.environ[rp.ENV_RESIDENT_ENABLED] = "1"
+            try:
+                rec = sb.run_batch_manifest({
+                    "schema_name": sb.SCHEMA_MANIFEST, "schema_version": 1, "family": "boltz2", "gpus": 1,
+                    "yamls": [str(yp)], "output_dir": str(tmp_path / f"out_warm_{idx}"),
+                    "output_format": "pdb", "recycling_steps": 1, "sampling_steps": 5, "diffusion_samples": 1,
+                    "bundle": str(weights_dir / "af3am-boltz2"), "ccd": str(ccd),
+                    "af3_featurise_bin": str(feat_bin), "cf_af3_bin": str(cf_bin),
+                    "work_dir": str(tmp_path / f"work_warm_{idx}"),
+                    "fallback_to_local_server": False,
+                    "request_id": f"req-warm-{idx}", "attempt_id": "att-1",
+                    "timings_out": str(t_out),
+                })
+            finally:
+                if prev_dir is None:
+                    os.environ.pop(rp.ENV_RESIDENT_DIR, None)
+                else:
+                    os.environ[rp.ENV_RESIDENT_DIR] = prev_dir
+                if prev_en is None:
+                    os.environ.pop(rp.ENV_RESIDENT_ENABLED, None)
+                else:
+                    os.environ[rp.ENV_RESIDENT_ENABLED] = prev_en
+            receipts.append((rec, json.loads(t_out.read_text(encoding="utf-8"))))
+        for rec, tdoc in receipts:
+            assert rec["execution_mode"] == "cross_job_resident"
+            assert rec["reuse_scope"] == "cross_job_resident"
+            assert rec["resident_serve_used"] is True
+            assert rec["process_identities"][0]["pid"] == st["pid"]
+            assert rec["process_identities"][0]["start_ticks"] == st["start_ticks"]
+            assert rec["stage_timings"]["startup_ms"] == 0.0
+            assert rec["stage_timings"]["load_ms"] == 0.0
+            assert tdoc["storage"] == "file_receipt_only"
+            assert tdoc["execution_mode"] == "cross_job_resident"
+        # Warm pid differs from ephemeral batch-local pid, and both warm jobs shared the exact same server pid
+        assert receipts[0][0]["process_identities"][0]["pid"] == receipts[1][0]["process_identities"][0]["pid"]
+        assert receipts[0][0]["process_identities"][0]["pid"] != bl_receipt["process_identities"][0]["pid"]
+    finally:
+        rp.evict_all(pool_root)
+
+
+def test_c106_absent_server_resident_miss_stays_direct_native_and_preserves_devices(tmp_path: Path) -> None:
+    """C1.06: Absent resident server raises ResidentServerUnavailableError when local fallback disabled; adapter stays direct native & preserves devices/sharding."""
+    weights_dir, ccd = _prepare_af3_weights(tmp_path, "boltz2")
+    trace = tmp_path / "c106_absent.jsonl"
+    feat_bin, cf_bin = _make_programmable_cf_server(tmp_path, tag="abs", trace_file=trace)
+
+    # (A) run_pipelined_batch with fallback_to_local_server=False MUST NOT spawn a batch-local server on resident miss
+    feat_dir = tmp_path / "feat_one"
+    feat_dir.mkdir()
+    (feat_dir / "featurised.bin").write_text("ok", encoding="utf-8")
+    res_out: dict[str, Any] = {}
+    with pytest.raises(rp.ResidentServerUnavailableError):
+        sb.run_pipelined_batch(
+            [sys.executable, str(cf_bin), "-", "--family=boltz2"],
+            items=["only"],
+            featurise_fn=lambda item: sb.PreparedServeJob(
+                featurised_dir=feat_dir, flags=[f"--out={tmp_path / 'o'}"]
+            ),
+            finalize_fn=lambda item, prep, rc, log: (item, rc),
+            serve_dir=tmp_path / "serve_should_not_run",
+            gpus=1,
+            resident_family="boltz2",
+            resident_bundle_id="af3am-boltz2",
+            allow_resident=True,
+            fallback_to_local_server=False,
+            resident_used_out=res_out,
+            env={rp.ENV_RESIDENT_ENABLED: "1", rp.ENV_RESIDENT_DIR: str(tmp_path / "missing_spool")},
+        )
+    assert res_out.get("execution_mode") == "resident_miss"
+    assert res_out.get("resident_miss") is True
+    assert _read_trace(trace) == []  # Zero server process spawned!
+
+    # (B) End-to-end Boltz2 adapter on absent resident server stays direct native colabfold_cuda and preserves CUDA_VISIBLE_DEVICES
+    yp = tmp_path / "single.yaml"
+    yp.write_text("version: 1\nsequences:\n  - protein:\n      id: A\n      sequence: ACDEFGH\n      msa: empty\n", encoding="utf-8")
+    timings_p = tmp_path / "miss_timings.json"
+    env = os.environ.copy()
+    env[rp.ENV_RESIDENT_ENABLED] = "1"
+    env[rp.ENV_RESIDENT_DIR] = str(tmp_path / "missing_spool")
+    env["CUDA_VISIBLE_DEVICES"] = "3"
+    env["BMS_CF_STAGE_TIMINGS_OUT"] = str(timings_p)
+    subprocess.run(
+        [
+            sys.executable, str(SCRIPTS_DIR / "run_cf_boltz2_adapter.py"),
+            "--yaml", str(yp), "--output-dir", str(tmp_path / "out_miss"),
+            "--output-format", "pdb", "--recycling-steps", "1", "--sampling-steps", "5", "--diffusion-samples", "1",
+            "--bundle", str(weights_dir / "af3am-boltz2"), "--ccd", str(ccd),
+            "--af3-featurise-bin", str(feat_bin), "--cf-af3-bin", str(cf_bin),
+        ],
+        check=True,
+        env=env,
+    )
+    events = _read_trace(trace)
+    assert len(events) == 1 and events[0]["event"] == "direct_exec"
+    assert events[0]["cuda_visible_devices"] == "3"
+    tdoc = json.loads(timings_p.read_text(encoding="utf-8"))
+    assert tdoc["runtime_backend"] == "colabfold_cuda"
+    assert tdoc["execution_mode"] == "direct_native"
+    assert tdoc["cuda_visible_devices"] == "3"
+
+    # (C) Multi-GPU sharding (--gpu-count 2, CUDA_VISIBLE_DEVICES=0,1) stays direct native with --gpus=2
+    env_2g = os.environ.copy()
+    env_2g[rp.ENV_RESIDENT_ENABLED] = "1"
+    env_2g["CUDA_VISIBLE_DEVICES"] = "0,1"
+    subprocess.run(
+        [
+            sys.executable, str(SCRIPTS_DIR / "run_cf_boltz2_adapter.py"),
+            "--yaml", str(yp), "--output-dir", str(tmp_path / "out_2g"),
+            "--output-format", "pdb", "--recycling-steps", "1", "--sampling-steps", "5", "--diffusion-samples", "1",
+            "--gpu-count", "2",
+            "--bundle", str(weights_dir / "af3am-boltz2"), "--ccd", str(ccd),
+            "--af3-featurise-bin", str(feat_bin), "--cf-af3-bin", str(cf_bin),
+        ],
+        check=True,
+        env=env_2g,
+    )
+    events2 = _read_trace(trace)
+    assert events2[-1]["event"] == "direct_exec"
+    assert "--gpus=2" in events2[-1]["args"]
+    assert events2[-1]["cuda_visible_devices"] == "0,1"
+
+
+def test_c106_stale_reply_dropped_without_deleting_completed_science(tmp_path: Path) -> None:
+    """C1.06: Stale bound replies (wrong request_id/attempt_id/server_pid or backdated mtime) are dropped without deleting completed science."""
+    trace = tmp_path / "c106_stale.jsonl"
+    _, cf_bin = _make_programmable_cf_server(
+        tmp_path, tag="stale", trace_file=trace, emit_stale_first=True, write_bound_meta=True
+    )
+    pool_root = tmp_path / "pool_stale"
+    spec = rp.ResidentServerSpec("protenix2", "af3am-protenix2", "mock", "0")
+    st = rp.ensure_resident_server(
+        pool_root, spec, [sys.executable, str(cf_bin), "-", "--family=protenix2"],
+        startup_timeout=15.0, start_watchdog=False,
+    )
+    try:
+        feat_dir = tmp_path / "feat_stale"
+        feat_dir.mkdir()
+        (feat_dir / "featurised.bin").write_text("ok", encoding="utf-8")
+        out_dir = tmp_path / "out_stale"
+        out_dir.mkdir()
+        # Previously completed science file MUST survive stale-reply drop intact!
+        sentinel = out_dir / "completed_prior_science.cif"
+        sentinel.write_text("data_completed_prior_science\n", encoding="utf-8")
+
+        client = rp.ResidentServeClient(st["spool_dir"], poll_interval=0.01)
+        rc, _log = client.submit(
+            "item1",
+            feat_dir,
+            [f"--out={out_dir}"],
+            timeout=10.0,
+            request_id="req-current-1",
+            attempt_id="att-2",
+        )
+        assert rc == 0
+        assert len(client.dropped_stale_replies) >= 1
+        assert client.dropped_stale_replies[0]["reason"] == "request_id_mismatch"
+        # Genuine output copied back AND prior completed science untouched
+        assert sentinel.read_text(encoding="utf-8") == "data_completed_prior_science\n"
+        assert any(p.name.endswith(".cif") and p.name != sentinel.name for p in out_dir.iterdir())
+
+        # Direct parse_bound_done_reply checks for attempt_id, server_start_ticks, and stale mtime
+        fake_job = tmp_path / "probe.job"
+        fake_done = tmp_path / "probe.done"
+        fake_job.write_text("x\n", encoding="utf-8")
+        fake_done.write_text("0 request_id=r1 attempt_id=a1 server_start_ticks=123\n", encoding="utf-8")
+        ok, _rc, reason, _m = rp.parse_bound_done_reply(
+            fake_done, expected_request_id="r1", expected_attempt_id="a2", wait_grace=0.0
+        )
+        assert ok is False and reason == "attempt_id_mismatch"
+        ok2, _rc2, reason2, _m2 = rp.parse_bound_done_reply(
+            fake_done, expected_request_id="r1", expected_attempt_id="a1", expected_server_start_ticks=999, wait_grace=0.0
+        )
+        assert ok2 is False and reason2 == "server_start_ticks_mismatch"
+        os.utime(fake_done, ns=(1_000_000_000, 1_000_000_000))
+        ok3, _rc3, reason3, _m3 = rp.parse_bound_done_reply(
+            fake_done, job_path=fake_job, min_mtime_ns=2_000_000_000, wait_grace=0.0
+        )
+        assert ok3 is False and reason3 == "stale_mtime_before_submission"
+    finally:
+        rp.evict_all(pool_root)
+
+
+def test_c106_nonzero_exit_remains_failure_across_direct_batch_resident_and_boltz2(tmp_path: Path) -> None:
+    """C1.06: Nonzero native exit code stays a hard failure everywhere and never copies partial decoy outputs."""
+    weights_dir, ccd = _prepare_af3_weights(tmp_path, "boltz2")
+    trace = tmp_path / "c106_fail.jsonl"
+    feat_bin, cf_bin = _make_programmable_cf_server(
+        tmp_path, tag="fail7", trace_file=trace, exit_code=7, write_decoy_on_fail=True
+    )
+    feat_dir = tmp_path / "feat_f"
+    feat_dir.mkdir()
+    (feat_dir / "featurised.bin").write_text("ok", encoding="utf-8")
+
+    # (A) Batch-local ServeBatchServer + run_pipelined_batch preserves exit_code=7
+    with pytest.raises(sb.ServeJobFailedError) as exc_info:
+        sb.run_pipelined_batch(
+            [sys.executable, str(cf_bin), "-", "--family=boltz2"],
+            items=["bad1"],
+            featurise_fn=lambda item: sb.PreparedServeJob(
+                featurised_dir=feat_dir, flags=[f"--out={tmp_path / 'bl_fail_out'}"]
+            ),
+            finalize_fn=lambda item, prep, rc, log: (item, rc),
+            serve_dir=tmp_path / "serve_fail",
+            allow_resident=False,
+            fail_fast=True,
+        )
+    assert exc_info.value.exit_code == 7
+
+    # (B) Cross-job ResidentServeClient returns rc=7 AND does NOT copy decoy outputs back
+    pool_root = tmp_path / "pool_fail"
+    spec = rp.ResidentServerSpec("boltz2", "af3am-boltz2", "mock", "0")
+    st = rp.ensure_resident_server(
+        pool_root, spec, [sys.executable, str(cf_bin), "-", "--family=boltz2"],
+        startup_timeout=15.0, start_watchdog=False,
+    )
+    try:
+        res_out_dir = tmp_path / "res_fail_out"
+        client = rp.ResidentServeClient(st["spool_dir"], poll_interval=0.01)
+        rc, _log = client.submit("bad_res", feat_dir, [f"--out={res_out_dir}"], timeout=10.0)
+        assert rc == 7
+        assert not (res_out_dir / "decoy_partial.cif").exists()
+
+        # (C) run_cf_boltz2_adapter.py exits NONZERO (7) on resident serve AND on direct native
+        yp = tmp_path / "fail_bz.yaml"
+        yp.write_text("version: 1\nsequences:\n  - protein:\n      id: A\n      sequence: ACDEFGH\n      msa: empty\n", encoding="utf-8")
+        env_res = os.environ.copy()
+        env_res[rp.ENV_RESIDENT_ENABLED] = "1"
+        env_res[rp.ENV_RESIDENT_DIR] = st["spool_dir"]
+        proc_res = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "run_cf_boltz2_adapter.py"),
+                "--yaml", str(yp), "--output-dir", str(tmp_path / "bz_fail_res"),
+                "--output-format", "pdb", "--recycling-steps", "1", "--sampling-steps", "5", "--diffusion-samples", "1",
+                "--bundle", str(weights_dir / "af3am-boltz2"), "--ccd", str(ccd),
+                "--af3-featurise-bin", str(feat_bin), "--cf-af3-bin", str(cf_bin),
+            ],
+            env=env_res,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_res.returncode == 7
+
+        env_dir = os.environ.copy()
+        env_dir[rp.ENV_RESIDENT_ENABLED] = "0"
+        proc_dir = subprocess.run(
+            [
+                sys.executable, str(SCRIPTS_DIR / "run_cf_boltz2_adapter.py"),
+                "--yaml", str(yp), "--output-dir", str(tmp_path / "bz_fail_dir"),
+                "--output-format", "pdb", "--recycling-steps", "1", "--sampling-steps", "5", "--diffusion-samples", "1",
+                "--bundle", str(weights_dir / "af3am-boltz2"), "--ccd", str(ccd),
+                "--af3-featurise-bin", str(feat_bin), "--cf-af3-bin", str(cf_bin), "--no-serve",
+            ],
+            env=env_dir,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_dir.returncode != 0
+    finally:
+        rp.evict_all(pool_root)
+
+
+def test_c106_lost_ack_late_return_reconciles_through_owner_without_blind_rerun(tmp_path: Path) -> None:
+    """C1.06: Lost ack raises reconcilable error without blind rerun; late return reconciles completed science with execution count == 1."""
+    trace = tmp_path / "c106_late.jsonl"
+    _, cf_bin = _make_programmable_cf_server(
+        tmp_path, tag="slow", trace_file=trace, delay_seconds=0.35, exit_code=0
+    )
+    pool_root = tmp_path / "pool_late"
+    spec = rp.ResidentServerSpec("protenix2", "af3am-protenix2", "mock", "0")
+    st = rp.ensure_resident_server(
+        pool_root, spec, [sys.executable, str(cf_bin), "-", "--family=protenix2"],
+        startup_timeout=15.0, start_watchdog=False,
+    )
+    try:
+        feat_dir = tmp_path / "feat_late"
+        feat_dir.mkdir()
+        (feat_dir / "featurised.bin").write_text("ok", encoding="utf-8")
+        out_dir = tmp_path / "out_late"
+        client = rp.ResidentServeClient(st["spool_dir"], poll_interval=0.01)
+
+        # 1. Short timeout loses ack while resident server is still running
+        with pytest.raises(rp.ResidentAckLostError) as exc_info:
+            client.submit(
+                "late_item",
+                feat_dir,
+                [f"--out={out_dir}"],
+                timeout=0.08,
+                request_id="req-late-1",
+                attempt_id="att-1",
+            )
+        assert exc_info.value.reconcilable is True
+        assert exc_info.value.request_id == "req-late-1"
+        assert exc_info.value.attempt_id == "att-1"
+
+        # 2. Reconcile through present owner (or re-submitting same request_id+attempt_id) waits for the SAME in-flight work
+        #    and recovers completed science verbatim WITHOUT submitting a second job!
+        rec = rp.reconcile_resident_attempt(
+            st["spool_dir"], "req-late-1", "att-1", wait_timeout=5.0, poll_interval=0.01
+        )
+        assert rec["status"] == "completed"
+        assert rec["exit_code"] == 0
+        assert (out_dir / "summary_confidence.json").is_file()
+        assert any(p.name.endswith(".cif") for p in out_dir.iterdir())
+
+        # 3. Subsequent duplicate submit of already-reconciled (request_id, attempt_id) ALSO does NOT rerun!
+        rc_dup, _log_dup = client.submit(
+            "late_item",
+            feat_dir,
+            [f"--out={out_dir}"],
+            timeout=5.0,
+            request_id="req-late-1",
+            attempt_id="att-1",
+        )
+        assert rc_dup == 0
+        job_dones = [e for e in _read_trace(trace) if e.get("event") == "job_done"]
+        assert len(job_dones) == 1  # Proven ZERO blind rerun!
+
+        # 4. Also verify run_pipelined_batch surfaces reconcilable ServeJobTimeoutError and NEVER falls back to local server rerun
+        out_dir2 = tmp_path / "out_late_batch"
+        with pytest.raises(sb.ServeJobTimeoutError) as b_exc:
+            sb.run_pipelined_batch(
+                [sys.executable, str(cf_bin), "-", "--family=protenix2"],
+                items=["late2"],
+                featurise_fn=lambda item: sb.PreparedServeJob(
+                    featurised_dir=feat_dir, flags=[f"--out={out_dir2}"]
+                ),
+                finalize_fn=lambda item, prep, rc, log: (item, rc),
+                serve_dir=tmp_path / "serve_no_fallback",
+                job_timeout=0.08,
+                gpus=1,
+                resident_family="protenix2",
+                resident_bundle_id="af3am-protenix2",
+                allow_resident=True,
+                fallback_to_local_server=True,
+                request_id="req-late-batch",
+                attempt_id="att-1",
+                env={rp.ENV_RESIDENT_ENABLED: "1", rp.ENV_RESIDENT_DIR: st["spool_dir"]},
+            )
+        assert b_exc.value.reconcilable is True
+        assert b_exc.value.request_id == "req-late-batch:item0"
+        rec2 = rp.reconcile_resident_attempt(
+            st["spool_dir"], b_exc.value.request_id, b_exc.value.attempt_id, wait_timeout=5.0, poll_interval=0.01
+        )
+        assert rec2["status"] == "completed" and rec2["exit_code"] == 0
+        assert (out_dir2 / "summary_confidence.json").is_file()
+        # Only 1 server ever started (no local fallback server spawned!)
+        server_starts = [e for e in _read_trace(trace) if e.get("event") == "server_start"]
+        assert len(server_starts) == 1
+        job_dones2 = [e for e in _read_trace(trace) if e.get("event") == "job_done"]
+        assert len(job_dones2) == 2  # 1 for req-late-1 + 1 for req-late-batch
+    finally:
+        rp.evict_all(pool_root)

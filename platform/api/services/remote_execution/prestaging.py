@@ -589,7 +589,10 @@ async def _compile_prestage_invocation(
     from component_runtime import canonical_bytes
     from paths import get_container_dir, get_weights_root
     from services.boltz_launch_authority import build_authority as build_boltz_authority, transport as boltz_transport
-    from services.colabfold_cuda_policy import resolve_workflow_colabfold_cuda_flags
+    from services.colabfold_cuda_policy import (
+        compute_policy_input_fingerprint,
+        resolve_workflow_colabfold_cuda_flags,
+    )
     from services.core_protein_scientific_contract import workflow_params
     from services.nextflow import (
         _apply_protenix_preflight,
@@ -618,16 +621,25 @@ async def _compile_prestage_invocation(
     if is_protenix:
         launch_params, _notes = _apply_protenix_preflight(launch_params)
 
+    cf_target_id = str(getattr(job_proxy, "execution_target_id", None) or "").strip() or None
+    cf_target_kind = "remote" if cf_target_id else "local"
     cf_res = resolve_workflow_colabfold_cuda_flags(
         model_id,
         launch_params,
         mode=mode,
-        container_root=get_container_dir(),
-        weights_root=get_weights_root(),
-        require_installed=True,
+        container_root=None if cf_target_id else get_container_dir(),
+        weights_root=None if cf_target_id else get_weights_root(),
+        require_installed=not bool(cf_target_id),
+        target_kind=cf_target_kind,
+        target_id=cf_target_id,
     )
     if cf_res.get("params_updates"):
         launch_params = {**launch_params, **cf_res["params_updates"]}
+    cf_cache_key = (
+        f"{getattr(job_proxy, 'id', '')}:"
+        f"{compute_policy_input_fingerprint(model_id, launch_params, mode=mode, target_kind=cf_target_kind, target_id=cf_target_id)}"
+    )
+    cf_frozen = {**cf_res, "_policy_cache_key": cf_cache_key}
 
     gpu_id = _resolve_launch_gpu_id(job_proxy, launch_params, model_id)
     if gpu_id is not None:
@@ -647,6 +659,7 @@ async def _compile_prestage_invocation(
             job_proxy,
             launch_params,
             output_dir,
+            cf_policy_decision=cf_frozen,
         )
         if needs_component_runtime(prepared_invocation):
             raise _PrestageSkipped("Component-runtime workflows require an admitted lease_id")
@@ -689,6 +702,7 @@ async def _compile_prestage_invocation(
             job_proxy,
             launch_params,
             output_dir,
+            cf_policy_decision=cf_frozen,
         )
         if needs_component_runtime(invocation):
             raise _PrestageSkipped("Component-runtime workflows require an admitted lease_id")
