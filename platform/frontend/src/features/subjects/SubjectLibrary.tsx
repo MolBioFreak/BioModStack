@@ -250,7 +250,12 @@ function RecordView({id}:{id:string}) {
                 {r.job_id && <Link className={btn} to={itemPath('job:'+r.job_id)}>Job records</Link>}
                 {r.input_model && <Link className={btn} to={itemPath(r.input_model.id)}>Source structure: {r.input_model.name}</Link>}
                 {!native && !!r.output_count && <Link className={btn} to={'/subjects?view=models&job='+encodeURIComponent(id.slice(4))}>Output models ({r.output_count})</Link>}
-                {native && !data.links.some(l=>l.role==='component'&&!l.outgoing) && <button className={btn} disabled={change.isPending} onClick={()=>change.mutate({route:'adopt',payload:{inputs:[id]}})}>Save as named construct</button>}
+                {native && !(r.has_component_link ?? data.links.some(l=>l.role==='component'&&!l.outgoing)) && (
+                    r.adopted_record ? <>
+                        <Link className={btn} to={itemPath(r.adopted_record.id)}>Open construct: {r.adopted_record.name}</Link>
+                        <button className={btn} disabled={change.isPending} onClick={()=>change.mutate({route:encodeURIComponent(r.adopted_record!.id)+'/links',payload:{ref:id,role:'component',scope:''}})}>Relink to {r.adopted_record.name}</button>
+                    </> : <button className={btn} disabled={change.isPending} onClick={()=>change.mutate({route:'adopt',payload:{inputs:[id]}})}>Save as named construct</button>
+                )}
                 {r.revision && <Link className={btn} to={'/subjects?view=models&subject='+encodeURIComponent(id)}>Browse linked models</Link>}
                 {r.revision && <button className={btn} onClick={()=>setEditing(!editing)}>Edit record</button>}
                 {primary && <><button className={btn} onClick={()=>setOrganize(!organize)}>Projects</button>
@@ -275,7 +280,7 @@ function RecordView({id}:{id:string}) {
         {(r.revision || native) && <OutputRoster id={id}/>}
         {r.design_id && <ExactSurface entries={[r]}/> }
         {(data.links.length>0 || offset>0) && <section className={card}><h2>Related records</h2>{data.links.map(l=><div key={l.id} className="flex flex-wrap gap-3 items-center break-words">
-            <span>{l.role} {l.row_href?<Link className="text-accent" to={l.row_href}>Open exact row</Link>:l.scope}</span>{l.name?<Link className="text-accent flex-1 min-w-0 break-all" to={itemPath(l.other_id)+'?'+params.toString()}>{l.name}</Link>:<span>Unavailable</span>}
+            <span>{l.role} {l.row_href?<Link className="text-accent" to={l.row_href}>Open exact row</Link>:l.scope}</span>{l.name?<span className="flex-1 min-w-0 break-all"><Link className="text-accent" to={itemPath(l.other_id)+'?'+params.toString()}>{l.name}</Link>{(l.other_kind||l.other_context) && <span className="ml-2 text-xs text-content-secondary">{[l.other_kind,l.other_context].filter(Boolean).join(' · ')}</span>}</span>:<span>Unavailable</span>}
             {l.model_coverage && <span className="text-sm text-content-secondary">On this model: {coverageLabel(l.model_coverage.frustration,l.model_coverage.surface,l.model_coverage.comparison)}</span>}
             {l.outgoing && <button className={btn} disabled={change.isPending} onClick={()=>change.mutate({route:encodeURIComponent(id)+'/links',payload:{ref:l.ref,role:l.role,scope:l.scope,withdraw:true}})}>Unlink</button>}</div>)}
             {offset>0 && <button className={btn} onClick={()=>setOffset(offset-25)}>Previous records</button>}

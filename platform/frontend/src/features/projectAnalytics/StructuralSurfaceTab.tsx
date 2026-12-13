@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import StructuralParts from './StructuralParts';
 import { Play, Layers, ChevronDown, ChevronRight, Download } from 'lucide-react';
@@ -30,6 +31,8 @@ interface StructuralSurfaceTabProps {
     cohortRunId: string | null;
     initialCrossRunId?: string | null;
     initialSurfaceRunId?: string | null;
+    onSelectCrossRun?: (runId: string) => void;
+    onSelectSurfaceRun?: (runId: string) => void;
     msaProjection: MsaConservationProjection | null;
     focusedResidueRange: [number, number] | null;
     onFocusResidueRange: (range: [number, number] | null) => void;
@@ -97,6 +100,8 @@ export function StructuralSurfaceTab({
     cohortRunId,
     initialCrossRunId = null,
     initialSurfaceRunId = null,
+    onSelectCrossRun,
+    onSelectSurfaceRun,
     msaProjection,
     focusedResidueRange,
     onFocusResidueRange,
@@ -420,8 +425,8 @@ export function StructuralSurfaceTab({
                         Surface ESP: {surfaceQuery.data?.status ?? (surfaceRunId?'loading':'none selected')}
                     </span>
                 </div>
-                {crossRunId && <StructuralParts runId={crossRunId} open={setCrossRunId}/>}
-                {surfaceRunId && <StructuralParts runId={surfaceRunId} open={setSurfaceRunId}/>}
+                {crossRunId && <StructuralParts runId={crossRunId} open={onSelectCrossRun ?? setCrossRunId}/>}
+                {surfaceRunId && <StructuralParts runId={surfaceRunId} open={onSelectSurfaceRun ?? setSurfaceRunId}/>}
                 <div className="flex flex-wrap items-center gap-2">
                     {jobIds.length>0 && <><label className="text-xs">Reference <select className="max-w-72 bg-surface-secondary" value={jobIds.includes(reference)?reference:jobIds[0]??''} onChange={e=>setReference(e.target.value)}>{jobs.map(j=><option key={j.id} value={j.id}>{j.name}</option>)}</select></label>
                     <span className="text-xs">{jobIds.length>24?'Reference versus each':'All pairs'}</span>
@@ -876,9 +881,9 @@ export function StructuralSurfaceTab({
                                                 return (
                                                     <tr key={st.design_id} data-model={st.design_id} className={st.design_id===focusDesignId?'bg-accent/10':''}>
                                                         <td className="py-1.5 font-semibold text-content-primary">
-                                                            <a className="text-accent" href={`/subjects/${encodeURIComponent('structure:'+st.design_id)}`} title={st.design_name}>
+                                                            <Link className="text-accent" to={`/subjects/${encodeURIComponent('structure:'+st.design_id)}`} title={st.design_name}>
                                                                 {st.design_id===focusDesignId?'Selected · ':''}{st.job_name || st.job_id}
-                                                            </a>
+                                                            </Link>
                                                         </td>
                                                         <td className="py-1.5 text-right font-mono text-content-primary">{st.whole_domain.sasa.toFixed(0)}</td>
                                                         <td className={`py-1.5 text-right font-mono font-bold ${netQ >= 0 ? 'text-success' : 'text-error'}`}>

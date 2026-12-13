@@ -8,7 +8,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import UserSequence, SubjectSequenceSnapshot as Snapshot, Design, Job, SubjectLink, SubjectRevision as Record, get_session
@@ -136,7 +136,9 @@ def revision_row(actor, body, old=None, key=None):
         for k in details:
             if k not in body.model_fields_set:
                 details[k] = old.details[k]
-        aliases = [*old.details['aliases'], *details['aliases'], old.name]
+        aliases = list(details['aliases'])
+        if old.name != body.name:
+            aliases.append(old.name)
         details['aliases'] = list(dict.fromkeys(a for a in aliases if a != body.name))
     search = '|'.join([body.name, *details['aliases'], details['organism'], details['accession']])
     return Record(id=old.id if old else str(uuid4()), owner=actor, creation_key=key,
@@ -373,48 +375,70 @@ async def linked(db, actor, rid, projects, molecular, request, offset, limit):
     query = select(SubjectLink).where(SubjectLink.owner == actor,
         SubjectLink.latest.is_not(None), SubjectLink.withdrawn.is_(False),
         (SubjectLink.subject_id == rid) | (SubjectLink.ref == rid))
-    labels={}
+    labels, meta = {}, {}
     hidden=set(await db.scalars(query.with_only_columns(SubjectLink.ref).where(SubjectLink.ref.startswith('receipt:'))))
     source_keys={key.split(':')[1] for key in hidden}
     authorized={}
     alignments={}
     if source_keys:
-        for row in await projects.scalars(select(Receipt).where(Receipt.id.in_(source_keys))):
-            if row.workspace_id not in authorized:
-                try:
-                    await _require_mutation_owner(request,projects,resource_id=row.workspace_id)
-                    authorized[row.workspace_id]=True
-                except HTTPException:
-                    authorized[row.workspace_id]=False
-            if authorized[row.workspace_id]:
-                item=receipt_entry(row)
-                hidden.discard(item['id'])
-                labels[item['id']]=item['name']
-                if row.entity_kind in ('family_msa_import','family_msa_job_result'):
-                    alignments[item['id']]=item
+        try:
+            for row in await projects.scalars(select(Receipt).where(Receipt.id.in_(source_keys))):
+                if row.workspace_id not in authorized:
+                    try:
+                        await _require_mutation_owner(request,projects,resource_id=row.workspace_id)
+                        authorized[row.workspace_id]=True
+                    except HTTPException:
+                        authorized[row.workspace_id]=False
+                if authorized[row.workspace_id]:
+                    item=receipt_entry(row)
+                    hidden.discard(item['id'])
+                    labels[item['id']]=item['name']
+                    meta[item['id']]=(item['kind'], None)
+                    if row.entity_kind in ('family_msa_import','family_msa_job_result'):
+                        alignments[item['id']]=item
+        except SQLAlchemyError:
+            await projects.rollback()
         if hidden:
             query=query.where(SubjectLink.ref.not_in(hidden))
     links=(await db.scalars(query.order_by(SubjectLink.created_at,SubjectLink.id).offset(offset).limit(limit+1))).all()
     keys = {x.ref if x.subject_id == rid else x.subject_id for x in links}
     if keys:
-        labels.update({k:v['name'] for k,v in (await inputs.resolve_inputs(db,keys)).items()})
+        for k, v in (await inputs.resolve_inputs(db, keys)).items():
+            labels[k] = v['name']
+            copies_lbl = f"Input {', '.join(v['copies'])}" if v.get('copies') else None
+            ctx = ' · '.join(p for p in (v.get('producer'), copies_lbl) if p) or None
+            meta[k] = ('protein input', ctx)
         for key,name in await db.execute(select(Snapshot.ref,Snapshot.name).where(Snapshot.owner==actor,Snapshot.ref.in_(keys))):
             labels[key]=name
+            meta[key]=('protein sequence', None)
         for x in await db.scalars(heads(actor).where(Record.id.in_(keys))):
             labels[x.id] = x.name
-        for prefix, table in [('structure:', Design), ('job:', Job)]:
-            ids = [key[len(prefix):] for key in keys if key.startswith(prefix)]
-            if ids:
-                for key, name in await db.execute(select(table.id, table.name).where(table.id.in_(ids))):
-                    labels[prefix + key] = name
+            ctx = ' · '.join(p for p in (x.details.get('organism'), x.details.get('accession')) if p) or None
+            meta[x.id] = (x.kind, ctx)
+        structure_ids = [key[10:] for key in keys if key.startswith('structure:')]
+        if structure_ids:
+            for key, name, pdb_path, producer in await db.execute(
+                select(Design.id, Design.name, Design.pdb_path, Job.name.label('producer'))
+                .outerjoin(Job, Job.id == Design.job_id)
+                .where(Design.id.in_(structure_ids))
+            ):
+                labels['structure:' + key] = name
+                filename = (pdb_path or '').replace(chr(92), '/').rsplit('/', 1)[-1]
+                ctx = ' · '.join(p for p in (producer, filename) if p) or None
+                meta['structure:' + key] = ('structure', ctx)
+        job_ids = [key[4:] for key in keys if key.startswith('job:')]
+        if job_ids:
+            for key, name, model_id in await db.execute(select(Job.id, Job.name, Job.model_id).where(Job.id.in_(job_ids))):
+                labels['job:' + key] = name
+                meta['job:' + key] = ('job', model_id)
     dna_ids=[key.split(':')[1] for key in keys if key.startswith('dna:')]
     if dna_ids:
-        from sqlalchemy.exc import SQLAlchemyError
         try:
             require_molecular()
             for row in await molecular.execute(dna_query().where(Rev.id.in_(dna_ids))):
                 item=dna_entry(row)
                 labels[item['id']]=item['name']
+                meta[item['id']]=(item['kind'], None)
         except (HTTPException,SQLAlchemyError):
             await molecular.rollback()
     # Only the visible page, in bulk. Numbers describe the linked model, never the parent.
@@ -437,8 +461,10 @@ async def linked(db, actor, rid, projects, molecular, request, offset, limit):
             item=alignments[key]
             row_href='/alignments?'+urlencode(dict(project_id=item['project_id'],receipt_id=item['receipt_id'],
                                                   artifact_id=pair[0],row_id=pair[1]))
+        other_kind, other_context = meta.get(key, (None, None))
         result.append(dict(id=x.id, subject_id=x.subject_id, ref=x.ref, role=x.role, scope=x.scope,row_href=row_href,
-                           other_id=key, name=labels.get(key), model_coverage=coverage.get(key), outgoing=x.subject_id==rid))
+                           other_id=key, name=labels.get(key), other_kind=other_kind, other_context=other_context,
+                           model_coverage=coverage.get(key), outgoing=x.subject_id==rid))
     return result,len(links)>limit
 
 
@@ -547,13 +573,15 @@ async def models(db: Session, actor: Actor, request: Request, projects: Projects
             raise HTTPException(422,'Choose a project for direct membership')
         statement=statement.where(Design.id.in_([k[10:] for k,(_,active) in members.items() if active and k.startswith('structure:')]))
     elif coverage=='unlinked':
+        current_records = heads(actor).subquery()
+        active_records = select(current_records.c.id).where(current_records.c.archived.is_(False))
         active = (SubjectLink.owner==actor,SubjectLink.latest.is_not(None),SubjectLink.withdrawn.is_(False))
         outbound = select(func.substr(SubjectLink.ref,11)).where(
-            *active,~SubjectLink.subject_id.contains(':'),SubjectLink.ref.startswith('structure:'))
+            *active,SubjectLink.subject_id.in_(active_records),SubjectLink.ref.startswith('structure:'))
         inbound = select(func.substr(SubjectLink.subject_id,11)).where(
-            *active,~SubjectLink.ref.contains(':'),SubjectLink.subject_id.startswith('structure:'))
+            *active,SubjectLink.ref.in_(active_records),SubjectLink.subject_id.startswith('structure:'))
         keys = await db.scalars(select(SubjectLink.ref).where(*active,
-            ~SubjectLink.subject_id.contains(':'),SubjectLink.role=='component',SubjectLink.ref.startswith(inputs.PREFIX)))
+            SubjectLink.subject_id.in_(active_records),SubjectLink.role=='component',SubjectLink.ref.startswith(inputs.PREFIX)))
         linked_outputs = await inputs.selected_outputs(db,(await inputs.resolve_inputs(db,keys)).values())
         statement = statement.where(Design.id.not_in(outbound.union_all(inbound)), ~linked_outputs)
     elif coverage:
@@ -627,6 +655,14 @@ async def evidence(rid: str, db: Session, actor: Actor, request: Request, projec
         source=await external(rid,projects,molecular,lambda pid:_require_mutation_owner(request,projects,resource_id=pid))
     else:
         source = await reference(db, actor, rid)
+    if rid.startswith(inputs.PREFIX):
+        source['has_component_link'] = bool(await db.scalar(select(SubjectLink.id).where(
+            SubjectLink.owner==actor, SubjectLink.latest.is_not(None), SubjectLink.withdrawn.is_(False),
+            SubjectLink.role=='component', SubjectLink.ref==rid).limit(1)))
+        adopted_id = await db.scalar(select(Record.id).where(Record.owner==actor, Record.creation_key==rid).limit(1))
+        if adopted_id:
+            adopted_head = await current(db, actor, adopted_id)
+            source['adopted_record'] = dict(id=adopted_head.id, name=adopted_head.name, archived=adopted_head.archived)
     if source['kind'] == 'job':
         jid = rid.removeprefix('job:')
         source['output_count'] = await db.scalar(select(func.count()).select_from(Design).where(Design.job_id == jid))

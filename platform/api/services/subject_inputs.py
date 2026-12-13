@@ -27,14 +27,20 @@ def _components(params,parts):
             yield i,part,None
         return
     from services.nextflow import sequence_batch_roster
-    replace=str(params.get('sequence_batch_component_id') or '')
+    replace=str(params.get('sequence_batch_component_id') or '').strip()
     chosen=None
+    protein_parts=[p for p in parts if isinstance(p,dict) and p.get('type')=='protein']
+    implicit_receptor=(not replace and len(protein_parts)==1
+                       and not params.get('binder_chains') and not params.get('primary_chain_id'))
     for i,part in enumerate(parts):
         if not isinstance(part,dict):
             continue
         if replace and part.get('id')==replace:
             chosen=part
-        elif replace and isinstance(part.get('id'),str) and replace not in (part.get('copy_ids') or []):
+        elif isinstance(part.get('id'),str) and (
+            (replace and replace not in (part.get('copy_ids') or []))
+            or implicit_receptor
+        ):
             yield i,part,None
     for entry in sequence_batch_roster(params):
         index=int(entry['batch_index'])
@@ -43,14 +49,27 @@ def _components(params,parts):
 
 
 def output_target(path):
-    # Match the producing Job's canonical batch key in both the retained output
-    # hierarchy and sample file. A label or a suffix by itself is not ownership.
+    # Match the producing Job's canonical batch key in retained output paths:
+    # nested seed layout (.../<target>/seed_*/predictions/<target>_(sample|model)*)
+    # and flat predictions layout (.../pdb_files/predictions/<target>_(sample|model)*).
+    # A mismatched parent directory or arbitrary filename is not ownership.
     parts=str(path or '').replace(chr(92),'/').split('/')
-    if len(parts)<4 or parts[-2]!='predictions' or not parts[-3].startswith('seed_'):
+    if len(parts)<3 or parts[-2]!='predictions':
         return None
     stem=parts[-1].rsplit('.',1)[0]
-    target,sep,sample=stem.rpartition('_sample')
-    return target if sep and sample.lstrip('_').isdigit() and target==parts[-4] else None
+    target=None
+    for marker in ('_sample','_model'):
+        head,sep,suffix=stem.rpartition(marker)
+        if sep and head and suffix.lstrip('_').isdigit():
+            target=head
+            break
+    if not target:
+        return None
+    if parts[-3].startswith('seed_'):
+        return target if len(parts)>=4 and target==parts[-4] else None
+    if parts[-3]=='pdb_files':
+        return target
+    return None
 
 
 def contains(row,path):
@@ -192,8 +211,9 @@ def _index(db, job_ids, term):
             query = query.where(label.icontains(term, autoescape=True) | Job.name.icontains(term, autoescape=True)
                                 | (Job.id == term) | seq.icontains(term, autoescape=True))
         return query
+    batch_comp = func.coalesce(Job.params['sequence_batch_component_id'].as_string(), '')
     multiple = projection(ordinal,field('name'),field('sequence')).select_from(Job).join(parts,true()).where(
-        field('type') == 'protein',no_batch | (field('id') != Job.params['sequence_batch_component_id'].as_string()))
+        field('type') == 'protein',no_batch | (field('id') != batch_comp))
     only = projection(literal(0),Job.params['sequence_name'].as_string(),Job.params['sequence'].as_string()).where(single,no_batch)
     targets = projection(bpos,bname,bseq).select_from(Job).join(entries,true())
     return union_all(multiple,only,targets).subquery()

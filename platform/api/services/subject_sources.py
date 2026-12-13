@@ -1,7 +1,7 @@
 """Project-receipt and molecular revision selectors for the named library."""
 from urllib.parse import urlencode
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.exc import SQLAlchemyError
 from experiment_models import ExperimentExternalEntityReceipt as Receipt
 from experiment_services import ExperimentServiceError
@@ -59,8 +59,16 @@ async def options(kind, project_id, q, offset, limit, projects, molecular):
         kinds = KINDS.get(kind) or sum(KINDS.values(),())
         query = select(Receipt).where(Receipt.workspace_id==project_id,Receipt.entity_kind.in_(kinds))
         if q:
-            query=query.where(Receipt.entity_kind.icontains(q.replace(' ','_'),autoescape=True) |
-                              Receipt.entity_id.icontains(q,autoescape=True))
+            match = (Receipt.entity_kind.icontains(q.replace(' ','_'),autoescape=True) |
+                     Receipt.entity_id.icontains(q,autoescape=True))
+            if projects.get_bind().dialect.name == 'sqlite':
+                valid_json = func.json_valid(Receipt.acknowledgement_json) == 1
+                for path in ('$.metadata.title', '$.metadata.name', '$.metadata.receipt_kind'):
+                    field = case((valid_json, func.coalesce(func.json_extract(Receipt.acknowledgement_json, path), '')), else_='')
+                    match = match | field.icontains(q, autoescape=True)
+            else:
+                match = match | func.coalesce(Receipt.acknowledgement_json, '').icontains(q, autoescape=True)
+            query = query.where(match)
         query=query.order_by(Receipt.created_at.desc(),Receipt.id)
         reader, build = projects, receipt_entry
     total = await reader.scalar(select(func.count()).select_from(query.order_by(None).subquery()))

@@ -4,7 +4,7 @@ Database models and initialization for BioModStack Control Platform.
 Uses SQLAlchemy with async SQLite.
 """
 
-from sqlalchemy import CheckConstraint, Column, String, Text, Integer, Float, Boolean, DateTime, Index, JSON, LargeBinary, ForeignKey, ForeignKeyConstraint, UniqueConstraint, desc, text, event, func, inspect, select
+from sqlalchemy import CheckConstraint, Column, String, Text, Integer, Float, Boolean, DateTime, Index, JSON, LargeBinary, ForeignKey, ForeignKeyConstraint, UniqueConstraint, column, desc, text, event, func, inspect, select
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import Session, sessionmaker, declarative_base, relationship
 from sqlalchemy.types import TypeDecorator
@@ -194,6 +194,13 @@ class Job(Base):
             "started_at",
             sqlite_where=text("execution_target_id IS NOT NULL"),
             postgresql_where=text("execution_target_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_frustration_source",
+            json_text(column("params"), "source_design_id"),
+            json_text(column("params"), "source_job_id"),
+            sqlite_where=text("model_id = 'pytorch_frustratometer'"),
+            postgresql_where=text("model_id = 'pytorch_frustratometer'"),
         ),
     )
     

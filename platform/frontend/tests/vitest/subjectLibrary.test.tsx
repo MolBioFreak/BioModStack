@@ -94,3 +94,61 @@ it('recovers sibling parts and discloses missing comparisons from saved data', a
         await click('Part 1');expect(open).toHaveBeenCalledWith('first');
     }finally{await act(async()=>root.unmount());cache.clear();get.mockRestore();}
 });
+
+
+it('shows relink action for a previously adopted unlinked input and renders link context', async () => {
+    const get = vi.spyOn(api, 'get').mockResolvedValue({ data: {
+        source: {
+            id: 'input:job1:0:hash', kind: 'protein input', name: 'zf_MyoVAb_MD_IQ1',
+            job_id: 'job1', producer: '05_t4b_autoinhib', copies: ['A'], copy_count: 1,
+            has_component_link: false, adopted_record: { id: 'rec-1', name: 'zf_MyoVAb_MD_IQ1', archived: false },
+        },
+        frustration: [], analyses: [],
+        links: [{
+            id: 'lnk-1', subject_id: 'rec-2', ref: 'input:job1:0:hash', other_id: 'rec-2',
+            name: 'zf_MyoVAb_MD_IQ1', other_kind: 'construct', other_context: 'Danio rerio',
+            role: 'related', scope: '', outgoing: false,
+        }],
+    }});
+    const post = vi.spyOn(api, 'post').mockResolvedValue({ data: { id: 'lnk-2', withdrawn: false } });
+    const node = document.createElement('div'); const root = createRoot(node); const cache = new QueryClient();
+    try {
+        await act(async () => root.render(<QueryClientProvider client={cache}><MemoryRouter initialEntries={['/subjects/input%3Ajob1%3A0%3Ahash']}>
+            <Routes><Route path="/subjects/:id" element={<Library/>}/></Routes></MemoryRouter></QueryClientProvider>));
+        await vi.waitFor(() => expect(node.textContent).toContain('Relink to zf_MyoVAb_MD_IQ1'));
+        expect(node.textContent).not.toContain('Save as named construct');
+        expect(node.textContent).toContain('construct · Danio rerio');
+        const relink = Array.from(node.querySelectorAll('button')).find(b => b.textContent?.includes('Relink to'));
+        await act(async () => relink!.click());
+        expect(post).toHaveBeenCalledWith('/api/subjects/rec-1/links', { ref: 'input:job1:0:hash', role: 'component', scope: '' });
+    } finally { await act(async () => root.unmount()); cache.clear(); get.mockRestore(); post.mockRestore(); }
+});
+
+it('recovers sibling structural parts from a failed child run and updates the analysis URL', async () => {
+    const { SubjectAnalysis } = await import('../../src/features/projectAnalytics/ProjectAnalyticsPage');
+    const get = vi.spyOn(api, 'get').mockImplementation(async url => {
+        const path = String(url);
+        if (path.includes('/analyses/part-fail') || path.includes('/analysis-runs/part-fail')) {
+            return { data: { run_id: 'part-fail', analysis_type: 'structural_surface_v1', status: 'failed', error_message: 'OOM', params: {}, result: null } };
+        }
+        if (path.includes('/analyses/part-ok') || path.includes('/analysis-runs/part-ok')) {
+            return { data: { run_id: 'part-ok', analysis_type: 'structural_surface_v1', status: 'completed', params: {}, result: {} } };
+        }
+        if (path.includes('/structural-batch/by-run/')) {
+            return { data: { batches: [{ batch_id: 'b1', parts: [{ run_id: 'part-fail', status: 'failed' }, { run_id: 'part-ok', status: 'completed' }] }] } };
+        }
+        return { data: { run_id: 'part-ok', status: 'completed', jobs: [], pairwise_charge_diffs: [], residue_surface: [], config: {}, physics: {}, patch_definitions: {}, parquet_artifacts: {}, stats_toolkit_status: 'unavailable', stats_toolkit: {} } };
+    });
+    const node = document.createElement('div'); const root = createRoot(node); const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+        await act(async () => root.render(<QueryClientProvider client={cache}>
+            <MemoryRouter initialEntries={['/subjects/structure%3Ad1/analysis/part-fail?project=p1']}>
+                <Routes><Route path="/subjects/:id/analysis/:runId" element={<SubjectAnalysis/>}/></Routes>
+            </MemoryRouter></QueryClientProvider>));
+        await vi.waitFor(() => expect(node.textContent).toContain('Part 2 · completed'));
+        expect(node.textContent).toContain('OOM');
+        const part2 = Array.from(node.querySelectorAll('button')).find(b => b.textContent?.includes('Part 2 · completed'));
+        await act(async () => part2!.click());
+        await vi.waitFor(() => expect(node.textContent).toContain('structural surface v1 · completed'));
+    } finally { await act(async () => root.unmount()); cache.clear(); get.mockRestore(); }
+});

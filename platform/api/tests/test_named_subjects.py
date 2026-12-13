@@ -398,8 +398,16 @@ async def test_recover_structural_parts_from_reused_child(client, monkeypatch):
         await db.commit()
     again=(await c.post('analytics/structural-batch',json=payload)).json()
     assert [p['run_id'] for p in again['parts']]==ids
-    assert again['batch_id']!=result['batch_id']
-    assert len((await c.get(url)).json()['batches'])==2
+    assert again['batch_id']==result['batch_id']
+    assert len((await c.get(url)).json()['batches'])==1
+    async with sessions() as db:
+        db.add(Job(id='c', name='c', model_id='protenix', mode='complex', status='completed', params={}))
+        db.add(Design(id='mc', job_id='c', name='c', pdb_path='c.cif'))
+        await db.commit()
+    overlap=(await c.post('analytics/structural-batch',json={'kind':'surface','settings':{'job_ids':['r','a','c'],'exact_design_ids':['mr','ma','mc']}})).json()
+    assert overlap['parts'][0]['run_id']==ids[0]
+    assert overlap['batch_id']!=result['batch_id']
+    assert len((await c.get('analytics/structural-batch/by-run/'+ids[0])).json()['batches'])==2
     merged=(await c.get('analytics/structural-batch/'+result['batch_id'])).json()
     assert merged['models']==3 and merged['pairs']==2 and merged['missing_pairs']==1
     assert merged['missing_examples']==[['ma','mb']]
@@ -412,3 +420,145 @@ async def test_recover_structural_parts_from_reused_child(client, monkeypatch):
         await db.commit()
     partial=(await c.get('analytics/structural-batch/'+result['batch_id'])).json()
     assert partial['models']==2 and partial['missing_pairs']==2 and partial['unavailable']==[ids[-1]]
+
+
+@pytest.mark.asyncio
+async def test_flat_boltz2_and_protenix_batch_paths_and_implicit_receptor(client):
+    from database import Job, Design
+    from services.nextflow import sequence_batch_roster
+    from services.subject_inputs import output_target
+    c, sessions = client
+    boltz_params = dict(
+        sequence_batch_component_id='E', sequence_batch_prefix='variant',
+        complex_components=[dict(type='protein', id='A', sequence='ACDE', name='receptor'),
+                            dict(type='protein', id='E', sequence='FGHI', name='placeholder')],
+        sequence_batch_entries=[dict(name='v1', sequence='KLMN'), dict(name='v2', sequence='PQRS')],
+    )
+    flat_protenix_params = dict(
+        sequence_batch_component_id='A', sequence_batch_prefix='Sample_Sequence',
+        complex_components=[dict(type='protein', id='A', sequence='ACDE', name='placeholder')],
+        sequence_batch_entries=[dict(name='s1', sequence='WXYZ')],
+    )
+    implicit_params = dict(
+        sequence_batch_prefix='binder',
+        complex_components=[dict(type='protein', id='A', sequence='ACDE', name='static_receptor')],
+        sequence_batch_entries=[dict(name='b1', sequence='MNPQ')],
+    )
+    async with sessions() as db:
+        db.add(Job(id='bj', name='boltz batch', model_id='boltz2', mode='complex', status='completed', params=boltz_params))
+        for i, entry in enumerate(sequence_batch_roster(boltz_params)):
+            db.add(Design(id=f'bd{i}', job_id='bj', name=f'b{i}', pdb_path=f"bms_results/run/pdb_files/predictions/{entry['name']}_model_9.pdb"))
+        db.add(Job(id='pj', name='protenix flat', model_id='protenix', mode='complex', status='completed', params=flat_protenix_params))
+        p_target = sequence_batch_roster(flat_protenix_params)[0]['name']
+        db.add(Design(id='pd0', job_id='pj', name='p0', pdb_path=f"bms_results/run/pdb_files/predictions/{p_target}_sample_4.cif"))
+        db.add(Job(id='ij', name='implicit binder', model_id='protenix', mode='complex', status='completed', params=implicit_params))
+        await db.commit()
+
+    # Ownership guards stay strict on spoofed nested paths and arbitrary directories
+    assert output_target('outputs/wrong_dir/seed_101/predictions/right_target_sample0.cif') is None
+    assert output_target('/tmp/other/predictions/v1_model_0.pdb') is None
+
+    boltz_rows = (await c.get('subjects/inputs?q=v1')).json()['items']
+    assert len(boltz_rows) == 1 and boltz_rows[0]['output_count'] == 1
+    assert [m['design_id'] for m in (await c.get('subjects/models', params={'subject_id': boltz_rows[0]['id']})).json()['items']] == ['bd0']
+    ev_bd0 = (await c.get('subjects/structure:bd0/evidence')).json()
+    assert {r['name'] for r in ev_bd0['inputs']} == {'receptor', 'v1'}
+
+    prot_rows = (await c.get('subjects/inputs?q=s1')).json()['items']
+    assert len(prot_rows) == 1 and prot_rows[0]['output_count'] == 1
+
+    imp_rows = (await c.get('subjects/inputs?q=static_receptor')).json()['items']
+    assert len(imp_rows) == 1 and imp_rows[0]['component'] == 'A'
+
+
+@pytest.mark.asyncio
+async def test_alias_removal_link_context_adopt_relink_and_archive_unlinked(client):
+    from database import Job, Design
+    c, sessions = client
+    async with sessions() as db:
+        db.add(Job(id='jctx', name='Myo5A Fold', model_id='protenix', mode='monomer', status='completed',
+                   params={'sequence_name': 'Myo5A_GTD', 'sequence': 'MKTAYIAK'}))
+        db.add(Design(id='dctx', job_id='jctx', name='model_0', pdb_path='out/myo5a_sample_0.cif'))
+        await db.commit()
+
+    # Alias removal works when editing without renaming; rename still retains prior name
+    rec = (await c.post('subjects', json={'kind': 'protein', 'name': 'Myo5A', 'aliases': ['typo', 'keep']}, headers={'Idempotency-Key': 'k-al'})).json()
+    rev2 = (await c.post(f"subjects/{rec['id']}/revisions", json={'name': 'Myo5A', 'aliases': ['keep'], 'expected_revision': 1})).json()
+    assert rev2['aliases'] == ['keep']
+    rev3 = (await c.post(f"subjects/{rec['id']}/revisions", json={'name': 'Myo5A_renamed', 'expected_revision': 2})).json()
+    assert set(rev3['aliases']) == {'keep', 'Myo5A'}
+
+    # Adopt -> linked() exposes other_kind & other_context -> withdraw -> input evidence exposes adopted_record
+    inp = (await c.get('subjects/inputs?q=Myo5A_GTD')).json()['items'][0]
+    adopted = (await c.post('subjects/adopt', json={'inputs': [inp['id']]})).json()['items'][0]['id']
+    ev_adopted = (await c.get(f'subjects/{adopted}/evidence')).json()
+    assert ev_adopted['links'][0]['other_kind'] == 'protein input'
+    assert 'Myo5A Fold' in (ev_adopted['links'][0]['other_context'] or '')
+
+    await c.post(f"subjects/{adopted}/links", json={'ref': inp['id'], 'role': 'component', 'scope': '', 'withdraw': True})
+    ev_inp = (await c.get(f"subjects/{inp['id']}/evidence")).json()
+    assert ev_inp['source']['has_component_link'] is False
+    assert ev_inp['source']['adopted_record']['id'] == adopted
+
+    # Archiving a linked named record returns its model to coverage=unlinked
+    await c.post(f"subjects/{rec['id']}/links", json={'ref': 'structure:dctx', 'role': 'model', 'scope': ''})
+    assert [m['design_id'] for m in (await c.get('subjects/models?coverage=unlinked')).json()['items']] == []
+    await c.post(f"subjects/{rec['id']}/revisions", json={'name': 'Myo5A_renamed', 'archived': True, 'expected_revision': 3})
+    assert [m['design_id'] for m in (await c.get('subjects/models?coverage=unlinked')).json()['items']] == ['dctx']
+
+
+@pytest.mark.asyncio
+async def test_source_search_matches_receipt_title_and_degrades_on_broken_projects_store(client, tmp_path):
+    import json
+    from experiment_database import create_experiment_engine, create_experiment_session_factory, get_experiment_session
+    from experiment_models import ExperimentAuditEvent, ExperimentExternalEntityReceipt as Receipt, ExperimentResource
+    c, sessions = client
+    ws_id = 'search-proj'
+    async with sessions() as es:
+        es.add(ExperimentResource(id=ws_id, kind='workspace'))
+        await es.flush()
+        es.add(ExperimentAuditEvent(id='ae-search', workspace_id=ws_id, resource_id=ws_id, generation=1,
+            event_type='workspace_owner_bound', payload_json='{"principal_id":"alice"}'))
+        ack = json.dumps({
+            'schema': 'bms.global.external-entity-receipt.v1',
+            'verifier_id': 'test', 'store_id': 'family_msa', 'entity_kind': 'family_msa_import',
+            'entity_id': 'ent-opaque-1', 'entity_revision_id': '1', 'content_digest': 'dig1',
+            'source_build_revision': 'rev', 'verified_at': '2026-12-12T00:00:00Z',
+            'reopen_uri': '/alignments', 'metadata': {'title': 'Teleost Myosin V Family MSA'},
+        })
+        es.add(Receipt(
+            id='rec-title-1', workspace_id=ws_id, resource_id=ws_id, store_id='family_msa',
+            entity_kind='family_msa_import', entity_id='ent-opaque-1', generation_or_revision='1',
+            content_digest='dig1', availability='available', verification_authority='test',
+            acknowledgement_json=ack, created_at='2026-12-12T00:00:00Z',
+        ))
+        es.add(Receipt(
+            id='rec-badjson', workspace_id=ws_id, resource_id=ws_id, store_id='family_msa',
+            entity_kind='family_msa_import', entity_id='ent-bad', generation_or_revision='1',
+            content_digest='dig2', availability='available', verification_authority='test',
+            acknowledgement_json='{not-json', created_at='2026-12-12T00:00:00Z',
+        ))
+        await es.commit()
+
+    found = (await c.get('subjects/sources', params={'kind': 'alignment', 'project_id': ws_id, 'q': 'Teleost'})).json()
+    assert found['total'] == 1 and found['items'][0]['id'] == 'receipt:rec-title-1:dig1'
+
+    rec = (await c.post('subjects', json={'kind': 'protein', 'name': 'MyoBrokenExp'}, headers={'Idempotency-Key': 'k-be'})).json()
+    assert (await c.post(f"subjects/{rec['id']}/links", json={'ref': 'receipt:rec-title-1:dig1', 'role': 'alignment', 'scope': ''})).status_code == 200
+
+    # Swap experiment DB to an uninitialized SQLite file: evidence must return 200 and hide unverified receipts
+    test_app = c._transport.app
+    exp_override = test_app.dependency_overrides[get_experiment_session]
+    broken_eng = create_experiment_engine(f"sqlite+aiosqlite:///{tmp_path / 'broken_exp.db'}")
+    broken_sess = create_experiment_session_factory(broken_eng)
+    async def ov_broken():
+        async with broken_sess() as s:
+            yield s
+    test_app.dependency_overrides[get_experiment_session] = ov_broken
+    try:
+        ev = await c.get(f"subjects/{rec['id']}/evidence")
+        assert ev.status_code == 200
+        assert ev.json()['links'] == []
+    finally:
+        test_app.dependency_overrides[get_experiment_session] = exp_override
+        await broken_eng.dispose()

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueries, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, BookmarkCheck, ExternalLink, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { projectManagerErrorMessage, type ProjectHubItem } from '../../lib/projectManager';
@@ -27,6 +27,7 @@ import { ProjectRunScopeBar } from './ProjectRunScopeBar';
 import { FactorialMatrixPcaTab } from './FactorialMatrixPcaTab';
 import { CalibrationPairedTab } from './CalibrationPairedTab';
 import { StructuralSurfaceTab, type MolColorMode } from './StructuralSurfaceTab';
+import StructuralParts from './StructuralParts';
 import { PoseContactsMsaTab } from './PoseContactsMsaTab';
 import { CohortGroupStatsTab } from './CohortGroupStatsTab';
 
@@ -59,28 +60,34 @@ const EMPTY_CONFIG: ProjectAnalyticsConfig = {
 export function SubjectAnalysis() {
     const {id='',runId=''}=useParams();
     const [params]=useSearchParams();
+    const go=useNavigate();
     const stored=useQuery({queryKey:['subject-analysis',runId],retry:false,
         queryFn:({signal})=>getAnalysisRunEnvelope(runId,signal),
         refetchInterval:q=>['queued','running'].includes(q.state.data?.status??'')?3000:false});
     const env=stored.data;
-    const back=<Link className="text-accent" to={`/subjects/${encodeURIComponent(id)}?${params}`}>Return to structure</Link>;
-    if(!env || env.run_id!==runId)return <main className="p-4">{back}<p>{stored.isPending?'Loading…':'Saved analysis unavailable.'}</p></main>;
+    const qs=params.toString();
+    const back=<Link className="text-accent" to={`/subjects/${encodeURIComponent(id)}${qs?'?'+qs:''}`}>Return to structure</Link>;
+    const openPart=(nextRunId:string)=>go(`/subjects/${encodeURIComponent(id)}/analysis/${encodeURIComponent(nextRunId)}${qs?'?'+qs:''}`);
+    if(!env || env.run_id!==runId)return <main className="space-y-3 p-4">{back}<p>{stored.isPending?'Loading…':'Saved analysis unavailable.'}</p>{!stored.isPending && runId && <StructuralParts runId={runId} open={openPart}/>}</main>;
+    const isStructural=['structural_surface_v1','structural_cross_analysis_v1'].includes(env.analysis_type);
     const cfg={...EMPTY_CONFIG,reference_offset:Number(env.params.reference_numbering_offset??1),
         reference_label:typeof env.params.reference_label==='string'?env.params.reference_label:null,
         subdomains:Array.isArray(env.params.subdomains)?env.params.subdomains:[]};
     return <main className="space-y-3 p-4">
         {back}<h1 className="text-lg font-semibold">{env.analysis_type.replaceAll('_',' ')} · {env.status}</h1>
         {env.error_message && <p role="alert">{env.error_message}</p>}
+        {isStructural && env.status!=='completed' && <StructuralParts runId={runId} open={openPart}/>}
         {env.status==='completed' && (env.analysis_type==='cohort_structural_compare_v1'?
             <PoseContactsMsaTab key={runId} projectId="" jobs={[]} config={cfg} cohortRunId={runId}
                 onCohortRunIdChange={()=>{}} msaProjection={null} onMsaProjectionChange={()=>{}} onFocusResidueInMolstar={()=>{}}/>:
             env.analysis_type==='protein_cohort_group_compare_v1'?
             <CohortGroupStatsTab key={runId} projectId="" hubItems={[]} selectedJobIds={[]} savedAnalyticsRuns={[]}
                 hydratedResult={env.result as unknown as CohortGroupCompareResponse}/>:
-            ['structural_surface_v1','structural_cross_analysis_v1'].includes(env.analysis_type)?
+            isStructural?
             <StructuralSurfaceTab key={runId} focusDesignId={id.startsWith('structure:')?id.slice(10):undefined} jobs={[]} config={cfg} cohortRunId={null}
                 initialCrossRunId={env.analysis_type==='structural_cross_analysis_v1'?runId:null}
                 initialSurfaceRunId={env.analysis_type==='structural_surface_v1'?runId:null}
+                onSelectCrossRun={openPart} onSelectSurfaceRun={openPart}
                 msaProjection={null} focusedResidueRange={null} onFocusResidueRange={()=>{}}/>:null)}
     </main>;
 }

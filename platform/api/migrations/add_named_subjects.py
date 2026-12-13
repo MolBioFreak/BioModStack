@@ -31,6 +31,8 @@ def migrate(db_path: str):
         CREATE INDEX IF NOT EXISTS ix_structure_participants_design_id ON structure_participants(design_id);
         """)
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone():
-            db.execute("""CREATE INDEX IF NOT EXISTS ix_frustration_source ON jobs(
-                json_extract(params,'$.source_design_id'),json_extract(params,'$.source_job_id'))
-                WHERE model_id='pytorch_frustratometer'""")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS ix_frustration_source ON jobs "
+                "(json_extract(params, '$.source_design_id'), json_extract(params, '$.source_job_id')) "
+                "WHERE model_id = 'pytorch_frustratometer'"
+            )

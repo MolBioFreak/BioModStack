@@ -1431,6 +1431,7 @@ async def submit_structural_batch(request: StructuralBatch, session: AsyncSessio
         raise HTTPException(422, str(exc)) from exc
     batch_id = uuid4().hex
     parts = []
+    pending_parts = []
     try:
         for index, page in enumerate(pages, 1):
             actor = f"ui:{batch_id}:{index}/{len(pages)}" if len(pages) > 1 else "ui"
@@ -1440,11 +1441,38 @@ async def submit_structural_batch(request: StructuralBatch, session: AsyncSessio
                 part['reference_design_id'] = page.design_by_job[ref]
             parts.append(part)
             if len(pages) > 1:
-                from database import StructuralPart
                 selection = dict(kind=request.kind, job_ids=page.job_ids, reference_job_id=ref,
                                  design_by_job=getattr(page, 'design_by_job', None) or {},
                                  reference_design_id=part.get('reference_design_id'))
-                session.add(StructuralPart(batch_id=batch_id, ordinal=index, run_id=run.id, selection=selection))
+                pending_parts.append((index, run.id, selection))
+        if pending_parts:
+            from collections import defaultdict
+            from database import StructuralPart
+            candidate_ids = list(await session.scalars(
+                select(StructuralPart.batch_id).where(
+                    StructuralPart.ordinal == 1,
+                    StructuralPart.run_id == pending_parts[0][1],
+                )
+            ))
+            reused_batch_id = None
+            if candidate_ids:
+                grouped = defaultdict(list)
+                existing_rows = await session.scalars(
+                    select(StructuralPart)
+                    .where(StructuralPart.batch_id.in_(candidate_ids))
+                    .order_by(StructuralPart.batch_id, StructuralPart.ordinal)
+                )
+                for row in existing_rows:
+                    grouped[row.batch_id].append((row.ordinal, row.run_id, row.selection))
+                for cand_id in sorted(grouped):
+                    if grouped[cand_id] == pending_parts:
+                        reused_batch_id = cand_id
+                        break
+            if reused_batch_id:
+                batch_id = reused_batch_id
+            else:
+                for index, run_id_val, selection in pending_parts:
+                    session.add(StructuralPart(batch_id=batch_id, ordinal=index, run_id=run_id_val, selection=selection))
         await session.commit()
     except Exception:
         await session.rollback()
