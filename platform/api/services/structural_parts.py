@@ -58,7 +58,7 @@ async def combined(session, batch_id):
                 continue
             seen.add(did)
             local[jid] = did
-            rows.append(dict(run_id=part.run_id, design_id=did, reference=jid == spec['reference_job_id'], data=row))
+            rows.append(dict(run_id=part.run_id, ordinal=part.ordinal, design_id=did, reference=jid == spec['reference_job_id'], data=row))
         key = 'pairwise_charge_diffs' if surface else 'pairwise_comparisons'
         for pair in result.get(key) or []:
             if not isinstance(pair, dict):
@@ -71,7 +71,10 @@ async def combined(session, batch_id):
     # Count distinct models, never repeated reference roles. No matrix allocation.
     universe = seen | requested
     total = len(universe) * (len(universe) - 1) // 2
+    effective = max(len(universe), len(selected))
+    total_selected = effective * (effective - 1) // 2
     missing = (p for p in combinations(sorted(universe), 2) if p not in pairs)
     return dict(batch_id=batch_id, parts=parts, rows=rows, comparisons=comparisons,
                 models=len(seen), selected=len(selected), pairs=len(pairs), missing_pairs=total-len(pairs),
+                minimum_missing_pairs=total_selected-len(pairs),
                 missing_examples=list(islice(missing, 5)), unavailable=unavailable)

@@ -87,13 +87,25 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
     const [params,setParams]=useSearchParams();
     const [local,setLocal]=useState(new URLSearchParams());
     const [selection,setSelection]=useState<Entry[]>([]);
+    const [inputSelection,setInputSelection]=useState<string[]>([]);
+    const cache=useQueryClient();
     const active=pin?local:params;
     const q=active.get('q')??''; const project=active.get('project')??'';
     const view=active.get('view')||'names';
     const archived=!pin && view==='archived';
     const native=view==='inputs';
     const models=view==='models'; const jobId=models?active.get('job')||'':'';
-    const subjectId=models?active.get('subject')||'':''; const coverage=models?active.get('coverage')||'':''; const external=pin && !models && !native && view!=='names';
+    const subjectId=models?active.get('subject')||'':''; const coverage=models?active.get('coverage')||'':'';
+    const recordKind=(view==='names' || archived)?(active.get('kind')??''):'';
+    const external=pin && !models && !native && view!=='names';
+    const batchAdopt=useMutation({
+        mutationFn:async(keys:string[])=>(await api.post<{items:{id:string;ref:string}[];created:number}>(`${base}/adopt`,{inputs:keys})).data,
+        onSuccess:()=>{
+            setInputSelection([]);
+            void cache.invalidateQueries({queryKey:['subject-page']});
+            void cache.invalidateQueries({queryKey:['subject-evidence']});
+        },
+    });
     const needsProject=external && !['job','protein_sequence','molecular'].includes(view);
     const ready=!needsProject || Boolean(project);
     const offset=Number(active.get('offset'))||0;
@@ -108,18 +120,21 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
     const modelSearch=new URLSearchParams({view:'models'});
     if(q)modelSearch.set('q',q);
     if(project)modelSearch.set('project',project);
-    const page=useQuery({queryKey:['subject-page',view,q,project,offset,coverage,jobId,subjectId],enabled:ready,queryFn:async({signal})=>
-        (await api.get<Page>(base+(models?'/models':native?'/inputs':external?'/sources':''),{params:{q,offset,archived:archived||undefined,job_id:jobId||undefined,subject_id:subjectId||undefined,limit:25,coverage:coverage||undefined,kind:external?view:undefined,project_id:project||undefined},signal})).data});
+    const page=useQuery({queryKey:['subject-page',view,q,project,offset,coverage,jobId,subjectId,recordKind],enabled:ready,queryFn:async({signal})=>
+        (await api.get<Page>(base+(models?'/models':native?'/inputs':external?'/sources':''),{params:{q,offset,archived:archived||undefined,job_id:jobId||undefined,subject_id:subjectId||undefined,limit:25,coverage:coverage||undefined,kind:external?view:(recordKind||undefined),project_id:project||undefined},signal})).data});
     return <section className={card}>
         <div className="flex gap-2 flex-wrap">
-            <select className={field} aria-label="Collection" value={view} onChange={e=>change({view:e.target.value,job:'',subject:'',coverage:''})}>
+            <select className={field} aria-label="Collection" value={view} onChange={e=>{setInputSelection([]);change({view:e.target.value,job:'',subject:'',coverage:'',kind:''});}}>
                 <option value="names">Named records</option><option value="inputs">Protein inputs</option><option value="models">Structures by model</option>
                 {!pin && <option value="archived">Archived records</option>}
                 {pin && <><option value="job">Jobs</option><option value="protein_sequence">Protein sequences</option><option value="molecular">Molecular revisions</option>
                     <option value="alignment">Family alignments</option><option value="sequencing">Sequencing evidence</option>
                     <option value="statistics">Saved analyses and statistics</option><option value="molecular_evidence">Molecular evidence</option></>}
             </select>
-            {(!pin || needsProject) && <select className={field} aria-label="Project" value={project} onChange={e=>{setSelection([]);change({project:e.target.value,coverage:''});}}>
+            {(view==='names' || archived) && <select className={field} aria-label="Record kind" value={recordKind} onChange={e=>change({kind:e.target.value})}>
+                <option value="">All types</option>{kinds.map(k=><option key={k} value={k}>{k}</option>)}
+            </select>}
+            {(!pin || needsProject) && <select className={field} aria-label="Project" value={project} onChange={e=>{setSelection([]);setInputSelection([]);change({project:e.target.value,coverage:''});}}>
                 <option value="">{needsProject?'Choose project':'All accessible records'}</option>{projects.data?.items.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
             </select>}
             {models && <select className={field} aria-label="Coverage" value={coverage} onChange={e=>change({coverage:e.target.value})}>
@@ -137,11 +152,27 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
         {jobId && <p>Outputs of <Link className="text-accent" to={itemPath('job:'+jobId)}>this job</Link> · <button onClick={()=>change({job:''})}>Clear job filter</button></p>}
         {models && !pin && selection.length>0 && <><ExactSurface key={selection.map(x=>x.id).join()} entries={selection}/>
             <button className={btn} onClick={()=>setSelection([])}>Clear selection</button></>}
+        {native && !pin && (inputSelection.length>0 || page.data?.items.some(r=>!r.records?.length)) && <div className="flex flex-wrap items-center gap-2 text-sm">
+            {page.data?.items.some(r=>!r.records?.length) && <button type="button" className={btn} onClick={()=>{
+                const unadopted=page.data!.items.filter(r=>!r.records?.length).map(r=>r.id);
+                setInputSelection(prev=>[...new Set([...prev,...unadopted])]);
+            }}>Select unadopted on page</button>}
+            {inputSelection.length>0 && <>
+                <button type="button" className={btn} disabled={batchAdopt.isPending} onClick={()=>batchAdopt.mutate(inputSelection)}>
+                    Adopt {inputSelection.length} {inputSelection.length===1?'input':'inputs'} as named {inputSelection.length===1?'construct':'constructs'}
+                </button>
+                <button type="button" className={btn} onClick={()=>setInputSelection([])}>Clear selection</button>
+            </>}
+            {batchAdopt.isSuccess && <span role="status">Adopted ({batchAdopt.data.created} new)</span>}
+            {batchAdopt.error && <span role="alert">{problem(batchAdopt.error)}</span>}
+        </div>}
         {!ready?<p>Choose the source project.</p>:page.isPending?<p>Loading…</p>:page.isError?<p role="alert">Library unavailable.</p>:<>
             <p className="text-sm text-content-secondary">{page.data.total} {models?(page.data.total===1?'model':'models'):native?'protein inputs':external?'sources':'named records'}{project && !models && !native && !external?' · direct and from project predictions':''}</p>
             {page.data.items.map(row=><div key={row.id} className="border-t border-border-primary py-2 break-words">
                 {models && !pin && <input type="checkbox" className="mr-2" aria-label={'Select '+row.name} checked={selection.some(r=>r.id===row.id)}
                     onChange={e=>setSelection(e.target.checked?[...selection,row]:selection.filter(r=>r.id!==row.id))}/>}
+                {native && !pin && <input type="checkbox" className="mr-2" aria-label={'Select input '+row.name} checked={inputSelection.includes(row.id)}
+                    onChange={e=>setInputSelection(e.target.checked?[...inputSelection,row.id]:inputSelection.filter(k=>k!==row.id))}/>}
                 {pin?<button className="text-left text-accent" onClick={()=>pin({...row,family:view==='alignment'})}>{keyFor(row)}</button>:
                  <Link className="text-accent" to={itemPath(row.id)+'?'+active.toString()}>{keyFor(row)}</Link>}
                 {!!row.input_count && <p>{row.input_count>1?`${row.input_count} linked inputs`:copies(row)}</p>}

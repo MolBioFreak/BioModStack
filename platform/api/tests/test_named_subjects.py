@@ -412,6 +412,8 @@ async def test_recover_structural_parts_from_reused_child(client, monkeypatch):
     assert merged['models']==3 and merged['pairs']==2 and merged['missing_pairs']==1
     assert merged['missing_examples']==[['ma','mb']]
     assert len(merged['rows'])==4 and [r['reference'] for r in merged['rows']].count(True)==2
+    assert [r['ordinal'] for r in merged['rows']] == [1, 1, 2, 2]
+    assert merged['minimum_missing_pairs'] == 1
     assert merged['rows'][0]['data']['whole_domain']['sasa']==44
     assert len(merged['comparisons'])==2
     async with sessions() as db:
@@ -419,7 +421,7 @@ async def test_recover_structural_parts_from_reused_child(client, monkeypatch):
         second.result_inline_json=None
         await db.commit()
     partial=(await c.get('analytics/structural-batch/'+result['batch_id'])).json()
-    assert partial['models']==2 and partial['missing_pairs']==2 and partial['unavailable']==[ids[-1]]
+    assert partial['models']==2 and partial['missing_pairs']==2 and partial['minimum_missing_pairs'] == 2 and partial['unavailable']==[ids[-1]]
 
 
 @pytest.mark.asyncio

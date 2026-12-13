@@ -85,7 +85,7 @@ it('recovers sibling parts and discloses missing comparisons from saved data', a
             {reference:true,design_id:'mr',data:{job_name:'Shared reference',whole_domain:{sasa:44}}}]}}));
     const node=document.createElement('div');const root=createRoot(node);const cache=new QueryClient();const open=vi.fn();
     try {
-        await act(async()=>root.render(<QueryClientProvider client={cache}><Parts runId="second" open={open}/></QueryClientProvider>));
+        await act(async()=>root.render(<QueryClientProvider client={cache}><MemoryRouter><Parts runId="second" open={open}/></MemoryRouter></QueryClientProvider>));
         await vi.waitFor(()=>expect(node.textContent).toContain('Part 1'));
         const click=async(label:string)=>act(async()=>Array.from(node.querySelectorAll('button')).find(b=>b.textContent?.includes(label))!.click());
         await click('Combined rows');
@@ -150,5 +150,72 @@ it('recovers sibling structural parts from a failed child run and updates the an
         const part2 = Array.from(node.querySelectorAll('button')).find(b => b.textContent?.includes('Part 2 · completed'));
         await act(async () => part2!.click());
         await vi.waitFor(() => expect(node.textContent).toContain('structural surface v1 · completed'));
+    } finally { await act(async () => root.unmount()); cache.clear(); get.mockRestore(); }
+});
+
+
+it('filters named records by kind and batch-adopts unadopted protein inputs', async () => {
+    const get = vi.spyOn(api, 'get').mockImplementation(async (url, cfg) => {
+        const path = String(url);
+        if (path === '/api/subjects/inputs') {
+            return { data: { total: 2, items: [
+                { id: 'input:j1:0:h1', name: 'MyoA', kind: 'protein input', copies: ['A'], output_count: 5, records: [] },
+                { id: 'input:j2:0:h2', name: 'MyoB', kind: 'protein input', copies: ['A'], output_count: 5, records: [{ id: 'r2', name: 'MyoB', scope: '' }] },
+            ] } };
+        }
+        if (path === '/api/subjects/models') return { data: { total: 0, items: [] } };
+        const kind = (cfg as { params?: { kind?: string } } | undefined)?.params?.kind;
+        return { data: { total: kind === 'construct' ? 1 : 2, items: [{ id: 'r1', name: 'GTD', kind: kind || 'protein', revision: 1 }] } };
+    });
+    const post = vi.spyOn(api, 'post').mockResolvedValue({ data: { items: [{ id: 'new-1', ref: 'input:j1:0:h1' }], created: 1 } });
+    const node = document.createElement('div'); const root = createRoot(node); const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+        await act(async () => root.render(<QueryClientProvider client={cache}>
+            <MemoryRouter initialEntries={['/subjects']}><Routes><Route path="/subjects" element={<Library/>}/></Routes></MemoryRouter>
+        </QueryClientProvider>));
+        await vi.waitFor(() => expect(node.querySelector('select[aria-label="Record kind"]')).toBeTruthy());
+        const kindSel = node.querySelector('select[aria-label="Record kind"]') as HTMLSelectElement;
+        await act(async () => { kindSel.value = 'construct'; kindSel.dispatchEvent(new Event('change', { bubbles: true })); });
+        await vi.waitFor(() => expect(get).toHaveBeenCalledWith('/api/subjects', expect.objectContaining({ params: expect.objectContaining({ kind: 'construct' }) })));
+
+        const colSel = node.querySelector('select[aria-label="Collection"]') as HTMLSelectElement;
+        await act(async () => { colSel.value = 'inputs'; colSel.dispatchEvent(new Event('change', { bubbles: true })); });
+        await vi.waitFor(() => expect(node.textContent).toContain('Select unadopted on page'));
+        const selBtn = Array.from(node.querySelectorAll('button')).find(b => b.textContent === 'Select unadopted on page')!;
+        await act(async () => selBtn.click());
+        const adoptBtn = Array.from(node.querySelectorAll('button')).find(b => b.textContent?.includes('Adopt 1 input'))!;
+        await act(async () => adoptBtn.click());
+        expect(post).toHaveBeenCalledWith('/api/subjects/adopt', { inputs: ['input:j1:0:h1'] });
+    } finally { await act(async () => root.unmount()); cache.clear(); get.mockRestore(); post.mockRestore(); }
+});
+
+it('hides empty cross-analysis and Mol* panels when reopening a standalone surface run from a structure', async () => {
+    const { SubjectAnalysis } = await import('../../src/features/projectAnalytics/ProjectAnalyticsPage');
+    const get = vi.spyOn(api, 'get').mockImplementation(async url => {
+        const path = String(url);
+        if (path.includes('/analyses/surf-only')) {
+            return { data: { run_id: 'surf-only', analysis_type: 'structural_surface_v1', status: 'completed', params: {}, result: {} } };
+        }
+        if (path.includes('/structural-batch/by-run/')) return { data: { batches: [] } };
+        return { data: {
+            run_id: 'surf-only', status: 'completed', cache_hit: true, selection_signature: 'sig',
+            config: {}, pairwise_mode: 'all_pairs', physics: { ionic_strength_mM: 150 }, patch_definitions: {},
+            jobs: [{ job_id: 'j1', job_name: 'Myo5Ab', design_id: 'd1', design_name: 'sample_4.cif',
+                     whole_domain: { sasa: 40912, exposed_net_charge: 2.9, total_net_charge: 1.0, mean_esp_kTe: 0.006 },
+                     dipole_magnitude_debye: 2978, salt_bridge_count: 32, subdomains: {}, patches: {} }],
+            pairwise_charge_diffs: [], residue_surface: [], interface_complementarity: null, parquet_artifacts: {},
+            stats_toolkit_status: 'unavailable', stats_toolkit: {},
+        } };
+    });
+    const node = document.createElement('div'); const root = createRoot(node); const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+        await act(async () => root.render(<QueryClientProvider client={cache}>
+            <MemoryRouter initialEntries={['/subjects/structure%3Ad1/analysis/surf-only']}>
+                <Routes><Route path="/subjects/:id/analysis/:runId" element={<SubjectAnalysis/>}/></Routes>
+            </MemoryRouter></QueryClientProvider>));
+        await vi.waitFor(() => expect(node.textContent).toContain('Selected · Myo5Ab'));
+        expect(node.textContent).not.toContain('Aligned 3D Medoid Superposition (Mol*)');
+        expect(node.textContent).not.toContain('Contact Persistence & Paralog Diff');
+        expect(node.textContent).not.toContain('3D comparison: none selected');
     } finally { await act(async () => root.unmount()); cache.clear(); get.mockRestore(); }
 });

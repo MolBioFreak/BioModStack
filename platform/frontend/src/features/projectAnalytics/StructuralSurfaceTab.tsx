@@ -266,6 +266,7 @@ export function StructuralSurfaceTab({
     }, [surfaceData,focusDesignId]);
     const chargeDiffs = useMemo(() => surfaceData?.pairwise_charge_diffs ?? [], [surfaceData]);
     const interfaceComplementarity = useMemo(() => surfaceData?.interface_complementarity ?? [], [surfaceData]);
+    const surfaceOnlyReopen = Boolean(surfaceRunId && !crossRunId && jobIds.length === 0);
 
     const visibleEnsembles = ensembles.slice(0, 6);
     const primaryEnsemble = visibleEnsembles[0];
@@ -385,6 +386,7 @@ export function StructuralSurfaceTab({
         <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-primary bg-surface-secondary p-3 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
+                    {!surfaceOnlyReopen && <>
                     <span className="font-bold text-content-primary">Structure settings</span>
                     <label className="flex items-center gap-1">
                         <span className="text-content-muted">Anchor chain</span>
@@ -421,6 +423,7 @@ export function StructuralSurfaceTab({
                     <span className="rounded-full border border-border-primary bg-surface px-2.5 py-0.5 font-mono text-content-muted">
                         3D comparison: {crossQuery.data?.status ?? (crossRunId?'loading':'none selected')}
                     </span>
+                    </>}
                     <span className="rounded-full border border-border-primary bg-surface px-2.5 py-0.5 font-mono text-content-muted">
                         Surface ESP: {surfaceQuery.data?.status ?? (surfaceRunId?'loading':'none selected')}
                     </span>
@@ -506,6 +509,7 @@ export function StructuralSurfaceTab({
             )}
 
             <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+                {!surfaceOnlyReopen && (
                 <section className="min-w-0 space-y-3 rounded-xl border border-border-primary bg-surface-secondary p-4 xl:col-span-5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="min-w-0">
@@ -587,8 +591,11 @@ export function StructuralSurfaceTab({
                         </div>
                     )}
                 </section>
+                )}
 
-                <div className="min-w-0 space-y-4 xl:col-span-7">
+                <div className={`min-w-0 space-y-4 ${surfaceOnlyReopen ? 'xl:col-span-12' : 'xl:col-span-7'}`}>
+                    {!surfaceOnlyReopen && (
+                    <>
                     <section className="min-w-0 space-y-2 rounded-xl border border-border-primary bg-surface-secondary p-4">
                         <h2 className="text-sm font-bold text-content-primary">
                             Rigid-Core, Multi-Segment Subdomain RMSD &amp; Hinge Matrix
@@ -852,6 +859,8 @@ export function StructuralSurfaceTab({
                             </div>
                         )}
                     </section>
+                    </>
+                    )}
 
                     <section className="min-w-0 space-y-2 rounded-xl border border-border-primary bg-surface-secondary p-4">
                         <h2 className="text-sm font-bold text-content-primary">
@@ -864,15 +873,15 @@ export function StructuralSurfaceTab({
                         ) : (
                             <>
                                 <div className="overflow-x-auto">
-                                    <table className="w-full border-collapse text-xs">
+                                    <table className="w-full min-w-[640px] border-collapse text-xs">
                                         <thead>
                                             <tr className="border-b border-border-primary text-content-muted">
-                                                <th className="py-1.5 text-left">Structure</th>
-                                                <th className="py-1.5 text-right">SASA (Å²)</th>
-                                                <th className="py-1.5 text-right">Exp Net Q</th>
-                                                <th className="py-1.5 text-right">Whole ESP</th>
-                                                <th className="py-1.5 text-right">Dipole</th>
-                                                <th className="py-1.5 text-right">Salt Br.</th>
+                                                <th className="py-1.5 pr-3 text-left">Structure</th>
+                                                <th className="px-2.5 py-1.5 text-right whitespace-nowrap">SASA (Å²)</th>
+                                                <th className="px-2.5 py-1.5 text-right whitespace-nowrap">Exp Net Q</th>
+                                                <th className="px-2.5 py-1.5 text-right whitespace-nowrap">Whole ESP</th>
+                                                <th className="px-2.5 py-1.5 text-right whitespace-nowrap">Dipole</th>
+                                                <th className="pl-2.5 py-1.5 text-right whitespace-nowrap">Salt Br.</th>
                                             </tr>
                                         </thead>
                                         <tbody className="divide-y divide-border-primary">
@@ -880,20 +889,20 @@ export function StructuralSurfaceTab({
                                                 const netQ = st.whole_domain.exposed_net_charge;
                                                 return (
                                                     <tr key={st.design_id} data-model={st.design_id} className={st.design_id===focusDesignId?'bg-accent/10':''}>
-                                                        <td className="py-1.5 font-semibold text-content-primary">
+                                                        <td className="py-1.5 pr-3 font-semibold text-content-primary break-all">
                                                             <Link className="text-accent" to={`/subjects/${encodeURIComponent('structure:'+st.design_id)}`} title={st.design_name}>
                                                                 {st.design_id===focusDesignId?'Selected · ':''}{st.job_name || st.job_id}
                                                             </Link>
                                                         </td>
-                                                        <td className="py-1.5 text-right font-mono text-content-primary">{st.whole_domain.sasa.toFixed(0)}</td>
-                                                        <td className={`py-1.5 text-right font-mono font-bold ${netQ >= 0 ? 'text-success' : 'text-error'}`}>
+                                                        <td className="px-2.5 py-1.5 text-right font-mono whitespace-nowrap text-content-primary">{st.whole_domain.sasa.toFixed(0)}</td>
+                                                        <td className={`px-2.5 py-1.5 text-right font-mono font-bold whitespace-nowrap ${netQ >= 0 ? 'text-success' : 'text-error'}`}>
                                                             {netQ >= 0 ? `+${netQ.toFixed(1)}` : netQ.toFixed(1)}
                                                         </td>
-                                                        <td className="py-1.5 text-right font-mono text-content-primary">
+                                                        <td className="px-2.5 py-1.5 text-right font-mono whitespace-nowrap text-content-primary">
                                                             {st.whole_domain.mean_esp_kTe >= 0 ? '+' : ''}{st.whole_domain.mean_esp_kTe.toFixed(3)}
                                                         </td>
-                                                        <td className="py-1.5 text-right font-mono text-content-primary">{st.dipole_magnitude_debye.toFixed(0)} D</td>
-                                                        <td className="py-1.5 text-right font-mono text-content-primary">{st.salt_bridge_count}</td>
+                                                        <td className="px-2.5 py-1.5 text-right font-mono whitespace-nowrap text-content-primary">{st.dipole_magnitude_debye.toFixed(0)} D</td>
+                                                        <td className="pl-2.5 py-1.5 text-right font-mono whitespace-nowrap text-content-primary">{st.salt_bridge_count}</td>
                                                     </tr>
                                                 );
                                             })}
