@@ -46,8 +46,11 @@ async def invoke_child(client, workspace, tool, inputs):
         probe = getattr(client,'supports_condition_labels',None)
         if tool not in support:
             support[tool] = bool(probe and await asyncio.to_thread(probe,tool))
-        if not support[tool] or not all(0<len(inputs.get(k,'').strip())<=255 for k in ('before_label','after_label')):
-            inputs = {k:v for k,v in inputs.items() if k not in ('before_label','after_label')}
+        cleaned = {k: str(inputs.get(k, '')).strip() for k in ('before_label', 'after_label')}
+        if support[tool] and all(0 < len(v) <= 255 for v in cleaned.values()):
+            inputs = {**inputs, **cleaned}
+        else:
+            inputs = {k: v for k, v in inputs.items() if k not in ('before_label', 'after_label')}
     runner = getattr(client, "run_tool_with_parquet_overflow", None) or client.run_tool
     if context is None:
         return await asyncio.to_thread(runner, workspace, tool, inputs)

@@ -4,7 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import { api } from '../../lib/api/http';
 import { downloadTsv } from './projectAnalyticsApi';
 
-type Part = { run_id: string; status: string };
+type Part = { run_id: string; status: string; kind?: string };
 type Batch = { batch_id: string; parts: Part[] };
 type CombinedRow = {
     run_id?: string;
@@ -14,6 +14,7 @@ type CombinedRow = {
     data: Record<string, unknown>;
 };
 type Combined = {
+    parts?: Part[];
     models: number;
     selected: number;
     pairs: number;
@@ -39,7 +40,7 @@ function CombinedRows({ batch }: { batch: Batch }) {
     const query = useQuery({
         queryKey: ['combined-structural', batch.batch_id, batch.parts.map((p) => p.status)],
         enabled: shown,
-        queryFn: async ({ signal }) => (await api.get<Combined>(`${base}/${batch.batch_id}`, { signal })).data,
+        queryFn: async ({ signal }) => (await api.get<Combined>(`${base}/${encodeURIComponent(batch.batch_id)}`, { signal })).data,
     });
     const data = query.data;
 
@@ -53,7 +54,7 @@ function CombinedRows({ batch }: { batch: Batch }) {
 
     function exportTsv() {
         if (!data) return;
-        const isSurface = data.rows.some((r) => Boolean((r.data as { whole_domain?: unknown }).whole_domain));
+        const isSurface = data.rows.some((r) => Boolean((r.data as { whole_domain?: unknown }).whole_domain)) || (!data.rows.length && data.parts?.[0]?.kind === 'surface');
         if (isSurface) {
             downloadTsv(
                 `structural-${batch.batch_id}.tsv`,
@@ -92,7 +93,7 @@ function CombinedRows({ batch }: { batch: Batch }) {
         }
     }
 
-    const isSurface = Boolean(data?.rows.some((r) => Boolean((r.data as { whole_domain?: unknown }).whole_domain)));
+    const isSurface = Boolean(data?.rows.some((r) => Boolean((r.data as { whole_domain?: unknown }).whole_domain)) || (data && !data.rows.length && data.parts?.[0]?.kind === 'surface'));
     const missingCount = data ? (data.unavailable.length > 0 ? Math.max(data.missing_pairs, data.minimum_missing_pairs ?? data.missing_pairs) : data.missing_pairs) : 0;
 
     return (
@@ -102,7 +103,7 @@ function CombinedRows({ batch }: { batch: Batch }) {
             </button>
             {shown &&
                 (data ? (
-                    <div className="mt-2 space-y-2 rounded-lg border border-border-primary bg-surface p-3 text-xs">
+                    <div className="mt-2 w-full min-w-0 max-w-full space-y-2 overflow-hidden rounded-lg border border-border-primary bg-surface p-3 text-xs">
                         <p>
                             {data.models} distinct models · {data.selected} selected inputs · {data.pairs} observed pairs ·{' '}
                             {data.unavailable.length > 0
@@ -115,7 +116,7 @@ function CombinedRows({ batch }: { batch: Batch }) {
                             </p>
                         )}
                         {data.missing_examples.length > 0 && (
-                            <p>Not compared: {data.missing_examples.map((pair) => pair.join(' / ')).join('; ')}</p>
+                            <p className="break-words">Not compared: {data.missing_examples.map((pair) => pair.join(' / ')).join('; ')}</p>
                         )}
                         <div className="flex flex-wrap gap-3">
                             <button type="button" className="text-accent underline" onClick={exportTsv}>
@@ -125,7 +126,7 @@ function CombinedRows({ batch }: { batch: Batch }) {
                                 Export rows, comparisons and part membership (JSON)
                             </button>
                         </div>
-                        <div className="max-h-64 overflow-auto">
+                        <div className="max-h-64 w-full max-w-full overflow-auto">
                             <table className="w-full min-w-[560px] border-collapse text-xs">
                                 <thead>
                                     <tr className="border-b border-border-primary text-content-muted">
@@ -155,8 +156,8 @@ function CombinedRows({ batch }: { batch: Batch }) {
                                                 <td className="px-2 py-1 whitespace-nowrap text-content-muted">
                                                     {r.ordinal ? `Part ${r.ordinal}` : '—'}
                                                 </td>
-                                                <td className="px-2 py-1">
-                                                    <Link className="text-accent" to={`/subjects/${encodeURIComponent('structure:' + r.design_id)}`}>
+                                                <td className="max-w-[18rem] px-2 py-1 break-words">
+                                                    <Link className="break-all text-accent" to={`/subjects/${encodeURIComponent('structure:' + r.design_id)}`}>
                                                         {label}
                                                     </Link>
                                                     <span className="ml-1.5 font-mono text-[10px] text-content-muted">{r.design_id}</span>

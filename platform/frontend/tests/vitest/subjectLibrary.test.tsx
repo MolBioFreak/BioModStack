@@ -155,11 +155,12 @@ it('recovers sibling structural parts from a failed child run and updates the an
 
 
 it('filters named records by kind and batch-adopts unadopted protein inputs', async () => {
+    let adopted = false;
     const get = vi.spyOn(api, 'get').mockImplementation(async (url, cfg) => {
         const path = String(url);
         if (path === '/api/subjects/inputs') {
             return { data: { total: 2, items: [
-                { id: 'input:j1:0:h1', name: 'MyoA', kind: 'protein input', copies: ['A'], output_count: 5, records: [] },
+                { id: 'input:j1:0:h1', name: 'MyoA', kind: 'protein input', copies: ['A'], output_count: 5, records: adopted ? [{ id: 'new-1', name: 'MyoA', scope: '' }] : [] },
                 { id: 'input:j2:0:h2', name: 'MyoB', kind: 'protein input', copies: ['A'], output_count: 5, records: [{ id: 'r2', name: 'MyoB', scope: '' }] },
             ] } };
         }
@@ -167,7 +168,7 @@ it('filters named records by kind and batch-adopts unadopted protein inputs', as
         const kind = (cfg as { params?: { kind?: string } } | undefined)?.params?.kind;
         return { data: { total: kind === 'construct' ? 1 : 2, items: [{ id: 'r1', name: 'GTD', kind: kind || 'protein', revision: 1 }] } };
     });
-    const post = vi.spyOn(api, 'post').mockResolvedValue({ data: { items: [{ id: 'new-1', ref: 'input:j1:0:h1' }], created: 1 } });
+    const post = vi.spyOn(api, 'post').mockImplementation(async () => { adopted = true; return { data: { items: [{ id: 'new-1', ref: 'input:j1:0:h1' }], created: 1 } }; });
     const node = document.createElement('div'); const root = createRoot(node); const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     try {
         await act(async () => root.render(<QueryClientProvider client={cache}>
@@ -181,11 +182,15 @@ it('filters named records by kind and batch-adopts unadopted protein inputs', as
         const colSel = node.querySelector('select[aria-label="Collection"]') as HTMLSelectElement;
         await act(async () => { colSel.value = 'inputs'; colSel.dispatchEvent(new Event('change', { bubbles: true })); });
         await vi.waitFor(() => expect(node.textContent).toContain('Select unadopted on page'));
+        expect(node.querySelectorAll('input[type="checkbox"]').length).toBe(1);
+        expect(node.textContent).toContain('Construct: MyoB');
         const selBtn = Array.from(node.querySelectorAll('button')).find(b => b.textContent === 'Select unadopted on page')!;
         await act(async () => selBtn.click());
         const adoptBtn = Array.from(node.querySelectorAll('button')).find(b => b.textContent?.includes('Adopt 1 input'))!;
         await act(async () => adoptBtn.click());
         expect(post).toHaveBeenCalledWith('/api/subjects/adopt', { inputs: ['input:j1:0:h1'] });
+        await vi.waitFor(() => expect(node.textContent).toContain('Adopted (1 new)'));
+        expect(node.querySelectorAll('input[type="checkbox"]').length).toBe(0);
     } finally { await act(async () => root.unmount()); cache.clear(); get.mockRestore(); post.mockRestore(); }
 });
 
@@ -203,7 +208,9 @@ it('hides empty cross-analysis and Mol* panels when reopening a standalone surfa
             jobs: [{ job_id: 'j1', job_name: 'Myo5Ab', design_id: 'd1', design_name: 'sample_4.cif',
                      whole_domain: { sasa: 40912, exposed_net_charge: 2.9, total_net_charge: 1.0, mean_esp_kTe: 0.006 },
                      dipole_magnitude_debye: 2978, salt_bridge_count: 32, subdomains: {}, patches: {} }],
-            pairwise_charge_diffs: [], residue_surface: [], interface_complementarity: null, parquet_artifacts: {},
+            pairwise_charge_diffs: [{ job_a_id: 'j1', job_b_id: 'j2', job_a_name: 'A', job_b_name: 'B',
+                reversals: [{ canonical_pos: 42, canonical_label: 'K42', aa_a: 'K', aa_b: 'E', delta_esp_kTe: -1.4 }] }],
+            residue_surface: [], interface_complementarity: null, parquet_artifacts: {},
             stats_toolkit_status: 'unavailable', stats_toolkit: {},
         } };
     });
@@ -217,5 +224,6 @@ it('hides empty cross-analysis and Mol* panels when reopening a standalone surfa
         expect(node.textContent).not.toContain('Aligned 3D Medoid Superposition (Mol*)');
         expect(node.textContent).not.toContain('Contact Persistence & Paralog Diff');
         expect(node.textContent).not.toContain('3D comparison: none selected');
+        expect(node.textContent).not.toContain('Exposed Charge Reversals');
     } finally { await act(async () => root.unmount()); cache.clear(); get.mockRestore(); }
 });

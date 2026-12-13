@@ -909,23 +909,34 @@ export function StructuralSurfaceTab({
                                         </tbody>
                                     </table>
                                 </div>
-                                {chargeDiffs.some((d) => d.reversals.length > 0) && (
-                                    <div className="border-t border-border-primary pt-2 text-xs">
-                                        <div className="mb-1 font-semibold text-content-muted">Exposed Charge Reversals (+ ↔ −, click to focus)</div>
-                                        <div className="flex flex-wrap gap-1.5">
-                                            {chargeDiffs.flatMap((d) => d.reversals.slice(0, 6).map((rev) => (
-                                                <button
-                                                    key={`${d.job_a_id}:${d.job_b_id}:${rev.canonical_pos}`}
-                                                    type="button"
-                                                    onClick={() => onFocusResidueRange([rev.canonical_pos, rev.canonical_pos])}
-                                                    className="rounded border border-warning/40 bg-warning/10 px-2 py-0.5 font-mono text-warning hover:bg-warning/20"
-                                                >
-                                                    {rev.canonical_label}: {rev.aa_a}→{rev.aa_b} ({rev.delta_esp_kTe >= 0 ? '+' : ''}{rev.delta_esp_kTe.toFixed(2)} kT/e)
-                                                </button>
-                                            )))}
+                                {!surfaceOnlyReopen && chargeDiffs.some((d) => d.reversals.length > 0) && (() => {
+                                    const allReversals = chargeDiffs.flatMap((d) =>
+                                        d.reversals.slice(0, 6).map((rev) => ({ d, rev })),
+                                    );
+                                    const shownReversals = allReversals.slice(0, 48);
+                                    return (
+                                        <div className="border-t border-border-primary pt-2 text-xs">
+                                            <div className="mb-1 font-semibold text-content-muted">Exposed Charge Reversals (+ ↔ −, click to focus)</div>
+                                            <div className="flex flex-wrap gap-1.5">
+                                                {shownReversals.map(({ d, rev }) => (
+                                                    <button
+                                                        key={`${d.job_a_id}:${d.job_b_id}:${rev.canonical_pos}`}
+                                                        type="button"
+                                                        onClick={() => onFocusResidueRange([rev.canonical_pos, rev.canonical_pos])}
+                                                        className="rounded border border-warning/40 bg-warning/10 px-2 py-0.5 font-mono text-warning hover:bg-warning/20"
+                                                    >
+                                                        {rev.canonical_label}: {rev.aa_a}→{rev.aa_b} ({rev.delta_esp_kTe >= 0 ? '+' : ''}{rev.delta_esp_kTe.toFixed(2)} kT/e)
+                                                    </button>
+                                                ))}
+                                                {allReversals.length > shownReversals.length && (
+                                                    <span className="self-center text-content-muted">
+                                                        +{allReversals.length - shownReversals.length} more in Surface TSV
+                                                    </span>
+                                                )}
+                                            </div>
                                         </div>
-                                    </div>
-                                )}
+                                    );
+                                })()}
                             </>
                         )}
 

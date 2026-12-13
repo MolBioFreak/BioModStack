@@ -24,7 +24,7 @@ export function useEvidence(id: string, offset=0) {
 export function FrustrationLinks({data}:{data:Evidence}) {
     return <>{data.frustration.map(row=><div className="py-1 text-sm" key={row.job_id}>
         <Link className="text-accent underline" to={row.status==='completed'?row.href:`/jobs/${encodeURIComponent(row.job_id)}`}>{row.name}</Link>
-        <span className="ml-2 text-content-secondary">{row.status} · {row.summary_ids.length} saved summaries</span>
+        <span className="ml-2 text-content-secondary">{row.status} · {row.summary_ids.length} saved {row.summary_ids.length===1?'summary':'summaries'}</span>
     </div>)}</>;
 }
 export function StructureEvidence({designId}:{designId:string}) {

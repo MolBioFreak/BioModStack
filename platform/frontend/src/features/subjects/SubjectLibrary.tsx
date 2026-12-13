@@ -110,6 +110,7 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
     const ready=!needsProject || Boolean(project);
     const offset=Number(active.get('offset'))||0;
     const change=(updates:Record<string,string>)=>{
+        batchAdopt.reset();
         const next=new URLSearchParams(active);next.delete('offset');
         Object.entries(updates).forEach(([k,v])=>v?next.set(k,v):next.delete(k));
         if(pin)setLocal(next);else setParams(next,{replace:true});
@@ -134,7 +135,7 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
             {(view==='names' || archived) && <select className={field} aria-label="Record kind" value={recordKind} onChange={e=>change({kind:e.target.value})}>
                 <option value="">All types</option>{kinds.map(k=><option key={k} value={k}>{k}</option>)}
             </select>}
-            {(!pin || needsProject) && <select className={field} aria-label="Project" value={project} onChange={e=>{setSelection([]);setInputSelection([]);change({project:e.target.value,coverage:''});}}>
+            {(!pin || needsProject) && <select className={field+' max-w-[16rem] truncate'} aria-label="Project" value={project} onChange={e=>{setSelection([]);setInputSelection([]);change({project:e.target.value,coverage:''});}}>
                 <option value="">{needsProject?'Choose project':'All accessible records'}</option>{projects.data?.items.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
             </select>}
             {models && <select className={field} aria-label="Coverage" value={coverage} onChange={e=>change({coverage:e.target.value})}>
@@ -143,7 +144,7 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
                 <option value="surface">Surface result</option><option value="no_surface">No surface result</option>
                 <option value="comparison">Pose comparison</option>{project && <option value="direct">Direct project members</option>}
             </select>}
-            <input className={field+' flex-1'} type="search" aria-label="Search library" placeholder={models?'Model or prediction name':external?'Search sources':'Name, alias, organism, sequence or accession'} value={q} onChange={e=>change({q:e.target.value})}/>
+            <input className={field+' flex-1 min-w-[14rem]'} type="search" aria-label="Search library" placeholder={models?'Model or prediction name':external?'Search sources':'Name, alias, organism, sequence or accession'} value={q} onChange={e=>change({q:e.target.value})}/>
         </div>
         {!pin && view==='names' && matching.data!==undefined && matching.data>0 &&
             <Link className="inline-block text-accent" to={'/subjects?'+modelSearch}>{matching.data} matching {matching.data===1?'model':'models'} · Browse structures</Link>}
@@ -152,10 +153,10 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
         {jobId && <p>Outputs of <Link className="text-accent" to={itemPath('job:'+jobId)}>this job</Link> · <button onClick={()=>change({job:''})}>Clear job filter</button></p>}
         {models && !pin && selection.length>0 && <><ExactSurface key={selection.map(x=>x.id).join()} entries={selection}/>
             <button className={btn} onClick={()=>setSelection([])}>Clear selection</button></>}
-        {native && !pin && (inputSelection.length>0 || page.data?.items.some(r=>!r.records?.length)) && <div className="flex flex-wrap items-center gap-2 text-sm">
+        {native && !pin && (inputSelection.length>0 || page.data?.items.some(r=>!r.records?.length) || batchAdopt.isSuccess || Boolean(batchAdopt.error)) && <div className="flex flex-wrap items-center gap-2 text-sm">
             {page.data?.items.some(r=>!r.records?.length) && <button type="button" className={btn} onClick={()=>{
                 const unadopted=page.data!.items.filter(r=>!r.records?.length).map(r=>r.id);
-                setInputSelection(prev=>[...new Set([...prev,...unadopted])]);
+                setInputSelection(prev=>[...new Set([...prev,...unadopted])].slice(0,200));
             }}>Select unadopted on page</button>}
             {inputSelection.length>0 && <>
                 <button type="button" className={btn} disabled={batchAdopt.isPending} onClick={()=>batchAdopt.mutate(inputSelection)}>
@@ -171,14 +172,14 @@ function Catalogue({pin}:{pin?:(row:Entry)=>void}) {
             {page.data.items.map(row=><div key={row.id} className="border-t border-border-primary py-2 break-words">
                 {models && !pin && <input type="checkbox" className="mr-2" aria-label={'Select '+row.name} checked={selection.some(r=>r.id===row.id)}
                     onChange={e=>setSelection(e.target.checked?[...selection,row]:selection.filter(r=>r.id!==row.id))}/>}
-                {native && !pin && <input type="checkbox" className="mr-2" aria-label={'Select input '+row.name} checked={inputSelection.includes(row.id)}
-                    onChange={e=>setInputSelection(e.target.checked?[...inputSelection,row.id]:inputSelection.filter(k=>k!==row.id))}/>}
+                {native && !pin && !row.records?.length && <input type="checkbox" className="mr-2" aria-label={'Select input '+row.name} checked={inputSelection.includes(row.id)}
+                    onChange={e=>setInputSelection(e.target.checked?[...inputSelection,row.id].slice(0,200):inputSelection.filter(k=>k!==row.id))}/>}
                 {pin?<button className="text-left text-accent" onClick={()=>pin({...row,family:view==='alignment'})}>{keyFor(row)}</button>:
                  <Link className="text-accent" to={itemPath(row.id)+'?'+active.toString()}>{keyFor(row)}</Link>}
                 {!!row.input_count && <p>{row.input_count>1?`${row.input_count} linked inputs`:copies(row)}</p>}
                 {native && <p>{copies(row)} · {row.output_count} models</p>}
-                {native && !pin && row.records?.map(r=><Link className="block text-accent" key={r.id+':'+r.scope} to={itemPath(r.id)}>{r.name} {r.scope}</Link>)}
-                <p className="text-xs text-content-secondary">{row.kind} {row.status} {row.membership && `· ${row.membership}`} {row.length?`· length ${row.length}`:''} {row.revision?`· revision ${row.revision}`:''}</p></div>)}
+                {native && !pin && row.records?.map(r=><Link className="block text-accent" key={r.id+':'+r.scope} to={itemPath(r.id)}>Construct: {r.name}{r.scope?` ${r.scope}`:''}</Link>)}
+                <p className="text-xs text-content-secondary">{[external && row.kind && row.name.startsWith(row.kind)?view:row.kind, row.status, row.membership, row.length?`length ${row.length}`:'', row.revision?`revision ${row.revision}`:''].filter(Boolean).join(' · ')}</p></div>)}
             <div className="flex gap-3">{offset>0 && <button className={btn} onClick={()=>change({offset:String(Math.max(offset-25,0))})}>Previous</button>}
                 {offset+25<page.data.total && <button className={btn} onClick={()=>change({offset:String(offset+25)})}>Next</button>}</div>
         </>}
@@ -290,7 +291,7 @@ function RecordView({id}:{id:string}) {
                 {r.revision && <Link className={btn} to={'/subjects?view=models&subject='+encodeURIComponent(id)}>Browse linked models</Link>}
                 {r.revision && <button className={btn} onClick={()=>setEditing(!editing)}>Edit record</button>}
                 {primary && <><button className={btn} onClick={()=>setOrganize(!organize)}>Projects</button>
-                <button className={btn} onClick={()=>setChoosing(!choosing)}>Link a record or model</button></>}
+                <button className={btn} onClick={()=>{setChoosing(!choosing);setPicked(undefined);}}>Link a record or model</button></>}
             </div>
             {native && <p>{r.producer} · {copies(r)} · MSA: {r.msa_setting===false?'disabled':`retained input not verified${r.msa_provider?' (requested '+r.msa_provider+')':''}`}</p>}
             {r.sequence && <details><summary>Saved amino-acid sequence · {r.sequence.length} residues</summary><code className="break-all">{r.sequence}</code></details>}
@@ -305,7 +306,7 @@ function RecordView({id}:{id:string}) {
         </section>
         {choosing && (!picked?<Catalogue pin={setPicked}/>:<form onSubmit={add} className={card}><p>{picked.name}</p>
             <select name="role" className={field} aria-label="Relationship" defaultValue={picked.family?'alignment':picked.id.startsWith('input:')?'component':picked.id.startsWith('aa:')?'sequence':picked.id.startsWith('dna:')?'encoding':picked.id.startsWith('job:')?'input':picked.id.startsWith('receipt:')?'related':'model'}>{['model','component','variant','derived','reference','related','sequence','encoding','input','output','alignment','sample','observation','analysis','comparison'].map(k=><option key={k}>{k}</option>)}</select>
-            {picked.family?<AlignmentScope entry={picked}/>:<input name="scope" className={field} placeholder="Chain, region, row or barcode" aria-label="Scope"/>}<button disabled={change.isPending} className={btn}>Link</button></form>)}
+            {picked.family?<AlignmentScope entry={picked}/>:<input name="scope" className={field} placeholder="Chain, region, row or barcode" aria-label="Scope"/>}<div className="flex flex-wrap gap-2"><button disabled={change.isPending} className={btn}>Link</button><button type="button" className={btn} onClick={()=>setPicked(undefined)}>Change source</button></div></form>)}
         {data.frustration.length>0 && <section className={card}><h2>Frustration</h2><FrustrationLinks data={data}/></section>}
         {!!data.inputs?.length && <InputLinks rows={data.inputs} query={params}/>}
         {(r.revision || native) && <OutputRoster id={id}/>}
@@ -320,7 +321,7 @@ function RecordView({id}:{id:string}) {
         {data.analyses.some(a=>a.role==='direct') && <details className={card}><summary>Direct model analyses</summary>
             {data.analyses.filter(a=>a.role==='direct').map(a=><p key={a.run_id}>{a.kind.replaceAll('_',' ')} · {a.status}</p>)}</details>}
         {data.analyses.some(a=>a.role!=='direct') && <section className={card}><h2>Used in analyses</h2>{data.analyses.filter(a=>a.role!=='direct').map(a=>{
-            const label=`${a.kind.replaceAll('_',' ')} · ${a.role} ${a.scope} · ${a.status}`;
+            const label=[a.kind.replaceAll('_',' '),[a.role,a.scope].filter(Boolean).join(' '),a.status].filter(Boolean).join(' · ');
             return <div key={[a.run_id,a.role,a.scope].join(':')}>{<Link className="text-accent" to={`${itemPath(id)}/analysis/${encodeURIComponent(a.run_id)}?${params}`}>{label}</Link>}{a.role!=='selected' && <Participants run={a.run_id}/>}</div>;
         })}</section>}
         {isError && <button className={btn} onClick={()=>void refetch()}>Reload record</button>}
@@ -328,10 +329,10 @@ function RecordView({id}:{id:string}) {
 }
 export default function SubjectLibrary(){
     const {id}=useParams();const go=useNavigate(); const cache=useQueryClient();
-    return <main className="mx-auto max-w-5xl space-y-4 p-5 text-content-primary">
+    return <div className="mx-auto max-w-5xl space-y-4 p-5 text-content-primary">
         {id?<RecordView key={id} id={id}/>:<><h1 className="text-2xl font-semibold">Proteins & structures</h1>
             <details className={card}><summary className="cursor-pointer text-accent">New named record</summary>
                 <Editor done={rid=>{void cache.invalidateQueries({queryKey:['subject-page']});go(itemPath(rid));}}/></details>
             <Catalogue/></>}
-    </main>;
+    </div>;
 }
