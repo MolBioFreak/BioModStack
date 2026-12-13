@@ -2007,6 +2007,7 @@ class StatsHandoffRequest(StrictRequestModel):
     entity_kind: Literal["stats_toolkit_run", "analysis_run"] = "stats_toolkit_run"
     toolkit_version: str = Field(default="1.3.0", min_length=1, max_length=128)
     title: str | None = Field(default=None, max_length=255)
+    caption: str | None = Field(default=None, max_length=4000)
     tool_id: str | None = Field(default=None, max_length=128)
     source_resource_ids: list[str] = Field(default_factory=list)
     source_content_digests: list[str] = Field(default_factory=list)
@@ -2015,6 +2016,13 @@ class StatsHandoffRequest(StrictRequestModel):
     result_content_digest: str | None = Field(default=None, min_length=64, max_length=64)
     result_generation_or_revision: str = Field(default="1", min_length=1, max_length=255)
     acknowledgement: dict[str, Any] = Field(default_factory=dict)
+
+
+class ProjectRunLabelPatchRequest(StrictRequestModel):
+    entity_kind: Literal["analysis_run", "stats_toolkit_run"] | None = None
+    title: str | None = Field(default=None, max_length=255)
+    caption: str | None = Field(default=None, max_length=4000)
+    sync_remote: bool = True
 
 
 @_projects_router.post("/{project_id}/analytics/stats-handoffs", status_code=status.HTTP_201_CREATED)
@@ -2179,7 +2187,40 @@ async def register_stats_toolkit_handoff(
             "reopen_uri": reopen_uri,
             "metadata": {
                 **contract_payload,
-                "title": payload.title or resolved_tool_id or payload.stats_run_id,
+                "title": (
+                    (payload.title or "").strip()
+                    or (
+                        str(envelope.get("title") or "").strip()
+                        if payload.entity_kind == "stats_toolkit_run"
+                        else str(getattr(analysis_run, "title", None) or "").strip()
+                    )
+                    or resolved_tool_id
+                    or payload.stats_run_id
+                ),
+                **(
+                    {
+                        "caption": (
+                            (payload.caption or "").strip()
+                            or (
+                                str(envelope.get("notes") or "").strip()
+                                if payload.entity_kind == "stats_toolkit_run"
+                                else str(getattr(analysis_run, "caption", None) or "").strip()
+                            )
+                        )
+                    }
+                    if (
+                        (payload.caption or "").strip()
+                        or (
+                            payload.entity_kind == "stats_toolkit_run"
+                            and str(envelope.get("notes") or "").strip()
+                        )
+                        or (
+                            payload.entity_kind == "analysis_run"
+                            and str(getattr(analysis_run, "caption", None) or "").strip()
+                        )
+                    )
+                    else {}
+                ),
                 "verified_source": verified_envelope_meta,
                 "caller_acknowledgement": dict(payload.acknowledgement),
             },
@@ -2198,6 +2239,48 @@ async def register_stats_toolkit_handoff(
             acknowledgement=verified_ack,
         )
         await session.commit()
+        resolved_title = verified_ack["metadata"]["title"]
+        resolved_caption = verified_ack["metadata"].get("caption")
+        if (payload.title and payload.title.strip()) or (payload.caption and payload.caption.strip()):
+            from database import ProjectRunLabel
+            label_row = await core_session.get(
+                ProjectRunLabel, (project_id, payload.entity_kind, payload.stats_run_id)
+            )
+            now_utc = datetime.utcnow()
+            if label_row is None:
+                label_row = ProjectRunLabel(
+                    project_id=project_id,
+                    entity_kind=payload.entity_kind,
+                    run_id=payload.stats_run_id,
+                    title=(payload.title or "").strip() or None,
+                    caption=(payload.caption or "").strip() or None,
+                    updated_at=now_utc,
+                )
+                core_session.add(label_row)
+            else:
+                if payload.title and payload.title.strip():
+                    label_row.title = payload.title.strip()
+                if payload.caption and payload.caption.strip():
+                    label_row.caption = payload.caption.strip()
+                label_row.updated_at = now_utc
+            if payload.entity_kind == "analysis_run":
+                if payload.title and payload.title.strip():
+                    analysis_run.title = payload.title.strip()
+                if payload.caption and payload.caption.strip():
+                    analysis_run.caption = payload.caption.strip()
+            await core_session.commit()
+            if payload.entity_kind == "stats_toolkit_run":
+                try:
+                    sync_client = get_stats_toolkit_client()
+                    if hasattr(sync_client, "update_run_metadata"):
+                        await asyncio.to_thread(
+                            sync_client.update_run_metadata,
+                        payload.stats_run_id,
+                            title=(payload.title.strip() if payload.title and payload.title.strip() else ...),
+                            notes=(payload.caption.strip() if payload.caption and payload.caption.strip() else ...),
+                        )
+                except (StatsToolkitUnavailableError, StatsToolkitError):
+                    pass
         return {
             "schema": "bms.experiment.stats-handoff.v1",
             "receipt_id": receipt.id,
@@ -2206,7 +2289,8 @@ async def register_stats_toolkit_handoff(
             "entity_kind": payload.entity_kind,
             "stats_run_id": payload.stats_run_id,
             "tool_id": resolved_tool_id,
-            "title": payload.title or resolved_tool_id or payload.stats_run_id,
+            "title": resolved_title,
+            "caption": resolved_caption,
             "result_content_digest": receipt.content_digest,
             "contract_digest": contract_digest,
             "verification_authority": receipt.verification_authority,
@@ -2219,6 +2303,164 @@ async def register_stats_toolkit_handoff(
     except ExperimentServiceError as exc:
         await session.rollback()
         raise _error(exc) from exc
+
+
+@_projects_router.patch("/{project_id}/analytics/runs/{run_id}")
+async def update_project_analytics_run_label(
+    project_id: str,
+    run_id: str,
+    payload: ProjectRunLabelPatchRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_experiment_session),
+    core_session: AsyncSession = Depends(get_core_session),
+) -> dict[str, Any]:
+    if "title" not in payload.model_fields_set and "caption" not in payload.model_fields_set:
+        raise HTTPException(status_code=422, detail="Provide title and/or caption to update")
+    try:
+        await _require_mutation_owner(request, session, resource_id=project_id)
+        await _project(session, project_id)
+    except ExperimentServiceError as exc:
+        raise _error(exc) from exc
+
+    from database import AnalysisRun, ProjectRunLabel
+    from experiment_models import ExperimentExternalEntityReceipt
+
+    clean_run_id = run_id.strip()
+    if not clean_run_id or len(clean_run_id) > 255:
+        raise HTTPException(status_code=422, detail="Invalid run_id")
+
+    analysis_run = await core_session.get(AnalysisRun, clean_run_id)
+    resolved_kind = payload.entity_kind
+    if resolved_kind is None:
+        if analysis_run is not None:
+            resolved_kind = "analysis_run"
+        else:
+            receipt_row = (
+                await session.execute(
+                    select(ExperimentExternalEntityReceipt.entity_kind).where(
+                        ExperimentExternalEntityReceipt.workspace_id == project_id,
+                        ExperimentExternalEntityReceipt.entity_id == clean_run_id,
+                        ExperimentExternalEntityReceipt.entity_kind.in_(
+                            ("stats_toolkit_run", "analysis_run")
+                        ),
+                    ).limit(1)
+                )
+            ).scalar_one_or_none()
+            if receipt_row is None:
+                raise HTTPException(status_code=404, detail=f"Analytics run not found: {clean_run_id}")
+            resolved_kind = str(receipt_row)
+    elif resolved_kind == "analysis_run" and analysis_run is None:
+        receipt_exists = (
+            await session.execute(
+                select(ExperimentExternalEntityReceipt.id).where(
+                    ExperimentExternalEntityReceipt.workspace_id == project_id,
+                    ExperimentExternalEntityReceipt.entity_id == clean_run_id,
+                    ExperimentExternalEntityReceipt.entity_kind == "analysis_run",
+                ).limit(1)
+            )
+        ).scalar_one_or_none()
+        if receipt_exists is None:
+            raise HTTPException(status_code=404, detail=f"AnalysisRun not found: {clean_run_id}")
+    elif resolved_kind == "stats_toolkit_run":
+        receipt_exists = (
+            await session.execute(
+                select(ExperimentExternalEntityReceipt.id).where(
+                    ExperimentExternalEntityReceipt.workspace_id == project_id,
+                    ExperimentExternalEntityReceipt.entity_id == clean_run_id,
+                    ExperimentExternalEntityReceipt.entity_kind == "stats_toolkit_run",
+                ).limit(1)
+            )
+        ).scalar_one_or_none()
+        if receipt_exists is None:
+            raise HTTPException(status_code=404, detail=f"Stats Toolkit run not linked to this project: {clean_run_id}")
+
+    now_utc = datetime.utcnow()
+    label_row = await core_session.get(
+        ProjectRunLabel, (project_id, resolved_kind, clean_run_id)
+    )
+    if label_row is None:
+        init_title: str | None = None
+        init_caption: str | None = None
+        if resolved_kind == "analysis_run" and analysis_run is not None:
+            init_title = getattr(analysis_run, "title", None)
+            init_caption = getattr(analysis_run, "caption", None)
+        else:
+            existing_ack_json = (
+                await session.execute(
+                    select(ExperimentExternalEntityReceipt.acknowledgement_json)
+                    .where(
+                        ExperimentExternalEntityReceipt.workspace_id == project_id,
+                        ExperimentExternalEntityReceipt.entity_kind == resolved_kind,
+                        ExperimentExternalEntityReceipt.entity_id == clean_run_id,
+                    )
+                    .order_by(ExperimentExternalEntityReceipt.created_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_ack_json:
+                try:
+                    parsed_ack = json.loads(existing_ack_json)
+                    if isinstance(parsed_ack, dict):
+                        ack_meta = parsed_ack.get("metadata") if isinstance(parsed_ack.get("metadata"), dict) else {}
+                        init_title = str(ack_meta.get("title") or parsed_ack.get("title") or "").strip() or None
+                        init_caption = str(ack_meta.get("caption") or parsed_ack.get("caption") or "").strip() or None
+                except Exception:
+                    pass
+        label_row = ProjectRunLabel(
+            project_id=project_id,
+            entity_kind=resolved_kind,
+            run_id=clean_run_id,
+            title=init_title,
+            caption=init_caption,
+            updated_at=now_utc,
+        )
+        core_session.add(label_row)
+
+    title_patch: Any = ...
+    caption_patch: Any = ...
+    if "title" in payload.model_fields_set:
+        clean_title = (payload.title or "").strip() or None
+        label_row.title = clean_title
+        title_patch = clean_title
+        if resolved_kind == "analysis_run" and analysis_run is not None:
+            analysis_run.title = clean_title
+    if "caption" in payload.model_fields_set:
+        clean_caption = (payload.caption or "").strip() or None
+        label_row.caption = clean_caption
+        caption_patch = clean_caption
+        if resolved_kind == "analysis_run" and analysis_run is not None:
+            analysis_run.caption = clean_caption
+    label_row.updated_at = now_utc
+    await core_session.commit()
+
+    remote_synced = False
+    if resolved_kind == "stats_toolkit_run" and payload.sync_remote:
+        from services.stats_toolkit_client import (
+            StatsToolkitError,
+            StatsToolkitUnavailableError,
+            get_stats_toolkit_client,
+        )
+        try:
+            client = get_stats_toolkit_client()
+            await asyncio.to_thread(
+                client.update_run_metadata,
+                clean_run_id,
+                title=title_patch,
+                notes=caption_patch,
+            )
+            remote_synced = True
+        except (StatsToolkitUnavailableError, StatsToolkitError):
+            remote_synced = False
+
+    return {
+        "project_id": project_id,
+        "run_id": clean_run_id,
+        "entity_kind": resolved_kind,
+        "title": label_row.title,
+        "caption": label_row.caption,
+        "updated_at": label_row.updated_at.isoformat() + "Z",
+        "remote_synced": remote_synced,
+    }
 
 
 class ProjectDetachRequest(StrictRequestModel):

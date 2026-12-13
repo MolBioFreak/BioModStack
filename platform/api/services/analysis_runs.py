@@ -894,6 +894,8 @@ def serialize_analysis_run(
     if run is None:
         return {
             "run_id": None,
+            "title": None,
+            "caption": None,
             "analysis_type": analysis_type,
             "subject_kind": subject_kind,
             "subject_id": subject_id,
@@ -936,6 +938,8 @@ def serialize_analysis_run(
 
     return {
         "run_id": run.id,
+        "title": getattr(run, "title", None),
+        "caption": getattr(run, "caption", None),
         "analysis_type": run.analysis_type,
         "subject_kind": run.subject_kind,
         "subject_id": run.subject_id,

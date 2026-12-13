@@ -15,6 +15,7 @@ interface ProjectRunScopeBarProps {
     savedAnalyticsRuns: readonly ProjectHubItem[];
     activeAnalysisRunId: string | null;
     onLoadSavedAnalysisRun: (item: ProjectHubItem) => void;
+    onSaveRunLabel?: (item: ProjectHubItem, title: string, caption: string) => Promise<void>;
     autoSaveToHub: boolean;
     onToggleAutoSaveToHub: (next: boolean) => void;
 }
@@ -32,6 +33,7 @@ export function ProjectRunScopeBar({
     savedAnalyticsRuns,
     activeAnalysisRunId,
     onLoadSavedAnalysisRun,
+    onSaveRunLabel,
     autoSaveToHub,
     onToggleAutoSaveToHub,
 }: ProjectRunScopeBarProps) {
@@ -47,6 +49,10 @@ export function ProjectRunScopeBar({
     const [page, setPage] = useState(0);
     const [newCohortName, setNewCohortName] = useState('');
     const [savedRunSearch, setSavedRunSearch] = useState('');
+    const [editingRunKey, setEditingRunKey] = useState<string | null>(null);
+    const [editTitle, setEditTitle] = useState('');
+    const [editCaption, setEditCaption] = useState('');
+    const [savingRunLabel, setSavingRunLabel] = useState(false);
 
     const selectedSet = useMemo(() => new Set(selectedJobIds), [selectedJobIds]);
     const completedCount = useMemo(
@@ -111,7 +117,7 @@ export function ProjectRunScopeBar({
         const q = savedRunSearch.trim().toLowerCase();
         if (!q) return savedAnalyticsRuns;
         return savedAnalyticsRuns.filter((r) =>
-            `${r.title} ${r.subtitle ?? ''} ${r.tool_id ?? ''} ${r.id}`.toLowerCase().includes(q),
+            `${r.title} ${r.caption ?? ''} ${r.subtitle ?? ''} ${r.tool_id ?? ''} ${r.id}`.toLowerCase().includes(q),
         );
     }, [savedAnalyticsRuns, savedRunSearch]);
 
@@ -467,51 +473,108 @@ export function ProjectRunScopeBar({
                             {filteredSavedRuns.map((item) => {
                                 const isToolkit = item.kind === 'stats_toolkit_run';
                                 const isActive = activeAnalysisRunId === item.id;
+                                const rowKey = `${item.kind}:${item.id}`;
+                                const isEditing = editingRunKey === rowKey;
                                 return (
                                     <div
-                                        key={`${item.kind}:${item.id}`}
-                                        className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 ${isActive ? 'bg-accent/10' : 'hover:bg-surface-secondary'}`}
+                                        key={rowKey}
+                                        className={`px-3 py-2 ${isActive ? 'bg-accent/10' : 'hover:bg-surface-secondary'}`}
                                     >
-                                        <div className="min-w-0 flex-1">
-                                            <div className="flex items-center gap-2">
-                                                <span className="truncate font-semibold text-content-primary">{item.title}</span>
-                                                <span className="rounded border border-border-primary bg-surface-tertiary px-1.5 py-0.5 font-mono text-[10px] text-content-muted">
-                                                    {item.tool_id ?? item.kind}
-                                                </span>
-                                                {isActive && (
-                                                    <span className="rounded bg-accent/20 px-1.5 py-0.5 text-[10px] font-semibold text-accent">
-                                                        Loaded
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div className="min-w-0 flex-1">
+                                                <div className="flex items-center gap-2">
+                                                    <span className="truncate font-semibold text-content-primary">{item.title}</span>
+                                                    <span className="rounded border border-border-primary bg-surface-tertiary px-1.5 py-0.5 font-mono text-[10px] text-content-muted">
+                                                        {item.tool_id ?? item.kind}
                                                     </span>
+                                                    {isActive && (
+                                                        <span className="rounded bg-accent/20 px-1.5 py-0.5 text-[10px] font-semibold text-accent">
+                                                            Loaded
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <div className="text-[11px] text-content-muted">
+                                                    {item.subtitle}
+                                                    {item.updated_at ? ` · ${item.updated_at.slice(0, 16).replace('T', ' ')}` : ''}
+                                                </div>
+                                                {item.caption && (
+                                                    <div className="mt-0.5 text-[11px] text-content-secondary">{item.caption}</div>
                                                 )}
                                             </div>
-                                            <div className="text-[11px] text-content-muted">
-                                                {item.subtitle}
-                                                {item.updated_at ? ` · ${item.updated_at.slice(0, 16).replace('T', ' ')}` : ''}
+                                            <div className="flex items-center gap-1.5">
+                                                {onSaveRunLabel && (
+                                                    <Button
+                                                        size="sm"
+                                                        variant="secondary"
+                                                        onClick={() => {
+                                                            setEditTitle(item.title);
+                                                            setEditCaption(item.caption ?? '');
+                                                            setEditingRunKey(isEditing ? null : rowKey);
+                                                        }}
+                                                    >
+                                                        {isEditing ? 'Close' : 'Rename'}
+                                                    </Button>
+                                                )}
+                                                {isToolkit ? (
+                                                    <a
+                                                        href={item.open_href ?? `/stats?run_id=${encodeURIComponent(item.id)}`}
+                                                        target="_blank"
+                                                        rel="noreferrer"
+                                                        className="inline-flex items-center gap-1 rounded-md border border-border-primary bg-surface-tertiary px-2.5 py-1 text-[11px] font-semibold text-content-primary hover:border-accent hover:text-accent"
+                                                    >
+                                                        Open in Stats Toolkit <ExternalLink className="h-3 w-3" />
+                                                    </a>
+                                                ) : (
+                                                    <Button
+                                                        size="sm"
+                                                        variant={isActive ? 'primary' : 'secondary'}
+                                                        onClick={() => {
+                                                            onLoadSavedAnalysisRun(item);
+                                                            setSavedOpen(false);
+                                                        }}
+                                                    >
+                                                        Load Saved Run
+                                                    </Button>
+                                                )}
                                             </div>
                                         </div>
-                                        <div className="flex items-center gap-1.5">
-                                            {isToolkit ? (
-                                                <a
-                                                    href={item.open_href ?? `/stats?run_id=${encodeURIComponent(item.id)}`}
-                                                    target="_blank"
-                                                    rel="noreferrer"
-                                                    className="inline-flex items-center gap-1 rounded-md border border-border-primary bg-surface-tertiary px-2.5 py-1 text-[11px] font-semibold text-content-primary hover:border-accent hover:text-accent"
-                                                >
-                                                    Open in Stats Toolkit <ExternalLink className="h-3 w-3" />
-                                                </a>
-                                            ) : (
-                                                <Button
-                                                    size="sm"
-                                                    variant={isActive ? 'primary' : 'secondary'}
-                                                    onClick={() => {
-                                                        onLoadSavedAnalysisRun(item);
-                                                        setSavedOpen(false);
-                                                    }}
-                                                >
-                                                    Load Saved Run
+                                        {isEditing && onSaveRunLabel && (
+                                            <form
+                                                className="mt-2 grid gap-1.5 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_auto]"
+                                                onSubmit={async (e) => {
+                                                    e.preventDefault();
+                                                    setSavingRunLabel(true);
+                                                    try {
+                                                        await onSaveRunLabel(item, editTitle, editCaption);
+                                                        setEditingRunKey(null);
+                                                    } finally {
+                                                        setSavingRunLabel(false);
+                                                    }
+                                                }}
+                                            >
+                                                <input
+                                                    type="text"
+                                                    aria-label="Saved run name"
+                                                    value={editTitle}
+                                                    onChange={(e) => setEditTitle(e.target.value)}
+                                                    maxLength={255}
+                                                    placeholder="Run name"
+                                                    className="rounded border border-border-primary bg-surface-tertiary px-2 py-1 text-xs text-content-primary"
+                                                />
+                                                <input
+                                                    type="text"
+                                                    aria-label="Saved run caption"
+                                                    value={editCaption}
+                                                    onChange={(e) => setEditCaption(e.target.value)}
+                                                    maxLength={4000}
+                                                    placeholder="Optional caption or notes"
+                                                    className="rounded border border-border-primary bg-surface-tertiary px-2 py-1 text-xs text-content-primary"
+                                                />
+                                                <Button size="sm" type="submit" disabled={savingRunLabel}>
+                                                    {savingRunLabel ? 'Saving…' : 'Save'}
                                                 </Button>
-                                            )}
-                                        </div>
+                                            </form>
+                                        )}
                                     </div>
                                 );
                             })}

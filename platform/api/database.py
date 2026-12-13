@@ -1546,6 +1546,9 @@ class AnalysisRun(Base):
     artifact_manifest = Column(JSON, nullable=True)
     error_message = Column(Text, nullable=True)
 
+    title = Column(String(255), nullable=True)
+    caption = Column(Text, nullable=True)
+
     requested_by = Column(String(64), nullable=True)
     reuse_count = Column(Integer, default=0)
     supersedes_run_id = Column(String(36), nullable=True, index=True)
@@ -1891,6 +1894,17 @@ class StructuralPart(Base):
     ordinal = Column(Integer, primary_key=True)
     run_id = Column(String(36), nullable=False, index=True)
     selection = Column(JSON, nullable=False)
+
+
+class ProjectRunLabel(Base):
+    """Mutable user-defined display title and caption for a project's saved analytics or stats run."""
+    __tablename__ = 'project_run_labels'
+    project_id = Column(String(128), primary_key=True, index=True)
+    entity_kind = Column(String(64), primary_key=True)
+    run_id = Column(String(255), primary_key=True)
+    title = Column(String(255), nullable=True)
+    caption = Column(Text, nullable=True)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 
 class SubjectSequenceSnapshot(Base):

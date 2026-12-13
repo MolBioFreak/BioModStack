@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueries, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, BookmarkCheck, ExternalLink, SlidersHorizontal, Sparkles } from 'lucide-react';
-import { projectManagerErrorMessage, type ProjectHubItem } from '../../lib/projectManager';
+import { projectManagerErrorMessage, updateProjectRunLabel, type ProjectHubItem } from '../../lib/projectManager';
 import { Button } from '../../components/ui/Button';
 import { buildStatsToolkitRunUrl, type CalibrationScreeningResponse } from '../analytics/proteinAdvancedStatsApi';
 import {
@@ -131,6 +131,12 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
         entityKind: 'stats_toolkit_run' | 'analysis_run';
     } | null>(null);
     const [handoffNotice, setHandoffNotice] = useState<string | null>(null);
+    const [nextRunTitle, setNextRunTitle] = useState('');
+    const [nextRunCaption, setNextRunCaption] = useState('');
+    const [editingLoadedRun, setEditingLoadedRun] = useState(false);
+    const [loadedEditTitle, setLoadedEditTitle] = useState('');
+    const [loadedEditCaption, setLoadedEditCaption] = useState('');
+    const [savingLoadedLabel, setSavingLoadedLabel] = useState(false);
     const autoSavedIdsRef = useRef<Set<string>>(new Set());
 
     // Sync URL analysis_run_id changes (e.g. browser navigation)
@@ -264,15 +270,19 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
             runId: string;
             toolId: string;
             title: string;
+            caption?: string;
             entityKind: 'stats_toolkit_run' | 'analysis_run';
         }) => {
             const target = overrideRef ?? activeRunRef;
             if (!target) throw new Error('Run an analysis first before saving a verified receipt.');
+            const chosenTitle = (target.title || nextRunTitle.trim()).trim() || target.toolId;
+            const chosenCaption = (overrideRef?.caption ?? nextRunCaption).trim() || undefined;
             return registerProjectStatsHandoff(projectId, {
                 stats_run_id: target.runId,
                 entity_kind: target.entityKind,
                 tool_id: target.toolId,
-                title: target.title,
+                title: chosenTitle,
+                ...(chosenCaption ? { caption: chosenCaption } : {}),
                 source_job_ids: target.ids??selectedJobIds,
             });
         },
@@ -287,7 +297,7 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
         },
     });
 
-    type PendingReport = {runId:string;toolId:string;title:string;entityKind:'analysis_run';ids:string[]};
+    type PendingReport = {runId:string;toolId:string;title:string;caption?:string;entityKind:'analysis_run';ids:string[]};
     const [pending,setPending]=useState<PendingReport[]>([]);
     const pendingResults=useQueries({queries:pending.map(r=>({
         queryKey:['pending-project-analysis',projectId,r.runId],
@@ -308,6 +318,25 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
             saveHandoffMutation.mutate(item);
         });
     },[pendingResults,pending,saveHandoffMutation]);
+    const handleSaveRunLabel = async (
+        item: { id: string; kind: string },
+        title: string,
+        caption: string,
+    ) => {
+        const entityKind = item.kind === 'stats_toolkit_run' ? 'stats_toolkit_run' : 'analysis_run';
+        await updateProjectRunLabel(projectId, item.id, {
+            entity_kind: entityKind,
+            title: title.trim() || null,
+            caption: caption.trim() || null,
+        });
+        await queryClient.invalidateQueries({ queryKey: ['project-hub', projectId] });
+        await queryClient.invalidateQueries({ queryKey: ['project-hub-analytics-scope-all', projectId] });
+        if (activeAnalysisRunId === item.id) {
+            await queryClient.invalidateQueries({ queryKey: ['analysis-run-envelope', item.id] });
+        }
+        setHandoffNotice('Saved run name and caption.');
+    };
+
     const handleRunReady = (ref: {
         ids?: string[];
         runId: string;
@@ -315,18 +344,38 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
         title: string;
         entityKind: 'stats_toolkit_run' | 'analysis_run';
     } | null) => {
-        setActiveRunRef(ref);
-        if(ref?.entityKind==='analysis_run') void queryClient.invalidateQueries({queryKey:['project-hub-analytics-scope-all',projectId]});
-        if (!ref || !autoSaveToHub) return;
-        const alreadySaved = savedAnalyticsRuns.some((item) => item.id === ref.runId)
-            || autoSavedIdsRef.current.has(ref.runId);
+        const customTitle = nextRunTitle.trim();
+        const customCaption = nextRunCaption.trim();
+        const resolvedRef = ref && customTitle ? { ...ref, title: customTitle } : ref;
+        setActiveRunRef(resolvedRef);
+        if (resolvedRef && (customTitle || customCaption)) {
+            setNextRunTitle('');
+            setNextRunCaption('');
+            void updateProjectRunLabel(projectId, resolvedRef.runId, {
+                entity_kind: resolvedRef.entityKind,
+                ...(customTitle ? { title: customTitle } : {}),
+                ...(customCaption ? { caption: customCaption } : {}),
+            }).then(() => {
+                void queryClient.invalidateQueries({ queryKey: ['project-hub', projectId] });
+                void queryClient.invalidateQueries({ queryKey: ['project-hub-analytics-scope-all', projectId] });
+            }).catch(() => {});
+        }
+        if(resolvedRef?.entityKind==='analysis_run') void queryClient.invalidateQueries({queryKey:['project-hub-analytics-scope-all',projectId]});
+        if (!resolvedRef || !autoSaveToHub) return;
+        const alreadySaved = savedAnalyticsRuns.some((item) => item.id === resolvedRef.runId)
+            || autoSavedIdsRef.current.has(resolvedRef.runId);
         if (alreadySaved) return;
-        if(ref.entityKind==='analysis_run') {
-            const item:PendingReport={...ref,entityKind:'analysis_run',ids:ref.ids??selectedJobIds};
-            if(['structural_cross_analysis_v1','structural_surface_v1','cohort_structural_compare_v1'].includes(ref.toolId)){
-                setPending(prev=>prev.some(r=>r.runId===ref.runId)?prev:[...prev,item]);
+        if(resolvedRef.entityKind==='analysis_run') {
+            const item:PendingReport={
+                ...resolvedRef,
+                ...(customCaption ? { caption: customCaption } : {}),
+                entityKind:'analysis_run',
+                ids:resolvedRef.ids??selectedJobIds,
+            };
+            if(['structural_cross_analysis_v1','structural_surface_v1','cohort_structural_compare_v1'].includes(resolvedRef.toolId)){
+                setPending(prev=>prev.some(r=>r.runId===resolvedRef.runId)?prev:[...prev,item]);
             } else {
-                autoSavedIdsRef.current.add(ref.runId);
+                autoSavedIdsRef.current.add(resolvedRef.runId);
                 saveHandoffMutation.mutate(item);
             }
         }
@@ -529,9 +578,128 @@ function AnalyticsWorkspace({projectId}:{projectId:string}) {
                 savedAnalyticsRuns={savedAnalyticsRuns}
                 activeAnalysisRunId={activeAnalysisRunId}
                 onLoadSavedAnalysisRun={handleLoadSavedAnalysisRun}
+                onSaveRunLabel={handleSaveRunLabel}
                 autoSaveToHub={autoSaveToHub}
                 onToggleAutoSaveToHub={setAutoSaveToHub}
             />
+
+            {/* Compact Run Name & Caption Bar (for loaded run OR next run launch) */}
+            {(() => {
+                const activeSaved = savedAnalyticsRuns.find(
+                    (r) => r.id === (activeRunRef?.runId ?? activeAnalysisRunId),
+                );
+                const currentRunId = activeRunRef?.runId ?? activeAnalysisRunId;
+                const currentKind = activeSaved?.kind ?? activeRunRef?.entityKind ?? 'analysis_run';
+                const currentTitle =
+                    activeSaved?.title
+                    ?? analysisEnvelopeQuery.data?.title
+                    ?? activeRunRef?.title
+                    ?? null;
+                const currentCaption =
+                    activeSaved?.caption
+                    ?? analysisEnvelopeQuery.data?.caption
+                    ?? null;
+                return (
+                    <div className="rounded-xl border border-border-primary bg-surface px-4 py-2.5 text-xs">
+                        {currentRunId && editingLoadedRun ? (
+                            <form
+                                className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto]"
+                                onSubmit={async (e) => {
+                                    e.preventDefault();
+                                    setSavingLoadedLabel(true);
+                                    try {
+                                        await handleSaveRunLabel(
+                                            { id: currentRunId, kind: currentKind },
+                                            loadedEditTitle,
+                                            loadedEditCaption,
+                                        );
+                                        setEditingLoadedRun(false);
+                                    } finally {
+                                        setSavingLoadedLabel(false);
+                                    }
+                                }}
+                            >
+                                <input
+                                    type="text"
+                                    aria-label="Current run name"
+                                    value={loadedEditTitle}
+                                    onChange={(e) => setLoadedEditTitle(e.target.value)}
+                                    maxLength={255}
+                                    placeholder="Run name"
+                                    className="rounded border border-border-primary bg-surface-tertiary px-2.5 py-1.5 text-xs text-content-primary"
+                                />
+                                <input
+                                    type="text"
+                                    aria-label="Current run caption"
+                                    value={loadedEditCaption}
+                                    onChange={(e) => setLoadedEditCaption(e.target.value)}
+                                    maxLength={4000}
+                                    placeholder="Optional caption or figure notes"
+                                    className="rounded border border-border-primary bg-surface-tertiary px-2.5 py-1.5 text-xs text-content-primary"
+                                />
+                                <div className="flex items-center gap-1.5">
+                                    <Button size="sm" type="submit" disabled={savingLoadedLabel}>
+                                        {savingLoadedLabel ? 'Saving…' : 'Save'}
+                                    </Button>
+                                    <Button
+                                        size="sm"
+                                        variant="secondary"
+                                        type="button"
+                                        disabled={savingLoadedLabel}
+                                        onClick={() => setEditingLoadedRun(false)}
+                                    >
+                                        Cancel
+                                    </Button>
+                                </div>
+                            </form>
+                        ) : (
+                            <div className="flex flex-wrap items-center gap-2">
+                                {currentRunId ? (
+                                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                                        <span className="font-semibold text-content-primary">
+                                            {currentTitle || currentRunId.slice(0, 12)}
+                                        </span>
+                                        {currentCaption && (
+                                            <span className="truncate text-content-muted">{currentCaption}</span>
+                                        )}
+                                        <Button
+                                            size="sm"
+                                            variant="secondary"
+                                            onClick={() => {
+                                                setLoadedEditTitle(currentTitle ?? '');
+                                                setLoadedEditCaption(currentCaption ?? '');
+                                                setEditingLoadedRun(true);
+                                            }}
+                                        >
+                                            Edit name &amp; caption
+                                        </Button>
+                                    </div>
+                                ) : null}
+                                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                                    <input
+                                        type="text"
+                                        aria-label="Next run name (optional)"
+                                        value={nextRunTitle}
+                                        onChange={(e) => setNextRunTitle(e.target.value)}
+                                        maxLength={255}
+                                        placeholder="Next run name (optional)"
+                                        className="min-w-[11rem] flex-1 rounded border border-border-primary bg-surface-tertiary px-2.5 py-1 text-xs text-content-primary placeholder:text-content-muted"
+                                    />
+                                    <input
+                                        type="text"
+                                        aria-label="Next run caption (optional)"
+                                        value={nextRunCaption}
+                                        onChange={(e) => setNextRunCaption(e.target.value)}
+                                        maxLength={4000}
+                                        placeholder="Caption / notes for next run (optional)"
+                                        className="min-w-[14rem] flex-[1.4] rounded border border-border-primary bg-surface-tertiary px-2.5 py-1 text-xs text-content-primary placeholder:text-content-muted"
+                                    />
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                );
+            })()}
 
             {suggestedFactors && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent/40 bg-accent/10 px-4 py-3 text-xs">

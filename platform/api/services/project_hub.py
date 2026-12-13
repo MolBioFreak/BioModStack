@@ -960,17 +960,19 @@ async def structural_activity(core_session: AsyncSession, project_id: str, job_i
               "cohort_structural_compare_v1": "Pose geometry & contacts"}
     query = select(Run.id, Run.analysis_type, Run.status, Run.queued_at, Run.completed_at,
                    Run.requested_by, Run.params_json["job_ids"], Run.params_json["apo_job_ids"],
-                   Run.params_json["compute_interface_complementarity"], Run.error_message).where(
+                   Run.params_json["compute_interface_complementarity"], Run.error_message,
+                   Run.title, Run.caption).where(
                        Run.analysis_type.in_(labels))
     items = []
-    for rid, kind, state, queued, finished, actor, ids, apo, interface, error in await core_session.execute(query):
+    for rid, kind, state, queued, finished, actor, ids, apo, interface, error, custom_title, custom_caption in await core_session.execute(query):
         if not ids or not job_ids.issuperset(ids) or (apo and not job_ids.issuperset(apo)):
             continue
-        title = labels[kind] + (" + interface" if interface else "")
+        base_title = (custom_title or "").strip() or (labels[kind] + (" + interface" if interface else ""))
         batch = (actor or "").split(":")
         grouped = len(batch) == 3 and batch[0] == "ui"
         href = analytics_open_href_for_run(project_id, rid, kind)
-        items.append(dict(id=rid, title=title + (f" · part {batch[2]}" if grouped else ""),
+        items.append(dict(id=rid, title=base_title + (f" · part {batch[2]}" if grouped else ""),
+                          caption=(custom_caption or "").strip() or None,
                           batch_id=batch[1] if grouped else None, kind="analysis_run", tool_id=kind,
                           subtitle=f"{state} · {len(ids)} runs" + (f" · {error.splitlines()[-1][:180]}" if error else ""),
                           status=state, badges=[state], source_job_ids=ids, verified=False,
@@ -1230,10 +1232,15 @@ async def get_project_hub_payload(
                 "Verified" if is_verified else "Unverified",
                 "Stats Toolkit" if r.entity_kind == "stats_toolkit_run" else "AnalysisRun",
             ]
+            receipt_caption = (
+                str(meta.get("caption") or caller_ack.get("caption") or ack.get("caption") or "").strip()
+                or None
+            )
             item_obj = {
                 "id": str(r.entity_id),
                 "receipt_id": str(r.resource_id),
                 "title": title,
+                "caption": receipt_caption,
                 "subtitle": " · ".join(p for p in sub_parts if p),
                 "kind": r.entity_kind,
                 "tool_id": tool_id,
@@ -1932,9 +1939,63 @@ async def get_project_hub_payload(
         idx = seen_analytics_runs.get(activity["id"])
         if idx is None:
             analytics_run_items.append(activity)
-        elif activity.get("batch_id"):
-            analytics_run_items[idx]["batch_id"] = activity["batch_id"]
-            analytics_run_items[idx]["source_job_ids"] = activity["source_job_ids"]
+        else:
+            if activity.get("batch_id"):
+                analytics_run_items[idx]["batch_id"] = activity["batch_id"]
+                analytics_run_items[idx]["source_job_ids"] = activity["source_job_ids"]
+            if not analytics_run_items[idx].get("caption") and activity.get("caption"):
+                analytics_run_items[idx]["caption"] = activity["caption"]
+
+    # Overlay live AnalysisRun labels and mutable ProjectRunLabel overrides for all analytics/stats runs
+    if analytics_run_items:
+        from database import AnalysisRun, ProjectRunLabel
+        ar_ids = [
+            item["id"]
+            for item in analytics_run_items
+            if item.get("kind") == "analysis_run"
+        ]
+        ar_labels: dict[str, tuple[str | None, str | None]] = {}
+        if ar_ids:
+            for ar_id, ar_title, ar_caption in (
+                await core_session.execute(
+                    select(AnalysisRun.id, AnalysisRun.title, AnalysisRun.caption).where(
+                        AnalysisRun.id.in_(ar_ids)
+                    )
+                )
+            ).all():
+                ar_labels[str(ar_id)] = (
+                    (ar_title or "").strip() or None,
+                    (ar_caption or "").strip() or None,
+                )
+        project_labels: dict[tuple[str, str], tuple[str | None, str | None]] = {}
+        for l_kind, l_run_id, l_title, l_caption in (
+            await core_session.execute(
+                select(
+                    ProjectRunLabel.entity_kind,
+                    ProjectRunLabel.run_id,
+                    ProjectRunLabel.title,
+                    ProjectRunLabel.caption,
+                ).where(ProjectRunLabel.project_id == project_id)
+            )
+        ).all():
+            project_labels[(str(l_kind), str(l_run_id))] = (
+                (l_title or "").strip() or None,
+                (l_caption or "").strip() or None,
+            )
+        for item in analytics_run_items:
+            kind_key = str(item.get("kind") or "")
+            run_key = str(item.get("id") or "")
+            if kind_key == "analysis_run" and run_key in ar_labels:
+                ar_t, ar_c = ar_labels[run_key]
+                if ar_t:
+                    item["title"] = ar_t
+                if ar_c is not None:
+                    item["caption"] = ar_c
+            if (kind_key, run_key) in project_labels:
+                pl_t, pl_c = project_labels[(kind_key, run_key)]
+                if pl_t:
+                    item["title"] = pl_t
+                item["caption"] = pl_c
 
     # Compute per-experiment item counts across all sections before optional experiment_id filter
     exp_item_counts: dict[str, int] = defaultdict(int)

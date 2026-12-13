@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { getAllProjectHub } from '../features/projectAnalytics/projectAnalyticsApi';
-import { listProjects } from '../lib/projectManager';
+import { listProjects, updateProjectRunLabel } from '../lib/projectManager';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { resolveStatsToolkitEntryUrl } from '../runtime/tailnetEnvironment';
@@ -83,11 +83,29 @@ export function StatsToolkitLauncher() {
     const frameOrigin = resolveExactTargetOrigin(entryUrl, window.location.href);
     const listener = (event: MessageEvent<unknown>) => {
       if (event.source !== frameRef.current?.contentWindow || event.origin !== frameOrigin) return;
-      if (isStatsThemeReadyPayload(event.data)) scheduleTheme();
+      if (isStatsThemeReadyPayload(event.data)) {
+        scheduleTheme();
+        return;
+      }
+      if (
+        event.data
+        && typeof event.data === 'object'
+        && (event.data as { type?: unknown }).type === 'bms-stats-run-updated'
+      ) {
+        const msg = event.data as { runId?: unknown; title?: unknown; notes?: unknown };
+        if (project && typeof msg.runId === 'string' && msg.runId.trim()) {
+          void updateProjectRunLabel(project, msg.runId.trim(), {
+            entity_kind: 'stats_toolkit_run',
+            title: typeof msg.title === 'string' ? msg.title : null,
+            caption: typeof msg.notes === 'string' ? msg.notes : null,
+            sync_remote: false,
+          }).then(() => void hub.refetch()).catch(() => {});
+        }
+      }
     };
     window.addEventListener('message', listener);
     return () => window.removeEventListener('message', listener);
-  }, [entryUrl, scheduleTheme]);
+  }, [entryUrl, hub, project, scheduleTheme]);
 
   if (query.isLoading) {
     return <div className="flex min-h-[24rem] items-center justify-center text-sm text-[var(--text-secondary)]">Connecting to BioModStack Stats Toolkit…</div>;

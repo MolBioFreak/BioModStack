@@ -94,6 +94,7 @@ export interface ProjectHubDetachTarget {
 export interface ProjectHubItem {
     id: string;
     title: string;
+    caption?: string | null;
     subtitle: string;
     kind: string;
     badges: string[];
@@ -895,6 +896,36 @@ export interface ProjectDetachResponse {
 
 export async function detachProjectItem(projectId: string, request: ProjectDetachRequest): Promise<ProjectDetachResponse> {
     return (await api.post<ProjectDetachResponse>(`/api/projects/${segment(projectId)}/detach`, request)).data;
+}
+
+export interface ProjectRunLabelPatchRequest {
+    entity_kind?: 'analysis_run' | 'stats_toolkit_run';
+    title?: string | null;
+    caption?: string | null;
+    sync_remote?: boolean;
+}
+
+export interface ProjectRunLabelPatchResponse {
+    project_id: string;
+    run_id: string;
+    entity_kind: 'analysis_run' | 'stats_toolkit_run';
+    title: string | null;
+    caption: string | null;
+    updated_at: string;
+    remote_synced: boolean;
+}
+
+export async function updateProjectRunLabel(
+    projectId: string,
+    runId: string,
+    payload: ProjectRunLabelPatchRequest,
+): Promise<ProjectRunLabelPatchResponse> {
+    return (
+        await api.patch<ProjectRunLabelPatchResponse>(
+            `/api/projects/${segment(projectId)}/analytics/runs/${segment(runId)}`,
+            payload,
+        )
+    ).data;
 }
 
 export async function launchDomainRunGroup(projectId: string, globalExperimentId: string, domainExperimentId: string, preparationLaunches: PreparationLaunchRequest[]): Promise<DomainRunGroup> {

@@ -12,6 +12,7 @@ from paths import get_db_path
 
 from migrations.add_named_subjects import migrate as migrate_named_subjects
 from migrations.add_structural_parts import migrate as migrate_structural_parts
+from migrations.add_analysis_run_labels import migrate as migrate_analysis_run_labels
 from migrations.add_orchestrator_fields import run_migration as migrate_orchestrator_fields
 from migrations.add_antibody_fields import run_migration as migrate_antibody_fields
 from migrations.add_antibody_artifact_contract import migrate as migrate_antibody_artifact_contract
@@ -205,6 +206,7 @@ MIGRATIONS: List[Migration] = [
     Migration(57, "drop_legacy_sqlite_triggers", migrate_drop_legacy_sqlite_triggers),
     Migration(58, "add_named_subjects", migrate_named_subjects),
     Migration(59, "add_structural_parts", migrate_structural_parts),
+    Migration(60, "add_analysis_run_labels", migrate_analysis_run_labels),
 ]
 
 

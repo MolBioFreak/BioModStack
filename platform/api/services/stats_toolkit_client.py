@@ -946,13 +946,19 @@ class StatsToolkitClient:
         *,
         schema_version: str = "1.0",
         idempotency_key: str | None = None,
+        title: str | None = None,
+        notes: str | None = None,
     ) -> dict[str, Any]:
-        body = {
+        body: dict[str, Any] = {
             "schema_version": schema_version,
             "workspace_id": workspace_id,
             "tool_id": tool_id,
             "inputs": inputs,
         }
+        if title and title.strip():
+            body["title"] = title.strip()[:200]
+        if notes and notes.strip():
+            body["notes"] = notes.strip()[:4000]
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         return self._request("POST", "/api/v1/runs", json_body=body, headers=headers)
 
@@ -960,6 +966,31 @@ class StatsToolkitClient:
         return self._request(
             "GET",
             f"/api/v1/runs/{run_id}",
+            timeout=DEFAULT_STATS_TOOLKIT_READ_TIMEOUT_SECONDS,
+        )
+
+    def update_run_metadata(
+        self,
+        run_id: str,
+        *,
+        title: Any = ...,
+        notes: Any = ...,
+        figure_settings: Any = ...,
+        figure_settings_patch: Any = ...,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if title is not ...:
+            body["title"] = title[:200] if isinstance(title, str) else title
+        if notes is not ...:
+            body["notes"] = notes[:4000] if isinstance(notes, str) else notes
+        if figure_settings is not ...:
+            body["figure_settings"] = figure_settings
+        if figure_settings_patch is not ...:
+            body["figure_settings_patch"] = figure_settings_patch
+        return self._request(
+            "PATCH",
+            f"/api/v1/runs/{run_id}",
+            json_body=body,
             timeout=DEFAULT_STATS_TOOLKIT_READ_TIMEOUT_SECONDS,
         )
 

@@ -84,6 +84,7 @@ export interface RegisterStatsHandoffPayload {
     entity_kind?: 'stats_toolkit_run' | 'analysis_run';
     toolkit_version?: string;
     title?: string;
+    caption?: string;
     tool_id?: string;
     source_resource_ids?: string[];
     source_content_digests?: string[];
@@ -627,6 +628,8 @@ export interface StructuralSurfaceResponse {
 
 export interface AnalysisRunEnvelope {
     run_id: string | null;
+    title?: string | null;
+    caption?: string | null;
     analysis_type: string;
     subject_kind: string;
     subject_id: string;

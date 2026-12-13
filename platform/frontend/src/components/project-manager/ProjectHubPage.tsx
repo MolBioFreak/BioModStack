@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -6,6 +6,7 @@ import {
     getProject,
     getProjectHub,
     projectManagerErrorMessage,
+    updateProjectRunLabel,
     type ProjectHubItem,
     type ProjectStatus,
 } from '../../lib/projectManager';
@@ -27,6 +28,7 @@ function matchesQuery(item: ProjectHubItem, query: string): boolean {
     const needle = query.toLowerCase();
     return (
         item.title.toLowerCase().includes(needle)
+        || (item.caption ?? '').toLowerCase().includes(needle)
         || item.subtitle.toLowerCase().includes(needle)
         || (item.status ?? '').toLowerCase().includes(needle)
         || item.badges.some((badge) => badge.toLowerCase().includes(needle))
@@ -86,6 +88,7 @@ interface HubItemRowProps {
     kindLabel?: string;
     detachingId: string | null;
     onDetach?: (item: ProjectHubItem) => void;
+    onSaveLabel?: (item: ProjectHubItem, title: string, caption: string) => Promise<void>;
     selectable?: boolean;
     selected?: boolean;
     onToggleSelect?: (id: string) => void;
@@ -96,13 +99,43 @@ function HubItemRow({
     kindLabel,
     detachingId,
     onDetach,
+    onSaveLabel,
     selectable = false,
     selected = false,
     onToggleSelect,
 }: HubItemRowProps) {
     const isDetaching = detachingId === item.id;
+    const [editing, setEditing] = useState(false);
+    const [draftTitle, setDraftTitle] = useState(item.title);
+    const [draftCaption, setDraftCaption] = useState(item.caption ?? '');
+    const [savingLabel, setSavingLabel] = useState(false);
+    const [labelError, setLabelError] = useState<string | null>(null);
+
+    const openEditor = () => {
+        setDraftTitle(item.title);
+        setDraftCaption(item.caption ?? '');
+        setLabelError(null);
+        setEditing(true);
+    };
+
+    const submitLabel = async (e: FormEvent) => {
+        e.preventDefault();
+        if (!onSaveLabel) return;
+        setSavingLabel(true);
+        setLabelError(null);
+        try {
+            await onSaveLabel(item, draftTitle, draftCaption);
+            setEditing(false);
+        } catch (err) {
+            setLabelError(projectManagerErrorMessage(err));
+        } finally {
+            setSavingLabel(false);
+        }
+    };
+
     return (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-4 py-3 last:border-b-0 hover:bg-slate-800/40">
+        <div className="border-b border-slate-800 px-4 py-3 last:border-b-0 hover:bg-slate-800/40">
+        <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex min-w-0 flex-1 items-start gap-2.5">
                 {selectable && onToggleSelect && (
                     <input
@@ -138,10 +171,22 @@ function HubItemRow({
                     {item.subtitle && (
                         <p className="mt-1 text-xs text-slate-300">{item.subtitle}</p>
                     )}
+                    {item.caption && (
+                        <p className="mt-1 text-xs text-slate-400">{item.caption}</p>
+                    )}
                 </div>
             </div>
             <div className="flex shrink-0 items-center gap-2">
                 <span className="text-xs text-slate-300">{formatShortDate(item.updated_at)}</span>
+                {onSaveLabel && (
+                    <button
+                        type="button"
+                        onClick={openEditor}
+                        className="rounded-lg border border-slate-600 bg-slate-900 px-2.5 py-1 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+                    >
+                        Rename
+                    </button>
+                )}
                 {item.analytics_href && (
                     <Link
                         to={item.analytics_href}
@@ -176,6 +221,47 @@ function HubItemRow({
                     </button>
                 )}
             </div>
+        </div>
+        {editing && onSaveLabel && (
+            <form onSubmit={(e) => void submitLabel(e)} className="mt-2.5 grid gap-2 rounded-lg border border-slate-700 bg-slate-950/70 p-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_auto]">
+                <input
+                    type="text"
+                    aria-label="Run name"
+                    value={draftTitle}
+                    onChange={(e) => setDraftTitle(e.target.value)}
+                    maxLength={255}
+                    placeholder="Run name"
+                    className="rounded border border-slate-600 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-400"
+                />
+                <input
+                    type="text"
+                    aria-label="Run caption"
+                    value={draftCaption}
+                    onChange={(e) => setDraftCaption(e.target.value)}
+                    maxLength={4000}
+                    placeholder="Optional caption or figure notes"
+                    className="rounded border border-slate-600 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-400"
+                />
+                <div className="flex items-center gap-1.5">
+                    <button
+                        type="submit"
+                        disabled={savingLabel}
+                        className="rounded border border-cyan-500/60 bg-cyan-950/70 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-900/70 disabled:opacity-50"
+                    >
+                        {savingLabel ? 'Saving…' : 'Save'}
+                    </button>
+                    <button
+                        type="button"
+                        disabled={savingLabel}
+                        onClick={() => setEditing(false)}
+                        className="rounded border border-slate-600 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+                    >
+                        Cancel
+                    </button>
+                </div>
+                {labelError && <p role="alert" className="text-xs text-red-300 sm:col-span-3">{labelError}</p>}
+            </form>
+        )}
         </div>
     );
 }
@@ -532,7 +618,20 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                                 </p>
                             ) : (
                                 filteredAnalyticsRuns.map((item) => (
-                                    <HubItemRow key={`${item.receipt_id ?? item.id}`} item={item} detachingId={detachingId} />
+                                    <HubItemRow
+                                        key={`${item.receipt_id ?? item.id}`}
+                                        item={item}
+                                        detachingId={detachingId}
+                                        onSaveLabel={async (target, nextTitle, nextCaption) => {
+                                            await updateProjectRunLabel(projectId, target.id, {
+                                                entity_kind: target.kind === 'stats_toolkit_run' ? 'stats_toolkit_run' : 'analysis_run',
+                                                title: nextTitle.trim() || null,
+                                                caption: nextCaption.trim() || null,
+                                            });
+                                            await queryClient.invalidateQueries({ queryKey: ['project-hub', projectId] });
+                                            await queryClient.invalidateQueries({ queryKey: ['project-hub-analytics-scope-all', projectId] });
+                                        }}
+                                    />
                                 ))
                             )}
                         </CollapsibleSection>

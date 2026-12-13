@@ -74,8 +74,15 @@ def _extract_current_user(request: Request | None) -> Any:
     return None
 
 
+class AnalysisRunLabelPatchRequest(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=255)
+    caption: Optional[str] = Field(default=None, max_length=4000)
+
+
 class AnalysisRunResponse(BaseModel):
     run_id: Optional[str] = None
+    title: Optional[str] = None
+    caption: Optional[str] = None
     analysis_type: str
     subject_kind: str
     subject_id: str
@@ -544,5 +551,34 @@ async def get_analysis_run(
             cache_hit=run.status == "completed" and not is_stale,
             include_result=include_result_flag,
             stale=is_stale,
+        )
+    )
+
+
+@router.patch("/analyses/{run_id}", response_model=AnalysisRunResponse)
+async def patch_analysis_run_labels(
+    run_id: str,
+    payload: AnalysisRunLabelPatchRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    run = await get_analysis_run_by_id(session, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Analysis run not found")
+    if "title" in payload.model_fields_set:
+        clean_title = (payload.title or "").strip()
+        run.title = clean_title or None
+    if "caption" in payload.model_fields_set:
+        clean_caption = (payload.caption or "").strip()
+        run.caption = clean_caption or None
+    await session.commit()
+    await session.refresh(run)
+    return AnalysisRunResponse.model_validate(
+        serialize_analysis_run(
+            run,
+            analysis_type=run.analysis_type,
+            subject_kind=run.subject_kind,
+            subject_id=run.subject_id,
+            params=run.params_json or {},
+            include_result=False,
         )
     )

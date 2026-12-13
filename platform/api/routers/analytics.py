@@ -867,11 +867,15 @@ class CohortCompareRequest(BaseModel):
     reference_numbering_offset: int = 1
     reference_label: Optional[str] = None
     max_models_per_job: Optional[int] = Field(default=None, ge=1)
+    title: Optional[str] = Field(default=None, max_length=255)
+    caption: Optional[str] = Field(default=None, max_length=4000)
     force_refresh: bool = False
 
 
 class CohortCompareResponse(BaseModel):
     run_id: str
+    title: Optional[str] = None
+    caption: Optional[str] = None
     status: str
     cache_hit: bool = False
     selection_signature: str
@@ -892,6 +896,30 @@ def _unwrap_query_param(value: Any) -> Any:
     return value.default if isinstance(value, Param) else value
 
 
+async def _apply_analysis_run_labels(
+    session: AsyncSession,
+    run: Any,
+    *,
+    title: Optional[str],
+    caption: Optional[str],
+    commit: bool = True,
+) -> None:
+    changed = False
+    if title is not None and title.strip():
+        clean_title = title.strip()[:255]
+        if run.title != clean_title:
+            run.title = clean_title
+            changed = True
+    if caption is not None and caption.strip():
+        clean_caption = caption.strip()[:4000]
+        if run.caption != clean_caption:
+            run.caption = clean_caption
+            changed = True
+    if changed and commit:
+        await session.commit()
+
+
+
 @router.post("/cohort-compare", response_model=CohortCompareResponse)
 async def request_cohort_structural_compare(
     request: CohortCompareRequest,
@@ -905,7 +933,7 @@ async def request_cohort_structural_compare(
         normalize_cohort_structural_compare_params,
     )
 
-    raw_params = request.model_dump(exclude={"force_refresh"})
+    raw_params = request.model_dump(exclude={"force_refresh", "title", "caption"})
     try:
         normalized = normalize_cohort_structural_compare_params(raw_params)
     except ValueError as exc:
@@ -932,6 +960,8 @@ async def request_cohort_structural_compare(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    await _apply_analysis_run_labels(session, run, title=request.title, caption=request.caption, commit=True)
+
     if run.status == "completed" and cache_hit:
         response.status_code = 200
     elif run.status in {"queued", "running"}:
@@ -953,6 +983,8 @@ async def request_cohort_structural_compare(
         min_contact_persistence=0.05,
         job_id=None,
     )
+    payload["title"] = getattr(run, "title", None)
+    payload["caption"] = getattr(run, "caption", None)
     return CohortCompareResponse.model_validate(payload)
 
 
@@ -991,6 +1023,8 @@ async def get_cohort_structural_compare(
         min_contact_persistence=min_p_val,
         job_id=str(jid_val).strip() if jid_val else None,
     )
+    payload["title"] = getattr(run, "title", None)
+    payload["caption"] = getattr(run, "caption", None)
     return CohortCompareResponse.model_validate(payload)
 
 
@@ -1127,11 +1161,15 @@ class StructuralCrossAnalysisRequest(BaseModel):
     receptor_chain: Optional[str] = None
     partner_chain: Optional[str] = None
     paralog_diff_pair: Optional[Dict[str, Any]] = None
+    title: Optional[str] = Field(default=None, max_length=255)
+    caption: Optional[str] = Field(default=None, max_length=4000)
     force_refresh: bool = False
 
 
 class StructuralCrossAnalysisResponse(BaseModel):
     run_id: str
+    title: Optional[str] = None
+    caption: Optional[str] = None
     status: str
     cache_hit: bool = False
     selection_signature: str
@@ -1176,6 +1214,8 @@ async def request_structural_cross_analysis(
         config=run.params_json or normalized,
         error_message=run.error_message,
     )
+    payload["title"] = getattr(run, "title", None)
+    payload["caption"] = getattr(run, "caption", None)
     return StructuralCrossAnalysisResponse.model_validate(payload)
 
 async def _queue_cross_analysis(request: StructuralCrossAnalysisRequest, session: AsyncSession, *, commit=True, actor="ui"):
@@ -1184,7 +1224,7 @@ async def _queue_cross_analysis(request: StructuralCrossAnalysisRequest, session
         normalize_structural_cross_analysis_params,
     )
 
-    raw_params = request.model_dump(exclude={"force_refresh"})
+    raw_params = request.model_dump(exclude={"force_refresh", "title", "caption"})
     try:
         normalized = normalize_structural_cross_analysis_params(raw_params)
     except ValueError as exc:
@@ -1220,6 +1260,7 @@ async def _queue_cross_analysis(request: StructuralCrossAnalysisRequest, session
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    await _apply_analysis_run_labels(session, run, title=request.title, caption=request.caption, commit=commit)
     return run, cache_hit, selection_signature, normalized
 
 
@@ -1248,6 +1289,8 @@ async def get_structural_cross_analysis(
         config=run.params_json or {},
         error_message=run.error_message,
     )
+    payload["title"] = getattr(run, "title", None)
+    payload["caption"] = getattr(run, "caption", None)
     return StructuralCrossAnalysisResponse.model_validate(payload)
 
 
@@ -1341,11 +1384,15 @@ class StructuralSurfaceRequest(BaseModel):
     receptor_chain: Optional[str] = None
     partner_chain: Optional[str] = None
     interface_distance_cutoff_angstrom: float = Field(default=5.0, gt=0.0, le=20.0)
+    title: Optional[str] = Field(default=None, max_length=255)
+    caption: Optional[str] = Field(default=None, max_length=4000)
     force_refresh: bool = False
 
 
 class StructuralSurfaceResponse(BaseModel):
     run_id: str
+    title: Optional[str] = None
+    caption: Optional[str] = None
     status: str
     cache_hit: bool = False
     selection_signature: str
@@ -1519,6 +1566,8 @@ async def request_structural_surface(
         config=run.params_json or normalized,
         error_message=run.error_message,
     )
+    payload["title"] = getattr(run, "title", None)
+    payload["caption"] = getattr(run, "caption", None)
     return StructuralSurfaceResponse.model_validate(payload)
 
 async def _queue_surface(request: StructuralSurfaceRequest, session: AsyncSession, *, commit=True, actor="ui"):
@@ -1527,7 +1576,7 @@ async def _queue_surface(request: StructuralSurfaceRequest, session: AsyncSessio
         normalize_structural_surface_params,
     )
 
-    raw_params = request.model_dump(exclude={"force_refresh"})
+    raw_params = request.model_dump(exclude={"force_refresh", "title", "caption"})
     try:
         normalized = normalize_structural_surface_params(raw_params)
     except ValueError as exc:
@@ -1571,6 +1620,7 @@ async def _queue_surface(request: StructuralSurfaceRequest, session: AsyncSessio
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+    await _apply_analysis_run_labels(session, run, title=request.title, caption=request.caption, commit=commit)
     return run, cache_hit, selection_signature, normalized
 
 
@@ -1599,6 +1649,8 @@ async def get_structural_surface(
         config=run.params_json or {},
         error_message=run.error_message,
     )
+    payload["title"] = getattr(run, "title", None)
+    payload["caption"] = getattr(run, "caption", None)
     return StructuralSurfaceResponse.model_validate(payload)
 
 
