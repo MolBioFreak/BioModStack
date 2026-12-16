@@ -16,11 +16,16 @@ export interface PrimaryNavItem {
     preserveSearch?: boolean;
     title?: string;
     featureGate?: 'ngs_ont' | 'stats' | 'bioxp';
+    /** Kept routable but out of the top bar. */
+    hidden?: boolean;
 }
+
+/** Proteins (Subject Library): hidden from navigation pending a keep/remove decision; /subjects still works. */
+export const SUBJECT_LIBRARY_HIDDEN = true;
 
 export const PRIMARY_NAV_ITEMS: readonly PrimaryNavItem[] = [
     { id: 'dashboard', label: 'Dashboard', path: '/', accentVar: 'var(--accent-primary)' },
-    { id: 'subjects', label: 'Proteins', path: '/subjects', accentVar: 'var(--accent-primary)', matchPrefix: true },
+    { id: 'subjects', label: 'Proteins', path: '/subjects', accentVar: 'var(--accent-primary)', matchPrefix: true, hidden: SUBJECT_LIBRARY_HIDDEN },
     { id: 'projects', label: 'Project Manager', path: '/projects', accentVar: 'var(--accent-primary)', matchPrefix: true },
     { id: 'submit', label: 'Job Launcher', path: '/submit', accentVar: 'var(--accent-primary)' },
     { id: 'designs', label: 'Data Viewer', path: '/designs', accentVar: 'var(--accent-primary)' },
@@ -72,6 +77,9 @@ export function isPrimaryNavItemVisible(
     featureState: BmsFeatureState,
     showBioXpDevFeature: boolean,
 ): boolean {
+    if (item.hidden) {
+        return false;
+    }
     if (!item.featureGate) {
         return true;
     }

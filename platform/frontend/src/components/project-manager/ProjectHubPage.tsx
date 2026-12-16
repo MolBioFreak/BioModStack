@@ -15,6 +15,7 @@ import { ProjectSavedRecords } from './ProjectSavedRecords';
 import { ProjectJobCardsSection } from './ProjectJobCardsSection';
 import { ProjectAttachmentDialog } from './ProjectAttachmentDialog';
 import { ProjectFormDialog, ProjectLifecycleDialog } from './ProjectFormDialog';
+import { SUBJECT_LIBRARY_HIDDEN } from '../layout/navConfig';
 
 function formatShortDate(value: string | null | undefined): string {
     if (!value) return '—';
@@ -507,7 +508,7 @@ export function ProjectHubPage({ projectId }: { projectId: string }) {
                         >
                             Attach
                         </button>
-                        {capabilities.has_in_silico && <Link className="rounded-lg border border-accent px-3 py-1.5 text-xs font-semibold text-accent"
+                        {capabilities.has_in_silico && !SUBJECT_LIBRARY_HIDDEN && <Link className="rounded-lg border border-accent px-3 py-1.5 text-xs font-semibold text-accent"
                             to={`/subjects?project=${encodeURIComponent(projectId)}&view=inputs`}>Proteins &amp; structures</Link>}
                         {(capabilities.has_stats || capabilities.has_in_silico) && (
                             <Link
