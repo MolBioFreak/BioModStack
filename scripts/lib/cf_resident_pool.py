@@ -2013,13 +2013,17 @@ def resolve_resident_serve_client(
 
     # 1. Explicit BMS_RESIDENT_SERVE_DIR (remote worker bundles, explicit local, tests)
     explicit_dir = str(source.get(ENV_RESIDENT_DIR) or "").strip()
+    explicit_pool_root_env = str(source.get(ENV_RESIDENT_POOL_ROOT) or "").strip()
     if explicit_dir:
         cand = Path(explicit_dir).expanduser()
         if (cand / "spool").is_dir() and (cand / "state.json").is_file():
             cand = cand / "spool"
         state = _read_json(cand.parent / "state.json")
         if not state or not _state_is_alive(state, server_dir=cand.parent):
-            return None
+            if not explicit_pool_root_env:
+                return None
+            explicit_dir = ""
+    if explicit_dir:
         try:
             spec = ResidentServerSpec.from_dict(state["spec"])
         except Exception:
@@ -2122,6 +2126,7 @@ def resolve_resident_serve_client(
         return None
     target_gpu = raw_gpu or None
 
+    best_pool_choice: tuple[int, int, Path, str | None, dict[str, Any]] | None = None
     for root in pool_root_candidates:
         if not root.is_dir():
             continue
@@ -2147,12 +2152,23 @@ def resolve_resident_serve_client(
                     spool_path = container_path
                 else:
                     continue
-            return ResidentServeClient(
+            cand_tuple = (
+                count_active_spool_jobs(spool_path),
+                int(spec.slot_index),
                 spool_path,
-                container_spool_dir=entry.get("container_spool_dir"),
-                state=entry,
-                poll_interval=poll_interval,
+                entry.get("container_spool_dir") or str(spool_path),
+                entry,
             )
+            if best_pool_choice is None or (cand_tuple[0], cand_tuple[1]) < (best_pool_choice[0], best_pool_choice[1]):
+                best_pool_choice = cand_tuple
+    if best_pool_choice is not None:
+        _, _, chosen_spool, chosen_container, chosen_entry = best_pool_choice
+        return ResidentServeClient(
+            chosen_spool,
+            container_spool_dir=chosen_container,
+            state=chosen_entry,
+            poll_interval=poll_interval,
+        )
     return None
 
 

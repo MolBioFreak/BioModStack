@@ -1565,23 +1565,29 @@ async def _launch_remote_job_owned(
                         slots_to_ensure.append(s_idx)
                 if not slots_to_ensure:
                     slots_to_ensure = [0]
-                for s_idx in slots_to_ensure:
-                    await ensure_remote_resident_server(
-                        connection,
-                        target,
-                        spec_dict={
-                            "family": res_family,
-                            "weights_bundle_id": res_bundle,
-                            "container_digest": cf_digest,
-                            "gpu_id": res_gpu,
-                            "slot_index": s_idx,
-                            "no_fp8": res_no_fp8,
-                        },
-                        container_image=cf_img_path,
-                        weights_root=cf_weights_path,
-                        jit_cache_root=bundle_env.get("BMS_JIT_CACHE_ROOT"),
-                        source_root=bundle.remote_source_dir,
-                    )
+                await asyncio.gather(
+                    *(
+                        ensure_remote_resident_server(
+                            connection,
+                            target,
+                            spec_dict={
+                                "family": res_family,
+                                "weights_bundle_id": res_bundle,
+                                "container_digest": cf_digest,
+                                "gpu_id": res_gpu,
+                                "slot_index": s_idx,
+                                "no_fp8": res_no_fp8,
+                            },
+                            container_image=cf_img_path,
+                            weights_root=cf_weights_path,
+                            jit_cache_root=bundle_env.get("BMS_JIT_CACHE_ROOT"),
+                            source_root=bundle.remote_source_dir,
+                            idle_ttl_seconds=600.0,
+                        )
+                        for s_idx in slots_to_ensure
+                    ),
+                    return_exceptions=True,
+                )
         else:
             # If a prestaged or non-resident bundle is about to run on a GPU that still
             # holds a tracked resident server, evict it first so VRAM is 100% free.
