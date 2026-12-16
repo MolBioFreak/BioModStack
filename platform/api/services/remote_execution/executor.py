@@ -193,10 +193,32 @@ async def ensure_remote_resident_server(
         if udocker_bin:
             args.extend(["--udocker-bin", udocker_bin])
 
+    env_vars: dict[str, str] = {}
+    for _ek in (
+        "BMS_CONTAINER_BACKEND",
+        "BMS_SHARED_WEIGHTS_MODE",
+        "BMS_RUNTIME_IMAGE_STORE",
+        "BMS_CONTAINER_EXECUTABLE",
+        "BMS_UDOCKER",
+        "UDOCKER_BIN",
+        "UDOCKER_LIB",
+        "UDOCKER_DIR",
+        "UDOCKER_EXECUTION_MODE",
+        "PYTHONNOUSERSITE",
+    ):
+        _ev = str(binding_env.get(_ek) or "").strip()
+        if _ev:
+            env_vars[_ek] = _ev
+    if env_vars:
+        env_vars.setdefault("BMS_REMOTE_ROOT", connection.remote_root)
+    ensure_argv = _resident_worker_argv(connection, "resident-serve-ensure", *args)
+    if env_vars:
+        ensure_argv = ["env", *(f"{k}={v}" for k, v in env_vars.items()), *ensure_argv]
+
     try:
         response = await run_remote(
             connection,
-            _resident_worker_argv(connection, "resident-serve-ensure", *args),
+            ensure_argv,
             timeout=max(60, int(startup_timeout) + 30),
         )
         state = _parse_json_last_line(response.stdout)
