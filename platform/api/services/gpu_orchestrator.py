@@ -2885,6 +2885,31 @@ def _remote_owner_settled_for_live_packing(
     return elapsed >= startup_grace
 
 
+# One warm resident slot's footprint an incoming fold may reuse instead of allocating.
+REUSABLE_WARM_SLOT_MB = 6500
+
+
+def _resident_excess_mb(resident_procs: List[Dict[str, Any]], bms_obs_mb: int, shortfall_mb: int,
+                        n_gpu_claims: int) -> int:
+    """Resident `--serve` VRAM on one GPU that running reservations do not already cover.
+
+    An idle slot (no fold handed off) keeps the pages of its last fold until it
+    is evicted; those pages belong to no running job, so a reservation that has
+    not materialised yet must not absorb them. Only memory of slots that are
+    folding counts against the running jobs' reservations. One idle slot's warm
+    footprint (weights) is credited back, because the next fold may land on it.
+    Rows without `active_jobs` (older telemetry probes) keep the aggregate rule.
+    """
+    resident_obs = int(sum(float(p.get("memory_used_mb") or 0) for p in resident_procs))
+    if not resident_procs or any(not isinstance(p.get("active_jobs"), int) for p in resident_procs):
+        warm = REUSABLE_WARM_SLOT_MB if len(resident_procs) > n_gpu_claims else 0
+        return max(0, resident_obs - (bms_obs_mb + shortfall_mb) - warm)
+    idle = [float(p.get("memory_used_mb") or 0) for p in resident_procs if p["active_jobs"] == 0]
+    active_obs = sum(float(p.get("memory_used_mb") or 0) for p in resident_procs if p["active_jobs"] > 0)
+    warm_credit = min(float(REUSABLE_WARM_SLOT_MB), max(idle)) if idle else 0.0
+    return int(max(0.0, sum(idle) - warm_credit) + max(0.0, active_obs - (bms_obs_mb + shortfall_mb)))
+
+
 def _remote_attributed_vram_mb(job, target, telemetry, index):
     """Credit only same-sample process bytes bound to this target/attempt generation."""
     receipt = (job.provenance or {}).get('remote_execution_receipt') or {}
@@ -3447,8 +3472,8 @@ async def _reserve_remote_capacity(
                     or ([owner.assigned_gpu] if owner.assigned_gpu is not None else [])
                 )
             )
-            reusable_warm_slot_mb = 6500 if len(resident_procs_gpu) > n_gpu_claims else 0
-            resident_excess_mb = max(0, resident_obs - (bms_obs + shortfall.get(idx, 0)) - reusable_warm_slot_mb)
+            resident_excess_mb = _resident_excess_mb(
+                resident_procs_gpu, bms_obs, shortfall.get(idx, 0), n_gpu_claims)
             non_bms_obs = max(0, observed_used_mb - estimated_bms_used - resident_obs)
             effective_non_bms = max(non_bms_obs, reserved_vram_mb)
             effective_used_mb = bms_obs + effective_non_bms + shortfall.get(idx, 0) + resident_excess_mb
@@ -5125,11 +5150,10 @@ class GPUOrchestrator:
             has_local = host_root.is_dir()
             from services.remote_execution.executor import (
                 get_tracked_remote_resident_pools,
+                reclaim_idle_resident_vram,
                 sweep_remote_resident_pools,
             )
             has_remote = bool(get_tracked_remote_resident_pools())
-            if not has_local and not has_remote:
-                return
             async with self.db_session_factory() as session:
                 from sqlalchemy import select
                 from database import Job
@@ -5158,6 +5182,9 @@ class GPUOrchestrator:
                     await asyncio.to_thread(pool_mod.evict_idle, host_root)
                 if has_remote:
                     await sweep_remote_resident_pools(session, queued_jobs=queued_rows)
+                # Idle slots keep their last fold's pages; recycle them while work waits,
+                # including slots this worker did not start (e.g. after a restart).
+                await reclaim_idle_resident_vram(session, queued_jobs=queued_rows)
         except Exception as exc:
             logger.debug("[RESIDENT-SERVE] Periodic sweep skipped: %s", exc)
 

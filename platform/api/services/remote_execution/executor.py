@@ -372,6 +372,104 @@ async def evict_target_resident_servers(
     )
 
 
+# An idle resident slot keeps the device pages of its last fold until it exits.
+# Slots holding more than this while queued work waits on the target are recycled.
+RESIDENT_RECLAIM_MIN_MB = 6500.0
+# Idle in telemetry for this long (two 10 s samples) before reclaiming, so the
+# handoff gap between a pipelined batch's folds is never mistaken for idleness.
+RESIDENT_RECLAIM_CONFIRM_SECONDS = 15.0
+RESIDENT_RECLAIM_MIN_INTERVAL_SECONDS = 20.0
+_RESIDENT_RECLAIM_STATE: dict[str, dict[str, Any]] = {}
+
+
+def idle_resident_slots_to_reclaim(
+    telemetry: dict[str, Any],
+    seen_idle: dict[str, tuple[Any, float]],
+    now_epoch: float,
+    *,
+    min_mb: float = RESIDENT_RECLAIM_MIN_MB,
+    confirm_seconds: float = RESIDENT_RECLAIM_CONFIRM_SECONDS,
+) -> tuple[list[str], dict[str, tuple[Any, float]]]:
+    """Pool keys of idle slots holding reclaimable VRAM, and the updated first-seen-idle map."""
+    reclaim: list[str] = []
+    still_idle: dict[str, tuple[Any, float]] = {}
+    for row in telemetry.get("resident_gpu_processes") or []:
+        if not isinstance(row, dict) or not isinstance(row.get("active_jobs"), int):
+            continue
+        key, pid = str(row.get("pool_key") or ""), row.get("pid")
+        if not key or row["active_jobs"] != 0:
+            continue
+        previous = seen_idle.get(key)
+        first_seen = previous[1] if previous and previous[0] == pid else now_epoch
+        still_idle[key] = (pid, first_seen)
+        if float(row.get("memory_used_mb") or 0) >= min_mb and now_epoch - first_seen >= confirm_seconds:
+            reclaim.append(key)
+    return reclaim, still_idle
+
+
+async def reclaim_idle_resident_vram(
+    session: AsyncSession,
+    *,
+    queued_jobs: list[Any],
+    now_epoch: float | None = None,
+) -> int:
+    """Recycle idle resident slots that hold VRAM while queued jobs wait on that target.
+
+    Reads only cached telemetry; SSH happens only when a slot is reclaimed. Runs
+    whether or not this worker started the slots, so a restart cannot strand them.
+    """
+    from .targets import remote_target_telemetry
+
+    waiting: dict[str, int] = {}
+    for row in queued_jobs:
+        tid = str((row.get("execution_target_id") if isinstance(row, dict) else getattr(row, "execution_target_id", None)) or "")
+        if tid:
+            waiting[tid] = waiting.get(tid, 0) + 1
+    if not waiting:
+        _RESIDENT_RECLAIM_STATE.clear()
+        return 0
+    targets = (await session.execute(select(ExecutionTarget).where(
+        ExecutionTarget.id.in_(sorted(waiting)),
+        ExecutionTarget.active.is_(True),
+        ExecutionTarget.state == "ready",
+    ))).scalars().all()
+    await session.commit()  # never hold a read transaction across SSH
+    now = time.time() if now_epoch is None else float(now_epoch)
+    reclaimed = 0
+    for target in targets:
+        tid = str(target.id)
+        try:
+            telemetry = await remote_target_telemetry(target)
+        except Exception:
+            continue
+        if not telemetry.get("available"):
+            continue
+        state = _RESIDENT_RECLAIM_STATE.setdefault(tid, {"seen_idle": {}, "last_reclaim": 0.0})
+        keys, state["seen_idle"] = idle_resident_slots_to_reclaim(telemetry, state["seen_idle"], now)
+        if not keys or now - float(state["last_reclaim"]) < RESIDENT_RECLAIM_MIN_INTERVAL_SECONDS:
+            continue
+        state["last_reclaim"] = now
+        held = {str(r.get("pool_key")): int(float(r.get("memory_used_mb") or 0))
+                for r in telemetry.get("resident_gpu_processes") or [] if isinstance(r, dict)}
+        try:
+            conn = RemoteConnection.from_target(target)
+        except Exception as exc:
+            _logger.warning("[RESIDENT-SERVE] Reclaim skipped on %s: %s", tid, exc)
+            continue
+        # Only the bloated idle slots: warm empty slots stay up for jobs still in MSA prep.
+        evicted: list[dict[str, Any]] = []
+        for key in keys:
+            result = await evict_remote_resident_servers(conn, target, pool_key=key, reason="reclaim_idle_vram")
+            evicted.extend(r for r in result if r.get("evicted"))
+        reclaimed += len(evicted)
+        _logger.info(
+            "[RESIDENT-SERVE] Reclaimed idle VRAM on %s for %d queued job(s): held %s; evicted %s",
+            tid, waiting.get(tid, 0), {k: held.get(k) for k in keys},
+            [r.get("pool_key") for r in evicted],
+        )
+    return reclaimed
+
+
 async def sweep_remote_resident_pools(
     session: AsyncSession,
     *,

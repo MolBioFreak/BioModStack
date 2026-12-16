@@ -87,6 +87,44 @@ def gpu_processes(root):
         return []
 
 
+def resident_slot_activity(state):
+    """In-flight client jobs on one resident slot, and seconds since its last job handoff."""
+    import fcntl
+    spool = Path(str(state.get('spool_dir') or ''))
+    active = 0
+    try:
+        for entry in spool.iterdir():
+            if entry.is_file() and entry.suffix == '.job' and entry.name != 'quit.job':
+                active += 1
+    except OSError:
+        pass
+    try:
+        children = list((spool / 'jobs').iterdir())
+    except OSError:
+        children = []
+    for child in children:
+        lock = child / '.active.lock'
+        if not lock.is_file():
+            continue
+        try:
+            with lock.open('r+b') as handle:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    active += 1  # a client holds it: a fold is handed off or folding
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            continue
+    last = number(state.get('last_activity_epoch')) or 0.0
+    try:
+        raw = (spool / '.last_activity').read_text().strip()
+        last = max(last, float(raw) if raw else (spool / '.last_activity').stat().st_mtime)
+    except (OSError, ValueError):
+        pass
+    return active, (round(max(0.0, time.time() - last), 1) if last > 0 else None)
+
+
 def resident_gpu_processes(root):
     """Observe live GPU descendants of BMS resident `cf-* --serve` daemons."""
     try:
@@ -133,6 +171,7 @@ def resident_gpu_processes(root):
                 continue
             state = matches[0]
             spec = state.get('spec') if isinstance(state.get('spec'), dict) else {}
+            active_jobs, idle_seconds = resident_slot_activity(state)
             rows.append(dict(
                 gpu_uuid=gpu,
                 pid=pid,
@@ -141,6 +180,8 @@ def resident_gpu_processes(root):
                 family=spec.get('family'),
                 gpu_id=spec.get('gpu_id'),
                 slot_index=spec.get('slot_index', 0),
+                active_jobs=active_jobs,
+                idle_seconds=idle_seconds,
             ))
         return rows
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
