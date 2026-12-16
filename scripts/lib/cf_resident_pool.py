@@ -2611,8 +2611,8 @@ def build_cf_native_invocation(
     no_fp8: bool = False,
     gpu_count: int = 1,
     item_flags: Sequence[str] = (),
-    update: str = "ed",
-    schedule: str = "af3",
+    update: str = "exponential",
+    schedule: str = "geometric",
 ) -> CfNativeInvocation:
     """Single authoritative invocation builder for direct native, batch-local serve, and cross-job resident paths."""
     norm_fam = normalize_cf_family(family)
