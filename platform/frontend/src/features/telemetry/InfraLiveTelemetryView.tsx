@@ -358,6 +358,7 @@ function InfraLiveTelemetryPanel({
                         <TotalPowerBar
                             payload={payload}
                             currentLimits={currentLimits}
+                            samples={visibleSamples}
                             compact={compact}
                         />
                     )}

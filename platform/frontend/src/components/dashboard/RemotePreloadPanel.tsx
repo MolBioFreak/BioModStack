@@ -44,16 +44,32 @@ export function RemotePreloadPanel({ target, jobs, onChanged }: Props) {
     return true;
   });
   const canPreload = target.active && target.state === 'ready' && !busy;
+  // Settled downloads fold into the summary line; anything in flight or failed stays visible.
+  const preloadNeedsAttention = !!preload && (busy || preload.phase === 'failed' || !!preload.recovery_required);
+  const preloadSummary = preload
+    ? ` · ${preload.phase === 'source_download_ready' ? 'Downloads complete' : preload.phase} · ${preload.artifact_summary.verified_count} of ${preload.artifact_summary.total_count} artifacts complete or cached`
+    : '';
   function submit() {
     if (!validRecipe || !canPreload || queryClient.isMutating({ mutationKey }) > 0) return;
     mutation.mutate(jobId);
   }
-  return <section aria-label="Remote preload and activity" className="space-y-3 rounded-lg border border-[var(--border-primary)] p-3">
+  const preloadStatus = preload && <div role="status" aria-label="Preload progress" className="text-sm">
+      <p>{preload.message}</p>
+      <p title="Counts completed files only; live transfer bytes and rate are not reported.">{preload.artifact_summary.verified_count} of {preload.artifact_summary.total_count} artifacts complete or cached · {formatBinaryBytes(preload.artifact_summary.verified_bytes)} of {formatBinaryBytes(preload.artifact_summary.total_bytes)}</p>
+      {!preload.selection && <>
+        <PagedArtifactDetails targetId={target.id} operationId={preload.operation_id} collection="progress" count={preload.artifact_summary.total_count} sequence={preload.sequence} />
+        <PagedArtifactDetails targetId={target.id} operationId={preload.operation_id} collection="cached" count={preload.cached_artifact_count} sequence={preload.sequence} />
+      </>}
+      {preload.artifact && <p className="break-all font-mono">{preload.artifact}</p>}
+      <p className="text-xs text-[var(--text-muted)]">{preload.selection ? `${preload.selection.kind} ${provisionSelectionLabel(preload.selection)}` : `Recipe ${preload.job_id}`} · Source {preload.source_revision.slice(0, 12)} · Updated {preload.updated_at}</p>
+    </div>;
+  return <section aria-label="Remote preload and activity" className="mb-3 space-y-2 rounded-lg border border-[var(--border-primary)] px-3 py-1.5">
     <details onToggle={event => { setPreparationVisible(event.currentTarget.open); if (event.currentTarget.open) setPreparationOpened(true); }}>
-      <summary className="cursor-pointer rounded py-1 text-sm font-medium focus-visible:outline focus-visible:outline-2">
-        Prepare worker <span className="font-normal text-[var(--text-muted)]">— optional dependency downloads (workflows, models, images){preload ? ` · ${preload.phase === 'source_download_ready' ? 'Downloads complete' : preload.phase}` : ''}</span>
+      <summary className="cursor-pointer rounded py-1 text-sm font-medium focus-visible:outline focus-visible:outline-2" title="Optional dependency downloads (workflows, models, images)">
+        Prepare worker <span className="font-normal text-[var(--text-muted)]">{preload ? preloadSummary : '— optional dependency downloads (workflows, models, images)'}</span>
       </summary>
-      <div className="mt-3 space-y-3">
+      <div className="mt-3 space-y-3 pb-2">
+    {!preloadNeedsAttention && preloadStatus}
     {preparationOpened && <IndependentProvisionPanel target={target} onChanged={onChanged} inventoryVisible={preparationVisible} />}
     <details className="rounded-xl border border-[var(--border-primary)] p-3">
     <summary className="cursor-pointer text-sm font-medium" title="Use a saved Job as the exact dependency recipe. This does not submit a Job or transfer biological inputs, results, or secrets. Downloads ready does not mean scientific Ready.">Match a saved Job's dependencies</summary>
@@ -69,19 +85,6 @@ export function RemotePreloadPanel({ target, jobs, onChanged }: Props) {
     </button>
     </div>
     </details>
-      </div>
-    </details>
-    {error && <p role="alert" className="text-sm text-[var(--error)]">{error}</p>}
-    {preload && <div role="status" aria-label="Preload progress" className="text-sm">
-      <p>{preload.message}</p>
-      <p title="Counts completed files only; live transfer bytes and rate are not reported.">{preload.artifact_summary.verified_count} of {preload.artifact_summary.total_count} artifacts complete or cached · {formatBinaryBytes(preload.artifact_summary.verified_bytes)} of {formatBinaryBytes(preload.artifact_summary.total_bytes)}</p>
-      {!preload.selection && <>
-        <PagedArtifactDetails targetId={target.id} operationId={preload.operation_id} collection="progress" count={preload.artifact_summary.total_count} sequence={preload.sequence} />
-        <PagedArtifactDetails targetId={target.id} operationId={preload.operation_id} collection="cached" count={preload.cached_artifact_count} sequence={preload.sequence} />
-      </>}
-      {preload.artifact && <p className="break-all font-mono">{preload.artifact}</p>}
-      <p className="text-xs text-[var(--text-muted)]">{preload.selection ? `${preload.selection.kind} ${provisionSelectionLabel(preload.selection)}` : `Recipe ${preload.job_id}`} · Source {preload.source_revision.slice(0, 12)} · Updated {preload.updated_at}</p>
-    </div>}
     {activeJobIds.length > 0 && <div role="status" aria-label="Worker activity" className="space-y-2 text-sm">
       {activeJobIds.length > 1 && <p>{activeJobIds.length} active Jobs · shared VRAM scheduling</p>}
       {activeJobIds.map(jobId => {
@@ -94,5 +97,9 @@ export function RemotePreloadPanel({ target, jobs, onChanged }: Props) {
         </div>;
       })}
     </div>}
+      </div>
+    </details>
+    {error && <p role="alert" className="text-sm text-[var(--error)]">{error}</p>}
+    {preloadNeedsAttention && preloadStatus}
   </section>;
 }

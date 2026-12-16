@@ -348,6 +348,10 @@ export interface RemoteGpuTelemetry extends Omit<RemoteTelemetrySample, 'gpus'> 
         power_limit_w?: number | null;
         controls: { fan: false; power: false };
     }>;
+    /** Compute processes attributed to one Job's workflow on the worker. */
+    gpu_processes?: Array<{ gpu_uuid: string; pid: number; memory_used_mb: number | null; job_id: string; attempt_id?: string }>;
+    /** Warm model servers shared by queued Jobs (resident pool slots). */
+    resident_gpu_processes?: Array<{ gpu_uuid: string; pid: number; memory_used_mb: number | null; pool_key: string; family: string; gpu_id?: string; slot_index?: number | null }>;
     observed_at?: string;
     error?: string;
 }

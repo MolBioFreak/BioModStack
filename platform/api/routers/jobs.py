@@ -2217,5 +2217,6 @@ async def get_job_structure_source_file_endpoint(
 from routers import job_results, job_stages
 
 router.get("", response_model=JobList | JobSummaryList | BinderNavigationJobList)(job_results.list_jobs)
+router.get("/groups")(job_results.list_job_groups)
 router.include_router(job_results.router)
 router.include_router(job_stages.router)

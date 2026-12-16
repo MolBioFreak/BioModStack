@@ -9,10 +9,13 @@ import { GpuInlinePowerControl, GpuProcessList, type GpuInlinePowerControlProps 
 export function TotalPowerBar({
     payload,
     currentLimits,
+    samples = [],
     compact = false,
 }: {
     payload: SystemStatus;
     currentLimits: Record<number, number>;
+    /** Chart-window samples: the CPU share of the cap follows the window, not one poll. */
+    samples?: LiveSample[];
     compact?: boolean;
 }) {
     const gpuDraw = payload.gpus.reduce((sum, gpu) => sum + gpu.power_draw_w, 0);
@@ -22,11 +25,11 @@ export function TotalPowerBar({
         (sum, gpu) => sum + (currentLimits[gpu.index] ?? gpu.power_limit_w),
         0,
     );
-    const cpuCap = resolveCpuPowerScaleWatts(payload.cpu, []) ?? 0;
+    const cpuCap = resolveCpuPowerScaleWatts(payload.cpu, samples) ?? 0;
     const totalCap = totalGpuPowerCap + cpuCap;
     const fillPercent = Math.max(0, Math.min(100, toPercent(totalDraw, totalCap)));
     const cpuPowerLabel = payload.cpu.power_watts != null
-        ? ` + CPU ${cpuDraw.toFixed(0)}W`
+        ? ` of ${totalGpuPowerCap.toFixed(0)}W + CPU ${cpuDraw.toFixed(0)}W of ${cpuCap.toFixed(0)}W`
         : ' + CPU unavailable';
     const capLabel = payload.cpu.power_watts != null
         ? `${totalCap.toFixed(0)}W cap`
@@ -38,7 +41,7 @@ export function TotalPowerBar({
                 <div>
                     <h2 className={`font-semibold text-[var(--text-primary)] ${compact ? 'text-sm' : 'text-base'}`}>Total Power Draw</h2>
                     <p className={`text-[var(--text-muted)] ${compact ? 'text-[11px]' : 'text-sm'}`}>
-                        GPU {gpuDraw.toFixed(0)}W{cpuPowerLabel} of {capLabel}
+                        GPU {gpuDraw.toFixed(0)}W{cpuPowerLabel} · {capLabel}
                     </p>
                 </div>
                 <div className="text-right">
@@ -237,6 +240,8 @@ export function GpuPanel({
     xDomain: [number, number];
 }) {
     const totalGb = gpu.memory_total_mb / 1024;
+    // Hardware ceilings, so a 3 GB load on a 16 GB card does not fill the strip.
+    const powerCeiling = powerControls?.currentLimit ?? gpu.power_limit_w;
     const currentVramGb = (gpu.memory_used_mb + gpu.reserved_memory_mb) / 1024;
     const gpuUtilTrace = buildGapAwareTraceData(samples, gapBreakMs, (sample) => sample.gpu[gpu.index]?.util ?? null);
     const gpuVramTrace = buildGapAwareTraceData(samples, gapBreakMs, (sample) => sample.gpu[gpu.index]?.vram ?? null);
@@ -266,21 +271,21 @@ export function GpuPanel({
                         {
                             x: gpuVramTrace.x,
                             y: gpuVramTrace.y,
-                            axis: { title: 'VRAM used + reserved', color: PLOT_TICK, suffix: ' GB' },
-                            name: legendName('VRAM', `${currentVramGb.toFixed(1)} / ${totalGb.toFixed(0)} GB`),
+                            axis: { title: 'VRAM used + reserved', color: PLOT_TICK, suffix: ' GB', decimals: 1, ...(totalGb > 0 ? { range: [0, totalGb] as [number, number] } : {}) },
+                            name: legendName('VRAM', `${currentVramGb.toFixed(1)} / ${totalGb.toFixed(1)} GB`),
                             line: { color: METRIC_COLORS.memory, width: 1.4 },
                         },
                         {
                             x: gpuPowerTrace.x,
                             y: gpuPowerTrace.y,
-                            axis: { title: 'Power draw', color: PLOT_TICK, suffix: ' W' },
+                            axis: { title: 'Power draw', color: PLOT_TICK, suffix: ' W', decimals: 0, ...(powerCeiling > 0 ? { range: [0, powerCeiling] as [number, number] } : {}) },
                             name: legendName('Power', `${gpu.power_draw_w.toFixed(1)}W`),
                             line: { color: METRIC_COLORS.power, width: 1.4 },
                         },
                         {
                             x: gpuTempTrace.x,
                             y: gpuTempTrace.y,
-                            axis: { title: 'Temperature', color: PLOT_TICK, suffix: ' °C' },
+                            axis: { title: 'Temperature', color: PLOT_TICK, suffix: ' °C', decimals: 0, range: [0, 100] },
                             name: legendName('Temp', `${gpu.temperature.toFixed(0)}C`),
                             line: { color: METRIC_COLORS.temperature, width: 1.4 },
                         },

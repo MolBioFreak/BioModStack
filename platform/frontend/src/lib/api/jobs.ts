@@ -10,6 +10,67 @@ export const assertLocalOnlySubmission = (launcher: string): void => {
     }
 };
 
+// Detail-only wire defaults omitted by summary rows (GET /api/jobs?summary=true).
+const withSummaryDefaults = (job: Job): Job => Object.assign({
+    source_structure: null, sequence_design: null, binder_round: null,
+    params: {}, requested_design_count: null, source_selection_manifest_path: null,
+    selected_loop_scope: null, provenance: null, saved_selection_sets: null,
+    assigned_gpu: null, vram_estimate_mb: null, stage_outputs: {},
+    awaiting_payload: {}, decision_history: [], launch_context_id: null,
+    launch_context_binding: null, return_uri: null,
+    result_summary: {
+        stage_id: null, state: 'unavailable', partial: false,
+        requested_count: null, generated_count: null, rejected_count: null,
+        failed_count: null, unevaluable_count: null,
+        expected_publication_count: null, persisted_count: null,
+        reason: null, dispositions: null,
+    },
+}, job);
+
+/** One Recent Jobs row: a whole batch, an adjacent `__mN` name family, or a single job. */
+export interface JobGroup {
+    key: string;
+    kind: 'batch' | 'family' | 'job';
+    name: string;
+    batch_id: string | null;
+    job_count: number;
+    status_counts: Partial<Record<Job['status'], number>>;
+    design_count: number;
+    native_result_count: number;
+    /** Whole-group output total, counted like getBatchJobOutputSummary. */
+    output_count: number;
+    output_kind: 'design' | 'native result' | 'frustration result';
+    created_at: string;
+    mode: string;
+    model_id: string;
+    job_ids: string[] | null;
+    job: Job | null;
+}
+
+export interface JobGroupPage {
+    groups: JobGroup[];
+    total_groups: number;
+    total_jobs: number;
+    offset: number;
+    limit: number;
+}
+
+export const fetchJobGroups = async (params: {
+    status?: string;
+    q?: string;
+    exclude_ngs?: boolean;
+    exclude_alignments?: boolean;
+    limit?: number;
+    offset?: number;
+}, signal?: AbortSignal) => {
+    const response = await api.get<JobGroupPage>('/api/jobs/groups', { signal, timeout: 10_000, params });
+    response.data = {
+        ...response.data,
+        groups: response.data.groups.map(group => group.job ? { ...group, job: withSummaryDefaults(group.job) } : group),
+    };
+    return response;
+};
+
 export const fetchJobs = async (params?: {
     status?: string;
     q?: string;
@@ -23,6 +84,9 @@ export const fetchJobs = async (params?: {
     summary?: boolean;
     exclude_ngs?: boolean;
     exclude_alignments?: boolean;
+    exclude_cancelled?: boolean;
+    batch_id?: string;
+    job_ids?: string[];
 }, previous?: { data: { jobs: Job[]; total: number }; headers: Record<string, unknown> }, signal?: AbortSignal) => {
     const etag = previous?.headers.etag;
     const response = await api.get<{ jobs: Job[]; total: number }>('/api/jobs', {
@@ -42,21 +106,7 @@ export const fetchJobs = async (params?: {
     if (params?.summary ?? true) {
         // Detail-only wire defaults are omitted by the bounded owner. Keep the
         // established Job consumer shape, without another cache or detail read.
-        response.data = { ...response.data, jobs: response.data.jobs.map(job => Object.assign({
-            source_structure: null, sequence_design: null, binder_round: null,
-            params: {}, requested_design_count: null, source_selection_manifest_path: null,
-            selected_loop_scope: null, provenance: null, saved_selection_sets: null,
-            assigned_gpu: null, vram_estimate_mb: null, stage_outputs: {},
-            awaiting_payload: {}, decision_history: [], launch_context_id: null,
-            launch_context_binding: null, return_uri: null,
-            result_summary: {
-                stage_id: null, state: 'unavailable', partial: false,
-                requested_count: null, generated_count: null, rejected_count: null,
-                failed_count: null, unevaluable_count: null,
-                expected_publication_count: null, persisted_count: null,
-                reason: null, dispositions: null,
-            },
-        }, job)) };
+        response.data = { ...response.data, jobs: response.data.jobs.map(withSummaryDefaults) };
     }
     return response;
 };

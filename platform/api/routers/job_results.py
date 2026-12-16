@@ -189,86 +189,25 @@ def _scientific_family_ids(job_id: str):
     return select(family.c.id)
 
 
-async def list_jobs(
+async def _job_list_filters(
+    session: AsyncSession,
+    *,
     status: Optional[JobStatus] = None,
     q: Optional[str] = None,
     model_id: Optional[str] = None,
     mode: Optional[str] = None,
     remote_state: Optional[str] = None,
     batch_id: Optional[str] = None,
-    job_ids: Optional[list[str]] = Query(None),
-    limit: int = Query(100, ge=1, le=500),
-    offset: int = Query(0, ge=0),
-    model_ids: Optional[list[str]] = Query(None),
-    q_ignore_case_id: bool = False,  # NGS historically searches IDs case-insensitively
-    exclude_ngs: bool = False,  # Dashboard Show NGS Jobs filter, before paging/count
-    exclude_alignments: bool = False,  # Family-MSA display filter, before paging/count
-    include_children: bool = False,  # New param: show child jobs if True
+    job_ids: Optional[list[str]] = None,
+    model_ids: Optional[list[str]] = None,
+    q_ignore_case_id: bool = False,
+    exclude_ngs: bool = False,
+    exclude_alignments: bool = False,
+    include_children: bool = False,
     scientific_family_job_id: Optional[str] = None,
-    summary: bool = False,  # Mobile/list views: omit heavyweight detail fields until a job is opened
-    projection: Optional[Literal["binder_navigation"]] = None,
-    session: AsyncSession = Depends(get_session),
-    *,
-    request: Request = None,
-):
-    """List jobs with optional filters.
-
-    Set ``summary=true`` for mobile/dashboard/list views. It preserves the fields
-    needed to render and select jobs while omitting heavyweight params,
-    provenance, review sets, stage outputs, and decision payloads that can make
-    the recent-jobs pane parse multi-megabyte responses before any row appears.
-    Full detail remains available from ``GET /api/jobs/{id}``.
-    """
-    # Optimized query: fetch jobs and design counts in one go
-    # This replaces the N+1 query loop with a single GROUP BY query
-    summary_columns = (
-        Job.id,
-        Job.name,
-        Job.status,
-        Job.model_id,
-        Job.mode,
-        Job.created_at,
-        Job.started_at,
-        Job.completed_at,
-        Job.output_dir,
-        Job.error_message,
-        Job.batch_id,
-        Job.batch_name,
-        Job.parent_job_id,
-        Job.child_stage,
-        Job.lineage_root_job_id,
-        Job.stage_family,
-        Job.stage_mode,
-        Job.source_stage_job_id,
-        Job.source_stage_family,
-        Job.source_stage_mode,
-        Job.source_selection_count,
-        Job.selected_input_artifact_class,
-        Job.selected_input_schema_version,
-        Job.selection_source_type,
-        Job.selection_source_job_id,
-        Job.selection_dataset_name,
-        Job.pinned_gpu,
-        Job.execution_target_id,
-        Job.execution_source_revision,
-        Job.execution_source_tree,
-        Job.execution_bundle_sha256,
-        Job.remote_attempt_id,
-        Job.remote_state,
-        Job.current_stage,
-        Job.completed_stages,
-        Job.awaiting_input,
-        Job.awaiting_stage,
-        # Keep summary rows lightweight while preserving execution-policy parity.
-        Job.params["remote_result_policy"].as_string().label("remote_result_policy"),
-        Job.provenance[("execution_plan_approval", "plan", "metadata", "static_components")].label("stage_plan_components"),
-        Job.provenance[("remote_execution_assignment", "resources", "components")].label("stage_assigned_components"),
-        Job.provenance["stage_terminal_states"].label("stage_terminal_states"),
-        Job.provenance[("remote_execution_receipt", "received_manifest_sha256")].label("remote_received_manifest_sha256"),
-        Job.provenance[("remote_execution_receipt", "result_manifest_sha256")].label("remote_result_manifest_sha256"),
-    )
-    # Use identical predicates for the bounded page and its total. These are
-    # presentation filters, not changes to execution/status authority.
+    exclude_cancelled: bool = False,
+) -> list:
+    """Predicates shared by the Jobs list, its total, and the grouped Recent Jobs view."""
     from services.job_control import visible_job_clause
     filters = [visible_job_clause()]
     if scientific_family_job_id:
@@ -362,6 +301,98 @@ async def list_jobs(
         whitespace = " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
         model_identity = func.lower(func.trim(func.coalesce(Job.model_id, ""), whitespace))
         filters.append(~model_identity.in_(("family_msa_protein", "family_msa_nucleic")))
+    if exclude_cancelled and not status:
+        filters.append(Job.status != JobStatus.CANCELLED.value)
+    return filters
+
+
+async def list_jobs(
+    status: Optional[JobStatus] = None,
+    q: Optional[str] = None,
+    model_id: Optional[str] = None,
+    mode: Optional[str] = None,
+    remote_state: Optional[str] = None,
+    batch_id: Optional[str] = None,
+    job_ids: Optional[list[str]] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    model_ids: Optional[list[str]] = Query(None),
+    q_ignore_case_id: bool = False,  # NGS historically searches IDs case-insensitively
+    exclude_ngs: bool = False,  # Dashboard Show NGS Jobs filter, before paging/count
+    exclude_alignments: bool = False,  # Family-MSA display filter, before paging/count
+    exclude_cancelled: bool = False,  # Recent Jobs batch drawer: hide cancelled rows, before paging/count
+    include_children: bool = False,  # New param: show child jobs if True
+    scientific_family_job_id: Optional[str] = None,
+    summary: bool = False,  # Mobile/list views: omit heavyweight detail fields until a job is opened
+    projection: Optional[Literal["binder_navigation"]] = None,
+    session: AsyncSession = Depends(get_session),
+    *,
+    request: Request = None,
+):
+    """List jobs with optional filters.
+
+    Set ``summary=true`` for mobile/dashboard/list views. It preserves the fields
+    needed to render and select jobs while omitting heavyweight params,
+    provenance, review sets, stage outputs, and decision payloads that can make
+    the recent-jobs pane parse multi-megabyte responses before any row appears.
+    Full detail remains available from ``GET /api/jobs/{id}``.
+    """
+    # Optimized query: fetch jobs and design counts in one go
+    # This replaces the N+1 query loop with a single GROUP BY query
+    summary_columns = (
+        Job.id,
+        Job.name,
+        Job.status,
+        Job.model_id,
+        Job.mode,
+        Job.created_at,
+        Job.started_at,
+        Job.completed_at,
+        Job.output_dir,
+        Job.error_message,
+        Job.batch_id,
+        Job.batch_name,
+        Job.parent_job_id,
+        Job.child_stage,
+        Job.lineage_root_job_id,
+        Job.stage_family,
+        Job.stage_mode,
+        Job.source_stage_job_id,
+        Job.source_stage_family,
+        Job.source_stage_mode,
+        Job.source_selection_count,
+        Job.selected_input_artifact_class,
+        Job.selected_input_schema_version,
+        Job.selection_source_type,
+        Job.selection_source_job_id,
+        Job.selection_dataset_name,
+        Job.pinned_gpu,
+        Job.execution_target_id,
+        Job.execution_source_revision,
+        Job.execution_source_tree,
+        Job.execution_bundle_sha256,
+        Job.remote_attempt_id,
+        Job.remote_state,
+        Job.current_stage,
+        Job.completed_stages,
+        Job.awaiting_input,
+        Job.awaiting_stage,
+        # Keep summary rows lightweight while preserving execution-policy parity.
+        Job.params["remote_result_policy"].as_string().label("remote_result_policy"),
+        Job.provenance[("execution_plan_approval", "plan", "metadata", "static_components")].label("stage_plan_components"),
+        Job.provenance[("remote_execution_assignment", "resources", "components")].label("stage_assigned_components"),
+        Job.provenance["stage_terminal_states"].label("stage_terminal_states"),
+        Job.provenance[("remote_execution_receipt", "received_manifest_sha256")].label("remote_received_manifest_sha256"),
+        Job.provenance[("remote_execution_receipt", "result_manifest_sha256")].label("remote_result_manifest_sha256"),
+    )
+    # Use identical predicates for the bounded page and its total. These are
+    # presentation filters, not changes to execution/status authority.
+    filters = await _job_list_filters(
+        session, status=status, q=q, model_id=model_id, mode=mode, remote_state=remote_state,
+        batch_id=batch_id, job_ids=job_ids, model_ids=model_ids, q_ignore_case_id=q_ignore_case_id,
+        exclude_ngs=exclude_ngs, exclude_alignments=exclude_alignments, include_children=include_children,
+        scientific_family_job_id=scientific_family_job_id, exclude_cancelled=exclude_cancelled,
+    )
     if projection == "binder_navigation":
         rows = (await session.execute(select(*navigation_columns()).where(*filters).order_by(
             Job.created_at.desc(), Job.id).limit(limit).offset(offset))).mappings().all()
@@ -566,6 +597,132 @@ async def list_jobs(
             return Response(status_code=304, headers=headers)
         return Response(content=body, media_type="application/json", headers=headers)
     return result
+
+
+# Unbatched siblings that differ only by a trailing ``__m<N>`` or ``_<N>`` fold
+# into one Recent Jobs row (for example ``run__m2`` .. ``run__m5``).
+_JOB_FAMILY_SUFFIX = re.compile(r"(__m\d+|_\d+)$")
+
+
+def _group_recent_jobs(rows: list) -> list[dict[str, Any]]:
+    """Group newest-first job rows into batches, adjacent name families and single jobs."""
+    groups: list[dict[str, Any]] = []
+    batches: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row.batch_id and row.batch_name:
+            group = batches.get(row.batch_id)
+            if group is None:
+                group = {"kind": "batch", "key": f"batch:{row.batch_id}", "name": row.batch_name,
+                         "batch_id": row.batch_id, "rows": []}
+                batches[row.batch_id] = group
+                groups.append(group)
+            group["rows"].append(row)
+            continue
+        stem = _JOB_FAMILY_SUFFIX.sub("", row.name or "")
+        previous = groups[-1] if groups else None
+        if (stem and stem != row.name and previous is not None and previous["kind"] != "batch"
+                and previous.get("stem") == stem):
+            previous["kind"] = "family"
+            previous["rows"].append(row)
+            continue
+        groups.append({"kind": "job", "key": f"job:{row.id}", "name": row.name, "stem": stem,
+                       "batch_id": None, "rows": [row]})
+    for group in groups:
+        if group["kind"] == "family":
+            # Oldest member never changes when newer siblings arrive, so expansion state survives polls.
+            group["key"] = f"family:{group['rows'][-1].id}"
+            group["name"] = group["stem"]
+    return groups
+
+
+async def list_job_groups(
+    status: Optional[JobStatus] = None,
+    q: Optional[str] = None,
+    exclude_ngs: bool = False,
+    exclude_alignments: bool = False,
+    limit: int = Query(15, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    session: AsyncSession = Depends(get_session),
+):
+    """Recent Jobs paged by group: one batch, one adjacent name family, or one single job per row.
+
+    Status counts and output totals cover every member of each group on the page,
+    so a large batch never fills a page by itself or splits across pages.
+    Members are read on demand through ``GET /api/jobs?batch_id=`` or ``?job_ids=``.
+    """
+    filters = await _job_list_filters(
+        session, status=status, q=q, exclude_ngs=exclude_ngs, exclude_alignments=exclude_alignments,
+    )
+    rows = (await session.execute(
+        select(Job.id, Job.name, Job.status, Job.mode, Job.model_id, Job.created_at, Job.batch_id, Job.batch_name)
+        .where(*filters).order_by(Job.created_at.desc(), Job.id)
+    )).all()
+    groups = _group_recent_jobs(rows)
+    page = groups[offset:offset + limit]
+
+    member_ids = [row.id for group in page if group["kind"] != "job" for row in group["rows"]]
+    design_counts: dict[str, int] = {}
+    native_counts: dict[str, int] = {}
+    if member_ids:
+        for start in range(0, len(member_ids), 900):
+            chunk = member_ids[start:start + 900]
+            counted = await session.execute(
+                select(Design.job_id, func.count(Design.id)).where(Design.job_id.in_(chunk)).group_by(Design.job_id))
+            design_counts.update({str(job_id): int(count or 0) for job_id, count in counted.all()})
+        from services.rfd4_proteina_results import native_result_counts
+        native_counts = await native_result_counts(session, [
+            row.id for group in page if group["kind"] != "job" for row in group["rows"]
+            if not design_counts.get(row.id) and row.status in {JobStatus.COMPLETED.value, JobStatus.AWAITING_INPUT.value}])
+
+    def output_summary(members: list) -> tuple[int, str]:
+        # Same rule as the frontend getBatchJobOutputSummary.
+        if any(row.model_id == "pytorch_frustratometer" for row in members):
+            return (sum(max(1, native_counts.get(row.id, 0)) for row in members
+                        if row.status == JobStatus.COMPLETED.value), "frustration result")
+        designs = sum(design_counts.get(row.id, 0) for row in members)
+        natives = sum(native_counts.get(row.id, 0) for row in members)
+        return (natives, "native result") if not designs and natives else (designs, "design")
+
+    single_ids = [group["rows"][0].id for group in page if group["kind"] == "job"]
+    single_jobs: dict[str, Any] = {}
+    if single_ids:
+        listed = await list_jobs(job_ids=single_ids, limit=len(single_ids), offset=0, model_ids=None,
+                                 include_children=True, summary=True, session=session, request=None)
+        single_jobs = {job.id: job for job in listed.jobs}
+
+    payload = []
+    for group in page:
+        members = group["rows"]
+        status_counts: dict[str, int] = {}
+        for row in members:
+            status_counts[row.status] = status_counts.get(row.status, 0) + 1
+        output_count, output_kind = output_summary(members) if group["kind"] != "job" else (0, "design")
+        item: dict[str, Any] = {
+            "key": group["key"],
+            "kind": group["kind"],
+            "name": group["name"],
+            "batch_id": group["batch_id"],
+            "job_count": len(members),
+            "status_counts": status_counts,
+            "design_count": sum(design_counts.get(row.id, 0) for row in members),
+            "native_result_count": sum(native_counts.get(row.id, 0) for row in members),
+            "output_count": output_count,
+            "output_kind": output_kind,
+            "created_at": members[0].created_at,
+            "mode": members[0].mode,
+            "model_id": members[0].model_id,
+            "job_ids": [row.id for row in members] if group["kind"] == "family" else None,
+            "job": None,
+        }
+        if group["kind"] == "job":
+            job = single_jobs.get(members[0].id)
+            if job is None:
+                continue
+            item["job"] = job.model_dump(mode="json")
+            item["design_count"] = job.design_count or 0
+            item["native_result_count"] = job.native_result_count or 0
+        payload.append(item)
+    return {"groups": payload, "total_groups": len(groups), "total_jobs": len(rows), "offset": offset, "limit": limit}
 
 
 async def _run_batch_pull_coordinator(

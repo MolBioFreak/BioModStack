@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useJobCategoryVisibility } from '../lib/useJobCategoryVisibility';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { fetchJobs, fetchJobById, cancelJob, resubmitJob, fetchJobLogs, resumeJob, deleteJobPermanently, forceRunJob, fetchExecutionTargets, isExecutionTargetPool } from '../lib/api';
+import { fetchJobs, fetchJobGroups, fetchJobById, cancelJob, resubmitJob, fetchJobLogs, resumeJob, deleteJobPermanently, forceRunJob, fetchExecutionTargets, isExecutionTargetPool } from '../lib/api';
 import type { JobLogs, Job } from '../lib/api';
 import { jobPollingInterval } from '../lib/queryPolling';
 import { stripBlobRefsForResubmission } from '../lib/blobRefs';
@@ -134,6 +134,8 @@ const mapAwaitingStageToResumeStage = (awaitingStage?: string | null): string =>
     }
 };
 
+const RECENT_JOB_GROUPS_PER_PAGE = 15;
+
 export function Dashboard() {
     const queryClient = useQueryClient();
 
@@ -200,13 +202,26 @@ export function Dashboard() {
         setResumeDialogMode('resume');
     };
 
+    // Recent Jobs pages by group (batch, name family or single job), so one large
+    // batch never fills a page by itself or splits across pages.
+    const memberQuery = {
+        q: search || undefined,
+        status: statusFilter === 'all' ? undefined : statusFilter,
+        exclude_ngs: !categoryVisibility.ngs,
+        exclude_alignments: !categoryVisibility.alignments,
+    };
     const { data: jobsData, isLoading: jobsLoading, isError: jobsError, dataUpdatedAt: jobsUpdatedAt, refetch: retryJobs } = useQuery({
-        queryKey: ['jobs', 'dashboard-summary', search, statusFilter, categoryVisibility.ngs, categoryVisibility.alignments, offset],
-        queryFn: ({ queryKey, signal }) => fetchJobs({ limit: 100, offset, q: search || undefined,
-            status: statusFilter === 'all' ? undefined : statusFilter, exclude_ngs: !categoryVisibility.ngs,
-            exclude_alignments: !categoryVisibility.alignments, summary: true },
-            queryClient.getQueryData<Awaited<ReturnType<typeof fetchJobs>>>(queryKey), signal),
+        queryKey: ['jobs', 'dashboard-groups', search, statusFilter, categoryVisibility.ngs, categoryVisibility.alignments, offset],
+        queryFn: ({ signal }) => fetchJobGroups({ ...memberQuery, limit: RECENT_JOB_GROUPS_PER_PAGE, offset }, signal),
         refetchInterval: (query) => jobPollingInterval(3000, query),
+        refetchIntervalInBackground: false,
+        refetchOnWindowFocus: false,
+    });
+    // Saved-Job recipes for worker preparation: newest jobs, read independently of grouping.
+    const { data: recipeJobsData } = useQuery({
+        queryKey: ['jobs', 'preload-recipes'],
+        queryFn: ({ signal }) => fetchJobs({ limit: 100, summary: true }, undefined, signal),
+        refetchInterval: 60_000,
         refetchIntervalInBackground: false,
         refetchOnWindowFocus: false,
     });
@@ -519,7 +534,7 @@ export function Dashboard() {
         <div className="min-h-screen bg-slate-950 px-6 pt-3 pb-6">
             {/* System Overview & GPU Status */}
             <section className="mb-6">
-                <DashboardTelemetry jobs={jobsData?.data.jobs || []} />
+                <DashboardTelemetry jobs={recipeJobsData?.data.jobs || []} />
             </section>
 
             <section className="relative mb-8">
@@ -944,7 +959,7 @@ export function Dashboard() {
                 <div className="flex items-center justify-between mb-4">
                     <h2 className="text-xl font-semibold text-slate-200">Recent Jobs</h2>
                     <span className="text-sm text-slate-400">
-                        {jobsData ? `${jobsData.data.total} matching jobs` : 'Job count unavailable'}
+                        {jobsData ? `${jobsData.data.total_jobs} matching jobs in ${jobsData.data.total_groups} groups` : 'Job count unavailable'}
                     </span>
                 </div>
 
@@ -962,12 +977,15 @@ export function Dashboard() {
                     {' '}<button type="button" onClick={() => void retryJobs()}>Retry jobs</button>
                 </p>}
                 {(!jobsError || jobsData) && (() => {
-                    const filteredJobs = jobsData?.data.jobs ?? [];
+                    const groups = jobsData?.data.groups ?? [];
+                    const totalGroups = jobsData?.data.total_groups ?? 0;
 
                     return (
                         <div className="space-y-3">
                             <JobQueueTable
-                                jobs={filteredJobs}
+                                jobs={[]}
+                                groups={groups}
+                                memberQuery={memberQuery}
                                 loading={jobsLoading}
                                 onCancel={handleCancel}
                                 onResubmit={handleResubmit}
@@ -984,12 +1002,11 @@ export function Dashboard() {
                             />
                             <div className="flex items-center justify-between px-2 text-sm text-slate-400">
                                 <span>
-                                    Showing {filteredJobs.length ? offset + 1 : 0}–{offset + filteredJobs.length} of {jobsData?.data.total ?? "…"} matching jobs
+                                    Groups {groups.length ? offset + 1 : 0}–{offset + groups.length} of {jobsData ? totalGroups : '…'}
                                 </span>
-                                <span>
-                                    <button type="button" disabled={offset === 0 || jobsLoading} onClick={() => setOffset(value => Math.max(0, value - 100))}>Previous jobs</button>
-                                    {' · '}
-                                    <button type="button" disabled={!jobsData || offset + 100 >= jobsData.data.total || jobsLoading} onClick={() => setOffset(value => value + 100)}>Next jobs</button>
+                                <span className="flex gap-2">
+                                    <button type="button" className="rounded border border-slate-700 px-3 py-1 disabled:opacity-40" disabled={offset === 0 || jobsLoading} onClick={() => setOffset(value => Math.max(0, value - RECENT_JOB_GROUPS_PER_PAGE))}>Previous</button>
+                                    <button type="button" className="rounded border border-slate-700 px-3 py-1 disabled:opacity-40" disabled={!jobsData || offset + RECENT_JOB_GROUPS_PER_PAGE >= totalGroups || jobsLoading} onClick={() => setOffset(value => value + RECENT_JOB_GROUPS_PER_PAGE)}>Next</button>
                                 </span>
                             </div>
                         </div>

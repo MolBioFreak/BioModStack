@@ -7,7 +7,7 @@ import { mergeRemoteTelemetry, remoteCadenceSeconds, remoteMetricSeries, remoteT
 import { PanelFrame, PLOT_TICK, METRIC_COLORS, legendName, formatDuration } from './telemetryCards';
 import { loadPersistedTelemetryPreferences, TELEMETRY_PREFERENCES_EVENT } from './infraTelemetryHistory';
 
-import { fetchActiveRemoteGpuTelemetry, formatProviderLabel, inferExecutionTargetProvider } from '../lib/api';
+import { activeExecutionTargetJobIds, fetchActiveRemoteGpuTelemetry, fetchJobs, formatProviderLabel, inferExecutionTargetProvider } from '../lib/api';
 
 const asNumber = (value: unknown): number | null => {
     if (value == null || value === '') return null;
@@ -61,6 +61,15 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
         },
         refetchInterval: REMOTE_SAMPLE_MS,
         refetchIntervalInBackground: false,
+        retry: false,
+    });
+    const workerTarget = telemetryQuery.data?.data.target ?? null;
+    const runningJobIds = workerTarget ? activeExecutionTargetJobIds(workerTarget) : [];
+    const runningJobsQuery = useQuery({
+        queryKey: ['jobs', 'remote-worker-running', runningJobIds.join(',')],
+        queryFn: ({ signal }) => fetchJobs({ job_ids: runningJobIds, include_children: true, limit: Math.max(1, runningJobIds.length), summary: true }, undefined, signal),
+        enabled: runningJobIds.length > 0,
+        staleTime: 30_000,
         retry: false,
     });
 
@@ -142,6 +151,53 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
     const diskTotal = telemetry.disk?.total_bytes ?? null;
     const latestNetwork = (name: string) => latest?.network?.find(n => n.interface === name);
     const compactCards = dashboardSize === 'micro' || dashboardSize === 'compact';
+    const jobNames = new Map((runningJobsQuery.data?.data.jobs ?? []).map(job => [job.id, job.name]));
+    const jobProgress = telemetry.target.job_progress ?? [];
+    const gpuWork = (gpuUuid: string, onlyGpu: boolean) => {
+        const resident = (telemetry.resident_gpu_processes ?? [])
+            .filter(item => item.gpu_uuid === gpuUuid)
+            .sort((a, b) => (a.slot_index ?? 0) - (b.slot_index ?? 0));
+        const jobMemory = new Map<string, number>();
+        (telemetry.gpu_processes ?? []).filter(item => item.gpu_uuid === gpuUuid).forEach(item => {
+            jobMemory.set(item.job_id, (jobMemory.get(item.job_id) ?? 0) + (item.memory_used_mb ?? 0));
+        });
+        // Job placement per GPU is only known from attributed processes; a single-GPU worker runs them all.
+        const jobs = onlyGpu ? runningJobIds : runningJobIds.filter(id => jobMemory.has(id));
+        if (!resident.length && !jobs.length) return null;
+        const label = (text: string) => <span className="pt-0.5 text-[11px] uppercase tracking-[0.14em] text-[var(--text-muted)]">{text}</span>;
+        return (
+            <div className="mb-3 grid grid-cols-[5.5rem_minmax(0,1fr)] items-start gap-y-1.5 rounded-xl border border-[var(--border-primary)] p-2.5" data-bms-remote-gpu-work="true">
+                {resident.length > 0 && <>
+                    {label('Resident')}
+                    <div className="flex flex-wrap gap-1.5">
+                        {resident.map(item => (
+                            <span key={item.pid} title={`${item.pool_key} · pid ${item.pid}`}
+                                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[11px]">
+                                {item.slot_index != null ? `s${item.slot_index} ` : ''}{item.family}
+                                <span className="tabular-nums text-[var(--text-muted)]">{fixed(item.memory_used_mb != null ? item.memory_used_mb / 1024 : null, 1, ' GiB')}</span>
+                            </span>
+                        ))}
+                    </div>
+                </>}
+                {jobs.length > 0 && <>
+                    {label('Running')}
+                    <div className="flex flex-wrap gap-1.5">
+                        {jobs.map(id => {
+                            const progress = jobProgress.find(item => item.job_id === id);
+                            const memory = jobMemory.get(id);
+                            return (
+                                <span key={id} title={[id, progress?.message, progress?.activity ? `${progress.activity.stage}: ${progress.activity.state}` : null].filter(Boolean).join(' · ')}
+                                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-[var(--border-primary)] bg-[var(--bg-primary)] px-2 py-0.5 font-mono text-[11px]">
+                                    {jobNames.get(id) ?? id.slice(0, 8)}
+                                    {memory != null && <span className="tabular-nums text-[var(--text-muted)]">{fixed(memory / 1024, 1, ' GiB')}</span>}
+                                </span>
+                            );
+                        })}
+                    </div>
+                </>}
+            </div>
+        );
+    };
 
     return (
         <div className={sizing.spacing} data-bms-remote-telemetry="true" data-bms-telemetry-size={dashboardSize}>
@@ -169,6 +225,7 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
                     return (
                         <article key={gpu.id} className="min-w-0">
                             <PanelFrame compact={compactCards} title={gpu.name} subtitle={`Remote GPU ${gpu.index}`}>
+                                {gpuWork(gpu.uuid, telemetry.gpus.length === 1)}
                                 {card([
                                     { title: 'GPU utilization', suffix: ' %', range: [0, 100], color: METRIC_COLORS.utilization, label: 'Util', current: fixed(gpu.utilization, 0, '%'), value: s => own(s)?.utilization },
                                     { title: 'VRAM used', suffix: ' GiB', decimals: 0, ...(totalGib ? { range: [0, totalGib] as [number, number] } : {}), color: METRIC_COLORS.memory, label: 'VRAM',
@@ -196,7 +253,7 @@ export function RemoteGpuTelemetry({ dashboardSize = 'standard', executionTarget
                                 title: 'Processes (PIDs)',
                                 suffix: '',
                                 decimals: 0,
-                                ...(latest.pids.limit ? { range: [0, latest.pids.limit] as [number, number] } : {}),
+                                // Auto-scaled: against a 200k+ PID limit the trace sits flat at zero.
                                 color: METRIC_COLORS.temperature,
                                 label: 'PIDs',
                                 current: `${latest.pids.current}${latest.pids.limit != null ? ` / ${latest.pids.limit}` : ''}${latest.pids.events_max ? ` (${latest.pids.events_max} limit hits)` : ''}`,

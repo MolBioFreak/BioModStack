@@ -45,6 +45,13 @@ export function DashboardTelemetry({ jobs = [] }: { jobs?: Pick<Job, 'id' | 'mod
         retry: false,
     });
     const [selectedTargetId, setSelectedTargetId] = useState<string>('');
+    const [otherProvidersOpen, setOtherProvidersOpen] = useState(false);
+    const registeredTargets = targetsQuery.isError ? [] : (targetsQuery.data?.data ?? []);
+    const vastWorkerCount = registeredTargets.filter((target) => inferExecutionTargetProvider(target) === 'vast').length;
+    const gcpWorkerCount = registeredTargets.filter((target) => inferExecutionTargetProvider(target) === 'gcp').length;
+    // Idle providers fold to one line; any registered Vast or GCP worker keeps them open.
+    const otherProvidersInUse = vastWorkerCount + gcpWorkerCount > 0;
+    const showOtherProviders = otherProvidersOpen || otherProvidersInUse;
     const activeTargets = targetsQuery.isError ? []
         : (targetsQuery.data?.data ?? []).filter((target) => target.active);
     const hasActiveTargets = activeTargets.length > 0;
@@ -211,9 +218,23 @@ export function DashboardTelemetry({ jobs = [] }: { jobs?: Pick<Job, 'id' | 'mod
             </div>
 
             <div className="mb-3 space-y-3">
-                <VastWorkerFleet executionTargetsQuery={targetsQuery} compact />
                 <ColabWorkerFleet executionTargetsQuery={targetsQuery} compact />
-                <GcpWorkerFleet executionTargetsQuery={targetsQuery} compact />
+                {!otherProvidersInUse && (
+                    <button
+                        type="button"
+                        aria-expanded={showOtherProviders}
+                        onClick={() => setOtherProvidersOpen((open) => !open)}
+                        className="flex flex-wrap items-center gap-2 text-left text-xs text-[var(--text-muted)] hover:text-[var(--text-secondary)]"
+                    >
+                        <span aria-hidden="true">{showOtherProviders ? '▾' : '▸'}</span>
+                        <span className="text-[11px] font-semibold uppercase tracking-[0.16em]">Other providers</span>
+                        <span>Vast: {vastWorkerCount} workers</span>
+                        <span aria-hidden="true">·</span>
+                        <span>GCP: {gcpWorkerCount} VMs</span>
+                    </button>
+                )}
+                {showOtherProviders && <VastWorkerFleet executionTargetsQuery={targetsQuery} compact />}
+                {showOtherProviders && <GcpWorkerFleet executionTargetsQuery={targetsQuery} compact />}
             </div>
             {activeRemoteTarget && (scope === 'remote' || scope === 'combined') && (
                 <RemotePreloadPanel key={activeRemoteTarget.id} target={activeRemoteTarget} jobs={jobs} onChanged={() => targetsQuery.refetch()} />

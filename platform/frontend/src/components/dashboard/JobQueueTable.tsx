@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import type { Job } from '../../lib/api';
+import type { Job, JobGroup } from '../../lib/api';
+import { GroupStatusChips, JobGroupMembers, groupOutputLabel, type GroupMemberQuery } from './JobGroupMembers';
 import { isNgsJob, ngsResultHref } from '../../lib/ngsResultRouting';
 import { JobDetailsPanel } from '../JobDetailsPanel';
 import { RemoteResultsPrompt } from '../RemoteResultsPrompt';
@@ -19,10 +20,15 @@ type SortDirection = 'asc' | 'desc';
 
 type DisplayItem =
     | { type: 'batch'; batchId: string; jobs: Job[]; firstDate: string }
+    | { type: 'group'; group: JobGroup }
     | { type: 'standalone'; job: Job };
 
 interface JobQueueTableProps {
     jobs: Job[];
+    /** Server-grouped rows (batches, name families, single jobs). When set, `jobs` is ignored. */
+    groups?: JobGroup[];
+    /** Filters applied when an expanded group reads its members. */
+    memberQuery?: GroupMemberQuery;
     loading: boolean;
     onCancel: (jobId: string, name: string) => void;
     onResubmit: (jobId: string, name: string) => void;
@@ -57,6 +63,8 @@ const DESKTOP_TABLE_PANEL_HEIGHT = 'min(62vh, 38rem)';
 
 export function JobQueueTable({
     jobs,
+    groups,
+    memberQuery = {},
     loading,
     onCancel,
     onResubmit,
@@ -166,14 +174,21 @@ export function JobQueueTable({
         const seenBatches = new Set<string>();
         const displayItems: DisplayItem[] = [];
 
-        jobs.forEach((job) => {
+        if (groups) {
+            groups.forEach((group) => {
+                if (group.kind === 'job' && group.job) displayItems.push({ type: 'standalone', job: group.job });
+                else if (group.kind !== 'job') displayItems.push({ type: 'group', group });
+            });
+        }
+
+        (groups ? [] : jobs).forEach((job) => {
             if (!job.batch_id || !job.batch_name) return;
             const existing = batchMap.get(job.batch_id) || [];
             existing.push(job);
             batchMap.set(job.batch_id, existing);
         });
 
-        jobs.forEach((job) => {
+        (groups ? [] : jobs).forEach((job) => {
             if (job.batch_id && job.batch_name) {
                 if (seenBatches.has(job.batch_id)) return;
                 seenBatches.add(job.batch_id);
@@ -190,6 +205,25 @@ export function JobQueueTable({
         });
 
         const getValue = (item: DisplayItem, column: SortColumn): string | number => {
+            if (item.type === 'group') {
+                const { group } = item;
+                switch (column) {
+                    case 'name':
+                        return group.name;
+                    case 'mode':
+                        return group.mode;
+                    case 'status': {
+                        const first = (Object.keys(statusOrder) as Array<Job['status']>)
+                            .filter((status) => (group.status_counts[status] ?? 0) > 0)
+                            .sort((a, b) => statusOrder[a] - statusOrder[b])[0];
+                        return first ? statusOrder[first] : statusOrder.completed;
+                    }
+                    case 'designs':
+                        return group.output_count;
+                    case 'created':
+                        return new Date(group.created_at).getTime();
+                }
+            }
             if (item.type === 'batch') {
                 const batchJobs = item.jobs;
                 switch (column) {
@@ -455,6 +489,56 @@ export function JobQueueTable({
         );
     };
 
+    const renderNestedJobRow = (job: Job, displayName: string) => (
+        <React.Fragment key={job.id}>
+            <tr
+                onClick={() => setExpandedJobId(expandedJobId === job.id ? null : job.id)}
+                className={`cursor-pointer border-b border-slate-700/50 transition-colors hover:bg-slate-700/30 ${
+                    expandedJobId === job.id ? 'bg-slate-700/40' : ''
+                }`}
+            >
+                <td className="py-3 pl-10 pr-4 font-medium text-white">
+                    <span className="mr-2">{expandedJobId === job.id ? '▼' : '▶'}</span>
+                    {displayName}
+                </td>
+                <td className="px-4 py-3">
+                    <span className="rounded bg-blue-500/20 px-2 py-1 text-xs text-blue-400">
+                        {getModeDisplayName(job.mode)}
+                    </span>
+                </td>
+                <td className="px-4 py-3">
+                    <StatusBadge status={job.status} label={remoteResultsState(job)?.terminal ? 'Result import failed' : undefined} errorMessage={job.error_message} acceptedResultCount={job.model_id === 'pytorch_frustratometer' ? (job.status === 'completed' ? Math.max(1, job.native_result_count ?? 0) : undefined) : undefined} />
+                </td>
+                <td className="px-4 py-3">{renderDesignCountCell(job)}</td>
+                <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-400">
+                    {formatCreatedAt(job.created_at)}
+                </td>
+                <td className="px-4 py-3">
+                    {renderJobActions(job)}
+                </td>
+            </tr>
+            {expandedJobId === job.id && (
+                isNgsJob(job) ? (
+                    <tr>
+                        <td colSpan={6} className="bg-slate-900/40 px-6 py-4 text-sm text-slate-300">
+                            <Link
+                                to={ngsResultHref(job.id, location.search)}
+                                className="font-medium text-emerald-300 hover:text-emerald-200"
+                            >
+                                Open NGS Run Inspector
+                            </Link>
+                        </td>
+                    </tr>
+                ) : (
+                    <JobDetailsPanel
+                        job={job}
+                        onClose={() => setExpandedJobId(null)}
+                    />
+                )
+            )}
+                </React.Fragment>
+    );
+
     const renderDesktopRows = () => {
         if (!displayItems.length) {
             return (
@@ -469,6 +553,60 @@ export function JobQueueTable({
         const rows: React.ReactNode[] = [];
 
         displayItems.forEach((item) => {
+            if (item.type === 'group') {
+                const { group } = item;
+                const isExpanded = expandedBatches.has(group.key);
+                const done = group.status_counts.completed ?? 0;
+                const ngsGroup = isNgsJob({ model_id: group.model_id, mode: group.mode, params: {} });
+                rows.push(
+                    <tr
+                        key={`group-${group.key}`}
+                        className="cursor-pointer border-b border-accent/30 bg-accent/10 transition-colors hover:bg-accent/20"
+                        onClick={() => toggleBatch(group.key)}
+                    >
+                        <td className="max-w-0 px-4 py-3" style={{ width: '40%' }}>
+                            <div className="flex min-w-0 items-center gap-2">
+                                <span className="w-4 shrink-0 text-accent">{isExpanded ? '▼' : '▶'}</span>
+                                <span className="truncate font-medium text-white" title={group.name}>{group.name}</span>
+                                <span className="shrink-0 whitespace-nowrap text-sm text-accent">
+                                    ({group.job_count} {group.kind === 'batch' ? 'jobs' : 'similar'})
+                                </span>
+                            </div>
+                        </td>
+                        <td className="px-4 py-3">
+                            <span className="whitespace-nowrap rounded bg-blue-500/20 px-2 py-1 text-xs text-blue-400">
+                                {getModeDisplayName(group.mode)}
+                            </span>
+                        </td>
+                        <td className="px-4 py-3"><GroupStatusChips counts={group.status_counts} /></td>
+                        <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-300">{groupOutputLabel(group)}</td>
+                        <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-400">{formatCreatedAt(group.created_at)}</td>
+                        <td className="px-4 py-3">
+                            {group.kind === 'batch' && group.batch_id && done > 0 && !ngsGroup && (
+                                <Link
+                                    to={`/results?batch_id=${group.batch_id}`}
+                                    onClick={(event) => event.stopPropagation()}
+                                    className="whitespace-nowrap rounded bg-emerald-500/20 px-2 py-1 text-xs text-emerald-400 transition-colors hover:bg-emerald-500/30"
+                                >
+                                    Results ({done})
+                                </Link>
+                            )}
+                        </td>
+                    </tr>,
+                );
+                if (isExpanded) {
+                    rows.push(
+                        <JobGroupMembers
+                            key={`members-${group.key}`}
+                            group={group}
+                            memberQuery={memberQuery}
+                            variant="table"
+                            renderRow={(job) => renderNestedJobRow(job, group.kind === 'batch' ? job.name.replace(`${group.name}_`, '') : job.name)}
+                        />,
+                    );
+                }
+                return;
+            }
             if (item.type === 'batch') {
                 const batchJobs = item.jobs;
                 const batchId = item.batchId;
@@ -524,57 +662,7 @@ export function JobQueueTable({
 
                 if (!isExpanded) return;
 
-                batchJobs.forEach((job) => {
-                    rows.push(
-                        <React.Fragment key={job.id}>
-                            <tr
-                                onClick={() => setExpandedJobId(expandedJobId === job.id ? null : job.id)}
-                                className={`cursor-pointer border-b border-slate-700/50 transition-colors hover:bg-slate-700/30 ${
-                                    expandedJobId === job.id ? 'bg-slate-700/40' : ''
-                                }`}
-                            >
-                                <td className="py-3 pl-10 pr-4 font-medium text-white">
-                                    <span className="mr-2">{expandedJobId === job.id ? '▼' : '▶'}</span>
-                                    {job.name.replace(`${batchName}_`, '')}
-                                </td>
-                                <td className="px-4 py-3">
-                                    <span className="rounded bg-blue-500/20 px-2 py-1 text-xs text-blue-400">
-                                        {getModeDisplayName(job.mode)}
-                                    </span>
-                                </td>
-                                <td className="px-4 py-3">
-                                    <StatusBadge status={job.status} label={remoteResultsState(job)?.terminal ? 'Result import failed' : undefined} errorMessage={job.error_message} acceptedResultCount={job.model_id === 'pytorch_frustratometer' ? (job.status === 'completed' ? Math.max(1, job.native_result_count ?? 0) : undefined) : undefined} />
-                                </td>
-                                <td className="px-4 py-3">{renderDesignCountCell(job)}</td>
-                                <td className="px-4 py-3 text-sm text-slate-400">
-                                    {formatCreatedAt(job.created_at)}
-                                </td>
-                                <td className="px-4 py-3">
-                                    {renderJobActions(job)}
-                                </td>
-                            </tr>
-                            {expandedJobId === job.id && (
-                                isNgsJob(job) ? (
-                                    <tr>
-                                        <td colSpan={6} className="bg-slate-900/40 px-6 py-4 text-sm text-slate-300">
-                                            <Link
-                                                to={ngsResultHref(job.id, location.search)}
-                                                className="font-medium text-emerald-300 hover:text-emerald-200"
-                                            >
-                                                Open NGS Run Inspector
-                                            </Link>
-                                        </td>
-                                    </tr>
-                                ) : (
-                                    <JobDetailsPanel
-                                        job={job}
-                                        onClose={() => setExpandedJobId(null)}
-                                    />
-                                )
-                            )}
-                        </React.Fragment>,
-                    );
-                });
+                batchJobs.forEach((job) => rows.push(renderNestedJobRow(job, job.name.replace(`${batchName}_`, ''))));
 
                 return;
             }
@@ -616,7 +704,7 @@ export function JobQueueTable({
                             <StatusBadge status={job.status} label={remoteResultsState(job)?.terminal ? 'Result import failed' : undefined} errorMessage={job.error_message} acceptedResultCount={job.model_id === 'pytorch_frustratometer' ? (job.status === 'completed' ? Math.max(1, job.native_result_count ?? 0) : undefined) : undefined} />
                         </td>
                         <td className="px-4 py-3">{renderDesignCountCell(job)}</td>
-                        <td className="px-4 py-3 text-sm text-slate-400">
+                        <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-400">
                             {formatCreatedAt(job.created_at)}
                         </td>
                         <td className="px-4 py-3">
@@ -748,11 +836,52 @@ export function JobQueueTable({
             <div className="rounded-xl border border-slate-700 bg-slate-800/30 backdrop-blur-sm">
                 <div
                     className="space-y-3 overflow-y-auto p-3 [scrollbar-width:thin]"
-                    style={{ height: MOBILE_TABLE_PANEL_HEIGHT }}
+                    // Grouped pages are bounded (groups per page, members per group): no inner scroll.
+                    style={{ height: groups ? 'auto' : MOBILE_TABLE_PANEL_HEIGHT }}
                 >
                     {displayItems.map((item) => {
                         if (item.type === 'standalone') {
                             return renderMobileJobCard(item.job);
+                        }
+                        if (item.type === 'group') {
+                            const { group } = item;
+                            const isExpanded = expandedBatches.has(group.key);
+                            const done = group.status_counts.completed ?? 0;
+                            const ngsGroup = isNgsJob({ model_id: group.model_id, mode: group.mode, params: {} });
+                            return (
+                                <section key={`group-mobile-${group.key}`} className="rounded-xl border border-accent/30 bg-accent/10 p-3">
+                                    <button type="button" onClick={() => toggleBatch(group.key)} className="w-full text-left">
+                                        <div className="flex items-center gap-2">
+                                            <span className="text-accent">{isExpanded ? '▼' : '▶'}</span>
+                                            <h3 className="truncate text-sm font-semibold text-white">{group.name}</h3>
+                                        </div>
+                                        <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-300">
+                                            <span>{group.job_count} {group.kind === 'batch' ? 'jobs' : 'similar'}</span>
+                                            <span>{groupOutputLabel(group)}</span>
+                                            <span>{new Date(group.created_at).toLocaleDateString()}</span>
+                                        </div>
+                                        <div className="mt-2"><GroupStatusChips counts={group.status_counts} /></div>
+                                    </button>
+                                    {group.kind === 'batch' && group.batch_id && done > 0 && !ngsGroup && (
+                                        <div className="mt-3">
+                                            <Link
+                                                to={`/results?batch_id=${group.batch_id}`}
+                                                className="inline-flex rounded bg-emerald-500/20 px-2.5 py-1.5 text-[11px] text-emerald-400 transition-colors hover:bg-emerald-500/30"
+                                            >
+                                                Open Batch Results ({done})
+                                            </Link>
+                                        </div>
+                                    )}
+                                    {isExpanded && (
+                                        <JobGroupMembers
+                                            group={group}
+                                            memberQuery={memberQuery}
+                                            variant="cards"
+                                            renderRow={(job) => renderMobileJobCard(job, group.kind === 'batch' ? job.name.replace(`${group.name}_`, '') : job.name, true)}
+                                        />
+                                    )}
+                                </section>
+                            );
                         }
 
                         const batchJobs = item.jobs;
@@ -855,7 +984,7 @@ export function JobQueueTable({
         <div className="rounded-xl border border-slate-700 bg-slate-800/30 backdrop-blur-sm overflow-hidden">
             <div
                 className="overflow-auto overscroll-contain [scrollbar-width:thin]"
-                style={{ height: DESKTOP_TABLE_PANEL_HEIGHT }}
+                style={{ height: groups ? 'auto' : DESKTOP_TABLE_PANEL_HEIGHT }}
             >
                 <table className="w-full min-w-[980px]">
                     <thead>
