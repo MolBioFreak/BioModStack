@@ -3312,6 +3312,17 @@ async def _reserve_remote_capacity(
                         ),
                         max(0, floor - (live or 0)),
                     )
+                if card_total_mb >= 65536 and owner_model_type == "protenix":
+                    _op = {**_normalize_job_params(getattr(owner, "params", None)), "execution_target_id": str(target.id)}
+                    _om = str(getattr(owner, "model_id", None) or "").strip().lower()
+                    _et = estimate_protenix_tokens(_op, max(1, _coerce_int(getattr(owner, "sequence_length", None), 300)))
+                    if (
+                        _et <= 1050
+                        and _resolve_colabfold_cuda_vram_model(_om, _op, sequence_length=_et, mode=getattr(owner, "mode", None)) == "protenix"
+                        and _coerce_bool(_op.get("protenix_use_msa", True), default=True)
+                    ):
+                        _copack_cap = int(5800.0 + 3.8 * float(_et) + max(92.0 * ((_et / 100.0) ** 2), 10.5 * float(_et)))
+                        reserve = min(reserve, max(0, _copack_cap - (live or 0)))
                 shortfall[index] = shortfall.get(index, 0) + reserve
                 if live is None and getattr(owner, "queue_status", None) != "preparing":
                     unattributed_floor[index] = unattributed_floor.get(index, 0) + reserve
@@ -3332,10 +3343,28 @@ async def _reserve_remote_capacity(
             gpu_memory_mb=requirements.get("gpu_memory_mb", 0),
             required_gpus=req_gpus,
             raw_model_id=getattr(job, "model_id", None),
-            params=job_params_norm,
+            params={**job_params_norm, "execution_target_id": str(target.id)},
             mode=getattr(job, "mode", None),
             operator_vram_override_mb=override_mb)
         info.scheduler_reservation_mb = _pending_job_reservation_mb(info, {})
+        def _medium_protenix_copack_cap_mb(jobj: Any, card_mb: int) -> Optional[int]:
+            if card_mb < 65536:
+                return None
+            jparams = {**_normalize_job_params(getattr(jobj, "params", None)), "execution_target_id": str(target.id)}
+            raw_mid = str(getattr(jobj, "raw_model_id", None) or getattr(jobj, "model_id", None) or "").strip().lower()
+            jmode = getattr(jobj, "mode", None)
+            if _normalize_scheduler_model_type(raw_mid, jparams, mode=jmode) != "protenix":
+                return None
+            eff_tok = estimate_protenix_tokens(jparams, max(1, _coerce_int(getattr(jobj, "sequence_length", None), 300)))
+            if eff_tok > 1050:
+                return None
+            if _resolve_colabfold_cuda_vram_model(raw_mid, jparams, sequence_length=eff_tok, mode=jmode) != "protenix":
+                return None
+            if not _coerce_bool(jparams.get("protenix_use_msa", True), default=True):
+                return None
+            # Row-blocked MSA floor + 4.5 GiB headroom (~14.5 GiB at 600 tok -> packs 6x on 96 GiB safely)
+            pair_mb = 92.0 * ((eff_tok / 100.0) ** 2)
+            return int(5800.0 + 3.8 * float(eff_tok) + max(pair_mb, 10.5 * float(eff_tok)))
 
         # Released claims still contribute their last launch during cooldown.
         cooldown_ms = max(0, int(global_policy.get("cooldown_ms", 0) or 0))
@@ -3406,9 +3435,23 @@ async def _reserve_remote_capacity(
                 if use_unattributed_floor
                 else bms_obs
             )
-            non_bms_obs = max(0, observed_used_mb - estimated_bms_used)
+            resident_procs_gpu = [
+                p for p in (telemetry.get("resident_gpu_processes") or [])
+                if isinstance(p, dict) and p.get("gpu_uuid") == row.get("uuid")
+            ]
+            resident_obs = int(sum(float(p.get("memory_used_mb") or 0) for p in resident_procs_gpu))
+            n_gpu_claims = sum(
+                1 for owner in claims
+                if idx in (
+                    ((owner.provenance or {}).get("remote_execution_assignment") or {}).get("gpu_indices")
+                    or ([owner.assigned_gpu] if owner.assigned_gpu is not None else [])
+                )
+            )
+            reusable_warm_slot_mb = 6500 if len(resident_procs_gpu) > n_gpu_claims else 0
+            resident_excess_mb = max(0, resident_obs - (bms_obs + shortfall.get(idx, 0)) - reusable_warm_slot_mb)
+            non_bms_obs = max(0, observed_used_mb - estimated_bms_used - resident_obs)
             effective_non_bms = max(non_bms_obs, reserved_vram_mb)
-            effective_used_mb = bms_obs + effective_non_bms + shortfall.get(idx, 0)
+            effective_used_mb = bms_obs + effective_non_bms + shortfall.get(idx, 0) + resident_excess_mb
             bms_projected_mb = bms_obs + shortfall.get(idx, 0)
             state = GPUState(
                 index=idx,
@@ -3422,6 +3465,16 @@ async def _reserve_remote_capacity(
                 power_limit_w=_optional_float(row.get("power_limit_w")),
             )
             states.append(state)
+            _med_cap = _medium_protenix_copack_cap_mb(info, raw_total_mb)
+            if _med_cap is not None and override_mb is None:
+                info = replace(
+                    info,
+                    vram_estimate_mb=min(info.vram_estimate_mb, _med_cap),
+                    scheduler_reservation_mb=min(
+                        info.scheduler_reservation_mb if info.scheduler_reservation_mb is not None else _med_cap,
+                        _med_cap,
+                    ),
+                )
             effective_card_mb = min(raw_total_mb, max_vram_mb) if max_vram_mb is not None else raw_total_mb
             incoming_req = (
                 max(1, int(effective_card_mb * _nanopore_vram_fraction(config)))
@@ -4290,7 +4343,7 @@ def pack_jobs_to_gpu_sets(
                 continue
 
             power_ratio = _gpu_power_utilization_ratio(gpu)
-            if busy_threshold > 0 and power_ratio is not None and power_ratio >= busy_threshold and not availability_override:
+            if 0.0 < busy_threshold < 1.0 and power_ratio is not None and power_ratio >= busy_threshold and not availability_override:
                 continue
 
             last_launch_at = gpu_last_launch_at.get(gpu.index)
@@ -4659,7 +4712,7 @@ def build_queue_scheduler_diagnostics(
                 continue
 
             power_ratio = _gpu_power_utilization_ratio(gpu)
-            if busy_threshold > 0 and power_ratio is not None and power_ratio >= busy_threshold and not availability_override:
+            if 0.0 < busy_threshold < 1.0 and power_ratio is not None and power_ratio >= busy_threshold and not availability_override:
                 reason_buckets.setdefault("busy threshold reached", []).append(gpu.index)
                 continue
 

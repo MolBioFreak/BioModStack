@@ -2475,6 +2475,7 @@ def _augment_resident_serve_resource_config(config_text: str) -> str:
         "BMS_RESIDENT_SERVE_ENABLED,"
         "BMS_RESIDENT_SERVE_DIR,"
         "BMS_RESIDENT_SERVE_CONTAINER_DIR,"
+        "BMS_RESIDENT_SERVE_POOL_ROOT,"
         "BMS_RESIDENT_SERVE_FAMILY,"
         "BMS_RESIDENT_SERVE_BUNDLE,"
         "BMS_RESIDENT_SERVE_NO_FP8,"

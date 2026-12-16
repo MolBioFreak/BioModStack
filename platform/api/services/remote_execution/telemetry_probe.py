@@ -87,6 +87,66 @@ def gpu_processes(root):
         return []
 
 
+def resident_gpu_processes(root):
+    """Observe live GPU descendants of BMS resident `cf-* --serve` daemons."""
+    try:
+        pool_root = Path(root) / 'resident-serve'
+        if not pool_root.is_dir():
+            return []
+        before = {int(path.name): process_identity(int(path.name))
+                  for path in Path('/proc').iterdir() if path.name.isdigit()}
+        owners = []
+        for sdir in pool_root.iterdir():
+            sp = sdir / 'state.json'
+            if not sp.is_file():
+                continue
+            try:
+                state = json.loads(sp.read_bytes())
+                pid = state.get('pid')
+                ticks = state.get('start_ticks')
+                identity = before.get(pid) if type(pid) is int and pid > 0 else None
+                if identity and (ticks is None or identity[1] == ticks):
+                    owners.append((state, pid))
+            except (OSError, ValueError, TypeError):
+                continue
+        if not owners:
+            return []
+        proc = subprocess.run(['nvidia-smi', '--query-compute-apps=gpu_uuid,pid,used_gpu_memory',
+            '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=6, check=True)
+        rows, seen = [], set()
+        for line in proc.stdout.splitlines():
+            cells = [cell.strip() for cell in line.split(',')]
+            if len(cells) != 3 or not cells[1].isdigit() or number(cells[2]) is None:
+                continue
+            gpu, pid, used = cells[0], int(cells[1]), number(cells[2])
+            if (gpu, pid) in seen:
+                continue
+            seen.add((gpu, pid))
+            ancestors, current = set(), pid
+            while current not in ancestors and before.get(current):
+                if process_identity(current) != before[current]:
+                    break
+                ancestors.add(current)
+                current = before[current][0]
+            matches = [state for state, owner_pid in owners if owner_pid in ancestors]
+            if len(matches) != 1:
+                continue
+            state = matches[0]
+            spec = state.get('spec') if isinstance(state.get('spec'), dict) else {}
+            rows.append(dict(
+                gpu_uuid=gpu,
+                pid=pid,
+                memory_used_mb=used,
+                pool_key=state.get('pool_key'),
+                family=spec.get('family'),
+                gpu_id=spec.get('gpu_id'),
+                slot_index=spec.get('slot_index', 0),
+            ))
+        return rows
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return []
+
+
 def snapshot(root):
     result = {'worker_time': time.monotonic(), 'gpus': [], 'cpu': {}, 'ram': {}, 'disk': {}, 'network': {}, 'pids': {}}
     query = 'index,uuid,name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw,power.limit'
@@ -104,6 +164,7 @@ def snapshot(root):
     except (OSError, subprocess.SubprocessError):
         pass
     result['gpu_processes'] = gpu_processes(root)
+    result['resident_gpu_processes'] = resident_gpu_processes(root)
     # Measure the worker envelope, NOT the transient SSH session cgroup:
     # jobs run under different sessions. A VM uses host counters; a private
     # container cgroup namespace exposes its workload envelope at the mount root.

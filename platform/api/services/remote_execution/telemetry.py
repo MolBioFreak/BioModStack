@@ -250,6 +250,7 @@ class RemoteTelemetry:
                                'execution_target_id': target.id, 'controls': {'fan': False, 'power': False}}
                               for gpu in raw['gpus']]
             sample['gpu_processes'] = raw.get('gpu_processes', [])
+            sample['resident_gpu_processes'] = raw.get('resident_gpu_processes', [])
             sample['available'] = bool(sample['gpus'])
             if not sample['available']:
                 sample['error'] = 'Remote GPU readings unavailable'

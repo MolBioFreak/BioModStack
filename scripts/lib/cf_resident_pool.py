@@ -917,14 +917,38 @@ def evict_incompatible(
         target_gpu = normalize_single_gpu_id(gpu_id) if gpu_id is not None else None
 
     results: list[dict[str, Any]] = []
+    desired_model_tuple: tuple[str, str, str, str, bool] | None = None
+    if isinstance(desired_spec_or_key, ResidentServerSpec):
+        desired_model_tuple = (
+            desired_spec_or_key.family,
+            desired_spec_or_key.weights_bundle_id,
+            desired_spec_or_key.container_digest,
+            desired_spec_or_key.gpu_id,
+            bool(desired_spec_or_key.no_fp8),
+        )
+
     with _pool_lock(root):
         for entry in list_servers(root, prune_dead=False):
             key = str(entry.get("pool_key") or "")
-            entry_gpu = str((entry.get("spec") or {}).get("gpu_id") or "")
+            entry_spec_dict = entry.get("spec") or {}
+            entry_gpu = str(entry_spec_dict.get("gpu_id") or "")
             if target_gpu is not None and entry_gpu != target_gpu:
                 continue
             if desired_key is not None and key == desired_key:
                 continue
+            if desired_model_tuple is not None:
+                try:
+                    entry_spec = ResidentServerSpec.from_dict(entry_spec_dict)
+                    if (
+                        entry_spec.family,
+                        entry_spec.weights_bundle_id,
+                        entry_spec.container_digest,
+                        entry_spec.gpu_id,
+                        bool(entry_spec.no_fp8),
+                    ) == desired_model_tuple:
+                        continue
+                except Exception:
+                    pass
             results.append(evict_server(root, key, timeout_seconds=timeout_seconds, reason=reason))
     return results
 
@@ -2014,6 +2038,67 @@ def resolve_resident_serve_client(
         if env_bundle and not spec.matches_client(weights_bundle_id=env_bundle):
             return None
         container_view = str(source.get(ENV_RESIDENT_CONTAINER_DIR) or "").strip() or None
+        # Multi-slot load balancing: if sibling resident slots of the exact same
+        # model exist under BMS_RESIDENT_SERVE_POOL_ROOT, pick the least-loaded
+        # live slot (preferring active_jobs == 0) so concurrent jobs run in parallel
+        # instead of serializing onto slot 0.
+        explicit_pool_root_str = str(source.get(ENV_RESIDENT_POOL_ROOT) or "").strip()
+        if explicit_pool_root_str:
+            pool_root_path = Path(explicit_pool_root_str).expanduser()
+            if pool_root_path.is_dir():
+                cur_active = count_active_spool_jobs(cand)
+                best_choice: tuple[int, int, Path, str | None, dict[str, Any]] = (
+                    cur_active,
+                    int(spec.slot_index),
+                    cand,
+                    container_view,
+                    state,
+                )
+                for entry in list_servers(pool_root_path, prune_dead=False):
+                    if not entry.get("alive"):
+                        continue
+                    try:
+                        cand_spec = ResidentServerSpec.from_dict(entry["spec"])
+                    except Exception:
+                        continue
+                    if (
+                        cand_spec.family,
+                        cand_spec.weights_bundle_id,
+                        cand_spec.container_digest,
+                        cand_spec.gpu_id,
+                        bool(cand_spec.no_fp8),
+                    ) != (
+                        spec.family,
+                        spec.weights_bundle_id,
+                        spec.container_digest,
+                        spec.gpu_id,
+                        bool(spec.no_fp8),
+                    ):
+                        continue
+                    sib_spool = Path(str(entry.get("visible_spool_dir") or entry.get("spool_dir") or ""))
+                    if not sib_spool.is_dir():
+                        sib_container = Path(str(entry.get("container_spool_dir") or ""))
+                        if sib_container.is_dir():
+                            sib_spool = sib_container
+                        else:
+                            continue
+                    sib_active = count_active_spool_jobs(sib_spool)
+                    sib_tuple = (
+                        sib_active,
+                        int(cand_spec.slot_index),
+                        sib_spool,
+                        entry.get("container_spool_dir") or str(sib_spool),
+                        entry,
+                    )
+                    if (sib_tuple[0], sib_tuple[1]) < (best_choice[0], best_choice[1]):
+                        best_choice = sib_tuple
+                _, _, chosen_spool, chosen_container, chosen_state = best_choice
+                return ResidentServeClient(
+                    chosen_spool,
+                    container_spool_dir=chosen_container,
+                    state=chosen_state,
+                    poll_interval=poll_interval,
+                )
         return ResidentServeClient(
             cand,
             container_spool_dir=container_view,

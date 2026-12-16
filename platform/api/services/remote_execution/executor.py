@@ -67,6 +67,8 @@ _logger = logging.getLogger(__name__)
 # `(str(target_id), str(gpu_id))`. Keeps idle/unrelated targets at zero SSH overhead
 # while worker-side detached watchdogs guarantee self-eviction even across restarts.
 _ACTIVE_REMOTE_RESIDENT_POOLS: dict[tuple[str, str], dict[str, Any]] = {}
+_ACTIVE_REMOTE_RESIDENT_SLOTS: dict[tuple[str, str, int], dict[str, Any]] = {}
+_MAX_REMOTE_RESIDENT_SLOTS_PER_GPU = 6
 
 
 def get_tracked_remote_resident_pools() -> dict[tuple[str, str], dict[str, Any]]:
@@ -75,6 +77,7 @@ def get_tracked_remote_resident_pools() -> dict[tuple[str, str], dict[str, Any]]
 
 def clear_tracked_remote_resident_pools() -> None:
     _ACTIVE_REMOTE_RESIDENT_POOLS.clear()
+    _ACTIVE_REMOTE_RESIDENT_SLOTS.clear()
 
 
 def _resident_worker_argv(
@@ -200,9 +203,11 @@ async def ensure_remote_resident_server(
         if not state or not state.get("pool_key"):
             return None
         tid = str(getattr(target, "id", ""))
-        _ACTIVE_REMOTE_RESIDENT_POOLS[(tid, gpu_id)] = {
+        slot_idx = int(spec_dict.get("slot_index", 0))
+        tracked_rec = {
             "target_id": tid,
             "gpu_id": gpu_id,
+            "slot_index": slot_idx,
             "pool_key": str(state["pool_key"]),
             "spec": dict(state.get("spec") or spec_dict),
             "family": str(spec_dict["family"]),
@@ -216,6 +221,19 @@ async def ensure_remote_resident_server(
             "idle_ttl_seconds": eff_ttl,
             "alive": True,
         }
+        _ACTIVE_REMOTE_RESIDENT_SLOTS[(tid, gpu_id, slot_idx)] = tracked_rec
+        if slot_idx == 0 or (tid, gpu_id) not in _ACTIVE_REMOTE_RESIDENT_POOLS:
+            _ACTIVE_REMOTE_RESIDENT_POOLS[(tid, gpu_id)] = tracked_rec
+        _logger.info(
+            "[RESIDENT-SERVE] Ready %s slot=%d on %s GPU %s (pool_key=%s reused=%s load_ms=%.0f)",
+            spec_dict.get("family"),
+            slot_idx,
+            tid,
+            gpu_id,
+            state.get("pool_key"),
+            bool(state.get("reused")),
+            float(state.get("load_ms") or 0.0),
+        )
         return state
     except Exception as exc:
         _logger.warning(
@@ -279,6 +297,19 @@ async def evict_remote_resident_servers(
 
     tid = str(getattr(target, "id", ""))
     evicted_keys = {str(item.get("pool_key") or "") for item in evicted if item.get("evicted")}
+    for sk, srec in list(_ACTIVE_REMOTE_RESIDENT_SLOTS.items()):
+        s_tid, s_gpu, _s_slot = sk
+        if s_tid != tid:
+            continue
+        if pool_key and srec.get("pool_key") == pool_key:
+            _ACTIVE_REMOTE_RESIDENT_SLOTS.pop(sk, None)
+        elif srec.get("pool_key") in evicted_keys:
+            _ACTIVE_REMOTE_RESIDENT_SLOTS.pop(sk, None)
+        elif evict_all and (gpu_id is None or s_gpu == str(gpu_id)):
+            _ACTIVE_REMOTE_RESIDENT_SLOTS.pop(sk, None)
+        elif gpu_id is not None and s_gpu == str(gpu_id) and not idle_only:
+            if keep_pool_key is None or srec.get("pool_key") != keep_pool_key:
+                _ACTIVE_REMOTE_RESIDENT_SLOTS.pop(sk, None)
     for k, rec in list(_ACTIVE_REMOTE_RESIDENT_POOLS.items()):
         rec_tid, rec_gpu = k
         if rec_tid != tid:
@@ -413,15 +444,14 @@ async def sweep_remote_resident_pools(
             except Exception:
                 _ACTIVE_REMOTE_RESIDENT_POOLS.pop((tid, gpu_id), None)
                 continue
-            for key in plan["evict_pool_keys"]:
-                res = await evict_remote_resident_servers(
-                    conn,
-                    target_obj,
-                    pool_key=key,
-                    gpu_id=gpu_id,
-                    reason=str(plan.get("evict_reason") or "idle_expired"),
-                )
-                evicted_count += sum(1 for r in res if r.get("evicted"))
+            res = await evict_remote_resident_servers(
+                conn,
+                target_obj,
+                gpu_id=gpu_id,
+                evict_all=True,
+                reason=str(plan.get("evict_reason") or "idle_expired"),
+            )
+            evicted_count += sum(1 for r in res if r.get("evicted"))
     return evicted_count
 
 
@@ -1439,34 +1469,97 @@ async def _launch_remote_job_owned(
         bundle_env = bundle.envelope.environment or {}
         res_pool_key = bundle_env.get("BMS_RESIDENT_SERVE_POOL_KEY")
         if res_pool_key:
-            cf_img_path = bundle_env.get("BMS_SELECTED_IMAGE_COLABFOLD_CUDA_SIF")
+            cf_img_path = (
+                bundle_env.get("BMS_COLABFOLD_CUDA_CONTAINER_PATH")
+                or bundle_env.get("BMS_SELECTED_IMAGE_COLABFOLD_CUDA_SIF")
+            )
             cf_weights_path = bundle_env.get("BMS_COLABFOLD_CUDA_WEIGHTS_DIR")
             cf_digest = next(
                 (img.sha256 for img in bundle.runtime_images if img.remote_destination == cf_img_path),
                 None,
             )
+            if not cf_digest and cf_img_path:
+                import re as _re
+                _m = _re.search(r"/sha256/([0-9a-f]{64})/", str(cf_img_path))
+                if _m:
+                    cf_digest = _m.group(1)
             if cf_img_path and cf_weights_path and cf_digest:
                 res_gpu = (
                     str(resources["gpu_ids"][0])
                     if isinstance(resources.get("gpu_ids"), list) and resources["gpu_ids"]
                     else str(job.assigned_gpu if job.assigned_gpu is not None else "0")
                 )
-                await ensure_remote_resident_server(
-                    connection,
-                    target,
-                    spec_dict={
-                        "family": bundle_env.get("BMS_RESIDENT_SERVE_FAMILY", "protenix2"),
-                        "weights_bundle_id": bundle_env.get("BMS_RESIDENT_SERVE_BUNDLE", ""),
-                        "container_digest": cf_digest,
-                        "gpu_id": res_gpu,
-                        "slot_index": 0,
-                        "no_fp8": bundle_env.get("BMS_RESIDENT_SERVE_NO_FP8") == "1",
-                    },
-                    container_image=cf_img_path,
-                    weights_root=cf_weights_path,
-                    jit_cache_root=bundle_env.get("BMS_JIT_CACHE_ROOT"),
-                    source_root=bundle.remote_source_dir,
-                )
+                res_family = bundle_env.get("BMS_RESIDENT_SERVE_FAMILY", "protenix2")
+                res_bundle = bundle_env.get("BMS_RESIDENT_SERVE_BUNDLE", "")
+                res_no_fp8 = bundle_env.get("BMS_RESIDENT_SERVE_NO_FP8") == "1"
+                desired_slots = 1
+                try:
+                    pool_mod = _import_cf_resident_pool()
+                    active_rows = (
+                        await session.execute(
+                            select(
+                                Job.id,
+                                Job.model_id,
+                                Job.mode,
+                                Job.params,
+                                Job.assigned_gpu,
+                                Job.assigned_gpus,
+                            ).where(
+                                Job.execution_target_id == str(target.id),
+                                Job.queue_status.in_(("running", "preparing")),
+                            )
+                        )
+                    ).mappings().all()
+                    same_model_active = 0
+                    for ar in active_rows:
+                        agpus = list(ar["assigned_gpus"]) if isinstance(ar["assigned_gpus"], (list, tuple)) and ar["assigned_gpus"] else (
+                            [ar["assigned_gpu"]] if ar["assigned_gpu"] is not None else []
+                        )
+                        if res_gpu not in {str(g) for g in agpus}:
+                            continue
+                        aspec = pool_mod.extract_job_resident_model_spec(dict(ar), gpu_id=res_gpu)
+                        if (
+                            aspec is not None
+                            and aspec.family == res_family
+                            and aspec.weights_bundle_id == res_bundle
+                            and bool(aspec.no_fp8) == res_no_fp8
+                        ):
+                            same_model_active += 1
+                    desired_slots = max(1, min(_MAX_REMOTE_RESIDENT_SLOTS_PER_GPU, same_model_active))
+                except Exception:
+                    desired_slots = 1
+                tid_str = str(target.id)
+                slots_to_ensure: list[int] = []
+                for s_idx in range(desired_slots):
+                    tracked_slot = _ACTIVE_REMOTE_RESIDENT_SLOTS.get((tid_str, res_gpu, s_idx))
+                    slot_matches = (
+                        tracked_slot is not None
+                        and tracked_slot.get("family") == res_family
+                        and tracked_slot.get("weights_bundle_id") == res_bundle
+                        and tracked_slot.get("container_digest") == cf_digest
+                        and bool(tracked_slot.get("no_fp8", False)) == res_no_fp8
+                    )
+                    if not slot_matches:
+                        slots_to_ensure.append(s_idx)
+                if not slots_to_ensure:
+                    slots_to_ensure = [0]
+                for s_idx in slots_to_ensure:
+                    await ensure_remote_resident_server(
+                        connection,
+                        target,
+                        spec_dict={
+                            "family": res_family,
+                            "weights_bundle_id": res_bundle,
+                            "container_digest": cf_digest,
+                            "gpu_id": res_gpu,
+                            "slot_index": s_idx,
+                            "no_fp8": res_no_fp8,
+                        },
+                        container_image=cf_img_path,
+                        weights_root=cf_weights_path,
+                        jit_cache_root=bundle_env.get("BMS_JIT_CACHE_ROOT"),
+                        source_root=bundle.remote_source_dir,
+                    )
         else:
             # If a prestaged or non-resident bundle is about to run on a GPU that still
             # holds a tracked resident server, evict it first so VRAM is 100% free.

@@ -964,6 +964,65 @@ async def prestage_remote_job(
                 source_revision=source_revision,
                 source_tree=source_tree,
             )
+            prestage_resident_info: dict[str, Any] | None = None
+            if len(predicted_gpu_ids) == 1:
+                try:
+                    from .executor import (
+                        _ACTIVE_REMOTE_RESIDENT_POOLS,
+                        _import_cf_resident_pool,
+                    )
+                    pool_mod = _import_cf_resident_pool()
+                    if pool_mod.is_resident_serve_enabled():
+                        gid = str(predicted_gpu_ids[0])
+                        job_spec = pool_mod.extract_job_resident_model_spec(job_proxy, gpu_id=gid)
+                        if job_spec is not None:
+                            tracked = _ACTIVE_REMOTE_RESIDENT_POOLS.get((str(target.id), gid))
+                            same_tracked = (
+                                tracked is not None
+                                and tracked.get("family") == job_spec.family
+                                and tracked.get("weights_bundle_id") == job_spec.weights_bundle_id
+                                and bool(tracked.get("no_fp8", False)) == bool(job_spec.no_fp8)
+                            )
+                            retain = same_tracked
+                            if not retain:
+                                q_rows = [
+                                    dict(r)
+                                    for r in (
+                                        await session.execute(
+                                            select(
+                                                Job.id,
+                                                Job.model_id,
+                                                Job.mode,
+                                                Job.params,
+                                                Job.execution_target_id,
+                                                Job.queue_status,
+                                                Job.status,
+                                                Job.paused,
+                                                Job.assigned_gpu,
+                                                Job.assigned_gpus,
+                                            ).where(Job.queue_status == "queued", Job.paused.is_(False))
+                                        )
+                                    ).mappings().all()
+                                ]
+                                retain = bool(
+                                    pool_mod.should_retain_resident_model(
+                                        str(target.id),
+                                        job_spec,
+                                        q_rows,
+                                        exclude_job_id=str(job_proxy.id),
+                                    )
+                                )
+                            if retain:
+                                prestage_resident_info = {
+                                    "pool_root": f"{connection.remote_root}/resident-serve",
+                                    "family": job_spec.family,
+                                    "weights_bundle_id": job_spec.weights_bundle_id,
+                                    "no_fp8": job_spec.no_fp8,
+                                    "gpu_id": gid,
+                                    "slot_index": 0,
+                                }
+                except Exception:
+                    prestage_resident_info = None
             # Release read transaction before compilation / SSH work.
             await session.commit()
 
@@ -1009,15 +1068,26 @@ async def prestage_remote_job(
         await check_fence()
 
         attempt_id = str(uuid.uuid4())
+        prestage_bundle_kwargs: dict[str, Any] = {
+            "job": job_proxy,
+            "target": target,
+            "command": command,
+            "native_invocation": native_invocation,
+            "environment": remote_environment,
+            "attempt_id": attempt_id,
+            "cached_work_attempt_id": cached_work_attempt_id,
+        }
+        if prestage_resident_info is not None:
+            import inspect as _inspect
+            try:
+                _sig = _inspect.signature(prepare_remote_bundle)
+                if "resident_serve_info" in _sig.parameters:
+                    prestage_bundle_kwargs["resident_serve_info"] = prestage_resident_info
+            except (TypeError, ValueError):
+                pass
         bundle = await asyncio.to_thread(
             prepare_remote_bundle,
-            job=job_proxy,
-            target=target,
-            command=command,
-            native_invocation=native_invocation,
-            environment=remote_environment,
-            attempt_id=attempt_id,
-            cached_work_attempt_id=cached_work_attempt_id,
+            **prestage_bundle_kwargs,
         )
         await check_fence()
         await _stage_bundle(connection, bundle, check_fence=check_fence)
