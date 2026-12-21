@@ -99,14 +99,16 @@ export async function loadPersistedMolecularWorkspaces(): Promise<MolecularWorks
                 const revision = await fetchMolecularRevision(persisted.sequenceId, persisted.exactRevisionId);
                 assertExactMolecularRevisionIdentity(revision, persisted.sequenceId, persisted.exactRevisionId);
                 const data = sequenceDataFromMolecularRevision(revision);
+                const historyState = createHistoryState(data, `Restore immutable revision ${revision.revision_number}`);
                 return {
                     id: persisted.id,
                     title: `${data.name} · r${revision.revision_number} (read-only)`,
                     sequenceId: persisted.sequenceId,
                     dirty: false,
-                    historyState: createHistoryState(data, `Restore immutable revision ${revision.revision_number}`),
+                    historyState,
                     sequenceType: data.sequenceType,
                     exactMolecularRevision: revision,
+                    savedPresent: historyState.present,
                 };
             }
             const current = await loadMolecularWorkspaceCurrentSequence(
@@ -118,14 +120,16 @@ export async function loadPersistedMolecularWorkspaces(): Promise<MolecularWorks
             );
             if (!current) return null;
             const data = sequenceDataFromApiRecord(current);
+            const historyState = createHistoryState(data, `Restore latest ${data.name}`);
             return {
                 id: persisted.id,
                 title: data.name || 'Untitled',
                 sequenceId: persisted.sequenceId,
                 dirty: false,
-                historyState: createHistoryState(data, `Restore latest ${data.name}`),
+                historyState,
                 sequenceType: data.sequenceType,
                 exactMolecularRevision: null,
+                savedPresent: historyState.present,
             };
         } catch {
             return null;

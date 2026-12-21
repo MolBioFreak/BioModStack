@@ -2,7 +2,7 @@ import { useEffect, useRef, type ReactNode } from 'react';
 import type { MolecularRevision } from '../../../lib/api';
 import { ngsResultHref } from '../../../lib/ngsResultRouting';
 import type { MobileMolBioWorkupStatus } from '../MobileMolBioWorkspace';
-import type { ActivePanel, SequenceData } from '../types';
+import type { ActivePanel, SequenceData, StaleSequenceConflict } from '../types';
 import {
     BASE_PANELS,
     EXACT_REVISION_ALLOWED_PANELS,
@@ -190,6 +190,104 @@ export function ExactRevisionBanner({
     );
 }
 
+export function StaleEditConflictBanner({
+    conflict,
+    busy = false,
+    onSaveCopy,
+    onReloadLatest,
+    onOverwrite,
+    onDismiss,
+}: {
+    conflict: StaleSequenceConflict;
+    busy?: boolean;
+    onSaveCopy: () => void | Promise<unknown>;
+    onReloadLatest: () => void | Promise<unknown>;
+    onOverwrite: () => void | Promise<unknown>;
+    onDismiss: () => void;
+}) {
+    return (
+        <section
+            role="alert"
+            aria-label="Stale construct edit conflict"
+            className="mx-3 mt-2 rounded-lg border border-amber-500/70 bg-amber-950/50 px-3 py-2.5 text-xs text-amber-100"
+        >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0 flex-1 space-y-1">
+                    <div className="font-semibold text-amber-200">
+                        Construct updated elsewhere — your local edits are preserved
+                    </div>
+                    <p className="text-amber-100/90">
+                        {conflict.message}
+                        {conflict.expectedVersion !== null && (
+                            <> (loaded v{conflict.expectedVersion}, server is now v{conflict.currentVersion})</>
+                        )}
+                        {conflict.currentName ? ` · Server name: ${conflict.currentName}` : ''}
+                    </p>
+                </div>
+                <button
+                    type="button"
+                    onClick={onDismiss}
+                    disabled={busy}
+                    className="rounded px-2 py-1 text-amber-200 hover:bg-amber-900/60 hover:text-white disabled:opacity-50"
+                >
+                    Dismiss
+                </button>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+                <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => { void onSaveCopy(); }}
+                    className="rounded border border-emerald-500/70 bg-emerald-950/60 px-2.5 py-1 font-medium text-emerald-200 hover:bg-emerald-900/60 disabled:opacity-50"
+                >
+                    Save as Copy
+                </button>
+                <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => { void onReloadLatest(); }}
+                    className="rounded border border-cyan-500/70 bg-cyan-950/60 px-2.5 py-1 font-medium text-cyan-200 hover:bg-cyan-900/60 disabled:opacity-50"
+                >
+                    Reload Latest
+                </button>
+                <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => { void onOverwrite(); }}
+                    className="rounded border border-red-500/70 bg-red-950/60 px-2.5 py-1 font-medium text-red-200 hover:bg-red-900/60 disabled:opacity-50"
+                >
+                    Overwrite Server
+                </button>
+            </div>
+        </section>
+    );
+}
+
+export function WorkspaceNoticeBanner({
+    notice,
+    onDismiss,
+}: {
+    notice: { tone: 'info' | 'warning' | 'error'; message: string };
+    onDismiss: () => void;
+}) {
+    const toneClasses = notice.tone === 'error'
+        ? 'border-red-700 bg-red-950/40 text-red-200'
+        : notice.tone === 'warning'
+            ? 'border-amber-700 bg-amber-950/40 text-amber-200'
+            : 'border-cyan-700 bg-cyan-950/40 text-cyan-200';
+    return (
+        <div
+            role={notice.tone === 'error' ? 'alert' : 'status'}
+            className={`mx-3 mt-2 flex items-center justify-between gap-3 rounded border px-3 py-2 text-xs ${toneClasses}`}
+        >
+            <span>{notice.message}</span>
+            <button type="button" onClick={onDismiss} className="shrink-0 underline hover:text-white">
+                Dismiss
+            </button>
+        </div>
+    );
+}
+
 export function SequencingResultsBanner({
     selectedSequenceId,
     selectedExactMolecularRevision,
@@ -199,6 +297,7 @@ export function SequencingResultsBanner({
     locationSearch,
     ngsHandoffHref,
     continuation,
+    isDirty = false,
 }: {
     selectedSequenceId: string;
     selectedExactMolecularRevision: MolecularRevision | null;
@@ -208,6 +307,7 @@ export function SequencingResultsBanner({
     locationSearch: string;
     ngsHandoffHref: string;
     continuation: ReactNode;
+    isDirty?: boolean;
 }) {
     void selectedSequenceId;
     return (
@@ -231,9 +331,14 @@ export function SequencingResultsBanner({
                         {continuation}
                     </details>
                 )}
-                <a className="text-blue-300 hover:text-blue-200" href={ngsHandoffHref}>
-                    Hand off {selectedExactMolecularRevision ? 'this exact immutable revision' : 'current construct'} to Nanopore
-                </a>
+                <div className="flex flex-wrap items-center gap-2">
+                    {isDirty && !selectedExactMolecularRevision && (
+                        <span className="text-amber-300">Unsaved edits (save first to compare latest)</span>
+                    )}
+                    <a className="text-blue-300 hover:text-blue-200" href={ngsHandoffHref}>
+                        Compare in NGS ({selectedExactMolecularRevision ? 'this exact immutable revision' : 'current construct'})
+                    </a>
+                </div>
             </div>
         </section>
     );

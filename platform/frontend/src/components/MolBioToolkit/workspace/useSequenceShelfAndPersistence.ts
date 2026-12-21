@@ -7,7 +7,7 @@ import { getProjectSequences } from '../../../lib/projectManager';
 import { designerProjectSelection } from '../../molbio-ngs/designerProjectSelection';
 import { loadDemoPlasmids } from '../demoConstructs';
 import { reconcileSavedHistory } from '../hooks/useSequenceHistory';
-import { useSequenceOperations } from '../hooks/useSequenceOperations';
+import { useSequenceOperations, type StaleSequenceConflict } from '../hooks/useSequenceOperations';
 import type { NucleotideSequenceListItem, SequenceData } from '../types';
 import { branchImportMessage, firstImportedRevision, isBranchBundle } from '../utils/branchTransfer';
 import {
@@ -18,7 +18,7 @@ import {
 import { inferSequenceTypeFromSequence, moleculeLabelForNucleotide } from '../utils/nucleotides';
 import { projectHubDNASequencesToConstructShelf, projectSequencesToConstructShelf } from '../utils/projectConstructShelf';
 import { normalizeFeatureList, sequenceDataFromApiRecord } from '../utils/sequenceRecord';
-import { importViaServer } from '../utils/serverImport';
+import { canImportViaServer, importViaServer } from '../utils/serverImport';
 import type { ImportTopology } from '../utils/topology';
 import type { useMolecularQuery } from './useMolecularQuery';
 import type { useWorkspaceTabs } from './useWorkspaceTabs';
@@ -30,7 +30,20 @@ export function useSequenceShelfAndPersistence(
     tabs: ReturnType<typeof useWorkspaceTabs>,
 ) {
     const queryClient = useQueryClient();
-    const { loading, error, getSequence, invalidateGetSequence, createSequence, updateSequence } = useSequenceOperations();
+    const {
+        loading,
+        error,
+        getSequence,
+        invalidateGetSequence,
+        createSequence,
+        updateSequenceChecked,
+    } = useSequenceOperations();
+
+    const [staleConflict, setStaleConflict] = useState<StaleSequenceConflict | null>(null);
+    const [workspaceNotice, setWorkspaceNotice] = useState<{ tone: 'info' | 'warning' | 'error'; message: string } | null>(null);
+    const dismissStaleConflict = useCallback(() => setStaleConflict(null), []);
+    const dismissWorkspaceNotice = useCallback(() => setWorkspaceNotice(null), []);
+    const savingWorkspacesRef = useRef<Set<string>>(new Set());
 
     const [library, setLibrary] = useState<{ scope: string; items: NucleotideSequenceListItem[] }>({
         scope: query.libraryScope,
@@ -64,7 +77,7 @@ export function useSequenceShelfAndPersistence(
     const loadLibrary = useCallback(async () => {
         const controller = libraryControllerRef.current;
         const token = controller.begin();
-        setLibrary({ scope: libraryScope, items: [] });
+        setLibrary((previous) => (previous.scope === libraryScope ? previous : { scope: libraryScope, items: [] }));
         setLibraryLoading(true);
         try {
             if (hasExactPinnedFourTuple && workspaceId && globalExperimentId && domainExperimentId && stateRevisionId) {
@@ -88,7 +101,7 @@ export function useSequenceShelfAndPersistence(
             if (shelfSourceValue === 'all') {
                 const response = await queryClient.fetchQuery({
                     queryKey: ['molbio-recent-sequence-shelf', 'all'],
-                    queryFn: () => fetchNucleotideSequences({ limit: 100, sort_by: 'updated_at', sort_desc: true }),
+                    queryFn: ({ signal }) => fetchNucleotideSequences({ limit: 100, sort_by: 'updated_at', sort_desc: true }, signal),
                     staleTime: 0,
                 });
                 if (controller.isCurrent(token)) setLibrary({ scope: libraryScope, items: response.data });
@@ -98,14 +111,14 @@ export function useSequenceShelfAndPersistence(
             const [response, openResponses] = await Promise.all([
                 queryClient.fetchQuery({
                     queryKey: ['molbio-recent-sequence-shelf', 'unassigned'],
-                    queryFn: () => fetchNucleotideSequences({ project_membership: 'unassigned', limit: 24, sort_by: 'updated_at', sort_desc: true }),
+                    queryFn: ({ signal }) => fetchNucleotideSequences({ project_membership: 'unassigned', limit: 24, sort_by: 'updated_at', sort_desc: true }, signal),
                     staleTime: 0,
                 }),
                 Promise.all(Array.from({ length: Math.ceil(openIds.length / 256) }, (_, index) => {
                     const ids = openIds.slice(index * 256, (index + 1) * 256).join(',');
                     return queryClient.fetchQuery({
                         queryKey: ['molbio-recent-sequence-shelf', 'unassigned', ids],
-                        queryFn: () => fetchNucleotideSequences({ project_membership: 'unassigned', sequence_ids: ids, limit: 256 }),
+                        queryFn: ({ signal }) => fetchNucleotideSequences({ project_membership: 'unassigned', sequence_ids: ids, limit: 256 }, signal),
                         staleTime: 0,
                     });
                 })),
@@ -114,7 +127,7 @@ export function useSequenceShelfAndPersistence(
             if (controller.isCurrent(token)) setLibrary({ scope: libraryScope, items });
         } catch (err) {
             if (controller.isCurrent(token)) {
-                setLibrary({ scope: libraryScope, items: [] });
+                setLibrary((previous) => (previous.scope === libraryScope ? previous : { scope: libraryScope, items: [] }));
                 setWorkspaceRestoreNotice(err instanceof Error ? err.message : 'Construct shelf unavailable.');
             }
         } finally {
@@ -255,16 +268,44 @@ export function useSequenceShelfAndPersistence(
                     return;
                 }
             }
-            const served = await importViaServer(file, fileText, topology).catch(() => null);
-            if (served) {
-                if (!ownsCompletion()) return;
-                openWorkspace(served.data, { sequenceId: served.sequenceId, dirty: served.needsSave, label: `Import and save ${served.data.name}` });
-                await loadLibrary();
-                return;
+            if (canImportViaServer(file.name, fileText)) {
+                const idempotencyKey = `molbio-import-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+                try {
+                    const served = await importViaServer(file, fileText, topology, { idempotencyKey });
+                    if (!ownsCompletion()) return;
+                    if (!served) {
+                        setWorkspaceNotice({
+                            tone: 'error',
+                            message: `Server import returned no sequence records for "${file.name}". Please check the file and retry.`,
+                        });
+                        return;
+                    }
+                    openWorkspace(served.data, { sequenceId: served.sequenceId, dirty: served.needsSave, label: `Import and save ${served.data.name}` });
+                    if (served.reusedExistingRevision) {
+                        setWorkspaceNotice({
+                            tone: 'info',
+                            message: `Opened existing matching construct "${served.data.name}" instead of creating a duplicate.`,
+                        });
+                    } else {
+                        setWorkspaceNotice(null);
+                    }
+                    await loadLibrary();
+                    return;
+                } catch (serverErr) {
+                    console.error('Server import error:', serverErr);
+                    setWorkspaceNotice({
+                        tone: 'error',
+                        message: `Server import failed (${serverErr instanceof Error ? serverErr.message : 'network error'}). No duplicate construct was created—check API connectivity and retry.`,
+                    });
+                    return;
+                }
             }
             const parsed = await parseBrowserSequenceFile(file, topology);
             if (!ownsCompletion()) return;
-            if (parsed.status === 'error') { alert(parsed.message); return; }
+            if (parsed.status === 'error') {
+                setWorkspaceNotice({ tone: 'error', message: parsed.message });
+                return;
+            }
             if (isExactAuthorityNow()) return;
             const savedImport = await createSequence(sequencePayloadFromData(parsed.data));
             if (!ownsCompletion()) return;
@@ -272,50 +313,161 @@ export function useSequenceShelfAndPersistence(
                 openWorkspace(sequenceDataFromApiRecord(savedImport), {
                     sequenceId: savedImport.id, dirty: false, label: `Import and save ${savedImport.name}`,
                 });
+                setWorkspaceNotice(null);
                 await loadLibrary();
                 return;
             }
             openWorkspace(parsed.data, { sequenceId: null, dirty: true, label: `Import ${parsed.data.name}` });
-            alert('Imported into the editor, but saving to the construct library failed. Use Save after checking the API status.');
+            setWorkspaceNotice({
+                tone: 'warning',
+                message: 'Imported into the editor, but saving to the construct library failed. Use Save after checking the API status.',
+            });
         } catch (err) {
             console.error('Import error:', err);
-            alert(`Failed to parse file: ${err instanceof Error ? err.message : 'Unknown error'}`);
+            setWorkspaceNotice({
+                tone: 'error',
+                message: `Failed to parse file: ${err instanceof Error ? err.message : 'Unknown error'}`,
+            });
         }
     }, [approveMolecularOpenRequest, captureEditableOwner, createSequence, isExactAuthorityNow, loadLibrary, openWorkspace, setWorkspaceRestoreNotice, updateQueryParams]);
 
-    const saveWorkspace = useCallback(async (targetWorkspaceId: string): Promise<boolean> => {
+    const saveWorkspace = useCallback(async (
+        targetWorkspaceId: string,
+        overrideExpected?: { expectedVersion?: number | null; expectedRevisionId?: string | null },
+    ): Promise<boolean> => {
+        if (savingWorkspacesRef.current.has(targetWorkspaceId)) return false;
         const target = workspaceTabs.find((tab) => tab.id === targetWorkspaceId);
         if (!target || target.exactMolecularRevision) return false;
         const targetIsActive = targetWorkspaceId === activeWorkspaceId;
         const targetHistory = targetIsActive ? historyState : target.historyState;
         const targetData = targetIsActive ? sequenceData : targetHistory.present;
         if (!targetData.sequence.trim()) return false;
-        if (targetData.digestFragment) { alert(DUPLEX_EDIT_REASON); return false; }
-        const payload = sequencePayloadFromData(targetData);
-        const savedRecord = target.sequenceId ? await updateSequence(target.sequenceId, payload) : await createSequence(payload);
-        if (!savedRecord) return false;
-        const latest = getLatestWorkspaceState();
-        const latestTab = latest.workspaceTabs.find((tab) => tab.id === targetWorkspaceId);
-        if (!latestTab || latestTab.exactMolecularRevision) return false;
-        const stillActive = latest.activeWorkspaceId === targetWorkspaceId;
-        const latestHistory = stillActive ? latest.historyState : latestTab.historyState;
-        const unchanged = latestHistory === targetHistory;
-        const savedHistory = reconcileSavedHistory(targetHistory, latestHistory, sequenceDataFromApiRecord(savedRecord));
-        const stableWorkspaceId = molecularWorkspaceId(savedRecord.id);
-        setWorkspaceTabs((current) => current.map((tab) => tab.id === targetWorkspaceId
-            ? { ...tab, id: stableWorkspaceId, sequenceId: savedRecord.id, title: savedHistory.present.name || tab.title, dirty: !unchanged, historyState: savedHistory, sequenceType: savedHistory.present.sequenceType }
-            : tab));
-        if (stillActive) {
-            setActiveWorkspaceId(stableWorkspaceId);
-            setSelectedSequenceId(savedRecord.id);
-            hydrate(savedHistory);
-            if (unchanged) setIsDirty(false);
+        if (targetData.digestFragment) {
+            setWorkspaceNotice({ tone: 'warning', message: DUPLEX_EDIT_REASON });
+            return false;
         }
-        void loadLibrary();
-        return unchanged;
-    }, [activeWorkspaceId, createSequence, getLatestWorkspaceState, historyState, hydrate, loadLibrary, sequenceData, setActiveWorkspaceId, setIsDirty, setSelectedSequenceId, setWorkspaceTabs, updateSequence, workspaceTabs]);
+        savingWorkspacesRef.current.add(targetWorkspaceId);
+        try {
+            const payload = sequencePayloadFromData(targetData);
+            let savedRecord;
+            if (target.sequenceId) {
+                const expectedVersion = overrideExpected
+                    ? (overrideExpected.expectedVersion ?? undefined)
+                    : (targetData.version ?? undefined);
+                const expectedRevisionId = overrideExpected
+                    ? (overrideExpected.expectedRevisionId ?? undefined)
+                    : (targetData.currentRevisionId ?? undefined);
+                const checked = await updateSequenceChecked(
+                    target.sequenceId,
+                    {
+                        ...payload,
+                        expected_version: expectedVersion,
+                        expected_revision_id: expectedRevisionId,
+                    },
+                    targetWorkspaceId,
+                );
+                if (!checked.ok) {
+                    if (checked.conflict) {
+                        setStaleConflict(checked.conflict);
+                    } else {
+                        setWorkspaceNotice({ tone: 'error', message: checked.error || 'Failed to save construct.' });
+                    }
+                    return false;
+                }
+                savedRecord = checked.record;
+            } else {
+                savedRecord = await createSequence(payload);
+                if (!savedRecord) {
+                    setWorkspaceNotice({ tone: 'error', message: 'Failed to save new construct.' });
+                    return false;
+                }
+            }
+            const latest = getLatestWorkspaceState();
+            const latestTab = latest.workspaceTabs.find((tab) => tab.id === targetWorkspaceId);
+            if (!latestTab || latestTab.exactMolecularRevision) return false;
+            const stillActive = latest.activeWorkspaceId === targetWorkspaceId;
+            const latestHistory = stillActive ? latest.historyState : latestTab.historyState;
+            const unchanged = latestHistory === targetHistory;
+            const savedData = sequenceDataFromApiRecord(savedRecord);
+            const savedHistory = reconcileSavedHistory(targetHistory, latestHistory, savedData);
+            const stableWorkspaceId = molecularWorkspaceId(savedRecord.id);
+            setStaleConflict((current) => (current?.workspaceId === targetWorkspaceId ? null : current));
+            setWorkspaceTabs((current) => current.map((tab) => tab.id === targetWorkspaceId
+                ? {
+                    ...tab,
+                    id: stableWorkspaceId,
+                    sequenceId: savedRecord.id,
+                    title: savedHistory.present.name || tab.title,
+                    dirty: !unchanged,
+                    historyState: savedHistory,
+                    sequenceType: savedHistory.present.sequenceType,
+                    savedPresent: unchanged ? savedHistory.present : null,
+                }
+                : tab));
+            if (stillActive) {
+                setActiveWorkspaceId(stableWorkspaceId);
+                setSelectedSequenceId(savedRecord.id);
+                hydrate(savedHistory);
+                if (unchanged) setIsDirty(false);
+            }
+            void loadLibrary();
+            return unchanged;
+        } finally {
+            savingWorkspacesRef.current.delete(targetWorkspaceId);
+        }
+    }, [activeWorkspaceId, createSequence, getLatestWorkspaceState, historyState, hydrate, loadLibrary, sequenceData, setActiveWorkspaceId, setIsDirty, setSelectedSequenceId, setWorkspaceTabs, updateSequenceChecked, workspaceTabs]);
 
     const saveSequence = useCallback((): Promise<boolean> => saveWorkspace(activeWorkspaceId), [activeWorkspaceId, saveWorkspace]);
+
+    const resolveStaleConflictSaveCopy = useCallback(async (): Promise<boolean> => {
+        if (!staleConflict) return false;
+        const latest = getLatestWorkspaceState();
+        const targetTab = latest.workspaceTabs.find((tab) => tab.id === staleConflict.workspaceId);
+        const targetData = latest.activeWorkspaceId === staleConflict.workspaceId
+            ? latest.historyState.present
+            : targetTab?.historyState.present;
+        if (!targetData || !targetData.sequence.trim()) return false;
+        const baseName = (targetData.name || 'Untitled sequence').trim();
+        const copyName = baseName.endsWith(' (copy)') ? baseName : `${baseName} (copy)`;
+        const created = await createSequence(sequencePayloadFromData({ ...targetData, name: copyName }));
+        if (!created) {
+            setWorkspaceNotice({ tone: 'error', message: 'Failed to save a copy of this construct.' });
+            return false;
+        }
+        setStaleConflict(null);
+        openWorkspace(sequenceDataFromApiRecord(created), {
+            sequenceId: created.id,
+            dirty: false,
+            label: `Save copy ${created.name}`,
+        });
+        setWorkspaceNotice({ tone: 'info', message: `Saved your edits as a new construct "${created.name}".` });
+        void loadLibrary();
+        return true;
+    }, [createSequence, getLatestWorkspaceState, loadLibrary, openWorkspace, staleConflict]);
+
+    const resolveStaleConflictReloadLatest = useCallback(async (): Promise<void> => {
+        if (!staleConflict) return;
+        const seq = await getSequence(staleConflict.sequenceId);
+        if (!seq) {
+            setWorkspaceNotice({ tone: 'error', message: 'Failed to reload the latest construct from the server.' });
+            return;
+        }
+        setStaleConflict(null);
+        openWorkspace(sequenceDataFromApiRecord(seq), {
+            sequenceId: seq.id,
+            dirty: false,
+            label: `Reload latest ${seq.name}`,
+        });
+        setWorkspaceNotice({ tone: 'info', message: `Reloaded latest version of "${seq.name}".` });
+    }, [getSequence, openWorkspace, staleConflict]);
+
+    const resolveStaleConflictOverwrite = useCallback(async (): Promise<boolean> => {
+        if (!staleConflict) return false;
+        return saveWorkspace(staleConflict.workspaceId, {
+            expectedVersion: staleConflict.currentVersion,
+            expectedRevisionId: staleConflict.currentRevisionId,
+        });
+    }, [saveWorkspace, staleConflict]);
 
     const completeWorkspaceTransition = useCallback(async (choice: DirtyWorkspaceChoice) => {
         if (!pendingWorkspaceTransition) return;
@@ -382,6 +534,9 @@ export function useSequenceShelfAndPersistence(
         loadSequence, openCurrentEditableProjection, loadDemo,
         handlePasteSequence, handleOpenPrimerAsConstruct, handleImport,
         saveWorkspace, saveSequence, completeWorkspaceTransition,
+        staleConflict, dismissStaleConflict,
+        resolveStaleConflictSaveCopy, resolveStaleConflictReloadLatest, resolveStaleConflictOverwrite,
+        workspaceNotice, dismissWorkspaceNotice,
         activateWorkspace, closeWorkspace, guardedLoadSequence, guardedLoadDemo,
         handleLoadAssemblyProduct, handleDeleteFromShelf,
     };

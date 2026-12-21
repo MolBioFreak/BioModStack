@@ -44,6 +44,7 @@ interface UseWorkspaceEditingAndAnnotationsArgs {
     tabs: ReturnType<typeof useWorkspaceTabs>;
     saveSequence: () => Promise<boolean>;
     primerTmSettings: PrimerTmSettings;
+    onNotice?: (notice: { tone: 'info' | 'warning' | 'error'; message: string }) => void;
 }
 
 export function useWorkspaceEditingAndAnnotations({
@@ -51,6 +52,7 @@ export function useWorkspaceEditingAndAnnotations({
     tabs,
     saveSequence,
     primerTmSettings,
+    onNotice,
 }: UseWorkspaceEditingAndAnnotationsArgs) {
     const [quickAddMenu, setQuickAddMenu] = useState<QuickAddMenuState | null>(null);
     const [quickAddInvokerEl, setQuickAddInvokerEl] = useState<HTMLDivElement | null>(null);
@@ -62,6 +64,12 @@ export function useWorkspaceEditingAndAnnotations({
     const [annotationSourceStatus, setAnnotationSourceStatus] = useState<AnnotationSourceStatus | null>(null);
     const [digestAssemblyFragments, setDigestAssemblyFragments] = useState<AssemblyFragmentInput[] | null>(null);
     const exactAssemblySeedRef = useRef<string | null>(null);
+    const chooserAbortRef = useRef<AbortController | null>(null);
+    const relativeAbortRef = useRef<AbortController | null>(null);
+    useEffect(() => () => {
+        chooserAbortRef.current?.abort();
+        relativeAbortRef.current?.abort();
+    }, []);
 
     const { hasPcrRevisionQuery, setShowInputModal, approveMolecularOpenRequest, updateQueryParams } = query;
     const {
@@ -220,15 +228,33 @@ export function useWorkspaceEditingAndAnnotations({
         setDigestAssemblyFragments([fragmentFromRevision(selectedExactMolecularRevision)]);
     }, [activePanel, selectedExactMolecularRevision]);
 
+    const notify = useCallback((tone: 'info' | 'warning' | 'error', message: string) => {
+        if (onNotice) {
+            onNotice({ tone, message });
+        } else {
+            tabs.setWorkspaceRestoreNotice(message);
+        }
+    }, [onNotice, tabs]);
+
     const addChooserFragment = useCallback((fragment: AssemblyFragmentInput) => {
         setDigestAssemblyFragments((current) => [...(current ?? []), fragment]);
         setActivePanel('assembly');
     }, [setActivePanel]);
     const onAddChooserFragment = useCallback(async (item: ChooserItem) => {
-        addChooserFragment(await loadChooserFragment(item));
+        chooserAbortRef.current?.abort();
+        const controller = new AbortController();
+        chooserAbortRef.current = controller;
+        const fragment = await loadChooserFragment(item);
+        if (controller.signal.aborted) return;
+        addChooserFragment(fragment);
     }, [addChooserFragment]);
     const useRelativeInAssembly = useCallback(async (edge: RelativeEdge) => {
-        addChooserFragment(fragmentFromRevision(await fetchMolecularRevision(edge.document_id, edge.revision_id)));
+        relativeAbortRef.current?.abort();
+        const controller = new AbortController();
+        relativeAbortRef.current = controller;
+        const revision = await fetchMolecularRevision(edge.document_id, edge.revision_id);
+        if (controller.signal.aborted) return;
+        addChooserFragment(fragmentFromRevision(revision));
     }, [addChooserFragment]);
     const openRelativeForPanel = useCallback((edge: RelativeEdge, panel: 'digest' | 'pcr' | 'edit') => {
         requestWorkspaceTransition('open a related molecule', () => {
@@ -280,27 +306,30 @@ export function useWorkspaceEditingAndAnnotations({
         const ownsCompletion = captureEditableOwner();
         if (isExactAuthorityNow() || !sequenceData.sequence) return;
         if (sequenceData.sequenceType === 'rna') {
-            alert('Auto-annotation currently targets plasmid-centric DNA constructs. RNA feature annotation needs a separate database pass.');
+            notify('warning', 'Auto-annotation currently targets plasmid-centric DNA constructs. RNA feature annotation needs a separate database pass.');
             return;
         }
         setShowAnnotatePanel(false);
         setIsAnnotating(true);
         try {
             const result = await fetchAutoAnnotatedFeatures(sequenceData, settings);
-            if (!result) { alert('No features detected matching your criteria.'); return; }
+            if (!result) {
+                notify('info', 'No features detected matching your criteria.');
+                return;
+            }
             if (isExactAuthorityNow()) throw new Error('Exact immutable molecular revision authority opened before auto-annotation completed; no local features were changed.');
             if (!ownsCompletion()) throw new Error('Workspace changed during auto-annotation; no annotations applied.');
             setSequenceData({ ...sequenceData, features: result.mergedFeatures });
             setIsDirty(true);
             const skippedMsg = result.skippedCount > 0 ? ` (${result.skippedCount} duplicates skipped)` : '';
-            alert(`Added ${result.addedCount} new features!${skippedMsg} ${result.message}`);
+            notify('info', `Added ${result.addedCount} new features!${skippedMsg} ${result.message}`);
         } catch (err) {
             console.error('Auto-annotation failed:', err);
-            alert(`Auto-annotation failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
+            notify('error', `Auto-annotation failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
         } finally {
             setIsAnnotating(false);
         }
-    }, [captureEditableOwner, isExactAuthorityNow, sequenceData, setIsDirty, setSequenceData]);
+    }, [captureEditableOwner, isExactAuthorityNow, notify, sequenceData, setIsDirty, setSequenceData]);
 
     useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {

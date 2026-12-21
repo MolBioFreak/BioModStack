@@ -162,6 +162,7 @@ export function sequenceDataFromApiRecord(seq: NucleotideSequenceResponse): Sequ
         operation: seq.operation ?? null,
         operationParams: seq.operation_params ?? null,
         version: seq.version ?? null,
+        currentRevisionId: seq.current_revision_id ?? null,
     };
 }
 

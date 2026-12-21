@@ -47,6 +47,7 @@ export interface WorkspaceTab {
     historyState: HistoryState;
     sequenceType: SequenceData['sequenceType'];
     exactMolecularRevision: MolecularRevision | null;
+    savedPresent?: SequenceData | null;
 }
 
 export interface PendingWorkspaceTransition {
@@ -90,9 +91,9 @@ export const DEFAULT_DNA_TM_SETTINGS: PrimerTmSettings = {
     self_complementary: false,
 };
 
-// Digest, PCR and Assembly read the viewed revision as their source; none of them writes it.
+// Align, Digest, PCR and Assembly read the viewed revision as their source; none of them writes it.
 export const EXACT_REVISION_ALLOWED_PANELS = new Set<ActivePanel>([
-    'view', 'history', 'search', 'digest', 'pcr', 'assembly', 'settings',
+    'view', 'history', 'search', 'align', 'digest', 'pcr', 'assembly', 'settings',
 ]);
 
 export function nextWorkspaceId(): string {
@@ -104,14 +105,16 @@ export function isEmptyWorkspace(tab: WorkspaceTab): boolean {
 }
 
 export function createInitialWorkspaceTab(): WorkspaceTab {
+    const historyState = createHistoryState(EMPTY_SEQUENCE, 'Initialize workspace');
     return {
         id: 'workspace_initial',
         title: EMPTY_SEQUENCE.name,
         sequenceId: null,
         dirty: false,
-        historyState: createHistoryState(EMPTY_SEQUENCE, 'Initialize workspace'),
+        historyState,
         sequenceType: EMPTY_SEQUENCE.sequenceType,
         exactMolecularRevision: null,
+        savedPresent: historyState.present,
     };
 }
 
@@ -194,6 +197,7 @@ export function sequenceDataFromMolecularRevision(revision: MolecularRevision): 
             ? snapshot.operation_params as Record<string, unknown>
             : null,
         version: typeof snapshot.version === 'number' ? snapshot.version : revision.revision_number,
+        current_revision_id: revision.revision_id,
         created_at: typeof snapshot.created_at === 'string' ? snapshot.created_at : revision.created_at,
         updated_at: typeof snapshot.updated_at === 'string' ? snapshot.updated_at : null,
     });

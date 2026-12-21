@@ -13,6 +13,8 @@ export interface ServerImportResult {
     sequenceId: string;
     /** primer_bind features were turned into primers; the saved record still lists them as features. */
     needsSave: boolean;
+    reusedExistingRevision?: boolean;
+    currentRevisionId?: string | null;
 }
 
 function serverFormat(fileName: string, text: string): 'genbank' | 'fasta' | null {
@@ -25,7 +27,16 @@ function serverFormat(fileName: string, text: string): 'genbank' | 'fasta' | nul
     return genbank ? 'genbank' : 'fasta';
 }
 
-export async function importViaServer(file: File, text: string, topology: ServerImportTopology): Promise<ServerImportResult | null> {
+export function canImportViaServer(fileName: string, text: string): boolean {
+    return serverFormat(fileName, text) !== null;
+}
+
+export async function importViaServer(
+    file: File,
+    text: string,
+    topology: ServerImportTopology,
+    options?: { idempotencyKey?: string },
+): Promise<ServerImportResult | null> {
     const format = serverFormat(file.name, text);
     if (!format) return null;
     const loci = format === 'genbank' ? [...text.matchAll(/^LOCUS.*$/gm)].map((m) => /\bcircular\b/i.test(m[0])) : [];
@@ -37,7 +48,7 @@ export async function importViaServer(file: File, text: string, topology: Server
         source_text: text,
         topology_default: forced ?? 'linear',
         topology_overrides: overrides,
-        idempotency_key: `molbio-import-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
+        idempotency_key: options?.idempotencyKey || `molbio-import-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
         origin_surface: 'molbio',
         source_provider: 'upload',
     });
@@ -46,9 +57,12 @@ export async function importViaServer(file: File, text: string, topology: Server
     const sequence = String(record.sequence);
     const features = normalizeFeatureList((record.features || []).map((feature: any, index: number) => normalizeFeatureRecord(feature, `f_${index}`)));
     const converted = primersFromPrimerBindFeatures(features, sequence);
+    const currentRevisionId = typeof record.revision_id === 'string' ? record.revision_id : null;
     return {
         sequenceId: String(record.sequence_id),
         needsSave: converted.primers.length > 0,
+        reusedExistingRevision: Boolean(record.reused_existing_revision),
+        currentRevisionId,
         data: {
             name: record.name || file.name.replace(/\.[^.]+$/, ''),
             description: record.description || undefined,
@@ -64,6 +78,8 @@ export async function importViaServer(file: File, text: string, topology: Server
             organism: record.organism || undefined,
             accession: record.accession || undefined,
             sourceFile: file.name,
+            version: typeof record.revision_number === 'number' ? record.revision_number : null,
+            currentRevisionId,
         },
     };
 }
