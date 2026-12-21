@@ -130,3 +130,115 @@ async def test_saved_alignment_idempotency_replays_and_conflicting_payload_is_re
     assert conflict.status_code == 409
     async with factory() as session:
         assert await session.scalar(select(func.count()).select_from(MolecularOperation)) == 1
+
+
+@pytest.mark.asyncio
+async def test_saved_alignment_full_result_readback_and_window_slicing(alignment_store):
+    factory, revision_ids = alignment_store
+    app = _app(factory)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        saved = await client.post(
+            "/api/molbio/alignment/save",
+            json={
+                "title": "Reference vs Query Full",
+                "reference_sequence_id": "reference-sequence",
+                "reference_revision_id": revision_ids["reference-sequence"],
+                "query_sequence_id": "query-sequence",
+                "query_revision_id": revision_ids["query-sequence"],
+                "reference_start": 0,
+                "reference_end": 8,
+                "settings": {"mode": "global", "strand": "forward"},
+                "idempotency_key": "alignment-save-full-1",
+            },
+        )
+        assert saved.status_code == 201, saved.text
+        op_id = saved.json()["operation_id"]
+
+        detail_res = await client.get(f"/api/molbio/alignment/saved/{op_id}")
+        assert detail_res.status_code == 200, detail_res.text
+        detail = detail_res.json()
+        assert detail["operation_id"] == op_id
+        assert detail["operation_kind"] == "alignment"
+        assert detail["title"] == "Reference vs Query Full"
+        assert detail["reference_name"] == "Reference"
+        assert detail["query_name"] == "Query"
+        assert detail["reference_start"] == 0
+        assert detail["reference_end"] == 8
+        assert detail["has_full_result"] is True
+        assert isinstance(detail["result"], dict)
+        assert detail["result"]["reference_aligned"] == "AACCGGTT"
+        assert detail["result"]["query_aligned"] == "AACCGATT"
+        assert detail["result"]["reference_name"] == "Reference"
+        assert detail["result"]["query_name"] == "Query"
+        assert len(detail["result"]["variants"]) == 1
+        assert detail["reopen_href"] == f"/designer?section=experiments&molbio_operation_id={op_id}"
+
+        op_res = await client.get(f"/api/molbio/operations/{op_id}")
+        assert op_res.status_code == 200, op_res.text
+        op_body = op_res.json()
+        assert op_body["operation_type"] == "alignment"
+        assert op_body["has_full_result"] is True
+        assert op_body["summary"]["title"] == "Reference vs Query Full"
+
+
+@pytest.mark.asyncio
+async def test_saved_alignment_legacy_summary_only_returns_has_full_result_false(alignment_store):
+    factory, revision_ids = alignment_store
+    legacy_op_id = "legacy-align-op-1"
+    async with factory() as session:
+        session.add(
+            MolecularOperation(
+                id=legacy_op_id,
+                operation_kind="alignment",
+                implementation="services.sequence_alignment.align_sequences",
+                implementation_version="biomodstack-api-v1",
+                status="completed",
+                parameters={
+                    "settings": {"mode": "global", "strand": "forward"},
+                    "summary": {
+                        "title": "Legacy Alignment",
+                        "reference_sequence_id": "reference-sequence",
+                        "reference_revision_id": revision_ids["reference-sequence"],
+                        "query_sequence_id": "query-sequence",
+                        "query_revision_id": revision_ids["query-sequence"],
+                        "score": 10.0,
+                        "identity_pct": 87.5,
+                        "variant_count": 1,
+                    },
+                },
+                warnings=[],
+                provenance={"save_contract": "explicit"},
+                idempotency_key="legacy-align-key-1",
+                request_fingerprint="legacy-fp-1",
+                created_by="server",
+            )
+        )
+        await session.commit()
+
+    app = _app(factory)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        detail_res = await client.get(f"/api/molbio/alignment/saved/{legacy_op_id}")
+        assert detail_res.status_code == 200, detail_res.text
+        detail = detail_res.json()
+        assert detail["operation_id"] == legacy_op_id
+        assert detail["has_full_result"] is False
+        assert detail["result"] is None
+        assert detail["reference_name"] == "Reference"
+        assert detail["query_name"] == "Query"
+
+        op_res = await client.get(f"/api/molbio/operations/{legacy_op_id}")
+        assert op_res.status_code == 200
+        assert op_res.json()["has_full_result"] is False
+        assert op_res.json()["summary"]["title"] == "Legacy Alignment"
+
+        missing = await client.get("/api/molbio/alignment/saved/does-not-exist")
+        assert missing.status_code == 404
+
+
+def test_apply_mutations_rejects_bool_position():
+    from services.molbio_ops import apply_mutations
+
+    with pytest.raises(ValueError, match="Invalid mutation position"):
+        apply_mutations("AACCGGTT", [{"pos": True, "to": "T"}])
+    with pytest.raises(ValueError, match="Invalid mutation position"):
+        apply_mutations("AACCGGTT", [{"pos": False, "to": "T"}])

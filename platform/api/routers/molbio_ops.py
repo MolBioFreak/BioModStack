@@ -329,6 +329,8 @@ class SaveNgsConsensusRequest(BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     topology: Literal["circular", "linear"] | None = None
     include_plannotate_annotations: bool = True
+    consensus_source: str | None = Field(default=None, max_length=255)
+    record_name: str | None = Field(default=None, max_length=255)
 
 
 def _safe_confined_file(root: Path, relative: Path) -> Path | None:
@@ -482,11 +484,14 @@ def _extract_ngs_consensus_for_molbio(
     result_root: Path,
     *,
     include_plannotate_annotations: bool,
+    preferred_consensus_source: str | None = None,
+    record_name: str | None = None,
 ) -> dict[str, Any]:
     """Extract consensus sequence, topology, and optional pLannotate annotations from a job root."""
     from services.sequence_alignment import parse_fasta_records
 
     summary_doc: dict[str, Any] | None = None
+    summary_rel_path: str | None = None
     for rel in ("assembly/adapter/plasmid_summary/summary.json", "fastq_qc/plasmid_summary/summary.json"):
         candidate = _safe_confined_file(result_root, Path(rel))
         if candidate is not None:
@@ -494,6 +499,7 @@ def _extract_ngs_consensus_for_molbio(
                 parsed = json.loads(candidate.read_text(encoding="utf-8"))
                 if isinstance(parsed, dict):
                     summary_doc = parsed
+                    summary_rel_path = rel
                     break
             except (OSError, ValueError):
                 pass
@@ -523,15 +529,91 @@ def _extract_ngs_consensus_for_molbio(
     features_source = "none"
     consensus_source = ""
 
+    def _select_fasta_record(records: list[tuple[str, str]]) -> tuple[str, str]:
+        if record_name:
+            target = record_name.strip()
+            for header, raw_seq in records:
+                token = header.split()[0] if header else ""
+                if header.strip() == target or token == target:
+                    return header, raw_seq
+        return records[0]
+
+    # Honor explicit consensus_source selection pin if provided and confined
+    if preferred_consensus_source:
+        pinned_rel = preferred_consensus_source.strip()
+        if pinned_rel in {"plasmid_summary/summary.json", summary_rel_path} and summary_doc is not None:
+            consensus_block = summary_doc.get("consensus") if isinstance(summary_doc.get("consensus"), dict) else {}
+            if isinstance(consensus_block.get("sequence"), str):
+                sequence = clean_sequence(consensus_block["sequence"])
+                if sequence:
+                    consensus_source = "plasmid_summary/summary.json"
+                    detected_name = str(summary_doc.get("sample") or consensus_block.get("name") or "").strip()
+                    if summary_doc.get("topology") in {"circular", "linear"}:
+                        detected_topology = str(summary_doc["topology"])
+        else:
+            pinned_file = _safe_confined_file(result_root, Path(pinned_rel))
+            if pinned_file is not None:
+                lower_name = pinned_file.name.lower()
+                if lower_name.endswith((".gbk", ".gb")):
+                    try:
+                        gbk_seq, gbk_name, gbk_topo, gbk_features = _parse_plannotate_gbk(pinned_file)
+                        if gbk_seq:
+                            sequence = gbk_seq
+                            detected_name = gbk_name
+                            detected_topology = gbk_topo
+                            consensus_source = str(pinned_file.relative_to(result_root))
+                        if include_plannotate_annotations and gbk_features:
+                            features = gbk_features
+                            features_source = "plannotate_gbk"
+                    except Exception:
+                        pass
+                elif lower_name.endswith(".json"):
+                    try:
+                        parsed = json.loads(pinned_file.read_text(encoding="utf-8"))
+                        if isinstance(parsed, dict):
+                            consensus_block = parsed.get("consensus") if isinstance(parsed.get("consensus"), dict) else {}
+                            if isinstance(consensus_block.get("sequence"), str):
+                                sequence = clean_sequence(consensus_block["sequence"])
+                                if sequence:
+                                    consensus_source = str(pinned_file.relative_to(result_root))
+                                    detected_name = str(parsed.get("sample") or consensus_block.get("name") or "").strip()
+                                    if parsed.get("topology") in {"circular", "linear"}:
+                                        detected_topology = str(parsed["topology"])
+                    except (OSError, ValueError):
+                        pass
+                else:
+                    try:
+                        records = parse_fasta_records(pinned_file.read_text(encoding="utf-8", errors="replace"))
+                        if records:
+                            header, raw_seq = _select_fasta_record(records)
+                            sequence = clean_sequence(raw_seq)
+                            detected_name = header.split()[0] if header else pinned_file.stem
+                            consensus_source = str(pinned_file.relative_to(result_root))
+                    except OSError:
+                        pass
+
+    # Prefer plasmid_summary/summary.json consensus.sequence FIRST (matching AlignmentPanel preview)
+    if not sequence and summary_doc is not None:
+        consensus_block = summary_doc.get("consensus") if isinstance(summary_doc.get("consensus"), dict) else {}
+        if isinstance(consensus_block.get("sequence"), str):
+            candidate_seq = clean_sequence(consensus_block["sequence"])
+            if candidate_seq:
+                sequence = candidate_seq
+                consensus_source = "plasmid_summary/summary.json"
+        if not detected_name:
+            detected_name = str(summary_doc.get("sample") or consensus_block.get("name") or "").strip()
+        if detected_topology is None and summary_doc.get("topology") in {"circular", "linear"}:
+            detected_topology = str(summary_doc["topology"])
+
     if gbk_path is not None:
         try:
             gbk_seq, gbk_name, gbk_topo, gbk_features = _parse_plannotate_gbk(gbk_path)
-            if gbk_seq:
+            if not sequence and gbk_seq:
                 sequence = gbk_seq
-                detected_name = gbk_name
-                detected_topology = gbk_topo
+                detected_name = detected_name or gbk_name
+                detected_topology = detected_topology or gbk_topo
                 consensus_source = str(gbk_path.relative_to(result_root))
-            if include_plannotate_annotations and gbk_features:
+            if include_plannotate_annotations and not features and gbk_features and (not sequence or not gbk_seq or len(gbk_seq) == len(sequence)):
                 features = gbk_features
                 features_source = "plannotate_gbk"
         except Exception:
@@ -541,18 +623,15 @@ def _extract_ngs_consensus_for_molbio(
         try:
             records = parse_fasta_records(fasta_path.read_text(encoding="utf-8", errors="replace"))
             if records:
-                header, raw_seq = records[0]
+                header, raw_seq = _select_fasta_record(records)
                 sequence = clean_sequence(raw_seq)
-                detected_name = header.split()[0] if header else fasta_path.stem
+                detected_name = detected_name or (header.split()[0] if header else fasta_path.stem)
                 consensus_source = str(fasta_path.relative_to(result_root))
         except OSError:
             pass
 
     if summary_doc is not None:
         consensus_block = summary_doc.get("consensus") if isinstance(summary_doc.get("consensus"), dict) else {}
-        if not sequence and isinstance(consensus_block.get("sequence"), str):
-            sequence = clean_sequence(consensus_block["sequence"])
-            consensus_source = "plasmid_summary/summary.json"
         if not detected_name:
             detected_name = str(summary_doc.get("sample") or consensus_block.get("name") or "").strip()
         if detected_topology is None and summary_doc.get("topology") in {"circular", "linear"}:
@@ -632,6 +711,8 @@ async def save_ngs_consensus_to_molbio(
         _extract_ngs_consensus_for_molbio,
         result_root,
         include_plannotate_annotations=payload.include_plannotate_annotations,
+        preferred_consensus_source=payload.consensus_source,
+        record_name=payload.record_name,
     )
     sequence_text = extracted["sequence"]
     if not sequence_text:
@@ -680,6 +761,7 @@ async def save_ngs_consensus_to_molbio(
         version=1,
         gc_content=gc_pct,
     )
+    await begin_immediate_molbio_write(molbio_session)
     molbio_session.add(seq_row)
     revision = await record_sequence_revision(
         molbio_session,
@@ -697,6 +779,7 @@ async def save_ngs_consensus_to_molbio(
 
     project_linked = False
     project_link_mode: str | None = None
+    project_link_error: str | None = None
     if payload.project_id:
         try:
             from contextlib import asynccontextmanager
@@ -822,6 +905,7 @@ async def save_ngs_consensus_to_molbio(
             import logging
             logging.getLogger(__name__).warning("Failed to link NGS consensus %s to project %s: %s", seq_row.id, payload.project_id, exc, exc_info=True)
             project_linked = False
+            project_link_error = str(exc)
 
     query_params: dict[str, str] = {
         "molbio_sequence_id": seq_row.id,
@@ -845,6 +929,7 @@ async def save_ngs_consensus_to_molbio(
         "project_id": payload.project_id,
         "project_linked": project_linked,
         "project_link_mode": project_link_mode,
+        "project_link_error": project_link_error,
         "designer_href": "/designer?" + urlencode(query_params),
     }
 
@@ -1799,6 +1884,8 @@ class SavedSequenceAlignmentRequest(BaseModel):
     reference_revision_id: str = Field(min_length=1, max_length=128)
     query_sequence_id: str = Field(min_length=1, max_length=128)
     query_revision_id: str = Field(min_length=1, max_length=128)
+    reference_start: Optional[int] = Field(default=None, ge=0)
+    reference_end: Optional[int] = Field(default=None, ge=1)
     settings: AlignmentSettingsSchema = Field(default_factory=AlignmentSettingsSchema)
     idempotency_key: str = Field(min_length=1, max_length=255)
 
@@ -1816,6 +1903,28 @@ class SavedSequenceAlignmentResponse(BaseModel):
     identity_pct: float
     variant_count: int
     created_at: datetime
+    reopen_href: str
+
+
+class SavedAlignmentDetail(BaseModel):
+    operation_id: str
+    operation_kind: Literal["alignment"] = "alignment"
+    title: str
+    created_at: datetime
+    reference_sequence_id: str
+    reference_revision_id: str
+    reference_name: str
+    query_sequence_id: str
+    query_revision_id: str
+    query_name: str
+    reference_start: Optional[int] = None
+    reference_end: Optional[int] = None
+    settings: dict[str, Any] = Field(default_factory=dict)
+    score: float
+    identity_pct: float
+    variant_count: int
+    has_full_result: bool
+    result: Optional[dict[str, Any]] = None
     reopen_href: str
 
 
@@ -2677,6 +2786,7 @@ async def pcr(request: PCRRequest, session: AsyncSession = Depends(get_molbio_se
         )
 
     if saved_sequence is not None:
+        await begin_immediate_molbio_write(session)
         operation, _ = await record_generated_sequence(
             session,
             saved_sequence,
@@ -3041,7 +3151,7 @@ async def get_molecular_operation(
             select(MolecularRevision.id, MolecularRevision.document_id)
             .where(MolecularRevision.id.in_([item.revision_id for item in outputs]))
         )).all())
-    return {
+    payload: dict[str, Any] = {
         "operation_id": operation.id,
         "operation_type": operation.operation_kind,
         "status": operation.status,
@@ -3056,6 +3166,11 @@ async def get_molecular_operation(
             for item in outputs
         ],
     }
+    if operation.operation_kind == "alignment":
+        params = dict(operation.parameters or {})
+        payload["summary"] = params.get("summary")
+        payload["has_full_result"] = isinstance(params.get("result"), dict)
+    return payload
 
 
 def _observed_junction_sites(product, request: LigationAssemblyRequest):
@@ -3892,16 +4007,49 @@ async def save_molecular_alignment(
     if not isinstance(reference_sequence, str) or not isinstance(query_sequence, str):
         await session.rollback()
         raise HTTPException(status_code=409, detail="exact molecular revision snapshot is invalid")
+
+    reference_name = (
+        str(reference.snapshot.get("name") or "").strip()
+        if isinstance(reference.snapshot, dict)
+        else ""
+    ) or request.reference_sequence_id
+    query_name = (
+        str(query.snapshot.get("name") or "").strip()
+        if isinstance(query.snapshot, dict)
+        else ""
+    ) or request.query_sequence_id
+
+    ref_start = request.reference_start
+    ref_end = request.reference_end
+    aligned_reference_sequence = reference_sequence
+    if ref_start is not None or ref_end is not None:
+        slice_start = 0 if ref_start is None else ref_start
+        slice_end = len(reference_sequence) if ref_end is None else ref_end
+        if slice_start < 0 or slice_end > len(reference_sequence) or slice_start >= slice_end:
+            await session.rollback()
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid reference_start/reference_end alignment window",
+            )
+        aligned_reference_sequence = reference_sequence[slice_start:slice_end]
+
     # Immutable inputs can be computed without reserving SQLite's writer (or
     # retaining a read snapshot) while unrelated edits are being saved.
     await session.rollback()
     try:
         result = await run_in_threadpool(
             align_sequences,
-            reference_sequence,
+            aligned_reference_sequence,
             query_sequence,
             AlignmentSettings(**request.settings.model_dump()),
         )
+        full_result = {
+            **result,
+            "reference_name": reference_name,
+            "query_name": query_name,
+            "reference_start": ref_start,
+            "reference_end": ref_end,
+        }
         await begin_immediate_molbio_write(session)
         # A concurrent identical save may have published while we computed.
         existing = (await session.execute(select(MolecularOperation).where(
@@ -3923,8 +4071,12 @@ async def save_molecular_alignment(
             "title": request.title,
             "reference_sequence_id": request.reference_sequence_id,
             "reference_revision_id": reference.id,
+            "reference_name": reference_name,
             "query_sequence_id": request.query_sequence_id,
             "query_revision_id": query.id,
+            "query_name": query_name,
+            "reference_start": ref_start,
+            "reference_end": ref_end,
             "score": result["score"],
             "identity_pct": result["identity_pct"],
             "variant_count": len(result["variants"]),
@@ -3936,6 +4088,11 @@ async def save_molecular_alignment(
             parameters={
                 "settings": request.settings.model_dump(mode="json"),
                 "summary": summary,
+                "reference_name": reference_name,
+                "query_name": query_name,
+                "reference_start": ref_start,
+                "reference_end": ref_end,
+                "result": full_result,
                 "result_digest_sha256": hashlib.sha256(
                     json.dumps(result, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
                 ).hexdigest(),
@@ -3960,6 +4117,83 @@ async def save_molecular_alignment(
     except IntegrityError as exc:
         await session.rollback()
         raise HTTPException(status_code=409, detail="saved alignment idempotency conflict") from exc
+
+
+@router.get("/alignment/saved/{operation_id}", response_model=SavedAlignmentDetail)
+async def get_saved_molecular_alignment(
+    operation_id: str,
+    session: AsyncSession = Depends(get_molbio_session),
+) -> SavedAlignmentDetail:
+    """Read back a persisted alignment operation, including full result when stored."""
+    operation = await session.get(MolecularOperation, operation_id)
+    if operation is None or operation.operation_kind != "alignment":
+        raise HTTPException(status_code=404, detail="saved alignment not found")
+
+    params = dict(operation.parameters or {})
+    summary = params.get("summary")
+    if not isinstance(summary, dict):
+        raise HTTPException(status_code=500, detail="saved alignment summary is invalid")
+
+    stored_result = params.get("result")
+    has_full_result = isinstance(stored_result, dict)
+
+    ref_seq_id = str(summary["reference_sequence_id"])
+    ref_rev_id = str(summary["reference_revision_id"])
+    qry_seq_id = str(summary["query_sequence_id"])
+    qry_rev_id = str(summary["query_revision_id"])
+
+    reference_name = str(
+        params.get("reference_name")
+        or summary.get("reference_name")
+        or (stored_result.get("reference_name") if has_full_result else "")
+        or ""
+    ).strip()
+    query_name = str(
+        params.get("query_name")
+        or summary.get("query_name")
+        or (stored_result.get("query_name") if has_full_result else "")
+        or ""
+    ).strip()
+
+    if not reference_name:
+        ref_rev = await session.get(MolecularRevision, ref_rev_id)
+        if ref_rev is not None and isinstance(ref_rev.snapshot, dict):
+            reference_name = str(ref_rev.snapshot.get("name") or "").strip()
+        if not reference_name:
+            reference_name = ref_seq_id
+
+    if not query_name:
+        qry_rev = await session.get(MolecularRevision, qry_rev_id)
+        if qry_rev is not None and isinstance(qry_rev.snapshot, dict):
+            query_name = str(qry_rev.snapshot.get("name") or "").strip()
+        if not query_name:
+            query_name = qry_seq_id
+
+    ref_start = params.get("reference_start", summary.get("reference_start"))
+    ref_end = params.get("reference_end", summary.get("reference_end"))
+    settings = params.get("settings") if isinstance(params.get("settings"), dict) else {}
+
+    return SavedAlignmentDetail(
+        operation_id=operation.id,
+        operation_kind="alignment",
+        title=str(summary["title"]),
+        created_at=operation.created_at,
+        reference_sequence_id=ref_seq_id,
+        reference_revision_id=ref_rev_id,
+        reference_name=reference_name,
+        query_sequence_id=qry_seq_id,
+        query_revision_id=qry_rev_id,
+        query_name=query_name,
+        reference_start=ref_start if isinstance(ref_start, int) else None,
+        reference_end=ref_end if isinstance(ref_end, int) else None,
+        settings=settings,
+        score=float(summary["score"]),
+        identity_pct=float(summary["identity_pct"]),
+        variant_count=int(summary["variant_count"]),
+        has_full_result=has_full_result,
+        result=stored_result if has_full_result else None,
+        reopen_href=f"/designer?section=experiments&molbio_operation_id={operation.id}",
+    )
 
 
 # ============================================================================
