@@ -158,6 +158,9 @@ export function WorkspaceOverlays({ query, tabs, shelf, editing, toolkitRootEl }
                         </div>
                         <div className="border-t border-slate-700 px-1 pt-2">
                             <button type="button" role="menuitem" onClick={() => { tabs.setActivePanel('primers'); editing.closeQuickAddMenuAndRestoreFocus(); }} className="w-full rounded-lg px-3 py-2 text-left text-sm text-slate-300 transition-colors hover:bg-slate-800">Open Primer Workspace</button>
+                            {!isExactMolecularAuthority && sequenceData.sequenceType === 'dna' && (
+                                <button type="button" role="menuitem" onClick={() => { tabs.setActivePanel('sdm'); editing.closeQuickAddMenuAndRestoreFocus(); }} className="w-full rounded-lg px-3 py-2 text-left text-sm text-slate-300 transition-colors hover:bg-slate-800">Open Mutagenesis Studio</button>
+                            )}
                             <button type="button" role="menuitem" onClick={() => { tabs.setActivePanel('features'); editing.closeQuickAddMenuAndRestoreFocus(); }} className="w-full rounded-lg px-3 py-2 text-left text-sm text-slate-300 transition-colors hover:bg-slate-800">Open Feature Workspace</button>
                             <button type="button" role="menuitem" onClick={() => { tabs.setActivePanel('assembly'); editing.closeQuickAddMenuAndRestoreFocus(); }} className="w-full rounded-lg px-3 py-2 text-left text-sm text-slate-300 transition-colors hover:bg-slate-800">Open Assembly Workspace</button>
                             <button type="button" role="menuitem" onClick={() => { tabs.setSelection(null); editing.closeQuickAddMenuAndRestoreFocus(); }} className="w-full rounded-lg px-3 py-2 text-left text-sm text-slate-400 transition-colors hover:bg-slate-800">Clear Selection</button>
