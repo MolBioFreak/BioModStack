@@ -134,6 +134,7 @@ export interface SequenceData {
     operation?: string | null;
     operationParams?: Record<string, unknown> | null;
     version?: number | null;
+    currentRevisionId?: string | null;
 }
 
 export interface VisibilityState {

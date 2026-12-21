@@ -10,7 +10,15 @@ import {
     consumeMolBioAlignmentHandoff,
     isNgsJob,
 } from '../../../lib/ngsResultRouting';
-import type { Feature, HighlightedRegion, SelectionInfo, SequenceData } from '../types';
+import type {
+    AlignmentComparisonTarget,
+    AlignmentStudioDraft,
+    Feature,
+    HighlightedRegion,
+    SavedAlignmentDetail,
+    SelectionInfo,
+    SequenceData,
+} from '../types';
 import {
     getAlignmentDisplayName,
     circularAlignmentDisplayEnd,
@@ -20,18 +28,22 @@ import {
 import { parseSequenceInput } from '../utils/nucleotides';
 import { createSelectionSnapshot } from '../utils/selectionActions';
 
-interface AlignmentPanelProps {
+export interface AlignmentPanelProps {
     sequenceData: SequenceData;
     selection: SelectionInfo | null;
     onHighlight: (regions: HighlightedRegion[]) => void;
     onAddFeatures: (features: Feature[]) => void;
-    comparisonTargets?: Array<{
-        id: string;
-        label: string;
-        sequence: string;
-        circular: boolean;
-        sequenceType: SequenceData['sequenceType'];
-    }>;
+    comparisonTargets?: AlignmentComparisonTarget[];
+    selectedSequenceId?: string | null;
+    selectedExactRevisionId?: string | null;
+    isDirty?: boolean;
+    readOnly?: boolean;
+    sequencingEnabled?: boolean;
+    ngsHandoffHref?: string;
+    savedAlignmentRecord?: SavedAlignmentDetail | null;
+    onClearSavedAlignmentRecord?: () => void;
+    initialDraft?: AlignmentStudioDraft | null;
+    onDraftChange?: (draft: AlignmentStudioDraft) => void;
 }
 
 type AlignmentMode = 'placement' | 'local' | 'global';

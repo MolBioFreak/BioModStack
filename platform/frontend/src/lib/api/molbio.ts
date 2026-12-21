@@ -86,6 +86,7 @@ export interface NucleotideSequence {
     operation?: string | null;
     operation_params?: Record<string, unknown> | null;
     version?: number | null;
+    current_revision_id?: string | null;
     entity_kind?: string;
     topology?: 'circular' | 'linear';
     created_at: string;
@@ -268,7 +269,12 @@ export const fetchNucleotideSequence = (id: string) =>
 export const createNucleotideSequence = (data: NucleotideSequenceCreate) =>
     api.post<NucleotideSequence>('/api/sequences/', data);
 
-export const updateNucleotideSequence = (id: string, data: Partial<NucleotideSequenceCreate>) =>
+export interface NucleotideSequenceUpdate extends Partial<NucleotideSequenceCreate> {
+    expected_version?: number | null;
+    expected_revision_id?: string | null;
+}
+
+export const updateNucleotideSequence = (id: string, data: NucleotideSequenceUpdate) =>
     api.put<NucleotideSequence>(`/api/sequences/${id}`, data);
 
 export const deleteNucleotideSequence = (id: string) =>
