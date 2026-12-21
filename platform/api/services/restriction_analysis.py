@@ -369,10 +369,12 @@ def _target_slice(sequence: str, start: int, end: int, topology: str) -> str:
 def _group_id(source_sha: str, topology: str, top: int, bottom: int, length: int) -> str:
     physical_top = top % length if topology == "circular" else top
     physical_bottom = bottom % length if topology == "circular" else bottom
-    identity = {
+    identity: dict[str, object] = {
         "source_sha256": source_sha, "topology": topology,
         "top_boundary": physical_top, "bottom_boundary": physical_bottom,
     }
+    if topology == "circular":
+        identity["delta"] = bottom - top
     return "sha256:" + hashlib.sha256(rfc8785.dumps(identity)).hexdigest()
 
 
@@ -732,7 +734,10 @@ def _analyze_normalized_sequence(
         ordered_events = sorted(events, key=lambda event: (
             event.enzyme_id.casefold(), event.occurrence_id, event.event_ordinal,
         ))
-        first = ordered_events[0]
+        first = next(
+            (event for event in ordered_events if event.overhang_sequence_5to3 is not None),
+            ordered_events[0],
+        )
         grouped_cleavages.append(GroupedCleavage(
             contributor_group_id=group_id,
             status=first.status,

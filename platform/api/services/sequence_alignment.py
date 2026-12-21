@@ -428,13 +428,15 @@ def _select_candidate(
         if reference_is_circular
         else reference_sequence
     )
+    reference_score = reference_search.replace("U", "T") if strand == "auto" else reference_search
     aligner = _build_aligner(settings)
 
     best: _AlignmentCandidate | None = None
     best_key: tuple[float, int, int, int, int] | None = None
 
     for candidate_strand, oriented_query in query_variants:
-        alignments = aligner.align(reference_search, oriented_query)
+        query_score = oriented_query.replace("U", "T") if strand == "auto" else oriented_query
+        alignments = aligner.align(reference_score, query_score)
         alignment = _take_first_alignment(alignments)
         if alignment is None:
             continue
