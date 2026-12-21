@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { exportMolBioBranch, fetchMolecularRevision } from '../../../lib/api';
+import { exportMolBioBranch, fetchMolecularRevision, fetchSavedMolBioAlignment } from '../../../lib/api';
 import { MOLECULAR_MEMBER_ADAPTER } from '../../../lib/molecularProjectMembership';
 import { molecularAlignmentHref } from '../../alignments/MolecularAlignmentSources';
 import type { ProjectAttachmentSource } from '../../project-manager/ProjectAttachmentDialog';
@@ -19,7 +19,6 @@ import {
     useMolecularWorkspaceRestoreEffect,
     type PersistedMolecularWorkspace,
 } from '../utils/molecularWorkspaceState';
-import { sequenceDataFromApiRecord } from '../utils/sequenceRecord';
 import type { useMolecularQuery } from './useMolecularQuery';
 import type { useSequenceShelfAndPersistence } from './useSequenceShelfAndPersistence';
 import type { useWorkspaceTabs } from './useWorkspaceTabs';
@@ -60,9 +59,10 @@ export function useMolecularDeepLinksAndRestore(
         requestedMolecularSequenceId, requestedMolecularRevisionId,
         requestedCanonicalMolecularSequenceId, requestedCanonicalMolecularRevisionId,
         requestedLegacyMolecularSequenceId, requestedLegacyMolecularRevisionId,
-        deepLinkSequenceId, deepLinkRevisionId, deepLinkOperationId,
+        deepLinkSequenceId, deepLinkRevisionId, deepLinkOperationId, requestedInitialPanel,
         setExactMolecularRevision, setExactMolecularLoading, setExactMolecularError,
         setGoldenGateLinkedOperation, setDeepLinkOperationState,
+        savedAlignmentRecord, setSavedAlignmentRecord, clearSavedAlignmentRecord,
     } = query;
     const {
         workspaceTabs, setWorkspaceTabs, activeWorkspaceId, setActiveWorkspaceId,
@@ -70,10 +70,10 @@ export function useMolecularDeepLinksAndRestore(
         activePanel, setActivePanel, activeDisplayStrand, setActiveDisplayStrand,
         workspaceViewModes, setWorkspaceViewModes, hydrate, sequenceData, historyState,
         selectedExactMolecularRevision, workspaceRestoreComplete, setWorkspaceRestoreComplete,
-        setWorkspaceRestoreNotice, beginSequenceLoad, openWorkspace, openExactMolecularWorkspace,
+        setWorkspaceRestoreNotice, beginSequenceLoad, openExactMolecularWorkspace,
         discardActiveWorkspace, requestWorkspaceTransition,
     } = tabs;
-    const { getSequence, invalidateGetSequence, loadSequence, loadDemo } = shelf;
+    const { invalidateGetSequence, loadSequence, loadDemo } = shelf;
 
     useEffect(() => {
         setAlignmentBusy(false);
@@ -139,47 +139,88 @@ export function useMolecularDeepLinksAndRestore(
         void loadSequence(requestedMolecularSequenceId);
     }, [activeWorkspaceId, loadSequence, molecularOpenRequestApproved, requestedMolecularRevisionId, requestedMolecularSequenceId, selectedSequenceId, workspaceRestoreComplete, workspaceTabs]);
 
-    // Legacy sequence_id / revision_id deep-link
+    // Honor ?panel=alignment / ?panel=align deep-links automatically
+    useEffect(() => {
+        if (!workspaceRestoreComplete || !requestedInitialPanel) return;
+        setActivePanel(requestedInitialPanel);
+    }, [requestedInitialPanel, setActivePanel, workspaceRestoreComplete]);
+
+    // Legacy sequence_id / revision_id deep-link (unified onto read-only exact opener)
     useEffect(() => {
         if (!workspaceRestoreComplete || !deepLinkSequenceId) return;
         const identity = `${deepLinkSequenceId}:${deepLinkRevisionId ?? 'current'}`;
         if (openedDeepLinkRef.current === identity) return;
         openedDeepLinkRef.current = identity;
-        let cancelled = false;
+        const controller = new AbortController();
         void (async () => {
             try {
-                if (!deepLinkRevisionId) { await loadSequence(deepLinkSequenceId); return; }
-                const [current, response] = await Promise.all([
-                    getSequence(deepLinkSequenceId),
-                    fetch(`/api/molbio/sequences/${encodeURIComponent(deepLinkSequenceId)}/revisions/${encodeURIComponent(deepLinkRevisionId)}`),
-                ]);
-                if (!current || !response.ok) throw new Error('Exact molecular revision is unavailable.');
-                const detail = await response.json() as { revision_id?: string; sequence_id?: string; snapshot?: Record<string, unknown> };
-                if (detail.revision_id !== deepLinkRevisionId || detail.sequence_id !== deepLinkSequenceId || !detail.snapshot) {
-                    throw new Error('Molecular revision identity does not match the requested record.');
+                if (!deepLinkRevisionId) {
+                    const loaded = await loadSequence(deepLinkSequenceId);
+                    if (!loaded && !controller.signal.aborted && openedDeepLinkRef.current === identity) {
+                        openedDeepLinkRef.current = null;
+                    }
+                    return;
                 }
-                if (cancelled) return;
-                openWorkspace(sequenceDataFromApiRecord({ ...current, ...detail.snapshot, id: deepLinkSequenceId }), {
-                    sequenceId: deepLinkSequenceId, dirty: false, label: `Open revision ${deepLinkRevisionId}`,
-                });
+                setExactMolecularRevision(null);
+                setExactMolecularLoading(true);
+                setExactMolecularError(null);
+                const revision = await fetchMolecularRevision(deepLinkSequenceId, deepLinkRevisionId);
+                if (controller.signal.aborted) return;
+                assertExactMolecularRevisionIdentity(revision, deepLinkSequenceId, deepLinkRevisionId);
+                const nextSequence = sequenceDataFromMolecularRevision(revision);
+                setExactMolecularRevision(revision);
+                openExactMolecularWorkspace(revision, nextSequence);
             } catch (err) {
-                console.error('Failed to reopen exact molecular record:', err);
+                if (!controller.signal.aborted) {
+                    console.error('Failed to reopen exact molecular record:', err);
+                    if (deepLinkRevisionId) {
+                        setExactMolecularError(err instanceof Error ? err.message : String(err));
+                    }
+                    if (openedDeepLinkRef.current === identity) {
+                        openedDeepLinkRef.current = null;
+                    }
+                }
+            } finally {
+                if (!controller.signal.aborted && deepLinkRevisionId) {
+                    setExactMolecularLoading(false);
+                }
             }
         })();
-        return () => { cancelled = true; };
-    }, [deepLinkRevisionId, deepLinkSequenceId, getSequence, loadSequence, openWorkspace, workspaceRestoreComplete]);
+        return () => {
+            controller.abort();
+            if (openedDeepLinkRef.current === identity) {
+                openedDeepLinkRef.current = null;
+            }
+        };
+    }, [
+        deepLinkRevisionId,
+        deepLinkSequenceId,
+        loadSequence,
+        openExactMolecularWorkspace,
+        setExactMolecularError,
+        setExactMolecularLoading,
+        setExactMolecularRevision,
+        workspaceRestoreComplete,
+    ]);
 
     // Operation deep-link
     useEffect(() => {
-        if (!deepLinkOperationId) { setDeepLinkOperationState(null); return; }
-        let cancelled = false;
+        if (!deepLinkOperationId) {
+            setDeepLinkOperationState(null);
+            setSavedAlignmentRecord(null);
+            return;
+        }
+        const controller = new AbortController();
         setGoldenGateLinkedOperation(null);
+        setSavedAlignmentRecord(null);
         setDeepLinkOperationState('loading');
-        void fetch(`/api/molbio/operations/${encodeURIComponent(deepLinkOperationId)}`)
+        void fetch(`/api/molbio/operations/${encodeURIComponent(deepLinkOperationId)}`, { signal: controller.signal })
             .then(async (response) => {
                 if (!response.ok) throw new Error('operation unavailable');
                 const detail = await response.json() as {
-                    operation_type?: string; operation_id?: string;
+                    operation_type?: string;
+                    operation_kind?: string;
+                    operation_id?: string;
                     inputs?: Array<{ revision_id?: string }>;
                     outputs?: Array<{ revision_id?: string; document_id?: string; role?: string }>;
                 };
@@ -187,11 +228,33 @@ export function useMolecularDeepLinksAndRestore(
                 if (detail.operation_id !== deepLinkOperationId || (deepLinkRevisionId && !linkedRevisionIds.includes(deepLinkRevisionId))) {
                     throw new Error('operation identity mismatch');
                 }
-                if (!cancelled) {
-                    setDeepLinkOperationState('loaded');
-                    if (detail.operation_type === 'golden_gate_design') setGoldenGateLinkedOperation(deepLinkOperationId);
+                if (controller.signal.aborted) return;
+                setDeepLinkOperationState('loaded');
+                const opType = detail.operation_type ?? detail.operation_kind;
+                if (opType === 'golden_gate_design') {
+                    setGoldenGateLinkedOperation(deepLinkOperationId);
+                } else if (opType === 'alignment') {
+                    const savedResp = await fetchSavedMolBioAlignment(deepLinkOperationId, controller.signal);
+                    if (controller.signal.aborted) return;
+                    setSavedAlignmentRecord(savedResp.data);
+                    setActivePanel('align');
+                    if (
+                        !requestedCanonicalMolecularSequenceId
+                        && !deepLinkSequenceId
+                        && savedResp.data.reference_sequence_id
+                        && savedResp.data.reference_revision_id
+                    ) {
+                        updateQueryParams(
+                            {
+                                molbio_sequence_id: savedResp.data.reference_sequence_id,
+                                molbio_revision_id: savedResp.data.reference_revision_id,
+                            },
+                            { replace: true },
+                        );
+                    }
+                    return;
                 }
-                if (!cancelled && !requestedCanonicalMolecularSequenceId && !deepLinkSequenceId) {
+                if (!controller.signal.aborted && !requestedCanonicalMolecularSequenceId && !deepLinkSequenceId) {
                     const outputs = detail.outputs ?? [];
                     const target = outputs.find((item) => item.role === 'product' && item.document_id && item.revision_id)
                         ?? outputs.find((item) => item.document_id && item.revision_id);
@@ -200,9 +263,21 @@ export function useMolecularDeepLinksAndRestore(
                     }
                 }
             })
-            .catch(() => { if (!cancelled) setDeepLinkOperationState('unavailable'); });
-        return () => { cancelled = true; };
-    }, [deepLinkOperationId, deepLinkRevisionId, deepLinkSequenceId, requestedCanonicalMolecularSequenceId, setDeepLinkOperationState, setGoldenGateLinkedOperation, updateQueryParams]);
+            .catch(() => {
+                if (!controller.signal.aborted) setDeepLinkOperationState('unavailable');
+            });
+        return () => { controller.abort(); };
+    }, [
+        deepLinkOperationId,
+        deepLinkRevisionId,
+        deepLinkSequenceId,
+        requestedCanonicalMolecularSequenceId,
+        setActivePanel,
+        setDeepLinkOperationState,
+        setGoldenGateLinkedOperation,
+        setSavedAlignmentRecord,
+        updateQueryParams,
+    ]);
 
     // Dirty-workspace approval gate for external URL changes
     useEffect(() => {
@@ -381,6 +456,7 @@ export function useMolecularDeepLinksAndRestore(
 
     return {
         alignmentBusy, alignmentError, handleAlignSequences,
+        savedAlignmentRecord, clearSavedAlignmentRecord,
         projectAttachmentSource, setProjectAttachmentSource, projectAttachmentError,
         projectExportHref, setProjectExportHref, openProjectExport, exportBranch,
         handleMobileSelectSequence, handleMobileLoadDemo,

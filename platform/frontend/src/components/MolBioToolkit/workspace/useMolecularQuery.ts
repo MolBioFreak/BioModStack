@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import type { MolecularRevision } from '../../../lib/api';
 import { useGlobalExperimentContext } from '../../experiments/GlobalExperimentContext';
+import type { ActivePanel, SavedAlignmentDetail } from '../types';
 import { resolveMolecularOpenRequest, type MolecularOpenRequest } from '../utils/molecularWorkspaceState';
 import type { WorkspaceTab } from './workspaceHelpers';
 
@@ -51,9 +52,15 @@ export function useMolecularQuery() {
     const deepLinkRevisionId = requestedLegacyMolecularRevisionId;
     const deepLinkOperationId = queryParams.get('molbio_operation_id')?.trim() || queryParams.get('operation_id')?.trim() || null;
     const deepLinkReceiptId = queryParams.get('receipt_id')?.trim() || null;
+    const requestedPanelParam = (queryParams.get('panel') || '').trim().toLowerCase();
+    const requestedInitialPanel: ActivePanel | null = requestedPanelParam === 'alignment' || requestedPanelParam === 'align'
+        ? 'align'
+        : null;
     const [goldenGateLinkedOperation, setGoldenGateLinkedOperation] = useState<string | null>(null);
     const [showLinkedGoldenGate, setShowLinkedGoldenGate] = useState(false);
     const [deepLinkOperationState, setDeepLinkOperationState] = useState<'loading' | 'loaded' | 'unavailable' | null>(null);
+    const [savedAlignmentRecord, setSavedAlignmentRecord] = useState<SavedAlignmentDetail | null>(null);
+    const clearSavedAlignmentRecord = useCallback(() => setSavedAlignmentRecord(null), []);
 
     const urlProjectId = queryParams.get('project_id')?.trim() || queryParams.get('workspace_id')?.trim() || workspaceId || null;
     const activeShelfProjectId = urlProjectId;
@@ -143,8 +150,10 @@ export function useMolecularQuery() {
         exactMolecularRevision, setExactMolecularRevision, exactMolecularLoading, setExactMolecularLoading,
         exactMolecularError, setExactMolecularError,
         deepLinkSequenceId, deepLinkRevisionId, deepLinkOperationId, deepLinkReceiptId,
+        requestedInitialPanel,
         goldenGateLinkedOperation, setGoldenGateLinkedOperation, showLinkedGoldenGate, setShowLinkedGoldenGate,
         deepLinkOperationState, setDeepLinkOperationState,
+        savedAlignmentRecord, setSavedAlignmentRecord, clearSavedAlignmentRecord,
         urlProjectId, activeShelfProjectId, shelfSourceValue, hasExactPinnedFourTuple,
         showAllConstructs, libraryScope, shelfProjectOptions,
         showInputModal, setShowInputModal,

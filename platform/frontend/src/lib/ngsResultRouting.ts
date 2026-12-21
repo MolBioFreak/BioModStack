@@ -167,6 +167,9 @@ export interface MolBioAlignmentHandoff {
     querySequence: string;
     sourceJobId?: string;
     sourceLabel?: string;
+    transferId?: string;
+    targetSequenceId?: string | null;
+    targetRevisionId?: string | null;
 }
 
 export interface SaveNgsConsensusResponse {
@@ -264,12 +267,18 @@ export function stageMolBioAlignmentHandoff(
         referenceRevisionId?: string | null;
     },
 ): string {
+    const transferId = handoff.transferId || `ngs-align-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    const targetSequenceId = handoff.targetSequenceId ?? handoff.referenceSequenceId ?? null;
+    const targetRevisionId = handoff.targetRevisionId ?? handoff.referenceRevisionId ?? null;
     try {
         window.sessionStorage.setItem(MOLBIO_ALIGNMENT_PREFILL_STORAGE_KEY, JSON.stringify({
             queryName: handoff.queryName,
             querySequence: handoff.querySequence,
             sourceJobId: handoff.sourceJobId,
             sourceLabel: handoff.sourceLabel,
+            transferId,
+            targetSequenceId,
+            targetRevisionId,
         }));
     } catch {
         // Ignore storage errors.
@@ -277,11 +286,10 @@ export function stageMolBioAlignmentHandoff(
     return buildMolBioAlignmentHandoffHref(handoff);
 }
 
-export function consumeMolBioAlignmentHandoff(): MolBioAlignmentHandoff | null {
+export function peekMolBioAlignmentHandoff(): MolBioAlignmentHandoff | null {
     try {
         const raw = window.sessionStorage.getItem(MOLBIO_ALIGNMENT_PREFILL_STORAGE_KEY);
         if (!raw) return null;
-        window.sessionStorage.removeItem(MOLBIO_ALIGNMENT_PREFILL_STORAGE_KEY);
         const parsed = JSON.parse(raw) as Partial<MolBioAlignmentHandoff>;
         if (typeof parsed.querySequence !== 'string' || !parsed.querySequence.trim()) return null;
         return {
@@ -289,7 +297,28 @@ export function consumeMolBioAlignmentHandoff(): MolBioAlignmentHandoff | null {
             querySequence: parsed.querySequence,
             sourceJobId: typeof parsed.sourceJobId === 'string' ? parsed.sourceJobId : undefined,
             sourceLabel: typeof parsed.sourceLabel === 'string' ? parsed.sourceLabel : undefined,
+            transferId: typeof parsed.transferId === 'string' ? parsed.transferId : undefined,
+            targetSequenceId: typeof parsed.targetSequenceId === 'string' ? parsed.targetSequenceId : null,
+            targetRevisionId: typeof parsed.targetRevisionId === 'string' ? parsed.targetRevisionId : null,
         };
+    } catch {
+        return null;
+    }
+}
+
+export function consumeMolBioAlignmentHandoff(expectedSequenceId?: string | null): MolBioAlignmentHandoff | null {
+    try {
+        const parsed = peekMolBioAlignmentHandoff();
+        if (!parsed) return null;
+        if (
+            expectedSequenceId !== undefined
+            && parsed.targetSequenceId
+            && parsed.targetSequenceId !== expectedSequenceId
+        ) {
+            return null;
+        }
+        window.sessionStorage.removeItem(MOLBIO_ALIGNMENT_PREFILL_STORAGE_KEY);
+        return parsed;
     } catch {
         return null;
     }
