@@ -12,7 +12,7 @@ from typing import Any
 from pydna.assembly2 import Assembly
 from pydna.dseqrecord import Dseqrecord
 
-from .common import orient_fragment
+from .common import orient_fragment, reverse_complement
 from .gibson import simulate_gibson
 from .pydna_gibson import _candidate_sequence
 from .repeat_breakpoints import RepeatAnalysis
@@ -208,7 +208,13 @@ def _occurrence_count(sequence: str, motif: str, *, circular: bool) -> int:
         return 0
     searchable = sequence + sequence[: len(motif) - 1] if circular else sequence
     limit = len(sequence) if circular else len(sequence) - len(motif) + 1
-    return sum(searchable.startswith(motif, index) for index in range(max(limit, 0)))
+    rc = reverse_complement(motif)
+    needles = (motif,) if rc == motif else (motif, rc)
+    return sum(
+        searchable.startswith(needle, index)
+        for needle in needles
+        for index in range(max(limit, 0))
+    )
 
 
 def _longest_homopolymer(sequence: str) -> int:

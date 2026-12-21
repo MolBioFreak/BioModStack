@@ -22,12 +22,10 @@ from .product_content import inline_original_length, oriented_coordinates
 def _core_positions(fragment, source_length: int, circular: bool) -> list[int]:
     start, end = fragment.source_start, fragment.source_end
     if start is None or end is None:
-        positions = list(range(source_length))
-    elif fragment.source_wraps_origin:
-        positions = list(range(start, source_length)) + list(range(end))
-    else:
-        positions = list(range(start, end))
-    return positions[::-1] if fragment.orientation == "reverse" else positions
+        return list(range(source_length))
+    if fragment.source_wraps_origin:
+        return list(range(start, source_length)) + list(range(end))
+    return list(range(start, end))
 
 
 async def save_designed_fragments(session, operation_id: str, result, fragments, source_revisions) -> list[str]:
@@ -51,8 +49,9 @@ async def save_designed_fragments(session, operation_id: str, result, fragments,
         if revision is not None and isinstance(revision.snapshot, dict):
             snap = revision.snapshot
             stored = snap.get("features") or []
-            core = _core_positions(source, len(snap.get("sequence", "")), bool(snap.get("is_circular")))
-            strand: Literal[-1, 1] = -1 if source.orientation == "reverse" else 1
+            base_positions = _core_positions(source, len(snap.get("sequence", "")), bool(snap.get("is_circular")))
+            core, direction = oriented_coordinates(source, base_positions)
+            strand: Literal[-1, 1] = -1 if direction == -1 else 1
         else:
             length = inline_original_length(source)
             snap = {"sequence": "N" * length, "is_circular": False}

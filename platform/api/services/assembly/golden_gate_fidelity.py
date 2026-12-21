@@ -518,11 +518,28 @@ def optimize_sequence_windows(sequence: str, windows: Sequence[tuple[int, int]],
                 return independent
             # Correlated balanced starts can satisfy tight size bounds that independent
             # coordinate draws almost never reach. Same native search/objective follows.
+            n = len(sequence)
             count = len(domains) + (topology == "linear")
             origin = domains[0][independent[0]]["position"] if topology == "circular" else 0
-            return tuple(min(range(len(domain)), key=lambda j: abs(domain[j]["position"] -
-                         (origin + (i if topology == "circular" else i + 1) * len(sequence) / count)))
-                         for i, domain in enumerate(domains))
+            if topology == "circular":
+                def _circ_dist(pos: int, target: float) -> float:
+                    d = abs(pos - target)
+                    return min(d, n - d)
+
+                return tuple(
+                    min(
+                        range(len(domain)),
+                        key=lambda j: _circ_dist(domain[j]["position"], (origin + i * n / count) % n),
+                    )
+                    for i, domain in enumerate(domains)
+                )
+            return tuple(
+                min(
+                    range(len(domain)),
+                    key=lambda j: abs(domain[j]["position"] - (i + 1) * n / count),
+                )
+                for i, domain in enumerate(domains)
+            )
 
         found = _search(domain_size=size, enumeration=lambda: itertools.product(*(range(len(d)) for d in domains)) if size else iter(()),
                         random_start=random_start,

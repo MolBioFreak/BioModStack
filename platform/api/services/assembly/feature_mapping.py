@@ -60,7 +60,12 @@ def map_features(features: list[Feature], parent: Material, positions: Sequence[
             coordinates = region_positions(segment, parent)
             if segment.wraps_origin:
                 split = len(parent.sequence) - segment.start
-                chunks.extend((coordinates[:split], coordinates[split:]))
+                pair = (
+                    (coordinates[split:], coordinates[:split])
+                    if feature.strand == -1
+                    else (coordinates[:split], coordinates[split:])
+                )
+                chunks.extend(pair)
             else:
                 chunks.append(coordinates)
         original = [p for chunk in chunks for p in (reversed(chunk) if feature.strand == -1 else chunk)]
