@@ -30,6 +30,7 @@ from molbio_models import (
     MolecularDocument, MolecularOperation, MolecularOperationInput,
     MolecularOperationOutput, MolecularRevision, RestrictionDigestResult,
 )
+from services.molbio_persistence import begin_immediate_molbio_write
 from services.restriction_analysis import (
     MAX_EXPLICIT_ENZYME_IDS,
     MAX_INLINE_SEQUENCE_LENGTH,
@@ -2190,6 +2191,7 @@ async def save_restriction_digest(
         request_fingerprint=fingerprint,
     )
     try:
+        await begin_immediate_molbio_write(molbio_session)
         molbio_session.add(operation)
         molbio_session.add(MolecularOperationInput(
             id=str(uuid.uuid4()), operation_id=operation_id,
@@ -2263,9 +2265,14 @@ async def save_restriction_digest(
                 )
             )
         ).scalar_one_or_none()
+        if concurrent is None:
+            raise _error(
+                409,
+                "digest_persistence_integrity_error",
+                "restriction digest could not be persisted due to a database integrity error",
+            ) from exc
         if (
-            concurrent is None
-            or concurrent.operation_kind != "restriction_digest"
+            concurrent.operation_kind != "restriction_digest"
             or concurrent.request_fingerprint != fingerprint
         ):
             raise _error(409, "idempotency_conflict", "idempotency key is bound to another request") from exc
