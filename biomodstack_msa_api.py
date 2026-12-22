@@ -918,7 +918,7 @@ class MSAClient:
                 save_active_bindings(active_path, bindings)
 
     def _ticket(self, *, provider, role, sequences, settings, digest, entry, state, active, headers,
-                endpoint=None, post_timeout=None):
+                endpoint=None, post_timeout=None, poll_until_stopped=False):
         tickets = state.setdefault("tickets", {})
         ticket = tickets.get(role)
         binding = dict(request_digest=digest, cache_entry=str(entry), role=role)
@@ -1012,7 +1012,10 @@ class MSAClient:
                 self._neurosnap_register_binding(binding)
             else:
                 _atomic(active, _json(binding))
-            for poll in range(self.config.max_polls):
+            # Cancellable batch prefetch owns the ticket until completion or stop.
+            # Other callers still yield after their finite polling window.
+            polls = 0
+            while True:
                 path = "/ticket/" if provider == "colabfold_api" else "/job/status/"
                 result = self._get_json(provider, path + remote_id, headers, endpoint=endpoint)
                 status = result.get("status") if provider == "colabfold_api" and isinstance(result, dict) else result
@@ -1034,10 +1037,10 @@ class MSAClient:
                     raise MSAAPIError("remote job terminated without usable output")
                 if status not in ("PENDING", "RUNNING", "pending", "running"):
                     raise PendingMSA("unknown provider status; existing ID retained")
-                if poll + 1 < self.config.max_polls:
-                    self._pause(self.config.poll_seconds)
-            else:
-                raise PendingMSA("poll budget exhausted; resume with the same request")
+                polls += 1
+                if not poll_until_stopped and polls >= self.config.max_polls:
+                    raise PendingMSA("poll budget exhausted; resume with the same request")
+                self._pause(self.config.poll_seconds)
         elif is_concurrent:
             self._neurosnap_clear_binding(binding)
         elif current_active == binding:
@@ -1621,6 +1624,7 @@ class MSAClient:
                     headers=headers,
                     endpoint=service_url,
                     post_timeout=batch_timeout,
+                    poll_until_stopped=_preparation_stop.get() is not None,
                 )
             except PendingMSA as exc:
                 raise type(exc)(str(exc), operation={

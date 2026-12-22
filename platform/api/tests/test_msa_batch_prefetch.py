@@ -997,3 +997,42 @@ def test_colabfold_batch_size_keeps_explicit_counts_and_env_default(monkeypatch)
     assert api.resolve_colabfold_batch_size() == (999, 999, None)
     with pytest.raises(api.MSAAPIError):
         api.resolve_colabfold_batch_size(None, 0)
+
+
+@pytest.mark.parametrize("outcome", ["complete", "cancel", "error", "bounded"])
+def test_colabfold_prefetch_poll_window(tmp_path, outcome):
+    stop = threading.Event()
+    polls = []
+
+    class SlowTicket(DynamicColabFoldTransport):
+        def _handle(self, method, url, data=None):
+            if method == "GET" and "/ticket/" in url:
+                polls.append(url)
+                if len(polls) == 1:
+                    return api.HTTPResponse(200, b'{"status":"RUNNING"}')
+                if outcome == "cancel":
+                    stop.set()
+                    return api.HTTPResponse(200, b'{"status":"PENDING"}')
+                if outcome == "error" or len(polls) > 2:
+                    return api.HTTPResponse(200, b'{"status":"ERROR"}')
+            return super()._handle(method, url, data)
+
+    transport = SlowTicket()
+    client = api.MSAClient(
+        config=api.ClientConfig(controller_root=tmp_path / "authority", max_polls=1, poll_seconds=0),
+        transport=transport,
+    )
+    result = controller.prepare(
+        _write_controller_config(tmp_path), {"batch": "slow"},
+        lambda: client.prepare_msa_batch(
+            sequences=[_make_seq(1), _make_seq(2)], provider="colabfold_api",
+            settings={}, cache_root=tmp_path / "cache",
+            cancel_event=None if outcome == "bounded" else stop,
+        ), resume_same_request=True,
+    )
+    assert len(transport.submitted_chunks) == 1
+    assert len(set(polls)) == 1
+    assert len(polls) == (1 if outcome == "bounded" else 2)
+    assert result["cancelled"] == (outcome == "cancel")
+    assert result["completed"] == (2 if outcome == "complete" else 0)
+    assert result["failed"] == (2 if outcome in ("error", "bounded") else 0)
