@@ -100,7 +100,7 @@ export function VirtualGelCanvas({
     const ladder = LADDERS[ladderId];
     const selectedSet = useMemo(() => new Set(selectedFragmentIndices), [selectedFragmentIndices]);
 
-    const svgWidth = 360;
+    const svgWidth = 400;
     const svgHeight = 320;
     const gelTop = 36;
     const gelHeight = svgHeight - gelTop - 16;
@@ -109,6 +109,70 @@ export function VirtualGelCanvas({
         () => [...fragments].sort((a, b) => b.lengthBp - a.lengthBp),
         [fragments],
     );
+
+    // Group co-migrating identical-length fragments and stagger close band labels so SVG text never collides.
+    const bandLabelLayout = useMemo(() => {
+        const groups: Array<{
+            lengthBp: number;
+            indices: number[];
+            y: number;
+            labelY: number;
+            anySelected: boolean;
+        }> = [];
+        for (const fragment of sortedFragments) {
+            const y = gelTop + computeGelMigrationFraction(fragment.lengthBp, agarosePct) * gelHeight;
+            const last = groups[groups.length - 1];
+            if (last && last.lengthBp === fragment.lengthBp) {
+                last.indices.push(fragment.fragmentIndex);
+                if (selectedSet.has(fragment.fragmentIndex)) last.anySelected = true;
+            } else {
+                groups.push({
+                    lengthBp: fragment.lengthBp,
+                    indices: [fragment.fragmentIndex],
+                    y,
+                    labelY: y,
+                    anySelected: selectedSet.has(fragment.fragmentIndex),
+                });
+            }
+        }
+        const MIN_GAP = 12;
+        const minY = gelTop + 6;
+        const maxY = svgHeight - 8;
+        for (let i = 1; i < groups.length; i += 1) {
+            if (groups[i].labelY - groups[i - 1].labelY < MIN_GAP) {
+                groups[i].labelY = groups[i - 1].labelY + MIN_GAP;
+            }
+        }
+        if (groups.length > 0 && groups[groups.length - 1].labelY > maxY) {
+            const shift = groups[groups.length - 1].labelY - maxY;
+            for (const g of groups) g.labelY -= shift;
+            for (let i = groups.length - 2; i >= 0; i -= 1) {
+                if (groups[i + 1].labelY - groups[i].labelY < MIN_GAP) {
+                    groups[i].labelY = groups[i + 1].labelY - MIN_GAP;
+                }
+            }
+            if (groups[0].labelY < minY) {
+                const upShift = minY - groups[0].labelY;
+                for (const g of groups) g.labelY += upShift;
+            }
+        }
+        const byRepIndex = new Map<number, { label: string; y: number; labelY: number; anySelected: boolean; count: number }>();
+        for (const g of groups) {
+            const sortedIdx = [...g.indices].sort((a, b) => a - b);
+            const label =
+                sortedIdx.length === 1
+                    ? `#${sortedIdx[0] + 1} · ${g.lengthBp.toLocaleString()} bp`
+                    : `${sortedIdx.length}× ${g.lengthBp.toLocaleString()} bp (#${sortedIdx[0] + 1}–#${sortedIdx[sortedIdx.length - 1] + 1})`;
+            byRepIndex.set(g.indices[0], {
+                label,
+                y: g.y,
+                labelY: g.labelY,
+                anySelected: g.anySelected,
+                count: sortedIdx.length,
+            });
+        }
+        return byRepIndex;
+    }, [agarosePct, gelHeight, gelTop, selectedSet, sortedFragments, svgHeight]);
 
     return (
         <section
@@ -172,7 +236,7 @@ export function VirtualGelCanvas({
                     role="img"
                     aria-label={`Simulated ${agarosePct.toFixed(1)}% agarose gel with ${fragments.length} digest bands`}
                     viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-                    className="block h-auto w-full max-w-[420px]"
+                    className="block h-auto w-full max-w-[440px]"
                     style={{ backgroundColor: palette.bg }}
                 >
                     <title>Virtual agarose gel ({agarosePct.toFixed(1)}%, {ladder.label})</title>
@@ -245,9 +309,35 @@ export function VirtualGelCanvas({
                                     fill={isSelected ? palette.bandSelected : palette.band}
                                     opacity={isSelected ? 1 : 0.88}
                                 />
-                                <text x="276" y={y + 3} fill={isSelected ? palette.bandSelected : palette.text} fontSize="9.5" fontFamily="monospace">
-                                    #{fragment.fragmentIndex + 1} · {fragment.lengthBp.toLocaleString()} bp
-                                </text>
+                                {(() => {
+                                    const meta = bandLabelLayout.get(fragment.fragmentIndex);
+                                    if (!meta) return null;
+                                    const displaced = Math.abs(meta.labelY - meta.y) > 1.5;
+                                    return (
+                                        <>
+                                            {displaced && (
+                                                <line
+                                                    x1="270"
+                                                    y1={meta.y}
+                                                    x2="278"
+                                                    y2={meta.labelY}
+                                                    stroke={meta.anySelected ? palette.bandSelected : palette.text}
+                                                    strokeOpacity="0.45"
+                                                    strokeWidth="0.9"
+                                                />
+                                            )}
+                                            <text
+                                                x="280"
+                                                y={meta.labelY + 3}
+                                                fill={meta.anySelected ? palette.bandSelected : palette.text}
+                                                fontSize="9"
+                                                fontFamily="monospace"
+                                            >
+                                                {meta.label}
+                                            </text>
+                                        </>
+                                    );
+                                })()}
                             </g>
                         );
                     })}
