@@ -413,6 +413,8 @@ app.include_router(molbio_relatives.router)
 from routers import molbio_branches
 app.include_router(molbio_branches.router)
 app.include_router(molbio_end_operations.router)
+from routers import molbio_sdm
+app.include_router(molbio_sdm.router)
 app.include_router(rna_structure.router)
 app.include_router(ribocentre.router, prefix="/api/ribocentre", tags=["ribocentre"])
 if _BIOXP_ENABLED:
