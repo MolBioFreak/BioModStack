@@ -23,6 +23,14 @@ export interface PrimerThermoInput {
     strand?: number;
 }
 
+export interface PrimerThermoHookState {
+    hasPrimers: boolean;
+    loading: boolean;
+    value: PrimerThermoResponse | null;
+    error: string | null;
+    omittedPairs: number;
+}
+
 const CHIP: Record<PrimerThermoSeverity, string> = {
     none: 'border-slate-700 bg-slate-800/60 text-slate-300',
     yellow: 'border-yellow-600/70 bg-yellow-500/15 text-yellow-200',
@@ -37,6 +45,18 @@ function thermoErrorText(error: unknown): string {
     const detail = (error as { response?: { data?: { detail?: unknown } } } | null)?.response?.data?.detail;
     if (typeof detail === 'string' && detail) return detail;
     return error instanceof Error ? error.message : 'Request failed.';
+}
+
+function isValidThermoResponse(data: unknown): data is PrimerThermoResponse {
+    if (!data || typeof data !== 'object') return false;
+    const candidate = data as Partial<PrimerThermoResponse>;
+    return Array.isArray(candidate.primers)
+        && Array.isArray(candidate.pairs)
+        && Boolean(
+            candidate.thresholds_kcal_mol
+            && typeof candidate.thresholds_kcal_mol.yellow_at_or_below === 'number'
+            && typeof candidate.thresholds_kcal_mol.orange_at_or_below === 'number',
+        );
 }
 
 function buildRequest(primers: PrimerThermoInput[], settings: PrimerTmSettings) {
@@ -59,6 +79,54 @@ function buildRequest(primers: PrimerThermoInput[], settings: PrimerTmSettings) 
         },
     };
     return { request, omittedPairs: Math.max(pairs.length - MAX_THERMO_PAIRS, 0) };
+}
+
+export function usePrimerThermo(
+    primers: PrimerThermoInput[],
+    tmSettings: PrimerTmSettings,
+    enabled = true,
+): PrimerThermoHookState {
+    const built = useMemo(() => buildRequest(primers, tmSettings), [primers, tmSettings]);
+    const key = useMemo(() => JSON.stringify(built.request), [built]);
+    const [state, setState] = useState<{ key: string; value?: PrimerThermoResponse | null; error?: string } | null>(null);
+    const hasPrimers = built.request.primers.length > 0;
+
+    useEffect(() => {
+        if (!enabled || !hasPrimers) return;
+        let cancelled = false;
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => {
+            calculatePrimerThermo(JSON.parse(key) as PrimerThermoRequest, controller.signal)
+                .then((response) => {
+                    if (cancelled) return;
+                    if (isValidThermoResponse(response.data)) {
+                        setState({ key, value: response.data });
+                    } else {
+                        setState({ key, value: null });
+                    }
+                })
+                .catch((error) => {
+                    if (!cancelled) setState({ key, error: thermoErrorText(error) });
+                });
+        }, 250);
+        return () => {
+            cancelled = true;
+            controller.abort();
+            window.clearTimeout(timer);
+        };
+    }, [enabled, key, hasPrimers]);
+
+    if (!enabled || !hasPrimers) {
+        return { hasPrimers, loading: false, value: null, error: null, omittedPairs: built.omittedPairs };
+    }
+    const current = state?.key === key ? state : null;
+    return {
+        hasPrimers,
+        loading: current === null,
+        value: current?.value ?? null,
+        error: current?.error ?? null,
+        omittedPairs: built.omittedPairs,
+    };
 }
 
 function DeltaG({ label, result, yellowAt, orangeAt }: {
@@ -86,52 +154,45 @@ function DeltaG({ label, result, yellowAt, orangeAt }: {
 interface PrimerThermoSectionProps {
     primers: PrimerThermoInput[];
     tmSettings: PrimerTmSettings;
+    thermoState?: PrimerThermoHookState;
 }
 
-export function PrimerThermoSection({ primers, tmSettings }: PrimerThermoSectionProps) {
-    const built = useMemo(() => buildRequest(primers, tmSettings), [primers, tmSettings]);
-    const key = useMemo(() => JSON.stringify(built.request), [built]);
-    const [state, setState] = useState<{ key: string; value?: PrimerThermoResponse; error?: string } | null>(null);
-    const hasPrimers = built.request.primers.length > 0;
+export function PrimerThermoSection({ primers, tmSettings, thermoState }: PrimerThermoSectionProps) {
+    const internalState = usePrimerThermo(primers, tmSettings, !thermoState);
+    const active = thermoState ?? internalState;
 
-    useEffect(() => {
-        if (!hasPrimers) return;
-        let cancelled = false;
-        const controller = new AbortController();
-        const timer = window.setTimeout(() => {
-            calculatePrimerThermo(JSON.parse(key) as PrimerThermoRequest, controller.signal)
-                .then((response) => { if (!cancelled) setState({ key, value: response.data }); })
-                .catch((error) => { if (!cancelled) setState({ key, error: thermoErrorText(error) }); });
-        }, 250);
-        return () => { cancelled = true; controller.abort(); window.clearTimeout(timer); };
-    }, [key, hasPrimers]);
-
-    if (!hasPrimers) return null;
-    const current = state?.key === key ? state : null;
-    const value = current?.value;
+    if (!active.hasPrimers) return null;
+    const value = active.value;
     const yellowAt = value?.thresholds_kcal_mol.yellow_at_or_below ?? -5;
     const orangeAt = value?.thresholds_kcal_mol.orange_at_or_below ?? -10;
     const label = (index: number) => value?.primers[index]?.name || `Primer ${index + 1}`;
 
     return (
         <div className="space-y-2 rounded-lg border border-slate-700 bg-slate-900/50 p-3" data-testid="primer-thermo">
-            <div className="font-medium text-slate-200">Hairpin and dimer ΔG</div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-medium text-slate-200">Hairpin and dimer ΔG</div>
+                {value && (
+                    <span className="rounded border border-slate-700 bg-slate-950/70 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+                        ViennaRNA {value.engine_version} · {value.temperature_c}°C · {value.monovalent_equivalent_mM} mM Na⁺ eq
+                    </span>
+                )}
+            </div>
             <p className="text-xs text-slate-400">
                 Informational only; nothing is blocked. kcal/mol: yellow at or below {minus(yellowAt)}, orange at or
                 below {minus(orangeAt)}; &ldquo;none&rdquo; means no structure forms. Pairs are each forward primer with each reverse
                 primer on this construct, used as pairs.
             </p>
-            {current?.error && (
-                <div role="alert" className="text-sm text-red-300">Hairpin and dimer ΔG unavailable: {current.error}</div>
+            {active.error && (
+                <div role="alert" className="text-sm text-red-300">Hairpin and dimer ΔG unavailable: {active.error}</div>
             )}
-            {!current && (
+            {active.loading && (
                 <div role="status" className="text-sm text-slate-400">Calculating hairpin and dimer ΔG…</div>
             )}
             {value && (
                 <>
-                    {built.omittedPairs > 0 && (
+                    {active.omittedPairs > 0 && (
                         <p className="text-xs text-amber-300">
-                            {built.omittedPairs} further forward/reverse combinations were not calculated (limit {MAX_THERMO_PAIRS} per request).
+                            {active.omittedPairs} further forward/reverse combinations were not calculated (limit {MAX_THERMO_PAIRS} per request).
                         </p>
                     )}
                     <p className="text-xs text-slate-500">

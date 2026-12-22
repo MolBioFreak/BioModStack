@@ -149,6 +149,9 @@ export function PrimerPanel({
                     sequenceQc={ctrl.sequenceQc}
                     primers={primers}
                     tmSettings={tmSettings}
+                    sequenceName={sequenceData.name}
+                    sequenceLength={sequenceData.sequence.length}
+                    circular={sequenceData.circular}
                 />
             )}
 

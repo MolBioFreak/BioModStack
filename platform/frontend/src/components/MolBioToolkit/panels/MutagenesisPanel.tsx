@@ -6,6 +6,7 @@ import {
     type SdmDesignResponse,
     type SdmEditKind,
     type SdmEditSpec,
+    type SdmEditSummary,
     type SdmHostOrganism,
     type SdmSaveResponse,
     type SdmStrategy,
@@ -54,6 +55,307 @@ function errorMessage(error: unknown, fallback: string): string {
 
 function formatDg(value: number | null | undefined): string {
     return typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(1)} kcal/mol` : '—';
+}
+
+const SDM_DIFF_FLANK_BP = 18;
+
+interface SdmDiffColumn {
+    wt: string;
+    mut: string;
+    kind: 'match' | 'context' | 'sub' | 'ins' | 'del';
+}
+
+interface SdmTranslationPillContext {
+    cdsName: string | null;
+    residueNum: number | null;
+    wtAa: string | null;
+    mutAa: string | null;
+    wtCodon: string | null;
+    mutCodon: string | null;
+    impact: string | null;
+    prevResidue: { num: number; aa: string; codon: string } | null;
+    nextResidue: { num: number; aa: string; codon: string } | null;
+}
+
+interface SdmLocalDiffWindow {
+    summary: SdmEditSummary;
+    wtWindowStart1: number;
+    wtWindowEnd1: number;
+    leftEllipsis: boolean;
+    rightEllipsis: boolean;
+    columns: SdmDiffColumn[];
+    translation: SdmTranslationPillContext | null;
+}
+
+function splitPrimerSegments(fullSequence: string, annealSequence?: string | null): { tail: string; anneal: string } {
+    const full = (fullSequence || '').toUpperCase();
+    const anneal = (annealSequence || '').toUpperCase();
+    if (anneal && anneal.length < full.length && full.endsWith(anneal)) {
+        return {
+            tail: full.slice(0, full.length - anneal.length),
+            anneal,
+        };
+    }
+    return { tail: '', anneal: full };
+}
+
+function readCdsCodon(
+    wtSeq: string,
+    cds: Feature,
+    codonIndex1Based: number,
+): { num: number; aa: string; codon: string } | null {
+    const cdsLen = cds.end - cds.start;
+    const maxCodon = Math.floor(cdsLen / 3);
+    if (codonIndex1Based < 1 || codonIndex1Based > maxCodon) return null;
+    let start0: number;
+    let codingCodon: string;
+    if (cds.strand === -1) {
+        start0 = cds.end - codonIndex1Based * 3;
+        if (start0 < 0 || start0 + 3 > wtSeq.length) return null;
+        codingCodon = revComp(wtSeq.slice(start0, start0 + 3));
+    } else {
+        start0 = cds.start + (codonIndex1Based - 1) * 3;
+        if (start0 < 0 || start0 + 3 > wtSeq.length) return null;
+        codingCodon = wtSeq.slice(start0, start0 + 3);
+    }
+    if (codingCodon.length !== 3) return null;
+    return {
+        num: codonIndex1Based,
+        aa: CODON_TABLE[codingCodon] ?? 'X',
+        codon: codingCodon,
+    };
+}
+
+function buildTranslationPillContext(
+    summary: SdmEditSummary,
+    wtSeq: string,
+    cdsFeatures: Feature[],
+    queuedEdit: SdmEditSpec | undefined,
+): SdmTranslationPillContext | null {
+    const wtStart0 = Math.max(0, Math.min(wtSeq.length, summary.position_1based - 1));
+    const wtEnd0 = summary.kind === 'insertion'
+        ? wtStart0
+        : Math.max(wtStart0, Math.min(wtSeq.length, summary.end_1based));
+
+    const matchingCds = (summary.cds_feature_name
+        ? cdsFeatures.find((f) => f.name === summary.cds_feature_name)
+        : undefined)
+        ?? (queuedEdit?.feature_name
+            ? cdsFeatures.find((f) => f.name === queuedEdit.feature_name)
+            : undefined)
+        ?? cdsFeatures.find((f) => wtStart0 >= f.start && wtEnd0 <= f.end)
+        ?? null;
+
+    const rawMutAa = summary.mut_aa ?? (summary as { mutant_aa?: string | null }).mutant_aa ?? null;
+    const rawWtAa = summary.wt_aa ?? null;
+
+    let residueNum: number | null = queuedEdit?.codon_index_1based ?? null;
+    if (residueNum == null && matchingCds) {
+        if (matchingCds.strand === -1 && matchingCds.end >= wtEnd0 && wtStart0 >= matchingCds.start) {
+            residueNum = Math.floor((matchingCds.end - wtEnd0) / 3) + 1;
+        } else if (matchingCds.strand !== -1 && wtStart0 >= matchingCds.start && wtEnd0 <= matchingCds.end) {
+            residueNum = Math.floor((wtStart0 - matchingCds.start) / 3) + 1;
+        }
+    }
+    if (residueNum == null) {
+        const labelMatch = summary.label.match(/^[A-Z*](\d+)/i);
+        if (labelMatch) {
+            residueNum = Number(labelMatch[1]);
+        }
+    }
+
+    let wtCodon: string | null = null;
+    let mutCodon: string | null = null;
+    const wtBases = (summary.wt_bases || '').toUpperCase();
+    const mutBases = (summary.mut_bases || '').toUpperCase();
+    const isMinus = matchingCds?.strand === -1;
+
+    if (wtBases.length === 3 && mutBases.length === 3) {
+        wtCodon = isMinus ? revComp(wtBases) : wtBases;
+        mutCodon = isMinus ? revComp(mutBases) : mutBases;
+    } else if (
+        matchingCds
+        && residueNum != null
+        && summary.kind === 'substitution'
+        && wtBases.length === mutBases.length
+        && mutBases.length > 0
+        && mutBases.length <= 3
+    ) {
+        const codonStart0 = isMinus
+            ? matchingCds.end - residueNum * 3
+            : matchingCds.start + (residueNum - 1) * 3;
+        if (codonStart0 >= 0 && codonStart0 + 3 <= wtSeq.length && wtStart0 >= codonStart0 && wtEnd0 <= codonStart0 + 3) {
+            const topWt = wtSeq.slice(codonStart0, codonStart0 + 3);
+            const relStart = wtStart0 - codonStart0;
+            const topMut = `${topWt.slice(0, relStart)}${mutBases}${topWt.slice(relStart + mutBases.length)}`;
+            wtCodon = isMinus ? revComp(topWt) : topWt;
+            mutCodon = isMinus ? revComp(topMut) : topMut;
+        }
+    }
+
+    const wtAa = rawWtAa ?? (wtCodon ? (CODON_TABLE[wtCodon] ?? null) : null);
+    const mutAa = rawMutAa ?? (mutCodon ? (CODON_TABLE[mutCodon] ?? (summary.kind === 'degenerate_codon' ? 'X' : null)) : null);
+
+    if (!wtAa && !mutAa && !(wtCodon && mutCodon)) {
+        return null;
+    }
+
+    const prevResidue = matchingCds && residueNum != null ? readCdsCodon(wtSeq, matchingCds, residueNum - 1) : null;
+    const nextResidue = matchingCds && residueNum != null ? readCdsCodon(wtSeq, matchingCds, residueNum + 1) : null;
+
+    return {
+        cdsName: matchingCds?.name ?? summary.cds_feature_name ?? null,
+        residueNum,
+        wtAa,
+        mutAa,
+        wtCodon,
+        mutCodon,
+        impact: summary.cds_impact ?? null,
+        prevResidue,
+        nextResidue,
+    };
+}
+
+function buildSdmLocalDiffWindows(
+    wtSequence: string,
+    mutantSequence: string,
+    editSummaries: SdmEditSummary[],
+    cdsFeatures: Feature[],
+    queuedEdits: SdmEditSpec[],
+): SdmLocalDiffWindow[] {
+    const wtSeq = wtSequence.toUpperCase();
+    const mutSeq = mutantSequence.toUpperCase();
+
+    return editSummaries.map((summary) => {
+        const isWrappingDeletion = summary.kind === 'deletion' && summary.end_1based < summary.position_1based;
+        const wtStart0 = Math.max(0, Math.min(wtSeq.length, summary.position_1based - 1));
+        const wtEnd0 = summary.kind === 'insertion'
+            ? wtStart0
+            : Math.max(0, Math.min(wtSeq.length, summary.end_1based));
+
+        let wtLeft: string;
+        let wtCore: string;
+        let wtRight: string;
+        let mutLeft: string;
+        let mutCore: string;
+        let mutRight: string;
+        let leftStart0: number;
+        let rightEnd0: number;
+
+        if (isWrappingDeletion) {
+            leftStart0 = Math.max(0, wtStart0 - SDM_DIFF_FLANK_BP);
+            rightEnd0 = Math.min(wtSeq.length, wtEnd0 + SDM_DIFF_FLANK_BP);
+            wtLeft = wtSeq.slice(leftStart0, wtStart0);
+            wtCore = summary.wt_bases ? summary.wt_bases.toUpperCase() : `${wtSeq.slice(wtStart0)}${wtSeq.slice(0, wtEnd0)}`;
+            wtRight = wtSeq.slice(wtEnd0, rightEnd0);
+            mutLeft = mutSeq.slice(Math.max(0, mutSeq.length - wtLeft.length));
+            mutCore = '';
+            mutRight = mutSeq.slice(0, Math.min(mutSeq.length, wtRight.length));
+        } else {
+            const safeWtEnd0 = Math.max(wtStart0, wtEnd0);
+            leftStart0 = Math.max(0, wtStart0 - SDM_DIFF_FLANK_BP);
+            rightEnd0 = Math.min(wtSeq.length, safeWtEnd0 + SDM_DIFF_FLANK_BP);
+            wtLeft = wtSeq.slice(leftStart0, wtStart0);
+            wtCore = summary.kind === 'insertion'
+                ? ''
+                : (summary.wt_bases ? summary.wt_bases.toUpperCase() : wtSeq.slice(wtStart0, safeWtEnd0));
+            wtRight = wtSeq.slice(safeWtEnd0, rightEnd0);
+
+            const deltaBefore = editSummaries.reduce((acc, other) => {
+                if (other.index === summary.index) return acc;
+                if (other.kind === 'deletion' && other.end_1based < other.position_1based) return acc;
+                const isBefore = other.position_1based < summary.position_1based
+                    || (other.position_1based === summary.position_1based && other.index < summary.index);
+                if (!isBefore) return acc;
+                const otherWtLen = other.kind === 'insertion' ? 0 : other.wt_bases.length;
+                const otherMutLen = other.kind === 'deletion' ? 0 : other.mut_bases.length;
+                return acc + (otherMutLen - otherWtLen);
+            }, 0);
+
+            mutCore = summary.kind === 'deletion' ? '' : (summary.mut_bases || '').toUpperCase();
+            const mutStart0 = Math.max(0, Math.min(mutSeq.length, wtStart0 + deltaBefore));
+            const mutEnd0 = Math.max(mutStart0, Math.min(mutSeq.length, mutStart0 + mutCore.length));
+            const mutLeftStart0 = Math.max(0, mutStart0 - SDM_DIFF_FLANK_BP);
+            const mutRightEnd0 = Math.min(mutSeq.length, mutEnd0 + SDM_DIFF_FLANK_BP);
+            mutLeft = mutSeq.slice(mutLeftStart0, mutStart0);
+            mutRight = mutSeq.slice(mutEnd0, mutRightEnd0);
+            if (!mutCore && summary.kind !== 'deletion') {
+                mutCore = mutSeq.slice(mutStart0, mutEnd0);
+            }
+        }
+
+        const columns: SdmDiffColumn[] = [];
+
+        // Align left flanks anchored at the edit boundary
+        const leftLen = Math.max(wtLeft.length, mutLeft.length);
+        const wtLeftPadded = wtLeft.padStart(leftLen, ' ');
+        const mutLeftPadded = mutLeft.padStart(leftLen, ' ');
+        for (let i = 0; i < leftLen; i += 1) {
+            const wb = wtLeftPadded[i];
+            const mb = mutLeftPadded[i];
+            if (wb === ' ' && mb === ' ') continue;
+            columns.push({
+                wt: wb === ' ' ? '·' : wb,
+                mut: mb === ' ' ? '·' : mb,
+                kind: wb === mb ? 'match' : wb === ' ' ? 'ins' : mb === ' ' ? 'del' : 'sub',
+            });
+        }
+
+        // Align edit core
+        if (summary.kind === 'insertion') {
+            for (let i = 0; i < mutCore.length; i += 1) {
+                columns.push({ wt: '-', mut: mutCore[i], kind: 'ins' });
+            }
+        } else if (summary.kind === 'deletion') {
+            for (let i = 0; i < wtCore.length; i += 1) {
+                columns.push({ wt: wtCore[i], mut: '-', kind: 'del' });
+            }
+        } else {
+            const coreLen = Math.max(wtCore.length, mutCore.length);
+            for (let i = 0; i < coreLen; i += 1) {
+                const wb = wtCore[i] ?? '-';
+                const mb = mutCore[i] ?? '-';
+                const kind: SdmDiffColumn['kind'] = wb === '-'
+                    ? 'ins'
+                    : mb === '-'
+                        ? 'del'
+                        : wb !== mb
+                            ? 'sub'
+                            : 'context';
+                columns.push({ wt: wb, mut: mb, kind });
+            }
+        }
+
+        // Align right flanks anchored at the edit boundary
+        const rightLen = Math.max(wtRight.length, mutRight.length);
+        for (let i = 0; i < rightLen; i += 1) {
+            const wb = wtRight[i] ?? ' ';
+            const mb = mutRight[i] ?? ' ';
+            if (wb === ' ' && mb === ' ') continue;
+            columns.push({
+                wt: wb === ' ' ? '·' : wb,
+                mut: mb === ' ' ? '·' : mb,
+                kind: wb === mb ? 'match' : wb === ' ' ? 'ins' : mb === ' ' ? 'del' : 'sub',
+            });
+        }
+
+        const translation = buildTranslationPillContext(
+            summary,
+            wtSeq,
+            cdsFeatures,
+            queuedEdits[summary.index],
+        );
+
+        return {
+            summary,
+            wtWindowStart1: leftStart0 + 1,
+            wtWindowEnd1: rightEnd0,
+            leftEllipsis: leftStart0 > 0,
+            rightEllipsis: rightEnd0 < wtSeq.length,
+            columns,
+            translation,
+        };
+    });
 }
 
 export interface MutagenesisPanelProps {
@@ -110,8 +412,10 @@ export function MutagenesisPanel({
     const [saveLoading, setSaveLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [saveAck, setSaveAck] = useState<SdmSaveResponse | null>(null);
+    const [copiedPrimerKey, setCopiedPrimerKey] = useState<string | null>(null);
 
     const designAbortRef = useRef<AbortController | null>(null);
+    const copyResetTimerRef = useRef<number | null>(null);
     const saveKeyRef = useRef<{ design: SdmDesignResponse; key: string } | null>(null);
     const designOwner = useInputOwnership([
         sequenceId,
@@ -124,6 +428,11 @@ export function MutagenesisPanel({
     ]);
 
     useEffect(() => () => designAbortRef.current?.abort(), [designOwner.token]);
+    useEffect(() => () => {
+        if (copyResetTimerRef.current !== null) {
+            window.clearTimeout(copyResetTimerRef.current);
+        }
+    }, []);
 
     useEffect(() => {
         if (cdsFeatures.length > 0 && !cdsFeatures.some((f) => f.name === selectedCdsName)) {
@@ -198,6 +507,38 @@ export function MutagenesisPanel({
             wtAa: CODON_TABLE[wtCodon] ?? '?',
         };
     }, [activeCds, codonIndex, sequenceData.sequence]);
+
+    const localDiffWindows = useMemo(
+        () => (designResult
+            ? buildSdmLocalDiffWindows(
+                sequenceData.sequence,
+                designResult.mutant_sequence,
+                designResult.edit_summaries,
+                cdsFeatures,
+                edits,
+            )
+            : []),
+        [cdsFeatures, designResult, edits, sequenceData.sequence],
+    );
+
+    const handleCopyPrimer = (key: string, primerSeq: string) => {
+        const clean = primerSeq.trim();
+        if (!clean) return;
+        try {
+            if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(clean).catch(() => undefined);
+            }
+        } catch {
+            // Ignore clipboard errors in constrained environments
+        }
+        setCopiedPrimerKey(key);
+        if (copyResetTimerRef.current !== null) {
+            window.clearTimeout(copyResetTimerRef.current);
+        }
+        copyResetTimerRef.current = window.setTimeout(() => {
+            setCopiedPrimerKey((current) => (current === key ? null : current));
+        }, 1600);
+    };
 
     if (sequenceData.sequenceType !== 'dna') {
         return (
@@ -792,56 +1133,284 @@ export function MutagenesisPanel({
                                 </section>
                             )}
 
+                            {/* Local Sequence & Translation Diff Ribbon */}
+                            {localDiffWindows.length > 0 && (
+                                <section
+                                    data-sdm-diff-ribbon="true"
+                                    className="space-y-3 rounded-xl border border-slate-700 bg-slate-900/70 p-3 text-xs"
+                                >
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <h5 className="font-semibold text-slate-100">Local Sequence &amp; Translation Diff</h5>
+                                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-medium">
+                                            <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-amber-200">
+                                                Swap
+                                            </span>
+                                            <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-emerald-200">
+                                                Insert
+                                            </span>
+                                            <span className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 text-rose-200">
+                                                Delete
+                                            </span>
+                                        </div>
+                                    </div>
+
+                                    <div className="space-y-2.5">
+                                        {localDiffWindows.map((win) => (
+                                            <div
+                                                key={`diff-${win.summary.index}`}
+                                                data-sdm-diff-edit={win.summary.index}
+                                                className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/75 p-2.5"
+                                            >
+                                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                                    <div className="flex flex-wrap items-center gap-1.5">
+                                                        <strong className="text-slate-100">{win.summary.label}</strong>
+                                                        <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                                                            ±{SDM_DIFF_FLANK_BP} bp · WT {win.wtWindowStart1}..{win.wtWindowEnd1}
+                                                        </span>
+                                                    </div>
+                                                    {win.summary.cds_impact && (
+                                                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                                            win.summary.cds_impact === 'nonsense' || win.summary.cds_impact === 'frameshift'
+                                                                ? 'border border-rose-500/40 bg-rose-950/50 text-rose-200'
+                                                                : win.summary.cds_impact === 'synonymous' || win.summary.cds_impact === 'in_frame_insertion'
+                                                                    ? 'border border-emerald-500/40 bg-emerald-950/50 text-emerald-200'
+                                                                    : 'border border-amber-500/40 bg-amber-950/40 text-amber-200'
+                                                        }`}>
+                                                            {win.summary.cds_impact.replace(/_/g, ' ')}
+                                                        </span>
+                                                    )}
+                                                </div>
+
+                                                <div className="overflow-x-auto rounded-lg border border-slate-800/90 bg-slate-950 px-2.5 py-2 font-mono text-[11px] leading-5">
+                                                    <div className="inline-flex min-w-max flex-col gap-0.5">
+                                                        {/* Wild-Type row */}
+                                                        <div className="flex items-center gap-2">
+                                                            <span className="w-8 shrink-0 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                                                                WT
+                                                            </span>
+                                                            <div className="flex items-center whitespace-pre">
+                                                                {win.leftEllipsis && <span className="mr-0.5 text-slate-600">…</span>}
+                                                                {win.columns.map((col, colIdx) => (
+                                                                    <span
+                                                                        key={`wt-${colIdx}`}
+                                                                        className={`inline-block w-[1.25ch] rounded-[2px] text-center ${
+                                                                            col.kind === 'del'
+                                                                                ? 'bg-rose-500/25 font-bold text-rose-200 line-through ring-1 ring-inset ring-rose-400/60'
+                                                                                : col.kind === 'sub'
+                                                                                    ? 'bg-amber-500/15 font-semibold text-amber-200 underline decoration-amber-400/80'
+                                                                                    : col.kind === 'ins'
+                                                                                        ? 'text-slate-600'
+                                                                                        : col.kind === 'context'
+                                                                                            ? 'bg-slate-800/80 text-slate-200'
+                                                                                            : 'text-slate-400'
+                                                                        }`}
+                                                                    >
+                                                                        {col.wt}
+                                                                    </span>
+                                                                ))}
+                                                                {win.rightEllipsis && <span className="ml-0.5 text-slate-600">…</span>}
+                                                            </div>
+                                                        </div>
+
+                                                        {/* Diff midline */}
+                                                        <div className="flex items-center gap-2" aria-hidden="true">
+                                                            <span className="w-8 shrink-0 text-[10px] text-slate-700" />
+                                                            <div className="flex items-center whitespace-pre text-[10px] leading-3">
+                                                                {win.leftEllipsis && <span className="mr-0.5 text-transparent">…</span>}
+                                                                {win.columns.map((col, colIdx) => (
+                                                                    <span
+                                                                        key={`mid-${colIdx}`}
+                                                                        className={`inline-block w-[1.25ch] text-center ${
+                                                                            col.kind === 'sub'
+                                                                                ? 'font-bold text-amber-400'
+                                                                                : col.kind === 'ins'
+                                                                                    ? 'font-bold text-emerald-400'
+                                                                                    : col.kind === 'del'
+                                                                                        ? 'font-bold text-rose-400'
+                                                                                        : 'text-slate-700'
+                                                                        }`}
+                                                                    >
+                                                                        {col.kind === 'sub'
+                                                                            ? '•'
+                                                                            : col.kind === 'ins'
+                                                                                ? '+'
+                                                                                : col.kind === 'del'
+                                                                                    ? '−'
+                                                                                    : '|'}
+                                                                    </span>
+                                                                ))}
+                                                            </div>
+                                                        </div>
+
+                                                        {/* Mutant row */}
+                                                        <div className="flex items-center gap-2">
+                                                            <span className="w-8 shrink-0 text-[10px] font-semibold uppercase tracking-wider text-cyan-400">
+                                                                MUT
+                                                            </span>
+                                                            <div className="flex items-center whitespace-pre">
+                                                                {win.leftEllipsis && <span className="mr-0.5 text-slate-600">…</span>}
+                                                                {win.columns.map((col, colIdx) => (
+                                                                    <span
+                                                                        key={`mut-${colIdx}`}
+                                                                        className={`inline-block w-[1.25ch] rounded-[2px] text-center ${
+                                                                            col.kind === 'ins'
+                                                                                ? 'bg-emerald-500/25 font-bold text-emerald-200 ring-1 ring-inset ring-emerald-400/60'
+                                                                                : col.kind === 'sub'
+                                                                                    ? 'bg-amber-500/25 font-bold text-amber-200 ring-1 ring-inset ring-amber-400/60'
+                                                                                    : col.kind === 'del'
+                                                                                        ? 'bg-rose-500/10 font-bold text-rose-400/80'
+                                                                                        : col.kind === 'context'
+                                                                                            ? 'bg-amber-500/10 text-amber-100'
+                                                                                            : 'text-slate-200'
+                                                                        }`}
+                                                                    >
+                                                                        {col.mut}
+                                                                    </span>
+                                                                ))}
+                                                                {win.rightEllipsis && <span className="ml-0.5 text-slate-600">…</span>}
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                </div>
+
+                                                {/* Local WT vs Mutant Amino Acid Triplet Pills */}
+                                                {win.translation && (
+                                                    <div
+                                                        data-sdm-translation-pills="true"
+                                                        className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]"
+                                                    >
+                                                        {win.translation.cdsName && (
+                                                            <span className="text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                                                                {win.translation.cdsName}:
+                                                            </span>
+                                                        )}
+                                                        {win.translation.prevResidue && (
+                                                            <span className="rounded-full border border-slate-800 bg-slate-900/90 px-2 py-0.5 font-mono text-[10px] text-slate-400">
+                                                                {win.translation.prevResidue.aa}{win.translation.prevResidue.num} ({win.translation.prevResidue.codon})
+                                                            </span>
+                                                        )}
+                                                        <span className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold ${
+                                                            win.translation.mutAa === '*'
+                                                                ? 'border-rose-500/50 bg-rose-950/50 text-rose-200'
+                                                                : win.translation.wtAa && win.translation.wtAa === win.translation.mutAa
+                                                                    ? 'border-emerald-500/50 bg-emerald-950/40 text-emerald-200'
+                                                                    : 'border-amber-500/50 bg-amber-950/40 text-amber-200'
+                                                        }`}>
+                                                            <span>
+                                                                {win.translation.wtAa ?? '?'}
+                                                                {win.translation.residueNum ?? ''}
+                                                                {win.translation.wtCodon ? ` (${win.translation.wtCodon})` : ''}
+                                                            </span>
+                                                            <span className="opacity-75">→</span>
+                                                            <span>
+                                                                {win.translation.mutAa ?? '?'}
+                                                                {win.translation.residueNum ?? ''}
+                                                                {win.translation.mutCodon ? ` (${win.translation.mutCodon})` : ''}
+                                                            </span>
+                                                        </span>
+                                                        {win.translation.nextResidue && (
+                                                            <span className="rounded-full border border-slate-800 bg-slate-900/90 px-2 py-0.5 font-mono text-[10px] text-slate-400">
+                                                                {win.translation.nextResidue.aa}{win.translation.nextResidue.num} ({win.translation.nextResidue.codon})
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        ))}
+                                    </div>
+                                </section>
+                            )}
+
                             {/* Primer pair cards */}
                             <section className="space-y-2 rounded-xl border border-slate-700 bg-slate-900/60 p-3 text-xs">
                                 <h5 className="font-semibold text-slate-200">Designed Primer Pairs ({designResult.primers.length})</h5>
                                 <div className="grid gap-3 @2xl:grid-cols-2">
-                                    {designResult.primers.map((pair, idx) => (
-                                        <article key={`${pair.site_label}-${idx}`} data-sdm-primer-pair={pair.site_label} className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-                                            <div className="flex flex-wrap items-center justify-between gap-2">
-                                                <strong className="text-slate-100">{pair.site_label}</strong>
-                                                <span className="rounded bg-fuchsia-950/60 px-2 py-0.5 font-mono text-[11px] text-fuchsia-200">
-                                                    {pair.strategy === 'q5'
-                                                        ? `Ta ${pair.recommended_ta_c != null ? `${pair.recommended_ta_c.toFixed(1)}°C` : '—'}`
-                                                        : `QC Tm ${pair.quikchange_tm_c != null ? `${pair.quikchange_tm_c.toFixed(1)}°C` : '—'}`}
-                                                </span>
-                                            </div>
-                                            <div className="space-y-1">
-                                                <div className="flex items-center justify-between text-[11px] text-slate-400">
-                                                    <span>{pair.forward_name} ({pair.forward_length} nt)</span>
-                                                    <span>Tm {pair.forward_tm_nn.toFixed(1)}°C · GC {pair.forward_gc_pct.toFixed(1)}%</span>
+                                    {designResult.primers.map((pair, idx) => {
+                                        const fwdSeg = splitPrimerSegments(pair.forward_sequence, pair.forward_anneal_sequence);
+                                        const revSeg = splitPrimerSegments(pair.reverse_sequence, pair.reverse_anneal_sequence);
+                                        const fwdCopyKey = `${idx}-fwd`;
+                                        const revCopyKey = `${idx}-rev`;
+                                        return (
+                                            <article key={`${pair.site_label}-${idx}`} data-sdm-primer-pair={pair.site_label} className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                                    <strong className="text-slate-100">{pair.site_label}</strong>
+                                                    <span className="rounded bg-fuchsia-950/60 px-2 py-0.5 font-mono text-[11px] text-fuchsia-200">
+                                                        {pair.strategy === 'q5'
+                                                            ? `Ta ${pair.recommended_ta_c != null ? `${pair.recommended_ta_c.toFixed(1)}°C` : '—'}`
+                                                            : `QC Tm ${pair.quikchange_tm_c != null ? `${pair.quikchange_tm_c.toFixed(1)}°C` : '—'}`}
+                                                    </span>
                                                 </div>
-                                                <code className="block break-all rounded bg-slate-900 px-2 py-1 font-mono text-[11px] text-cyan-300">
-                                                    {pair.forward_sequence}
-                                                </code>
-                                            </div>
-                                            <div className="space-y-1">
-                                                <div className="flex items-center justify-between text-[11px] text-slate-400">
-                                                    <span>{pair.reverse_name} ({pair.reverse_length} nt)</span>
-                                                    <span>Tm {pair.reverse_tm_nn.toFixed(1)}°C · GC {pair.reverse_gc_pct.toFixed(1)}%</span>
+                                                <div className="space-y-1">
+                                                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-slate-400">
+                                                        <span className="font-medium text-slate-200">{pair.forward_name} ({pair.forward_length} nt)</span>
+                                                        <div className="flex items-center gap-2">
+                                                            <span>Tm {pair.forward_tm_nn.toFixed(1)}°C · GC {pair.forward_gc_pct.toFixed(1)}%</span>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => handleCopyPrimer(fwdCopyKey, pair.forward_sequence)}
+                                                                aria-label={`Copy forward primer ${pair.forward_name}`}
+                                                                className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] font-medium text-slate-300 transition-colors hover:border-cyan-500/60 hover:text-cyan-200"
+                                                            >
+                                                                {copiedPrimerKey === fwdCopyKey ? 'Copied Fwd' : 'Copy Fwd'}
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                    <code className="block break-all rounded-md border border-slate-800/90 bg-slate-900/95 px-2.5 py-1.5 font-mono text-[11px] tracking-[0.03em] text-cyan-300">
+                                                        <span className="select-none text-slate-500">5&prime;-</span>
+                                                        {fwdSeg.tail && (
+                                                            <span className="rounded bg-amber-500/20 px-0.5 font-bold text-amber-200">
+                                                                {fwdSeg.tail}
+                                                            </span>
+                                                        )}
+                                                        <span className="text-cyan-200">{fwdSeg.anneal}</span>
+                                                        <span className="select-none text-slate-500">-3&prime;</span>
+                                                    </code>
                                                 </div>
-                                                <code className="block break-all rounded bg-slate-900 px-2 py-1 font-mono text-[11px] text-emerald-300">
-                                                    {pair.reverse_sequence}
-                                                </code>
-                                            </div>
-                                            <div className="flex flex-wrap gap-1.5 pt-1 text-[11px]">
-                                                <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-300">
-                                                    Hairpin F/R: {formatDg(pair.forward_hairpin_dg)} / {formatDg(pair.reverse_hairpin_dg)}
-                                                </span>
-                                                <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-300">
-                                                    Heterodimer: {formatDg(pair.heterodimer_dg)}
-                                                </span>
-                                                <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-300">
-                                                    Off-target F/R: {pair.off_target_sites.forward}/{pair.off_target_sites.reverse}
-                                                </span>
-                                            </div>
-                                            {pair.warnings.length > 0 && (
-                                                <div className="space-y-0.5 text-[11px] text-amber-300">
-                                                    {pair.warnings.map((w, wi) => <div key={wi}>Advisory: {w}</div>)}
+                                                <div className="space-y-1">
+                                                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-slate-400">
+                                                        <span className="font-medium text-slate-200">{pair.reverse_name} ({pair.reverse_length} nt)</span>
+                                                        <div className="flex items-center gap-2">
+                                                            <span>Tm {pair.reverse_tm_nn.toFixed(1)}°C · GC {pair.reverse_gc_pct.toFixed(1)}%</span>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => handleCopyPrimer(revCopyKey, pair.reverse_sequence)}
+                                                                aria-label={`Copy reverse primer ${pair.reverse_name}`}
+                                                                className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] font-medium text-slate-300 transition-colors hover:border-emerald-500/60 hover:text-emerald-200"
+                                                            >
+                                                                {copiedPrimerKey === revCopyKey ? 'Copied Rev' : 'Copy Rev'}
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                    <code className="block break-all rounded-md border border-slate-800/90 bg-slate-900/95 px-2.5 py-1.5 font-mono text-[11px] tracking-[0.03em] text-emerald-300">
+                                                        <span className="select-none text-slate-500">5&prime;-</span>
+                                                        {revSeg.tail && (
+                                                            <span className="rounded bg-amber-500/20 px-0.5 font-bold text-amber-200">
+                                                                {revSeg.tail}
+                                                            </span>
+                                                        )}
+                                                        <span className="text-emerald-200">{revSeg.anneal}</span>
+                                                        <span className="select-none text-slate-500">-3&prime;</span>
+                                                    </code>
                                                 </div>
-                                            )}
-                                        </article>
-                                    ))}
+                                                <div className="flex flex-wrap gap-1.5 pt-1 text-[11px]">
+                                                    <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-300">
+                                                        Hairpin F/R: {formatDg(pair.forward_hairpin_dg)} / {formatDg(pair.reverse_hairpin_dg)}
+                                                    </span>
+                                                    <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-300">
+                                                        Heterodimer: {formatDg(pair.heterodimer_dg)}
+                                                    </span>
+                                                    <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-300">
+                                                        Off-target F/R: {pair.off_target_sites.forward}/{pair.off_target_sites.reverse}
+                                                    </span>
+                                                </div>
+                                                {pair.warnings.length > 0 && (
+                                                    <div className="space-y-0.5 text-[11px] text-amber-300">
+                                                        {pair.warnings.map((w, wi) => <div key={wi}>Advisory: {w}</div>)}
+                                                    </div>
+                                                )}
+                                            </article>
+                                        );
+                                    })}
                                 </div>
                             </section>
 

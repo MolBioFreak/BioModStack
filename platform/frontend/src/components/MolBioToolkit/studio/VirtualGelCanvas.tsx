@@ -1,9 +1,15 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 
 export interface VirtualGelFragment {
     fragmentIndex: number;
     lengthBp: number;
     label?: string;
+}
+
+export interface VirtualGelComparisonLane {
+    label: string;
+    fragments: VirtualGelFragment[];
+    highlight?: boolean;
 }
 
 export type GelStainMode = 'sybr_safe' | 'etbr' | 'inverted';
@@ -14,18 +20,30 @@ export interface VirtualGelCanvasProps {
     sampleLabel?: string;
     selectedFragmentIndices?: number[];
     onToggleFragment?: (fragmentIndex: number) => void;
+    comparisonLanes?: VirtualGelComparisonLane[];
+    selectedBandSummary?: string;
 }
 
-const LADDERS: Record<GelLadderId, { label: string; bands: number[]; brightBands: Set<number> }> = {
+const LADDERS: Record<GelLadderId, {
+    label: string;
+    shortBadge: string;
+    bands: number[];
+    brightBands: Set<number>;
+    labeledBands: Set<number>;
+}> = {
     '1kb_plus': {
         label: '1 kb Plus',
+        shortBadge: 'NEB 1 KB PLUS',
         bands: [10000, 8000, 6000, 5000, 4000, 3000, 2000, 1500, 1200, 1000, 900, 800, 700, 600, 500, 400, 300, 200, 100],
         brightBands: new Set([3000, 1000, 500]),
+        labeledBands: new Set([10000, 6000, 3000, 1500, 1000, 500, 100]),
     },
     '100bp': {
         label: '100 bp',
+        shortBadge: 'NEB 100 BP',
         bands: [1517, 1200, 1000, 900, 800, 700, 600, 500, 400, 300, 200, 100],
         brightBands: new Set([1000, 500]),
+        labeledBands: new Set([1517, 1000, 500, 200, 100]),
     },
 };
 
@@ -33,42 +51,62 @@ const STAIN_PALETTES: Record<GelStainMode, {
     label: string;
     bg: string;
     well: string;
+    wellHighlight: string;
+    divider: string;
     band: string;
+    comparisonBand: string;
     bandSelected: string;
     ladder: string;
     text: string;
+    headerHighlight: string;
+    dark: boolean;
 }> = {
     sybr_safe: {
         label: 'SYBR Safe',
-        bg: '#07111a',
+        bg: '#060e1a',
         well: '#1e293b',
-        band: '#4ade80',
-        bandSelected: '#38bdf8',
-        ladder: '#86efac',
+        wellHighlight: '#334155',
+        divider: '#1e293b',
+        band: '#2dd4bf',
+        comparisonBand: '#38bdf8',
+        bandSelected: '#fbbf24',
+        ladder: '#5eead4',
         text: '#94a3b8',
+        headerHighlight: '#fbbf24',
+        dark: true,
     },
     etbr: {
         label: 'EtBr',
         bg: '#14080e',
         well: '#291522',
+        wellHighlight: '#472139',
+        divider: '#2d1624',
         band: '#fb7185',
+        comparisonBand: '#f472b6',
         bandSelected: '#fbbf24',
         ladder: '#fda4af',
         text: '#cbd5e1',
+        headerHighlight: '#fbbf24',
+        dark: true,
     },
     inverted: {
         label: 'Inverted',
         bg: '#f8fafc',
         well: '#cbd5e1',
+        wellHighlight: '#94a3b8',
+        divider: '#e2e8f0',
         band: '#0f172a',
+        comparisonBand: '#334155',
         bandSelected: '#2563eb',
         ladder: '#334155',
         text: '#475569',
+        headerHighlight: '#1d4ed8',
+        dark: false,
     },
 };
 
 /**
- * Computes normalized vertical migration [0.06 .. 0.94] for a fragment size at a given agarose %.
+ * Computes normalized vertical migration [0.08 .. 0.92] for a fragment size at a given agarose %.
  * Higher agarose % increases the retardation slope on larger fragments.
  */
 export function computeGelMigrationFraction(lengthBp: number, agarosePct: number): number {
@@ -86,28 +124,58 @@ function formatBandBp(bp: number): string {
     return bp >= 1000 ? `${(bp / 1000).toFixed(bp % 1000 === 0 ? 0 : 1)} kb` : `${bp} bp`;
 }
 
+function truncateLaneLabel(label: string, maxLen: number): string {
+    return label.length > maxLen ? `${label.slice(0, maxLen - 1)}…` : label;
+}
+
 export function VirtualGelCanvas({
     fragments,
     sampleLabel = 'Digest',
     selectedFragmentIndices = [],
     onToggleFragment,
+    comparisonLanes,
+    selectedBandSummary,
 }: VirtualGelCanvasProps) {
     const [agarosePct, setAgarosePct] = useState(1.0);
     const [stainMode, setStainMode] = useState<GelStainMode>('sybr_safe');
     const [ladderId, setLadderId] = useState<GelLadderId>('1kb_plus');
+    const filterUid = useId().replace(/:/g, '');
 
     const palette = STAIN_PALETTES[stainMode];
     const ladder = LADDERS[ladderId];
     const selectedSet = useMemo(() => new Set(selectedFragmentIndices), [selectedFragmentIndices]);
 
-    const svgWidth = 400;
-    const svgHeight = 320;
-    const gelTop = 36;
+    const hasComparisonLanes = Boolean(comparisonLanes && comparisonLanes.length > 0);
+    const highlightedLaneIndex = useMemo(() => {
+        if (!comparisonLanes || comparisonLanes.length === 0) return -1;
+        const explicit = comparisonLanes.findIndex((lane) => lane.highlight);
+        return explicit >= 0 ? explicit : comparisonLanes.length - 1;
+    }, [comparisonLanes]);
+
+    const activeFragments = useMemo(() => {
+        if (hasComparisonLanes && comparisonLanes && highlightedLaneIndex >= 0) {
+            return comparisonLanes[highlightedLaneIndex]?.fragments ?? fragments;
+        }
+        return fragments;
+    }, [comparisonLanes, fragments, hasComparisonLanes, highlightedLaneIndex]);
+
+    const svgHeight = 324;
+    const gelTop = 40;
     const gelHeight = svgHeight - gelTop - 16;
 
-    const sortedFragments = useMemo(
-        () => [...fragments].sort((a, b) => b.lengthBp - a.lengthBp),
-        [fragments],
+    const laneCount = hasComparisonLanes && comparisonLanes ? comparisonLanes.length : 1;
+    const lanePitch = 68;
+    const laneWellWidth = 52;
+    const laneBandWidth = 46;
+    const firstComparisonX = 122;
+
+    const svgWidth = hasComparisonLanes
+        ? Math.max(400, firstComparisonX + (laneCount - 1) * lanePitch + laneWellWidth + 124)
+        : 400;
+
+    const sortedActiveFragments = useMemo(
+        () => [...activeFragments].sort((a, b) => b.lengthBp - a.lengthBp),
+        [activeFragments],
     );
 
     // Group co-migrating identical-length fragments and stagger close band labels so SVG text never collides.
@@ -119,7 +187,7 @@ export function VirtualGelCanvas({
             labelY: number;
             anySelected: boolean;
         }> = [];
-        for (const fragment of sortedFragments) {
+        for (const fragment of sortedActiveFragments) {
             const y = gelTop + computeGelMigrationFraction(fragment.lengthBp, agarosePct) * gelHeight;
             const last = groups[groups.length - 1];
             if (last && last.lengthBp === fragment.lengthBp) {
@@ -172,19 +240,61 @@ export function VirtualGelCanvas({
             });
         }
         return byRepIndex;
-    }, [agarosePct, gelHeight, gelTop, selectedSet, sortedFragments, svgHeight]);
+    }, [agarosePct, gelHeight, gelTop, selectedSet, sortedActiveFragments, svgHeight]);
+
+    // Filter ladder ruler labels so adjacent labels stay at least 11px apart.
+    const visibleLadderLabels = useMemo(() => {
+        const shown = new Set<number>();
+        let lastY = -Infinity;
+        for (const bp of ladder.bands) {
+            if (!ladder.labeledBands.has(bp)) continue;
+            const y = gelTop + computeGelMigrationFraction(bp, agarosePct) * gelHeight;
+            if (y - lastY >= 11) {
+                shown.add(bp);
+                lastY = y;
+            }
+        }
+        return shown;
+    }, [agarosePct, gelHeight, gelTop, ladder]);
+
+    const selectedFragments = useMemo(
+        () => sortedActiveFragments.filter((f) => selectedSet.has(f.fragmentIndex)),
+        [selectedSet, sortedActiveFragments],
+    );
+
+    const glowFilterId = `gel-glow-${filterUid}`;
+    const glowSelectedFilterId = `gel-glow-sel-${filterUid}`;
+
+    const ladderWellX = hasComparisonLanes ? 60 : 65;
+    const ladderWellW = hasComparisonLanes ? 48 : 60;
+    const ladderBandX = ladderWellX + 3;
+    const ladderBandW = ladderWellW - 6;
+    const ladderLabelX = ladderWellX - 8;
+    const ladderHeaderX = ladderWellX + ladderWellW / 2;
+
+    const rightmostLaneRight = hasComparisonLanes
+        ? firstComparisonX + (laneCount - 1) * lanePitch + laneWellWidth
+        : 270;
+    const activeLabelX = rightmostLaneRight + 10;
 
     return (
         <section
             data-virtual-gel="true"
             aria-label="Virtual agarose gel"
-            className="space-y-3 rounded-xl border border-slate-700 bg-slate-900/70 p-3 text-xs"
+            className="space-y-2.5 rounded-xl border border-slate-700/90 bg-slate-900/80 p-3 text-xs"
         >
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>
-                    <h5 className="font-semibold text-slate-200">Virtual Agarose Gel</h5>
-                    <p className="text-[11px] text-slate-400">
-                        Click a band to highlight/select fragments ({agarosePct.toFixed(1)}% agarose)
+                    <div className="flex flex-wrap items-center gap-2">
+                        <h5 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-slate-200">
+                            Simulated Agarose Gel ({agarosePct.toFixed(1)}% · {palette.label})
+                        </h5>
+                        <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-300">
+                            {ladder.shortBadge}
+                        </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                        Click a band to inspect physical ends &amp; select fragments
                     </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -231,27 +341,46 @@ export function VirtualGelCanvas({
                 <span className="w-10 text-right font-mono">{agarosePct.toFixed(1)}%</span>
             </label>
 
-            <div className="overflow-x-auto rounded-lg border border-slate-700">
+            <div className="overflow-x-auto rounded-lg border border-slate-700/90">
                 <svg
                     role="img"
-                    aria-label={`Simulated ${agarosePct.toFixed(1)}% agarose gel with ${fragments.length} digest bands`}
+                    aria-label={`Simulated ${agarosePct.toFixed(1)}% agarose gel with ${activeFragments.length} digest bands`}
                     viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-                    className="block h-auto w-full max-w-[440px]"
+                    className={hasComparisonLanes ? 'block h-auto w-full min-w-[380px]' : 'block h-auto w-full max-w-[440px]'}
                     style={{ backgroundColor: palette.bg }}
                 >
                     <title>Virtual agarose gel ({agarosePct.toFixed(1)}%, {ladder.label})</title>
+                    {palette.dark && (
+                        <defs>
+                            <filter id={glowFilterId} x="-25%" y="-80%" width="150%" height="260%">
+                                <feGaussianBlur stdDeviation="1.8" result="blur" />
+                                <feMerge>
+                                    <feMergeNode in="blur" />
+                                    <feMergeNode in="SourceGraphic" />
+                                </feMerge>
+                            </filter>
+                            <filter id={glowSelectedFilterId} x="-35%" y="-110%" width="170%" height="320%">
+                                <feGaussianBlur stdDeviation="2.8" result="blur" />
+                                <feMerge>
+                                    <feMergeNode in="blur" />
+                                    <feMergeNode in="SourceGraphic" />
+                                </feMerge>
+                            </filter>
+                        </defs>
+                    )}
 
-                    {/* Lane labels */}
-                    <text x="95" y="18" textAnchor="middle" fill={palette.text} fontSize="10" fontFamily="monospace">
-                        {ladder.label}
+                    {/* Ladder header & well */}
+                    <text
+                        x={ladderHeaderX}
+                        y="18"
+                        textAnchor="middle"
+                        fill={palette.text}
+                        fontSize="10"
+                        fontFamily="monospace"
+                    >
+                        {hasComparisonLanes ? 'Ladder' : ladder.label}
                     </text>
-                    <text x="235" y="18" textAnchor="middle" fill={palette.text} fontSize="10" fontFamily="monospace">
-                        {sampleLabel.slice(0, 18)}
-                    </text>
-
-                    {/* Loading wells */}
-                    <rect x="65" y="24" width="60" height="8" rx="2" fill={palette.well} />
-                    <rect x="200" y="24" width="70" height="8" rx="2" fill={palette.well} />
+                    <rect x={ladderWellX} y="25" width={ladderWellW} height="7" rx="2" fill={palette.well} />
 
                     {/* Ladder bands */}
                     {ladder.bands.map((bp) => {
@@ -260,16 +389,24 @@ export function VirtualGelCanvas({
                         return (
                             <g key={`ladder-${bp}`} data-gel-ladder-band={bp}>
                                 <rect
-                                    x="68"
+                                    x={ladderBandX}
                                     y={y - (isBright ? 2 : 1.25)}
-                                    width="54"
+                                    width={ladderBandW}
                                     height={isBright ? 4 : 2.5}
-                                    rx="1"
+                                    rx="1.2"
                                     fill={palette.ladder}
-                                    opacity={isBright ? 0.95 : 0.65}
+                                    opacity={isBright ? 0.95 : 0.58}
+                                    filter={palette.dark && isBright ? `url(#${glowFilterId})` : undefined}
                                 />
-                                {(isBright || bp === 10000 || bp === 100) && (
-                                    <text x="58" y={y + 3} textAnchor="end" fill={palette.text} fontSize="9" fontFamily="monospace">
+                                {visibleLadderLabels.has(bp) && (
+                                    <text
+                                        x={ladderLabelX}
+                                        y={y + 3}
+                                        textAnchor="end"
+                                        fill={palette.text}
+                                        fontSize="9"
+                                        fontFamily="monospace"
+                                    >
                                         {formatBandBp(bp)}
                                     </text>
                                 )}
@@ -277,72 +414,249 @@ export function VirtualGelCanvas({
                         );
                     })}
 
-                    {/* Sample digest bands */}
-                    {sortedFragments.map((fragment) => {
-                        const y = gelTop + computeGelMigrationFraction(fragment.lengthBp, agarosePct) * gelHeight;
-                        const isSelected = selectedSet.has(fragment.fragmentIndex);
-                        const thickness = Math.max(2.5, Math.min(6, 2 + Math.log10(Math.max(100, fragment.lengthBp)) * 0.8));
+                    {/* Single-lane default mode (100% backward compatible) */}
+                    {!hasComparisonLanes && (
+                        <>
+                            <text x="235" y="18" textAnchor="middle" fill={palette.headerHighlight} fontSize="10" fontFamily="monospace" fontWeight="600">
+                                {truncateLaneLabel(sampleLabel, 18)}
+                            </text>
+                            <rect x="200" y="25" width="70" height="7" rx="2" fill={palette.wellHighlight} />
+                            {sortedActiveFragments.map((fragment) => {
+                                const y = gelTop + computeGelMigrationFraction(fragment.lengthBp, agarosePct) * gelHeight;
+                                const isSelected = selectedSet.has(fragment.fragmentIndex);
+                                const thickness = Math.max(2.5, Math.min(6, 2 + Math.log10(Math.max(100, fragment.lengthBp)) * 0.8));
+                                return (
+                                    <g
+                                        key={`frag-${fragment.fragmentIndex}`}
+                                        data-gel-band={fragment.fragmentIndex}
+                                        data-band-bp={fragment.lengthBp}
+                                        data-selected={isSelected ? 'true' : 'false'}
+                                        role="button"
+                                        tabIndex={0}
+                                        aria-label={`Fragment #${fragment.fragmentIndex + 1}, ${fragment.lengthBp} bp`}
+                                        onClick={() => onToggleFragment?.(fragment.fragmentIndex)}
+                                        onKeyDown={(event) => {
+                                            if (event.key === 'Enter' || event.key === ' ') {
+                                                event.preventDefault();
+                                                onToggleFragment?.(fragment.fragmentIndex);
+                                            }
+                                        }}
+                                        style={{ cursor: onToggleFragment ? 'pointer' : 'default' }}
+                                    >
+                                        <rect
+                                            x="202"
+                                            y={y - thickness / 2}
+                                            width="66"
+                                            height={thickness}
+                                            rx="1.5"
+                                            fill={isSelected ? palette.bandSelected : palette.band}
+                                            opacity={isSelected ? 1 : 0.9}
+                                            filter={palette.dark ? `url(#${isSelected ? glowSelectedFilterId : glowFilterId})` : undefined}
+                                        />
+                                        {(() => {
+                                            const meta = bandLabelLayout.get(fragment.fragmentIndex);
+                                            if (!meta) return null;
+                                            const displaced = Math.abs(meta.labelY - meta.y) > 1.5;
+                                            return (
+                                                <>
+                                                    {displaced && (
+                                                        <line
+                                                            x1="270"
+                                                            y1={meta.y}
+                                                            x2="278"
+                                                            y2={meta.labelY}
+                                                            stroke={meta.anySelected ? palette.bandSelected : palette.text}
+                                                            strokeOpacity="0.45"
+                                                            strokeWidth="0.9"
+                                                        />
+                                                    )}
+                                                    <text
+                                                        x="280"
+                                                        y={meta.labelY + 3}
+                                                        fill={meta.anySelected ? palette.bandSelected : palette.text}
+                                                        fontSize="9"
+                                                        fontFamily="monospace"
+                                                    >
+                                                        {meta.label}
+                                                    </text>
+                                                </>
+                                            );
+                                        })()}
+                                    </g>
+                                );
+                            })}
+                        </>
+                    )}
+
+                    {/* Multi-lane comparison mode (Ladder | Uncut | Enz 1 | ... | Combined) */}
+                    {hasComparisonLanes && comparisonLanes && comparisonLanes.map((lane, laneIdx) => {
+                        const isHighlighted = laneIdx === highlightedLaneIndex;
+                        const laneX = firstComparisonX + laneIdx * lanePitch;
+                        const laneCenterX = laneX + laneWellWidth / 2;
+                        const bandX = laneX + (laneWellWidth - laneBandWidth) / 2;
+                        const laneRight = laneX + laneWellWidth;
+                        const laneSorted = isHighlighted
+                            ? sortedActiveFragments
+                            : [...lane.fragments].sort((a, b) => b.lengthBp - a.lengthBp);
+
                         return (
                             <g
-                                key={`frag-${fragment.fragmentIndex}`}
-                                data-gel-band={fragment.fragmentIndex}
-                                data-band-bp={fragment.lengthBp}
-                                data-selected={isSelected ? 'true' : 'false'}
-                                role="button"
-                                tabIndex={0}
-                                aria-label={`Fragment #${fragment.fragmentIndex + 1}, ${fragment.lengthBp} bp`}
-                                onClick={() => onToggleFragment?.(fragment.fragmentIndex)}
-                                onKeyDown={(event) => {
-                                    if (event.key === 'Enter' || event.key === ' ') {
-                                        event.preventDefault();
-                                        onToggleFragment?.(fragment.fragmentIndex);
-                                    }
-                                }}
-                                style={{ cursor: onToggleFragment ? 'pointer' : 'default' }}
+                                key={`lane-${laneIdx}-${lane.label}`}
+                                data-gel-comparison-lane={!isHighlighted ? lane.label : undefined}
+                                data-gel-active-lane={isHighlighted ? lane.label : undefined}
                             >
-                                <rect
-                                    x="202"
-                                    y={y - thickness / 2}
-                                    width="66"
-                                    height={thickness}
-                                    rx="1.5"
-                                    fill={isSelected ? palette.bandSelected : palette.band}
-                                    opacity={isSelected ? 1 : 0.88}
+                                {/* Subtle column divider */}
+                                <line
+                                    x1={laneX - 7}
+                                    y1="24"
+                                    x2={laneX - 7}
+                                    y2={svgHeight - 10}
+                                    stroke={palette.divider}
+                                    strokeWidth="1"
+                                    strokeOpacity="0.6"
                                 />
-                                {(() => {
-                                    const meta = bandLabelLayout.get(fragment.fragmentIndex);
-                                    if (!meta) return null;
-                                    const displaced = Math.abs(meta.labelY - meta.y) > 1.5;
+                                {/* Subtle lane track tint on highlighted combined lane */}
+                                {isHighlighted && (
+                                    <rect
+                                        x={laneX - 4}
+                                        y="22"
+                                        width={laneWellWidth + 8}
+                                        height={svgHeight - 30}
+                                        rx="4"
+                                        fill={palette.headerHighlight}
+                                        fillOpacity={palette.dark ? '0.04' : '0.05'}
+                                    />
+                                )}
+                                {/* Lane header */}
+                                <text
+                                    x={laneCenterX}
+                                    y="18"
+                                    textAnchor="middle"
+                                    fill={isHighlighted ? palette.headerHighlight : palette.text}
+                                    fontSize="9.5"
+                                    fontFamily="monospace"
+                                    fontWeight={isHighlighted ? '600' : '400'}
+                                >
+                                    <title>{lane.label}</title>
+                                    {truncateLaneLabel(lane.label, 10)}
+                                </text>
+                                {/* Loading well */}
+                                <rect
+                                    x={laneX}
+                                    y="25"
+                                    width={laneWellWidth}
+                                    height="7"
+                                    rx="2"
+                                    fill={isHighlighted ? palette.wellHighlight : palette.well}
+                                />
+
+                                {/* Bands */}
+                                {isHighlighted ? laneSorted.map((fragment) => {
+                                    const y = gelTop + computeGelMigrationFraction(fragment.lengthBp, agarosePct) * gelHeight;
+                                    const isSelected = selectedSet.has(fragment.fragmentIndex);
+                                    const thickness = Math.max(2.6, Math.min(6, 2 + Math.log10(Math.max(100, fragment.lengthBp)) * 0.8));
                                     return (
-                                        <>
-                                            {displaced && (
-                                                <line
-                                                    x1="270"
-                                                    y1={meta.y}
-                                                    x2="278"
-                                                    y2={meta.labelY}
-                                                    stroke={meta.anySelected ? palette.bandSelected : palette.text}
-                                                    strokeOpacity="0.45"
-                                                    strokeWidth="0.9"
-                                                />
-                                            )}
-                                            <text
-                                                x="280"
-                                                y={meta.labelY + 3}
-                                                fill={meta.anySelected ? palette.bandSelected : palette.text}
-                                                fontSize="9"
-                                                fontFamily="monospace"
-                                            >
-                                                {meta.label}
-                                            </text>
-                                        </>
+                                        <g
+                                            key={`frag-${fragment.fragmentIndex}`}
+                                            data-gel-band={fragment.fragmentIndex}
+                                            data-band-bp={fragment.lengthBp}
+                                            data-selected={isSelected ? 'true' : 'false'}
+                                            role="button"
+                                            tabIndex={0}
+                                            aria-label={`Fragment #${fragment.fragmentIndex + 1}, ${fragment.lengthBp} bp`}
+                                            onClick={() => onToggleFragment?.(fragment.fragmentIndex)}
+                                            onKeyDown={(event) => {
+                                                if (event.key === 'Enter' || event.key === ' ') {
+                                                    event.preventDefault();
+                                                    onToggleFragment?.(fragment.fragmentIndex);
+                                                }
+                                            }}
+                                            style={{ cursor: onToggleFragment ? 'pointer' : 'default' }}
+                                        >
+                                            <rect
+                                                x={bandX}
+                                                y={y - thickness / 2}
+                                                width={laneBandWidth}
+                                                height={thickness}
+                                                rx="1.5"
+                                                fill={isSelected ? palette.bandSelected : palette.band}
+                                                opacity={isSelected ? 1 : 0.9}
+                                                filter={palette.dark ? `url(#${isSelected ? glowSelectedFilterId : glowFilterId})` : undefined}
+                                            />
+                                            {(() => {
+                                                const meta = bandLabelLayout.get(fragment.fragmentIndex);
+                                                if (!meta) return null;
+                                                const displaced = Math.abs(meta.labelY - meta.y) > 1.5 || laneIdx < laneCount - 1;
+                                                return (
+                                                    <>
+                                                        {displaced && (
+                                                            <line
+                                                                x1={laneRight + 1}
+                                                                y1={meta.y}
+                                                                x2={activeLabelX - 3}
+                                                                y2={meta.labelY}
+                                                                stroke={meta.anySelected ? palette.bandSelected : palette.text}
+                                                                strokeOpacity="0.45"
+                                                                strokeWidth="0.9"
+                                                            />
+                                                        )}
+                                                        <text
+                                                            x={activeLabelX}
+                                                            y={meta.labelY + 3}
+                                                            fill={meta.anySelected ? palette.bandSelected : palette.text}
+                                                            fontSize="9"
+                                                            fontFamily="monospace"
+                                                        >
+                                                            {meta.label}
+                                                        </text>
+                                                    </>
+                                                );
+                                            })()}
+                                        </g>
                                     );
-                                })()}
+                                }) : laneSorted.map((fragment, idx) => {
+                                    const y = gelTop + computeGelMigrationFraction(fragment.lengthBp, agarosePct) * gelHeight;
+                                    const thickness = Math.max(2.4, Math.min(5.5, 1.9 + Math.log10(Math.max(100, fragment.lengthBp)) * 0.75));
+                                    return (
+                                        <g
+                                            key={`cmp-${laneIdx}-${idx}-${fragment.lengthBp}`}
+                                            data-gel-comparison-band={fragment.lengthBp}
+                                        >
+                                            <title>{`${lane.label}: ${fragment.lengthBp.toLocaleString()} bp`}</title>
+                                            <rect
+                                                x={bandX}
+                                                y={y - thickness / 2}
+                                                width={laneBandWidth}
+                                                height={thickness}
+                                                rx="1.5"
+                                                fill={palette.comparisonBand}
+                                                opacity="0.82"
+                                                filter={palette.dark ? `url(#${glowFilterId})` : undefined}
+                                            />
+                                        </g>
+                                    );
+                                })}
                             </g>
                         );
                     })}
                 </svg>
             </div>
+
+            {(selectedFragments.length > 0 || selectedBandSummary) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 text-[11px]">
+                    <span className="text-slate-300">
+                        <span className="text-slate-400">Selected Band: </span>
+                        {selectedFragments.length > 0
+                            ? selectedFragments
+                                .map((f) => `${f.lengthBp.toLocaleString()} bp (#${f.fragmentIndex + 1})`)
+                                .join(', ')
+                            : 'Click any band to select'}
+                    </span>
+                    {selectedBandSummary && (
+                        <span className="font-mono text-cyan-300">{selectedBandSummary}</span>
+                    )}
+                </div>
+            )}
         </section>
     );
 }

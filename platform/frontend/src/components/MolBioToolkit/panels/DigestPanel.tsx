@@ -1,14 +1,23 @@
-import { digestFragmentsForAssembly } from '../../../lib/digestAssemblyTransfer';
-import type { AssemblyFragmentInput } from '../../../lib/api';
+import { digestFragmentEnds, digestFragmentsForAssembly } from '../../../lib/digestAssemblyTransfer';
+import {
+    endOperations,
+    type AssemblyFragmentEnd,
+    type AssemblyFragmentInput,
+    type EndOperationName,
+    type EndOperationResponse,
+    type FivePrimePhosphate,
+} from '../../../lib/api';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { saveRestrictionDigest, restrictionRecognitionSite, digestCleavages, type RestrictionCleavageEvent } from '../../../lib/restrictionAnalysis';
 import { restrictionSpecialCase } from '../../../lib/restrictionSpecialCases';
-import { VirtualGelCanvas } from '../studio/VirtualGelCanvas';
+import { VirtualGelCanvas, type VirtualGelComparisonLane, type VirtualGelFragment } from '../studio/VirtualGelCanvas';
+import { complementSequence } from '../utils/nucleotides';
 import type { HighlightedRegion, SelectionInfo, SequenceData } from '../types';
 import type {
     RestrictionAnalysisBatch,
     RestrictionCatalogReceipt,
     RestrictionDigestEnd,
+    RestrictionDigestFragment,
     RestrictionDigestSaveAcknowledgement,
     RestrictionDigestSimulation,
     RestrictionProductReleaseReceipt,
@@ -93,11 +102,589 @@ function endLabelBase(end: RestrictionDigestEnd): string {
     if (end.kind === 'natural') return 'natural end';
     return 'uncut circular end';
 }
+function shortEndBadge(end: AssemblyFragmentEnd | null | undefined): string {
+    if (!end) return 'Circular';
+    if (end.type === 'sticky_5') return `5′ ${end.overhang || ''}`.trim();
+    if (end.type === 'sticky_3') return `3′ ${end.overhang || ''}`.trim();
+    return 'Blunt';
+}
 function inSelection(position: number, selection: SelectionInfo | null | undefined, length: number, circular: boolean): boolean {
     if (!selection || selection.start === selection.end) return false;
     const start = Math.max(0, Math.min(length, selection.start));
     const end = Math.max(0, Math.min(length, selection.end));
     return circular && start > end ? position >= start || position < end : position >= Math.min(start, end) && position < Math.max(start, end);
+}
+
+function computeFragmentsFromCuts(
+    cuts: number[],
+    sequenceLength: number,
+    circular: boolean,
+): VirtualGelFragment[] {
+    if (sequenceLength <= 0) return [];
+    const uniqueSorted = Array.from(
+        new Set(
+            cuts
+                .filter((pos) => Number.isFinite(pos))
+                .map((pos) => (circular ? ((pos % sequenceLength) + sequenceLength) % sequenceLength : pos))
+                .filter((pos) => (circular ? pos >= 0 && pos < sequenceLength : pos > 0 && pos < sequenceLength)),
+        ),
+    ).sort((a, b) => a - b);
+
+    if (uniqueSorted.length === 0) {
+        return [{ fragmentIndex: 0, lengthBp: sequenceLength }];
+    }
+    if (circular) {
+        if (uniqueSorted.length === 1) {
+            return [{ fragmentIndex: 0, lengthBp: sequenceLength }];
+        }
+        const lengths: number[] = [];
+        for (let i = 0; i < uniqueSorted.length; i += 1) {
+            const start = uniqueSorted[i];
+            const end = i + 1 < uniqueSorted.length ? uniqueSorted[i + 1] : uniqueSorted[0] + sequenceLength;
+            const span = end - start;
+            if (span > 0) lengths.push(span);
+        }
+        return lengths.map((lengthBp, idx) => ({ fragmentIndex: idx, lengthBp }));
+    }
+    const boundaries = [0, ...uniqueSorted, sequenceLength];
+    const lengths: number[] = [];
+    for (let i = 0; i < boundaries.length - 1; i += 1) {
+        const span = boundaries[i + 1] - boundaries[i];
+        if (span > 0) lengths.push(span);
+    }
+    return lengths.map((lengthBp, idx) => ({ fragmentIndex: idx, lengthBp }));
+}
+
+function buildComparisonLanes(
+    digestSimulation: RestrictionDigestSimulation,
+    digestEnzymes: string[],
+    analysis: RestrictionAnalysisBatch | null,
+    sequenceData: SequenceData,
+): VirtualGelComparisonLane[] {
+    const seqLen = digestSimulation.source?.content_length || sequenceData.sequence.length;
+    const isCircular = digestSimulation.source ? digestSimulation.source.topology === 'circular' : sequenceData.circular;
+    const selectedIds = digestSimulation.selected_enzyme_ids.length > 0
+        ? digestSimulation.selected_enzyme_ids
+        : digestEnzymes;
+    const combinedFragments: VirtualGelFragment[] = digestSimulation.fragments.map((f) => ({
+        fragmentIndex: f.fragment_index,
+        lengthBp: f.reference_span_bp,
+    }));
+
+    const lanes: VirtualGelComparisonLane[] = [];
+    if (seqLen > 0) {
+        lanes.push({
+            label: 'Uncut',
+            fragments: [{ fragmentIndex: -1, lengthBp: seqLen }],
+        });
+    }
+
+    if (selectedIds.length >= 2) {
+        const cleavages = digestCleavages(digestSimulation);
+        for (const enzymeId of selectedIds.slice(0, 4)) {
+            const cutsFromAnalysis = (analysis?.analysis.occurrences ?? [])
+                .filter((occ) => occ.enzyme_id === enzymeId)
+                .flatMap((occ) => occ.double_strand_events)
+                .filter((ev) => ev.status === 'complete' && ev.top_boundary !== null)
+                .map((ev) => ev.top_boundary as number);
+            const cutsFromSimOcc = (digestSimulation.occurrences ?? [])
+                .filter((occ) => occ.enzyme_id === enzymeId)
+                .flatMap((occ) => occ.double_strand_events)
+                .filter((ev) => ev.status === 'complete' && ev.top_boundary !== null)
+                .map((ev) => ev.top_boundary as number);
+            const cutsFromCleavages = cleavages
+                .filter((c) => c.contributing_enzyme_ids.includes(enzymeId))
+                .map((c) => c.top_boundary);
+            const cuts = cutsFromAnalysis.length > 0
+                ? cutsFromAnalysis
+                : cutsFromSimOcc.length > 0
+                    ? cutsFromSimOcc
+                    : cutsFromCleavages;
+            lanes.push({
+                label: enzymeId,
+                fragments: computeFragmentsFromCuts(cuts, seqLen, isCircular),
+            });
+        }
+        lanes.push({
+            label: 'Combined',
+            fragments: combinedFragments,
+            highlight: true,
+        });
+    } else {
+        lanes.push({
+            label: selectedIds[0] || sequenceData.name || 'Digest',
+            fragments: combinedFragments,
+            highlight: true,
+        });
+    }
+
+    return lanes;
+}
+
+interface TwoStrandTerminiDisplay {
+    topLeftPrefix: string;
+    topLeftOverhang: string;
+    topLeftPad: string;
+    topLeftDuplex: string;
+    topRightDuplex: string;
+    topRightOverhang: string;
+    topRightPad: string;
+    topRightSuffix: string;
+    botLeftPrefix: string;
+    botLeftOverhang: string;
+    botLeftPad: string;
+    botLeftDuplex: string;
+    botRightDuplex: string;
+    botRightOverhang: string;
+    botRightPad: string;
+    botRightSuffix: string;
+    elided: boolean;
+}
+
+function buildTwoStrandTerminiDisplay(
+    sequence: string,
+    leftEnd: AssemblyFragmentEnd | null | undefined,
+    rightEnd: AssemblyFragmentEnd | null | undefined,
+): TwoStrandTerminiDisplay {
+    const seq = sequence.toUpperCase();
+    const left = leftEnd ?? { type: 'blunt', overhang: '' };
+    const right = rightEnd ?? { type: 'blunt', overhang: '' };
+    const leftOv = (left.overhang || '').toUpperCase();
+    const rightOv = (right.overhang || '').toUpperCase();
+
+    const leftProtrudesTop = left.type === 'sticky_5'
+        ? (left.protruding_strand ?? 'top') === 'top'
+        : left.type === 'sticky_3'
+            ? (left.protruding_strand ?? 'bottom') === 'top'
+            : false;
+    const rightProtrudesTop = right.type === 'sticky_3'
+        ? (right.protruding_strand ?? 'top') === 'top'
+        : right.type === 'sticky_5'
+            ? (right.protruding_strand ?? 'bottom') === 'top'
+            : false;
+
+    const leftTopStart = left.type !== 'blunt' && leftProtrudesTop ? Math.min(leftOv.length, seq.length) : 0;
+    const rightTopTrim = right.type !== 'blunt' && rightProtrudesTop ? Math.min(rightOv.length, Math.max(0, seq.length - leftTopStart)) : 0;
+    const duplexCore = seq.slice(leftTopStart, seq.length - rightTopTrim);
+    const duplexComp = complementSequence(duplexCore, 'dna');
+
+    const elided = duplexCore.length > 14;
+    const flankLen = elided ? 6 : duplexCore.length;
+    const topLeftDuplex = elided ? duplexCore.slice(0, flankLen) : duplexCore;
+    const topRightDuplex = elided ? duplexCore.slice(-flankLen) : '';
+    const botLeftDuplex = elided ? duplexComp.slice(0, flankLen) : duplexComp;
+    const botRightDuplex = elided ? duplexComp.slice(-flankLen) : '';
+
+    const leftPhos = left.five_prime_phosphate;
+    const rightPhos = right.five_prime_phosphate;
+
+    // Pad left terminal labels to an identical 6-char width so top and bottom duplex bases align column-for-column.
+    const topLeftPrefix = leftPhos === 'phosphorylated' ? " 5'-P-" : leftPhos === 'unphosphorylated' ? "5'-OH-" : "   5'-";
+    const botLeftPrefix = "3'-OH-";
+    const topRightSuffix = "-OH-3'";
+    const botRightSuffix = rightPhos === 'phosphorylated' ? "-P-5'" : rightPhos === 'unphosphorylated' ? "-OH-5'" : "-5'";
+
+    let topLeftOverhang = '';
+    let topLeftPad = '';
+    let botLeftOverhang = '';
+    let botLeftPad = '';
+    if (left.type !== 'blunt' && leftOv.length > 0) {
+        if (leftProtrudesTop) {
+            topLeftOverhang = leftOv;
+            botLeftPad = ' '.repeat(leftOv.length);
+        } else {
+            // Bottom strand protrudes on left; overhang is 5'->3' on bottom, so 3'->5' left-to-right is reversed.
+            botLeftOverhang = leftOv.split('').reverse().join('');
+            topLeftPad = ' '.repeat(leftOv.length);
+        }
+    }
+
+    let topRightOverhang = '';
+    let topRightPad = '';
+    let botRightOverhang = '';
+    let botRightPad = '';
+    if (right.type !== 'blunt' && rightOv.length > 0) {
+        if (rightProtrudesTop) {
+            topRightOverhang = rightOv;
+            botRightPad = ' '.repeat(rightOv.length);
+        } else {
+            // Bottom strand protrudes on right; overhang is 5'->3' on bottom, so 3'->5' left-to-right is reversed.
+            botRightOverhang = rightOv.split('').reverse().join('');
+            topRightPad = ' '.repeat(rightOv.length);
+        }
+    }
+
+    return {
+        topLeftPrefix,
+        topLeftOverhang,
+        topLeftPad,
+        topLeftDuplex,
+        topRightDuplex,
+        topRightOverhang,
+        topRightPad,
+        topRightSuffix,
+        botLeftPrefix,
+        botLeftOverhang,
+        botLeftPad,
+        botLeftDuplex,
+        botRightDuplex,
+        botRightOverhang,
+        botRightPad,
+        botRightSuffix,
+        elided,
+    };
+}
+
+function ligationSealSummary(leftPhos?: FivePrimePhosphate, rightPhos?: FivePrimePhosphate): { text: string; tone: string } {
+    if (leftPhos === 'phosphorylated' && rightPhos === 'phosphorylated') {
+        return { text: "Ligation Seal: Both strands 5′-P", tone: 'text-emerald-400' };
+    }
+    if (leftPhos === 'unphosphorylated' && rightPhos === 'unphosphorylated') {
+        return { text: "Ligation Seal: Both 5′-OH (rSAP — blocks self-ligation)", tone: 'text-amber-300' };
+    }
+    if (
+        (leftPhos === 'phosphorylated' && rightPhos === 'unphosphorylated')
+        || (leftPhos === 'unphosphorylated' && rightPhos === 'phosphorylated')
+    ) {
+        return { text: "Ligation Seal: Mixed 5′-P / 5′-OH (single-strand seal)", tone: 'text-amber-300' };
+    }
+    return { text: "Ligation Seal: 5′-P state unspecified", tone: 'text-slate-400' };
+}
+
+type EndOpQuickButton = {
+    id: 'keep_sticky' | EndOperationName;
+    label: string;
+};
+
+const QUICK_END_OPS: EndOpQuickButton[] = [
+    { id: 'keep_sticky', label: 'Keep Sticky' },
+    { id: 'fill_in', label: 'Fill-in (Klenow)' },
+    { id: 'remove_3_overhang', label: "3'→5' Exo" },
+    { id: 'remove_5_overhang_nuclease', label: 'ss-Nuclease' },
+    { id: 'dephosphorylate', label: 'Dephos (rSAP)' },
+];
+
+function DigestEndOperationsCard({
+    simulation,
+    fragment,
+    sequenceId,
+    sequenceName,
+    savedDigest,
+    onSelectFragment,
+    onUseInAssembly,
+}: {
+    simulation: RestrictionDigestSimulation;
+    fragment: RestrictionDigestFragment;
+    sequenceId: string | null;
+    sequenceName: string;
+    savedDigest?: Pick<RestrictionDigestSaveAcknowledgement, 'outputs'> | null;
+    onSelectFragment: (fragmentIndex: number) => void;
+    onUseInAssembly?: (fragments: AssemblyFragmentInput[]) => void;
+}) {
+    const baseEnds = useMemo(() => digestFragmentEnds(fragment), [fragment]);
+    const isCircular = fragment.topology === 'circular' || fragment.left_end.kind === 'no_cut_circular';
+    const fragmentKey = `${simulation.simulation_sha256 ?? ''}:${fragment.fragment_index}:${fragment.top_strand_sequence.length}`;
+
+    const [opState, setOpState] = useState<{
+        key: string;
+        activeOp: 'keep_sticky' | EndOperationName;
+        dephosphorylated: boolean;
+        pending: EndOperationName | null;
+        result: EndOperationResponse | null;
+        error: string | null;
+    }>({
+        key: fragmentKey,
+        activeOp: 'keep_sticky',
+        dephosphorylated: false,
+        pending: null,
+        result: null,
+        error: null,
+    });
+    const abortRef = useRef<AbortController | null>(null);
+    useEffect(() => () => abortRef.current?.abort(), []);
+
+    const currentState = opState.key === fragmentKey
+        ? opState
+        : {
+            key: fragmentKey,
+            activeOp: 'keep_sticky' as const,
+            dephosphorylated: false,
+            pending: null,
+            result: null,
+            error: null,
+        };
+
+    const effectiveSeq = currentState.result?.sequence ?? fragment.top_strand_sequence;
+    const effectiveLeft = currentState.result?.left_end ?? baseEnds.left_end ?? null;
+    const effectiveRight = currentState.result?.right_end ?? baseEnds.right_end ?? null;
+
+    const runEndOp = async (opId: 'keep_sticky' | EndOperationName) => {
+        abortRef.current?.abort();
+        if (opId === 'keep_sticky') {
+            setOpState({
+                key: fragmentKey,
+                activeOp: 'keep_sticky',
+                dephosphorylated: false,
+                pending: null,
+                result: null,
+                error: null,
+            });
+            return;
+        }
+        if (isCircular) return;
+
+        const controller = new AbortController();
+        abortRef.current = controller;
+        // Dephos composes on top of the current working ends; overhang blunting starts from raw digest ends so switching tools is clean.
+        const useCurrentWorking = opId === 'dephosphorylate' && currentState.result !== null;
+        const sourceSeq = useCurrentWorking ? currentState.result!.sequence : fragment.top_strand_sequence;
+        const sourceLeft = useCurrentWorking ? currentState.result!.left_end : (baseEnds.left_end ?? null);
+        const sourceRight = useCurrentWorking ? currentState.result!.right_end : (baseEnds.right_end ?? null);
+
+        setOpState((prev) => ({
+            ...(prev.key === fragmentKey ? prev : {
+                key: fragmentKey,
+                activeOp: 'keep_sticky' as const,
+                dephosphorylated: false,
+                result: null,
+            }),
+            pending: opId,
+            error: null,
+        }));
+
+        try {
+            const response = (await endOperations('preview', {
+                source: {
+                    kind: 'inline',
+                    name: `${sequenceName} fragment ${fragment.fragment_index + 1}`,
+                    sequence: sourceSeq,
+                    left_end: sourceLeft,
+                    right_end: sourceRight,
+                    features: null,
+                },
+                operation: opId,
+                end: 'both',
+                new_name: `${sequenceName} fragment ${fragment.fragment_index + 1} ${opId.replace(/_/g, ' ')}`,
+            }, controller.signal)).data;
+
+            if (controller.signal.aborted) return;
+            setOpState((prev) => ({
+                key: fragmentKey,
+                activeOp: opId === 'dephosphorylate'
+                    ? (prev.key === fragmentKey && prev.activeOp !== 'keep_sticky' ? prev.activeOp : 'dephosphorylate')
+                    : opId,
+                dephosphorylated: opId === 'dephosphorylate'
+                    ? true
+                    : (response.left_end.five_prime_phosphate === 'unphosphorylated' && response.right_end.five_prime_phosphate === 'unphosphorylated'),
+                pending: null,
+                result: response,
+                error: null,
+            }));
+        } catch (err) {
+            if (controller.signal.aborted) return;
+            const detail = (err as { response?: { data?: { detail?: unknown } } } | null)?.response?.data?.detail;
+            const message = typeof detail === 'string' && detail
+                ? detail
+                : err instanceof Error
+                    ? err.message
+                    : 'End operation preview failed.';
+            setOpState((prev) => ({
+                ...(prev.key === fragmentKey ? prev : {
+                    key: fragmentKey,
+                    activeOp: 'keep_sticky' as const,
+                    dephosphorylated: false,
+                    result: null,
+                }),
+                pending: null,
+                error: message,
+            }));
+        }
+    };
+
+    const handleSendToCloning = () => {
+        if (!onUseInAssembly) return;
+        const transferred = digestFragmentsForAssembly(
+            simulation,
+            [fragment.fragment_index],
+            sequenceId,
+            sequenceName,
+            savedDigest,
+        );
+        if (transferred.length === 0) return;
+        const base = transferred[0];
+        if (currentState.result) {
+            const baseOpLabel = QUICK_END_OPS.find((item) => item.id === currentState.activeOp)?.label ?? currentState.activeOp;
+            const opLabel = currentState.dephosphorylated && currentState.activeOp !== 'dephosphorylate'
+                ? `${baseOpLabel} + Dephos (rSAP)`
+                : baseOpLabel;
+            onUseInAssembly([{
+                ...base,
+                name: `${base.name} (${opLabel})`,
+                sequence: currentState.result.sequence,
+                circular: false,
+                source_end: currentState.result.sequence.length,
+                left_end: currentState.result.left_end,
+                right_end: currentState.result.right_end,
+                metadata: {
+                    ...(base.metadata ?? {}),
+                    end_operation: currentState.activeOp,
+                    end_operation_changed: currentState.result.changed,
+                    retained_ends: true,
+                },
+            }]);
+            return;
+        }
+        onUseInAssembly(transferred);
+    };
+
+    const termini = useMemo(
+        () => buildTwoStrandTerminiDisplay(effectiveSeq, effectiveLeft, effectiveRight),
+        [effectiveLeft, effectiveRight, effectiveSeq],
+    );
+    const seal = ligationSealSummary(effectiveLeft?.five_prime_phosphate, effectiveRight?.five_prime_phosphate);
+    const segRange = fragment.source_segments.length > 0
+        ? `${(fragment.source_segments[0][0] + 1).toLocaleString()}..${fragment.source_segments[fragment.source_segments.length - 1][1].toLocaleString()}`
+        : null;
+
+    return (
+        <section
+            data-digest-end-ops="true"
+            aria-label="BMS Physical End Operations"
+            className="space-y-3 rounded-xl border border-slate-700/90 bg-slate-900/80 p-3 text-xs"
+        >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <h5 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-slate-200">
+                    BMS Physical End Operations
+                </h5>
+                <span className="rounded-full border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-indigo-200">
+                    2-STRAND MODEL
+                </span>
+            </div>
+
+            {simulation.fragments.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-slate-400">Fragment:</span>
+                    {simulation.fragments.map((frag) => {
+                        const active = frag.fragment_index === fragment.fragment_index;
+                        return (
+                            <button
+                                key={frag.fragment_index}
+                                type="button"
+                                onClick={() => onSelectFragment(frag.fragment_index)}
+                                className={`rounded border px-2 py-0.5 font-mono text-[11px] transition-colors ${active
+                                    ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                                    : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:border-slate-500'
+                                }`}
+                            >
+                                #{frag.fragment_index + 1} · {frag.reference_span_bp.toLocaleString()} bp
+                            </button>
+                        );
+                    })}
+                </div>
+            )}
+
+            <div className="rounded-lg border border-slate-800 bg-slate-950/90 p-2.5 font-mono text-[11px] leading-relaxed">
+                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 font-sans text-[11px] text-slate-400">
+                    <span>
+                        Fragment {fragment.fragment_index + 1} ({effectiveSeq.length.toLocaleString()} bp)
+                        {segRange ? ` · ${segRange}` : ''} — explicit top/bottom termini:
+                    </span>
+                    <span className="font-mono text-[10px] text-cyan-300">
+                        {shortEndBadge(effectiveLeft)} / {shortEndBadge(effectiveRight)}
+                    </span>
+                </div>
+                {isCircular ? (
+                    <div className="text-amber-200/90 font-sans text-xs">
+                        Uncut circular duplex ({effectiveSeq.length.toLocaleString()} bp) — cut with an enzyme to expose physical 5′/3′ ends.
+                    </div>
+                ) : (
+                    <div className="overflow-x-auto whitespace-pre text-[11px]">
+                        <div>
+                            <span className={effectiveLeft?.five_prime_phosphate === 'unphosphorylated' ? 'text-amber-300' : 'text-emerald-400'}>
+                                {termini.topLeftPrefix}
+                            </span>
+                            <span>{termini.topLeftPad}</span>
+                            {termini.topLeftOverhang && <span className="font-semibold text-cyan-300">{termini.topLeftOverhang}</span>}
+                            <span className="text-slate-200">{termini.topLeftDuplex}</span>
+                            {termini.elided && <span className="text-slate-500">...</span>}
+                            <span className="text-slate-200">{termini.topRightDuplex}</span>
+                            {termini.topRightOverhang && <span className="font-semibold text-cyan-300">{termini.topRightOverhang}</span>}
+                            <span>{termini.topRightPad}</span>
+                            <span className="text-slate-400">{termini.topRightSuffix}</span>
+                        </div>
+                        <div>
+                            <span className="text-slate-400">{termini.botLeftPrefix}</span>
+                            <span>{termini.botLeftPad}</span>
+                            {termini.botLeftOverhang && <span className="font-semibold text-cyan-300">{termini.botLeftOverhang}</span>}
+                            <span className="text-slate-300">{termini.botLeftDuplex}</span>
+                            {termini.elided && <span className="text-slate-500">...</span>}
+                            <span className="text-slate-300">{termini.botRightDuplex}</span>
+                            {termini.botRightOverhang && <span className="font-semibold text-cyan-300">{termini.botRightOverhang}</span>}
+                            <span>{termini.botRightPad}</span>
+                            <span className={effectiveRight?.five_prime_phosphate === 'unphosphorylated' ? 'text-amber-300' : 'text-emerald-400'}>
+                                {termini.botRightSuffix}
+                            </span>
+                        </div>
+                    </div>
+                )}
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+                {QUICK_END_OPS.map((btn) => {
+                    const isSelected = btn.id === 'dephosphorylate'
+                        ? currentState.dephosphorylated
+                        : currentState.activeOp === btn.id;
+                    const isBusy = currentState.pending === btn.id;
+                    const disabled = Boolean(currentState.pending) || (isCircular && btn.id !== 'keep_sticky');
+                    return (
+                        <button
+                            key={btn.id}
+                            type="button"
+                            disabled={disabled}
+                            aria-pressed={isSelected}
+                            onClick={() => void runEndOp(btn.id)}
+                            className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${isSelected
+                                ? 'border-blue-400 bg-blue-600/25 text-blue-100'
+                                : 'border-slate-700 bg-slate-800/90 text-slate-200 hover:border-slate-500 hover:bg-slate-800'
+                            }`}
+                        >
+                            {isBusy ? `${btn.label}…` : btn.label}
+                        </button>
+                    );
+                })}
+            </div>
+
+            {currentState.result && (
+                <div className="space-y-1 rounded border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 text-[11px] text-slate-300">
+                    <div className="font-mono text-cyan-200">
+                        {currentState.result.sequence.length.toLocaleString()} bp · +{currentState.result.changed.bases_added} / −{currentState.result.changed.bases_removed} bases
+                    </div>
+                    {currentState.result.notes.map((note) => (
+                        <div key={note} className="text-amber-200">{note}</div>
+                    ))}
+                </div>
+            )}
+            {currentState.error && (
+                <div role="alert" className="rounded border border-red-800/70 bg-red-950/40 px-2.5 py-1.5 text-[11px] text-red-200">
+                    {currentState.error}
+                </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <span className={`text-[11px] font-medium ${seal.tone}`}>{seal.text}</span>
+                {onUseInAssembly && (
+                    <button
+                        type="button"
+                        onClick={handleSendToCloning}
+                        disabled={Boolean(currentState.pending)}
+                        className="rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-40"
+                    >
+                        Send to Cloning Studio →
+                    </button>
+                )}
+            </div>
+        </section>
+    );
 }
 
 function indexRestrictionAnalysis(analysis: RestrictionAnalysisBatch | null) {
@@ -149,6 +736,7 @@ export function DigestPanel({ mobile = false, compactLandscape = false, sequence
         : null;
     const [assemblySelection, setAssemblySelection] = useState<{simulation: RestrictionDigestSimulation; indices: number[]} | null>(null);
     const assemblyIndices = assemblySelection?.simulation === digestSimulation ? assemblySelection.indices : [];
+    const [inspectedEndOpsState, setInspectedEndOpsState] = useState<{ simulation: RestrictionDigestSimulation; fragmentIndex: number } | null>(null);
     const [digestEnzymes, setDigestEnzymes] = useState<string[]>([]);
     const detailKey = JSON.stringify([catalog?.catalog_id, catalog?.catalog_sha256, [...new Set([...selectedEnzymes, ...digestEnzymes])].sort()]);
     const [detailState, setDetailState] = useState<{ key: string; records?: RestrictionRecord[]; error?: string } | null>(null);
@@ -375,6 +963,32 @@ export function DigestPanel({ mobile = false, compactLandscape = false, sequence
         updateMapped([]);
     };
 
+    const comparisonLanes = useMemo(
+        () => (digestSimulation && digestSimulation.fragments.length > 0
+            ? buildComparisonLanes(digestSimulation, digestEnzymes, analysis, sequenceData)
+            : undefined),
+        [analysis, digestEnzymes, digestSimulation, sequenceData],
+    );
+
+    const activeEndOpsFragment = useMemo(() => {
+        if (!digestSimulation || digestSimulation.fragments.length === 0) return null;
+        if (inspectedEndOpsState?.simulation === digestSimulation) {
+            const match = digestSimulation.fragments.find((f) => f.fragment_index === inspectedEndOpsState.fragmentIndex);
+            if (match) return match;
+        }
+        if (assemblyIndices.length > 0) {
+            const firstSelected = digestSimulation.fragments.find((f) => f.fragment_index === assemblyIndices[0]);
+            if (firstSelected) return firstSelected;
+        }
+        return [...digestSimulation.fragments].sort((a, b) => b.reference_span_bp - a.reference_span_bp)[0] ?? null;
+    }, [assemblyIndices, digestSimulation, inspectedEndOpsState]);
+
+    const selectedBandSummary = useMemo(() => {
+        if (!activeEndOpsFragment) return undefined;
+        const ends = digestFragmentEnds(activeEndOpsFragment);
+        return `${shortEndBadge(ends.left_end)} / ${shortEndBadge(ends.right_end)}`;
+    }, [activeEndOpsFragment]);
+
     useEffect(() => {
         const regions = digestSimulation?.fragments.flatMap((fragment, index) => fragment.source_segments.map(([start, end]) => ({ start, end, color: index % 2 ? '#34d399' : '#38bdf8', label: `Fragment ${fragment.fragment_index + 1} (${fragment.reference_span_bp} bp)` }))) ?? [];
         onHighlight(regions);
@@ -451,33 +1065,62 @@ export function DigestPanel({ mobile = false, compactLandscape = false, sequence
             </div>}
             {digestSimulation?.not_cuttable?.map(site => <p key={`${site.enzyme_id}:${site.site_start}`} className="mt-1 text-xs text-amber-200">{site.enzyme_id} site at {site.site_start + 1}: not cuttable on this fragment</p>)}
             {digestSimulation && (
-                <div className={!mobile ? 'mt-3 grid gap-3 @3xl:grid-cols-[minmax(0,1fr)_minmax(340px,420px)]' : 'mt-2'}>
-                    <div data-digest-mobile-result={mobile ? 'true' : undefined} className="space-y-1 rounded border border-cyan-700 p-2">
+                <div className={!mobile ? 'mt-3 grid items-start gap-3 @3xl:grid-cols-[minmax(0,1fr)_minmax(380px,520px)]' : 'mt-2'}>
+                    <div data-digest-mobile-result={mobile ? 'true' : undefined} className="space-y-1.5 rounded border border-cyan-700 p-2">
                         <div>{digestSimulation.fragments.length} predicted sequence fragments</div>
                         {[...(digestSimulation.warnings ?? []), ...(digestSimulation.limitations ?? [])].map(note => <p key={note} className="text-amber-200">{note}</p>)}
-                        {digestSimulation.fragments.map((fragment) => (
-                            <div key={fragment.fragment_index} data-fragment-index={fragment.fragment_index} className="rounded bg-slate-800 p-2 text-xs">
-                                <strong>#{fragment.fragment_index + 1} · {fragment.reference_span_bp} bp</strong>
-                                <div>Left: {endLabel(fragment.left_end)}</div>
-                                <div>Right: {endLabel(fragment.right_end)}</div>
-                            </div>
-                        ))}
+                        {digestSimulation.fragments.map((fragment) => {
+                            const isInspected = activeEndOpsFragment?.fragment_index === fragment.fragment_index;
+                            return (
+                                <div
+                                    key={fragment.fragment_index}
+                                    data-fragment-index={fragment.fragment_index}
+                                    onClick={() => setInspectedEndOpsState({ simulation: digestSimulation, fragmentIndex: fragment.fragment_index })}
+                                    className={`cursor-pointer rounded border p-2 text-xs transition-colors ${isInspected
+                                        ? 'border-amber-500/60 bg-slate-800/95'
+                                        : 'border-transparent bg-slate-800 hover:border-slate-600'
+                                    }`}
+                                >
+                                    <strong>#{fragment.fragment_index + 1} · {fragment.reference_span_bp} bp</strong>
+                                    <div>Left: {endLabel(fragment.left_end)}</div>
+                                    <div>Right: {endLabel(fragment.right_end)}</div>
+                                </div>
+                            );
+                        })}
                     </div>
                     {!mobile && digestSimulation.fragments.length > 0 && (
-                        <VirtualGelCanvas
-                            fragments={digestSimulation.fragments.map((f) => ({
-                                fragmentIndex: f.fragment_index,
-                                lengthBp: f.reference_span_bp,
-                            }))}
-                            sampleLabel={digestEnzymes.join('+') || sequenceData.name}
-                            selectedFragmentIndices={assemblyIndices}
-                            onToggleFragment={(idx) => setAssemblySelection({
-                                simulation: digestSimulation,
-                                indices: assemblyIndices.includes(idx)
-                                    ? assemblyIndices.filter((i) => i !== idx)
-                                    : [...assemblyIndices, idx],
-                            })}
-                        />
+                        <div className="space-y-3">
+                            <VirtualGelCanvas
+                                fragments={digestSimulation.fragments.map((f) => ({
+                                    fragmentIndex: f.fragment_index,
+                                    lengthBp: f.reference_span_bp,
+                                }))}
+                                comparisonLanes={comparisonLanes}
+                                sampleLabel={digestEnzymes.join('+') || sequenceData.name}
+                                selectedFragmentIndices={assemblyIndices}
+                                selectedBandSummary={selectedBandSummary}
+                                onToggleFragment={(idx) => {
+                                    setInspectedEndOpsState({ simulation: digestSimulation, fragmentIndex: idx });
+                                    setAssemblySelection({
+                                        simulation: digestSimulation,
+                                        indices: assemblyIndices.includes(idx)
+                                            ? assemblyIndices.filter((i) => i !== idx)
+                                            : [...assemblyIndices, idx],
+                                    });
+                                }}
+                            />
+                            {activeEndOpsFragment && (
+                                <DigestEndOperationsCard
+                                    simulation={digestSimulation}
+                                    fragment={activeEndOpsFragment}
+                                    sequenceId={sequenceId}
+                                    sequenceName={sequenceData.name}
+                                    savedDigest={currentSave?.saved}
+                                    onSelectFragment={(idx) => setInspectedEndOpsState({ simulation: digestSimulation, fragmentIndex: idx })}
+                                    onUseInAssembly={onUseInAssembly}
+                                />
+                            )}
+                        </div>
                     )}
                 </div>
             )}

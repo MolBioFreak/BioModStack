@@ -5,6 +5,7 @@ import { useInputOwnership } from '../useInputOwnership';
 import { loadChooserFragment, type FragmentChooser } from '../../FragmentChooser';
 import { inlineFragmentFeatures } from '../../utils/assemblyFeatures';
 import {
+    endOperations,
     fetchGoldenGateAssemblyOptions,
     planDnaWeaverGibsonAssembly,
     saveDnaWeaverGibsonAssembly,
@@ -18,6 +19,8 @@ import {
     type AssemblyOperationResponse,
     type DnaWeaverPlanRequest,
     type DnaWeaverPlanResponse,
+    type EndOperationName,
+    type EndOperationRequest,
     type SavedGibsonDesignRequest,
 } from '../../../../lib/api';
 import { buildGoldenGateAssemblyRequest } from '../../../../lib/goldenGateAuthority';
@@ -272,6 +275,60 @@ export function useAssemblyController({
         setDnaWeaverPlan(null);
     };
 
+    const handleApplyEndOperation = async (
+        fragment: AssemblyFragmentInput,
+        operation: EndOperationName,
+        end: 'left' | 'right' | 'both' = 'both',
+    ): Promise<string[]> => {
+        const revisionId = [
+            fragment.metadata?.revision_id,
+            (fragment.metadata?.saved_digest_child as { revision_id?: unknown } | undefined)?.revision_id,
+        ].find((value): value is string => typeof value === 'string');
+        const source: EndOperationRequest['source'] = revisionId
+            ? { kind: 'molecular_revision', revision_id: revisionId }
+            : {
+                kind: 'inline',
+                name: fragment.name,
+                sequence: fragment.sequence,
+                left_end: fragment.left_end ?? null,
+                right_end: fragment.right_end ?? null,
+                features: fragment.features ?? null,
+            };
+        const response = (await endOperations('apply', {
+            source,
+            operation,
+            end,
+            new_name: `${fragment.name} ${operation.replace(/_/g, ' ')}`,
+        })).data;
+        if (!mountedRef.current) return response.notes;
+        setFragments((current) => current.map((item) => (
+            item.id === fragment.id
+                ? {
+                    ...item,
+                    sequence: response.sequence,
+                    left_end: response.left_end,
+                    right_end: response.right_end,
+                    features: response.features,
+                    ...(response.document_id ? {
+                        source_sequence_id: response.document_id,
+                        source_revision: 1,
+                        source_name: item.name,
+                        source_start: 0,
+                        source_end: response.sequence.length,
+                    } : {}),
+                    metadata: {
+                        ...(item.metadata ?? {}),
+                        ...(response.revision_id ? { revision_id: response.revision_id } : {}),
+                        retained_ends: true,
+                    },
+                }
+                : item
+        )));
+        setDnaWeaverPlan(null);
+        setResult(null);
+        return response.notes;
+    };
+
     const resetForMode = (nextMode: AssemblyMode) => {
         setDnaWeaverPlan(null);
         setMode(nextMode);
@@ -397,7 +454,7 @@ export function useAssemblyController({
     return {
         mode, setMode, rawGoldenGate, setRawGoldenGate, targetBuilder, setTargetBuilder, goldenGateOperationId,
         fragments, setFragments, gibsonWorkflow, setGibsonWorkflow, gibsonPreparations, setGibsonPreparations,
-        saveName, setSaveName, setLigationCircular, saveDescription, setSaveDescription,
+        saveName, setSaveName, ligationCircular, setLigationCircular, saveDescription, setSaveDescription,
         goldenGateOptions, goldenGateEnzyme, setGoldenGateEnzyme,
         gibsonMinOverlap, setGibsonMinOverlap, gibsonPreferredOverlap, setGibsonPreferredOverlap, gibsonMaxOverlap, setGibsonMaxOverlap,
         pasteName, setPasteName, pasteSequence, setPasteSequence,
@@ -408,7 +465,7 @@ export function useAssemblyController({
         error, setError, restoredGibson, restoreGibsonDesign, suggestedGoldenGate, setSuggestedGoldenGate,
         refreshSavedWorkups, activeSelection,
         addWholeConstruct, pickSavedFragment, addSelectionFragment, addPastedFragment,
-        updateFragment, removeFragment, moveFragment, resetForMode,
+        updateFragment, removeFragment, moveFragment, handleApplyEndOperation, resetForMode,
         planDnaWeaverVendorFragments, execute, loadResult, downloadVendorOrder,
     };
 }

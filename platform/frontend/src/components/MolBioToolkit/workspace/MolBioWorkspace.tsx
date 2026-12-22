@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useState } from 'react';
+import { lazy, Suspense, useCallback, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useResolvedBmsFeatures } from '../../../runtime/installFeatures';
 import { ProjectAttachmentDialog } from '../../project-manager/ProjectAttachmentDialog';
@@ -6,6 +6,12 @@ import { FragmentChooser } from '../FragmentChooser';
 import { useMapSettings } from '../mapSettings';
 import { AlignmentPanel, AssemblyPanel, DigestPanel, PCRPanel, PrimerPanel, RnaStructurePanel } from '../panels';
 import { MutagenesisPanel } from '../panels/MutagenesisPanel';
+import {
+    exportRnaDotBracket,
+    exportRnaStructureSvg,
+    RnaPredictedStemsCard,
+    RnaThermodynamicKpiStrip,
+} from '../panels/RnaStructurePanel';
 import { RnaStructureViewer } from '../RnaStructureViewer';
 import { SequenceHeader } from '../SequenceHeader';
 import { SequenceViewer } from '../SequenceViewer';
@@ -44,6 +50,7 @@ interface OptionalSavedAlignmentExtensions {
 
 function MolBioWorkspaceInner() {
     const [toolkitRootEl, setToolkitRootEl] = useState<HTMLDivElement | null>(null);
+    const rnaStudioViewerRef = useRef<HTMLDivElement | null>(null);
     const studioSession = useStudioSession();
     const { settings: mapSettings, update: updateMapSettings, reset: resetMapSettings } = useMapSettings();
     const query = useMolecularQuery();
@@ -161,6 +168,16 @@ function MolBioWorkspaceInner() {
             tabs.setActivePanel(tabId);
         }
     }, [studioSession, tabs]);
+
+    const handleExportRnaDotBracket = useCallback(() => {
+        if (!activeTabRnaResult) return;
+        exportRnaDotBracket(activeTabRnaResult, tabs.rnaDisplayMode, tabs.sequenceData.name);
+    }, [activeTabRnaResult, tabs.rnaDisplayMode, tabs.sequenceData.name]);
+
+    const handleExportRnaSvg = useCallback(() => {
+        if (!activeTabRnaResult) return;
+        exportRnaStructureSvg(rnaStudioViewerRef.current, tabs.sequenceData.name);
+    }, [activeTabRnaResult, tabs.sequenceData.name]);
 
     if (layout.isMobileMolBio) {
         return (
@@ -651,6 +668,22 @@ function MolBioWorkspaceInner() {
                 subtitle={tabs.sequenceData.name || 'Assembly, Gibson & Golden Gate'}
                 onClose={closeStudio}
                 portalTarget={toolkitRootEl}
+                footer={(
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900/80 px-2.5 py-1 text-[11px] font-medium text-slate-300">
+                            Immutable revision provenance · advisory QC only
+                        </span>
+                        <div className="flex items-center gap-2">
+                            <button
+                                type="button"
+                                onClick={closeStudio}
+                                className="rounded-lg border border-slate-600 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 transition-colors hover:bg-slate-700"
+                            >
+                                Close Studio
+                            </button>
+                        </div>
+                    </div>
+                )}
             >
                 <div className="space-y-4">
                     <AssemblyPanel
@@ -675,6 +708,35 @@ function MolBioWorkspaceInner() {
                 subtitle={tabs.sequenceData.name || 'Restriction Analysis'}
                 onClose={closeStudio}
                 portalTarget={toolkitRootEl}
+                footer={(
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900/80 px-2.5 py-1 font-mono text-[11px] font-medium text-slate-300">
+                                {restriction.selectedEnzymes.length} {restriction.selectedEnzymes.length === 1 ? 'enzyme' : 'enzymes'} · {restriction.restrictionDigest?.fragments.length ?? 0} {(restriction.restrictionDigest?.fragments.length ?? 0) === 1 ? 'fragment' : 'fragments'}
+                            </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                            <button
+                                type="button"
+                                disabled={restriction.selectedEnzymes.length === 0 || restriction.restrictionDigestLoading}
+                                onClick={() => restriction.runRestrictionDigest(
+                                    restriction.selectedEnzymes,
+                                    tabDraft.digestExcludedKeys?.length ? tabDraft.digestExcludedKeys : undefined,
+                                )}
+                                className="rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                                {restriction.restrictionDigestLoading ? 'Running Digest…' : 'Run Digest'}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={closeStudio}
+                                className="rounded-lg border border-slate-600 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 transition-colors hover:bg-slate-700"
+                            >
+                                Close
+                            </button>
+                        </div>
+                    </div>
+                )}
             >
                 <DigestPanel
                     onUseInAssembly={(fragments) => { editing.setDigestAssemblyFragments(fragments); tabs.setActivePanel('assembly'); }}
@@ -716,6 +778,27 @@ function MolBioWorkspaceInner() {
                 onSelectTab={handleSelectPrimerStudioTab}
                 onClose={closeStudio}
                 portalTarget={toolkitRootEl}
+                footer={(
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-full border border-emerald-500/40 bg-emerald-950/40 px-2.5 py-1 text-[11px] font-medium text-emerald-200">
+                                {activePanel === 'sdm' ? 'Mutagenesis (SDM)' : activePanel === 'pcr' ? 'PCR' : 'Primers'}
+                            </span>
+                            <span className="inline-flex items-center rounded-full border border-slate-700 bg-slate-900/80 px-2.5 py-1 text-[11px] font-medium text-slate-300">
+                                ViennaRNA Mathews 2004 · advisory only, never blocks
+                            </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                            <button
+                                type="button"
+                                onClick={closeStudio}
+                                className="rounded-lg border border-slate-600 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 transition-colors hover:bg-slate-700"
+                            >
+                                Close Studio
+                            </button>
+                        </div>
+                    </div>
+                )}
             >
                 {activePanel === 'primers' && !tabs.isExactMolecularAuthority && (
                     <PrimerPanel
@@ -764,6 +847,43 @@ function MolBioWorkspaceInner() {
                 subtitle={tabs.sequenceData.name || 'ViennaRNA Folding & Evidence'}
                 onClose={closeStudio}
                 portalTarget={toolkitRootEl}
+                footer={(
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-full border border-violet-500/40 bg-violet-950/40 px-2.5 py-1 font-mono text-[11px] font-medium text-violet-200">
+                                {tabs.sequenceData.sequence.length.toLocaleString()} nt
+                            </span>
+                            <span className="inline-flex items-center rounded-full border border-slate-700 bg-slate-900/80 px-2.5 py-1 text-[11px] font-medium text-slate-300">
+                                No silent truncation · exact ViennaRNA
+                            </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <button
+                                type="button"
+                                disabled={!activeTabRnaResult}
+                                onClick={handleExportRnaDotBracket}
+                                className="rounded-lg border border-slate-600 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 transition-colors hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                                Export Dot-Bracket (.dbn)
+                            </button>
+                            <button
+                                type="button"
+                                disabled={!activeTabRnaResult}
+                                onClick={handleExportRnaSvg}
+                                className="rounded-lg border border-violet-500/50 bg-violet-950/60 px-3 py-1.5 text-xs font-medium text-violet-100 transition-colors hover:bg-violet-900/70 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                                Export SVG Arcs (.svg)
+                            </button>
+                            <button
+                                type="button"
+                                onClick={closeStudio}
+                                className="rounded-lg border border-slate-600 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 transition-colors hover:bg-slate-700"
+                            >
+                                Close
+                            </button>
+                        </div>
+                    </div>
+                )}
             >
                 <div className="grid gap-4 @4xl:grid-cols-[minmax(320px,420px)_minmax(0,1fr)]">
                     <RnaStructurePanel
@@ -775,14 +895,28 @@ function MolBioWorkspaceInner() {
                         selectedTrackId={tabs.selectedRnaTrackId}
                         onSelectedTrackChange={tabs.setSelectedRnaTrackId}
                         onAnalysisTracksChange={editing.handleAnalysisTracksChange}
+                        hideSummaryCards
                     />
-                    {activeTabRnaResult && (
-                        <div className="min-h-[420px] overflow-hidden rounded-xl border border-slate-700 bg-slate-950/60">
-                            <RnaStructureViewer
-                                result={activeTabRnaResult}
-                                displayMode={tabs.rnaDisplayMode}
-                                evidenceTrack={tabs.selectedRnaEvidenceTrack}
-                            />
+                    {activeTabRnaResult ? (
+                        <div className="@container min-w-0 space-y-3">
+                            <div
+                                ref={rnaStudioViewerRef}
+                                className="rna-structure-viewer min-h-[380px] overflow-hidden rounded-xl border border-slate-700 bg-slate-950/60"
+                            >
+                                <RnaStructureViewer
+                                    result={activeTabRnaResult}
+                                    displayMode={tabs.rnaDisplayMode}
+                                    evidenceTrack={tabs.selectedRnaEvidenceTrack}
+                                />
+                            </div>
+                            <RnaThermodynamicKpiStrip result={activeTabRnaResult} />
+                            <RnaPredictedStemsCard result={activeTabRnaResult} />
+                        </div>
+                    ) : (
+                        <div className="flex min-h-[320px] items-center justify-center rounded-xl border border-dashed border-slate-700 bg-slate-900/30 p-6 text-center text-xs text-slate-400">
+                            <p className="max-w-md leading-relaxed">
+                                Run <strong className="text-slate-200">Fold + Partition</strong> or <strong className="text-slate-200">MFE Only</strong> to inspect ViennaRNA base-pair arcs, thermodynamic KPIs, and predicted helical stems.
+                            </p>
                         </div>
                     )}
                 </div>
@@ -796,6 +930,35 @@ function MolBioWorkspaceInner() {
                 subtitle={tabs.sequenceData.name || 'Pairwise & Clone Verification Alignment'}
                 onClose={closeStudio}
                 portalTarget={toolkitRootEl}
+                footer={(
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate max-w-[260px] font-medium text-slate-200">
+                                {tabs.sequenceData.name || 'Untitled construct'}
+                            </span>
+                            <span className={`inline-flex items-center rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+                                savedAlignmentRecord || tabs.isExactMolecularAuthority
+                                    ? 'border-amber-500/40 bg-amber-950/40 text-amber-200'
+                                    : 'border-emerald-500/40 bg-emerald-950/40 text-emerald-200'
+                            }`}>
+                                {savedAlignmentRecord
+                                    ? 'Read-only saved alignment'
+                                    : tabs.isExactMolecularAuthority
+                                        ? 'Read-only exact revision'
+                                        : 'Editable construct'}
+                            </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                            <button
+                                type="button"
+                                onClick={closeStudio}
+                                className="rounded-lg border border-slate-600 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 transition-colors hover:bg-slate-700"
+                            >
+                                Close Studio
+                            </button>
+                        </div>
+                    </div>
+                )}
             >
                 <AlignmentPanel
                     sequenceData={tabs.sequenceData}

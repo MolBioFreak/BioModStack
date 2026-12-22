@@ -24,6 +24,7 @@ import {
     resolvePrimerBindings,
     sequenceUnitLabel,
 } from '../utils/nucleotides';
+import { AmpliconBindingMap } from './primer/AmpliconBindingMap';
 
 interface PCRPanelProps {
     sequenceData: SequenceData;
@@ -435,6 +436,7 @@ export function PCRPanel(props: PCRPanelProps) {
     const tmDiff = (tmResults.forward?.tm !== null && tmResults.forward?.tm !== undefined && tmResults.reverse?.tm !== null && tmResults.reverse?.tm !== undefined)
         ? Math.abs(tmResults.forward.tm - tmResults.reverse.tm)
         : 0;
+    const pcrOffTargetCount = Math.max(0, fwdBindings.length - 1) + Math.max(0, revBindings.length - 1);
 
     return (
         <div className="pcr-panel p-3 space-y-4">
@@ -656,6 +658,28 @@ export function PCRPanel(props: PCRPanelProps) {
                     <p>Forward full-oligo Tm: {formatTm(preview.forward_primer.full_oligo_tm)}; reverse full-oligo Tm: {formatTm(preview.reverse_primer.full_oligo_tm)}.</p>
                     <p>Annealing Tm uses the selected template-matching suffix. Full-oligo Tm includes the tail and is recorded separately.</p>
                 </details>
+            )}
+            {preview && (
+                <AmpliconBindingMap
+                    templateName={sequenceData.name}
+                    templateLength={sequenceData.sequence.length}
+                    circular={sequenceData.circular}
+                    forwardName="Fwd"
+                    forwardLength={preview.forward_primer?.sequence.length ?? forwardPrimer.replace(/\s/g, '').length}
+                    forwardTm={preview.forward_primer?.annealing_tm?.tm ?? null}
+                    forwardTailLength={preview.forward_primer?.tail_sequence.length ?? fwdBinding?.overhangLength ?? 0}
+                    reverseName="Rev"
+                    reverseLength={preview.reverse_primer?.sequence.length ?? reversePrimer.replace(/\s/g, '').length}
+                    reverseTm={preview.reverse_primer?.annealing_tm?.tm ?? null}
+                    reverseTailLength={preview.reverse_primer?.tail_sequence.length ?? revBinding?.overhangLength ?? 0}
+                    ampliconStart={preview.start}
+                    ampliconEnd={preview.end}
+                    ampliconLength={preview.length}
+                    wrapsOrigin={preview.wraps_origin}
+                    offTargetCount={pcrOffTargetCount}
+                    unitLabel={unitLabel}
+                    ampliconName={productName.trim() || `${sequenceData.name} Amplicon`}
+                />
             )}
             {predictedSize !== null && (
                 <div className="p-2 bg-slate-700/50 rounded text-sm text-slate-300">

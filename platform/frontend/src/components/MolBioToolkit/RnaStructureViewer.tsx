@@ -139,12 +139,12 @@ export function RnaStructureViewer({
         [result.length],
     );
     const baselineY = 190;
-    const pairedTrackTop = 216;
-    const pairedTrackBottom = 256;
+    const pairedTrackTop = 236;
+    const pairedTrackBottom = 276;
     const hasEvidenceTrack = Boolean(evidenceTrack?.values?.length);
-    const evidenceTop = 288;
-    const evidenceBottom = 338;
-    const height = hasEvidenceTrack ? 360 : 274;
+    const evidenceTop = 308;
+    const evidenceBottom = 358;
+    const height = hasEvidenceTrack ? 380 : 294;
     const startX = 30;
     const innerWidth = width - startX * 2;
     const step = result.length > 1 ? innerWidth / (result.length - 1) : innerWidth;
